@@ -5779,13 +5779,16 @@ fn upcast_from(
 
 /// Calibrated concurrent-reader candidates for one drive, ascending.
 const DISK_READ_WORKERS: [usize; 4] = [1, 2, 4, 8];
-const DISK_READ_SCHEMA: u32 = 2;
+const DISK_READ_SCHEMA: u32 = 3;
 
-/// Measured aggregate direct-read rate per candidate worker count, persisted per drive.
+/// Measured aggregate direct-read rate per candidate worker count, persisted for one shard
+/// directory of one device: a volume over drives of different speed gives every directory
+/// its own rate.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskReadWorkers {
     schema: u32,
     st_dev: u64,
+    st_ino: u64,
     probe_bytes: usize,
     rates: [f64; 4],
     workers: usize,
@@ -5806,12 +5809,12 @@ fn pick_disk_workers(rates: &[f64; 4]) -> Result<usize> {
 }
 
 /// Process-wide first calibration (probe bytes, rate at the picked count, count):
-/// seeded from the persisted per-drive calibration where a runtime dir is known,
-/// otherwise measured at first need.
+/// seeded from the persisted calibration of the shard directory where a runtime dir is
+/// known, otherwise measured at first need.
 static DENSE_SUPPLY_WORKERS: std::sync::OnceLock<(usize, f64, usize)> = std::sync::OnceLock::new();
 
-/// Seeds [`dense_supply_workers`] from the persisted calibration of the drive hosting
-/// `dir`, measuring when no cache holds. Returns the probe bytes, the rate at the picked
+/// Seeds [`dense_supply_workers`] from the persisted calibration of `dir`'s shard directory,
+/// measuring when no cache holds. Returns the probe bytes, the rate at the picked
 /// count, and the count.
 pub(in crate::backend::cuda) fn seed_dense_supply_workers(
     dir: &Path,
@@ -5898,25 +5901,26 @@ fn disk_read_samples(manifest: &TensorManifest) -> Result<Vec<(&str, &TensorEntr
     Ok(samples)
 }
 
-/// The dense-streaming worker count for the drive hosting `dir`'s text shards: each
-/// candidate's aggregate rate through the fill reader over the same samples, picked by
-/// [`pick_disk_workers`]. Under `runtime` the count comes from the calibration persisted
-/// for the directory's device when that file holds one, and is measured and persisted
-/// otherwise. Returns the probe bytes, the rate at the picked count, and the count.
+/// The dense-streaming worker count for `dir`'s text shards: each candidate's aggregate rate
+/// through the fill reader over the same samples, picked by [`pick_disk_workers`]. Under
+/// `runtime` the count comes from the calibration persisted for the shard directory's device
+/// and inode when that file holds one, and is measured and persisted otherwise. Returns the
+/// probe bytes, the rate at the picked count, and the count.
 fn disk_reader_calibration(
     dir: &Path,
     manifest: &TensorManifest,
     runtime: Option<&Path>,
 ) -> Result<(usize, f64, usize)> {
     use std::os::unix::fs::MetadataExt;
-    let st_dev = std::fs::metadata(dir)?.dev();
+    let metadata = std::fs::metadata(dir)?;
+    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
     if let Some(runtime) = runtime {
         std::fs::create_dir_all(runtime)
             .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     }
     let path = runtime.map(|runtime| {
         runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}.json"
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
         ))
     });
     if let Some(path) = path.as_ref()
@@ -5925,8 +5929,8 @@ fn disk_reader_calibration(
         let cache: DiskReadWorkers = serde_json::from_slice(&bytes)
             .with_context(|| format!("read disk read calibration {}", path.display()))?;
         ensure!(
-            cache.schema == DISK_READ_SCHEMA && cache.st_dev == st_dev,
-            "disk read calibration device mismatch {}",
+            cache.schema == DISK_READ_SCHEMA && cache.st_dev == st_dev && cache.st_ino == st_ino,
+            "disk read calibration directory mismatch {}",
             path.display()
         );
         let workers = pick_disk_workers(&cache.rates)?;
@@ -5938,7 +5942,7 @@ fn disk_reader_calibration(
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"disk_read_calibration": {"st_dev": st_dev,
+                serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
                     "workers": cache.workers, "rates_bytes_per_second": cache.rates,
                     "probe_bytes": cache.probe_bytes, "cached": true}})
             );
@@ -5989,6 +5993,7 @@ fn disk_reader_calibration(
     let cache = DiskReadWorkers {
         schema: DISK_READ_SCHEMA,
         st_dev,
+        st_ino,
         probe_bytes,
         rates,
         workers,
@@ -5999,7 +6004,7 @@ fn disk_reader_calibration(
     if crate::backend::diagnostics_enabled() {
         eprintln!(
             "{}",
-            serde_json::json!({"disk_read_calibration": {"st_dev": st_dev,
+            serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
                 "workers": workers, "rates_bytes_per_second": rates,
                 "probe_bytes": probe_bytes, "requests": samples.len(), "cached": false}})
         );
@@ -23429,7 +23434,6 @@ mod h3_direct_batch_tests {
 
     #[test]
     fn persisted_disk_calibration_is_read_without_a_probe() -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir().join(format!("ff-disk-calibration-{}", std::process::id()));
         std::fs::create_dir_all(root.join("model"))?;
         let runtime = root.join("runtime");
@@ -23449,23 +23453,60 @@ mod h3_direct_batch_tests {
                 "{absent}"
             );
             ensure!(runtime.is_dir(), "runtime directory not created");
-            let st_dev = std::fs::metadata(&dir)?.dev();
-            std::fs::write(
-                runtime.join(format!(
-                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}.json"
-                )),
-                serde_json::to_vec(&DiskReadWorkers {
-                    schema: DISK_READ_SCHEMA,
-                    st_dev,
-                    probe_bytes: 83_886_080,
-                    rates: [2.0; 4],
-                    workers: 1,
-                })?,
-            )?;
+            // Writes the calibration of `directory` under the runtime directory.
+            fn record(
+                runtime: &Path,
+                directory: &Path,
+                probe_bytes: usize,
+                rates: [f64; 4],
+                workers: usize,
+            ) -> Result<()> {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::metadata(directory)?;
+                std::fs::write(
+                    runtime.join(format!(
+                        "disk-read-workers-v{DISK_READ_SCHEMA}-{}-{}.json",
+                        metadata.dev(),
+                        metadata.ino()
+                    )),
+                    serde_json::to_vec(&DiskReadWorkers {
+                        schema: DISK_READ_SCHEMA,
+                        st_dev: metadata.dev(),
+                        st_ino: metadata.ino(),
+                        probe_bytes,
+                        rates,
+                        workers,
+                    })?,
+                )?;
+                Ok(())
+            }
+            record(&runtime, &dir, 83_886_080, [2.0; 4], 1)?;
             let calibration = disk_reader_calibration(&dir, &manifest, Some(&runtime))?;
             ensure!(
                 calibration == (83_886_080, 2.0, 1),
                 "persisted calibration read back as {calibration:?}"
+            );
+            // A second shard directory on the same device keeps its own record and rate.
+            let other = root.join("other");
+            std::fs::create_dir_all(&other)?;
+            record(&runtime, &other, 41_943_040, [0.5, 3.0e9, 3.0e9, 3.0e9], 2)?;
+            let calibration = disk_reader_calibration(&other, &manifest, Some(&runtime))?;
+            ensure!(
+                calibration == (41_943_040, 3.0e9, 2),
+                "the second directory's calibration read back as {calibration:?}"
+            );
+            let calibration = disk_reader_calibration(&dir, &manifest, Some(&runtime))?;
+            ensure!(
+                calibration == (83_886_080, 2.0, 1),
+                "the second directory's record replaced the first's: {calibration:?}"
+            );
+            let records = std::fs::read_dir(&runtime)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            ensure!(
+                records.len() == 2,
+                "two shard directories left {} calibration records",
+                records.len()
             );
             Ok(())
         })();
@@ -23634,14 +23675,18 @@ mod h3_direct_batch_tests {
             };
             // One supply worker from the persisted calibration of the fixture's device.
             let runtime = root.join("runtime");
-            let st_dev = std::fs::metadata(&root)?.dev();
+            let (st_dev, st_ino) = {
+                let metadata = std::fs::metadata(&root)?;
+                (metadata.dev(), metadata.ino())
+            };
             std::fs::write(
                 runtime.join(format!(
-                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}.json"
+                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
                 )),
                 serde_json::to_vec(&DiskReadWorkers {
                     schema: DISK_READ_SCHEMA,
                     st_dev,
+                    st_ino,
                     probe_bytes: 0,
                     rates: [1.0; 4],
                     workers: 1,
@@ -23690,11 +23735,12 @@ mod h3_direct_batch_tests {
                     );
                 }
             }
-            // Layer 1 stays in device slot 1 after its first upload; layers 0 and 2 alternate
-            // in slot 0: three uploads in the first repeat, two in each later one.
+            // Layer 1 stays in device slot 1 after its first upload and is read once; layers 0
+            // and 2 alternate in slot 0: three uploads in the first repeat, two in each later
+            // one. Eight reads in all, the last one waiting in a slot at the count.
             let (published, retired) = dense.flush_ring_counts()?;
             ensure!(
-                retired == 7 && published >= retired,
+                retired == 7 && published == 8,
                 "loaded-layer read-ahead counts: published={published} retired={retired}"
             );
             drop(dense);
