@@ -1538,6 +1538,71 @@ impl VideoDecodeGeometry {
     }
 }
 
+/// Lower bound on the compute of one transformer block in seconds: its attention,
+/// 4 x rows^2 x (heads x head_dim) FLOPs, over the dense tensor rate of the device.
+fn attention_floor(
+    (rows, width): (usize, usize),
+    info: &crate::backend::setup::DeviceInfo,
+) -> Result<f64> {
+    let rate = info.peak_tensor_ops_per_second(false)?;
+    Ok(4.0 * rows as f64 * rows as f64 * width as f64 / rate)
+}
+
+#[cfg(test)]
+#[test]
+fn attention_floor_is_the_block_attention_over_the_dense_rate() -> Result<()> {
+    use crate::backend::setup::{DeviceArchitecture, DeviceInfo};
+    let info = |arch, sms, clock_khz| DeviceInfo {
+        name: String::new(),
+        arch,
+        sms,
+        l2_bytes: 0,
+        warp: 32,
+        max_threads: 1024,
+        shared_bytes: 0,
+        sm_shared_bytes: 0,
+        cooperative: false,
+        optin_shared_bytes: 0,
+        clock_khz,
+        memory_bytes_per_second: 1.0,
+    };
+    let (rows, width) = (39_740, 56 * 128);
+    let near = |floor: f64, expected: f64| (floor - expected).abs() < 1e-9;
+    #[cfg(feature = "cuda")]
+    {
+        let sm89 = info(DeviceArchitecture::Cuda(89), 128, 2_520_000);
+        ensure!(
+            near(attention_floor((rows, width), &sm89)?, 0.274_178_402_778)
+                && near(attention_floor((4_103, width), &sm89)?, 0.002_922_675_174),
+            "the sm89 floor is not 4 x rows^2 x width over 128 SMs x 512 x 2.52 GHz"
+        );
+        // sm75 has no BF16 and runs FP16 with F32 accumulate at the same 512 FLOPs a clock.
+        let sm75 = info(DeviceArchitecture::Cuda(75), 40, 1_590_000);
+        ensure!(
+            near(attention_floor((rows, width), &sm75)?, 1.390_550_088_050),
+            "the sm75 floor is not the FP16 rate"
+        );
+    }
+    let rdna3 = info(DeviceArchitecture::Hip("gfx1100".to_owned()), 72, 2_300_000);
+    ensure!(
+        near(attention_floor((rows, width), &rdna3)?, 0.534_051_845_411),
+        "the gfx1100 floor is not the WMMA rate"
+    );
+    // sm70, gfx1030 and a zero clock place no floor.
+    let (sm70, rdna2, unclocked) = (
+        info(DeviceArchitecture::Cuda(70), 80, 1_530_000),
+        info(DeviceArchitecture::Hip("gfx1030".to_owned()), 40, 1_500_000),
+        info(DeviceArchitecture::Hip("gfx1100".to_owned()), 72, 0),
+    );
+    ensure!(
+        attention_floor((rows, width), &sm70).is_err()
+            && attention_floor((rows, width), &rdna2).is_err()
+            && attention_floor((rows, width), &unclocked).is_err(),
+        "an architecture or clock without a dense rate placed a floor"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 struct DecoderVisitCost {
     weight_bytes: usize,
@@ -2119,6 +2184,8 @@ impl VideoSession {
                     .filter_map(|(largest, source)| (source != 0).then_some(largest))
                     .collect();
                 let fixed = fixed + stored_allocation_bytes(owned, page)?;
+                let compute_floor =
+                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &device.info)?;
                 let stages = [
                     DenseStage {
                         device: &text_layers,
@@ -2129,6 +2196,7 @@ impl VideoSession {
                         fill_largest: &[],
                         fill_workers: 0,
                         resident_preload_bytes: 0,
+                        compute_floor: 0.0,
                     },
                     DenseStage {
                         device: &dit_layers,
@@ -2139,6 +2207,7 @@ impl VideoSession {
                         fill_largest: &dit_fill_largest,
                         fill_workers: sizing.fill_workers,
                         resident_preload_bytes: 0,
+                        compute_floor,
                     },
                     DenseStage {
                         device: &decoder_layers,
@@ -2149,6 +2218,7 @@ impl VideoSession {
                         fill_largest: &[],
                         fill_workers: 0,
                         resident_preload_bytes: decoder_preload_ring,
+                        compute_floor: 0.0,
                     },
                 ];
                 let floors = stages.iter().try_fold(fixed + transient, |sum, stage| {
@@ -2205,6 +2275,8 @@ impl VideoSession {
                 let PricedDense {
                     plans: [text, dit, decoder],
                     device_bytes,
+                    fill_seconds,
+                    exposed_seconds,
                     decoder_resident_seconds,
                     decoder_streamed_seconds,
                     keeps_preload_ring,
@@ -2236,6 +2308,8 @@ impl VideoSession {
                         "device_memory_bytes_per_second": device.info.memory_bytes_per_second,
                         "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "disk_probe_bytes": disk_probe_bytes,
                         "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
+                        "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
+                        "dit_rows": layout.rows(), "dit_compute_floor_seconds": compute_floor,
                         "conditioner": &text, "dit": &dit, "decoder": &decoder,
                         "request_demand": {
                             "conditioner": demand(&text, 1), "dit": demand(&dit, evaluations),
@@ -2580,6 +2654,8 @@ impl ImageSession {
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
+                let compute_floor =
+                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &d.info)?;
                 let mut stages = [
                     DenseStage {
                         device: &conditioner_layers,
@@ -2590,6 +2666,7 @@ impl ImageSession {
                         fill_largest: &[],
                         fill_workers: 0,
                         resident_preload_bytes: 0,
+                        compute_floor: 0.0,
                     },
                     DenseStage {
                         device: &sizing.layers,
@@ -2600,6 +2677,7 @@ impl ImageSession {
                         fill_largest: &sizing.fill_largest,
                         fill_workers: sizing.fill_workers,
                         resident_preload_bytes: 0,
+                        compute_floor,
                     },
                     DenseStage {
                         device: &decoder_layers,
@@ -2610,6 +2688,7 @@ impl ImageSession {
                         fill_largest: &[],
                         fill_workers: 0,
                         resident_preload_bytes: decoder_preload_ring,
+                        compute_floor: 0.0,
                     },
                 ];
                 let encoder = shape
@@ -2666,6 +2745,8 @@ impl ImageSession {
                 let PricedDense {
                     plans: [text, dit, decode],
                     device_bytes,
+                    fill_seconds,
+                    exposed_seconds,
                     decoder_resident_seconds,
                     decoder_streamed_seconds,
                     keeps_preload_ring,
@@ -2695,6 +2776,8 @@ impl ImageSession {
                         "transient_device_bytes": temporary, "decoder_fixed_gpu_bytes": decoder_fixed,
                         "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "disk_probe_bytes": disk_probe_bytes, "disk_ring_workers": ring_workers,
                         "device_allocation_granularity": device_page,
+                        "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
+                        "dit_compute_floor_seconds": compute_floor,
                         "conditioner_charged_device_bytes": device_bytes[0],
                         "dit_charged_device_bytes": device_bytes[1],
                         "decoder_charged_device_bytes": device_bytes[2],
@@ -5262,6 +5345,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
         fill_largest: &[],
         fill_workers: 0,
         resident_preload_bytes: 0,
+        compute_floor: 0.0,
     };
     let stages = [
         small,

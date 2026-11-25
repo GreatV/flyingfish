@@ -24177,6 +24177,7 @@ mod h3_direct_batch_tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &dit_device,
@@ -24187,6 +24188,7 @@ mod h3_direct_batch_tests {
                     fill_largest: &dit_fill_largest,
                     fill_workers,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &dec_device,
@@ -24197,6 +24199,7 @@ mod h3_direct_batch_tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: preload_bytes,
+                    compute_floor: 0.0,
                 },
             ]
         };
@@ -24283,6 +24286,7 @@ mod h3_direct_batch_tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
             DenseStage {
                 device: &tight_dit,
@@ -24293,6 +24297,7 @@ mod h3_direct_batch_tests {
                 fill_largest: &tight_dit_largest,
                 fill_workers: 4,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
             DenseStage {
                 device: &tight_dec,
@@ -24303,6 +24308,7 @@ mod h3_direct_batch_tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: vae_ring_floor,
+                compute_floor: 0.0,
             },
         ];
         // Device fits decoder resident (80 MiB) + dit 2 slots (164 MiB) + cond 2 slots (204 MiB)
