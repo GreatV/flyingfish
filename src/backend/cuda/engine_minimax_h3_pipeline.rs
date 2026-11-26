@@ -478,7 +478,7 @@ fn prepare_transformer(
     (device, blas): (&Device, &mut Blas),
     (transformer, lora, gguf): (&Path, Option<&Path>, Option<&Path>),
     (spec, layout): (&H3Spec, &PackedLayout),
-    (evaluations, shifts): (usize, (f64, f64)),
+    (evaluations, requests, shifts): (usize, usize, (f64, f64)),
     choose: Option<&mut super::VideoPlacementChooser<'_>>,
 ) -> Result<VideoTransformer> {
     let hyperflow = spec.is_hyperflow()?;
@@ -550,7 +550,8 @@ fn prepare_transformer(
         lora,
         (
             Placement::Derived,
-            crate::prefill::placement_visits(plan.len(), 1)?,
+            // One supply serves every request of the session.
+            crate::prefill::placement_visits(plan.len(), requests)?,
             choose,
         ),
     )?;
@@ -769,7 +770,7 @@ fn run_mode<const SETUP_ONLY: bool>(
             (&device, &mut blas),
             (transformer, lora, gguf),
             (&spec, &layout),
-            (request.evaluations, request.shifts),
+            (request.evaluations, 1, request.shifts),
             None,
         )?;
         #[cfg(test)]
@@ -1971,7 +1972,9 @@ impl VideoDecodeStage {
 }
 
 #[cfg(feature = "cuda")]
-/// Video requests sharing one packed geometry, schedule and set of loaded weights.
+/// Video requests sharing one packed geometry, schedule and set of loaded weights. A streamed
+/// stage reads each disk layer once per visit of the requests given to `open`, and `render`
+/// serves those requests, one each.
 pub struct VideoSession {
     device: Device,
     shape: VideoShape,
@@ -2168,7 +2171,7 @@ impl VideoSession {
             (&device, &mut sample_blas),
             (&transformer, lora, gguf),
             (&spec, &layout),
-            (evaluations, shifts),
+            (evaluations, request_count, shifts),
             Some(&mut |sizing, charged, owned, bind_ffn| {
                 let (dit_layers, dit_source): (Vec<_>, Vec<_>) = charged
                     .iter()
@@ -2514,7 +2517,9 @@ pub(super) fn same_f32_bits(a: &[f32], b: &[f32]) -> bool {
         .eq(b.iter().map(|x| x.to_bits()))
 }
 
-/// Image requests sharing one packed geometry and one set of loaded weights.
+/// Image requests sharing one packed geometry and one set of loaded weights. A streamed stage
+/// reads each disk layer once per visit of the requests given to `open`, and `render` serves
+/// those requests, one each.
 pub struct ImageSession {
     model: PathBuf,
     image: ImageSpec,
@@ -2568,9 +2573,11 @@ impl ImageSession {
             };
             (shape, count, media)
         };
+        let mut request_count = 1;
         for request in requests {
             let input = ImageInput::read(model, &image, &request?)?;
             shape.check(&input.shape)?;
+            request_count += 1;
         }
         let spec = image_block_spec(&image);
         let schedule = ImageSchedule::published()?;
@@ -2649,6 +2656,8 @@ impl ImageSession {
             (&spec, &image),
             &layout,
             (&transformer, &manifest),
+            // One supply serves every request of the session.
+            crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
             &mut |sizing, owned, bind_ffn| {
                 use crate::prefill::{DensePlacement, DenseStage, PricedDense, price_dense_stages};
                 let fixed = device_fixed
@@ -2798,7 +2807,7 @@ impl ImageSession {
             (TEXT_ENCODER_LAYER, count, temporary),
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
             (Placement::Derived, Some(text_plan)),
-            count,
+            request_count,
         )?;
         conditioner.prepare(&text_blas, count)?;
         let decode = ImageDecodeStage::bind(
@@ -4369,7 +4378,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 (&device, &mut blas),
                 (&component, None, None),
                 (&spec, &layout),
-                (request.evaluations, request.shifts),
+                (request.evaluations, 1, request.shifts),
                 None,
             )?;
             ensure!(
@@ -5114,7 +5123,7 @@ fn hyperflow_conditioner_effect_gpu() -> Result<()> {
             (&device, &mut blas),
             (&component, None, None),
             (&spec, &layout),
-            (request.evaluations, request.shifts),
+            (request.evaluations, 1, request.shifts),
             None,
         )?;
         let s = &device.stream;

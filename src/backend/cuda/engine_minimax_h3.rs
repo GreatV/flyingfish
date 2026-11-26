@@ -6244,7 +6244,18 @@ fn place_layers(
             serde_json::json!({"h3_dense_placement": &plan, "mode": format!("{placement:?}"), "streaming_slots": used_slots, "free_bytes": facts.free_bytes, "total_bytes": facts.total_bytes, "owned_block_bytes": facts.owned_bytes, "largest_bytes": facts.largest_bytes, "device_budget": facts.device_budget, "host_budget": facts.host_budget, "host_available_bytes": facts.host_available_bytes})
         );
     }
-    let tier = bind_layers(component, d, base, source_layers, plan, name, roles)?;
+    let tier = bind_layers(
+        StageLayers {
+            component,
+            source_layers,
+            roles,
+            visits: Some(visits),
+        },
+        d,
+        base,
+        plan,
+        name,
+    )?;
     #[cfg(test)]
     {
         Ok(PlacedLayers { tier, facts })
@@ -6255,21 +6266,40 @@ fn place_layers(
     }
 }
 
-fn bind_layers(
+/// The layers of one stage as `bind_layers` binds them.
+struct StageLayers<'a> {
     component: &'static str,
+    source_layers: &'a [usize],
+    roles: &'a [&'a str],
+    /// The count of visits the stage makes of its layers, when the stage declares it.
+    visits: Option<usize>,
+}
+
+fn bind_layers(
+    stage: StageLayers<'_>,
     d: &Device,
     base: &mut Source<'_>,
-    source_layers: &[usize],
     plan: crate::prefill::DensePlacement,
     name: impl Fn(usize) -> String,
-    roles: &[&str],
 ) -> Result<Option<DenseTier>> {
+    let StageLayers {
+        component,
+        source_layers,
+        roles,
+        visits,
+    } = stage;
     let tier = if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
         let host_tier = plan.host.clone();
         let fp16 = d.info.arch.fp16_stored_half();
-        let mut dense =
-            crate::backend::cuda::weights::DenseStreaming::new(&dir, base.manifest, plan, d, None)?;
+        let mut dense = crate::backend::cuda::weights::DenseStreaming::new(
+            &dir,
+            base.manifest,
+            plan,
+            d,
+            None,
+            visits,
+        )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
         let mut largest = 0usize;
@@ -6925,6 +6955,7 @@ fn place_stored_layers(
             plan,
             d,
             Some(&order),
+            Some(visits),
         )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
@@ -7975,13 +8006,16 @@ impl Dit {
         } else {
             let tier = if let Some(selected) = selected {
                 bind_layers(
-                    "dit",
+                    StageLayers {
+                        component: "dit",
+                        source_layers: &sizing.source_layers,
+                        roles: &LINEAR_ROLES,
+                        visits: Some(visits),
+                    },
                     d,
                     &mut base,
-                    &sizing.source_layers,
                     selected,
                     |layer| format!("transformer_blocks.{layer}"),
-                    &LINEAR_ROLES,
                 )?
             } else {
                 place_layers(
@@ -8624,7 +8658,7 @@ type ImagePlacementChooser<'a> = dyn FnMut(
 
 enum ImagePlacement<'a> {
     Single(Placement, usize),
-    Resident(&'a mut ImagePlacementChooser<'a>),
+    Resident(usize, &'a mut ImagePlacementChooser<'a>),
 }
 
 impl ImageDit {
@@ -8654,6 +8688,7 @@ impl ImageDit {
         specs: (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         source: (&Path, &TensorManifest),
+        visits: usize,
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<Self> {
         Self::with_placement(
@@ -8663,7 +8698,7 @@ impl ImageDit {
             layout,
             source.0,
             source.1,
-            ImagePlacement::Resident(choose),
+            ImagePlacement::Resident(visits, choose),
         )
     }
 
@@ -8816,7 +8851,7 @@ impl ImageDit {
                 0,
                 None,
             ),
-            ImagePlacement::Resident(choose) => {
+            ImagePlacement::Resident(visits, choose) => {
                 let (plan, device_after, chosen) = choose(&sizing, owned, &mut |later| {
                     let (free, total) = d.ctx.mem_get_info()?;
                     let reserved = (total / 16)
@@ -8839,13 +8874,16 @@ impl ImageDit {
                     }
                 };
                 let tier = bind_layers(
-                    "dit",
+                    StageLayers {
+                        component: "dit",
+                        source_layers: &sizing.source_layers,
+                        roles: &LINEAR_ROLES,
+                        visits: Some(visits),
+                    },
                     d,
                     &mut base,
-                    &sizing.source_layers,
                     plan,
                     name,
-                    &LINEAR_ROLES,
                 )?;
                 (
                     PlacedLayers {
@@ -9692,10 +9730,21 @@ impl Conditioner {
         let (gate_up, gated) = (rows(2 * ffn)?, rows(ffn)?);
         let flash = Flash::new(s.clone(), capacity, q_heads, kv_heads, head_dim)?;
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
+        let visits = crate::prefill::placement_visits(1, requests)?;
         let tier = if let Some(plan) = plan {
-            bind_layers("conditioner", d, &mut base, &bytes, plan, name, &TEXT_ROLES)?
+            bind_layers(
+                StageLayers {
+                    component: "conditioner",
+                    source_layers: &bytes,
+                    roles: &TEXT_ROLES,
+                    visits: Some(visits),
+                },
+                d,
+                &mut base,
+                plan,
+                name,
+            )?
         } else {
-            let visits = crate::prefill::placement_visits(1, requests)?;
             place_layers(
                 "conditioner",
                 d,
@@ -20178,29 +20227,31 @@ mod tests {
                     }
                     request
                 };
-                let (a, b) = (make_request(false), make_request(true));
-                let fresh = super::image_latents(&model, &options, &b)?;
-                let workload = [Ok(make_request(false)), Ok(make_request(true))].into_iter();
+                let fresh = super::image_latents(&model, &options, &make_request(true))?;
+                // The session is opened with the eight requests it renders: a streamed stage reads
+                // each disk layer once per visit of the requests given at open.
+                let request_at = |number: usize| {
+                    let mut request = make_request(number != 1);
+                    if edit && number == 3 {
+                        request.references = make_request(false).references;
+                    }
+                    request
+                };
+                let workload = (1..=8).map(|number| Ok(request_at(number)));
                 let mut resident = super::ImageSession::open(&model, &options, workload)?;
-                let first = resident.render(&a)?;
+                let first = resident.render(&request_at(1))?;
                 ensure!(
                     first.rgb != fresh.rgb,
                     "resident stale-request control matched the fresh output"
                 );
                 drop(first);
                 let ctx = crate::backend::cuda::Device::new(0)?.ctx;
-                let media_control = edit.then(|| {
-                    let mut alternate = make_request(true);
-                    alternate.references = make_request(false).references;
-                    alternate
-                });
                 let mut boundary_bytes = None;
                 let mut latent_bits_exact = true;
                 for request_number in 2..=8 {
                     crate::backend::cuda::reset_default_mem_pool_peak(&ctx)?;
-                    let different_media = media_control.as_ref().filter(|_| request_number == 3);
-                    let got = resident.render(different_media.unwrap_or(&b))?;
-                    if different_media.is_some() {
+                    let got = resident.render(&request_at(request_number))?;
+                    if edit && request_number == 3 {
                         ensure!(
                             got.rgb != fresh.rgb,
                             "resident edit ignored the changed reference"
@@ -20500,14 +20551,26 @@ mod tests {
                     && fresh.audio.iter().all(|&sample| sample.is_finite()),
                 "fresh video extent or PCM"
             );
+            // The session is opened with the eight requests it renders: a streamed stage reads
+            // each disk layer once per visit of the requests given at open.
+            let requests = [
+                request_a,
+                request_b.clone(),
+                media_control,
+                request_b.clone(),
+                request_b.clone(),
+                request_b.clone(),
+                text_control,
+                request_b,
+            ];
             let mut session = VideoSession::open(
                 (&model, companion.as_deref()),
                 (lora.as_deref(), None),
                 &options,
-                [Ok(request_a.clone()), Ok(request_b.clone())],
+                requests.iter().cloned().map(Ok),
             )?;
             ensure!(
-                session.render(&request_a)?.video != fresh.video,
+                session.render(&requests[0])?.video != fresh.video,
                 "stale video request control"
             );
             let ctx = crate::backend::cuda::Device::new(0)?.ctx;
@@ -20524,11 +20587,10 @@ mod tests {
                     )
                     .result()?;
                 }
-                let H3Output { video, audio, .. } = match request {
-                    2 => session.render_with_reference(&request_b, &reference)?,
-                    3 => session.render(&media_control)?,
-                    7 => session.render(&text_control)?,
-                    _ => session.render(&request_b)?,
+                let H3Output { video, audio, .. } = if request == 2 {
+                    session.render_with_reference(&requests[1], &reference)?
+                } else {
+                    session.render(&requests[request - 1])?
                 };
                 ensure!(
                     video.len() == fresh.video.len()
@@ -20592,7 +20654,7 @@ mod tests {
                     "H3_VIDEO_RESIDENT_BOUNDARY mode={mode} request={request} used={used} peak={peak} host={host}"
                 );
                 if request == 3 {
-                    let mut different = request_b.clone();
+                    let mut different = requests[1].clone();
                     different.frames += 17;
                     ensure!(
                         session.render(&different).is_err(),
@@ -23703,7 +23765,7 @@ mod h3_direct_batch_tests {
                 "loaded-layer test slots: {:?}",
                 plan.slots
             );
-            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None)?;
+            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None, Some(3))?;
             ensure!(
                 dense.supply_workers() == 1,
                 "the supply spawned {} workers",
@@ -23737,10 +23799,10 @@ mod h3_direct_batch_tests {
             }
             // Layer 1 stays in device slot 1 after its first upload and is read once; layers 0
             // and 2 alternate in slot 0: three uploads in the first repeat, two in each later
-            // one. Eight reads in all, the last one waiting in a slot at the count.
+            // one. Seven reads in all, each retired by its upload: a layer is read once per visit.
             let (published, retired) = dense.flush_ring_counts()?;
             ensure!(
-                retired == 7 && published == 8,
+                retired == 7 && published == 7,
                 "loaded-layer read-ahead counts: published={published} retired={retired}"
             );
             drop(dense);
