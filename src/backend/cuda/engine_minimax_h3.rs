@@ -21145,9 +21145,10 @@ mod tests {
             )?;
             let (session, pinned) = open(&planted)?;
             // Frozen 2026-11-27 from the placement price on the gate's recorded MiniMax-H3
-            // inputs at 1, 2, 4 and 8 readers: host 46, 49, 41 and 29; disk 2, 0, 7 and 19.
+            // inputs and on host budgets 3 GB either side, at 1, 2, 4 and 8 readers: host 25 to
+            // 49, disk 0 to 23, and more in host memory than on disk.
             ensure!(
-                pinned.1 >= 29 && pinned.2 <= 19,
+                pinned.1 >= 25 && pinned.2 <= 23 && pinned.1 > pinned.2,
                 "the planted bound left the transformer at (resident, host, disk) {pinned:?}"
             );
             drop(session);
