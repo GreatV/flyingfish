@@ -7748,10 +7748,53 @@ type VideoPlacementChooser<'a> = dyn FnMut(
     ) -> Result<crate::prefill::DensePlacement>
     + 'a;
 
+fn resident_block_names(
+    layers: usize,
+    plan: Option<&crate::prefill::DensePlacement>,
+    name: impl Fn(usize) -> String,
+) -> Vec<(usize, String)> {
+    (0..layers)
+        .filter(|&layer| plan.is_none_or(|plan| plan.slots[layer].is_none()))
+        .map(|layer| (layer, name(layer)))
+        .collect()
+}
+
+fn dense_ring_requests(
+    base: &Source<'_>,
+    block: &str,
+    layout: &MatrixLayout,
+    at: u64,
+    requests: &mut Vec<ResidentRingRequest>,
+) -> Result<()> {
+    for (role, &(offset, shape)) in layout {
+        let name = format!("{block}.{role}");
+        let entry = &base.manifest.entries[&name];
+        let expected = 2 * shape[0] as usize * shape[1] as usize;
+        ensure!(
+            entry.dtype == Dtype::BF16 && entry.bytes == expected,
+            "{name}: {:?} {} B does not fill {expected} B",
+            entry.dtype,
+            entry.bytes
+        );
+        let destination = at
+            .checked_add(u64::try_from(2 * offset)?)
+            .context("resident block address overflow")?;
+        requests.push(ResidentRingRequest {
+            name,
+            entry: entry.clone(),
+            destination,
+            dest_len: entry.bytes,
+            cast: weight_fill_cast(base.fp16_weights, entry),
+        });
+    }
+    Ok(())
+}
+
 fn preload_resident_dense_storage(
     d: &Device,
     base: &Source<'_>,
     blocks: &[(usize, String)],
+    roles: &[&str],
     component: &'static str,
 ) -> Result<BTreeMap<usize, (MatrixLayout, CudaSlice<bf16>)>> {
     if blocks.is_empty() {
@@ -7761,7 +7804,7 @@ fn preload_resident_dense_storage(
     let mut specs = Vec::new();
     let mut shards = std::collections::BTreeSet::new();
     for (index, block) in blocks {
-        let (layout, elements) = matrix_layout(base.manifest, block, &LINEAR_ROLES)?;
+        let (layout, elements) = matrix_layout(base.manifest, block, roles)?;
         let mut unquantized = true;
         for role in layout.keys() {
             let name = format!("{block}.{role}");
@@ -7802,27 +7845,7 @@ fn preload_resident_dense_storage(
     for (index, block, layout, elements) in eligible {
         let storage = unsafe { s.alloc::<bf16>(elements)? };
         let at = pointer(&storage, s);
-        for (role, &(offset, shape)) in &layout {
-            let name = format!("{block}.{role}");
-            let entry = &base.manifest.entries[&name];
-            let expected = 2 * shape[0] as usize * shape[1] as usize;
-            ensure!(
-                entry.dtype == Dtype::BF16 && entry.bytes == expected,
-                "{name}: {:?} {} B does not fill {expected} B",
-                entry.dtype,
-                entry.bytes
-            );
-            let destination = at
-                .checked_add(u64::try_from(2 * offset)?)
-                .context("resident block address overflow")?;
-            requests.push(ResidentRingRequest {
-                name,
-                entry: entry.clone(),
-                destination,
-                dest_len: entry.bytes,
-                cast: weight_fill_cast(base.fp16_weights, entry),
-            });
-        }
+        dense_ring_requests(base, &block, &layout, at, &mut requests)?;
         out.insert(index, (layout, storage));
     }
     run_resident_ring(d, &base.reader.dir, &requests, &plan)?;
@@ -8239,8 +8262,13 @@ impl Dit {
         let refiner_names: Vec<(usize, String)> = (0..spec.refiner_layers)
             .map(|i| (i, format!("token_refiner.refiner_blocks.{i}")))
             .collect();
-        let mut refiner_storage =
-            preload_resident_dense_storage(d, &base, &refiner_names, "dit-refiners")?;
+        let mut refiner_storage = preload_resident_dense_storage(
+            d,
+            &base,
+            &refiner_names,
+            &LINEAR_ROLES,
+            "dit-refiners",
+        )?;
         let refiners = if hyperflow {
             refiner_names
                 .iter()
@@ -8499,16 +8527,18 @@ impl Dit {
                 )?
                 .tier
             };
-            let resident_names: Vec<(usize, String)> = (0..sizing.layers.len())
-                .filter(|layer| {
-                    !tier
-                        .as_ref()
-                        .is_some_and(|tier| tier.dense.plan.slots[*layer].is_some())
-                })
-                .map(|layer| (layer, format!("transformer_blocks.{layer}")))
-                .collect();
-            let mut resident_storage =
-                preload_resident_dense_storage(d, &base, &resident_names, "dit-resident")?;
+            let resident_names = resident_block_names(
+                sizing.layers.len(),
+                tier.as_ref().map(|tier| &tier.dense.plan),
+                |layer| format!("transformer_blocks.{layer}"),
+            );
+            let mut resident_storage = preload_resident_dense_storage(
+                d,
+                &base,
+                &resident_names,
+                &LINEAR_ROLES,
+                "dit-resident",
+            )?;
             let mut blocks = Vec::with_capacity(spec.layers);
             for (layer, &bytes) in sizing.layers.iter().enumerate() {
                 let name = format!("transformer_blocks.{layer}");
@@ -10003,13 +10033,19 @@ impl TextLayer {
         block: &str,
         (hidden, head_dim): (usize, usize),
         slot: Option<u64>,
+        preloaded: Option<(MatrixLayout, CudaSlice<bf16>)>,
         base: &mut Source<'_>,
     ) -> Result<Self> {
-        let (layout, elements) = matrix_layout(base.manifest, block, &TEXT_ROLES)?;
-        let mut storage = None;
-        let at = match slot {
-            Some(slot) => slot,
-            None => {
+        let (layout, at, storage) = match (slot, preloaded) {
+            (Some(_), Some(_)) => bail!("{block}: streamed layer has resident storage"),
+            (Some(at), None) => (
+                matrix_layout(base.manifest, block, &TEXT_ROLES)?.0,
+                at,
+                None,
+            ),
+            (None, Some((layout, owned))) => (layout, pointer(&owned, s), Some(owned)),
+            (None, None) => {
+                let (layout, elements) = matrix_layout(base.manifest, block, &TEXT_ROLES)?;
                 let mut owned = s.alloc_zeros::<bf16>(elements)?;
                 for (role, (offset, shape)) in &layout {
                     let count = shape[0] as usize * shape[1] as usize;
@@ -10019,9 +10055,7 @@ impl TextLayer {
                         &mut owned.slice_mut(*offset..offset + count),
                     )?;
                 }
-                let at = pointer(&owned, s);
-                storage = Some(owned);
-                at
+                (layout, pointer(&owned, s), Some(owned))
             }
         };
         let view = |offset: usize, shape: [u32; 2]| unsafe {
@@ -10195,6 +10229,7 @@ impl Conditioner {
         let flash = Flash::new(s.clone(), capacity, q_heads, kv_heads, head_dim)?;
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
         let visits = crate::prefill::placement_visits(1, requests)?;
+        let one_shot = plan.is_none() && requests == 1;
         let tier = if let Some(plan) = plan {
             bind_layers(
                 StageLayers {
@@ -10220,6 +10255,19 @@ impl Conditioner {
             )?
             .tier
         };
+        let mut preloaded = if one_shot {
+            let resident =
+                resident_block_names(layers, tier.as_ref().map(|tier| &tier.dense.plan), name);
+            preload_resident_dense_storage(
+                d,
+                &base,
+                &resident,
+                &TEXT_ROLES,
+                "conditioner-resident",
+            )?
+        } else {
+            BTreeMap::new()
+        };
         let mut text_layers = Vec::with_capacity(layers);
         for (layer, &layer_bytes) in bytes.iter().enumerate() {
             let slot = match tier.as_ref().map(|tier| &tier.dense) {
@@ -10233,6 +10281,7 @@ impl Conditioner {
                 &name(layer),
                 (hidden, head_dim),
                 slot,
+                preloaded.remove(&layer),
                 &mut base,
             )?);
         }
@@ -23530,6 +23579,104 @@ mod tests {
 #[cfg(test)]
 mod h3_direct_batch_tests {
     use super::*;
+
+    #[test]
+    fn conditioner_resident_blocks_follow_placement() -> Result<()> {
+        let layer_bytes = 975_175_680;
+        let layers = [layer_bytes; 50];
+        let name = |i| format!("model.language_model.layers.{i}");
+        let expected = |count| (0..count).map(|i| (i, name(i))).collect::<Vec<_>>();
+        for kept in [0, 19, 21] {
+            let plan =
+                crate::prefill::DensePlacement::new(&layers, None, (kept + 2) * layer_bytes, 0)?;
+            assert_eq!(resident_block_names(50, Some(&plan), name), expected(kept));
+            assert_eq!(plan.disk_bytes, (50 - kept) * layer_bytes);
+        }
+        assert_eq!(resident_block_names(50, None, name), expected(50));
+        let mut mixed =
+            crate::prefill::DensePlacement::new(&layers, None, 3 * layer_bytes, layer_bytes)?;
+        mixed.slots.swap(0, 31);
+        mixed.host.swap(0, 31);
+        assert_eq!(
+            resident_block_names(50, Some(&mixed), name),
+            [(31, name(31))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conditioner_ring_keeps_published_projection_offsets() -> Result<()> {
+        let block = "model.language_model.layers.17";
+        let projections = [
+            ("mlp.down_proj.weight", [5120, 25600], 0),
+            ("mlp.gate_proj.weight", [25600, 5120], 262_144_000),
+            ("mlp.up_proj.weight", [25600, 5120], 524_288_000),
+            ("self_attn.k_proj.weight", [1024, 5120], 786_432_000),
+            ("self_attn.o_proj.weight", [5120, 8192], 796_917_760),
+            ("self_attn.q_proj.weight", [8192, 5120], 880_803_840),
+            ("self_attn.v_proj.weight", [1024, 5120], 964_689_920),
+        ];
+        let mut manifest = TensorManifest {
+            entries: BTreeMap::new(),
+            resident_bytes: 0,
+        };
+        for (i, (role, shape, _)) in projections.iter().enumerate() {
+            let bytes = 2 * shape[0] * shape[1];
+            let start = (i as u64 + 1) * 300_000_000 + 258;
+            manifest.entries.insert(
+                format!("{block}.{role}"),
+                TensorEntry {
+                    dtype: Dtype::BF16,
+                    shape: shape.to_vec(),
+                    bytes,
+                    load: true,
+                    data_start: 64,
+                    data_offsets: [start, start + bytes as u64],
+                    shard: format!("shard-{}", i % 3),
+                    scope: crate::checkpoint::TensorScope::Text,
+                    layer: Some(17),
+                    role: role.to_string(),
+                    scale_name: None,
+                    quant: None,
+                    swap_halves: false,
+                },
+            );
+        }
+        let (layout, elements) = matrix_layout(&manifest, block, &TEXT_ROLES)?;
+        assert_eq!(2 * elements, 975_175_680);
+        assert!(matrix_layout(&manifest, block, &LINEAR_ROLES).is_err());
+        let at = 0x1_0000_0100;
+        for (fp16, cast) in [(false, FillCast::Raw), (true, FillCast::Bf16ToFp16)] {
+            let base = Source::new(Path::new("."), &manifest, fp16);
+            let mut requests = Vec::new();
+            dense_ring_requests(&base, block, &layout, at, &mut requests)?;
+            assert_eq!(requests.len(), projections.len());
+            for (request, &(role, shape, offset)) in requests.iter().zip(&projections) {
+                assert_eq!(request.name, format!("{block}.{role}"));
+                let published = &manifest.entries[&request.name];
+                assert_eq!(request.entry.shard, published.shard);
+                assert_eq!(request.entry.data_offsets, published.data_offsets);
+                assert_eq!(request.destination, at + offset);
+                assert_eq!(request.dest_len, 2 * shape[0] * shape[1]);
+                assert_eq!(request.cast, cast);
+            }
+            let mut chunks = build_resident_chunks(&requests, 32 << 20)?;
+            let placed = |chunks: &[ResidentChunk]| {
+                chunks.iter().all(|chunk| {
+                    chunk.dst_ptr == at + projections[chunk.request].2 + chunk.src_offset as u64
+                        && chunk.dst_len == chunk.src_len
+                })
+            };
+            assert!(placed(&chunks));
+            let gate = chunks
+                .iter_mut()
+                .find(|c| c.request == 1 && c.src_offset > 0)
+                .context("missing interior gate chunk")?;
+            gate.dst_ptr = at + projections[2].2 + gate.src_offset as u64;
+            assert!(!placed(&chunks), "a gate chunk in the up half passed");
+        }
+        Ok(())
+    }
 
     #[test]
     fn direct_batch_matches_the_serial_read() -> Result<()> {
