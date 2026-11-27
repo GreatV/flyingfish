@@ -489,6 +489,27 @@ fn stage_read_rates(
     Ok(rates)
 }
 
+/// The inputs of a placement price as the plan line prints them.
+fn placement_inputs(
+    stages: &[crate::prefill::DenseStage<'_>],
+    (device, host, page): (usize, usize, usize),
+    rates: crate::prefill::StageRates,
+    (decoder_stream_layer_seconds, ring_workers): (f64, usize),
+) -> serde_json::Value {
+    serde_json::json!({
+        "stages": stages
+            .iter()
+            .map(|stage| serde_json::json!({
+                "device": stage.device, "source": stage.source, "visits": stage.visits,
+                "load_scratch": stage.load_scratch, "device_staging": stage.device_staging,
+                "fill_largest": stage.fill_largest, "fill_workers": stage.fill_workers,
+                "resident_preload_bytes": stage.resident_preload_bytes,
+                "compute_floor": stage.compute_floor}))
+            .collect::<Vec<_>>(),
+        "limits": [device, host, page], "pcie": rates.pcie, "disk": rates.disk,
+        "decoder_stream_layer_seconds": decoder_stream_layer_seconds, "ring_workers": ring_workers})
+}
+
 /// The transformer's manifest and the directory its shards load from.
 fn transformer_source(
     (transformer, gguf): (&Path, Option<&Path>),
@@ -1706,12 +1727,13 @@ impl DecoderVisitCost {
         usize,
         usize,
         crate::prefill::PricedDense,
+        serde_json::Value,
         Vec<serde_json::Value>,
     )> {
         use crate::prefill::{PricedDense, try_price_dense_stages};
         let rates = rates.into();
         let slots = geometry.tiles.count();
-        let mut best = None;
+        let mut best: Option<(bool, f64, usize, usize, PricedDense, serde_json::Value)> = None;
         let mut alternatives = Vec::new();
         for batch in (1..=cap).rev() {
             let groups = slots.div_ceil(batch);
@@ -1770,8 +1792,21 @@ impl DecoderVisitCost {
                 "decoder_stream_handoffs": visits * 2 * streamed,
                 "keeps_preload_ring": priced.keeps_preload_ring, "seconds": seconds,
             }));
+            let inputs = placement_inputs(
+                &stages,
+                (stage_limit, host, page),
+                rates,
+                (self.streamed_block_seconds(), ring_workers),
+            );
             if best.as_ref().is_none_or(
-                |(prev_ring, previous, ..): &(bool, f64, usize, usize, PricedDense)| {
+                |(prev_ring, previous, ..): &(
+                    bool,
+                    f64,
+                    usize,
+                    usize,
+                    PricedDense,
+                    serde_json::Value,
+                )| {
                     (priced.keeps_preload_ring && !*prev_ring)
                         || (priced.keeps_preload_ring == *prev_ring && seconds < *previous)
                 },
@@ -1782,13 +1817,14 @@ impl DecoderVisitCost {
                     batch,
                     stage_limit,
                     priced,
+                    inputs,
                 ));
             }
         }
-        let (_, _, batch, device_budget, priced) = best.with_context(|| format!(
+        let (_, _, batch, device_budget, priced, inputs) = best.with_context(|| format!(
             "resident video has no decoder group and dense placement within device={stage_and_work} host={host} bytes"
         ))?;
-        Ok((batch, device_budget, priced, alternatives))
+        Ok((batch, device_budget, priced, inputs, alternatives))
     }
 
     fn group_seconds(&self) -> f64 {
@@ -2304,7 +2340,7 @@ impl VideoSession {
                     .checked_sub(4 << 30)
                     .and_then(|bytes| bytes.checked_sub(rgb_staging_bytes))
                     .context("resident video host reserve")?;
-                let (batch, device_budget, priced, alternatives) = visit.price_groups(
+                let (batch, device_budget, priced, inputs, alternatives) = visit.price_groups(
                     (&vae, &decode_geometry, cap),
                     stages,
                     (stage_and_work, budget, host, page),
@@ -2380,6 +2416,7 @@ impl VideoSession {
                         "decoder_tile_batch": batch, "decoder_tile_cap": cap, "decoder_work_budget": budget, "decoder_work_bytes": bytes,
                         "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
                         "dit_visits": evaluations, "decoder_visits": decoder_visits,
+                        "placement_inputs": inputs,
                     }})
                 );
                 later = Some((text, decoder, work));
@@ -2858,6 +2895,8 @@ impl ImageSession {
                         "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
                         "conditioner": &text, "dit": &dit, "decoder": &decode,
                         "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
+                        "placement_inputs": placement_inputs(
+                            &stages, (device, host, device_page), rates, (0.0, ring_workers)),
                     }})
                 );
                 later = Some((text, decode, decoder_work, encode, temporary));
@@ -5440,7 +5479,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
             2,
         )
     };
-    let (batch, _, _, alternatives) = select_priced(full + (180 << 20))?;
+    let (batch, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
     let price = |tiles| {
         alternatives
             .iter()
