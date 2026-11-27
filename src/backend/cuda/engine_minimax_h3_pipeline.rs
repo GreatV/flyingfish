@@ -474,8 +474,8 @@ struct VideoTransformer {
     scale: f32,
 }
 
-/// The aggregate read rate of each priced stage's shards, measured on the files that stage
-/// loads: one probe a stage, four windows a shard for every leaf drive behind its device.
+/// The rate each priced stage is priced at, measured on the files that stage loads: one probe
+/// a stage, its windows spread over the leaf drives behind the directory's device.
 fn stage_read_rates(
     (runtime, workers): (&Path, usize),
     stages: [(&Path, &TensorManifest); 3],
@@ -483,8 +483,8 @@ fn stage_read_rates(
     let mut rates = [0.0; 3];
     for (rate, (dir, manifest)) in rates.iter_mut().zip(stages) {
         let drives = super::block_drive_count(dir)?.0;
-        let read = stage_read(dir, manifest, runtime, (workers, 4 * drives))?;
-        *rate = read.aggregate;
+        let read = stage_read(dir, manifest, runtime, (workers, drives))?;
+        *rate = read.rate();
     }
     Ok(rates)
 }
@@ -2015,6 +2015,27 @@ pub struct VideoSession {
     sample_blas: Blas,
     kernels: BlockKernels,
     decode: VideoDecodeStage,
+}
+
+#[cfg(all(test, feature = "cuda"))]
+impl VideoSession {
+    /// Resident, host and disk layer counts of the transformer.
+    pub(in crate::backend::cuda) fn dit_tiers(&self) -> Option<(usize, usize, usize)> {
+        let plan = &self.transform.dit.tier.as_ref()?.dense.plan;
+        Some((
+            plan.slots.iter().filter(|slot| slot.is_none()).count(),
+            plan.slots
+                .iter()
+                .zip(&plan.host)
+                .filter(|(slot, host)| slot.is_some() && **host)
+                .count(),
+            plan.slots
+                .iter()
+                .zip(&plan.host)
+                .filter(|(slot, host)| slot.is_some() && !**host)
+                .count(),
+        ))
+    }
 }
 
 #[cfg(feature = "cuda")]
