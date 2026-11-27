@@ -6016,6 +6016,243 @@ fn disk_reader_calibration(
     Ok((probe_bytes, rate, workers))
 }
 
+/// The shards a stage loads: name, size and modification time.
+type ShardSet = Vec<(String, u64, (i64, i32))>;
+
+/// Measured read rate of the shards one stage loads, persisted with their file set: a stage is
+/// priced by the files it reads, where the calibration of the reader count reads the first
+/// directory only.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StageRead {
+    schema: u32,
+    st_dev: u64,
+    st_ino: u64,
+    /// The shards the stage loads: name, size and modification time.
+    files: ShardSet,
+    /// Windows planned and windows read; they differ when the probe stopped at its limit.
+    windows: usize,
+    read: usize,
+    aggregate: f64,
+}
+
+const STAGE_READ_SCHEMA: u32 = 4;
+const STAGE_READ_WINDOW: u64 = 8 << 20;
+const STAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Position `index` of the van der Corput sequence in base two as a fraction: its numerator and
+/// the shift of its denominator (0, 1/2, 1/4, 3/4, 1/8, ...).
+fn van_der_corput(index: u64) -> (u64, u32) {
+    if index == 0 {
+        return (0, 0);
+    }
+    let bits = index.ilog2() + 1;
+    (index.reverse_bits() >> (64 - bits), bits)
+}
+
+/// The windows the probe reads of one shard of `len` bytes, in reading order: `count` windows of
+/// `window` bytes at the van der Corput positions of the shard's span, each started at a multiple
+/// of `align`; a shard no longer than `window` gives one window of its whole length. Every
+/// prefix of the order is spread over the shard, so a probe that stops at its limit has read
+/// every shard evenly.
+fn stage_windows(len: u64, count: usize, window: u64, align: u64) -> Vec<(u64, u64)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if len <= window {
+        return vec![(0, len)];
+    }
+    let span = u128::from(len - window);
+    (0..count as u64)
+        .map(|index| {
+            let (numerator, shift) = van_der_corput(index);
+            let at = u64::try_from((span * u128::from(numerator)) >> shift).unwrap_or(u64::MAX);
+            let at = at / align * align;
+            (at, window.min(len - at))
+        })
+        .collect()
+}
+
+/// The shards `manifest` loads from `dir` with their sizes and modification times.
+fn stage_files(dir: &Path, manifest: &TensorManifest) -> Result<ShardSet> {
+    let shards = manifest
+        .entries
+        .values()
+        .filter(|entry| entry.load)
+        .map(|entry| entry.shard.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        !shards.is_empty(),
+        "stage of {} loads no shard",
+        dir.display()
+    );
+    shards
+        .into_iter()
+        .map(|shard| {
+            let path = dir.join(shard);
+            let metadata =
+                std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .context("shard modification time before the epoch")?;
+            Ok((
+                shard.to_string(),
+                metadata.len(),
+                (modified.as_secs() as i64, modified.subsec_nanos() as i32),
+            ))
+        })
+        .collect()
+}
+
+/// Reads the windows of `files` in `dir` with `workers` readers, `workers` windows in flight,
+/// and stops once a read ends after `limit`: every window's seconds, the count read and the
+/// aggregate rate over the time from the first read to the last.
+fn stage_probe(
+    dir: &Path,
+    files: &[(String, u64, (i64, i32))],
+    (workers, count): (usize, usize),
+    limit: std::time::Duration,
+) -> Result<(Vec<f64>, usize, f64)> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    ensure!(workers > 0, "stage read probe worker count is zero");
+    let mut readers = Vec::with_capacity(files.len());
+    let mut alignment = 0u64;
+    for (shard, _, _) in files {
+        let reader = SpanReader::open(&dir.join(shard), true)?;
+        alignment = alignment.max(reader.alignment);
+        readers.push(reader);
+    }
+    let per_shard: Vec<Vec<(u64, u64)>> = files
+        .iter()
+        .map(|(_, len, _)| stage_windows(*len, count, STAGE_READ_WINDOW, alignment))
+        .collect();
+    let queue: Vec<(usize, u64, u64)> = (0..count)
+        .flat_map(|round| {
+            per_shard
+                .iter()
+                .enumerate()
+                .filter_map(move |(shard, windows)| {
+                    windows.get(round).map(|&(at, width)| (shard, at, width))
+                })
+        })
+        .collect();
+    ensure!(
+        !queue.is_empty(),
+        "stage of {} holds no window",
+        dir.display()
+    );
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let seconds = std::sync::Mutex::new(vec![0.0; queue.len()]);
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (readers, queue, seconds, next, stop) = (&readers, &queue, &seconds, &next, &stop);
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut buffer = AlignedBytes::new(STAGE_READ_WINDOW as usize, alignment as usize)?;
+                while !stop.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(shard, at, width)) = queue.get(index) else {
+                        break;
+                    };
+                    let started = std::time::Instant::now();
+                    readers[shard].read_direct(at, width, buffer.as_mut())?;
+                    let took = started.elapsed().as_secs_f64();
+                    seconds.lock().expect("stage read probe lock")[index] = took;
+                    if began.elapsed() > limit {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("stage read probe reader panicked")?;
+        }
+        Ok(())
+    })?;
+    let read = next.load(Ordering::Relaxed).min(queue.len());
+    let bytes: u64 = queue[..read].iter().map(|&(_, _, width)| width).sum();
+    ensure!(
+        read >= files.len(),
+        "stage read probe of {} read {read} of {} windows in {limit:?}: no round completed",
+        dir.display(),
+        queue.len()
+    );
+    let elapsed = began.elapsed().as_secs_f64();
+    ensure!(
+        elapsed.is_finite() && elapsed > 0.0,
+        "stage read probe of {} took no time",
+        dir.display()
+    );
+    let seconds = seconds.into_inner().expect("stage read probe lock");
+    Ok((seconds[..read].to_vec(), read, bytes as f64 / elapsed))
+}
+
+/// The aggregate direct-read rate of the shards `manifest` loads from `dir`: `workers` readers
+/// read `windows` windows of every shard in rounds of one window a shard through the supply's
+/// direct readers, so every window comes from the device. The probe stops at its limit and keeps
+/// the windows it read; it errors when fewer than one round completed. Under `runtime` the
+/// measurement is persisted for the directory's device and inode beside its file set and read
+/// again while that file set is unchanged.
+fn stage_read(
+    dir: &Path,
+    manifest: &TensorManifest,
+    runtime: &Path,
+    (workers, windows): (usize, usize),
+) -> Result<StageRead> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
+    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    let files = stage_files(dir, manifest)?;
+    std::fs::create_dir_all(runtime)
+        .with_context(|| format!("create runtime directory {}", runtime.display()))?;
+    let path = runtime.join(format!(
+        "disk-read-stage-v{STAGE_READ_SCHEMA}-{st_dev}-{st_ino}.json"
+    ));
+    if let Ok(bytes) = std::fs::read(&path) {
+        let cache: StageRead = serde_json::from_slice(&bytes)
+            .with_context(|| format!("read stage read calibration {}", path.display()))?;
+        ensure!(
+            cache.schema == STAGE_READ_SCHEMA && cache.st_dev == st_dev && cache.st_ino == st_ino,
+            "stage read calibration directory mismatch {}",
+            path.display()
+        );
+        if cache.files == files {
+            if crate::backend::diagnostics_enabled() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"stage_read": {"st_dev": st_dev, "st_ino": st_ino,
+                        "workers": workers, "windows": cache.windows, "read": cache.read,
+                        "aggregate_bytes_per_second": cache.aggregate, "cached": true}})
+                );
+            }
+            return Ok(cache);
+        }
+    }
+    let (_, read, aggregate) = stage_probe(dir, &files, (workers, windows), STAGE_READ_LIMIT)?;
+    let measured = StageRead {
+        schema: STAGE_READ_SCHEMA,
+        st_dev,
+        st_ino,
+        files,
+        windows,
+        read,
+        aggregate,
+    };
+    super::super::closure::write_cache(&path, &measured)?;
+    if crate::backend::diagnostics_enabled() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"stage_read": {"st_dev": st_dev, "st_ino": st_ino,
+                "workers": workers, "windows": windows, "read": read,
+                "aggregate_bytes_per_second": aggregate, "cached": false}})
+        );
+    }
+    Ok(measured)
+}
+
 /// manifest's dense linears.
 /// Device and source bytes of every block, plus its staging and transfer workspace.
 struct DenseSizing {
@@ -23569,6 +23806,145 @@ mod h3_direct_batch_tests {
                 records.len() == 2,
                 "two shard directories left {} calibration records",
                 records.len()
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root)?;
+        result
+    }
+
+    #[test]
+    fn stage_probe_windows_are_aligned_and_every_prefix_is_spread() {
+        use super::{STAGE_READ_WINDOW, stage_windows, van_der_corput};
+        let fraction = |index: u64| {
+            let (numerator, shift) = van_der_corput(index);
+            numerator as f64 / 2f64.powi(shift as i32)
+        };
+        let got: Vec<f64> = (0..10).map(fraction).collect();
+        let want = [
+            0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625,
+        ];
+        assert!(
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-15),
+            "{got:?}"
+        );
+        // The probe reads at most 256 windows a shard; beyond 53 bits the fraction rounds.
+        assert!((1..256u64).all(|index| fraction(index) < 1.0));
+        let (len, count, window, align) = (5_331_906_296u64, 12, STAGE_READ_WINDOW, 4096);
+        let windows = stage_windows(len, count, window, align);
+        assert_eq!(windows.len(), count);
+        for &(at, width) in &windows {
+            assert!(at.is_multiple_of(align) && width == window && at + width <= len);
+        }
+        assert_eq!(windows[0].0, 0);
+        let span = len - window;
+        assert!((windows[1].0 as f64 - span as f64 / 2.0).abs() < align as f64);
+        // The greatest gap between neighbouring windows of a prefix is at most twice the gap
+        // of an even spread of that prefix.
+        for prefix in 2..=count {
+            let mut at: Vec<u64> = windows[..prefix].iter().map(|w| w.0).collect();
+            at.push(len);
+            at.sort_unstable();
+            let gap = at.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+            assert!(
+                gap as f64 <= 2.0 * len as f64 / prefix as f64,
+                "prefix {prefix}: gap {gap}"
+            );
+        }
+        // A shard no longer than a window is read once, whole; none gives no window.
+        assert_eq!(stage_windows(4097, count, window, align), vec![(0, 4097)]);
+        assert_eq!(
+            stage_windows(window, count, window, align),
+            vec![(0, window)]
+        );
+        assert!(stage_windows(0, count, window, align).is_empty());
+        assert!(stage_windows(len, 0, window, align).is_empty());
+    }
+
+    #[test]
+    fn stage_read_probe_reads_rounds_and_keeps_its_file_set() -> Result<()> {
+        use super::{STAGE_READ_SCHEMA, StageRead, stage_files, stage_probe, stage_read};
+        let root = std::env::temp_dir().join(format!("ff-stage-read-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("model"))?;
+        std::fs::create_dir_all(root.join("runtime"))?;
+        let result = (|| -> Result<()> {
+            let dir = root.join("model");
+            let runtime = root.join("runtime");
+            // Two shards a window longer than the probe's window give four windows each; a
+            // short shard gives one of its whole length.
+            let sizes = [("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)];
+            let mut entries = BTreeMap::new();
+            for ((shard, bytes), layer) in sizes.into_iter().zip(0..) {
+                std::fs::write(dir.join(shard), vec![layer as u8 + 1; bytes])?;
+                entries.insert(
+                    shard.to_owned(),
+                    TensorEntry {
+                        dtype: Dtype::BF16,
+                        shape: vec![bytes / 2],
+                        shard: shard.to_owned(),
+                        bytes,
+                        load: true,
+                        data_start: 0,
+                        data_offsets: [0, bytes as u64],
+                        scope: crate::checkpoint::TensorScope::Text,
+                        layer: Some(layer),
+                        role: shard.to_owned(),
+                        scale_name: None,
+                        quant: None,
+                        swap_halves: false,
+                    },
+                );
+            }
+            let manifest = TensorManifest {
+                entries,
+                resident_bytes: 0,
+            };
+            let files = stage_files(&dir, &manifest)?;
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|(name, len, _)| (name.as_str(), *len))
+                    .collect::<Vec<_>>(),
+                [("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)]
+            );
+            // Rounds of one window a shard: three, then two, two and two.
+            let (_, read, aggregate) =
+                stage_probe(&dir, &files, (2, 4), std::time::Duration::from_secs(60))?;
+            ensure!(
+                read == 9 && aggregate.is_finite() && aggregate > 0.0,
+                "read {read}, aggregate {aggregate}"
+            );
+            // A probe out of time before one round names the directory and its counts.
+            let error = stage_probe(&dir, &files, (1, 4), std::time::Duration::ZERO)
+                .expect_err("one window is no round");
+            ensure!(
+                format!("{error:#}").contains("read 1 of 9 windows"),
+                "{error:#}"
+            );
+            // Measured and persisted first.
+            let first = stage_read(&dir, &manifest, &runtime, (2, 4))?;
+            ensure!(
+                first.windows == 4 && first.read == 9 && first.aggregate > 0.0,
+                "{first:?}"
+            );
+            let record = runtime.join(format!(
+                "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
+                first.st_dev, first.st_ino
+            ));
+            // A persisted rate is read back untouched while the file set is unchanged.
+            let mut persisted: StageRead = serde_json::from_slice(&std::fs::read(&record)?)?;
+            persisted.aggregate = 1234.0;
+            std::fs::write(&record, serde_json::to_vec(&persisted)?)?;
+            let again = stage_read(&dir, &manifest, &runtime, (2, 4))?;
+            ensure!(again.aggregate == 1234.0, "{again:?}");
+            // A changed shard is measured again.
+            let mut more = std::fs::read(dir.join("s.bin"))?;
+            more.push(0);
+            std::fs::write(dir.join("s.bin"), &more)?;
+            let remeasured = stage_read(&dir, &manifest, &runtime, (2, 4))?;
+            ensure!(
+                remeasured.aggregate != 1234.0 && remeasured.read == 9,
+                "{remeasured:?}"
             );
             Ok(())
         })();

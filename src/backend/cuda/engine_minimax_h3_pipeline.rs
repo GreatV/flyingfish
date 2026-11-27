@@ -11,7 +11,7 @@ use super::vae::{
 use super::{
     AdalnTable, BlockContext, BlockKernels, Conditioner, ConditionerInput, ConditionerPrompt, Dit,
     ImageDit, Placement, Source, conditioner_embeds, conditioner_rope, embedding_rows,
-    image_block_spec, image_runs, seed_dense_supply_workers, stored_allocation_bytes,
+    image_block_spec, image_runs, seed_dense_supply_workers, stage_read, stored_allocation_bytes,
     stored_allocation_granularity,
 };
 use crate::backend::cuda::{
@@ -474,6 +474,42 @@ struct VideoTransformer {
     scale: f32,
 }
 
+/// The aggregate read rate of each priced stage's shards, measured on the files that stage
+/// loads: one probe a stage, four windows a shard for every leaf drive behind its device.
+fn stage_read_rates(
+    (runtime, workers): (&Path, usize),
+    stages: [(&Path, &TensorManifest); 3],
+) -> Result<[f64; 3]> {
+    let mut rates = [0.0; 3];
+    for (rate, (dir, manifest)) in rates.iter_mut().zip(stages) {
+        let drives = super::block_drive_count(dir)?.0;
+        let read = stage_read(dir, manifest, runtime, (workers, 4 * drives))?;
+        *rate = read.aggregate;
+    }
+    Ok(rates)
+}
+
+/// The transformer's manifest and the directory its shards load from.
+fn transformer_source(
+    (transformer, gguf): (&Path, Option<&Path>),
+    spec: &H3Spec,
+) -> Result<(PathBuf, TensorManifest)> {
+    match gguf {
+        Some(path) => {
+            let gguf = crate::gguf::GgufFile::open(path)?;
+            Ok((
+                path.parent().context("GGUF directory")?.to_path_buf(),
+                MappedCheckpoint::minimax_h3_gguf_manifest(spec, &gguf)?,
+            ))
+        }
+        None => Ok((
+            transformer.to_path_buf(),
+            MappedCheckpoint::open_component(transformer, "diffusion_pytorch_model")?
+                .minimax_h3_manifest(spec)?,
+        )),
+    }
+}
+
 fn prepare_transformer(
     (device, blas): (&Device, &mut Blas),
     (transformer, lora, gguf): (&Path, Option<&Path>, Option<&Path>),
@@ -487,18 +523,7 @@ fn prepare_transformer(
         !hyperflow || spec.int8_convrot.is_some(),
         "CUDA HyperFlow requires fl2va_int8_convrot"
     );
-    let manifest = match gguf {
-        Some(path) => {
-            let gguf = crate::gguf::GgufFile::open(path)?;
-            MappedCheckpoint::minimax_h3_gguf_manifest(spec, &gguf)?
-        }
-        None => MappedCheckpoint::open_component(transformer, "diffusion_pytorch_model")?
-            .minimax_h3_manifest(spec)?,
-    };
-    let source_dir = match gguf {
-        Some(path) => path.parent().context("GGUF directory")?.to_path_buf(),
-        None => transformer.to_path_buf(),
-    };
+    let (source_dir, manifest) = transformer_source((transformer, gguf), spec)?;
     let adapter = lora
         .map(|lora| -> Result<_> {
             let dir = lora.parent().context("LoRA directory")?;
@@ -1675,7 +1700,7 @@ impl DecoderVisitCost {
         (vae, geometry, cap): (&VaeSpec, &VideoDecodeGeometry, usize),
         mut stages: [crate::prefill::DenseStage<'_>; 3],
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
-        rates: (f64, f64),
+        rates: impl Into<crate::prefill::StageRates>,
         ring_workers: usize,
     ) -> Result<(
         usize,
@@ -1684,6 +1709,7 @@ impl DecoderVisitCost {
         Vec<serde_json::Value>,
     )> {
         use crate::prefill::{PricedDense, try_price_dense_stages};
+        let rates = rates.into();
         let slots = geometry.tiles.count();
         let mut best = None;
         let mut alternatives = Vec::new();
@@ -2158,6 +2184,18 @@ impl VideoSession {
         let (disk_probe_bytes, disk, ring_workers) =
             seed_dense_supply_workers(&text_dir, &text_manifest, &options.runtime_dir)?;
         let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&device)?;
+        let (dit_dir, dit_manifest) = transformer_source((&transformer, gguf), &spec)?;
+        let rates = crate::prefill::StageRates {
+            pcie,
+            disk: stage_read_rates(
+                (&options.runtime_dir, ring_workers),
+                [
+                    (&text_dir, &text_manifest),
+                    (&dit_dir, &dit_manifest),
+                    (&vae_dir, &vae_manifest),
+                ],
+            )?,
+        };
         let visit = DecoderVisitCost::measure(
             &device,
             &normal,
@@ -2249,7 +2287,7 @@ impl VideoSession {
                     (&vae, &decode_geometry, cap),
                     stages,
                     (stage_and_work, budget, host, page),
-                    (pcie, disk),
+                    rates,
                     ring_workers,
                 )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
@@ -2309,7 +2347,7 @@ impl VideoSession {
                         "decoder_group_prices": alternatives,
                         "decoder_launch_seconds": visit.launch_seconds, "decoder_handoff_seconds": visit.handoff_seconds,
                         "device_memory_bytes_per_second": device.info.memory_bytes_per_second,
-                        "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "disk_probe_bytes": disk_probe_bytes,
+                        "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes,
                         "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
                         "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
                         "dit_rows": layout.rows(), "dit_compute_floor_seconds": compute_floor,
@@ -2646,6 +2684,17 @@ impl ImageSession {
         let transformer = model.join("transformer_diffusers");
         let manifest = MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
             .minimax_h3_image_manifest(&image)?;
+        let rates = crate::prefill::StageRates {
+            pcie,
+            disk: stage_read_rates(
+                (&options.runtime_dir, ring_workers),
+                [
+                    (&dir, &text_manifest),
+                    (&transformer, &manifest),
+                    (&vae_dir, &vae_manifest),
+                ],
+            )?,
+        };
         let mut sample_blas = blas("MiniMax-H3-Image")?;
         let table =
             AdalnTable::build(&d, &mut sample_blas, &transformer, &manifest, &spec, &adaln)?;
@@ -2759,12 +2808,7 @@ impl ImageSession {
                     decoder_resident_seconds,
                     decoder_streamed_seconds,
                     keeps_preload_ring,
-                } = price_dense_stages(
-                    stages,
-                    (device, host, device_page),
-                    (pcie, disk),
-                    ring_workers,
-                )?;
+                } = price_dense_stages(stages, (device, host, device_page), rates, ring_workers)?;
                 let dit_fill_bounce = sizing.fill_workers
                     * dit
                         .host
@@ -2783,7 +2827,7 @@ impl ImageSession {
                         "decoder_preload_ring_bytes": if decode.resident_bytes > 0 { decoder_preload_ring } else { 0 },
                         "keeps_decoder_preload_ring": keeps_preload_ring,
                         "transient_device_bytes": temporary, "decoder_fixed_gpu_bytes": decoder_fixed,
-                        "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "disk_probe_bytes": disk_probe_bytes, "disk_ring_workers": ring_workers,
+                        "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes, "disk_ring_workers": ring_workers,
                         "device_allocation_granularity": device_page,
                         "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
                         "dit_compute_floor_seconds": compute_floor,
