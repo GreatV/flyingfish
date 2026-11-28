@@ -6019,9 +6019,10 @@ fn disk_reader_calibration(
 /// The shards a stage loads: name, size and modification time.
 type ShardSet = Vec<(String, u64, (i64, i32))>;
 
-/// Measured read rate of the shards one stage loads, persisted with their file set: a stage is
-/// priced by the files it reads, where the calibration of the reader count reads the first
-/// directory only.
+/// Measured read rate of the shards one stage loads, kept under runtime with their file set and
+/// measured again at every setup: a stage is priced by the files it reads, where the calibration
+/// of the reader count reads the first directory only. Behind a record of the same shards a slow
+/// class once recorded is kept, at a bound that only goes down.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct StageRead {
     schema: u32,
@@ -6036,8 +6037,9 @@ struct StageRead {
     /// Payload bytes a second of every window the stage's readers read together.
     aggregate: f64,
     /// The slow windows' share of the bytes read one window at a time and the rate the stage is
-    /// priced at in place of its aggregate: the least of their median rate and the rate the
-    /// directory's record held. `None` when the stage is priced at its aggregate.
+    /// priced at in place of its aggregate: for one file set the least bound a probe or its record
+    /// has given, kept while a probe finds no class. `None` when the stage is priced at its
+    /// aggregate.
     slow: Option<(f64, f64)>,
 }
 
@@ -6047,13 +6049,13 @@ impl StageRead {
         self.slow.map_or(self.aggregate, |(_, bound)| bound)
     }
 
-    fn report(&self, workers: usize, cached: bool) -> serde_json::Value {
+    fn report(&self, workers: usize) -> serde_json::Value {
         serde_json::json!({"stage_read": {
             "st_dev": self.st_dev, "st_ino": self.st_ino, "workers": workers,
             "windows": self.windows, "read": self.read,
             "aggregate_bytes_per_second": self.aggregate,
             "slow_share": self.slow.map(|(share, _)| share),
-            "rate_bytes_per_second": self.rate(), "cached": cached}})
+            "rate_bytes_per_second": self.rate()}})
     }
 }
 
@@ -6150,13 +6152,24 @@ fn slow_windows(alone: &[(u64, f64)]) -> Option<(f64, f64)> {
     Some((held as f64 / total as f64, median))
 }
 
-/// The slow class as a record keeps it: its bound is the least of its median rate and the rate
-/// the directory's record held.
+/// The slow class a probe finds behind a record of other shards: its bound is the least of its
+/// median rate and the rate that record held; no class stays none.
 fn bounded(slow: Option<(f64, f64)>, prior: Option<f64>) -> Option<(f64, f64)> {
     slow.map(|(share, median)| {
         let bound = prior.map_or(median, |prior| median.min(prior));
         (share, bound)
     })
+}
+
+/// The slow class a probe finds behind a record of the same shards: a recorded class is kept when
+/// the probe finds none, and a found one takes the lesser of its median rate and the recorded
+/// bound.
+fn kept(slow: Option<(f64, f64)>, recorded: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (slow, recorded) {
+        (Some((share, median)), Some((_, bound))) => Some((share, median.min(bound))),
+        (None, recorded) => recorded,
+        (slow, None) => slow,
+    }
 }
 
 /// The shards `manifest` loads from `dir` with their sizes and modification times.
@@ -6204,6 +6217,7 @@ struct StageProbe {
 
 impl StageProbe {
     /// A pass stopped at its limit.
+    #[cfg(test)]
     fn partial(&self) -> bool {
         self.read < self.windows
     }
@@ -6332,12 +6346,13 @@ fn stage_probe(
     })
 }
 
-/// The read rate of the shards `manifest` loads from `dir`, measured once per file set: its
+/// The read rate of the shards `manifest` loads from `dir`, measured at every setup: its
 /// aggregate over the windows its readers read together, or the slow class's bound in its place.
 /// `drives`, the leaf drives behind the directory's device, and the shard count set the windows
-/// a pass reads of every shard. Under `runtime` the measurement is persisted for the directory's
-/// device and inode beside its file set and read again while that file set is unchanged; a probe
-/// that stopped at its limit is not kept.
+/// a pass reads of every shard. Under `runtime` the measurement is kept for the directory's
+/// device and inode beside its file set: behind a record of the same shards a class once recorded
+/// is kept at a bound that only goes down, and behind a record of other shards a class found takes
+/// the recorded rate at most. A probe that stopped at its limit is kept as any other.
 fn stage_read(
     dir: &Path,
     manifest: &TensorManifest,
@@ -6347,7 +6362,6 @@ fn stage_read(
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
     let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
-    let files = stage_files(dir, manifest)?;
     std::fs::create_dir_all(runtime)
         .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     let path = runtime.join(format!(
@@ -6368,21 +6382,18 @@ fn stage_read(
             Ok(cache)
         })
         .transpose()?;
-    if let Some(cache) = prior.as_ref().filter(|cache| cache.files == files) {
-        if crate::backend::diagnostics_enabled() {
-            eprintln!("{}", cache.report(workers, true));
-        }
-        return Ok(cache.clone());
-    }
+    let files = stage_files(dir, manifest)?;
     let count = STAGE_READ_WINDOWS_A_DRIVE
         .checked_mul(drives)
         .context("stage read window count overflow")?
         .max(STAGE_READ_LEAST.div_ceil(files.len()));
     let probe = stage_probe(dir, &files, (workers, count), STAGE_READ_LIMIT)?;
-    let slow = bounded(
-        slow_windows(&probe.alone),
-        prior.as_ref().map(StageRead::rate),
-    );
+    let class = slow_windows(&probe.alone);
+    let slow = match &prior {
+        Some(prior) if prior.files == files => kept(class, prior.slow),
+        Some(prior) => bounded(class, Some(prior.rate())),
+        None => class,
+    };
     let measured = StageRead {
         schema: STAGE_READ_SCHEMA,
         st_dev,
@@ -6393,15 +6404,41 @@ fn stage_read(
         aggregate: probe.aggregate,
         slow,
     };
-    // A probe that stopped at its limit prices this session and is not kept: the next setup
-    // measures the stage again.
-    if !probe.partial() {
-        super::super::closure::write_cache(&path, &measured)?;
-    }
+    super::super::closure::write_cache(&path, &measured)?;
     if crate::backend::diagnostics_enabled() {
-        eprintln!("{}", measured.report(workers, false));
+        eprintln!("{}", measured.report(workers));
     }
     Ok(measured)
+}
+
+/// Writes a stage's record into `runtime` as a probe of a slow drive keeps it: the stage's file
+/// set and a class of `share` of the bytes at `bound` bytes a second.
+#[cfg(test)]
+fn plant_stage_bound(
+    runtime: &Path,
+    dir: &Path,
+    manifest: &TensorManifest,
+    (share, bound): (f64, f64),
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir)?;
+    let record = StageRead {
+        schema: STAGE_READ_SCHEMA,
+        st_dev: metadata.dev(),
+        st_ino: metadata.ino(),
+        files: stage_files(dir, manifest)?,
+        windows: 0,
+        read: 0,
+        aggregate: bound,
+        slow: Some((share, bound)),
+    };
+    super::super::closure::write_cache(
+        &runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
+            record.st_dev, record.st_ino
+        )),
+        &record,
+    )
 }
 
 /// manifest's dense linears.
@@ -20581,6 +20618,19 @@ mod tests {
             runtime_dir: runtime.clone(),
         };
         let result = (|| -> Result<()> {
+            // A gate leg posts a bound for the text encoder's stage: its record is planted once,
+            // before the first session opens, and the sessions' own probes can only lower it.
+            let dir = model.join("text_encoder");
+            let text_spec = crate::model_spec::ModelSpec::read(&dir)?;
+            let text_manifest = MappedCheckpoint::open_component(&dir, "model")?
+                .minimax_h3_conditioner_manifest(
+                    &text_spec,
+                    crate::minimax_h3::TEXT_ENCODER_LAYER,
+                )?;
+            if let Some(bound) = posted_stage_bound()? {
+                plant_stage_bound(&runtime, &dir, &text_manifest, (0.5, bound))?;
+                println!("H3_IMAGE_STAGE_BOUND dir=text_encoder bound_bytes_per_second={bound}");
+            }
             for edit in [false, true] {
                 let make_request = |right: bool| {
                     let prompt = match (edit, right) {
@@ -20967,6 +21017,22 @@ mod tests {
                     && fresh.audio.iter().all(|&sample| sample.is_finite()),
                 "fresh video extent or PCM"
             );
+            // A gate leg posts a bound for the transformer's stage: its record is planted before
+            // the session opens, and the session's own probe can only lower it.
+            let transformer = model.join(if companion.is_some() {
+                "fl2va_int8_convrot"
+            } else {
+                "transformer"
+            });
+            let dit_manifest =
+                MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
+                    .minimax_h3_manifest(&spec)?;
+            if let Some(bound) = posted_stage_bound()? {
+                plant_stage_bound(&runtime, &transformer, &dit_manifest, (0.5, bound))?;
+                println!(
+                    "H3_VIDEO_STAGE_BOUND mode={mode} dir=transformer bound_bytes_per_second={bound}"
+                );
+            }
             // The session is opened with the eight requests it renders: a streamed stage reads
             // each disk layer once per visit of the requests given at open.
             let mut session = VideoSession::open(
@@ -21079,12 +21145,27 @@ mod tests {
         Ok(())
     }
 
+    /// The bound in bytes a second that a gate leg posts in `FF_H3_STAGE_BOUND` (GB/s) for the
+    /// stage its plan turns on.
+    fn posted_stage_bound() -> Result<Option<f64>> {
+        let Some(posted) = std::env::var_os("FF_H3_STAGE_BOUND") else {
+            return Ok(None);
+        };
+        let posted = posted.to_str().context("FF_H3_STAGE_BOUND is not UTF-8")?;
+        let bound: f64 = posted
+            .parse()
+            .with_context(|| format!("FF_H3_STAGE_BOUND {posted:?}"))?;
+        ensure!(
+            bound.is_finite() && bound > 0.0,
+            "FF_H3_STAGE_BOUND {posted:?}"
+        );
+        Ok(Some(bound * 1e9))
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_LORA"]
     fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
-        use super::{STAGE_READ_SCHEMA, StageRead, stage_files};
-        use std::os::unix::fs::MetadataExt;
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
             "GPU window required"
@@ -21124,25 +21205,7 @@ mod tests {
             let dir = model.join("transformer");
             let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
                 .minimax_h3_manifest(&spec)?;
-            let metadata = std::fs::metadata(&dir)?;
-            let (bound, share) = (0.87e9f64, 0.3);
-            let record = StageRead {
-                schema: STAGE_READ_SCHEMA,
-                st_dev: metadata.dev(),
-                st_ino: metadata.ino(),
-                files: stage_files(&dir, &manifest)?,
-                windows: 0,
-                read: 0,
-                aggregate: bound,
-                slow: Some((share, bound)),
-            };
-            crate::backend::cuda::closure::write_cache(
-                &planted.join(format!(
-                    "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
-                    record.st_dev, record.st_ino
-                )),
-                &record,
-            )?;
+            plant_stage_bound(&planted, &dir, &manifest, (0.3, 0.87e9f64))?;
             let (session, pinned) = open(&planted)?;
             // Frozen 2026-11-27 from the placement price on the gate's recorded MiniMax-H3
             // inputs and on host budgets 3 GB either side, at 1, 2, 4 and 8 readers: host 25 to
@@ -24164,7 +24227,7 @@ mod h3_direct_batch_tests {
 
     #[test]
     fn a_slow_class_needs_two_windows_below_half_the_fastest_and_a_tenth_of_the_bytes() {
-        use super::{bounded, slow_windows};
+        use super::{bounded, kept, slow_windows};
         let mib = |bytes: u64, rates: &[f64]| -> Vec<(u64, f64)> {
             rates.iter().map(|&rate| (bytes, rate)).collect()
         };
@@ -24221,17 +24284,27 @@ mod h3_direct_batch_tests {
         ];
         assert!(near(slow_windows(&windows), 8.0 / 48.0, 0.5));
         assert_eq!(slow_windows(&[]), None);
-        // The rate a record held lowers a later class's bound and never raises it; no class
-        // stays none.
+        // Behind a record of other shards: the rate it held lowers a found class's bound and
+        // never raises it; no class stays none.
         assert!(near(bounded(Some((0.3, 0.8)), Some(0.5)), 0.3, 0.5));
         assert!(near(bounded(Some((0.3, 0.8)), Some(2.0)), 0.3, 0.8));
         assert!(near(bounded(Some((0.3, 0.8)), None), 0.3, 0.8));
         assert_eq!(bounded(None, Some(0.5)), None);
+        // Behind a record of the same shards: a found class takes the lesser of its median and
+        // the recorded bound; a recorded class survives a probe that finds none; without a
+        // recorded class the found one stands.
+        assert!(near(kept(Some((0.4, 0.8)), Some((0.3, 0.5))), 0.4, 0.5));
+        assert!(near(kept(Some((0.4, 0.3)), Some((0.3, 0.5))), 0.4, 0.3));
+        assert!(near(kept(None, Some((0.3, 0.5))), 0.3, 0.5));
+        assert!(near(kept(Some((0.4, 0.8)), None), 0.4, 0.8));
+        assert_eq!(kept(None, None), None);
     }
 
     #[test]
-    fn stage_read_probe_reads_rounds_and_keeps_its_file_set() -> Result<()> {
-        use super::{STAGE_READ_SCHEMA, StageRead, stage_files, stage_probe, stage_read};
+    fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()> {
+        use super::{
+            STAGE_READ_SCHEMA, StageRead, plant_stage_bound, stage_files, stage_probe, stage_read,
+        };
         let root = std::env::temp_dir().join(format!("ff-stage-read-{}", std::process::id()));
         std::fs::create_dir_all(root.join("model"))?;
         std::fs::create_dir_all(root.join("runtime"))?;
@@ -24240,38 +24313,40 @@ mod h3_direct_batch_tests {
             let runtime = root.join("runtime");
             // Two shards a window longer than the probe's window give four windows each; a
             // short shard gives one of its whole length.
-            let sizes = [("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)];
-            let mut entries = BTreeMap::new();
-            for ((shard, bytes), layer) in sizes.into_iter().zip(0..) {
-                std::fs::write(dir.join(shard), vec![layer as u8 + 1; bytes])?;
-                // A direct read of a range held dirty waits for its write.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(dir.join(shard))?
-                    .sync_all()?;
-                entries.insert(
-                    shard.to_owned(),
-                    TensorEntry {
-                        dtype: Dtype::BF16,
-                        shape: vec![bytes / 2],
-                        shard: shard.to_owned(),
-                        bytes,
-                        load: true,
-                        data_start: 0,
-                        data_offsets: [0, bytes as u64],
-                        scope: crate::checkpoint::TensorScope::Text,
-                        layer: Some(layer),
-                        role: shard.to_owned(),
-                        scale_name: None,
-                        quant: None,
-                        swap_halves: false,
-                    },
-                );
-            }
-            let manifest = TensorManifest {
-                entries,
-                resident_bytes: 0,
+            let write = |sizes: [(&str, usize); 3]| -> Result<TensorManifest> {
+                let mut entries = BTreeMap::new();
+                for ((shard, bytes), layer) in sizes.into_iter().zip(0..) {
+                    std::fs::write(dir.join(shard), vec![layer as u8 + 1; bytes])?;
+                    // A direct read of a range held dirty waits for its write.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(dir.join(shard))?
+                        .sync_all()?;
+                    entries.insert(
+                        shard.to_owned(),
+                        TensorEntry {
+                            dtype: Dtype::BF16,
+                            shape: vec![bytes / 2],
+                            shard: shard.to_owned(),
+                            bytes,
+                            load: true,
+                            data_start: 0,
+                            data_offsets: [0, bytes as u64],
+                            scope: crate::checkpoint::TensorScope::Text,
+                            layer: Some(layer),
+                            role: shard.to_owned(),
+                            scale_name: None,
+                            quant: None,
+                            swap_halves: false,
+                        },
+                    );
+                }
+                Ok(TensorManifest {
+                    entries,
+                    resident_bytes: 0,
+                })
             };
+            let manifest = write([("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)])?;
             let files = stage_files(&dir, &manifest)?;
             assert_eq!(
                 files
@@ -24318,8 +24393,8 @@ mod h3_direct_batch_tests {
                     && !partial.alone.is_empty(),
                 "{partial:?}"
             );
-            // Measured and persisted first. One leaf drive behind the directory: a pass still
-            // reads the least 48 windows, 16 of every long shard.
+            // Measured and kept first. One leaf drive behind the directory: a pass still reads
+            // the least 48 windows, 16 of every long shard.
             let first = stage_read(&dir, &manifest, &runtime, (2, 1))?;
             ensure!(
                 first.windows == 66 && first.read == 66 && first.aggregate > 0.0,
@@ -24329,34 +24404,47 @@ mod h3_direct_batch_tests {
                 "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
                 first.st_dev, first.st_ino
             ));
-            // A persisted rate is read back untouched while the file set is unchanged, and a
-            // persisted slow class is the rate the stage is priced at.
-            let mut persisted: StageRead = serde_json::from_slice(&std::fs::read(&record)?)?;
-            persisted.aggregate = 1234.0;
-            persisted.slow = Some((0.25, 100.0));
-            std::fs::write(&record, serde_json::to_vec(&persisted)?)?;
-            let again = stage_read(&dir, &manifest, &runtime, (2, 4))?;
+            let kept_record =
+                || -> Result<StageRead> { Ok(serde_json::from_slice(&std::fs::read(&record)?)?) };
+            // Shards no longer than a window are read whole, so no probe of them finds a class.
+            let short = write([("a.bin", 5 << 20), ("b.bin", 4 << 20), ("s.bin", 4097)])?;
+            // A recorded class survives a later probe of the same shards that finds none, in the
+            // session and in the record, and that probe is a new measurement.
+            plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
+            let again = stage_read(&dir, &short, &runtime, (2, 4))?;
             ensure!(
-                again.aggregate == 1234.0 && again.rate() == 100.0,
+                again.windows == 6
+                    && again.read == 6
+                    && again.aggregate > 0.5
+                    && again.slow == Some((0.25, 0.5))
+                    && again.rate() == 0.5
+                    && kept_record()?.rate() == 0.5,
                 "{again:?}"
             );
-            persisted.slow = None;
-            std::fs::write(&record, serde_json::to_vec(&persisted)?)?;
-            let again = stage_read(&dir, &manifest, &runtime, (2, 4))?;
-            ensure!(again.rate() == 1234.0, "{again:?}");
-            // A changed shard is measured again. Eight leaf drives: four windows of every shard
-            // for each.
+            // Without a recorded class the stage is priced at what the probe measured.
+            let mut bare: StageRead = kept_record()?;
+            bare.slow = None;
+            std::fs::write(&record, serde_json::to_vec(&bare)?)?;
+            let again = stage_read(&dir, &short, &runtime, (2, 4))?;
+            ensure!(
+                again.windows == 6
+                    && again.read == 6
+                    && again.slow.is_none()
+                    && again.rate() == again.aggregate,
+                "{again:?}"
+            );
+            // A changed shard is measured again and keeps no class of the old shards.
+            plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
             let mut more = std::fs::read(dir.join("s.bin"))?;
             more.push(0);
             std::fs::write(dir.join("s.bin"), &more)?;
-            let remeasured = stage_read(&dir, &manifest, &runtime, (2, 8))?;
+            let remeasured = stage_read(&dir, &short, &runtime, (2, 8))?;
             ensure!(
-                remeasured.aggregate != 1234.0 && remeasured.read == 130,
-                "{remeasured:?}"
-            );
-            // A class the new measurement finds takes the rate the record held at most.
-            ensure!(
-                remeasured.slow.is_none_or(|(_, bound)| bound <= 1234.0),
+                remeasured.windows == 6
+                    && remeasured.read == 6
+                    && remeasured.aggregate > 0.5
+                    && remeasured.slow.is_none()
+                    && kept_record()?.files == remeasured.files,
                 "{remeasured:?}"
             );
             Ok(())
