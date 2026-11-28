@@ -1,9 +1,9 @@
 //! H3-Image DiT block weight loading, schedule-keyed AdaLN table cache, and pinned-host streaming.
 
 use super::{
-    TpuBuffer, TpuDevice, TpuExecutable,
+    TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     hlo::{DitBlockHloSpec, emit_bf16_adaln_proj, emit_h3_dit_block},
-    pjrt::HostSemantics,
+    pjrt::{HostSemantics, MemoryKindInfo},
     plan::{BlockPlacement, TpuPlacementPlan},
 };
 use crate::checkpoint::MappedCheckpoint;
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::MmapOptions;
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
-use std::{fs::File, path::Path, time::Instant};
+use std::{cell::Cell, fs::File, path::Path, time::Instant};
 
 /// Cache key of setup-time AdaLN modulation tables derived from the active [`AdalnPlan`].
 /// Recompute triggers whenever schedule timesteps, HyperFlow endpoints, or addressed `(timestep, modality)` pairs change.
@@ -340,12 +340,13 @@ pub fn compute_block_adaln_table(
 }
 
 /// Projects `adaln_input(timesteps)` through every block's `adaln_proj.linear` and `norm_out.linear`
-/// on TPU, reusing one compiled executable for all blocks. Returns `(layer_tables, norm_out_table)`.
+/// on TPU, pipelining zero-copy mmap validation and async uploads across layers.
 pub fn compute_all_adaln_tables(
     dev: &TpuDevice,
     spec: &ImageSpec,
     ckpt: &MappedCheckpoint,
     plan: &AdalnPlan,
+    unaligned: &mut Vec<String>,
 ) -> Result<(Vec<Vec<bf16>>, Vec<bf16>)> {
     ensure!(!plan.timesteps.is_empty(), "AdalnPlan has zero timesteps");
     ensure!(!plan.pairs.is_empty(), "AdalnPlan has zero pairs");
@@ -365,39 +366,130 @@ pub fn compute_all_adaln_tables(
     let block_exec = dev.compile_mlir(&emit_bf16_adaln_proj(t, spec.time_dim, compact_out)?)?;
     let full_out = width * MODALITIES as usize;
     let mut layer_tables = Vec::with_capacity(spec.layers);
-    for layer in 0..spec.layers {
-        let prefix = format!("transformer_blocks.{layer}.adaln_proj.linear");
-        let w_view = ckpt.tensor(&format!("{prefix}.weight"))?;
-        let b_view = ckpt.tensor(&format!("{prefix}.bias"))?;
-        let (compact_w, compact_b) = extract_tag_adaln_rows(
-            &w_view,
-            &b_view,
+    if spec.layers > 0 {
+        prefetch_adaln_layer_mmap(ckpt, 0, &tags, width, spec.time_dim);
+        if spec.layers > 1 {
+            prefetch_adaln_layer_mmap(ckpt, 1, &tags, width, spec.time_dim);
+        }
+        let mut cur = stage_adaln_layer_from_mmap(
+            dev,
+            ckpt,
+            0,
             &tags,
             (full_out, width, spec.time_dim),
-            &prefix,
+            unaligned,
         )?;
-        let w_buf =
-            dev.upload_bf16(&compact_w, &[compact_out as i64, spec.time_dim as i64], sem)?;
-        let b_buf = dev.upload_bf16(&compact_b, &[compact_out as i64], sem)?;
-        let outs = block_exec.execute(&[&x_buf, &w_buf, &b_buf], &[t * compact_out * 2])?;
-        let y = outs[0].download_bf16()?;
-        drop((outs, w_buf, b_buf));
-        let mut table = Vec::with_capacity(plan.pairs.len() * width);
-        for &(t_idx, tag) in &plan.pairs {
-            let tag_pos = tags
-                .iter()
-                .position(|&candidate| candidate == tag)
-                .with_context(|| format!("tag {tag} missing from compact set {tags:?}"))?;
-            let off = (t_idx as usize * tags.len() + tag_pos) * width;
-            table.extend_from_slice(&y[off..off + width]);
+        for layer in 0..spec.layers {
+            let (cur_w, cur_b) = cur;
+            cur_w
+                .await_ready()
+                .with_context(|| format!("await AdaLN weight layer {layer}"))?;
+            cur_b
+                .await_ready()
+                .with_context(|| format!("await AdaLN bias layer {layer}"))?;
+            let (outs, ev) =
+                block_exec.execute_async(&[&x_buf, &cur_w, &cur_b], &[t * compact_out * 2])?;
+            let next = if layer + 1 < spec.layers {
+                if layer + 2 < spec.layers {
+                    prefetch_adaln_layer_mmap(ckpt, layer + 2, &tags, width, spec.time_dim);
+                }
+                Some(stage_adaln_layer_from_mmap(
+                    dev,
+                    ckpt,
+                    layer + 1,
+                    &tags,
+                    (full_out, width, spec.time_dim),
+                    unaligned,
+                )?)
+            } else {
+                None
+            };
+            ev.wait()
+                .with_context(|| format!("execute AdaLN proj layer {layer}"))?;
+            let y = outs[0].download_bf16()?;
+            drop((outs, cur_w, cur_b));
+            let mut table = Vec::with_capacity(plan.pairs.len() * width);
+            for &(t_idx, tag) in &plan.pairs {
+                let tag_pos = tags
+                    .iter()
+                    .position(|&candidate| candidate == tag)
+                    .with_context(|| format!("tag {tag} missing from compact set {tags:?}"))?;
+                let off = (t_idx as usize * tags.len() + tag_pos) * width;
+                table.extend_from_slice(&y[off..off + width]);
+            }
+            layer_tables.push(table);
+            if let Some(n) = next {
+                cur = n;
+            } else {
+                break;
+            }
         }
-        layer_tables.push(table);
     }
     drop(block_exec);
 
-    let norm_out_table = project_norm_out_adaln(dev, spec, ckpt, &x_buf, t)?;
+    let norm_out_table = project_norm_out_adaln(dev, spec, ckpt, &x_buf, t, unaligned)?;
     drop(x_buf);
     Ok((layer_tables, norm_out_table))
+}
+
+fn prefetch_adaln_layer_mmap(
+    ckpt: &MappedCheckpoint,
+    layer: usize,
+    tags: &[u8],
+    width: usize,
+    time_dim: usize,
+) {
+    let prefix = format!("transformer_blocks.{layer}.adaln_proj.linear");
+    if let Ok(w_view) = ckpt.tensor(&format!("{prefix}.weight")) {
+        let data = w_view.data();
+        for &tag in tags {
+            let start = usize::from(tag) * width * time_dim * 2;
+            let end = (usize::from(tag) + 1) * width * time_dim * 2;
+            if let Some(slice) = data.get(start..end) {
+                prefetch_mmap_slice(slice);
+            }
+        }
+    }
+    if let Ok(b_view) = ckpt.tensor(&format!("{prefix}.bias")) {
+        prefetch_mmap_slice(b_view.data());
+    }
+}
+
+fn stage_adaln_layer_from_mmap(
+    dev: &TpuDevice,
+    ckpt: &MappedCheckpoint,
+    layer: usize,
+    tags: &[u8],
+    (full_out, width, time_dim): (usize, usize, usize),
+    unaligned: &mut Vec<String>,
+) -> Result<(TpuBuffer, TpuBuffer)> {
+    let prefix = format!("transformer_blocks.{layer}.adaln_proj.linear");
+    let w_view = ckpt.tensor(&format!("{prefix}.weight"))?;
+    let b_view = ckpt.tensor(&format!("{prefix}.bias"))?;
+    // Declared before `done_events` so any `AlignedCopy` scratch drops after PJRT finishes reading it.
+    let (w_val, b_val) = extract_tag_adaln_bytes(
+        &w_view,
+        &b_view,
+        tags,
+        (full_out, width, time_dim),
+        &prefix,
+        unaligned,
+    )?;
+    let compact_out = (tags.len() * width) as i64;
+    let sem = HostSemantics::ImmutableUntilTransferCompletes;
+    // SAFETY: `w_ev` and `b_ev` are awaited (and await on drop if error) before `w_val`/`b_val` drop.
+    let (w_buf, w_ev) = unsafe {
+        dev.upload_bf16_bytes_async(w_val.as_bytes(), &[compact_out, time_dim as i64], sem, None)?
+    };
+    let (b_buf, b_ev) =
+        unsafe { dev.upload_bf16_bytes_async(b_val.as_bytes(), &[compact_out], sem, None)? };
+    let done_events: [TpuEvent; 2] = [w_ev, b_ev];
+    for ev in done_events {
+        ev.wait()
+            .with_context(|| format!("await {prefix} host buffer release"))?;
+    }
+    drop((w_val, b_val));
+    Ok((w_buf, b_buf))
 }
 
 fn project_norm_out_adaln(
@@ -406,31 +498,42 @@ fn project_norm_out_adaln(
     ckpt: &MappedCheckpoint,
     x_buf: &TpuBuffer,
     t: usize,
+    unaligned: &mut Vec<String>,
 ) -> Result<Vec<bf16>> {
-    let sem = HostSemantics::ImmutableOnlyDuringCall;
     let norm_out_dim = 2 * spec.hidden;
-    let norm_w = read_bf16_ckpt(
+    let norm_exec = dev.compile_mlir(&emit_bf16_adaln_proj(t, spec.time_dim, norm_out_dim)?)?;
+    let nw_buf = stage_bf16_tensor_from_mmap(
+        dev,
         ckpt,
         "norm_out.linear.weight",
         &[norm_out_dim, spec.time_dim],
+        None,
+        unaligned,
     )?;
-    let norm_b = read_bf16_ckpt(ckpt, "norm_out.linear.bias", &[norm_out_dim])?;
-    let norm_exec = dev.compile_mlir(&emit_bf16_adaln_proj(t, spec.time_dim, norm_out_dim)?)?;
-    let nw_buf = dev.upload_bf16(&norm_w, &[norm_out_dim as i64, spec.time_dim as i64], sem)?;
-    let nb_buf = dev.upload_bf16(&norm_b, &[norm_out_dim as i64], sem)?;
+    let nb_buf = stage_bf16_tensor_from_mmap(
+        dev,
+        ckpt,
+        "norm_out.linear.bias",
+        &[norm_out_dim],
+        None,
+        unaligned,
+    )?;
+    nw_buf.await_ready()?;
+    nb_buf.await_ready()?;
     let outs = norm_exec.execute(&[x_buf, &nw_buf, &nb_buf], &[t * norm_out_dim * 2])?;
     let norm_out_table = outs[0].download_bf16()?;
     drop((outs, nw_buf, nb_buf, norm_exec));
     Ok(norm_out_table)
 }
 
-fn extract_tag_adaln_rows(
-    w_view: &TensorView<'_>,
-    b_view: &TensorView<'_>,
+fn extract_tag_adaln_bytes<'a>(
+    w_view: &TensorView<'a>,
+    b_view: &TensorView<'a>,
     tags: &[u8],
     (full_out, width, time_dim): (usize, usize, usize),
     prefix: &str,
-) -> Result<(Vec<bf16>, Vec<bf16>)> {
+    unaligned: &mut Vec<String>,
+) -> Result<(ValidatedBf16Bytes<'a>, ValidatedBf16Bytes<'a>)> {
     ensure!(
         w_view.dtype() == Dtype::BF16 && w_view.shape() == [full_out, time_dim],
         "{prefix}.weight dtype/shape mismatch: {:?} {:?}",
@@ -445,26 +548,58 @@ fn extract_tag_adaln_rows(
     );
     let w_bytes = w_view.data();
     let b_bytes = b_view.data();
+    if !tags.is_empty() && tags.windows(2).all(|w| w[1] == w[0] + 1) {
+        let row_start = usize::from(tags[0]) * width;
+        let row_end = (usize::from(tags[0]) + tags.len()) * width;
+        let w_name = format!("{prefix}.weight");
+        let b_name = format!("{prefix}.bias");
+        let w_val = validate_bf16_bytes_parallel(
+            &w_bytes[row_start * time_dim * 2..row_end * time_dim * 2],
+            &w_name,
+        )?;
+        if w_val.is_aligned_copy() {
+            unaligned.push(w_name);
+        }
+        let b_val = validate_bf16_bytes_parallel(&b_bytes[row_start * 2..row_end * 2], &b_name)?;
+        if b_val.is_aligned_copy() {
+            unaligned.push(b_name);
+        }
+        return Ok((w_val, b_val));
+    }
+
     let mut compact_w = Vec::with_capacity(tags.len() * width * time_dim);
     let mut compact_b = Vec::with_capacity(tags.len() * width);
     for &tag in tags {
         let row_start = usize::from(tag) * width;
-        let w_byte_start = row_start * time_dim * 2;
-        let w_byte_end = (row_start + width) * time_dim * 2;
-        for &chunk in w_bytes[w_byte_start..w_byte_end].as_chunks::<2>().0 {
-            let v = bf16::from_le_bytes(chunk);
-            ensure!(v.is_finite(), "{prefix}.weight contains non-finite value");
-            compact_w.push(v);
-        }
-        let b_byte_start = row_start * 2;
-        let b_byte_end = (row_start + width) * 2;
-        for &chunk in b_bytes[b_byte_start..b_byte_end].as_chunks::<2>().0 {
-            let v = bf16::from_le_bytes(chunk);
-            ensure!(v.is_finite(), "{prefix}.bias contains non-finite value");
-            compact_b.push(v);
-        }
+        let w_slice = &w_bytes[row_start * time_dim * 2..(row_start + width) * time_dim * 2];
+        ensure!(
+            check_bf16_bytes_finite(w_slice),
+            "{prefix}.weight contains non-finite value"
+        );
+        compact_w.extend(
+            w_slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| bf16::from_le_bytes(chunk)),
+        );
+        let b_slice = &b_bytes[row_start * 2..(row_start + width) * 2];
+        ensure!(
+            check_bf16_bytes_finite(b_slice),
+            "{prefix}.bias contains non-finite value"
+        );
+        compact_b.extend(
+            b_slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| bf16::from_le_bytes(chunk)),
+        );
     }
-    Ok((compact_w, compact_b))
+    Ok((
+        ValidatedBf16Bytes::AlignedCopy(compact_w),
+        ValidatedBf16Bytes::AlignedCopy(compact_b),
+    ))
 }
 
 /// Deterministic HBM staging action for one block in a denoising pass.
@@ -544,6 +679,7 @@ pub struct DitBlockStack {
     schedule: Vec<PrefetchStep>,
     blocks: Vec<PlacedDitBlock>,
     adaln_hbm: Vec<TpuBuffer>,
+    logged_runtime_unaligned: Cell<bool>,
 }
 
 impl DitBlockStack {
@@ -552,8 +688,8 @@ impl DitBlockStack {
         spec: &ImageSpec,
         ckpt: &MappedCheckpoint,
         plan: TpuPlacementPlan,
-        adaln_tables: &[Vec<bf16>],
-        adaln_pairs: usize,
+        (adaln_tables, adaln_pairs): (&[Vec<bf16>], usize),
+        unaligned: &mut Vec<String>,
     ) -> Result<Self> {
         ensure!(
             plan.blocks.len() == spec.layers && adaln_tables.len() == spec.layers,
@@ -572,22 +708,34 @@ impl DitBlockStack {
             );
         }
         let mut blocks = Vec::with_capacity(spec.layers);
+        for (lookahead, &tier) in plan.blocks.iter().enumerate().take(2) {
+            if tier != BlockPlacement::DiskStreamed {
+                prefetch_dit_block_mmap(ckpt, spec, &format!("transformer_blocks.{lookahead}"));
+            }
+        }
         for (layer, &tier) in plan.blocks.iter().enumerate() {
+            if let Some(&next_tier) = plan.blocks.get(layer + 2)
+                && next_tier != BlockPlacement::DiskStreamed
+            {
+                prefetch_dit_block_mmap(ckpt, spec, &format!("transformer_blocks.{}", layer + 2));
+            }
+            let prefix = format!("transformer_blocks.{layer}");
             let placed = match tier {
-                BlockPlacement::HbmResident => {
-                    let w = load_block_active_weights(ckpt, spec, layer)?;
-                    let bufs = upload_block_weights(dev, spec, &w, None)?;
-                    drop(w);
-                    PlacedDitBlock::HbmResident(bufs)
-                }
+                BlockPlacement::HbmResident => PlacedDitBlock::HbmResident(
+                    stage_dit_block_from_mmap(dev, ckpt, spec, &prefix, None, unaligned)?,
+                ),
                 BlockPlacement::PinnedHostStreamed => {
                     let pinned = dev
                         .pinned_host_memory()
                         .context("plan assigned PinnedHostStreamed without pinned_host memory")?;
-                    let w = load_block_active_weights(ckpt, spec, layer)?;
-                    let bufs = upload_block_weights(dev, spec, &w, Some(pinned))?;
-                    drop(w);
-                    PlacedDitBlock::PinnedHost(bufs)
+                    PlacedDitBlock::PinnedHost(stage_dit_block_from_mmap(
+                        dev,
+                        ckpt,
+                        spec,
+                        &prefix,
+                        Some(pinned),
+                        unaligned,
+                    )?)
                 }
                 BlockPlacement::PageableHostStreamed => {
                     PlacedDitBlock::PageableHost(load_block_active_weights(ckpt, spec, layer)?)
@@ -596,12 +744,23 @@ impl DitBlockStack {
             };
             blocks.push(placed);
         }
+        for (layer, placed) in blocks.iter().enumerate() {
+            let bufs = match placed {
+                PlacedDitBlock::HbmResident(bufs) | PlacedDitBlock::PinnedHost(bufs) => bufs,
+                PlacedDitBlock::PageableHost(_) | PlacedDitBlock::DiskStreamed { .. } => continue,
+            };
+            for buf in bufs {
+                buf.await_ready()
+                    .with_context(|| format!("await staged DiT block {layer}"))?;
+            }
+        }
         Ok(Self {
             spec: spec.clone(),
             plan,
             schedule,
             blocks,
             adaln_hbm,
+            logged_runtime_unaligned: Cell::new(false),
         })
     }
 
@@ -626,9 +785,28 @@ impl DitBlockStack {
             }
             PlacedDitBlock::PageableHost(w) => upload_block_weights(dev, &self.spec, w, None),
             PlacedDitBlock::DiskStreamed { layer: l } => {
-                let w = load_block_active_weights(ckpt, &self.spec, *l)?;
-                let bufs = upload_block_weights(dev, &self.spec, &w, None)?;
-                drop(w);
+                if *l + 1 < self.spec.layers
+                    && matches!(self.blocks[*l + 1], PlacedDitBlock::DiskStreamed { .. })
+                {
+                    prefetch_dit_block_mmap(
+                        ckpt,
+                        &self.spec,
+                        &format!("transformer_blocks.{}", *l + 1),
+                    );
+                }
+                let mut runtime_unaligned = Vec::new();
+                let bufs = stage_dit_block_from_mmap(
+                    dev,
+                    ckpt,
+                    &self.spec,
+                    &format!("transformer_blocks.{l}"),
+                    None,
+                    &mut runtime_unaligned,
+                )?;
+                if !self.logged_runtime_unaligned.get() && !runtime_unaligned.is_empty() {
+                    log_unaligned_scratch_once(&runtime_unaligned);
+                    self.logged_runtime_unaligned.set(true);
+                }
                 Ok(bufs)
             }
             PlacedDitBlock::HbmResident(_) => {
@@ -741,11 +919,115 @@ impl DitBlockStack {
     }
 }
 
-pub(crate) fn upload_block_weights(
+pub(crate) fn log_unaligned_scratch_once(unaligned: &[String]) {
+    if !unaligned.is_empty() {
+        eprintln!(
+            "tpu: aligned scratch copy for odd-offset BF16 tensors ({}): {}",
+            unaligned.len(),
+            unaligned.join(", ")
+        );
+    }
+}
+
+pub(crate) fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String, Vec<usize>); 10] {
+    let d = spec.hidden;
+    let w = spec.heads * spec.head_dim;
+    let hd = spec.head_dim;
+    let f = spec.ffn;
+    [
+        (format!("{prefix}.norm1.weight"), vec![d]),
+        (format!("{prefix}.attn.to_q.weight"), vec![w, d]),
+        (format!("{prefix}.attn.to_k.weight"), vec![w, d]),
+        (format!("{prefix}.attn.to_v.weight"), vec![w, d]),
+        (format!("{prefix}.attn.norm_q.weight"), vec![hd]),
+        (format!("{prefix}.attn.norm_k.weight"), vec![hd]),
+        (format!("{prefix}.attn.to_out.0.weight"), vec![d, w]),
+        (format!("{prefix}.norm2.weight"), vec![d]),
+        (format!("{prefix}.ff.net.0.proj.weight"), vec![2 * f, d]),
+        (format!("{prefix}.ff.net.2.weight"), vec![d, f]),
+    ]
+}
+
+pub(crate) fn prefetch_dit_block_mmap(ckpt: &MappedCheckpoint, spec: &ImageSpec, prefix: &str) {
+    for (name, _) in dit_block_tensor_specs(spec, prefix) {
+        if let Ok(view) = ckpt.tensor(&name) {
+            prefetch_mmap_slice(view.data());
+        }
+    }
+}
+
+/// Validates one BF16 tensor in parallel on mmap and uploads asynchronously, waiting only for host release.
+pub(crate) fn stage_bf16_tensor_from_mmap(
+    dev: &TpuDevice,
+    ckpt: &MappedCheckpoint,
+    name: &str,
+    expected_shape: &[usize],
+    target_memory: Option<&MemoryKindInfo>,
+    unaligned: &mut Vec<String>,
+) -> Result<TpuBuffer> {
+    let view = ckpt.tensor(name)?;
+    // Declared before `done_ev` so any `AlignedCopy` scratch drops after PJRT finishes reading it.
+    let validated = validate_bf16_view_parallel(&view, name, expected_shape)?;
+    if validated.is_aligned_copy() {
+        unaligned.push(name.to_string());
+    }
+    let dims: Vec<i64> = expected_shape.iter().map(|&v| v as i64).collect();
+    let sem = HostSemantics::ImmutableUntilTransferCompletes;
+    // SAFETY: `done_ev` is awaited (and awaits on drop if error) before `validated` drops.
+    let (buf, done_ev) =
+        unsafe { dev.upload_bf16_bytes_async(validated.as_bytes(), &dims, sem, target_memory)? };
+    done_ev
+        .wait()
+        .with_context(|| format!("await {name} host buffer release"))?;
+    drop(validated);
+    Ok(buf)
+}
+
+/// Validates the 10 BF16 tensors of a DiT or refiner block in parallel on mmap and uploads asynchronously in one batch.
+pub(crate) fn stage_dit_block_from_mmap(
+    dev: &TpuDevice,
+    ckpt: &MappedCheckpoint,
+    spec: &ImageSpec,
+    prefix: &str,
+    target_memory: Option<&MemoryKindInfo>,
+    unaligned: &mut Vec<String>,
+) -> Result<[TpuBuffer; 10]> {
+    let specs = dit_block_tensor_specs(spec, prefix);
+    // Declared before `done_events` so any `AlignedCopy` scratch drops after PJRT finishes reading it.
+    let mut validated: Vec<(ValidatedBf16Bytes<'_>, Vec<i64>)> = Vec::with_capacity(specs.len());
+    for (name, shape) in &specs {
+        let view = ckpt.tensor(name)?;
+        let bytes = validate_bf16_view_parallel(&view, name, shape)?;
+        if bytes.is_aligned_copy() {
+            unaligned.push(name.clone());
+        }
+        let dims: Vec<i64> = shape.iter().map(|&v| v as i64).collect();
+        validated.push((bytes, dims));
+    }
+    let sem = HostSemantics::ImmutableUntilTransferCompletes;
+    let mut bufs = Vec::with_capacity(validated.len());
+    let mut done_events: Vec<TpuEvent> = Vec::with_capacity(validated.len());
+    for (bytes, dims) in &validated {
+        // SAFETY: `done_events` is awaited (and awaits on drop if error) so `bytes` outlives the transfer.
+        let (buf, ev) =
+            unsafe { dev.upload_bf16_bytes_async(bytes.as_bytes(), dims, sem, target_memory)? };
+        bufs.push(buf);
+        done_events.push(ev);
+    }
+    for ev in done_events {
+        ev.wait()
+            .with_context(|| format!("await {prefix} host buffer release"))?;
+    }
+    drop(validated);
+    bufs.try_into()
+        .map_err(|_| anyhow::anyhow!("block weight buffer count != 10 for {prefix}"))
+}
+
+fn upload_block_weights(
     dev: &TpuDevice,
     spec: &ImageSpec,
     weights: &HostDitBlockWeights,
-    target_memory: Option<&super::pjrt::MemoryKindInfo>,
+    target_memory: Option<&MemoryKindInfo>,
 ) -> Result<[TpuBuffer; 10]> {
     let d = spec.hidden as i64;
     let w = (spec.heads * spec.head_dim) as i64;
@@ -788,33 +1070,16 @@ pub(crate) fn load_time_embedder(
     })
 }
 
-/// Loads the 10 active BF16 tensors of `transformer_blocks.{layer}` from a multi-shard checkpoint.
-pub(crate) fn load_block_active_weights(
+fn load_block_active_weights(
     ckpt: &MappedCheckpoint,
     spec: &ImageSpec,
     layer: usize,
-) -> Result<HostDitBlockWeights> {
-    load_prefixed_block_weights(ckpt, spec, &format!("transformer_blocks.{layer}"))
-}
-
-/// Loads the 10 active BF16 tensors of `token_refiner.refiner_blocks.{layer}` from a multi-shard checkpoint.
-pub(crate) fn load_refiner_block_weights(
-    ckpt: &MappedCheckpoint,
-    spec: &ImageSpec,
-    layer: usize,
-) -> Result<HostDitBlockWeights> {
-    load_prefixed_block_weights(ckpt, spec, &format!("token_refiner.refiner_blocks.{layer}"))
-}
-
-fn load_prefixed_block_weights(
-    ckpt: &MappedCheckpoint,
-    spec: &ImageSpec,
-    p: &str,
 ) -> Result<HostDitBlockWeights> {
     let d = spec.hidden;
     let w = spec.heads * spec.head_dim;
     let hd = spec.head_dim;
     let f = spec.ffn;
+    let p = format!("transformer_blocks.{layer}");
     Ok(HostDitBlockWeights {
         norm1: read_bf16_ckpt(ckpt, &format!("{p}.norm1.weight"), &[d])?,
         to_q: read_bf16_ckpt(ckpt, &format!("{p}.attn.to_q.weight"), &[w, d])?,
@@ -1063,23 +1328,11 @@ fn check_bf16_bytes_finite(data: &[u8]) -> bool {
     })
 }
 
-/// Validates BF16 dtype, shape, and finiteness directly on `view` without copying when 2-byte aligned.
-pub(crate) fn validate_bf16_view_parallel<'a>(
-    view: &TensorView<'a>,
+/// Validates BF16 finiteness directly on raw bytes without copying when 2-byte aligned.
+pub(crate) fn validate_bf16_bytes_parallel<'a>(
+    data: &'a [u8],
     name: &str,
-    expected_shape: &[usize],
 ) -> Result<ValidatedBf16Bytes<'a>> {
-    ensure!(
-        view.dtype() == Dtype::BF16,
-        "tensor {name} dtype {:?} != BF16",
-        view.dtype()
-    );
-    ensure!(
-        view.shape() == expected_shape,
-        "tensor {name} shape {:?} != {expected_shape:?}",
-        view.shape()
-    );
-    let data = view.data();
     ensure!(
         data.len().is_multiple_of(2),
         "tensor {name} byte len {} is odd",
@@ -1100,6 +1353,25 @@ pub(crate) fn validate_bf16_view_parallel<'a>(
             .collect();
         Ok(ValidatedBf16Bytes::AlignedCopy(vals))
     }
+}
+
+/// Validates BF16 dtype, shape, and finiteness directly on `view` without copying when 2-byte aligned.
+pub(crate) fn validate_bf16_view_parallel<'a>(
+    view: &TensorView<'a>,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<ValidatedBf16Bytes<'a>> {
+    ensure!(
+        view.dtype() == Dtype::BF16,
+        "tensor {name} dtype {:?} != BF16",
+        view.dtype()
+    );
+    ensure!(
+        view.shape() == expected_shape,
+        "tensor {name} shape {:?} != {expected_shape:?}",
+        view.shape()
+    );
+    validate_bf16_bytes_parallel(view.data(), name)
 }
 
 fn read_bf16_view(
@@ -1368,6 +1640,159 @@ mod tests {
         bad_mid[mid + 1] = inf[1];
         let bad_mid_view = TensorView::new(Dtype::BF16, vec![elems], &bad_mid)?;
         assert!(validate_bf16_view_parallel(&bad_mid_view, "bad_mid", &[elems]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adaln_tag_slice_validator_zero_copies_contiguous_and_rejects_nan() -> Result<()> {
+        let width = 12usize;
+        let time_dim = 8usize;
+        let full_out = width * MODALITIES as usize;
+        let mut w_raw = vec![0u8; full_out * time_dim * 2 + 1];
+        let mut b_raw = vec![0u8; full_out * 2 + 1];
+        for r in 0..full_out {
+            let b_val = bf16::from_f32((r as f32) * 0.25 - 2.0).to_le_bytes();
+            b_raw[r * 2] = b_val[0];
+            b_raw[r * 2 + 1] = b_val[1];
+            for c in 0..time_dim {
+                let idx = r * time_dim + c;
+                let w_val = bf16::from_f32(((r * 13 + c * 7) % 97) as f32 * 0.125).to_le_bytes();
+                w_raw[idx * 2] = w_val[0];
+                w_raw[idx * 2 + 1] = w_val[1];
+            }
+        }
+        let w_aligned = &w_raw[..full_out * time_dim * 2];
+        let b_aligned = &b_raw[..full_out * 2];
+        let w_view = TensorView::new(Dtype::BF16, vec![full_out, time_dim], w_aligned)?;
+        let b_view = TensorView::new(Dtype::BF16, vec![full_out], b_aligned)?;
+
+        // Contiguous [0, 1] borrows zero-copy directly from aligned input bytes.
+        let mut unaligned = Vec::new();
+        let (w01, b01) = extract_tag_adaln_bytes(
+            &w_view,
+            &b_view,
+            &[0, 1],
+            (full_out, width, time_dim),
+            "blk0",
+            &mut unaligned,
+        )?;
+        assert!(!w01.is_aligned_copy() && !b01.is_aligned_copy());
+        assert!(unaligned.is_empty());
+        assert_eq!(w01.as_bytes().as_ptr(), w_aligned.as_ptr());
+        assert_eq!(b01.as_bytes().as_ptr(), b_aligned.as_ptr());
+        assert_eq!(w01.as_bytes(), &w_aligned[..2 * width * time_dim * 2]);
+        assert_eq!(b01.as_bytes(), &b_aligned[..2 * width * 2]);
+
+        // Contiguous [0, 1, 2] borrows full tensor zero-copy.
+        let (w012, b012) = extract_tag_adaln_bytes(
+            &w_view,
+            &b_view,
+            &[0, 1, 2],
+            (full_out, width, time_dim),
+            "blk0",
+            &mut unaligned,
+        )?;
+        assert!(!w012.is_aligned_copy() && !b012.is_aligned_copy());
+        assert_eq!(w012.as_bytes(), w_aligned);
+        assert_eq!(b012.as_bytes(), b_aligned);
+
+        // Non-contiguous [0, 2] compacts rows identically without marking unaligned.
+        let (w02, b02) = extract_tag_adaln_bytes(
+            &w_view,
+            &b_view,
+            &[0, 2],
+            (full_out, width, time_dim),
+            "blk0",
+            &mut unaligned,
+        )?;
+        assert!(unaligned.is_empty());
+        let tag_w_bytes = width * time_dim * 2;
+        let tag_b_bytes = width * 2;
+        assert_eq!(&w02.as_bytes()[..tag_w_bytes], &w_aligned[..tag_w_bytes]);
+        assert_eq!(
+            &w02.as_bytes()[tag_w_bytes..],
+            &w_aligned[2 * tag_w_bytes..3 * tag_w_bytes]
+        );
+        assert_eq!(&b02.as_bytes()[..tag_b_bytes], &b_aligned[..tag_b_bytes]);
+        assert_eq!(
+            &b02.as_bytes()[tag_b_bytes..],
+            &b_aligned[2 * tag_b_bytes..3 * tag_b_bytes]
+        );
+
+        // Odd byte offset triggers data-driven aligned scratch copy and records both tensor names.
+        let mut w_odd_buf = vec![0u8; full_out * time_dim * 2 + 1];
+        let mut b_odd_buf = vec![0u8; full_out * 2 + 1];
+        let w_off = usize::from((w_odd_buf.as_ptr() as usize).is_multiple_of(2));
+        let b_off = usize::from((b_odd_buf.as_ptr() as usize).is_multiple_of(2));
+        w_odd_buf[w_off..w_off + full_out * time_dim * 2].copy_from_slice(w_aligned);
+        b_odd_buf[b_off..b_off + full_out * 2].copy_from_slice(b_aligned);
+        let w_odd_view = TensorView::new(
+            Dtype::BF16,
+            vec![full_out, time_dim],
+            &w_odd_buf[w_off..w_off + full_out * time_dim * 2],
+        )?;
+        let b_odd_view = TensorView::new(
+            Dtype::BF16,
+            vec![full_out],
+            &b_odd_buf[b_off..b_off + full_out * 2],
+        )?;
+        let (w_odd, b_odd) = extract_tag_adaln_bytes(
+            &w_odd_view,
+            &b_odd_view,
+            &[0, 1],
+            (full_out, width, time_dim),
+            "blk_odd",
+            &mut unaligned,
+        )?;
+        assert!(w_odd.is_aligned_copy() && b_odd.is_aligned_copy());
+        assert_eq!(w_odd.as_bytes(), w01.as_bytes());
+        assert_eq!(b_odd.as_bytes(), b01.as_bytes());
+        assert_eq!(unaligned, ["blk_odd.weight", "blk_odd.bias"]);
+
+        // Plant NaN in tag 2 (unaddressed by [0, 1]) vs tag 1 (addressed by [0, 1]).
+        let nan = bf16::NAN.to_le_bytes();
+        let mut w_nan_tag2 = w_aligned.to_vec();
+        w_nan_tag2[2 * tag_w_bytes] = nan[0];
+        w_nan_tag2[2 * tag_w_bytes + 1] = nan[1];
+        let w_nan_tag2_view = TensorView::new(Dtype::BF16, vec![full_out, time_dim], &w_nan_tag2)?;
+        assert!(
+            extract_tag_adaln_bytes(
+                &w_nan_tag2_view,
+                &b_view,
+                &[0, 1],
+                (full_out, width, time_dim),
+                "blk_nan2",
+                &mut Vec::new(),
+            )
+            .is_ok()
+        );
+        assert!(
+            extract_tag_adaln_bytes(
+                &w_nan_tag2_view,
+                &b_view,
+                &[0, 2],
+                (full_out, width, time_dim),
+                "blk_nan2",
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+
+        let mut w_nan_tag1 = w_aligned.to_vec();
+        w_nan_tag1[tag_w_bytes + 4] = nan[0];
+        w_nan_tag1[tag_w_bytes + 5] = nan[1];
+        let w_nan_tag1_view = TensorView::new(Dtype::BF16, vec![full_out, time_dim], &w_nan_tag1)?;
+        assert!(
+            extract_tag_adaln_bytes(
+                &w_nan_tag1_view,
+                &b_view,
+                &[0, 1],
+                (full_out, width, time_dim),
+                "blk_nan1",
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

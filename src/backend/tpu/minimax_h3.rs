@@ -4,9 +4,10 @@ use super::{
     TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     dit_block::{
         DitBlockStack, PrefetchStep, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
-        compile_h3_dit_block, compute_all_adaln_tables, load_refiner_block_weights,
-        plan_prefetch_schedule, prefetch_mmap_slice, read_bf16_ckpt, read_f32_ckpt,
-        read_f32_narrow_bf16_ckpt, upload_block_weights, validate_bf16_view_parallel,
+        compile_h3_dit_block, compute_all_adaln_tables, log_unaligned_scratch_once,
+        plan_prefetch_schedule, prefetch_dit_block_mmap, prefetch_mmap_slice, read_bf16_ckpt,
+        read_f32_ckpt, read_f32_narrow_bf16_ckpt, stage_bf16_tensor_from_mmap,
+        stage_dit_block_from_mmap, validate_bf16_view_parallel,
     },
     hlo::{
         DitNormOutSpec, DitRefinerBlockHloSpec, Qwen3VlLayerHloSpec, VaeBlockHloSpec,
@@ -36,6 +37,7 @@ use half::bf16;
 use safetensors::Dtype;
 use serde::Serialize;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
     fs,
     path::Path,
@@ -44,6 +46,7 @@ use std::{
 
 const DIT_ACTIVE_BLOCK_BYTES_HEADROOM: u64 = 64 * 1024 * 1024;
 const COND_DIRECT_ATTN_MAX_ROWS: usize = 128;
+const REFINER_DIRECT_ATTN_MAX_ROWS: usize = 128;
 const COND_WORKSPACE_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 const VAE_MAX_TILE_BATCH: usize = 16;
 
@@ -59,6 +62,7 @@ pub struct DitSampleOptions {
     pub transpose_rope_hw: bool,
     pub force_pdd_head: Option<usize>,
     pub wrong_step0_timestep_index: Option<usize>,
+    pub skip_refiner_blocks: bool,
     pub negate_euler_velocity: bool,
     pub stop_after_step0: bool,
     pub host_available_cap_bytes: Option<u64>,
@@ -104,6 +108,9 @@ pub struct DitSampleReport {
     pub load_adaln_ms: f64,
     pub load_compile_ms: f64,
     pub load_blocks_ms: f64,
+    pub load_refiner_ms: f64,
+    pub refiner_pinned_host: bool,
+    pub unaligned_scratch_tensors: Vec<String>,
     pub refiner_ms: f64,
     pub blocks_ms: f64,
     pub head_ms: f64,
@@ -144,16 +151,6 @@ fn qwen_layer_bytes(spec: &ModelSpec) -> u64 {
     let hd = spec.head_dim as u64;
     let inter = spec.intermediate as u64;
     (d + qw * d + 2 * kvw * d + 2 * hd + d * qw + d + 2 * inter * d + d * inter) * 2
-}
-
-fn log_unaligned_scratch_once(unaligned: &[String]) {
-    if !unaligned.is_empty() {
-        eprintln!(
-            "tpu: aligned scratch copy for odd-offset BF16 tensors ({}): {}",
-            unaligned.len(),
-            unaligned.join(", ")
-        );
-    }
 }
 
 enum PlacedConditionerLayer {
@@ -679,13 +676,17 @@ pub struct TpuImageDit {
     pdd_b: Vec<TpuBuffer>,
     step_row_pairs_hbm: Vec<TpuBuffer>,
     step_row_timesteps_hbm: Vec<TpuBuffer>,
+    rotary_hbm: TpuBuffer,
     live_topology: TpuTopology,
     live_plan: TpuPlacementPlan,
     stack: DitBlockStack,
+    refiner: TpuTextRefiner,
+    unaligned_scratch_tensors: Vec<String>,
     load_open_ms: f64,
     load_adaln_ms: f64,
     load_compile_ms: f64,
     load_blocks_ms: f64,
+    load_refiner_ms: f64,
 }
 
 impl TpuImageDit {
@@ -736,9 +737,10 @@ impl TpuImageDit {
 
         // Schedule-keyed AdaLN tables for all 50 blocks + norm_out.
         let t_adaln = Instant::now();
+        let mut unaligned = Vec::new();
         let mut adaln_cache = TpuAdalnCache::default();
         adaln_cache.ensure_all_for_plan(&adaln_plan, |p| {
-            compute_all_adaln_tables(dev, &spec, &ckpt, p)
+            compute_all_adaln_tables(dev, &spec, &ckpt, p, &mut unaligned)
         })?;
         let sem = HostSemantics::ImmutableOnlyDuringCall;
         let norm_out_adaln_hbm = dev.upload_bf16(
@@ -820,6 +822,10 @@ impl TpuImageDit {
             step_row_pairs_hbm.push(dev.upload_i32(&pairs_i32, &[total_rows as i64], sem)?);
             step_row_timesteps_hbm.push(dev.upload_i32(&ts_i32, &[total_rows as i64], sem)?);
         }
+        let rotary_dim = 6 * spec.rope_freq_dim;
+        let rotary_data = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
+        let rotary_hbm =
+            dev.upload_bf16(&rotary_data, &[total_rows as i64, rotary_dim as i64], sem)?;
 
         // Derive live placement plan from sensed HBM, compiled block memory, and host RAM.
         let mut live_topology = TpuTopology::detect(dev, None)?;
@@ -850,10 +856,21 @@ impl TpuImageDit {
             &spec,
             &ckpt,
             live_plan.clone(),
-            adaln_cache.layers(),
-            adaln_plan.pairs.len(),
+            (adaln_cache.layers(), adaln_plan.pairs.len()),
+            &mut unaligned,
         )?;
         let load_blocks_ms = t_blocks.elapsed().as_secs_f64() * 1e3;
+
+        let t_refiner = Instant::now();
+        let refiner_bytes = ((spec.hidden * spec.text_dim + 2 * spec.hidden) * 2) as u64
+            + (spec.refiner_layers as u64) * active_block_bytes;
+        let refiner_pinned = dev.pinned_host_memory().filter(|_| {
+            live_plan.host_staged_bytes.saturating_add(refiner_bytes) <= live_plan.usable_host_bytes
+        });
+        let refiner =
+            TpuTextRefiner::load(dev, &spec, &ckpt, text_rows, refiner_pinned, &mut unaligned)?;
+        let load_refiner_ms = t_refiner.elapsed().as_secs_f64() * 1e3;
+        log_unaligned_scratch_once(&unaligned);
 
         Ok(Self {
             spec,
@@ -877,13 +894,17 @@ impl TpuImageDit {
             pdd_b,
             step_row_pairs_hbm,
             step_row_timesteps_hbm,
+            rotary_hbm,
             live_topology,
             live_plan,
             stack,
+            refiner,
+            unaligned_scratch_tensors: unaligned,
             load_open_ms,
             load_adaln_ms,
             load_compile_ms,
             load_blocks_ms,
+            load_refiner_ms,
         })
     }
 
@@ -919,25 +940,32 @@ impl TpuImageDit {
 
         let sem = HostSemantics::ImmutableOnlyDuringCall;
         let t_refiner = Instant::now();
-        let refined_text_hbm =
-            run_text_refiner_hbm(dev, &self.spec, &self.ckpt, text, self.text_rows)?;
-
-        let positions: Vec<[f64; 3]> = if opts.transpose_rope_hw {
-            self.layout
+        let refined_text_hbm = self.refiner.run(
+            dev,
+            &self.ckpt,
+            text,
+            opts.skip_refiner_blocks,
+            self.live_plan.prefetch_depth >= 2,
+        )?;
+        let transposed_rotary = if opts.transpose_rope_hw {
+            let positions: Vec<[f64; 3]> = self
+                .layout
                 .position_ids
                 .iter()
                 .map(|&[t, h, w]| [t, w, h])
-                .collect()
+                .collect();
+            let rotary_dim = 6 * self.spec.rope_freq_dim;
+            let rotary_data =
+                rotary_rows(self.spec.rope_freq_dim, self.spec.rope_theta, &positions);
+            Some(dev.upload_bf16(
+                &rotary_data,
+                &[self.total_rows as i64, rotary_dim as i64],
+                sem,
+            )?)
         } else {
-            self.layout.position_ids.clone()
+            None
         };
-        let rotary_dim = 6 * self.spec.rope_freq_dim;
-        let rotary_data = rotary_rows(self.spec.rope_freq_dim, self.spec.rope_theta, &positions);
-        let rotary_hbm = dev.upload_bf16(
-            &rotary_data,
-            &[self.total_rows as i64, rotary_dim as i64],
-            sem,
-        )?;
+        let rotary_hbm = transposed_rotary.as_ref().unwrap_or(&self.rotary_hbm);
         let refiner_ms = t_refiner.elapsed().as_secs_f64() * 1e3;
 
         let mut cur_latents = rows.to_vec();
@@ -989,7 +1017,7 @@ impl TpuImageDit {
                 x,
                 (
                     &self.step_row_pairs_hbm[ts_slot],
-                    &rotary_hbm,
+                    rotary_hbm,
                     self.total_rows,
                 ),
             )?;
@@ -1036,7 +1064,7 @@ impl TpuImageDit {
             head_ms += t_out.elapsed().as_secs_f64() * 1e3;
         }
 
-        drop((rotary_hbm, refined_text_hbm));
+        drop((transposed_rotary, refined_text_hbm));
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
         Ok((
             cur_latents,
@@ -1054,6 +1082,9 @@ impl TpuImageDit {
                 load_adaln_ms: self.load_adaln_ms,
                 load_compile_ms: self.load_compile_ms,
                 load_blocks_ms: self.load_blocks_ms,
+                load_refiner_ms: self.load_refiner_ms,
+                refiner_pinned_host: self.refiner.is_pinned_host(),
+                unaligned_scratch_tensors: self.unaligned_scratch_tensors.clone(),
                 refiner_ms,
                 blocks_ms,
                 head_ms,
@@ -1578,12 +1609,14 @@ pub fn image_latents_with_device(
     )?;
     if diagnostics_enabled() {
         eprintln!(
-            "tpu image stage=dit rows={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
+            "tpu image stage=dit rows={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
             dit_rep.total_rows,
             dit_rep.load_open_ms,
             dit_rep.load_adaln_ms,
             dit_rep.load_compile_ms,
             dit_rep.load_blocks_ms,
+            dit_rep.load_refiner_ms,
+            dit_rep.refiner_pinned_host,
             dit_rep.refiner_ms,
             dit_rep.blocks_ms,
             dit_rep.head_ms,
@@ -1741,84 +1774,321 @@ fn stage_qwen_layer_from_mmap(
     Ok((bufs, read_ms, h2d_ms))
 }
 
-fn run_text_refiner_hbm(
-    dev: &TpuDevice,
-    spec: &ImageSpec,
-    ckpt: &MappedCheckpoint,
-    text: &[bf16],
-    text_rows: usize,
-) -> Result<TpuBuffer> {
-    let sem = HostSemantics::ImmutableOnlyDuringCall;
-    let ctx_exec = dev.compile_mlir(&emit_h3_dit_context_embedder(
-        text_rows,
-        spec.text_dim,
-        spec.hidden,
-    )?)?;
-    let x_in = dev.upload_bf16(text, &[text_rows as i64, spec.text_dim as i64], sem)?;
-    let cw = dev.upload_bf16(
-        &read_bf16_ckpt(
-            ckpt,
-            "context_embedder.weight",
-            &[spec.hidden, spec.text_dim],
-        )?,
-        &[spec.hidden as i64, spec.text_dim as i64],
-        sem,
-    )?;
-    let cb = dev.upload_bf16(
-        &read_bf16_ckpt(ckpt, "context_embedder.bias", &[spec.hidden])?,
-        &[spec.hidden as i64],
-        sem,
-    )?;
-    let out_bytes = text_rows * spec.hidden * 2;
-    let mut outs = ctx_exec.execute(&[&x_in, &cw, &cb], &[out_bytes])?;
-    drop((x_in, cw, cb, ctx_exec));
-    let mut x = outs
-        .pop()
-        .context("context_embedder returned zero outputs")?;
-
-    let ref_chunk = if text_rows <= 512 { 8 } else { 2 };
-    let ref_exec = dev.compile_mlir(&emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
-        rows: text_rows,
-        hidden: spec.hidden,
-        heads: spec.heads,
-        head_dim: spec.head_dim,
-        ffn: spec.ffn,
-        head_chunk: ref_chunk,
-        norm_eps: spec.norm_eps,
-        qk_norm_eps: spec.qk_norm_eps,
-    })?)?;
-    for layer in 0..spec.refiner_layers {
-        let w = load_refiner_block_weights(ckpt, spec, layer)?;
-        let bufs = upload_block_weights(dev, spec, &w, None)?;
-        drop(w);
-        let mut args: Vec<&TpuBuffer> = Vec::with_capacity(11);
-        args.push(&x);
-        for wb in &bufs {
-            args.push(wb);
-        }
-        let mut r_outs = ref_exec.execute(&args, &[out_bytes])?;
-        drop(bufs);
-        x = r_outs
-            .pop()
-            .context("refiner block returned zero outputs")?;
+fn refiner_head_chunk(text_rows: usize, heads: usize) -> usize {
+    if text_rows <= REFINER_DIRECT_ATTN_MAX_ROWS {
+        heads
+    } else if text_rows <= 512 {
+        8
+    } else {
+        2
     }
-    drop(ref_exec);
+}
 
-    let norm_exec = dev.compile_mlir(&emit_bf16_rms_norm(
-        text_rows,
-        spec.hidden,
-        spec.final_norm_eps,
-    )?)?;
-    let fn_w = dev.upload_bf16(
-        &read_bf16_ckpt(ckpt, "token_refiner.final_norm.weight", &[spec.hidden])?,
-        &[spec.hidden as i64],
-        sem,
-    )?;
-    let mut n_outs = norm_exec.execute(&[&x, &fn_w], &[out_bytes])?;
-    drop((x, fn_w, norm_exec));
-    n_outs
-        .pop()
-        .context("token_refiner.final_norm returned zero outputs")
+enum PlacedRefinerWeights {
+    PinnedHost {
+        ctx_w: TpuBuffer,
+        ctx_b: TpuBuffer,
+        blocks: Vec<[TpuBuffer; 10]>,
+        final_norm_w: TpuBuffer,
+    },
+    DiskStreamed,
+}
+
+/// Reusable text refiner compiled once at `TpuImageDit::load` and staged in `pinned_host` when host budget allows.
+struct TpuTextRefiner {
+    spec: ImageSpec,
+    text_rows: usize,
+    ctx_exec: TpuExecutable,
+    ref_exec: TpuExecutable,
+    norm_exec: TpuExecutable,
+    weights: PlacedRefinerWeights,
+    logged_runtime_unaligned: Cell<bool>,
+}
+
+impl TpuTextRefiner {
+    fn load(
+        dev: &TpuDevice,
+        spec: &ImageSpec,
+        ckpt: &MappedCheckpoint,
+        text_rows: usize,
+        pinned_target: Option<&MemoryKindInfo>,
+        unaligned: &mut Vec<String>,
+    ) -> Result<Self> {
+        let ctx_exec = dev.compile_mlir(&emit_h3_dit_context_embedder(
+            text_rows,
+            spec.text_dim,
+            spec.hidden,
+        )?)?;
+        let ref_exec = dev.compile_mlir(&emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
+            rows: text_rows,
+            hidden: spec.hidden,
+            heads: spec.heads,
+            head_dim: spec.head_dim,
+            ffn: spec.ffn,
+            head_chunk: refiner_head_chunk(text_rows, spec.heads),
+            norm_eps: spec.norm_eps,
+            qk_norm_eps: spec.qk_norm_eps,
+        })?)?;
+        let norm_exec = dev.compile_mlir(&emit_bf16_rms_norm(
+            text_rows,
+            spec.hidden,
+            spec.final_norm_eps,
+        )?)?;
+
+        let weights = if let Some(pinned) = pinned_target {
+            if let Ok(view) = ckpt.tensor("context_embedder.weight") {
+                prefetch_mmap_slice(view.data());
+            }
+            for layer in 0..spec.refiner_layers {
+                prefetch_dit_block_mmap(
+                    ckpt,
+                    spec,
+                    &format!("token_refiner.refiner_blocks.{layer}"),
+                );
+            }
+            let ctx_w = stage_bf16_tensor_from_mmap(
+                dev,
+                ckpt,
+                "context_embedder.weight",
+                &[spec.hidden, spec.text_dim],
+                Some(pinned),
+                unaligned,
+            )?;
+            let ctx_b = stage_bf16_tensor_from_mmap(
+                dev,
+                ckpt,
+                "context_embedder.bias",
+                &[spec.hidden],
+                Some(pinned),
+                unaligned,
+            )?;
+            let mut blocks = Vec::with_capacity(spec.refiner_layers);
+            for layer in 0..spec.refiner_layers {
+                blocks.push(stage_dit_block_from_mmap(
+                    dev,
+                    ckpt,
+                    spec,
+                    &format!("token_refiner.refiner_blocks.{layer}"),
+                    Some(pinned),
+                    unaligned,
+                )?);
+            }
+            let final_norm_w = stage_bf16_tensor_from_mmap(
+                dev,
+                ckpt,
+                "token_refiner.final_norm.weight",
+                &[spec.hidden],
+                Some(pinned),
+                unaligned,
+            )?;
+            ctx_w
+                .await_ready()
+                .context("await pinned context_embedder.weight")?;
+            ctx_b
+                .await_ready()
+                .context("await pinned context_embedder.bias")?;
+            for (layer, block) in blocks.iter().enumerate() {
+                for buf in block {
+                    buf.await_ready()
+                        .with_context(|| format!("await pinned refiner block {layer}"))?;
+                }
+            }
+            final_norm_w
+                .await_ready()
+                .context("await pinned token_refiner.final_norm.weight")?;
+            PlacedRefinerWeights::PinnedHost {
+                ctx_w,
+                ctx_b,
+                blocks,
+                final_norm_w,
+            }
+        } else {
+            PlacedRefinerWeights::DiskStreamed
+        };
+
+        Ok(Self {
+            spec: spec.clone(),
+            text_rows,
+            ctx_exec,
+            ref_exec,
+            norm_exec,
+            weights,
+            logged_runtime_unaligned: Cell::new(false),
+        })
+    }
+
+    fn is_pinned_host(&self) -> bool {
+        matches!(self.weights, PlacedRefinerWeights::PinnedHost { .. })
+    }
+
+    fn stage_block_to_hbm_async(
+        &self,
+        dev: &TpuDevice,
+        ckpt: &MappedCheckpoint,
+        layer: usize,
+        unaligned: &mut Vec<String>,
+    ) -> Result<[TpuBuffer; 10]> {
+        match &self.weights {
+            PlacedRefinerWeights::PinnedHost { blocks, .. } => {
+                let mut out = Vec::with_capacity(10);
+                for buf in &blocks[layer] {
+                    out.push(dev.copy_buffer_to_default_hbm_async(buf)?);
+                }
+                out.try_into()
+                    .map_err(|_| anyhow::anyhow!("refiner block buffer count != 10"))
+            }
+            PlacedRefinerWeights::DiskStreamed => {
+                if layer + 1 < self.spec.refiner_layers {
+                    prefetch_dit_block_mmap(
+                        ckpt,
+                        &self.spec,
+                        &format!("token_refiner.refiner_blocks.{}", layer + 1),
+                    );
+                }
+                stage_dit_block_from_mmap(
+                    dev,
+                    ckpt,
+                    &self.spec,
+                    &format!("token_refiner.refiner_blocks.{layer}"),
+                    None,
+                    unaligned,
+                )
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        dev: &TpuDevice,
+        ckpt: &MappedCheckpoint,
+        text: &[bf16],
+        skip_refiner_blocks: bool,
+        double_buffer: bool,
+    ) -> Result<TpuBuffer> {
+        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let x_in = dev.upload_bf16(
+            text,
+            &[self.text_rows as i64, self.spec.text_dim as i64],
+            sem,
+        )?;
+        let mut runtime_unaligned = Vec::new();
+        let (cw, cb) = match &self.weights {
+            PlacedRefinerWeights::PinnedHost { ctx_w, ctx_b, .. } => (
+                dev.copy_buffer_to_default_hbm_async(ctx_w)?,
+                dev.copy_buffer_to_default_hbm_async(ctx_b)?,
+            ),
+            PlacedRefinerWeights::DiskStreamed => (
+                stage_bf16_tensor_from_mmap(
+                    dev,
+                    ckpt,
+                    "context_embedder.weight",
+                    &[self.spec.hidden, self.spec.text_dim],
+                    None,
+                    &mut runtime_unaligned,
+                )?,
+                stage_bf16_tensor_from_mmap(
+                    dev,
+                    ckpt,
+                    "context_embedder.bias",
+                    &[self.spec.hidden],
+                    None,
+                    &mut runtime_unaligned,
+                )?,
+            ),
+        };
+        cw.await_ready().context("await context_embedder.weight")?;
+        cb.await_ready().context("await context_embedder.bias")?;
+        let out_bytes = self.text_rows * self.spec.hidden * 2;
+        let mut outs = self.ctx_exec.execute(&[&x_in, &cw, &cb], &[out_bytes])?;
+        drop((x_in, cw, cb));
+        let mut x = outs
+            .pop()
+            .context("context_embedder returned zero outputs")?;
+
+        if !skip_refiner_blocks && self.spec.refiner_layers > 0 {
+            if double_buffer {
+                let mut cur =
+                    self.stage_block_to_hbm_async(dev, ckpt, 0, &mut runtime_unaligned)?;
+                for layer in 0..self.spec.refiner_layers {
+                    for wb in &cur {
+                        wb.await_ready()
+                            .with_context(|| format!("await refiner block {layer}"))?;
+                    }
+                    let mut args: Vec<&TpuBuffer> = Vec::with_capacity(11);
+                    args.push(&x);
+                    for wb in &cur {
+                        args.push(wb);
+                    }
+                    let (mut r_outs, ev) = self.ref_exec.execute_async(&args, &[out_bytes])?;
+                    let next = if layer + 1 < self.spec.refiner_layers {
+                        Some(self.stage_block_to_hbm_async(
+                            dev,
+                            ckpt,
+                            layer + 1,
+                            &mut runtime_unaligned,
+                        )?)
+                    } else {
+                        None
+                    };
+                    ev.wait()
+                        .with_context(|| format!("refiner block {layer} execute"))?;
+                    x = r_outs
+                        .pop()
+                        .context("refiner block returned zero outputs")?;
+                    drop(cur);
+                    if let Some(n) = next {
+                        cur = n;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                for layer in 0..self.spec.refiner_layers {
+                    let cur =
+                        self.stage_block_to_hbm_async(dev, ckpt, layer, &mut runtime_unaligned)?;
+                    for wb in &cur {
+                        wb.await_ready()
+                            .with_context(|| format!("await refiner block {layer}"))?;
+                    }
+                    let mut args: Vec<&TpuBuffer> = Vec::with_capacity(11);
+                    args.push(&x);
+                    for wb in &cur {
+                        args.push(wb);
+                    }
+                    let mut r_outs = self.ref_exec.execute(&args, &[out_bytes])?;
+                    drop(cur);
+                    x = r_outs
+                        .pop()
+                        .context("refiner block returned zero outputs")?;
+                }
+            }
+        }
+
+        let fn_w = match &self.weights {
+            PlacedRefinerWeights::PinnedHost { final_norm_w, .. } => {
+                dev.copy_buffer_to_default_hbm_async(final_norm_w)?
+            }
+            PlacedRefinerWeights::DiskStreamed => stage_bf16_tensor_from_mmap(
+                dev,
+                ckpt,
+                "token_refiner.final_norm.weight",
+                &[self.spec.hidden],
+                None,
+                &mut runtime_unaligned,
+            )?,
+        };
+        fn_w.await_ready()
+            .context("await token_refiner.final_norm.weight")?;
+        let mut n_outs = self.norm_exec.execute(&[&x, &fn_w], &[out_bytes])?;
+        drop((x, fn_w));
+        if !self.logged_runtime_unaligned.get() && !runtime_unaligned.is_empty() {
+            log_unaligned_scratch_once(&runtime_unaligned);
+            self.logged_runtime_unaligned.set(true);
+        }
+        n_outs
+            .pop()
+            .context("token_refiner.final_norm returned zero outputs")
+    }
 }
 
 fn active_dit_block_bytes(spec: &ImageSpec) -> u64 {
