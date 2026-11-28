@@ -7581,6 +7581,37 @@ fn preload_stored_resident_linears(
     Ok(preloaded)
 }
 
+/// Exact-span packed prefix view for `rows` output rows, verified disjoint from the `k_raw`/`v_raw`
+/// qualification copies and `input`.
+#[cfg(feature = "cuda")]
+fn check_qualify_views(
+    rows: usize,
+    input: &Tensor<bf16, 2>,
+    output: Tensor<bf16, 2>,
+    copies: &[Tensor<bf16, 2>; 2],
+) -> Result<Tensor<bf16, 2>> {
+    let mut out_view = output.prefix_rows(u32::try_from(rows)?)?;
+    ensure!(
+        out_view.stride == [u64::from(out_view.shape[1]), 1],
+        "dense Lt qualification requires packed output"
+    );
+    let span = u64::from(out_view.shape[0])
+        .checked_mul(u64::from(out_view.shape[1]))
+        .and_then(|n| n.checked_mul(std::mem::size_of::<bf16>() as u64))
+        .context("dense setup output span overflow")?;
+    ensure!(
+        span <= out_view.span_bytes,
+        "dense setup output span exceeds backing view"
+    );
+    out_view.span_bytes = span;
+    out_view.validate()?;
+    crate::backend::cuda::contracts::no_overlap(&out_view, &copies[0], "dense_lt output", "k_raw")?;
+    crate::backend::cuda::contracts::no_overlap(&out_view, &copies[1], "dense_lt output", "v_raw")?;
+    crate::backend::cuda::contracts::no_overlap(input, &copies[0], "dense_lt input", "k_raw")?;
+    crate::backend::cuda::contracts::no_overlap(input, &copies[1], "dense_lt input", "v_raw")?;
+    Ok(out_view)
+}
+
 impl Dit {
     #[cfg(feature = "cuda")]
     fn qualify_projections(&self, blas: &Blas, table: &AdalnTable) -> Result<()> {
@@ -7614,35 +7645,11 @@ impl Dit {
                 return Ok(());
             }
             let input = rows_view(activation.0, stream, activation.1, rows, k, k)?;
-            let out_view = output.prefix_rows(u32::try_from(rows)?)?;
             let copies = [
                 work.attn_rows_view(stream, work.k_raw_offset(), rows, width)?,
                 rows_view(&work.v_raw, stream, 0, rows, width, width)?,
             ];
-            crate::backend::cuda::contracts::no_overlap(
-                &out_view,
-                &copies[0],
-                "dense_lt output",
-                "k_raw",
-            )?;
-            crate::backend::cuda::contracts::no_overlap(
-                &out_view,
-                &copies[1],
-                "dense_lt output",
-                "v_raw",
-            )?;
-            crate::backend::cuda::contracts::no_overlap(
-                &input,
-                &copies[0],
-                "dense_lt input",
-                "k_raw",
-            )?;
-            crate::backend::cuda::contracts::no_overlap(
-                &input,
-                &copies[1],
-                "dense_lt input",
-                "v_raw",
-            )?;
+            let out_view = check_qualify_views(rows, &input, output, &copies)?;
             blas.bind_dense_projection(
                 [weight, input, out_view],
                 copies,
@@ -10836,6 +10843,132 @@ mod tests {
             .is_err(),
             "planted overlap inside attention_kv was not rejected by contracts::no_overlap"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn ffn_tail_qualification_uses_exact_output_span_before_k_raw() -> Result<()> {
+        let spec = H3Spec::parse(&serde_json::from_str(include_str!(
+            "../../../tests/data/minimax-h3-transformer-config.json"
+        ))?)?;
+        let rows = 4_103usize;
+        let chunk = 1_026usize;
+        let tail = rows % chunk;
+        assert_eq!(tail, 1_025);
+        let width = spec.heads * spec.head_dim;
+        let ff_out = 2 * spec.ffn;
+        let row_elems = rows * width;
+        let attn_stride = row_elems.next_multiple_of(128);
+        let attn_elems = 4 * attn_stride;
+        assert_eq!(
+            FfnPlan::storage_for(chunk, ffn_chunk(rows), attn_elems, spec.ffn)?,
+            (FfnStorage::FullAlias, 0)
+        );
+        let available = attn_stride.min(row_elems);
+        assert!(chunk * ff_out > available);
+        assert!(tail * ff_out <= available);
+
+        let attn_base = 0x1_0000_0000u64;
+        let v_raw_base = 0x2_0000_0000u64;
+        let normed_base = 0x3_0000_0000u64;
+        let hidden = unsafe {
+            Tensor::<bf16, 2>::new(
+                attn_base,
+                [chunk as u32, ff_out as u32],
+                [ff_out as u64, 1],
+                (chunk * ff_out * 2) as u64,
+            )?
+        };
+        let gated_elems = chunk * spec.ffn;
+        let gated_offset = (attn_elems - gated_elems) & !127usize;
+        let gated = unsafe {
+            Tensor::<bf16, 2>::new(
+                attn_base + (gated_offset * 2) as u64,
+                [chunk as u32, spec.ffn as u32],
+                [spec.ffn as u64, 1],
+                (gated_elems * 2) as u64,
+            )?
+        };
+        crate::backend::cuda::contracts::no_overlap(&hidden, &gated, "FFN hidden", "FFN gated")?;
+
+        let k_raw = unsafe {
+            Tensor::<bf16, 2>::new(
+                attn_base + (attn_stride * 2) as u64,
+                [tail as u32, ff_out as u32],
+                [ff_out as u64, 1],
+                (tail * ff_out * 2) as u64,
+            )?
+        };
+        let v_raw = unsafe {
+            Tensor::<bf16, 2>::new(
+                v_raw_base,
+                [tail as u32, ff_out as u32],
+                [ff_out as u64, 1],
+                (tail * ff_out * 2) as u64,
+            )?
+        };
+        let input = unsafe {
+            Tensor::<bf16, 2>::new(
+                normed_base,
+                [tail as u32, spec.hidden as u32],
+                [spec.hidden as u64, 1],
+                (tail * spec.hidden * 2) as u64,
+            )?
+        };
+
+        let retained = hidden.prefix_rows(tail as u32)?;
+        assert_eq!(retained.span_bytes, (chunk * ff_out * 2) as u64);
+        let retained_err = crate::backend::cuda::contracts::no_overlap(
+            &retained,
+            &k_raw,
+            "dense_lt output",
+            "k_raw",
+        )
+        .err()
+        .context("retained span must cross k_raw on 4103/1026/1025")?;
+        assert!(
+            retained_err
+                .to_string()
+                .contains("tensors overlap: dense_lt output vs k_raw"),
+            "unexpected error: {retained_err}"
+        );
+
+        let copies = [k_raw, v_raw];
+        let out_view = check_qualify_views(tail, &input, hidden, &copies)?;
+        assert_eq!(out_view.ptr, attn_base);
+        assert_eq!(out_view.shape, [tail as u32, ff_out as u32]);
+        assert_eq!(out_view.stride, [ff_out as u64, 1]);
+        assert_eq!(out_view.span_bytes, (tail * ff_out * 2) as u64);
+        assert!(out_view.ptr + out_view.span_bytes <= k_raw.ptr);
+
+        let chunk_input = unsafe {
+            Tensor::<bf16, 2>::new(
+                normed_base,
+                [chunk as u32, spec.hidden as u32],
+                [spec.hidden as u64, 1],
+                (chunk * spec.hidden * 2) as u64,
+            )?
+        };
+        let chunk_err = check_qualify_views(chunk, &chunk_input, hidden, &copies)
+            .err()
+            .context("main chunk crossing k_raw must be rejected")?;
+        assert!(
+            chunk_err
+                .to_string()
+                .contains("tensors overlap: dense_lt output vs k_raw"),
+            "unexpected chunk overlap error: {chunk_err}"
+        );
+
+        let strided = unsafe {
+            Tensor::<bf16, 2>::new(
+                attn_base,
+                [chunk as u32, ff_out as u32],
+                [(ff_out + 16) as u64, 1],
+                (chunk * (ff_out + 16) * 2) as u64,
+            )?
+        };
+        assert!(check_qualify_views(tail, &input, strided, &copies).is_err());
         Ok(())
     }
 
