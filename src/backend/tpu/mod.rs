@@ -199,6 +199,59 @@ impl TpuDevice {
         })
     }
 
+    /// Starts an asynchronous BF16 upload from raw little-endian bytes (`2 * product(dims)` bytes).
+    ///
+    /// # Safety
+    ///
+    /// For `HostSemantics::ImmutableUntilTransferCompletes`, `bytes` must remain live
+    /// and unmodified until the returned [`TpuEvent`] completes or drops.
+    pub unsafe fn upload_bf16_bytes_async(
+        &self,
+        bytes: &[u8],
+        dims: &[i64],
+        semantics: HostSemantics,
+        target_memory: Option<&MemoryKindInfo>,
+    ) -> Result<(TpuBuffer, TpuEvent)> {
+        let elems = checked_elements(dims)?;
+        let expected_bytes = elems
+            .checked_mul(BufferType::Bf16.byte_width())
+            .context("upload_bf16_bytes_async byte len overflow")?;
+        ensure!(
+            bytes.len() == expected_bytes,
+            "upload_bf16_bytes_async byte len {} != expected {expected_bytes}",
+            bytes.len()
+        );
+        let (device, memory) = match target_memory {
+            Some(info) => (ptr::null_mut(), info.handle),
+            None => (self.device, ptr::null_mut()),
+        };
+        let (handle, done_event) = unsafe {
+            self.inner.api.buffer_from_host_buffer_async(
+                self.inner.client,
+                HostBufferSpec {
+                    data: bytes.as_ptr().cast::<c_void>(),
+                    buffer_type: BufferType::Bf16,
+                    dims,
+                    semantics,
+                    device,
+                    memory,
+                },
+            )?
+        };
+        Ok((
+            TpuBuffer {
+                inner: Rc::clone(&self.inner),
+                handle,
+                byte_len: expected_bytes,
+            },
+            TpuEvent {
+                inner: Rc::clone(&self.inner),
+                handle: done_event,
+                context: "BufferFromHostBuffer.done_with_host_buffer",
+            },
+        ))
+    }
+
     pub fn upload_i32(
         &self,
         data: &[i32],
@@ -455,15 +508,14 @@ impl Drop for TpuBuffer {
 pub struct TpuEvent {
     inner: Rc<ClientInner>,
     handle: *mut c_void,
+    context: &'static str,
 }
 
 impl TpuEvent {
     pub fn wait(mut self) -> Result<()> {
         let h = self.handle;
         self.handle = ptr::null_mut();
-        self.inner
-            .api
-            .await_and_destroy_event(h, "PJRT_LoadedExecutable_Execute")
+        self.inner.api.await_and_destroy_event(h, self.context)
     }
 }
 
@@ -472,7 +524,7 @@ impl Drop for TpuEvent {
         if !self.handle.is_null() {
             let h = self.handle;
             self.handle = ptr::null_mut();
-            let _ = self.inner.api.await_and_destroy_event(h, "TpuEvent::drop");
+            let _ = self.inner.api.await_and_destroy_event(h, self.context);
         }
     }
 }
@@ -528,6 +580,7 @@ impl TpuExecutable {
             TpuEvent {
                 inner: Rc::clone(&self.inner),
                 handle: event_handle,
+                context: "PJRT_LoadedExecutable_Execute",
             },
         ))
     }

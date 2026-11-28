@@ -11,9 +11,9 @@ use flyingfish::{
         },
         hlo::{emit_bf16_attention, emit_bf16_matmul},
         minimax_h3::{
-            ConditionerReport, DitSampleOptions, DitSampleReport, TpuImageDit, TpuImageVae,
-            VaeDecodeOptions, VaeDecodeReport, image_sample_with_device,
-            run_conditioner_with_device, run_pdd_proj_out_with_device,
+            ConditionerOptions, ConditionerReport, DitSampleOptions, DitSampleReport,
+            TpuConditioner, TpuImageDit, TpuImageVae, VaeDecodeOptions, VaeDecodeReport,
+            image_sample_with_device, run_conditioner_with_device, run_pdd_proj_out_with_device,
         },
         pjrt::{CompiledMemoryStats, HostSemantics},
         plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
@@ -1048,6 +1048,25 @@ struct DiskForcedReport {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct ResidentConditionerReport {
+    load_open_ms: f64,
+    load_read_ms: f64,
+    load_h2d_ms: f64,
+    load_unaligned_scratch_tensors: Vec<String>,
+    pinned_h2d_layer0_bytes: Option<usize>,
+    pinned_h2d_layer0_ms: Option<f64>,
+    pinned_h2d_layer0_gb_s: Option<f64>,
+    call1: ConditionerReport,
+    call2: ConditionerReport,
+    bit_diffs_call1: usize,
+    bit_diffs_call2: usize,
+    hbm_before_bytes: i64,
+    hbm_after_drop_bytes: i64,
+    causal_mask_control: ControlReport,
+    passed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct Step3Summary {
     device: flyingfish::backend::tpu::DeviceAttributes,
     prompt: String,
@@ -1057,6 +1076,7 @@ struct Step3Summary {
     init_noise_bit_diffs: usize,
     conditioner: ConditionerReport,
     conditioner_metrics: BlockMetrics,
+    conditioner_resident: ResidentConditionerReport,
     pdd_probe: PddProbeReport,
     dit_report: DitSampleReport,
     dit_step0_metrics: BlockMetrics,
@@ -1499,7 +1519,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     let dev = TpuDevice::open(&lib_path, 0)?;
 
-    // Stage 1: Qwen3-VL text conditioner (50 layers, selective 11 shards).
+    // Stage 1a: One-shot Qwen3-VL text conditioner (50 layers, selective 11 shards, direct mmap -> HBM).
     let (cond_tpu, cond_report) = run_conditioner_with_device(&dev, &model, &fix.token_ids)?;
     let cond_metrics = compute_metrics(&cond_tpu, &fix.cond_ref_bf16)?;
     let cond_hbm_ok =
@@ -1509,14 +1529,112 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         && cond_metrics.rel_max_abs <= STEP3_COND_REL_MAX_ABS_TOL
         && cond_hbm_ok;
     println!(
-        "TPU_STEP3_STAGE1_COND layers={} rel_l2={:.6e} rel_max_abs={:.6e} hbm_before={} hbm_after={} elapsed_ms={:.1} pass={cond_pass}",
+        "TPU_STEP3_STAGE1_COND layers={} rel_l2={:.6e} rel_max_abs={:.6e} open_ms={:.1} compile_ms={:.1} read_ms={:.1} h2d_ms={:.1} exec_ms={:.1} unaligned={} hbm_before={} hbm_after={} elapsed_ms={:.1} pass={cond_pass}",
         cond_report.layers_run,
         cond_metrics.rel_l2,
         cond_metrics.rel_max_abs,
+        cond_report.open_ms,
+        cond_report.compile_ms,
+        cond_report.read_ms,
+        cond_report.h2d_ms,
+        cond_report.exec_ms,
+        cond_report.unaligned_scratch_tensors.len(),
         cond_report.hbm_before_bytes,
         cond_report.hbm_after_drop_bytes,
         cond_report.elapsed_ms
     );
+
+    // Stage 1b: Resident TpuConditioner (pinned_host + cached compile + direct rows<=128 causal-mask control).
+    let cond_res_hbm_before = dev.memory_stats()?.bytes_in_use;
+    let mut cond_res = TpuConditioner::load(&dev, &model, None)?;
+    let pinned_h2d_layer0 = cond_res.measure_layer0_pinned_h2d(&dev)?;
+    if let Some((bytes, ms, gb_s)) = pinned_h2d_layer0 {
+        println!("TPU_STEP4A_PINNED_H2D layer=0 bytes={bytes} elapsed_ms={ms:.2} gb_s={gb_s:.2}");
+    }
+    let (cond_res_out1, cond_res_call1) =
+        cond_res.encode(&dev, &fix.token_ids, &ConditionerOptions::default())?;
+    let bit_diffs_call1 = cond_res_out1
+        .iter()
+        .zip(&cond_tpu)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let (cond_res_out2, cond_res_call2) =
+        cond_res.encode(&dev, &fix.token_ids, &ConditionerOptions::default())?;
+    let bit_diffs_call2 = cond_res_out2
+        .iter()
+        .zip(&cond_tpu)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let (cond_nocausal_out, _) = cond_res.encode(
+        &dev,
+        &fix.token_ids,
+        &ConditionerOptions {
+            disable_causal_mask: true,
+        },
+    )?;
+    let m_cond_ctrl = compute_metrics(&cond_nocausal_out, &fix.cond_ref_bf16)?;
+    let min_cond_ctrl = STEP3_CONTROL_MIN_MULT * STEP3_COND_REL_L2_TOL;
+    let cond_causal_control = ControlReport {
+        name: "cond_direct_attn_no_causal_mask".into(),
+        rel_l2: m_cond_ctrl.rel_l2,
+        rel_max_abs: m_cond_ctrl.rel_max_abs,
+        min_expected_rel_l2: min_cond_ctrl,
+        failed_as_required: m_cond_ctrl.rel_l2 > min_cond_ctrl,
+    };
+    println!(
+        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
+        cond_causal_control.name,
+        cond_causal_control.rel_l2,
+        cond_causal_control.min_expected_rel_l2,
+        cond_causal_control.rel_l2 / STEP3_COND_REL_L2_TOL,
+        cond_causal_control.failed_as_required
+    );
+    let (res_load_open_ms, res_load_read_ms, res_load_h2d_ms) = cond_res.load_timings_ms();
+    let res_load_unaligned = cond_res.unaligned_scratch_tensors().to_vec();
+    let res_hbm_layers = cond_res.plan().count(BlockPlacement::HbmResident);
+    drop(cond_res);
+    let cond_res_hbm_after = dev.memory_stats()?.bytes_in_use;
+    let cond_res_hbm_ok = cond_res_hbm_after <= cond_res_hbm_before + HBM_RELEASE_SLACK_BYTES;
+    let cond_resident_pass = res_hbm_layers == 0
+        && bit_diffs_call1 == 0
+        && bit_diffs_call2 == 0
+        && cond_res_call2.compile_ms == 0.0
+        && cond_res_hbm_ok
+        && cond_causal_control.failed_as_required;
+    println!(
+        "TPU_STEP4A_STAGE1_RESIDENT pinned={} disk={} load_open_ms={:.1} load_read_ms={:.1} load_h2d_ms={:.1} call1_ms={:.1} (compile={:.1} h2d={:.1} exec={:.1}) call2_ms={:.1} (compile={:.1} h2d={:.1} exec={:.1}) bit_diffs=({bit_diffs_call1},{bit_diffs_call2}) unaligned={} hbm_ok={cond_res_hbm_ok} pass={cond_resident_pass}",
+        cond_res_call1.pinned_host_layers,
+        cond_res_call1.disk_layers,
+        res_load_open_ms,
+        res_load_read_ms,
+        res_load_h2d_ms,
+        cond_res_call1.elapsed_ms,
+        cond_res_call1.compile_ms,
+        cond_res_call1.h2d_ms,
+        cond_res_call1.exec_ms,
+        cond_res_call2.elapsed_ms,
+        cond_res_call2.compile_ms,
+        cond_res_call2.h2d_ms,
+        cond_res_call2.exec_ms,
+        res_load_unaligned.len(),
+    );
+    let conditioner_resident = ResidentConditionerReport {
+        load_open_ms: res_load_open_ms,
+        load_read_ms: res_load_read_ms,
+        load_h2d_ms: res_load_h2d_ms,
+        load_unaligned_scratch_tensors: res_load_unaligned,
+        pinned_h2d_layer0_bytes: pinned_h2d_layer0.map(|(b, _, _)| b),
+        pinned_h2d_layer0_ms: pinned_h2d_layer0.map(|(_, ms, _)| ms),
+        pinned_h2d_layer0_gb_s: pinned_h2d_layer0.map(|(_, _, gb)| gb),
+        call1: cond_res_call1,
+        call2: cond_res_call2,
+        bit_diffs_call1,
+        bit_diffs_call2,
+        hbm_before_bytes: cond_res_hbm_before,
+        hbm_after_drop_bytes: cond_res_hbm_after,
+        causal_mask_control: cond_causal_control,
+        passed: cond_resident_pass,
+    };
 
     // Stage 2a: Direct F32 pdd_proj_out head-0/5 & HIGHEST precision probe on frozen BF16 norm_out rows.
     let pdd_probe = run_step3_pdd_probe(&dev, &model, &fix)?;
@@ -1571,7 +1689,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         && prefetch_ok
         && dit_hbm_ok;
     println!(
-        "TPU_STEP3_STAGE2_DIT resident={} pinned={} disk={} prefetch_depth={} step0_rel_l2={:.6e} final_rel_l2={:.6e} final_rel_max_abs={:.6e} prefetch_ok={prefetch_ok} hbm_ok={dit_hbm_ok} elapsed_ms={:.1} pass={dit_pass}",
+        "TPU_STEP3_STAGE2_DIT resident={} pinned={} disk={} prefetch_depth={} step0_rel_l2={:.6e} final_rel_l2={:.6e} final_rel_max_abs={:.6e} prefetch_ok={prefetch_ok} hbm_ok={dit_hbm_ok} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} pass={dit_pass}",
         dit_report.live_plan.count(BlockPlacement::HbmResident),
         dit_report
             .live_plan
@@ -1581,6 +1699,13 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         dit_step0_metrics.rel_l2,
         dit_final_metrics.rel_l2,
         dit_final_metrics.rel_max_abs,
+        dit_report.load_open_ms,
+        dit_report.load_adaln_ms,
+        dit_report.load_compile_ms,
+        dit_report.load_blocks_ms,
+        dit_report.refiner_ms,
+        dit_report.blocks_ms,
+        dit_report.head_ms,
         dit_report.elapsed_ms
     );
 
@@ -1692,12 +1817,16 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         && vae_rgb8_metrics.mean_abs <= STEP3_VAE_RGB8_MEAN_ABS_TOL
         && vae_hbm_ok;
     println!(
-        "TPU_STEP3_STAGE3_VAE tiles={} batch={} rel_l2={:.6e} rel_max_abs={:.6e} rgb8_mean={:.4} hbm_ok={vae_hbm_ok} elapsed_ms={:.1} pass={vae_pass}",
+        "TPU_STEP3_STAGE3_VAE tiles={} batch={} rel_l2={:.6e} rel_max_abs={:.6e} rgb8_mean={:.4} hbm_ok={vae_hbm_ok} load_weights_ms={:.1} load_compile_ms={:.1} exec_ms={:.1} cpu_stitch_ms={:.1} elapsed_ms={:.1} pass={vae_pass}",
         vae_report.tile_count,
         vae_report.tile_batch,
         vae_canvas_metrics.rel_l2,
         vae_canvas_metrics.rel_max_abs,
         vae_rgb8_metrics.mean_abs,
+        vae_report.load_weights_ms,
+        vae_report.load_compile_ms,
+        vae_report.exec_ms,
+        vae_report.cpu_stitch_ms,
         vae_report.elapsed_ms
     );
 
@@ -1717,6 +1846,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     );
 
     let overall_pass = cond_pass
+        && cond_resident_pass
         && pdd_probe.passed
         && dit_pass
         && forced_disk_pass
@@ -1733,6 +1863,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         init_noise_bit_diffs,
         conditioner: cond_report,
         conditioner_metrics: cond_metrics,
+        conditioner_resident,
         pdd_probe,
         dit_report,
         dit_step0_metrics,
@@ -1768,7 +1899,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         )?;
     }
     println!(
-        "TPU_STEP3_RESULT overall_pass={overall_pass} cond={cond_pass} pdd={} dit={dit_pass} disk_forced={forced_disk_pass} dit_ctrls={dit_controls_pass} vae={vae_pass} vae_ctrl={} e2e={e2e_pass}",
+        "TPU_STEP3_RESULT overall_pass={overall_pass} cond={cond_pass} cond_resident={cond_resident_pass} pdd={} dit={dit_pass} disk_forced={forced_disk_pass} dit_ctrls={dit_controls_pass} vae={vae_pass} vae_ctrl={} e2e={e2e_pass}",
         summary.pdd_probe.passed, summary.vae_rope_control.failed_as_required
     );
     ensure!(

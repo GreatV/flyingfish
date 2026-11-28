@@ -55,6 +55,7 @@ pub struct Qwen3VlLayerHloSpec {
     pub intermediate: usize,
     pub head_chunk: usize,
     pub rms_norm_eps: f32,
+    pub causal: bool,
 }
 
 /// Geometry of BF16 `norm_out` (RMSNorm + AdaLN shift/scale + image-row slice).
@@ -907,8 +908,7 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
     %wff0: tensor<{ffn2}x{d}xbf16>,
     %wff2: tensor<{d}x{f}xbf16>
   ) -> tensor<{r}x{d}xbf16> {{
-    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>"
+    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>"
     )?;
     push_rms_norm_2d_raw(&mut out, "h1", "%x", "%norm1_w", (r, d, spec.norm_eps))?;
     writeln!(
@@ -946,6 +946,7 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
     %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
     %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>
     %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
     %attn_while:5 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt) ({{
       ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {chunk_ty}, %wkt: {chunk_ty}, %wvt: {chunk_ty}):
@@ -1422,8 +1423,7 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     %wup: tensor<{inter}x{d}xbf16>,
     %wdown: tensor<{d}x{inter}xbf16>
   ) -> tensor<{r}x{d}xbf16> {{
-    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>"
+    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>"
     )?;
     push_rms_norm_2d_raw(&mut out, "h1", "%x", "%norm1_w", (r, d, spec.rms_norm_eps))?;
     writeln!(
@@ -1468,8 +1468,80 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
         "    %k_rep = stablehlo.broadcast_in_dim %k_rot, dims = [0, 1, 3] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
     %k_full = stablehlo.reshape %k_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
     %v_rep = stablehlo.broadcast_in_dim %v_3d, dims = [0, 1, 3] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
-    %v_full = stablehlo.reshape %v_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
-    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    %v_full = stablehlo.reshape %v_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>"
+    )?;
+    if chunks == 1 {
+        writeln!(
+            out,
+            "    %qt = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
+    %kt = stablehlo.transpose %k_full, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
+    %vt = stablehlo.transpose %v_full, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
+    %qk = stablehlo.dot_general %qt, %kt, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{h}x{r}x{hd}xbf16>, tensor<{h}x{r}x{hd}xbf16>) -> tensor<{h}x{r}x{r}xf32>
+    %scale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
+    %scale = stablehlo.broadcast_in_dim %scale_s, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
+    %scores_raw = stablehlo.multiply %qk, %scale : tensor<{h}x{r}x{r}xf32>
+    %neg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>"
+        )?;
+        let score_var = if spec.causal {
+            writeln!(
+                out,
+                "    %idx = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
+    %q_pos = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %k_pos = stablehlo.broadcast_in_dim %idx, dims = [1] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
+    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [1, 2] : (tensor<{r}x{r}xi1>) -> tensor<{h}x{r}x{r}xi1>
+    %neg_inf_t = stablehlo.broadcast_in_dim %neg_inf, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
+    %scores = \"stablehlo.select\"(%causal_mask, %scores_raw, %neg_inf_t) : (tensor<{h}x{r}x{r}xi1>, tensor<{h}x{r}x{r}xf32>, tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>"
+            )?;
+            "%scores"
+        } else {
+            "%scores_raw"
+        };
+        writeln!(
+            out,
+            "    %max = \"stablehlo.reduce\"({score_var}, %neg_inf) ({{
+      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+        %m = stablehlo.maximum %a, %b : tensor<f32>
+        stablehlo.return %m : tensor<f32>
+    }}) {{dimensions = array<i64: 2>}} : (tensor<{h}x{r}x{r}xf32>, tensor<f32>) -> tensor<{h}x{r}xf32>
+    %max_b = stablehlo.broadcast_in_dim %max, dims = [0, 1] : (tensor<{h}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>
+    %shifted = stablehlo.subtract {score_var}, %max_b : tensor<{h}x{r}x{r}xf32>
+    %exp = stablehlo.exponential %shifted : tensor<{h}x{r}x{r}xf32>
+    %sum = \"stablehlo.reduce\"(%exp, %f32_zero) ({{
+      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+        %s = stablehlo.add %a, %b : tensor<f32>
+        stablehlo.return %s : tensor<f32>
+    }}) {{dimensions = array<i64: 2>}} : (tensor<{h}x{r}x{r}xf32>, tensor<f32>) -> tensor<{h}x{r}xf32>
+    %sum_b = stablehlo.broadcast_in_dim %sum, dims = [0, 1] : (tensor<{h}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>
+    %probs_f32 = stablehlo.divide %exp, %sum_b : tensor<{h}x{r}x{r}xf32>
+    %probs = stablehlo.convert %probs_f32 : (tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xbf16>
+    %pv_f32 = stablehlo.dot_general %probs, %vt, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{h}x{r}x{r}xbf16>, tensor<{h}x{r}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xf32>
+    %pv_bf16 = stablehlo.convert %pv_f32 : (tensor<{h}x{r}x{hd}xf32>) -> tensor<{h}x{r}x{hd}xbf16>
+    %attn_t = stablehlo.transpose %pv_bf16, dims = [1, 0, 2] : (tensor<{h}x{r}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+        )?;
+    } else {
+        let mask_line = if spec.causal {
+            format!(
+                "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({mask_ty}, tensor<{hc}x{r}x{r}xf32>, tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>"
+            )
+        } else {
+            format!(
+                "        %wscores = stablehlo.add %wscores_raw, %wzero_t : tensor<{hc}x{r}x{r}xf32>"
+            )
+        };
+        let extra_zero_t = if spec.causal {
+            String::new()
+        } else {
+            format!(
+                "        %wzero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wzero_t = stablehlo.broadcast_in_dim %wzero_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>\n"
+            )
+        };
+        writeln!(
+            out,
+            "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
     %k_4d = stablehlo.reshape %k_full : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
@@ -1481,6 +1553,7 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
     %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [1, 2] : (tensor<{r}x{r}xi1>) -> {mask_ty}
     %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>
     %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
     %attn_while:6 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt, %causal_mask) ({{
       ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {chunk_ty}, %wkt: {chunk_ty}, %wvt: {chunk_ty}, %wmask: {mask_ty}):
@@ -1502,8 +1575,7 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
         %wscale = stablehlo.broadcast_in_dim %wscale_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
         %wscores_raw = stablehlo.multiply %wqk, %wscale : tensor<{hc}x{r}x{r}xf32>
         %wneg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
-        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
-        %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({mask_ty}, tensor<{hc}x{r}x{r}xf32>, tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
+{extra_zero_t}{mask_line}
         %wmax = \"stablehlo.reduce\"(%wscores, %wneg_inf) ({{
           ^bb0(%a: tensor<f32>, %b: tensor<f32>):
             %m = stablehlo.maximum %a, %b : tensor<f32>
@@ -1529,8 +1601,12 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
         stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt, %wmask : tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}, {mask_ty}
     }}) : (tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}, {mask_ty}) -> (tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}, {mask_ty})
     %attn_t = stablehlo.transpose %attn_while#1, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
-    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>
-    %aout_f32 = stablehlo.dot_general %attn_flat, %wo, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{q_width}xbf16>, tensor<{d}x{q_width}xbf16>) -> tensor<{r}x{d}xf32>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+        )?;
+    }
+    writeln!(
+        out,
+        "    %aout_f32 = stablehlo.dot_general %attn_flat, %wo, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{q_width}xbf16>, tensor<{d}x{q_width}xbf16>) -> tensor<{r}x{d}xf32>
     %aout = stablehlo.convert %aout_f32 : (tensor<{r}x{d}xf32>) -> tensor<{r}x{d}xbf16>
     %x_mid = stablehlo.add %x, %aout : tensor<{r}x{d}xbf16>"
     )?;
@@ -1921,8 +1997,39 @@ mod tests {
         })?;
         assert_dot_precisions(&vae_post, 0, 1);
 
-        let qwen = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+        let qwen_direct = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
             rows: 7,
+            hidden: 5120,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 25600,
+            head_chunk: 64,
+            rms_norm_eps: 1e-6,
+            causal: true,
+        })?;
+        assert_dot_precisions(&qwen_direct, 0, 9);
+        assert!(!qwen_direct.contains("stablehlo.while"));
+        assert!(!qwen_direct.contains("stablehlo.dynamic_slice"));
+        assert!(qwen_direct.contains("\"stablehlo.iota\""));
+        assert!(qwen_direct.contains("\"stablehlo.select\""));
+
+        let qwen_uncausal = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+            rows: 7,
+            hidden: 5120,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 25600,
+            head_chunk: 64,
+            rms_norm_eps: 1e-6,
+            causal: false,
+        })?;
+        assert_dot_precisions(&qwen_uncausal, 0, 9);
+        assert!(!qwen_uncausal.contains("\"stablehlo.select\""));
+
+        let qwen_chunked = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+            rows: 256,
             hidden: 5120,
             heads: 64,
             kv_heads: 8,
@@ -1930,10 +2037,12 @@ mod tests {
             intermediate: 25600,
             head_chunk: 8,
             rms_norm_eps: 1e-6,
+            causal: true,
         })?;
-        assert_dot_precisions(&qwen, 0, 9);
-        assert!(qwen.contains("\"stablehlo.iota\""));
-        assert!(qwen.contains("\"stablehlo.select\""));
+        assert_dot_precisions(&qwen_chunked, 0, 9);
+        assert!(qwen_chunked.contains("\"stablehlo.while\""));
+        assert!(qwen_chunked.contains("\"stablehlo.iota\""));
+        assert!(qwen_chunked.contains("\"stablehlo.select\""));
 
         let mut bad = block_spec;
         bad.head_chunk = 3;

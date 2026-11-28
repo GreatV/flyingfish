@@ -1371,11 +1371,11 @@ impl PjrtApi {
         Ok((out_storage, complete_event))
     }
 
-    pub(crate) unsafe fn buffer_from_host_buffer(
+    pub(crate) unsafe fn buffer_from_host_buffer_async(
         &self,
         client: *mut c_void,
         spec: HostBufferSpec<'_>,
-    ) -> Result<*mut c_void> {
+    ) -> Result<(*mut c_void, *mut c_void)> {
         let mut args = PjrtBufferFromHostBufferArgs {
             struct_size: offset_of!(PjrtBufferFromHostBufferArgs, buffer)
                 + size_of::<*mut c_void>(),
@@ -1401,23 +1401,33 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        let done_res = self.await_and_destroy_event(
-            args.done_with_host_buffer,
-            "BufferFromHostBuffer.done_with_host_buffer",
-        );
-        if let Err(err) = done_res {
-            self.destroy_buffer(args.buffer);
+        if args.buffer.is_null() {
+            let _ = self.await_and_destroy_event(
+                args.done_with_host_buffer,
+                "BufferFromHostBuffer.done_with_host_buffer cleanup",
+            );
+            bail!("PJRT_Client_BufferFromHostBuffer returned null buffer");
+        }
+        Ok((args.buffer, args.done_with_host_buffer))
+    }
+
+    pub(crate) unsafe fn buffer_from_host_buffer(
+        &self,
+        client: *mut c_void,
+        spec: HostBufferSpec<'_>,
+    ) -> Result<*mut c_void> {
+        let (buffer, done_event) = unsafe { self.buffer_from_host_buffer_async(client, spec)? };
+        if let Err(err) =
+            self.await_and_destroy_event(done_event, "BufferFromHostBuffer.done_with_host_buffer")
+        {
+            self.destroy_buffer(buffer);
             return Err(err);
         }
-        ensure!(
-            !args.buffer.is_null(),
-            "PJRT_Client_BufferFromHostBuffer returned null buffer"
-        );
-        if let Err(err) = self.await_buffer_ready(args.buffer) {
-            self.destroy_buffer(args.buffer);
+        if let Err(err) = self.await_buffer_ready(buffer) {
+            self.destroy_buffer(buffer);
             return Err(err);
         }
-        Ok(args.buffer)
+        Ok(buffer)
     }
 
     pub(crate) fn await_buffer_ready(&self, buffer: *mut c_void) -> Result<()> {
