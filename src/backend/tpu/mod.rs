@@ -5,6 +5,8 @@ pub mod hlo;
 pub mod minimax_h3;
 pub mod pjrt;
 pub mod plan;
+pub mod vae_encoder;
+pub mod vision;
 
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;

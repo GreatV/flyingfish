@@ -15,7 +15,9 @@ pub use crate::backend::cuda::engine::minimax_h3::{
     ImageSession, generate, image_decode, image_encode, image_latents, image_sample,
 };
 #[cfg(feature = "tpu")]
-pub use crate::backend::tpu::minimax_h3::{image_decode, image_latents, image_sample};
+pub use crate::backend::tpu::minimax_h3::{
+    image_decode, image_encode, image_latents, image_sample,
+};
 
 /// Row modality tags; the AdaLN table row of a sequence row is `timestep_index * MODALITIES + tag`.
 pub const VIDEO_TAG: u8 = 0;

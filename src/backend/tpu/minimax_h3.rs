@@ -11,26 +11,34 @@ use super::{
     },
     hlo::{
         DitNormOutSpec, DitRefinerBlockHloSpec, Qwen3VlLayerHloSpec, VaeBlockHloSpec,
-        VaePostHloSpec, VaePreHloSpec, emit_bf16_rms_norm, emit_h3_dit_context_embedder,
-        emit_h3_dit_norm_out, emit_h3_dit_pdd_proj_out, emit_h3_dit_proj_in_pack,
-        emit_h3_dit_refiner_block, emit_h3_image_vae_block, emit_h3_image_vae_post,
-        emit_h3_image_vae_pre, emit_qwen3_vl_text_layer,
+        VaePostHloSpec, VaePreHloSpec, emit_bf16_add_2d, emit_bf16_rms_norm,
+        emit_h3_dit_context_embedder, emit_h3_dit_norm_out, emit_h3_dit_pdd_proj_out,
+        emit_h3_dit_proj_in_pack, emit_h3_dit_refiner_block, emit_h3_image_vae_block,
+        emit_h3_image_vae_post, emit_h3_image_vae_pre, emit_qwen3_vl_text_layer,
     },
     pjrt::{HostSemantics, MemoryKindInfo},
     plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
+    vae_encoder::{TpuImageVaeEncoder, VaeEncodeOptions, image_encode_with_device},
+    vision::{VisionOptions, run_vision_tower_with_device},
 };
 use crate::{
     backend::{diagnostics_enabled, setup::decoder_weight_is_raw_f32},
     checkpoint::MappedCheckpoint,
     minimax_h3::{
-        AdalnPlan, ImageLatents, ImageLayout, ImageRequest, ImageRunOptions, ImageSchedule,
-        ImageSpec, ImageVaeSpec, TEXT_ENCODER_LAYER, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VaeTiles,
-        image_canvas, image_latent_extent, image_layout, image_noise_draw, image_rgb8,
-        image_row_plan, image_text_rows, mrope_table, rotary_rows, unpatchify_latents,
+        AdalnPlan, ImageLatents, ImageLayout, ImageReference, ImageRequest, ImageRunOptions,
+        ImageSchedule, ImageSpec, ImageVaeSpec, KEYFRAME_NOISE_AUG, TEXT_ENCODER_LAYER,
+        VAE_PIXEL_MEAN, VAE_PIXEL_STD, VAE_SPATIAL_RATIO, VaeTiles, image_canvas, image_edit_rows,
+        image_latent_extent, image_layout, image_noise_draw, image_picture_label,
+        image_reference_latent_extent, image_rgb8, image_row_plan, image_text_rows,
+        image_vae_reference_size, image_vision_reference_size, mrope_table, patchify_latents,
+        rotary_rows, unpatchify_latents,
     },
     model_spec::{Architecture, ModelSpec},
-    serve::detok::Shared as Tokenizer,
-    vision_input::PositionPlan,
+    serve::{
+        detok::Shared as Tokenizer,
+        image::{Processor, ResizeRounding, RgbImage, resize_lanczos},
+    },
+    vision_input::{ImageGrid, MultimodalInput, PositionPlan},
 };
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
@@ -54,6 +62,15 @@ const VAE_MAX_TILE_BATCH: usize = 16;
 #[derive(Clone, Debug, Default)]
 pub struct ConditionerOptions {
     pub disable_causal_mask: bool,
+    pub disable_deepstack: bool,
+}
+
+/// Optional multimodal vision inputs spliced into the Qwen3-VL conditioner sequence.
+pub struct MultimodalConditionerInput<'a> {
+    pub token_ids: &'a [u32],
+    pub pos_plan: &'a PositionPlan,
+    pub merged_vision: &'a [bf16],
+    pub deepstack: &'a [Vec<bf16>],
 }
 
 /// Optional overrides for discriminating gate controls and forced-tier verification.
@@ -66,6 +83,8 @@ pub struct DitSampleOptions {
     pub force_q_tile: Option<usize>,
     pub mask_last_key_tile: bool,
     pub negate_euler_velocity: bool,
+    pub unpin_reference_timestep: bool,
+    pub mutate_reference_rows: bool,
     pub stop_after_step0: bool,
     pub host_available_cap_bytes: Option<u64>,
 }
@@ -177,6 +196,7 @@ pub struct TpuConditioner {
     load_read_ms: f64,
     load_h2d_ms: f64,
     exec_cache: BTreeMap<(usize, bool), TpuExecutable>,
+    add_exec_cache: BTreeMap<usize, TpuExecutable>,
 }
 
 impl TpuConditioner {
@@ -277,6 +297,7 @@ impl TpuConditioner {
             load_read_ms,
             load_h2d_ms,
             exec_cache: BTreeMap::new(),
+            add_exec_cache: BTreeMap::new(),
         })
     }
 
@@ -350,21 +371,53 @@ impl TpuConditioner {
         opts: &ConditionerOptions,
     ) -> Result<(Vec<bf16>, ConditionerReport)> {
         ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
+        let rows = token_ids.len();
+        let pos_plan = PositionPlan::text(rows, rows)?;
+        self.encode_multimodal(
+            dev,
+            &MultimodalConditionerInput {
+                token_ids,
+                pos_plan: &pos_plan,
+                merged_vision: &[],
+                deepstack: &[],
+            },
+            opts,
+        )
+    }
+
+    /// Runs the 50-layer conditioner with spliced vision embeddings, 3D mRoPE positions, and layers `0..2` deepstack injection.
+    pub fn encode_multimodal(
+        &mut self,
+        dev: &TpuDevice,
+        input: &MultimodalConditionerInput<'_>,
+        opts: &ConditionerOptions,
+    ) -> Result<(Vec<bf16>, ConditionerReport)> {
+        ensure!(
+            !input.token_ids.is_empty(),
+            "conditioner token_ids is empty"
+        );
         let t0 = Instant::now();
         let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
 
         let t_prep = Instant::now();
-        let rows = token_ids.len();
+        let rows = input.token_ids.len();
         let hidden = self.spec.hidden as usize;
         let q_heads = self.spec.q_heads as usize;
         let kv_heads = self.spec.kv_heads as usize;
         let head_dim = self.spec.head_dim as usize;
         let intermediate = self.spec.intermediate as usize;
-        let embeds =
-            lookup_bf16_embeddings(&self.ckpt, token_ids, self.spec.vocab as usize, hidden)?;
-        let pos_plan = PositionPlan::text(rows, rows)?;
+        let mut embeds = lookup_bf16_embeddings(
+            &self.ckpt,
+            input.token_ids,
+            self.spec.vocab as usize,
+            hidden,
+        )?;
+        let splices = input.pos_plan.splices(0..rows)?;
+        if !input.merged_vision.is_empty() {
+            splice_vision_rows(&mut embeds, input.merged_vision, &splices, hidden)?;
+        }
         let rope_f32 = mrope_table(
-            &pos_plan,
+            input.pos_plan,
             self.mrope_section,
             self.spec.rope_theta,
             self.spec.head_dim,
@@ -374,7 +427,7 @@ impl TpuConditioner {
 
         let causal = !opts.disable_causal_mask;
         let key = (rows, causal);
-        let compile_ms = match self.exec_cache.entry(key) {
+        let mut compile_ms = match self.exec_cache.entry(key) {
             Entry::Occupied(_) => 0.0,
             Entry::Vacant(slot) => {
                 let t_comp = Instant::now();
@@ -395,15 +448,35 @@ impl TpuConditioner {
                 ms
             }
         };
+        let use_deepstack = !input.deepstack.is_empty() && !opts.disable_deepstack;
+        if use_deepstack && let Entry::Vacant(slot) = self.add_exec_cache.entry(rows) {
+            let t_comp = Instant::now();
+            slot.insert(dev.compile_mlir(&emit_bf16_add_2d(rows, hidden)?)?);
+            compile_ms += t_comp.elapsed().as_secs_f64() * 1e3;
+        }
         let exec = self
             .exec_cache
             .get(&key)
             .context("conditioner executable missing from cache")?;
+        let add_exec = if use_deepstack {
+            Some(
+                self.add_exec_cache
+                    .get(&rows)
+                    .context("conditioner deepstack add executable missing from cache")?,
+            )
+        } else {
+            None
+        };
 
         let t_in = Instant::now();
         let sem = HostSemantics::ImmutableOnlyDuringCall;
         let mut x = dev.upload_bf16(&embeds, &[rows as i64, hidden as i64], sem)?;
         let rope = dev.upload_bf16(&rope_bf16, &[rows as i64, head_dim as i64], sem)?;
+        let ds_bufs = if use_deepstack {
+            upload_deepstack_deltas(dev, rows, hidden, input.deepstack, &splices, sem)?
+        } else {
+            Vec::new()
+        };
         let mut h2d_ms = t_in.elapsed().as_secs_f64() * 1e3;
         let mut read_ms = 0.0f64;
         let mut exec_ms = 0.0f64;
@@ -467,6 +540,14 @@ impl TpuConditioner {
                 .with_context(|| format!("Qwen3-VL layer {layer} execute"))?;
             exec_ms += launch_ms + t_wait.elapsed().as_secs_f64() * 1e3;
             x = outs.pop().context("Qwen3-VL layer returned zero outputs")?;
+            if let (Some(add_e), Some(ds)) = (add_exec, ds_bufs.get(layer)) {
+                let t_ds = Instant::now();
+                x = add_e
+                    .execute(&[&x, ds], &[out_bytes])?
+                    .pop()
+                    .context("conditioner deepstack add returned zero outputs")?;
+                exec_ms += t_ds.elapsed().as_secs_f64() * 1e3;
+            }
             if step.release_after {
                 active_slot = None;
             }
@@ -482,7 +563,7 @@ impl TpuConditioner {
             output.iter().all(|v| v.is_finite()),
             "Qwen3-VL conditioner output contains non-finite value"
         );
-        drop((x, rope));
+        drop((x, rope, ds_bufs));
         if !self.logged_runtime_unaligned && !runtime_unaligned.is_empty() {
             log_unaligned_scratch_once(&runtime_unaligned);
             self.logged_runtime_unaligned = true;
@@ -510,6 +591,78 @@ impl TpuConditioner {
     }
 }
 
+fn splice_vision_rows(
+    embeds: &mut [bf16],
+    merged_vision: &[bf16],
+    splices: &[crate::vision_input::SpliceRange],
+    hidden: usize,
+) -> Result<()> {
+    ensure!(
+        !splices.is_empty(),
+        "merged_vision supplied without image splice ranges"
+    );
+    let mut covered = 0usize;
+    for sr in splices {
+        let count = sr.chunk_rows.len();
+        ensure!(
+            count == sr.feature_rows.len(),
+            "vision splice range mismatch"
+        );
+        let dst_start = sr
+            .chunk_rows
+            .start
+            .checked_mul(hidden)
+            .context("vision splice dst start overflow")?;
+        let dst_end = sr
+            .chunk_rows
+            .end
+            .checked_mul(hidden)
+            .context("vision splice dst end overflow")?;
+        let src_start = sr
+            .feature_rows
+            .start
+            .checked_mul(hidden)
+            .context("vision splice src start overflow")?;
+        let src_end = sr
+            .feature_rows
+            .end
+            .checked_mul(hidden)
+            .context("vision splice src end overflow")?;
+        ensure!(
+            dst_end <= embeds.len() && src_end <= merged_vision.len(),
+            "vision splice out of bounds: dst={dst_end}/{} src={src_end}/{}",
+            embeds.len(),
+            merged_vision.len()
+        );
+        embeds[dst_start..dst_end].copy_from_slice(&merged_vision[src_start..src_end]);
+        covered += count;
+    }
+    ensure!(
+        covered * hidden == merged_vision.len(),
+        "merged_vision len {} != covered {} * {hidden}",
+        merged_vision.len(),
+        covered
+    );
+    Ok(())
+}
+
+fn upload_deepstack_deltas(
+    dev: &TpuDevice,
+    rows: usize,
+    hidden: usize,
+    deepstack: &[Vec<bf16>],
+    splices: &[crate::vision_input::SpliceRange],
+    sem: HostSemantics,
+) -> Result<Vec<TpuBuffer>> {
+    let mut bufs = Vec::with_capacity(deepstack.len());
+    for features in deepstack {
+        let mut delta = vec![bf16::ZERO; rows * hidden];
+        splice_vision_rows(&mut delta, features, splices, hidden)?;
+        bufs.push(dev.upload_bf16(&delta, &[rows as i64, hidden as i64], sem)?);
+    }
+    Ok(bufs)
+}
+
 /// Runs the Qwen3-VL text conditioner through `TEXT_ENCODER_LAYER` (50) on TPU, returning `[rows, 5120]` BF16.
 pub fn run_conditioner_with_device(
     dev: &TpuDevice,
@@ -527,6 +680,32 @@ pub fn run_conditioner_with_device_opts(
     opts: &ConditionerOptions,
 ) -> Result<(Vec<bf16>, ConditionerReport)> {
     ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
+    let rows = token_ids.len();
+    let pos_plan = PositionPlan::text(rows, rows)?;
+    run_conditioner_multimodal_with_device_opts(
+        dev,
+        model,
+        &MultimodalConditionerInput {
+            token_ids,
+            pos_plan: &pos_plan,
+            merged_vision: &[],
+            deepstack: &[],
+        },
+        opts,
+    )
+}
+
+/// Runs one-shot direct `Mmap -> HBM` Qwen3-VL multimodal conditioning with spliced vision and deepstack features.
+pub fn run_conditioner_multimodal_with_device_opts(
+    dev: &TpuDevice,
+    model: &Path,
+    input: &MultimodalConditionerInput<'_>,
+    opts: &ConditionerOptions,
+) -> Result<(Vec<bf16>, ConditionerReport)> {
+    ensure!(
+        !input.token_ids.is_empty(),
+        "conditioner token_ids is empty"
+    );
     let t0 = Instant::now();
     let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
     let text_dir = model.join("text_encoder");
@@ -546,16 +725,24 @@ pub fn run_conditioner_with_device_opts(
     })?;
     let _manifest = ckpt.minimax_h3_conditioner_text_manifest(&spec, TEXT_ENCODER_LAYER)?;
 
-    let rows = token_ids.len();
+    let rows = input.token_ids.len();
     let hidden = spec.hidden as usize;
     let q_heads = spec.q_heads as usize;
     let kv_heads = spec.kv_heads as usize;
     let head_dim = spec.head_dim as usize;
     let intermediate = spec.intermediate as usize;
 
-    let embeds = lookup_bf16_embeddings(&ckpt, token_ids, spec.vocab as usize, hidden)?;
-    let pos_plan = PositionPlan::text(rows, rows)?;
-    let rope_f32 = mrope_table(&pos_plan, mrope_section, spec.rope_theta, spec.head_dim)?;
+    let mut embeds = lookup_bf16_embeddings(&ckpt, input.token_ids, spec.vocab as usize, hidden)?;
+    let splices = input.pos_plan.splices(0..rows)?;
+    if !input.merged_vision.is_empty() {
+        splice_vision_rows(&mut embeds, input.merged_vision, &splices, hidden)?;
+    }
+    let rope_f32 = mrope_table(
+        input.pos_plan,
+        mrope_section,
+        spec.rope_theta,
+        spec.head_dim,
+    )?;
     let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
     let open_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -572,12 +759,23 @@ pub fn run_conditioner_with_device_opts(
         causal: !opts.disable_causal_mask,
     })?;
     let exec = dev.compile_mlir(&layer_mlir)?;
+    let use_deepstack = !input.deepstack.is_empty() && !opts.disable_deepstack;
+    let add_exec = if use_deepstack {
+        Some(dev.compile_mlir(&emit_bf16_add_2d(rows, hidden)?)?)
+    } else {
+        None
+    };
     let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
 
     let t_in = Instant::now();
     let sem = HostSemantics::ImmutableOnlyDuringCall;
     let mut x = dev.upload_bf16(&embeds, &[rows as i64, hidden as i64], sem)?;
     let rope = dev.upload_bf16(&rope_bf16, &[rows as i64, head_dim as i64], sem)?;
+    let ds_bufs = if use_deepstack {
+        upload_deepstack_deltas(dev, rows, hidden, input.deepstack, &splices, sem)?
+    } else {
+        Vec::new()
+    };
     let mut h2d_ms = t_in.elapsed().as_secs_f64() * 1e3;
     let mut read_ms = 0.0f64;
     let mut exec_ms = 0.0f64;
@@ -624,6 +822,14 @@ pub fn run_conditioner_with_device_opts(
             .with_context(|| format!("Qwen3-VL layer {layer} execute"))?;
         exec_ms += launch_ms + t_wait.elapsed().as_secs_f64() * 1e3;
         x = outs.pop().context("Qwen3-VL layer returned zero outputs")?;
+        if let (Some(add_e), Some(ds)) = (add_exec.as_ref(), ds_bufs.get(layer)) {
+            let t_ds = Instant::now();
+            x = add_e
+                .execute(&[&x, ds], &[out_bytes])?
+                .pop()
+                .context("conditioner deepstack add returned zero outputs")?;
+            exec_ms += t_ds.elapsed().as_secs_f64() * 1e3;
+        }
         drop(cur_weights);
         cur_weights = next_weights.unwrap_or_default();
     }
@@ -634,7 +840,7 @@ pub fn run_conditioner_with_device_opts(
         output.iter().all(|v| v.is_finite()),
         "Qwen3-VL conditioner output contains non-finite value"
     );
-    drop((x, rope, exec, ckpt));
+    drop((x, rope, ds_bufs, add_exec, exec, ckpt));
     log_unaligned_scratch_once(&unaligned);
     let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
     Ok((
@@ -681,6 +887,8 @@ pub struct TpuImageDit {
     norm_out_w: TpuBuffer,
     pdd_w: Vec<TpuBuffer>,
     pdd_b: Vec<TpuBuffer>,
+    step_row_pairs_host: Vec<Vec<i32>>,
+    step_row_timesteps_host: Vec<Vec<i32>>,
     step_row_pairs_hbm: Vec<TpuBuffer>,
     step_row_timesteps_hbm: Vec<TpuBuffer>,
     rotary_hbm: TpuBuffer,
@@ -705,17 +913,17 @@ impl TpuImageDit {
         host_available_cap_bytes: Option<u64>,
     ) -> Result<Self> {
         let t_open = Instant::now();
-        ensure!(
-            layout.reference_rows == 0,
-            "TPU image sampling does not yet support edit reference rows ({})",
-            layout.reference_rows
-        );
         let spec = ImageSpec::read(model)?;
         let schedule = ImageSchedule::published()?;
         let patch_dim = spec.row_width();
         let text_rows = layout.text_indices.len();
         let img_rows = layout.image_indices.len();
         let total_rows = layout.rows();
+        ensure!(
+            layout.reference_rows < img_rows,
+            "image layout reference_rows {} must be < img_rows {img_rows}",
+            layout.reference_rows
+        );
         ensure!(
             text_rows > 0 && img_rows > 0 && text_rows + img_rows == total_rows,
             "invalid image layout counts: text={text_rows} img={img_rows} total={total_rows}"
@@ -822,6 +1030,8 @@ impl TpuImageDit {
             )?);
         }
 
+        let mut step_row_pairs_host = Vec::with_capacity(spec.pdd_heads);
+        let mut step_row_timesteps_host = Vec::with_capacity(spec.pdd_heads);
         let mut step_row_pairs_hbm = Vec::with_capacity(spec.pdd_heads);
         let mut step_row_timesteps_hbm = Vec::with_capacity(spec.pdd_heads);
         for step in 0..spec.pdd_heads {
@@ -835,6 +1045,8 @@ impl TpuImageDit {
                 .collect::<Result<Vec<_>>>()?;
             step_row_pairs_hbm.push(dev.upload_i32(&pairs_i32, &[total_rows as i64], sem)?);
             step_row_timesteps_hbm.push(dev.upload_i32(&ts_i32, &[total_rows as i64], sem)?);
+            step_row_pairs_host.push(pairs_i32);
+            step_row_timesteps_host.push(ts_i32);
         }
         let rotary_dim = 6 * spec.rope_freq_dim;
         let rotary_data = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
@@ -908,6 +1120,8 @@ impl TpuImageDit {
             norm_out_w,
             pdd_w,
             pdd_b,
+            step_row_pairs_host,
+            step_row_timesteps_host,
             step_row_pairs_hbm,
             step_row_timesteps_hbm,
             rotary_hbm,
@@ -998,6 +1212,35 @@ impl TpuImageDit {
         let rotary_hbm = transposed_rotary.as_ref().unwrap_or(&self.rotary_hbm);
         let refiner_ms = t_refiner.elapsed().as_secs_f64() * 1e3;
 
+        let unpinned_indices = if opts.unpin_reference_timestep && self.layout.reference_rows > 0 {
+            let ref_start = self.text_rows;
+            let ref_end = self.text_rows + self.layout.reference_rows;
+            let mut pairs_hbm = Vec::with_capacity(self.spec.pdd_heads);
+            let mut ts_hbm = Vec::with_capacity(self.spec.pdd_heads);
+            for step in 0..self.spec.pdd_heads {
+                let mut pairs = self.step_row_pairs_host[step].clone();
+                let mut ts = self.step_row_timesteps_host[step].clone();
+                let tgt_pair = pairs[ref_end];
+                let tgt_ts = ts[ref_end];
+                pairs[ref_start..ref_end].fill(tgt_pair);
+                ts[ref_start..ref_end].fill(tgt_ts);
+                pairs_hbm.push(dev.upload_i32(&pairs, &[self.total_rows as i64], sem)?);
+                ts_hbm.push(dev.upload_i32(&ts, &[self.total_rows as i64], sem)?);
+            }
+            Some((pairs_hbm, ts_hbm))
+        } else {
+            None
+        };
+        let step_row_pairs = unpinned_indices
+            .as_ref()
+            .map_or(self.step_row_pairs_hbm.as_slice(), |(p, _)| p.as_slice());
+        let step_row_timesteps = unpinned_indices
+            .as_ref()
+            .map_or(self.step_row_timesteps_hbm.as_slice(), |(_, t)| {
+                t.as_slice()
+            });
+
+        let ref_elems = self.layout.reference_rows * self.patch_dim;
         let mut cur_latents = rows.to_vec();
         let mut step0_velocity = Vec::new();
         let steps_to_run = if opts.stop_after_step0 {
@@ -1047,11 +1290,7 @@ impl TpuImageDit {
                 active_block_exec,
                 &self.ckpt,
                 x,
-                (
-                    &self.step_row_pairs_hbm[ts_slot],
-                    rotary_hbm,
-                    self.total_rows,
-                ),
+                (&step_row_pairs[ts_slot], rotary_hbm, self.total_rows),
             )?;
             blocks_ms += t_blk.elapsed().as_secs_f64() * 1e3;
             hbm_blocks_ms += stats.hbm_blocks_ms;
@@ -1064,7 +1303,7 @@ impl TpuImageDit {
                     &x,
                     &self.norm_out_w,
                     &self.norm_out_adaln_hbm,
-                    &self.step_row_timesteps_hbm[ts_slot],
+                    &step_row_timesteps[ts_slot],
                 ],
                 &[norm_img_bytes],
             )?;
@@ -1091,14 +1330,33 @@ impl TpuImageDit {
 
             let dt = self.schedule.sigmas[step] - self.schedule.sigmas[step + 1];
             let signed_dt = if opts.negate_euler_velocity { -dt } else { dt };
-            for (x_i, &v_i) in cur_latents.iter_mut().zip(&vel) {
+            let update_start = if opts.mutate_reference_rows {
+                0
+            } else {
+                ref_elems
+            };
+            for (x_i, &v_i) in cur_latents[update_start..]
+                .iter_mut()
+                .zip(&vel[update_start..])
+            {
                 *x_i += signed_dt * v_i;
                 ensure!(x_i.is_finite(), "non-finite latent after Euler step {step}");
             }
             head_ms += t_out.elapsed().as_secs_f64() * 1e3;
         }
+        if !opts.mutate_reference_rows {
+            ensure!(
+                cur_latents[..ref_elems] == rows[..ref_elems],
+                "TPU image sample moved a reference row"
+            );
+        }
 
-        drop((override_block_exec, transposed_rotary, refined_text_hbm));
+        drop((
+            override_block_exec,
+            transposed_rotary,
+            unpinned_indices,
+            refined_text_hbm,
+        ));
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
         Ok((
             cur_latents,
@@ -1571,7 +1829,144 @@ pub fn image_decode_with_device(
     Ok((hwc, report))
 }
 
-/// End-to-end MiniMax-H3-Image generation on TPU, matching CUDA `image_latents`.
+/// F32 RGB HWC in `[0,255]` and caller posterior noise to normalized F32 NCHW latents and their spatial extent.
+pub fn image_encode(
+    model: &Path,
+    (device, _runtime): (usize, &Path),
+    extent: [usize; 2],
+    rgb: &[f32],
+    epsilon: &[f32],
+) -> Result<(Vec<f32>, [usize; 2])> {
+    let dev = TpuDevice::open_default(device)?;
+    let (latents, shape, _) = image_encode_with_device(
+        &dev,
+        model,
+        extent,
+        rgb,
+        epsilon,
+        &VaeEncodeOptions::default(),
+    )?;
+    Ok((latents, shape))
+}
+
+fn fitted_rgb(image: &RgbImage, width: usize, height: usize) -> Result<RgbImage> {
+    let pixels = if image.width == width && image.height == height {
+        image.pixels.clone()
+    } else {
+        resize_lanczos(
+            &image.pixels,
+            [image.height, image.width, 3],
+            [height, width],
+            ResizeRounding::F64,
+        )?
+    };
+    Ok(RgbImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+struct EditPresentation {
+    token_ids: Vec<u32>,
+    text_tags: Vec<u8>,
+    pos_plan: PositionPlan,
+    grids: Vec<ImageGrid>,
+    pixels: Vec<f32>,
+}
+
+struct PreparedRef {
+    rgb_f32: Vec<f32>,
+    extent: [usize; 2],
+    posterior: usize,
+    ref_lh: usize,
+    ref_lw: usize,
+    cropped: usize,
+}
+
+fn prepare_edit_presentation(
+    model: &Path,
+    spec: &ImageSpec,
+    prompt: &str,
+    references: &[ImageReference],
+) -> Result<EditPresentation> {
+    let encoder_dir = model.join("text_encoder");
+    let text_spec = ModelSpec::read(&encoder_dir)?;
+    let vision = text_spec
+        .vision
+        .as_ref()
+        .context("text_encoder missing vision configuration")?;
+    let tokenizer = Tokenizer::load(&encoder_dir)?;
+    let prompt_ids = tokenizer.encode_chat(prompt)?;
+    if references.is_empty() {
+        let (ids, tags) = image_text_rows(&prompt_ids)?;
+        let pos_plan = PositionPlan::text(ids.len(), ids.len())?;
+        return Ok(EditPresentation {
+            token_ids: ids,
+            text_tags: tags,
+            pos_plan,
+            grids: Vec::new(),
+            pixels: Vec::new(),
+        });
+    }
+    let processor = Processor::load(&encoder_dir, Some(&tokenizer))?
+        .context("text_encoder has no image processor")?;
+    let start = tokenizer.token_id("<|vision_start|>")?;
+    let pad = tokenizer.token_id("<|image_pad|>")?;
+    let end = tokenizer.token_id("<|vision_end|>")?;
+    ensure!(
+        start == vision.start_token && pad == vision.image_token && end == vision.end_token,
+        "vision special tokens mismatch"
+    );
+    let mut labels = Vec::with_capacity(references.len());
+    let mut blocks = Vec::with_capacity(references.len());
+    let mut grids = Vec::with_capacity(references.len());
+    let mut pixels = Vec::new();
+    for (index, reference) in references.iter().enumerate() {
+        labels.push(tokenizer.encode_chat(&image_picture_label(index))?);
+        let (vw, vh) =
+            image_vision_reference_size(spec, reference.image.width, reference.image.height)?;
+        let resized = fitted_rgb(&reference.image, vw, vh)?;
+        let packed = processor.prepare_rgb(&resized)?;
+        ensure!(
+            packed.grids.len() == 1,
+            "vision processor returned no single grid"
+        );
+        let grid = packed.grids[0];
+        let tokens = grid.feature_rows(vision.merge)?;
+        let mut block = Vec::with_capacity(tokens + 2);
+        block.push(start);
+        block.extend(std::iter::repeat_n(pad, tokens));
+        block.push(end);
+        blocks.push(block);
+        grids.push(grid);
+        pixels.extend(packed.pixel_values);
+    }
+    let label_refs: Vec<&[u32]> = labels.iter().map(Vec::as_slice).collect();
+    let block_refs: Vec<&[u32]> = blocks.iter().map(Vec::as_slice).collect();
+    let (ids, tags) = image_edit_rows(&label_refs, &block_refs, &prompt_ids)?;
+    let modality: Vec<u8> = ids
+        .iter()
+        .map(|&id| u8::from(id == vision.image_token))
+        .collect();
+    let mm = MultimodalInput {
+        input_ids: &ids,
+        modality_ids: &modality,
+        pixel_values: &pixels,
+        grids: &grids,
+        audio: &[],
+    };
+    let pos_plan = mm.validate(&text_spec, ids.len())?;
+    Ok(EditPresentation {
+        token_ids: ids,
+        text_tags: tags,
+        pos_plan,
+        grids,
+        pixels,
+    })
+}
+
+/// End-to-end MiniMax-H3-Image generation and reference editing on TPU, matching CUDA `image_latents`.
 pub fn image_latents(
     model: &Path,
     options: &ImageRunOptions,
@@ -1581,7 +1976,7 @@ pub fn image_latents(
     image_latents_with_device(&dev, model, request, None)
 }
 
-/// End-to-end MiniMax-H3-Image generation on an open [`TpuDevice`] with optional supplied initial noise.
+/// End-to-end MiniMax-H3-Image generation and editing on an open [`TpuDevice`] with optional supplied noise.
 pub fn image_latents_with_device(
     dev: &TpuDevice,
     model: &Path,
@@ -1592,9 +1987,6 @@ pub fn image_latents_with_device(
     if request.expander.is_some() {
         bail!("TPU image generation does not yet support --expand");
     }
-    if !request.references.is_empty() {
-        bail!("TPU image generation does not yet support --edit reference images");
-    }
     let spec = ImageSpec::read(model)?;
     let (canvas_h, canvas_w) = image_canvas(
         &spec,
@@ -1604,26 +1996,169 @@ pub fn image_latents_with_device(
     )?;
     let (latent_h, latent_w) = image_latent_extent(&spec, canvas_h, canvas_w)?;
     let patch_dim = spec.row_width();
-    let img_rows = (latent_h / spec.patch[1]) * (latent_w / spec.patch[2]);
-    let noise_len = img_rows * patch_dim;
-    let init_rows = match supplied_noise {
+    let generated_rows = (latent_h / spec.patch[1]) * (latent_w / spec.patch[2]);
+
+    // Prepare reference VAE inputs and compute the single Philox noise split:
+    // `[ref_posteriors | generated_init_rows | ref_mix_noise]`.
+    let mut prepared_refs = Vec::with_capacity(request.references.len());
+    let mut noise_count = 0usize;
+    for reference in &request.references {
+        let (rw, rh) =
+            image_vae_reference_size(&spec, reference.image.width, reference.image.height)?;
+        let fitted = fitted_rgb(&reference.image, rw, rh)?;
+        let rgb_f32: Vec<f32> = fitted.pixels.iter().map(|&p| f32::from(p)).collect();
+        let posterior = (rh / VAE_SPATIAL_RATIO)
+            .checked_mul(rw / VAE_SPATIAL_RATIO)
+            .and_then(|plane| plane.checked_mul(spec.in_channels))
+            .context("reference posterior extent overflows")?;
+        let (ref_lh, ref_lw) = image_reference_latent_extent(&spec, rh, rw)?;
+        let cropped = spec
+            .in_channels
+            .checked_mul(ref_lh)
+            .and_then(|n| n.checked_mul(ref_lw))
+            .context("reference latent extent overflows")?;
+        noise_count = noise_count
+            .checked_add(posterior)
+            .context("image noise count overflows")?;
+        prepared_refs.push(PreparedRef {
+            rgb_f32,
+            extent: [rh, rw],
+            posterior,
+            ref_lh,
+            ref_lw,
+            cropped,
+        });
+    }
+    let generated_at = noise_count;
+    noise_count = noise_count
+        .checked_add(generated_rows * patch_dim)
+        .context("image noise count overflows")?;
+    let mix_at = noise_count;
+    for pref in &prepared_refs {
+        noise_count = noise_count
+            .checked_add(pref.cropped)
+            .context("image noise count overflows")?;
+    }
+
+    let noise = match supplied_noise {
         Some(v) => {
             ensure!(
-                v.len() == noise_len && v.iter().all(|x| x.is_finite()),
-                "supplied noise len {} != {noise_len} or non-finite",
+                v.len() == noise_count && v.iter().all(|x| x.is_finite()),
+                "supplied noise len {} != {noise_count} or non-finite",
                 v.len()
             );
             v.to_vec()
         }
-        None => image_noise_draw(request.seed, noise_len),
+        None => image_noise_draw(request.seed, noise_count),
     };
 
-    let tokenizer = Tokenizer::load(&model.join("text_encoder"))?;
-    let raw_ids = tokenizer.encode_chat(&request.prompt)?;
-    let (token_ids, text_tags) = image_text_rows(&raw_ids)?;
-    let layout = image_layout(&spec, &text_tags, &[], latent_h, latent_w)?;
+    // 1. Encode reference images with the single-frame F32 VAE encoder (dropped before conditioner loads).
+    let mut reference_rows = Vec::new();
+    let mut reference_extents = Vec::with_capacity(prepared_refs.len());
+    if !prepared_refs.is_empty() {
+        let mut encoder = TpuImageVaeEncoder::load(dev, model)?;
+        let mut post_cursor = 0usize;
+        let mut mix_cursor = mix_at;
+        let mix_scale = KEYFRAME_NOISE_AUG as f32;
+        for (idx, pref) in prepared_refs.iter().enumerate() {
+            let eps = &noise[post_cursor..post_cursor + pref.posterior];
+            post_cursor += pref.posterior;
+            let (latent, shape, enc_rep) = encoder.encode(
+                dev,
+                pref.extent,
+                &pref.rgb_f32,
+                eps,
+                &VaeEncodeOptions::default(),
+            )?;
+            ensure!(
+                shape == [pref.ref_lh, pref.ref_lw] && latent.len() == pref.cropped,
+                "reference latent extent mismatch"
+            );
+            if diagnostics_enabled() {
+                eprintln!(
+                    "tpu image stage=vae_encode ref={} extent={}x{} tiles={} load_weights_ms={:.1} compile_ms={:.1} exec_ms={:.1} cpu_post_ms={:.1} total_ms={:.1}",
+                    idx,
+                    pref.extent[1],
+                    pref.extent[0],
+                    enc_rep.tile_count,
+                    enc_rep.load_weights_ms,
+                    enc_rep.compile_ms,
+                    enc_rep.exec_ms,
+                    enc_rep.cpu_post_ms,
+                    enc_rep.elapsed_ms,
+                );
+            }
+            let mix = &noise[mix_cursor..mix_cursor + pref.cropped];
+            mix_cursor += pref.cropped;
+            let mixed: Vec<f32> = latent
+                .iter()
+                .zip(mix)
+                .map(|(&val, &draw)| mix_scale * val + (1.0 - mix_scale) * draw)
+                .collect();
+            ensure!(
+                mixed.iter().all(|v| v.is_finite()),
+                "non-finite mixed reference latent"
+            );
+            reference_rows.extend(patchify_latents(
+                &mixed,
+                (spec.in_channels, 1, pref.ref_lh, pref.ref_lw),
+                spec.patch,
+            ));
+            reference_extents.push((pref.ref_lh, pref.ref_lw));
+        }
+        ensure!(
+            post_cursor == generated_at && mix_cursor == noise.len(),
+            "reference noise split mismatch"
+        );
+        drop(encoder);
+    }
 
-    let (prompt_embeds, cond_rep) = run_conditioner_with_device(dev, model, &token_ids)?;
+    // 2. Build presentation, run vision tower when references are present, then run 50-layer conditioner.
+    let pres = prepare_edit_presentation(model, &spec, &request.prompt, &request.references)?;
+    let layout = image_layout(
+        &spec,
+        &pres.text_tags,
+        &reference_extents,
+        latent_h,
+        latent_w,
+    )?;
+
+    let (merged_vision, deepstack) = if pres.grids.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (vis_out, vis_rep) = run_vision_tower_with_device(
+            dev,
+            model,
+            &pres.grids,
+            &pres.pixels,
+            &VisionOptions::default(),
+        )?;
+        if diagnostics_enabled() {
+            eprintln!(
+                "tpu image stage=vision images={} patches={} tokens={} load_ms={:.1} compile_ms={:.1} exec_ms={:.1} total_ms={:.1}",
+                vis_rep.image_count,
+                vis_rep.patch_rows,
+                vis_rep.merged_tokens,
+                vis_rep.load_ms,
+                vis_rep.compile_ms,
+                vis_rep.exec_ms,
+                vis_rep.elapsed_ms,
+            );
+        }
+        (vis_out.merged, vis_out.deepstack)
+    };
+
+    let (prompt_embeds, cond_rep) = run_conditioner_multimodal_with_device_opts(
+        dev,
+        model,
+        &MultimodalConditionerInput {
+            token_ids: &pres.token_ids,
+            pos_plan: &pres.pos_plan,
+            merged_vision: &merged_vision,
+            deepstack: &deepstack,
+        },
+        &ConditionerOptions::default(),
+    )?;
     if diagnostics_enabled() {
         eprintln!(
             "tpu image stage=conditioner rows={} open_ms={:.1} compile_ms={:.1} read_ms={:.1} h2d_ms={:.1} exec_ms={:.1} total_ms={:.1}",
@@ -1636,6 +2171,16 @@ pub fn image_latents_with_device(
             cond_rep.elapsed_ms,
         );
     }
+
+    // 3. Denoise `[reference_rows | generated_rows]` while keeping reference rows bit-for-bit unchanged.
+    let prefix = layout.reference_rows * patch_dim;
+    ensure!(
+        reference_rows.len() == prefix,
+        "reference row count {} != {prefix}",
+        reference_rows.len()
+    );
+    let mut init_rows = reference_rows.clone();
+    init_rows.extend_from_slice(&noise[generated_at..mix_at]);
     let (sampled_rows, dit_rep) = image_sample_with_device(
         dev,
         model,
@@ -1644,6 +2189,10 @@ pub fn image_latents_with_device(
         &prompt_embeds,
         &DitSampleOptions::default(),
     )?;
+    ensure!(
+        sampled_rows.len() == init_rows.len() && sampled_rows[..prefix] == reference_rows[..],
+        "TPU image sample moved a reference row"
+    );
     if diagnostics_enabled() {
         eprintln!(
             "tpu image stage=dit rows={} q_tile={} resident={} pinned={} disk={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} hbm_blocks_ms={:.1} streamed_blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
@@ -1667,7 +2216,7 @@ pub fn image_latents_with_device(
         );
     }
     let values = unpatchify_latents(
-        &sampled_rows,
+        &sampled_rows[prefix..],
         (spec.in_channels, 1, latent_h, latent_w),
         spec.patch,
     );
@@ -2536,6 +3085,58 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn splice_vision_rows_and_edit_adaln_unpin_invariants() -> Result<()> {
+        let mut embeds = vec![bf16::from_f32(1.0); 5 * 4];
+        let vis = vec![bf16::from_f32(9.0); 2 * 4];
+        let splices = vec![crate::vision_input::SpliceRange {
+            chunk_rows: 1..3,
+            feature_rows: 0..2,
+        }];
+        splice_vision_rows(&mut embeds, &vis, &splices, 4)?;
+        assert!(embeds[0..4].iter().all(|&v| v == bf16::from_f32(1.0)));
+        assert!(embeds[4..12].iter().all(|&v| v == bf16::from_f32(9.0)));
+        assert!(embeds[12..20].iter().all(|&v| v == bf16::from_f32(1.0)));
+        // Mismatched feature length must error.
+        assert!(splice_vision_rows(&mut embeds, &vis[..4], &splices, 4).is_err());
+
+        // Edit layout with 1 reference (4x4 latent -> 4 ref rows) and target (4x4 latent -> 4 tgt rows).
+        let spec = ImageSpec {
+            heads: 56,
+            head_dim: 128,
+            hidden: 5376,
+            layers: 50,
+            refiner_layers: 2,
+            ffn: 14336,
+            in_channels: 24,
+            patch: [1, 2, 2],
+            text_dim: 5120,
+            freq_dim: 256,
+            time_hidden: 5376,
+            time_dim: 2688,
+            rope_freq_dim: 16,
+            rope_theta: 10_000.0,
+            norm_eps: 1e-5,
+            qk_norm_eps: 1e-5,
+            final_norm_eps: 1e-5,
+            pdd_heads: 6,
+        };
+        let text_tags = vec![1u8, 0, 0, 1];
+        let layout = image_layout(&spec, &text_tags, &[(4, 4)], 4, 4)?;
+        assert_eq!(layout.reference_rows, 4);
+        assert_eq!(layout.text_indices.len(), 4);
+        assert_eq!(layout.image_indices.len(), 8);
+        let schedule = ImageSchedule::published()?;
+        let row_plan = image_row_plan(&layout, &schedule)?;
+        let adaln = AdalnPlan::from_tags(&layout.token_tags, &row_plan)?;
+        // 6 schedule timesteps + KEYFRAME_NOISE_AUG (0.999) = 7 distinct timesteps.
+        assert_eq!(adaln.timesteps.len(), 7);
+        // Step 0: ref rows [4..8] differ from target rows [8..12] in both timestep and pair index.
+        assert_ne!(adaln.row_timesteps[0][4], adaln.row_timesteps[0][8]);
+        assert_ne!(adaln.row_pairs[0][4], adaln.row_pairs[0][8]);
         Ok(())
     }
 }

@@ -212,7 +212,7 @@ Sampling uses the plain `[S0]` prompt and the checkpoint's `generation_config.js
 
 ## Media generation
 
-`video` and `music` use CUDA; `image` uses CUDA, ROCm, or TPU for text-to-image. Default stderr contains progress and errors only, with timing fields hidden unless `--verbose` is enabled. `--verbose` prints placement, Lt and decode-plan diagnostics (on TPU, per-stage conditioner, DiT and VAE timings).
+`video` and `music` use CUDA; `image` uses CUDA, ROCm or TPU. Default stderr contains progress and errors only, with timing fields hidden unless `--verbose` is enabled. `--verbose` prints placement, Lt and decode-plan diagnostics (on TPU, per-stage VAE encode, vision, conditioner, DiT and VAE decode timings).
 
 ### MiniMax-H3 image-to-video with audio
 
@@ -284,7 +284,7 @@ ff --model <MiniMax-H3-Image-dir> image --prompt "A red cube on a wooden table" 
 
 Prompt-to-image is usable. Native generation uses six-step Euler under a derived placement, native VAE decode, truncation toward zero and Lanczos-3; one Philox draw from the request seed.
 
-On TPU (`--no-default-features --features tpu`), `image` loads `libtpu.so` from `FF_TPU_LIB` (or the dynamic linker search path when unset or empty), uses `--device` to select the addressable TPU index, and adds no TPU-only CLI flags. TPU runs one-shot text-to-image only: `--edit`, `--expand` and multi-request `--requests` (CLI resident reuse) return errors. Full requests are verified on Cloud TPU v6e at `--size 2048x1024` (CLI) and `1024x512` (pipeline gate); on v5e, op-level and DiT block gates are verified rather than a full request.
+On TPU (`--no-default-features --features tpu`), `image` loads `libtpu.so` from `FF_TPU_LIB` (or the dynamic linker search path when unset or empty), uses `--device` to select the addressable TPU index, and adds no TPU-only CLI flags. TPU runs one-shot text-to-image and `--edit`: `--expand` and multi-request `--requests` (CLI resident reuse) return errors. Full text-to-image and edit requests are verified on Cloud TPU v6e at `--size 2048x1024` (CLI) and `1024x512` (pipeline gate); on v5e, op, DiT block, vision tower and VAE encoder gates are verified rather than a full request.
 
 ### MiniMax-Music3
 
