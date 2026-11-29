@@ -937,9 +937,42 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
         "%norm_k_w",
         (r, h, hd, spec.qk_norm_eps),
     )?;
-    writeln!(
-        out,
-        "    %q_4d = stablehlo.reshape %qn : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    if chunks == 1 {
+        writeln!(
+            out,
+            "    %qt = stablehlo.transpose %qn, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
+    %kt = stablehlo.transpose %kn, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
+    %vt = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
+    %qk = stablehlo.dot_general %qt, %kt, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{h}x{r}x{hd}xbf16>, tensor<{h}x{r}x{hd}xbf16>) -> tensor<{h}x{r}x{r}xf32>
+    %scale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
+    %scale = stablehlo.broadcast_in_dim %scale_s, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
+    %scores = stablehlo.multiply %qk, %scale : tensor<{h}x{r}x{r}xf32>
+    %neg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
+    %max = \"stablehlo.reduce\"(%scores, %neg_inf) ({{
+      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+        %m = stablehlo.maximum %a, %b : tensor<f32>
+        stablehlo.return %m : tensor<f32>
+    }}) {{dimensions = array<i64: 2>}} : (tensor<{h}x{r}x{r}xf32>, tensor<f32>) -> tensor<{h}x{r}xf32>
+    %max_b = stablehlo.broadcast_in_dim %max, dims = [0, 1] : (tensor<{h}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>
+    %shifted = stablehlo.subtract %scores, %max_b : tensor<{h}x{r}x{r}xf32>
+    %exp = stablehlo.exponential %shifted : tensor<{h}x{r}x{r}xf32>
+    %sum = \"stablehlo.reduce\"(%exp, %f32_zero) ({{
+      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+        %s = stablehlo.add %a, %b : tensor<f32>
+        stablehlo.return %s : tensor<f32>
+    }}) {{dimensions = array<i64: 2>}} : (tensor<{h}x{r}x{r}xf32>, tensor<f32>) -> tensor<{h}x{r}xf32>
+    %sum_b = stablehlo.broadcast_in_dim %sum, dims = [0, 1] : (tensor<{h}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>
+    %probs_f32 = stablehlo.divide %exp, %sum_b : tensor<{h}x{r}x{r}xf32>
+    %probs = stablehlo.convert %probs_f32 : (tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xbf16>
+    %pv_f32 = stablehlo.dot_general %probs, %vt, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{h}x{r}x{r}xbf16>, tensor<{h}x{r}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xf32>
+    %pv_bf16 = stablehlo.convert %pv_f32 : (tensor<{h}x{r}x{hd}xf32>) -> tensor<{h}x{r}x{hd}xbf16>
+    %attn_t = stablehlo.transpose %pv_bf16, dims = [1, 0, 2] : (tensor<{h}x{r}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{width}xbf16>"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %q_4d = stablehlo.reshape %qn : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
     %k_4d = stablehlo.reshape %kn : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
@@ -993,8 +1026,12 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
         stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt : tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}
     }}) : (tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}) -> (tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty})
     %attn_t = stablehlo.transpose %attn_while#1, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
-    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{width}xbf16>
-    %aout_f32 = stablehlo.dot_general %attn_flat, %wout, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{width}xbf16>, tensor<{d}x{width}xbf16>) -> tensor<{r}x{d}xf32>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{width}xbf16>"
+        )?;
+    }
+    writeln!(
+        out,
+        "    %aout_f32 = stablehlo.dot_general %attn_flat, %wout, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{width}xbf16>, tensor<{d}x{width}xbf16>) -> tensor<{r}x{d}xf32>
     %aout = stablehlo.convert %aout_f32 : (tensor<{r}x{d}xf32>) -> tensor<{r}x{d}xbf16>
     %x_mid = stablehlo.add %x, %aout : tensor<{r}x{d}xbf16>"
     )?;
@@ -1939,17 +1976,34 @@ mod tests {
         let ctx = emit_h3_dit_context_embedder(7, 5120, 5376)?;
         assert_dot_precisions(&ctx, 0, 1);
 
-        let refiner = emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
+        let refiner_direct = emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
             rows: 7,
             hidden: 5376,
             heads: 56,
             head_dim: 128,
             ffn: 14336,
-            head_chunk: 7,
+            head_chunk: 56,
             norm_eps: 1e-5,
             qk_norm_eps: 1e-5,
         })?;
-        assert_dot_precisions(&refiner, 0, 8);
+        assert_dot_precisions(&refiner_direct, 0, 8);
+        assert!(!refiner_direct.contains("stablehlo.while"));
+        assert!(!refiner_direct.contains("stablehlo.dynamic_slice"));
+        assert!(refiner_direct.contains("tensor<56x7x7xf32>"));
+
+        let refiner_chunked = emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
+            rows: 256,
+            hidden: 5376,
+            heads: 56,
+            head_dim: 128,
+            ffn: 14336,
+            head_chunk: 8,
+            norm_eps: 1e-5,
+            qk_norm_eps: 1e-5,
+        })?;
+        assert_dot_precisions(&refiner_chunked, 0, 8);
+        assert!(refiner_chunked.contains("\"stablehlo.while\""));
+        assert!(refiner_chunked.contains("\"stablehlo.dynamic_slice\""));
 
         let norm_out = emit_h3_dit_norm_out(&DitNormOutSpec {
             rows: 519,

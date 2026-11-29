@@ -1042,6 +1042,7 @@ struct PddProbeReport {
 struct DiskForcedReport {
     disk_blocks: usize,
     host_cap_bytes: u64,
+    refiner_pinned_host: bool,
     bit_diffs: usize,
     passed: bool,
     live_plan: TpuPlacementPlan,
@@ -1079,6 +1080,10 @@ struct Step3Summary {
     conditioner_resident: ResidentConditionerReport,
     pdd_probe: PddProbeReport,
     dit_report: DitSampleReport,
+    dit_call2_bit_diffs: usize,
+    dit_call2_refiner_ms: f64,
+    dit_call2_blocks_ms: f64,
+    dit_call2_elapsed_ms: f64,
     dit_step0_metrics: BlockMetrics,
     dit_final_metrics: BlockMetrics,
     dit_forced_disk: DiskForcedReport,
@@ -1369,7 +1374,7 @@ fn run_step3_dit_controls(
     fix: &Step3Fixtures,
     latent_extent: [usize; 2],
 ) -> Result<Vec<ControlReport>> {
-    let mut controls = Vec::with_capacity(3);
+    let mut controls = Vec::with_capacity(4);
     let min_step0 = STEP3_CONTROL_MIN_MULT * STEP3_DIT_STEP0_REL_L2_TOL;
     let min_final = STEP3_CONTROL_MIN_MULT * STEP3_DIT_FINAL_REL_L2_TOL;
 
@@ -1431,7 +1436,36 @@ fn run_step3_dit_controls(
     );
     controls.push(c_ts);
 
-    // Control 3: negated velocity Euler sign (`latents -= dt * vel`) over all 6 steps.
+    // Control 3: skip both text refiner transformer blocks on step-0 velocity (> 3.0x STEP3_DIT_STEP0_REL_L2_TOL).
+    let (_, rep_refiner) = dit.sample(
+        dev,
+        &fix.init_noise,
+        &fix.cond_ref_bf16,
+        &DitSampleOptions {
+            skip_refiner_blocks: true,
+            stop_after_step0: true,
+            ..Default::default()
+        },
+    )?;
+    let m_refiner = compute_f32_metrics(&rep_refiner.step0_velocity, &fix.vel0_ref_bf16)?;
+    let c_refiner = ControlReport {
+        name: "dit_step0_skip_refiner_blocks".into(),
+        rel_l2: m_refiner.rel_l2,
+        rel_max_abs: m_refiner.rel_max_abs,
+        min_expected_rel_l2: min_step0,
+        failed_as_required: m_refiner.rel_l2 > min_step0,
+    };
+    println!(
+        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
+        c_refiner.name,
+        c_refiner.rel_l2,
+        c_refiner.min_expected_rel_l2,
+        c_refiner.rel_l2 / STEP3_DIT_STEP0_REL_L2_TOL,
+        c_refiner.failed_as_required
+    );
+    controls.push(c_refiner);
+
+    // Control 4: negated velocity Euler sign (`latents -= dt * vel`) over all 6 steps.
     let (bad_rows, _) = dit.sample(
         dev,
         &fix.init_noise,
@@ -1639,17 +1673,36 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     // Stage 2a: Direct F32 pdd_proj_out head-0/5 & HIGHEST precision probe on frozen BF16 norm_out rows.
     let pdd_probe = run_step3_pdd_probe(&dev, &model, &fix)?;
 
-    // One resident DiT load serves Stage 2b, the three Stage 2d controls, and Stage 4 E2E DiT.
+    // One resident DiT load serves Stage 2b (calls 1 & 2), the four Stage 2d controls, and Stage 4 E2E DiT.
     let dit_hbm_before = dev.memory_stats()?.bytes_in_use;
     let dit = TpuImageDit::load(&dev, &model, &layout, None)?;
 
-    // Stage 2b: Full 50-block 6-step DiT isolated on derived live plan.
+    // Stage 2b: Full 50-block 6-step DiT isolated on derived live plan, plus resident 2nd-call bit-exactness.
     let (dit_rows, mut dit_report) = dit.sample(
         &dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
         &DitSampleOptions::default(),
     )?;
+    let (dit_rows_call2, dit_report_call2) = dit.sample(
+        &dev,
+        &fix.init_noise,
+        &fix.cond_ref_bf16,
+        &DitSampleOptions::default(),
+    )?;
+    let dit_call2_bit_diffs = dit_rows_call2
+        .iter()
+        .zip(&dit_rows)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!(
+        "TPU_STEP4B_DIT_RESIDENT_CALL2 refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} bit_diffs={dit_call2_bit_diffs}",
+        dit_report_call2.refiner_pinned_host,
+        dit_report_call2.refiner_ms,
+        dit_report_call2.blocks_ms,
+        dit_report_call2.head_ms,
+        dit_report_call2.elapsed_ms
+    );
     let active_block_bytes = 770_725_376u64;
     check_live_plan(
         &dit_report.live_topology,
@@ -1657,6 +1710,15 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         &spec,
         active_block_bytes,
     )?;
+    let refiner_bytes = ((spec.hidden * spec.text_dim + 2 * spec.hidden) * 2) as u64
+        + (spec.refiner_layers as u64) * active_block_bytes;
+    let expect_refiner_pinned = dit_report.live_topology.has_pinned_host
+        && dit_report
+            .live_plan
+            .host_staged_bytes
+            .saturating_add(refiner_bytes)
+            <= dit_report.live_plan.usable_host_bytes;
+    let refiner_pinned_ok = dit_report.refiner_pinned_host == expect_refiner_pinned;
     let prefetch_ok = dit_report.live_plan.prefetch_depth == 0
         || dit_report
             .per_step_stats
@@ -1666,10 +1728,10 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let dit_latent = unpatchify_latents(&dit_rows, (spec.in_channels, 1, lh, lw), spec.patch);
     let dit_final_metrics = compute_f32_metrics(&dit_latent, &fix.final_latent_ref)?;
 
-    // Stage 2d: Three Stage 2 discriminating controls (reusing resident DiT, each > 3.0x tol).
+    // Stage 2d: Four Stage 2 discriminating controls (reusing resident DiT, each > 3.0x stage tol).
     let dit_controls = run_step3_dit_controls(&dev, &dit, &spec, &fix, [lh, lw])?;
     let dit_controls_pass =
-        dit_controls.len() == 3 && dit_controls.iter().all(|c| c.failed_as_required);
+        dit_controls.len() == 4 && dit_controls.iter().all(|c| c.failed_as_required);
 
     // Stage 4 (DiT leg): Composed E2E using Stage 0 CPU noise and Stage 1 TPU conditioner output.
     let (e2e_rows, _) = dit.sample(&dev, &cpu_noise, &cond_tpu, &DitSampleOptions::default())?;
@@ -1686,16 +1748,20 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         && dit_final_metrics.all_finite
         && dit_final_metrics.rel_l2 <= STEP3_DIT_FINAL_REL_L2_TOL
         && dit_final_metrics.rel_max_abs <= STEP3_DIT_FINAL_REL_MAX_ABS_TOL
+        && dit_call2_bit_diffs == 0
+        && refiner_pinned_ok
         && prefetch_ok
         && dit_hbm_ok;
     println!(
-        "TPU_STEP3_STAGE2_DIT resident={} pinned={} disk={} prefetch_depth={} step0_rel_l2={:.6e} final_rel_l2={:.6e} final_rel_max_abs={:.6e} prefetch_ok={prefetch_ok} hbm_ok={dit_hbm_ok} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} pass={dit_pass}",
+        "TPU_STEP3_STAGE2_DIT resident={} pinned={} disk={} prefetch_depth={} refiner_pinned={} unaligned={} step0_rel_l2={:.6e} final_rel_l2={:.6e} final_rel_max_abs={:.6e} call2_bit_diffs={dit_call2_bit_diffs} prefetch_ok={prefetch_ok} hbm_ok={dit_hbm_ok} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} pass={dit_pass}",
         dit_report.live_plan.count(BlockPlacement::HbmResident),
         dit_report
             .live_plan
             .count(BlockPlacement::PinnedHostStreamed),
         dit_report.live_plan.count(BlockPlacement::DiskStreamed),
         dit_report.live_plan.prefetch_depth,
+        dit_report.refiner_pinned_host,
+        dit_report.unaligned_scratch_tensors.len(),
         dit_step0_metrics.rel_l2,
         dit_final_metrics.rel_l2,
         dit_final_metrics.rel_max_abs,
@@ -1703,13 +1769,14 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         dit_report.load_adaln_ms,
         dit_report.load_compile_ms,
         dit_report.load_blocks_ms,
+        dit_report.load_refiner_ms,
         dit_report.refiner_ms,
         dit_report.blocks_ms,
         dit_report.head_ms,
         dit_report.elapsed_ms
     );
 
-    // Stage 2c: Independent fresh load forcing DiskStreamed (>= 2 blocks) and bit-exact vs Stage 2b.
+    // Stage 2c: Independent fresh load forcing DiskStreamed (>= 2 blocks + DiskStreamed refiner) and bit-exact vs Stage 2b.
     let host_blocks = dit_report
         .live_plan
         .count(BlockPlacement::PinnedHostStreamed)
@@ -1745,13 +1812,22 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         .zip(&dit_rows)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    let forced_disk_pass = forced_disk_blocks >= 2 && forced_disk_executed && forced_bit_diffs == 0;
+    let forced_disk_pass = forced_disk_blocks >= 2
+        && forced_disk_executed
+        && !forced_report.refiner_pinned_host
+        && forced_bit_diffs == 0;
     println!(
-        "TPU_STEP3_STAGE2_DISK_FORCED host_cap={host_cap_bytes} disk_blocks={forced_disk_blocks} disk_executed={forced_disk_executed} bit_diffs={forced_bit_diffs} pass={forced_disk_pass}"
+        "TPU_STEP3_STAGE2_DISK_FORCED host_cap={host_cap_bytes} disk_blocks={forced_disk_blocks} disk_executed={forced_disk_executed} refiner_pinned={} load_adaln_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_ms={:.1} bit_diffs={forced_bit_diffs} pass={forced_disk_pass}",
+        forced_report.refiner_pinned_host,
+        forced_report.load_adaln_ms,
+        forced_report.load_blocks_ms,
+        forced_report.load_refiner_ms,
+        forced_report.refiner_ms,
     );
     let dit_forced_disk = DiskForcedReport {
         disk_blocks: forced_disk_blocks,
         host_cap_bytes,
+        refiner_pinned_host: forced_report.refiner_pinned_host,
         bit_diffs: forced_bit_diffs,
         passed: forced_disk_pass,
         live_plan: forced_report.live_plan,
@@ -1866,6 +1942,10 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         conditioner_resident,
         pdd_probe,
         dit_report,
+        dit_call2_bit_diffs,
+        dit_call2_refiner_ms: dit_report_call2.refiner_ms,
+        dit_call2_blocks_ms: dit_report_call2.blocks_ms,
+        dit_call2_elapsed_ms: dit_report_call2.elapsed_ms,
         dit_step0_metrics,
         dit_final_metrics,
         dit_forced_disk,
