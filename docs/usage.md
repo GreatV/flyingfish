@@ -27,7 +27,7 @@ The default is `~/.flyingfish`, created on first use. Override it with `--runtim
 |---|---|---|
 | `--model <MODEL>` | Required, or `FLYINGFISH_MODEL` | Published model directory, or EOU and Multitalker `.nemo` archive; before the command |
 | `--runtime-dir <RUNTIME_DIR>` | `~/.flyingfish`; `--runtime-dir` or `FLYINGFISH_RUNTIME_DIR` | Per-machine calibration |
-| `--device <DEVICE>` | `0` | GPU index |
+| `--device <DEVICE>` | `0` | GPU or addressable TPU device index |
 | `--verbose` | Flag | Print placement, Lt and decode-plan diagnostics |
 | `--capacity <CAPACITY>` | `4096` | Token workspace and KV capacity |
 | `--chunk <CHUNK>` | Derived from VRAM budget and tile shapes | Prefill chunk override |
@@ -212,7 +212,7 @@ Sampling uses the plain `[S0]` prompt and the checkpoint's `generation_config.js
 
 ## Media generation
 
-`video` and `music` use CUDA; `image` uses CUDA or ROCm. Default stderr contains progress and errors only, with timing fields hidden unless `--verbose` is enabled. `--verbose` prints placement, Lt and decode-plan diagnostics.
+`video` and `music` use CUDA; `image` uses CUDA, ROCm, or TPU for text-to-image. Default stderr contains progress and errors only, with timing fields hidden unless `--verbose` is enabled. `--verbose` prints placement, Lt and decode-plan diagnostics (on TPU, per-stage conditioner, DiT and VAE timings).
 
 ### MiniMax-H3 image-to-video with audio
 
@@ -283,6 +283,8 @@ ff --model <MiniMax-H3-Image-dir> image --prompt "A red cube on a wooden table" 
 `image` requires `--prompt <PROMPT>`, `--size <SIZE>` in `WIDTHxHEIGHT` form, `--seed <SEED>` and `-o, --output <OUTPUT>`. No seed default is documented. `--expand <EXPAND>` replaces the prompt through the expander; repeated `--edit <EDIT>` supplies upright RGB8 references. Output is PNG at the requested size, and `--json` reports size, seed and reference count. Without it, stdout prints the output path.
 
 Prompt-to-image is usable. Native generation uses six-step Euler under a derived placement, native VAE decode, truncation toward zero and Lanczos-3; one Philox draw from the request seed.
+
+On TPU (`--no-default-features --features tpu`), `image` loads `libtpu.so` from `FF_TPU_LIB` (or the dynamic linker search path when unset or empty), uses `--device` to select the addressable TPU index, and adds no TPU-only CLI flags. TPU runs one-shot text-to-image only: `--edit`, `--expand` and multi-request `--requests` (CLI resident reuse) return errors. Full requests are verified on Cloud TPU v6e at `--size 2048x1024` (CLI) and `1024x512` (pipeline gate); on v5e, op-level and DiT block gates are verified rather than a full request.
 
 ### MiniMax-Music3
 

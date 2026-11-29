@@ -20,6 +20,7 @@ Inference engine in Rust for language, multimodal, speech, diffusion, media-gene
 |---|---|---|
 | NVIDIA Ampere and Ada (sm_86, sm_89) | CUDA | Supported |
 | AMD RDNA3 (gfx1100) | ROCm and HIP | Supported for the models whose backends in [docs/models.md](docs/models.md) include ROCm |
+| Google Cloud TPU (v5e, v6e) | PJRT/StableHLO via libtpu | MiniMax-H3-Image text-to-image (full request verified on v6e; op and block gates verified on v5e; image edit and video not on TPU) |
 | NVIDIA Blackwell (sm_120) | CUDA | In progress |
 | Apple Silicon | Metal | Planned |
 
@@ -60,6 +61,14 @@ cargo build --release --no-default-features --features rocm
 ```
 
 It needs `hipcc` (found through `HIP_HOME`, `ROCM_PATH` or `PATH`) and the hipBLAS and hipBLASLt libraries; it does not use the device nightly toolchain. Kernels are compiled for the architectures that `rocminfo` reports; set `ROCM_ARCH_LIST` (for example `gfx1100`) to build without a GPU visible.
+
+### Google Cloud TPU
+
+```sh
+cargo build --release --no-default-features --features tpu
+```
+
+It needs only the stable Rust toolchain pinned in `rust-toolchain.toml`; no CUDA toolkit, `hipcc` or device nightly toolchain is needed. At runtime it loads `libtpu.so` via `dlopen` from `FF_TPU_LIB`, or from the dynamic linker search path when `FF_TPU_LIB` is unset or empty.
 
 ### Host-only
 
