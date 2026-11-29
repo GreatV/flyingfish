@@ -484,14 +484,14 @@ impl Blas {
     }
 }
 
-fn repeat_matches(
+fn repeat_flags(
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     scan: &cudarc::driver::CudaFunction,
     flags: &mut cudarc::driver::CudaSlice<u32>,
     pair: [u64; 2],
     len: usize,
     sms: usize,
-) -> Result<bool> {
+) -> Result<u32> {
     use cudarc::driver::{LaunchConfig, PushKernelArg};
     let blocks = u32::try_from(len.div_ceil(256).min(8 * sms))?;
     ensure!(blocks > 0, "dense Lt repeat scan has no elements or SMs");
@@ -512,12 +512,25 @@ fn repeat_matches(
     let mut bits = [0u32];
     stream.memcpy_dtoh(flags, &mut bits)?;
     stream.synchronize()?;
-    let [bits] = bits;
+    Ok(bits[0])
+}
+
+fn flags_match(bits: u32) -> Result<bool> {
     ensure!(bits & 2 == 0, "nonfinite dense Lt setup output");
     ensure!(bits & 4 != 0, "dense Lt setup output has no signal");
     Ok(bits & 1 == 0)
 }
 
+fn comparison_stripes(
+    words: usize,
+    capacity: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..words)
+        .step_by(capacity)
+        .map(move |at| at..at + capacity.min(words - at))
+}
+
+#[derive(Default)]
 struct Agreement {
     different: bool,
     largest: f32,
@@ -527,14 +540,7 @@ struct Agreement {
 }
 
 impl Agreement {
-    fn read(a: u64, b: u64, len: usize) -> Result<Self> {
-        let mut result = Self {
-            different: false,
-            largest: 0.0,
-            peak: 0.0,
-            residual: 0.0,
-            energy: 0.0,
-        };
+    fn read(&mut self, a: u64, b: u64, len: usize) -> Result<()> {
         let mut lhs = vec![bf16::ZERO; len.min(1 << 20)];
         let mut rhs = lhs.clone();
         for at in (0..len).step_by(lhs.len()) {
@@ -550,42 +556,38 @@ impl Agreement {
                     x.is_finite() && y.is_finite(),
                     "nonfinite dense Lt setup output"
                 );
-                result.different |= reference.to_bits() != trial.to_bits();
+                self.different |= reference.to_bits() != trial.to_bits();
                 let d = (x - y).abs();
-                result.largest = result.largest.max(d);
-                result.peak = result.peak.max(x.abs());
-                result.residual += f64::from(d).powi(2);
-                result.energy += f64::from(x).powi(2);
+                self.largest = self.largest.max(d);
+                self.peak = self.peak.max(x.abs());
+                self.residual += f64::from(d).powi(2);
+                self.energy += f64::from(x).powi(2);
             }
         }
-        ensure!(result.energy > 0.0, "dense Lt setup output has no signal");
-        Ok(result)
+        Ok(())
     }
 
-    fn accepts(&self, exact: bool) -> bool {
-        !self.different
+    fn accepts(&self, exact: bool) -> Result<bool> {
+        ensure!(self.energy > 0.0, "dense Lt setup output has no signal");
+        Ok(!self.different
             || (!exact
                 && self.largest <= 2f32.powi(self.peak.log2().floor() as i32 - 7)
-                && self.residual <= self.energy * (1.0 / 256.0f64).powi(2))
+                && self.residual <= self.energy * (1.0 / 256.0f64).powi(2)))
     }
 }
 
+struct Trial {
+    algo: Algo,
+    suffix: Option<Plan>,
+    repeat: u32,
+    reference: u32,
+    row_order: u32,
+    agreement: Agreement,
+}
+
 impl Blas {
-    fn row_order_matches(
-        &self,
-        ops: &Operands,
-        desc: &Descriptor,
-        algo: Algo,
-        saved: u64,
-    ) -> Result<bool> {
-        let Some(remainder) = desc.ffn_tail else {
-            return Ok(true);
-        };
+    fn suffix_plan(&self, desc: &Descriptor, algo: Algo, rows: usize) -> Result<Option<Plan>> {
         let shape = desc.shape;
-        let rows = remainder.max(1).min(shape.rows);
-        if rows == shape.rows {
-            return Ok(true);
-        }
         let smaller = Plan::build(
             self.handle,
             (rows, shape.output, shape.input, shape.input),
@@ -600,27 +602,10 @@ impl Blas {
         );
         let p = match smaller {
             Ok(plan) => plan,
-            Err(error) if Self::is_not_supported(&error) => return Ok(false),
+            Err(error) if Self::is_not_supported(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if p.workspace > desc.workspace {
-            return Ok(false);
-        }
-        let start = shape.rows - rows;
-        let mut tail = Operands {
-            weight: ops.weight,
-            input: ops.input,
-            output: ops.output,
-        };
-        tail.input.ptr += u64::try_from(start * shape.input * 2)?;
-        tail.launch(self, &p, &algo)?;
-        self.stream.synchronize()?;
-        let compare = Agreement::read(
-            saved + u64::try_from(start * shape.output * 2)?,
-            ops.output.ptr,
-            rows * shape.output,
-        )?;
-        Ok(!compare.different)
+        Ok((p.workspace <= desc.workspace).then_some(p))
     }
 
     fn fill_dense(
@@ -628,56 +613,121 @@ impl Blas {
         plan: &Plan,
         desc: Descriptor,
         ops: &Operands,
-        copies: [u64; 2],
+        copies: [Tensor<bf16, 2>; 2],
     ) -> Result<Selection> {
         let start = std::time::Instant::now();
         let candidates = self.dense_algorithms(plan, &desc)?;
-        let mut legal = Vec::new();
-        let len = desc
-            .shape
-            .rows
-            .checked_mul(desc.shape.output)
+        let LinearShape {
+            rows,
+            output,
+            input,
+        } = desc.shape;
+        let words = rows
+            .checked_mul(output)
             .context("dense setup output size")?;
-        let copy = |dest| -> Result<()> {
-            unsafe {
-                cudarc::driver::result::memcpy_dtod_async(
-                    dest,
-                    ops.output.ptr,
-                    len * 2,
-                    self.stream.cu_stream(),
-                )?;
-            }
-            Ok(())
-        };
+        let stripe_words = copies[0].shape.iter().map(|&n| n as usize).product();
+        let suffix_rows = desc.ffn_tail.map(|r| r.max(1)).filter(|&r| r < rows);
+        let suffix_start = rows - suffix_rows.unwrap_or(0);
+        let mut suffix_ops = Operands { ..*ops };
+        if suffix_rows.is_some() {
+            suffix_ops.input.ptr += u64::try_from(suffix_start * input * 2)?;
+        }
+        let suffix_offset = suffix_start * output;
+        let mut trials = Vec::with_capacity(candidates.len());
+        for (i, algo) in candidates.into_iter().enumerate() {
+            let suffix = match suffix_rows {
+                Some(n) if i != 0 => self.suffix_plan(&desc, algo, n)?,
+                _ => None,
+            };
+            trials.push(Trial {
+                algo,
+                suffix,
+                repeat: 0,
+                reference: 0,
+                row_order: 0,
+                agreement: Agreement::default(),
+            });
+        }
         let scan = super::cubin::module(self.stream.context(), "q38_common")?
             .load_function("bf16_repeat_flags")?;
         let mut flags = self.stream.alloc_zeros::<u32>(1)?;
-        for (i, algo) in candidates.into_iter().enumerate() {
-            ops.launch(self, plan, &algo)?;
-            if i == 0 {
-                copy(copies[0])?;
+        let mut compare = |a, b, n| {
+            repeat_flags(
+                &self.stream,
+                &scan,
+                &mut flags,
+                [a, b],
+                n,
+                self.skinny_device.0,
+            )
+        };
+        let exact = desc.ffn_tail.is_some_and(|n| n > 0);
+        let [reference, first] = copies.map(|c| c.ptr);
+        let mut compared = 0;
+        for stripe in comparison_stripes(words, stripe_words) {
+            let (begin, end) = (stripe.start, stripe.end);
+            let count = stripe.len();
+            let actual = ops.output.ptr + u64::try_from(begin * 2)?;
+            for (i, trial) in trials.iter_mut().enumerate() {
+                let saved = if i == 0 { reference } else { first };
+                ops.launch(self, plan, &trial.algo)?;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        saved,
+                        actual,
+                        count * 2,
+                        self.stream.cu_stream(),
+                    )?;
+                }
+                ops.launch(self, plan, &trial.algo)?;
+                trial.repeat |= compare(saved, actual, count)?;
+                if i == 0 {
+                    continue;
+                }
+                if exact {
+                    trial.reference |= compare(reference, actual, count)?;
+                } else {
+                    trial.agreement.read(reference, actual, count)?;
+                }
+                if let Some(suffix) = &trial.suffix
+                    && end > suffix_offset
+                {
+                    let at = begin.max(suffix_offset);
+                    suffix_ops.launch(self, suffix, &trial.algo)?;
+                    trial.row_order |= compare(
+                        first + u64::try_from((at - begin) * 2)?,
+                        ops.output.ptr + u64::try_from((at - suffix_offset) * 2)?,
+                        end - at,
+                    )?;
+                }
             }
-            copy(copies[1])?;
-            ops.launch(self, plan, &algo)?;
+            compared += count;
+        }
+        ensure!(
+            compared == words,
+            "dense comparison covered {compared} of {words} elements"
+        );
+        let mut legal = Vec::new();
+        for (i, trial) in trials.into_iter().enumerate() {
             ensure!(
-                repeat_matches(
-                    &self.stream,
-                    &scan,
-                    &mut flags,
-                    [copies[1], ops.output.ptr],
-                    len,
-                    self.skinny_device.0,
-                )?,
+                flags_match(trial.repeat)?,
                 "unsplit dense Lt same-plan repeat differs: {:?}",
-                algo_config(&algo)?
+                algo_config(&trial.algo)?
             );
-            let exact = desc.ffn_tail.is_some_and(|rows| rows > 0);
-            if i == 0
-                || (Agreement::read(copies[0], ops.output.ptr, len)?.accepts(exact)
-                    && self.row_order_matches(ops, &desc, algo, copies[1])?)
-            {
-                legal.push(algo);
+            if i != 0 {
+                let agrees = if exact {
+                    flags_match(trial.reference)?
+                } else {
+                    trial.agreement.accepts(false)?
+                };
+                if !agrees
+                    || (suffix_rows.is_some()
+                        && (trial.suffix.is_none() || !flags_match(trial.row_order)?))
+                {
+                    continue;
+                }
             }
+            legal.push(trial.algo);
         }
         let medians_ms = self.time_dense(plan, ops, &legal)?;
         let (index, challenger_margin) = measured_winner(&medians_ms)?;
@@ -817,7 +867,10 @@ impl Blas {
         ensure!(
             weight.shape[1] == input.shape[1]
                 && output.shape == [input.shape[0], weight.shape[0]]
-                && copies.iter().all(|c| c.shape == output.shape),
+                && copies[0].shape == copies[1].shape
+                && copies[0].shape[0] <= output.shape[0]
+                && (copies[0].shape[1] == output.shape[1]
+                    || (copies[0].shape[0] == 1 && copies[0].shape[1] < output.shape[1])),
             "dense Lt qualification geometry"
         );
         let operands = Operands {
@@ -872,7 +925,7 @@ impl Blas {
                         )?;
                     }
                 }
-                self.fill_dense(plan, desc.clone(), &operands, copies.map(|t| t.ptr))
+                self.fill_dense(plan, desc.clone(), &operands, copies)
             })?;
             let algo = self.restore_dense_algo(choice.algorithm)?;
             let bound = Plan::build(
@@ -892,9 +945,14 @@ impl Blas {
                 "dense Lt cache workspace recheck differs"
             );
             if crate::backend::diagnostics_enabled() {
+                let words = copies[0]
+                    .shape
+                    .iter()
+                    .map(|&n| n as usize)
+                    .product::<usize>();
                 eprintln!(
                     "{}",
-                    serde_json::json!({"dense_lt":{"filled":filled,"setup_seconds":setup_start.elapsed().as_secs_f64(),"selection":choice}})
+                    serde_json::json!({"dense_lt":{"filled":filled,"setup_seconds":setup_start.elapsed().as_secs_f64(),"comparison_elements":words,"comparison_stripes":(shape.rows * shape.output).div_ceil(words),"selection":choice}})
                 );
             }
             if !family {
@@ -961,7 +1019,11 @@ mod tests {
         let scan = crate::backend::cuda::cubin::module(&device.ctx, "q38_common")?
             .load_function("bf16_repeat_flags")?;
         let mut flags = stream.alloc_zeros::<u32>(1)?;
-        for len in [39_741 * 7_168, 3_057 * 28_672] {
+        for (len, stripe) in [
+            (39_741 * 7_168, 39_741 * 7_168),
+            (3_057 * 28_672, 3_057 * 28_672),
+            (19_871 * 28_672, 9_935 * 28_672),
+        ] {
             let mut a = stream.alloc_zeros::<bf16>(len)?;
             let mut b = stream.alloc_zeros::<bf16>(len)?;
             for (first, lhs, rhs, expected) in [
@@ -979,9 +1041,24 @@ mod tests {
                 stream.memcpy_htod(&[bf16::from_bits(rhs)], &mut b.slice_mut(len - 1..))?;
                 let (ap, _a) = a.device_ptr(stream);
                 let (bp, _b) = b.device_ptr(stream);
-                let actual =
-                    repeat_matches(stream, &scan, &mut flags, [ap, bp], len, device.info.sms);
-                let host = Agreement::read(ap, bp, len).map(|value| !value.different);
+                let mut bits = 0;
+                for part in comparison_stripes(len, stripe) {
+                    if stripe < len && part.end == len && first == 1 {
+                        assert!(flags_match(bits)?, "earlier stripes differ");
+                    }
+                    let offset = (part.start * 2) as u64;
+                    bits |= repeat_flags(
+                        stream,
+                        &scan,
+                        &mut flags,
+                        [ap + offset, bp + offset],
+                        part.len(),
+                        device.info.sms,
+                    )?;
+                }
+                let actual = flags_match(bits);
+                let mut oracle = Agreement::default();
+                let host = oracle.read(ap, bp, len).and_then(|()| oracle.accepts(true));
                 assert_eq!(
                     host.map_err(|e| e.to_string()),
                     expected.map_err(String::from)
@@ -991,6 +1068,14 @@ mod tests {
                     expected.map_err(String::from),
                     "{len} words, tail {lhs:04x}/{rhs:04x}"
                 );
+                if stripe < len && first == 1 {
+                    println!(
+                        "DENSE_LT_STRIPE_CONTROL words={len} stripes={} last_word={:04x}/{:04x} prefix_equal=true complete_equal=false",
+                        len.div_ceil(stripe),
+                        lhs,
+                        rhs
+                    );
+                }
             }
         }
         Ok(())
