@@ -262,13 +262,42 @@ impl StreamedDitBlock {
     }
 }
 
-/// Compiles one MiniMax-H3-Image DiT main block for `(rows, adaln_pairs, head_chunk)`.
+pub const DIT_Q_TILE_THRESHOLD_ROWS: usize = 1024;
+pub const DIT_Q_TILE_ROWS: usize = 256;
+
+/// Default query tile size for DiT attention (`256` for `rows > 1024`, `0` untiled for `rows <= 1024`).
+pub fn default_dit_q_tile(rows: usize) -> usize {
+    if rows > DIT_Q_TILE_THRESHOLD_ROWS {
+        DIT_Q_TILE_ROWS
+    } else {
+        0
+    }
+}
+
+/// Compiles one MiniMax-H3-Image DiT main block for `(rows, adaln_pairs, head_chunk)` using the default Q-tiling.
 pub fn compile_h3_dit_block(
     dev: &TpuDevice,
     spec: &ImageSpec,
     rows: usize,
     adaln_pairs: usize,
     head_chunk: usize,
+) -> Result<TpuExecutable> {
+    compile_h3_dit_block_tiled(
+        dev,
+        spec,
+        (rows, adaln_pairs, head_chunk),
+        default_dit_q_tile(rows),
+        false,
+    )
+}
+
+/// Compiles one MiniMax-H3-Image DiT main block with explicit `q_tile` (`0` = untiled) and `mask_last_key_tile`.
+pub fn compile_h3_dit_block_tiled(
+    dev: &TpuDevice,
+    spec: &ImageSpec,
+    (rows, adaln_pairs, head_chunk): (usize, usize, usize),
+    q_tile: usize,
+    mask_last_key_tile: bool,
 ) -> Result<TpuExecutable> {
     let hlo_spec = DitBlockHloSpec {
         rows,
@@ -278,6 +307,8 @@ pub fn compile_h3_dit_block(
         ffn: spec.ffn,
         rotary_dim: 6 * spec.rope_freq_dim,
         head_chunk,
+        q_tile,
+        mask_last_key_tile,
         adaln_pairs,
         norm_eps: spec.norm_eps,
         qk_norm_eps: spec.qk_norm_eps,
@@ -663,6 +694,133 @@ pub struct StackStepStats {
     pub disk_blocks_run: usize,
     pub overlapped_prefetches: usize,
     pub peak_staging_slots: usize,
+    pub hbm_blocks_ms: f64,
+    pub streamed_blocks_ms: f64,
+}
+
+trait StepRunner {
+    type Slot;
+    type Event;
+
+    fn is_hbm_resident(&self, block: usize) -> bool;
+    fn record_block_tier(&self, block: usize, stats: &mut StackStepStats);
+    fn stage_async(&mut self, block: usize) -> Result<Self::Slot>;
+    fn await_staged(&mut self, block: usize, slot: &Self::Slot) -> Result<()>;
+    fn execute_async(&mut self, block: usize, staged: Option<&Self::Slot>) -> Result<Self::Event>;
+    fn wait_event(&mut self, block: usize, event: Self::Event) -> Result<()>;
+    fn release_staged(&mut self, block: usize, slot: Self::Slot);
+}
+
+fn run_step_schedule<R: StepRunner>(
+    schedule: &[PrefetchStep],
+    prefetch_depth: usize,
+    runner: &mut R,
+) -> Result<StackStepStats> {
+    let mut stats = StackStepStats::default();
+    let mut active_slot: Option<(usize, R::Slot)> = None;
+    let mut prefetched_slot: Option<(usize, R::Slot)> = None;
+    let mut pending_hbm_events: Vec<(usize, R::Event)> = Vec::new();
+    let mut hbm_burst_start: Option<Instant> = None;
+
+    for step in schedule {
+        let b = step.block;
+        if step.release_after && !pending_hbm_events.is_empty() {
+            for (hb, ev) in pending_hbm_events.drain(..) {
+                runner.wait_event(hb, ev)?;
+            }
+            if let Some(t0) = hbm_burst_start.take() {
+                stats.hbm_blocks_ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
+        }
+
+        let t_stream = if step.release_after {
+            Some(Instant::now())
+        } else {
+            if hbm_burst_start.is_none() {
+                hbm_burst_start = Some(Instant::now());
+            }
+            None
+        };
+
+        if let Some(load_b) = step.load_before {
+            ensure!(
+                load_b == b && active_slot.is_none(),
+                "prefetch schedule load_before mismatch at block {b}"
+            );
+            let staged = runner.stage_async(b)?;
+            active_slot = Some((b, staged));
+        } else if step.release_after {
+            let (pf_b, staged) = prefetched_slot
+                .take()
+                .with_context(|| format!("missing prefetched weights for block {b}"))?;
+            ensure!(pf_b == b, "prefetched block {pf_b} != {b}");
+            active_slot = Some((b, staged));
+        }
+
+        if let Some((_, staged)) = active_slot.as_ref() {
+            runner.await_staged(b, staged)?;
+        }
+
+        let live_before =
+            usize::from(active_slot.is_some()) + usize::from(prefetched_slot.is_some());
+        stats.peak_staging_slots = stats.peak_staging_slots.max(live_before);
+        runner.record_block_tier(b, &mut stats);
+
+        let staged_ref = if runner.is_hbm_resident(b) {
+            None
+        } else {
+            Some(&active_slot.as_ref().context("missing active slot")?.1)
+        };
+        let ev = runner.execute_async(b, staged_ref)?;
+
+        if let Some(next_b) = step.prefetch_during {
+            ensure!(
+                prefetched_slot.is_none(),
+                "prefetch slot already occupied before block {next_b}"
+            );
+            let staged = runner.stage_async(next_b)?;
+            prefetched_slot = Some((next_b, staged));
+            stats.overlapped_prefetches += 1;
+            let live_during =
+                usize::from(active_slot.is_some()) + usize::from(prefetched_slot.is_some());
+            stats.peak_staging_slots = stats.peak_staging_slots.max(live_during);
+        }
+
+        if step.release_after {
+            runner.wait_event(b, ev)?;
+            let (rel_b, slot) = active_slot
+                .take()
+                .with_context(|| format!("missing active slot to release for block {b}"))?;
+            ensure!(rel_b == b, "release block {rel_b} != {b}");
+            runner.release_staged(b, slot);
+            if let Some(t0) = t_stream {
+                stats.streamed_blocks_ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
+        } else {
+            pending_hbm_events.push((b, ev));
+        }
+    }
+
+    if !pending_hbm_events.is_empty() {
+        for (hb, ev) in pending_hbm_events.drain(..) {
+            runner.wait_event(hb, ev)?;
+        }
+        if let Some(t0) = hbm_burst_start.take() {
+            stats.hbm_blocks_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+    }
+
+    ensure!(
+        active_slot.is_none() && prefetched_slot.is_none(),
+        "DitBlockStack leaked staging slot after step"
+    );
+    ensure!(
+        stats.peak_staging_slots <= prefetch_depth,
+        "staging slots {} exceeded prefetch_depth {}",
+        stats.peak_staging_slots,
+        prefetch_depth
+    );
+    Ok(stats)
 }
 
 enum PlacedDitBlock {
@@ -815,107 +973,109 @@ impl DitBlockStack {
         }
     }
 
-    /// Runs all 50 blocks for one denoising step, overlapping next-block H2D copies with TPU compute.
+    /// Runs all 50 blocks for one denoising step, dispatching HBM-resident blocks asynchronously
+    /// and overlapping next-block H2D copies with TPU compute.
     pub fn run_step(
         &self,
         dev: &TpuDevice,
         exec: &TpuExecutable,
         ckpt: &MappedCheckpoint,
-        mut x: TpuBuffer,
+        x: TpuBuffer,
         (row_pairs, rotary, rows): (&TpuBuffer, &TpuBuffer, usize),
     ) -> Result<(TpuBuffer, StackStepStats)> {
-        let out_bytes = rows * self.spec.hidden * 2;
-        let mut stats = StackStepStats::default();
-        let mut active_slot: Option<(usize, [TpuBuffer; 10])> = None;
-        let mut prefetched_slot: Option<(usize, [TpuBuffer; 10])> = None;
+        struct TpuStepRunner<'a> {
+            stack: &'a DitBlockStack,
+            dev: &'a TpuDevice,
+            exec: &'a TpuExecutable,
+            ckpt: &'a MappedCheckpoint,
+            row_pairs: &'a TpuBuffer,
+            rotary: &'a TpuBuffer,
+            out_bytes: usize,
+            x: Option<TpuBuffer>,
+        }
 
-        for step in &self.schedule {
-            let b = step.block;
-            if let Some(load_b) = step.load_before {
-                ensure!(
-                    load_b == b && active_slot.is_none(),
-                    "prefetch schedule load_before mismatch at block {b}"
-                );
-                let staged = self.stage_block_to_hbm_async(dev, ckpt, b)?;
-                active_slot = Some((b, staged));
-            } else if step.release_after {
-                let (pf_b, staged) = prefetched_slot
-                    .take()
-                    .with_context(|| format!("missing prefetched weights for block {b}"))?;
-                ensure!(pf_b == b, "prefetched block {pf_b} != {b}");
-                active_slot = Some((b, staged));
+        impl StepRunner for TpuStepRunner<'_> {
+            type Slot = [TpuBuffer; 10];
+            type Event = TpuEvent;
+
+            fn is_hbm_resident(&self, block: usize) -> bool {
+                matches!(self.stack.blocks[block], PlacedDitBlock::HbmResident(_))
             }
 
-            if let Some((_, ref staged)) = active_slot {
-                for buf in staged {
+            fn record_block_tier(&self, block: usize, stats: &mut StackStepStats) {
+                match self.stack.blocks[block] {
+                    PlacedDitBlock::HbmResident(_) => stats.hbm_blocks_run += 1,
+                    PlacedDitBlock::PinnedHost(_) => stats.pinned_blocks_run += 1,
+                    PlacedDitBlock::PageableHost(_) => stats.pageable_blocks_run += 1,
+                    PlacedDitBlock::DiskStreamed { .. } => stats.disk_blocks_run += 1,
+                }
+            }
+
+            fn stage_async(&mut self, block: usize) -> Result<Self::Slot> {
+                self.stack
+                    .stage_block_to_hbm_async(self.dev, self.ckpt, block)
+            }
+
+            fn await_staged(&mut self, block: usize, slot: &Self::Slot) -> Result<()> {
+                for buf in slot {
                     buf.await_ready()
-                        .with_context(|| format!("await staged weights for block {b}"))?;
+                        .with_context(|| format!("await staged weights for block {block}"))?;
                 }
+                Ok(())
             }
 
-            let live_before =
-                usize::from(active_slot.is_some()) + usize::from(prefetched_slot.is_some());
-            stats.peak_staging_slots = stats.peak_staging_slots.max(live_before);
-
-            let weights_ref: &[TpuBuffer; 10] = match &self.blocks[b] {
-                PlacedDitBlock::HbmResident(bufs) => {
-                    stats.hbm_blocks_run += 1;
-                    bufs
+            fn execute_async(
+                &mut self,
+                block: usize,
+                staged: Option<&Self::Slot>,
+            ) -> Result<Self::Event> {
+                let weights_ref: &[TpuBuffer; 10] = match &self.stack.blocks[block] {
+                    PlacedDitBlock::HbmResident(bufs) => bufs,
+                    PlacedDitBlock::PinnedHost(_)
+                    | PlacedDitBlock::PageableHost(_)
+                    | PlacedDitBlock::DiskStreamed { .. } => {
+                        staged.with_context(|| format!("missing active slot for block {block}"))?
+                    }
+                };
+                let cur_x = self.x.as_ref().context("missing activation buffer")?;
+                let mut args: Vec<&TpuBuffer> = Vec::with_capacity(14);
+                args.push(cur_x);
+                args.push(&self.stack.adaln_hbm[block]);
+                args.push(self.row_pairs);
+                args.push(self.rotary);
+                for wb in weights_ref {
+                    args.push(wb);
                 }
-                PlacedDitBlock::PinnedHost(_) => {
-                    stats.pinned_blocks_run += 1;
-                    &active_slot.as_ref().context("missing active slot")?.1
-                }
-                PlacedDitBlock::PageableHost(_) => {
-                    stats.pageable_blocks_run += 1;
-                    &active_slot.as_ref().context("missing active slot")?.1
-                }
-                PlacedDitBlock::DiskStreamed { .. } => {
-                    stats.disk_blocks_run += 1;
-                    &active_slot.as_ref().context("missing active slot")?.1
-                }
-            };
-
-            let mut args: Vec<&TpuBuffer> = Vec::with_capacity(14);
-            args.push(&x);
-            args.push(&self.adaln_hbm[b]);
-            args.push(row_pairs);
-            args.push(rotary);
-            for wb in weights_ref {
-                args.push(wb);
+                let (mut outs, ev) = self.exec.execute_async(&args, &[self.out_bytes])?;
+                let next_x = outs.pop().context("DiT block returned zero outputs")?;
+                self.x = Some(next_x);
+                Ok(ev)
             }
 
-            let (mut outs, ev) = exec.execute_async(&args, &[out_bytes])?;
-            if let Some(next_b) = step.prefetch_during {
-                ensure!(
-                    prefetched_slot.is_none(),
-                    "prefetch slot already occupied before block {next_b}"
-                );
-                let staged = self.stage_block_to_hbm_async(dev, ckpt, next_b)?;
-                prefetched_slot = Some((next_b, staged));
-                stats.overlapped_prefetches += 1;
-                let live_during =
-                    usize::from(active_slot.is_some()) + usize::from(prefetched_slot.is_some());
-                stats.peak_staging_slots = stats.peak_staging_slots.max(live_during);
+            fn wait_event(&mut self, block: usize, event: Self::Event) -> Result<()> {
+                event
+                    .wait()
+                    .with_context(|| format!("DiT block {block} execute"))
             }
-            ev.wait()
-                .with_context(|| format!("DiT block {b} execute"))?;
-            x = outs.pop().context("DiT block returned zero outputs")?;
-            if step.release_after {
-                active_slot = None;
+
+            fn release_staged(&mut self, _block: usize, slot: Self::Slot) {
+                drop(slot);
             }
         }
-        ensure!(
-            active_slot.is_none() && prefetched_slot.is_none(),
-            "DitBlockStack leaked staging slot after step"
-        );
-        ensure!(
-            stats.peak_staging_slots <= self.plan.prefetch_depth,
-            "staging slots {} exceeded prefetch_depth {}",
-            stats.peak_staging_slots,
-            self.plan.prefetch_depth
-        );
-        Ok((x, stats))
+
+        let mut runner = TpuStepRunner {
+            stack: self,
+            dev,
+            exec,
+            ckpt,
+            row_pairs,
+            rotary,
+            out_bytes: rows * self.spec.hidden * 2,
+            x: Some(x),
+        };
+        let stats = run_step_schedule(&self.schedule, self.plan.prefetch_depth, &mut runner)?;
+        let out_x = runner.x.context("missing output activation after step")?;
+        Ok((out_x, stats))
     }
 }
 
@@ -1793,6 +1953,141 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn async_hbm_dispatch_drains_at_first_streamed_block_and_step_end() -> Result<()> {
+        assert_eq!(default_dit_q_tile(519), 0);
+        assert_eq!(default_dit_q_tile(1024), 0);
+        assert_eq!(default_dit_q_tile(1025), 256);
+        assert_eq!(default_dit_q_tile(4102), 256);
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Op {
+            Stage(usize),
+            Await(usize),
+            Exec(usize),
+            Wait(usize),
+            Release(usize),
+        }
+
+        struct TraceRunner<'a> {
+            placements: &'a [BlockPlacement],
+            ops: Vec<Op>,
+        }
+
+        impl StepRunner for TraceRunner<'_> {
+            type Slot = usize;
+            type Event = usize;
+
+            fn is_hbm_resident(&self, block: usize) -> bool {
+                self.placements[block] == BlockPlacement::HbmResident
+            }
+
+            fn record_block_tier(&self, block: usize, stats: &mut StackStepStats) {
+                match self.placements[block] {
+                    BlockPlacement::HbmResident => stats.hbm_blocks_run += 1,
+                    BlockPlacement::PinnedHostStreamed => stats.pinned_blocks_run += 1,
+                    BlockPlacement::PageableHostStreamed => stats.pageable_blocks_run += 1,
+                    BlockPlacement::DiskStreamed => stats.disk_blocks_run += 1,
+                }
+            }
+
+            fn stage_async(&mut self, block: usize) -> Result<usize> {
+                self.ops.push(Op::Stage(block));
+                Ok(block)
+            }
+
+            fn await_staged(&mut self, block: usize, slot: &usize) -> Result<()> {
+                assert_eq!(*slot, block);
+                self.ops.push(Op::Await(block));
+                Ok(())
+            }
+
+            fn execute_async(&mut self, block: usize, staged: Option<&usize>) -> Result<usize> {
+                if self.is_hbm_resident(block) {
+                    assert!(staged.is_none());
+                } else {
+                    assert_eq!(staged, Some(&block));
+                }
+                self.ops.push(Op::Exec(block));
+                Ok(block)
+            }
+
+            fn wait_event(&mut self, block: usize, event: usize) -> Result<()> {
+                assert_eq!(event, block);
+                self.ops.push(Op::Wait(block));
+                Ok(())
+            }
+
+            fn release_staged(&mut self, block: usize, slot: usize) {
+                assert_eq!(slot, block);
+                self.ops.push(Op::Release(block));
+            }
+        }
+
+        // Case 1: v6e1 split (38 HBM + 12 PinnedHost, depth=2).
+        let mut v6 = vec![BlockPlacement::HbmResident; 38];
+        v6.extend(std::iter::repeat_n(BlockPlacement::PinnedHostStreamed, 12));
+        let sched_v6 = plan_prefetch_schedule(&v6, 2)?;
+        let mut tr_v6 = TraceRunner {
+            placements: &v6,
+            ops: Vec::new(),
+        };
+        let st_v6 = run_step_schedule(&sched_v6, 2, &mut tr_v6)?;
+        assert_eq!(st_v6.hbm_blocks_run, 38);
+        assert_eq!(st_v6.pinned_blocks_run, 12);
+        assert_eq!(st_v6.overlapped_prefetches, 12);
+        assert_eq!(st_v6.peak_staging_slots, 2);
+
+        let mut expected_v6: Vec<Op> = (0..38).map(Op::Exec).collect();
+        expected_v6.push(Op::Stage(38));
+        expected_v6.extend((0..38).map(Op::Wait));
+        for b in 38..50 {
+            expected_v6.push(Op::Await(b));
+            expected_v6.push(Op::Exec(b));
+            if b + 1 < 50 {
+                expected_v6.push(Op::Stage(b + 1));
+            }
+            expected_v6.push(Op::Wait(b));
+            expected_v6.push(Op::Release(b));
+        }
+        assert_eq!(tr_v6.ops, expected_v6);
+
+        // Case 2: All-HBM (50 HBM, depth=0) drains all 50 events FIFO at step end.
+        let all_hbm = [BlockPlacement::HbmResident; 50];
+        let sched_hbm = plan_prefetch_schedule(&all_hbm, 0)?;
+        let mut tr_hbm = TraceRunner {
+            placements: &all_hbm,
+            ops: Vec::new(),
+        };
+        let st_hbm = run_step_schedule(&sched_hbm, 0, &mut tr_hbm)?;
+        assert_eq!(st_hbm.hbm_blocks_run, 50);
+        assert_eq!(st_hbm.peak_staging_slots, 0);
+        let mut expected_hbm: Vec<Op> = (0..50).map(Op::Exec).collect();
+        expected_hbm.extend((0..50).map(Op::Wait));
+        assert_eq!(tr_hbm.ops, expected_hbm);
+
+        // Case 3: All-streamed (50 DiskStreamed, depth=2) waits each block before release.
+        let all_disk = [BlockPlacement::DiskStreamed; 50];
+        let sched_disk = plan_prefetch_schedule(&all_disk, 2)?;
+        let mut tr_disk = TraceRunner {
+            placements: &all_disk,
+            ops: Vec::new(),
+        };
+        let st_disk = run_step_schedule(&sched_disk, 2, &mut tr_disk)?;
+        assert_eq!(st_disk.disk_blocks_run, 50);
+        assert_eq!(st_disk.overlapped_prefetches, 49);
+        assert_eq!(st_disk.peak_staging_slots, 2);
+        assert_eq!(tr_disk.ops[0], Op::Stage(0));
+        assert_eq!(tr_disk.ops[1], Op::Await(0));
+        assert_eq!(tr_disk.ops[2], Op::Exec(0));
+        assert_eq!(tr_disk.ops[3], Op::Stage(1));
+        assert_eq!(tr_disk.ops[4], Op::Wait(0));
+        assert_eq!(tr_disk.ops[5], Op::Release(0));
+        assert_eq!(tr_disk.ops[tr_disk.ops.len() - 2], Op::Wait(49));
+        assert_eq!(tr_disk.ops[tr_disk.ops.len() - 1], Op::Release(49));
         Ok(())
     }
 }
