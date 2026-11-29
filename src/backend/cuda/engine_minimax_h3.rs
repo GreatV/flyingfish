@@ -10973,7 +10973,7 @@ mod tests {
         assert!(
             retained_err
                 .to_string()
-                .contains("tensors overlap: dense_lt output vs reference"),
+                .contains("tensors overlap: dense_lt output vs k_raw"),
             "unexpected error: {retained_err}"
         );
 
@@ -10999,7 +10999,7 @@ mod tests {
         assert!(
             chunk_err
                 .to_string()
-                .contains("tensors overlap: dense_lt output vs k_raw"),
+                .contains("tensors overlap: dense_lt output vs reference"),
             "unexpected chunk overlap error: {chunk_err}"
         );
 
