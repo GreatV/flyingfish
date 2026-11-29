@@ -7,6 +7,8 @@ pub mod minimax_h3;
 pub mod pjrt;
 pub mod plan;
 pub mod vae_encoder;
+pub mod video_dit;
+pub mod video_session;
 pub mod video_vae;
 pub mod vision;
 
