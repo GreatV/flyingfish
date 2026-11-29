@@ -20,7 +20,7 @@ Inference engine in Rust for language, multimodal, speech, diffusion, media-gene
 |---|---|---|
 | NVIDIA Ampere and Ada (sm_86, sm_89) | CUDA | Supported |
 | AMD RDNA3 (gfx1100) | ROCm and HIP | Supported for the models whose backends in [docs/models.md](docs/models.md) include ROCm |
-| Google Cloud TPU (v5e, v6e) | PJRT/StableHLO via libtpu | MiniMax-H3-Image text-to-image (full request verified on v6e; op and block gates verified on v5e; image edit and video not on TPU) |
+| Google Cloud TPU (v5e, v6e) | PJRT/StableHLO via libtpu | MiniMax-H3-Image text-to-image and image edit (full requests verified on v6e; op, block, vision tower and VAE encoder gates verified on v5e; video not on TPU) |
 | NVIDIA Blackwell (sm_120) | CUDA | In progress |
 | Apple Silicon | Metal | Planned |
 
