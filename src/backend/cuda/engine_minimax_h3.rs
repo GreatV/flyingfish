@@ -8038,8 +8038,7 @@ fn preload_stored_resident_linears(
     Ok(preloaded)
 }
 
-/// Exact-span packed prefix view for `rows` output rows, verified disjoint from the `k_raw`/`v_raw`
-/// qualification copies and `input`.
+/// Both comparison stripes are disjoint from the packed output prefix and the input.
 #[cfg(feature = "cuda")]
 fn check_qualify_views(
     rows: usize,
@@ -8062,11 +8061,69 @@ fn check_qualify_views(
     );
     out_view.span_bytes = span;
     out_view.validate()?;
-    crate::backend::cuda::contracts::no_overlap(&out_view, &copies[0], "dense_lt output", "k_raw")?;
+    crate::backend::cuda::contracts::no_overlap(
+        &out_view,
+        &copies[0],
+        "dense_lt output",
+        "reference",
+    )?;
     crate::backend::cuda::contracts::no_overlap(&out_view, &copies[1], "dense_lt output", "v_raw")?;
-    crate::backend::cuda::contracts::no_overlap(input, &copies[0], "dense_lt input", "k_raw")?;
+    crate::backend::cuda::contracts::no_overlap(input, &copies[0], "dense_lt input", "reference")?;
     crate::backend::cuda::contracts::no_overlap(input, &copies[1], "dense_lt input", "v_raw")?;
     Ok(out_view)
+}
+
+#[cfg(feature = "cuda")]
+impl BlockWork {
+    fn dense_comparison_views(
+        &self,
+        stream: &Arc<CudaStream>,
+        role: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<[Tensor<bf16, 2>; 2]> {
+        let elements = rows.checked_mul(width).context("dense comparison extent")?;
+        let use_gated = role == FF_IN && elements > self.attn_stride.min(self.v_raw.len());
+        let available = if use_gated {
+            self.gated.validate()?;
+            ensure!(
+                self.gated.stride == [u64::from(self.gated.shape[1]), 1],
+                "dense comparison needs packed gated scratch"
+            );
+            self.gated.shape.iter().map(|&n| n as usize).product()
+        } else {
+            self.attn_stride
+        };
+        let capacity = available.min(self.v_raw.len()).min(elements);
+        let stripe_width = width.min(capacity);
+        ensure!(stripe_width > 0, "dense comparison has no scratch elements");
+        let stripe_rows = capacity / stripe_width;
+        let repeat = rows_view(
+            &self.v_raw,
+            stream,
+            0,
+            stripe_rows,
+            stripe_width,
+            stripe_width,
+        )?;
+        let reference = if use_gated {
+            ensure!(
+                repeat.span_bytes <= self.gated.span_bytes,
+                "dense comparison exceeds gated scratch"
+            );
+            unsafe {
+                Tensor::new(
+                    self.gated.ptr,
+                    repeat.shape,
+                    repeat.stride,
+                    repeat.span_bytes,
+                )?
+            }
+        } else {
+            self.attn_rows_view(stream, self.k_raw_offset(), stripe_rows, stripe_width)?
+        };
+        Ok([reference, repeat])
+    }
 }
 
 impl Dit {
@@ -8090,22 +8147,8 @@ impl Dit {
             };
             let width = weight.shape[0] as usize;
             let k = weight.shape[1] as usize;
-            let elements = rows.checked_mul(width).context("dense setup extent")?;
-            let available = work.attn_stride.min(work.v_raw.len());
-            if elements > available {
-                if crate::backend::diagnostics_enabled() {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({"dense_lt":{"rows":rows,"output":width,"choice":"incumbent","required_comparison_elements":elements,"available_elements":available}})
-                    );
-                }
-                return Ok(());
-            }
             let input = rows_view(activation.0, stream, activation.1, rows, k, k)?;
-            let copies = [
-                work.attn_rows_view(stream, work.k_raw_offset(), rows, width)?,
-                rows_view(&work.v_raw, stream, 0, rows, width, width)?,
-            ];
+            let copies = work.dense_comparison_views(stream, role, rows, width)?;
             let out_view = check_qualify_views(rows, &input, output, &copies)?;
             blas.bind_dense_projection(
                 [weight, input, out_view],
@@ -11431,7 +11474,7 @@ mod tests {
         assert!(
             chunk_err
                 .to_string()
-                .contains("tensors overlap: dense_lt output vs k_raw"),
+                .contains("tensors overlap: dense_lt output vs reference"),
             "unexpected chunk overlap error: {chunk_err}"
         );
 
@@ -20747,7 +20790,7 @@ mod tests {
     #[test]
     #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA"]
     fn video_ff_in_qualification_uses_the_family_plan() -> Result<()> {
-        use crate::backend::setup::LinearShape;
+        use crate::backend::setup::{LinearShape, LtAlgorithm};
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
             "GPU window required"
@@ -20767,20 +20810,7 @@ mod tests {
         let layout = PackedLayout::build(&spec, &geometry, &text, &[KeyframeAnchor::First])?;
         let rows = layout.rows();
         ensure!(rows == 39741, "packed rows");
-        let initial = ffn_chunk(rows);
         let output = 2 * spec.ffn;
-        let comparison = rows * spec.heads * spec.head_dim;
-        let fit = |chunk: usize| {
-            let tail = rows % chunk;
-            let ff_in = chunk * output;
-            let tail_elements = tail * output;
-            let fits = ff_in <= comparison && (tail == 0 || tail_elements <= comparison);
-            (tail, ff_in, fits)
-        };
-        let (tail, ff_in, fits) = fit(initial);
-        println!(
-            "H3_VIDEO_GATE_QUALIFY rows={rows} chunk={initial} tail={tail} ff_in_elements={ff_in} comparison_elements={comparison} fits={fits}"
-        );
         let transformer = model.join("transformer");
         let base_checkpoint =
             MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?;
@@ -20840,35 +20870,80 @@ mod tests {
                 )
             })?;
             let chunk = dit.work.chunk;
-            let (tail, ff_in, fits) = fit(chunk);
-            println!(
-                "H3_VIDEO_GATE_QUALIFY rows={} chunk={chunk} tail={tail} ff_in_elements={ff_in} comparison_elements={comparison} fits={fits}",
-                dit.work.rows
-            );
-            ensure!(
-                dit.work.rows == 39741 && fits,
-                "FF_IN qualify skipped for lack of comparison buffer"
-            );
+            ensure!(dit.work.rows == rows, "bound FF_IN rows differ");
+            let tail = rows % chunk;
             let shape = |rows| LinearShape {
                 rows,
                 output,
                 input: spec.hidden,
             };
-            ensure!(
-                blas.dense_parent_count(shape(chunk), true) == 1,
-                "family gate/up parent missing"
-            );
-            ensure!(
-                blas.dense_parent_count(shape(chunk), false) == 0,
-                "ordinary gate/up parent was prepared"
-            );
-            if tail > 0 {
+            let mut cached = BTreeMap::new();
+            for entry in fs::read_dir(&runtime)? {
+                let path = entry?.path();
+                if !path
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|name| name.starts_with("dense-v1-") && name.ends_with(".json"))
+                {
+                    continue;
+                }
+                let record: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+                let descriptor = &record["descriptor"];
+                let found: LinearShape = serde_json::from_value(descriptor["shape"].clone())?;
+                if found == shape(found.rows) {
+                    ensure!(
+                        descriptor["family"] == true,
+                        "cold ordinary FF_IN descriptor"
+                    );
+                    let winner: LtAlgorithm = serde_json::from_value(record["algorithm"].clone())?;
+                    ensure!(
+                        cached.insert(found.rows, winner).is_none(),
+                        "duplicate cold FF_IN descriptor"
+                    );
+                }
+            }
+            let family = *cached
+                .get(&chunk)
+                .context("cold full FF_IN descriptor missing")?;
+            for m in [chunk, tail].into_iter().filter(|&n| n > 0) {
+                let copies = dit
+                    .work
+                    .dense_comparison_views(&device.stream, FF_IN, m, output)?;
+                let input = rows_view(
+                    &dit.work.normed,
+                    &device.stream,
+                    0,
+                    m,
+                    spec.hidden,
+                    spec.hidden,
+                )?;
+                check_qualify_views(m, &input, dit.work.hidden, &copies)?;
+                crate::backend::cuda::contracts::no_overlap(
+                    &copies[0],
+                    &copies[1],
+                    "reference stripe",
+                    "repeat stripe",
+                )?;
+                let stripe = usize::try_from(copies[0].span_bytes / 2)?;
+                let words = m * output;
+                let stripes = words.div_ceil(stripe);
                 ensure!(
-                    blas.dense_parent_count(shape(tail), true) == 1
-                        && blas.dense_parent_count(shape(tail), false) == 0,
-                    "tail family parent missing or ordinary tail parent prepared"
+                    copies[0].span_bytes == copies[1].span_bytes && stripe <= words,
+                    "FF_IN comparison capacity"
+                );
+                let selected = cached.remove(&m).context("cold FF_IN descriptor missing")?;
+                let installed = blas.row_family_identity(shape(m))?;
+                ensure!(
+                    installed == family
+                        && blas.dense_parent_count(shape(m), true) == 1
+                        && blas.dense_parent_count(shape(m), false) == 0,
+                    "FF_IN family binding at {m} rows"
+                );
+                println!(
+                    "H3_VIDEO_GATE_QUALIFY rows={rows} chunk={chunk} tail={tail} m={m} words={words} comparison_elements={stripe} stripes={stripes} selected={selected:?} installed={installed:?}"
                 );
             }
+            ensure!(cached.is_empty(), "unexpected cold FF_IN extent");
             ensure!(
                 blas.dense_parent_count(
                     LinearShape {
