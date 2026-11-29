@@ -6061,6 +6061,7 @@ impl StageRead {
 
 const STAGE_READ_SCHEMA: u32 = 4;
 const STAGE_READ_WINDOW: u64 = 8 << 20;
+/// The time a pass may take past its first round before it stops reading.
 const STAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Windows a pass reads of every shard for each leaf drive behind the stage's device, and the
 /// least number of windows a pass reads over every shard.
@@ -6225,9 +6226,9 @@ impl StageProbe {
 
 /// Reads the windows of `files` in `dir` in two passes. The first reads one window at a time,
 /// in rounds of one window a shard at the points of [`stage_windows`]; the second reads the
-/// windows beside them with `workers` readers, `workers` windows in flight. A pass stops once a
-/// read ends after `limit` and keeps what it read; the probe errors when the second pass
-/// completed no round.
+/// windows beside them with `workers` readers, `workers` windows in flight. Each pass reads its
+/// first round, one window of every shard, whole whatever its time, and stops at `limit` after
+/// it; it keeps what it read, and a first round slower than the limit is the measurement.
 fn stage_probe(
     dir: &Path,
     files: &[(String, u64, (i64, i32))],
@@ -6274,9 +6275,10 @@ fn stage_probe(
     let mut buffer = AlignedBytes::new(STAGE_READ_WINDOW as usize, alignment as usize)?;
     let mut read_alone = Vec::with_capacity(alone.len());
     let mut alone_read = 0;
+    let round = points.iter().filter(|windows| !windows.is_empty()).count();
     let began = std::time::Instant::now();
     for &(shard, at, width) in &alone {
-        if began.elapsed() > limit {
+        if alone_read >= round && began.elapsed() > limit {
             break;
         }
         let started = std::time::Instant::now();
@@ -6311,7 +6313,7 @@ fn stage_probe(
                         break;
                     };
                     readers[shard].read_direct(at, width, buffer.as_mut())?;
-                    if began.elapsed() > limit {
+                    if began.elapsed() > limit && next.load(Ordering::Relaxed) >= round {
                         stop.store(true, Ordering::Relaxed);
                     }
                 }
@@ -6324,12 +6326,6 @@ fn stage_probe(
         Ok(())
     })?;
     let read = next.load(Ordering::Relaxed).min(together.len());
-    ensure!(
-        read >= files.len(),
-        "stage read probe of {} read {read} of {} windows in {limit:?}: no round completed",
-        dir.display(),
-        together.len()
-    );
     let bytes: u64 = together[..read].iter().map(|&(_, _, width)| width).sum();
     let elapsed = began.elapsed().as_secs_f64();
     ensure!(
@@ -24370,16 +24366,29 @@ mod h3_direct_batch_tests {
                     && probe.aggregate > 0.0,
                 "{probe:?}"
             );
-            // A probe out of time before one round of its second pass names the directory and
-            // its counts.
-            let error = stage_probe(&dir, &files, (1, 4), std::time::Duration::ZERO)
-                .expect_err("one window is no round");
-            ensure!(
-                format!("{error:#}").contains("read 1 of 9 windows"),
-                "{error:#}"
-            );
+            // A limit of zero plants a reader slower than any limit: every read ends after it.
+            // Each pass still reads its first round, one window of every shard, and that round
+            // is the measurement: one reader reads exactly the six windows, more readers leave
+            // one window in flight each at most.
+            for workers in [1, 2, 3] {
+                let slow = stage_probe(&dir, &files, (workers, 4), std::time::Duration::ZERO)?;
+                ensure!(
+                    slow.partial()
+                        && slow.windows == 18
+                        && slow.read >= 6
+                        && slow.read < 6 + workers
+                        && slow.alone.len() == 2
+                        && slow.alone.iter().all(|&(bytes, rate)| {
+                            bytes == super::STAGE_READ_WINDOW && rate.is_finite() && rate > 0.0
+                        })
+                        && slow.aggregate.is_finite()
+                        && slow.aggregate > 0.0,
+                    "workers {workers}: {slow:?}"
+                );
+            }
             // A probe out of time in both passes keeps what it read: 1,024 windows of every long
-            // shard in each pass, three readers and 20 ms leave 4,098 planned and fewer read.
+            // shard in each pass, three readers and 20 ms leave 4,098 planned, the first round of
+            // each pass read and more.
             let partial = stage_probe(
                 &dir,
                 &files,
@@ -24389,7 +24398,7 @@ mod h3_direct_batch_tests {
             ensure!(
                 partial.partial()
                     && partial.windows == 4098
-                    && partial.read >= 4
+                    && partial.read >= 6
                     && !partial.alone.is_empty(),
                 "{partial:?}"
             );
