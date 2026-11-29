@@ -2418,6 +2418,7 @@ impl TpuTextRefiner {
             head_dim: spec.head_dim,
             ffn: spec.ffn,
             head_chunk: refiner_head_chunk(text_rows, spec.heads),
+            lora_rank: 0,
             norm_eps: spec.norm_eps,
             qk_norm_eps: spec.qk_norm_eps,
         })?)?;
