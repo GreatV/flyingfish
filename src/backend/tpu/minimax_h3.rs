@@ -1,11 +1,12 @@
 //! MiniMax-H3-Image end-to-end inference on TPU: Qwen3-VL conditioner, 50-block DiT, and 24-layer ViT VAE decoder.
 
 use super::{
-    TpuBuffer, TpuDevice, TpuExecutable,
+    TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     dit_block::{
-        DitBlockStack, StackStepStats, TpuAdalnCache, compile_h3_dit_block,
-        compute_all_adaln_tables, load_refiner_block_weights, read_bf16_ckpt, read_f32_ckpt,
-        read_f32_narrow_bf16_ckpt, upload_block_weights,
+        DitBlockStack, PrefetchStep, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
+        compile_h3_dit_block, compute_all_adaln_tables, load_refiner_block_weights,
+        plan_prefetch_schedule, prefetch_mmap_slice, read_bf16_ckpt, read_f32_ckpt,
+        read_f32_narrow_bf16_ckpt, upload_block_weights, validate_bf16_view_parallel,
     },
     hlo::{
         DitNormOutSpec, DitRefinerBlockHloSpec, Qwen3VlLayerHloSpec, VaeBlockHloSpec,
@@ -14,11 +15,11 @@ use super::{
         emit_h3_dit_refiner_block, emit_h3_image_vae_block, emit_h3_image_vae_post,
         emit_h3_image_vae_pre, emit_qwen3_vl_text_layer,
     },
-    pjrt::HostSemantics,
-    plan::{ModelFootprint, TpuPlacementPlan, TpuTopology},
+    pjrt::{HostSemantics, MemoryKindInfo},
+    plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
 };
 use crate::{
-    backend::setup::decoder_weight_is_raw_f32,
+    backend::{diagnostics_enabled, setup::decoder_weight_is_raw_f32},
     checkpoint::MappedCheckpoint,
     minimax_h3::{
         AdalnPlan, ImageLatents, ImageLayout, ImageRequest, ImageRunOptions, ImageSchedule,
@@ -34,10 +35,23 @@ use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
 use serde::Serialize;
-use std::{fs, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fs,
+    path::Path,
+    time::Instant,
+};
 
 const DIT_ACTIVE_BLOCK_BYTES_HEADROOM: u64 = 64 * 1024 * 1024;
+const COND_DIRECT_ATTN_MAX_ROWS: usize = 128;
+const COND_WORKSPACE_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 const VAE_MAX_TILE_BATCH: usize = 16;
+
+/// Optional overrides for discriminating conditioner controls.
+#[derive(Clone, Debug, Default)]
+pub struct ConditionerOptions {
+    pub disable_causal_mask: bool,
+}
 
 /// Optional overrides for discriminating gate controls and forced-tier verification.
 #[derive(Clone, Debug, Default)]
@@ -61,6 +75,14 @@ pub struct ConditionerReport {
     pub prompt_rows: usize,
     pub hidden: usize,
     pub layers_run: usize,
+    pub pinned_host_layers: usize,
+    pub disk_layers: usize,
+    pub unaligned_scratch_tensors: Vec<String>,
+    pub open_ms: f64,
+    pub compile_ms: f64,
+    pub read_ms: f64,
+    pub h2d_ms: f64,
+    pub exec_ms: f64,
     pub hbm_before_bytes: i64,
     pub hbm_after_drop_bytes: i64,
     pub elapsed_ms: f64,
@@ -78,6 +100,13 @@ pub struct DitSampleReport {
     pub per_step_stats: Vec<StackStepStats>,
     #[serde(skip_serializing)]
     pub step0_velocity: Vec<f32>,
+    pub load_open_ms: f64,
+    pub load_adaln_ms: f64,
+    pub load_compile_ms: f64,
+    pub load_blocks_ms: f64,
+    pub refiner_ms: f64,
+    pub blocks_ms: f64,
+    pub head_ms: f64,
     pub hbm_before_bytes: i64,
     pub hbm_after_drop_bytes: i64,
     pub elapsed_ms: f64,
@@ -89,9 +118,394 @@ pub struct VaeDecodeReport {
     pub canvas_extent: [usize; 2],
     pub tile_count: usize,
     pub tile_batch: usize,
+    pub load_weights_ms: f64,
+    pub load_compile_ms: f64,
+    pub exec_ms: f64,
+    pub cpu_stitch_ms: f64,
     pub hbm_before_bytes: i64,
     pub hbm_after_drop_bytes: i64,
     pub elapsed_ms: f64,
+}
+
+fn qwen_head_chunk(rows: usize, q_heads: usize) -> usize {
+    if rows <= COND_DIRECT_ATTN_MAX_ROWS {
+        q_heads
+    } else if rows <= 512 {
+        8
+    } else {
+        4
+    }
+}
+
+fn qwen_layer_bytes(spec: &ModelSpec) -> u64 {
+    let d = spec.hidden as u64;
+    let qw = spec.q_width as u64;
+    let kvw = (spec.kv_heads * spec.head_dim) as u64;
+    let hd = spec.head_dim as u64;
+    let inter = spec.intermediate as u64;
+    (d + qw * d + 2 * kvw * d + 2 * hd + d * qw + d + 2 * inter * d + d * inter) * 2
+}
+
+fn log_unaligned_scratch_once(unaligned: &[String]) {
+    if !unaligned.is_empty() {
+        eprintln!(
+            "tpu: aligned scratch copy for odd-offset BF16 tensors ({}): {}",
+            unaligned.len(),
+            unaligned.join(", ")
+        );
+    }
+}
+
+enum PlacedConditionerLayer {
+    PinnedHost(Vec<TpuBuffer>),
+    DiskStreamed { layer: usize },
+}
+
+/// Reusable Qwen3-VL text conditioner staged across host RAM per sensed TPU topology.
+pub struct TpuConditioner {
+    spec: ModelSpec,
+    mrope_section: [u32; 3],
+    ckpt: MappedCheckpoint,
+    live_plan: TpuPlacementPlan,
+    layers: Vec<PlacedConditionerLayer>,
+    schedule: Vec<PrefetchStep>,
+    unaligned_scratch_tensors: Vec<String>,
+    logged_runtime_unaligned: bool,
+    load_open_ms: f64,
+    load_read_ms: f64,
+    load_h2d_ms: f64,
+    exec_cache: BTreeMap<(usize, bool), TpuExecutable>,
+}
+
+impl TpuConditioner {
+    /// Opens selective conditioner shards, derives host-streamed placement, and stages `pinned_host` layers once.
+    pub fn load(
+        dev: &TpuDevice,
+        model: &Path,
+        host_available_cap_bytes: Option<u64>,
+    ) -> Result<Self> {
+        let t_open = Instant::now();
+        let text_dir = model.join("text_encoder");
+        let spec = ModelSpec::read(&text_dir)?;
+        ensure!(
+            spec.architecture == Architecture::Qwen3Vl && spec.layers.len() > TEXT_ENCODER_LAYER,
+            "expected Qwen3-VL text_encoder with > {TEXT_ENCODER_LAYER} layers"
+        );
+        let mrope_section = spec
+            .vision
+            .as_ref()
+            .and_then(|v| v.mrope_section)
+            .context("Qwen3-VL mrope_section missing")?;
+        let ckpt = MappedCheckpoint::open_component_shards(&text_dir, "model", |name| {
+            conditioner_text_tensor_needed(name, TEXT_ENCODER_LAYER)
+        })?;
+        let _manifest = ckpt.minimax_h3_conditioner_text_manifest(&spec, TEXT_ENCODER_LAYER)?;
+        let load_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+
+        let mut live_topology = TpuTopology::detect(dev, None)?;
+        if let Some(cap) = host_available_cap_bytes {
+            live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
+        }
+        let layer_bytes = qwen_layer_bytes(&spec);
+        let footprint = ModelFootprint {
+            persistent_hbm_bytes: 32 * 1024 * 1024,
+            compiled_block_peak_bytes: layer_bytes + COND_WORKSPACE_HEADROOM_BYTES,
+            compiled_block_weight_arg_bytes: layer_bytes,
+            block_weight_bytes: vec![layer_bytes; TEXT_ENCODER_LAYER],
+        };
+        let live_plan = TpuPlacementPlan::derive_host_streamed(&live_topology, &footprint)?;
+        let schedule = plan_prefetch_schedule(&live_plan.blocks, live_plan.prefetch_depth)?;
+
+        let pinned_mem = dev.pinned_host_memory();
+        let mut layers = Vec::with_capacity(TEXT_ENCODER_LAYER);
+        let mut unaligned = Vec::new();
+        let mut load_read_ms = 0.0f64;
+        let mut load_h2d_ms = 0.0f64;
+
+        if live_plan.blocks.first() == Some(&BlockPlacement::PinnedHostStreamed) {
+            prefetch_qwen_layer_mmap(&ckpt, &spec, 0);
+        }
+        for (layer, &tier) in live_plan.blocks.iter().enumerate() {
+            if live_plan.blocks.get(layer + 1) == Some(&BlockPlacement::PinnedHostStreamed) {
+                prefetch_qwen_layer_mmap(&ckpt, &spec, layer + 1);
+            }
+            let placed = match tier {
+                BlockPlacement::PinnedHostStreamed => {
+                    let target = pinned_mem.context(
+                        "conditioner plan assigned PinnedHostStreamed without pinned_host",
+                    )?;
+                    let (bufs, r_ms, h_ms) = stage_qwen_layer_from_mmap(
+                        dev,
+                        &ckpt,
+                        &spec,
+                        layer,
+                        Some(target),
+                        &mut unaligned,
+                    )?;
+                    let t_wait = Instant::now();
+                    for buf in &bufs {
+                        buf.await_ready()
+                            .with_context(|| format!("await pinned_host layer {layer}"))?;
+                    }
+                    load_read_ms += r_ms;
+                    load_h2d_ms += h_ms + t_wait.elapsed().as_secs_f64() * 1e3;
+                    PlacedConditionerLayer::PinnedHost(bufs)
+                }
+                BlockPlacement::PageableHostStreamed | BlockPlacement::DiskStreamed => {
+                    PlacedConditionerLayer::DiskStreamed { layer }
+                }
+                BlockPlacement::HbmResident => {
+                    bail!("conditioner host-streamed plan assigned HbmResident layer {layer}")
+                }
+            };
+            layers.push(placed);
+        }
+        log_unaligned_scratch_once(&unaligned);
+
+        Ok(Self {
+            spec,
+            mrope_section,
+            ckpt,
+            live_plan,
+            layers,
+            schedule,
+            unaligned_scratch_tensors: unaligned,
+            logged_runtime_unaligned: false,
+            load_open_ms,
+            load_read_ms,
+            load_h2d_ms,
+            exec_cache: BTreeMap::new(),
+        })
+    }
+
+    pub fn plan(&self) -> &TpuPlacementPlan {
+        &self.live_plan
+    }
+
+    /// Returns `(open_ms, read_ms, h2d_ms)` spent during `TpuConditioner::load`.
+    pub fn load_timings_ms(&self) -> (f64, f64, f64) {
+        (self.load_open_ms, self.load_read_ms, self.load_h2d_ms)
+    }
+
+    pub fn unaligned_scratch_tensors(&self) -> &[String] {
+        &self.unaligned_scratch_tensors
+    }
+
+    /// Measures one `pinned_host -> HBM` `CopyToMemory` transfer of layer 0 (`975.20 MB`), returning `(bytes, elapsed_ms, gb_s)`.
+    pub fn measure_layer0_pinned_h2d(&self, dev: &TpuDevice) -> Result<Option<(usize, f64, f64)>> {
+        let Some(PlacedConditionerLayer::PinnedHost(pinned)) = self.layers.first() else {
+            return Ok(None);
+        };
+        let bytes = usize::try_from(qwen_layer_bytes(&self.spec))
+            .context("conditioner layer bytes overflow usize")?;
+        let t0 = Instant::now();
+        let mut hbm_bufs = Vec::with_capacity(pinned.len());
+        for buf in pinned {
+            hbm_bufs.push(dev.copy_buffer_to_default_hbm_async(buf)?);
+        }
+        for buf in &hbm_bufs {
+            buf.await_ready()?;
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        drop(hbm_bufs);
+        let gb_s = if elapsed_s > 0.0 {
+            (bytes as f64) / (elapsed_s * 1e9)
+        } else {
+            0.0
+        };
+        Ok(Some((bytes, elapsed_s * 1e3, gb_s)))
+    }
+
+    fn stage_layer_async(
+        &self,
+        dev: &TpuDevice,
+        layer: usize,
+        unaligned: &mut Vec<String>,
+    ) -> Result<(Vec<TpuBuffer>, f64, f64)> {
+        match &self.layers[layer] {
+            PlacedConditionerLayer::PinnedHost(pinned) => {
+                let t0 = Instant::now();
+                let mut hbm = Vec::with_capacity(pinned.len());
+                for buf in pinned {
+                    hbm.push(dev.copy_buffer_to_default_hbm_async(buf)?);
+                }
+                Ok((hbm, 0.0, t0.elapsed().as_secs_f64() * 1e3))
+            }
+            PlacedConditionerLayer::DiskStreamed { layer: l } => {
+                if *l + 1 < TEXT_ENCODER_LAYER {
+                    prefetch_qwen_layer_mmap(&self.ckpt, &self.spec, *l + 1);
+                }
+                stage_qwen_layer_from_mmap(dev, &self.ckpt, &self.spec, *l, None, unaligned)
+            }
+        }
+    }
+
+    /// Runs the 50-layer conditioner on resident `pinned_host`/disk layers, reusing compiled executables by `(rows, causal)`.
+    pub fn encode(
+        &mut self,
+        dev: &TpuDevice,
+        token_ids: &[u32],
+        opts: &ConditionerOptions,
+    ) -> Result<(Vec<bf16>, ConditionerReport)> {
+        ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
+        let t0 = Instant::now();
+        let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
+
+        let t_prep = Instant::now();
+        let rows = token_ids.len();
+        let hidden = self.spec.hidden as usize;
+        let q_heads = self.spec.q_heads as usize;
+        let kv_heads = self.spec.kv_heads as usize;
+        let head_dim = self.spec.head_dim as usize;
+        let intermediate = self.spec.intermediate as usize;
+        let embeds =
+            lookup_bf16_embeddings(&self.ckpt, token_ids, self.spec.vocab as usize, hidden)?;
+        let pos_plan = PositionPlan::text(rows, rows)?;
+        let rope_f32 = mrope_table(
+            &pos_plan,
+            self.mrope_section,
+            self.spec.rope_theta,
+            self.spec.head_dim,
+        )?;
+        let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
+        let open_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+
+        let causal = !opts.disable_causal_mask;
+        let key = (rows, causal);
+        let compile_ms = match self.exec_cache.entry(key) {
+            Entry::Occupied(_) => 0.0,
+            Entry::Vacant(slot) => {
+                let t_comp = Instant::now();
+                let layer_mlir = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+                    rows,
+                    hidden,
+                    heads: q_heads,
+                    kv_heads,
+                    head_dim,
+                    intermediate,
+                    head_chunk: qwen_head_chunk(rows, q_heads),
+                    rms_norm_eps: self.spec.rms_eps,
+                    causal,
+                })?;
+                let compiled = dev.compile_mlir(&layer_mlir)?;
+                let ms = t_comp.elapsed().as_secs_f64() * 1e3;
+                slot.insert(compiled);
+                ms
+            }
+        };
+        let exec = self
+            .exec_cache
+            .get(&key)
+            .context("conditioner executable missing from cache")?;
+
+        let t_in = Instant::now();
+        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let mut x = dev.upload_bf16(&embeds, &[rows as i64, hidden as i64], sem)?;
+        let rope = dev.upload_bf16(&rope_bf16, &[rows as i64, head_dim as i64], sem)?;
+        let mut h2d_ms = t_in.elapsed().as_secs_f64() * 1e3;
+        let mut read_ms = 0.0f64;
+        let mut exec_ms = 0.0f64;
+        let mut runtime_unaligned = Vec::new();
+        let out_bytes = rows * hidden * 2;
+
+        let mut active_slot: Option<(usize, Vec<TpuBuffer>)> = None;
+        let mut prefetched_slot: Option<(usize, Vec<TpuBuffer>)> = None;
+        for step in &self.schedule {
+            let layer = step.block;
+            if let Some(load_l) = step.load_before {
+                ensure!(
+                    load_l == layer && active_slot.is_none(),
+                    "conditioner prefetch load_before mismatch at layer {layer}"
+                );
+                let (bufs, r_ms, h_ms) =
+                    self.stage_layer_async(dev, layer, &mut runtime_unaligned)?;
+                read_ms += r_ms;
+                h2d_ms += h_ms;
+                active_slot = Some((layer, bufs));
+            } else if step.release_after {
+                let (pf_l, bufs) = prefetched_slot
+                    .take()
+                    .with_context(|| format!("missing prefetched conditioner layer {layer}"))?;
+                ensure!(pf_l == layer, "prefetched layer {pf_l} != {layer}");
+                active_slot = Some((layer, bufs));
+            }
+
+            let (_, cur_weights) = active_slot
+                .as_ref()
+                .with_context(|| format!("missing active conditioner layer {layer}"))?;
+            let t_ready = Instant::now();
+            for buf in cur_weights {
+                buf.await_ready()
+                    .with_context(|| format!("await conditioner layer {layer} weights"))?;
+            }
+            h2d_ms += t_ready.elapsed().as_secs_f64() * 1e3;
+
+            let mut args: Vec<&TpuBuffer> = Vec::with_capacity(13);
+            args.push(&x);
+            args.push(&rope);
+            for wb in cur_weights {
+                args.push(wb);
+            }
+            let t_launch = Instant::now();
+            let (mut outs, ev) = exec.execute_async(&args, &[out_bytes])?;
+            let launch_ms = t_launch.elapsed().as_secs_f64() * 1e3;
+            if let Some(next_l) = step.prefetch_during {
+                ensure!(
+                    prefetched_slot.is_none(),
+                    "conditioner prefetch slot already occupied before layer {next_l}"
+                );
+                let (bufs, r_ms, h_ms) =
+                    self.stage_layer_async(dev, next_l, &mut runtime_unaligned)?;
+                read_ms += r_ms;
+                h2d_ms += h_ms;
+                prefetched_slot = Some((next_l, bufs));
+            }
+            let t_wait = Instant::now();
+            ev.wait()
+                .with_context(|| format!("Qwen3-VL layer {layer} execute"))?;
+            exec_ms += launch_ms + t_wait.elapsed().as_secs_f64() * 1e3;
+            x = outs.pop().context("Qwen3-VL layer returned zero outputs")?;
+            if step.release_after {
+                active_slot = None;
+            }
+        }
+        ensure!(
+            active_slot.is_none() && prefetched_slot.is_none(),
+            "TpuConditioner leaked staging slot"
+        );
+        let t_dl = Instant::now();
+        let output = x.download_bf16()?;
+        exec_ms += t_dl.elapsed().as_secs_f64() * 1e3;
+        ensure!(
+            output.iter().all(|v| v.is_finite()),
+            "Qwen3-VL conditioner output contains non-finite value"
+        );
+        drop((x, rope));
+        if !self.logged_runtime_unaligned && !runtime_unaligned.is_empty() {
+            log_unaligned_scratch_once(&runtime_unaligned);
+            self.logged_runtime_unaligned = true;
+        }
+        let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
+        Ok((
+            output,
+            ConditionerReport {
+                prompt_rows: rows,
+                hidden,
+                layers_run: TEXT_ENCODER_LAYER,
+                pinned_host_layers: self.live_plan.count(BlockPlacement::PinnedHostStreamed),
+                disk_layers: self.live_plan.count(BlockPlacement::DiskStreamed),
+                unaligned_scratch_tensors: runtime_unaligned,
+                open_ms,
+                compile_ms,
+                read_ms,
+                h2d_ms,
+                exec_ms,
+                hbm_before_bytes,
+                hbm_after_drop_bytes,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            },
+        ))
+    }
 }
 
 /// Runs the Qwen3-VL text conditioner through `TEXT_ENCODER_LAYER` (50) on TPU, returning `[rows, 5120]` BF16.
@@ -99,6 +513,16 @@ pub fn run_conditioner_with_device(
     dev: &TpuDevice,
     model: &Path,
     token_ids: &[u32],
+) -> Result<(Vec<bf16>, ConditionerReport)> {
+    run_conditioner_with_device_opts(dev, model, token_ids, &ConditionerOptions::default())
+}
+
+/// Runs one-shot direct `Mmap -> HBM` Qwen3-VL conditioning with optional control overrides.
+pub fn run_conditioner_with_device_opts(
+    dev: &TpuDevice,
+    model: &Path,
+    token_ids: &[u32],
+    opts: &ConditionerOptions,
 ) -> Result<(Vec<bf16>, ConditionerReport)> {
     ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
     let t0 = Instant::now();
@@ -131,8 +555,9 @@ pub fn run_conditioner_with_device(
     let pos_plan = PositionPlan::text(rows, rows)?;
     let rope_f32 = mrope_table(&pos_plan, mrope_section, spec.rope_theta, spec.head_dim)?;
     let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
+    let open_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    let head_chunk = if rows <= 512 { 8 } else { 4 };
+    let t_comp = Instant::now();
     let layer_mlir = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
         rows,
         hidden,
@@ -140,41 +565,75 @@ pub fn run_conditioner_with_device(
         kv_heads,
         head_dim,
         intermediate,
-        head_chunk,
+        head_chunk: qwen_head_chunk(rows, q_heads),
         rms_norm_eps: spec.rms_eps,
+        causal: !opts.disable_causal_mask,
     })?;
     let exec = dev.compile_mlir(&layer_mlir)?;
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let t_in = Instant::now();
     let sem = HostSemantics::ImmutableOnlyDuringCall;
     let mut x = dev.upload_bf16(&embeds, &[rows as i64, hidden as i64], sem)?;
     let rope = dev.upload_bf16(&rope_bf16, &[rows as i64, head_dim as i64], sem)?;
+    let mut h2d_ms = t_in.elapsed().as_secs_f64() * 1e3;
+    let mut read_ms = 0.0f64;
+    let mut exec_ms = 0.0f64;
+    let mut unaligned = Vec::new();
     let out_bytes = rows * hidden * 2;
 
-    let mut cur_weights = stage_qwen_layer_to_hbm(dev, &ckpt, &spec, 0)?;
+    prefetch_qwen_layer_mmap(&ckpt, &spec, 0);
+    prefetch_qwen_layer_mmap(&ckpt, &spec, 1);
+    let (mut cur_weights, r0, h0) =
+        stage_qwen_layer_from_mmap(dev, &ckpt, &spec, 0, None, &mut unaligned)?;
+    read_ms += r0;
+    h2d_ms += h0;
     for layer in 0..TEXT_ENCODER_LAYER {
+        let t_ready = Instant::now();
+        for wb in &cur_weights {
+            wb.await_ready()
+                .with_context(|| format!("await Qwen3-VL layer {layer} weights"))?;
+        }
+        h2d_ms += t_ready.elapsed().as_secs_f64() * 1e3;
+
         let mut args: Vec<&TpuBuffer> = Vec::with_capacity(13);
         args.push(&x);
         args.push(&rope);
         for wb in &cur_weights {
             args.push(wb);
         }
+        let t_launch = Instant::now();
         let (mut outs, ev) = exec.execute_async(&args, &[out_bytes])?;
+        let launch_ms = t_launch.elapsed().as_secs_f64() * 1e3;
         let next_weights = if layer + 1 < TEXT_ENCODER_LAYER {
-            Some(stage_qwen_layer_to_hbm(dev, &ckpt, &spec, layer + 1)?)
+            if layer + 2 < TEXT_ENCODER_LAYER {
+                prefetch_qwen_layer_mmap(&ckpt, &spec, layer + 2);
+            }
+            let (bufs, r_ms, h_ms) =
+                stage_qwen_layer_from_mmap(dev, &ckpt, &spec, layer + 1, None, &mut unaligned)?;
+            read_ms += r_ms;
+            h2d_ms += h_ms;
+            Some(bufs)
         } else {
             None
         };
+        let t_wait = Instant::now();
         ev.wait()
             .with_context(|| format!("Qwen3-VL layer {layer} execute"))?;
+        exec_ms += launch_ms + t_wait.elapsed().as_secs_f64() * 1e3;
         x = outs.pop().context("Qwen3-VL layer returned zero outputs")?;
         drop(cur_weights);
         cur_weights = next_weights.unwrap_or_default();
     }
+    let t_dl = Instant::now();
     let output = x.download_bf16()?;
+    exec_ms += t_dl.elapsed().as_secs_f64() * 1e3;
     ensure!(
         output.iter().all(|v| v.is_finite()),
         "Qwen3-VL conditioner output contains non-finite value"
     );
     drop((x, rope, exec, ckpt));
+    log_unaligned_scratch_once(&unaligned);
     let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
     Ok((
         output,
@@ -182,6 +641,14 @@ pub fn run_conditioner_with_device(
             prompt_rows: rows,
             hidden,
             layers_run: TEXT_ENCODER_LAYER,
+            pinned_host_layers: 0,
+            disk_layers: TEXT_ENCODER_LAYER,
+            unaligned_scratch_tensors: unaligned,
+            open_ms,
+            compile_ms,
+            read_ms,
+            h2d_ms,
+            exec_ms,
             hbm_before_bytes,
             hbm_after_drop_bytes,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -215,6 +682,10 @@ pub struct TpuImageDit {
     live_topology: TpuTopology,
     live_plan: TpuPlacementPlan,
     stack: DitBlockStack,
+    load_open_ms: f64,
+    load_adaln_ms: f64,
+    load_compile_ms: f64,
+    load_blocks_ms: f64,
 }
 
 impl TpuImageDit {
@@ -225,6 +696,7 @@ impl TpuImageDit {
         layout: &ImageLayout,
         host_available_cap_bytes: Option<u64>,
     ) -> Result<Self> {
+        let t_open = Instant::now();
         ensure!(
             layout.reference_rows == 0,
             "TPU image sampling does not yet support edit reference rows ({})",
@@ -260,8 +732,10 @@ impl TpuImageDit {
 
         let row_plan = image_row_plan(layout, &schedule)?;
         let adaln_plan = AdalnPlan::from_tags(&layout.token_tags, &row_plan)?;
+        let load_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
         // Schedule-keyed AdaLN tables for all 50 blocks + norm_out.
+        let t_adaln = Instant::now();
         let mut adaln_cache = TpuAdalnCache::default();
         adaln_cache.ensure_all_for_plan(&adaln_plan, |p| {
             compute_all_adaln_tables(dev, &spec, &ckpt, p)
@@ -272,8 +746,10 @@ impl TpuImageDit {
             &[adaln_plan.timesteps.len() as i64, 2, spec.hidden as i64],
             sem,
         )?;
+        let load_adaln_ms = t_adaln.elapsed().as_secs_f64() * 1e3;
 
         // Compile DiT executables and upload persistent small weights and step index tables.
+        let t_compile = Instant::now();
         let head_chunk = if total_rows <= 1024 { 4 } else { 2 };
         let block_exec =
             compile_h3_dit_block(dev, &spec, total_rows, adaln_plan.pairs.len(), head_chunk)?;
@@ -292,6 +768,9 @@ impl TpuImageDit {
         })?)?;
         let pdd_proj_out_exec =
             dev.compile_mlir(&emit_h3_dit_pdd_proj_out(img_rows, spec.hidden, patch_dim)?)?;
+        let load_compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
+
+        let t_blocks = Instant::now();
 
         let proj_in_w = dev.upload_f32(
             &read_f32_ckpt(&ckpt, "proj_in.weight", &[spec.hidden, patch_dim])?,
@@ -374,6 +853,7 @@ impl TpuImageDit {
             adaln_cache.layers(),
             adaln_plan.pairs.len(),
         )?;
+        let load_blocks_ms = t_blocks.elapsed().as_secs_f64() * 1e3;
 
         Ok(Self {
             spec,
@@ -400,6 +880,10 @@ impl TpuImageDit {
             live_topology,
             live_plan,
             stack,
+            load_open_ms,
+            load_adaln_ms,
+            load_compile_ms,
+            load_blocks_ms,
         })
     }
 
@@ -434,6 +918,7 @@ impl TpuImageDit {
         }
 
         let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let t_refiner = Instant::now();
         let refined_text_hbm =
             run_text_refiner_hbm(dev, &self.spec, &self.ckpt, text, self.text_rows)?;
 
@@ -453,6 +938,7 @@ impl TpuImageDit {
             &[self.total_rows as i64, rotary_dim as i64],
             sem,
         )?;
+        let refiner_ms = t_refiner.elapsed().as_secs_f64() * 1e3;
 
         let mut cur_latents = rows.to_vec();
         let mut step0_velocity = Vec::new();
@@ -465,8 +951,11 @@ impl TpuImageDit {
         let packed_bytes = self.total_rows * self.spec.hidden * 2;
         let norm_img_bytes = self.img_rows * self.spec.hidden * 2;
         let vel_bytes = self.img_rows * self.patch_dim * 4;
+        let mut blocks_ms = 0.0f64;
+        let mut head_ms = 0.0f64;
 
         for step in 0..steps_to_run {
+            let t_proj = Instant::now();
             let lat_buf = dev.upload_f32(
                 &cur_latents,
                 &[self.img_rows as i64, self.patch_dim as i64],
@@ -485,12 +974,14 @@ impl TpuImageDit {
             let x = packed_outs
                 .pop()
                 .context("proj_in_pack returned zero outputs")?;
+            head_ms += t_proj.elapsed().as_secs_f64() * 1e3;
 
             let ts_slot = if step == 0 {
                 opts.wrong_step0_timestep_index.unwrap_or(0)
             } else {
                 step
             };
+            let t_blk = Instant::now();
             let (x, stats) = self.stack.run_step(
                 dev,
                 &self.block_exec,
@@ -502,8 +993,10 @@ impl TpuImageDit {
                     self.total_rows,
                 ),
             )?;
+            blocks_ms += t_blk.elapsed().as_secs_f64() * 1e3;
             per_step_stats.push(stats);
 
+            let t_out = Instant::now();
             let mut norm_outs = self.norm_out_exec.execute(
                 &[
                     &x,
@@ -540,6 +1033,7 @@ impl TpuImageDit {
                 *x_i += signed_dt * v_i;
                 ensure!(x_i.is_finite(), "non-finite latent after Euler step {step}");
             }
+            head_ms += t_out.elapsed().as_secs_f64() * 1e3;
         }
 
         drop((rotary_hbm, refined_text_hbm));
@@ -556,6 +1050,13 @@ impl TpuImageDit {
                 live_plan: self.live_plan.clone(),
                 per_step_stats,
                 step0_velocity,
+                load_open_ms: self.load_open_ms,
+                load_adaln_ms: self.load_adaln_ms,
+                load_compile_ms: self.load_compile_ms,
+                load_blocks_ms: self.load_blocks_ms,
+                refiner_ms,
+                blocks_ms,
+                head_ms,
                 hbm_before_bytes,
                 hbm_after_drop_bytes,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -678,11 +1179,14 @@ pub struct TpuImageVae {
     pre_exec: TpuExecutable,
     block_exec: TpuExecutable,
     post_exec: TpuExecutable,
+    load_weights_ms: f64,
+    load_compile_ms: f64,
 }
 
 impl TpuImageVae {
     /// Loads Image VAE decoder weights to HBM and compiles the tile executables once.
     pub fn load(dev: &TpuDevice, model: &Path, extent: [usize; 2]) -> Result<Self> {
+        let t_weights = Instant::now();
         let vae_dir = model.join("vae_diffusers");
         let config_path = vae_dir.join("config.json");
         let vae_spec = ImageVaeSpec::parse(&serde_json::from_slice(
@@ -708,7 +1212,9 @@ impl TpuImageVae {
         let ckpt = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?;
         let _manifest = ckpt.minimax_h3_image_vae_manifest(&vae_spec)?;
         let weights = VaeDecoderHbmWeights::load(dev, &ckpt, &vae_spec, patch_w)?;
+        let load_weights_ms = t_weights.elapsed().as_secs_f64() * 1e3;
 
+        let t_compile = Instant::now();
         let pre_exec = dev.compile_mlir(&emit_h3_image_vae_pre(&VaePreHloSpec {
             batch: tile_batch,
             patches,
@@ -734,6 +1240,7 @@ impl TpuImageVae {
             patch_width: patch_w,
             norm_eps: vae_spec.norm_eps,
         })?)?;
+        let load_compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
         let mut origins = Vec::with_capacity(tile_count);
         for &ry in &tiles.rows.0 {
@@ -759,6 +1266,8 @@ impl TpuImageVae {
             pre_exec,
             block_exec,
             post_exec,
+            load_weights_ms,
+            load_compile_ms,
         })
     }
 
@@ -788,6 +1297,7 @@ impl TpuImageVae {
             normalized.len()
         );
 
+        let t_rot = Instant::now();
         let rotary = vae_2d_rotary_table(
             &self.vae_spec,
             self.tile_lh,
@@ -800,6 +1310,8 @@ impl TpuImageVae {
             &[self.tokens as i64, self.vae_spec.rope_dims as i64],
             sem,
         )?;
+        let mut exec_ms = t_rot.elapsed().as_secs_f64() * 1e3;
+        let mut cpu_stitch_ms = 0.0f64;
 
         let stream_bytes = self.tile_batch * self.tokens * self.vae_spec.dim * 4;
         let post_bytes = self.tile_batch * self.patches * self.patch_w * 2;
@@ -807,6 +1319,7 @@ impl TpuImageVae {
         let mut raw_tiles = vec![bf16::ZERO; self.tile_count * tile_pixels];
 
         for chunk_start in (0..self.tile_count).step_by(self.tile_batch) {
+            let t_e = Instant::now();
             let active = (self.tile_count - chunk_start).min(self.tile_batch);
             let mut z_batch = vec![bf16::ZERO; self.tile_batch * self.patches * c_lat];
             for b in 0..active {
@@ -890,7 +1403,9 @@ impl TpuImageVae {
                 out_bf16.iter().all(|v| v.is_finite()),
                 "image VAE decoder produced non-finite value"
             );
+            exec_ms += t_e.elapsed().as_secs_f64() * 1e3;
 
+            let t_unpatch = Instant::now();
             for b in 0..active {
                 let src = &out_bf16
                     [b * self.patches * self.patch_w..(b + 1) * self.patches * self.patch_w];
@@ -907,11 +1422,13 @@ impl TpuImageVae {
                     ),
                 );
             }
+            cpu_stitch_ms += t_unpatch.elapsed().as_secs_f64() * 1e3;
         }
 
         drop(rotary_hbm);
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
 
+        let t_stitch = Instant::now();
         let stitched = stitch_tiles_bf16(
             &raw_tiles,
             &self.tiles,
@@ -928,6 +1445,7 @@ impl TpuImageVae {
                 hwc[p * self.vae_spec.out_channels + c] = v;
             }
         }
+        cpu_stitch_ms += t_stitch.elapsed().as_secs_f64() * 1e3;
         Ok((
             hwc,
             VaeDecodeReport {
@@ -935,6 +1453,10 @@ impl TpuImageVae {
                 canvas_extent: self.canvas_extent,
                 tile_count: self.tile_count,
                 tile_batch: self.tile_batch,
+                load_weights_ms: self.load_weights_ms,
+                load_compile_ms: self.load_compile_ms,
+                exec_ms,
+                cpu_stitch_ms,
                 hbm_before_bytes,
                 hbm_after_drop_bytes,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -1033,8 +1555,20 @@ pub fn image_latents_with_device(
     let (token_ids, text_tags) = image_text_rows(&raw_ids)?;
     let layout = image_layout(&spec, &text_tags, &[], latent_h, latent_w)?;
 
-    let (prompt_embeds, _) = run_conditioner_with_device(dev, model, &token_ids)?;
-    let (sampled_rows, _) = image_sample_with_device(
+    let (prompt_embeds, cond_rep) = run_conditioner_with_device(dev, model, &token_ids)?;
+    if diagnostics_enabled() {
+        eprintln!(
+            "tpu image stage=conditioner rows={} open_ms={:.1} compile_ms={:.1} read_ms={:.1} h2d_ms={:.1} exec_ms={:.1} total_ms={:.1}",
+            cond_rep.prompt_rows,
+            cond_rep.open_ms,
+            cond_rep.compile_ms,
+            cond_rep.read_ms,
+            cond_rep.h2d_ms,
+            cond_rep.exec_ms,
+            cond_rep.elapsed_ms,
+        );
+    }
+    let (sampled_rows, dit_rep) = image_sample_with_device(
         dev,
         model,
         &layout,
@@ -1042,18 +1576,43 @@ pub fn image_latents_with_device(
         &prompt_embeds,
         &DitSampleOptions::default(),
     )?;
+    if diagnostics_enabled() {
+        eprintln!(
+            "tpu image stage=dit rows={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
+            dit_rep.total_rows,
+            dit_rep.load_open_ms,
+            dit_rep.load_adaln_ms,
+            dit_rep.load_compile_ms,
+            dit_rep.load_blocks_ms,
+            dit_rep.refiner_ms,
+            dit_rep.blocks_ms,
+            dit_rep.head_ms,
+            dit_rep.elapsed_ms,
+        );
+    }
     let values = unpatchify_latents(
         &sampled_rows,
         (spec.in_channels, 1, latent_h, latent_w),
         spec.patch,
     );
-    let (canvas, _) = image_decode_with_device(
+    let (canvas, vae_rep) = image_decode_with_device(
         dev,
         model,
         [latent_h, latent_w],
         &values,
         &VaeDecodeOptions::default(),
     )?;
+    if diagnostics_enabled() {
+        eprintln!(
+            "tpu image stage=vae tiles={} load_weights_ms={:.1} load_compile_ms={:.1} exec_ms={:.1} cpu_stitch_ms={:.1} total_ms={:.1}",
+            vae_rep.tile_count,
+            vae_rep.load_weights_ms,
+            vae_rep.load_compile_ms,
+            vae_rep.exec_ms,
+            vae_rep.cpu_stitch_ms,
+            vae_rep.elapsed_ms,
+        );
+    }
     let rgb = image_rgb8(
         &canvas,
         [canvas_h, canvas_w],
@@ -1109,19 +1668,14 @@ fn lookup_bf16_embeddings(
     Ok(out)
 }
 
-fn stage_qwen_layer_to_hbm(
-    dev: &TpuDevice,
-    ckpt: &MappedCheckpoint,
-    spec: &ModelSpec,
-    layer: usize,
-) -> Result<Vec<TpuBuffer>> {
+fn qwen_layer_tensor_specs(spec: &ModelSpec, layer: usize) -> [(String, Vec<usize>); 11] {
     let d = spec.hidden as usize;
     let qw = spec.q_width as usize;
     let kvw = (spec.kv_heads * spec.head_dim) as usize;
     let hd = spec.head_dim as usize;
     let inter = spec.intermediate as usize;
     let p = format!("model.language_model.layers.{layer}");
-    let specs: [(String, Vec<usize>); 11] = [
+    [
         (format!("{p}.input_layernorm.weight"), vec![d]),
         (format!("{p}.self_attn.q_proj.weight"), vec![qw, d]),
         (format!("{p}.self_attn.k_proj.weight"), vec![kvw, d]),
@@ -1133,15 +1687,58 @@ fn stage_qwen_layer_to_hbm(
         (format!("{p}.mlp.gate_proj.weight"), vec![inter, d]),
         (format!("{p}.mlp.up_proj.weight"), vec![inter, d]),
         (format!("{p}.mlp.down_proj.weight"), vec![d, inter]),
-    ];
-    let sem = HostSemantics::ImmutableOnlyDuringCall;
-    let mut hbm_bufs = Vec::with_capacity(specs.len());
-    for (name, shape) in specs {
-        let data = read_bf16_ckpt(ckpt, &name, &shape)?;
-        let dims: Vec<i64> = shape.iter().map(|&v| v as i64).collect();
-        hbm_bufs.push(dev.upload_bf16(&data, &dims, sem)?);
+    ]
+}
+
+fn prefetch_qwen_layer_mmap(ckpt: &MappedCheckpoint, spec: &ModelSpec, layer: usize) {
+    for (name, _) in qwen_layer_tensor_specs(spec, layer) {
+        if let Ok(view) = ckpt.tensor(&name) {
+            prefetch_mmap_slice(view.data());
+        }
     }
-    Ok(hbm_bufs)
+}
+
+fn stage_qwen_layer_from_mmap(
+    dev: &TpuDevice,
+    ckpt: &MappedCheckpoint,
+    spec: &ModelSpec,
+    layer: usize,
+    target_memory: Option<&MemoryKindInfo>,
+    unaligned: &mut Vec<String>,
+) -> Result<(Vec<TpuBuffer>, f64, f64)> {
+    let specs = qwen_layer_tensor_specs(spec, layer);
+    let t_read = Instant::now();
+    // Declared before `done_events` so any `AlignedCopy` scratch drops after PJRT finishes reading it.
+    let mut validated: Vec<(ValidatedBf16Bytes<'_>, Vec<i64>)> = Vec::with_capacity(specs.len());
+    for (name, shape) in &specs {
+        let view = ckpt.tensor(name)?;
+        let bytes = validate_bf16_view_parallel(&view, name, shape)?;
+        if bytes.is_aligned_copy() {
+            unaligned.push(name.clone());
+        }
+        let dims: Vec<i64> = shape.iter().map(|&v| v as i64).collect();
+        validated.push((bytes, dims));
+    }
+    let read_ms = t_read.elapsed().as_secs_f64() * 1e3;
+
+    let t_h2d = Instant::now();
+    let sem = HostSemantics::ImmutableUntilTransferCompletes;
+    let mut bufs = Vec::with_capacity(validated.len());
+    let mut done_events: Vec<TpuEvent> = Vec::with_capacity(validated.len());
+    for (bytes, dims) in &validated {
+        // SAFETY: `done_events` is awaited (and drops before `validated` on error) so `bytes` outlives the transfer.
+        let (buf, ev) =
+            unsafe { dev.upload_bf16_bytes_async(bytes.as_bytes(), dims, sem, target_memory)? };
+        bufs.push(buf);
+        done_events.push(ev);
+    }
+    for ev in done_events {
+        ev.wait()
+            .with_context(|| format!("await Qwen3-VL layer {layer} host buffer release"))?;
+    }
+    drop(validated);
+    let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
+    Ok((bufs, read_ms, h2d_ms))
 }
 
 fn run_text_refiner_hbm(

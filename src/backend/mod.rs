@@ -192,7 +192,7 @@ pub fn with_verbose<T>(verbose: bool, run: impl FnOnce() -> T) -> T {
     result
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
 pub(crate) fn diagnostics_enabled() -> bool {
     VERBOSE.with(|verbose| verbose.get())
 }
@@ -387,7 +387,7 @@ pub use cuda::pixal3d::{
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
     #[test]
     fn quiet_media_scope_restores_library_diagnostics() {
         assert!(diagnostics_enabled());

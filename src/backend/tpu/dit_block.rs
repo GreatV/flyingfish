@@ -988,6 +988,120 @@ fn read_bf16_tensor(
     read_bf16_view(&view, name, expected_shape)
 }
 
+const PARALLEL_FINITE_MIN_BYTES: usize = 1024 * 1024;
+
+/// Validated BF16 tensor bytes ready for PJRT upload: zero-copy mmap borrow when 2-byte aligned,
+/// or a 2-byte-aligned scratch copy when the shard byte offset is odd.
+pub(crate) enum ValidatedBf16Bytes<'a> {
+    Borrowed(&'a [u8]),
+    AlignedCopy(Vec<bf16>),
+}
+
+impl ValidatedBf16Bytes<'_> {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::AlignedCopy(vals) => unsafe {
+                std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 2)
+            },
+        }
+    }
+
+    pub(crate) fn is_aligned_copy(&self) -> bool {
+        matches!(self, Self::AlignedCopy(_))
+    }
+}
+
+/// Advises the kernel to prefetch an mmap byte range asynchronously (`MADV_WILLNEED`).
+pub(crate) fn prefetch_mmap_slice(bytes: &[u8]) {
+    #[cfg(unix)]
+    if !bytes.is_empty() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = usize::try_from(page)
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(4096);
+        let addr = bytes.as_ptr() as usize;
+        let aligned_addr = addr & !(page_size - 1);
+        let aligned_len = (addr - aligned_addr).saturating_add(bytes.len());
+        unsafe {
+            let _ = libc::madvise(
+                aligned_addr as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+}
+
+fn check_bf16_bytes_finite(data: &[u8]) -> bool {
+    let check_chunk = |slice: &[u8]| -> bool {
+        slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&pair| (u16::from_le_bytes(pair) & 0x7f80) != 0x7f80)
+    };
+    if data.len() < PARALLEL_FINITE_MIN_BYTES {
+        return check_chunk(data);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(32);
+    if workers <= 1 {
+        return check_chunk(data);
+    }
+    let elems = data.len() / 2;
+    let elems_per_chunk = elems.div_ceil(workers);
+    let bytes_per_chunk = elems_per_chunk * 2;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in data.chunks(bytes_per_chunk) {
+            handles.push(scope.spawn(move || check_chunk(chunk)));
+        }
+        handles.into_iter().all(|h| h.join().unwrap_or(false))
+    })
+}
+
+/// Validates BF16 dtype, shape, and finiteness directly on `view` without copying when 2-byte aligned.
+pub(crate) fn validate_bf16_view_parallel<'a>(
+    view: &TensorView<'a>,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<ValidatedBf16Bytes<'a>> {
+    ensure!(
+        view.dtype() == Dtype::BF16,
+        "tensor {name} dtype {:?} != BF16",
+        view.dtype()
+    );
+    ensure!(
+        view.shape() == expected_shape,
+        "tensor {name} shape {:?} != {expected_shape:?}",
+        view.shape()
+    );
+    let data = view.data();
+    ensure!(
+        data.len().is_multiple_of(2),
+        "tensor {name} byte len {} is odd",
+        data.len()
+    );
+    ensure!(
+        check_bf16_bytes_finite(data),
+        "tensor {name} contains non-finite value"
+    );
+    if (data.as_ptr() as usize).is_multiple_of(std::mem::align_of::<bf16>()) {
+        Ok(ValidatedBf16Bytes::Borrowed(data))
+    } else {
+        let vals: Vec<bf16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| bf16::from_le_bytes(pair))
+            .collect();
+        Ok(ValidatedBf16Bytes::AlignedCopy(vals))
+    }
+}
+
 fn read_bf16_view(
     view: &TensorView<'_>,
     name: &str,
@@ -1200,6 +1314,60 @@ mod tests {
         })?);
         assert_eq!(computes, 4);
         assert_eq!(cache.layer(0), Some(&[bf16::from_f32(18.0)][..]));
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_bf16_validator_checks_all_patterns_and_alignment() -> Result<()> {
+        for bits in 0u16..=u16::MAX {
+            let expected = bf16::from_bits(bits).is_finite();
+            assert_eq!(check_bf16_bytes_finite(&bits.to_le_bytes()), expected);
+        }
+
+        // Multi-MiB buffer exercising parallel chunking, with planted non-finite values.
+        let elems = PARALLEL_FINITE_MIN_BYTES / 2 + 12345;
+        let mut raw = vec![0u8; elems * 2 + 1];
+        for i in 0..elems {
+            let b = bf16::from_f32((i % 251) as f32 * 0.125).to_le_bytes();
+            raw[i * 2] = b[0];
+            raw[i * 2 + 1] = b[1];
+        }
+        let aligned_slice = &raw[..elems * 2];
+        let aligned_view = TensorView::new(Dtype::BF16, vec![elems], aligned_slice)?;
+        let validated = validate_bf16_view_parallel(&aligned_view, "aligned", &[elems])?;
+        assert!(!validated.is_aligned_copy());
+        assert_eq!(validated.as_bytes().as_ptr(), aligned_slice.as_ptr());
+
+        // Odd byte offset triggers data-driven aligned scratch copy with identical bytes.
+        let mut odd_raw = [0u8; 66];
+        let odd_off = usize::from((odd_raw.as_ptr() as usize).is_multiple_of(2));
+        for i in 0..32 {
+            let b = bf16::from_f32(i as f32).to_le_bytes();
+            odd_raw[odd_off + i * 2] = b[0];
+            odd_raw[odd_off + i * 2 + 1] = b[1];
+        }
+        let odd_slice = &odd_raw[odd_off..odd_off + 64];
+        let odd_view = TensorView::new(Dtype::BF16, vec![32], odd_slice)?;
+        let odd_validated = validate_bf16_view_parallel(&odd_view, "odd", &[32])?;
+        assert!(odd_validated.is_aligned_copy());
+        assert_eq!(odd_validated.as_bytes(), odd_slice);
+        assert!((odd_validated.as_bytes().as_ptr() as usize).is_multiple_of(2));
+
+        // Plant NaN at final element and +Inf in middle: parallel validator must reject both.
+        let mut bad_end = aligned_slice.to_vec();
+        let nan = bf16::NAN.to_le_bytes();
+        bad_end[elems * 2 - 2] = nan[0];
+        bad_end[elems * 2 - 1] = nan[1];
+        let bad_end_view = TensorView::new(Dtype::BF16, vec![elems], &bad_end)?;
+        assert!(validate_bf16_view_parallel(&bad_end_view, "bad_end", &[elems]).is_err());
+
+        let mut bad_mid = aligned_slice.to_vec();
+        let inf = bf16::INFINITY.to_le_bytes();
+        let mid = (elems / 2) * 2;
+        bad_mid[mid] = inf[0];
+        bad_mid[mid + 1] = inf[1];
+        let bad_mid_view = TensorView::new(Dtype::BF16, vec![elems], &bad_mid)?;
+        assert!(validate_bf16_view_parallel(&bad_mid_view, "bad_mid", &[elems]).is_err());
         Ok(())
     }
 }

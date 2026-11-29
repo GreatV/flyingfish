@@ -125,6 +125,22 @@ pub struct TpuPlacementPlan {
 impl TpuPlacementPlan {
     /// Derives the fastest placement that fits `topology` without exceeding usable HBM or host RAM.
     pub fn derive(topology: &TpuTopology, footprint: &ModelFootprint) -> Result<Self> {
+        Self::derive_with_mode(topology, footprint, true)
+    }
+
+    /// Derives a host-streamed placement (`0` HBM-resident layers) using double-buffered HBM staging slots.
+    pub fn derive_host_streamed(
+        topology: &TpuTopology,
+        footprint: &ModelFootprint,
+    ) -> Result<Self> {
+        Self::derive_with_mode(topology, footprint, false)
+    }
+
+    fn derive_with_mode(
+        topology: &TpuTopology,
+        footprint: &ModelFootprint,
+        allow_hbm_resident: bool,
+    ) -> Result<Self> {
         ensure!(
             !footprint.block_weight_bytes.is_empty(),
             "model footprint has zero transformer blocks"
@@ -161,7 +177,8 @@ impl TpuPlacementPlan {
         let all_resident_hbm = exec_workspace
             .checked_add(total_block_bytes)
             .context("all-resident HBM sum overflow")?;
-        let (prefetch_depth, staging_hbm) = if all_resident_hbm <= usable_hbm {
+        let (prefetch_depth, staging_hbm) = if allow_hbm_resident && all_resident_hbm <= usable_hbm
+        {
             (0usize, 0u64)
         } else {
             let double_buf = max_block
@@ -174,9 +191,13 @@ impl TpuPlacementPlan {
             }
         };
 
-        let hbm_weight_budget = usable_hbm
-            .saturating_sub(exec_workspace)
-            .saturating_sub(staging_hbm);
+        let hbm_weight_budget = if allow_hbm_resident {
+            usable_hbm
+                .saturating_sub(exec_workspace)
+                .saturating_sub(staging_hbm)
+        } else {
+            0
+        };
         let host_tier = if topology.has_pinned_host {
             BlockPlacement::PinnedHostStreamed
         } else {
@@ -439,6 +460,48 @@ mod tests {
                 base.count(BlockPlacement::HbmResident)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn host_streamed_conditioner_plan_uses_pinned_host_on_v6e1_and_spills_on_v5e1() -> Result<()> {
+        let layer_bytes = 975_196_672u64;
+        let cond_fp = ModelFootprint {
+            persistent_hbm_bytes: 32 * MIB,
+            compiled_block_peak_bytes: layer_bytes + 128 * MIB,
+            compiled_block_weight_arg_bytes: layer_bytes,
+            block_weight_bytes: vec![layer_bytes; 50],
+        };
+        let v6e1 = TpuTopology {
+            chip_kind: "TPU v6 lite".into(),
+            hbm_limit_bytes: V6E1_HBM_LIMIT,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: 169 * GIB,
+            has_pinned_host: true,
+            h2d_bytes_per_s: None,
+        };
+        let p6 = TpuPlacementPlan::derive_host_streamed(&v6e1, &cond_fp)?;
+        assert_eq!(p6.prefetch_depth, 2);
+        assert_eq!(p6.count(BlockPlacement::HbmResident), 0);
+        assert_eq!(p6.count(BlockPlacement::PinnedHostStreamed), 50);
+        assert_eq!(p6.count(BlockPlacement::DiskStreamed), 0);
+        assert!(p6.hbm_peak_accounted_bytes() <= p6.usable_hbm_bytes);
+
+        let v5e1 = TpuTopology {
+            chip_kind: "TPU v5 lite".into(),
+            hbm_limit_bytes: V5E1_RECORDED_HBM_LIMIT,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: V5E1_RECORDED_HOST_AVAIL,
+            has_pinned_host: true,
+            h2d_bytes_per_s: Some(V5E1_RECORDED_PINNED_H2D_BPS),
+        };
+        let p5 = TpuPlacementPlan::derive_host_streamed(&v5e1, &cond_fp)?;
+        assert_eq!(p5.prefetch_depth, 2);
+        assert_eq!(p5.count(BlockPlacement::HbmResident), 0);
+        assert_eq!(p5.count(BlockPlacement::PinnedHostStreamed), 38);
+        assert_eq!(p5.count(BlockPlacement::DiskStreamed), 12);
+        assert!(p5.host_staged_bytes <= p5.usable_host_bytes);
+        assert!(p5.host_staged_bytes + layer_bytes > p5.usable_host_bytes);
         Ok(())
     }
 }
