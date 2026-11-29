@@ -5,9 +5,10 @@ use flyingfish::{
     backend::tpu::{
         TpuDevice,
         dit_block::{
-            BlockRunInputs, StreamedDitBlock, TpuAdalnCache, compile_h3_dit_block,
-            compute_block_adaln_table, load_block_active_weights_from_shard,
-            load_block_adaln_proj_from_shard, load_time_embedder_from_shard,
+            BlockRunInputs, DIT_Q_TILE_ROWS, StreamedDitBlock, TpuAdalnCache, compile_h3_dit_block,
+            compile_h3_dit_block_tiled, compute_block_adaln_table,
+            load_block_active_weights_from_shard, load_block_adaln_proj_from_shard,
+            load_time_embedder_from_shard,
         },
         hlo::{emit_bf16_attention, emit_bf16_matmul},
         minimax_h3::{
@@ -1068,6 +1069,19 @@ struct ResidentConditionerReport {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct Qtiled4102ProbeReport {
+    rows: usize,
+    head_chunk: usize,
+    q_tile: usize,
+    untiled_peak_bytes: Option<i64>,
+    qtiled_peak_bytes: Option<i64>,
+    untiled_exec_ms: f64,
+    qtiled_exec_ms: f64,
+    metrics_vs_untiled: BlockMetrics,
+    passed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct Step3Summary {
     device: flyingfish::backend::tpu::DeviceAttributes,
     prompt: String,
@@ -1079,12 +1093,14 @@ struct Step3Summary {
     conditioner_metrics: BlockMetrics,
     conditioner_resident: ResidentConditionerReport,
     pdd_probe: PddProbeReport,
+    dit_qtiled_4102_probe: Qtiled4102ProbeReport,
     dit_report: DitSampleReport,
     dit_call2_bit_diffs: usize,
     dit_call2_refiner_ms: f64,
     dit_call2_blocks_ms: f64,
     dit_call2_elapsed_ms: f64,
     dit_step0_metrics: BlockMetrics,
+    dit_qtiled_step0_metrics: BlockMetrics,
     dit_final_metrics: BlockMetrics,
     dit_forced_disk: DiskForcedReport,
     dit_controls: Vec<ControlReport>,
@@ -1367,6 +1383,142 @@ fn run_step3_pdd_probe(
     })
 }
 
+fn run_step4c_qtiled_4102_probe(
+    dev: &TpuDevice,
+    model: &Path,
+    spec: &ImageSpec,
+    text_rows: usize,
+) -> Result<Qtiled4102ProbeReport> {
+    let (canvas_h, canvas_w) = image_canvas(spec, 1024, 2048, 2048)?;
+    let (lh, lw) = image_latent_extent(spec, canvas_h, canvas_w)?;
+    let text_tags = vec![TEXT_TAG; text_rows];
+    let layout = image_layout(spec, &text_tags, &[], lh, lw)?;
+    let rows = layout.rows();
+    let schedule = ImageSchedule::published()?;
+    let row_plan = image_row_plan(&layout, &schedule)?;
+    let adaln_plan = AdalnPlan::from_tags(&layout.token_tags, &row_plan)?;
+    let pairs = adaln_plan.pairs.len();
+    let head_chunk = 2usize;
+    let q_tile = DIT_Q_TILE_ROWS;
+
+    let shard0 = model
+        .join("transformer_diffusers")
+        .join("diffusion_pytorch_model-00001-of-00012.safetensors");
+    let hbm_before = dev.memory_stats()?.bytes_in_use;
+    let weights = load_block_active_weights_from_shard(&shard0, spec, 0)?;
+    let time_embedder = load_time_embedder_from_shard(&shard0, spec)?;
+    let adaln_proj = load_block_adaln_proj_from_shard(&shard0, spec, 0)?;
+    let adaln_table =
+        compute_block_adaln_table(dev, spec, &time_embedder, &adaln_proj, &adaln_plan)?;
+    drop(adaln_proj);
+
+    let sem = HostSemantics::ImmutableOnlyDuringCall;
+    let d = spec.hidden as i64;
+    let w = (spec.heads * spec.head_dim) as i64;
+    let hd = spec.head_dim as i64;
+    let f = spec.ffn as i64;
+    let f2 = (2 * spec.ffn) as i64;
+    let weight_bufs = [
+        dev.upload_bf16(&weights.norm1, &[d], sem)?,
+        dev.upload_bf16(&weights.to_q, &[w, d], sem)?,
+        dev.upload_bf16(&weights.to_k, &[w, d], sem)?,
+        dev.upload_bf16(&weights.to_v, &[w, d], sem)?,
+        dev.upload_bf16(&weights.norm_q, &[hd], sem)?,
+        dev.upload_bf16(&weights.norm_k, &[hd], sem)?,
+        dev.upload_bf16(&weights.to_out, &[d, w], sem)?,
+        dev.upload_bf16(&weights.norm2, &[d], sem)?,
+        dev.upload_bf16(&weights.ff_up, &[f2, d], sem)?,
+        dev.upload_bf16(&weights.ff_down, &[d, f], sem)?,
+    ];
+    drop(weights);
+
+    // Coprime deterministic input signal across rows (period 251) and hidden (period 131).
+    let mut x_host = Vec::with_capacity(rows * spec.hidden);
+    for r in 0..rows {
+        let a = ((r * 37) % 251) as f32 / 251.0 - 0.5;
+        for c in 0..spec.hidden {
+            let b = ((r * 13 + c * 29) % 131) as f32 / 131.0 - 0.5;
+            x_host.push(bf16::from_f32(0.5 * a + 0.5 * b));
+        }
+    }
+    let x_buf = dev.upload_bf16(&x_host, &[rows as i64, d], sem)?;
+    let adaln_buf = dev.upload_bf16(&adaln_table, &[pairs as i64, 6, d], sem)?;
+    let row_pairs_i32: Vec<i32> = adaln_plan.row_pairs[0]
+        .iter()
+        .map(|&v| i32::try_from(v).context("row_pair overflows i32"))
+        .collect::<Result<Vec<_>>>()?;
+    let row_pairs_buf = dev.upload_i32(&row_pairs_i32, &[rows as i64], sem)?;
+    let rotary_dim = 6 * spec.rope_freq_dim;
+    let rotary_host = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
+    let rotary_buf = dev.upload_bf16(&rotary_host, &[rows as i64, rotary_dim as i64], sem)?;
+
+    let mut args: Vec<&flyingfish::backend::tpu::TpuBuffer> = Vec::with_capacity(14);
+    args.push(&x_buf);
+    args.push(&adaln_buf);
+    args.push(&row_pairs_buf);
+    args.push(&rotary_buf);
+    for wb in &weight_bufs {
+        args.push(wb);
+    }
+    let out_bytes = rows * spec.hidden * 2;
+
+    let untiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), 0, false)?;
+    let untiled_peak_bytes = untiled_exec
+        .compiled_memory_stats
+        .as_ref()
+        .map(|s| s.peak_memory_in_bytes);
+    let _ = untiled_exec.execute(&args, &[out_bytes])?;
+    let t_u = Instant::now();
+    let untiled_outs = untiled_exec.execute(&args, &[out_bytes])?;
+    let untiled_exec_ms = t_u.elapsed().as_secs_f64() * 1e3;
+    let untiled_host = untiled_outs[0].download_bf16()?;
+    drop((untiled_outs, untiled_exec));
+
+    let qtiled_exec =
+        compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), q_tile, false)?;
+    let qtiled_peak_bytes = qtiled_exec
+        .compiled_memory_stats
+        .as_ref()
+        .map(|s| s.peak_memory_in_bytes);
+    let _ = qtiled_exec.execute(&args, &[out_bytes])?;
+    let t_q = Instant::now();
+    let qtiled_outs = qtiled_exec.execute(&args, &[out_bytes])?;
+    let qtiled_exec_ms = t_q.elapsed().as_secs_f64() * 1e3;
+    let qtiled_host = qtiled_outs[0].download_bf16()?;
+    drop((
+        qtiled_outs,
+        qtiled_exec,
+        x_buf,
+        adaln_buf,
+        row_pairs_buf,
+        rotary_buf,
+        weight_bufs,
+    ));
+
+    let hbm_after = dev.memory_stats()?.bytes_in_use;
+    let hbm_ok = hbm_after <= hbm_before + HBM_RELEASE_SLACK_BYTES;
+    let metrics_vs_untiled = compute_metrics(&qtiled_host, &untiled_host)?;
+    let passed = metrics_vs_untiled.all_finite
+        && metrics_vs_untiled.rel_l2 <= DIT_REL_L2_TOL
+        && metrics_vs_untiled.rel_max_abs <= DIT_REL_MAX_ABS_TOL
+        && hbm_ok;
+    println!(
+        "TPU_STEP4C_QTILED_4102_PROBE rows={rows} hc={head_chunk} q_tile={q_tile} peak_untiled={untiled_peak_bytes:?} peak_qtiled={qtiled_peak_bytes:?} exec_untiled_ms={untiled_exec_ms:.2} exec_qtiled_ms={qtiled_exec_ms:.2} rel_l2={:.6e} rel_max_abs={:.6e} hbm_ok={hbm_ok} pass={passed}",
+        metrics_vs_untiled.rel_l2, metrics_vs_untiled.rel_max_abs
+    );
+    Ok(Qtiled4102ProbeReport {
+        rows,
+        head_chunk,
+        q_tile,
+        untiled_peak_bytes,
+        qtiled_peak_bytes,
+        untiled_exec_ms,
+        qtiled_exec_ms,
+        metrics_vs_untiled,
+        passed,
+    })
+}
+
 fn run_step3_dit_controls(
     dev: &TpuDevice,
     dit: &TpuImageDit,
@@ -1374,7 +1526,7 @@ fn run_step3_dit_controls(
     fix: &Step3Fixtures,
     latent_extent: [usize; 2],
 ) -> Result<Vec<ControlReport>> {
-    let mut controls = Vec::with_capacity(4);
+    let mut controls = Vec::with_capacity(5);
     let min_step0 = STEP3_CONTROL_MIN_MULT * STEP3_DIT_STEP0_REL_L2_TOL;
     let min_final = STEP3_CONTROL_MIN_MULT * STEP3_DIT_FINAL_REL_L2_TOL;
 
@@ -1465,7 +1617,38 @@ fn run_step3_dit_controls(
     );
     controls.push(c_refiner);
 
-    // Control 4: negated velocity Euler sign (`latents -= dt * vel`) over all 6 steps.
+    // Control 4: Q-tiled attention masking the last key tile (`[rows - q_tile..rows)`) on step-0 velocity
+    // (> 3.0x frozen STEP3_DIT_STEP0_REL_L2_TOL = 1.359256e-1).
+    let (_, rep_qmask) = dit.sample(
+        dev,
+        &fix.init_noise,
+        &fix.cond_ref_bf16,
+        &DitSampleOptions {
+            force_q_tile: Some(DIT_Q_TILE_ROWS),
+            mask_last_key_tile: true,
+            stop_after_step0: true,
+            ..Default::default()
+        },
+    )?;
+    let m_qmask = compute_f32_metrics(&rep_qmask.step0_velocity, &fix.vel0_ref_bf16)?;
+    let c_qmask = ControlReport {
+        name: "dit_step0_qtiled_mask_last_key_tile".into(),
+        rel_l2: m_qmask.rel_l2,
+        rel_max_abs: m_qmask.rel_max_abs,
+        min_expected_rel_l2: min_step0,
+        failed_as_required: m_qmask.rel_l2 > min_step0,
+    };
+    println!(
+        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
+        c_qmask.name,
+        c_qmask.rel_l2,
+        c_qmask.min_expected_rel_l2,
+        c_qmask.rel_l2 / STEP3_DIT_STEP0_REL_L2_TOL,
+        c_qmask.failed_as_required
+    );
+    controls.push(c_qmask);
+
+    // Control 5: negated velocity Euler sign (`latents -= dt * vel`) over all 6 steps.
     let (bad_rows, _) = dit.sample(
         dev,
         &fix.init_noise,
@@ -1673,7 +1856,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     // Stage 2a: Direct F32 pdd_proj_out head-0/5 & HIGHEST precision probe on frozen BF16 norm_out rows.
     let pdd_probe = run_step3_pdd_probe(&dev, &model, &fix)?;
 
-    // One resident DiT load serves Stage 2b (calls 1 & 2), the four Stage 2d controls, and Stage 4 E2E DiT.
+    // One resident DiT load serves Stage 2b (calls 1 & 2 + Q-tiled step 0), five Stage 2d controls, and Stage 4 E2E DiT.
     let dit_hbm_before = dev.memory_stats()?.bytes_in_use;
     let dit = TpuImageDit::load(&dev, &model, &layout, None)?;
 
@@ -1696,12 +1879,38 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
     println!(
-        "TPU_STEP4B_DIT_RESIDENT_CALL2 refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} bit_diffs={dit_call2_bit_diffs}",
+        "TPU_STEP4B_DIT_RESIDENT_CALL2 refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} hbm_blocks_ms={:.1} streamed_blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} bit_diffs={dit_call2_bit_diffs}",
         dit_report_call2.refiner_pinned_host,
         dit_report_call2.refiner_ms,
         dit_report_call2.blocks_ms,
+        dit_report_call2.hbm_blocks_ms,
+        dit_report_call2.streamed_blocks_ms,
         dit_report_call2.head_ms,
         dit_report_call2.elapsed_ms
+    );
+    let (_, rep_qtiled_step0) = dit.sample(
+        &dev,
+        &fix.init_noise,
+        &fix.cond_ref_bf16,
+        &DitSampleOptions {
+            force_q_tile: Some(DIT_Q_TILE_ROWS),
+            stop_after_step0: true,
+            ..Default::default()
+        },
+    )?;
+    let dit_qtiled_step0_metrics =
+        compute_f32_metrics(&rep_qtiled_step0.step0_velocity, &fix.vel0_ref_bf16)?;
+    let dit_qtiled_vs_untiled =
+        compute_f32_metrics(&rep_qtiled_step0.step0_velocity, &dit_report.step0_velocity)?;
+    let dit_qtiled_step0_pass = dit_qtiled_step0_metrics.all_finite
+        && dit_qtiled_step0_metrics.rel_l2 <= STEP3_DIT_STEP0_REL_L2_TOL
+        && dit_qtiled_step0_metrics.rel_max_abs <= STEP3_DIT_STEP0_REL_MAX_ABS_TOL;
+    println!(
+        "TPU_STEP4C_DIT_QTILED_STEP0 q_tile={} rel_l2={:.6e} rel_max_abs={:.6e} vs_untiled_rel_l2={:.6e} pass={dit_qtiled_step0_pass}",
+        rep_qtiled_step0.q_tile,
+        dit_qtiled_step0_metrics.rel_l2,
+        dit_qtiled_step0_metrics.rel_max_abs,
+        dit_qtiled_vs_untiled.rel_l2
     );
     let active_block_bytes = 770_725_376u64;
     check_live_plan(
@@ -1728,10 +1937,10 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let dit_latent = unpatchify_latents(&dit_rows, (spec.in_channels, 1, lh, lw), spec.patch);
     let dit_final_metrics = compute_f32_metrics(&dit_latent, &fix.final_latent_ref)?;
 
-    // Stage 2d: Four Stage 2 discriminating controls (reusing resident DiT, each > 3.0x stage tol).
+    // Stage 2d: Five Stage 2 discriminating controls (reusing resident DiT, each > 3.0x stage tol).
     let dit_controls = run_step3_dit_controls(&dev, &dit, &spec, &fix, [lh, lw])?;
     let dit_controls_pass =
-        dit_controls.len() == 4 && dit_controls.iter().all(|c| c.failed_as_required);
+        dit_controls.len() == 5 && dit_controls.iter().all(|c| c.failed_as_required);
 
     // Stage 4 (DiT leg): Composed E2E using Stage 0 CPU noise and Stage 1 TPU conditioner output.
     let (e2e_rows, _) = dit.sample(&dev, &cpu_noise, &cond_tpu, &DitSampleOptions::default())?;
@@ -1745,6 +1954,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let dit_pass = dit_step0_metrics.all_finite
         && dit_step0_metrics.rel_l2 <= STEP3_DIT_STEP0_REL_L2_TOL
         && dit_step0_metrics.rel_max_abs <= STEP3_DIT_STEP0_REL_MAX_ABS_TOL
+        && dit_qtiled_step0_pass
         && dit_final_metrics.all_finite
         && dit_final_metrics.rel_l2 <= STEP3_DIT_FINAL_REL_L2_TOL
         && dit_final_metrics.rel_max_abs <= STEP3_DIT_FINAL_REL_MAX_ABS_TOL
@@ -1753,7 +1963,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         && prefetch_ok
         && dit_hbm_ok;
     println!(
-        "TPU_STEP3_STAGE2_DIT resident={} pinned={} disk={} prefetch_depth={} refiner_pinned={} unaligned={} step0_rel_l2={:.6e} final_rel_l2={:.6e} final_rel_max_abs={:.6e} call2_bit_diffs={dit_call2_bit_diffs} prefetch_ok={prefetch_ok} hbm_ok={dit_hbm_ok} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} pass={dit_pass}",
+        "TPU_STEP3_STAGE2_DIT resident={} pinned={} disk={} prefetch_depth={} refiner_pinned={} unaligned={} step0_rel_l2={:.6e} final_rel_l2={:.6e} final_rel_max_abs={:.6e} call2_bit_diffs={dit_call2_bit_diffs} prefetch_ok={prefetch_ok} hbm_ok={dit_hbm_ok} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_ms={:.1} blocks_ms={:.1} hbm_blocks_ms={:.1} streamed_blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} pass={dit_pass}",
         dit_report.live_plan.count(BlockPlacement::HbmResident),
         dit_report
             .live_plan
@@ -1772,9 +1982,14 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         dit_report.load_refiner_ms,
         dit_report.refiner_ms,
         dit_report.blocks_ms,
+        dit_report.hbm_blocks_ms,
+        dit_report.streamed_blocks_ms,
         dit_report.head_ms,
         dit_report.elapsed_ms
     );
+
+    // Stage 2e: Production 2048x1024 (R=4102) Q-tiled vs untiled block-0 probe on frozen Step 2 tolerances.
+    let dit_qtiled_4102_probe = run_step4c_qtiled_4102_probe(&dev, &model, &spec, text_rows)?;
 
     // Stage 2c: Independent fresh load forcing DiskStreamed (>= 2 blocks + DiskStreamed refiner) and bit-exact vs Stage 2b.
     let host_blocks = dit_report
@@ -1924,6 +2139,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let overall_pass = cond_pass
         && cond_resident_pass
         && pdd_probe.passed
+        && dit_qtiled_4102_probe.passed
         && dit_pass
         && forced_disk_pass
         && dit_controls_pass
@@ -1941,12 +2157,14 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         conditioner_metrics: cond_metrics,
         conditioner_resident,
         pdd_probe,
+        dit_qtiled_4102_probe,
         dit_report,
         dit_call2_bit_diffs,
         dit_call2_refiner_ms: dit_report_call2.refiner_ms,
         dit_call2_blocks_ms: dit_report_call2.blocks_ms,
         dit_call2_elapsed_ms: dit_report_call2.elapsed_ms,
         dit_step0_metrics,
+        dit_qtiled_step0_metrics,
         dit_final_metrics,
         dit_forced_disk,
         dit_controls,
@@ -1979,8 +2197,10 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         )?;
     }
     println!(
-        "TPU_STEP3_RESULT overall_pass={overall_pass} cond={cond_pass} cond_resident={cond_resident_pass} pdd={} dit={dit_pass} disk_forced={forced_disk_pass} dit_ctrls={dit_controls_pass} vae={vae_pass} vae_ctrl={} e2e={e2e_pass}",
-        summary.pdd_probe.passed, summary.vae_rope_control.failed_as_required
+        "TPU_STEP3_RESULT overall_pass={overall_pass} cond={cond_pass} cond_resident={cond_resident_pass} pdd={} qtiled_4102={} dit={dit_pass} disk_forced={forced_disk_pass} dit_ctrls={dit_controls_pass} vae={vae_pass} vae_ctrl={} e2e={e2e_pass}",
+        summary.pdd_probe.passed,
+        summary.dit_qtiled_4102_probe.passed,
+        summary.vae_rope_control.failed_as_required
     );
     ensure!(
         overall_pass,

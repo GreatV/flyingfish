@@ -4,10 +4,10 @@ use super::{
     TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     dit_block::{
         DitBlockStack, PrefetchStep, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
-        compile_h3_dit_block, compute_all_adaln_tables, log_unaligned_scratch_once,
-        plan_prefetch_schedule, prefetch_dit_block_mmap, prefetch_mmap_slice, read_bf16_ckpt,
-        read_f32_ckpt, read_f32_narrow_bf16_ckpt, stage_bf16_tensor_from_mmap,
-        stage_dit_block_from_mmap, validate_bf16_view_parallel,
+        compile_h3_dit_block_tiled, compute_all_adaln_tables, default_dit_q_tile,
+        log_unaligned_scratch_once, plan_prefetch_schedule, prefetch_dit_block_mmap,
+        prefetch_mmap_slice, read_bf16_ckpt, read_f32_ckpt, read_f32_narrow_bf16_ckpt,
+        stage_bf16_tensor_from_mmap, stage_dit_block_from_mmap, validate_bf16_view_parallel,
     },
     hlo::{
         DitNormOutSpec, DitRefinerBlockHloSpec, Qwen3VlLayerHloSpec, VaeBlockHloSpec,
@@ -63,6 +63,8 @@ pub struct DitSampleOptions {
     pub force_pdd_head: Option<usize>,
     pub wrong_step0_timestep_index: Option<usize>,
     pub skip_refiner_blocks: bool,
+    pub force_q_tile: Option<usize>,
+    pub mask_last_key_tile: bool,
     pub negate_euler_velocity: bool,
     pub stop_after_step0: bool,
     pub host_available_cap_bytes: Option<u64>,
@@ -98,6 +100,7 @@ pub struct DitSampleReport {
     pub text_rows: usize,
     pub image_rows: usize,
     pub head_chunk: usize,
+    pub q_tile: usize,
     pub steps_run: usize,
     pub live_topology: TpuTopology,
     pub live_plan: TpuPlacementPlan,
@@ -113,6 +116,8 @@ pub struct DitSampleReport {
     pub unaligned_scratch_tensors: Vec<String>,
     pub refiner_ms: f64,
     pub blocks_ms: f64,
+    pub hbm_blocks_ms: f64,
+    pub streamed_blocks_ms: f64,
     pub head_ms: f64,
     pub hbm_before_bytes: i64,
     pub hbm_after_drop_bytes: i64,
@@ -663,6 +668,8 @@ pub struct TpuImageDit {
     total_rows: usize,
     patch_dim: usize,
     head_chunk: usize,
+    q_tile: usize,
+    adaln_pairs: usize,
     ckpt: MappedCheckpoint,
     norm_out_adaln_hbm: TpuBuffer,
     block_exec: TpuExecutable,
@@ -753,8 +760,15 @@ impl TpuImageDit {
         // Compile DiT executables and upload persistent small weights and step index tables.
         let t_compile = Instant::now();
         let head_chunk = if total_rows <= 1024 { 4 } else { 2 };
-        let block_exec =
-            compile_h3_dit_block(dev, &spec, total_rows, adaln_plan.pairs.len(), head_chunk)?;
+        let q_tile = default_dit_q_tile(total_rows);
+        let adaln_pairs = adaln_plan.pairs.len();
+        let block_exec = compile_h3_dit_block_tiled(
+            dev,
+            &spec,
+            (total_rows, adaln_pairs, head_chunk),
+            q_tile,
+            false,
+        )?;
         let proj_in_exec = dev.compile_mlir(&emit_h3_dit_proj_in_pack(
             text_rows,
             img_rows,
@@ -881,6 +895,8 @@ impl TpuImageDit {
             total_rows,
             patch_dim,
             head_chunk,
+            q_tile,
+            adaln_pairs,
             ckpt,
             norm_out_adaln_hbm,
             block_exec,
@@ -939,6 +955,20 @@ impl TpuImageDit {
         }
 
         let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let active_q_tile = opts.force_q_tile.unwrap_or(self.q_tile);
+        let override_block_exec = if opts.force_q_tile.is_some() || opts.mask_last_key_tile {
+            Some(compile_h3_dit_block_tiled(
+                dev,
+                &self.spec,
+                (self.total_rows, self.adaln_pairs, self.head_chunk),
+                active_q_tile,
+                opts.mask_last_key_tile,
+            )?)
+        } else {
+            None
+        };
+        let active_block_exec = override_block_exec.as_ref().unwrap_or(&self.block_exec);
+
         let t_refiner = Instant::now();
         let refined_text_hbm = self.refiner.run(
             dev,
@@ -980,6 +1010,8 @@ impl TpuImageDit {
         let norm_img_bytes = self.img_rows * self.spec.hidden * 2;
         let vel_bytes = self.img_rows * self.patch_dim * 4;
         let mut blocks_ms = 0.0f64;
+        let mut hbm_blocks_ms = 0.0f64;
+        let mut streamed_blocks_ms = 0.0f64;
         let mut head_ms = 0.0f64;
 
         for step in 0..steps_to_run {
@@ -1012,7 +1044,7 @@ impl TpuImageDit {
             let t_blk = Instant::now();
             let (x, stats) = self.stack.run_step(
                 dev,
-                &self.block_exec,
+                active_block_exec,
                 &self.ckpt,
                 x,
                 (
@@ -1022,6 +1054,8 @@ impl TpuImageDit {
                 ),
             )?;
             blocks_ms += t_blk.elapsed().as_secs_f64() * 1e3;
+            hbm_blocks_ms += stats.hbm_blocks_ms;
+            streamed_blocks_ms += stats.streamed_blocks_ms;
             per_step_stats.push(stats);
 
             let t_out = Instant::now();
@@ -1064,7 +1098,7 @@ impl TpuImageDit {
             head_ms += t_out.elapsed().as_secs_f64() * 1e3;
         }
 
-        drop((transposed_rotary, refined_text_hbm));
+        drop((override_block_exec, transposed_rotary, refined_text_hbm));
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
         Ok((
             cur_latents,
@@ -1073,6 +1107,7 @@ impl TpuImageDit {
                 text_rows: self.text_rows,
                 image_rows: self.img_rows,
                 head_chunk: self.head_chunk,
+                q_tile: active_q_tile,
                 steps_run: steps_to_run,
                 live_topology: self.live_topology.clone(),
                 live_plan: self.live_plan.clone(),
@@ -1087,6 +1122,8 @@ impl TpuImageDit {
                 unaligned_scratch_tensors: self.unaligned_scratch_tensors.clone(),
                 refiner_ms,
                 blocks_ms,
+                hbm_blocks_ms,
+                streamed_blocks_ms,
                 head_ms,
                 hbm_before_bytes,
                 hbm_after_drop_bytes,
@@ -1609,8 +1646,12 @@ pub fn image_latents_with_device(
     )?;
     if diagnostics_enabled() {
         eprintln!(
-            "tpu image stage=dit rows={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
+            "tpu image stage=dit rows={} q_tile={} resident={} pinned={} disk={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} hbm_blocks_ms={:.1} streamed_blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
             dit_rep.total_rows,
+            dit_rep.q_tile,
+            dit_rep.live_plan.count(BlockPlacement::HbmResident),
+            dit_rep.live_plan.count(BlockPlacement::PinnedHostStreamed),
+            dit_rep.live_plan.count(BlockPlacement::DiskStreamed),
             dit_rep.load_open_ms,
             dit_rep.load_adaln_ms,
             dit_rep.load_compile_ms,
@@ -1619,6 +1660,8 @@ pub fn image_latents_with_device(
             dit_rep.refiner_pinned_host,
             dit_rep.refiner_ms,
             dit_rep.blocks_ms,
+            dit_rep.hbm_blocks_ms,
+            dit_rep.streamed_blocks_ms,
             dit_rep.head_ms,
             dit_rep.elapsed_ms,
         );
