@@ -5779,13 +5779,16 @@ fn upcast_from(
 
 /// Calibrated concurrent-reader candidates for one drive, ascending.
 const DISK_READ_WORKERS: [usize; 4] = [1, 2, 4, 8];
-const DISK_READ_SCHEMA: u32 = 2;
+const DISK_READ_SCHEMA: u32 = 3;
 
-/// Measured aggregate direct-read rate per candidate worker count, persisted per drive.
+/// Measured aggregate direct-read rate per candidate worker count, persisted for one shard
+/// directory of one device: a volume over drives of different speed gives every directory
+/// its own rate.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskReadWorkers {
     schema: u32,
     st_dev: u64,
+    st_ino: u64,
     probe_bytes: usize,
     rates: [f64; 4],
     workers: usize,
@@ -5806,12 +5809,12 @@ fn pick_disk_workers(rates: &[f64; 4]) -> Result<usize> {
 }
 
 /// Process-wide first calibration (probe bytes, rate at the picked count, count):
-/// seeded from the persisted per-drive calibration where a runtime dir is known,
-/// otherwise measured at first need.
+/// seeded from the persisted calibration of the shard directory where a runtime dir is
+/// known, otherwise measured at first need.
 static DENSE_SUPPLY_WORKERS: std::sync::OnceLock<(usize, f64, usize)> = std::sync::OnceLock::new();
 
-/// Seeds [`dense_supply_workers`] from the persisted calibration of the drive hosting
-/// `dir`, measuring when no cache holds. Returns the probe bytes, the rate at the picked
+/// Seeds [`dense_supply_workers`] from the persisted calibration of `dir`'s shard directory,
+/// measuring when no cache holds. Returns the probe bytes, the rate at the picked
 /// count, and the count.
 pub(in crate::backend::cuda) fn seed_dense_supply_workers(
     dir: &Path,
@@ -5898,25 +5901,26 @@ fn disk_read_samples(manifest: &TensorManifest) -> Result<Vec<(&str, &TensorEntr
     Ok(samples)
 }
 
-/// The dense-streaming worker count for the drive hosting `dir`'s text shards: each
-/// candidate's aggregate rate through the fill reader over the same samples, picked by
-/// [`pick_disk_workers`]. Under `runtime` the count comes from the calibration persisted
-/// for the directory's device when that file holds one, and is measured and persisted
-/// otherwise. Returns the probe bytes, the rate at the picked count, and the count.
+/// The dense-streaming worker count for `dir`'s text shards: each candidate's aggregate rate
+/// through the fill reader over the same samples, picked by [`pick_disk_workers`]. Under
+/// `runtime` the count comes from the calibration persisted for the shard directory's device
+/// and inode when that file holds one, and is measured and persisted otherwise. Returns the
+/// probe bytes, the rate at the picked count, and the count.
 fn disk_reader_calibration(
     dir: &Path,
     manifest: &TensorManifest,
     runtime: Option<&Path>,
 ) -> Result<(usize, f64, usize)> {
     use std::os::unix::fs::MetadataExt;
-    let st_dev = std::fs::metadata(dir)?.dev();
+    let metadata = std::fs::metadata(dir)?;
+    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
     if let Some(runtime) = runtime {
         std::fs::create_dir_all(runtime)
             .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     }
     let path = runtime.map(|runtime| {
         runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}.json"
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
         ))
     });
     if let Some(path) = path.as_ref()
@@ -5925,8 +5929,8 @@ fn disk_reader_calibration(
         let cache: DiskReadWorkers = serde_json::from_slice(&bytes)
             .with_context(|| format!("read disk read calibration {}", path.display()))?;
         ensure!(
-            cache.schema == DISK_READ_SCHEMA && cache.st_dev == st_dev,
-            "disk read calibration device mismatch {}",
+            cache.schema == DISK_READ_SCHEMA && cache.st_dev == st_dev && cache.st_ino == st_ino,
+            "disk read calibration directory mismatch {}",
             path.display()
         );
         let workers = pick_disk_workers(&cache.rates)?;
@@ -5938,7 +5942,7 @@ fn disk_reader_calibration(
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"disk_read_calibration": {"st_dev": st_dev,
+                serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
                     "workers": cache.workers, "rates_bytes_per_second": cache.rates,
                     "probe_bytes": cache.probe_bytes, "cached": true}})
             );
@@ -5989,6 +5993,7 @@ fn disk_reader_calibration(
     let cache = DiskReadWorkers {
         schema: DISK_READ_SCHEMA,
         st_dev,
+        st_ino,
         probe_bytes,
         rates,
         workers,
@@ -5999,7 +6004,7 @@ fn disk_reader_calibration(
     if crate::backend::diagnostics_enabled() {
         eprintln!(
             "{}",
-            serde_json::json!({"disk_read_calibration": {"st_dev": st_dev,
+            serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
                 "workers": workers, "rates_bytes_per_second": rates,
                 "probe_bytes": probe_bytes, "requests": samples.len(), "cached": false}})
         );
@@ -6009,6 +6014,427 @@ fn disk_reader_calibration(
         .position(|&candidate| candidate == workers)
         .expect("picked worker is a candidate")];
     Ok((probe_bytes, rate, workers))
+}
+
+/// The shards a stage loads: name, size and modification time.
+type ShardSet = Vec<(String, u64, (i64, i32))>;
+
+/// Measured read rate of the shards one stage loads, kept under runtime with their file set and
+/// measured again at every setup: a stage is priced by the files it reads, where the calibration
+/// of the reader count reads the first directory only. Behind a record of the same shards a slow
+/// class once recorded is kept, at a bound that only goes down.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct StageRead {
+    schema: u32,
+    st_dev: u64,
+    st_ino: u64,
+    /// The shards the stage loads: name, size and modification time.
+    files: ShardSet,
+    /// Windows planned and windows read over both passes; they differ when a pass stopped at its
+    /// limit.
+    windows: usize,
+    read: usize,
+    /// Payload bytes a second of every window the stage's readers read together.
+    aggregate: f64,
+    /// The slow windows' share of the bytes read one window at a time and the rate the stage is
+    /// priced at in place of its aggregate: for one file set the least bound a probe or its record
+    /// has given, kept while a probe finds no class. `None` when the stage is priced at its
+    /// aggregate.
+    slow: Option<(f64, f64)>,
+}
+
+impl StageRead {
+    /// The rate the stage is priced at.
+    fn rate(&self) -> f64 {
+        self.slow.map_or(self.aggregate, |(_, bound)| bound)
+    }
+
+    fn report(&self, workers: usize) -> serde_json::Value {
+        serde_json::json!({"stage_read": {
+            "st_dev": self.st_dev, "st_ino": self.st_ino, "workers": workers,
+            "windows": self.windows, "read": self.read,
+            "aggregate_bytes_per_second": self.aggregate,
+            "slow_share": self.slow.map(|(share, _)| share),
+            "rate_bytes_per_second": self.rate()}})
+    }
+}
+
+const STAGE_READ_SCHEMA: u32 = 4;
+const STAGE_READ_WINDOW: u64 = 8 << 20;
+/// The time a pass may take past its first round before it stops reading.
+const STAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Windows a pass reads of every shard for each leaf drive behind the stage's device, and the
+/// least number of windows a pass reads over every shard.
+const STAGE_READ_WINDOWS_A_DRIVE: usize = 4;
+const STAGE_READ_LEAST: usize = 48;
+/// A window read alone is slow-class below this fraction of the fastest window's rate.
+const STAGE_SLOW_FRACTION: f64 = 0.5;
+/// The slow class holds at least this many windows and this share of the bytes read alone.
+const STAGE_SLOW_WINDOWS: usize = 2;
+const STAGE_SLOW_SHARE: f64 = 0.1;
+
+/// Position `index` of the van der Corput sequence in base two as a fraction: its numerator and
+/// the shift of its denominator (0, 1/2, 1/4, 3/4, 1/8, ...).
+fn van_der_corput(index: u64) -> (u64, u32) {
+    if index == 0 {
+        return (0, 0);
+    }
+    let bits = index.ilog2() + 1;
+    (index.reverse_bits() >> (64 - bits), bits)
+}
+
+/// The windows the probe reads of one shard of `len` bytes, in reading order: `count` windows of
+/// `window` bytes at the van der Corput positions of the shard's span, each started at a multiple
+/// of `align`; a shard no longer than `window` gives one window of its whole length. Every
+/// prefix of the order is spread over the shard, so a probe that stops at its limit has read
+/// every shard evenly.
+fn stage_windows(len: u64, count: usize, window: u64, align: u64) -> Vec<(u64, u64)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if len <= window {
+        return vec![(0, len)];
+    }
+    let span = u128::from(len - window);
+    (0..count as u64)
+        .map(|index| {
+            let (numerator, shift) = van_der_corput(index);
+            let at = u64::try_from((span * u128::from(numerator)) >> shift).unwrap_or(u64::MAX);
+            let at = at / align * align;
+            (at, window.min(len - at))
+        })
+        .collect()
+}
+
+/// The windows beside those of [`stage_windows`] in a shard of `len` bytes: one window after a
+/// point while the shard holds it, else one window before, else the point itself.
+fn stage_neighbours(points: &[(u64, u64)], len: u64, window: u64) -> Vec<(u64, u64)> {
+    points
+        .iter()
+        .map(|&(at, _)| {
+            let at = if at + 2 * window <= len {
+                at + window
+            } else if at >= window {
+                at - window
+            } else {
+                at
+            };
+            (at, window.min(len - at))
+        })
+        .collect()
+}
+
+/// The slow class of the windows read one at a time, each as its bytes and its rate: their
+/// share of the bytes and their median rate, when at least [`STAGE_SLOW_WINDOWS`] windows read
+/// below [`STAGE_SLOW_FRACTION`] of the fastest window's rate and hold at least
+/// [`STAGE_SLOW_SHARE`] of the bytes.
+fn slow_windows(alone: &[(u64, f64)]) -> Option<(f64, f64)> {
+    let fastest = alone
+        .iter()
+        .fold(0.0f64, |fastest, &(_, rate)| fastest.max(rate));
+    let mut slow: Vec<(f64, u64)> = alone
+        .iter()
+        .copied()
+        .filter(|&(_, rate)| rate < STAGE_SLOW_FRACTION * fastest)
+        .map(|(bytes, rate)| (rate, bytes))
+        .collect();
+    let held: u64 = slow.iter().map(|&(_, bytes)| bytes).sum();
+    let total: u64 = alone.iter().map(|&(bytes, _)| bytes).sum();
+    if slow.len() < STAGE_SLOW_WINDOWS || (held as f64) < STAGE_SLOW_SHARE * total as f64 {
+        return None;
+    }
+    slow.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let middle = slow.len() / 2;
+    let median = if slow.len() % 2 == 1 {
+        slow[middle].0
+    } else {
+        (slow[middle - 1].0 + slow[middle].0) / 2.0
+    };
+    Some((held as f64 / total as f64, median))
+}
+
+/// The slow class a probe finds behind a record of other shards: its bound is the least of its
+/// median rate and the rate that record held; no class stays none.
+fn bounded(slow: Option<(f64, f64)>, prior: Option<f64>) -> Option<(f64, f64)> {
+    slow.map(|(share, median)| {
+        let bound = prior.map_or(median, |prior| median.min(prior));
+        (share, bound)
+    })
+}
+
+/// The slow class a probe finds behind a record of the same shards: a recorded class is kept when
+/// the probe finds none, and a found one takes the lesser of its median rate and the recorded
+/// bound.
+fn kept(slow: Option<(f64, f64)>, recorded: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (slow, recorded) {
+        (Some((share, median)), Some((_, bound))) => Some((share, median.min(bound))),
+        (None, recorded) => recorded,
+        (slow, None) => slow,
+    }
+}
+
+/// The shards `manifest` loads from `dir` with their sizes and modification times.
+fn stage_files(dir: &Path, manifest: &TensorManifest) -> Result<ShardSet> {
+    let shards = manifest
+        .entries
+        .values()
+        .filter(|entry| entry.load)
+        .map(|entry| entry.shard.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        !shards.is_empty(),
+        "stage of {} loads no shard",
+        dir.display()
+    );
+    shards
+        .into_iter()
+        .map(|shard| {
+            let path = dir.join(shard);
+            let metadata =
+                std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .context("shard modification time before the epoch")?;
+            Ok((
+                shard.to_string(),
+                metadata.len(),
+                (modified.as_secs() as i64, modified.subsec_nanos() as i32),
+            ))
+        })
+        .collect()
+}
+
+/// The windows one probe read: every window of the probe's size read alone as its bytes and
+/// rate, the windows planned and read over both passes, and the aggregate rate of the windows
+/// read together.
+#[derive(Debug)]
+struct StageProbe {
+    alone: Vec<(u64, f64)>,
+    windows: usize,
+    read: usize,
+    aggregate: f64,
+}
+
+impl StageProbe {
+    /// A pass stopped at its limit.
+    #[cfg(test)]
+    fn partial(&self) -> bool {
+        self.read < self.windows
+    }
+}
+
+/// Reads the windows of `files` in `dir` in two passes. The first reads one window at a time,
+/// in rounds of one window a shard at the points of [`stage_windows`]; the second reads the
+/// windows beside them with `workers` readers, `workers` windows in flight. Each pass reads its
+/// first round, one window of every shard, whole whatever its time, and stops at `limit` after
+/// it; it keeps what it read, and a first round slower than the limit is the measurement.
+fn stage_probe(
+    dir: &Path,
+    files: &[(String, u64, (i64, i32))],
+    (workers, count): (usize, usize),
+    limit: std::time::Duration,
+) -> Result<StageProbe> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    ensure!(workers > 0, "stage read probe worker count is zero");
+    let mut readers = Vec::with_capacity(files.len());
+    let mut alignment = 0u64;
+    for (shard, _, _) in files {
+        let reader = SpanReader::open(&dir.join(shard), true)?;
+        alignment = alignment.max(reader.alignment);
+        readers.push(reader);
+    }
+    let points: Vec<Vec<(u64, u64)>> = files
+        .iter()
+        .map(|(_, len, _)| stage_windows(*len, count, STAGE_READ_WINDOW, alignment))
+        .collect();
+    let beside: Vec<Vec<(u64, u64)>> = points
+        .iter()
+        .zip(files)
+        .map(|(windows, (_, len, _))| stage_neighbours(windows, *len, STAGE_READ_WINDOW))
+        .collect();
+    let rounds = |windows: &[Vec<(u64, u64)>]| -> Vec<(usize, u64, u64)> {
+        (0..count)
+            .flat_map(|round| {
+                windows
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(shard, windows)| {
+                        windows.get(round).map(|&(at, width)| (shard, at, width))
+                    })
+            })
+            .collect()
+    };
+    let alone = rounds(&points);
+    let together = rounds(&beside);
+    ensure!(
+        !alone.is_empty() && !together.is_empty(),
+        "stage of {} holds no window",
+        dir.display()
+    );
+    let mut buffer = AlignedBytes::new(STAGE_READ_WINDOW as usize, alignment as usize)?;
+    let mut read_alone = Vec::with_capacity(alone.len());
+    let mut alone_read = 0;
+    let round = points.iter().filter(|windows| !windows.is_empty()).count();
+    let began = std::time::Instant::now();
+    for &(shard, at, width) in &alone {
+        if alone_read >= round && began.elapsed() > limit {
+            break;
+        }
+        let started = std::time::Instant::now();
+        readers[shard].read_direct(at, width, buffer.as_mut())?;
+        let took = started.elapsed().as_secs_f64();
+        ensure!(
+            took.is_finite() && took > 0.0,
+            "stage read probe of {} read {} bytes of {} in no time",
+            dir.display(),
+            width,
+            files[shard].0
+        );
+        // A shard no longer than the window is read whole: its time is the device's latency,
+        // so it is no member of a class.
+        if width == STAGE_READ_WINDOW {
+            read_alone.push((width, width as f64 / took));
+        }
+        alone_read += 1;
+    }
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (readers, together, next, stop) = (&readers, &together, &next, &stop);
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut buffer = AlignedBytes::new(STAGE_READ_WINDOW as usize, alignment as usize)?;
+                while !stop.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(shard, at, width)) = together.get(index) else {
+                        break;
+                    };
+                    readers[shard].read_direct(at, width, buffer.as_mut())?;
+                    if began.elapsed() > limit && next.load(Ordering::Relaxed) >= round {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("stage read probe reader panicked")?;
+        }
+        Ok(())
+    })?;
+    let read = next.load(Ordering::Relaxed).min(together.len());
+    let bytes: u64 = together[..read].iter().map(|&(_, _, width)| width).sum();
+    let elapsed = began.elapsed().as_secs_f64();
+    ensure!(
+        elapsed.is_finite() && elapsed > 0.0,
+        "stage read probe of {} took no time",
+        dir.display()
+    );
+    let read = alone_read + read;
+    Ok(StageProbe {
+        alone: read_alone,
+        windows: alone.len() + together.len(),
+        read,
+        aggregate: bytes as f64 / elapsed,
+    })
+}
+
+/// The read rate of the shards `manifest` loads from `dir`, measured at every setup: its
+/// aggregate over the windows its readers read together, or the slow class's bound in its place.
+/// `drives`, the leaf drives behind the directory's device, and the shard count set the windows
+/// a pass reads of every shard. Under `runtime` the measurement is kept for the directory's
+/// device and inode beside its file set: behind a record of the same shards a class once recorded
+/// is kept at a bound that only goes down, and behind a record of other shards a class found takes
+/// the recorded rate at most. A probe that stopped at its limit is kept as any other.
+fn stage_read(
+    dir: &Path,
+    manifest: &TensorManifest,
+    runtime: &Path,
+    (workers, drives): (usize, usize),
+) -> Result<StageRead> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
+    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    std::fs::create_dir_all(runtime)
+        .with_context(|| format!("create runtime directory {}", runtime.display()))?;
+    let path = runtime.join(format!(
+        "disk-read-stage-v{STAGE_READ_SCHEMA}-{st_dev}-{st_ino}.json"
+    ));
+    let prior = std::fs::read(&path)
+        .ok()
+        .map(|bytes| -> Result<StageRead> {
+            let cache: StageRead = serde_json::from_slice(&bytes)
+                .with_context(|| format!("read stage read calibration {}", path.display()))?;
+            ensure!(
+                cache.schema == STAGE_READ_SCHEMA
+                    && cache.st_dev == st_dev
+                    && cache.st_ino == st_ino,
+                "stage read calibration directory mismatch {}",
+                path.display()
+            );
+            Ok(cache)
+        })
+        .transpose()?;
+    let files = stage_files(dir, manifest)?;
+    let count = STAGE_READ_WINDOWS_A_DRIVE
+        .checked_mul(drives)
+        .context("stage read window count overflow")?
+        .max(STAGE_READ_LEAST.div_ceil(files.len()));
+    let probe = stage_probe(dir, &files, (workers, count), STAGE_READ_LIMIT)?;
+    let class = slow_windows(&probe.alone);
+    let slow = match &prior {
+        Some(prior) if prior.files == files => kept(class, prior.slow),
+        Some(prior) => bounded(class, Some(prior.rate())),
+        None => class,
+    };
+    let measured = StageRead {
+        schema: STAGE_READ_SCHEMA,
+        st_dev,
+        st_ino,
+        files,
+        windows: probe.windows,
+        read: probe.read,
+        aggregate: probe.aggregate,
+        slow,
+    };
+    super::super::closure::write_cache(&path, &measured)?;
+    if crate::backend::diagnostics_enabled() {
+        eprintln!("{}", measured.report(workers));
+    }
+    Ok(measured)
+}
+
+/// Writes a stage's record into `runtime` as a probe of a slow drive keeps it: the stage's file
+/// set and a class of `share` of the bytes at `bound` bytes a second.
+#[cfg(test)]
+fn plant_stage_bound(
+    runtime: &Path,
+    dir: &Path,
+    manifest: &TensorManifest,
+    (share, bound): (f64, f64),
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir)?;
+    let record = StageRead {
+        schema: STAGE_READ_SCHEMA,
+        st_dev: metadata.dev(),
+        st_ino: metadata.ino(),
+        files: stage_files(dir, manifest)?,
+        windows: 0,
+        read: 0,
+        aggregate: bound,
+        slow: Some((share, bound)),
+    };
+    super::super::closure::write_cache(
+        &runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
+            record.st_dev, record.st_ino
+        )),
+        &record,
+    )
 }
 
 /// manifest's dense linears.
@@ -6239,7 +6665,18 @@ fn place_layers(
             serde_json::json!({"h3_dense_placement": &plan, "mode": format!("{placement:?}"), "streaming_slots": used_slots, "free_bytes": facts.free_bytes, "total_bytes": facts.total_bytes, "owned_block_bytes": facts.owned_bytes, "largest_bytes": facts.largest_bytes, "device_budget": facts.device_budget, "host_budget": facts.host_budget, "host_available_bytes": facts.host_available_bytes})
         );
     }
-    let tier = bind_layers(component, d, base, source_layers, plan, name, roles)?;
+    let tier = bind_layers(
+        StageLayers {
+            component,
+            source_layers,
+            roles,
+            visits: Some(visits),
+        },
+        d,
+        base,
+        plan,
+        name,
+    )?;
     #[cfg(test)]
     {
         Ok(PlacedLayers { tier, facts })
@@ -6250,21 +6687,40 @@ fn place_layers(
     }
 }
 
-fn bind_layers(
+/// The layers of one stage as `bind_layers` binds them.
+struct StageLayers<'a> {
     component: &'static str,
+    source_layers: &'a [usize],
+    roles: &'a [&'a str],
+    /// The count of visits the stage makes of its layers, when the stage declares it.
+    visits: Option<usize>,
+}
+
+fn bind_layers(
+    stage: StageLayers<'_>,
     d: &Device,
     base: &mut Source<'_>,
-    source_layers: &[usize],
     plan: crate::prefill::DensePlacement,
     name: impl Fn(usize) -> String,
-    roles: &[&str],
 ) -> Result<Option<DenseTier>> {
+    let StageLayers {
+        component,
+        source_layers,
+        roles,
+        visits,
+    } = stage;
     let tier = if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
         let host_tier = plan.host.clone();
         let fp16 = d.info.arch.fp16_stored_half();
-        let mut dense =
-            crate::backend::cuda::weights::DenseStreaming::new(&dir, base.manifest, plan, d, None)?;
+        let mut dense = crate::backend::cuda::weights::DenseStreaming::new(
+            &dir,
+            base.manifest,
+            plan,
+            d,
+            None,
+            visits,
+        )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
         let mut largest = 0usize;
@@ -6920,6 +7376,7 @@ fn place_stored_layers(
             plan,
             d,
             Some(&order),
+            Some(visits),
         )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
@@ -7970,13 +8427,16 @@ impl Dit {
         } else {
             let tier = if let Some(selected) = selected {
                 bind_layers(
-                    "dit",
+                    StageLayers {
+                        component: "dit",
+                        source_layers: &sizing.source_layers,
+                        roles: &LINEAR_ROLES,
+                        visits: Some(visits),
+                    },
                     d,
                     &mut base,
-                    &sizing.source_layers,
                     selected,
                     |layer| format!("transformer_blocks.{layer}"),
-                    &LINEAR_ROLES,
                 )?
             } else {
                 place_layers(
@@ -8619,7 +9079,7 @@ type ImagePlacementChooser<'a> = dyn FnMut(
 
 enum ImagePlacement<'a> {
     Single(Placement, usize),
-    Resident(&'a mut ImagePlacementChooser<'a>),
+    Resident(usize, &'a mut ImagePlacementChooser<'a>),
 }
 
 impl ImageDit {
@@ -8649,6 +9109,7 @@ impl ImageDit {
         specs: (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         source: (&Path, &TensorManifest),
+        visits: usize,
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<Self> {
         Self::with_placement(
@@ -8658,7 +9119,7 @@ impl ImageDit {
             layout,
             source.0,
             source.1,
-            ImagePlacement::Resident(choose),
+            ImagePlacement::Resident(visits, choose),
         )
     }
 
@@ -8811,7 +9272,7 @@ impl ImageDit {
                 0,
                 None,
             ),
-            ImagePlacement::Resident(choose) => {
+            ImagePlacement::Resident(visits, choose) => {
                 let (plan, device_after, chosen) = choose(&sizing, owned, &mut |later| {
                     let (free, total) = d.ctx.mem_get_info()?;
                     let reserved = (total / 16)
@@ -8834,13 +9295,16 @@ impl ImageDit {
                     }
                 };
                 let tier = bind_layers(
-                    "dit",
+                    StageLayers {
+                        component: "dit",
+                        source_layers: &sizing.source_layers,
+                        roles: &LINEAR_ROLES,
+                        visits: Some(visits),
+                    },
                     d,
                     &mut base,
-                    &sizing.source_layers,
                     plan,
                     name,
-                    &LINEAR_ROLES,
                 )?;
                 (
                     PlacedLayers {
@@ -9687,10 +10151,21 @@ impl Conditioner {
         let (gate_up, gated) = (rows(2 * ffn)?, rows(ffn)?);
         let flash = Flash::new(s.clone(), capacity, q_heads, kv_heads, head_dim)?;
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
+        let visits = crate::prefill::placement_visits(1, requests)?;
         let tier = if let Some(plan) = plan {
-            bind_layers("conditioner", d, &mut base, &bytes, plan, name, &TEXT_ROLES)?
+            bind_layers(
+                StageLayers {
+                    component: "conditioner",
+                    source_layers: &bytes,
+                    roles: &TEXT_ROLES,
+                    visits: Some(visits),
+                },
+                d,
+                &mut base,
+                plan,
+                name,
+            )?
         } else {
-            let visits = crate::prefill::placement_visits(1, requests)?;
             place_layers(
                 "conditioner",
                 d,
@@ -20139,6 +20614,19 @@ mod tests {
             runtime_dir: runtime.clone(),
         };
         let result = (|| -> Result<()> {
+            // A gate leg posts a bound for the text encoder's stage: its record is planted once,
+            // before the first session opens, and the sessions' own probes can only lower it.
+            let dir = model.join("text_encoder");
+            let text_spec = crate::model_spec::ModelSpec::read(&dir)?;
+            let text_manifest = MappedCheckpoint::open_component(&dir, "model")?
+                .minimax_h3_conditioner_manifest(
+                    &text_spec,
+                    crate::minimax_h3::TEXT_ENCODER_LAYER,
+                )?;
+            if let Some(bound) = posted_stage_bound()? {
+                plant_stage_bound(&runtime, &dir, &text_manifest, (0.5, bound))?;
+                println!("H3_IMAGE_STAGE_BOUND dir=text_encoder bound_bytes_per_second={bound}");
+            }
             for edit in [false, true] {
                 let make_request = |right: bool| {
                     let prompt = match (edit, right) {
@@ -20173,29 +20661,31 @@ mod tests {
                     }
                     request
                 };
-                let (a, b) = (make_request(false), make_request(true));
-                let fresh = super::image_latents(&model, &options, &b)?;
-                let workload = [Ok(make_request(false)), Ok(make_request(true))].into_iter();
+                let fresh = super::image_latents(&model, &options, &make_request(true))?;
+                // The session is opened with the eight requests it renders: a streamed stage reads
+                // each disk layer once per visit of the requests given at open.
+                let request_at = |number: usize| {
+                    let mut request = make_request(number != 1);
+                    if edit && number == 3 {
+                        request.references = make_request(false).references;
+                    }
+                    request
+                };
+                let workload = (1..=8).map(|number| Ok(request_at(number)));
                 let mut resident = super::ImageSession::open(&model, &options, workload)?;
-                let first = resident.render(&a)?;
+                let first = resident.render(&request_at(1))?;
                 ensure!(
                     first.rgb != fresh.rgb,
                     "resident stale-request control matched the fresh output"
                 );
                 drop(first);
                 let ctx = crate::backend::cuda::Device::new(0)?.ctx;
-                let media_control = edit.then(|| {
-                    let mut alternate = make_request(true);
-                    alternate.references = make_request(false).references;
-                    alternate
-                });
                 let mut boundary_bytes = None;
                 let mut latent_bits_exact = true;
                 for request_number in 2..=8 {
                     crate::backend::cuda::reset_default_mem_pool_peak(&ctx)?;
-                    let different_media = media_control.as_ref().filter(|_| request_number == 3);
-                    let got = resident.render(different_media.unwrap_or(&b))?;
-                    if different_media.is_some() {
+                    let got = resident.render(&request_at(request_number))?;
+                    if edit && request_number == 3 {
                         ensure!(
                             got.rgb != fresh.rgb,
                             "resident edit ignored the changed reference"
@@ -20401,11 +20891,65 @@ mod tests {
         Ok(())
     }
 
+    /// A 124-frame 1344x768 request with `phase`'s reference image first, `seed` and `text`.
+    #[cfg(feature = "cuda")]
+    fn video_gate_request(
+        (base, spec): (&Path, &H3Spec),
+        (phase, seed, schedule, text): (usize, u64, (usize, (f64, f64)), &str),
+    ) -> Result<crate::minimax_h3::H3Request> {
+        use crate::minimax_h3::prepare_video;
+        let (width, height) = (1344, 768);
+        let image = crate::serve::image::RgbImage {
+            width,
+            height,
+            pixels: (0..width * height)
+                .flat_map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    [
+                        ((3 * x + y + phase) % 251) as u8,
+                        ((x + 5 * y) % 253) as u8,
+                        ((7 * x + 11 * y) % 255) as u8,
+                    ]
+                })
+                .collect(),
+        };
+        prepare_video(
+            base,
+            spec,
+            text,
+            &[(KeyframeAnchor::First, &image)],
+            ((124, seed), schedule),
+        )
+    }
+
+    /// The eight requests the resident video gate opens its session with: `prompt` with the
+    /// first reference image and seed, four times with another, once with another reference
+    /// image and once with another text.
+    #[cfg(feature = "cuda")]
+    fn video_gate_requests(
+        (base, spec, schedule): (&Path, &H3Spec, (usize, (f64, f64))),
+        prompt: &str,
+    ) -> Result<[crate::minimax_h3::H3Request; 8]> {
+        let make =
+            |phase, seed, text| video_gate_request((base, spec), (phase, seed, schedule, text));
+        let request_b = make(47, 379, prompt)?;
+        Ok([
+            make(0, 271, prompt)?,
+            request_b.clone(),
+            make(0, 379, prompt)?,
+            request_b.clone(),
+            request_b.clone(),
+            request_b.clone(),
+            make(47, 379, "a ship passing a stone pier")?,
+            request_b,
+        ])
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_VIDEO_MODE, FF_H3_LORA or FF_HYPERFLOW_MODEL"]
     fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
-        use crate::minimax_h3::{H3Output, H3Request, KeyframeAnchor, prepare_video};
+        use crate::minimax_h3::H3Output;
         use cudarc::driver::sys::{self, CUmemPool_attribute as A};
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -20439,35 +20983,8 @@ mod tests {
             }
             _ => anyhow::bail!("FF_H3_VIDEO_MODE must be minimax or hyperflow"),
         };
-        let make = |phase: usize, seed, prompt: &str| -> Result<H3Request> {
-            let (width, height) = (1344, 768);
-            let image = crate::serve::image::RgbImage {
-                width,
-                height,
-                pixels: (0..width * height)
-                    .flat_map(|i| {
-                        let (x, y) = (i % width, i / width);
-                        [
-                            ((3 * x + y + phase) % 251) as u8,
-                            ((x + 5 * y) % 253) as u8,
-                            ((7 * x + 11 * y) % 255) as u8,
-                        ]
-                    })
-                    .collect(),
-            };
-            prepare_video(
-                &base,
-                &spec,
-                prompt,
-                &[(KeyframeAnchor::First, &image)],
-                ((124, seed), schedule),
-            )
-        };
         let prompt = "a boat passing a stone pier";
-        let request_a = make(0, 271, prompt)?;
-        let text_control = make(47, 379, "a ship passing a stone pier")?;
-        let request_b = make(47, 379, prompt)?;
-        let media_control = make(0, 379, prompt)?;
+        let requests = video_gate_requests((&base, &spec, schedule), prompt)?;
         let runtime =
             std::env::temp_dir().join(format!("ff-h3-video-resident-{}", std::process::id()));
         std::fs::create_dir(&runtime)?;
@@ -20477,12 +20994,13 @@ mod tests {
                 runtime_dir: runtime.clone(),
                 verbose: true,
             };
+            let request_b = &requests[1];
             let mut reference = if let Some(lora) = &lora {
-                pipeline::run(&model, lora, &request_b, (0, &runtime), None)?
+                pipeline::run(&model, lora, request_b, (0, &runtime), None)?
             } else {
                 pipeline::run_hyperflow(
                     (&base, &model.join("fl2va_int8_convrot")),
-                    &request_b,
+                    request_b,
                     (0, &runtime),
                 )?
             };
@@ -20495,14 +21013,32 @@ mod tests {
                     && fresh.audio.iter().all(|&sample| sample.is_finite()),
                 "fresh video extent or PCM"
             );
+            // A gate leg posts a bound for the transformer's stage: its record is planted before
+            // the session opens, and the session's own probe can only lower it.
+            let transformer = model.join(if companion.is_some() {
+                "fl2va_int8_convrot"
+            } else {
+                "transformer"
+            });
+            let dit_manifest =
+                MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
+                    .minimax_h3_manifest(&spec)?;
+            if let Some(bound) = posted_stage_bound()? {
+                plant_stage_bound(&runtime, &transformer, &dit_manifest, (0.5, bound))?;
+                println!(
+                    "H3_VIDEO_STAGE_BOUND mode={mode} dir=transformer bound_bytes_per_second={bound}"
+                );
+            }
+            // The session is opened with the eight requests it renders: a streamed stage reads
+            // each disk layer once per visit of the requests given at open.
             let mut session = VideoSession::open(
                 (&model, companion.as_deref()),
                 (lora.as_deref(), None),
                 &options,
-                [Ok(request_a.clone()), Ok(request_b.clone())],
+                requests.iter().cloned().map(Ok),
             )?;
             ensure!(
-                session.render(&request_a)?.video != fresh.video,
+                session.render(&requests[0])?.video != fresh.video,
                 "stale video request control"
             );
             let ctx = crate::backend::cuda::Device::new(0)?.ctx;
@@ -20519,11 +21055,10 @@ mod tests {
                     )
                     .result()?;
                 }
-                let H3Output { video, audio, .. } = match request {
-                    2 => session.render_with_reference(&request_b, &reference)?,
-                    3 => session.render(&media_control)?,
-                    7 => session.render(&text_control)?,
-                    _ => session.render(&request_b)?,
+                let H3Output { video, audio, .. } = if request == 2 {
+                    session.render_with_reference(&requests[1], &reference)?
+                } else {
+                    session.render(&requests[request - 1])?
                 };
                 ensure!(
                     video.len() == fresh.video.len()
@@ -20587,7 +21122,7 @@ mod tests {
                     "H3_VIDEO_RESIDENT_BOUNDARY mode={mode} request={request} used={used} peak={peak} host={host}"
                 );
                 if request == 3 {
-                    let mut different = request_b.clone();
+                    let mut different = requests[1].clone();
                     different.frames += 17;
                     ensure!(
                         session.render(&different).is_err(),
@@ -20601,6 +21136,94 @@ mod tests {
             Ok(())
         })();
         let cleanup = std::fs::remove_dir_all(runtime);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    /// The bound in bytes a second that a gate leg posts in `FF_H3_STAGE_BOUND` (GB/s) for the
+    /// stage its plan turns on.
+    fn posted_stage_bound() -> Result<Option<f64>> {
+        let Some(posted) = std::env::var_os("FF_H3_STAGE_BOUND") else {
+            return Ok(None);
+        };
+        let posted = posted.to_str().context("FF_H3_STAGE_BOUND is not UTF-8")?;
+        let bound: f64 = posted
+            .parse()
+            .with_context(|| format!("FF_H3_STAGE_BOUND {posted:?}"))?;
+        ensure!(
+            bound.is_finite() && bound > 0.0,
+            "FF_H3_STAGE_BOUND {posted:?}"
+        );
+        Ok(Some(bound * 1e9))
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_LORA"]
+    fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let model = image_e2e_env("FF_H3_VIDEO_MODEL")?;
+        let lora = image_e2e_env("FF_H3_LORA")?;
+        let spec = H3Spec::read(&model)?;
+        let open = |runtime: &Path| -> Result<(VideoSession, (usize, usize, usize))> {
+            let options = crate::RunOptions {
+                device: 0,
+                runtime_dir: runtime.to_path_buf(),
+                verbose: true,
+            };
+            let session = VideoSession::open(
+                (&model, None),
+                (Some(&lora), None),
+                &options,
+                [video_gate_request(
+                    (&model, &spec),
+                    (47, 379, (8, (6.0, 3.0)), "a boat passing a stone pier"),
+                )?]
+                .map(Ok),
+            )?;
+            let tiers = session
+                .dit_tiers()
+                .context("transformer without a streaming tier")?;
+            Ok((session, tiers))
+        };
+        let planted =
+            std::env::temp_dir().join(format!("ff-h3-video-slow-bound-{}", std::process::id()));
+        let own = std::env::temp_dir().join(format!("ff-h3-video-own-rate-{}", std::process::id()));
+        std::fs::create_dir(&planted)?;
+        std::fs::create_dir(&own)?;
+        let result = (|| -> Result<()> {
+            // The transformer's record with a slow bound under the 2.84 GB/s its disk tier
+            // needs, beside its file set as a probe of a slow drive writes it.
+            let dir = model.join("transformer");
+            let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
+                .minimax_h3_manifest(&spec)?;
+            plant_stage_bound(&planted, &dir, &manifest, (0.3, 0.87e9f64))?;
+            let (session, pinned) = open(&planted)?;
+            // Frozen 2026-11-27 from the placement price on the gate's recorded MiniMax-H3
+            // inputs and on host budgets 3 GB either side, at 1, 2, 4 and 8 readers: host 25 to
+            // 49, disk 0 to 23, and more in host memory than on disk.
+            ensure!(
+                pinned.1 >= 25 && pinned.2 <= 23 && pinned.1 > pinned.2,
+                "the planted bound left the transformer at (resident, host, disk) {pinned:?}"
+            );
+            drop(session);
+            // Without the record the transformer streams when its own shards read the 2.84 GB/s
+            // its disk tier needs: host 2 at most and disk 48 at least, at every reader count.
+            let (session, streamed) = open(&own)?;
+            ensure!(
+                streamed.1 <= 2 && streamed.2 >= 48,
+                "without the record the transformer is at (resident, host, disk) {streamed:?}"
+            );
+            drop(session);
+            println!("H3_VIDEO_SLOW_BOUND PASS pinned={pinned:?} streamed={streamed:?}");
+            Ok(())
+        })();
+        let cleanup =
+            std::fs::remove_dir_all(&planted).and_then(|()| std::fs::remove_dir_all(&own));
         result?;
         cleanup?;
         Ok(())
@@ -23429,7 +24052,6 @@ mod h3_direct_batch_tests {
 
     #[test]
     fn persisted_disk_calibration_is_read_without_a_probe() -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir().join(format!("ff-disk-calibration-{}", std::process::id()));
         std::fs::create_dir_all(root.join("model"))?;
         let runtime = root.join("runtime");
@@ -23449,23 +24071,390 @@ mod h3_direct_batch_tests {
                 "{absent}"
             );
             ensure!(runtime.is_dir(), "runtime directory not created");
-            let st_dev = std::fs::metadata(&dir)?.dev();
-            std::fs::write(
-                runtime.join(format!(
-                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}.json"
-                )),
-                serde_json::to_vec(&DiskReadWorkers {
-                    schema: DISK_READ_SCHEMA,
-                    st_dev,
-                    probe_bytes: 83_886_080,
-                    rates: [2.0; 4],
-                    workers: 1,
-                })?,
-            )?;
+            // Writes the calibration of `directory` under the runtime directory.
+            fn record(
+                runtime: &Path,
+                directory: &Path,
+                probe_bytes: usize,
+                rates: [f64; 4],
+                workers: usize,
+            ) -> Result<()> {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::metadata(directory)?;
+                std::fs::write(
+                    runtime.join(format!(
+                        "disk-read-workers-v{DISK_READ_SCHEMA}-{}-{}.json",
+                        metadata.dev(),
+                        metadata.ino()
+                    )),
+                    serde_json::to_vec(&DiskReadWorkers {
+                        schema: DISK_READ_SCHEMA,
+                        st_dev: metadata.dev(),
+                        st_ino: metadata.ino(),
+                        probe_bytes,
+                        rates,
+                        workers,
+                    })?,
+                )?;
+                Ok(())
+            }
+            record(&runtime, &dir, 83_886_080, [2.0; 4], 1)?;
             let calibration = disk_reader_calibration(&dir, &manifest, Some(&runtime))?;
             ensure!(
                 calibration == (83_886_080, 2.0, 1),
                 "persisted calibration read back as {calibration:?}"
+            );
+            // A second shard directory on the same device keeps its own record and rate.
+            let other = root.join("other");
+            std::fs::create_dir_all(&other)?;
+            record(&runtime, &other, 41_943_040, [0.5, 3.0e9, 3.0e9, 3.0e9], 2)?;
+            let calibration = disk_reader_calibration(&other, &manifest, Some(&runtime))?;
+            ensure!(
+                calibration == (41_943_040, 3.0e9, 2),
+                "the second directory's calibration read back as {calibration:?}"
+            );
+            let calibration = disk_reader_calibration(&dir, &manifest, Some(&runtime))?;
+            ensure!(
+                calibration == (83_886_080, 2.0, 1),
+                "the second directory's record replaced the first's: {calibration:?}"
+            );
+            let records = std::fs::read_dir(&runtime)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            ensure!(
+                records.len() == 2,
+                "two shard directories left {} calibration records",
+                records.len()
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root)?;
+        result
+    }
+
+    #[test]
+    fn stage_probe_windows_are_aligned_and_every_prefix_is_spread() {
+        use super::{STAGE_READ_WINDOW, stage_windows, van_der_corput};
+        let fraction = |index: u64| {
+            let (numerator, shift) = van_der_corput(index);
+            numerator as f64 / 2f64.powi(shift as i32)
+        };
+        let got: Vec<f64> = (0..10).map(fraction).collect();
+        let want = [
+            0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625,
+        ];
+        assert!(
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-15),
+            "{got:?}"
+        );
+        // The probe reads at most 256 windows a shard; beyond 53 bits the fraction rounds.
+        assert!((1..256u64).all(|index| fraction(index) < 1.0));
+        let (len, count, window, align) = (5_331_906_296u64, 12, STAGE_READ_WINDOW, 4096);
+        let windows = stage_windows(len, count, window, align);
+        assert_eq!(windows.len(), count);
+        for &(at, width) in &windows {
+            assert!(at.is_multiple_of(align) && width == window && at + width <= len);
+        }
+        assert_eq!(windows[0].0, 0);
+        let span = len - window;
+        assert!((windows[1].0 as f64 - span as f64 / 2.0).abs() < align as f64);
+        // The greatest gap between neighbouring windows of a prefix is at most twice the gap
+        // of an even spread of that prefix.
+        for prefix in 2..=count {
+            let mut at: Vec<u64> = windows[..prefix].iter().map(|w| w.0).collect();
+            at.push(len);
+            at.sort_unstable();
+            let gap = at.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+            assert!(
+                gap as f64 <= 2.0 * len as f64 / prefix as f64,
+                "prefix {prefix}: gap {gap}"
+            );
+        }
+        // A shard no longer than a window is read once, whole; none gives no window.
+        assert_eq!(stage_windows(4097, count, window, align), vec![(0, 4097)]);
+        assert_eq!(
+            stage_windows(window, count, window, align),
+            vec![(0, window)]
+        );
+        assert!(stage_windows(0, count, window, align).is_empty());
+        assert!(stage_windows(len, 0, window, align).is_empty());
+    }
+
+    #[test]
+    fn stage_windows_beside_the_points_stay_in_their_shard() {
+        use super::{STAGE_READ_WINDOW, stage_neighbours, stage_windows};
+        let (window, align) = (STAGE_READ_WINDOW, 4096);
+        let len = 5_331_906_296;
+        // Every point of the spread holds the window after it.
+        let points = stage_windows(len, 12, window, align);
+        assert_eq!(
+            stage_neighbours(&points, len, window),
+            points
+                .iter()
+                .map(|&(at, width)| (at + window, width))
+                .collect::<Vec<_>>()
+        );
+        // A point near the end takes the window before it.
+        let last = len - window;
+        assert_eq!(
+            stage_neighbours(
+                &[
+                    (last, window),
+                    (last - window, window),
+                    (window / 2, window)
+                ],
+                len,
+                window,
+            ),
+            vec![
+                (last - window, window),
+                (last, window),
+                (window / 2 + window, window)
+            ]
+        );
+        // Points that hold no window after or before them are their own neighbours.
+        let points = stage_windows(9 << 20, 2, window, align);
+        assert_eq!(stage_neighbours(&points, 9 << 20, window), points);
+        assert_eq!(
+            stage_neighbours(&[(0, 4097)], 4097, window),
+            vec![(0, 4097)]
+        );
+    }
+
+    #[test]
+    fn a_slow_class_needs_two_windows_below_half_the_fastest_and_a_tenth_of_the_bytes() {
+        use super::{bounded, kept, slow_windows};
+        let mib = |bytes: u64, rates: &[f64]| -> Vec<(u64, f64)> {
+            rates.iter().map(|&rate| (bytes, rate)).collect()
+        };
+        let near = |got: Option<(f64, f64)>, share: f64, bound: f64| {
+            got.is_some_and(|(s, b)| (s - share).abs() < 1e-12 && (b - bound).abs() < 1e-12)
+        };
+        // No window reads below half the fastest.
+        assert_eq!(slow_windows(&mib(8 << 20, &[5.9, 3.0, 4.1, 5.4])), None);
+        // Half the fastest is not below half.
+        assert_eq!(slow_windows(&mib(8 << 20, &[2.0, 1.0, 1.0, 1.0])), None);
+        // One slow window is no class.
+        assert_eq!(slow_windows(&mib(8 << 20, &[5.9, 0.65, 5.4, 5.1])), None);
+        // Two of twenty-five windows hold less than a tenth of the bytes.
+        assert_eq!(
+            slow_windows(&mib(
+                8 << 20,
+                &[
+                    5.9, 0.65, 0.62, 5.4, 5.1, 5.3, 5.0, 5.2, 5.5, 5.6, 5.7, 5.8, 5.9, 5.2, 5.3,
+                    5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.0, 5.1, 5.2, 5.3
+                ]
+            )),
+            None
+        );
+        // Two of eight: a quarter of the bytes, the mean of two rates.
+        assert!(near(
+            slow_windows(&mib(8 << 20, &[5.9, 0.65, 5.4, 0.62, 5.1, 5.3, 5.0, 5.2])),
+            0.25,
+            0.635
+        ));
+        // Four of six: the mean of the two middle rates.
+        assert!(near(
+            slow_windows(&mib(8 << 20, &[6.0, 0.8, 0.6, 0.9, 0.7, 6.0])),
+            4.0 / 6.0,
+            0.75
+        ));
+        // Five of nine: the middle rate.
+        assert!(near(
+            slow_windows(&mib(
+                8 << 20,
+                &[6.0, 0.8, 0.6, 0.9, 0.7, 0.65, 6.0, 6.0, 6.0]
+            )),
+            5.0 / 9.0,
+            0.7
+        ));
+        // The share counts bytes: two slow windows of four MiB among five of eight.
+        let windows = [
+            (8 << 20, 6.0),
+            (4 << 20, 0.5),
+            (8 << 20, 6.0),
+            (4 << 20, 0.5),
+            (8 << 20, 6.0),
+            (8 << 20, 6.0),
+            (8 << 20, 6.0),
+        ];
+        assert!(near(slow_windows(&windows), 8.0 / 48.0, 0.5));
+        assert_eq!(slow_windows(&[]), None);
+        // Behind a record of other shards: the rate it held lowers a found class's bound and
+        // never raises it; no class stays none.
+        assert!(near(bounded(Some((0.3, 0.8)), Some(0.5)), 0.3, 0.5));
+        assert!(near(bounded(Some((0.3, 0.8)), Some(2.0)), 0.3, 0.8));
+        assert!(near(bounded(Some((0.3, 0.8)), None), 0.3, 0.8));
+        assert_eq!(bounded(None, Some(0.5)), None);
+        // Behind a record of the same shards: a found class takes the lesser of its median and
+        // the recorded bound; a recorded class survives a probe that finds none; without a
+        // recorded class the found one stands.
+        assert!(near(kept(Some((0.4, 0.8)), Some((0.3, 0.5))), 0.4, 0.5));
+        assert!(near(kept(Some((0.4, 0.3)), Some((0.3, 0.5))), 0.4, 0.3));
+        assert!(near(kept(None, Some((0.3, 0.5))), 0.3, 0.5));
+        assert!(near(kept(Some((0.4, 0.8)), None), 0.4, 0.8));
+        assert_eq!(kept(None, None), None);
+    }
+
+    #[test]
+    fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()> {
+        use super::{
+            STAGE_READ_SCHEMA, StageRead, plant_stage_bound, stage_files, stage_probe, stage_read,
+        };
+        let root = std::env::temp_dir().join(format!("ff-stage-read-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("model"))?;
+        std::fs::create_dir_all(root.join("runtime"))?;
+        let result = (|| -> Result<()> {
+            let dir = root.join("model");
+            let runtime = root.join("runtime");
+            // Two shards a window longer than the probe's window give four windows each; a
+            // short shard gives one of its whole length.
+            let write = |sizes: [(&str, usize); 3]| -> Result<TensorManifest> {
+                let mut entries = BTreeMap::new();
+                for ((shard, bytes), layer) in sizes.into_iter().zip(0..) {
+                    std::fs::write(dir.join(shard), vec![layer as u8 + 1; bytes])?;
+                    // A direct read of a range held dirty waits for its write.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(dir.join(shard))?
+                        .sync_all()?;
+                    entries.insert(
+                        shard.to_owned(),
+                        TensorEntry {
+                            dtype: Dtype::BF16,
+                            shape: vec![bytes / 2],
+                            shard: shard.to_owned(),
+                            bytes,
+                            load: true,
+                            data_start: 0,
+                            data_offsets: [0, bytes as u64],
+                            scope: crate::checkpoint::TensorScope::Text,
+                            layer: Some(layer),
+                            role: shard.to_owned(),
+                            scale_name: None,
+                            quant: None,
+                            swap_halves: false,
+                        },
+                    );
+                }
+                Ok(TensorManifest {
+                    entries,
+                    resident_bytes: 0,
+                })
+            };
+            let manifest = write([("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)])?;
+            let files = stage_files(&dir, &manifest)?;
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|(name, len, _)| (name.as_str(), *len))
+                    .collect::<Vec<_>>(),
+                [("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)]
+            );
+            // Each pass reads rounds of one window a shard: three, then two, two and two. The
+            // short shard's window is read and is no member of a class.
+            let probe = stage_probe(&dir, &files, (2, 4), std::time::Duration::from_secs(60))?;
+            ensure!(
+                probe.windows == 18
+                    && probe.read == 18
+                    && !probe.partial()
+                    && probe.alone.len() == 8
+                    && probe.alone.iter().all(|&(bytes, rate)| {
+                        bytes == super::STAGE_READ_WINDOW && rate.is_finite() && rate > 0.0
+                    })
+                    && probe.aggregate.is_finite()
+                    && probe.aggregate > 0.0,
+                "{probe:?}"
+            );
+            // A limit of zero plants a reader slower than any limit: every read ends after it.
+            // Each pass still reads its first round, one window of every shard, and that round
+            // is the measurement: one reader reads exactly the six windows, more readers leave
+            // one window in flight each at most.
+            for workers in [1, 2, 3] {
+                let slow = stage_probe(&dir, &files, (workers, 4), std::time::Duration::ZERO)?;
+                ensure!(
+                    slow.partial()
+                        && slow.windows == 18
+                        && slow.read >= 6
+                        && slow.read < 6 + workers
+                        && slow.alone.len() == 2
+                        && slow.alone.iter().all(|&(bytes, rate)| {
+                            bytes == super::STAGE_READ_WINDOW && rate.is_finite() && rate > 0.0
+                        })
+                        && slow.aggregate.is_finite()
+                        && slow.aggregate > 0.0,
+                    "workers {workers}: {slow:?}"
+                );
+            }
+            // A probe out of time in both passes keeps what it read: 1,024 windows of every long
+            // shard in each pass, three readers and 20 ms leave 4,098 planned, the first round of
+            // each pass read and more.
+            let partial = stage_probe(
+                &dir,
+                &files,
+                (3, 1024),
+                std::time::Duration::from_millis(20),
+            )?;
+            ensure!(
+                partial.partial()
+                    && partial.windows == 4098
+                    && partial.read >= 6
+                    && !partial.alone.is_empty(),
+                "{partial:?}"
+            );
+            // Measured and kept first. One leaf drive behind the directory: a pass still reads
+            // the least 48 windows, 16 of every long shard.
+            let first = stage_read(&dir, &manifest, &runtime, (2, 1))?;
+            ensure!(
+                first.windows == 66 && first.read == 66 && first.aggregate > 0.0,
+                "{first:?}"
+            );
+            let record = runtime.join(format!(
+                "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
+                first.st_dev, first.st_ino
+            ));
+            let kept_record =
+                || -> Result<StageRead> { Ok(serde_json::from_slice(&std::fs::read(&record)?)?) };
+            // Shards no longer than a window are read whole, so no probe of them finds a class.
+            let short = write([("a.bin", 5 << 20), ("b.bin", 4 << 20), ("s.bin", 4097)])?;
+            // A recorded class survives a later probe of the same shards that finds none, in the
+            // session and in the record, and that probe is a new measurement.
+            plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
+            let again = stage_read(&dir, &short, &runtime, (2, 4))?;
+            ensure!(
+                again.windows == 6
+                    && again.read == 6
+                    && again.aggregate > 0.5
+                    && again.slow == Some((0.25, 0.5))
+                    && again.rate() == 0.5
+                    && kept_record()?.rate() == 0.5,
+                "{again:?}"
+            );
+            // Without a recorded class the stage is priced at what the probe measured.
+            let mut bare: StageRead = kept_record()?;
+            bare.slow = None;
+            std::fs::write(&record, serde_json::to_vec(&bare)?)?;
+            let again = stage_read(&dir, &short, &runtime, (2, 4))?;
+            ensure!(
+                again.windows == 6
+                    && again.read == 6
+                    && again.slow.is_none()
+                    && again.rate() == again.aggregate,
+                "{again:?}"
+            );
+            // A changed shard is measured again and keeps no class of the old shards.
+            plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
+            let mut more = std::fs::read(dir.join("s.bin"))?;
+            more.push(0);
+            std::fs::write(dir.join("s.bin"), &more)?;
+            let remeasured = stage_read(&dir, &short, &runtime, (2, 8))?;
+            ensure!(
+                remeasured.windows == 6
+                    && remeasured.read == 6
+                    && remeasured.aggregate > 0.5
+                    && remeasured.slow.is_none()
+                    && kept_record()?.files == remeasured.files,
+                "{remeasured:?}"
             );
             Ok(())
         })();
@@ -23634,14 +24623,18 @@ mod h3_direct_batch_tests {
             };
             // One supply worker from the persisted calibration of the fixture's device.
             let runtime = root.join("runtime");
-            let st_dev = std::fs::metadata(&root)?.dev();
+            let (st_dev, st_ino) = {
+                let metadata = std::fs::metadata(&root)?;
+                (metadata.dev(), metadata.ino())
+            };
             std::fs::write(
                 runtime.join(format!(
-                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}.json"
+                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
                 )),
                 serde_json::to_vec(&DiskReadWorkers {
                     schema: DISK_READ_SCHEMA,
                     st_dev,
+                    st_ino,
                     probe_bytes: 0,
                     rates: [1.0; 4],
                     workers: 1,
@@ -23658,7 +24651,7 @@ mod h3_direct_batch_tests {
                 "loaded-layer test slots: {:?}",
                 plan.slots
             );
-            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None)?;
+            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None, Some(3))?;
             ensure!(
                 dense.supply_workers() == 1,
                 "the supply spawned {} workers",
@@ -23690,11 +24683,12 @@ mod h3_direct_batch_tests {
                     );
                 }
             }
-            // Layer 1 stays in device slot 1 after its first upload; layers 0 and 2 alternate
-            // in slot 0: three uploads in the first repeat, two in each later one.
+            // Layer 1 stays in device slot 1 after its first upload and is read once; layers 0
+            // and 2 alternate in slot 0: three uploads in the first repeat, two in each later
+            // one. Seven reads in all, each retired by its upload: a layer is read once per visit.
             let (published, retired) = dense.flush_ring_counts()?;
             ensure!(
-                retired == 7 && published >= retired,
+                retired == 7 && published == 7,
                 "loaded-layer read-ahead counts: published={published} retired={retired}"
             );
             drop(dense);
@@ -24177,6 +25171,7 @@ mod h3_direct_batch_tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &dit_device,
@@ -24187,6 +25182,7 @@ mod h3_direct_batch_tests {
                     fill_largest: &dit_fill_largest,
                     fill_workers,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &dec_device,
@@ -24197,6 +25193,7 @@ mod h3_direct_batch_tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: preload_bytes,
+                    compute_floor: 0.0,
                 },
             ]
         };
@@ -24283,6 +25280,7 @@ mod h3_direct_batch_tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
             DenseStage {
                 device: &tight_dit,
@@ -24293,6 +25291,7 @@ mod h3_direct_batch_tests {
                 fill_largest: &tight_dit_largest,
                 fill_workers: 4,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
             DenseStage {
                 device: &tight_dec,
@@ -24303,6 +25302,7 @@ mod h3_direct_batch_tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: vae_ring_floor,
+                compute_floor: 0.0,
             },
         ];
         // Device fits decoder resident (80 MiB) + dit 2 slots (164 MiB) + cond 2 slots (204 MiB)

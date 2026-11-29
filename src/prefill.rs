@@ -384,6 +384,9 @@ pub(crate) struct DenseStage<'a> {
     pub fill_largest: &'a [usize],
     pub fill_workers: usize,
     pub resident_preload_bytes: usize,
+    /// Lower bound on the compute of one streamed layer in seconds. The fill of a layer hides
+    /// behind the compute of the streamed layer before it; 0 hides nothing.
+    pub compute_floor: f64,
 }
 
 /// Host bytes a disk supply holds while `disk_layers` of a plan stay on disk: one slot of
@@ -414,6 +417,8 @@ impl DenseStage<'_> {
             !self.device.is_empty()
                 && self.source.len() == self.device.len()
                 && self.visits > 0
+                && self.compute_floor.is_finite()
+                && self.compute_floor >= 0.0
                 && self.device.iter().chain(self.source).all(|&n| n > 0),
             "invalid resident stage extent"
         );
@@ -481,26 +486,35 @@ impl DenseStage<'_> {
         Ok(out)
     }
 
-    fn price(self, plan: &DensePlacement, (pcie, disk): (f64, f64)) -> f64 {
+    /// Seconds over the visits that the stream waits on weights: the end of the last layer's
+    /// compute less the compute itself. An upload waits for its read, for the upload before it
+    /// and for the compute that frees its device slot.
+    fn price(self, plan: &DensePlacement, (pcie, disk): (f64, f64), compute: f64) -> f64 {
         let mut read_at = 0.0f64;
         let mut upload_at = 0.0f64;
+        let mut compute_at = 0.0f64;
+        let mut compute_sum = 0.0f64;
         let mut reusable = [0.0f64; 2];
+        let mut idle_at = [0.0f64; 2];
         let mut next = 0;
         for (layer, slot) in plan.slots.iter().enumerate() {
-            if slot.is_none() {
+            let Some(slot) = *slot else {
                 continue;
-            }
+            };
             let bytes = self.source[layer] as f64;
-            if plan.host[layer] {
-                upload_at += bytes / pcie;
-            } else {
+            if !plan.host[layer] {
                 read_at = read_at.max(reusable[next]) + bytes / disk;
-                upload_at = upload_at.max(read_at) + bytes / pcie;
+            }
+            upload_at = upload_at.max(read_at).max(idle_at[slot]) + bytes / pcie;
+            if !plan.host[layer] {
                 reusable[next] = upload_at;
                 next ^= 1;
             }
+            compute_at = compute_at.max(upload_at) + compute;
+            idle_at[slot] = compute_at;
+            compute_sum += compute;
         }
-        upload_at * self.visits as f64
+        (compute_at - compute_sum).max(0.0) * self.visits as f64
     }
 
     fn pin(self, plan: &mut DensePlacement, layer: usize) {
@@ -537,7 +551,7 @@ impl DenseStage<'_> {
             reserve: full,
             fill_bounce: 0,
             layers: 0,
-            seconds: self.price(&plan, rates),
+            seconds: self.price(&plan, rates, self.compute_floor),
         }];
         let mut layers = 0;
         let mut max_fill_tensor = 0usize;
@@ -560,7 +574,7 @@ impl DenseStage<'_> {
                     reserve,
                     fill_bounce,
                     layers,
-                    seconds: self.price(&plan, rates),
+                    seconds: self.price(&plan, rates, self.compute_floor),
                 });
             }
         }
@@ -657,6 +671,9 @@ impl HostOptions {
 pub(crate) struct PricedDense {
     pub plans: [DensePlacement; 3],
     pub device_bytes: [usize; 3],
+    /// Weight seconds of the placed plans per stage: with no compute to hide behind, and as priced.
+    pub fill_seconds: [f64; 3],
+    pub exposed_seconds: [f64; 3],
     pub decoder_resident_seconds: Option<f64>,
     pub decoder_streamed_seconds: Option<f64>,
     pub keeps_preload_ring: bool,
@@ -710,8 +727,19 @@ impl BestDense {
         }
     }
 
-    fn finish(self, keeps_preload_ring: bool) -> Option<PricedDense> {
+    fn finish(
+        self,
+        stages: [DenseStage<'_>; 3],
+        rates: [(f64, f64); 3],
+        keeps_preload_ring: bool,
+    ) -> Option<PricedDense> {
         self.best.map(|(_, plans, device_bytes)| PricedDense {
+            fill_seconds: std::array::from_fn(|stage| {
+                stages[stage].price(&plans[stage], rates[stage], 0.0)
+            }),
+            exposed_seconds: std::array::from_fn(|stage| {
+                stages[stage].price(&plans[stage], rates[stage], stages[stage].compute_floor)
+            }),
             plans,
             device_bytes,
             decoder_resident_seconds: self.decoder_resident_seconds,
@@ -721,17 +749,37 @@ impl BestDense {
     }
 }
 
+/// Transfer rates of the priced stages: the pinned upload rate and each stage's own aggregate
+/// read rate over the files it reads.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[derive(Clone, Copy)]
+pub(crate) struct StageRates {
+    pub pcie: f64,
+    pub disk: [f64; 3],
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl From<(f64, f64)> for StageRates {
+    /// One read rate for every stage.
+    fn from((pcie, disk): (f64, f64)) -> Self {
+        Self {
+            pcie,
+            disk: [disk; 3],
+        }
+    }
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn price_dense_stages(
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
-    rates: (f64, f64),
+    rates: impl Into<StageRates>,
     ring_workers: usize,
 ) -> Result<PricedDense> {
     try_price_dense_stages(
         stages,
         (device_limit, host_limit, device_page),
-        rates,
+        rates.into(),
         0.0,
         ring_workers,
     )?
@@ -746,12 +794,14 @@ pub(crate) fn price_dense_stages(
 pub(crate) fn try_price_dense_stages(
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
-    rates: (f64, f64),
+    rates: impl Into<StageRates>,
     decoder_stream_layer_seconds: f64,
     ring_workers: usize,
 ) -> Result<Option<PricedDense>> {
+    let rates = rates.into();
+    let rate = |stage: usize| (rates.pcie, rates.disk[stage]);
     ensure!(
-        [rates.0, rates.1]
+        [rates.pcie, rates.disk[0], rates.disk[1], rates.disk[2]]
             .into_iter()
             .all(|n| n.is_finite() && n > 0.0),
         "invalid resident placement transfer rates"
@@ -773,15 +823,15 @@ pub(crate) fn try_price_dense_stages(
     let options = [
         choices[0]
             .iter()
-            .map(|(_, plan)| stages[0].host_options(plan, rates, ring_workers))
+            .map(|(_, plan)| stages[0].host_options(plan, rate(0), ring_workers))
             .collect::<Result<Vec<_>>>()?,
         choices[1]
             .iter()
-            .map(|(_, plan)| stages[1].host_options(plan, rates, ring_workers))
+            .map(|(_, plan)| stages[1].host_options(plan, rate(1), ring_workers))
             .collect::<Result<Vec<_>>>()?,
         choices[2]
             .iter()
-            .map(|(_, plan)| stages[2].host_options(plan, rates, ring_workers))
+            .map(|(_, plan)| stages[2].host_options(plan, rate(2), ring_workers))
             .collect::<Result<Vec<_>>>()?,
     ];
     let mut with_ring = BestDense::default();
@@ -851,10 +901,11 @@ pub(crate) fn try_price_dense_stages(
             }
         }
     }
+    let rates = std::array::from_fn(rate);
     if with_ring.best.is_some() {
-        Ok(with_ring.finish(true))
+        Ok(with_ring.finish(stages, rates, true))
     } else {
-        Ok(fallback.finish(false))
+        Ok(fallback.finish(stages, rates, false))
     }
 }
 
@@ -877,6 +928,7 @@ mod tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
             DenseStage {
                 device: &dit,
@@ -887,6 +939,7 @@ mod tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
             DenseStage {
                 device: &decoder,
@@ -897,6 +950,7 @@ mod tests {
                 fill_largest: &[],
                 fill_workers: 0,
                 resident_preload_bytes: 0,
+                compute_floor: 0.0,
             },
         ];
         let slow_pcie = price_dense_stages(stages, (6032, 9000, 1), (1.0, 100.0), 2)?;
@@ -916,6 +970,7 @@ mod tests {
             fill_largest: &[],
             fill_workers: 0,
             resident_preload_bytes: 0,
+            compute_floor: 0.0,
         };
         let full = price_dense_stages([streamed; 3], (72, 150, 4), (100.0, 1.0), 2)?;
         assert_eq!(full.device_bytes, [24; 3]);
@@ -958,6 +1013,7 @@ mod tests {
             fill_largest: &[],
             fill_workers: 0,
             resident_preload_bytes: 0,
+            compute_floor: 0.0,
         };
         let stages = [three, small, small];
         let equal = price_dense_stages(stages, (2021, 3000, 1), (1.0, 100.0), 4)?;
@@ -978,6 +1034,7 @@ mod tests {
             fill_largest: &[],
             fill_workers: 0,
             resident_preload_bytes: 0,
+            compute_floor: 0.0,
         };
         let stages = [three, tiny, tiny];
         let tied = price_dense_stages(stages, (2021, 3300, 1), (1.0, 100.0), 4)?;
@@ -1000,6 +1057,66 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn a_stage_is_priced_by_its_own_read_rate() -> anyhow::Result<()> {
+        use super::{DenseStage, StageRates, price_dense_stages};
+        // Three streamed stages of three 1000 B layers, device room for their two slots each
+        // (6006 B) and host bytes for their supplies alone (3 x 1000 B), so every layer is read.
+        let stage = DenseStage {
+            device: &[1000; 3],
+            source: &[1000; 3],
+            visits: 1,
+            load_scratch: 0,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0,
+        };
+        let stages = [stage; 3];
+        let fills = |rates: StageRates| {
+            let priced = price_dense_stages(stages, (6100, 3000, 1), rates, 1)?;
+            assert!(
+                priced
+                    .plans
+                    .iter()
+                    .all(|plan| plan.disk_bytes == 3000 && plan.host_bytes == 0),
+                "every layer stays on disk"
+            );
+            Ok::<_, anyhow::Error>(priced.fill_seconds)
+        };
+        // 3000 B at 1000 B/s is 3 s in every stage.
+        let uniform = fills((1e12, 1000.0).into())?;
+        assert!(
+            uniform.iter().all(|&s| (s - 3.0).abs() < 1e-6),
+            "{uniform:?}"
+        );
+        let own = fills(StageRates {
+            pcie: 1e12,
+            disk: [1000.0, 500.0, 2000.0],
+        })?;
+        let want = [3.0, 6.0, 1.5];
+        assert!(
+            own.iter().zip(want).all(|(&s, w)| (s - w).abs() < 1e-6),
+            "{own:?}"
+        );
+        assert!(
+            price_dense_stages(
+                stages,
+                (6100, 3000, 1),
+                StageRates {
+                    pcie: 1.0,
+                    disk: [1.0, 0.0, 1.0],
+                },
+                1,
+            )
+            .is_err(),
+            "a stage without a positive read rate was priced"
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn ring_worker_reserve_prices_the_spawned_slots_at_production_shapes() -> anyhow::Result<()> {
@@ -1012,7 +1129,7 @@ mod tests {
         let conditioner = vec![505_054_494; 50];
         let dit = vec![505_054_494; 50];
         let decoder = vec![4_110_337; 393];
-        let stages = |dit_visits: usize| {
+        let stages = |dit_visits: usize, dit_floor: f64| {
             [
                 DenseStage {
                     device: &conditioner,
@@ -1023,6 +1140,7 @@ mod tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &dit,
@@ -1033,6 +1151,7 @@ mod tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: dit_floor,
                 },
                 DenseStage {
                     device: &decoder,
@@ -1043,6 +1162,7 @@ mod tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
             ]
         };
@@ -1068,7 +1188,7 @@ mod tests {
             priced
                 .plans
                 .iter()
-                .zip(stages(40))
+                .zip(stages(40, 0.0))
                 .map(|(plan, stage)| {
                     if plan.slot_bytes == 0 {
                         0
@@ -1094,7 +1214,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let place = |host: usize, workers: usize| {
-            price_dense_stages(stages(40), (device_limit, host, page), rates, workers)
+            price_dense_stages(stages(40, 0.0), (device_limit, host, page), rates, workers)
         };
         // A pin that leaves the modelled time unchanged and holds less host memory stays a
         // choice. At 31,313,378,628 B of host budget every streamed layer is on the host tier,
@@ -1156,6 +1276,155 @@ mod tests {
                 host_bytes(&single)
             );
         }
+        // A DiT floor above every fill of its streamed layers, 300 ms against 25 ms of upload and
+        // 278 ms from disk at these rates, leaves the DiT one host layer, the first of a visit, and
+        // no conditioner layer on disk: the device and the host tier go to the exposed stage.
+        for workers in [2usize, 8] {
+            let floored = price_dense_stages(
+                stages(40, 0.3),
+                (device_limit, 28usize << 30, page),
+                rates,
+                workers,
+            )?;
+            let tiers = shape(&floored);
+            ensure!(
+                tiers[0].1 == 0 && tiers[1].0 == 1 && tiers[1].1 > 0,
+                "workers {workers}: the DiT floor did not move the tiers to the conditioner: {tiers:?}"
+            );
+            ensure!(
+                floored.exposed_seconds[0] + floored.exposed_seconds[1] < 1.4,
+                "workers {workers}: exposed {:?} against fill {:?}",
+                floored.exposed_seconds,
+                floored.fill_seconds
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn compute_floor_prices_the_fill_the_compute_leaves_exposed() -> anyhow::Result<()> {
+        use super::{DenseStage, price_dense_stages};
+        use anyhow::ensure;
+        // Layers of 800 bytes upload in 8 s at 100 B/s and read in 800 s at 1 B/s.
+        let exposed = |layers: &[usize], visits: usize, host: usize, compute: f64| {
+            let stage = DenseStage {
+                device: layers,
+                source: layers,
+                visits,
+                load_scratch: 0,
+                device_staging: 0,
+                fill_largest: &[],
+                fill_workers: 0,
+                resident_preload_bytes: 0,
+                compute_floor: 0.0,
+            };
+            let (_, plan) = stage.choices(usize::MAX, 1)?.remove(0);
+            Ok::<_, anyhow::Error>(stage.price(
+                &stage.pin_layers(&plan, host),
+                (100.0, 1.0),
+                compute,
+            ))
+        };
+        // Four host layers at six visits: twenty-four uploads, or one upload a visit under a floor
+        // of 20 s.
+        let four = [800usize; 4];
+        ensure!(
+            exposed(&four, 6, 4, 0.0)? == 192.0 && exposed(&four, 6, 4, 20.0)? == 48.0,
+            "host layers: {} {}",
+            exposed(&four, 6, 4, 0.0)?,
+            exposed(&four, 6, 4, 20.0)?
+        );
+        // Two disk layers over two slots at five visits: the reads serialize at 800 s each and
+        // the uploads overlap, or a visit costs its first read and upload under a floor of 1000 s.
+        let two = [800usize; 2];
+        ensure!(
+            exposed(&two, 5, 0, 0.0)? == 8040.0 && exposed(&two, 5, 0, 1000.0)? == 4040.0,
+            "disk layers: {} {}",
+            exposed(&two, 5, 0, 0.0)?,
+            exposed(&two, 5, 0, 1000.0)?
+        );
+        // Two stages of four 1000-byte layers at 1 B/s over PCIe and 0.5 B/s from disk, one
+        // visited once and one six times, beside a decoder of one layer that fits only resident,
+        // under a host budget of 7000 bytes: the tiers of one stage beside the other's two
+        // supply slots of 1000 bytes.
+        let (once, six) = ([1000usize; 4], [1000usize; 4]);
+        let (decoder_device, decoder_source) = ([5000usize; 1], [1usize; 1]);
+        let stages = |floor: f64| {
+            [
+                DenseStage {
+                    device: &once,
+                    source: &once,
+                    visits: 1,
+                    load_scratch: 0,
+                    device_staging: 0,
+                    fill_largest: &[],
+                    fill_workers: 0,
+                    resident_preload_bytes: 0,
+                    compute_floor: 0.0,
+                },
+                DenseStage {
+                    device: &six,
+                    source: &six,
+                    visits: 6,
+                    load_scratch: 0,
+                    device_staging: 0,
+                    fill_largest: &[],
+                    fill_workers: 0,
+                    resident_preload_bytes: 0,
+                    compute_floor: floor,
+                },
+                DenseStage {
+                    device: &decoder_device,
+                    source: &decoder_source,
+                    visits: 1,
+                    load_scratch: 0,
+                    device_staging: 0,
+                    fill_largest: &[],
+                    fill_workers: 0,
+                    resident_preload_bytes: 0,
+                    compute_floor: 0.0,
+                },
+            ]
+        };
+        let price = |floor: f64| price_dense_stages(stages(floor), (9212, 7000, 1), (1.0, 0.5), 2);
+        let tiers = |floor: f64| -> anyhow::Result<Vec<_>> {
+            Ok(price(floor)?
+                .plans
+                .iter()
+                .map(|plan| (plan.host_bytes, plan.disk_bytes))
+                .collect())
+        };
+        // No floor: the six visits take three host layers, all the budget leaves beside one for
+        // the stage visited once; their fourth layer costs the same from disk, its read under
+        // the uploads before it.
+        ensure!(
+            tiers(0.0)? == [(1000, 3000), (3000, 1000), (0, 0)],
+            "{:?}",
+            tiers(0.0)?
+        );
+        // A floor above the six-visit stage's read and upload: its fill costs one upload a visit
+        // from either tier, so the host tier goes to the stage visited once and it keeps its
+        // first layer alone.
+        let floored = price(4000.0)?;
+        ensure!(
+            tiers(4000.0)? == [(3000, 1000), (1000, 3000), (0, 0)]
+                && floored.plans[1].host == [true, false, false, false],
+            "{:?}",
+            floored.plans
+        );
+        ensure!(
+            floored.fill_seconds == [4000.0, 42_000.0, 0.0]
+                && floored.exposed_seconds == [4000.0, 6000.0, 0.0],
+            "fill {:?} exposed {:?}",
+            floored.fill_seconds,
+            floored.exposed_seconds
+        );
+        ensure!(
+            price_dense_stages(stages(f64::NAN), (9212, 7000, 1), (1.0, 0.5), 2).is_err()
+                && price_dense_stages(stages(-1.0), (9212, 7000, 1), (1.0, 0.5), 2).is_err(),
+            "a floor that is not a nonnegative finite number placed a stage"
+        );
         Ok(())
     }
 
@@ -1181,6 +1450,7 @@ mod tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &tiny,
@@ -1191,6 +1461,7 @@ mod tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
                 DenseStage {
                     device: &tiny,
@@ -1201,6 +1472,7 @@ mod tests {
                     fill_largest: &[],
                     fill_workers: 0,
                     resident_preload_bytes: 0,
+                    compute_floor: 0.0,
                 },
             ];
             price_dense_stages(stages, (2004 + layers, host, 1), (100.0, 1.0), 4)

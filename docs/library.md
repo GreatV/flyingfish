@@ -423,7 +423,7 @@ pub fn render(&mut self, request: &H3Request) -> Result<H3Output>
 
 For MiniMax-H3, pass `(&request.model, None)` and `(Some(&request.lora), request.gguf.as_deref())`. For HyperFlow, pass `(&request.model, Some(&request.base_model))` and `(None, None)`.
 
-`open` consumes a nonempty iterator of prepared requests to select a placement and decoder tile group. `render` accepts new seeds, prompt tokens and keyframe pixels when the canvas, frame count, packed token layout, image grids, keyframe positions and sampling schedule match. A shape mismatch returns an error. Each call returns the same RGB8 and stereo F32 layout as the one-shot API.
+`open` consumes a nonempty iterator of prepared requests to select a placement and decoder tile group. `render` accepts new seeds, prompt tokens and keyframe pixels when the canvas, frame count, packed token layout, image grids, keyframe positions and sampling schedule match. A shape mismatch returns an error. A session renders as many requests as it was opened with, one each. Each call returns the same RGB8 and stereo F32 layout as the one-shot API.
 
 ### MiniMax-H3-Image
 

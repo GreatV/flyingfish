@@ -1945,7 +1945,7 @@ struct SupplyRange {
 
 /// Per-layer state of the disk supply: queued by the consumer's pump, claimed into a
 /// slot by a worker, published for the consumer's demand, retired after its upload.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum SupplyLayer {
     Waiting,
     Queued,
@@ -1953,36 +1953,99 @@ enum SupplyLayer {
     Ready(usize),
     Consumed,
     Failed,
+    /// The pump passed the layer while its device slot held its bytes. The upload of another
+    /// streamed layer into that slot queues the read it reserves.
+    Reserved,
 }
 
 struct SupplyState {
     layer: Vec<SupplyLayer>,
     /// Completed reads per layer.
     reads: Vec<u64>,
+    /// Visits of the stage, when the stage declares its count: one read of a layer for each of
+    /// its visits that finds it unloaded. A stage with no count reads ahead across its visits.
+    visits: Option<usize>,
+    /// Visits of each layer that found it loaded in its device slot and took no read.
+    held: Vec<usize>,
+    /// A read of each layer was demanded since the layer's last visit began.
+    demanded: Vec<bool>,
     pending: std::collections::VecDeque<usize>,
     free: Vec<bool>,
     outstanding: usize,
+    /// Reads reserved for passed layers.
+    reserved: usize,
     failure: Option<String>,
     published: u64,
     retired: u64,
 }
 
 impl SupplyState {
-    /// Admits `layer` unless it is already in flight; `false` when capacity holds.
-    /// A layer the consumer will demand next stays at or ahead of the pump cursor.
-    fn admit(&mut self, layer: usize, capacity: usize) -> bool {
+    /// Admits `layer` unless it is already in flight, or is `held` in its device slot and no
+    /// other streamed layer maps to that slot, or its reads and held visits reach the stage's
+    /// visit count; `false` when capacity holds. A layer the consumer will demand next stays at
+    /// or ahead of the pump cursor. A held layer that another streamed layer displaces reserves
+    /// one read of the capacity.
+    fn admit(&mut self, layer: usize, capacity: usize, held: bool, displaced: bool) -> bool {
         if !matches!(
             self.layer[layer],
             SupplyLayer::Waiting | SupplyLayer::Consumed
         ) {
             return true;
         }
-        if self.outstanding >= capacity {
+        if held && !displaced {
+            return true;
+        }
+        if self.read_settled(layer) {
+            return true;
+        }
+        if self.outstanding + self.reserved >= capacity {
             return false;
         }
+        if held {
+            self.layer[layer] = SupplyLayer::Reserved;
+            self.reserved += 1;
+        } else {
+            self.layer[layer] = SupplyLayer::Queued;
+            self.pending.push_back(layer);
+            self.outstanding += 1;
+        }
+        true
+    }
+
+    /// The layer's reads and held visits reach the stage's visit count. A stage with no count
+    /// settles no layer.
+    fn read_settled(&self, layer: usize) -> bool {
+        self.visits
+            .is_some_and(|visits| self.reads[layer] + self.held[layer] as u64 >= visits as u64)
+    }
+
+    /// One visit of `layer`, reported before it is demanded or found: a visit that finds the
+    /// layer loaded and took no read since the layer's last visit holds it.
+    fn visit(&mut self, layer: usize, loaded: bool) {
+        if loaded && !self.demanded[layer] {
+            self.held[layer] += 1;
+        }
+        self.demanded[layer] = false;
+    }
+
+    fn queue(&mut self, layer: usize) {
         self.layer[layer] = SupplyLayer::Queued;
-        self.pending.push_back(layer);
+        self.pending.push_front(layer);
         self.outstanding += 1;
+    }
+
+    /// Queues the reserved read of `layer` ahead of the queued reads. `false` when the layer
+    /// holds no reservation or its reads and held visits reach the count.
+    fn displace(&mut self, layer: usize) -> bool {
+        if !matches!(self.layer[layer], SupplyLayer::Reserved) {
+            return false;
+        }
+        self.reserved -= 1;
+        if self.read_settled(layer) {
+            self.layer[layer] = SupplyLayer::Consumed;
+            return false;
+        }
+        self.queue(layer);
         true
     }
 
@@ -1992,34 +2055,23 @@ impl SupplyState {
         match self.layer[layer] {
             SupplyLayer::Ready(slot) => Ok(Some(slot)),
             SupplyLayer::Queued | SupplyLayer::Reading | SupplyLayer::Failed => Ok(None),
-            SupplyLayer::Waiting | SupplyLayer::Consumed => bail!(
+            SupplyLayer::Waiting | SupplyLayer::Consumed | SupplyLayer::Reserved => bail!(
                 "dense supply layer {layer} is demanded on visit {} with no read queued or in flight",
                 self.reads[layer] + 1
             ),
         }
     }
 
-    /// Ends the layer's entry without an upload: a queued read leaves `pending`, a published
-    /// slot frees. `false` when the layer holds no entry.
-    fn release(&mut self, layer: usize) -> bool {
-        if matches!(
-            self.layer[layer],
-            SupplyLayer::Waiting | SupplyLayer::Consumed
-        ) {
-            return false;
-        }
-        if let SupplyLayer::Ready(slot) = self.layer[layer] {
-            self.free[slot] = true;
-        }
-        if matches!(self.layer[layer], SupplyLayer::Queued) {
-            self.pending.retain(|queued| *queued != layer);
-        }
+    /// Ends the layer's entry after its upload; the published slot frees. A layer that holds no
+    /// published read errors.
+    fn release(&mut self, layer: usize) -> Result<()> {
+        let SupplyLayer::Ready(slot) = self.layer[layer] else {
+            bail!("dense supply layer {layer} retired without a published read");
+        };
+        self.free[slot] = true;
         self.layer[layer] = SupplyLayer::Consumed;
-        self.outstanding = self
-            .outstanding
-            .checked_sub(1)
-            .expect("dense supply entry without outstanding count");
-        true
+        self.outstanding -= 1;
+        Ok(())
     }
 }
 
@@ -2114,6 +2166,7 @@ impl Drop for SupplySlots {
 impl LayerSupply {
     fn spawn(
         workers: usize,
+        visits: Option<usize>,
         ranges: Vec<Vec<SupplyRange>>,
         source_bytes: Vec<usize>,
         slot_bytes: usize,
@@ -2121,6 +2174,7 @@ impl LayerSupply {
         context: &Arc<CudaContext>,
     ) -> Result<Self> {
         ensure!(workers > 0, "dense supply worker count is zero");
+        ensure!(visits != Some(0), "dense supply visit count is zero");
         ensure!(
             ranges.len() == source_bytes.len(),
             "dense supply ranges and sizes differ"
@@ -2177,9 +2231,13 @@ impl LayerSupply {
         let state = SupplyState {
             layer: vec![SupplyLayer::Waiting; ranges.len()],
             reads: vec![0; ranges.len()],
+            visits,
+            held: vec![0; ranges.len()],
+            demanded: vec![false; ranges.len()],
             pending: std::collections::VecDeque::new(),
             free: vec![true; slot_count],
             outstanding: 0,
+            reserved: 0,
             failure: None,
             published: 0,
             retired: 0,
@@ -2217,13 +2275,21 @@ impl LayerSupply {
 
     /// Admits layers from the demand cursor while capacity holds, for at most one turn of the
     /// cyclic `chain` from the cursor's position. The cursor moves only past layers that are
-    /// admitted or already in flight, so it stops at the first layer capacity holds.
-    fn pump(&self, cursor: &mut Option<usize>, chain: impl Fn(usize) -> Option<usize>) {
+    /// admitted, already in flight, `held` or settled by the stage's visit count, so it stops at
+    /// the first layer capacity holds. A held layer queues no read: one that `displaced` names
+    /// reserves a read, the others take none. A layer is read once per visit of the stage.
+    fn pump(
+        &self,
+        cursor: &mut Option<usize>,
+        chain: impl Fn(usize) -> Option<usize>,
+        held: impl Fn(usize) -> bool,
+        displaced: impl Fn(usize) -> bool,
+    ) {
         let capacity = self.handles.len();
         let turn = *cursor;
         let mut state = self.shared.state.lock().expect("dense supply lock");
         while let Some(index) = *cursor {
-            if !state.admit(index, capacity) {
+            if !state.admit(index, capacity, held(index), displaced(index)) {
                 break;
             }
             *cursor = chain(index);
@@ -2235,8 +2301,44 @@ impl LayerSupply {
         self.shared.changed.notify_all();
     }
 
+    /// Errors when `layer` holds an entry: queued, reading or published.
+    #[cfg(test)]
+    fn passed(&self, layer: usize) -> Result<()> {
+        let state = self.shared.state.lock().expect("dense supply lock");
+        ensure!(
+            matches!(
+                state.layer[layer],
+                SupplyLayer::Waiting | SupplyLayer::Consumed | SupplyLayer::Reserved
+            ),
+            "dense supply layer {layer} holds {:?} while its device slot is loaded",
+            state.layer[layer]
+        );
+        Ok(())
+    }
+
+    /// Queues the read `layer` reserved once another streamed layer is uploaded into the device
+    /// slot that held it.
+    fn displace(&self, layer: usize) {
+        let mut state = self.shared.state.lock().expect("dense supply lock");
+        let displaced = state.displace(layer);
+        drop(state);
+        if displaced {
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// Reports one visit of `layer`: `loaded` when the consumer finds the layer in its device
+    /// slot.
+    fn visit(&self, layer: usize, loaded: bool) {
+        self.shared
+            .state
+            .lock()
+            .expect("dense supply lock")
+            .visit(layer, loaded);
+    }
+
     /// Waits the layer's pinned slot. The bytes stay live until [`Self::retire`]. A layer with
-    /// no read queued or in flight errors.
+    /// no read queued or in flight errors, naming its next visit: one past the declared count.
     fn demand(&self, layer: usize) -> Result<(*const u8, usize)> {
         let mut state = self.shared.state.lock().expect("dense supply lock");
         loop {
@@ -2244,6 +2346,7 @@ impl LayerSupply {
                 bail!("dense supply read failed: {failure}");
             }
             if let Some(slot) = state.ready(layer)? {
+                state.demanded[layer] = true;
                 return Ok((self.shared.slot_base[slot] as *const u8, slot));
             }
             state = self.shared.changed.wait(state).expect("dense supply lock");
@@ -2254,31 +2357,13 @@ impl LayerSupply {
     fn retire(&self, layer: usize, slot: usize, stream: &Arc<CudaStream>) -> Result<()> {
         self.shared.events[slot].record(stream)?;
         let mut state = self.shared.state.lock().expect("dense supply lock");
-        state.release(layer);
+        state.release(layer)?;
         state.retired = state
             .retired
             .checked_add(1)
             .expect("dense supply retired overflow");
         drop(state);
         self.shared.changed.notify_all();
-        Ok(())
-    }
-
-    /// Ends the read-ahead entry of a layer the consumer finds loaded in its device slot, so
-    /// no upload reads it. An entry whose read is in flight is waited for.
-    fn release(&self, layer: usize) -> Result<()> {
-        let mut state = self.shared.state.lock().expect("dense supply lock");
-        while matches!(state.layer[layer], SupplyLayer::Reading) && state.failure.is_none() {
-            state = self.shared.changed.wait(state).expect("dense supply lock");
-        }
-        if let Some(failure) = &state.failure {
-            bail!("dense supply read failed: {failure}");
-        }
-        let released = state.release(layer);
-        drop(state);
-        if released {
-            self.shared.changed.notify_all();
-        }
         Ok(())
     }
 
@@ -2329,6 +2414,11 @@ static SUPPLY_SPAWN_FAIL_SLOT: std::sync::atomic::AtomicUsize =
 /// Test count of supply slot addresses passed to the unregister call.
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 static SUPPLY_UNREGISTERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Test switch that lets the pump admit a disk layer whose device slot still holds it.
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+static SUPPLY_ADMITS_LOADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Spawns supply worker `slot`. A test refuses the worker that `SUPPLY_SPAWN_FAIL_SLOT` names.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -2482,14 +2572,18 @@ impl Drop for DenseStreaming {
 }
 
 impl DenseStreaming {
+    /// `visits` is the count of visits the stage makes of its layers, when the stage declares
+    /// it: the disk supply reads a layer once per visit. A stage with no count keeps a read of
+    /// every layer ahead of its visits.
     pub(crate) fn new(
         dir: &Path,
         manifest: &TensorManifest,
         plan: crate::prefill::DensePlacement,
         d: &Device,
         order: Option<&[Vec<String>]>,
+        visits: Option<usize>,
     ) -> Result<Self> {
-        Self::allocate(dir, Some((manifest, order)), plan, d, None, None)
+        Self::allocate(dir, Some((manifest, order)), plan, d, None, None, visits)
     }
 
     pub(crate) fn with_f32_cast(
@@ -2499,6 +2593,7 @@ impl DenseStreaming {
         d: &Device,
         order: &[Vec<String>],
         narrow: fn(&str) -> bool,
+        visits: Option<usize>,
     ) -> Result<Self> {
         Self::allocate(
             dir,
@@ -2507,6 +2602,7 @@ impl DenseStreaming {
             d,
             None,
             Some(narrow),
+            visits,
         )
     }
 
@@ -2520,7 +2616,7 @@ impl DenseStreaming {
             plan.disk_bytes == 0 && layer_bytes.len() == plan.slots.len(),
             "preloaded layer layout differs from host placement"
         );
-        Self::allocate(dir, None, plan, d, Some(layer_bytes), None)
+        Self::allocate(dir, None, plan, d, Some(layer_bytes), None, None)
     }
 
     fn allocate(
@@ -2530,6 +2626,7 @@ impl DenseStreaming {
         d: &Device,
         preloaded: Option<&[usize]>,
         narrow: Option<fn(&str) -> bool>,
+        visits: Option<usize>,
     ) -> Result<Self> {
         use crate::experts::catalogue::NativeRange;
         let fp16_weights = d.info.arch.fp16_stored_half();
@@ -2730,6 +2827,7 @@ impl DenseStreaming {
             let workers = super::engine::minimax_h3::dense_supply_workers(dir, manifest)?;
             Some(LayerSupply::spawn(
                 workers,
+                visits,
                 supply_ranges,
                 source_bytes,
                 disk_slot_bytes,
@@ -2886,12 +2984,37 @@ impl DenseStreaming {
         Ok(())
     }
 
+    /// Admits the disk layers the read-ahead reaches. A layer whose device slot still holds it
+    /// queues no read: the upload of another streamed layer into that slot queues the read it
+    /// reserved, and a layer that no other streamed layer maps to is read once.
     fn pump_disk(&mut self) {
         let Some(supply) = self.supply.as_ref() else {
             return;
         };
-        let layers = &self.layers;
-        supply.pump(&mut self.next_disk_read, |index| layers[index].next_disk);
+        let (layers, slots) = (&self.layers, &self.slots);
+        supply.pump(
+            &mut self.next_disk_read,
+            |index| layers[index].next_disk,
+            |index| {
+                #[cfg(test)]
+                {
+                    if SUPPLY_ADMITS_LOADED.load(std::sync::atomic::Ordering::SeqCst) {
+                        return false;
+                    }
+                }
+                layers[index]
+                    .slot
+                    .is_some_and(|slot| slots[slot].loaded == Some(index))
+            },
+            |index| {
+                layers[index].slot.is_some_and(|slot| {
+                    layers
+                        .iter()
+                        .enumerate()
+                        .any(|(other, layer)| other != index && layer.slot == Some(slot))
+                })
+            },
+        );
     }
 
     /// Waits every outstanding supply layer; test counts of published and retired slots.
@@ -2966,11 +3089,15 @@ impl DenseStreaming {
             return Ok(());
         };
         if self.slots[slot_index].loaded == Some(index) {
-            if self.layers[index].host.is_none() {
-                self.supply
-                    .as_ref()
-                    .context("dense disk supply missing at a loaded disk layer")?
-                    .release(index)?;
+            // The pump queues no read for a layer whose device slot still holds it.
+            #[cfg(test)]
+            {
+                if self.layers[index].host.is_none() {
+                    self.supply
+                        .as_ref()
+                        .context("dense disk supply missing at a loaded disk layer")?
+                        .passed(index)?;
+                }
             }
             self.pump_disk();
             return Ok(());
@@ -3091,12 +3218,30 @@ impl DenseStreaming {
             }
         }
         self.slots[slot_index].ready.record(&self.upload)?;
+        if let Some(previous) = self.slots[slot_index].loaded
+            && self.layers[previous].host.is_none()
+        {
+            // A disk layer loses its device slot to the upload of another streamed layer.
+            self.supply
+                .as_ref()
+                .context("dense disk supply missing at the slot of a disk layer")?
+                .displace(previous);
+        }
         self.slots[slot_index].loaded = Some(index);
         self.pump_disk();
         Ok(())
     }
 
     pub(crate) fn begin(&mut self, layer: usize, stream: &Arc<CudaStream>) -> Result<()> {
+        // One visit of a disk layer is reported before it is demanded or found.
+        if self.layers[layer].host.is_none()
+            && let Some(supply) = self.supply.as_ref()
+        {
+            let loaded = self.layers[layer]
+                .slot
+                .is_some_and(|slot| self.slots[slot].loaded == Some(layer));
+            supply.visit(layer, loaded);
+        }
         self.prefetch(layer)?;
         if let Some(slot) = self.layers[layer].slot {
             stream.wait(&self.slots[slot].ready)?;
@@ -3484,7 +3629,7 @@ impl WeightCatalog {
             );
         }
         let started = Instant::now();
-        let mut dense = DenseStreaming::new(dir, &manifest, plan, d, order.as_deref())?;
+        let mut dense = DenseStreaming::new(dir, &manifest, plan, d, order.as_deref(), None)?;
         let mut offsets = vec![0; layers.len()];
         let gemma = matches!(
             spec.architecture,
@@ -4074,9 +4219,13 @@ mod tests {
         let fresh = || SupplyState {
             layer: vec![SupplyLayer::Waiting; 4],
             reads: vec![0; 4],
+            visits: Some(3),
+            held: vec![0; 4],
+            demanded: vec![false; 4],
             pending: std::collections::VecDeque::new(),
             free: vec![true; 1],
             outstanding: 0,
+            reserved: 0,
             failure: None,
             published: 0,
             retired: 0,
@@ -4084,7 +4233,7 @@ mod tests {
         let chain = |index: usize| (index < 3).then_some(index + 1);
         let sweep = |state: &mut SupplyState, cursor: &mut Option<usize>| {
             while let Some(index) = *cursor {
-                if !state.admit(index, 1) {
+                if !state.admit(index, 1, false, false) {
                     break;
                 }
                 *cursor = chain(index);
@@ -4135,34 +4284,54 @@ mod tests {
             error.contains("layer 1") && error.contains("visit 2"),
             "{error}"
         );
-        // A layer the consumer finds loaded in its device slot ends its entry without an
-        // upload, and the entry's capacity returns to the supply.
+        // A published entry holds its capacity until its upload releases it.
         let mut loaded = fresh();
-        assert!(loaded.admit(0, 1));
+        assert!(loaded.admit(0, 1, false, false));
         loaded.pending.clear();
         loaded.layer[0] = SupplyLayer::Ready(0);
         loaded.free[0] = false;
         assert!(
-            !loaded.admit(1, 1),
+            !loaded.admit(1, 1, false, false),
             "a published entry left its capacity to the next layer"
         );
-        assert!(loaded.release(0));
+        loaded
+            .release(0)
+            .expect("a published entry releases after its upload");
         assert!(
             matches!(loaded.layer[0], SupplyLayer::Consumed) && loaded.free[0],
-            "a released published entry keeps its slot"
+            "a released published entry frees its slot"
         );
         assert_eq!(loaded.outstanding, 0);
-        assert!(loaded.admit(1, 1));
+        assert!(loaded.admit(1, 1, false, false));
         assert_eq!(loaded.pending.front(), Some(&1));
-        assert!(loaded.release(1));
         assert!(
-            loaded.pending.is_empty() && matches!(loaded.layer[1], SupplyLayer::Consumed),
-            "a released queued entry stays queued"
+            loaded.release(1).is_err(),
+            "a queued entry released without its upload"
         );
-        assert_eq!(loaded.outstanding, 0);
-        assert!(!loaded.release(1));
-        assert!(!loaded.release(3));
-        assert!(loaded.admit(1, 1));
+        // A layer held in its device slot queues no read. One that another streamed layer
+        // displaces reserves the capacity of one read; the upload into its slot queues that
+        // read ahead of the queued ones.
+        let mut held = fresh();
+        assert!(held.admit(0, 2, true, false));
+        assert!(matches!(held.layer[0], SupplyLayer::Waiting));
+        assert!(held.admit(1, 2, true, true));
+        assert!(matches!(held.layer[1], SupplyLayer::Reserved));
+        assert_eq!((held.outstanding, held.reserved), (0, 1));
+        assert!(held.pending.is_empty());
+        assert!(
+            held.ready(1).is_err(),
+            "a reserved layer has no read queued or in flight"
+        );
+        assert!(held.admit(2, 2, false, false));
+        assert!(
+            !held.admit(3, 2, false, false),
+            "a reserved read left its capacity to the next layer"
+        );
+        assert!(!held.displace(0));
+        assert!(held.displace(1));
+        assert_eq!(held.pending.front(), Some(&1));
+        assert_eq!((held.outstanding, held.reserved), (2, 0));
+        assert!(!held.displace(1));
         // Of the published entries, those neither retired nor waiting in a slot were released.
         let mut counted = fresh();
         counted.published = 3;
@@ -4171,11 +4340,152 @@ mod tests {
         counted.layer[0] = SupplyLayer::Ready(0);
         counted.free[0] = false;
         assert_eq!(released_count(&counted), 1);
-        assert!(counted.release(0));
+        counted
+            .release(0)
+            .expect("a published entry releases after its upload");
         assert_eq!(released_count(&counted), 2);
-        assert!(counted.admit(1, 1));
-        assert!(counted.release(1));
+        assert!(counted.admit(1, 1, false, false));
         assert_eq!(released_count(&counted), 2);
+        // A layer is read once per visit. Four layers, four slots, one visit: after the four
+        // reads are retired a turn of the chain queues nothing. A stage with no count, or with
+        // visits left, queues the four again.
+        let read_again = |visits: Option<usize>| {
+            let mut once = SupplyState {
+                visits,
+                free: vec![true; 4],
+                ..fresh()
+            };
+            let ring = |index: usize| Some((index + 1) % 4);
+            let mut cursor = Some(0);
+            for _ in 0..4 {
+                let index = cursor.expect("the chain holds four layers");
+                assert!(once.admit(index, 4, false, false));
+                cursor = ring(index);
+            }
+            assert_eq!(once.pending.len(), 4);
+            for layer in 0..4 {
+                once.pending.pop_front();
+                once.layer[layer] = SupplyLayer::Ready(layer);
+                once.reads[layer] = 1;
+                once.release(layer)
+                    .expect("a published read releases after its upload");
+            }
+            let turn = cursor;
+            while let Some(index) = cursor {
+                assert!(
+                    once.admit(index, 4, false, false),
+                    "four slots hold four reads"
+                );
+                cursor = ring(index);
+                if cursor == turn {
+                    break;
+                }
+            }
+            once.pending.len()
+        };
+        assert_eq!(
+            read_again(Some(1)),
+            0,
+            "a layer was read past the stage's visit count"
+        );
+        assert_eq!(read_again(Some(3)), 4);
+        assert_eq!(read_again(None), 4);
+        // Two visits of four layers at a capacity below the layer count: the cursor reads ahead
+        // across the visits, each layer is read exactly twice, nothing is read after the last
+        // visit, and no demand meets a layer without a read queued or in flight.
+        let two_visits = |capacity: usize| {
+            let mut state = SupplyState {
+                visits: Some(2),
+                free: vec![true; capacity],
+                ..fresh()
+            };
+            let ring = |index: usize| Some((index + 1) % 4);
+            let mut cursor = Some(0);
+            let pump = |state: &mut SupplyState, cursor: &mut Option<usize>| {
+                let turn = *cursor;
+                while let Some(index) = *cursor {
+                    if !state.admit(index, capacity, false, false) {
+                        break;
+                    }
+                    *cursor = ring(index);
+                    if *cursor == turn {
+                        break;
+                    }
+                }
+            };
+            pump(&mut state, &mut cursor);
+            for _ in 0..2 {
+                for layer in 0..4 {
+                    // `begin` pumps before its demand and `end` pumps after its upload.
+                    pump(&mut state, &mut cursor);
+                    match state.ready(layer) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            assert_eq!(
+                                state.pending.pop_front(),
+                                Some(layer),
+                                "layer {layer} is not the next read"
+                            );
+                            let slot = state
+                                .free
+                                .iter()
+                                .position(|&free| free)
+                                .expect("a free supply slot");
+                            state.free[slot] = false;
+                            state.layer[layer] = SupplyLayer::Ready(slot);
+                            state.reads[layer] += 1;
+                        }
+                        Err(error) => panic!("layer {layer} is demanded with no read: {error:#}"),
+                    }
+                    state
+                        .release(layer)
+                        .expect("a published read releases after its upload");
+                    pump(&mut state, &mut cursor);
+                }
+            }
+            pump(&mut state, &mut cursor);
+            assert_eq!(state.reads, [2; 4]);
+            assert_eq!(
+                (state.pending.len(), state.outstanding),
+                (0, 0),
+                "a layer was read after the last visit"
+            );
+        };
+        two_visits(1);
+        two_visits(2);
+        // The read of a visit that `end` preloaded was demanded before the visit began; a visit
+        // that finds the layer loaded with no read demanded since its last visit holds it.
+        let mut visits = fresh();
+        visits.visits = Some(1);
+        visits.visit(0, false);
+        visits.demanded[0] = true;
+        visits.visit(0, true);
+        assert_eq!((visits.held[0], visits.demanded[0]), (0, false));
+        visits.visit(0, true);
+        assert_eq!(visits.held[0], 1);
+        assert!(visits.read_settled(0));
+        // A layer whose reads and held visits reach the count is consumed after its last visit;
+        // a demand for one more visit errors at the read.
+        visits.layer[0] = SupplyLayer::Consumed;
+        let error = visits
+            .ready(0)
+            .expect_err("a visit past the count holds a read");
+        assert!(
+            format!("{error:#}").contains("layer 0 is demanded on visit"),
+            "{error:#}"
+        );
+        // A reservation the layer no longer needs is dropped at its displacement.
+        let mut settled = fresh();
+        settled.visits = Some(1);
+        settled.layer[0] = SupplyLayer::Reserved;
+        settled.reserved = 1;
+        settled.reads[0] = 1;
+        assert!(!settled.displace(0));
+        assert_eq!(
+            (settled.reserved, settled.outstanding, settled.pending.len()),
+            (0, 0, 0)
+        );
+        assert!(matches!(settled.layer[0], SupplyLayer::Consumed));
     }
 
     #[cfg(feature = "cuda")]
@@ -4202,6 +4512,7 @@ mod tests {
                 let shard: Arc<str> = "model.safetensors".into();
                 let supply = LayerSupply::spawn(
                     1,
+                    None,
                     vec![vec![SupplyRange {
                         source_offset: 0,
                         shard,
@@ -4257,6 +4568,7 @@ mod tests {
         SUPPLY_UNREGISTERS.store(0, Ordering::SeqCst);
         let failed = LayerSupply::spawn(
             2,
+            None,
             vec![vec![range(0)], vec![range(4096)]],
             vec![4096; 2],
             4096,
@@ -4670,7 +4982,52 @@ mod tests {
                 resident_products.push(values);
             }
             println!("PASS dense_resident layers=4 layer_bytes={per_layer} byte_mismatches=0");
-            for host_layers in [0, 2, 3, 4] {
+            // Control: with the pump admitting a disk layer while its device slot holds it, the
+            // disk layer of three host layers is admitted between its upload and its own `begin`,
+            // in a stage with a visit left to make, and meets the loaded-layer check there.
+            SUPPLY_ADMITS_LOADED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let control = DenseStreaming::new(
+                &root,
+                &manifest,
+                crate::prefill::DensePlacement::new(
+                    &[per_layer; 4],
+                    None,
+                    2 * per_layer,
+                    3 * per_layer,
+                )?,
+                &device,
+                None,
+                Some(2),
+            )
+            .and_then(|mut dense| {
+                populate(&mut dense)?;
+                for slot in &mut dense.slots {
+                    slot.device = device.upload.clone_htod(&vec![0xcdu8; per_layer + 64])?;
+                }
+                dense.prime()?;
+                let mut refused = String::new();
+                for layer in 0..4 {
+                    match dense.begin(layer, stream) {
+                        Ok(()) => dense.end(layer, stream)?,
+                        Err(error) => {
+                            refused = format!("{error:#}");
+                            break;
+                        }
+                    }
+                }
+                Ok(refused)
+            })
+            .unwrap_or_else(|error| format!("{error:#}"));
+            SUPPLY_ADMITS_LOADED.store(false, std::sync::atomic::Ordering::SeqCst);
+            ensure!(
+                control.contains("layer 3 holds")
+                    && control.contains("while its device slot is loaded"),
+                "the pump without the skip did not meet the loaded-layer check: {control}"
+            );
+            println!("PASS dense_slots_loaded_control");
+            // Nine visits at a declared count of nine are three requests of three through one
+            // supply, the lifetime of a resident session.
+            for (host_layers, repeats) in [(0, 3), (2, 3), (3, 3), (4, 3), (0, 9), (3, 9)] {
                 let plan = crate::prefill::DensePlacement::new(
                     &[per_layer; 4],
                     None,
@@ -4681,7 +5038,8 @@ mod tests {
                     plan.slots.iter().all(Option::is_some),
                     "streaming gate has a resident layer"
                 );
-                let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None)?;
+                let mut dense =
+                    DenseStreaming::new(&root, &manifest, plan, &device, None, Some(repeats))?;
                 if host_layers == 4 {
                     ensure!(
                         dense.supply.is_none(),
@@ -4697,7 +5055,7 @@ mod tests {
                     dense.pointer(0, per_layer, 2).is_err(),
                     "slot overflow control was admitted"
                 );
-                for repeat in 0..3 {
+                for repeat in 0..repeats {
                     for (layer, output) in outputs.iter_mut().enumerate() {
                         dense.begin(layer, stream)?;
                         let source = dense.pointer(layer, 0, per_layer)?;
@@ -4756,16 +5114,19 @@ mod tests {
                         "host-only placement claimed disk ring slots: claims={claims} reclaims={reclaims}"
                     );
                 } else {
-                    // Every published read is retired by an upload, released at a layer the
-                    // consumer finds loaded, or waiting in a slot at the count.
+                    // A layer is read once per visit: every repeat of every disk layer, every
+                    // published read retired by its upload and none waiting in a slot. The pump
+                    // queues no read for a layer whose device slot still holds it: the upload of
+                    // another streamed layer into that slot queues the read it reserved.
                     ensure!(
-                        reclaims == (3 * (4 - host_layers)) as u64
-                            && claims == reclaims + slot_count + released,
-                        "disk ring claim/reclaim/release mismatch: host_layers={host_layers} claims={claims} reclaims={reclaims} released={released} slots={slot_count}"
+                        claims == (repeats * (4 - host_layers)) as u64
+                            && reclaims == claims
+                            && released == 0,
+                        "disk ring claim/reclaim/release mismatch: host_layers={host_layers} repeats={repeats} claims={claims} reclaims={reclaims} released={released} slots={slot_count}"
                     );
                 }
                 println!(
-                    "PASS dense_slots host_layers={host_layers} disk_layers={} layers=4 repeats=3 slot_bytes={per_layer} claims={claims} reclaims={reclaims} released={released} byte_mismatches=0 product_rows=1,17 product_bits=0 wrong_generation=detected bounds=detected tail_guards=preserved",
+                    "PASS dense_slots host_layers={host_layers} disk_layers={} layers=4 repeats={repeats} slot_bytes={per_layer} claims={claims} reclaims={reclaims} released={released} byte_mismatches=0 product_rows=1,17 product_bits=0 wrong_generation=detected bounds=detected tail_guards=preserved",
                     4 - host_layers
                 );
             }
@@ -4775,7 +5136,7 @@ mod tests {
                 2 * per_layer,
                 2 * per_layer,
             )?;
-            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None)?;
+            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None, None)?;
             let layer = dense
                 .layers
                 .iter()
@@ -4787,7 +5148,7 @@ mod tests {
                 .context("mixed dense test lost the supply")?;
             for _ in 0..2 {
                 let mut cursor = Some(layer);
-                supply.pump(&mut cursor, |_| None);
+                supply.pump(&mut cursor, |_| None, |_| false, |_| true);
                 let (base, slot) = supply.demand(layer)?;
                 let bytes = unsafe { std::slice::from_raw_parts(base, per_layer) };
                 ensure!(
@@ -4829,7 +5190,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 let source_bytes = vec![window; 3];
                 let supply =
-                    LayerSupply::spawn(1, ranges, source_bytes, window, &root, &device.ctx)?;
+                    LayerSupply::spawn(1, None, ranges, source_bytes, window, &root, &device.ctx)?;
                 let uploaded = device.upload.clone_htod(&vec![0u8; window])?;
                 let gate = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
                 unsafe {
@@ -4842,7 +5203,7 @@ mod tests {
                 }
                 let chain = |index: usize| (index < 2).then_some(index + 1);
                 let mut cursor = Some(0);
-                supply.pump(&mut cursor, chain);
+                supply.pump(&mut cursor, chain, |_| false, |_| true);
                 let (base, slot) = supply.demand(0)?;
                 unsafe {
                     super::super::copy::htod_async(
@@ -4852,7 +5213,7 @@ mod tests {
                     )?;
                 }
                 supply.retire(0, slot, &device.upload)?;
-                supply.pump(&mut cursor, chain);
+                supply.pump(&mut cursor, chain, |_| false, |_| true);
                 let release = std::sync::Arc::clone(&gate);
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -4974,6 +5335,7 @@ mod tests {
                 &device,
                 &order,
                 |name| name.ends_with(".cast.weight"),
+                None,
             )?;
             let mut f32_inputs = Vec::new();
             let mut bf16_inputs = Vec::new();
@@ -5059,6 +5421,7 @@ mod tests {
                 &device,
                 &order,
                 |name| name.ends_with(".cast.weight"),
+                None,
             )?;
             nan_dense.host_layer(0)?.context("nan host")?[0..4]
                 .copy_from_slice(&f32::NAN.to_le_bytes());
@@ -5151,7 +5514,7 @@ mod tests {
                 "expected quant test 3 layers across 2 streaming slots: {q_plan:?}"
             );
             let mut q_dense =
-                DenseStreaming::new(&root, &q_manifest, q_plan, &device, Some(&q_order))?;
+                DenseStreaming::new(&root, &q_manifest, q_plan, &device, Some(&q_order), None)?;
             let make_q4_blocks = |blocks: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
                 let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];
                 let mut raw = vec![0u8; blocks * 18];

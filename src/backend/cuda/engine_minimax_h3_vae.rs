@@ -1170,10 +1170,15 @@ impl<'a> DecoderWeightLoad<'a> {
         if plan.slot_bytes > 0 {
             let order = decoder_layer_names(manifest, spec.layers);
             let slots = plan.slots.clone();
-            let mut dense =
-                DenseStreaming::with_f32_cast(dir, manifest, plan, device, &order, |name| {
-                    decoder_weight_width(name) == 2
-                })?;
+            let mut dense = DenseStreaming::with_f32_cast(
+                dir,
+                manifest,
+                plan,
+                device,
+                &order,
+                |name| decoder_weight_width(name) == 2,
+                None,
+            )?;
             let mut requests = Vec::new();
             let mut checks = Vec::new();
             let mut largest = 0usize;
