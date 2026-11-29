@@ -4,8 +4,8 @@ The `flyingfish` crate exposes the same model entries the `ff` command uses. Lib
 
 | Layer | Public surface | Backends | Resource contract |
 |---|---|---|---|
-| Model request | `RunOptions` with `minimax_h3::run_minimax_h3_i2va` or `backend::IdolPipelineRuntime::open`; family types such as `minimax_h3::ImageRunOptions` and `music3::Music3Request` | CUDA for video and music; CUDA and ROCm for `MiniMax-H3-Image`; other families follow [docs/models.md](models.md) | The caller supplies request inputs, device ordinal and runtime directory through the entry's arguments. The entry manages its stages. The Idol runtime can serve successive requests on the same device. |
-| Stage | `backend::BackendDevice` and the encoder, flow, decoder and workspace types exported by `backend` | `BackendDevice` is exported with CUDA or ROCm; individual stages retain their model and backend restrictions | The caller constructs the device and stage objects, supplies stage inputs, and owns the runtime and workspace lifetimes. The device carries GPU identity, context, execution stream and upload stream. The speech, Breeze-TTS-2 and MiniMax-Music3 stages can be constructed this way; the vision and image-to-3D stages need a `Blas`, which only the crate constructs. |
+| Model request | `RunOptions` with `minimax_h3::run_minimax_h3_i2va` or `backend::IdolPipelineRuntime::open`; family types such as `minimax_h3::ImageRunOptions` and `music3::Music3Request` | CUDA for video and music; CUDA and ROCm for `MiniMax-H3-Image` (and TPU for text-to-image); other families follow [docs/models.md](models.md) | The caller supplies request inputs, device ordinal and runtime directory through the entry's arguments. The entry manages its stages. The Idol runtime can serve successive requests on the same device. |
+| Stage | `backend::BackendDevice` and the encoder, flow, decoder and workspace types exported by `backend` | `BackendDevice` is exported with CUDA, ROCm or TPU; individual stages retain their model and backend restrictions | The caller constructs the device and stage objects, supplies stage inputs, and owns the runtime and workspace lifetimes. On CUDA and ROCm the device carries GPU identity, context, execution stream and upload stream; on TPU `BackendDevice` is `backend::tpu::TpuDevice`. The speech, Breeze-TTS-2, MiniMax-Music3 and TPU MiniMax-H3-Image stages can be constructed this way; the GPU vision and image-to-3D stages need a `Blas`, which only the crate constructs. |
 
 [docs/models.md](models.md) lists the backends each model runs on. [docs/usage.md](usage.md) documents the CLI for the same models.
 
@@ -23,18 +23,21 @@ anyhow = "1"
 |---|---|---|
 | `cuda` | Default | CUDA backend through `cudarc`; the build compiles the device crate and native attention cubins (see the README's Build section for the toolchains, `CUDA_ARCH_LIST` and `nvcc`) |
 | `rocm` | `default-features = false, features = ["rocm"]` | HIP backend; needs `hipcc` and the hipBLAS and hipBLASLt libraries; `ROCM_ARCH_LIST` selects kernel targets |
+| `tpu` | `default-features = false, features = ["tpu"]` | Google Cloud TPU backend over PJRT and StableHLO; needs no CUDA or ROCm toolchain and loads `libtpu.so` at runtime from `FF_TPU_LIB` or the dynamic linker search path |
 | none | `default-features = false` | Host-side code only; `Model::load` returns `no inference backend available: CUDA backend is missing; rebuild with --features cuda` |
 
-`cuda` and `rocm` are mutually exclusive; enabling both is a compile error (``features `cuda` and `rocm` are mutually exclusive``).
+`cuda`, `rocm` and `tpu` are mutually exclusive; enabling more than one is a compile error (``features `cuda`, `rocm`, and `tpu` are mutually exclusive``).
 
 Items by feature gate:
 
 | Gate | Items |
 |---|---|
 | Always compiled | `RunOptions`; `model::{Model, GenerationOutput, generate_plain, generate_multimodal, embed_text, embedding_json, check_generation_capacity}`; `serve::{run, run_mtp}`; `spec::{Options, generate}`; `tokenizer::{encode, decode}`; `media` readers and writers; `sparse::SparseMesh`; the request and spec types of `minimax_h3` and `music3` (`MiniMaxH3I2vaRequest`, `HyperFlowH3Request`, `H3Output`, `ImageRunOptions`, `ImageRequest`, `ImageReference`, `ImageLatents`, `Music3Request`, `Music3Output`, `music3::prompt_ids`, `music3::SynSpec`) |
-| `cuda` or `rocm` | `backend::{BackendDevice, Backend, with_verbose}`, `backend::gpu`; `minimax_h3::{run_minimax_h3_i2va, run_hyperflow_h3_video, generate, image_latents, image_encode, image_decode, image_sample, ImageSession}`; `backend::{DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeConfig, Flux2VaeEncoder, Flux2VaeOutput, Flux2VaeWorkspace, VisionEncoderConfig}`; the DSA and mHC types in `backend` |
+| `cuda`, `rocm` or `tpu` | `backend::{BackendDevice, with_verbose}`; `minimax_h3::{image_latents, image_sample, image_decode}` |
+| `cuda` or `rocm` | `backend::{Backend, gpu}`; `minimax_h3::{run_minimax_h3_i2va, run_hyperflow_h3_video, generate, image_encode, ImageSession}`; `backend::{DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeConfig, Flux2VaeEncoder, Flux2VaeOutput, Flux2VaeWorkspace, VisionEncoderConfig}`; the DSA and mHC types in `backend` |
 | `cuda` | `minimax_h3::VideoSession`; `parakeet::{transcribe, tdt_transcription, ParakeetTdt, ParakeetEncoder, NemotronStream, StreamChunk, TdtTrajectory}`; `canary::{transcribe, Canary}`; `nemotron::transcribe`; `eou::{transcribe, Eou, EouUtterance}`; `diarization::{diarize, speaker_masks, SpeakerMasks, Diarization}`; `multitalker::{transcribe, Multitalker, MultitalkerTranscription, SpeakerTranscription}`; the `breeze` module; `music3::{generate, Runtime}`; `backend::{Hi3DGeneration, PixalGeneration, PixalSeededRequest, PixalView, PixalOutput, ProjectionCamera, TrellisTo3d, TrellisMesh, IdolPipelineRuntime}` and the other Idol, Pixal3D, Hi3D and TRELLIS.2 stage types; `backend::{Breeze, BreezeTokenizer, Music3Syn}` |
 | `rocm` | `backend::hip` |
+| `tpu` | `backend::tpu` (`TpuDevice`, `TpuBuffer`, `TpuEvent`, `TpuExecutable`, and `backend::tpu::minimax_h3::{TpuConditioner, TpuImageDit, TpuImageVae, run_conditioner_with_device, image_latents_with_device, image_sample_with_device, image_decode_with_device}`) |
 
 ## Run options and the runtime directory
 
@@ -545,6 +548,8 @@ pub fn image_decode(
 - `image_sample`: the six published Euler evaluations on `rows` (`[image rows, 96]`, references first) with `text` conditioner rows (`half::bf16`); returns the image rows after the six updates, with reference rows unchanged. `minimax_h3::image_layout(spec: &ImageSpec, text_tags: &[u8], references: &[(usize, usize)], latent_height: usize, latent_width: usize) -> Result<ImageLayout>` builds the packed layout.
 - `image_decode`: normalized F32 NCHW latents at the latent `extent` `[height, width]` to F32 RGB HWC before clamp and quantization.
 
+Under `tpu`, `minimax_h3::image_latents`, `minimax_h3::image_sample` and `minimax_h3::image_decode` have the same signatures as above, open `backend::tpu::TpuDevice::open_default(device)` (`FF_TPU_LIB` or `libtpu.so` from the dynamic linker search path) and ignore `runtime_dir`. `image_latents` rejects non-empty `references` and `expander` on TPU, and `image_encode` and `ImageSession` are not compiled with `tpu`. To reuse loaded TPU stages across requests on one `TpuDevice`, construct `backend::tpu::minimax_h3::{TpuConditioner, TpuImageDit, TpuImageVae}` directly (`TpuConditioner::load` and `encode` keep layers in host memory and cache compiled executables by `(rows, causal)`).
+
 ### MiniMax-Music3
 
 ```rust
@@ -974,7 +979,7 @@ println!("{}", flyingfish::model::embedding_json(&values)?);
 
 ## Stage layer
 
-`backend::BackendDevice` is exported with `cuda` or `rocm`. Its public fields and methods:
+`backend::BackendDevice` is exported with `cuda`, `rocm` or `tpu` (on `tpu`, it is `backend::tpu::TpuDevice`). With `cuda` or `rocm`, its public fields and methods are:
 
 ```rust
 pub info: DeviceInfo,
@@ -994,6 +999,7 @@ The caller owns every object it constructs: the device, each stage runtime and e
 - Breeze-TTS-2: `backend::Breeze::load_for_generation(weights: &Path, runtime: &Path, ordinal: usize, text_rows: usize, max_new_tokens: usize) -> Result<Self>` and `backend::BreezeTokenizer::load_for_frames(path: &Path, device: &Device, capacity: usize) -> Result<Self>`.
 - MiniMax-Music3: `music3::Runtime::load(model: &Path, runtime: &Path, prompt: usize, frames: usize, device_limit: usize, ordinal: usize) -> Result<Self>` for the autoregressive stage and `backend::Music3Syn::load(dir: &Path, d: &Device, max_length: usize) -> Result<Self>` for synthesis.
 - Vision and image-to-3D: `DinoV3Encoder`, `DinoV3Workspace`, `Flux2VaeEncoder`, `Flux2VaeWorkspace`, `IdolVisionEncoderRuntime`, `IdolDenoiser`, `IdolDenoiserWorkspace`, `IdolOctreeDecoder`, `IdolOctreeWorkspace`, `IdolGaussianDecoder`, `IdolGaussianWorkspace`, `Hi3DImageConditioner`, `TrellisImageConditioner`, `TrellisSsFlow`, `PixalConditioningRuntime`, `PixalDecoder` and `Flow`.
+- TPU MiniMax-H3-Image: `backend::tpu::TpuDevice` (`open_default(device_index: usize) -> Result<Self>`, `open(library_path: &Path, device_index: usize) -> Result<Self>`) and `backend::tpu::minimax_h3::{TpuConditioner, TpuImageDit, TpuImageVae}`.
 
 `DinoV3Encoder::load`, `Flux2VaeEncoder::load`, `IdolVisionEncoderRuntime::load`, `Hi3DImageConditioner::load`, `TrellisImageConditioner::load`, `PixalConditioningRuntime::load`, and `TrellisSsFlow::load` take `&mut Blas`, which has no public constructor; those stages are usable only through the request entries above.
 
