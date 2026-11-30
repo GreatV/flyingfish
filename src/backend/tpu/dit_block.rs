@@ -308,6 +308,10 @@ pub fn compile_h3_dit_block_tiled(
         rotary_dim: 6 * spec.rope_freq_dim,
         head_chunk,
         q_tile,
+        k_tile: 0,
+        ffn_chunk: 0,
+        repeat_ffn_input: false,
+        lora_rank: 0,
         mask_last_key_tile,
         adaln_pairs,
         norm_eps: spec.norm_eps,
@@ -379,6 +383,18 @@ pub fn compute_all_adaln_tables(
     plan: &AdalnPlan,
     unaligned: &mut Vec<String>,
 ) -> Result<(Vec<Vec<bf16>>, Vec<bf16>)> {
+    compute_all_adaln_tables_h3(dev, &image_to_h3_spec(spec), ckpt, plan, unaligned)
+}
+
+/// Projects `adaln_input(timesteps)` through every block's `adaln_proj.linear` and `norm_out.linear`
+/// on TPU for a MiniMax-H3 [`H3Spec`], pipelining zero-copy mmap validation and async uploads across layers.
+pub fn compute_all_adaln_tables_h3(
+    dev: &TpuDevice,
+    spec: &H3Spec,
+    ckpt: &MappedCheckpoint,
+    plan: &AdalnPlan,
+    unaligned: &mut Vec<String>,
+) -> Result<(Vec<Vec<bf16>>, Vec<bf16>)> {
     ensure!(!plan.timesteps.is_empty(), "AdalnPlan has zero timesteps");
     ensure!(!plan.pairs.is_empty(), "AdalnPlan has zero pairs");
     let width = 6 * spec.hidden;
@@ -387,8 +403,8 @@ pub fn compute_all_adaln_tables(
         tags.iter().all(|&t| u32::from(t) < MODALITIES),
         "AdalnPlan tag out of range: {tags:?}"
     );
-    let time_embedder = load_time_embedder(ckpt, spec)?;
-    let x_bf16 = adaln_input(&image_to_h3_spec(spec), &time_embedder, &plan.timesteps);
+    let time_embedder = load_time_embedder_h3(ckpt, spec)?;
+    let x_bf16 = adaln_input(spec, &time_embedder, &plan.timesteps);
     let t = plan.timesteps.len();
     let sem = HostSemantics::ImmutableOnlyDuringCall;
     let x_buf = dev.upload_bf16(&x_bf16, &[t as i64, spec.time_dim as i64], sem)?;
@@ -458,9 +474,65 @@ pub fn compute_all_adaln_tables(
     }
     drop(block_exec);
 
-    let norm_out_table = project_norm_out_adaln(dev, spec, ckpt, &x_buf, t, unaligned)?;
+    let norm_out_table = project_norm_out_adaln_h3(dev, spec, ckpt, &x_buf, t, unaligned)?;
     drop(x_buf);
     Ok((layer_tables, norm_out_table))
+}
+
+/// Projects `adaln_input(timesteps)` through one block's `adaln_proj.linear` on TPU for an [`H3Spec`],
+/// returning compact `[plan.pairs.len(), 6, spec.hidden]` BF16 rows in `plan.pairs` order.
+pub(crate) fn compute_block_adaln_table_h3(
+    dev: &TpuDevice,
+    spec: &H3Spec,
+    ckpt: &MappedCheckpoint,
+    layer: usize,
+    plan: &AdalnPlan,
+    unaligned: &mut Vec<String>,
+) -> Result<Vec<bf16>> {
+    ensure!(!plan.timesteps.is_empty(), "AdalnPlan has zero timesteps");
+    ensure!(!plan.pairs.is_empty(), "AdalnPlan has zero pairs");
+    let width = 6 * spec.hidden;
+    let tags = distinct_tags(&plan.pairs);
+    ensure!(
+        tags.iter().all(|&t| u32::from(t) < MODALITIES),
+        "AdalnPlan tag out of range: {tags:?}"
+    );
+    let time_embedder = load_time_embedder_h3(ckpt, spec)?;
+    let x_bf16 = adaln_input(spec, &time_embedder, &plan.timesteps);
+    let t = plan.timesteps.len();
+    let sem = HostSemantics::ImmutableOnlyDuringCall;
+    let x_buf = dev.upload_bf16(&x_bf16, &[t as i64, spec.time_dim as i64], sem)?;
+    let compact_out = tags.len() * width;
+    let full_out = width * MODALITIES as usize;
+    let block_exec = dev.compile_mlir(&emit_bf16_adaln_proj(t, spec.time_dim, compact_out)?)?;
+    let (w_buf, b_buf) = stage_adaln_layer_from_mmap(
+        dev,
+        ckpt,
+        layer,
+        &tags,
+        (full_out, width, spec.time_dim),
+        unaligned,
+    )?;
+    w_buf
+        .await_ready()
+        .with_context(|| format!("await AdaLN weight layer {layer}"))?;
+    b_buf
+        .await_ready()
+        .with_context(|| format!("await AdaLN bias layer {layer}"))?;
+    let outs = block_exec.execute(&[&x_buf, &w_buf, &b_buf], &[t * compact_out * 2])?;
+    let y = outs[0].download_bf16()?;
+    drop((outs, w_buf, b_buf, x_buf, block_exec));
+
+    let mut table = Vec::with_capacity(plan.pairs.len() * width);
+    for &(t_idx, tag) in &plan.pairs {
+        let tag_pos = tags
+            .iter()
+            .position(|&candidate| candidate == tag)
+            .with_context(|| format!("tag {tag} missing from compact set {tags:?}"))?;
+        let off = (t_idx as usize * tags.len() + tag_pos) * width;
+        table.extend_from_slice(&y[off..off + width]);
+    }
+    Ok(table)
 }
 
 fn prefetch_adaln_layer_mmap(
@@ -523,9 +595,9 @@ fn stage_adaln_layer_from_mmap(
     Ok((w_buf, b_buf))
 }
 
-fn project_norm_out_adaln(
+pub(crate) fn project_norm_out_adaln_h3(
     dev: &TpuDevice,
-    spec: &ImageSpec,
+    spec: &H3Spec,
     ckpt: &MappedCheckpoint,
     x_buf: &TpuBuffer,
     t: usize,
@@ -698,7 +770,7 @@ pub struct StackStepStats {
     pub streamed_blocks_ms: f64,
 }
 
-trait StepRunner {
+pub(crate) trait StepRunner {
     type Slot;
     type Event;
 
@@ -711,7 +783,7 @@ trait StepRunner {
     fn release_staged(&mut self, block: usize, slot: Self::Slot);
 }
 
-fn run_step_schedule<R: StepRunner>(
+pub(crate) fn run_step_schedule<R: StepRunner>(
     schedule: &[PrefetchStep],
     prefetch_depth: usize,
     runner: &mut R,
@@ -1089,7 +1161,7 @@ pub(crate) fn log_unaligned_scratch_once(unaligned: &[String]) {
     }
 }
 
-pub(crate) fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String, Vec<usize>); 10] {
+pub(crate) fn h3_block_tensor_specs(spec: &H3Spec, prefix: &str) -> [(String, Vec<usize>); 10] {
     let d = spec.hidden;
     let w = spec.heads * spec.head_dim;
     let hd = spec.head_dim;
@@ -1106,6 +1178,131 @@ pub(crate) fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String
         (format!("{prefix}.ff.net.0.proj.weight"), vec![2 * f, d]),
         (format!("{prefix}.ff.net.2.weight"), vec![d, f]),
     ]
+}
+
+pub(crate) fn h3_lora_tensor_specs(
+    spec: &H3Spec,
+    prefix: &str,
+    rank: usize,
+) -> [(String, Vec<usize>); 12] {
+    let d = spec.hidden;
+    let w = spec.heads * spec.head_dim;
+    let f = spec.ffn;
+    [
+        (
+            format!("{prefix}.attn.to_q.lora_A.default.weight"),
+            vec![rank, d],
+        ),
+        (
+            format!("{prefix}.attn.to_q.lora_B.default.weight"),
+            vec![w, rank],
+        ),
+        (
+            format!("{prefix}.attn.to_k.lora_A.default.weight"),
+            vec![rank, d],
+        ),
+        (
+            format!("{prefix}.attn.to_k.lora_B.default.weight"),
+            vec![w, rank],
+        ),
+        (
+            format!("{prefix}.attn.to_v.lora_A.default.weight"),
+            vec![rank, d],
+        ),
+        (
+            format!("{prefix}.attn.to_v.lora_B.default.weight"),
+            vec![w, rank],
+        ),
+        (
+            format!("{prefix}.attn.to_out.0.lora_A.default.weight"),
+            vec![rank, w],
+        ),
+        (
+            format!("{prefix}.attn.to_out.0.lora_B.default.weight"),
+            vec![d, rank],
+        ),
+        (
+            format!("{prefix}.ff.net.0.proj.lora_A.default.weight"),
+            vec![rank, d],
+        ),
+        (
+            format!("{prefix}.ff.net.0.proj.lora_B.default.weight"),
+            vec![2 * f, rank],
+        ),
+        (
+            format!("{prefix}.ff.net.2.lora_A.default.weight"),
+            vec![rank, f],
+        ),
+        (
+            format!("{prefix}.ff.net.2.lora_B.default.weight"),
+            vec![d, rank],
+        ),
+    ]
+}
+
+/// Derives active BF16 bytes of one MiniMax-H3 transformer block (plus optional online LoRA) from `spec`.
+pub fn active_h3_block_bytes_from_spec(spec: &H3Spec, lora_rank: usize) -> u64 {
+    let base: u64 = h3_block_tensor_specs(spec, "b")
+        .iter()
+        .map(|(_, shape)| shape.iter().product::<usize>() as u64 * 2)
+        .sum();
+    let lora: u64 = if lora_rank > 0 {
+        h3_lora_tensor_specs(spec, "b", lora_rank)
+            .iter()
+            .map(|(_, shape)| shape.iter().product::<usize>() as u64 * 2)
+            .sum()
+    } else {
+        0
+    };
+    base + lora
+}
+
+/// Derives active BF16 bytes of `prefix` directly from safetensors headers and verifies consistency with `spec`.
+pub fn active_h3_block_bytes_from_ckpt(
+    base_ckpt: &MappedCheckpoint,
+    lora_ckpt: Option<&MappedCheckpoint>,
+    spec: &H3Spec,
+    lora_rank: usize,
+    prefix: &str,
+) -> Result<u64> {
+    let mut total = 0u64;
+    for (name, shape) in h3_block_tensor_specs(spec, prefix) {
+        let view = base_ckpt.tensor(&name)?;
+        ensure!(
+            view.dtype() == Dtype::BF16 && view.shape() == shape.as_slice(),
+            "tensor {name} header {:?}/{:?} != BF16/{shape:?}",
+            view.dtype(),
+            view.shape()
+        );
+        total = total
+            .checked_add(view.data().len() as u64)
+            .context("block byte sum overflow")?;
+    }
+    if lora_rank > 0 {
+        let lckpt = lora_ckpt.context("lora_rank > 0 requires LoRA checkpoint")?;
+        for (name, shape) in h3_lora_tensor_specs(spec, prefix, lora_rank) {
+            let view = lckpt.tensor(&name)?;
+            ensure!(
+                view.dtype() == Dtype::BF16 && view.shape() == shape.as_slice(),
+                "tensor {name} header {:?}/{:?} != BF16/{shape:?}",
+                view.dtype(),
+                view.shape()
+            );
+            total = total
+                .checked_add(view.data().len() as u64)
+                .context("LoRA block byte sum overflow")?;
+        }
+    }
+    let expected = active_h3_block_bytes_from_spec(spec, lora_rank);
+    ensure!(
+        total == expected,
+        "header-derived block bytes {total} != spec-derived {expected} for {prefix}"
+    );
+    Ok(total)
+}
+
+pub(crate) fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String, Vec<usize>); 10] {
+    h3_block_tensor_specs(&image_to_h3_spec(spec), prefix)
 }
 
 pub(crate) fn prefetch_dit_block_mmap(ckpt: &MappedCheckpoint, spec: &ImageSpec, prefix: &str) {
@@ -1209,10 +1406,10 @@ fn upload_block_weights(
     ])
 }
 
-/// Loads `time_embedder.linear_{1,2}.{weight,bias}` (F32) from a multi-shard checkpoint.
-pub(crate) fn load_time_embedder(
+/// Loads `time_embedder.linear_{1,2}.{weight,bias}` (F32) for an [`H3Spec`] from a multi-shard checkpoint.
+pub(crate) fn load_time_embedder_h3(
     ckpt: &MappedCheckpoint,
-    spec: &ImageSpec,
+    spec: &H3Spec,
 ) -> Result<AdalnTimeEmbedder> {
     Ok(AdalnTimeEmbedder {
         linear_1_weight: read_f32_ckpt(
