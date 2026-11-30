@@ -1317,15 +1317,15 @@ impl<'a> DecoderWeightLoad<'a> {
 pub(super) struct VaeHoist {
     arena: Vec<u8>,
     windows: std::collections::BTreeMap<String, (usize, usize)>,
-    thread: Option<super::FillThread>,
+    fill: Option<super::PendingFill>,
 }
 
 impl VaeHoist {
     /// Joins the fill; a failed read propagates the reader's error text.
     fn join(&mut self) -> Result<()> {
-        if let Some(thread) = self.thread.as_mut() {
-            thread.join()?;
-            self.thread = None;
+        if let Some(fill) = self.fill.as_mut() {
+            fill.join_fill()?;
+            self.fill = None;
         }
         Ok(())
     }
@@ -1508,11 +1508,12 @@ pub(super) fn hoist_video_vae(
         );
         filled.push(request);
     }
-    let thread = super::FillThread::spawn(&dir, filled)?;
+    let (_, _, bounce) = super::fill_bounce_bound(&filled)?;
+    let fill = super::PendingFill::spawn(&dir, filled, super::FillBounce::reserve(bounce))?;
     Ok(Some(VaeHoist {
         arena,
         windows,
-        thread: Some(thread),
+        fill: Some(fill),
     }))
 }
 

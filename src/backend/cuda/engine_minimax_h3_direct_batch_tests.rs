@@ -225,12 +225,7 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
         "serial fill error lacks the reader's text: {error:#}"
     );
     // A failed pending fill stays failed: every later entry replays the reader's text.
-    let mut pending = PendingFill {
-        thread: Some(FillThread::spawn(&dir, vec![request.clone()])?),
-        bounce: 0,
-        checks: Vec::new(),
-        failure: None,
-    };
+    let mut pending = PendingFill::spawn(&dir, vec![request.clone()], FillBounce::reserve(0))?;
     let first = format!(
         "{:#}",
         pending.join_fill().expect_err("first entry succeeded")
@@ -263,15 +258,11 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
     };
     let file: Vec<u8> = (0..16 * align).map(|i| (i % 251) as u8).collect();
     std::fs::write(dir.join("shard.bin"), &file)?;
-    let mut spent = PendingFill {
-        thread: Some(FillThread::spawn(
-            &dir,
-            vec![owned(good, &mut arena_ok, 0)],
-        )?),
-        bounce: 0,
-        checks: Vec::new(),
-        failure: None,
-    };
+    let mut spent = PendingFill::spawn(
+        &dir,
+        vec![owned(good, &mut arena_ok, 0)],
+        FillBounce::reserve(0),
+    )?;
     spent.join_fill()?;
     ensure!(spent.thread.is_none(), "successful join kept the thread");
     spent.join_fill()?;
@@ -330,15 +321,11 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
         fill: Option<PendingFill>,
     }
     let spawn_pending = |arena: &mut AlignedBytes| -> Result<PendingFill> {
-        Ok(PendingFill {
-            thread: Some(FillThread::spawn(
-                &dir,
-                vec![owned(entry.clone(), arena, 0)],
-            )?),
-            bounce: 0,
-            checks: Vec::new(),
-            failure: None,
-        })
+        PendingFill::spawn(
+            &dir,
+            vec![owned(entry.clone(), arena, 0)],
+            FillBounce::reserve(0),
+        )
     };
 
     let mut arena = AlignedBytes::new(2 * align, align)?;
@@ -545,33 +532,35 @@ fn fill_schedule_keeps_serial_when_the_derived_host_budget_does_not_fit() -> Res
     };
     let mut arena = AlignedBytes::new(4 * align, align)?;
     let request = owned(entry, &mut arena, 0);
-    let (schedule, bounce) = schedule_fill("gate", &dir, Vec::new(), 0)?;
+    let counter = || LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
+    let before = counter();
+    let schedule = schedule_fill("gate", &dir, Vec::new(), 0)?;
     ensure!(
-        matches!(schedule, FillSchedule::Serial(_)) && bounce == 0,
+        matches!(schedule, FillSchedule::Serial(_)),
         "empty batch scheduled in the background"
     );
-    let (schedule, _) = schedule_fill("gate", &dir, vec![request.clone()], usize::MAX / 2)?;
+    let schedule = schedule_fill("gate", &dir, vec![request.clone()], usize::MAX / 2)?;
     ensure!(
         matches!(schedule, FillSchedule::Serial(_)),
         "unusable host budget scheduled in the background"
     );
-    let before = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
-    let (schedule, bounce) = schedule_fill("gate", &dir, vec![request], 0)?;
-    match schedule {
-        FillSchedule::Background(mut thread) => {
-            ensure!(bounce > 0, "background fill reserved no bounce bound");
+    ensure!(
+        counter() == before,
+        "a serial fill kept a bounce reservation"
+    );
+    match schedule_fill("gate", &dir, vec![request], 0)? {
+        FillSchedule::Background(fill) => {
             ensure!(
-                LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst) == before + bounce,
-                "background fill did not reserve its bounce bound"
+                counter() > before,
+                "background fill reserved no bounce bound"
             );
-            thread.join()?;
-            LIVE_FILL_BOUNCE_BYTES.fetch_sub(bounce, std::sync::atomic::Ordering::SeqCst);
+            drop(fill);
         }
         FillSchedule::Serial(_) => bail!("zero reserve stayed serial on a healthy host"),
     }
     ensure!(
-        LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst) == before,
-        "fill bounce reservation leaked"
+        counter() == before,
+        "fill bounce reservation outlived its fill"
     );
     std::fs::remove_dir_all(&dir).ok();
     Ok(())
