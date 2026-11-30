@@ -389,6 +389,14 @@ pub(crate) struct DenseStage<'a> {
     pub compute_floor: f64,
 }
 
+/// Reader counts a disk supply takes, ascending: the calibration measures every count and a
+/// placement prices every count of the first stage.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) const READER_COUNTS: [usize; 4] = [1, 2, 4, 8];
+/// Of the reader counts priced within this fraction of the least price, the fewest readers win.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+const READER_MARGIN: f64 = 0.05;
+
 /// Host bytes a disk supply holds while `disk_layers` of a plan stay on disk: one slot of
 /// `slot_bytes` and one `scratch` buffer per worker, `workers` at most and never more than
 /// the disk layers, which is the slot count the supply spawns.
@@ -524,11 +532,12 @@ impl DenseStage<'_> {
         plan.disk_bytes -= bytes;
     }
 
+    /// `workers` is the reader count of the stage's own supply: its reserve is charged for it.
     fn host_options(
         self,
         plan: &DensePlacement,
         rates: (f64, f64),
-        ring_workers: usize,
+        workers: usize,
     ) -> Result<HostOptions> {
         ensure!(
             self.fill_largest.is_empty() || self.fill_largest.len() == self.source.len(),
@@ -537,12 +546,7 @@ impl DenseStage<'_> {
         let disk_layers = plan.slots.iter().flatten().count();
         let ring_slot = plan.slot_bytes.max(self.device_staging);
         let reserve = |pinned: usize| {
-            supply_reserve((
-                ring_slot,
-                self.load_scratch,
-                disk_layers - pinned,
-                ring_workers,
-            ))
+            supply_reserve((ring_slot, self.load_scratch, disk_layers - pinned, workers))
         };
         let full = reserve(0)?;
         let mut plan = plan.clone();
@@ -677,6 +681,35 @@ pub(crate) struct PricedDense {
     pub decoder_resident_seconds: Option<f64>,
     pub decoder_streamed_seconds: Option<f64>,
     pub keeps_preload_ring: bool,
+    /// Readers each stage's supply spawns.
+    pub stage_workers: [usize; 3],
+    /// The transfer rates the placement was priced at.
+    pub rates: StageRates,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl PricedDense {
+    /// The placement's price: the three stages' weight seconds a request with the decoder's
+    /// dispatch, at the better decoder tier.
+    pub(crate) fn seconds(&self) -> f64 {
+        self.decoder_resident_seconds
+            .into_iter()
+            .chain(self.decoder_streamed_seconds)
+            .min_by(f64::total_cmp)
+            .expect("a recorded placement priced a decoder tier")
+    }
+}
+
+/// The price at one reader count of the first stage: its read rate, and the placement's price
+/// at that count and whether that placement keeps the decoder's preload ring, `None` where no
+/// placement fits.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct ReaderPrice {
+    pub workers: usize,
+    pub rate: f64,
+    pub seconds: Option<f64>,
+    pub ring: Option<bool>,
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -730,46 +763,53 @@ impl BestDense {
     fn finish(
         self,
         stages: [DenseStage<'_>; 3],
-        rates: [(f64, f64); 3],
-        keeps_preload_ring: bool,
+        rates: StageRates,
+        (keeps_preload_ring, stage_workers): (bool, [usize; 3]),
     ) -> Option<PricedDense> {
+        let rate = |stage: usize| (rates.pcie, rates.disk[stage]);
         self.best.map(|(_, plans, device_bytes)| PricedDense {
             fill_seconds: std::array::from_fn(|stage| {
-                stages[stage].price(&plans[stage], rates[stage], 0.0)
+                stages[stage].price(&plans[stage], rate(stage), 0.0)
             }),
             exposed_seconds: std::array::from_fn(|stage| {
-                stages[stage].price(&plans[stage], rates[stage], stages[stage].compute_floor)
+                stages[stage].price(&plans[stage], rate(stage), stages[stage].compute_floor)
             }),
             plans,
             device_bytes,
             decoder_resident_seconds: self.decoder_resident_seconds,
             decoder_streamed_seconds: self.decoder_streamed_seconds,
             keeps_preload_ring,
+            stage_workers,
+            rates,
         })
     }
 }
 
-/// Transfer rates of the priced stages: the pinned upload rate and each stage's own aggregate
-/// read rate over the files it reads.
+/// Transfer rates of the priced stages: the pinned upload rate, each stage's own aggregate read
+/// rate over the files it reads, and the first stage's at every count of [`READER_COUNTS`].
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 #[derive(Clone, Copy)]
 pub(crate) struct StageRates {
     pub pcie: f64,
     pub disk: [f64; 3],
+    pub readers: [f64; 4],
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl From<(f64, f64)> for StageRates {
-    /// One read rate for every stage.
+    /// One read rate for every stage, at every reader count.
     fn from((pcie, disk): (f64, f64)) -> Self {
         Self {
             pcie,
             disk: [disk; 3],
+            readers: [disk; 4],
         }
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+/// The priced placement with every stage's supply at `ring_workers` readers, a placement that
+/// fits or an error.
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn price_dense_stages(
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
@@ -781,7 +821,7 @@ pub(crate) fn price_dense_stages(
         (device_limit, host_limit, device_page),
         rates.into(),
         0.0,
-        ring_workers,
+        [ring_workers; 3],
     )?
     .with_context(|| {
         format!(
@@ -790,13 +830,15 @@ pub(crate) fn price_dense_stages(
     })
 }
 
+/// The priced placement whose supplies spawn `stage_workers` readers, one count a stage:
+/// `None` where no placement fits.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn try_price_dense_stages(
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
     rates: impl Into<StageRates>,
     decoder_stream_layer_seconds: f64,
-    ring_workers: usize,
+    stage_workers: [usize; 3],
 ) -> Result<Option<PricedDense>> {
     let rates = rates.into();
     let rate = |stage: usize| (rates.pcie, rates.disk[stage]);
@@ -806,7 +848,10 @@ pub(crate) fn try_price_dense_stages(
             .all(|n| n.is_finite() && n > 0.0),
         "invalid resident placement transfer rates"
     );
-    ensure!(ring_workers > 0, "dense ring worker count is zero");
+    ensure!(
+        stage_workers.into_iter().all(|workers| workers > 0),
+        "dense supply worker counts {stage_workers:?}"
+    );
     ensure!(device_page > 0, "invalid resident device page size");
     let choices = [
         stages[0].choices(device_limit, device_page)?,
@@ -823,15 +868,15 @@ pub(crate) fn try_price_dense_stages(
     let options = [
         choices[0]
             .iter()
-            .map(|(_, plan)| stages[0].host_options(plan, rate(0), ring_workers))
+            .map(|(_, plan)| stages[0].host_options(plan, rate(0), stage_workers[0]))
             .collect::<Result<Vec<_>>>()?,
         choices[1]
             .iter()
-            .map(|(_, plan)| stages[1].host_options(plan, rate(1), ring_workers))
+            .map(|(_, plan)| stages[1].host_options(plan, rate(1), stage_workers[1]))
             .collect::<Result<Vec<_>>>()?,
         choices[2]
             .iter()
-            .map(|(_, plan)| stages[2].host_options(plan, rate(2), ring_workers))
+            .map(|(_, plan)| stages[2].host_options(plan, rate(2), stage_workers[2]))
             .collect::<Result<Vec<_>>>()?,
     ];
     let mut with_ring = BestDense::default();
@@ -901,12 +946,82 @@ pub(crate) fn try_price_dense_stages(
             }
         }
     }
-    let rates = std::array::from_fn(rate);
-    if with_ring.best.is_some() {
-        Ok(with_ring.finish(stages, rates, true))
+    Ok(if with_ring.best.is_some() {
+        with_ring.finish(stages, rates, (true, stage_workers))
     } else {
-        Ok(fallback.finish(stages, rates, false))
+        fallback.finish(stages, rates, (false, stage_workers))
+    })
+}
+
+/// The least priced placement over the first stage's reader counts, the other stages at
+/// `ring_workers` readers: `rates.readers` holds the first stage's read rate at every count of
+/// [`READER_COUNTS`]. Of two counts whose placements differ in keeping the decoder's preload
+/// ring the one that keeps it comes first; then the least price wins, and a count priced within
+/// [`READER_MARGIN`] of the least takes fewer readers. Returns with the placement the price at
+/// every count, `None` where none fits.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn try_price_reader_counts(
+    stages: [DenseStage<'_>; 3],
+    (device_limit, host_limit, device_page): (usize, usize, usize),
+    rates: StageRates,
+    decoder_stream_layer_seconds: f64,
+    ring_workers: usize,
+) -> Result<Option<(PricedDense, [ReaderPrice; 4])>> {
+    ensure!(
+        rates
+            .readers
+            .iter()
+            .all(|rate| rate.is_finite() && *rate > 0.0),
+        "invalid first stage reader rates {:?}",
+        rates.readers
+    );
+    let mut solved: [Option<PricedDense>; 4] = [const { None }; 4];
+    for (index, solved) in solved.iter_mut().enumerate() {
+        let count = READER_COUNTS[index];
+        *solved = try_price_dense_stages(
+            stages,
+            (device_limit, host_limit, device_page),
+            StageRates {
+                pcie: rates.pcie,
+                disk: [rates.readers[index], rates.disk[1], rates.disk[2]],
+                readers: rates.readers,
+            },
+            decoder_stream_layer_seconds,
+            [count, ring_workers, ring_workers],
+        )?;
     }
+    let ring = solved
+        .iter()
+        .flatten()
+        .any(|priced| priced.keeps_preload_ring);
+    let keeps = |priced: &&PricedDense| priced.keeps_preload_ring == ring;
+    let Some(least) = solved
+        .iter()
+        .flatten()
+        .filter(keeps)
+        .map(PricedDense::seconds)
+        .min_by(f64::total_cmp)
+    else {
+        return Ok(None);
+    };
+    let within = least * (1.0 + READER_MARGIN);
+    let prices = std::array::from_fn(|index| ReaderPrice {
+        workers: READER_COUNTS[index],
+        rate: rates.readers[index],
+        seconds: solved[index].as_ref().map(PricedDense::seconds),
+        ring: solved[index]
+            .as_ref()
+            .map(|priced| priced.keeps_preload_ring),
+    });
+    let (priced, _) = solved
+        .into_iter()
+        .zip(prices)
+        .filter_map(|(solved, price)| solved.map(|priced| (priced, price)))
+        .find(|(_, price)| {
+            price.ring == Some(ring) && price.seconds.is_some_and(|seconds| seconds <= within)
+        })
+        .expect("the least priced placement keeps the ring flag and lies within its own margin");
+    Ok(Some((priced, prices)))
 }
 
 #[cfg(test)]
@@ -1095,6 +1210,7 @@ mod tests {
         let own = fills(StageRates {
             pcie: 1e12,
             disk: [1000.0, 500.0, 2000.0],
+            readers: [1000.0; 4],
         })?;
         let want = [3.0, 6.0, 1.5];
         assert!(
@@ -1108,12 +1224,177 @@ mod tests {
                 StageRates {
                     pcie: 1.0,
                     disk: [1.0, 0.0, 1.0],
+                    readers: [1.0; 4],
                 },
                 1,
             )
             .is_err(),
             "a stage without a positive read rate was priced"
         );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn every_stage_holds_the_reserve_of_its_own_reader_count() -> anyhow::Result<()> {
+        use super::{DenseStage, try_price_dense_stages};
+        // Three streamed stages of three 1000 B layers beside a 100 B load scratch: a reader
+        // holds 1100 B, at most three a stage. The device holds their slots alone, so no layer
+        // is pinned; 7700 host bytes hold one reader of one stage and three of the other two.
+        let stage = DenseStage {
+            device: &[1000; 3],
+            source: &[1000; 3],
+            visits: 1,
+            load_scratch: 100,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0,
+        };
+        let stages = [stage; 3];
+        let price = |stage_workers: [usize; 3]| {
+            try_price_dense_stages(stages, (6006, 7700, 1), (1e12, 1.0), 0.0, stage_workers)
+        };
+        for counts in [[1, 4, 4], [4, 1, 4], [4, 4, 1]] {
+            let priced = price(counts)?.expect("one reader in one stage holds 7700 B");
+            assert_eq!(priced.stage_workers, counts);
+            assert!(
+                priced
+                    .plans
+                    .iter()
+                    .all(|plan| plan.host_bytes == 0 && plan.disk_bytes == 3000),
+                "{counts:?}: {:?}",
+                priced.plans
+            );
+        }
+        for counts in [[4; 3], [2, 4, 4], [4, 2, 4], [4, 4, 2]] {
+            assert!(
+                price(counts)?.is_none(),
+                "{counts:?}: two readers in one stage hold more than 7700 B"
+            );
+        }
+        assert!(
+            price([0, 4, 4]).is_err(),
+            "a stage without readers was priced"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn the_least_priced_reader_count_wins_and_one_within_the_margin_takes_fewer_readers()
+    -> anyhow::Result<()> {
+        use super::{DenseStage, READER_COUNTS, StageRates, try_price_reader_counts};
+        // A streamed stage of three 1000 B layers before two resident one-byte stages: its
+        // layers are read one after another, 3 s at 1000 B a second, and a reader holds 1000 B.
+        let first = DenseStage {
+            device: &[1000; 3],
+            source: &[1000; 3],
+            visits: 1,
+            load_scratch: 0,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0,
+        };
+        let resident = DenseStage {
+            device: &[1],
+            source: &[1],
+            ..first
+        };
+        let stages = [first, resident, resident];
+        let price = |host: usize, readers: [f64; 4]| {
+            try_price_reader_counts(
+                stages,
+                (2004, host, 1),
+                StageRates {
+                    pcie: 1e12,
+                    disk: [0.0, 1e9, 1e9],
+                    readers,
+                },
+                0.0,
+                4,
+            )
+        };
+        let seconds = |prices: &[super::ReaderPrice; 4]| {
+            prices
+                .iter()
+                .map(|price| price.seconds.map(|seconds| (seconds * 1e6).round() / 1e6))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(READER_COUNTS, [1, 2, 4, 8]);
+        // Equal rates: every count prices the same and the fewest readers win.
+        let (priced, prices) = price(3000, [1000.0; 4])?.expect("three readers fit 3000 B");
+        assert_eq!(priced.stage_workers, [1, 4, 4]);
+        assert_eq!(prices.map(|price| price.workers), [1, 2, 4, 8]);
+        assert_eq!(seconds(&prices), [Some(3.0); 4]);
+        // One reader at half the rate prices twice the least, outside the margin.
+        let (priced, prices) =
+            price(3000, [500.0, 1000.0, 1000.0, 1000.0])?.expect("three readers fit 3000 B");
+        assert_eq!(priced.stage_workers, [2, 4, 4]);
+        assert_eq!(
+            seconds(&prices),
+            [Some(6.0), Some(3.0), Some(3.0), Some(3.0)]
+        );
+        // One reader 4 percent above the least lies inside the 5 percent margin.
+        let (priced, prices) =
+            price(3000, [960.0, 1000.0, 1000.0, 1000.0])?.expect("three readers fit 3000 B");
+        assert_eq!(priced.stage_workers, [1, 4, 4]);
+        assert_eq!(
+            seconds(&prices),
+            [Some(3.125), Some(3.0), Some(3.0), Some(3.0)]
+        );
+        // One reader 6.4 percent above the least lies outside it.
+        let (priced, prices) =
+            price(3000, [940.0, 1000.0, 1000.0, 1000.0])?.expect("three readers fit 3000 B");
+        assert_eq!(priced.stage_workers, [2, 4, 4]);
+        assert_eq!(
+            seconds(&prices),
+            [Some(3.191489), Some(3.0), Some(3.0), Some(3.0)]
+        );
+        // Host bytes for one reader alone: one count fits. None at all: no placement.
+        let (priced, prices) = price(1000, [1000.0; 4])?.expect("one reader fits 1000 B");
+        assert_eq!(priced.stage_workers, [1, 4, 4]);
+        assert_eq!(seconds(&prices), [Some(3.0), None, None, None]);
+        assert!(price(999, [1000.0; 4])?.is_none());
+        // The decoder's preload ring, 1500 B beside a resident 1000 B decoder layer, with the
+        // first stage of four layers and 3000 host bytes. At one reader the stage holds 1000 B
+        // and the ring fits beside its four layers read at 500 B a second (8 s). At two readers
+        // the ring has no room beside the 2000 B reserve: the plan pins one layer, 3000 B, and
+        // takes 3 s. At four and at eight readers nothing fits. The count that keeps the ring
+        // comes before the cheaper one.
+        let first = DenseStage {
+            device: &[1000; 4],
+            source: &[1000; 4],
+            ..first
+        };
+        let stages = [
+            first,
+            resident,
+            DenseStage {
+                device: &[1000],
+                source: &[1000],
+                resident_preload_bytes: 1500,
+                ..first
+            },
+        ];
+        let (priced, prices) = try_price_reader_counts(
+            stages,
+            (3005, 3000, 1),
+            StageRates {
+                pcie: 1e12,
+                disk: [0.0, 1e9, 1e9],
+                readers: [500.0, 1000.0, 1000.0, 1000.0],
+            },
+            0.0,
+            4,
+        )?
+        .expect("one reader keeps the ring");
+        assert_eq!(priced.stage_workers, [1, 4, 4]);
+        assert!(priced.keeps_preload_ring);
+        assert_eq!(seconds(&prices), [Some(8.0), Some(3.0), None, None]);
         Ok(())
     }
 
