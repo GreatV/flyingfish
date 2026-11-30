@@ -580,7 +580,7 @@ impl PreNormBlock {
             "block device budget is zero"
         );
         let available = device_budget_bytes.map_or(free as u64, |cap| cap.min(free as u64));
-        let host = super::calibrate::host_memory(std::path::Path::new("/"))?;
+        let host = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
         let copies = super::calibrate::copy_engines(device)?;
         #[cfg(feature = "cuda")]
         let device_reserve = total / 16;

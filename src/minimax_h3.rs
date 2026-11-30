@@ -1654,6 +1654,26 @@ fn plan_from_rows(
     }
 }
 
+/// Sorted distinct modality tags the plan's pairs address; one AdaLN weight block is read per tag.
+pub fn adaln_tags(pairs: &[(u32, u8)]) -> Vec<u8> {
+    let mut tags: Vec<u8> = pairs.iter().map(|&(_, tag)| tag).collect();
+    tags.sort_unstable();
+    tags.dedup();
+    tags
+}
+
+/// Compact block index of `tag` among the plan's `tags`, erroring by name.
+pub fn adaln_block(tags: &[u8], tag: u8) -> Result<usize> {
+    tags.iter()
+        .position(|&candidate| candidate == tag)
+        .with_context(|| format!("adaln tag {tag} outside the plan's tag set"))
+}
+
+/// Flat element offset of pair `(t, tag)`'s `width` block in the compact table `[timesteps, tags.len() * width]`.
+pub fn adaln_pair_offset(tags: &[u8], width: usize, t: u32, tag: u8) -> Result<usize> {
+    Ok((t as usize * tags.len() + adaln_block(tags, tag)?) * width)
+}
+
 type EndpointRows = (Vec<f32>, Vec<f32>, Vec<Vec<u32>>);
 
 fn endpoint_rows(plan: &[RowTimesteps]) -> Result<EndpointRows> {
@@ -2570,6 +2590,34 @@ impl ImageSpec {
         self.in_channels * self.patch.iter().product::<usize>()
     }
 
+    /// Block geometry of an image transformer as [`H3Spec`], with `audio_in_channels == 0`.
+    pub fn to_h3_spec(&self) -> H3Spec {
+        H3Spec {
+            hidden: self.hidden,
+            heads: self.heads,
+            head_dim: self.head_dim,
+            layers: self.layers,
+            refiner_layers: self.refiner_layers,
+            ffn: self.ffn,
+            in_channels: self.in_channels,
+            audio_in_channels: 0,
+            patch: self.patch,
+            text_dim: self.text_dim,
+            freq_dim: self.freq_dim,
+            time_hidden: self.time_hidden,
+            time_dim: self.time_dim,
+            rope_freq_dim: self.rope_freq_dim,
+            rope_theta: self.rope_theta,
+            norm_eps: self.norm_eps,
+            qk_norm_eps: self.qk_norm_eps,
+            final_norm_eps: self.final_norm_eps,
+            hyperflow_gate: None,
+            dropped_blocks: None,
+            lowrank_ranks: None,
+            int8_convrot: None,
+        }
+    }
+
     /// `(name, out, in)` of every refiner block, then every transformer block.
     pub fn block_linears(&self) -> Vec<(String, usize, usize)> {
         let width = self.heads * self.head_dim;
@@ -2851,6 +2899,169 @@ pub fn image_reference_latent_extent(
         height / unit_h * spec.patch[1],
         width / unit_w * spec.patch[2],
     ))
+}
+
+/// Resizes an RGB image to `(width, height)` with Lanczos-3 (`ResizeRounding::F64`), cloning if already sized.
+pub fn fitted_rgb(
+    image: &crate::serve::image::RgbImage,
+    width: usize,
+    height: usize,
+) -> Result<crate::serve::image::RgbImage> {
+    let pixels = if width == image.width && height == image.height {
+        image.pixels.clone()
+    } else {
+        crate::serve::image::resize_lanczos(
+            &image.pixels,
+            [image.height, image.width, 3],
+            [height, width],
+            crate::serve::image::ResizeRounding::F64,
+        )?
+    };
+    Ok(crate::serve::image::RgbImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Prepared VAE encoder input and posterior/cropped latent extents for one image reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageReferenceVaeInput {
+    pub rgb_f32: Vec<f32>,
+    pub extent: [usize; 2],
+    pub posterior: usize,
+    pub latent_extent: [usize; 2],
+    pub cropped: usize,
+}
+
+/// Resizes one reference image to its VAE reference size, converts to F32 HWC in `[0, 255]`,
+/// and computes its uncropped posterior-epsilon and cropped latent element counts.
+pub fn image_reference_vae_input(
+    spec: &ImageSpec,
+    image: &crate::serve::image::RgbImage,
+) -> Result<ImageReferenceVaeInput> {
+    let (width, height) = image_vae_reference_size(spec, image.width, image.height)?;
+    let fitted = fitted_rgb(image, width, height)?;
+    let rgb_f32: Vec<f32> = fitted
+        .pixels
+        .iter()
+        .map(|&pixel| f32::from(pixel))
+        .collect();
+    let posterior = (height / VAE_SPATIAL_RATIO)
+        .checked_mul(width / VAE_SPATIAL_RATIO)
+        .and_then(|plane| plane.checked_mul(spec.in_channels))
+        .context("reference posterior extent overflows")?;
+    let (lat_h, lat_w) = image_reference_latent_extent(spec, height, width)?;
+    let cropped = spec
+        .in_channels
+        .checked_mul(lat_h)
+        .and_then(|n| n.checked_mul(lat_w))
+        .context("reference latent extent overflows")?;
+    Ok(ImageReferenceVaeInput {
+        rgb_f32,
+        extent: [height, width],
+        posterior,
+        latent_extent: [lat_h, lat_w],
+        cropped,
+    })
+}
+
+/// Tokenized text/edit prompt, row modality tags, validated mRoPE positions, and packed vision inputs.
+#[derive(Clone, Debug)]
+pub struct ImagePresentation {
+    pub token_ids: Vec<u32>,
+    pub text_tags: Vec<u8>,
+    pub modality_ids: Vec<u8>,
+    pub pos_plan: crate::vision_input::PositionPlan,
+    pub grids: Vec<crate::vision_input::ImageGrid>,
+    pub pixel_values: Vec<f32>,
+}
+
+/// Builds the Qwen3-VL conditioner presentation for an H3-Image text-to-image or reference-edit request.
+pub fn image_presentation(
+    model: &Path,
+    spec: &ImageSpec,
+    prompt: &str,
+    references: &[ImageReference],
+) -> Result<ImagePresentation> {
+    let encoder = model.join("text_encoder");
+    let text_spec = crate::model_spec::ModelSpec::read(&encoder)?;
+    let vision = text_spec
+        .vision
+        .as_ref()
+        .context("text encoder without vision")?;
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+    let prompt_ids = tokenizer.encode_chat(prompt)?;
+    let modality_of = |ids: &[u32]| -> Vec<u8> {
+        ids.iter()
+            .map(|&id| u8::from(id == vision.image_token))
+            .collect()
+    };
+    if references.is_empty() {
+        let (token_ids, text_tags) = image_text_rows(&prompt_ids)?;
+        let modality_ids = modality_of(&token_ids);
+        let pos_plan = crate::vision_input::PositionPlan::text(token_ids.len(), token_ids.len())?;
+        return Ok(ImagePresentation {
+            token_ids,
+            text_tags,
+            modality_ids,
+            pos_plan,
+            grids: Vec::new(),
+            pixel_values: Vec::new(),
+        });
+    }
+    let processor = crate::serve::image::Processor::load(&encoder, Some(&tokenizer))?
+        .context("text encoder has no image processor")?;
+    let start = tokenizer.token_id("<|vision_start|>")?;
+    let pad = tokenizer.token_id("<|image_pad|>")?;
+    let end = tokenizer.token_id("<|vision_end|>")?;
+    ensure!(
+        start == vision.start_token && pad == vision.image_token && end == vision.end_token,
+        "vision special tokens"
+    );
+    let mut labels = Vec::with_capacity(references.len());
+    let mut blocks = Vec::with_capacity(references.len());
+    let mut grids = Vec::with_capacity(references.len());
+    let mut pixel_values = Vec::new();
+    for (index, reference) in references.iter().enumerate() {
+        labels.push(tokenizer.encode_chat(&image_picture_label(index))?);
+        let (width, height) =
+            image_vision_reference_size(spec, reference.image.width, reference.image.height)?;
+        let packed = processor.prepare_rgb(&fitted_rgb(&reference.image, width, height)?)?;
+        ensure!(
+            packed.grids.len() == 1,
+            "vision processor returned no single grid"
+        );
+        let grid = packed.grids[0];
+        let tokens = grid.feature_rows(vision.merge)?;
+        let mut block = Vec::with_capacity(tokens + 2);
+        block.push(start);
+        block.extend(std::iter::repeat_n(pad, tokens));
+        block.push(end);
+        blocks.push(block);
+        grids.push(grid);
+        pixel_values.extend(packed.pixel_values);
+    }
+    let label_rows: Vec<&[u32]> = labels.iter().map(Vec::as_slice).collect();
+    let block_rows: Vec<&[u32]> = blocks.iter().map(Vec::as_slice).collect();
+    let (token_ids, text_tags) = image_edit_rows(&label_rows, &block_rows, &prompt_ids)?;
+    let modality_ids = modality_of(&token_ids);
+    let mm = crate::vision_input::MultimodalInput {
+        input_ids: &token_ids,
+        modality_ids: &modality_ids,
+        pixel_values: &pixel_values,
+        grids: &grids,
+        audio: &[],
+    };
+    let pos_plan = mm.validate(&text_spec, token_ids.len())?;
+    Ok(ImagePresentation {
+        token_ids,
+        text_tags,
+        modality_ids,
+        pos_plan,
+        grids,
+        pixel_values,
+    })
 }
 
 /// Reference label `Picture {n}: `, `n` starting at 1. The label has no angle brackets.
@@ -3710,5 +3921,69 @@ fn convrot_scratch_bytes_matches_i8_at_tensor_core_rows_and_f32_below() -> Resul
     );
     // Odd byte count rounds up to 4-byte f32 alignment.
     assert_eq!(convrot_scratch_bytes(65, 1)?, 68);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn consolidated_image_host_helpers_match_geometry_and_adaln_compaction() -> Result<()> {
+    let spec = ImageSpec {
+        heads: 56,
+        head_dim: 128,
+        hidden: 5376,
+        layers: 50,
+        refiner_layers: 2,
+        ffn: 14336,
+        in_channels: 24,
+        patch: [1, 2, 2],
+        text_dim: 5120,
+        freq_dim: 256,
+        time_hidden: 5376,
+        time_dim: 2688,
+        rope_freq_dim: 16,
+        rope_theta: 10_000.0,
+        norm_eps: 1e-5,
+        qk_norm_eps: 1e-5,
+        final_norm_eps: 1e-5,
+        pdd_heads: 6,
+    };
+    let h3 = spec.to_h3_spec();
+    assert_eq!(h3.hidden, spec.hidden);
+    assert_eq!(h3.layers, spec.layers);
+    assert_eq!(h3.audio_in_channels, 0);
+    assert!(h3.hyperflow_gate.is_none());
+    assert!(h3.int8_convrot.is_none());
+
+    let tags = adaln_tags(&[(1, TEXT_TAG), (0, VIDEO_TAG), (0, TEXT_TAG)]);
+    assert_eq!(tags, vec![VIDEO_TAG, TEXT_TAG]);
+    assert_eq!(adaln_block(&tags, VIDEO_TAG)?, 0);
+    assert_eq!(adaln_block(&tags, TEXT_TAG)?, 1);
+    assert!(adaln_block(&tags, AUDIO_TAG).is_err());
+    assert_eq!(adaln_pair_offset(&tags, 32256, 1, TEXT_TAG)?, 3 * 32256);
+
+    let img = crate::serve::image::RgbImage {
+        width: 64,
+        height: 48,
+        pixels: vec![127u8; 64 * 48 * 3],
+    };
+    let same = fitted_rgb(&img, 64, 48)?;
+    assert_eq!(same.pixels, img.pixels);
+    let prepared = image_reference_vae_input(&spec, &img)?;
+    assert_eq!(prepared.extent[0] % VAE_SPATIAL_RATIO, 0);
+    assert_eq!(prepared.extent[1] % VAE_SPATIAL_RATIO, 0);
+    assert_eq!(
+        prepared.rgb_f32.len(),
+        prepared.extent[0] * prepared.extent[1] * 3
+    );
+    assert_eq!(
+        prepared.posterior,
+        (prepared.extent[0] / VAE_SPATIAL_RATIO)
+            * (prepared.extent[1] / VAE_SPATIAL_RATIO)
+            * spec.in_channels
+    );
+    assert_eq!(
+        prepared.cropped,
+        spec.in_channels * prepared.latent_extent[0] * prepared.latent_extent[1]
+    );
     Ok(())
 }

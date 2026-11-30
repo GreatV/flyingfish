@@ -1305,9 +1305,7 @@ impl Engine {
             .min(free as u64);
         let resources = crate::experts::plan::BlockResources {
             device_free_bytes: device_budget,
-            host_available_bytes: crate::backend::cuda::calibrate::host_memory(
-                std::path::Path::new("/"),
-            )?,
+            host_available_bytes: crate::backend::setup::host_memory(std::path::Path::new("/"))?,
             device_work_bytes: workspace_bytes,
             host_work_bytes: 256 << 20,
             compute_units: u32::try_from(device.info.sms)?,

@@ -81,7 +81,7 @@ fn adaln_compact_pairs_match_the_full_table() {
         let from = (t as usize * MODALITIES as usize + usize::from(tag)) * width;
         assert_eq!(&compact[at..at + width], &full[from..from + width]);
     }
-    assert!(adaln_block(&tags, AUDIO_TAG).is_err());
+    assert!(crate::minimax_h3::adaln_block(&tags, AUDIO_TAG).is_err());
     let mut perturbed = full.clone();
     for t in 0..timesteps {
         let at = (t * MODALITIES as usize + usize::from(AUDIO_TAG)) * width;
@@ -7707,7 +7707,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
     let floor = path("FF_H3_IMAGE_DEVICE0")?;
     let placement = Placement::from_env()?;
     let image_spec = ImageSpec::read(&model)?;
-    let spec = super::image_block_spec(&image_spec);
+    let spec = image_spec.to_h3_spec();
     let width = image_spec.row_width();
     let capture_map = mapped(&floor.join("a.safetensors"))?;
     let capture = SafeTensors::deserialize(&capture_map)?;
@@ -8316,7 +8316,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
     let model = path("FF_H3_IMAGE")?;
     let fixture = path("FF_H3_IMAGE_4096")?;
     let image_spec = ImageSpec::read(&model)?;
-    let spec = super::image_block_spec(&image_spec);
+    let spec = image_spec.to_h3_spec();
     let width = image_spec.row_width();
     let tokens = 128usize;
     let latent = tokens * image_spec.patch[1];
@@ -8673,7 +8673,7 @@ fn image_dit_2048_streamed_admission() -> Result<()> {
     );
     let model = PathBuf::from(std::env::var_os("FF_H3_IMAGE").context("FF_H3_IMAGE missing")?);
     let image_spec = ImageSpec::read(&model)?;
-    let spec = super::image_block_spec(&image_spec);
+    let spec = image_spec.to_h3_spec();
     let width = image_spec.row_width();
     let tokens = 64usize;
     let latent = tokens * image_spec.patch[1];
@@ -9888,7 +9888,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                     "resident request {request_number} changed live allocation bytes: {used} vs {boundary_bytes:?}"
                 );
                 boundary_bytes = Some(used);
-                let host_remaining = crate::backend::cuda::calibrate::host_memory(Path::new("/"))?;
+                let host_remaining = crate::backend::setup::host_memory(Path::new("/"))?;
                 ensure!(
                     host_remaining >= 4 << 30,
                     "resident request {request_number} exhausted host headroom: {host_remaining}"
@@ -10311,7 +10311,7 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
                 )
                 .result()?;
             }
-            let host = crate::backend::cuda::calibrate::host_memory(Path::new("/"))?;
+            let host = crate::backend::setup::host_memory(Path::new("/"))?;
             ensure!(
                 free >= total / 16
                     && peak <= u64::try_from(total - total / 16)?

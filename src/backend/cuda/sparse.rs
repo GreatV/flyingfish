@@ -103,7 +103,7 @@ pub fn triangle_voxels(
         .and_then(|v| v.checked_add(unique_bound.checked_mul(68)?))
         .and_then(|v| v.checked_add(faces.checked_mul(16)?))
         .context("triangle host workspace overflow")?;
-    let host_available = super::calibrate::host_memory(std::path::Path::new("/"))?;
+    let host_available = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
     ensure!(
         host_bytes as u64 <= host_available.saturating_sub(host_available / 16),
         "triangle emission host workspace {host_bytes} exceeds available {host_available}"

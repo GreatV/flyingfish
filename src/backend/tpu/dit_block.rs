@@ -7,7 +7,10 @@ use super::{
     plan::{BlockPlacement, TpuPlacementPlan},
 };
 use crate::checkpoint::MappedCheckpoint;
-use crate::minimax_h3::{AdalnPlan, AdalnTimeEmbedder, H3Spec, ImageSpec, MODALITIES, adaln_input};
+use crate::minimax_h3::{
+    AdalnPlan, AdalnTimeEmbedder, H3Spec, ImageSpec, MODALITIES, adaln_input, adaln_pair_offset,
+    adaln_tags,
+};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::MmapOptions;
@@ -363,13 +366,13 @@ pub fn compute_block_adaln_table(
     ensure!(!plan.timesteps.is_empty(), "AdalnPlan has zero timesteps");
     ensure!(!plan.pairs.is_empty(), "AdalnPlan has zero pairs");
     let width = 6 * spec.hidden;
-    let tags = distinct_tags(&plan.pairs);
+    let tags = adaln_tags(&plan.pairs);
     ensure!(
         tags.iter().all(|&t| u32::from(t) < MODALITIES),
         "AdalnPlan tag out of range: {tags:?}"
     );
 
-    let x_bf16 = adaln_input(&image_to_h3_spec(spec), time_embedder, &plan.timesteps);
+    let x_bf16 = adaln_input(&spec.to_h3_spec(), time_embedder, &plan.timesteps);
     let compact_out = tags.len() * width;
     let mut compact_w = Vec::with_capacity(compact_out * spec.time_dim);
     let mut compact_b = Vec::with_capacity(compact_out);
@@ -394,11 +397,7 @@ pub fn compute_block_adaln_table(
 
     let mut table = Vec::with_capacity(plan.pairs.len() * width);
     for &(t_idx, tag) in &plan.pairs {
-        let tag_pos = tags
-            .iter()
-            .position(|&candidate| candidate == tag)
-            .with_context(|| format!("tag {tag} missing from compact set {tags:?}"))?;
-        let off = (t_idx as usize * tags.len() + tag_pos) * width;
+        let off = adaln_pair_offset(&tags, width, t_idx, tag)?;
         table.extend_from_slice(&y[off..off + width]);
     }
     Ok(table)
@@ -413,7 +412,7 @@ pub fn compute_all_adaln_tables(
     plan: &AdalnPlan,
     unaligned: &mut Vec<String>,
 ) -> Result<(Vec<Vec<bf16>>, Vec<bf16>)> {
-    compute_all_adaln_tables_h3(dev, &image_to_h3_spec(spec), ckpt, plan, unaligned)
+    compute_all_adaln_tables_h3(dev, &spec.to_h3_spec(), ckpt, plan, unaligned)
 }
 
 /// Projects `adaln_input(timesteps)` through every block's `adaln_proj.linear` and `norm_out.linear`
@@ -428,7 +427,7 @@ pub fn compute_all_adaln_tables_h3(
     ensure!(!plan.timesteps.is_empty(), "AdalnPlan has zero timesteps");
     ensure!(!plan.pairs.is_empty(), "AdalnPlan has zero pairs");
     let width = 6 * spec.hidden;
-    let tags = distinct_tags(&plan.pairs);
+    let tags = adaln_tags(&plan.pairs);
     ensure!(
         tags.iter().all(|&t| u32::from(t) < MODALITIES),
         "AdalnPlan tag out of range: {tags:?}"
@@ -487,11 +486,7 @@ pub fn compute_all_adaln_tables_h3(
             drop((outs, cur_w, cur_b));
             let mut table = Vec::with_capacity(plan.pairs.len() * width);
             for &(t_idx, tag) in &plan.pairs {
-                let tag_pos = tags
-                    .iter()
-                    .position(|&candidate| candidate == tag)
-                    .with_context(|| format!("tag {tag} missing from compact set {tags:?}"))?;
-                let off = (t_idx as usize * tags.len() + tag_pos) * width;
+                let off = adaln_pair_offset(&tags, width, t_idx, tag)?;
                 table.extend_from_slice(&y[off..off + width]);
             }
             layer_tables.push(table);
@@ -523,7 +518,7 @@ pub(crate) fn compute_block_adaln_table_h3(
     ensure!(!plan.timesteps.is_empty(), "AdalnPlan has zero timesteps");
     ensure!(!plan.pairs.is_empty(), "AdalnPlan has zero pairs");
     let width = 6 * spec.hidden;
-    let tags = distinct_tags(&plan.pairs);
+    let tags = adaln_tags(&plan.pairs);
     ensure!(
         tags.iter().all(|&t| u32::from(t) < MODALITIES),
         "AdalnPlan tag out of range: {tags:?}"
@@ -556,11 +551,7 @@ pub(crate) fn compute_block_adaln_table_h3(
 
     let mut table = Vec::with_capacity(plan.pairs.len() * width);
     for &(t_idx, tag) in &plan.pairs {
-        let tag_pos = tags
-            .iter()
-            .position(|&candidate| candidate == tag)
-            .with_context(|| format!("tag {tag} missing from compact set {tags:?}"))?;
-        let off = (t_idx as usize * tags.len() + tag_pos) * width;
+        let off = adaln_pair_offset(&tags, width, t_idx, tag)?;
         table.extend_from_slice(&y[off..off + width]);
     }
     Ok(table)
@@ -1333,7 +1324,7 @@ pub fn active_h3_block_bytes_from_ckpt(
 }
 
 pub(crate) fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String, Vec<usize>); 10] {
-    h3_block_tensor_specs(&image_to_h3_spec(spec), prefix)
+    h3_block_tensor_specs(&spec.to_h3_spec(), prefix)
 }
 
 pub(crate) fn prefetch_dit_block_mmap(ckpt: &MappedCheckpoint, spec: &ImageSpec, prefix: &str) {
@@ -1558,40 +1549,6 @@ pub fn load_block_active_weights_from_shard(
         ff_up: read_bf16_tensor(&st, &format!("{p}.ff.net.0.proj.weight"), &[2 * f, d])?,
         ff_down: read_bf16_tensor(&st, &format!("{p}.ff.net.2.weight"), &[d, f])?,
     })
-}
-
-fn distinct_tags(pairs: &[(u32, u8)]) -> Vec<u8> {
-    let mut tags: Vec<u8> = pairs.iter().map(|&(_, tag)| tag).collect();
-    tags.sort_unstable();
-    tags.dedup();
-    tags
-}
-
-pub(crate) fn image_to_h3_spec(spec: &ImageSpec) -> H3Spec {
-    H3Spec {
-        hidden: spec.hidden,
-        heads: spec.heads,
-        head_dim: spec.head_dim,
-        layers: spec.layers,
-        refiner_layers: spec.refiner_layers,
-        ffn: spec.ffn,
-        in_channels: spec.in_channels,
-        audio_in_channels: 0,
-        patch: spec.patch,
-        text_dim: spec.text_dim,
-        freq_dim: spec.freq_dim,
-        time_hidden: spec.time_hidden,
-        time_dim: spec.time_dim,
-        rope_freq_dim: spec.rope_freq_dim,
-        rope_theta: spec.rope_theta,
-        norm_eps: spec.norm_eps,
-        qk_norm_eps: spec.qk_norm_eps,
-        final_norm_eps: spec.final_norm_eps,
-        hyperflow_gate: None,
-        dropped_blocks: None,
-        lowrank_ranks: None,
-        int8_convrot: None,
-    }
 }
 
 pub(crate) fn read_bf16_ckpt(

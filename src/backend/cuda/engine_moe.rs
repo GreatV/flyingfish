@@ -2,7 +2,6 @@
 use super::super::copy::pinned_zeros;
 use super::*;
 use crate::backend::cuda::{
-    calibrate::host_memory,
     contracts::{Tensor, TensorMut, view},
     linear::BoundFfn,
     moe::{
@@ -13,6 +12,7 @@ use crate::backend::cuda::{
     },
 };
 use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr};
+use crate::backend::setup::host_memory;
 use crate::cpu::expert_ffn::{Assignment, ExpertPool, ExpertWeights, Job, Shape};
 use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSendLayout};
 #[cfg(feature = "cuda")]

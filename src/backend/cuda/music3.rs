@@ -278,7 +278,7 @@ impl Runtime {
         let external_reserve = free.saturating_sub(device_limit);
         let free = free.min(device_limit);
         let host_bytes = frames * 32768 * 4 + 65536;
-        let host_available = usize::try_from(super::calibrate::host_memory(Path::new("/"))?)?;
+        let host_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         ensure!(
             host_available >= host_bytes + (4 << 30),
             "AR feature handoff and host reserve exceed available memory"

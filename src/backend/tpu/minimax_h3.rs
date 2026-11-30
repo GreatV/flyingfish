@@ -27,20 +27,14 @@ use crate::{
     backend::{diagnostics_enabled, setup::decoder_weight_is_raw_f32},
     checkpoint::MappedCheckpoint,
     minimax_h3::{
-        AdalnPlan, ImageLatents, ImageLayout, ImageReference, ImageRequest, ImageRunOptions,
-        ImageSchedule, ImageSpec, ImageVaeSpec, KEYFRAME_NOISE_AUG, TEXT_ENCODER_LAYER,
-        VAE_PIXEL_MEAN, VAE_PIXEL_STD, VAE_SPATIAL_RATIO, VaeTiles, image_canvas, image_edit_rows,
-        image_latent_extent, image_layout, image_noise_draw, image_picture_label,
-        image_reference_latent_extent, image_rgb8, image_row_plan, image_text_rows,
-        image_vae_reference_size, image_vision_reference_size, mrope_table, patchify_latents,
-        rotary_rows, unpatchify_latents,
+        AdalnPlan, ImageLatents, ImageLayout, ImageRequest, ImageRunOptions, ImageSchedule,
+        ImageSpec, ImageVaeSpec, KEYFRAME_NOISE_AUG, TEXT_ENCODER_LAYER, VAE_PIXEL_MEAN,
+        VAE_PIXEL_STD, VaeTiles, image_canvas, image_latent_extent, image_layout, image_noise_draw,
+        image_presentation, image_reference_vae_input, image_rgb8, image_row_plan, mrope_table,
+        patchify_latents, rotary_rows, unpatchify_latents,
     },
     model_spec::{Architecture, ModelSpec},
-    serve::{
-        detok::Shared as Tokenizer,
-        image::{Processor, ResizeRounding, RgbImage, resize_lanczos},
-    },
-    vision_input::{ImageGrid, MultimodalInput, PositionPlan},
+    vision_input::PositionPlan,
 };
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
@@ -2215,123 +2209,6 @@ pub fn image_encode(
     Ok((latents, shape))
 }
 
-fn fitted_rgb(image: &RgbImage, width: usize, height: usize) -> Result<RgbImage> {
-    let pixels = if image.width == width && image.height == height {
-        image.pixels.clone()
-    } else {
-        resize_lanczos(
-            &image.pixels,
-            [image.height, image.width, 3],
-            [height, width],
-            ResizeRounding::F64,
-        )?
-    };
-    Ok(RgbImage {
-        width,
-        height,
-        pixels,
-    })
-}
-
-struct EditPresentation {
-    token_ids: Vec<u32>,
-    text_tags: Vec<u8>,
-    pos_plan: PositionPlan,
-    grids: Vec<ImageGrid>,
-    pixels: Vec<f32>,
-}
-
-struct PreparedRef {
-    rgb_f32: Vec<f32>,
-    extent: [usize; 2],
-    posterior: usize,
-    ref_lh: usize,
-    ref_lw: usize,
-    cropped: usize,
-}
-
-fn prepare_edit_presentation(
-    model: &Path,
-    spec: &ImageSpec,
-    prompt: &str,
-    references: &[ImageReference],
-) -> Result<EditPresentation> {
-    let encoder_dir = model.join("text_encoder");
-    let text_spec = ModelSpec::read(&encoder_dir)?;
-    let vision = text_spec
-        .vision
-        .as_ref()
-        .context("text_encoder missing vision configuration")?;
-    let tokenizer = Tokenizer::load(&encoder_dir)?;
-    let prompt_ids = tokenizer.encode_chat(prompt)?;
-    if references.is_empty() {
-        let (ids, tags) = image_text_rows(&prompt_ids)?;
-        let pos_plan = PositionPlan::text(ids.len(), ids.len())?;
-        return Ok(EditPresentation {
-            token_ids: ids,
-            text_tags: tags,
-            pos_plan,
-            grids: Vec::new(),
-            pixels: Vec::new(),
-        });
-    }
-    let processor = Processor::load(&encoder_dir, Some(&tokenizer))?
-        .context("text_encoder has no image processor")?;
-    let start = tokenizer.token_id("<|vision_start|>")?;
-    let pad = tokenizer.token_id("<|image_pad|>")?;
-    let end = tokenizer.token_id("<|vision_end|>")?;
-    ensure!(
-        start == vision.start_token && pad == vision.image_token && end == vision.end_token,
-        "vision special tokens mismatch"
-    );
-    let mut labels = Vec::with_capacity(references.len());
-    let mut blocks = Vec::with_capacity(references.len());
-    let mut grids = Vec::with_capacity(references.len());
-    let mut pixels = Vec::new();
-    for (index, reference) in references.iter().enumerate() {
-        labels.push(tokenizer.encode_chat(&image_picture_label(index))?);
-        let (vw, vh) =
-            image_vision_reference_size(spec, reference.image.width, reference.image.height)?;
-        let resized = fitted_rgb(&reference.image, vw, vh)?;
-        let packed = processor.prepare_rgb(&resized)?;
-        ensure!(
-            packed.grids.len() == 1,
-            "vision processor returned no single grid"
-        );
-        let grid = packed.grids[0];
-        let tokens = grid.feature_rows(vision.merge)?;
-        let mut block = Vec::with_capacity(tokens + 2);
-        block.push(start);
-        block.extend(std::iter::repeat_n(pad, tokens));
-        block.push(end);
-        blocks.push(block);
-        grids.push(grid);
-        pixels.extend(packed.pixel_values);
-    }
-    let label_refs: Vec<&[u32]> = labels.iter().map(Vec::as_slice).collect();
-    let block_refs: Vec<&[u32]> = blocks.iter().map(Vec::as_slice).collect();
-    let (ids, tags) = image_edit_rows(&label_refs, &block_refs, &prompt_ids)?;
-    let modality: Vec<u8> = ids
-        .iter()
-        .map(|&id| u8::from(id == vision.image_token))
-        .collect();
-    let mm = MultimodalInput {
-        input_ids: &ids,
-        modality_ids: &modality,
-        pixel_values: &pixels,
-        grids: &grids,
-        audio: &[],
-    };
-    let pos_plan = mm.validate(&text_spec, ids.len())?;
-    Ok(EditPresentation {
-        token_ids: ids,
-        text_tags: tags,
-        pos_plan,
-        grids,
-        pixels,
-    })
-}
-
 /// End-to-end MiniMax-H3-Image generation and reference editing on TPU, matching CUDA `image_latents`.
 pub fn image_latents(
     model: &Path,
@@ -2369,31 +2246,11 @@ pub fn image_latents_with_device(
     let mut prepared_refs = Vec::with_capacity(request.references.len());
     let mut noise_count = 0usize;
     for reference in &request.references {
-        let (rw, rh) =
-            image_vae_reference_size(&spec, reference.image.width, reference.image.height)?;
-        let fitted = fitted_rgb(&reference.image, rw, rh)?;
-        let rgb_f32: Vec<f32> = fitted.pixels.iter().map(|&p| f32::from(p)).collect();
-        let posterior = (rh / VAE_SPATIAL_RATIO)
-            .checked_mul(rw / VAE_SPATIAL_RATIO)
-            .and_then(|plane| plane.checked_mul(spec.in_channels))
-            .context("reference posterior extent overflows")?;
-        let (ref_lh, ref_lw) = image_reference_latent_extent(&spec, rh, rw)?;
-        let cropped = spec
-            .in_channels
-            .checked_mul(ref_lh)
-            .and_then(|n| n.checked_mul(ref_lw))
-            .context("reference latent extent overflows")?;
+        let pref = image_reference_vae_input(&spec, &reference.image)?;
         noise_count = noise_count
-            .checked_add(posterior)
+            .checked_add(pref.posterior)
             .context("image noise count overflows")?;
-        prepared_refs.push(PreparedRef {
-            rgb_f32,
-            extent: [rh, rw],
-            posterior,
-            ref_lh,
-            ref_lw,
-            cropped,
-        });
+        prepared_refs.push(pref);
     }
     let generated_at = noise_count;
     noise_count = noise_count
@@ -2430,8 +2287,9 @@ pub fn image_latents_with_device(
             let eps = &noise[post_cursor..post_cursor + pref.posterior];
             post_cursor += pref.posterior;
             let (latent, shape, enc_rep) = encoder.encode(dev, pref.extent, &pref.rgb_f32, eps)?;
+            let [ref_lh, ref_lw] = pref.latent_extent;
             ensure!(
-                shape == [pref.ref_lh, pref.ref_lw] && latent.len() == pref.cropped,
+                shape == [ref_lh, ref_lw] && latent.len() == pref.cropped,
                 "reference latent extent mismatch"
             );
             if diagnostics_enabled() {
@@ -2461,10 +2319,10 @@ pub fn image_latents_with_device(
             );
             reference_rows.extend(patchify_latents(
                 &mixed,
-                (spec.in_channels, 1, pref.ref_lh, pref.ref_lw),
+                (spec.in_channels, 1, ref_lh, ref_lw),
                 spec.patch,
             ));
-            reference_extents.push((pref.ref_lh, pref.ref_lw));
+            reference_extents.push((ref_lh, ref_lw));
         }
         ensure!(
             post_cursor == generated_at && mix_cursor == noise.len(),
@@ -2474,7 +2332,7 @@ pub fn image_latents_with_device(
     }
 
     // 2. Build presentation, run vision tower when references are present, then run 50-layer conditioner.
-    let pres = prepare_edit_presentation(model, &spec, &request.prompt, &request.references)?;
+    let pres = image_presentation(model, &spec, &request.prompt, &request.references)?;
     let layout = image_layout(
         &spec,
         &pres.text_tags,
@@ -2487,7 +2345,7 @@ pub fn image_latents_with_device(
         (Vec::new(), Vec::new())
     } else {
         let (vis_out, vis_rep) =
-            run_vision_tower_with_device(dev, model, &pres.grids, &pres.pixels)?;
+            run_vision_tower_with_device(dev, model, &pres.grids, &pres.pixel_values)?;
         if diagnostics_enabled() {
             eprintln!(
                 "tpu image stage=vision images={} patches={} tokens={} load_ms={:.1} compile_ms={:.1} exec_ms={:.1} total_ms={:.1}",

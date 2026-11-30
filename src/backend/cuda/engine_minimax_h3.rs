@@ -28,7 +28,8 @@ use crate::experts::disk::{AlignedBytes, SpanReader};
 use crate::gguf::GgmlType;
 use crate::minimax_h3::{
     AdalnPlan, AdalnTimeEmbedder, H3Spec, ImageLayout, ImageSchedule, ImageSpec, LinearStorage,
-    MODALITIES, adaln_input, image_row_plan, mixed_adaln_input, rotary_rows,
+    MODALITIES, adaln_input, adaln_pair_offset, adaln_tags, image_row_plan, mixed_adaln_input,
+    rotary_rows,
 };
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
@@ -676,9 +677,7 @@ pub(super) fn plan_resident_ring(
     shards: usize,
 ) -> Result<ResidentRingPlan> {
     let (drives, drives_source) = block_drive_count(dir)?;
-    let raw_available = usize::try_from(crate::backend::cuda::calibrate::host_memory(Path::new(
-        "/",
-    ))?)?;
+    let raw_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     let live_bounce = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
     let available = raw_available.saturating_sub(live_bounce);
     let plan = derive_resident_ring(
@@ -1105,9 +1104,7 @@ fn schedule_fill(
     let (shards, in_flight, bound) = fill_bounce_bound(&requests)?;
     let bounce = FillBounce::reserve(bound);
     let live = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst) - bounce.0;
-    let available = usize::try_from(crate::backend::cuda::calibrate::host_memory(Path::new(
-        "/",
-    ))?)?;
+    let available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     let background = !requests.is_empty()
         && available
             .checked_sub(live)
@@ -1688,26 +1685,6 @@ fn vector<T: crate::backend::gpu::DeviceRepr + Copy>(
 pub(crate) struct AdalnTable {
     pub blocks: CudaSlice<bf16>,
     pub norm_out: CudaSlice<bf16>,
-}
-
-/// Sorted distinct modality tags the plan's pairs address; one AdaLN weight block is read per tag.
-fn adaln_tags(pairs: &[(u32, u8)]) -> Vec<u8> {
-    let mut tags: Vec<u8> = pairs.iter().map(|&(_, tag)| tag).collect();
-    tags.sort_unstable();
-    tags.dedup();
-    tags
-}
-
-/// Compact block index of `tag` among the plan's `tags`, erroring by name.
-fn adaln_block(tags: &[u8], tag: u8) -> Result<usize> {
-    tags.iter()
-        .position(|&candidate| candidate == tag)
-        .with_context(|| format!("adaln tag {tag} outside the plan's tag set"))
-}
-
-/// Flat element offset of pair `(t, tag)`'s `width` block in the compact table `[timesteps, tags.len() * width]`.
-fn adaln_pair_offset(tags: &[u8], width: usize, t: u32, tag: u8) -> Result<usize> {
-    Ok((t as usize * tags.len() + adaln_block(tags, tag)?) * width)
 }
 
 impl AdalnTable {
@@ -5703,9 +5680,9 @@ fn place_layers(
         .context("dense weight extent overflow")?;
     let (host_available, supply_workers) = if extent > device_budget {
         (
-            Some(usize::try_from(
-                crate::backend::cuda::calibrate::host_memory(Path::new("/"))?,
-            )?),
+            Some(usize::try_from(crate::backend::setup::host_memory(
+                Path::new("/"),
+            )?)?),
             dense_supply_workers(&base.reader.dir, base.manifest)?,
         )
     } else {
@@ -6176,9 +6153,9 @@ fn stored_compact(
         2,
     )?;
     let host_available = if probe.slot_bytes > 0 {
-        Some(usize::try_from(
-            crate::backend::cuda::calibrate::host_memory(Path::new("/"))?,
-        )?)
+        Some(usize::try_from(crate::backend::setup::host_memory(
+            Path::new("/"),
+        )?)?)
     } else {
         None
     };
@@ -8136,34 +8113,6 @@ impl Dit {
     }
 }
 
-/// Block geometry of an image transformer. `audio_in_channels` is 0.
-fn image_block_spec(spec: &ImageSpec) -> H3Spec {
-    H3Spec {
-        hidden: spec.hidden,
-        heads: spec.heads,
-        head_dim: spec.head_dim,
-        layers: spec.layers,
-        refiner_layers: spec.refiner_layers,
-        ffn: spec.ffn,
-        in_channels: spec.in_channels,
-        audio_in_channels: 0,
-        patch: spec.patch,
-        text_dim: spec.text_dim,
-        freq_dim: spec.freq_dim,
-        time_hidden: spec.time_hidden,
-        time_dim: spec.time_dim,
-        rope_freq_dim: spec.rope_freq_dim,
-        rope_theta: spec.rope_theta,
-        norm_eps: spec.norm_eps,
-        qk_norm_eps: spec.qk_norm_eps,
-        final_norm_eps: spec.final_norm_eps,
-        hyperflow_gate: None,
-        dropped_blocks: None,
-        lowrank_ranks: None,
-        int8_convrot: None,
-    }
-}
-
 /// One image evaluation: patchified image rows `[image rows, 96]` in F32 (references first), text states
 /// `[text rows, text_dim]` in BF16, and the AdaLN pair and timestep of every packed row.
 pub(crate) struct ImageStepInputs<'a> {
@@ -8282,7 +8231,7 @@ impl ImageDit {
         placement: ImagePlacement<'_>,
     ) -> Result<Self> {
         ensure!(
-            image_block_spec(image) == *spec,
+            image.to_h3_spec() == *spec,
             "image block geometry differs from the image spec"
         );
         let s = &d.stream;
@@ -9747,7 +9696,7 @@ pub(crate) fn image_sample_trace(
     entering: Option<&[Vec<f32>]>,
 ) -> Result<Vec<f32>> {
     let image = ImageSpec::read(model)?;
-    let spec = image_block_spec(&image);
+    let spec = image.to_h3_spec();
     let schedule = ImageSchedule::published()?;
     let width = image.row_width();
     ensure!(

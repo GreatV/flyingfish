@@ -4338,7 +4338,7 @@ impl Hi3DGeneration<'_> {
                     .checked_mul(per_vertex)
                     .and_then(|v| faces.checked_mul(per_face).and_then(|f| v.checked_add(f)))
                     .context("mesh processing host reservation overflow")?;
-                let available = super::calibrate::host_memory(Path::new("/"))?;
+                let available = crate::backend::setup::host_memory(Path::new("/"))?;
                 ensure!(
                     bytes as u64 <= available.saturating_sub(available / 16),
                     "mesh processing host reservation exceeds detected available memory"
@@ -4446,7 +4446,7 @@ impl Hi3DGeneration<'_> {
         ] {
             let mut added = 0;
             if let Some(mesh) = previous.as_mut() {
-                let available = super::calibrate::host_memory(Path::new("/"))?;
+                let available = crate::backend::setup::host_memory(Path::new("/"))?;
                 let fill_bytes = mesh
                     .faces
                     .len()

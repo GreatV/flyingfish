@@ -1974,7 +1974,7 @@ fn clover_model_residency_gpu() -> Result<()> {
     for capacity in [4096, spec.max_position] {
         let plan = PreNormBlock::model_residency(&device, &spec, &manifest, capacity, None)?;
         let (free, _) = device.ctx.mem_get_info()?;
-        let host = crate::backend::cuda::calibrate::host_memory(std::path::Path::new("/"))?;
+        let host = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
         let slot = plan.experts.slot_bytes();
         let dense_device = plan.dense.resident_bytes as u64 + 2 * plan.dense.slot_bytes as u64;
         let device_bytes =
