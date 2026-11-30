@@ -680,6 +680,57 @@ impl TpuVideoTextRefiner {
         }
         Ok(out)
     }
+
+    fn is_disk_streamed(&self) -> bool {
+        matches!(self.weights, PlacedRefinerWeights::DiskStreamed)
+    }
+}
+
+pub(crate) fn video_refiner_weight_bytes(spec: &H3Spec, active_block_bytes: u64) -> u64 {
+    ((spec.hidden * spec.text_dim + 2 * spec.hidden) * 2) as u64
+        + (spec.refiner_layers as u64) * active_block_bytes
+}
+
+pub(crate) fn refiner_fits_pinned_host(
+    plan: &TpuPlacementPlan,
+    has_pinned_host: bool,
+    refiner_bytes: u64,
+) -> bool {
+    has_pinned_host
+        && plan.host_staged_bytes.saturating_add(refiner_bytes) <= plan.usable_host_bytes
+}
+
+fn build_video_schedule_plan(
+    layout: &PackedLayout,
+    evaluations: usize,
+    shifts: (f64, f64),
+    unpin_keyframe_timestep: bool,
+) -> Result<(Schedule, Schedule, Vec<RowTimesteps>)> {
+    let grid_points = evaluations
+        .checked_add(1)
+        .context("video evaluations overflow grid points")?;
+    let video_grid = Schedule::new(grid_points, shifts.0)?;
+    let audio_grid = Schedule::new(grid_points, shifts.1)?;
+    ensure!(
+        video_grid.timesteps.len() == evaluations
+            && audio_grid.timesteps.len() == evaluations
+            && video_grid.sigmas.len() == grid_points
+            && audio_grid.sigmas.len() == grid_points,
+        "shifted sigma grids collapsed below {evaluations} evaluations (video={} audio={}, shifts={shifts:?})",
+        video_grid.timesteps.len(),
+        audio_grid.timesteps.len()
+    );
+    let row_plan: Vec<RowTimesteps> = (0..evaluations)
+        .map(|k| {
+            build_video_row_timesteps(
+                layout,
+                video_grid.timesteps[k],
+                audio_grid.timesteps[k],
+                unpin_keyframe_timestep,
+            )
+        })
+        .collect();
+    Ok((video_grid, audio_grid, row_plan))
 }
 
 enum PlacedVideoBlock {
@@ -1108,18 +1159,8 @@ impl TpuVideoDit {
         };
         let lora_scale = opts.lora_scale_override.unwrap_or(base_lora_scale);
 
-        let video_grid = Schedule::new(evaluations + 1, shifts.0)?;
-        let audio_grid = Schedule::new(evaluations + 1, shifts.1)?;
-        let row_plan: Vec<RowTimesteps> = (0..evaluations)
-            .map(|k| {
-                build_video_row_timesteps(
-                    layout,
-                    video_grid.timesteps[k],
-                    audio_grid.timesteps[k],
-                    opts.unpin_keyframe_timestep,
-                )
-            })
-            .collect();
+        let (video_grid, audio_grid, row_plan) =
+            build_video_schedule_plan(layout, evaluations, shifts, opts.unpin_keyframe_timestep)?;
         let adaln_plan = AdalnPlan::build(layout, &row_plan)?;
         let load_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
@@ -1310,11 +1351,9 @@ impl TpuVideoDit {
             block_weight_bytes: vec![active_block_bytes; spec.layers],
         };
         let live_plan = TpuPlacementPlan::derive(&live_topology, &footprint)?;
-        let refiner_bytes = ((spec.hidden * spec.text_dim + 2 * spec.hidden) * 2) as u64
-            + (spec.refiner_layers as u64) * active_block_bytes;
-        let refiner_pinned = dev.pinned_host_memory().filter(|_| {
-            live_plan.host_staged_bytes.saturating_add(refiner_bytes) <= live_plan.usable_host_bytes
-        });
+        let refiner_bytes = video_refiner_weight_bytes(&spec, active_block_bytes);
+        let refiner_fits = refiner_fits_pinned_host(&live_plan, true, refiner_bytes);
+        let refiner_pinned = dev.pinned_host_memory().filter(|_| refiner_fits);
         let stack = TpuVideoBlockStack::load(
             dev,
             (&spec, lora_rank),
@@ -1405,6 +1444,10 @@ impl TpuVideoDit {
 
     pub fn active_block_bytes(&self) -> u64 {
         self.active_block_bytes
+    }
+
+    pub fn refiner_disk_streamed(&self) -> bool {
+        self.refiner.is_disk_streamed()
     }
 
     /// Runs text refinement once and the full `evaluations`-step dual video+audio Euler loop.
@@ -2397,6 +2440,27 @@ mod tests {
                 .any(|&t| (t - KEYFRAME_NOISE_AUG as f32).abs() < 1e-6)
         );
         assert!(layout.token_tags.contains(&VIDEO_TAG) && layout.token_tags.contains(&AUDIO_TAG));
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_shifted_schedule_returns_error_instead_of_panicking() -> Result<()> {
+        let spec = H3Spec::parse(&serde_json::from_str(include_str!(
+            "../../../tests/data/minimax-h3-transformer-config.json"
+        ))?)?;
+        let geom = Geometry::resolve(&spec, 768, 1344, 124)?;
+        let tags = vec![TEXT_TAG; 16];
+        let layout = PackedLayout::build(&spec, &geom, &tags, &[KeyframeAnchor::First])?;
+
+        let (v_grid, a_grid, plan) = build_video_schedule_plan(&layout, 8, (6.0, 3.0), false)?;
+        assert_eq!(v_grid.timesteps.len(), 8);
+        assert_eq!(a_grid.timesteps.len(), 8);
+        assert_eq!(plan.len(), 8);
+
+        let err = build_video_schedule_plan(&layout, 8, (1.0e7, 3.0), false)
+            .expect_err("collapsed shifted video schedule must error rather than panic")
+            .to_string();
+        assert!(err.contains("collapsed below 8 evaluations"), "{err}");
         Ok(())
     }
 }

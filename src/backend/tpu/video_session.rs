@@ -92,7 +92,8 @@ pub struct TpuVideoSession {
 
 impl TpuVideoSession {
     /// Opens a resident video session for `(geometry, layout, evaluations, shifts)` on `dev`.
-    /// When `opts.require_no_disk_spill` is set, errors explicitly if sensed HBM + host RAM cannot hold all blocks.
+    /// When `opts.require_no_disk_spill` is set, errors explicitly if sensed HBM + host RAM cannot hold
+    /// both the main DiT block stack and the token refiner without disk streaming.
     pub fn load(
         dev: &TpuDevice,
         model_dir: &Path,
@@ -119,13 +120,7 @@ impl TpuVideoSession {
             dit_opts,
         )?;
         if opts.require_no_disk_spill {
-            let disk_blocks = dit.plan().count(BlockPlacement::DiskStreamed);
-            ensure!(
-                disk_blocks == 0,
-                "TpuVideoSession rejected disk spill ({disk_blocks} blocks on disk; usable_hbm={} B, usable_host={} B)",
-                dit.plan().usable_hbm_bytes,
-                dit.plan().usable_host_bytes
-            );
+            validate_no_disk_spill(dit.plan(), dit.refiner_disk_streamed())?;
         }
         Ok(Self {
             shape,
@@ -201,9 +196,28 @@ impl TpuVideoSession {
     }
 }
 
+pub(crate) fn validate_no_disk_spill(
+    plan: &TpuPlacementPlan,
+    refiner_disk_streamed: bool,
+) -> Result<()> {
+    let disk_blocks = plan.count(BlockPlacement::DiskStreamed);
+    ensure!(
+        disk_blocks == 0 && !refiner_disk_streamed,
+        "TpuVideoSession rejected disk spill ({disk_blocks} main-stack blocks on disk, refiner_disk_streamed={refiner_disk_streamed}; usable_hbm={} B, usable_host={} B)",
+        plan.usable_hbm_bytes,
+        plan.usable_host_bytes
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::tpu::{
+        dit_block::active_h3_block_bytes_from_spec,
+        plan::{ModelFootprint, TpuTopology},
+        video_dit::{refiner_fits_pinned_host, video_refiner_weight_bytes},
+    };
     use crate::minimax_h3::{KeyframeAnchor, TEXT_TAG};
 
     #[test]
@@ -228,6 +242,62 @@ mod tests {
         let mut diff_shifts = base.clone();
         diff_shifts.shifts = (12.0, 3.0);
         assert!(base.check(&diff_shifts).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn require_no_disk_spill_rejects_refiner_spill_when_stack_fits_host() -> Result<()> {
+        let spec = H3Spec::parse(&serde_json::from_str(include_str!(
+            "../../../tests/data/minimax-h3-transformer-config.json"
+        ))?)?;
+        let block_bytes = active_h3_block_bytes_from_spec(&spec, 128);
+        let refiner_bytes = video_refiner_weight_bytes(&spec, block_bytes);
+        let footprint = ModelFootprint {
+            persistent_hbm_bytes: 5_583_457_484 + 1_024 * 1_024 * 1_024,
+            compiled_block_peak_bytes: 6_693_283_840,
+            compiled_block_weight_arg_bytes: block_bytes,
+            block_weight_bytes: vec![block_bytes; spec.layers],
+        };
+        let probe_topology = TpuTopology {
+            chip_kind: "TPU v6 lite".into(),
+            hbm_limit_bytes: 33_554_432_000,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: 180 * 1024 * 1024 * 1024,
+            has_pinned_host: true,
+            h2d_bytes_per_s: None,
+        };
+        let full_plan = TpuPlacementPlan::derive(&probe_topology, &footprint)?;
+        let stack_host_bytes = full_plan.host_staged_bytes;
+        assert!(stack_host_bytes > 0);
+        assert_eq!(full_plan.count(BlockPlacement::DiskStreamed), 0);
+
+        // Host budget fits every streamed main-stack block, leaving less than `refiner_bytes`.
+        let tight_topology = TpuTopology {
+            host_available_bytes: TpuTopology::host_cap_for_usable_bytes(stack_host_bytes),
+            ..probe_topology.clone()
+        };
+        let tight_plan = TpuPlacementPlan::derive(&tight_topology, &footprint)?;
+        assert_eq!(tight_plan.count(BlockPlacement::DiskStreamed), 0);
+        let refiner_pinned =
+            refiner_fits_pinned_host(&tight_plan, tight_topology.has_pinned_host, refiner_bytes);
+        assert!(!refiner_pinned);
+        let err = validate_no_disk_spill(&tight_plan, !refiner_pinned)
+            .expect_err("refiner falling to DiskStreamed must fail require_no_disk_spill")
+            .to_string();
+        assert!(err.contains("refiner_disk_streamed=true"), "{err}");
+
+        // Expanding host budget to cover stack + refiner pins the refiner and passes.
+        let ample_host = TpuTopology::host_cap_for_usable_bytes(stack_host_bytes + refiner_bytes);
+        let ample_topology = TpuTopology {
+            host_available_bytes: ample_host,
+            ..probe_topology
+        };
+        let ample_plan = TpuPlacementPlan::derive(&ample_topology, &footprint)?;
+        assert_eq!(ample_plan.count(BlockPlacement::DiskStreamed), 0);
+        let ample_pinned =
+            refiner_fits_pinned_host(&ample_plan, ample_topology.has_pinned_host, refiner_bytes);
+        assert!(ample_pinned);
+        validate_no_disk_spill(&ample_plan, !ample_pinned)?;
         Ok(())
     }
 }
