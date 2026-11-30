@@ -1,11 +1,13 @@
 //! TPU execution backend built directly on the PJRT C API and StableHLO.
 
+pub mod audio_vae;
 pub mod dit_block;
 pub mod hlo;
 pub mod minimax_h3;
 pub mod pjrt;
 pub mod plan;
 pub mod vae_encoder;
+pub mod video_vae;
 pub mod vision;
 
 use anyhow::{Context, Result, bail, ensure};
