@@ -2571,10 +2571,18 @@ impl Drop for DenseStreaming {
     }
 }
 
+/// The checkpoint a dense tier streams its layers from, and the readers of its disk supply.
+struct DenseInput<'a> {
+    manifest: &'a TensorManifest,
+    order: Option<&'a [Vec<String>]>,
+    /// Threads the disk supply spawns, at most one a disk layer.
+    workers: usize,
+}
+
 impl DenseStreaming {
     /// `visits` is the count of visits the stage makes of its layers, when the stage declares
     /// it: the disk supply reads a layer once per visit. A stage with no count keeps a read of
-    /// every layer ahead of its visits.
+    /// every layer ahead of its visits. `workers` is the reader count of the disk supply.
     pub(crate) fn new(
         dir: &Path,
         manifest: &TensorManifest,
@@ -2582,8 +2590,21 @@ impl DenseStreaming {
         d: &Device,
         order: Option<&[Vec<String>]>,
         visits: Option<usize>,
+        workers: usize,
     ) -> Result<Self> {
-        Self::allocate(dir, Some((manifest, order)), plan, d, None, None, visits)
+        Self::allocate(
+            dir,
+            Some(DenseInput {
+                manifest,
+                order,
+                workers,
+            }),
+            plan,
+            d,
+            None,
+            None,
+            visits,
+        )
     }
 
     pub(crate) fn with_f32_cast(
@@ -2597,7 +2618,11 @@ impl DenseStreaming {
     ) -> Result<Self> {
         Self::allocate(
             dir,
-            Some((manifest, Some(order))),
+            Some(DenseInput {
+                manifest,
+                order: Some(order),
+                workers: super::engine::minimax_h3::dense_supply_workers(dir, manifest)?,
+            }),
             plan,
             d,
             None,
@@ -2621,7 +2646,7 @@ impl DenseStreaming {
 
     fn allocate(
         dir: &Path,
-        input: Option<(&TensorManifest, Option<&[Vec<String>]>)>,
+        input: Option<DenseInput<'_>>,
         plan: crate::prefill::DensePlacement,
         d: &Device,
         preloaded: Option<&[usize]>,
@@ -2696,10 +2721,13 @@ impl DenseStreaming {
             }
             Ok(())
         };
-        if let Some((manifest, Some(order))) = input {
+        if let Some(input) = input.as_ref()
+            && let Some(order) = input.order
+        {
             for (layer_index, names) in order.iter().enumerate() {
                 for name in names {
-                    let entry = manifest
+                    let entry = input
+                        .manifest
                         .entries
                         .get(name)
                         .with_context(|| format!("dense ordered tensor {name} missing"))?;
@@ -2718,8 +2746,9 @@ impl DenseStreaming {
                     add(name, layer_index, entry)?;
                 }
             }
-        } else if let Some((manifest, None)) = input {
-            for (name, entry) in manifest
+        } else if let Some(input) = input.as_ref() {
+            for (name, entry) in input
+                .manifest
                 .entries
                 .iter()
                 .filter(|(_, entry)| entry.is_linear_projection() && entry.layer.is_some())
@@ -2821,12 +2850,9 @@ impl DenseStreaming {
                 .iter()
                 .map(|layer| layer.source_bytes)
                 .collect::<Vec<_>>();
-            let manifest = input
-                .map(|(manifest, _)| manifest)
-                .context("dense supply needs a manifest")?;
-            let workers = super::engine::minimax_h3::dense_supply_workers(dir, manifest)?;
+            let input = input.as_ref().context("dense supply needs a manifest")?;
             Some(LayerSupply::spawn(
-                workers,
+                input.workers,
                 visits,
                 supply_ranges,
                 source_bytes,
@@ -3629,7 +3655,15 @@ impl WeightCatalog {
             );
         }
         let started = Instant::now();
-        let mut dense = DenseStreaming::new(dir, &manifest, plan, d, order.as_deref(), None)?;
+        let mut dense = DenseStreaming::new(
+            dir,
+            &manifest,
+            plan,
+            d,
+            order.as_deref(),
+            None,
+            supply_workers,
+        )?;
         let mut offsets = vec![0; layers.len()];
         let gemma = matches!(
             spec.architecture,
@@ -4998,6 +5032,7 @@ mod tests {
                 &device,
                 None,
                 Some(2),
+                crate::backend::cuda::engine::minimax_h3::dense_supply_workers(&root, &manifest)?,
             )
             .and_then(|mut dense| {
                 populate(&mut dense)?;
@@ -5038,8 +5073,17 @@ mod tests {
                     plan.slots.iter().all(Option::is_some),
                     "streaming gate has a resident layer"
                 );
-                let mut dense =
-                    DenseStreaming::new(&root, &manifest, plan, &device, None, Some(repeats))?;
+                let mut dense = DenseStreaming::new(
+                    &root,
+                    &manifest,
+                    plan,
+                    &device,
+                    None,
+                    Some(repeats),
+                    crate::backend::cuda::engine::minimax_h3::dense_supply_workers(
+                        &root, &manifest,
+                    )?,
+                )?;
                 if host_layers == 4 {
                     ensure!(
                         dense.supply.is_none(),
@@ -5136,7 +5180,15 @@ mod tests {
                 2 * per_layer,
                 2 * per_layer,
             )?;
-            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None, None)?;
+            let mut dense = DenseStreaming::new(
+                &root,
+                &manifest,
+                plan,
+                &device,
+                None,
+                None,
+                crate::backend::cuda::engine::minimax_h3::dense_supply_workers(&root, &manifest)?,
+            )?;
             let layer = dense
                 .layers
                 .iter()
@@ -5513,8 +5565,15 @@ mod tests {
                 q_plan.slots == [Some(0), Some(1), Some(0)],
                 "expected quant test 3 layers across 2 streaming slots: {q_plan:?}"
             );
-            let mut q_dense =
-                DenseStreaming::new(&root, &q_manifest, q_plan, &device, Some(&q_order), None)?;
+            let mut q_dense = DenseStreaming::new(
+                &root,
+                &q_manifest,
+                q_plan,
+                &device,
+                Some(&q_order),
+                None,
+                crate::backend::cuda::engine::minimax_h3::dense_supply_workers(&root, &q_manifest)?,
+            )?;
             let make_q4_blocks = |blocks: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
                 let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];
                 let mut raw = vec![0u8; blocks * 18];

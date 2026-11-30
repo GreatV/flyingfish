@@ -25,6 +25,7 @@ use crate::minimax_h3::{
     AdalnPlan, AdalnTimeEmbedder, H3Spec, ImageLayout, ImageSchedule, ImageSpec, LinearStorage,
     MODALITIES, adaln_input, image_row_plan, mixed_adaln_input, rotary_rows,
 };
+use crate::prefill::READER_COUNTS;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -1534,6 +1535,13 @@ impl DenseTier {
         (slot_count, slot_bytes, largest): (usize, usize, usize),
     ) -> Result<Self> {
         let workers = dense.supply_workers();
+        if workers > 0 && crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"h3_dense_supply": {
+                    "component": component, "workers": workers, "slots": slot_count, "slot_bytes": slot_bytes}})
+            );
+        }
         let reserve = pinned_host_reserve(
             if workers > 0 { workers } else { slot_count },
             slot_bytes,
@@ -5777,8 +5785,6 @@ fn upcast_from(
     finish_fp16_store_at(fp16_store, s, module, "upcast")
 }
 
-/// Calibrated concurrent-reader candidates for one drive, ascending.
-const DISK_READ_WORKERS: [usize; 4] = [1, 2, 4, 8];
 const DISK_READ_SCHEMA: u32 = 3;
 
 /// Measured aggregate direct-read rate per candidate worker count, persisted for one shard
@@ -5805,7 +5811,7 @@ fn pick_disk_workers(rates: &[f64; 4]) -> Result<usize> {
         .iter()
         .position(|rate| *rate >= 0.9 * best)
         .context("disk read rates hold no candidate")?;
-    Ok(DISK_READ_WORKERS[picked])
+    Ok(READER_COUNTS[picked])
 }
 
 /// Process-wide first calibration (probe bytes, rate at the picked count, count):
@@ -5868,7 +5874,7 @@ fn disk_read_samples(manifest: &TensorManifest) -> Result<Vec<(&str, &TensorEntr
     for entries in classes.iter_mut().flat_map(BTreeMap::values_mut) {
         entries.sort_by_key(|&(name, entry)| (std::cmp::Reverse(entry.bytes), name));
     }
-    let count = DISK_READ_WORKERS[DISK_READ_WORKERS.len() - 1];
+    let count = READER_COUNTS[READER_COUNTS.len() - 1];
     let mut samples = Vec::with_capacity(count);
     for class in classes.iter().filter(|class| !class.is_empty()) {
         let shards: Vec<&Vec<_>> = class.values().collect();
@@ -5947,7 +5953,7 @@ fn disk_reader_calibration(
                     "probe_bytes": cache.probe_bytes, "cached": true}})
             );
         }
-        let rate = cache.rates[DISK_READ_WORKERS
+        let rate = cache.rates[READER_COUNTS
             .iter()
             .position(|&workers| workers == cache.workers)
             .expect("persisted worker is a candidate")];
@@ -5963,7 +5969,7 @@ fn disk_reader_calibration(
     // transform after the slot fill, so it does not gate on fp16_weights here.
     let mut source = Source::new(dir, manifest, false);
     let mut rates = [0f64; 4];
-    for (index, &workers) in DISK_READ_WORKERS.iter().enumerate() {
+    for (index, &workers) in READER_COUNTS.iter().enumerate() {
         let mut requests = samples
             .iter()
             .zip(&mut bufs)
@@ -6009,7 +6015,7 @@ fn disk_reader_calibration(
                 "probe_bytes": probe_bytes, "requests": samples.len(), "cached": false}})
         );
     }
-    let rate = rates[DISK_READ_WORKERS
+    let rate = rates[READER_COUNTS
         .iter()
         .position(|&candidate| candidate == workers)
         .expect("picked worker is a candidate")];
@@ -6030,8 +6036,8 @@ struct StageRead {
     st_ino: u64,
     /// The shards the stage loads: name, size and modification time.
     files: ShardSet,
-    /// Windows planned and windows read over both passes; they differ when a pass stopped at its
-    /// limit.
+    /// Windows planned and windows read over the probe's passes; they differ when a pass stopped
+    /// at its limit.
     windows: usize,
     read: usize,
     /// Payload bytes a second of every window the stage's readers read together.
@@ -6041,6 +6047,11 @@ struct StageRead {
     /// has given, kept while a probe finds no class. `None` when the stage is priced at its
     /// aggregate.
     slow: Option<(f64, f64)>,
+    /// The rate the stage is priced at every count of [`READER_COUNTS`]: its rate at `workers`
+    /// scaled by each count's first-round rate over the one measured at `workers`. Set for a
+    /// stage whose placement prices every count.
+    #[serde(skip)]
+    rounds: Option<[f64; 4]>,
 }
 
 impl StageRead {
@@ -6055,7 +6066,8 @@ impl StageRead {
             "windows": self.windows, "read": self.read,
             "aggregate_bytes_per_second": self.aggregate,
             "slow_share": self.slow.map(|(share, _)| share),
-            "rate_bytes_per_second": self.rate()}})
+            "rate_bytes_per_second": self.rate(),
+            "rounds_bytes_per_second": self.rounds}})
     }
 }
 
@@ -6206,14 +6218,17 @@ fn stage_files(dir: &Path, manifest: &TensorManifest) -> Result<ShardSet> {
 }
 
 /// The windows one probe read: every window of the probe's size read alone as its bytes and
-/// rate, the windows planned and read over both passes, and the aggregate rate of the windows
-/// read together.
+/// rate, the windows planned and read over its passes, the aggregate rate of the windows read
+/// together, and that of their first round at every reader count.
 #[derive(Debug)]
 struct StageProbe {
     alone: Vec<(u64, f64)>,
     windows: usize,
     read: usize,
     aggregate: f64,
+    /// Every reader count of [`READER_COUNTS`] with the payload bytes a second of its pass over
+    /// the first round; `None` when the probe read `workers` alone.
+    rounds: Option<[(usize, f64); 4]>,
 }
 
 impl StageProbe {
@@ -6224,18 +6239,66 @@ impl StageProbe {
     }
 }
 
+/// Reads `windows` with `count` threads, `count` windows in flight: the first `round` of them
+/// whole whatever their time, the rest until `limit` has passed past that round. Returns the
+/// windows read and their payload bytes a second.
+fn read_together(
+    readers: &[SpanReader],
+    windows: &[(usize, u64, u64)],
+    (count, round, alignment): (usize, usize, usize),
+    limit: std::time::Duration,
+) -> Result<(usize, f64)> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (readers, windows, next, stop) = (&readers, &windows, &next, &stop);
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut buffer = AlignedBytes::new(STAGE_READ_WINDOW as usize, alignment)?;
+                while !stop.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(shard, at, width)) = windows.get(index) else {
+                        break;
+                    };
+                    readers[shard].read_direct(at, width, buffer.as_mut())?;
+                    if began.elapsed() > limit && next.load(Ordering::Relaxed) >= round {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("stage read probe reader panicked")?;
+        }
+        Ok(())
+    })?;
+    let read = next.load(Ordering::Relaxed).min(windows.len());
+    let bytes: u64 = windows[..read].iter().map(|&(_, _, width)| width).sum();
+    let elapsed = began.elapsed().as_secs_f64();
+    ensure!(
+        elapsed.is_finite() && elapsed > 0.0,
+        "stage read probe of the windows read together took no time"
+    );
+    Ok((read, bytes as f64 / elapsed))
+}
+
 /// Reads the windows of `files` in `dir` in two passes. The first reads one window at a time,
 /// in rounds of one window a shard at the points of [`stage_windows`]; the second reads the
 /// windows beside them with `workers` readers, `workers` windows in flight. Each pass reads its
 /// first round, one window of every shard, whole whatever its time, and stops at `limit` after
-/// it; it keeps what it read, and a first round slower than the limit is the measurement.
+/// it; it keeps what it read, and a first round slower than the limit is the measurement. With
+/// `every` the second pass's first round is read before it at every count of [`READER_COUNTS`],
+/// ascending.
 fn stage_probe(
     dir: &Path,
     files: &[(String, u64, (i64, i32))],
     (workers, count): (usize, usize),
-    limit: std::time::Duration,
+    (every, limit): (bool, std::time::Duration),
 ) -> Result<StageProbe> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     ensure!(workers > 0, "stage read probe worker count is zero");
     let mut readers = Vec::with_capacity(files.len());
     let mut alignment = 0u64;
@@ -6298,48 +6361,49 @@ fn stage_probe(
         }
         alone_read += 1;
     }
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let began = std::time::Instant::now();
-    std::thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let (readers, together, next, stop) = (&readers, &together, &next, &stop);
-            handles.push(scope.spawn(move || -> Result<()> {
-                let mut buffer = AlignedBytes::new(STAGE_READ_WINDOW as usize, alignment as usize)?;
-                while !stop.load(Ordering::Relaxed) {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(shard, at, width)) = together.get(index) else {
-                        break;
-                    };
-                    readers[shard].read_direct(at, width, buffer.as_mut())?;
-                    if began.elapsed() > limit && next.load(Ordering::Relaxed) >= round {
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                }
-                Ok(())
-            }));
+    let pass = |windows: &[(usize, u64, u64)], count: usize| {
+        read_together(&readers, windows, (count, round, alignment as usize), limit)
+    };
+    let mut planned = alone.len();
+    let mut read_all = alone_read;
+    let rounds = if every {
+        ensure!(
+            READER_COUNTS.contains(&workers),
+            "stage read probe worker count {workers} is no reader count"
+        );
+        let mut rounds = [(0, 0.0); 4];
+        for (slot, count) in rounds.iter_mut().zip(READER_COUNTS) {
+            let (read, rate) = pass(&together[..round], count)?;
+            *slot = (count, rate);
+            planned += round;
+            read_all += read;
         }
-        for handle in handles {
-            handle.join().expect("stage read probe reader panicked")?;
-        }
-        Ok(())
-    })?;
-    let read = next.load(Ordering::Relaxed).min(together.len());
-    let bytes: u64 = together[..read].iter().map(|&(_, _, width)| width).sum();
-    let elapsed = began.elapsed().as_secs_f64();
-    ensure!(
-        elapsed.is_finite() && elapsed > 0.0,
-        "stage read probe of {} took no time",
-        dir.display()
-    );
-    let read = alone_read + read;
+        Some(rounds)
+    } else {
+        None
+    };
+    let (read, aggregate) = pass(&together, workers)?;
+    planned += together.len();
+    read_all += read;
     Ok(StageProbe {
         alone: read_alone,
-        windows: alone.len() + together.len(),
-        read,
-        aggregate: bytes as f64 / elapsed,
+        windows: planned,
+        read: read_all,
+        aggregate,
+        rounds,
     })
+}
+
+/// The rate at every reader count: `priced`, the rate at `workers`, scaled by each count's
+/// first-round rate over the one measured at `workers`.
+fn anchored_rates(priced: f64, rounds: [(usize, f64); 4], workers: usize) -> [f64; 4] {
+    let first = |count: usize| {
+        rounds
+            .iter()
+            .find(|(other, _)| *other == count)
+            .map_or(priced, |&(_, rate)| rate)
+    };
+    std::array::from_fn(|index| priced * first(READER_COUNTS[index]) / first(workers))
 }
 
 /// The read rate of the shards `manifest` loads from `dir`, measured at every setup: its
@@ -6348,12 +6412,16 @@ fn stage_probe(
 /// a pass reads of every shard. Under `runtime` the measurement is kept for the directory's
 /// device and inode beside its file set: behind a record of the same shards a class once recorded
 /// is kept at a bound that only goes down, and behind a record of other shards a class found takes
-/// the recorded rate at most. A probe that stopped at its limit is kept as any other.
+/// the recorded rate at most. A probe that stopped at its limit is kept as any other. With `every`
+/// the record carries the stage's rate at every reader count of [`READER_COUNTS`]: its rate at
+/// `workers`, the aggregate or the slow class's bound, scaled by each count's first-round rate
+/// over the one measured at `workers`.
 fn stage_read(
     dir: &Path,
     manifest: &TensorManifest,
     runtime: &Path,
     (workers, drives): (usize, usize),
+    every: bool,
 ) -> Result<StageRead> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
@@ -6383,14 +6451,14 @@ fn stage_read(
         .checked_mul(drives)
         .context("stage read window count overflow")?
         .max(STAGE_READ_LEAST.div_ceil(files.len()));
-    let probe = stage_probe(dir, &files, (workers, count), STAGE_READ_LIMIT)?;
+    let probe = stage_probe(dir, &files, (workers, count), (every, STAGE_READ_LIMIT))?;
     let class = slow_windows(&probe.alone);
     let slow = match &prior {
         Some(prior) if prior.files == files => kept(class, prior.slow),
         Some(prior) => bounded(class, Some(prior.rate())),
         None => class,
     };
-    let measured = StageRead {
+    let mut measured = StageRead {
         schema: STAGE_READ_SCHEMA,
         st_dev,
         st_ino,
@@ -6399,7 +6467,18 @@ fn stage_read(
         read: probe.read,
         aggregate: probe.aggregate,
         slow,
+        rounds: None,
     };
+    measured.rounds = probe.rounds.map(|rounds| {
+        let anchored = anchored_rates(measured.rate(), rounds, workers);
+        std::array::from_fn(|index| {
+            if READER_COUNTS[index] == workers {
+                measured.rate()
+            } else {
+                anchored[index]
+            }
+        })
+    });
     super::super::closure::write_cache(&path, &measured)?;
     if crate::backend::diagnostics_enabled() {
         eprintln!("{}", measured.report(workers));
@@ -6427,6 +6506,7 @@ fn plant_stage_bound(
         read: 0,
         aggregate: bound,
         slow: Some((share, bound)),
+        rounds: None,
     };
     super::super::closure::write_cache(
         &runtime.join(format!(
@@ -6435,6 +6515,30 @@ fn plant_stage_bound(
         )),
         &record,
     )
+}
+
+/// Writes the calibration of `dir`'s shard directory into `runtime` with `rates` at the reader
+/// counts of [`READER_COUNTS`], as an earlier setup kept it. Returns the count the rule picks.
+#[cfg(test)]
+fn plant_reader_calibration(runtime: &Path, dir: &Path, rates: [f64; 4]) -> Result<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir)?;
+    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    let workers = pick_disk_workers(&rates)?;
+    std::fs::write(
+        runtime.join(format!(
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
+        )),
+        serde_json::to_vec(&DiskReadWorkers {
+            schema: DISK_READ_SCHEMA,
+            st_dev,
+            st_ino,
+            probe_bytes: 83886080,
+            rates,
+            workers,
+        })?,
+    )?;
+    Ok(workers)
 }
 
 /// manifest's dense linears.
@@ -6671,6 +6775,7 @@ fn place_layers(
             source_layers,
             roles,
             visits: Some(visits),
+            workers: supply_workers,
         },
         d,
         base,
@@ -6694,6 +6799,9 @@ struct StageLayers<'a> {
     roles: &'a [&'a str],
     /// The count of visits the stage makes of its layers, when the stage declares it.
     visits: Option<usize>,
+    /// Readers the stage's disk supply spawns: the calibrated count, or the count its placement
+    /// was priced at.
+    workers: usize,
 }
 
 fn bind_layers(
@@ -6708,6 +6816,7 @@ fn bind_layers(
         source_layers,
         roles,
         visits,
+        workers,
     } = stage;
     let tier = if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
@@ -6720,6 +6829,7 @@ fn bind_layers(
             d,
             None,
             visits,
+            workers,
         )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
@@ -7377,6 +7487,7 @@ fn place_stored_layers(
             d,
             Some(&order),
             Some(visits),
+            dense_supply_workers(&base.reader.dir, base.manifest)?,
         )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
@@ -8503,6 +8614,7 @@ impl Dit {
                         source_layers: &sizing.source_layers,
                         roles: &LINEAR_ROLES,
                         visits: Some(visits),
+                        workers: dense_supply_workers(&base.reader.dir, base.manifest)?,
                     },
                     d,
                     &mut base,
@@ -9373,6 +9485,7 @@ impl ImageDit {
                         source_layers: &sizing.source_layers,
                         roles: &LINEAR_ROLES,
                         visits: Some(visits),
+                        workers: dense_supply_workers(&base.reader.dir, base.manifest)?,
                     },
                     d,
                     &mut base,
@@ -10203,7 +10316,7 @@ impl Conditioner {
         spec: &crate::model_spec::ModelSpec,
         (layers, capacity, media): (usize, usize, usize),
         mut base: Source<'_>,
-        (placement, plan): (Placement, Option<crate::prefill::DensePlacement>),
+        (placement, plan): (Placement, Option<(crate::prefill::DensePlacement, usize)>),
         requests: usize,
     ) -> Result<Self> {
         ensure!(
@@ -10230,13 +10343,14 @@ impl Conditioner {
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
         let visits = crate::prefill::placement_visits(1, requests)?;
         let one_shot = plan.is_none() && requests == 1;
-        let tier = if let Some(plan) = plan {
+        let tier = if let Some((plan, workers)) = plan {
             bind_layers(
                 StageLayers {
                     component: "conditioner",
                     source_layers: &bytes,
                     roles: &TEXT_ROLES,
                     visits: Some(visits),
+                    workers,
                 },
                 d,
                 &mut base,
@@ -21353,6 +21467,77 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_LORA"]
+    fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let model = image_e2e_env("FF_H3_VIDEO_MODEL")?;
+        let lora = image_e2e_env("FF_H3_LORA")?;
+        let spec = H3Spec::read(&model)?;
+        let runtime = std::env::temp_dir().join(format!(
+            "ff-h3-video-planted-readers-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&runtime)?;
+        let result = (|| -> Result<()> {
+            // The text encoder's calibration as a run of 2026-11-29 kept it: 2.34, 3.78, 4.40 and
+            // 4.90 GB/s at 1, 2, 4 and 8 readers, eight readers by the rule.
+            let calibrated = plant_reader_calibration(
+                &runtime,
+                &model.join("text_encoder"),
+                [
+                    2.3422747154454346e9,
+                    3.783433865042861e9,
+                    4.39992065191314e9,
+                    4.899416224419518e9,
+                ],
+            )?;
+            ensure!(
+                calibrated == 8,
+                "the planted calibration picks {calibrated} readers"
+            );
+            let options = crate::RunOptions {
+                device: 0,
+                runtime_dir: runtime.clone(),
+                verbose: true,
+            };
+            let session = VideoSession::open(
+                (&model, None),
+                (Some(&lora), None),
+                &options,
+                [video_gate_request(
+                    (&model, &spec),
+                    (47, 379, (8, (6.0, 3.0)), "a boat passing a stone pier"),
+                )?]
+                .map(Ok),
+            )?;
+            let [
+                (conditioner, conditioner_disk),
+                (transformer, transformer_disk),
+            ] = session.supply_readers();
+            // Frozen 2026-11-30 before the run, from the solver on the recorded MiniMax-H3
+            // inputs: the conditioner's first round reads near its aggregate at two and at four
+            // readers, so two readers price least and the transformer keeps the calibrated eight.
+            ensure!(
+                conditioner == 2.min(conditioner_disk)
+                    && transformer == calibrated.min(transformer_disk),
+                "the supplies spawned {conditioner} and {transformer} readers over {conditioner_disk} and {transformer_disk} disk layers at a calibration of {calibrated}"
+            );
+            println!(
+                "H3_VIDEO_READER_COUNT PASS calibrated={calibrated} conditioner={conditioner}/{conditioner_disk} transformer={transformer}/{transformer_disk}"
+            );
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(runtime);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
     /// Cells (a), (b) and (e). Cell (d) is the contract `image_rgb8` test. Cell (c) has no tau.
     /// Captured generated noise is patchified into rows. Posterior epsilon and the reference mix stay NCHW.
     #[test]
@@ -24261,14 +24446,15 @@ mod h3_direct_batch_tests {
 
     #[test]
     fn disk_worker_pick_takes_the_smallest_candidate_near_the_best_rate() -> Result<()> {
-        use super::{DISK_READ_WORKERS, pick_disk_workers};
+        use super::pick_disk_workers;
+        use crate::prefill::READER_COUNTS;
         assert_eq!(pick_disk_workers(&[1.0e9, 5.0e9, 8.0e9, 7.0e9])?, 4);
         assert_eq!(pick_disk_workers(&[1.0e9, 7.6e9, 8.0e9, 7.9e9])?, 2);
         assert_eq!(pick_disk_workers(&[6.0e9, 7.0e9, 8.0e9, 7.5e9])?, 4);
         assert_eq!(pick_disk_workers(&[2.0e9, 2.0e9, 2.0e9, 2.0e9])?, 1);
         assert!(pick_disk_workers(&[0.0, 1.0e9, 1.0e9, 1.0e9]).is_err());
         assert!(pick_disk_workers(&[f64::NAN, 1.0e9, 1.0e9, 1.0e9]).is_err());
-        assert_eq!(DISK_READ_WORKERS, [1, 2, 4, 8]);
+        assert_eq!(READER_COUNTS, [1, 2, 4, 8]);
         Ok(())
     }
 
@@ -24575,7 +24761,12 @@ mod h3_direct_batch_tests {
             );
             // Each pass reads rounds of one window a shard: three, then two, two and two. The
             // short shard's window is read and is no member of a class.
-            let probe = stage_probe(&dir, &files, (2, 4), std::time::Duration::from_secs(60))?;
+            let probe = stage_probe(
+                &dir,
+                &files,
+                (2, 4),
+                (false, std::time::Duration::from_secs(60)),
+            )?;
             ensure!(
                 probe.windows == 18
                     && probe.read == 18
@@ -24593,7 +24784,12 @@ mod h3_direct_batch_tests {
             // is the measurement: one reader reads exactly the six windows, more readers leave
             // one window in flight each at most.
             for workers in [1, 2, 3] {
-                let slow = stage_probe(&dir, &files, (workers, 4), std::time::Duration::ZERO)?;
+                let slow = stage_probe(
+                    &dir,
+                    &files,
+                    (workers, 4),
+                    (false, std::time::Duration::ZERO),
+                )?;
                 ensure!(
                     slow.partial()
                         && slow.windows == 18
@@ -24615,7 +24811,7 @@ mod h3_direct_batch_tests {
                 &dir,
                 &files,
                 (3, 1024),
-                std::time::Duration::from_millis(20),
+                (false, std::time::Duration::from_millis(20)),
             )?;
             ensure!(
                 partial.partial()
@@ -24624,11 +24820,83 @@ mod h3_direct_batch_tests {
                     && !partial.alone.is_empty(),
                 "{partial:?}"
             );
-            // Measured and kept first. One leaf drive behind the directory: a pass still reads
-            // the least 48 windows, 16 of every long shard.
-            let first = stage_read(&dir, &manifest, &runtime, (2, 1))?;
+            // A pass read together reads its first round, one window of every shard, whole
+            // whatever the limit, at every reader count.
+            let readers = [
+                SpanReader::open(&dir.join("a.bin"), true)?,
+                SpanReader::open(&dir.join("b.bin"), true)?,
+                SpanReader::open(&dir.join("s.bin"), true)?,
+            ];
+            let first_round = [(0, 0, 8 << 20), (1, 0, 8 << 20), (2, 0, 4097)];
+            let alignment = readers
+                .iter()
+                .map(|reader| reader.alignment as usize)
+                .max()
+                .unwrap_or(4096);
+            for count in [1, 2, 4, 8] {
+                let (read, rate) = read_together(
+                    &readers,
+                    &first_round,
+                    (count, 3, alignment),
+                    std::time::Duration::ZERO,
+                )?;
+                ensure!(
+                    read == 3 && rate.is_finite() && rate > 0.0,
+                    "count {count}: {read} windows at {rate}"
+                );
+            }
+            // Every reader count: before the second pass its first round is read at each of the
+            // four counts. Four readers and 20 ms plan 12 windows more, 4,110, and read the four
+            // rounds beside the first round of each pass.
+            let counted = stage_probe(
+                &dir,
+                &files,
+                (4, 1024),
+                (true, std::time::Duration::from_millis(20)),
+            )?;
+            let rounds = counted
+                .rounds
+                .filter(|rounds| {
+                    rounds
+                        .iter()
+                        .all(|&(_, rate)| rate.is_finite() && rate > 0.0)
+                })
+                .map(|rounds| rounds.map(|(count, _)| count));
             ensure!(
-                first.windows == 66 && first.read == 66 && first.aggregate > 0.0,
+                rounds == Some([1, 2, 4, 8])
+                    && counted.windows == 4110
+                    && counted.read >= 18
+                    && counted.read <= 4110,
+                "{counted:?}"
+            );
+            ensure!(
+                stage_probe(
+                    &dir,
+                    &files,
+                    (3, 4),
+                    (true, std::time::Duration::from_secs(60))
+                )
+                .is_err(),
+                "a worker count outside the reader counts probed every count"
+            );
+            // A count's rate is the aggregate scaled by its first-round rate over the calibrated
+            // count's.
+            assert_eq!(
+                anchored_rates(6.0, [(1, 2.0), (2, 4.0), (4, 5.0), (8, 3.0)], 2),
+                [3.0, 6.0, 7.5, 4.5]
+            );
+            // Measured and kept first. One leaf drive behind the directory: a pass still reads
+            // the least 48 windows, 16 of every long shard. The record carries the rate at every
+            // reader count, its own at the calibrated count; the file keeps none of them.
+            let first = stage_read(&dir, &manifest, &runtime, (2, 1), true)?;
+            ensure!(
+                first.windows == 66 + 4 * 3
+                    && first.read == 66 + 4 * 3
+                    && first.aggregate > 0.0
+                    && first.rounds.is_some_and(|rounds| {
+                        rounds[1] == first.rate()
+                            && rounds.iter().all(|&rate| rate.is_finite() && rate > 0.0)
+                    }),
                 "{first:?}"
             );
             let record = runtime.join(format!(
@@ -24637,26 +24905,34 @@ mod h3_direct_batch_tests {
             ));
             let kept_record =
                 || -> Result<StageRead> { Ok(serde_json::from_slice(&std::fs::read(&record)?)?) };
+            ensure!(
+                kept_record()?.rounds.is_none(),
+                "the record file keeps the rates of the reader counts"
+            );
             // Shards no longer than a window are read whole, so no probe of them finds a class.
             let short = write([("a.bin", 5 << 20), ("b.bin", 4 << 20), ("s.bin", 4097)])?;
             // A recorded class survives a later probe of the same shards that finds none, in the
             // session and in the record, and that probe is a new measurement.
             plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
-            let again = stage_read(&dir, &short, &runtime, (2, 4))?;
+            let again = stage_read(&dir, &short, &runtime, (2, 4), true)?;
             ensure!(
-                again.windows == 6
-                    && again.read == 6
+                again.windows == 18
+                    && again.read == 18
                     && again.aggregate > 0.5
                     && again.slow == Some((0.25, 0.5))
                     && again.rate() == 0.5
-                    && kept_record()?.rate() == 0.5,
+                    && kept_record()?.rate() == 0.5
+                    // Under a kept class every count's rate is the bound scaled by its round rate.
+                    && again.rounds.is_some_and(|rounds| {
+                        rounds[1] == 0.5 && rounds.iter().all(|&rate| rate > 0.0)
+                    }),
                 "{again:?}"
             );
             // Without a recorded class the stage is priced at what the probe measured.
             let mut bare: StageRead = kept_record()?;
             bare.slow = None;
             std::fs::write(&record, serde_json::to_vec(&bare)?)?;
-            let again = stage_read(&dir, &short, &runtime, (2, 4))?;
+            let again = stage_read(&dir, &short, &runtime, (2, 4), false)?;
             ensure!(
                 again.windows == 6
                     && again.read == 6
@@ -24669,7 +24945,7 @@ mod h3_direct_batch_tests {
             let mut more = std::fs::read(dir.join("s.bin"))?;
             more.push(0);
             std::fs::write(dir.join("s.bin"), &more)?;
-            let remeasured = stage_read(&dir, &short, &runtime, (2, 8))?;
+            let remeasured = stage_read(&dir, &short, &runtime, (2, 8), false)?;
             ensure!(
                 remeasured.windows == 6
                     && remeasured.read == 6
@@ -24777,7 +25053,6 @@ mod h3_direct_batch_tests {
         use crate::backend::cuda::weights::DenseStreaming;
         use crate::prefill::DensePlacement;
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir().join(format!("ff-dense-loaded-{}", std::process::id()));
         std::fs::create_dir_all(root.join("runtime"))?;
         let result = (|| -> Result<()> {
@@ -24845,23 +25120,7 @@ mod h3_direct_batch_tests {
             };
             // One supply worker from the persisted calibration of the fixture's device.
             let runtime = root.join("runtime");
-            let (st_dev, st_ino) = {
-                let metadata = std::fs::metadata(&root)?;
-                (metadata.dev(), metadata.ino())
-            };
-            std::fs::write(
-                runtime.join(format!(
-                    "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
-                )),
-                serde_json::to_vec(&DiskReadWorkers {
-                    schema: DISK_READ_SCHEMA,
-                    st_dev,
-                    st_ino,
-                    probe_bytes: 0,
-                    rates: [1.0; 4],
-                    workers: 1,
-                })?,
-            )?;
+            plant_reader_calibration(&runtime, &root, [1.0; 4])?;
             let (_, _, workers) = seed_dense_supply_workers(&root, &manifest, &runtime)?;
             ensure!(
                 workers == 1,
@@ -24873,7 +25132,15 @@ mod h3_direct_batch_tests {
                 "loaded-layer test slots: {:?}",
                 plan.slots
             );
-            let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None, Some(3))?;
+            let mut dense = DenseStreaming::new(
+                &root,
+                &manifest,
+                plan,
+                &device,
+                None,
+                Some(3),
+                dense_supply_workers(&root, &manifest)?,
+            )?;
             ensure!(
                 dense.supply_workers() == 1,
                 "the supply spawned {} workers",
@@ -25427,7 +25694,7 @@ mod h3_direct_batch_tests {
             (device_budget_4090, host_budget_4090, PAGE),
             rates_4090,
             0.0,
-            2,
+            [2; 3],
         )?
         .context("uncounted 4090 plan")?;
         let uncounted_cond_host = uncounted.plans[0].host.iter().filter(|&&h| h).count();
@@ -25460,7 +25727,7 @@ mod h3_direct_batch_tests {
             (device_budget_4090, host_budget_4090, PAGE),
             rates_4090,
             0.0,
-            2,
+            [2; 3],
         )?
         .context("fixed 4090 plan")?;
         assert!(fixed.keeps_preload_ring);
@@ -25539,7 +25806,7 @@ mod h3_direct_batch_tests {
             (tight_dev, exact_for_two - 1, PAGE),
             (19.0e9, 4.0e9),
             0.0,
-            2,
+            [2; 3],
         )?
         .context("tight one-short plan")?;
         assert!(one_short.keeps_preload_ring);
@@ -25564,7 +25831,7 @@ mod h3_direct_batch_tests {
             (tight_dev, exact_for_two, PAGE),
             (19.0e9, 4.0e9),
             0.0,
-            2,
+            [2; 3],
         )?
         .context("tight exact plan")?;
         assert!(exact.keeps_preload_ring);
@@ -25591,7 +25858,7 @@ mod h3_direct_batch_tests {
             (tight_dev, disk_only_budget, PAGE),
             (19.0e9, 4.0e9),
             0.0,
-            2,
+            [2; 3],
         )?
         .context("extreme tight budget must fall back instead of failing init")?;
         assert!(!extreme.keeps_preload_ring);

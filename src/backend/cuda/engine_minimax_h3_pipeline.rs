@@ -475,26 +475,46 @@ struct VideoTransformer {
 }
 
 /// The rate each priced stage is priced at, measured on the files that stage loads: one probe
-/// a stage, its windows spread over the leaf drives behind the directory's device.
+/// a stage, its windows spread over the leaf drives behind the directory's device. The first
+/// stage is probed at every reader count too: the second array is its rate at each, in
+/// [`READER_COUNTS`] order.
 fn stage_read_rates(
     (runtime, workers): (&Path, usize),
     stages: [(&Path, &TensorManifest); 3],
-) -> Result<[f64; 3]> {
-    let mut rates = [0.0; 3];
-    for (rate, (dir, manifest)) in rates.iter_mut().zip(stages) {
+) -> Result<([f64; 3], [f64; 4])> {
+    let mut disk = [0.0; 3];
+    let mut readers = [0.0; 4];
+    for (stage, (rate, (dir, manifest))) in disk.iter_mut().zip(stages).enumerate() {
         let drives = super::block_drive_count(dir)?.0;
-        let read = stage_read(dir, manifest, runtime, (workers, drives))?;
+        let read = stage_read(dir, manifest, runtime, (workers, drives), stage == 0)?;
         *rate = read.rate();
+        if stage == 0 {
+            readers = read
+                .rounds
+                .expect("the first stage's probe reads every reader count");
+        }
     }
-    Ok(rates)
+    Ok((disk, readers))
 }
+
+/// The decoder groups a video placement priced: the chosen group's tile batch, stage limit,
+/// placement, inputs and reader prices, and every group's price.
+#[cfg(feature = "cuda")]
+type PricedGroups = (
+    usize,
+    usize,
+    crate::prefill::PricedDense,
+    serde_json::Value,
+    [crate::prefill::ReaderPrice; 4],
+    Vec<serde_json::Value>,
+);
 
 /// The inputs of a placement price as the plan line prints them.
 fn placement_inputs(
     stages: &[crate::prefill::DenseStage<'_>],
     (device, host, page): (usize, usize, usize),
     rates: crate::prefill::StageRates,
-    (decoder_stream_layer_seconds, ring_workers): (f64, usize),
+    (decoder_stream_layer_seconds, stage_workers): (f64, [usize; 3]),
 ) -> serde_json::Value {
     serde_json::json!({
         "stages": stages
@@ -507,7 +527,7 @@ fn placement_inputs(
                 "compute_floor": stage.compute_floor}))
             .collect::<Vec<_>>(),
         "limits": [device, host, page], "pcie": rates.pcie, "disk": rates.disk,
-        "decoder_stream_layer_seconds": decoder_stream_layer_seconds, "ring_workers": ring_workers})
+        "decoder_stream_layer_seconds": decoder_stream_layer_seconds, "stage_workers": stage_workers})
 }
 
 /// The transformer's manifest and the directory its shards load from.
@@ -1723,17 +1743,22 @@ impl DecoderVisitCost {
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
         rates: impl Into<crate::prefill::StageRates>,
         ring_workers: usize,
-    ) -> Result<(
-        usize,
-        usize,
-        crate::prefill::PricedDense,
-        serde_json::Value,
-        Vec<serde_json::Value>,
-    )> {
-        use crate::prefill::{PricedDense, try_price_dense_stages};
+    ) -> Result<PricedGroups> {
+        use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts};
         let rates = rates.into();
         let slots = geometry.tiles.count();
-        let mut best: Option<(bool, f64, usize, usize, PricedDense, serde_json::Value)> = None;
+        // A decoder group's ring flag and price, its tile batch and stage limit, its placement,
+        // inputs and reader prices.
+        type Best = (
+            bool,
+            f64,
+            usize,
+            usize,
+            PricedDense,
+            serde_json::Value,
+            [ReaderPrice; 4],
+        );
+        let mut best: Option<Best> = None;
         let mut alternatives = Vec::new();
         for batch in (1..=cap).rev() {
             let groups = slots.div_ceil(batch);
@@ -1755,7 +1780,7 @@ impl DecoderVisitCost {
             let visits = geometry.chunks * groups;
             stages[2].visits = visits;
             let stage_limit = stage_and_work - charged;
-            let Some(priced) = try_price_dense_stages(
+            let Some((priced, prices)) = try_price_reader_counts(
                 stages,
                 (stage_limit, host, page),
                 rates,
@@ -1765,13 +1790,7 @@ impl DecoderVisitCost {
             else {
                 continue;
             };
-            let tier_seconds = priced
-                .decoder_streamed_seconds
-                .into_iter()
-                .chain(priced.decoder_resident_seconds)
-                .min_by(f64::total_cmp)
-                .context("decoder placement lacks a price")?;
-            let seconds = tier_seconds + visits as f64 * self.group_seconds();
+            let seconds = priced.seconds() + visits as f64 * self.group_seconds();
             let streamed = priced.plans[2].slots.iter().flatten().count();
             let demand = |disk_only| {
                 priced
@@ -1791,26 +1810,24 @@ impl DecoderVisitCost {
                 "decoder_launches": visits * (self.launches + 12 * streamed),
                 "decoder_stream_handoffs": visits * 2 * streamed,
                 "keeps_preload_ring": priced.keeps_preload_ring, "seconds": seconds,
+                "stage_workers": priced.stage_workers, "reader_prices": prices,
             }));
             let inputs = placement_inputs(
                 &stages,
                 (stage_limit, host, page),
-                rates,
-                (self.streamed_block_seconds(), ring_workers),
+                priced.rates,
+                (self.streamed_block_seconds(), priced.stage_workers),
             );
-            if best.as_ref().is_none_or(
-                |(prev_ring, previous, ..): &(
-                    bool,
-                    f64,
-                    usize,
-                    usize,
-                    PricedDense,
-                    serde_json::Value,
-                )| {
+            // A group that keeps the decoder's preload ring comes before one that does not; then
+            // the fewer seconds win.
+            let better = match &best {
+                Some((prev_ring, previous, ..)) => {
                     (priced.keeps_preload_ring && !*prev_ring)
                         || (priced.keeps_preload_ring == *prev_ring && seconds < *previous)
-                },
-            ) {
+                }
+                None => true,
+            };
+            if better {
                 best = Some((
                     priced.keeps_preload_ring,
                     seconds,
@@ -1818,13 +1835,14 @@ impl DecoderVisitCost {
                     stage_limit,
                     priced,
                     inputs,
+                    prices,
                 ));
             }
         }
-        let (_, _, batch, device_budget, priced, inputs) = best.with_context(|| format!(
+        let (_, _, batch, device_budget, priced, inputs, prices) = best.with_context(|| format!(
             "resident video has no decoder group and dense placement within device={stage_and_work} host={host} bytes"
         ))?;
-        Ok((batch, device_budget, priced, inputs, alternatives))
+        Ok((batch, device_budget, priced, inputs, prices, alternatives))
     }
 
     fn group_seconds(&self) -> f64 {
@@ -2072,6 +2090,26 @@ impl VideoSession {
                 .count(),
         ))
     }
+
+    /// The readers the conditioner's and the transformer's disk supplies spawned, each beside the
+    /// disk layers it serves.
+    pub(in crate::backend::cuda) fn supply_readers(&self) -> [(usize, usize); 2] {
+        let supply = |tier: &Option<super::DenseTier>| {
+            let plan = &tier.as_ref()?.dense.plan;
+            Some((
+                tier.as_ref()?.dense.supply_workers(),
+                plan.slots
+                    .iter()
+                    .zip(&plan.host)
+                    .filter(|(slot, host)| slot.is_some() && !**host)
+                    .count(),
+            ))
+        };
+        [
+            supply(&self.text.conditioner.tier).unwrap_or((0, 0)),
+            supply(&self.transform.dit.tier).unwrap_or((0, 0)),
+        ]
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -2242,16 +2280,18 @@ impl VideoSession {
             seed_dense_supply_workers(&text_dir, &text_manifest, &options.runtime_dir)?;
         let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&device)?;
         let (dit_dir, dit_manifest) = transformer_source((&transformer, gguf), &spec)?;
+        let (disk_rates, readers) = stage_read_rates(
+            (&options.runtime_dir, ring_workers),
+            [
+                (&text_dir, &text_manifest),
+                (&dit_dir, &dit_manifest),
+                (&vae_dir, &vae_manifest),
+            ],
+        )?;
         let rates = crate::prefill::StageRates {
             pcie,
-            disk: stage_read_rates(
-                (&options.runtime_dir, ring_workers),
-                [
-                    (&text_dir, &text_manifest),
-                    (&dit_dir, &dit_manifest),
-                    (&vae_dir, &vae_manifest),
-                ],
-            )?,
+            disk: disk_rates,
+            readers,
         };
         let visit = DecoderVisitCost::measure(
             &device,
@@ -2340,13 +2380,14 @@ impl VideoSession {
                     .checked_sub(4 << 30)
                     .and_then(|bytes| bytes.checked_sub(rgb_staging_bytes))
                     .context("resident video host reserve")?;
-                let (batch, device_budget, priced, inputs, alternatives) = visit.price_groups(
-                    (&vae, &decode_geometry, cap),
-                    stages,
-                    (stage_and_work, budget, host, page),
-                    rates,
-                    ring_workers,
-                )?;
+                let (batch, device_budget, priced, inputs, prices, alternatives) = visit
+                    .price_groups(
+                        (&vae, &decode_geometry, cap),
+                        stages,
+                        (stage_and_work, budget, host, page),
+                        rates,
+                        ring_workers,
+                    )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
                 let bytes = TileWork::charged_bytes(
                     &vae,
@@ -2370,6 +2411,7 @@ impl VideoSession {
                     priced.device_bytes.iter().sum::<usize>() <= live_budget,
                     "resident video stage placement exceeds the live budget {live_budget} after allocating {batch} tiles"
                 );
+                let stage_workers = priced.stage_workers;
                 let PricedDense {
                     plans: [text, dit, decoder],
                     device_bytes,
@@ -2378,6 +2420,7 @@ impl VideoSession {
                     decoder_resident_seconds,
                     decoder_streamed_seconds,
                     keeps_preload_ring,
+                    ..
                 } = priced;
                 let dit_fill_bounce = sizing.fill_workers
                     * dit
@@ -2405,6 +2448,8 @@ impl VideoSession {
                         "decoder_launch_seconds": visit.launch_seconds, "decoder_handoff_seconds": visit.handoff_seconds,
                         "device_memory_bytes_per_second": device.info.memory_bytes_per_second,
                         "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes,
+                        "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                        "reader_prices": prices, "stage_workers": stage_workers,
                         "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
                         "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
                         "dit_rows": layout.rows(), "dit_compute_floor_seconds": compute_floor,
@@ -2419,11 +2464,11 @@ impl VideoSession {
                         "placement_inputs": inputs,
                     }})
                 );
-                later = Some((text, decoder, work));
+                later = Some((text, stage_workers[0], decoder, work));
                 Ok(dit)
             }),
         )?;
-        let (text_plan, decode_plan, work) =
+        let (text_plan, text_workers, decode_plan, work) =
             later.context("resident video placement was not bound")?;
         let conditioner = Conditioner::with_plan(
             &device,
@@ -2434,7 +2479,7 @@ impl VideoSession {
                 &text_manifest,
                 device.info.arch.fp16_stored_half(),
             ),
-            (Placement::Derived, Some(text_plan)),
+            (Placement::Derived, Some((text_plan, text_workers))),
             request_count,
         )?;
         conditioner.prepare(&text_blas, count)?;
@@ -2742,16 +2787,18 @@ impl ImageSession {
         let transformer = model.join("transformer_diffusers");
         let manifest = MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
             .minimax_h3_image_manifest(&image)?;
+        let (disk_rates, readers) = stage_read_rates(
+            (&options.runtime_dir, ring_workers),
+            [
+                (&dir, &text_manifest),
+                (&transformer, &manifest),
+                (&vae_dir, &vae_manifest),
+            ],
+        )?;
         let rates = crate::prefill::StageRates {
             pcie,
-            disk: stage_read_rates(
-                (&options.runtime_dir, ring_workers),
-                [
-                    (&dir, &text_manifest),
-                    (&transformer, &manifest),
-                    (&vae_dir, &vae_manifest),
-                ],
-            )?,
+            disk: disk_rates,
+            readers,
         };
         let mut sample_blas = blas("MiniMax-H3-Image")?;
         let table =
@@ -2766,7 +2813,9 @@ impl ImageSession {
             // One supply serves every request of the session.
             crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
             &mut |sizing, owned, bind_ffn| {
-                use crate::prefill::{DensePlacement, DenseStage, PricedDense, price_dense_stages};
+                use crate::prefill::{
+                    DensePlacement, DenseStage, PricedDense, try_price_reader_counts,
+                };
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
@@ -2858,6 +2907,19 @@ impl ImageSession {
                 )?;
                 let host = host_available.saturating_sub(4 << 30);
                 let device = DensePlacement::device_budget(free, total, fixed, 0, temporary)?;
+                let (priced, prices) = try_price_reader_counts(
+                    stages,
+                    (device, host, device_page),
+                    rates,
+                    0.0,
+                    ring_workers,
+                )?
+                .with_context(|| {
+                    format!(
+                        "resident image slots and weights cannot fit device={device} host={host} bytes"
+                    )
+                })?;
+                let (stage_workers, priced_rates) = (priced.stage_workers, priced.rates);
                 let PricedDense {
                     plans: [text, dit, decode],
                     device_bytes,
@@ -2866,7 +2928,8 @@ impl ImageSession {
                     decoder_resident_seconds,
                     decoder_streamed_seconds,
                     keeps_preload_ring,
-                } = price_dense_stages(stages, (device, host, device_page), rates, ring_workers)?;
+                    ..
+                } = priced;
                 let dit_fill_bounce = sizing.fill_workers
                     * dit
                         .host
@@ -2886,6 +2949,8 @@ impl ImageSession {
                         "keeps_decoder_preload_ring": keeps_preload_ring,
                         "transient_device_bytes": temporary, "decoder_fixed_gpu_bytes": decoder_fixed,
                         "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes, "disk_ring_workers": ring_workers,
+                        "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                        "reader_prices": prices, "stage_workers": stage_workers,
                         "device_allocation_granularity": device_page,
                         "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
                         "dit_compute_floor_seconds": compute_floor,
@@ -2896,21 +2961,28 @@ impl ImageSession {
                         "conditioner": &text, "dit": &dit, "decoder": &decode,
                         "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
                         "placement_inputs": placement_inputs(
-                            &stages, (device, host, device_page), rates, (0.0, ring_workers)),
+                            &stages, (device, host, device_page), priced_rates, (0.0, stage_workers)),
                     }})
                 );
-                later = Some((text, decode, decoder_work, encode, temporary));
+                later = Some((
+                    text,
+                    stage_workers[0],
+                    decode,
+                    decoder_work,
+                    encode,
+                    temporary,
+                ));
                 Ok((dit, device_after, ffn))
             },
         )?;
-        let (text_plan, decode_plan, decoder_work, encode, temporary) =
+        let (text_plan, text_workers, decode_plan, decoder_work, encode, temporary) =
             later.context("resident image placement was not bound")?;
         let conditioner = Conditioner::with_plan(
             &d,
             &text_spec,
             (TEXT_ENCODER_LAYER, count, temporary),
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
-            (Placement::Derived, Some(text_plan)),
+            (Placement::Derived, Some((text_plan, text_workers))),
             request_count,
         )?;
         conditioner.prepare(&text_blas, count)?;
@@ -5479,7 +5551,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
             2,
         )
     };
-    let (batch, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
+    let (batch, _, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
     let price = |tiles| {
         alternatives
             .iter()
