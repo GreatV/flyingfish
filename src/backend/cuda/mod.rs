@@ -12,6 +12,7 @@ pub mod contracts;
 pub mod copy;
 pub mod cubin;
 pub mod decode;
+mod disk_read;
 pub mod draft;
 pub mod dsa;
 pub mod engine;

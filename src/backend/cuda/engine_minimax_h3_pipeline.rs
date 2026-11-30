@@ -11,9 +11,9 @@ use super::vae::{
 use super::{
     AdalnTable, BlockContext, BlockKernels, Conditioner, ConditionerInput, ConditionerPrompt, Dit,
     ImageDit, Placement, Source, conditioner_embeds, conditioner_rope, embedding_rows,
-    image_block_spec, image_runs, seed_dense_supply_workers, stage_read, stored_allocation_bytes,
-    stored_allocation_granularity,
+    image_block_spec, image_runs, stored_allocation_bytes, stored_allocation_granularity,
 };
+use crate::backend::cuda::disk_read::{STAGE_READ_LIMIT, seed_dense_supply_workers, stage_read};
 use crate::backend::cuda::{
     Device, blas::Blas, closure::Closure, cubin, ops::Ops, weights::WeightCatalog,
 };
@@ -485,13 +485,13 @@ fn stage_read_rates(
     let mut disk = [0.0; 3];
     let mut readers = [0.0; 4];
     for (stage, (rate, (dir, manifest))) in disk.iter_mut().zip(stages).enumerate() {
-        let drives = super::block_drive_count(dir)?.0;
+        let drives = crate::backend::cuda::disk_read::block_drive_count(dir)?.0;
         let read = stage_read(
             dir,
             manifest,
             runtime,
             (workers, drives),
-            super::STAGE_READ_LIMIT,
+            STAGE_READ_LIMIT,
             stage == 0,
         )?;
         *rate = read.rate();

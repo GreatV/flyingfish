@@ -593,6 +593,40 @@ impl SpanReader {
         Ok(())
     }
 
+    /// Reads the file window that holds `[start, start+len)` through `staging`, which is
+    /// replaced when it holds less than the window and the alignment, and returns the `len`
+    /// bytes at `start`. The window begins at the alignment below `start`, ends at the next
+    /// alignment or at the end of the file, and is read with [`Self::read_direct`].
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn read_window<'a>(
+        &self,
+        start: u64,
+        len: usize,
+        staging: &'a mut AlignedBytes,
+    ) -> Result<&'a [u8]> {
+        let align = self.alignment as usize;
+        let head = usize::try_from(start % self.alignment)
+            .context("window head exceeds the address space")?;
+        let begin = start - head as u64;
+        let width = len
+            .checked_add(head)
+            .and_then(|bytes| bytes.checked_add(align - 1))
+            .context("window width overflow")?
+            & !(align - 1);
+        let rest = usize::try_from(
+            self.len
+                .checked_sub(begin)
+                .context("window begins past the end of the file")?,
+        )?;
+        let width = width.min(rest).max(len + head);
+        if staging.len() < width + align {
+            *staging = AlignedBytes::new(width + align, align)?;
+        }
+        let span = staging.as_mut();
+        self.read_direct(begin, width as u64, span)?;
+        Ok(&span[head..head + len])
+    }
+
     /// The callback receives the original request index and its complete native bytes.
     pub(crate) fn read_spans(
         &self,
