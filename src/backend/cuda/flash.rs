@@ -341,7 +341,6 @@ struct Attention {
 unsafe impl DeviceRepr for Attention {}
 
 impl Flash {
-    #[cfg(feature = "cuda")]
     pub(super) fn allocated_bytes(&self) -> usize {
         4 * (self.lse.len()
             + self.split.as_ref().map_or(0, |split| split.workspace.len())

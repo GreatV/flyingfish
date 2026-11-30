@@ -86,15 +86,12 @@ impl ImageDecoder {
         spec: &VaeSpec,
         component: &Path,
         manifest: &TensorManifest,
+        budget: &mut super::H3Budget,
     ) -> Result<Self> {
-        let (free, total) = device.ctx.mem_get_info()?;
         let bytes = decoder_weight_bytes(manifest);
-        ensure!(
-            bytes <= device.workspace_budget(free, free, total / 16)?,
-            "image VAE decoder weights need {bytes} bytes"
-        );
+        budget.charge_device("image_vae_decoder_weights", bytes)?;
         let mut loader = DecoderWeightLoad::new(component, manifest, device.info.arch.clone());
-        loader.preload_resident(device, "image-vae")?;
+        loader.preload_resident(device, "image-vae", budget)?;
         Self::from_weights(device, spec, loader)
     }
 
@@ -433,6 +430,14 @@ pub(super) struct ImageDecodeStage {
     work: ImageWork,
 }
 
+impl ImageWork {
+    pub(super) fn device_bytes(&self) -> usize {
+        self.core.allocated_bytes()
+            + 4 * (self.grid.len() + self.rgb.len())
+            + 2 * (self.raw.len() + self.planar.len())
+    }
+}
+
 impl ImageDecodeStage {
     pub(super) fn minimum_work(spec: &VaeSpec, canvas: [usize; 2]) -> Result<usize> {
         let tiles = VaeTiles::released(spec, canvas[0], canvas[1])?;
@@ -444,17 +449,12 @@ impl ImageDecodeStage {
         spec: &VaeSpec,
         canvas: [usize; 2],
         later: usize,
+        budget: &mut super::H3Budget,
     ) -> Result<ImageWork> {
-        let (free, total) = device.ctx.mem_get_info()?;
-        let budget = device.workspace_budget(free, free, total / 16)?;
-        ImageDecoder::work_for(
-            device,
-            spec,
-            canvas,
-            budget
-                .checked_sub(later)
-                .context("image VAE workspace tier reserve")?,
-        )
+        let work_budget = budget.device_available_after("image_vae_workspace", later)?;
+        let work = ImageDecoder::work_for(device, spec, canvas, work_budget)?;
+        budget.charge_device("image_vae_workspace", work.device_bytes())?;
+        Ok(work)
     }
 
     pub(super) fn bind(
@@ -463,8 +463,10 @@ impl ImageDecodeStage {
         (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
         work: ImageWork,
         plan: crate::prefill::DensePlacement,
+        budget: &super::H3Budget,
     ) -> Result<Self> {
-        let loader = DecoderWeightLoad::with_plan("image-vae", device, spec, dir, manifest, plan)?;
+        let loader =
+            DecoderWeightLoad::with_plan("image-vae", device, spec, dir, manifest, plan, budget)?;
         let decoder = ImageDecoder::from_weights(device, spec, loader)?;
         decoder.core.bind(blas, &work.core)?;
         Ok(Self { decoder, work })
@@ -533,6 +535,7 @@ impl ImageEncodeSetup {
         device: &Device,
         (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
         extent: [usize; 2],
+        budget: &mut super::H3Budget,
     ) -> Result<Self> {
         let [height, width] = extent;
         let pixels = height
@@ -544,7 +547,7 @@ impl ImageEncodeSetup {
             .and_then(|n| n.checked_mul(spec.latent_channels))
             .context("resident image encoder noise extent overflow")?;
         let (frame, output) = image_encode_shape(spec, extent, pixels, noise)?;
-        let encoder = KeyframeEncoder::load(device, spec, dir, manifest, true)?;
+        let encoder = KeyframeEncoder::load(device, spec, dir, manifest, true, budget)?;
         let tiles = VaeTiles::released(spec, frame[0], frame[1])?;
         let future = image_encode_future(spec, &tiles, frame, output)?;
         let transient_bytes = pixels
@@ -567,18 +570,20 @@ impl ImageEncodeSetup {
         4 * (5 * activations + minimum_columns)
     }
 
-    pub(super) fn bind(self, device: &Device, later: usize) -> Result<ImageEncodeStage> {
-        let (free, total) = device.ctx.mem_get_info()?;
-        let reserved = (total / 16)
-            .checked_add(later)
-            .context("resident image encoder reserve overflow")?;
-        let budget = device.workspace_budget(free, free, reserved)?;
+    pub(super) fn bind(
+        self,
+        device: &Device,
+        later: usize,
+        budget: &mut super::H3Budget,
+    ) -> Result<ImageEncodeStage> {
+        let work_budget = budget.device_available_after("resident_image_encoder_work", later)?;
         let work = EncodeWork::allocate(
             &device.stream,
             (self.tiles.height, self.tiles.width),
             self.sizing,
-            budget,
+            work_budget,
         )?;
+        budget.charge_device("resident_image_encoder_work", work.device_bytes())?;
         Ok(ImageEncodeStage {
             encoder: self.encoder,
             work,
@@ -639,6 +644,7 @@ pub(super) fn decode_image_device(
     model: &Path,
     latent: &CudaSlice<f32>,
     extent: [usize; 2],
+    budget: &mut super::H3Budget,
 ) -> Result<CudaSlice<f32>> {
     let component = model.join("vae_diffusers");
     let config = component.join("config.json");
@@ -664,10 +670,9 @@ pub(super) fn decode_image_device(
         extent.into_iter().all(|n| n > 0) && latent.len() == elements,
         "image VAE normalized latent extent mismatch"
     );
-    let decoder = ImageDecoder::new(device, &spec.single_frame(), &component, &manifest)?;
-    let (free, total) = device.ctx.mem_get_info()?;
-    let budget = device.workspace_budget(free, free, total / 16)?;
-    let work = decoder.work(device, canvas, budget)?;
+    let decoder = ImageDecoder::new(device, &spec.single_frame(), &component, &manifest, budget)?;
+    let work = decoder.work(device, canvas, budget.device_remaining)?;
+    budget.charge_device("image_vae_decode_work", work.device_bytes())?;
     decoder.core.bind(blas, &work.core)?;
     decoder.run(&device.stream, blas, work, latent)
 }
@@ -680,6 +685,7 @@ pub(super) fn encode_image_device(
     rgb: &CudaSlice<f32>,
     extent: [usize; 2],
     epsilon: &CudaSlice<f32>,
+    budget: &mut super::H3Budget,
 ) -> Result<(CudaSlice<f32>, [usize; 2])> {
     let component = model.join("vae_diffusers");
     let published = crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
@@ -690,19 +696,17 @@ pub(super) fn encode_image_device(
     let checkpoint =
         crate::checkpoint::MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?;
     let manifest = checkpoint.minimax_h3_image_vae_manifest(&published)?;
-    let encoder = KeyframeEncoder::load(device, &spec, &component, &manifest, true)?;
+    let encoder = KeyframeEncoder::load(device, &spec, &component, &manifest, true, budget)?;
     let tiles = VaeTiles::released(&spec, shape.0[0], shape.0[1])?;
-    let (free, total) = device.ctx.mem_get_info()?;
-    let budget = device.workspace_budget(free, free, total / 16)?;
     let future = image_encode_future(&spec, &tiles, shape.0, shape.1)?;
+    let work_budget = budget.device_available_after("image_encoder_frame_buffers", future)?;
     let mut work = EncodeWork::with_budget(
         &device.stream,
         &encoder,
         (tiles.height, tiles.width),
-        budget
-            .checked_sub(future)
-            .context("image encoder budget holds no frame buffers")?,
+        work_budget,
     )?;
+    budget.charge_device("image_encoder_work", work.device_bytes())?;
     let [_, _, latents] = encoder.encode_frame(
         (&device.stream, blas),
         &mut work,
@@ -1057,8 +1061,13 @@ impl<'a> DecoderWeightLoad<'a> {
     /// the slot on the upload stream and returns it after its event. The ring holds
     /// `in_flight` slots of the largest tensor; a host budget that denies it keeps the
     /// serial chunked staging in [`DecoderWeightLoad::tensor`]. Nothing is retried.
-    fn preload_resident(&mut self, d: &Device, component: &'static str) -> Result<()> {
-        self.preload_resident_from(d, component, &mut None)
+    fn preload_resident(
+        &mut self,
+        d: &Device,
+        component: &'static str,
+        budget: &super::H3Budget,
+    ) -> Result<()> {
+        self.preload_resident_from(d, component, &mut None, budget)
     }
 
     /// `hoist` sources every resident tensor from the arena instead of the ring.
@@ -1067,6 +1076,7 @@ impl<'a> DecoderWeightLoad<'a> {
         d: &Device,
         component: &'static str,
         hoist: &mut Option<&mut VaeHoist>,
+        budget: &super::H3Budget,
     ) -> Result<()> {
         if let Some(hoist) = hoist.as_deref_mut() {
             let names: Vec<String> = self
@@ -1136,7 +1146,7 @@ impl<'a> DecoderWeightLoad<'a> {
                 cast: decoder_cast(&self.arch, name),
             });
         }
-        let plan = super::plan_resident_ring(component, &dir, &specs, shards.len())?;
+        let plan = super::plan_resident_ring(component, &dir, &specs, shards.len(), budget)?;
         if !plan.ring {
             return Ok(());
         }
@@ -1165,6 +1175,7 @@ impl<'a> DecoderWeightLoad<'a> {
         dir: &Path,
         manifest: &'a TensorManifest,
         plan: crate::prefill::DensePlacement,
+        budget: &super::H3Budget,
     ) -> Result<Self> {
         let mut loader = DecoderWeightLoad::new(dir, manifest, device.info.arch.clone());
         if plan.slot_bytes > 0 {
@@ -1227,9 +1238,10 @@ impl<'a> DecoderWeightLoad<'a> {
                 requests,
                 checks,
                 (slot_count, slot_bytes, largest),
+                budget,
             )?);
         }
-        loader.preload_resident(device, component)?;
+        loader.preload_resident(device, component, budget)?;
         Ok(loader)
     }
 
@@ -1321,6 +1333,10 @@ pub(super) struct VaeHoist {
 }
 
 impl VaeHoist {
+    pub(super) fn arena_bytes(&self) -> usize {
+        self.arena.len()
+    }
+
     /// Joins the fill; a failed read propagates the reader's error text.
     fn join(&mut self) -> Result<()> {
         if let Some(fill) = self.fill.as_mut() {
@@ -1337,10 +1353,6 @@ impl Drop for VaeHoist {
     }
 }
 
-/// Reads and narrows every video VAE decoder tensor into a pageable arena on a background
-/// fill thread. The derivation hoists only when the DiT placement has no disk tier
-/// (`disk_tier` false, after the DiT fills joined) and the sensed host budget covers the
-/// arena plus a 4 GiB reserve; a skip prints its reason. Nothing is retried.
 /// Validates one hoisted pinned window (the loader's finite checks) and copies it into the
 /// dense pinned tier.
 fn hoisted_pinned_window(
@@ -1359,14 +1371,12 @@ fn hoisted_pinned_window(
     Ok(())
 }
 
-/// Hoist admission: the arena stays live while decode senses host memory for the decoder's
-/// pinned tier, so both must fit beside the reserve.
-fn hoist_fits(available: usize, total: usize) -> Result<bool> {
-    Ok(available
+/// Hoist admission against remaining spendable host budget (`host_reserve` already deducted):
+/// the arena stays live while decode sizes its pinned tier, so both must fit in `host_remaining`.
+pub(super) fn hoist_fits(host_remaining: usize, total: usize) -> Result<bool> {
+    Ok(host_remaining
         >= total
             .checked_mul(2)
-            .context("video hoist admission overflow")?
-            .checked_add(4 << 30)
             .context("video hoist admission overflow")?)
 }
 
@@ -1423,25 +1433,28 @@ mod hoist_tests {
     #[test]
     fn hoist_admission_skips_where_the_arena_starves_the_pinned_tier() -> Result<()> {
         let total = 4_847_660_208usize;
-        // The pre-fix bound (arena + reserve) fits, but the pinned tier beside the live
-        // arena does not: the admission must skip.
-        let constrained = total + (4 << 30) + 1;
+        // Arena alone fits in remaining spendable host RAM, but arena + pinned tier does not.
+        let constrained = total + 1;
         ensure!(
-            constrained >= total + (4 << 30) && !hoist_fits(constrained, total)?,
+            constrained >= total && !hoist_fits(constrained, total)?,
             "constrained budget admitted the hoist"
         );
         ensure!(
-            hoist_fits(total.saturating_mul(2) + (4 << 30), total)?,
+            hoist_fits(total.saturating_mul(2), total)?,
             "healthy budget skipped the hoist"
         );
         Ok(())
     }
 }
 
+/// Reads and narrows every video VAE decoder tensor into a pageable arena on a background
+/// fill thread when the DiT has no disk tier (`!disk_tier`) and `budget.host_remaining` holds
+/// both the arena and the decoder's pinned tier. Charges `arena_bytes` to `budget`.
 pub(super) fn hoist_video_vae(
     model: &Path,
     disk_tier: bool,
     arch: &crate::backend::setup::DeviceArchitecture,
+    budget: &mut super::H3Budget,
 ) -> Result<Option<VaeHoist>> {
     let dir = model.join("vae");
     let spec = VaeSpec::read(model)?;
@@ -1472,8 +1485,7 @@ pub(super) fn hoist_video_vae(
         total += bytes;
     }
     let reason = if disk_tier { "skip:disk-tier" } else { "" };
-    let available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
-    let fits = hoist_fits(available, total)?;
+    let fits = hoist_fits(budget.host_remaining, total)?;
     let decision = if !reason.is_empty() {
         reason
     } else if fits {
@@ -1487,12 +1499,13 @@ pub(super) fn hoist_video_vae(
             serde_json::json!({"h3_fill_schedule": {
                 "component": "video-vae-hoist", "decision": decision,
                 "arena_bytes": total, "requests": requests.len(),
-                "host_available_bytes": available, "host_reserve_bytes": 4 << 30}})
+                "host_remaining_bytes": budget.host_remaining, "host_reserve_bytes": budget.host_reserve}})
         );
     }
     if decision != "hoist" {
         return Ok(None);
     }
+    budget.charge_host("video_vae_hoist", total)?;
     arena.resize(total, 0);
     let mut filled: Vec<OwnedRead> = Vec::with_capacity(requests.len());
     for mut request in requests {
@@ -1522,6 +1535,7 @@ fn video_weight_load<'a>(
     manifest: &'a TensorManifest,
     (future, mode): (usize, super::Placement),
     hoist: &mut Option<&mut VaeHoist>,
+    budget: &mut super::H3Budget,
 ) -> Result<DecoderWeightLoad<'a>> {
     if let Some(hoist) = hoist.as_deref_mut() {
         hoist.join()?;
@@ -1558,24 +1572,24 @@ fn video_weight_load<'a>(
     );
     let weights = decoder_weight_bytes(manifest);
     let fixed = weights - sizes.iter().sum::<usize>();
-    let (free, total) = d.ctx.mem_get_info()?;
-    let mut budget = crate::prefill::DensePlacement::device_budget(free, total, fixed, 0, future)?;
+    let pending = fixed
+        .checked_add(future)
+        .context("video VAE weight pending overflow")?;
+    let mut device_budget = budget.device_available_after("video_vae_weights", pending)?;
     if mode != super::Placement::Derived {
         let slots = 2 * sizes.iter().max().context("video VAE has no blocks")?;
         ensure!(
-            slots <= budget,
+            slots <= device_budget,
             "video BF16 stream slots exceed device budget"
         );
-        budget = slots;
+        device_budget = slots;
     }
-    let host = if sizes.iter().sum::<usize>() > budget {
-        usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?
-            .checked_sub(4 << 30)
-            .context("video host reserve")?
+    let host = if sizes.iter().sum::<usize>() > device_budget {
+        budget.host_remaining
     } else {
         0
     };
-    let plan = crate::prefill::DensePlacement::new(&sizes, Some(&sizes), budget, host)?;
+    let plan = crate::prefill::DensePlacement::new(&sizes, Some(&sizes), device_budget, host)?;
     ensure!(
         plan.disk_bytes == 0,
         "video BF16 pinned layer plan exceeds host budget"
@@ -1584,13 +1598,22 @@ fn video_weight_load<'a>(
         mode == super::Placement::Derived || plan.resident_bytes == 0,
         "forced streamed video decoder retained blocks"
     );
+    let device_used = fixed
+        .checked_add(plan.resident_bytes)
+        .and_then(|n| n.checked_add(2 * plan.slot_bytes))
+        .context("video VAE device weight charge overflow")?;
+    budget.charge_device("video_vae_weights", device_used)?;
+    if plan.host_bytes > 0 {
+        budget.charge_host("video_vae_pinned", plan.host_bytes)?;
+    }
     if crate::backend::diagnostics_enabled() {
         eprintln!(
             "{}",
             serde_json::json!({"video_vae_precision_placement": {
                 "weight_bytes":weights,"fixed_bytes":fixed,"resident_block_bytes":plan.resident_bytes,
                 "slot_bytes":2*plan.slot_bytes,"pinned_bytes":plan.host_bytes,"future_bytes":future,
-                "free_bytes":free,"total_bytes":total,"reserve_bytes":total/16,"dtype":"BF16/F32"
+                "device_remaining_bytes":budget.device_remaining,"total_bytes":budget.device_total,
+                "reserve_bytes":budget.device_reserve,"dtype":"BF16/F32"
             }})
         );
     }
@@ -1663,7 +1686,7 @@ fn video_weight_load<'a>(
                 }
             }
             loader.dense = Some(DenseTier { fill: None, dense });
-            loader.preload_resident_from(d, "video-vae", hoist)?;
+            loader.preload_resident_from(d, "video-vae", hoist, budget)?;
             return Ok(loader);
         }
         let slot_bytes = dense.plan.slot_bytes;
@@ -1674,9 +1697,10 @@ fn video_weight_load<'a>(
             requests,
             checks,
             (slot_count, slot_bytes, largest),
+            budget,
         )?);
     }
-    loader.preload_resident_from(d, "video-vae", hoist)?;
+    loader.preload_resident_from(d, "video-vae", hoist, budget)?;
     Ok(loader)
 }
 
@@ -1688,11 +1712,12 @@ impl VideoDecoder {
         manifest: &TensorManifest,
         placement: (usize, super::Placement),
         mut hoist: Option<&mut VaeHoist>,
+        budget: &mut super::H3Budget,
     ) -> Result<Self> {
         Self::from_weights(
             d,
             spec,
-            video_weight_load(d, spec, dir, manifest, placement, &mut hoist)?,
+            video_weight_load(d, spec, dir, manifest, placement, &mut hoist, budget)?,
         )
     }
 
@@ -1701,8 +1726,10 @@ impl VideoDecoder {
         device: &Device,
         (spec, dir, manifest): (&VaeSpec, &Path, &TensorManifest),
         plan: crate::prefill::DensePlacement,
+        budget: &super::H3Budget,
     ) -> Result<Self> {
-        let weights = DecoderWeightLoad::with_plan("video-vae", device, spec, dir, manifest, plan)?;
+        let weights =
+            DecoderWeightLoad::with_plan("video-vae", device, spec, dir, manifest, plan, budget)?;
         Self::from_weights(device, spec, weights)
     }
 
@@ -1792,17 +1819,14 @@ impl VideoDecoder {
         d: &Device,
         decoded: &CudaSlice<bf16>,
         shape: (usize, usize, usize),
+        budget: &super::H3Budget,
     ) -> Result<CudaSlice<u8>> {
         let count = shape
             .0
             .checked_mul(shape.2)
             .and_then(|n| n.checked_mul(3))
             .context("RGB output overflow")?;
-        let (free, total) = d.ctx.mem_get_info()?;
-        ensure!(
-            count <= d.workspace_budget(free, free, total / 16)?,
-            "RGB output exceeds memory budget"
-        );
+        budget.require_device("video_rgb_output", count)?;
         let output = unsafe { d.stream.alloc::<u8>(count)? };
         self.rgb_into(d, decoded, &output, shape)?;
         Ok(output)
@@ -1833,6 +1857,7 @@ impl VideoDecoder {
         d: &Device,
         tiles: &VaeTiles,
         shape: (usize, usize, usize),
+        budget: &mut super::H3Budget,
     ) -> Result<TileWork> {
         let spec = &self.spec;
         let tile = (
@@ -1850,15 +1875,15 @@ impl VideoDecoder {
         let mandatory = decode_bytes(spec, tiles, canvas)
             + 2 * spec.out_channels * total_frames * canvas.0 * canvas.1
             + 2 * spec.latent_channels * shape.0 * shape.1 * shape.2;
-        let (free, total) = d.ctx.mem_get_info()?;
-        let budget = crate::prefill::DensePlacement::device_budget(free, total, mandatory, 0, 0)?;
+        let work_budget = budget.device_available_after("video_vae_work", mandatory)?;
         let cap = Self::work_batch_cap(d, spec, tile, tiles.count())?;
-        let (batch, bytes) = Self::work_batch(spec, tile, tiles.count(), cap, budget)?;
+        let (batch, bytes) = Self::work_batch(spec, tile, tiles.count(), cap, work_budget)?;
+        budget.charge_device("video_vae_work", bytes)?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
                 serde_json::json!({"video_vae_bf16_plan":{
-            "linear_batch":batch,"attention_batch":batch,"work_bytes":bytes,"future_bytes":mandatory,"budget":budget}})
+            "linear_batch":batch,"attention_batch":batch,"work_bytes":bytes,"future_bytes":mandatory,"budget":work_budget}})
             );
         }
         TileWork::new(&d.stream, spec, tile, (batch, tiles.count()))
@@ -1936,8 +1961,9 @@ impl VideoDecoder {
         blas: &mut Blas,
         tiles: &VaeTiles,
         shape: (usize, usize, usize),
+        budget: &mut super::H3Budget,
     ) -> Result<()> {
-        let work = self.work(d, tiles, shape)?;
+        let work = self.work(d, tiles, shape, budget)?;
         self.bind(blas, &work)?;
         println!(
             "PASS VIDEO_BF16_SETUP linear={} attention={} bytes={}",
@@ -2333,7 +2359,7 @@ impl VideoDecoder {
                 "{}",
                 serde_json::json!({"h3_vae_decode": {"chunks": plan.chunks, "tiles": slots, "tokens_per_tile": w.tokens,
                     "frames": plan.frames, "raw_tile_bytes": 2 * raw.len(), "canvas_bytes": 2 * canvas.len(),
-                    "output_bytes": 2 * out.len(), "free_bytes": s.context().mem_get_info()?.0}})
+                    "output_bytes": 2 * out.len()}})
             );
         }
         let copy_frames = |s: &Arc<CudaStream>,
@@ -2836,8 +2862,9 @@ impl KeyframeEncoder {
         spec: &VaeSpec,
         vae_dir: &Path,
         manifest: &TensorManifest,
+        budget: &mut super::H3Budget,
     ) -> Result<Self> {
-        Self::load(d, spec, vae_dir, manifest, false)
+        Self::load(d, spec, vae_dir, manifest, false, budget)
     }
 
     fn load(
@@ -2846,25 +2873,21 @@ impl KeyframeEncoder {
         vae_dir: &Path,
         manifest: &TensorManifest,
         image: bool,
+        budget: &mut super::H3Budget,
     ) -> Result<Self> {
         let s = &d.stream;
-        let (free, total) = d.ctx.mem_get_info()?;
+        let device_before = budget.device_remaining;
         let expected: std::collections::BTreeSet<_> = manifest
             .entries
             .keys()
             .filter(|name| name.starts_with("encoder.") || name.starts_with("quant_conv."))
             .cloned()
             .collect();
-        if image {
-            let required: usize = expected
-                .iter()
-                .map(|name| manifest.entries[name].bytes)
-                .sum();
-            ensure!(
-                required <= d.workspace_budget(free, free, total / 16)?,
-                "image VAE encoder weights need {required} bytes"
-            );
-        }
+        let required: usize = expected
+            .iter()
+            .map(|name| manifest.entries[name].bytes)
+            .sum();
+        budget.charge_device("vae_encoder_weights", required)?;
         ensure!(
             spec.in_channels == VAE_PIXEL_MEAN.len(),
             "{} input channels, pixel normalisation has {}",
@@ -2959,7 +2982,7 @@ impl KeyframeEncoder {
                 "{}",
                 serde_json::json!({"h3_vae_encoder_placement": {"mode": "resident", "weight_bytes": bytes,
                     "tensors":consumed.len(),"image":image,
-                    "free_before_bytes": free, "free_after_bytes": d.ctx.mem_get_info()?.0, "total_bytes": total}})
+                    "device_remaining_before_bytes": device_before, "device_remaining_after_bytes": budget.device_remaining, "total_bytes": budget.device_total}})
             );
         }
         Ok(Self {
@@ -3388,6 +3411,15 @@ pub(crate) struct EncodeWork {
 }
 
 impl EncodeWork {
+    pub(crate) fn device_bytes(&self) -> usize {
+        4 * (self.x.len()
+            + self.y.len()
+            + self.normed.len()
+            + self.hidden.len()
+            + self.shortcut.len()
+            + self.columns.len())
+    }
+
     pub(crate) fn new(
         s: &Arc<CudaStream>,
         encoder: &KeyframeEncoder,
@@ -3677,6 +3709,7 @@ pub(crate) mod image_tests {
                     super::super::Placement::Derived,
                     super::super::Placement::Streamed,
                 ] {
+                    let mut budget = super::super::H3Budget::sample(&d)?;
                     let mut decoder = VideoDecoder::new(
                         &d,
                         &spec,
@@ -3684,10 +3717,15 @@ pub(crate) mod image_tests {
                         &manifest,
                         (future, placement),
                         None,
+                        &mut budget,
                     )?;
                     decoder.prefix_only = true;
-                    let mut work =
-                        decoder.work(&d, &tiles, (latent_frames, height / r, width / r))?;
+                    let mut work = decoder.work(
+                        &d,
+                        &tiles,
+                        (latent_frames, height / r, width / r),
+                        &mut budget,
+                    )?;
                     decoder.post_quant.bind(&mut blas, work.patches)?;
                     decoder.proj_in.bind(&mut blas, work.patches)?;
                     ensure!(
@@ -3831,6 +3869,7 @@ pub(crate) mod image_tests {
             let component = model.join("vae");
             let manifest = MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?
                 .minimax_h3_vae_manifest(&spec)?;
+            let mut budget = super::super::H3Budget::sample(&device)?;
             let mut decoder = VideoDecoder::new(
                 &device,
                 &spec,
@@ -3841,6 +3880,7 @@ pub(crate) mod image_tests {
                     super::super::Placement::Derived,
                 ),
                 None,
+                &mut budget,
             )?;
             decoder.prefix_only = true;
             let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
@@ -4031,7 +4071,8 @@ pub(crate) mod image_tests {
             runtime,
             Rc::new(Closure::new(true, "image VAE gate".into())),
         )?;
-        let decoder = ImageDecoder::new(&device, &spec, &component, &manifest)?;
+        let mut budget = super::super::H3Budget::sample(&device)?;
+        let decoder = ImageDecoder::new(&device, &spec, &component, &manifest, &mut budget)?;
         let mut defects = 0;
         let mut cells = 0;
         for (name, canvas) in [
@@ -4193,13 +4234,16 @@ pub(crate) mod image_tests {
                     && plan.disk_bytes == source_bytes - host_bytes,
                 "RUNNER_FAIL image VAE {name} tier not forced"
             );
-            let work = ImageDecodeStage::prepare_work(&device, &spec, canvas, 0)?;
+            let mut stage_budget = super::super::H3Budget::sample(&device)?;
+            let work =
+                ImageDecodeStage::prepare_work(&device, &spec, canvas, 0, &mut stage_budget)?;
             let mut stage = ImageDecodeStage::bind(
                 &device,
                 &mut blas,
                 (&component, &spec, &manifest),
                 work,
                 plan,
+                &stage_budget,
             )?;
             for request in 1..=2 {
                 let output = stage.run(&device, &blas, &latent)?;
@@ -4597,7 +4641,9 @@ pub(crate) mod image_tests {
             runtime,
             Rc::new(Closure::new(true, "image VAE encoder gate".into())),
         )?;
-        let encoder = KeyframeEncoder::load(&device, &spec, &component, &manifest, true)?;
+        let mut budget = super::super::H3Budget::sample(&device)?;
+        let encoder =
+            KeyframeEncoder::load(&device, &spec, &component, &manifest, true, &mut budget)?;
         let s = &device.stream;
         #[cfg(feature = "cuda")]
         let sm = {
@@ -5332,8 +5378,16 @@ pub(crate) mod image_tests {
             )?;
             let run = |blas: &mut Blas, placement| -> Result<Vec<bf16>> {
                 let future = TileWork::bytes(&spec, shape) + (1 << 30);
-                let decoder =
-                    VideoDecoder::new(&d, &spec, &component, &manifest, (future, placement), None)?;
+                let mut budget = super::super::H3Budget::sample(&d)?;
+                let decoder = VideoDecoder::new(
+                    &d,
+                    &spec,
+                    &component,
+                    &manifest,
+                    (future, placement),
+                    None,
+                    &mut budget,
+                )?;
                 let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
                 decoder.bind(blas, &work)?;
                 let input = s.clone_htod(&input_host)?;

@@ -111,6 +111,159 @@ fn bf16_preferred_for_device(
     Ok(sum <= free_bytes)
 }
 
+/// Device and host memory budget sampled once at session or request open.
+/// Reserves are deducted once at construction and stages deduct from `device_remaining`
+/// and `host_remaining` without re-reading live memory.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct H3Budget {
+    pub(crate) device_total: usize,
+    pub(crate) device_initial_free: usize,
+    pub(crate) device_reserve: usize,
+    pub(crate) device_remaining: usize,
+    pub(crate) device_granularity: usize,
+    pub(crate) host_initial_available: usize,
+    pub(crate) host_reserve: usize,
+    pub(crate) host_remaining: usize,
+}
+
+impl H3Budget {
+    pub(crate) fn sample(d: &Device) -> Result<Self> {
+        d.ctx.synchronize()?;
+        let (device_free, device_total) = d.ctx.mem_get_info()?;
+        let device_granularity = stored_allocation_granularity(d)?;
+        let host_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        Self::from_measured(
+            device_free,
+            device_total,
+            device_granularity,
+            host_available,
+        )
+    }
+
+    pub(crate) fn from_measured(
+        device_free: usize,
+        device_total: usize,
+        device_granularity: usize,
+        host_available: usize,
+    ) -> Result<Self> {
+        ensure!(
+            device_free <= device_total && device_granularity > 0,
+            "invalid H3 memory sample: free={device_free} total={device_total} granule={device_granularity}"
+        );
+        let device_reserve = crate::prefill::device_reserve(device_total);
+        let device_remaining = device_free.checked_sub(device_reserve).with_context(|| {
+            format!(
+                "initial free VRAM {device_free} is below device reserve {device_reserve} (total {device_total})"
+            )
+        })?;
+        let host_reserve = crate::prefill::host_reserve(host_available);
+        let host_remaining = host_available.checked_sub(host_reserve).with_context(|| {
+            format!(
+                "initial available host RAM {host_available} is below host reserve {host_reserve}"
+            )
+        })?;
+        Ok(Self {
+            device_total,
+            device_initial_free: device_free,
+            device_reserve,
+            device_remaining,
+            device_granularity,
+            host_initial_available: host_available,
+            host_reserve,
+            host_remaining,
+        })
+    }
+
+    pub(crate) fn device_limit(&self) -> usize {
+        self.device_initial_free - self.device_reserve
+    }
+
+    pub(crate) fn host_limit(&self) -> usize {
+        self.host_initial_available - self.host_reserve
+    }
+
+    /// Remaining host bytes available for pinned allocations after reserving kernel/driver metadata.
+    pub(crate) fn spendable_pinned_host(&self) -> usize {
+        self.host_remaining
+            .saturating_sub(crate::prefill::pinned_host_overhead(self.host_remaining))
+    }
+
+    pub(crate) fn charge_device(&mut self, stage: &str, bytes: usize) -> Result<usize> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let charged = stored_allocation_bytes(bytes, self.device_granularity)?;
+        self.charge_device_exact(stage, charged)?;
+        Ok(charged)
+    }
+
+    pub(crate) fn charge_device_exact(&mut self, stage: &str, bytes: usize) -> Result<()> {
+        self.device_remaining = self.device_remaining.checked_sub(bytes).with_context(|| {
+            format!(
+                "{stage} needs {bytes} device bytes; remaining {}",
+                self.device_remaining
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn release_device(&mut self, charged: usize) -> Result<()> {
+        let next = self
+            .device_remaining
+            .checked_add(charged)
+            .context("device budget release overflow")?;
+        ensure!(
+            next <= self.device_limit(),
+            "device budget release {charged} exceeds initial spendable {}",
+            self.device_limit()
+        );
+        self.device_remaining = next;
+        Ok(())
+    }
+
+    pub(crate) fn device_available_after(&self, stage: &str, pending: usize) -> Result<usize> {
+        self.device_remaining.checked_sub(pending).with_context(|| {
+            format!(
+                "{stage} pending reservation {pending} exceeds remaining device budget {}",
+                self.device_remaining
+            )
+        })
+    }
+
+    pub(crate) fn require_device(&self, stage: &str, needed: usize) -> Result<()> {
+        ensure!(
+            needed <= self.device_remaining,
+            "{stage} requires {needed} device bytes; remaining {}",
+            self.device_remaining
+        );
+        Ok(())
+    }
+
+    pub(crate) fn charge_host(&mut self, stage: &str, bytes: usize) -> Result<()> {
+        self.host_remaining = self.host_remaining.checked_sub(bytes).with_context(|| {
+            format!(
+                "{stage} needs {bytes} host bytes; remaining {}",
+                self.host_remaining
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn release_host(&mut self, bytes: usize) -> Result<()> {
+        let next = self
+            .host_remaining
+            .checked_add(bytes)
+            .context("host budget release overflow")?;
+        ensure!(
+            next <= self.host_limit(),
+            "host budget release {bytes} exceeds initial spendable {}",
+            self.host_limit()
+        );
+        self.host_remaining = next;
+        Ok(())
+    }
+}
+
 /// Selects `fl2va_bf16` over `fl2va_int8_convrot` when detected hardware has equal BF16/INT8 tensor-core rate
 /// and the BF16 checkpoint plus activations fit in device memory.
 pub(crate) fn prefer_hyperflow_bf16(
@@ -125,12 +278,12 @@ pub(crate) fn prefer_hyperflow_bf16(
     }
     let manifest = MappedCheckpoint::open_component(component, "diffusion_pytorch_model")?
         .minimax_h3_manifest(spec)?;
-    let (free, _total) = device.ctx.mem_get_info()?;
+    let budget = H3Budget::sample(&device)?;
     bf16_preferred_for_device(
         &device.info.arch,
         spec,
         geometry,
-        u64::try_from(free)?,
+        u64::try_from(budget.device_remaining)?,
         u64::try_from(manifest.resident_bytes)?,
     )
 }
@@ -166,10 +319,9 @@ pub(super) fn capture_graph(
     }
 }
 
-/// Decode normalized F32 NCHW image latents to F32 RGB HWC before clamp and quantization.
-pub fn image_decode(
+pub(super) fn image_decode_with_device(
+    (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     model: &Path,
-    (ordinal, runtime): (usize, &Path),
     extent: [usize; 2],
     normalized: &[f32],
 ) -> Result<Vec<f32>> {
@@ -177,6 +329,24 @@ pub fn image_decode(
         normalized.iter().all(|v| v.is_finite()),
         "image VAE input is nonfinite"
     );
+    let input = device.stream.clone_htod(normalized)?;
+    budget.charge_device("image_decode_input", std::mem::size_of_val(normalized))?;
+    let rgb = vae::decode_image_device(device, blas, model, &input, extent, budget)?;
+    let output = device.stream.clone_dtoh(&rgb)?;
+    ensure!(
+        output.iter().all(|v| v.is_finite()),
+        "image VAE output is nonfinite"
+    );
+    Ok(output)
+}
+
+/// Decode normalized F32 NCHW image latents to F32 RGB HWC before clamp and quantization.
+pub fn image_decode(
+    model: &Path,
+    (ordinal, runtime): (usize, &Path),
+    extent: [usize; 2],
+    normalized: &[f32],
+) -> Result<Vec<f32>> {
     let device = Device::new(ordinal)?;
     let ops = ops::Ops::new(&device.ctx)?;
     device.finish_upload()?;
@@ -186,20 +356,13 @@ pub fn image_decode(
         runtime,
         Rc::new(Closure::new(true, "image VAE".into())),
     )?;
-    let input = device.stream.clone_htod(normalized)?;
-    let rgb = vae::decode_image_device(&device, &mut blas, model, &input, extent)?;
-    let output = device.stream.clone_dtoh(&rgb)?;
-    ensure!(
-        output.iter().all(|v| v.is_finite()),
-        "image VAE output is nonfinite"
-    );
-    Ok(output)
+    let mut budget = H3Budget::sample(&device)?;
+    image_decode_with_device((&device, &mut blas, &mut budget), model, extent, normalized)
 }
 
-/// F32 RGB HWC in [0,255] and caller posterior noise to normalized F32 NCHW latents and their spatial extent.
-pub fn image_encode(
+pub(super) fn image_encode_with_device(
+    (device, blas, budget): (&Device, &Blas, &mut H3Budget),
     model: &Path,
-    (ordinal, runtime): (usize, &Path),
     extent: [usize; 2],
     rgb: &[f32],
     epsilon: &[f32],
@@ -213,6 +376,30 @@ pub fn image_encode(
         epsilon.iter().all(|v| v.is_finite()),
         "image VAE posterior noise is nonfinite"
     );
+    let pixels = device.stream.clone_htod(rgb)?;
+    let noise = device.stream.clone_htod(epsilon)?;
+    budget.charge_device(
+        "image_encode_inputs",
+        std::mem::size_of_val(rgb) + std::mem::size_of_val(epsilon),
+    )?;
+    let (latents, shape) =
+        vae::encode_image_device(device, blas, model, &pixels, extent, &noise, budget)?;
+    let output = device.stream.clone_dtoh(&latents)?;
+    ensure!(
+        output.iter().all(|v| v.is_finite()),
+        "image VAE encoder output is nonfinite"
+    );
+    Ok((output, shape))
+}
+
+/// F32 RGB HWC in [0,255] and caller posterior noise to normalized F32 NCHW latents and their spatial extent.
+pub fn image_encode(
+    model: &Path,
+    (ordinal, runtime): (usize, &Path),
+    extent: [usize; 2],
+    rgb: &[f32],
+    epsilon: &[f32],
+) -> Result<(Vec<f32>, [usize; 2])> {
     let device = Device::new(ordinal)?;
     let ops = ops::Ops::new(&device.ctx)?;
     device.finish_upload()?;
@@ -222,16 +409,8 @@ pub fn image_encode(
         runtime,
         Rc::new(Closure::new(true, "image VAE encoder".into())),
     )?;
-    let pixels = device.stream.clone_htod(rgb)?;
-    let noise = device.stream.clone_htod(epsilon)?;
-    let (latents, shape) =
-        vae::encode_image_device(&device, &blas, model, &pixels, extent, &noise)?;
-    let output = device.stream.clone_dtoh(&latents)?;
-    ensure!(
-        output.iter().all(|v| v.is_finite()),
-        "image VAE encoder output is nonfinite"
-    );
-    Ok((output, shape))
+    let mut budget = H3Budget::sample(&device)?;
+    image_encode_with_device((&device, &blas, &mut budget), model, extent, rgb, epsilon)
 }
 
 /// Direct-IO read granularity.
@@ -383,7 +562,6 @@ pub(super) fn resident_raw_finite(
 }
 
 const MIN_RING_CHUNK_BYTES: usize = 4 << 20;
-const RESIDENT_RING_HOST_RESERVE: usize = 4 << 30;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ResidentRingSpec {
@@ -675,15 +853,16 @@ pub(super) fn plan_resident_ring(
     dir: &Path,
     specs: &[ResidentRingSpec],
     shards: usize,
+    budget: &H3Budget,
 ) -> Result<ResidentRingPlan> {
     let (drives, drives_source) = block_drive_count(dir)?;
-    let raw_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     let live_bounce = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
-    let available = raw_available.saturating_sub(live_bounce);
+    let headroom = budget.host_remaining.saturating_sub(live_bounce);
+    let available = headroom.saturating_add(budget.host_reserve);
     let plan = derive_resident_ring(
         specs,
         (drives, shards),
-        (available, RESIDENT_RING_HOST_RESERVE),
+        (available, budget.host_reserve),
         align_min(),
     )?;
     if crate::backend::diagnostics_enabled() {
@@ -1037,6 +1216,11 @@ impl Drop for FillThread {
 static LIVE_FILL_BOUNCE_BYTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Current bounce bytes reserved by live background fills.
+pub(super) fn live_fill_bounce_bytes() -> usize {
+    LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Bounce bytes a fill holds reserved in [`LIVE_FILL_BOUNCE_BYTES`] until its thread is joined
 /// or dropped.
 struct FillBounce(usize);
@@ -1075,14 +1259,12 @@ fn fill_bounce_bound(requests: &[OwnedRead]) -> Result<(usize, usize, usize)> {
     Ok((shards, in_flight, bounce))
 }
 
-/// The host reserve a dense tier keeps beside its pinned layer copies: per supply worker the
-/// tier spawns (the calibrated count, at most one per streamed layer) one slot and one
-/// largest-tensor bounce buffer, and 4 GiB.
+/// Host staging bytes reserved per spawned disk supply worker: one slot and one largest-tensor
+/// bounce buffer per worker. The base OS host reserve is deducted once at `H3Budget` construction.
 fn pinned_host_reserve(supply_workers: usize, slot_bytes: usize, largest: usize) -> Result<usize> {
     slot_bytes
         .checked_add(largest)
         .and_then(|per_worker| supply_workers.checked_mul(per_worker))
-        .and_then(|bytes| bytes.checked_add(4 << 30))
         .context("pinned host reserve overflow")
 }
 
@@ -1091,22 +1273,22 @@ enum FillSchedule {
     Serial(Vec<OwnedRead>),
 }
 
-/// Derives whether a fill of `requests` runs beside the live fills within the sensed host
-/// budget, and schedules it: a background fill holds its bounce bound reserved until it joins or
-/// drops. `reserve` mirrors the caller's host-tier reserve ([`pinned_host_reserve`]). Serial
-/// keeps the inline order; nothing is retried.
+/// Derives whether a fill of `requests` runs beside live fills within `host_remaining`
+/// (spendable host bytes above the base OS reserve), keeping `reserve` extra headroom, and
+/// schedules it: a background fill holds its bounce bound reserved until it joins or drops.
+/// Serial keeps the inline order; nothing is retried.
 fn schedule_fill(
     component: &str,
     dir: &Path,
     requests: Vec<OwnedRead>,
+    host_remaining: usize,
     reserve: usize,
 ) -> Result<FillSchedule> {
     let (shards, in_flight, bound) = fill_bounce_bound(&requests)?;
     let bounce = FillBounce::reserve(bound);
     let live = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst) - bounce.0;
-    let available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     let background = !requests.is_empty()
-        && available
+        && host_remaining
             .checked_sub(live)
             .and_then(|bytes| bytes.checked_sub(bounce.0))
             .is_some_and(|bytes| bytes >= reserve);
@@ -1117,7 +1299,7 @@ fn schedule_fill(
                 "component": component, "decision": if background { "background" } else { "serial" },
                 "requests": requests.len(), "shards": shards, "in_flight": in_flight,
                 "bounce_bound_bytes": bounce.0, "live_fill_bounce_bytes": live,
-                "host_available_bytes": available, "host_reserve_bytes": reserve}})
+                "host_remaining_bytes": host_remaining, "host_reserve_bytes": reserve}})
         );
     }
     if !background {
@@ -1268,7 +1450,8 @@ impl DenseTier {
         dir: &Path,
         requests: Vec<OwnedRead>,
         checks: Vec<FillCheck>,
-        (slot_count, slot_bytes, largest): (usize, usize, usize),
+        (slot_count, slot_bytes, _largest): (usize, usize, usize),
+        budget: &H3Budget,
     ) -> Result<Self> {
         let workers = dense.supply_workers();
         if workers > 0 && crate::backend::diagnostics_enabled() {
@@ -1278,12 +1461,8 @@ impl DenseTier {
                     "component": component, "workers": workers, "slots": slot_count, "slot_bytes": slot_bytes}})
             );
         }
-        let reserve = pinned_host_reserve(
-            if workers > 0 { workers } else { slot_count },
-            slot_bytes,
-            largest,
-        )?;
-        let fill = match schedule_fill(component, dir, requests, reserve)? {
+        // Base OS host reserve, pinned host tiers, and supply staging are already charged on `budget`.
+        let fill = match schedule_fill(component, dir, requests, budget.host_remaining, 0)? {
             FillSchedule::Background(mut fill) => {
                 fill.checks = checks;
                 Some(fill)
@@ -1875,6 +2054,10 @@ impl AdalnTable {
         }
         Ok(Self { blocks, norm_out })
     }
+
+    pub(super) fn device_bytes(&self) -> usize {
+        (self.blocks.len() + self.norm_out.len()) * std::mem::size_of::<bf16>()
+    }
 }
 
 /// Initial FFN chunk ceiling before weight placement.
@@ -1896,14 +2079,14 @@ fn qualification_plan_family(base_family: bool, ff_in: bool) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FfnStorage {
+pub(crate) enum FfnStorage {
     FullAlias,
     HalfAlias,
     Owned,
 }
 
 impl FfnStorage {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::FullAlias => "full_alias",
             Self::HalfAlias => "half_alias",
@@ -1913,13 +2096,37 @@ impl FfnStorage {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FfnPlan {
-    chunk: usize,
-    storage: FfnStorage,
-    allocation: usize,
-    workspace: usize,
-    tensor_cost: f64,
-    launches: usize,
+pub(crate) struct FfnPlan {
+    pub(crate) chunk: usize,
+    pub(crate) storage: FfnStorage,
+    pub(crate) allocation: usize,
+    pub(crate) workspace: usize,
+    pub(crate) tensor_cost: f64,
+    pub(crate) launches: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoundFfn {
+    pub(super) rows: usize,
+    pub(super) plan: FfnPlan,
+    pub(super) workspace_budget: usize,
+}
+
+impl BoundFfn {
+    pub(super) fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rows": self.rows,
+            "chunk": self.plan.chunk,
+            "chunks": self.rows.div_ceil(self.plan.chunk),
+            "tail": self.rows % self.plan.chunk,
+            "storage": self.plan.storage.as_str(),
+            "allocation_bytes": self.plan.allocation,
+            "workspace_bytes": self.plan.workspace,
+            "workspace_budget_bytes": self.workspace_budget,
+            "estimated_tensor_cost": self.plan.tensor_cost,
+            "estimated_launches_per_block": self.plan.launches,
+        })
+    }
 }
 
 /// Real per-block FFN weight bytes, FLOPs/row, and sensed hardware throughput for chunk costing.
@@ -2283,6 +2490,14 @@ struct VectorWeight<T> {
     _arena: Option<Arc<CudaSlice<u8>>>,
 }
 
+impl<T> VectorWeight<T> {
+    fn owned_bytes(&self) -> usize {
+        self._owned
+            .as_ref()
+            .map_or(0, |b| b.len() * std::mem::size_of::<T>())
+    }
+}
+
 /// One base linear: dense BF16, int8 convrot (`qweight` `[out, in]`, `wscale` `[out]`), or `up(down(x))`.
 enum BlockLinear {
     Dense {
@@ -2300,6 +2515,18 @@ enum BlockLinear {
         up: Tensor<bf16, 2>,
         owned: Vec<CudaSlice<bf16>>,
     },
+}
+
+impl BlockLinear {
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Dense { owned, .. } => owned.as_ref().map_or(0, |b| b.len() * 2),
+            Self::Int8 { wscale, owned, .. } => {
+                wscale.owned_bytes() + owned.as_ref().map_or(0, |b| b.len())
+            }
+            Self::LowRank { owned, .. } => owned.iter().map(|b| b.len() * 2).sum(),
+        }
+    }
 }
 
 /// One block's weights. `linears` is `LINEAR_ROLES` order. Dense MiniMax views point into `storage` or a streaming
@@ -2323,6 +2550,29 @@ pub(crate) struct BlockWeights {
     ffo_a: CudaSlice<bf16>,
     ffo_b: CudaSlice<bf16>,
     rank: usize,
+}
+
+impl BlockWeights {
+    fn device_bytes(&self) -> usize {
+        let norms = self.norm1.owned_bytes()
+            + self.norm2.owned_bytes()
+            + self.norm_q.owned_bytes()
+            + self.norm_k.owned_bytes();
+        let linears: usize = self.linears.iter().map(BlockLinear::owned_bytes).sum();
+        let storage = self.storage.as_ref().map_or(0, |b| b.len() * 2);
+        let lora = (self.qkv_a.len()
+            + self.q_b.len()
+            + self.k_b.len()
+            + self.v_b.len()
+            + self.out_a.len()
+            + self.out_b.len()
+            + self.in_a.len()
+            + self.in_b.len()
+            + self.ffo_a.len()
+            + self.ffo_b.len())
+            * 2;
+        norms + linears + storage + lora
+    }
 }
 
 /// A checkpoint directory read through its manifest.
@@ -3233,6 +3483,29 @@ struct StoredPtrs {
 }
 
 impl BlockWork {
+    fn non_ffn_device_bytes(&self) -> usize {
+        let base =
+            (self.normed.len() + self.attention_kv.len() + self.v_raw.len() + self.lora.len()) * 2;
+        let stored = self.stored.as_ref().map_or(0, |s| {
+            s.mid.len() * 2
+                + s.convrot
+                    .as_ref()
+                    .map_or(0, |(a, b)| (a.len() + b.len()) * 4)
+        });
+        let wide = self.wide.as_ref().map_or(0, |b| b.len() * 4);
+        base + stored + wide
+    }
+
+    fn ffn_device_bytes(&self) -> usize {
+        (self.ffn_hidden.as_ref().map_or(0, |b| b.len())
+            + self.ffn_gated.as_ref().map_or(0, |b| b.len()))
+            * 2
+    }
+
+    fn device_bytes(&self) -> usize {
+        self.non_ffn_device_bytes() + self.ffn_device_bytes()
+    }
+
     fn q_raw_offset(&self) -> usize {
         0
     }
@@ -5484,7 +5757,7 @@ fn upcast_from(
 
 /// manifest's dense linears.
 /// Device and source bytes of every block, plus its staging and transfer workspace.
-struct DenseSizing {
+pub(super) struct DenseSizing {
     layers: Vec<usize>,
     source_layers: Vec<usize>,
     fill_largest: Vec<usize>,
@@ -5564,27 +5837,24 @@ struct PlacementFacts {
     host_budget: usize,
 }
 
-struct PlacedLayers {
-    tier: Option<DenseTier>,
-    #[cfg(test)]
-    facts: PlacementFacts,
-}
-
-/// Device budget and host budget for `layers`, then the `DensePlacement` those budgets produce. `host_available` is
-/// measured only when the layers do not all fit the device budget. Visit count 1 spends no host budget.
-/// `supply_workers` is the calibrated disk supply worker count; the reserve is charged for the
+/// Device budget and host budget for `layers`, then the `DensePlacement` those budgets produce.
+/// Reserves are already deducted from `budget`. Visit count 1 spends no host budget.
+/// `supply_workers` is the calibrated disk supply worker count; staging is charged for the
 /// workers the placement spawns, at most one per streamed layer.
 fn plan_dense_layers(
     (layers, source_layers, largest, owned, media): (&[usize], &[usize], usize, usize, usize),
     placement: Placement,
-    (free, total, host_available): (usize, usize, Option<usize>),
+    budget: &H3Budget,
     slot_count: usize,
     supply_workers: usize,
     visits: usize,
 ) -> Result<(crate::prefill::DensePlacement, PlacementFacts)> {
     use crate::prefill::DensePlacement;
     DensePlacement::host_budget_for_visits(0, visits)?;
-    let mut device_budget = DensePlacement::device_budget(free, total, owned, 0, media)?;
+    let pending = owned
+        .checked_add(media)
+        .context("dense placement owned and media overflow")?;
+    let mut device_budget = budget.device_available_after("dense_layers", pending)?;
     if placement != Placement::Derived {
         let slots = 2 * layers.iter().copied().max().context("no streamed layers")?;
         ensure!(
@@ -5603,23 +5873,24 @@ fn plan_dense_layers(
         slot_count,
     )?;
     let (host_budget, host_available) = if probe.slot_bytes > 0 {
-        let available = host_available.context("host tier without a measured host budget")?;
         let spawned = supply_workers.min(probe.slots.iter().flatten().count());
         let reserved = pinned_host_reserve(spawned, probe.slot_bytes, largest)?;
+        let spendable = budget.spendable_pinned_host();
         ensure!(
-            available >= reserved,
-            "dense pinned staging and host reserve exceed available RAM: need={reserved} available={available}"
+            spendable >= reserved,
+            "dense pinned staging exceeds remaining host RAM: need={reserved} spendable={spendable} remaining={}",
+            budget.host_remaining
         );
         let host_bytes = match placement {
             Placement::Derived => {
-                DensePlacement::host_budget_for_visits(available - reserved, visits)?
+                DensePlacement::host_budget_for_visits(spendable - reserved, visits)?
             }
             #[cfg(test)]
-            Placement::Streamed => available - reserved,
+            Placement::Streamed => spendable - reserved,
             #[cfg(test)]
             Placement::StreamedDisk => 0,
         };
-        (host_bytes, Some(available))
+        (host_bytes, Some(spendable))
     } else {
         (0, None)
     };
@@ -5639,8 +5910,8 @@ fn plan_dense_layers(
     Ok((
         plan,
         PlacementFacts {
-            free_bytes: free,
-            total_bytes: total,
+            free_bytes: budget.device_remaining + budget.device_reserve,
+            total_bytes: budget.device_total,
             owned_bytes: owned,
             largest_bytes: largest,
             host_available_bytes: host_available,
@@ -5650,22 +5921,63 @@ fn plan_dense_layers(
     ))
 }
 
+/// Deducts a single-stage dense placement's device, owned, host-tier, and supply-staging bytes from `budget`.
+fn charge_dense_placement(
+    component: &'static str,
+    budget: &mut H3Budget,
+    plan: &crate::prefill::DensePlacement,
+    (owned, largest, supply_workers): (usize, usize, usize),
+) -> Result<()> {
+    let used_slots = used_dense_slots(plan);
+    let device_bytes = owned
+        .checked_add(plan.resident_bytes)
+        .and_then(|n| n.checked_add(used_slots.checked_mul(plan.slot_bytes)?))
+        .context("dense placement device byte sum overflow")?;
+    budget.charge_device_exact(component, device_bytes)?;
+    if plan.slot_bytes > 0 {
+        let disk_layers = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        let spawned = supply_workers.min(disk_layers);
+        let staging = pinned_host_reserve(spawned, plan.slot_bytes, largest)?;
+        let pinned = plan
+            .host_bytes
+            .checked_add(
+                spawned
+                    .checked_mul(plan.slot_bytes)
+                    .context("dense pinned ring overflow")?,
+            )
+            .context("dense pinned host byte sum overflow")?;
+        let host_bytes = plan
+            .host_bytes
+            .checked_add(staging)
+            .and_then(|n| n.checked_add(crate::prefill::pinned_host_overhead(pinned)))
+            .context("dense placement host byte sum overflow")?;
+        budget.charge_host(component, host_bytes)?;
+    }
+    Ok(())
+}
+
 /// Dense streaming of `layers` (per-layer device matrix bytes, `largest` device matrix) beside `owned` resident bytes:
-/// placement derived from free device memory and host RAM, or forced streamed / disk-only. `source_layers` sizes the
+/// placement derived from `budget`, or forced streamed / disk-only. `source_layers` sizes the
 /// host/disk tier; it equals `layers` for a native BF16 manifest and is the stored source size for a quantized one.
 /// Host-tier copies are filled from `base` in `roles` order before the first `begin`.
 fn place_layers(
     component: &'static str,
-    d: &Device,
+    (d, budget): (&Device, &mut H3Budget),
     base: &mut Source<'_>,
     (layers, source_layers, largest, owned, media): (&[usize], &[usize], usize, usize, usize),
     (placement, visits): (Placement, usize),
     name: impl Fn(usize) -> String,
     roles: &[&str],
-) -> Result<PlacedLayers> {
-    use crate::prefill::DensePlacement;
-    let (free, total) = d.ctx.mem_get_info()?;
-    let mut device_budget = DensePlacement::device_budget(free, total, owned, 0, media)?;
+) -> Result<Option<DenseTier>> {
+    let pending = owned
+        .checked_add(media)
+        .context("dense placement owned and media overflow")?;
+    let mut device_budget = budget.device_available_after(component, pending)?;
     if placement != Placement::Derived {
         let slots = 2 * layers.iter().copied().max().context("no streamed layers")?;
         ensure!(
@@ -5678,39 +5990,28 @@ fn place_layers(
         .iter()
         .try_fold(0usize, |sum, &bytes| sum.checked_add(bytes))
         .context("dense weight extent overflow")?;
-    let (host_available, supply_workers) = if extent > device_budget {
-        (
-            Some(usize::try_from(crate::backend::setup::host_memory(
-                Path::new("/"),
-            )?)?),
-            dense_supply_workers(&base.reader.dir, base.manifest)?,
-        )
+    let supply_workers = if extent > device_budget {
+        dense_supply_workers(&base.reader.dir, base.manifest)?
     } else {
-        (None, 0)
+        0
     };
     let (plan, facts) = plan_dense_layers(
         (layers, source_layers, largest, owned, media),
         placement,
-        (free, total, host_available),
+        budget,
         2,
         supply_workers,
         visits,
     )?;
-    let used_slots = plan
-        .slots
-        .iter()
-        .flatten()
-        .copied()
-        .max()
-        .map(|index| index + 1)
-        .unwrap_or(0);
+    charge_dense_placement(component, budget, &plan, (owned, largest, supply_workers))?;
+    let used_slots = used_dense_slots(&plan);
     if crate::backend::diagnostics_enabled() {
         eprintln!(
             "{}",
             serde_json::json!({"h3_dense_placement": &plan, "mode": format!("{placement:?}"), "streaming_slots": used_slots, "free_bytes": facts.free_bytes, "total_bytes": facts.total_bytes, "owned_block_bytes": facts.owned_bytes, "largest_bytes": facts.largest_bytes, "device_budget": facts.device_budget, "host_budget": facts.host_budget, "host_available_bytes": facts.host_available_bytes})
         );
     }
-    let tier = bind_layers(
+    bind_layers(
         StageLayers {
             component,
             source_layers,
@@ -5718,19 +6019,11 @@ fn place_layers(
             visits: Some(visits),
             workers: supply_workers,
         },
-        d,
+        (d, budget),
         base,
         plan,
         name,
-    )?;
-    #[cfg(test)]
-    {
-        Ok(PlacedLayers { tier, facts })
-    }
-    #[cfg(not(test))]
-    {
-        Ok(PlacedLayers { tier })
-    }
+    )
 }
 
 /// The layers of one stage as `bind_layers` binds them.
@@ -5747,7 +6040,7 @@ struct StageLayers<'a> {
 
 fn bind_layers(
     stage: StageLayers<'_>,
-    d: &Device,
+    (d, budget): (&Device, &H3Budget),
     base: &mut Source<'_>,
     plan: crate::prefill::DensePlacement,
     name: impl Fn(usize) -> String,
@@ -5824,6 +6117,7 @@ fn bind_layers(
             requests,
             checks,
             (slot_count, slot_bytes, largest),
+            budget,
         )?)
     } else {
         None
@@ -6101,18 +6395,19 @@ fn low_rank_layer_tail(
     Ok((last_short, max_past_end))
 }
 
-/// `(plan, device budget, host budget, available host bytes)` for one charged table.
-/// `supply_workers` is the calibrated disk supply worker count; the reserve is charged for the
-/// workers the placement spawns, at most one per streamed layer.
+/// `(plan, device budget, host budget, host staging)` for one charged stored table.
+/// Reserves are already deducted from `host_remaining`. `supply_workers` is the calibrated disk
+/// supply worker count; staging is charged for the workers the placement spawns, at most one per
+/// streamed layer.
 fn stored_compact(
     (placement, visits): (Placement, usize),
     charged_device: &[usize],
     charged_slots: &[usize],
     kept_source: &[usize],
-    device_cap: usize,
+    (device_cap, host_remaining): (usize, usize),
     (largest, supply_workers): (usize, usize),
     granularity: usize,
-) -> Result<(crate::prefill::DensePlacement, usize, usize, Option<usize>)> {
+) -> Result<(crate::prefill::DensePlacement, usize, usize, usize)> {
     use crate::prefill::DensePlacement;
     ensure!(
         charged_device.len() == charged_slots.len() && charged_device.len() == kept_source.len(),
@@ -6152,18 +6447,14 @@ fn stored_compact(
         granularity,
         2,
     )?;
-    let host_available = if probe.slot_bytes > 0 {
-        Some(usize::try_from(crate::backend::setup::host_memory(
-            Path::new("/"),
-        )?)?)
-    } else {
-        None
-    };
-    let host_budget = if let Some(available) = host_available {
+    let host_budget = if probe.slot_bytes > 0 {
         let spawned = supply_workers.min(probe.slots.iter().flatten().count());
-        let budget = available
-            .checked_sub(pinned_host_reserve(spawned, probe.slot_bytes, largest)?)
-            .context("stored pinned staging and host reserve exceed available RAM")?;
+        let reserved = pinned_host_reserve(spawned, probe.slot_bytes, largest)?;
+        let spendable =
+            host_remaining.saturating_sub(crate::prefill::pinned_host_overhead(host_remaining));
+        let budget = spendable
+            .checked_sub(reserved)
+            .context("stored pinned staging exceeds remaining host RAM")?;
         match placement {
             Placement::Derived => DensePlacement::host_budget_for_visits(budget, visits)?,
             #[cfg(test)]
@@ -6183,27 +6474,38 @@ fn stored_compact(
         granularity,
         2,
     )?;
-    Ok((compact, device_budget, host_budget, host_available))
+    let staging = if compact.slot_bytes > 0 {
+        let disk_layers = compact
+            .slots
+            .iter()
+            .zip(&compact.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        pinned_host_reserve(supply_workers.min(disk_layers), compact.slot_bytes, largest)?
+    } else {
+        0
+    };
+    Ok((compact, device_budget, host_budget, staging))
 }
 
-/// `(resident, host tier, streamed)` among the kept layers.
-fn placement_counts(compact: &crate::prefill::DensePlacement) -> (usize, usize, usize) {
-    let slots = compact.slots.iter().filter(|slot| slot.is_some()).count();
-    let host = compact.host.iter().filter(|flag| **flag).count();
-    (compact.slots.len() - slots, host, slots)
+struct StoredLayerTable {
+    order: Vec<Vec<String>>,
+    packed: StoredOffsets,
+    cursor: Vec<usize>,
+    kept_index: Vec<usize>,
+    kept_device: Vec<usize>,
+    layer_tails: Vec<usize>,
+    charged_slots: Vec<usize>,
+    full_charged_device: Vec<usize>,
+    full_charged_slots: Vec<usize>,
 }
 
-/// HyperFlow transformer blocks. Dropped layers stay out of `DensePlacement` and come back as empty slots.
-/// `packed` contains stored byte offsets; placement prices allocations at the reported granularity.
-fn place_stored_layers(
-    d: &Device,
-    base: &mut Source<'_>,
+fn stored_layer_table(
+    manifest: &TensorManifest,
     spec: &H3Spec,
     sizing: &DenseSizing,
-    owned: usize,
-    (placement, visits, selected): (Placement, usize, Option<crate::prefill::DensePlacement>),
-) -> Result<(Option<DenseTier>, StoredOffsets)> {
-    use crate::prefill::DensePlacement;
+    granularity: usize,
+) -> Result<StoredLayerTable> {
     let dropped = spec
         .dropped_blocks
         .as_deref()
@@ -6211,7 +6513,7 @@ fn place_stored_layers(
     let mut order = vec![Vec::new(); spec.layers];
     let mut packed = vec![Vec::new(); spec.layers];
     let mut cursor = vec![0usize; spec.layers];
-    for (name, entry) in &base.manifest.entries {
+    for (name, entry) in &manifest.entries {
         let Some(layer) = entry.layer else {
             continue;
         };
@@ -6244,7 +6546,6 @@ fn place_stored_layers(
         );
     }
     let mut kept_device = Vec::new();
-    let mut kept_source = Vec::new();
     let mut kept_index = Vec::new();
     for layer in 0..spec.layers {
         let (device, source) = (sizing.layers[layer], sizing.source_layers[layer]);
@@ -6261,102 +6562,83 @@ fn place_stored_layers(
             "block {layer} device bytes differ from the stored bytes"
         );
         kept_device.push(device);
-        kept_source.push(source);
         kept_index.push(layer);
     }
     ensure!(!kept_device.is_empty(), "no stored transformer block");
-    let granularity = stored_allocation_granularity(d)?;
-    let mut last_short_overread = 0usize;
-    let mut max_past_end = 0usize;
     let mut layer_tails = vec![0usize; spec.layers];
     for &layer in &kept_index {
-        let (last, past) = low_rank_layer_tail(&packed[layer], base.manifest, cursor[layer])?;
-        last_short_overread = last_short_overread.max(last);
-        max_past_end = max_past_end.max(past);
+        let (last, past) = low_rank_layer_tail(&packed[layer], manifest, cursor[layer])?;
         layer_tails[layer] = last.max(past);
     }
-    let layer_tail_bytes = layer_tails.iter().copied().max().unwrap_or(0);
-    let charged_device_after = kept_index
-        .iter()
-        .map(|&layer| stored_layer_charge(base.manifest, layer, granularity))
-        .collect::<Result<Vec<_>>>()?;
-    let charged_slots_after = kept_index
-        .iter()
-        .map(|&layer| {
-            let bytes = cursor[layer]
+    let mut full_charged_device = vec![0usize; spec.layers];
+    let mut full_charged_slots = vec![0usize; spec.layers];
+    let mut charged_slots = Vec::with_capacity(kept_index.len());
+    for &layer in &kept_index {
+        let dev = stored_layer_charge(manifest, layer, granularity)?;
+        let slot = stored_allocation_bytes(
+            cursor[layer]
                 .checked_add(layer_tails[layer])
-                .context("stored layer tail")?;
-            stored_allocation_bytes(bytes, granularity)
-        })
-        .collect::<Result<Vec<_>>>()?;
+                .context("stored layer tail")?,
+            granularity,
+        )?;
+        full_charged_device[layer] = dev;
+        full_charged_slots[layer] = slot;
+        charged_slots.push(slot);
+    }
+    Ok(StoredLayerTable {
+        order,
+        packed,
+        cursor,
+        kept_index,
+        kept_device,
+        layer_tails,
+        charged_slots,
+        full_charged_device,
+        full_charged_slots,
+    })
+}
+
+/// HyperFlow transformer blocks. Dropped layers stay out of `DensePlacement` and come back as empty slots.
+/// `selected` comes from the mandatory video chooser (one-shot or resident) over the kept blocks.
+fn place_stored_layers(
+    (d, budget): (&Device, &H3Budget),
+    base: &mut Source<'_>,
+    spec: &H3Spec,
+    sizing: &DenseSizing,
+    table: StoredLayerTable,
+    (visits, workers, selected): (usize, usize, crate::prefill::DensePlacement),
+) -> Result<(Option<DenseTier>, StoredOffsets)> {
+    use crate::prefill::DensePlacement;
+    let StoredLayerTable {
+        order,
+        packed,
+        cursor,
+        kept_index,
+        kept_device,
+        layer_tails,
+        charged_slots,
+        ..
+    } = table;
     #[cfg(test)]
     trace_placement_pool(d, "before_placement")?;
-    let (compact, cold) = if let Some(selected) = selected {
-        ensure!(
-            selected.slots.len() == kept_index.len()
-                && selected
-                    .slots
-                    .iter()
-                    .zip(&charged_slots_after)
-                    .all(|(slot, &bytes)| slot.is_none() || bytes <= selected.slot_bytes),
-            "resident HyperFlow plan cannot hold padded stored slots"
-        );
-        (selected, None)
-    } else {
-        let (charged_layers, owned) =
-            stored_allocation_costs(base.manifest, spec, granularity, owned)?;
-        let charged_device: Vec<_> = kept_index
-            .iter()
-            .map(|&layer| charged_layers[layer])
-            .collect();
-        let charged_slots: Vec<_> = kept_device
-            .iter()
-            .map(|&bytes| stored_allocation_bytes(bytes, granularity))
-            .collect::<Result<_>>()?;
-        let (free, total) = d.ctx.mem_get_info()?;
-        let device_cap = DensePlacement::device_budget(free, total, owned, 0, 0)?;
-        let supply_workers = dense_supply_workers(&base.reader.dir, base.manifest)?;
-        let (before, ..) = stored_compact(
-            (placement, visits),
-            &charged_device,
-            &charged_slots,
-            &kept_source,
-            device_cap,
-            (sizing.largest, supply_workers),
-            granularity,
-        )?;
-        let (compact, device_budget, host_budget, host_available) = stored_compact(
-            (placement, visits),
-            &charged_device_after,
-            &charged_slots_after,
-            &kept_source,
-            device_cap,
-            (sizing.largest, supply_workers),
-            granularity,
-        )?;
-        let facts = PlacementFacts {
-            free_bytes: free,
-            total_bytes: total,
-            owned_bytes: owned,
-            largest_bytes: sizing.largest,
-            host_available_bytes: host_available,
-            device_budget,
-            host_budget,
-        };
-        (compact, Some((before, facts)))
-    };
     ensure!(
-        compact.slots.len() == kept_index.len() && compact.host.len() == kept_index.len(),
-        "stored placement extent"
+        selected.slots.len() == kept_index.len()
+            && selected.host.len() == kept_index.len()
+            && selected
+                .slots
+                .iter()
+                .zip(&charged_slots)
+                .all(|(slot, &bytes)| slot.is_none() || bytes <= selected.slot_bytes),
+        "HyperFlow plan cannot hold padded stored slots"
     );
     let mut slots = vec![None; spec.layers];
     let mut host_flags = vec![false; spec.layers];
     for (index, &layer) in kept_index.iter().enumerate() {
-        slots[layer] = compact.slots[index];
-        host_flags[layer] = compact.host[index];
+        slots[layer] = selected.slots[index];
+        host_flags[layer] = selected.host[index];
     }
     let mut slot_bytes = 0usize;
-    for (&layer, slot) in kept_index.iter().zip(&compact.slots) {
+    for (&layer, slot) in kept_index.iter().zip(&selected.slots) {
         if slot.is_some() {
             let bytes = cursor[layer]
                 .checked_add(layer_tails[layer])
@@ -6366,7 +6648,7 @@ fn place_stored_layers(
     }
     let resident_bytes = kept_device
         .iter()
-        .zip(&compact.slots)
+        .zip(&selected.slots)
         .filter_map(|(&bytes, slot)| slot.is_none().then_some(bytes))
         .sum();
     let plan = DensePlacement {
@@ -6374,49 +6656,9 @@ fn place_stored_layers(
         host: host_flags,
         slot_bytes,
         resident_bytes,
-        host_bytes: compact.host_bytes,
-        disk_bytes: compact.disk_bytes,
+        host_bytes: selected.host_bytes,
+        disk_bytes: selected.disk_bytes,
     };
-    if let Some((before, facts)) = cold {
-        let mut before_slot_bytes = 0usize;
-        for (&layer, slot) in kept_index.iter().zip(&before.slots) {
-            if slot.is_some() {
-                before_slot_bytes = before_slot_bytes.max(cursor[layer]);
-            }
-        }
-        let used_slots = compact
-            .slots
-            .iter()
-            .flatten()
-            .copied()
-            .max()
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let charged_slot_bytes = used_slots
-            .checked_mul(compact.slot_bytes)
-            .context("stored slot bytes")?;
-        let predicted_free = facts
-            .free_bytes
-            .checked_sub(facts.owned_bytes)
-            .and_then(|bytes| bytes.checked_sub(compact.resident_bytes))
-            .and_then(|bytes| bytes.checked_sub(charged_slot_bytes))
-            .and_then(|bytes| {
-                bytes.checked_sub(
-                    compact.slots.iter().filter(|slot| slot.is_some()).count() * granularity,
-                )
-            })
-            .context("stored placement physical extent exceeds free VRAM")?;
-        let (before_resident, before_host, before_slots) = placement_counts(&before);
-        let (after_resident, after_host, after_slots) = placement_counts(&compact);
-        eprintln!(
-            "{}",
-            serde_json::json!({"h3_dense_placement": &plan, "mode": format!("{placement:?}"), "streaming_slots": used_slots, "free_bytes": facts.free_bytes, "total_bytes": facts.total_bytes, "owned_block_bytes": facts.owned_bytes, "largest_bytes": facts.largest_bytes, "device_budget": facts.device_budget, "host_budget": facts.host_budget, "host_available_bytes": facts.host_available_bytes, "allocation_granularity": granularity, "charged_resident_bytes": compact.resident_bytes, "charged_slot_bytes": compact.slot_bytes, "predicted_min_driver_free_after_placement": predicted_free})
-        );
-        eprintln!(
-            "{}",
-            serde_json::json!({"h3_dense_placement_tail": {"before_resident": before_resident, "before_host": before_host, "before_slots": before_slots, "before_slot_bytes": before_slot_bytes, "after_resident": after_resident, "after_host": after_host, "after_slots": after_slots, "after_slot_bytes": slot_bytes, "last_short_overread_bytes": last_short_overread, "max_past_end_bytes": max_past_end, "layer_tail_bytes": layer_tail_bytes}})
-        );
-    }
     let mut tier = None;
     if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
@@ -6428,7 +6670,7 @@ fn place_stored_layers(
             d,
             Some(&order),
             Some(visits),
-            dense_supply_workers(&base.reader.dir, base.manifest)?,
+            workers,
         )?;
         let mut requests = Vec::new();
         let mut checks = Vec::new();
@@ -6496,6 +6738,7 @@ fn place_stored_layers(
             requests,
             checks,
             (slot_count, slot_bytes, largest),
+            budget,
         )?);
     }
     Ok((tier, packed))
@@ -6624,6 +6867,7 @@ pub(crate) struct Dit {
     refiners: Vec<BlockWeights>,
     blocks: Vec<BlockWeights>,
     tier: Option<DenseTier>,
+    pub(crate) ffn_plan: FfnPlan,
     rotary: CudaSlice<bf16>,
     x: CudaSlice<bf16>,
     work: BlockWork,
@@ -6653,19 +6897,14 @@ pub(crate) struct Dit {
 }
 
 fn bind_video_ffn(
-    (d, blas): (&Device, &mut Blas),
+    (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     (spec, profile, r): (&H3Spec, &FfnBlockProfile, usize),
-    (work, text_work, x): (&mut BlockWork, &BlockWork, &CudaSlice<bf16>),
-    (transient, pending): (usize, usize),
-) -> Result<()> {
+    (work, x): (&mut BlockWork, &CudaSlice<bf16>),
+    pending: usize,
+) -> Result<BoundFfn> {
     let s = &d.stream;
     let h = spec.hidden;
     let hyperflow = spec.is_hyperflow()?;
-    let (free, total) = d.ctx.mem_get_info()?;
-    let reserve = (total / 16)
-        .checked_add(transient)
-        .and_then(|bytes| bytes.checked_add(pending))
-        .context("FFN live reserve overflow")?;
     if !hyperflow {
         for (output, input) in [(r, h), (r, spec.ffn), (2 * spec.ffn, r), (h, r)] {
             blas.bind_row_family(crate::backend::setup::LinearShape {
@@ -6675,14 +6914,14 @@ fn bind_video_ffn(
             })?;
         }
     }
-    let budget = d.workspace_budget(free, free, reserve)?;
+    let ffn_budget = budget.device_available_after("video_ffn", pending)?;
     let (choices, chosen) = if hyperflow {
-        let choices = work.ffn_choices::<false>(blas, spec, profile, budget)?;
-        let chosen = FfnPlan::select(&choices, budget)?;
+        let choices = work.ffn_choices::<false>(blas, spec, profile, ffn_budget)?;
+        let chosen = FfnPlan::select(&choices, ffn_budget)?;
         (choices, chosen)
     } else {
-        let choices = work.ffn_choices::<true>(blas, spec, profile, budget)?;
-        let chosen = FfnPlan::select(&choices, budget)?;
+        let choices = work.ffn_choices::<true>(blas, spec, profile, ffn_budget)?;
+        let chosen = FfnPlan::select(&choices, ffn_budget)?;
         (choices, chosen)
     };
     let previous = *choices
@@ -6708,34 +6947,8 @@ fn bind_video_ffn(
             )?;
         }
     }
-    let description = |plan: FfnPlan| {
-        serde_json::json!({
-            "rows":work.rows,"previous_chunk":work.chunk,"chunk":plan.chunk,
-            "storage":plan.storage.as_str(),
-            "chunks":work.rows.div_ceil(plan.chunk),"tail":work.rows%plan.chunk,
-            "new_allocation_bytes":plan.allocation,"estimated_tensor_cost":plan.tensor_cost,
-            "estimated_launches_per_block":plan.launches,"previous_tensor_cost":previous.tensor_cost,
-            "previous_launches_per_block":previous.launches})
-    };
-    if crate::backend::diagnostics_enabled() {
-        let attention_elems = work.attention_kv.len();
-        let full_cap = FfnPlan::full_alias_capacity(attention_elems, spec.ffn)?;
-        let half_cap = FfnPlan::half_alias_capacity(attention_elems, spec.ffn)?;
-        eprintln!(
-            "{}",
-            serde_json::json!({"h3_ffn_plan":{
-                "workspace_budget":budget,"free_bytes":free,"live_reserve_bytes":reserve,
-                "peak_additional_bytes":chosen.allocation+chosen.workspace,
-                "lt_workspace_replacement_bytes":chosen.workspace,"main":description(chosen),
-                "alias_capacity_rows":full_cap,
-                "half_alias_capacity_rows":half_cap,
-                "reload_weight_bytes":profile.reload_weight_bytes,
-                "device_memory_bytes_per_second":profile.memory_bytes_per_second,
-                "refiner":{"rows":text_work.rows,"previous_chunk":text_work.chunk,"chunk":text_work.chunk,
-                    "chunks":text_work.rows.div_ceil(text_work.chunk),"tail":text_work.rows%text_work.chunk,
-                    "new_allocation_bytes":0,"ordinary_plans":true}}})
-        );
-    }
+    let ws_before = blas.workspace_bytes();
+    let ffn_before = work.ffn_device_bytes();
     blas.bind_workspace(chosen.workspace)?;
     let residual = (
         pointer(x, s),
@@ -6773,6 +6986,17 @@ fn bind_video_ffn(
         work.bind_ffn::<true>((s, blas), (spec, profile), chosen, residual)?;
     }
     s.synchronize()?;
+    let before_charged = if ffn_before == 0 {
+        0
+    } else {
+        stored_allocation_bytes(ffn_before, budget.device_granularity)?
+    };
+    budget.release_device(before_charged)?;
+    budget.charge_device("video_ffn", work.ffn_device_bytes())?;
+    budget.charge_device(
+        "video_ffn_workspace",
+        blas.workspace_bytes().saturating_sub(ws_before),
+    )?;
     if crate::backend::diagnostics_enabled() {
         let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
         let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
@@ -6786,19 +7010,196 @@ fn bind_video_ffn(
                 "k_raw_ptr":k_raw_ptr,"k_raw_bytes":2*work.attn_stride,
                 "storage":chosen.storage.as_str(),
                 "owned": work.ffn_hidden.is_some() || work.ffn_gated.is_some(),
-                "free_after_binding": d.ctx.mem_get_info()?.0}})
+                "device_remaining_bytes": budget.device_remaining}})
         );
     }
-    Ok(())
+    Ok(BoundFfn {
+        rows: work.rows,
+        plan: chosen,
+        workspace_budget: ffn_budget,
+    })
+}
+
+pub(super) struct VideoPlacementArgs<'a> {
+    pub(super) sizing: &'a DenseSizing,
+    pub(super) charged_device: &'a [usize],
+    pub(super) charged_slots: &'a [usize],
+    pub(super) owned: usize,
+    pub(super) workers: usize,
+    pub(super) rows: usize,
 }
 
 type VideoPlacementChooser<'a> = dyn FnMut(
-        &DenseSizing,
-        &[usize],
-        usize,
-        &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<crate::prefill::DensePlacement>
+        &mut H3Budget,
+        &VideoPlacementArgs<'_>,
+        &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
+    ) -> Result<(crate::prefill::DensePlacement, usize, BoundFfn)>
     + 'a;
+
+/// One-shot video DiT placement: binds FFN before placing blocks on the remaining `H3Budget`,
+/// deducts placed device and host bytes, and prints one unconditional `h3_video_plan` line.
+pub(super) fn choose_single_video_dit(
+    budget: &mut H3Budget,
+    args: &VideoPlacementArgs<'_>,
+    bind_ffn: &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
+    (hyperflow, placement, visits, sample_transient): (bool, Placement, usize, usize),
+) -> Result<(crate::prefill::DensePlacement, usize, BoundFfn)> {
+    let page = budget.device_granularity;
+    let owned_charged = stored_allocation_bytes(args.owned, page)?;
+    let sample_charged = if sample_transient == 0 {
+        0
+    } else {
+        stored_allocation_bytes(sample_transient, page)?
+    };
+    let min_blocks = if hyperflow {
+        let kept_device: Vec<_> = args
+            .charged_device
+            .iter()
+            .copied()
+            .filter(|&b| b > 0)
+            .collect();
+        let kept_slots: Vec<_> = args
+            .charged_slots
+            .iter()
+            .copied()
+            .filter(|&b| b > 0)
+            .collect();
+        let all_resident = kept_device
+            .iter()
+            .try_fold(0usize, |sum, &b| sum.checked_add(b))
+            .context("one-shot HyperFlow resident extent overflow")?;
+        let min_streamed = 2usize
+            .checked_mul(kept_slots.iter().copied().max().unwrap_or(0))
+            .and_then(|n| n.checked_add(kept_device.len().checked_mul(page)?))
+            .context("one-shot HyperFlow slot floor overflow")?;
+        all_resident.min(min_streamed)
+    } else {
+        let all_resident = args
+            .sizing
+            .layers
+            .iter()
+            .try_fold(0usize, |sum, &b| sum.checked_add(b))
+            .context("one-shot dense resident extent overflow")?;
+        let min_streamed = 2usize
+            .checked_mul(args.sizing.layers.iter().copied().max().unwrap_or(0))
+            .context("one-shot dense slot floor overflow")?;
+        all_resident.min(min_streamed)
+    };
+    let ffn_pending = owned_charged
+        .checked_add(sample_charged)
+        .and_then(|n| n.checked_add(min_blocks))
+        .context("one-shot video FFN pending overflow")?;
+    let ffn = bind_ffn(budget, ffn_pending)?;
+    let (plan, device_budget, host_budget, used_slots) = if hyperflow {
+        let (kept_device, kept_slots, kept_source) = args
+            .charged_device
+            .iter()
+            .copied()
+            .zip(args.charged_slots.iter().copied())
+            .zip(args.sizing.source_layers.iter().copied())
+            .filter(|&((_, _), source)| source > 0)
+            .fold(
+                (Vec::new(), Vec::new(), Vec::new()),
+                |(mut d, mut sl, mut src), ((dev, slot), source)| {
+                    d.push(dev);
+                    sl.push(slot);
+                    src.push(source);
+                    (d, sl, src)
+                },
+            );
+        let raw_cap = budget.device_available_after(
+            "dit_placement",
+            owned_charged
+                .checked_add(sample_charged)
+                .context("one-shot HyperFlow device cap overflow")?,
+        )?;
+        let device_cap = raw_cap - raw_cap % page;
+        let (compact, device_budget, host_budget, host_staging) = stored_compact(
+            (placement, visits),
+            &kept_device,
+            &kept_slots,
+            &kept_source,
+            (device_cap, budget.host_remaining),
+            (args.sizing.largest, args.workers),
+            page,
+        )?;
+        let used_slots = used_dense_slots(&compact);
+        let streamed_layers = compact.slots.iter().filter(|slot| slot.is_some()).count();
+        let placed_device = owned_charged
+            .checked_add(compact.resident_bytes)
+            .and_then(|n| n.checked_add(used_slots.checked_mul(compact.slot_bytes)?))
+            .and_then(|n| n.checked_add(streamed_layers.checked_mul(page)?))
+            .context("one-shot HyperFlow placed device overflow")?;
+        budget.charge_device_exact("dit", placed_device)?;
+        let disk_layers = compact
+            .slots
+            .iter()
+            .zip(&compact.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        let spawned = args.workers.min(disk_layers);
+        let pinned = compact
+            .host_bytes
+            .checked_add(
+                spawned
+                    .checked_mul(compact.slot_bytes)
+                    .context("one-shot HyperFlow pinned ring overflow")?,
+            )
+            .context("one-shot HyperFlow pinned host overflow")?;
+        budget.charge_host(
+            "dit",
+            compact
+                .host_bytes
+                .checked_add(host_staging)
+                .and_then(|n| n.checked_add(crate::prefill::pinned_host_overhead(pinned)))
+                .context("one-shot HyperFlow placed host overflow")?,
+        )?;
+        (compact, device_budget, host_budget, used_slots)
+    } else {
+        let (plan, facts) = plan_dense_layers(
+            (
+                &args.sizing.layers,
+                &args.sizing.source_layers,
+                args.sizing.largest,
+                owned_charged,
+                sample_charged,
+            ),
+            placement,
+            budget,
+            2,
+            args.workers,
+            visits,
+        )?;
+        charge_dense_placement(
+            "dit",
+            budget,
+            &plan,
+            (owned_charged, args.sizing.largest, args.workers),
+        )?;
+        let used_slots = used_dense_slots(&plan);
+        (plan, facts.device_budget, facts.host_budget, used_slots)
+    };
+    eprintln!(
+        "{}",
+        serde_json::json!({"h3_video_plan": {
+            "mode": "one_shot",
+            "hyperflow": hyperflow,
+            "placement_mode": format!("{placement:?}"),
+            "budget": &budget,
+            "ffn": ffn.json(),
+            "device_budget": device_budget,
+            "host_budget": host_budget,
+            "device_allocation_granularity": page,
+            "owned_block_bytes": owned_charged,
+            "dit_rows": args.rows,
+            "dit_visits": visits,
+            "dit_workers": args.workers,
+            "streaming_slots": used_slots,
+            "dit": &plan,
+        }})
+    );
+    Ok((plan, args.workers, ffn))
+}
 
 fn resident_block_names(
     layers: usize,
@@ -6843,7 +7244,7 @@ fn dense_ring_requests(
 }
 
 fn preload_resident_dense_storage(
-    d: &Device,
+    (d, budget): (&Device, &H3Budget),
     base: &Source<'_>,
     blocks: &[(usize, String)],
     roles: &[&str],
@@ -6887,7 +7288,7 @@ fn preload_resident_dense_storage(
     if specs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let plan = plan_resident_ring(component, &base.reader.dir, &specs, shards.len())?;
+    let plan = plan_resident_ring(component, &base.reader.dir, &specs, shards.len(), budget)?;
     if !plan.ring {
         return Ok(BTreeMap::new());
     }
@@ -6905,7 +7306,7 @@ fn preload_resident_dense_storage(
 }
 
 fn preload_stored_resident_linears(
-    d: &Device,
+    (d, budget): (&Device, &H3Budget),
     spec: &H3Spec,
     base: &mut Source<'_>,
     resident_layers: &[usize],
@@ -6956,7 +7357,13 @@ fn preload_stored_resident_linears(
             }
         }
     }
-    let plan = plan_resident_ring("dit-resident", &base.reader.dir, &specs, shards.len())?;
+    let plan = plan_resident_ring(
+        "dit-resident",
+        &base.reader.dir,
+        &specs,
+        shards.len(),
+        budget,
+    )?;
     if !plan.ring {
         return Ok(BTreeMap::new());
     }
@@ -7266,21 +7673,30 @@ impl Dit {
         blas: &mut Blas,
         spec: &H3Spec,
         layout: (usize, &crate::minimax_h3::PackedLayout, &AdalnTable),
-        base: Source<'_>,
-        lora: Option<Source<'_>>,
+        (base, lora): (Source<'_>, Option<Source<'_>>),
         (placement, visits): (Placement, usize),
+        budget: &mut H3Budget,
     ) -> Result<Self> {
-        Self::with_placement(d, blas, spec, layout, base, lora, (placement, visits, None))
+        let hyperflow = spec.is_hyperflow()?;
+        Self::with_placement(
+            (d, blas, budget),
+            spec,
+            layout,
+            (base, lora),
+            visits,
+            &mut |budget, args, bind_ffn| {
+                choose_single_video_dit(budget, args, bind_ffn, (hyperflow, placement, visits, 0))
+            },
+        )
     }
 
     fn with_placement(
-        d: &Device,
-        blas: &mut Blas,
+        (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
         spec: &H3Spec,
         (rank, layout, table): (usize, &crate::minimax_h3::PackedLayout, &AdalnTable),
-        mut base: Source<'_>,
-        mut lora: Option<Source<'_>>,
-        (placement, visits, choose): (Placement, usize, Option<&mut VideoPlacementChooser<'_>>),
+        (mut base, mut lora): (Source<'_>, Option<Source<'_>>),
+        visits: usize,
+        choose: &mut VideoPlacementChooser<'_>,
     ) -> Result<Self> {
         let hyperflow = spec.is_hyperflow()?;
         ensure!(
@@ -7315,7 +7731,7 @@ impl Dit {
             .map(|i| (i, format!("token_refiner.refiner_blocks.{i}")))
             .collect();
         let mut refiner_storage = preload_resident_dense_storage(
-            d,
+            (d, budget),
             &base,
             &refiner_names,
             &LINEAR_ROLES,
@@ -7373,6 +7789,7 @@ impl Dit {
             vector(&context[1], s)?,
             LinearBiasMode::BeforeOutputRound,
         )?;
+        let ws_before = blas.workspace_bytes();
         let mut work = BlockWork::new(s, spec, r, ranges.rows)?;
         let text_work = BlockWork::new(s, spec, r, ranges.text)?;
         if hyperflow {
@@ -7382,6 +7799,7 @@ impl Dit {
             work.prepare::<true>(blas, spec)?;
             text_work.prepare::<true>(blas, spec)?;
         }
+        let ws_growth = blas.workspace_bytes().saturating_sub(ws_before);
         let flash = Flash::new(
             s.clone(),
             ranges.rows,
@@ -7411,6 +7829,37 @@ impl Dit {
             "rotary",
             &crate::minimax_h3::rotary_table(spec, layout),
         )?;
+        let fixed_non_ffn = (proj_in[0].len()
+            + proj_in[1].len()
+            + audio_proj_in[0].len()
+            + audio_proj_in[1].len()
+            + proj_out[0].len()
+            + proj_out[1].len()
+            + audio_proj_out[0].len()
+            + audio_proj_out[1].len()
+            + scratch.len()
+            + video.len()
+            + audio.len())
+            * 4
+            + (context[0].len()
+                + context[1].len()
+                + final_norm.len()
+                + norm_out.len()
+                + x.len()
+                + text.len()
+                + rotary.len())
+                * 2
+            + refiners
+                .iter()
+                .map(BlockWeights::device_bytes)
+                .sum::<usize>()
+            + work.non_ffn_device_bytes()
+            + text_work.device_bytes()
+            + flash.allocated_bytes()
+            + text_flash.allocated_bytes()
+            + ws_growth;
+        budget.charge_device("dit_fixed", fixed_non_ffn)?;
+        budget.charge_device("dit_initial_ffn", work.ffn_device_bytes())?;
 
         let sizing = dense_sizing(base.manifest, spec.layers)?;
         let lora_bytes = if hyperflow {
@@ -7448,37 +7897,58 @@ impl Dit {
                 .context("HyperFlow wscale bytes")?;
         }
         let ffn_profile = FfnBlockProfile::from_manifest(spec, base.manifest, r, &d.info)?;
-        let selected = if let Some(choose) = choose {
-            let mut bind_work = |pending| {
-                bind_video_ffn(
-                    (d, blas),
-                    (spec, &ffn_profile, r),
-                    (&mut work, &text_work, &x),
-                    (0, pending),
-                )
-            };
-            Some(if hyperflow {
-                let page = stored_allocation_granularity(d)?;
-                let (_, owned) = stored_allocation_costs(base.manifest, spec, page, owned)?;
-                let charged = (0..spec.layers)
-                    .map(|layer| stored_layer_charge(base.manifest, layer, page))
-                    .collect::<Result<Vec<_>>>()?;
-                choose(&sizing, &charged, owned, &mut bind_work)?
-            } else {
-                choose(&sizing, &sizing.layers, owned, &mut bind_work)?
-            })
+        let workers = dense_supply_workers(&base.reader.dir, base.manifest)?;
+        let stored_table = if hyperflow {
+            let (_, charged_owned) =
+                stored_allocation_costs(base.manifest, spec, budget.device_granularity, owned)?;
+            owned = charged_owned;
+            Some(stored_layer_table(
+                base.manifest,
+                spec,
+                &sizing,
+                budget.device_granularity,
+            )?)
         } else {
             None
         };
-        let resident = selected.is_some();
-        let (tier, blocks) = if hyperflow {
+        let work_rows = work.rows;
+        let (selected, dit_workers, bound_ffn) = {
+            let mut bind_work = |budget: &mut H3Budget, pending: usize| {
+                bind_video_ffn(
+                    (d, blas, budget),
+                    (spec, &ffn_profile, r),
+                    (&mut work, &x),
+                    pending,
+                )
+            };
+            let args = match &stored_table {
+                Some(table) => VideoPlacementArgs {
+                    sizing: &sizing,
+                    charged_device: &table.full_charged_device,
+                    charged_slots: &table.full_charged_slots,
+                    owned,
+                    workers,
+                    rows: work_rows,
+                },
+                None => VideoPlacementArgs {
+                    sizing: &sizing,
+                    charged_device: &sizing.layers,
+                    charged_slots: &sizing.layers,
+                    owned,
+                    workers,
+                    rows: work_rows,
+                },
+            };
+            choose(budget, &args, &mut bind_work)?
+        };
+        let (tier, blocks) = if let Some(stored_table) = stored_table {
             let (tier, packed) = place_stored_layers(
-                d,
+                (d, budget),
                 &mut base,
                 spec,
                 &sizing,
-                owned,
-                (placement, visits, selected),
+                stored_table,
+                (visits, dit_workers, selected),
             )?;
             #[cfg(test)]
             trace_placement_pool(d, "after_streaming_slots")?;
@@ -7496,7 +7966,7 @@ impl Dit {
                 })
                 .collect();
             let mut preloaded =
-                preload_stored_resident_linears(d, spec, &mut base, &resident_layers)?;
+                preload_stored_resident_linears((d, budget), spec, &mut base, &resident_layers)?;
             let mut blocks = Vec::with_capacity(spec.layers);
             for (layer, factors) in packed.iter().enumerate() {
                 #[cfg(test)]
@@ -7548,45 +8018,26 @@ impl Dit {
             trace_placement_pool(d, "after_stored_blocks")?;
             (tier, blocks)
         } else {
-            let tier = if let Some(selected) = selected {
-                bind_layers(
-                    StageLayers {
-                        component: "dit",
-                        source_layers: &sizing.source_layers,
-                        roles: &LINEAR_ROLES,
-                        visits: Some(visits),
-                        workers: dense_supply_workers(&base.reader.dir, base.manifest)?,
-                    },
-                    d,
-                    &mut base,
-                    selected,
-                    |layer| format!("transformer_blocks.{layer}"),
-                )?
-            } else {
-                place_layers(
-                    "dit",
-                    d,
-                    &mut base,
-                    (
-                        &sizing.layers,
-                        &sizing.source_layers,
-                        sizing.largest,
-                        owned,
-                        0,
-                    ),
-                    (placement, visits),
-                    |layer| format!("transformer_blocks.{layer}"),
-                    &LINEAR_ROLES,
-                )?
-                .tier
-            };
+            let tier = bind_layers(
+                StageLayers {
+                    component: "dit",
+                    source_layers: &sizing.source_layers,
+                    roles: &LINEAR_ROLES,
+                    visits: Some(visits),
+                    workers: dit_workers,
+                },
+                (d, budget),
+                &mut base,
+                selected,
+                |layer| format!("transformer_blocks.{layer}"),
+            )?;
             let resident_names = resident_block_names(
                 sizing.layers.len(),
                 tier.as_ref().map(|tier| &tier.dense.plan),
                 |layer| format!("transformer_blocks.{layer}"),
             );
             let mut resident_storage = preload_resident_dense_storage(
-                d,
+                (d, budget),
                 &base,
                 &resident_names,
                 &LINEAR_ROLES,
@@ -7639,14 +8090,6 @@ impl Dit {
             }
             (tier, blocks)
         };
-        if !resident {
-            bind_video_ffn(
-                (d, blas),
-                (spec, &ffn_profile, r),
-                (&mut work, &text_work, &x),
-                (sizing.transient, 0),
-            )?;
-        }
         let vision = cubin::module(s.context(), "vision_ops")?;
         let vision_ops = Arc::clone(&vision);
         #[cfg(test)]
@@ -7681,6 +8124,7 @@ impl Dit {
             refiners,
             blocks,
             tier,
+            ffn_plan: bound_ffn.plan,
             rotary,
             x,
             work,
@@ -7753,6 +8197,12 @@ impl Dit {
         text: &CudaSlice<bf16>,
     ) -> Result<()> {
         let (table, plan) = adaln;
+        ensure!(
+            self.work.chunk == self.ffn_plan.chunk,
+            "bound video FFN plan chunk {} differs from work chunk {}",
+            self.ffn_plan.chunk,
+            self.work.chunk
+        );
         let s = c.s;
         let patch = c.spec.video_row_width();
         let counts = (
@@ -8133,6 +8583,19 @@ struct ImageWide {
     scale: CudaSlice<f32>,
 }
 
+impl ImageWide {
+    fn device_bytes(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            (self.x.len() + self.text.len() + self.scale.len()) * 4
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.x.len() * 4
+        }
+    }
+}
+
 pub(crate) struct ImageDit {
     text_rows: usize,
     image_rows: usize,
@@ -8147,6 +8610,7 @@ pub(crate) struct ImageDit {
     refiners: Vec<BlockWeights>,
     blocks: Vec<BlockWeights>,
     tier: Option<DenseTier>,
+    pub(crate) ffn_plan: FfnPlan,
     #[cfg(test)]
     placement: PlacementFacts,
     rotary: CudaSlice<bf16>,
@@ -8168,67 +8632,146 @@ pub(crate) struct ImageDit {
 
 type ImageCaptured<'a> = (Option<&'a mut Vec<Vec<f32>>>, Option<&'a [Vec<f32>]>);
 
-type ImagePlacementChooser<'a> = dyn FnMut(
-        &DenseSizing,
-        usize,
-        &mut dyn FnMut(usize) -> Result<FfnPlan>,
-    ) -> Result<(crate::prefill::DensePlacement, usize, FfnPlan)>
-    + 'a;
+pub(super) struct ImagePlacementArgs<'a> {
+    pub(super) sizing: &'a DenseSizing,
+    pub(super) owned: usize,
+    pub(super) workers: usize,
+    pub(super) rows: usize,
+}
 
-enum ImagePlacement<'a> {
-    Single(Placement, usize),
-    Resident(usize, &'a mut ImagePlacementChooser<'a>),
+type ImagePlacementChooser<'a> = dyn FnMut(
+        &mut H3Budget,
+        &ImagePlacementArgs<'_>,
+        &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
+    ) -> Result<(
+        crate::prefill::DensePlacement,
+        usize,
+        BoundFfn,
+        PlacementFacts,
+    )> + 'a;
+
+/// One-shot image DiT placement: binds FFN before placing blocks on the remaining `H3Budget`,
+/// deducts placed device and host bytes, and prints one unconditional `h3_image_plan` line.
+fn choose_single_image_dit(
+    budget: &mut H3Budget,
+    args: &ImagePlacementArgs<'_>,
+    bind_ffn: &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
+    (placement, visits, sample_transient): (Placement, usize, usize),
+) -> Result<(
+    crate::prefill::DensePlacement,
+    usize,
+    BoundFfn,
+    PlacementFacts,
+)> {
+    let page = budget.device_granularity;
+    let sample_charged = if sample_transient == 0 {
+        0
+    } else {
+        stored_allocation_bytes(sample_transient, page)?
+    };
+    let all_resident = args
+        .sizing
+        .layers
+        .iter()
+        .try_fold(0usize, |sum, &b| sum.checked_add(b))
+        .context("one-shot image resident extent overflow")?;
+    let min_streamed = 2usize
+        .checked_mul(args.sizing.layers.iter().copied().max().unwrap_or(0))
+        .context("one-shot image slot floor overflow")?;
+    let ffn_pending = args
+        .owned
+        .checked_add(sample_charged)
+        .and_then(|n| n.checked_add(all_resident.min(min_streamed)))
+        .context("one-shot image FFN pending overflow")?;
+    let ffn = bind_ffn(budget, ffn_pending)?;
+    let (plan, facts) = plan_dense_layers(
+        (
+            &args.sizing.layers,
+            &args.sizing.source_layers,
+            args.sizing.largest,
+            args.owned,
+            sample_charged,
+        ),
+        placement,
+        budget,
+        2,
+        args.workers,
+        visits,
+    )?;
+    charge_dense_placement(
+        "dit",
+        budget,
+        &plan,
+        (args.owned, args.sizing.largest, args.workers),
+    )?;
+    let used_slots = used_dense_slots(&plan);
+    eprintln!(
+        "{}",
+        serde_json::json!({"h3_image_plan": {
+            "mode": "one_shot",
+            "placement_mode": format!("{placement:?}"),
+            "budget": &budget,
+            "ffn": ffn.json(),
+            "packed_rows": args.rows,
+            "device_budget": facts.device_budget,
+            "host_budget": facts.host_budget,
+            "device_allocation_granularity": page,
+            "owned_block_bytes": args.owned,
+            "dit_visits": visits,
+            "dit_workers": args.workers,
+            "streaming_slots": used_slots,
+            "dit": &plan,
+        }})
+    );
+    Ok((plan, args.workers, ffn, facts))
 }
 
 impl ImageDit {
     pub(crate) fn new(
-        d: &Device,
-        blas: &mut Blas,
+        (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
         (spec, image): (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
-        dir: &Path,
-        manifest: &TensorManifest,
+        (dir, manifest): (&Path, &TensorManifest),
         (placement, visits): (Placement, usize),
     ) -> Result<Self> {
+        let sample_transient = layout.image_indices.len() * image.row_width() * 4
+            + layout.text_indices.len() * spec.text_dim * 2
+            + layout.rows() * 2 * std::mem::size_of::<u32>();
         Self::with_placement(
-            d,
-            blas,
+            (d, blas, budget),
             (spec, image),
             layout,
-            dir,
-            manifest,
-            ImagePlacement::Single(placement, visits),
+            (dir, manifest),
+            visits,
+            &mut |budget, args, bind_ffn| {
+                choose_single_image_dit(
+                    budget,
+                    args,
+                    bind_ffn,
+                    (placement, visits, sample_transient),
+                )
+            },
         )
     }
 
     fn resident(
-        d: &Device,
-        blas: &mut Blas,
+        (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
         specs: (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         source: (&Path, &TensorManifest),
         visits: usize,
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<Self> {
-        Self::with_placement(
-            d,
-            blas,
-            specs,
-            layout,
-            source.0,
-            source.1,
-            ImagePlacement::Resident(visits, choose),
-        )
+        Self::with_placement((d, blas, budget), specs, layout, source, visits, choose)
     }
 
     fn with_placement(
-        d: &Device,
-        blas: &mut Blas,
+        (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
         (spec, image): (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
-        dir: &Path,
-        manifest: &TensorManifest,
-        placement: ImagePlacement<'_>,
+        (dir, manifest): (&Path, &TensorManifest),
+        visits: usize,
+        choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<Self> {
         ensure!(
             image.to_h3_spec() == *spec,
@@ -8297,10 +8840,12 @@ impl ImageDit {
                 LinearBiasMode::BeforeOutputRound,
             )?;
         }
+        let ws_before = blas.workspace_bytes();
         let mut work = BlockWork::new(s, spec, 0, rows)?;
         work.prepare::<false>(blas, spec)?;
         let mut text_work = BlockWork::new(s, spec, 0, text_rows)?;
         text_work.prepare::<false>(blas, spec)?;
+        let ws_growth = blas.workspace_bytes().saturating_sub(ws_before);
         let wide_storage = if wide_residual {
             work.wide = Some(s.alloc_zeros::<f32>(rows * h)?);
             text_work.wide = Some(s.alloc_zeros::<f32>(text_rows * h)?);
@@ -8328,97 +8873,101 @@ impl ImageDit {
             "image_rotary",
             &rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids),
         )?;
+        let fixed_non_ffn = (proj_in[0].len()
+            + proj_in[1].len()
+            + heads
+                .iter()
+                .map(|head| head[0].len() + head[1].len())
+                .sum::<usize>()
+            + scratch.len()
+            + velocity.len())
+            * 4
+            + (context[0].len()
+                + context[1].len()
+                + final_norm.len()
+                + norm_out.len()
+                + x.len()
+                + text.len()
+                + rotary.len())
+                * 2
+            + refiners
+                .iter()
+                .map(BlockWeights::device_bytes)
+                .sum::<usize>()
+            + wide_storage.as_ref().map_or(0, ImageWide::device_bytes)
+            + work.non_ffn_device_bytes()
+            + text_work.device_bytes()
+            + flash.allocated_bytes()
+            + text_flash.allocated_bytes()
+            + ws_growth;
+        budget.charge_device("image_dit_fixed", fixed_non_ffn)?;
+        budget.charge_device("image_dit_initial_ffn", work.ffn_device_bytes())?;
         let sizing = dense_sizing(manifest, spec.layers)?;
         let owned =
             spec.layers * 2 * (2 * h + 2 * spec.head_dim) + sizing.staging + sizing.transient;
         let name = |layer| format!("transformer_blocks.{layer}");
         let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
-        let bind_ffn = |work: &mut BlockWork, blas: &mut Blas, budget| -> Result<FfnPlan> {
-            let choices = work.ffn_choices::<false>(blas, spec, &ffn_profile, budget)?;
-            let plan = FfnPlan::select(&choices, budget)?;
-            blas.bind_workspace(plan.workspace)?;
-            let residual = match &wide_storage {
-                Some(wide) => (
-                    pointer(&wide.x, s),
-                    wide.x.len().checked_mul(4).context("residual bytes")?,
-                ),
-                None => (
-                    pointer(&x, s),
-                    x.len().checked_mul(2).context("residual bytes")?,
-                ),
-            };
-            work.bind_ffn::<false>((s, blas), (spec, &ffn_profile), plan, residual)?;
-            Ok(plan)
-        };
-        let (placed, device_after, prepared_ffn) = match placement {
-            ImagePlacement::Single(mode, visits) => (
-                place_layers(
-                    "dit",
-                    d,
-                    &mut base,
-                    (
-                        &sizing.layers,
-                        &sizing.source_layers,
-                        sizing.largest,
-                        owned,
-                        0,
+        let workers = dense_supply_workers(&base.reader.dir, base.manifest)?;
+        let (plan, dit_workers, bound_ffn, placement_facts) = {
+            let mut bind_ffn = |budget: &mut H3Budget, later: usize| -> Result<BoundFfn> {
+                let ffn_budget = budget.device_available_after("image_ffn", later)?;
+                let choices = work.ffn_choices::<false>(blas, spec, &ffn_profile, ffn_budget)?;
+                let plan = FfnPlan::select(&choices, ffn_budget)?;
+                let ws_before = blas.workspace_bytes();
+                let ffn_before = work.ffn_device_bytes();
+                blas.bind_workspace(plan.workspace)?;
+                let residual = match &wide_storage {
+                    Some(wide) => (
+                        pointer(&wide.x, s),
+                        wide.x.len().checked_mul(4).context("residual bytes")?,
                     ),
-                    (mode, visits),
-                    name,
-                    &LINEAR_ROLES,
-                )?,
-                0,
-                None,
-            ),
-            ImagePlacement::Resident(visits, choose) => {
-                let (plan, device_after, chosen) = choose(&sizing, owned, &mut |later| {
-                    let (free, total) = d.ctx.mem_get_info()?;
-                    let reserved = (total / 16)
-                        .checked_add(later)
-                        .context("resident image FFN reserve overflow")?;
-                    let budget = d.workspace_budget(free, free, reserved)?;
-                    bind_ffn(&mut work, blas, budget)
-                })?;
-                #[cfg(test)]
-                let facts = {
-                    let (free, total) = d.ctx.mem_get_info()?;
-                    PlacementFacts {
-                        free_bytes: free,
-                        total_bytes: total,
-                        owned_bytes: owned,
-                        largest_bytes: sizing.largest,
-                        host_available_bytes: None,
-                        device_budget: plan.resident_bytes + 2 * plan.slot_bytes,
-                        host_budget: plan.host_bytes,
-                    }
+                    None => (
+                        pointer(&x, s),
+                        x.len().checked_mul(2).context("residual bytes")?,
+                    ),
                 };
-                let tier = bind_layers(
-                    StageLayers {
-                        component: "dit",
-                        source_layers: &sizing.source_layers,
-                        roles: &LINEAR_ROLES,
-                        visits: Some(visits),
-                        workers: dense_supply_workers(&base.reader.dir, base.manifest)?,
-                    },
-                    d,
-                    &mut base,
-                    plan,
-                    name,
+                work.bind_ffn::<false>((s, blas), (spec, &ffn_profile), plan, residual)?;
+                s.synchronize()?;
+                let before_charged = if ffn_before == 0 {
+                    0
+                } else {
+                    stored_allocation_bytes(ffn_before, budget.device_granularity)?
+                };
+                budget.release_device(before_charged)?;
+                budget.charge_device("image_ffn", work.ffn_device_bytes())?;
+                budget.charge_device(
+                    "image_ffn_workspace",
+                    blas.workspace_bytes().saturating_sub(ws_before),
                 )?;
-                (
-                    PlacedLayers {
-                        tier,
-                        #[cfg(test)]
-                        facts,
-                    },
-                    device_after,
-                    Some(chosen),
-                )
-            }
+                Ok(BoundFfn {
+                    rows,
+                    plan,
+                    workspace_budget: ffn_budget,
+                })
+            };
+            let args = ImagePlacementArgs {
+                sizing: &sizing,
+                owned,
+                workers,
+                rows,
+            };
+            choose(budget, &args, &mut bind_ffn)?
         };
-        #[cfg(test)]
-        let placement_facts = placed.facts;
-        let tier = placed.tier;
+        #[cfg(not(test))]
+        let _ = placement_facts;
+        let tier = bind_layers(
+            StageLayers {
+                component: "dit",
+                source_layers: &sizing.source_layers,
+                roles: &LINEAR_ROLES,
+                visits: Some(visits),
+                workers: dit_workers,
+            },
+            (d, budget),
+            &mut base,
+            plan,
+            name,
+        )?;
         let mut blocks = Vec::with_capacity(spec.layers);
         for (layer, &bytes) in sizing.layers.iter().enumerate() {
             let name = format!("transformer_blocks.{layer}");
@@ -8435,36 +8984,7 @@ impl ImageDit {
                 None => BlockWeights::resident::<false>(s, spec, 0, &name, &mut base, None)?,
             });
         }
-        let (free, total) = d.ctx.mem_get_info()?;
-        let chosen = match prepared_ffn {
-            Some(plan) => {
-                let reserve = (total / 16)
-                    .checked_add(sizing.transient)
-                    .and_then(|n| n.checked_add(device_after))
-                    .context("FFN live reserve overflow")?;
-                d.workspace_budget(free, free, reserve)?;
-                plan
-            }
-            None => bind_ffn(
-                &mut work,
-                blas,
-                d.workspace_budget(free, free, sizing.transient)?,
-            )?,
-        };
         s.synchronize()?;
-        if crate::backend::diagnostics_enabled() {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "h3_image_ffn_plan": {
-                        "rows": rows,
-                        "chunk": chosen.chunk,
-                        "allocation": chosen.allocation,
-                        "workspace": chosen.workspace,
-                    }
-                })
-            );
-        }
         let vision = cubin::module(s.context(), "vision_ops")?;
         let vision_ops = Arc::clone(&vision);
         require_resident_norms(s, &blocks, &norm_out, h)?;
@@ -8492,6 +9012,7 @@ impl ImageDit {
             refiners,
             blocks,
             tier,
+            ffn_plan: bound_ffn.plan,
             #[cfg(test)]
             placement: placement_facts,
             rotary,
@@ -8969,6 +9490,12 @@ impl ImageDit {
     ) -> Result<()> {
         let (mut trace, entering) = captured;
         let (table, plan) = adaln;
+        ensure!(
+            self.work.chunk == self.ffn_plan.chunk,
+            "bound image FFN plan chunk {} differs from work chunk {}",
+            self.ffn_plan.chunk,
+            self.work.chunk
+        );
         let s = c.s;
         ensure!(
             plan.row_pairs.len() == schedule.timesteps.len()
@@ -9207,7 +9734,7 @@ impl Conditioner {
     }
 
     pub(crate) fn new(
-        d: &Device,
+        (d, budget): (&Device, &mut H3Budget),
         spec: &crate::model_spec::ModelSpec,
         (layers, capacity, media): (usize, usize, usize),
         base: Source<'_>,
@@ -9215,7 +9742,7 @@ impl Conditioner {
         requests: usize,
     ) -> Result<Self> {
         Self::with_plan(
-            d,
+            (d, budget),
             spec,
             (layers, capacity, media),
             base,
@@ -9225,7 +9752,7 @@ impl Conditioner {
     }
 
     pub(super) fn with_plan(
-        d: &Device,
+        (d, budget): (&Device, &mut H3Budget),
         spec: &crate::model_spec::ModelSpec,
         (layers, capacity, media): (usize, usize, usize),
         mut base: Source<'_>,
@@ -9265,28 +9792,41 @@ impl Conditioner {
                     visits: Some(visits),
                     workers,
                 },
-                d,
+                (d, budget),
                 &mut base,
                 plan,
                 name,
             )?
         } else {
+            let activations = (x.len()
+                + normed.len()
+                + rope.len()
+                + q.len()
+                + attention.len()
+                + k.len()
+                + v.len()
+                + keys.len()
+                + values.len()
+                + gate_up.len()
+                + gated.len())
+                * 2
+                + flash.allocated_bytes();
+            budget.charge_device("conditioner_activations", activations)?;
             place_layers(
                 "conditioner",
-                d,
+                (d, budget),
                 &mut base,
                 (&bytes, &bytes, largest, owned, media),
                 (placement, visits),
                 name,
                 &TEXT_ROLES,
             )?
-            .tier
         };
         let mut preloaded = if one_shot {
             let resident =
                 resident_block_names(layers, tier.as_ref().map(|tier| &tier.dense.plan), name);
             preload_resident_dense_storage(
-                d,
+                (d, budget),
                 &base,
                 &resident,
                 &TEXT_ROLES,
@@ -9684,16 +10224,12 @@ pub fn image_sample(
     image_sample_trace(model, layout, (device, runtime), rows, text, None, None)
 }
 
-/// Same evaluations as [`image_sample`]. `trace` receives the generated rows after each Euler update.
-/// `entering`, when present, replaces the image rows before evaluation k.
-pub(crate) fn image_sample_trace(
+pub(super) fn image_sample_with_device(
+    (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     model: &Path,
     layout: &ImageLayout,
-    (device, runtime): (usize, &Path),
-    rows: &[f32],
-    text: &[bf16],
-    trace: Option<&mut Vec<Vec<f32>>>,
-    entering: Option<&[Vec<f32>]>,
+    (rows, text): (&[f32], &[bf16]),
+    (trace, entering): ImageCaptured<'_>,
 ) -> Result<Vec<f32>> {
     let image = ImageSpec::read(model)?;
     let spec = image.to_h3_spec();
@@ -9712,6 +10248,47 @@ pub(crate) fn image_sample_trace(
         .minimax_h3_image_manifest(&image)?;
     let plan = image_row_plan(layout, &schedule)?;
     let adaln = AdalnPlan::from_tags(&layout.token_tags, &plan)?;
+    let table = AdalnTable::build(device, blas, &dir, &manifest, &spec, &adaln)?;
+    budget.charge_device("adaln_table", table.device_bytes())?;
+    let mut dit = ImageDit::new(
+        (device, blas, budget),
+        (&spec, &image),
+        layout,
+        (&dir, &manifest),
+        (
+            Placement::Derived,
+            crate::prefill::placement_visits(plan.len(), 1)?,
+        ),
+    )?;
+    let kernels = BlockKernels::new(device)?;
+    let s = &device.stream;
+    let context = BlockContext {
+        s,
+        blas,
+        kernels: &kernels,
+        spec: &spec,
+        lora_scale: 1.0,
+    };
+    dit.sample_host(
+        &context,
+        (&table, &adaln),
+        &schedule,
+        (rows, text),
+        (trace, entering),
+    )
+}
+
+/// Same evaluations as [`image_sample`]. `trace` receives the generated rows after each Euler update.
+/// `entering`, when present, replaces the image rows before evaluation k.
+pub(crate) fn image_sample_trace(
+    model: &Path,
+    layout: &ImageLayout,
+    (device, runtime): (usize, &Path),
+    rows: &[f32],
+    text: &[bf16],
+    trace: Option<&mut Vec<Vec<f32>>>,
+    entering: Option<&[Vec<f32>]>,
+) -> Result<Vec<f32>> {
     let device = Device::new(device)?;
     let ops = ops::Ops::new(&device.ctx)?;
     device.finish_upload()?;
@@ -9721,32 +10298,11 @@ pub(crate) fn image_sample_trace(
         runtime,
         Rc::new(Closure::new(true, "MiniMax-H3-Image".into())),
     )?;
-    let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &adaln)?;
-    let mut dit = ImageDit::new(
-        &device,
-        &mut blas,
-        (&spec, &image),
+    let mut budget = H3Budget::sample(&device)?;
+    image_sample_with_device(
+        (&device, &mut blas, &mut budget),
+        model,
         layout,
-        &dir,
-        &manifest,
-        (
-            Placement::Derived,
-            crate::prefill::placement_visits(plan.len(), 1)?,
-        ),
-    )?;
-    let kernels = BlockKernels::new(&device)?;
-    let s = &device.stream;
-    let context = BlockContext {
-        s,
-        blas: &blas,
-        kernels: &kernels,
-        spec: &spec,
-        lora_scale: 1.0,
-    };
-    dit.sample_host(
-        &context,
-        (&table, &adaln),
-        &schedule,
         (rows, text),
         (trace, entering),
     )

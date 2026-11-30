@@ -311,10 +311,11 @@ fn ffn_chunks_leave_no_skinny_tail() -> Result<()> {
     Ok(())
 }
 
-/// At the logged free of 1_683_750_912 the selector takes chunk 2052. Subtracting `total / 16` again leaves
-/// 105_455_616 and takes chunk 1026.
+/// 2026-11-30 (Packet D): replaces the legacy post-placement `image_ffn_reserve_is_subtracted_once`
+/// check. FFN now binds before block placement against `H3Budget::device_available_after`, where
+/// `device_reserve(total)` is deducted once at open and never spent by FFN or subtracted a second time.
 #[test]
-fn image_ffn_reserve_is_subtracted_once() -> Result<()> {
+fn image_ffn_uses_single_budget_reserve_without_double_subtraction() -> Result<()> {
     let rows = 4_103usize;
     let initial = 821usize;
     let element = 86_016usize;
@@ -333,13 +334,20 @@ fn image_ffn_reserve_is_subtracted_once() -> Result<()> {
         plan(1_026, 256.0 / 189.0),
         plan(821, 256.0 / 147.0),
     ];
-    let logged_free = 1_683_750_912usize;
     let total = 25_252_724_736usize;
-    assert_eq!(FfnPlan::select(&choices, logged_free)?.chunk, 2_052);
-    let doubled = logged_free - total / 16;
+    let reserve = crate::prefill::device_reserve(total);
+    let fixed_and_pending = 12_000_000_000usize;
+    let remaining_for_ffn = 1_683_750_912usize;
+    let initial_free = reserve + fixed_and_pending + remaining_for_ffn;
+    let budget = H3Budget::from_measured(initial_free, total, 1, 32usize << 30)?;
+    let ffn_budget = budget.device_available_after("image_ffn", fixed_and_pending)?;
+    assert_eq!(ffn_budget, remaining_for_ffn);
+    assert_eq!(FfnPlan::select(&choices, ffn_budget)?.chunk, 2_052);
+    // Discriminating control: subtracting `device_reserve(total)` a second time drops to chunk 1026.
+    let doubled = ffn_budget - reserve;
     assert_eq!(doubled, 105_455_616);
     assert_eq!(FfnPlan::select(&choices, doubled)?.chunk, 1_026);
-    assert!(choices[1].allocation <= logged_free);
+    assert!(choices[1].allocation <= ffn_budget);
     assert!(choices[3].allocation <= doubled && choices[2].allocation > doubled);
     Ok(())
 }
@@ -4459,9 +4467,10 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
     let mismatches =
         |placement: Placement, perturb: Option<(usize, &str, isize)>| -> Result<Vec<usize>> {
             let mut base = Source::new(&gguf_dir, &manifest, device.info.arch.fp16_stored_half());
+            let mut budget = H3Budget::sample(&device)?;
             let placed = place_layers(
                 "dit",
-                &device,
+                (&device, &mut budget),
                 &mut base,
                 (
                     &sizing.layers,
@@ -4474,7 +4483,7 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                 |layer| format!("transformer_blocks.{layer}"),
                 &LINEAR_ROLES,
             )?;
-            let mut tier = placed.tier.context("streamed placement")?;
+            let mut tier = placed.context("streamed placement")?;
             tier.ready()?;
             if let Some((layer, name, delta)) = perturb {
                 tier.dense.shift_source_offset(layer, name, delta)?;
@@ -4852,6 +4861,7 @@ fn dit_steps_match_the_fp32_replay() -> Result<()> {
         &runtime,
         Rc::new(Closure::new(true, "MiniMax-H3 DiT gate".into())),
     )?;
+    let mut budget = H3Budget::sample(&device)?;
     let table = AdalnTable::build(
         &device,
         &mut blas,
@@ -4860,21 +4870,25 @@ fn dit_steps_match_the_fp32_replay() -> Result<()> {
         &spec,
         &adaln_plan,
     )?;
+    budget.charge_device("adaln_table", table.device_bytes())?;
     let mut dit = Dit::new(
         &device,
         &mut blas,
         &spec,
         (adapter.rank, &layout, &table),
-        Source::new(&transformer, &manifest, device.info.arch.fp16_stored_half()),
-        Some(Source::new(
-            &lora_dir,
-            &lora_manifest,
-            device.info.arch.fp16_stored_half(),
-        )),
+        (
+            Source::new(&transformer, &manifest, device.info.arch.fp16_stored_half()),
+            Some(Source::new(
+                &lora_dir,
+                &lora_manifest,
+                device.info.arch.fp16_stored_half(),
+            )),
+        ),
         (
             Placement::from_env()?,
             crate::prefill::placement_visits(plan.len(), 1)?,
         ),
+        &mut budget,
     )?;
     let kernels = BlockKernels::new(&device)?;
     let context = BlockContext {
@@ -5130,6 +5144,7 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         &runtime,
         Rc::new(Closure::new(true, "MiniMax-H3 chain gate".into())),
     )?;
+    let mut budget = H3Budget::sample(&device)?;
     let table = AdalnTable::build(
         &device,
         &mut blas,
@@ -5138,21 +5153,25 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         &spec,
         &adaln_plan,
     )?;
+    budget.charge_device("adaln_table", table.device_bytes())?;
     let mut dit = Dit::new(
         &device,
         &mut blas,
         &spec,
         (adapter.rank, &layout, &table),
-        Source::new(&transformer, &manifest, device.info.arch.fp16_stored_half()),
-        Some(Source::new(
-            &lora_dir,
-            &lora_manifest,
-            device.info.arch.fp16_stored_half(),
-        )),
+        (
+            Source::new(&transformer, &manifest, device.info.arch.fp16_stored_half()),
+            Some(Source::new(
+                &lora_dir,
+                &lora_manifest,
+                device.info.arch.fp16_stored_half(),
+            )),
+        ),
         (
             Placement::from_env()?,
             crate::prefill::placement_visits(plan.len(), 1)?,
         ),
+        &mut budget,
     )?;
     let kernels = BlockKernels::new(&device)?;
     let context = BlockContext {
@@ -5886,8 +5905,9 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
             .map(|(_, c)| c.tokens.len())
             .max()
             .context("no cells")?;
+        let mut budget = H3Budget::sample(&device)?;
         let mut conditioner = Conditioner::new(
-            &device,
+            (&device, &mut budget),
             &gate.spec,
             (layers, capacity, 0),
             Source::new(
@@ -6083,8 +6103,9 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
             c.tokens.len(),
         )?);
     }
+    let mut budget = H3Budget::sample(&device)?;
     let mut conditioner = Conditioner::new(
-        &device,
+        (&device, &mut budget),
         &gate.spec,
         (50, capacity, media),
         Source::new(
@@ -6317,6 +6338,7 @@ fn video_decoder_batch_setup_gpu() -> Result<()> {
                     &runtime,
                     Rc::new(Closure::new(true, "VAE setup gate".into())),
                 )?;
+                let mut budget = H3Budget::sample(&device)?;
                 let decoder = vae::VideoDecoder::new(
                     &device,
                     &spec,
@@ -6324,13 +6346,20 @@ fn video_decoder_batch_setup_gpu() -> Result<()> {
                     &manifest,
                     (0, Placement::Derived),
                     None,
+                    &mut budget,
                 )?;
                 let tiles = crate::minimax_h3::VaeTiles::released(
                     &spec,
                     shape[3] * spec.spatial_ratio,
                     shape[4] * spec.spatial_ratio,
                 )?;
-                decoder.batch_setup(&device, &mut blas, &tiles, (shape[2], shape[3], shape[4]))?;
+                decoder.batch_setup(
+                    &device,
+                    &mut blas,
+                    &tiles,
+                    (shape[2], shape[3], shape[4]),
+                    &mut budget,
+                )?;
             }
             "pipeline" => {
                 let request = seeded_request(&s0, &cell, 42)?;
@@ -6414,7 +6443,8 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
             "MiniMax-H3 keyframe encoder gate".into(),
         )),
     )?;
-    let encoder = KeyframeEncoder::new(&device, &spec, &vae_dir, &manifest)?;
+    let mut budget = H3Budget::sample(&device)?;
+    let encoder = KeyframeEncoder::new(&device, &spec, &vae_dir, &manifest, &mut budget)?;
     let f32s = |bytes: &[u8]| -> Vec<f32> {
         bytes
             .as_chunks::<4>()
@@ -6624,7 +6654,8 @@ fn audio_decoder_matches_the_fp32_replay() -> Result<()> {
         );
         Ok((candidate, f32s(reference.data())))
     };
-    let decoder = AudioDecoder::new(&device, &spec, &audio_dir, &manifest)?;
+    let mut budget = H3Budget::sample(&device)?;
+    let decoder = AudioDecoder::new(&device, &spec, &audio_dir, &manifest, &mut budget)?;
     let mut defects = Vec::new();
     for cell in ["A", "P"] {
         let (candidate, reference) = decode(&decoder, cell)?;
@@ -7848,14 +7879,14 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
     )?;
     let mut defects = Vec::new();
     let rope = {
+        let mut budget = H3Budget::sample(&device)?;
         let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &t2i_plan)?;
+        budget.charge_device("adaln_table", table.device_bytes())?;
         let mut dit = ImageDit::new(
-            &device,
-            &mut blas,
+            (&device, &mut blas, &mut budget),
             (&spec, &image_spec),
             &t2i_layout,
-            &dir,
-            &manifest,
+            (&dir, &manifest),
             (
                 placement,
                 crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
@@ -7985,13 +8016,12 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             masked_row_distance(&control, &step0, width, &transpose_rows)?;
         if placement == Placement::Derived {
             drop(dit);
+            let mut streamed_budget = H3Budget::sample(&device)?;
             let mut streamed = ImageDit::new(
-                &device,
-                &mut blas,
+                (&device, &mut blas, &mut streamed_budget),
                 (&spec, &image_spec),
                 &t2i_layout,
-                &dir,
-                &manifest,
+                (&dir, &manifest),
                 (
                     Placement::Streamed,
                     crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
@@ -8066,14 +8096,14 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
         }
     };
     {
+        let mut budget = H3Budget::sample(&device)?;
         let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &edit_plan)?;
+        budget.charge_device("adaln_table", table.device_bytes())?;
         let mut dit = ImageDit::new(
-            &device,
-            &mut blas,
+            (&device, &mut blas, &mut budget),
             (&spec, &image_spec),
             &edit_layout,
-            &dir,
-            &manifest,
+            (&dir, &manifest),
             (
                 placement,
                 crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
@@ -8455,13 +8485,12 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
     };
     let mut control_metrics = None;
     for placement in [Placement::Derived, Placement::Streamed] {
+        let mut budget = H3Budget::sample(&device)?;
         let mut dit = ImageDit::new(
-            &device,
-            &mut blas,
+            (&device, &mut blas, &mut budget),
             (&spec, &image_spec),
             &layout,
-            &dir,
-            &manifest,
+            (&dir, &manifest),
             (placement, visits),
         )?;
         let kernels = BlockKernels::new(&device)?;
@@ -8497,22 +8526,37 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                     .max()
                     .map(|index| index + 1)
                     .context("4096 placement kept every block resident")?;
+                let sample_transient = layout.image_indices.len() * image_spec.row_width() * 4
+                    + layout.text_indices.len() * spec.text_dim * 2
+                    + layout.rows() * 2 * std::mem::size_of::<u32>();
+                let sample_charged =
+                    stored_allocation_bytes(sample_transient, budget.device_granularity)?;
+                let host_remaining = facts
+                    .host_available_bytes
+                    .context("4096 placement kept every block resident")?;
+                let replay_budget = H3Budget {
+                    device_total: facts.total_bytes,
+                    device_initial_free: facts.free_bytes,
+                    device_reserve: crate::prefill::device_reserve(facts.total_bytes),
+                    device_remaining: facts.free_bytes
+                        - crate::prefill::device_reserve(facts.total_bytes),
+                    device_granularity: budget.device_granularity,
+                    host_initial_available: host_remaining + budget.host_reserve,
+                    host_reserve: budget.host_reserve,
+                    host_remaining,
+                };
                 let (plan, again) = super::plan_dense_layers(
                     (
                         &sizing.layers,
                         &sizing.source_layers,
                         sizing.largest,
                         owned,
-                        0,
+                        sample_charged,
                     ),
                     placement,
-                    (
-                        facts.free_bytes,
-                        facts.total_bytes,
-                        facts.host_available_bytes,
-                    ),
+                    &replay_budget,
                     slot_count,
-                    slot_count,
+                    dense_supply_workers(&dir, &manifest)?,
                     visits,
                 )?;
                 let resident = plan.slots.iter().filter(|slot| slot.is_none()).count();
@@ -8715,14 +8759,14 @@ fn image_dit_2048_streamed_admission() -> Result<()> {
         Rc::new(Closure::new(true, "MiniMax-H3-Image 2048 admission".into())),
     )?;
     let visits = crate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
+    let mut budget = H3Budget::sample(&device)?;
     let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &row_plan)?;
+    budget.charge_device("adaln_table", table.device_bytes())?;
     let mut dit = ImageDit::new(
-        &device,
-        &mut blas,
+        (&device, &mut blas, &mut budget),
         (&spec, &image_spec),
         &layout,
-        &dir,
-        &manifest,
+        (&dir, &manifest),
         (Placement::Streamed, visits),
     )?;
     let host_budget = dit.placement.host_budget;
@@ -9695,12 +9739,14 @@ fn resident_dense_placement_charges_the_next_stage() -> Result<()> {
     let total = 256;
     let fixed = 4;
     let later = 32;
-    let free = total / 16 + fixed + later + 16;
-    let host = Some((4 << 30) + 32 + 8);
+    let free = crate::prefill::device_reserve(total) + fixed + later + 16;
+    let host_avail = (16usize << 30) + 32 + 8 + crate::prefill::pinned_host_overhead(4096);
+    let mut budget = H3Budget::from_measured(free, total, 1, host_avail)?;
+    budget.charge_host("prior", 12usize << 30)?;
     let (plan, facts) = super::plan_dense_layers(
         (&layers, &layers, 8, fixed, later),
         super::Placement::Derived,
-        (free, total, host),
+        &budget,
         2,
         2,
         2,
@@ -9709,11 +9755,13 @@ fn resident_dense_placement_charges_the_next_stage() -> Result<()> {
     assert_eq!(plan.resident_bytes, 0);
     assert_eq!(plan.host_bytes, 8);
     assert_eq!(plan.disk_bytes, 16);
+    let mut short = H3Budget::from_measured(free - 1, total, 1, host_avail)?;
+    short.charge_host("prior", 12usize << 30)?;
     assert!(
         super::plan_dense_layers(
             (&layers, &layers, 8, fixed, later),
             super::Placement::Derived,
-            (free - 1, total, host),
+            &short,
             2,
             2,
             2,
@@ -9732,17 +9780,18 @@ fn one_shot_reserve_spawns_no_more_workers_than_disk_layers() -> Result<()> {
     // 54 GiB free of 80 GiB is a 49 GiB device budget: 47 layers resident, 3 streamed in
     // two slots, so three of the eight supply workers are spawned.
     let (free, total) = (54 * gib, 80 * gib);
-    let place = |host: usize, visits: usize| {
+    let place = |host_avail: usize, visits: usize| {
+        let budget = H3Budget::from_measured(free, total, 1, host_avail)?;
         plan_dense_layers(
             (&layers, &layers, largest, 0, 0),
             Placement::Derived,
-            (free, total, Some(host)),
+            &budget,
             2,
             8,
             visits,
         )
     };
-    let (plan, facts) = place(10 * gib, 1)?;
+    let (plan, facts) = place(16 * gib, 1)?;
     assert_eq!(
         (
             facts.device_budget,
@@ -9752,26 +9801,630 @@ fn one_shot_reserve_spawns_no_more_workers_than_disk_layers() -> Result<()> {
         ),
         (49 * gib, 47 * gib, 3 * gib, 0)
     );
-    // The reserve is three slots and bounces plus 4 GiB; with two visits what is left of
-    // 10 GiB pins two layers.
-    let reserve = 3 * (gib + largest) + (4 << 30);
-    let (plan, facts) = place(10 * gib, 2)?;
+    // At 16 GiB+ host RAM, host_reserve is 4 GiB, pinned_host_overhead is 32 B per 4 KiB page,
+    // and staging for 3 spawned workers is 3 * (1 GiB + 256 MiB).
+    let staging = 3 * (gib + largest);
+    let spendable_of = |rem: usize| rem.saturating_sub(crate::prefill::pinned_host_overhead(rem));
+    let host_at_16 = 16 * gib;
+    let rem_16 = host_at_16 - crate::prefill::host_reserve(host_at_16);
+    let (plan, facts) = place(host_at_16, 2)?;
     assert_eq!(
         (facts.host_budget, plan.host_bytes, plan.disk_bytes),
-        (10 * gib - reserve, 2 * gib, gib)
+        (spendable_of(rem_16) - staging, 3 * gib, 0)
     );
-    let (plan, facts) = place(reserve + gib, 2)?;
+    // Tight boundary on a 10 GiB host: host_reserve scales to 2.5 GiB (available / 4).
+    let host_10 = 10 * gib;
+    let rem_10 = host_10 - crate::prefill::host_reserve(host_10);
+    let (plan, facts) = place(host_10, 2)?;
+    assert_eq!(
+        (facts.host_budget, plan.host_bytes, plan.disk_bytes),
+        (spendable_of(rem_10) - staging, 3 * gib, 0)
+    );
+    // Invert `rem - rem.div_ceil(4096) * 32 == target`: `pages = target.div_ceil(4064)`.
+    let rem_for_spendable = |target: usize| {
+        let pages = target.div_ceil(4064);
+        pages * 4096 - (pages * 4064 - target)
+    };
+    let exact_rem = rem_for_spendable(staging + gib);
+    assert_eq!(spendable_of(exact_rem), staging + gib);
+    let mut exact = H3Budget::from_measured(free, total, 1, 16 * gib)?;
+    exact.charge_host("prior", exact.host_remaining - exact_rem)?;
+    let (plan, facts) = plan_dense_layers(
+        (&layers, &layers, largest, 0, 0),
+        Placement::Derived,
+        &exact,
+        2,
+        8,
+        2,
+    )?;
     assert_eq!((facts.host_budget, plan.host_bytes), (gib, gib));
-    let (_, facts) = place(reserve, 2)?;
+    let floor_rem = rem_for_spendable(staging);
+    assert_eq!(spendable_of(floor_rem), staging);
+    let mut at_floor = H3Budget::from_measured(free, total, 1, 16 * gib)?;
+    at_floor.charge_host("prior", at_floor.host_remaining - floor_rem)?;
+    let (_, facts) = plan_dense_layers(
+        (&layers, &layers, largest, 0, 0),
+        Placement::Derived,
+        &at_floor,
+        2,
+        8,
+        2,
+    )?;
     assert_eq!(facts.host_budget, 0);
-    let error = place(reserve - 1, 2)
-        .err()
-        .context("a host below the reserve placed the layers")?
-        .to_string();
+    let mut under = H3Budget::from_measured(free, total, 1, 16 * gib)?;
+    under.charge_host("prior", under.host_remaining - (floor_rem - 1))?;
+    let error = plan_dense_layers(
+        (&layers, &layers, largest, 0, 0),
+        Placement::Derived,
+        &under,
+        2,
+        8,
+        2,
+    )
+    .err()
+    .context("a host below staging + pinned overhead placed the layers")?
+    .to_string();
     assert!(
-        error.contains("need=8321499136 available=8321499135"),
+        error.contains("need=4026531840 spendable=4026531839"),
         "{error}"
     );
+    // Host remaining equal to raw staging without pinned-page metadata is rejected.
+    let mut no_overhead = H3Budget::from_measured(free, total, 1, 16 * gib)?;
+    no_overhead.charge_host("prior", no_overhead.host_remaining - staging)?;
+    assert!(
+        plan_dense_layers(
+            (&layers, &layers, largest, 0, 0),
+            Placement::Derived,
+            &no_overhead,
+            2,
+            8,
+            2,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn h3_budget_deducts_reserves_once_and_rejects_underflow_or_over_release() -> Result<()> {
+    let gib = 1usize << 30;
+    let mib = 1usize << 20;
+    let page = 2 * mib;
+    let mut budget = H3Budget::from_measured(23 * gib, 24 * gib, page, 32 * gib)?;
+    assert_eq!(budget.device_reserve, 24 * gib / 16);
+    assert_eq!(budget.device_remaining, 23 * gib - 24 * gib / 16);
+    assert_eq!(budget.host_reserve, 4 * gib);
+    assert_eq!(budget.host_remaining, 28 * gib);
+
+    // Granule rounding on charge_device and exact reversal on release_device.
+    let charged = budget.charge_device("stage_a", 3 * mib)?;
+    assert_eq!(charged, 4 * mib);
+    assert_eq!(budget.device_remaining, budget.device_limit() - 4 * mib);
+    budget.release_device(charged)?;
+    assert_eq!(budget.device_remaining, budget.device_limit());
+
+    // Over-release and underflow both return explicit errors.
+    assert!(budget.release_device(1).is_err());
+    assert!(
+        budget
+            .charge_device_exact("too_big", budget.device_limit() + 1)
+            .is_err()
+    );
+    assert!(
+        budget
+            .device_available_after("pending", budget.device_limit() + 1)
+            .is_err()
+    );
+    assert!(
+        budget
+            .require_device("req", budget.device_limit() + 1)
+            .is_err()
+    );
+
+    budget.charge_host("tier", 10 * gib)?;
+    assert_eq!(budget.host_remaining, 18 * gib);
+    budget.release_host(10 * gib)?;
+    assert_eq!(budget.host_remaining, 28 * gib);
+    assert!(budget.release_host(1).is_err());
+    assert!(budget.charge_host("too_big", 28 * gib + 1).is_err());
+
+    // Sub-reserve initial readings error uniformly.
+    assert!(H3Budget::from_measured(24 * gib / 16 - 1, 24 * gib, page, 32 * gib).is_err());
+    assert!(H3Budget::from_measured(23 * gib, 24 * gib, page, gib - 1).is_err());
+    // Host reserve scales on smaller hosts (12.7 GiB T4 -> available / 4) and clamps to [1 GiB, 4 GiB].
+    let t4_host = 12 * gib + 700 * mib;
+    let t4 = H3Budget::from_measured(14 * gib, 15 * gib, page, t4_host)?;
+    assert_eq!(t4.host_reserve, t4_host / 4);
+    assert_eq!(t4.host_remaining, t4_host - t4_host / 4);
+    Ok(())
+}
+
+/// Offline replay of the recorded 2026-11-30 L4 E2 HyperFlow failure:
+/// 1. One-shot and resident bind the identical `HalfAlias 39740 x 1` FFN plan from `H3Budget`
+///    (replacing the old post-placement one-shot `FullAlias 19870 x 2` plan).
+/// 2. Charging counted `video_request_host_bytes` against the single host budget drops the
+///    conditioner from 42 to 41 pinned host layers, preventing the request-2 `< 4 GiB` breach.
+/// 3. Charging the 4.85 GB VAE hoist against the same `H3Budget` rejects overcommit.
+#[cfg(feature = "cuda")]
+#[test]
+fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Result<()> {
+    use crate::prefill::{DenseStage, StageRates, try_price_dense_stages};
+    const PAGE: usize = 2 << 20;
+    let device_total = 23_659_151_360usize;
+    let device_reserve = crate::prefill::device_reserve(device_total);
+    assert_eq!(device_reserve, 1_478_696_960);
+    let host_initial = 52_995_047_424usize;
+    let rgb_staging = 33_554_432usize;
+    let rgb_bytes = 383_975_424usize;
+    let rows = 39_740usize;
+    let ffn_width = 14_336usize;
+    let half_alias_alloc = rows * ffn_width * 2;
+    assert_eq!(half_alias_alloc, 1_139_425_280);
+
+    // Part 1: FFN selection on L4 — one-shot (before block placement) vs resident (before block placement)
+    // vs legacy post-placement one-shot control (free=1_959_919_616 -> budget=481_222_656).
+    let ffn_choices = [
+        FfnPlan {
+            chunk: 39_740,
+            storage: FfnStorage::HalfAlias,
+            allocation: half_alias_alloc,
+            workspace: 0,
+            tensor_cost: 0.42,
+            launches: 4,
+        },
+        FfnPlan {
+            chunk: 19_870,
+            storage: FfnStorage::FullAlias,
+            allocation: 0,
+            workspace: 0,
+            tensor_cost: 0.46,
+            launches: 8,
+        },
+    ];
+    let one_shot_budget =
+        H3Budget::from_measured(23_200_000_000, device_total, PAGE, host_initial)?;
+    let one_shot_ffn_headroom =
+        one_shot_budget.device_available_after("video_ffn", 5_500_000_000)?;
+    let resident_budget =
+        H3Budget::from_measured(13_888_520_192, device_total, PAGE, host_initial)?;
+    let resident_ffn_headroom =
+        resident_budget.device_available_after("video_ffn", 5_498_732_544)?;
+    let one_shot_ffn = FfnPlan::select(&ffn_choices, one_shot_ffn_headroom)?;
+    let resident_ffn = FfnPlan::select(&ffn_choices, resident_ffn_headroom)?;
+    assert_eq!(
+        (one_shot_ffn.chunk, one_shot_ffn.storage),
+        (39_740, FfnStorage::HalfAlias)
+    );
+    assert_eq!(
+        (resident_ffn.chunk, resident_ffn.storage),
+        (39_740, FfnStorage::HalfAlias)
+    );
+    // Legacy post-placement control picked FullAlias 19870 x 2 on 481_222_656 B headroom.
+    let legacy_ffn = FfnPlan::select(&ffn_choices, 1_959_919_616 - device_reserve)?;
+    assert_eq!(
+        (legacy_ffn.chunk, legacy_ffn.storage),
+        (19_870, FfnStorage::FullAlias)
+    );
+
+    // Part 2: Exact recorded L4 E2 resident stage tables and measured rates.
+    let cond_layers = [975_175_680usize; 50];
+    let dit_device = [
+        392_167_424,
+        318_767_104,
+        473_956_352,
+        392_167_424,
+        90_177_536,
+        392_167_424,
+        92_274_688,
+        88_080_384,
+        85_983_232,
+        127_926_272,
+        90_177_536,
+        90_177_536,
+        127_926_272,
+        127_926_272,
+        127_926_272,
+        205_520_896,
+        130_023_424,
+        132_120_576,
+        392_167_424,
+        320_864_256,
+        90_177_536,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        392_167_424,
+        434_110_464,
+    ];
+    let dit_source = [
+        385_351_680,
+        308_252_672,
+        462_414_848,
+        385_351_680,
+        77_059_584,
+        385_351_680,
+        77_070_336,
+        77_052_416,
+        77_063_168,
+        115_551_744,
+        77_056_000,
+        77_052_416,
+        115_540_992,
+        115_576_832,
+        115_591_168,
+        192_665_088,
+        115_540_992,
+        115_562_496,
+        385_351_680,
+        308_224_000,
+        77_052_416,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        385_351_680,
+        423_872_512,
+    ];
+    let dit_fill = [
+        154_140_672,
+        94_158_848,
+        179_888_128,
+        154_140_672,
+        23_367_680,
+        154_140_672,
+        24_170_496,
+        32_112_640,
+        32_141_312,
+        42_377_216,
+        20_701_184,
+        31_023_104,
+        42_090_496,
+        44_900_352,
+        44_126_208,
+        65_572_864,
+        42_692_608,
+        40_628_224,
+        154_140_672,
+        87_764_992,
+        32_141_312,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+        154_140_672,
+    ];
+    let dec_device = [134_295_552usize; 36];
+    let dec_source = [268_566_528usize; 36];
+    let stages = [
+        DenseStage {
+            device: &cond_layers,
+            source: &cond_layers,
+            visits: 1,
+            load_scratch: 262_144_000,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0,
+        },
+        DenseStage {
+            device: &dit_device,
+            source: &dit_source,
+            visits: 6,
+            load_scratch: 179_888_128,
+            device_staging: 0,
+            fill_largest: &dit_fill,
+            fill_workers: 6,
+            resident_preload_bytes: 0,
+            compute_floor: 0.747_455_929_682_217_7,
+        },
+        DenseStage {
+            device: &dec_device,
+            source: &dec_source,
+            visits: 49,
+            load_scratch: 134_217_728,
+            device_staging: 268_566_528,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 25_182_208,
+            compute_floor: 0.0,
+        },
+    ];
+    let rates = StageRates {
+        pcie: 12_299_969_382.630_52,
+        disk: [
+            300_621_239.273_252_1,
+            3_501_908_113.893_031_6,
+            3_632_086_943.671_22,
+        ],
+        readers: [300_621_239.273_252_1; 4],
+    };
+    let device_limit = 8_953_716_736usize;
+
+    // Control (legacy uncounted request host and pinned-page overhead): pins 42 conditioner layers with
+    // dit res=0 (slot 473_956_352), holding 48_522_035_200 B so adding request_host breaches 4 GiB.
+    let legacy_host = host_initial - crate::prefill::host_reserve(host_initial) - rgb_staging;
+    assert_eq!(legacy_host, 48_666_525_696);
+    let legacy_priced = try_price_dense_stages(
+        stages,
+        (device_limit, legacy_host, PAGE),
+        rates,
+        0.000_031_110_703_125,
+        [4, 4, 4],
+    )?
+    .context("legacy L4 E2 plan")?;
+    let (legacy_held, _, _) = super::pipeline::priced_host_bytes(&stages, &legacy_priced)?;
+    assert_eq!(
+        legacy_priced.plans[0].host.iter().filter(|&&h| h).count(),
+        42
+    );
+    assert_eq!(legacy_priced.plans[1].slot_bytes, 473_956_352);
+    let request_host = rgb_bytes + 22_860_288;
+    assert!(
+        legacy_held + request_host > legacy_host,
+        "legacy L4 E2 plan must breach host reserve once request_host is counted"
+    );
+
+    // Packet D: charge rgb_staging (+ pinned overhead), request_host, and pinned-page metadata cap
+    // against H3Budget before pricing. Both the legacy 48.52 GB plan and the unpadded 48.19 GB plan
+    // are impossible by construction; the solver drops conditioner pinned layers from 42 to 41.
+    let mut budget = H3Budget::from_measured(device_total, device_total, PAGE, host_initial)?;
+    budget.charge_host(
+        "rgb_d2h_staging",
+        rgb_staging + crate::prefill::pinned_host_overhead(rgb_staging),
+    )?;
+    budget.charge_host("video_request_host", request_host)?;
+    let l4_host_budget = budget.spendable_pinned_host();
+    assert!(
+        legacy_held > l4_host_budget,
+        "legacy L4 E2 plan must not fit Packet D host_budget"
+    );
+    let fixed_priced = try_price_dense_stages(
+        stages,
+        (device_limit, l4_host_budget, PAGE),
+        rates,
+        0.000_031_110_703_125,
+        [4, 4, 4],
+    )?
+    .context("fixed L4 E2 plan")?;
+    let (fixed_held, fixed_pinned, fixed_deferred) =
+        super::pipeline::priced_host_bytes(&stages, &fixed_priced)?;
+    let fixed_overhead = crate::prefill::pinned_host_overhead(fixed_pinned);
+    assert_eq!(
+        fixed_priced.plans[0].host.iter().filter(|&&h| h).count(),
+        41
+    );
+    assert!(fixed_deferred > 0);
+    assert!(
+        fixed_held + fixed_overhead <= budget.host_remaining,
+        "Packet D L4 E2 held ({fixed_held}) + pinned overhead ({fixed_overhead}) must fit host_remaining ({})",
+        budget.host_remaining
+    );
+    budget.charge_host("resident_stages", fixed_held + fixed_overhead)?;
+    // A second-reading 4.85 GB VAE hoist is impossible on the same budget.
+    assert!(!vae::hoist_fits(budget.host_remaining, 4_847_660_208)?);
+    assert!(
+        budget
+            .charge_host("video_vae_hoist", 4_847_660_208)
+            .is_err()
+    );
+
+    // Part 4: Exact recorded 4090 resident-image replay (1024^2 t2i).
+    // Without pinned_host_overhead, cond pins 41 layers leaving 10.3 MB slack; adding the measured
+    // 268.9 MB pinned-page overhead drops request-2 host headroom to 4_094_685_184 B (< 4 GiB).
+    let img_host_init = 46_705_209_344usize;
+    let img_req_host = 58_267_648usize;
+    let img_dev_limit = 19_462_168_576usize;
+    let img_dit = [770_703_360usize; 50];
+    let img_dit_fill = [308_281_344usize; 50];
+    let img_dec_dev = [33_593_344usize; 24];
+    let img_dec_src = [67_174_400usize; 24];
+    let img_stages = [
+        DenseStage {
+            device: &cond_layers,
+            source: &cond_layers,
+            visits: 1,
+            load_scratch: 262_144_000,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0,
+        },
+        DenseStage {
+            device: &img_dit,
+            source: &img_dit,
+            visits: 6,
+            load_scratch: 308_281_344,
+            device_staging: 0,
+            fill_largest: &img_dit_fill,
+            fill_workers: 8,
+            resident_preload_bytes: 0,
+            compute_floor: 0.002_838_204_792_870_905_6,
+        },
+        DenseStage {
+            device: &img_dec_dev,
+            source: &img_dec_src,
+            visits: 1,
+            load_scratch: 33_554_432,
+            device_staging: 67_174_400,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 37_773_312,
+            compute_floor: 0.0,
+        },
+    ];
+    let img_rates = StageRates {
+        pcie: 19_129_393_743.679_813,
+        disk: [
+            89_308_208.818_753_64,
+            5_446_080_250.859_905,
+            8_206_779_282.123_545,
+        ],
+        readers: [89_308_208.818_753_64; 4],
+    };
+    let mut img_budget = H3Budget::from_measured(device_total, device_total, PAGE, img_host_init)?;
+    img_budget.charge_host("image_request_host", img_req_host)?;
+    let unpadded_img = try_price_dense_stages(
+        img_stages,
+        (img_dev_limit, img_budget.host_remaining, PAGE),
+        img_rates,
+        0.0,
+        [1, 2, 2],
+    )?
+    .context("unpadded 4090 resident-image plan")?;
+    let (unpadded_held, unpadded_pinned, unpadded_deferred) =
+        super::pipeline::priced_host_bytes(&img_stages, &unpadded_img)?;
+    let measured_pinned_metadata = 268_894_208usize;
+    assert_eq!(
+        unpadded_img.plans[0].host.iter().filter(|&&h| h).count(),
+        41
+    );
+    assert_eq!(unpadded_deferred, 683_671_552);
+    assert_eq!(
+        img_host_init - unpadded_held - measured_pinned_metadata,
+        4_094_685_184
+    );
+    assert!(
+        unpadded_held + measured_pinned_metadata > img_budget.host_remaining
+            && unpadded_held + crate::prefill::pinned_host_overhead(unpadded_pinned)
+                > img_budget.host_remaining,
+        "2bbe46dfa unpadded 4090 resident-image plan must breach host reserve under measured metadata"
+    );
+    let img_host_limit = img_budget.spendable_pinned_host();
+    let padded_img = try_price_dense_stages(
+        img_stages,
+        (img_dev_limit, img_host_limit, PAGE),
+        img_rates,
+        0.0,
+        [1, 2, 2],
+    )?
+    .context("padded 4090 resident-image plan")?;
+    let (padded_held, padded_pinned, padded_deferred) =
+        super::pipeline::priced_host_bytes(&img_stages, &padded_img)?;
+    let padded_overhead = crate::prefill::pinned_host_overhead(padded_pinned);
+    assert!(padded_deferred > 0);
+    assert!(
+        padded_held + padded_overhead <= img_budget.host_remaining
+            && img_host_init - padded_held - measured_pinned_metadata
+                >= img_budget.host_reserve + img_req_host,
+        "padded 4090 resident-image plan must hold host_reserve + request_host with pinned metadata charged"
+    );
+    img_budget.charge_host("image_resident_stages", padded_held + padded_overhead)?;
+    let cond_res = padded_img.plans[0]
+        .slots
+        .iter()
+        .filter(|slot| slot.is_none())
+        .count();
+    let cond_host = padded_img.plans[0].host.iter().filter(|&&h| h).count();
+    // Recorded solver output on these 4090 inputs: conditioner 10 resident / 40 pinned host / 0 disk.
+    assert_eq!((cond_res, cond_host), (10, 40));
+    Ok(())
+}
+
+#[test]
+fn h3_offline_replay_4090_a4000_t4_deterministic() -> Result<()> {
+    let gib = 1usize << 30;
+    let mib = 1usize << 20;
+    let page = 2 * mib;
+    let layers = [384 * mib; 50];
+    let largest = 128 * mib;
+    let configs = [
+        ("4090", 24 * gib, 24 * gib, 62 * gib),
+        ("a4000", 15 * gib, 16 * gib, 30 * gib),
+        ("t4", 14 * gib, 15 * gib, 12 * gib + 700 * mib),
+    ];
+    for (name, free, total, host_avail) in configs {
+        let mut a = H3Budget::from_measured(free, total, page, host_avail)?;
+        let mut b = H3Budget::from_measured(free, total, page, host_avail)?;
+        a.charge_device("dit_fixed", 4 * gib)?;
+        b.charge_device("dit_fixed", 4 * gib)?;
+        let (plan_a, facts_a) = plan_dense_layers(
+            (&layers, &layers, largest, 256 * mib, 32 * mib),
+            Placement::Derived,
+            &a,
+            2,
+            4,
+            6,
+        )?;
+        let (plan_b, facts_b) = plan_dense_layers(
+            (&layers, &layers, largest, 256 * mib, 32 * mib),
+            Placement::Derived,
+            &b,
+            2,
+            4,
+            6,
+        )?;
+        assert_eq!(plan_a.slots, plan_b.slots, "{name}: slots diverged");
+        assert_eq!(plan_a.host, plan_b.host, "{name}: host tier diverged");
+        assert_eq!(
+            (facts_a.device_budget, facts_a.host_budget),
+            (facts_b.device_budget, facts_b.host_budget),
+            "{name}: budgets diverged"
+        );
+    }
     Ok(())
 }
 
@@ -9974,6 +10627,7 @@ fn video_ff_in_qualification_uses_the_family_plan() -> Result<()> {
             Rc::new(Closure::new(true, "MiniMax-H3 video qualify".into())),
         )?;
         ensure!(blas.bf16_row_family(), "base FFN row family");
+        let mut budget = H3Budget::sample(&device)?;
         let table = AdalnTable::build(
             &device,
             &mut blas,
@@ -9982,6 +10636,7 @@ fn video_ff_in_qualification_uses_the_family_plan() -> Result<()> {
             &spec,
             &adaln_plan,
         )?;
+        budget.charge_device("adaln_table", table.device_bytes())?;
         let visits = crate::prefill::placement_visits(plan.len(), 1)?;
         let dit = crate::backend::with_verbose(true, || {
             Dit::new(
@@ -9989,13 +10644,16 @@ fn video_ff_in_qualification_uses_the_family_plan() -> Result<()> {
                 &mut blas,
                 &spec,
                 (adapter.rank, &layout, &table),
-                Source::new(&transformer, &manifest, device.info.arch.fp16_stored_half()),
-                Some(Source::new(
-                    &lora_dir,
-                    &lora_manifest,
-                    device.info.arch.fp16_stored_half(),
-                )),
+                (
+                    Source::new(&transformer, &manifest, device.info.arch.fp16_stored_half()),
+                    Some(Source::new(
+                        &lora_dir,
+                        &lora_manifest,
+                        device.info.arch.fp16_stored_half(),
+                    )),
+                ),
                 (Placement::Derived, visits),
+                &mut budget,
             )
         })?;
         let chunk = dit.work.chunk;
@@ -12011,18 +12669,23 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
         &runtime,
         Rc::new(Closure::new(true, "HyperFlow step cells".into())),
     )?;
+    let mut budget = H3Budget::sample(&device)?;
     let table = AdalnTable::build(&device, &mut blas, &model, &manifest, &spec, &plan)?;
+    budget.charge_device("adaln_table", table.device_bytes())?;
     let mut dit = Dit::new(
         &device,
         &mut blas,
         &spec,
         (0, &layout, &table),
-        Source::new(&model, &manifest, device.info.arch.fp16_stored_half()),
-        None,
+        (
+            Source::new(&model, &manifest, device.info.arch.fp16_stored_half()),
+            None,
+        ),
         (
             Placement::Derived,
             crate::prefill::placement_visits(video_grid.timesteps.len(), 1)?,
         ),
+        &mut budget,
     )?;
     ensure!(
         dit.work
