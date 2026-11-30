@@ -1327,31 +1327,27 @@ impl Drop for FillThread {
 static LIVE_FILL_BOUNCE_BYTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// The host reserve a dense tier keeps beside its pinned layer copies: per supply worker the
-/// tier spawns (the calibrated count, at most one per streamed layer) one slot and one
-/// largest-tensor bounce buffer, and 4 GiB.
-fn pinned_host_reserve(supply_workers: usize, slot_bytes: usize, largest: usize) -> Result<usize> {
-    slot_bytes
-        .checked_add(largest)
-        .and_then(|per_worker| supply_workers.checked_mul(per_worker))
-        .and_then(|bytes| bytes.checked_add(4 << 30))
-        .context("pinned host reserve overflow")
+/// Bounce bytes a fill holds reserved in [`LIVE_FILL_BOUNCE_BYTES`] until its thread is joined
+/// or dropped.
+struct FillBounce(usize);
+
+impl FillBounce {
+    /// Reserves `bytes`.
+    fn reserve(bytes: usize) -> Self {
+        LIVE_FILL_BOUNCE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        Self(bytes)
+    }
 }
 
-enum FillSchedule {
-    Background(FillThread),
-    Serial(Vec<OwnedRead>),
+impl Drop for FillBounce {
+    fn drop(&mut self) {
+        LIVE_FILL_BOUNCE_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
-/// Derives whether a fill of `requests` runs beside the live fills within the sensed host
-/// budget, and the bounce bound it reserves. `reserve` mirrors the caller's host-tier reserve
-/// ([`pinned_host_reserve`]). Serial keeps the inline order; nothing is retried.
-fn schedule_fill(
-    component: &str,
-    dir: &Path,
-    requests: Vec<OwnedRead>,
-    reserve: usize,
-) -> Result<(FillSchedule, usize)> {
+/// The shards a fill of `requests` reads, the readers it runs at once and the bounce bytes it
+/// reserves: the readers times the largest destination.
+fn fill_bounce_bound(requests: &[OwnedRead]) -> Result<(usize, usize, usize)> {
     let shards = requests
         .iter()
         .map(|request| request.entry.shard.as_str())
@@ -1366,14 +1362,45 @@ fn schedule_fill(
     let bounce = in_flight
         .checked_mul(largest)
         .context("fill bounce bound overflow")?;
-    let live = LIVE_FILL_BOUNCE_BYTES.fetch_add(bounce, std::sync::atomic::Ordering::SeqCst);
+    Ok((shards, in_flight, bounce))
+}
+
+/// The host reserve a dense tier keeps beside its pinned layer copies: per supply worker the
+/// tier spawns (the calibrated count, at most one per streamed layer) one slot and one
+/// largest-tensor bounce buffer, and 4 GiB.
+fn pinned_host_reserve(supply_workers: usize, slot_bytes: usize, largest: usize) -> Result<usize> {
+    slot_bytes
+        .checked_add(largest)
+        .and_then(|per_worker| supply_workers.checked_mul(per_worker))
+        .and_then(|bytes| bytes.checked_add(4 << 30))
+        .context("pinned host reserve overflow")
+}
+
+enum FillSchedule {
+    Background(PendingFill),
+    Serial(Vec<OwnedRead>),
+}
+
+/// Derives whether a fill of `requests` runs beside the live fills within the sensed host
+/// budget, and schedules it: a background fill holds its bounce bound reserved until it joins or
+/// drops. `reserve` mirrors the caller's host-tier reserve ([`pinned_host_reserve`]). Serial
+/// keeps the inline order; nothing is retried.
+fn schedule_fill(
+    component: &str,
+    dir: &Path,
+    requests: Vec<OwnedRead>,
+    reserve: usize,
+) -> Result<FillSchedule> {
+    let (shards, in_flight, bound) = fill_bounce_bound(&requests)?;
+    let bounce = FillBounce::reserve(bound);
+    let live = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst) - bounce.0;
     let available = usize::try_from(crate::backend::cuda::calibrate::host_memory(Path::new(
         "/",
     ))?)?;
     let background = !requests.is_empty()
         && available
             .checked_sub(live)
-            .and_then(|bytes| bytes.checked_sub(bounce))
+            .and_then(|bytes| bytes.checked_sub(bounce.0))
             .is_some_and(|bytes| bytes >= reserve);
     if crate::backend::diagnostics_enabled() {
         eprintln!(
@@ -1381,18 +1408,16 @@ fn schedule_fill(
             serde_json::json!({"h3_fill_schedule": {
                 "component": component, "decision": if background { "background" } else { "serial" },
                 "requests": requests.len(), "shards": shards, "in_flight": in_flight,
-                "bounce_bound_bytes": bounce, "live_fill_bounce_bytes": live,
+                "bounce_bound_bytes": bounce.0, "live_fill_bounce_bytes": live,
                 "host_available_bytes": available, "host_reserve_bytes": reserve}})
         );
     }
     if !background {
-        LIVE_FILL_BOUNCE_BYTES.fetch_sub(bounce, std::sync::atomic::Ordering::SeqCst);
-        return Ok((FillSchedule::Serial(requests), 0));
+        return Ok(FillSchedule::Serial(requests));
     }
-    Ok((
-        FillSchedule::Background(FillThread::spawn(dir, requests)?),
-        bounce,
-    ))
+    Ok(FillSchedule::Background(PendingFill::spawn(
+        dir, requests, bounce,
+    )?))
 }
 
 /// One post-join finite check: `bytes` at arena offset `at` of `layer`.
@@ -1458,21 +1483,32 @@ fn check_filled_tier(
 /// stores its error text and replays it on every later [`PendingFill::finish`].
 pub(crate) struct PendingFill {
     thread: Option<FillThread>,
-    bounce: usize,
+    bounce: Option<FillBounce>,
     checks: Vec<FillCheck>,
     failure: Option<String>,
 }
 
 impl PendingFill {
-    /// Joins the fill thread; a failed read stores the reader's error text and replays it
-    /// on every later call.
+    /// A background fill of `requests` holding the bounce reservation `bounce` until it joins
+    /// or drops. A spawn that fails releases the reservation.
+    fn spawn(dir: &Path, requests: Vec<OwnedRead>, bounce: FillBounce) -> Result<Self> {
+        Ok(Self {
+            thread: Some(FillThread::spawn(dir, requests)?),
+            bounce: Some(bounce),
+            checks: Vec::new(),
+            failure: None,
+        })
+    }
+
+    /// Joins the fill thread and releases its bounce reservation; a failed read stores the
+    /// reader's error text and replays it on every later call.
     fn join_fill(&mut self) -> Result<()> {
         if let Some(text) = &self.failure {
             bail!("{text}");
         }
         if let Some(thread) = self.thread.as_mut() {
             let joined = thread.join();
-            LIVE_FILL_BOUNCE_BYTES.fetch_sub(self.bounce, std::sync::atomic::Ordering::SeqCst);
+            self.bounce = None;
             self.thread = None;
             if let Err(error) = joined {
                 let text = format!("{error:#}");
@@ -1493,14 +1529,6 @@ impl PendingFill {
         }
         self.checks.clear();
         Ok(())
-    }
-}
-
-impl Drop for PendingFill {
-    fn drop(&mut self) {
-        if self.thread.is_some() {
-            LIVE_FILL_BOUNCE_BYTES.fetch_sub(self.bounce, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 }
 
@@ -1547,14 +1575,11 @@ impl DenseTier {
             slot_bytes,
             largest,
         )?;
-        let (schedule, bounce) = schedule_fill(component, dir, requests, reserve)?;
-        let fill = match schedule {
-            FillSchedule::Background(thread) => Some(PendingFill {
-                thread: Some(thread),
-                bounce,
-                checks,
-                failure: None,
-            }),
+        let fill = match schedule_fill(component, dir, requests, reserve)? {
+            FillSchedule::Background(mut fill) => {
+                fill.checks = checks;
+                Some(fill)
+            }
             FillSchedule::Serial(requests) => {
                 run_fill_batch(dir, &requests)?;
                 check_filled_tier(&mut dense, &checks)?;
