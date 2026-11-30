@@ -2621,7 +2621,7 @@ impl DenseStreaming {
             Some(DenseInput {
                 manifest,
                 order: Some(order),
-                workers: super::engine::minimax_h3::dense_supply_workers(dir, manifest)?,
+                workers: super::disk_read::dense_supply_workers(dir, manifest)?,
             }),
             plan,
             d,
@@ -3638,7 +3638,7 @@ impl WeightCatalog {
             .checked_sub(host_bytes)
             .context("dense host feature reservation exceeds available RAM")?;
         let (_, _, supply_workers) =
-            super::engine::minimax_h3::seed_dense_supply_workers(dir, &manifest, runtime)?;
+            super::disk_read::seed_dense_supply_workers(dir, &manifest, runtime)?;
         let (_, plan) =
             Self::dense_host_fixed(&layers, &ranges, budget, available_host, supply_workers)?;
         let memory_bus_bits = d
@@ -5032,7 +5032,7 @@ mod tests {
                 &device,
                 None,
                 Some(2),
-                crate::backend::cuda::engine::minimax_h3::dense_supply_workers(&root, &manifest)?,
+                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest)?,
             )
             .and_then(|mut dense| {
                 populate(&mut dense)?;
@@ -5080,9 +5080,7 @@ mod tests {
                     &device,
                     None,
                     Some(repeats),
-                    crate::backend::cuda::engine::minimax_h3::dense_supply_workers(
-                        &root, &manifest,
-                    )?,
+                    crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest)?,
                 )?;
                 if host_layers == 4 {
                     ensure!(
@@ -5187,7 +5185,7 @@ mod tests {
                 &device,
                 None,
                 None,
-                crate::backend::cuda::engine::minimax_h3::dense_supply_workers(&root, &manifest)?,
+                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest)?,
             )?;
             let layer = dense
                 .layers
@@ -5572,7 +5570,7 @@ mod tests {
                 &device,
                 Some(&q_order),
                 None,
-                crate::backend::cuda::engine::minimax_h3::dense_supply_workers(&root, &q_manifest)?,
+                crate::backend::cuda::disk_read::dense_supply_workers(&root, &q_manifest)?,
             )?;
             let make_q4_blocks = |blocks: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
                 let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];
