@@ -3,7 +3,7 @@
 use super::TpuDevice;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::fs;
+use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -20,7 +20,7 @@ pub struct TpuTopology {
 }
 
 impl TpuTopology {
-    /// Senses HBM stats and addressable memory spaces from `dev` and host `MemAvailable` from `/proc/meminfo`.
+    /// Senses HBM stats and addressable memory spaces from `dev` and cgroup-bounded host RAM.
     pub fn detect(dev: &TpuDevice, h2d_bytes_per_s: Option<f64>) -> Result<Self> {
         let stats = dev.memory_stats()?;
         let raw_limit = stats
@@ -33,7 +33,7 @@ impl TpuTopology {
         let hbm_limit_bytes = u64::try_from(raw_limit).context("bytes_limit overflows u64")?;
         let hbm_baseline_used_bytes =
             u64::try_from(stats.bytes_in_use.max(0)).context("bytes_in_use overflows u64")?;
-        let host_available_bytes = read_host_available_bytes()?;
+        let host_available_bytes = crate::backend::setup::host_memory(Path::new("/"))?;
         Ok(Self {
             chip_kind: dev.attributes.chip_kind.clone(),
             hbm_limit_bytes,
@@ -251,25 +251,6 @@ impl TpuPlacementPlan {
     pub fn hbm_peak_accounted_bytes(&self) -> u64 {
         self.exec_workspace_bytes + self.staging_hbm_bytes + self.hbm_resident_bytes
     }
-}
-
-/// Reads `MemAvailable` in bytes from `/proc/meminfo`.
-pub fn read_host_available_bytes() -> Result<u64> {
-    let text = fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kib = rest
-                .split_whitespace()
-                .next()
-                .context("missing MemAvailable value")?
-                .parse::<u64>()
-                .context("parse MemAvailable KiB")?;
-            return kib
-                .checked_mul(1024)
-                .context("MemAvailable bytes overflow u64");
-        }
-    }
-    anyhow::bail!("MemAvailable not found in /proc/meminfo")
 }
 
 #[cfg(test)]
@@ -503,5 +484,66 @@ mod tests {
         assert!(p5.host_staged_bytes <= p5.usable_host_bytes);
         assert!(p5.host_staged_bytes + layer_bytes > p5.usable_host_bytes);
         Ok(())
+    }
+
+    #[test]
+    fn tpu_host_memory_respects_cgroup_v2_limit_below_memavailable() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "ff-tpu-cgroup-host-mem-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let proc_self = root.join("proc/self");
+        let cgroup_leaf = root.join("sys/fs/cgroup/ff-tpu-scope");
+        std::fs::create_dir_all(&proc_self)?;
+        std::fs::create_dir_all(&cgroup_leaf)?;
+
+        let result = (|| -> Result<()> {
+            // Host MemAvailable = 64 GiB, cgroup v2 memory.max = 10 GiB with 0 charged.
+            let mem_avail_kib = 64u64 * 1024 * 1024;
+            let cgroup_cap = 10 * GIB;
+            std::fs::write(
+                root.join("proc/meminfo"),
+                format!("MemTotal: {mem_avail_kib} kB\nMemAvailable: {mem_avail_kib} kB\n"),
+            )?;
+            std::fs::write(proc_self.join("cgroup"), "0::/ff-tpu-scope\n")?;
+            std::fs::write(
+                proc_self.join("mountinfo"),
+                "29 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+            )?;
+            std::fs::write(
+                proc_self.join("limits"),
+                "Limit Soft Limit Hard Limit Units\nMax resident set unlimited unlimited bytes\n",
+            )?;
+            std::fs::write(cgroup_leaf.join("memory.max"), format!("{cgroup_cap}\n"))?;
+            std::fs::write(cgroup_leaf.join("memory.current"), "0\n")?;
+            std::fs::write(cgroup_leaf.join("memory.stat"), "file 0\nshmem 0\n")?;
+
+            let bounded = crate::backend::setup::host_memory(&root)?;
+            assert_eq!(bounded, cgroup_cap);
+
+            let topo_bounded = TpuTopology {
+                chip_kind: "TPU v5 lite".into(),
+                hbm_limit_bytes: V5E1_RECORDED_HBM_LIMIT,
+                hbm_baseline_used_bytes: 0,
+                host_available_bytes: bounded,
+                has_pinned_host: true,
+                h2d_bytes_per_s: None,
+            };
+            let topo_unbounded = TpuTopology {
+                host_available_bytes: 64 * GIB,
+                ..topo_bounded.clone()
+            };
+            let plan_bounded = TpuPlacementPlan::derive(&topo_bounded, &h3_image_footprint())?;
+            let plan_unbounded = TpuPlacementPlan::derive(&topo_unbounded, &h3_image_footprint())?;
+            assert!(plan_bounded.host_staged_bytes <= plan_bounded.usable_host_bytes);
+            assert!(plan_bounded.count(BlockPlacement::DiskStreamed) > 0);
+            assert_eq!(plan_unbounded.count(BlockPlacement::DiskStreamed), 0);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 }

@@ -1,7 +1,4 @@
-#![cfg(feature = "tpu")]
-
-use anyhow::{Context, Result, ensure};
-use flyingfish::{
+use crate::{
     backend::tpu::{
         TpuDevice,
         dit_block::{
@@ -17,7 +14,7 @@ use flyingfish::{
         minimax_h3::{
             ConditionerOptions, ConditionerReport, DitSampleOptions, DitSampleReport,
             MultimodalConditionerInput, TpuConditioner, TpuImageDit, TpuImageVae, VaeDecodeOptions,
-            VaeDecodeReport, image_sample_with_device, run_conditioner_with_device,
+            VaeDecodeReport, image_sample_with_device_controls, run_conditioner_with_device,
             run_pdd_proj_out_with_device,
         },
         pjrt::{CompiledMemoryStats, HostSemantics},
@@ -39,6 +36,7 @@ use flyingfish::{
     },
     vision_input::{ImageGrid, MultimodalInput},
 };
+use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::MmapOptions;
 use safetensors::{Dtype, SafeTensors};
@@ -152,7 +150,7 @@ struct BlockCaseReport {
     execute_ms: f64,
     active_weight_bytes: u64,
     used_pinned_host_copy: bool,
-    compiled_memory_stats: Option<CompiledMemoryStats>,
+    compiled_memory_stats: CompiledMemoryStats,
     hbm_before_bytes: i64,
     hbm_after_drop_bytes: i64,
     hbm_peak_bytes: Option<i64>,
@@ -162,7 +160,7 @@ struct BlockCaseReport {
 
 #[derive(Clone, Debug, Serialize)]
 struct Step2Summary {
-    device: flyingfish::backend::tpu::DeviceAttributes,
+    device: crate::backend::tpu::DeviceAttributes,
     tolerances: ToleranceSummary,
     adaln_first_recomputed: bool,
     adaln_second_recomputed: bool,
@@ -961,9 +959,8 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
             controls.push(c3);
             drop((out_c3, swapped_block));
         } else {
-            if let Some(cs) = exec.compiled_memory_stats.as_ref() {
-                last_compiled_peak_4103 = u64::try_from(cs.peak_memory_in_bytes.max(0))?;
-            }
+            last_compiled_peak_4103 =
+                exec.compiled_peak_bytes(active_bytes, "step2 4103 DiT block")?;
             if timing.h2d_ms > 0.0 {
                 last_h2d_bps_4103 = Some(active_bytes as f64 / (timing.h2d_ms * 1e-3));
             }
@@ -994,7 +991,7 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
     let persistent_hbm_bytes =
         (spec.layers as u64) * (last_adaln_pairs as u64) * 6 * (spec.hidden as u64) * 2
             + 128 * 1024 * 1024;
-    let compiled_peak = last_compiled_peak_4103.max(active_bytes);
+    let compiled_peak = last_compiled_peak_4103;
     let footprint = ModelFootprint {
         persistent_hbm_bytes,
         compiled_block_peak_bytes: compiled_peak,
@@ -1116,7 +1113,7 @@ struct Qtiled4102ProbeReport {
 
 #[derive(Clone, Debug, Serialize)]
 struct Step3Summary {
-    device: flyingfish::backend::tpu::DeviceAttributes,
+    device: crate::backend::tpu::DeviceAttributes,
     prompt: String,
     width: usize,
     height: usize,
@@ -1485,7 +1482,7 @@ fn run_step4c_qtiled_4102_probe(
     let rotary_host = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
     let rotary_buf = dev.upload_bf16(&rotary_host, &[rows as i64, rotary_dim as i64], sem)?;
 
-    let mut args: Vec<&flyingfish::backend::tpu::TpuBuffer> = Vec::with_capacity(14);
+    let mut args: Vec<&crate::backend::tpu::TpuBuffer> = Vec::with_capacity(14);
     args.push(&x_buf);
     args.push(&adaln_buf);
     args.push(&row_pairs_buf);
@@ -1495,11 +1492,8 @@ fn run_step4c_qtiled_4102_probe(
     }
     let out_bytes = rows * spec.hidden * 2;
 
-    let untiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), 0, false)?;
-    let untiled_peak_bytes = untiled_exec
-        .compiled_memory_stats
-        .as_ref()
-        .map(|s| s.peak_memory_in_bytes);
+    let untiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), 0)?;
+    let untiled_peak_bytes = Some(untiled_exec.compiled_memory_stats.peak_memory_in_bytes);
     let _ = untiled_exec.execute(&args, &[out_bytes])?;
     let t_u = Instant::now();
     let untiled_outs = untiled_exec.execute(&args, &[out_bytes])?;
@@ -1507,12 +1501,8 @@ fn run_step4c_qtiled_4102_probe(
     let untiled_host = untiled_outs[0].download_bf16()?;
     drop((untiled_outs, untiled_exec));
 
-    let qtiled_exec =
-        compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), q_tile, false)?;
-    let qtiled_peak_bytes = qtiled_exec
-        .compiled_memory_stats
-        .as_ref()
-        .map(|s| s.peak_memory_in_bytes);
+    let qtiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), q_tile)?;
+    let qtiled_peak_bytes = Some(qtiled_exec.compiled_memory_stats.peak_memory_in_bytes);
     let _ = qtiled_exec.execute(&args, &[out_bytes])?;
     let t_q = Instant::now();
     let qtiled_outs = qtiled_exec.execute(&args, &[out_bytes])?;
@@ -1564,7 +1554,7 @@ fn run_step3_dit_controls(
     let min_final = STEP3_CONTROL_MIN_MULT * STEP3_DIT_FINAL_REL_L2_TOL;
 
     // Control 1: non-square 16x32 RoPE (h, w) transpose on step-0 velocity.
-    let (_, rep_rope) = dit.sample(
+    let (_, rep_rope) = dit.sample_with_controls(
         dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
@@ -1593,7 +1583,7 @@ fn run_step3_dit_controls(
     controls.push(c_rope);
 
     // Control 2: wrong step-0 timestep index (timesteps[5] instead of timesteps[0]).
-    let (_, rep_ts) = dit.sample(
+    let (_, rep_ts) = dit.sample_with_controls(
         dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
@@ -1622,7 +1612,7 @@ fn run_step3_dit_controls(
     controls.push(c_ts);
 
     // Control 3: skip both text refiner transformer blocks on step-0 velocity (> 3.0x STEP3_DIT_STEP0_REL_L2_TOL).
-    let (_, rep_refiner) = dit.sample(
+    let (_, rep_refiner) = dit.sample_with_controls(
         dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
@@ -1652,7 +1642,7 @@ fn run_step3_dit_controls(
 
     // Control 4: Q-tiled attention masking the last key tile (`[rows - q_tile..rows)`) on step-0 velocity
     // (> 3.0x frozen STEP3_DIT_STEP0_REL_L2_TOL = 1.359256e-1).
-    let (_, rep_qmask) = dit.sample(
+    let (_, rep_qmask) = dit.sample_with_controls(
         dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
@@ -1682,7 +1672,7 @@ fn run_step3_dit_controls(
     controls.push(c_qmask);
 
     // Control 5: negated velocity Euler sign (`latents -= dt * vel`) over all 6 steps.
-    let (bad_rows, _) = dit.sample(
+    let (bad_rows, _) = dit.sample_with_controls(
         dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
@@ -1796,26 +1786,24 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     // Stage 1b: Resident TpuConditioner (pinned_host + cached compile + direct rows<=128 causal-mask control).
     let cond_res_hbm_before = dev.memory_stats()?.bytes_in_use;
-    let mut cond_res = TpuConditioner::load(&dev, &model, None)?;
+    let mut cond_res = TpuConditioner::load(&dev, &model)?;
     let pinned_h2d_layer0 = cond_res.measure_layer0_pinned_h2d(&dev)?;
     if let Some((bytes, ms, gb_s)) = pinned_h2d_layer0 {
         println!("TPU_STEP4A_PINNED_H2D layer=0 bytes={bytes} elapsed_ms={ms:.2} gb_s={gb_s:.2}");
     }
-    let (cond_res_out1, cond_res_call1) =
-        cond_res.encode(&dev, &fix.token_ids, &ConditionerOptions::default())?;
+    let (cond_res_out1, cond_res_call1) = cond_res.encode(&dev, &fix.token_ids)?;
     let bit_diffs_call1 = cond_res_out1
         .iter()
         .zip(&cond_tpu)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    let (cond_res_out2, cond_res_call2) =
-        cond_res.encode(&dev, &fix.token_ids, &ConditionerOptions::default())?;
+    let (cond_res_out2, cond_res_call2) = cond_res.encode(&dev, &fix.token_ids)?;
     let bit_diffs_call2 = cond_res_out2
         .iter()
         .zip(&cond_tpu)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    let (cond_nocausal_out, _) = cond_res.encode(
+    let (cond_nocausal_out, _) = cond_res.encode_with_controls(
         &dev,
         &fix.token_ids,
         &ConditionerOptions {
@@ -1842,7 +1830,10 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     );
     let (res_load_open_ms, res_load_read_ms, res_load_h2d_ms) = cond_res.load_timings_ms();
     let res_load_unaligned = cond_res.unaligned_scratch_tensors().to_vec();
-    let res_hbm_layers = cond_res.plan().count(BlockPlacement::HbmResident);
+    let res_hbm_layers = cond_res
+        .plan()
+        .context("resident conditioner missing measured execution plan")?
+        .count(BlockPlacement::HbmResident);
     drop(cond_res);
     let cond_res_hbm_after = dev.memory_stats()?.bytes_in_use;
     let cond_res_hbm_ok = cond_res_hbm_after <= cond_res_hbm_before + HBM_RELEASE_SLACK_BYTES;
@@ -1892,21 +1883,12 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     // One resident DiT load serves Stage 2b (calls 1 & 2 + Q-tiled step 0), five Stage 2d controls, and Stage 4 E2E DiT.
     let dit_hbm_before = dev.memory_stats()?.bytes_in_use;
-    let dit = TpuImageDit::load(&dev, &model, &layout, None)?;
+    let dit = TpuImageDit::load(&dev, &model, &layout)?;
 
     // Stage 2b: Full 50-block 6-step DiT isolated on derived live plan, plus resident 2nd-call bit-exactness.
-    let (dit_rows, mut dit_report) = dit.sample(
-        &dev,
-        &fix.init_noise,
-        &fix.cond_ref_bf16,
-        &DitSampleOptions::default(),
-    )?;
-    let (dit_rows_call2, dit_report_call2) = dit.sample(
-        &dev,
-        &fix.init_noise,
-        &fix.cond_ref_bf16,
-        &DitSampleOptions::default(),
-    )?;
+    let (dit_rows, mut dit_report) = dit.sample(&dev, &fix.init_noise, &fix.cond_ref_bf16)?;
+    let (dit_rows_call2, dit_report_call2) =
+        dit.sample(&dev, &fix.init_noise, &fix.cond_ref_bf16)?;
     let dit_call2_bit_diffs = dit_rows_call2
         .iter()
         .zip(&dit_rows)
@@ -1922,7 +1904,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         dit_report_call2.head_ms,
         dit_report_call2.elapsed_ms
     );
-    let (_, rep_qtiled_step0) = dit.sample(
+    let (_, rep_qtiled_step0) = dit.sample_with_controls(
         &dev,
         &fix.init_noise,
         &fix.cond_ref_bf16,
@@ -1977,7 +1959,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         dit_controls.len() == 5 && dit_controls.iter().all(|c| c.failed_as_required);
 
     // Stage 4 (DiT leg): Composed E2E using Stage 0 CPU noise and Stage 1 TPU conditioner output.
-    let (e2e_rows, _) = dit.sample(&dev, &cpu_noise, &cond_tpu, &DitSampleOptions::default())?;
+    let (e2e_rows, _) = dit.sample(&dev, &cpu_noise, &cond_tpu)?;
     let e2e_latent = unpatchify_latents(&e2e_rows, (spec.in_channels, 1, lh, lw), spec.patch);
 
     drop(dit);
@@ -2034,7 +2016,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
             .count(BlockPlacement::PageableHostStreamed);
     let target_host_bytes = host_blocks.saturating_sub(3) as u64 * active_block_bytes;
     let host_cap_bytes = TpuTopology::host_cap_for_usable_bytes(target_host_bytes);
-    let (forced_rows, forced_report) = image_sample_with_device(
+    let (forced_rows, forced_report) = image_sample_with_device_controls(
         &dev,
         &model,
         &layout,
@@ -2087,8 +2069,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let vae = TpuImageVae::load(&dev, &model, [lh, lw])?;
 
     // Stage 3: Isolated 24-layer mixed-precision Image VAE decoder.
-    let (vae_canvas, mut vae_report) =
-        vae.decode(&dev, &fix.final_latent_ref, &VaeDecodeOptions::default())?;
+    let (vae_canvas, mut vae_report) = vae.decode(&dev, &fix.final_latent_ref)?;
     let vae_rgb8 = image_rgb8(
         &vae_canvas,
         [STEP3_HEIGHT, STEP3_WIDTH],
@@ -2098,7 +2079,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let vae_rgb8_metrics = compute_rgb8_metrics(&vae_rgb8, &fix.vae_rgb8_ref)?;
 
     // Stage 3 control: transposed 2D RoPE (h, w) on non-square 16x32 tiles (> 3.0x tol).
-    let (vae_bad_canvas, _) = vae.decode(
+    let (vae_bad_canvas, _) = vae.decode_with_controls(
         &dev,
         &fix.final_latent_ref,
         &VaeDecodeOptions {
@@ -2124,7 +2105,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     );
 
     // Stage 4 (VAE leg): Composed E2E decode of Stage 4 latents.
-    let (e2e_canvas, _) = vae.decode(&dev, &e2e_latent, &VaeDecodeOptions::default())?;
+    let (e2e_canvas, _) = vae.decode(&dev, &e2e_latent)?;
     let e2e_rgb8 = image_rgb8(
         &e2e_canvas,
         [STEP3_HEIGHT, STEP3_WIDTH],
@@ -2312,7 +2293,7 @@ struct Step5VisionCaseReport {
 
 #[derive(Clone, Debug, Serialize)]
 struct Step5aSummary {
-    device: flyingfish::backend::tpu::DeviceAttributes,
+    device: crate::backend::tpu::DeviceAttributes,
     ops: Step5OpChecksReport,
     vae_enc_cases: Vec<Step5VaeEncCaseReport>,
     vae_enc_controls: Vec<ControlReport>,
@@ -2622,8 +2603,7 @@ fn run_step5_vae_enc_stage(
         let rgb = st_read_f32(&st, "rgb_hwc_f32", &[h, w, 3])?;
         let eps = st_read_f32(&st, "eps_f32", &[24, lh, lw])?;
         let want = st_read_f32(&st, "norm_latent_f32", &[24, lh, lw])?;
-        let (got, shape, report) =
-            enc.encode(dev, [h, w], &rgb, &eps, &VaeEncodeOptions::default())?;
+        let (got, shape, report) = enc.encode(dev, [h, w], &rgb, &eps)?;
         ensure!(shape == [lh, lw], "VAE enc shape {shape:?} != [{lh}, {lw}]");
         let metrics = compute_f32_metrics(&got, &want)?;
         let passed = metrics.all_finite
@@ -2669,7 +2649,7 @@ fn run_step5_vae_enc_stage(
             },
         ),
     ] {
-        let (got_bad, _, _) = enc.encode(dev, [320, 512], &rgb_s, &eps_s, &opts)?;
+        let (got_bad, _, _) = enc.encode_with_controls(dev, [320, 512], &rgb_s, &eps_s, &opts)?;
         let m = compute_f32_metrics(&got_bad, &want_s)?;
         let ctrl = ControlReport {
             name: name.into(),
@@ -2733,7 +2713,7 @@ fn run_step5_vision_stage(
             .map(|k| st_read_bf16(&st, &format!("deepstack_{k}_bf16"), &[tokens, 5120]))
             .collect::<Result<Vec<_>>>()?;
 
-        let (out, report) = tower.encode(dev, &[grid], &pv, &VisionOptions::default())?;
+        let (out, report) = tower.encode(dev, &[grid], &pv)?;
         let merged = compute_metrics(&out.merged, &want_merged)?;
         let deepstack: Vec<BlockMetrics> = (0..3)
             .map(|k| compute_metrics(&out.deepstack[k], &want_ds[k]))
@@ -2769,7 +2749,7 @@ fn run_step5_vision_stage(
     }
 
     let (grid_s, pv_s, want_ds_s) = small_ctrl_inputs.context("missing 512x320 vision inputs")?;
-    let (bad_out, _) = tower.encode(
+    let (bad_out, _) = tower.encode_with_controls(
         dev,
         &[grid_s],
         &pv_s,
@@ -2930,7 +2910,7 @@ struct Step5DitAndE2eReport {
 
 #[derive(Clone, Debug, Serialize)]
 struct Step5bSummary {
-    device: flyingfish::backend::tpu::DeviceAttributes,
+    device: crate::backend::tpu::DeviceAttributes,
     vae_enc_1280: Step5VaeEncCaseReport,
     vision_1280: Step5VisionCaseReport,
     conditioner: Step5CondReport,
@@ -2988,16 +2968,11 @@ fn run_step5b_dit_and_e2e(
     let ref_elems = layout.reference_rows * patch_dim;
 
     let dit_hbm_before = dev.memory_stats()?.bytes_in_use;
-    let dit = TpuImageDit::load(dev, model, &layout, None)?;
+    let dit = TpuImageDit::load(dev, model, &layout)?;
 
     let mut iso_init = inp.ref_patch_rows_ref.clone();
     iso_init.extend_from_slice(&inp.tgt_init_rows);
-    let (iso_sampled, dit_iso_report) = dit.sample(
-        dev,
-        &iso_init,
-        &inp.cond_ref_bf16,
-        &DitSampleOptions::default(),
-    )?;
+    let (iso_sampled, dit_iso_report) = dit.sample(dev, &iso_init, &inp.cond_ref_bf16)?;
     let active_block_bytes = active_dit_block_bytes_from_ckpt(model, spec)?;
     check_live_plan(
         &dit_iso_report.live_topology,
@@ -3018,7 +2993,7 @@ fn run_step5b_dit_and_e2e(
         compute_f32_metrics(&iso_sampled[ref_elems..], &inp.final_tgt_rows_ref)?;
 
     // Control 1: unpin reference timestep (0.999 -> step-0 target timestep) must fail > 3x step0 tol.
-    let (_, unpin_rep) = dit.sample(
+    let (_, unpin_rep) = dit.sample_with_controls(
         dev,
         &iso_init,
         &inp.cond_ref_bf16,
@@ -3042,7 +3017,7 @@ fn run_step5b_dit_and_e2e(
     };
 
     // Control 2: mutate reference rows during Euler update must violate invariance and degrade target.
-    let (mut_sampled, _) = dit.sample(
+    let (mut_sampled, _) = dit.sample_with_controls(
         dev,
         &iso_init,
         &inp.cond_ref_bf16,
@@ -3073,12 +3048,7 @@ fn run_step5b_dit_and_e2e(
     let ref_rows_a = mix_and_patchify_ref(spec, &inp.ref_lat_a, &inp.ref_mix_noise, (64, 80));
     let mut e2e_init_a = ref_rows_a.clone();
     e2e_init_a.extend_from_slice(&inp.tgt_init_rows);
-    let (e2e_sampled_a, _) = dit.sample(
-        dev,
-        &e2e_init_a,
-        &inp.cond_e2e_a,
-        &DitSampleOptions::default(),
-    )?;
+    let (e2e_sampled_a, _) = dit.sample(dev, &e2e_init_a, &inp.cond_e2e_a)?;
     let e2e_ref_bit_diffs = e2e_sampled_a[..ref_elems]
         .iter()
         .zip(&ref_rows_a)
@@ -3088,12 +3058,7 @@ fn run_step5b_dit_and_e2e(
     let ref_rows_b = mix_and_patchify_ref(spec, &inp.ref_lat_b, &inp.ref_mix_noise, (64, 80));
     let mut e2e_init_b = ref_rows_b;
     e2e_init_b.extend_from_slice(&inp.tgt_init_rows);
-    let (e2e_sampled_b, _) = dit.sample(
-        dev,
-        &e2e_init_b,
-        &inp.cond_e2e_b,
-        &DitSampleOptions::default(),
-    )?;
+    let (e2e_sampled_b, _) = dit.sample(dev, &e2e_init_b, &inp.cond_e2e_b)?;
 
     drop(dit);
     let dit_hbm_after = dev.memory_stats()?.bytes_in_use;
@@ -3105,8 +3070,8 @@ fn run_step5b_dit_and_e2e(
 
     let vae_hbm_before = dev.memory_stats()?.bytes_in_use;
     let vae = TpuImageVae::load(dev, model, [32, 64])?;
-    let (canvas_a, _) = vae.decode(dev, &e2e_lat_a, &VaeDecodeOptions::default())?;
-    let (canvas_b, _) = vae.decode(dev, &e2e_lat_b, &VaeDecodeOptions::default())?;
+    let (canvas_a, _) = vae.decode(dev, &e2e_lat_a)?;
+    let (canvas_b, _) = vae.decode(dev, &e2e_lat_b)?;
     drop(vae);
     let vae_hbm_after = dev.memory_stats()?.bytes_in_use;
     let vae_hbm_ok = vae_hbm_after <= vae_hbm_before + HBM_RELEASE_SLACK_BYTES;
@@ -3214,21 +3179,9 @@ fn tpu_h3_image_edit_full_pipeline_gate() -> Result<()> {
     let eps_a = st_read_f32(&vae_st, "eps_f32", &[24, 64, 80])?;
     let want_lat_a = st_read_f32(&vae_st, "norm_latent_f32", &[24, 64, 80])?;
     let mut vae_enc = TpuImageVaeEncoder::load(&dev, &model)?;
-    let (ref_lat_a, shape_a, vae_enc_rep) = vae_enc.encode(
-        &dev,
-        [1024, 1280],
-        &rgb_a,
-        &eps_a,
-        &VaeEncodeOptions::default(),
-    )?;
+    let (ref_lat_a, shape_a, vae_enc_rep) = vae_enc.encode(&dev, [1024, 1280], &rgb_a, &eps_a)?;
     ensure!(shape_a == [64, 80], "VAE enc ref_a shape mismatch");
-    let (ref_lat_b, shape_b, _) = vae_enc.encode(
-        &dev,
-        [1024, 1280],
-        &ref_b_rgb_f32,
-        &eps_a,
-        &VaeEncodeOptions::default(),
-    )?;
+    let (ref_lat_b, shape_b, _) = vae_enc.encode(&dev, [1024, 1280], &ref_b_rgb_f32, &eps_a)?;
     ensure!(shape_b == [64, 80], "VAE enc ref_b shape mismatch");
     drop(vae_enc);
     let vae_enc_metrics = compute_f32_metrics(&ref_lat_a, &want_lat_a)?;
@@ -3252,14 +3205,8 @@ fn tpu_h3_image_edit_full_pipeline_gate() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let grid_1280 = ImageGrid { t: 1, h: 64, w: 80 };
     let mut tower = TpuVisionTower::load(&dev, &model)?;
-    let (vis_a_out, vis_rep) =
-        tower.encode(&dev, &[grid_1280], &pv_a, &VisionOptions::default())?;
-    let (vis_b_out, _) = tower.encode(
-        &dev,
-        &[grid_1280],
-        &ref_b_packed.pixel_values,
-        &VisionOptions::default(),
-    )?;
+    let (vis_a_out, vis_rep) = tower.encode(&dev, &[grid_1280], &pv_a)?;
+    let (vis_b_out, _) = tower.encode(&dev, &[grid_1280], &ref_b_packed.pixel_values)?;
     drop(tower);
     let vis_merged_m = compute_metrics(&vis_a_out.merged, &want_merged)?;
     let vis_ds_m: Vec<BlockMetrics> = (0..3)
@@ -3316,7 +3263,7 @@ fn tpu_h3_image_edit_full_pipeline_gate() -> Result<()> {
         (0..3).all(|ax| axes[ax] == &ref_pos_ids[ax * seq_len..(ax + 1) * seq_len]);
 
     let cond_hbm_before = dev.memory_stats()?.bytes_in_use;
-    let mut cond = TpuConditioner::load(&dev, &model, None)?;
+    let mut cond = TpuConditioner::load(&dev, &model)?;
     let (cond_iso, cond_iso_rep) = cond.encode_multimodal(
         &dev,
         &MultimodalConditionerInput {
@@ -3325,9 +3272,8 @@ fn tpu_h3_image_edit_full_pipeline_gate() -> Result<()> {
             merged_vision: &want_merged,
             deepstack: &want_ds,
         },
-        &ConditionerOptions::default(),
     )?;
-    let (cond_nods, _) = cond.encode_multimodal(
+    let (cond_nods, _) = cond.encode_multimodal_with_controls(
         &dev,
         &MultimodalConditionerInput {
             token_ids: &token_ids,
@@ -3348,7 +3294,6 @@ fn tpu_h3_image_edit_full_pipeline_gate() -> Result<()> {
             merged_vision: &vis_a_out.merged,
             deepstack: &vis_a_out.deepstack,
         },
-        &ConditionerOptions::default(),
     )?;
     let (cond_e2e_b, _) = cond.encode_multimodal(
         &dev,
@@ -3358,7 +3303,6 @@ fn tpu_h3_image_edit_full_pipeline_gate() -> Result<()> {
             merged_vision: &vis_b_out.merged,
             deepstack: &vis_b_out.deepstack,
         },
-        &ConditionerOptions::default(),
     )?;
     drop(cond);
     let cond_hbm_after = dev.memory_stats()?.bytes_in_use;

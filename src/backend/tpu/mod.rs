@@ -12,6 +12,16 @@ pub mod video_session;
 pub mod video_vae;
 pub mod vision;
 
+#[cfg(test)]
+#[path = "audio_video_vae_gate_tests.rs"]
+mod audio_video_vae_gate_tests;
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod gate_tests;
+#[cfg(test)]
+#[path = "video_gate_tests.rs"]
+mod video_gate_tests;
+
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use pjrt::{
@@ -148,7 +158,7 @@ impl TpuDevice {
             device: self.device,
             handle,
             num_outputs,
-            compiled_memory_stats: compiled_memory_stats.ok(),
+            compiled_memory_stats,
         })
     }
 
@@ -540,10 +550,33 @@ pub struct TpuExecutable {
     device: *mut c_void,
     handle: *mut c_void,
     pub num_outputs: usize,
-    pub compiled_memory_stats: Option<CompiledMemoryStats>,
+    pub compiled_memory_stats: CompiledMemoryStats,
+}
+
+/// Validates PJRT `CompiledMemoryStats.peak_memory_in_bytes` against one block's weight argument bytes.
+pub(crate) fn validated_compiled_peak_bytes(
+    stats: &CompiledMemoryStats,
+    min_weight_bytes: u64,
+    context: &str,
+) -> Result<u64> {
+    ensure!(
+        stats.peak_memory_in_bytes > 0,
+        "{context}: PJRT CompiledMemoryStats reported non-positive peak_memory_in_bytes={}",
+        stats.peak_memory_in_bytes
+    );
+    let peak = stats.peak_memory_in_bytes as u64;
+    ensure!(
+        peak > min_weight_bytes,
+        "{context}: PJRT CompiledMemoryStats peak_memory_in_bytes={peak} does not exceed block weight bytes {min_weight_bytes}"
+    );
+    Ok(peak)
 }
 
 impl TpuExecutable {
+    pub(crate) fn compiled_peak_bytes(&self, min_weight_bytes: u64, context: &str) -> Result<u64> {
+        validated_compiled_peak_bytes(&self.compiled_memory_stats, min_weight_bytes, context)
+    }
+
     pub fn execute(
         &self,
         inputs: &[&TpuBuffer],
@@ -607,4 +640,53 @@ fn checked_elements(dims: &[i64]) -> Result<usize> {
             .with_context(|| format!("dimension product overflows usize: {dims:?}"))?;
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats_with_peak(peak: i64) -> CompiledMemoryStats {
+        CompiledMemoryStats {
+            generated_code_size_in_bytes: 0,
+            argument_size_in_bytes: 0,
+            output_size_in_bytes: 0,
+            alias_size_in_bytes: 0,
+            temp_size_in_bytes: 0,
+            host_generated_code_size_in_bytes: 0,
+            host_argument_size_in_bytes: 0,
+            host_output_size_in_bytes: 0,
+            host_alias_size_in_bytes: 0,
+            host_temp_size_in_bytes: 0,
+            peak_memory_in_bytes: peak,
+            total_size_in_bytes: 0,
+            total_allocation_bytes: 0,
+            indefinite_allocations: 0,
+            peak_unpadded_heap_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn validated_compiled_peak_rejects_zero_negative_and_under_weight_stats() -> Result<()> {
+        let weight_bytes = 770_725_376u64;
+        for bad_peak in [-1i64, 0, (weight_bytes - 1) as i64, weight_bytes as i64] {
+            let err = validated_compiled_peak_bytes(
+                &stats_with_peak(bad_peak),
+                weight_bytes,
+                "image DiT block",
+            )
+            .expect_err("non-positive or under-weight peak must error instead of falling back")
+            .to_string();
+            assert!(err.contains("image DiT block"), "{err}");
+        }
+        assert_eq!(
+            validated_compiled_peak_bytes(
+                &stats_with_peak(908_743_680),
+                weight_bytes,
+                "image DiT block",
+            )?,
+            908_743_680
+        );
+        Ok(())
+    }
 }

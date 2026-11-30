@@ -10,8 +10,8 @@ use super::vae::{
 };
 use super::{
     AdalnTable, BlockContext, BlockKernels, Conditioner, ConditionerInput, ConditionerPrompt, Dit,
-    ImageDit, Placement, Source, conditioner_embeds, conditioner_rope, embedding_rows,
-    image_block_spec, image_runs, stored_allocation_bytes, stored_allocation_granularity,
+    ImageDit, Placement, Source, conditioner_embeds, conditioner_rope, embedding_rows, image_runs,
+    stored_allocation_bytes, stored_allocation_granularity,
 };
 use crate::backend::cuda::disk_read::{STAGE_READ_LIMIT, seed_dense_supply_workers, stage_read};
 use crate::backend::cuda::{
@@ -1227,135 +1227,6 @@ fn image_noise_draws(
     Ok(out)
 }
 
-fn fitted_rgb(
-    image: &crate::serve::image::RgbImage,
-    width: usize,
-    height: usize,
-) -> Result<crate::serve::image::RgbImage> {
-    let pixels = if width == image.width && height == image.height {
-        image.pixels.clone()
-    } else {
-        crate::serve::image::resize_lanczos(
-            &image.pixels,
-            [image.height, image.width, 3],
-            [height, width],
-            crate::serve::image::ResizeRounding::F64,
-        )?
-    };
-    Ok(crate::serve::image::RgbImage {
-        width,
-        height,
-        pixels,
-    })
-}
-
-fn vision_rgb(
-    spec: &crate::minimax_h3::ImageSpec,
-    image: &crate::serve::image::RgbImage,
-) -> Result<crate::serve::image::RgbImage> {
-    let (width, height) =
-        crate::minimax_h3::image_vision_reference_size(spec, image.width, image.height)?;
-    fitted_rgb(image, width, height)
-}
-
-/// F32 RGB HWC in `[0, 255]` at the VAE reference size, and the uncropped posterior-epsilon length.
-fn vae_rgb(
-    spec: &crate::minimax_h3::ImageSpec,
-    image: &crate::serve::image::RgbImage,
-) -> Result<(Vec<f32>, [usize; 2], usize)> {
-    let (width, height) =
-        crate::minimax_h3::image_vae_reference_size(spec, image.width, image.height)?;
-    let fitted = fitted_rgb(image, width, height)?;
-    let rgb: Vec<f32> = fitted
-        .pixels
-        .iter()
-        .map(|&pixel| f32::from(pixel))
-        .collect();
-    let ratio = crate::minimax_h3::VAE_SPATIAL_RATIO;
-    let posterior = (height / ratio)
-        .checked_mul(width / ratio)
-        .and_then(|plane| plane.checked_mul(spec.in_channels))
-        .context("reference posterior extent overflows")?;
-    Ok((rgb, [height, width], posterior))
-}
-
-fn image_presentation(
-    model: &Path,
-    spec: &crate::minimax_h3::ImageSpec,
-    prompt: &str,
-    references: &[crate::minimax_h3::ImageReference],
-) -> Result<(Vec<u32>, Vec<u8>, ConditionerPrompt)> {
-    let encoder = model.join("text_encoder");
-    let text_spec = crate::model_spec::ModelSpec::read(&encoder)?;
-    let vision = text_spec
-        .vision
-        .as_ref()
-        .context("text encoder without vision")?;
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
-    let prompt_ids = tokenizer.encode_chat(prompt)?;
-    let modality_of = |ids: &[u32]| -> Vec<u8> {
-        ids.iter()
-            .map(|&id| u8::from(id == vision.image_token))
-            .collect()
-    };
-    if references.is_empty() {
-        let (ids, tags) = crate::minimax_h3::image_text_rows(&prompt_ids)?;
-        return Ok((
-            ids.clone(),
-            tags,
-            ConditionerPrompt {
-                modality: modality_of(&ids),
-                tokens: ids,
-                grids: Vec::new(),
-                pixels: Vec::new(),
-            },
-        ));
-    }
-    let processor = crate::serve::image::Processor::load(&encoder, Some(&tokenizer))?
-        .context("text encoder has no image processor")?;
-    let start = tokenizer.token_id("<|vision_start|>")?;
-    let pad = tokenizer.token_id("<|image_pad|>")?;
-    let end = tokenizer.token_id("<|vision_end|>")?;
-    ensure!(
-        start == vision.start_token && pad == vision.image_token && end == vision.end_token,
-        "vision special tokens"
-    );
-    let mut labels = Vec::with_capacity(references.len());
-    let mut blocks = Vec::with_capacity(references.len());
-    let mut grids = Vec::with_capacity(references.len());
-    let mut pixels = Vec::new();
-    for (index, reference) in references.iter().enumerate() {
-        labels.push(tokenizer.encode_chat(&crate::minimax_h3::image_picture_label(index))?);
-        let packed = processor.prepare_rgb(&vision_rgb(spec, &reference.image)?)?;
-        ensure!(
-            packed.grids.len() == 1,
-            "vision processor returned no single grid"
-        );
-        let grid = packed.grids[0];
-        let tokens = grid.feature_rows(vision.merge)?;
-        let mut block = Vec::with_capacity(tokens + 2);
-        block.push(start);
-        block.extend(std::iter::repeat_n(pad, tokens));
-        block.push(end);
-        blocks.push(block);
-        grids.push(grid);
-        pixels.extend(packed.pixel_values);
-    }
-    let label_rows: Vec<&[u32]> = labels.iter().map(Vec::as_slice).collect();
-    let block_rows: Vec<&[u32]> = blocks.iter().map(Vec::as_slice).collect();
-    let (ids, tags) = crate::minimax_h3::image_edit_rows(&label_rows, &block_rows, &prompt_ids)?;
-    Ok((
-        ids.clone(),
-        tags,
-        ConditionerPrompt {
-            modality: modality_of(&ids),
-            tokens: ids,
-            grids,
-            pixels,
-        },
-    ))
-}
-
 #[derive(PartialEq)]
 struct ImageShape {
     canvas: [usize; 2],
@@ -1431,8 +1302,18 @@ impl ImageInput {
                 .map(|(width, height)| [height, width])
             })
             .transpose()?;
-        let (_, tags, prompt) =
-            image_presentation(model, spec, &request.prompt, &request.references)?;
+        let pres = crate::minimax_h3::image_presentation(
+            model,
+            spec,
+            &request.prompt,
+            &request.references,
+        )?;
+        let prompt = ConditionerPrompt {
+            tokens: pres.token_ids,
+            modality: pres.modality_ids,
+            grids: pres.grids,
+            pixels: pres.pixel_values,
+        };
         Ok(Self {
             shape: ImageShape {
                 canvas: [height, width],
@@ -1440,7 +1321,7 @@ impl ImageInput {
                 output: [request.height, request.width],
                 reference,
                 grids: prompt.grids.clone(),
-                tags,
+                tags: pres.text_tags,
             },
             prompt,
         })
@@ -2380,9 +2261,8 @@ impl VideoSession {
                 let budget = remaining - remaining % page;
                 let stage_and_work =
                     DensePlacement::device_budget(free, total, fixed, 0, transient)?;
-                let available = usize::try_from(crate::backend::cuda::calibrate::host_memory(
-                    Path::new("/"),
-                )?)?;
+                let available =
+                    usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
                 let host = available
                     .checked_sub(4 << 30)
                     .and_then(|bytes| bytes.checked_sub(rgb_staging_bytes))
@@ -2727,7 +2607,7 @@ impl ImageSession {
             shape.check(&input.shape)?;
             request_count += 1;
         }
-        let spec = image_block_spec(&image);
+        let spec = image.to_h3_spec();
         let schedule = ImageSchedule::published()?;
         let layout = shape.layout(&image)?;
         let plan = crate::minimax_h3::image_row_plan(&layout, &schedule)?;
@@ -2909,9 +2789,8 @@ impl ImageSession {
                 stages[2].visits = decoder_visits;
                 d.ctx.synchronize()?;
                 let (free, total) = d.ctx.mem_get_info()?;
-                let host_available = usize::try_from(
-                    crate::backend::cuda::calibrate::host_memory(Path::new("/"))?,
-                )?;
+                let host_available =
+                    usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
                 let host = host_available.saturating_sub(4 << 30);
                 let device = DensePlacement::device_budget(free, total, fixed, 0, temporary)?;
                 let (priced, prices) = try_price_reader_counts(
@@ -3109,14 +2988,30 @@ impl ImageStages<'_> {
                 options,
                 prompt,
             } => {
-                let (ids, tags, prompt) =
-                    image_presentation(model, spec, prompt, &request.references)?;
-                let layout =
-                    crate::minimax_h3::image_layout(spec, &tags, reference_extents, lh, lw)?;
+                let pres = crate::minimax_h3::image_presentation(
+                    model,
+                    spec,
+                    prompt,
+                    &request.references,
+                )?;
+                let layout = crate::minimax_h3::image_layout(
+                    spec,
+                    &pres.text_tags,
+                    reference_extents,
+                    lh,
+                    lw,
+                )?;
                 ensure!(
-                    ids.len() == tags.len() && ids.len() == layout.text_indices.len(),
+                    pres.token_ids.len() == pres.text_tags.len()
+                        && pres.token_ids.len() == layout.text_indices.len(),
                     "image presentation rows"
                 );
+                let prompt = ConditionerPrompt {
+                    tokens: pres.token_ids,
+                    modality: pres.modality_ids,
+                    grids: pres.grids,
+                    pixels: pres.pixel_values,
+                };
                 let text = image_condition(model, options, &prompt)?;
                 (layout, text)
             }
@@ -3230,18 +3125,11 @@ fn image_render(
     let mut prepared = Vec::with_capacity(request.references.len());
     let mut noise_count = 0usize;
     for reference in &request.references {
-        let (rgb, extent, posterior) = vae_rgb(spec, &reference.image)?;
-        let (lat_h, lat_w) =
-            crate::minimax_h3::image_reference_latent_extent(spec, extent[0], extent[1])?;
-        let cropped = spec
-            .in_channels
-            .checked_mul(lat_h)
-            .and_then(|n| n.checked_mul(lat_w))
-            .context("reference latent extent overflows")?;
+        let pref = crate::minimax_h3::image_reference_vae_input(spec, &reference.image)?;
         noise_count = noise_count
-            .checked_add(posterior)
+            .checked_add(pref.posterior)
             .context("image noise count overflows")?;
-        prepared.push((rgb, extent, posterior, lat_h, lat_w, cropped));
+        prepared.push(pref);
     }
     let generated_rows = (latent_h / spec.patch[1]) * (latent_w / spec.patch[2]);
     let generated_at = noise_count;
@@ -3249,9 +3137,9 @@ fn image_render(
         .checked_add(generated_rows * width)
         .context("image noise count overflows")?;
     let mix_at = noise_count;
-    for (_, _, _, _, _, cropped) in &prepared {
+    for pref in &prepared {
         noise_count = noise_count
-            .checked_add(*cropped)
+            .checked_add(pref.cropped)
             .context("image noise count overflows")?;
     }
     let noise = match supplied {
@@ -3268,23 +3156,25 @@ fn image_render(
     let mut reference_rows = Vec::new();
     let mut reference_extents = Vec::with_capacity(prepared.len());
     let mut encoded = Vec::with_capacity(prepared.len());
-    for (rgb, extent, posterior, lat_h, lat_w, cropped) in &prepared {
-        let epsilon = &noise[cursor..cursor + posterior];
-        cursor += posterior;
-        let (latent, shape) = stages.encode(*extent, rgb, epsilon)?;
+    for pref in &prepared {
+        let epsilon = &noise[cursor..cursor + pref.posterior];
+        cursor += pref.posterior;
+        let (latent, shape) = stages.encode(pref.extent, &pref.rgb_f32, epsilon)?;
+        let [lat_h, lat_w] = pref.latent_extent;
         ensure!(
-            shape == [*lat_h, *lat_w] && latent.len() == *cropped,
+            shape == [lat_h, lat_w] && latent.len() == pref.cropped,
             "reference latent extent"
         );
         encoded.push(latent);
-        reference_extents.push((*lat_h, *lat_w));
+        reference_extents.push((lat_h, lat_w));
     }
     ensure!(cursor == generated_at, "posterior draw extent");
     let mix_scale = crate::minimax_h3::KEYFRAME_NOISE_AUG as f32;
     let mut mix_cursor = mix_at;
-    for (latent, (_, _, _, lat_h, lat_w, cropped)) in encoded.iter().zip(&prepared) {
-        let mix = &noise[mix_cursor..mix_cursor + cropped];
-        mix_cursor += cropped;
+    for (latent, pref) in encoded.iter().zip(&prepared) {
+        let [lat_h, lat_w] = pref.latent_extent;
+        let mix = &noise[mix_cursor..mix_cursor + pref.cropped];
+        mix_cursor += pref.cropped;
         let mixed: Vec<f32> = latent
             .iter()
             .zip(mix)
@@ -3296,7 +3186,7 @@ fn image_render(
         );
         reference_rows.extend(crate::minimax_h3::patchify_latents(
             &mixed,
-            (spec.in_channels, 1, *lat_h, *lat_w),
+            (spec.in_channels, 1, lat_h, lat_w),
             spec.patch,
         ));
     }

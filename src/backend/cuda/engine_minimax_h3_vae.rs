@@ -1472,9 +1472,7 @@ pub(super) fn hoist_video_vae(
         total += bytes;
     }
     let reason = if disk_tier { "skip:disk-tier" } else { "" };
-    let available = usize::try_from(crate::backend::cuda::calibrate::host_memory(Path::new(
-        "/",
-    ))?)?;
+    let available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     let fits = hoist_fits(available, total)?;
     let decision = if !reason.is_empty() {
         reason
@@ -1571,11 +1569,9 @@ fn video_weight_load<'a>(
         budget = slots;
     }
     let host = if sizes.iter().sum::<usize>() > budget {
-        usize::try_from(crate::backend::cuda::calibrate::host_memory(Path::new(
-            "/",
-        ))?)?
-        .checked_sub(4 << 30)
-        .context("video host reserve")?
+        usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?
+            .checked_sub(4 << 30)
+            .context("video host reserve")?
     } else {
         0
     };

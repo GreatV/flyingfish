@@ -3633,7 +3633,7 @@ impl WeightCatalog {
             !prefix_cache,
             "prefix-cache identity for streamed dense weights is not bound"
         );
-        let available_host = usize::try_from(super::calibrate::host_memory(Path::new("/"))?)?;
+        let available_host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         let available_host = available_host
             .checked_sub(host_bytes)
             .context("dense host feature reservation exceeds available RAM")?;

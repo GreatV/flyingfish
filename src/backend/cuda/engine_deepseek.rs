@@ -149,7 +149,7 @@ impl DeepseekEngram {
         );
         let rows = settings.spec_budget.rows().min(capacity);
         let width = setup.hash_width();
-        let available = super::super::calibrate::host_memory(Path::new("/"))? as usize;
+        let available = crate::backend::setup::host_memory(Path::new("/"))? as usize;
         let budget = (available / 64).min(256 << 20);
         let request_bytes = rows * width * setup.layer_ids.len() * ENGRAM_NATIVE_ROW_BYTES * 3;
         let cache_rows = budget
