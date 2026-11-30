@@ -1,11 +1,12 @@
 //! MiniMax-H3 BigVGAN F32 stereo audio VAE decoder on TPU.
 
+#[cfg(not(test))]
+use super::hlo::emit_h3_audio_vae_post;
+#[cfg(test)]
+use super::hlo::emit_h3_audio_vae_post_with_control;
 use super::{
     TpuBuffer, TpuDevice, TpuExecutable,
-    hlo::{
-        AudioVaeLevelHloSpec, emit_h3_audio_vae_level, emit_h3_audio_vae_post,
-        emit_h3_audio_vae_pre,
-    },
+    hlo::{AudioVaeLevelHloSpec, emit_h3_audio_vae_level, emit_h3_audio_vae_pre},
     pjrt::HostSemantics,
 };
 use crate::checkpoint::MappedCheckpoint;
@@ -22,25 +23,32 @@ use std::{
 
 const STEREO_BATCH: usize = 2;
 
-/// Runtime options and gate control hooks for [`TpuAudioVae::decode`].
+/// Runtime options and gate control hooks for [`TpuAudioVae::decode_with_controls`].
+#[cfg(test)]
 #[derive(Clone, Debug)]
-pub struct AudioVaeDecodeOptions {
+pub(crate) struct AudioVaeDecodeOptions {
     /// Applies Kaiser-sinc 2x upsample/downsample around `SnakeBeta` when `true` (published path).
-    /// Setting `false` bypasses resampling as a discriminating gate control.
     pub alias_free: bool,
 }
 
+#[cfg(test)]
 impl Default for AudioVaeDecodeOptions {
     fn default() -> Self {
         Self { alias_free: true }
     }
 }
 
+#[cfg(not(test))]
+type AudioCacheKey = usize;
+#[cfg(test)]
+type AudioCacheKey = (usize, bool);
+
 /// Per-decode execution telemetry and HBM residency accounting for [`TpuAudioVae`].
 #[derive(Clone, Debug, Serialize)]
 pub struct AudioVaeDecodeReport {
     pub latent_frames: usize,
     pub samples_per_channel: usize,
+    #[cfg(test)]
     pub alias_free: bool,
     pub folded_weight_bytes: u64,
     pub load_weights_ms: f64,
@@ -90,7 +98,7 @@ pub struct TpuAudioVae {
     spec: AudioVaeSpec,
     weights: AudioVaeHbmWeights,
     load_weights_ms: f64,
-    exec_cache: BTreeMap<(usize, bool), CompiledAudioChain>,
+    exec_cache: BTreeMap<AudioCacheKey, CompiledAudioChain>,
 }
 
 impl TpuAudioVae {
@@ -137,7 +145,44 @@ impl TpuAudioVae {
         dev: &TpuDevice,
         denorm_ncl: &[f32],
         latent_frames: usize,
+    ) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
+        #[cfg(not(test))]
+        {
+            self.decode_keyed(dev, denorm_ncl, latent_frames, latent_frames)
+        }
+        #[cfg(test)]
+        {
+            self.decode_with_controls(
+                dev,
+                denorm_ncl,
+                latent_frames,
+                &AudioVaeDecodeOptions::default(),
+            )
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_with_controls(
+        &mut self,
+        dev: &TpuDevice,
+        denorm_ncl: &[f32],
+        latent_frames: usize,
         opts: &AudioVaeDecodeOptions,
+    ) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
+        self.decode_keyed(
+            dev,
+            denorm_ncl,
+            latent_frames,
+            (latent_frames, opts.alias_free),
+        )
+    }
+
+    fn decode_keyed(
+        &mut self,
+        dev: &TpuDevice,
+        denorm_ncl: &[f32],
+        latent_frames: usize,
+        cache_key: AudioCacheKey,
     ) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
         let t0 = Instant::now();
         ensure!(
@@ -159,12 +204,14 @@ impl TpuAudioVae {
         );
 
         let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
-        let cache_key = (latent_frames, opts.alias_free);
         let compile_ms = match self.exec_cache.entry(cache_key) {
             Entry::Occupied(_) => 0.0,
             Entry::Vacant(slot) => {
                 let tc = Instant::now();
-                let chain = compile_audio_chain(dev, &self.spec, latent_frames, opts.alias_free)?;
+                #[cfg(not(test))]
+                let chain = compile_audio_chain(dev, &self.spec, latent_frames)?;
+                #[cfg(test)]
+                let chain = compile_audio_chain(dev, &self.spec, latent_frames, cache_key.1)?;
                 slot.insert(chain);
                 tc.elapsed().as_secs_f64() * 1e3
             }
@@ -276,7 +323,8 @@ impl TpuAudioVae {
             AudioVaeDecodeReport {
                 latent_frames,
                 samples_per_channel,
-                alias_free: opts.alias_free,
+                #[cfg(test)]
+                alias_free: cache_key.1,
                 folded_weight_bytes: self.weights.folded_weight_bytes,
                 load_weights_ms: self.load_weights_ms,
                 compile_ms,
@@ -295,12 +343,11 @@ pub fn audio_decode_with_device(
     model: &Path,
     denorm_ncl: &[f32],
     latent_frames: usize,
-    opts: &AudioVaeDecodeOptions,
 ) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
     let t0 = Instant::now();
     let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
     let mut vae = TpuAudioVae::load(dev, model)?;
-    let (pcm, mut report) = vae.decode(dev, denorm_ncl, latent_frames, opts)?;
+    let (pcm, mut report) = vae.decode(dev, denorm_ncl, latent_frames)?;
     drop(vae);
     report.hbm_before_bytes = hbm_before_bytes;
     report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
@@ -312,7 +359,7 @@ fn compile_audio_chain(
     dev: &TpuDevice,
     spec: &AudioVaeSpec,
     latent_frames: usize,
-    alias_free: bool,
+    #[cfg(test)] alias_free: bool,
 ) -> Result<CompiledAudioChain> {
     let pre = dev.compile_mlir(&emit_h3_audio_vae_pre(
         STEREO_BATCH,
@@ -356,6 +403,7 @@ fn compile_audio_chain(
             up_stride: rate,
             resblock_kernels: rk,
             resblock_dilations: rd,
+            #[cfg(test)]
             alias_free,
         })?;
         let exec = dev
@@ -367,12 +415,11 @@ fn compile_audio_chain(
             .checked_mul(rate)
             .context("audio VAE level output length overflow")?;
     }
-    let post = dev.compile_mlir(&emit_h3_audio_vae_post(
-        STEREO_BATCH,
-        in_ch,
-        in_len,
-        alias_free,
-    )?)?;
+    #[cfg(not(test))]
+    let post_mlir = emit_h3_audio_vae_post(STEREO_BATCH, in_ch, in_len)?;
+    #[cfg(test)]
+    let post_mlir = emit_h3_audio_vae_post_with_control(STEREO_BATCH, in_ch, in_len, alias_free)?;
+    let post = dev.compile_mlir(&post_mlir)?;
     Ok(CompiledAudioChain { pre, levels, post })
 }
 

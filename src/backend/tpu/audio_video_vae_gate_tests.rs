@@ -1,7 +1,4 @@
-#![cfg(feature = "tpu")]
-
-use anyhow::{Context, Result, ensure};
-use flyingfish::{
+use crate::{
     backend::tpu::{
         TpuDevice,
         audio_vae::{AudioVaeDecodeOptions, TpuAudioVae},
@@ -13,12 +10,13 @@ use flyingfish::{
         pjrt::HostSemantics,
         plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
         video_vae::{
-            TpuVideoVae, VideoVaeDecodeOptions, VideoVaeLoadOptions, video_rgb8,
-            video_vae_block_runtime_bytes, video_vae_fixed_runtime_bytes,
+            TpuVideoVae, VideoVaeDecodeOptions, VideoVaeLoadControls, VideoVaeLoadOptions,
+            video_rgb8, video_vae_block_runtime_bytes, video_vae_fixed_runtime_bytes,
         },
     },
     minimax_h3::{DecodePlan, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VaeSpec},
 };
+use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::MmapOptions;
 use safetensors::{Dtype, SafeTensors};
@@ -718,9 +716,9 @@ fn run_stage_b1_audio(
         "folded audio weights {folded_weight_bytes} != {EXPECTED_AUDIO_FOLDED_WEIGHT_BYTES}"
     );
 
-    let (pcm16_1, rep16_1) = vae.decode(dev, &z16, 16, &AudioVaeDecodeOptions::default())?;
+    let (pcm16_1, rep16_1) = vae.decode(dev, &z16, 16)?;
     let m16 = diff_f32(&pcm16_1, &ref16)?;
-    let (pcm16_2, rep16_2) = vae.decode(dev, &z16, 16, &AudioVaeDecodeOptions::default())?;
+    let (pcm16_2, rep16_2) = vae.decode(dev, &z16, 16)?;
     let call2_bit_diffs = count_bit_diffs_f32(&pcm16_1, &pcm16_2)?;
 
     // Stereo independence: L != R and swapped input reproduces swapped output.
@@ -728,7 +726,7 @@ fn run_stage_b1_audio(
     let mut z16_swap = Vec::with_capacity(z16.len());
     z16_swap.extend_from_slice(&z16[half_z..]);
     z16_swap.extend_from_slice(&z16[..half_z]);
-    let (pcm16_swap, _) = vae.decode(dev, &z16_swap, 16, &AudioVaeDecodeOptions::default())?;
+    let (pcm16_swap, _) = vae.decode(dev, &z16_swap, 16)?;
     let half_p = pcm16_1.len() / 2;
     let lr_sep = diff_f32(&pcm16_1[..half_p], &pcm16_1[half_p..])?.rel_l2;
     let mut expected_swap = Vec::with_capacity(pcm16_1.len());
@@ -737,12 +735,12 @@ fn run_stage_b1_audio(
     let swap_max_abs = diff_f32(&pcm16_swap, &expected_swap)?.max_abs;
 
     let (pcm16_ctrl, _) =
-        vae.decode(dev, &z16, 16, &AudioVaeDecodeOptions { alias_free: false })?;
+        vae.decode_with_controls(dev, &z16, 16, &AudioVaeDecodeOptions { alias_free: false })?;
     let m16_ctrl = diff_f32(&pcm16_ctrl, &ref16)?;
 
-    let (pcm207, rep207) = vae.decode(dev, &z207, 207, &AudioVaeDecodeOptions::default())?;
+    let (pcm207, rep207) = vae.decode(dev, &z207, 207)?;
     let m207 = diff_f32(&pcm207, &ref207)?;
-    let (pcm207_ctrl, _) = vae.decode(
+    let (pcm207_ctrl, _) = vae.decode_with_controls(
         dev,
         &z207,
         207,
@@ -843,10 +841,10 @@ fn run_stage_b2_video(
     };
     let vae1 = TpuVideoVae::load(dev, model_dir, [16, 16], &VideoVaeLoadOptions::default())?;
     ensure!(vae1.live_plan().count(BlockPlacement::HbmResident) == 36);
-    let (out1_qt, rep1) = vae1.decode(dev, &z1, 7, &VideoVaeDecodeOptions::default())?;
+    let (out1_qt, rep1) = vae1.decode(dev, &z1, 7)?;
     let m1 = diff_bf16(&out1_qt, &ref1)?;
     let rgb1 = rgb8_mean_abs_bf16(&out1_qt, &ref1, 22, [256, 256])?;
-    let (out1_rope, _) = vae1.decode(
+    let (out1_rope, _) = vae1.decode_with_controls(
         dev,
         &z1,
         7,
@@ -859,29 +857,29 @@ fn run_stage_b2_video(
     drop(vae1);
 
     // Direct attention arm gated against publisher reference; Q-tiled vs direct reported as diagnostic.
-    let vae1_dir = TpuVideoVae::load(
+    let vae1_dir = TpuVideoVae::load_with_controls(
         dev,
         model_dir,
         [16, 16],
-        &VideoVaeLoadOptions {
+        &VideoVaeLoadControls {
             use_qtiled_attention: false,
-            ..VideoVaeLoadOptions::default()
+            ..VideoVaeLoadControls::default()
         },
     )?;
-    let (out1_dir, _) = vae1_dir.decode(dev, &z1, 7, &VideoVaeDecodeOptions::default())?;
+    let (out1_dir, _) = vae1_dir.decode(dev, &z1, 7)?;
     let m1_dir = diff_bf16(&out1_dir, &ref1)?;
     let rgb1_dir = rgb8_mean_abs_bf16(&out1_dir, &ref1, 22, [256, 256])?;
     let m1_qt_vs_dir = diff_bf16(&out1_qt, &out1_dir)?;
     drop(vae1_dir);
 
     // Forced-pinned streaming (18 HBM + 18 PinnedHost) bit-exactness on Case 1.
-    let vae1_pin = TpuVideoVae::load(
+    let vae1_pin = TpuVideoVae::load_with_controls(
         dev,
         model_dir,
         [16, 16],
-        &VideoVaeLoadOptions {
+        &VideoVaeLoadControls {
             force_hbm_block_cap: Some(18),
-            ..VideoVaeLoadOptions::default()
+            ..VideoVaeLoadControls::default()
         },
     )?;
     ensure!(
@@ -894,7 +892,7 @@ fn run_stage_b2_video(
         "unexpected forced-pinned placement: {:?}",
         vae1_pin.live_plan()
     );
-    let (out1_pin, _) = vae1_pin.decode(dev, &z1, 7, &VideoVaeDecodeOptions::default())?;
+    let (out1_pin, _) = vae1_pin.decode(dev, &z1, 7)?;
     let forced_pinned_bits = count_bit_diffs_bf16(&out1_qt, &out1_pin)?;
     drop(vae1_pin);
 
@@ -909,7 +907,7 @@ fn run_stage_b2_video(
         )
     };
     let vae2 = TpuVideoVae::load(dev, model_dir, [24, 24], &VideoVaeLoadOptions::default())?;
-    let (out2, rep2) = vae2.decode(dev, &z2, 12, &VideoVaeDecodeOptions::default())?;
+    let (out2, rep2) = vae2.decode(dev, &z2, 12)?;
     let m2 = diff_bf16(&out2, &ref2)?;
     let rgb2 = rgb8_mean_abs_bf16(&out2, &ref2, 39, [384, 384])?;
     let ref2_ov = slice_video_frames_bf16(&ref2, 39, [384, 384], 17, 22)?;
@@ -920,8 +918,8 @@ fn run_stage_b2_video(
     // and verify [17:22] equals the publisher's BF16 blend formula on those two clips.
     let z2_c0 = slice_latent_frames_f32(&z2, 24, 12, 24 * 24, 0, 7)?;
     let z2_c1 = slice_latent_frames_f32(&z2, 24, 12, 24 * 24, 5, 12)?;
-    let (out_c0, _) = vae2.decode(dev, &z2_c0, 7, &VideoVaeDecodeOptions::default())?;
-    let (out_c1, _) = vae2.decode(dev, &z2_c1, 7, &VideoVaeDecodeOptions::default())?;
+    let (out_c0, _) = vae2.decode(dev, &z2_c0, 7)?;
+    let (out_c1, _) = vae2.decode(dev, &z2_c1, 7)?;
     let c0_tail = slice_video_frames_bf16(&out_c0, 22, [384, 384], 17, 22)?;
     let c1_head = slice_video_frames_bf16(&out_c1, 22, [384, 384], 0, 5)?;
     let (tb_ref_bf16, tb_ref_f32) = blend_clips_bf16_and_f32(&c0_tail, &c1_head, 3, 5, 384 * 384)?;
@@ -930,7 +928,7 @@ fn run_stage_b2_video(
     drop((z2_c0, z2_c1, out_c0, out_c1, c0_tail, c1_head, tb_ref_bf16));
 
     // Temporal cross-fade discriminating control: disable_temporal_blend (> 3.0x frozen tol).
-    let (out2_notb, _) = vae2.decode(
+    let (out2_notb, _) = vae2.decode_with_controls(
         dev,
         &z2,
         12,
@@ -944,7 +942,7 @@ fn run_stage_b2_video(
     drop((out2_notb, out2_notb_ov, tb_ref_f32));
 
     // Spatial stitch discriminating control: reverse_spatial_stitch (> 3.0x on both ref and same-device).
-    let (out2_rev, _) = vae2.decode(
+    let (out2_rev, _) = vae2.decode_with_controls(
         dev,
         &z2,
         12,
@@ -975,15 +973,15 @@ fn run_stage_b2_video(
         "expected 36 HBM-resident blocks, got {prod_resident_blocks}"
     );
 
-    let (out3_1, rep3_1) = vae3.decode(dev, &z3, 7, &VideoVaeDecodeOptions::default())?;
+    let (out3_1, rep3_1) = vae3.decode(dev, &z3, 7)?;
     let m3 = diff_bf16(&out3_1, &ref3)?;
     let rgb3 = rgb8_mean_abs_bf16(&out3_1, &ref3, 22, [768, 1344])?;
-    let (out3_2, _) = vae3.decode(dev, &z3, 7, &VideoVaeDecodeOptions::default())?;
+    let (out3_2, _) = vae3.decode(dev, &z3, 7)?;
     let prod_call2_bits = count_bit_diffs_bf16(&out3_1, &out3_2)?;
     let _rgb8_sample = video_rgb8(&out3_1, 22, [768, 1344])?;
     drop((out3_1, out3_2, _rgb8_sample));
 
-    let (out3_rope, _) = vae3.decode(
+    let (out3_rope, _) = vae3.decode_with_controls(
         dev,
         &z3,
         7,
@@ -1005,7 +1003,7 @@ fn run_stage_b2_video(
             z37.extend_from_slice(&src_c[st_t * plane..(st_t + 1) * plane]);
         }
     }
-    let (out124, rep124) = vae3.decode(dev, &z37, 37, &VideoVaeDecodeOptions::default())?;
+    let (out124, rep124) = vae3.decode(dev, &z37, 37)?;
     let prod_124f_hbm_ok =
         rep124.hbm_after_drop_bytes - rep124.hbm_before_bytes <= HBM_RELEASE_SLACK_BYTES;
     ensure!(out124.len() == 3 * 124 * 768 * 1344 && out124.iter().all(|v| v.is_finite()));

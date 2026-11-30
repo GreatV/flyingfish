@@ -1,12 +1,16 @@
 //! Single-frame causal 3D CNN H3-Image VAE encoder on TPU (published F32, `dt = kt - 1`).
 
+#[cfg(not(test))]
+use super::hlo::{emit_h3_vae_enc_conv_in, emit_h3_vae_enc_downsample, emit_h3_vae_enc_out_head};
+#[cfg(test)]
+use super::hlo::{
+    emit_h3_vae_enc_conv_in_with_pad, emit_h3_vae_enc_downsample_with_pad,
+    emit_h3_vae_enc_out_head_with_pad,
+};
 use super::{
     TpuBuffer, TpuDevice, TpuExecutable,
     dit_block::read_f32_ckpt,
-    hlo::{
-        VaeEncResnetHloSpec, emit_h3_vae_enc_conv_in, emit_h3_vae_enc_downsample,
-        emit_h3_vae_enc_out_head, emit_h3_vae_enc_resnet,
-    },
+    hlo::{VaeEncResnetHloSpec, emit_h3_vae_enc_resnet},
     pjrt::HostSemantics,
 };
 use crate::{
@@ -26,13 +30,19 @@ use std::{
 const VAE_ENC_MAX_TILE_BATCH: usize = 8;
 
 /// Optional overrides for discriminating VAE encoder gate controls.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct VaeEncodeOptions {
+pub(crate) struct VaeEncodeOptions {
     /// Replaces 1-px spatial reflect padding with zero padding across all encoder convolutions.
     pub zero_pad_control: bool,
     /// Reads temporal slice `dt = 0` instead of active `dt = 2` for `encoder.conv_in.weight`.
     pub wrong_conv_in_dt0: bool,
 }
+
+#[cfg(not(test))]
+type EncCacheKey = (usize, usize, usize);
+#[cfg(test)]
+type EncCacheKey = (usize, usize, usize, bool);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VaeEncodeReport {
@@ -81,6 +91,7 @@ struct EncTileExecs {
 pub struct TpuImageVaeEncoder {
     spec: ImageVaeSpec,
     conv_in_w: TpuBuffer,
+    #[cfg(test)]
     conv_in_w_dt0: TpuBuffer,
     conv_in_b: TpuBuffer,
     down_blocks: Vec<DownBlockWeights>,
@@ -90,7 +101,7 @@ pub struct TpuImageVaeEncoder {
     conv_out_b: TpuBuffer,
     quant_conv_w: TpuBuffer,
     quant_conv_b: TpuBuffer,
-    exec_cache: BTreeMap<(usize, usize, usize, bool), EncTileExecs>,
+    exec_cache: BTreeMap<EncCacheKey, EncTileExecs>,
     load_weights_ms: f64,
 }
 
@@ -139,6 +150,7 @@ impl TpuImageVaeEncoder {
 
         let c0 = spec.block_out_channels[0];
         let conv_in_w = upload_conv("encoder.conv_in.weight", (c0, spec.in_channels, 3, 3, 3), 2)?;
+        #[cfg(test)]
         let conv_in_w_dt0 =
             upload_conv("encoder.conv_in.weight", (c0, spec.in_channels, 3, 3, 3), 0)?;
         let conv_in_b = upload_1d("encoder.conv_in.bias", c0)?;
@@ -212,6 +224,7 @@ impl TpuImageVaeEncoder {
         Ok(Self {
             spec,
             conv_in_w,
+            #[cfg(test)]
             conv_in_w_dt0,
             conv_in_b,
             down_blocks,
@@ -238,7 +251,36 @@ impl TpuImageVaeEncoder {
         extent: [usize; 2],
         rgb_hwc: &[f32],
         epsilon: &[f32],
+    ) -> Result<(Vec<f32>, [usize; 2], VaeEncodeReport)> {
+        #[cfg(not(test))]
+        {
+            self.encode_inner(dev, extent, rgb_hwc, epsilon)
+        }
+        #[cfg(test)]
+        {
+            self.encode_with_controls(dev, extent, rgb_hwc, epsilon, &VaeEncodeOptions::default())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_with_controls(
+        &mut self,
+        dev: &TpuDevice,
+        extent: [usize; 2],
+        rgb_hwc: &[f32],
+        epsilon: &[f32],
         opts: &VaeEncodeOptions,
+    ) -> Result<(Vec<f32>, [usize; 2], VaeEncodeReport)> {
+        self.encode_inner(dev, extent, rgb_hwc, epsilon, opts)
+    }
+
+    fn encode_inner(
+        &mut self,
+        dev: &TpuDevice,
+        extent: [usize; 2],
+        rgb_hwc: &[f32],
+        epsilon: &[f32],
+        #[cfg(test)] opts: &VaeEncodeOptions,
     ) -> Result<(Vec<f32>, [usize; 2], VaeEncodeReport)> {
         let t0 = Instant::now();
         let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
@@ -285,16 +327,27 @@ impl TpuImageVaeEncoder {
         let tile_lw = tile_w / ratio;
         let tile_batch = tile_count.min(VAE_ENC_MAX_TILE_BATCH);
 
+        #[cfg(not(test))]
+        let key = (tile_batch, tile_h, tile_w);
+        #[cfg(test)]
         let key = (tile_batch, tile_h, tile_w, opts.zero_pad_control);
         let mut compile_ms = 0.0f64;
         if let Entry::Vacant(slot) = self.exec_cache.entry(key) {
             let tc = Instant::now();
-            let conv_in = dev.compile_mlir(&emit_h3_vae_enc_conv_in(
+            #[cfg(not(test))]
+            let conv_in_mlir = emit_h3_vae_enc_conv_in(
+                tile_batch,
+                (c_in, self.spec.block_out_channels[0]),
+                (tile_h, tile_w),
+            )?;
+            #[cfg(test)]
+            let conv_in_mlir = emit_h3_vae_enc_conv_in_with_pad(
                 tile_batch,
                 (c_in, self.spec.block_out_channels[0]),
                 (tile_h, tile_w),
                 opts.zero_pad_control,
-            )?)?;
+            )?;
+            let conv_in = dev.compile_mlir(&conv_in_mlir)?;
             let mut resnets = BTreeMap::new();
             let mut downsamples = BTreeMap::new();
             let (mut cur_h, mut cur_w) = (tile_h, tile_w);
@@ -312,6 +365,7 @@ impl TpuImageVaeEncoder {
                                 w: cur_w,
                                 groups: self.spec.groups,
                                 eps: self.spec.encoder_eps,
+                                #[cfg(test)]
                                 zero_pad: opts.zero_pad_control,
                             },
                         )?)?);
@@ -321,12 +375,17 @@ impl TpuImageVaeEncoder {
                 if blk.downsample.is_some() {
                     let dkey = (blk.out_ch, cur_h, cur_w);
                     if let Entry::Vacant(dslot) = downsamples.entry(dkey) {
-                        dslot.insert(dev.compile_mlir(&emit_h3_vae_enc_downsample(
+                        #[cfg(not(test))]
+                        let ds_mlir =
+                            emit_h3_vae_enc_downsample(tile_batch, blk.out_ch, (cur_h, cur_w))?;
+                        #[cfg(test)]
+                        let ds_mlir = emit_h3_vae_enc_downsample_with_pad(
                             tile_batch,
                             blk.out_ch,
                             (cur_h, cur_w),
                             opts.zero_pad_control,
-                        )?)?);
+                        )?;
+                        dslot.insert(dev.compile_mlir(&ds_mlir)?);
                     }
                     cur_h /= 2;
                     cur_w /= 2;
@@ -341,7 +400,15 @@ impl TpuImageVaeEncoder {
                 .block_out_channels
                 .last()
                 .context("block_out_channels empty")?;
-            let out_head = dev.compile_mlir(&emit_h3_vae_enc_out_head(
+            #[cfg(not(test))]
+            let out_head_mlir = emit_h3_vae_enc_out_head(
+                tile_batch,
+                (last_ch, c_mom),
+                (tile_lh, tile_lw),
+                (self.spec.groups, self.spec.encoder_eps),
+            )?;
+            #[cfg(test)]
+            let out_head_mlir = emit_h3_vae_enc_out_head_with_pad(
                 tile_batch,
                 (last_ch, c_mom),
                 (tile_lh, tile_lw),
@@ -350,7 +417,8 @@ impl TpuImageVaeEncoder {
                     self.spec.encoder_eps,
                     opts.zero_pad_control,
                 ),
-            )?)?;
+            )?;
+            let out_head = dev.compile_mlir(&out_head_mlir)?;
             compile_ms = tc.elapsed().as_secs_f64() * 1e3;
             slot.insert(EncTileExecs {
                 conv_in,
@@ -376,6 +444,9 @@ impl TpuImageVaeEncoder {
             }
         }
         let sem = HostSemantics::ImmutableOnlyDuringCall;
+        #[cfg(not(test))]
+        let conv_in_w = &self.conv_in_w;
+        #[cfg(test)]
         let conv_in_w = if opts.wrong_conv_in_dt0 {
             &self.conv_in_w_dt0
         } else {
@@ -538,10 +609,9 @@ pub fn image_encode_with_device(
     extent: [usize; 2],
     rgb_hwc: &[f32],
     epsilon: &[f32],
-    opts: &VaeEncodeOptions,
 ) -> Result<(Vec<f32>, [usize; 2], VaeEncodeReport)> {
     let mut enc = TpuImageVaeEncoder::load(dev, model)?;
-    enc.encode(dev, extent, rgb_hwc, epsilon, opts)
+    enc.encode(dev, extent, rgb_hwc, epsilon)
 }
 
 /// Stitches raw planar F32 tiles `[rows * cols, channels, tile_h, tile_w]` onto `[channels, h, w]`

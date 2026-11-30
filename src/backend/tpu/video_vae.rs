@@ -23,20 +23,25 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const MAX_VMEM_SCORE_TILE_BYTES: usize = 14 * 1024 * 1024;
 
-/// Setup options controlling HBM reservation, tile batching, and attention/streaming test hooks.
-#[derive(Clone, Debug)]
+/// Setup options controlling HBM reservation for [`TpuVideoVae::load`].
+#[derive(Clone, Debug, Default)]
 pub struct VideoVaeLoadOptions {
     /// Additional HBM bytes reserved by peer stages (for example DiT + Audio VAE in a resident session).
     pub reserved_hbm_bytes: u64,
-    /// Optional explicit tile batch size (`1..=tile_count`) overriding topology derivation.
+}
+
+/// Test-only setup controls for [`TpuVideoVae::load_with_controls`].
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct VideoVaeLoadControls {
+    pub reserved_hbm_bytes: u64,
     pub force_tile_batch: Option<usize>,
-    /// Uses head-chunked + Q-tiled attention when `true` (default); `false` compiles direct attention.
     pub use_qtiled_attention: bool,
-    /// Optional cap on HBM-resident decoder blocks (`< layers`) to exercise pinned-host block streaming.
     pub force_hbm_block_cap: Option<usize>,
 }
 
-impl Default for VideoVaeLoadOptions {
+#[cfg(test)]
+impl Default for VideoVaeLoadControls {
     fn default() -> Self {
         Self {
             reserved_hbm_bytes: 0,
@@ -47,9 +52,10 @@ impl Default for VideoVaeLoadOptions {
     }
 }
 
-/// Per-decode options and discriminating gate controls for [`TpuVideoVae::decode`].
+/// Per-decode discriminating gate controls for [`TpuVideoVae::decode_with_controls`].
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct VideoVaeDecodeOptions {
+pub(crate) struct VideoVaeDecodeOptions {
     /// Swaps `(h, w)` coordinates in 3D partial RoPE as a discriminating gate control.
     pub transpose_rope_hw: bool,
     /// Skips the 5-frame BF16 temporal cross-fade between clips as a discriminating gate control.
@@ -227,6 +233,47 @@ impl TpuVideoVae {
         spatial_latent: [usize; 2],
         opts: &VideoVaeLoadOptions,
     ) -> Result<Self> {
+        #[cfg(not(test))]
+        {
+            Self::load_inner(dev, model, spatial_latent, opts.reserved_hbm_bytes)
+        }
+        #[cfg(test)]
+        {
+            Self::load_with_controls(
+                dev,
+                model,
+                spatial_latent,
+                &VideoVaeLoadControls {
+                    reserved_hbm_bytes: opts.reserved_hbm_bytes,
+                    ..VideoVaeLoadControls::default()
+                },
+            )
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_with_controls(
+        dev: &TpuDevice,
+        model: &Path,
+        spatial_latent: [usize; 2],
+        controls: &VideoVaeLoadControls,
+    ) -> Result<Self> {
+        Self::load_inner(
+            dev,
+            model,
+            spatial_latent,
+            controls.reserved_hbm_bytes,
+            controls,
+        )
+    }
+
+    fn load_inner(
+        dev: &TpuDevice,
+        model: &Path,
+        spatial_latent: [usize; 2],
+        reserved_hbm_bytes: u64,
+        #[cfg(test)] controls: &VideoVaeLoadControls,
+    ) -> Result<Self> {
         let [latent_h, latent_w] = spatial_latent;
         ensure!(
             latent_h > 0 && latent_w > 0,
@@ -251,34 +298,56 @@ impl TpuVideoVae {
         let mut topology = TpuTopology::detect(dev, None)?;
         topology.hbm_baseline_used_bytes = topology
             .hbm_baseline_used_bytes
-            .saturating_add(opts.reserved_hbm_bytes);
+            .saturating_add(reserved_hbm_bytes);
         let usable_hbm = topology.usable_hbm_bytes();
         let block_bytes = video_vae_block_runtime_bytes(&spec);
         let fixed_bytes = video_vae_fixed_runtime_bytes(&spec, tokens);
         let total_weight_bytes = fixed_bytes + block_bytes * (spec.layers as u64);
 
-        let tile_batch = match opts.force_tile_batch {
-            Some(b) => {
-                ensure!(
-                    b > 0 && b <= tile_count,
-                    "force_tile_batch {b} out of range 1..={tile_count}"
-                );
-                b
-            }
-            None => select_tile_batch(
+        #[cfg(not(test))]
+        let (tile_batch, head_chunk, q_tile) = {
+            let tb = select_tile_batch(
                 tile_count,
                 usable_hbm,
                 total_weight_bytes,
                 tokens,
                 spec.dim,
                 spec.ffn,
-                opts.use_qtiled_attention,
-            ),
+                true,
+            );
+            let (hc, qt) = if tokens > 256 {
+                select_qtiled_params(tb, tokens, spec.heads)
+            } else {
+                (spec.heads, 0)
+            };
+            (tb, hc, qt)
         };
-        let (head_chunk, q_tile) = if opts.use_qtiled_attention && tokens > 256 {
-            select_qtiled_params(tile_batch, tokens, spec.heads)
-        } else {
-            (spec.heads, 0)
+        #[cfg(test)]
+        let (tile_batch, head_chunk, q_tile) = {
+            let tb = match controls.force_tile_batch {
+                Some(b) => {
+                    ensure!(
+                        b > 0 && b <= tile_count,
+                        "force_tile_batch {b} out of range 1..={tile_count}"
+                    );
+                    b
+                }
+                None => select_tile_batch(
+                    tile_count,
+                    usable_hbm,
+                    total_weight_bytes,
+                    tokens,
+                    spec.dim,
+                    spec.ffn,
+                    controls.use_qtiled_attention,
+                ),
+            };
+            let (hc, qt) = if controls.use_qtiled_attention && tokens > 256 {
+                select_qtiled_params(tb, tokens, spec.heads)
+            } else {
+                (spec.heads, 0)
+            };
+            (tb, hc, qt)
         };
         let qtiled_attention = q_tile > 0;
 
@@ -337,7 +406,10 @@ impl TpuVideoVae {
             compiled_block_weight_arg_bytes: block_bytes,
             block_weight_bytes: vec![block_bytes; spec.layers],
         };
-        let plan_topology = match opts.force_hbm_block_cap {
+        #[cfg(not(test))]
+        let plan_topology = topology.clone();
+        #[cfg(test)]
+        let plan_topology = match controls.force_hbm_block_cap {
             Some(cap) => {
                 ensure!(
                     cap < spec.layers,
@@ -454,7 +526,39 @@ impl TpuVideoVae {
         dev: &TpuDevice,
         denorm_ncthw: &[f32],
         latent_frames: usize,
+    ) -> Result<(Vec<bf16>, VideoVaeDecodeReport)> {
+        #[cfg(not(test))]
+        {
+            self.decode_inner(dev, denorm_ncthw, latent_frames)
+        }
+        #[cfg(test)]
+        {
+            self.decode_with_controls(
+                dev,
+                denorm_ncthw,
+                latent_frames,
+                &VideoVaeDecodeOptions::default(),
+            )
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_with_controls(
+        &self,
+        dev: &TpuDevice,
+        denorm_ncthw: &[f32],
+        latent_frames: usize,
         opts: &VideoVaeDecodeOptions,
+    ) -> Result<(Vec<bf16>, VideoVaeDecodeReport)> {
+        self.decode_inner(dev, denorm_ncthw, latent_frames, opts)
+    }
+
+    fn decode_inner(
+        &self,
+        dev: &TpuDevice,
+        denorm_ncthw: &[f32],
+        latent_frames: usize,
+        #[cfg(test)] opts: &VideoVaeDecodeOptions,
     ) -> Result<(Vec<bf16>, VideoVaeDecodeReport)> {
         let t0 = Instant::now();
         let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
@@ -489,7 +593,10 @@ impl TpuVideoVae {
             plan.chunks * kept + if self.spec.token_drop > 0 { tail } else { 0 };
 
         let t_rot = Instant::now();
-        let rotary = vae_3d_rotary_table(
+        #[cfg(not(test))]
+        let rotary = vae_3d_rotary_table(&self.spec, (self.tile_lf, self.tile_lh, self.tile_lw))?;
+        #[cfg(test)]
+        let rotary = vae_3d_rotary_table_with_transpose(
             &self.spec,
             (self.tile_lf, self.tile_lh, self.tile_lw),
             opts.transpose_rope_hw,
@@ -601,6 +708,14 @@ impl TpuVideoVae {
             }
 
             let t_stitch = Instant::now();
+            #[cfg(not(test))]
+            let clip_canvas = stitch_tiles_bf16(
+                &raw_tiles,
+                &self.tiles,
+                planes_per_clip,
+                [canvas_h, canvas_w],
+            )?;
+            #[cfg(test)]
             let clip_canvas = if opts.reverse_spatial_stitch {
                 stitch_tiles_reversed_bf16(
                     &raw_tiles,
@@ -617,7 +732,11 @@ impl TpuVideoVae {
                 )?
             };
             let dst_first = clip_idx * kept;
-            if clip_idx > 0 && fade > 0 && !opts.disable_temporal_blend {
+            #[cfg(not(test))]
+            let do_temporal_blend = clip_idx > 0 && fade > 0;
+            #[cfg(test)]
+            let do_temporal_blend = clip_idx > 0 && fade > 0 && !opts.disable_temporal_blend;
+            if do_temporal_blend {
                 blend_temporal_bf16(
                     &prev_tail,
                     &clip_canvas,
@@ -878,6 +997,7 @@ pub fn video_vae_fixed_runtime_bytes(spec: &VaeSpec, tokens: usize) -> u64 {
     f32_bytes + bf16_elems * 2
 }
 
+#[cfg(test)]
 fn hbm_limit_for_usable(target_usable: u64, baseline: u64, max_limit: u64) -> u64 {
     let usable = |lim: u64| {
         let reserve = (lim / 16).max(512 * MIB);
@@ -965,7 +1085,30 @@ fn select_tile_batch(
 pub fn vae_3d_rotary_table(
     spec: &VaeSpec,
     (lf, lh, lw): (usize, usize, usize),
+) -> Result<Vec<bf16>> {
+    #[cfg(not(test))]
+    {
+        vae_3d_rotary_table_inner(spec, (lf, lh, lw))
+    }
+    #[cfg(test)]
+    {
+        vae_3d_rotary_table_with_transpose(spec, (lf, lh, lw), false)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn vae_3d_rotary_table_with_transpose(
+    spec: &VaeSpec,
+    (lf, lh, lw): (usize, usize, usize),
     transpose_hw: bool,
+) -> Result<Vec<bf16>> {
+    vae_3d_rotary_table_inner(spec, (lf, lh, lw), transpose_hw)
+}
+
+fn vae_3d_rotary_table_inner(
+    spec: &VaeSpec,
+    (lf, lh, lw): (usize, usize, usize),
+    #[cfg(test)] transpose_hw: bool,
 ) -> Result<Vec<bf16>> {
     ensure!(
         spec.rope_dims > 0 && spec.rope_dims.is_multiple_of(6),
@@ -988,6 +1131,9 @@ pub fn vae_3d_rotary_table(
             let py = 2.0 * (ly as f64 + 0.5) / lh as f64 - 1.0;
             for lx in 0..lw {
                 let px = 2.0 * (lx as f64 + 0.5) / lw as f64 - 1.0;
+                #[cfg(not(test))]
+                let coords = [pt, py, px];
+                #[cfg(test)]
                 let coords = if transpose_hw {
                     [pt, px, py]
                 } else {
@@ -1059,6 +1205,7 @@ fn linear_blend_bf16(a: bf16, b: bf16, position: usize, extent: usize) -> bf16 {
     bf16::from_f32(ta.to_f32() + tb.to_f32())
 }
 
+#[cfg(test)]
 fn stitch_tiles_reversed_bf16(
     tiles_data: &[bf16],
     tiles: &VaeTiles,
@@ -1365,8 +1512,8 @@ mod tests {
         assert_eq!(select_qtiled_params(14, 1797, 32), (1, 128));
 
         // 3D RoPE transpose_hw swaps (h, w) while leaving (t) and suffix tokens intact.
-        let r0 = vae_3d_rotary_table(&spec, (2, 2, 3), false)?;
-        let r1 = vae_3d_rotary_table(&spec, (2, 2, 3), true)?;
+        let r0 = vae_3d_rotary_table(&spec, (2, 2, 3))?;
+        let r1 = vae_3d_rotary_table_with_transpose(&spec, (2, 2, 3), true)?;
         assert_eq!(r0.len(), (2 * 2 * 3 + 5) * 48);
         assert_ne!(r0, r1);
         // Suffix tokens have cos = 1, sin = 0.

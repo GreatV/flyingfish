@@ -1,15 +1,12 @@
-#![cfg(feature = "tpu")]
-
-use anyhow::{Context, Result, ensure};
-use flyingfish::{
+use crate::{
     backend::tpu::{
         TpuDevice,
         dit_block::active_h3_block_bytes_from_spec,
         hlo::{FlashAttentionHloSpec, VideoNormOutHeadsHloSpec, VideoProjInHloSpec},
         plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
         video_dit::{
-            SingleBlockInput, TpuVideoDit, TpuVideoDitOptions, VideoSampleOverrides,
-            run_flash_attention_isolated, run_lora_branch_isolated,
+            SingleBlockInput, TpuVideoDit, TpuVideoDitOptions, VideoDitControls,
+            VideoSampleOverrides, run_flash_attention_isolated, run_lora_branch_isolated,
             run_single_video_block_isolated, run_single_video_block_zero_scale_pair,
             run_video_norm_out_heads_isolated, run_video_proj_in_pack_isolated,
             run_video_refiner_isolated,
@@ -18,6 +15,7 @@ use flyingfish::{
     },
     minimax_h3::{Geometry, H3Spec, KeyframeAnchor, PackedLayout, TEXT_TAG},
 };
+use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::MmapOptions;
 use safetensors::{Dtype, SafeTensors};
@@ -444,7 +442,7 @@ fn exact_dyadic_pattern_uses_floor_division_and_is_bf16_exact() {
 #[test]
 fn tpu_video_placement_budget_uses_spec_derived_block_bytes() -> Result<()> {
     let spec = H3Spec::parse(&serde_json::from_str(include_str!(
-        "data/minimax-h3-transformer-config.json"
+        "../../../tests/data/minimax-h3-transformer-config.json"
     ))?)?;
     let base_bytes = active_h3_block_bytes_from_spec(&spec, 0);
     let lora_bytes = active_h3_block_bytes_from_spec(&spec, H3_LORA_RANK);
@@ -604,7 +602,7 @@ fn tpu_step6a_components_gate() -> Result<()> {
         token_tags: &tags_2500,
         timestep_indices: &ts_idx_2500,
         timesteps: &ts_2500,
-        opts: TpuVideoDitOptions::default(),
+        opts: VideoDitControls::default(),
     };
     let b2500_out =
         run_single_video_block_isolated(&dev, &transformer_dir, Some(&lora_path), 0, &b2500_in)?;
@@ -622,7 +620,7 @@ fn tpu_step6a_components_gate() -> Result<()> {
         &BLK0_OUTLIER_CHANNELS,
     )?;
 
-    let mask_opts = TpuVideoDitOptions {
+    let mask_opts = VideoDitControls {
         mask_last_key_tile: true,
         ..Default::default()
     };
@@ -645,7 +643,7 @@ fn tpu_step6a_components_gate() -> Result<()> {
     )?;
     let blk0_r2500_ctrl_mask_ratio = blk0_r2500_ctrl_mask_bulk.rmse / BLK0_R2500_BULK_RMSE_TOL;
 
-    let rope_opts = TpuVideoDitOptions {
+    let rope_opts = VideoDitControls {
         transpose_rope_hw: true,
         ..Default::default()
     };
@@ -699,7 +697,7 @@ fn tpu_step6a_components_gate() -> Result<()> {
         token_tags: &tags_9000,
         timestep_indices: &ts_idx_9000,
         timesteps: &ts_9000,
-        opts: TpuVideoDitOptions::default(),
+        opts: VideoDitControls::default(),
     };
     let b9000_out =
         run_single_video_block_isolated(&dev, &transformer_dir, Some(&lora_path), 0, &b9000_in)?;
@@ -715,7 +713,7 @@ fn tpu_step6a_components_gate() -> Result<()> {
         H3_HIDDEN,
         &BLK0_OUTLIER_CHANNELS,
     )?;
-    let rep_opts = TpuVideoDitOptions {
+    let rep_opts = VideoDitControls {
         repeat_ffn_input: true,
         ..Default::default()
     };
@@ -1078,7 +1076,7 @@ fn tpu_step6a_full_dit_and_session_gate() -> Result<()> {
             token_tags: &tags_2500,
             timestep_indices: &ts_idx_2500,
             timesteps: &ts_2500,
-            opts: TpuVideoDitOptions::default(),
+            opts: VideoDitControls::default(),
         };
         run_blk0_r2500_zero_scale_check(&dev, &transformer_dir, &lora_path, &b2500_in)?
     };
@@ -1264,9 +1262,7 @@ fn tpu_step6a_full_dit_and_session_gate() -> Result<()> {
         TpuVideoSessionOptions {
             lora_path: Some(lora_path.clone()),
             hbm_reserve_bytes: HBM_RESERVE_5_2_GIB,
-            host_available_cap_bytes: None,
             require_no_disk_spill: true,
-            dit_options: TpuVideoDitOptions::default(),
         },
     )?;
     let prod_hbm_blocks = session.plan().count(BlockPlacement::HbmResident);
@@ -1342,7 +1338,7 @@ fn tpu_step6a_full_dit_and_session_gate() -> Result<()> {
             token_tags: &layout_max.token_tags,
             timestep_indices: &ts_idx_max,
             timesteps: &ts_max,
-            opts: TpuVideoDitOptions::default(),
+            opts: VideoDitControls::default(),
         },
     )?;
     let max14s_exec_ms = t_max.elapsed().as_secs_f64() * 1e3;

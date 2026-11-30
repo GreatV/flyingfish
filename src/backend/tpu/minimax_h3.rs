@@ -1,5 +1,7 @@
 //! MiniMax-H3-Image end-to-end inference on TPU: Qwen3-VL conditioner, 50-block DiT, and 24-layer ViT VAE decoder.
 
+#[cfg(test)]
+use super::dit_block::compile_h3_dit_block_tiled_with_control;
 use super::{
     TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     dit_block::{
@@ -18,8 +20,8 @@ use super::{
     },
     pjrt::{HostSemantics, MemoryKindInfo},
     plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
-    vae_encoder::{TpuImageVaeEncoder, VaeEncodeOptions, image_encode_with_device},
-    vision::{VisionOptions, run_vision_tower_with_device},
+    vae_encoder::{TpuImageVaeEncoder, image_encode_with_device},
+    vision::run_vision_tower_with_device,
 };
 use crate::{
     backend::{diagnostics_enabled, setup::decoder_weight_is_raw_f32},
@@ -59,8 +61,9 @@ const COND_WORKSPACE_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 const VAE_MAX_TILE_BATCH: usize = 16;
 
 /// Optional overrides for discriminating conditioner controls.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct ConditionerOptions {
+pub(crate) struct ConditionerOptions {
     pub disable_causal_mask: bool,
     pub disable_deepstack: bool,
 }
@@ -74,8 +77,9 @@ pub struct MultimodalConditionerInput<'a> {
 }
 
 /// Optional overrides for discriminating gate controls and forced-tier verification.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct DitSampleOptions {
+pub(crate) struct DitSampleOptions {
     pub transpose_rope_hw: bool,
     pub force_pdd_head: Option<usize>,
     pub wrong_step0_timestep_index: Option<usize>,
@@ -90,10 +94,16 @@ pub struct DitSampleOptions {
 }
 
 /// Optional overrides for discriminating VAE gate controls.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct VaeDecodeOptions {
+pub(crate) struct VaeDecodeOptions {
     pub transpose_rope_hw: bool,
 }
+
+#[cfg(not(test))]
+type CondExecKey = usize;
+#[cfg(test)]
+type CondExecKey = (usize, bool);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ConditionerReport {
@@ -195,16 +205,36 @@ pub struct TpuConditioner {
     load_open_ms: f64,
     load_read_ms: f64,
     load_h2d_ms: f64,
-    exec_cache: BTreeMap<(usize, bool), TpuExecutable>,
+    exec_cache: BTreeMap<CondExecKey, TpuExecutable>,
     add_exec_cache: BTreeMap<usize, TpuExecutable>,
 }
 
 impl TpuConditioner {
     /// Opens selective conditioner shards, derives host-streamed placement, and stages `pinned_host` layers once.
-    pub fn load(
+    pub fn load(dev: &TpuDevice, model: &Path) -> Result<Self> {
+        #[cfg(not(test))]
+        {
+            Self::load_inner(dev, model)
+        }
+        #[cfg(test)]
+        {
+            Self::load_with_host_cap(dev, model, None)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_with_host_cap(
         dev: &TpuDevice,
         model: &Path,
         host_available_cap_bytes: Option<u64>,
+    ) -> Result<Self> {
+        Self::load_inner(dev, model, host_available_cap_bytes)
+    }
+
+    fn load_inner(
+        dev: &TpuDevice,
+        model: &Path,
+        #[cfg(test)] host_available_cap_bytes: Option<u64>,
     ) -> Result<Self> {
         let t_open = Instant::now();
         let text_dir = model.join("text_encoder");
@@ -224,7 +254,11 @@ impl TpuConditioner {
         let _manifest = ckpt.minimax_h3_conditioner_text_manifest(&spec, TEXT_ENCODER_LAYER)?;
         let load_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
+        #[cfg(not(test))]
+        let live_topology = TpuTopology::detect(dev, None)?;
+        #[cfg(test)]
         let mut live_topology = TpuTopology::detect(dev, None)?;
+        #[cfg(test)]
         if let Some(cap) = host_available_cap_bytes {
             live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
         }
@@ -363,8 +397,28 @@ impl TpuConditioner {
         }
     }
 
-    /// Runs the 50-layer conditioner on resident `pinned_host`/disk layers, reusing compiled executables by `(rows, causal)`.
+    /// Runs the 50-layer conditioner on resident `pinned_host`/disk layers, reusing compiled executables by `rows`.
     pub fn encode(
+        &mut self,
+        dev: &TpuDevice,
+        token_ids: &[u32],
+    ) -> Result<(Vec<bf16>, ConditionerReport)> {
+        ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
+        let rows = token_ids.len();
+        let pos_plan = PositionPlan::text(rows, rows)?;
+        self.encode_multimodal(
+            dev,
+            &MultimodalConditionerInput {
+                token_ids,
+                pos_plan: &pos_plan,
+                merged_vision: &[],
+                deepstack: &[],
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_with_controls(
         &mut self,
         dev: &TpuDevice,
         token_ids: &[u32],
@@ -373,7 +427,7 @@ impl TpuConditioner {
         ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
         let rows = token_ids.len();
         let pos_plan = PositionPlan::text(rows, rows)?;
-        self.encode_multimodal(
+        self.encode_multimodal_with_controls(
             dev,
             &MultimodalConditionerInput {
                 token_ids,
@@ -390,7 +444,32 @@ impl TpuConditioner {
         &mut self,
         dev: &TpuDevice,
         input: &MultimodalConditionerInput<'_>,
+    ) -> Result<(Vec<bf16>, ConditionerReport)> {
+        #[cfg(not(test))]
+        {
+            self.encode_multimodal_inner(dev, input)
+        }
+        #[cfg(test)]
+        {
+            self.encode_multimodal_with_controls(dev, input, &ConditionerOptions::default())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_multimodal_with_controls(
+        &mut self,
+        dev: &TpuDevice,
+        input: &MultimodalConditionerInput<'_>,
         opts: &ConditionerOptions,
+    ) -> Result<(Vec<bf16>, ConditionerReport)> {
+        self.encode_multimodal_inner(dev, input, opts)
+    }
+
+    fn encode_multimodal_inner(
+        &mut self,
+        dev: &TpuDevice,
+        input: &MultimodalConditionerInput<'_>,
+        #[cfg(test)] opts: &ConditionerOptions,
     ) -> Result<(Vec<bf16>, ConditionerReport)> {
         ensure!(
             !input.token_ids.is_empty(),
@@ -425,7 +504,11 @@ impl TpuConditioner {
         let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
         let open_ms = t_prep.elapsed().as_secs_f64() * 1e3;
 
+        #[cfg(not(test))]
+        let key = rows;
+        #[cfg(test)]
         let causal = !opts.disable_causal_mask;
+        #[cfg(test)]
         let key = (rows, causal);
         let mut compile_ms = match self.exec_cache.entry(key) {
             Entry::Occupied(_) => 0.0,
@@ -440,6 +523,7 @@ impl TpuConditioner {
                     intermediate,
                     head_chunk: qwen_head_chunk(rows, q_heads),
                     rms_norm_eps: self.spec.rms_eps,
+                    #[cfg(test)]
                     causal,
                 })?;
                 let compiled = dev.compile_mlir(&layer_mlir)?;
@@ -448,6 +532,9 @@ impl TpuConditioner {
                 ms
             }
         };
+        #[cfg(not(test))]
+        let use_deepstack = !input.deepstack.is_empty();
+        #[cfg(test)]
         let use_deepstack = !input.deepstack.is_empty() && !opts.disable_deepstack;
         if use_deepstack && let Entry::Vacant(slot) = self.add_exec_cache.entry(rows) {
             let t_comp = Instant::now();
@@ -669,20 +756,10 @@ pub fn run_conditioner_with_device(
     model: &Path,
     token_ids: &[u32],
 ) -> Result<(Vec<bf16>, ConditionerReport)> {
-    run_conditioner_with_device_opts(dev, model, token_ids, &ConditionerOptions::default())
-}
-
-/// Runs one-shot direct `Mmap -> HBM` Qwen3-VL conditioning with optional control overrides.
-pub fn run_conditioner_with_device_opts(
-    dev: &TpuDevice,
-    model: &Path,
-    token_ids: &[u32],
-    opts: &ConditionerOptions,
-) -> Result<(Vec<bf16>, ConditionerReport)> {
     ensure!(!token_ids.is_empty(), "conditioner token_ids is empty");
     let rows = token_ids.len();
     let pos_plan = PositionPlan::text(rows, rows)?;
-    run_conditioner_multimodal_with_device_opts(
+    run_conditioner_multimodal_with_device(
         dev,
         model,
         &MultimodalConditionerInput {
@@ -691,16 +768,45 @@ pub fn run_conditioner_with_device_opts(
             merged_vision: &[],
             deepstack: &[],
         },
-        opts,
     )
 }
 
 /// Runs one-shot direct `Mmap -> HBM` Qwen3-VL multimodal conditioning with spliced vision and deepstack features.
-pub fn run_conditioner_multimodal_with_device_opts(
+pub fn run_conditioner_multimodal_with_device(
+    dev: &TpuDevice,
+    model: &Path,
+    input: &MultimodalConditionerInput<'_>,
+) -> Result<(Vec<bf16>, ConditionerReport)> {
+    #[cfg(not(test))]
+    {
+        run_conditioner_multimodal_inner(dev, model, input)
+    }
+    #[cfg(test)]
+    {
+        run_conditioner_multimodal_with_device_controls(
+            dev,
+            model,
+            input,
+            &ConditionerOptions::default(),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn run_conditioner_multimodal_with_device_controls(
     dev: &TpuDevice,
     model: &Path,
     input: &MultimodalConditionerInput<'_>,
     opts: &ConditionerOptions,
+) -> Result<(Vec<bf16>, ConditionerReport)> {
+    run_conditioner_multimodal_inner(dev, model, input, opts)
+}
+
+fn run_conditioner_multimodal_inner(
+    dev: &TpuDevice,
+    model: &Path,
+    input: &MultimodalConditionerInput<'_>,
+    #[cfg(test)] opts: &ConditionerOptions,
 ) -> Result<(Vec<bf16>, ConditionerReport)> {
     ensure!(
         !input.token_ids.is_empty(),
@@ -756,9 +862,13 @@ pub fn run_conditioner_multimodal_with_device_opts(
         intermediate,
         head_chunk: qwen_head_chunk(rows, q_heads),
         rms_norm_eps: spec.rms_eps,
+        #[cfg(test)]
         causal: !opts.disable_causal_mask,
     })?;
     let exec = dev.compile_mlir(&layer_mlir)?;
+    #[cfg(not(test))]
+    let use_deepstack = !input.deepstack.is_empty();
+    #[cfg(test)]
     let use_deepstack = !input.deepstack.is_empty() && !opts.disable_deepstack;
     let add_exec = if use_deepstack {
         Some(dev.compile_mlir(&emit_bf16_add_2d(rows, hidden)?)?)
@@ -875,6 +985,7 @@ pub struct TpuImageDit {
     patch_dim: usize,
     head_chunk: usize,
     q_tile: usize,
+    #[cfg(test)]
     adaln_pairs: usize,
     ckpt: MappedCheckpoint,
     norm_out_adaln_hbm: TpuBuffer,
@@ -887,7 +998,9 @@ pub struct TpuImageDit {
     norm_out_w: TpuBuffer,
     pdd_w: Vec<TpuBuffer>,
     pdd_b: Vec<TpuBuffer>,
+    #[cfg(test)]
     step_row_pairs_host: Vec<Vec<i32>>,
+    #[cfg(test)]
     step_row_timesteps_host: Vec<Vec<i32>>,
     step_row_pairs_hbm: Vec<TpuBuffer>,
     step_row_timesteps_hbm: Vec<TpuBuffer>,
@@ -906,11 +1019,32 @@ pub struct TpuImageDit {
 
 impl TpuImageDit {
     /// Loads transformer weights, compiles DiT executables, and builds the placement stack once.
-    pub fn load(
+    pub fn load(dev: &TpuDevice, model: &Path, layout: &ImageLayout) -> Result<Self> {
+        #[cfg(not(test))]
+        {
+            Self::load_inner(dev, model, layout)
+        }
+        #[cfg(test)]
+        {
+            Self::load_with_host_cap(dev, model, layout, None)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_with_host_cap(
         dev: &TpuDevice,
         model: &Path,
         layout: &ImageLayout,
         host_available_cap_bytes: Option<u64>,
+    ) -> Result<Self> {
+        Self::load_inner(dev, model, layout, host_available_cap_bytes)
+    }
+
+    fn load_inner(
+        dev: &TpuDevice,
+        model: &Path,
+        layout: &ImageLayout,
+        #[cfg(test)] host_available_cap_bytes: Option<u64>,
     ) -> Result<Self> {
         let t_open = Instant::now();
         let spec = ImageSpec::read(model)?;
@@ -970,13 +1104,8 @@ impl TpuImageDit {
         let head_chunk = if total_rows <= 1024 { 4 } else { 2 };
         let q_tile = default_dit_q_tile(total_rows);
         let adaln_pairs = adaln_plan.pairs.len();
-        let block_exec = compile_h3_dit_block_tiled(
-            dev,
-            &spec,
-            (total_rows, adaln_pairs, head_chunk),
-            q_tile,
-            false,
-        )?;
+        let block_exec =
+            compile_h3_dit_block_tiled(dev, &spec, (total_rows, adaln_pairs, head_chunk), q_tile)?;
         let proj_in_exec = dev.compile_mlir(&emit_h3_dit_proj_in_pack(
             text_rows,
             img_rows,
@@ -1030,7 +1159,9 @@ impl TpuImageDit {
             )?);
         }
 
+        #[cfg(test)]
         let mut step_row_pairs_host = Vec::with_capacity(spec.pdd_heads);
+        #[cfg(test)]
         let mut step_row_timesteps_host = Vec::with_capacity(spec.pdd_heads);
         let mut step_row_pairs_hbm = Vec::with_capacity(spec.pdd_heads);
         let mut step_row_timesteps_hbm = Vec::with_capacity(spec.pdd_heads);
@@ -1045,8 +1176,11 @@ impl TpuImageDit {
                 .collect::<Result<Vec<_>>>()?;
             step_row_pairs_hbm.push(dev.upload_i32(&pairs_i32, &[total_rows as i64], sem)?);
             step_row_timesteps_hbm.push(dev.upload_i32(&ts_i32, &[total_rows as i64], sem)?);
-            step_row_pairs_host.push(pairs_i32);
-            step_row_timesteps_host.push(ts_i32);
+            #[cfg(test)]
+            {
+                step_row_pairs_host.push(pairs_i32);
+                step_row_timesteps_host.push(ts_i32);
+            }
         }
         let rotary_dim = 6 * spec.rope_freq_dim;
         let rotary_data = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
@@ -1054,7 +1188,11 @@ impl TpuImageDit {
             dev.upload_bf16(&rotary_data, &[total_rows as i64, rotary_dim as i64], sem)?;
 
         // Derive live placement plan from sensed HBM, compiled block memory, and host RAM.
+        #[cfg(not(test))]
+        let live_topology = TpuTopology::detect(dev, None)?;
+        #[cfg(test)]
         let mut live_topology = TpuTopology::detect(dev, None)?;
+        #[cfg(test)]
         if let Some(cap) = host_available_cap_bytes {
             live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
         }
@@ -1108,6 +1246,7 @@ impl TpuImageDit {
             patch_dim,
             head_chunk,
             q_tile,
+            #[cfg(test)]
             adaln_pairs,
             ckpt,
             norm_out_adaln_hbm,
@@ -1120,7 +1259,9 @@ impl TpuImageDit {
             norm_out_w,
             pdd_w,
             pdd_b,
+            #[cfg(test)]
             step_row_pairs_host,
+            #[cfg(test)]
             step_row_timesteps_host,
             step_row_pairs_hbm,
             step_row_timesteps_hbm,
@@ -1138,13 +1279,40 @@ impl TpuImageDit {
         })
     }
 
-    /// Runs the 6-step (or 1-step) denoising loop on resident weights. Placement is fixed at `load`.
+    /// Runs the 6-step denoising loop on resident weights. Placement is fixed at `load`.
     pub fn sample(
         &self,
         dev: &TpuDevice,
         rows: &[f32],
         text: &[bf16],
+    ) -> Result<(Vec<f32>, DitSampleReport)> {
+        #[cfg(not(test))]
+        {
+            self.sample_inner(dev, rows, text)
+        }
+        #[cfg(test)]
+        {
+            self.sample_with_controls(dev, rows, text, &DitSampleOptions::default())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_with_controls(
+        &self,
+        dev: &TpuDevice,
+        rows: &[f32],
+        text: &[bf16],
         opts: &DitSampleOptions,
+    ) -> Result<(Vec<f32>, DitSampleReport)> {
+        self.sample_inner(dev, rows, text, opts)
+    }
+
+    fn sample_inner(
+        &self,
+        dev: &TpuDevice,
+        rows: &[f32],
+        text: &[bf16],
+        #[cfg(test)] opts: &DitSampleOptions,
     ) -> Result<(Vec<f32>, DitSampleReport)> {
         let t0 = Instant::now();
         let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
@@ -1155,23 +1323,30 @@ impl TpuImageDit {
                 && text.iter().all(|v| v.is_finite()),
             "image sample input extents or finiteness invalid"
         );
-        if let Some(head) = opts.force_pdd_head {
-            ensure!(
-                head < self.spec.pdd_heads,
-                "force_pdd_head {head} out of range"
-            );
-        }
-        if let Some(ts_step) = opts.wrong_step0_timestep_index {
-            ensure!(
-                ts_step < self.spec.pdd_heads,
-                "wrong_step0_timestep_index {ts_step} out of range"
-            );
+        #[cfg(test)]
+        {
+            if let Some(head) = opts.force_pdd_head {
+                ensure!(
+                    head < self.spec.pdd_heads,
+                    "force_pdd_head {head} out of range"
+                );
+            }
+            if let Some(ts_step) = opts.wrong_step0_timestep_index {
+                ensure!(
+                    ts_step < self.spec.pdd_heads,
+                    "wrong_step0_timestep_index {ts_step} out of range"
+                );
+            }
         }
 
         let sem = HostSemantics::ImmutableOnlyDuringCall;
+        #[cfg(not(test))]
+        let active_q_tile = self.q_tile;
+        #[cfg(test)]
         let active_q_tile = opts.force_q_tile.unwrap_or(self.q_tile);
+        #[cfg(test)]
         let override_block_exec = if opts.force_q_tile.is_some() || opts.mask_last_key_tile {
-            Some(compile_h3_dit_block_tiled(
+            Some(compile_h3_dit_block_tiled_with_control(
                 dev,
                 &self.spec,
                 (self.total_rows, self.adaln_pairs, self.head_chunk),
@@ -1181,6 +1356,9 @@ impl TpuImageDit {
         } else {
             None
         };
+        #[cfg(not(test))]
+        let active_block_exec = &self.block_exec;
+        #[cfg(test)]
         let active_block_exec = override_block_exec.as_ref().unwrap_or(&self.block_exec);
 
         let t_refiner = Instant::now();
@@ -1188,9 +1366,11 @@ impl TpuImageDit {
             dev,
             &self.ckpt,
             text,
+            #[cfg(test)]
             opts.skip_refiner_blocks,
             self.live_plan.prefetch_depth >= 2,
         )?;
+        #[cfg(test)]
         let transposed_rotary = if opts.transpose_rope_hw {
             let positions: Vec<[f64; 3]> = self
                 .layout
@@ -1209,9 +1389,13 @@ impl TpuImageDit {
         } else {
             None
         };
+        #[cfg(not(test))]
+        let rotary_hbm = &self.rotary_hbm;
+        #[cfg(test)]
         let rotary_hbm = transposed_rotary.as_ref().unwrap_or(&self.rotary_hbm);
         let refiner_ms = t_refiner.elapsed().as_secs_f64() * 1e3;
 
+        #[cfg(test)]
         let unpinned_indices = if opts.unpin_reference_timestep && self.layout.reference_rows > 0 {
             let ref_start = self.text_rows;
             let ref_end = self.text_rows + self.layout.reference_rows;
@@ -1231,18 +1415,29 @@ impl TpuImageDit {
         } else {
             None
         };
-        let step_row_pairs = unpinned_indices
-            .as_ref()
-            .map_or(self.step_row_pairs_hbm.as_slice(), |(p, _)| p.as_slice());
-        let step_row_timesteps = unpinned_indices
-            .as_ref()
-            .map_or(self.step_row_timesteps_hbm.as_slice(), |(_, t)| {
-                t.as_slice()
-            });
+        #[cfg(not(test))]
+        let (step_row_pairs, step_row_timesteps) = (
+            self.step_row_pairs_hbm.as_slice(),
+            self.step_row_timesteps_hbm.as_slice(),
+        );
+        #[cfg(test)]
+        let (step_row_pairs, step_row_timesteps) = (
+            unpinned_indices
+                .as_ref()
+                .map_or(self.step_row_pairs_hbm.as_slice(), |(p, _)| p.as_slice()),
+            unpinned_indices
+                .as_ref()
+                .map_or(self.step_row_timesteps_hbm.as_slice(), |(_, t)| {
+                    t.as_slice()
+                }),
+        );
 
         let ref_elems = self.layout.reference_rows * self.patch_dim;
         let mut cur_latents = rows.to_vec();
         let mut step0_velocity = Vec::new();
+        #[cfg(not(test))]
+        let steps_to_run = self.spec.pdd_heads;
+        #[cfg(test)]
         let steps_to_run = if opts.stop_after_step0 {
             1
         } else {
@@ -1279,6 +1474,9 @@ impl TpuImageDit {
                 .context("proj_in_pack returned zero outputs")?;
             head_ms += t_proj.elapsed().as_secs_f64() * 1e3;
 
+            #[cfg(not(test))]
+            let ts_slot = step;
+            #[cfg(test)]
             let ts_slot = if step == 0 {
                 opts.wrong_step0_timestep_index.unwrap_or(0)
             } else {
@@ -1309,6 +1507,9 @@ impl TpuImageDit {
             )?;
             drop(x);
             let norm_img = norm_outs.pop().context("norm_out returned zero outputs")?;
+            #[cfg(not(test))]
+            let head = step;
+            #[cfg(test)]
             let head = opts.force_pdd_head.unwrap_or(step);
             let mut vel_outs = self.pdd_proj_out_exec.execute(
                 &[&norm_img, &self.pdd_w[head], &self.pdd_b[head]],
@@ -1329,12 +1530,17 @@ impl TpuImageDit {
             }
 
             let dt = self.schedule.sigmas[step] - self.schedule.sigmas[step + 1];
-            let signed_dt = if opts.negate_euler_velocity { -dt } else { dt };
-            let update_start = if opts.mutate_reference_rows {
-                0
-            } else {
-                ref_elems
-            };
+            #[cfg(not(test))]
+            let (signed_dt, update_start) = (dt, ref_elems);
+            #[cfg(test)]
+            let (signed_dt, update_start) = (
+                if opts.negate_euler_velocity { -dt } else { dt },
+                if opts.mutate_reference_rows {
+                    0
+                } else {
+                    ref_elems
+                },
+            );
             for (x_i, &v_i) in cur_latents[update_start..]
                 .iter_mut()
                 .zip(&vel[update_start..])
@@ -1344,6 +1550,12 @@ impl TpuImageDit {
             }
             head_ms += t_out.elapsed().as_secs_f64() * 1e3;
         }
+        #[cfg(not(test))]
+        ensure!(
+            cur_latents[..ref_elems] == rows[..ref_elems],
+            "TPU image sample moved a reference row"
+        );
+        #[cfg(test)]
         if !opts.mutate_reference_rows {
             ensure!(
                 cur_latents[..ref_elems] == rows[..ref_elems],
@@ -1351,12 +1563,9 @@ impl TpuImageDit {
             );
         }
 
-        drop((
-            override_block_exec,
-            transposed_rotary,
-            unpinned_indices,
-            refined_text_hbm,
-        ));
+        #[cfg(test)]
+        drop((override_block_exec, transposed_rotary, unpinned_indices));
+        drop(refined_text_hbm);
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
         Ok((
             cur_latents,
@@ -1400,19 +1609,31 @@ pub fn image_sample(
     text: &[bf16],
 ) -> Result<Vec<f32>> {
     let dev = TpuDevice::open_default(device)?;
-    let (sampled, _) = image_sample_with_device(
-        &dev,
-        model,
-        layout,
-        rows,
-        text,
-        &DitSampleOptions::default(),
-    )?;
+    let (sampled, _) = image_sample_with_device(&dev, model, layout, rows, text)?;
     Ok(sampled)
 }
 
-/// Six published image evaluations on an open [`TpuDevice`] with telemetry and gate control hooks.
+/// Six published image evaluations on an open [`TpuDevice`] with telemetry.
 pub fn image_sample_with_device(
+    dev: &TpuDevice,
+    model: &Path,
+    layout: &ImageLayout,
+    rows: &[f32],
+    text: &[bf16],
+) -> Result<(Vec<f32>, DitSampleReport)> {
+    let t0 = Instant::now();
+    let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
+    let dit = TpuImageDit::load(dev, model, layout)?;
+    let (cur_latents, mut report) = dit.sample(dev, rows, text)?;
+    drop(dit);
+    report.hbm_before_bytes = hbm_before_bytes;
+    report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
+    report.elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    Ok((cur_latents, report))
+}
+
+#[cfg(test)]
+pub(crate) fn image_sample_with_device_controls(
     dev: &TpuDevice,
     model: &Path,
     layout: &ImageLayout,
@@ -1422,8 +1643,8 @@ pub fn image_sample_with_device(
 ) -> Result<(Vec<f32>, DitSampleReport)> {
     let t0 = Instant::now();
     let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
-    let dit = TpuImageDit::load(dev, model, layout, opts.host_available_cap_bytes)?;
-    let (cur_latents, mut report) = dit.sample(dev, rows, text, opts)?;
+    let dit = TpuImageDit::load_with_host_cap(dev, model, layout, opts.host_available_cap_bytes)?;
+    let (cur_latents, mut report) = dit.sample_with_controls(dev, rows, text, opts)?;
     drop(dit);
     report.hbm_before_bytes = hbm_before_bytes;
     report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
@@ -1433,7 +1654,8 @@ pub fn image_sample_with_device(
 
 /// Evaluates F32 `pdd_proj_out.{head_index}` (`precision = [HIGHEST, HIGHEST]`) on TPU
 /// from a BF16 `norm_out` image-row tensor `[img_rows, hidden]` via the production executable.
-pub fn run_pdd_proj_out_with_device(
+#[cfg(test)]
+pub(crate) fn run_pdd_proj_out_with_device(
     dev: &TpuDevice,
     model: &Path,
     norm_out_bf16: &[bf16],
@@ -1602,7 +1824,32 @@ impl TpuImageVae {
         &self,
         dev: &TpuDevice,
         normalized: &[f32],
+    ) -> Result<(Vec<f32>, VaeDecodeReport)> {
+        #[cfg(not(test))]
+        {
+            self.decode_inner(dev, normalized)
+        }
+        #[cfg(test)]
+        {
+            self.decode_with_controls(dev, normalized, &VaeDecodeOptions::default())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_with_controls(
+        &self,
+        dev: &TpuDevice,
+        normalized: &[f32],
         opts: &VaeDecodeOptions,
+    ) -> Result<(Vec<f32>, VaeDecodeReport)> {
+        self.decode_inner(dev, normalized, opts)
+    }
+
+    fn decode_inner(
+        &self,
+        dev: &TpuDevice,
+        normalized: &[f32],
+        #[cfg(test)] opts: &VaeDecodeOptions,
     ) -> Result<(Vec<f32>, VaeDecodeReport)> {
         let t0 = Instant::now();
         let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
@@ -1624,7 +1871,10 @@ impl TpuImageVae {
         );
 
         let t_rot = Instant::now();
-        let rotary = vae_2d_rotary_table(
+        #[cfg(not(test))]
+        let rotary = vae_2d_rotary_table(&self.vae_spec, self.tile_lh, self.tile_lw)?;
+        #[cfg(test)]
+        let rotary = vae_2d_rotary_table_with_transpose(
             &self.vae_spec,
             self.tile_lh,
             self.tile_lw,
@@ -1800,28 +2050,21 @@ pub fn image_decode(
     normalized: &[f32],
 ) -> Result<Vec<f32>> {
     let dev = TpuDevice::open_default(ordinal)?;
-    let (canvas, _) = image_decode_with_device(
-        &dev,
-        model,
-        extent,
-        normalized,
-        &VaeDecodeOptions::default(),
-    )?;
+    let (canvas, _) = image_decode_with_device(&dev, model, extent, normalized)?;
     Ok(canvas)
 }
 
-/// Decodes normalized F32 NCHW image latents on an open [`TpuDevice`] with telemetry and control hooks.
+/// Decodes normalized F32 NCHW image latents on an open [`TpuDevice`] with telemetry.
 pub fn image_decode_with_device(
     dev: &TpuDevice,
     model: &Path,
     extent: [usize; 2],
     normalized: &[f32],
-    opts: &VaeDecodeOptions,
 ) -> Result<(Vec<f32>, VaeDecodeReport)> {
     let t0 = Instant::now();
     let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
     let vae = TpuImageVae::load(dev, model, extent)?;
-    let (hwc, mut report) = vae.decode(dev, normalized, opts)?;
+    let (hwc, mut report) = vae.decode(dev, normalized)?;
     drop(vae);
     report.hbm_before_bytes = hbm_before_bytes;
     report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
@@ -1838,14 +2081,7 @@ pub fn image_encode(
     epsilon: &[f32],
 ) -> Result<(Vec<f32>, [usize; 2])> {
     let dev = TpuDevice::open_default(device)?;
-    let (latents, shape, _) = image_encode_with_device(
-        &dev,
-        model,
-        extent,
-        rgb,
-        epsilon,
-        &VaeEncodeOptions::default(),
-    )?;
+    let (latents, shape, _) = image_encode_with_device(&dev, model, extent, rgb, epsilon)?;
     Ok((latents, shape))
 }
 
@@ -2063,13 +2299,7 @@ pub fn image_latents_with_device(
         for (idx, pref) in prepared_refs.iter().enumerate() {
             let eps = &noise[post_cursor..post_cursor + pref.posterior];
             post_cursor += pref.posterior;
-            let (latent, shape, enc_rep) = encoder.encode(
-                dev,
-                pref.extent,
-                &pref.rgb_f32,
-                eps,
-                &VaeEncodeOptions::default(),
-            )?;
+            let (latent, shape, enc_rep) = encoder.encode(dev, pref.extent, &pref.rgb_f32, eps)?;
             ensure!(
                 shape == [pref.ref_lh, pref.ref_lw] && latent.len() == pref.cropped,
                 "reference latent extent mismatch"
@@ -2126,13 +2356,8 @@ pub fn image_latents_with_device(
     let (merged_vision, deepstack) = if pres.grids.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        let (vis_out, vis_rep) = run_vision_tower_with_device(
-            dev,
-            model,
-            &pres.grids,
-            &pres.pixels,
-            &VisionOptions::default(),
-        )?;
+        let (vis_out, vis_rep) =
+            run_vision_tower_with_device(dev, model, &pres.grids, &pres.pixels)?;
         if diagnostics_enabled() {
             eprintln!(
                 "tpu image stage=vision images={} patches={} tokens={} load_ms={:.1} compile_ms={:.1} exec_ms={:.1} total_ms={:.1}",
@@ -2148,7 +2373,7 @@ pub fn image_latents_with_device(
         (vis_out.merged, vis_out.deepstack)
     };
 
-    let (prompt_embeds, cond_rep) = run_conditioner_multimodal_with_device_opts(
+    let (prompt_embeds, cond_rep) = run_conditioner_multimodal_with_device(
         dev,
         model,
         &MultimodalConditionerInput {
@@ -2157,7 +2382,6 @@ pub fn image_latents_with_device(
             merged_vision: &merged_vision,
             deepstack: &deepstack,
         },
-        &ConditionerOptions::default(),
     )?;
     if diagnostics_enabled() {
         eprintln!(
@@ -2181,14 +2405,8 @@ pub fn image_latents_with_device(
     );
     let mut init_rows = reference_rows.clone();
     init_rows.extend_from_slice(&noise[generated_at..mix_at]);
-    let (sampled_rows, dit_rep) = image_sample_with_device(
-        dev,
-        model,
-        &layout,
-        &init_rows,
-        &prompt_embeds,
-        &DitSampleOptions::default(),
-    )?;
+    let (sampled_rows, dit_rep) =
+        image_sample_with_device(dev, model, &layout, &init_rows, &prompt_embeds)?;
     ensure!(
         sampled_rows.len() == init_rows.len() && sampled_rows[..prefix] == reference_rows[..],
         "TPU image sample moved a reference row"
@@ -2220,13 +2438,7 @@ pub fn image_latents_with_device(
         (spec.in_channels, 1, latent_h, latent_w),
         spec.patch,
     );
-    let (canvas, vae_rep) = image_decode_with_device(
-        dev,
-        model,
-        [latent_h, latent_w],
-        &values,
-        &VaeDecodeOptions::default(),
-    )?;
+    let (canvas, vae_rep) = image_decode_with_device(dev, model, [latent_h, latent_w], &values)?;
     if diagnostics_enabled() {
         eprintln!(
             "tpu image stage=vae tiles={} load_weights_ms={:.1} load_compile_ms={:.1} exec_ms={:.1} cpu_stitch_ms={:.1} total_ms={:.1}",
@@ -2555,7 +2767,7 @@ impl TpuTextRefiner {
         dev: &TpuDevice,
         ckpt: &MappedCheckpoint,
         text: &[bf16],
-        skip_refiner_blocks: bool,
+        #[cfg(test)] skip_refiner_blocks: bool,
         double_buffer: bool,
     ) -> Result<TpuBuffer> {
         let sem = HostSemantics::ImmutableOnlyDuringCall;
@@ -2598,7 +2810,11 @@ impl TpuTextRefiner {
             .pop()
             .context("context_embedder returned zero outputs")?;
 
-        if !skip_refiner_blocks && self.spec.refiner_layers > 0 {
+        #[cfg(not(test))]
+        let run_refiner_blocks = self.spec.refiner_layers > 0;
+        #[cfg(test)]
+        let run_refiner_blocks = !skip_refiner_blocks && self.spec.refiner_layers > 0;
+        if run_refiner_blocks {
             if double_buffer {
                 let mut cur =
                     self.stage_block_to_hbm_async(dev, ckpt, 0, &mut runtime_unaligned)?;
@@ -2849,7 +3065,32 @@ pub(crate) fn vae_2d_rotary_table(
     spec: &ImageVaeSpec,
     tile_lh: usize,
     tile_lw: usize,
+) -> Result<Vec<bf16>> {
+    #[cfg(not(test))]
+    {
+        vae_2d_rotary_table_inner(spec, tile_lh, tile_lw)
+    }
+    #[cfg(test)]
+    {
+        vae_2d_rotary_table_with_transpose(spec, tile_lh, tile_lw, false)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn vae_2d_rotary_table_with_transpose(
+    spec: &ImageVaeSpec,
+    tile_lh: usize,
+    tile_lw: usize,
     transpose_hw: bool,
+) -> Result<Vec<bf16>> {
+    vae_2d_rotary_table_inner(spec, tile_lh, tile_lw, transpose_hw)
+}
+
+fn vae_2d_rotary_table_inner(
+    spec: &ImageVaeSpec,
+    tile_lh: usize,
+    tile_lw: usize,
+    #[cfg(test)] transpose_hw: bool,
 ) -> Result<Vec<bf16>> {
     ensure!(
         spec.rope_dims.is_multiple_of(4) && tile_lh > 0 && tile_lw > 0,
@@ -2874,6 +3115,9 @@ pub(crate) fn vae_2d_rotary_table(
     let mut angles = vec![0.0f32; half];
     for &hy in &h_grid {
         for &wx in &w_grid {
+            #[cfg(not(test))]
+            let (a0, a1) = (hy, wx);
+            #[cfg(test)]
             let (a0, a1) = if transpose_hw { (wx, hy) } else { (hy, wx) };
             for k in 0..per_axis {
                 angles[k] = tau * a0 * inv_freq[k];
@@ -3021,8 +3265,8 @@ mod tests {
     #[test]
     fn vae_rotary_table_matches_2d_grid_and_transpose_perturbs_off_diagonal() -> Result<()> {
         let spec = test_vae_spec();
-        let normal = vae_2d_rotary_table(&spec, 16, 16, false)?;
-        let swapped = vae_2d_rotary_table(&spec, 16, 16, true)?;
+        let normal = vae_2d_rotary_table(&spec, 16, 16)?;
+        let swapped = vae_2d_rotary_table_with_transpose(&spec, 16, 16, true)?;
         let tokens = 16 * 16 + 5;
         assert_eq!(normal.len(), tokens * 32);
         assert_eq!(swapped.len(), tokens * 32);

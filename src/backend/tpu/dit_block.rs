@@ -287,12 +287,42 @@ pub fn compile_h3_dit_block(
         spec,
         (rows, adaln_pairs, head_chunk),
         default_dit_q_tile(rows),
-        false,
     )
 }
 
-/// Compiles one MiniMax-H3-Image DiT main block with explicit `q_tile` (`0` = untiled) and `mask_last_key_tile`.
+/// Compiles one MiniMax-H3-Image DiT main block with explicit `q_tile` (`0` = untiled).
 pub fn compile_h3_dit_block_tiled(
+    dev: &TpuDevice,
+    spec: &ImageSpec,
+    (rows, adaln_pairs, head_chunk): (usize, usize, usize),
+    q_tile: usize,
+) -> Result<TpuExecutable> {
+    let hlo_spec = DitBlockHloSpec {
+        rows,
+        hidden: spec.hidden,
+        heads: spec.heads,
+        head_dim: spec.head_dim,
+        ffn: spec.ffn,
+        rotary_dim: 6 * spec.rope_freq_dim,
+        head_chunk,
+        q_tile,
+        k_tile: 0,
+        ffn_chunk: 0,
+        #[cfg(test)]
+        repeat_ffn_input: false,
+        lora_rank: 0,
+        #[cfg(test)]
+        mask_last_key_tile: false,
+        adaln_pairs,
+        norm_eps: spec.norm_eps,
+        qk_norm_eps: spec.qk_norm_eps,
+    };
+    let mlir = emit_h3_dit_block(&hlo_spec)?;
+    dev.compile_mlir(&mlir)
+}
+
+#[cfg(test)]
+pub(crate) fn compile_h3_dit_block_tiled_with_control(
     dev: &TpuDevice,
     spec: &ImageSpec,
     (rows, adaln_pairs, head_chunk): (usize, usize, usize),
@@ -481,6 +511,7 @@ pub fn compute_all_adaln_tables_h3(
 
 /// Projects `adaln_input(timesteps)` through one block's `adaln_proj.linear` on TPU for an [`H3Spec`],
 /// returning compact `[plan.pairs.len(), 6, spec.hidden]` BF16 rows in `plan.pairs` order.
+#[cfg(test)]
 pub(crate) fn compute_block_adaln_table_h3(
     dev: &TpuDevice,
     spec: &H3Spec,

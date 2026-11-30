@@ -16,8 +16,10 @@ pub struct DitBlockHloSpec {
     pub q_tile: usize,
     pub k_tile: usize,
     pub ffn_chunk: usize,
+    #[cfg(test)]
     pub repeat_ffn_input: bool,
     pub lora_rank: usize,
+    #[cfg(test)]
     pub mask_last_key_tile: bool,
     pub adaln_pairs: usize,
     pub norm_eps: f32,
@@ -48,6 +50,7 @@ pub struct FlashAttentionHloSpec {
     pub q_tile: usize,
     pub k_tile: usize,
     pub scale: f32,
+    #[cfg(test)]
     pub mask_last_key_tile: bool,
 }
 
@@ -103,6 +106,7 @@ pub struct Qwen3VlLayerHloSpec {
     pub intermediate: usize,
     pub head_chunk: usize,
     pub rms_norm_eps: f32,
+    #[cfg(test)]
     pub causal: bool,
 }
 
@@ -198,6 +202,7 @@ pub struct VaeEncResnetHloSpec {
     pub w: usize,
     pub groups: usize,
     pub eps: f32,
+    #[cfg(test)]
     pub zero_pad: bool,
 }
 
@@ -438,14 +443,17 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
         "ffn_chunk {} must be 0 or < rows {r}",
         spec.ffn_chunk
     );
-    ensure!(
-        !spec.repeat_ffn_input || (spec.ffn_chunk > 0 && spec.ffn_chunk < r),
-        "repeat_ffn_input requires 0 < ffn_chunk < rows"
-    );
-    ensure!(
-        !spec.mask_last_key_tile || (spec.q_tile > 0 && spec.q_tile < r),
-        "mask_last_key_tile requires 0 < q_tile < rows"
-    );
+    #[cfg(test)]
+    {
+        ensure!(
+            !spec.repeat_ffn_input || (spec.ffn_chunk > 0 && spec.ffn_chunk < r),
+            "repeat_ffn_input requires 0 < ffn_chunk < rows"
+        );
+        ensure!(
+            !spec.mask_last_key_tile || (spec.q_tile > 0 && spec.q_tile < r),
+            "mask_last_key_tile requires 0 < q_tile < rows"
+        );
+    }
     ensure!(
         spec.norm_eps.is_finite()
             && spec.norm_eps > 0.0
@@ -624,6 +632,7 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
                 q_tile: spec.q_tile,
                 k_tile: spec.k_tile,
                 scale,
+                #[cfg(test)]
                 mask_last_key_tile: spec.mask_last_key_tile,
             },
             &scale_hex,
@@ -632,7 +641,9 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
         push_bidirectional_chunked_attention(
             &mut out,
             (r, h, hd, hc),
-            (spec.q_tile, spec.mask_last_key_tile),
+            spec.q_tile,
+            #[cfg(test)]
+            spec.mask_last_key_tile,
             &scale_hex,
         )?;
     }
@@ -684,6 +695,7 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
             &mut out,
             (r, d, f, spec.ffn_chunk),
             lr,
+            #[cfg(test)]
             spec.repeat_ffn_input,
         )?;
     } else {
@@ -781,13 +793,16 @@ fn push_chunked_swiglu_ffn(
     out: &mut String,
     (r, d, f, chunk): (usize, usize, usize, usize),
     lr: usize,
-    repeat_ffn_input: bool,
+    #[cfg(test)] repeat_ffn_input: bool,
 ) -> Result<()> {
     let ffn2 = 2 * f;
     let n_chunks = r.div_ceil(chunk);
     let r_pad = n_chunks * chunk;
     let pad_rows = r_pad - r;
     let pad_ty = format!("tensor<{r_pad}x{d}xbf16>");
+    #[cfg(not(test))]
+    let in_off = "%foff";
+    #[cfg(test)]
     let in_off = if repeat_ffn_input { "%fc0" } else { "%foff" };
     if pad_rows > 0 {
         writeln!(
@@ -924,12 +939,17 @@ fn push_qk_tiled_attention(
     let k_tiles = r.div_ceil(kt);
     let r_kpad = k_tiles * kt;
     let k_pad = r_kpad - r;
-    let need_mask = k_pad > 0 || spec.mask_last_key_tile;
-    let valid_k_lim = if spec.mask_last_key_tile {
-        (k_tiles - 1) * kt
-    } else {
-        r
-    };
+    #[cfg(not(test))]
+    let (need_mask, valid_k_lim) = (k_pad > 0, r);
+    #[cfg(test)]
+    let (need_mask, valid_k_lim) = (
+        k_pad > 0 || spec.mask_last_key_tile,
+        if spec.mask_last_key_tile {
+            (k_tiles - 1) * kt
+        } else {
+            r
+        },
+    );
 
     let chunk_ty = format!("tensor<{chunks}x{hc}x{r}x{hd}xbf16>");
     let q_chunk_ty = format!("tensor<{chunks}x{hc}x{r_qpad}x{hd}xbf16>");
@@ -1133,7 +1153,8 @@ fn push_qk_tiled_attention(
 fn push_bidirectional_chunked_attention(
     out: &mut String,
     (r, h, hd, hc): (usize, usize, usize, usize),
-    (qt_size, mask_last_key_tile): (usize, bool),
+    qt_size: usize,
+    #[cfg(test)] mask_last_key_tile: bool,
     scale_hex: &str,
 ) -> Result<()> {
     let chunks = h / hc;
@@ -1225,24 +1246,25 @@ fn push_bidirectional_chunked_attention(
         )?;
     }
 
-    let mask_block = if mask_last_key_tile {
+    #[cfg(not(test))]
+    let (mask_block, score_var) = (String::new(), "%iscores_raw");
+    #[cfg(test)]
+    let (mask_block, score_var) = if mask_last_key_tile {
         let keep_keys = r - qt_size;
-        format!(
-            "        %ik_1d = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
+        (
+            format!(
+                "        %ik_1d = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
         %ik_lim_s = stablehlo.constant dense<{keep_keys}> : tensor<i32>
         %ik_lim = stablehlo.broadcast_in_dim %ik_lim_s, dims = [] : (tensor<i32>) -> tensor<{r}xi32>
         %ik_keep_1d = stablehlo.compare LT, %ik_1d, %ik_lim, SIGNED : (tensor<{r}xi32>, tensor<{r}xi32>) -> tensor<{r}xi1>
         %ik_keep = stablehlo.broadcast_in_dim %ik_keep_1d, dims = [2] : (tensor<{r}xi1>) -> tensor<{hc}x{qt_size}x{r}xi1>
         %ineg_inf_t = stablehlo.broadcast_in_dim %ineg_inf, dims = [] : (tensor<f32>) -> {score_ty}
         %iscores = \"stablehlo.select\"(%ik_keep, %iscores_raw, %ineg_inf_t) : (tensor<{hc}x{qt_size}x{r}xi1>, {score_ty}, {score_ty}) -> {score_ty}\n"
+            ),
+            "%iscores",
         )
     } else {
-        String::new()
-    };
-    let score_var = if mask_last_key_tile {
-        "%iscores"
-    } else {
-        "%iscores_raw"
+        (String::new(), "%iscores_raw")
     };
     let slice_line = if pad_rows > 0 {
         format!(
@@ -2634,6 +2656,21 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     %scores_raw = stablehlo.multiply %qk, %scale : tensor<{h}x{r}x{r}xf32>
     %neg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>"
         )?;
+        #[cfg(not(test))]
+        let score_var = {
+            writeln!(
+                out,
+                "    %idx = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
+    %q_pos = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %k_pos = stablehlo.broadcast_in_dim %idx, dims = [1] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
+    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [1, 2] : (tensor<{r}x{r}xi1>) -> tensor<{h}x{r}x{r}xi1>
+    %neg_inf_t = stablehlo.broadcast_in_dim %neg_inf, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
+    %scores = \"stablehlo.select\"(%causal_mask, %scores_raw, %neg_inf_t) : (tensor<{h}x{r}x{r}xi1>, tensor<{h}x{r}x{r}xf32>, tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>"
+            )?;
+            "%scores"
+        };
+        #[cfg(test)]
         let score_var = if spec.causal {
             writeln!(
                 out,
@@ -2673,22 +2710,32 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
         )?;
     } else {
-        let mask_line = if spec.causal {
+        #[cfg(not(test))]
+        let (mask_line, extra_zero_t) = (
             format!(
                 "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
         %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({mask_ty}, tensor<{hc}x{r}x{r}xf32>, tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>"
+            ),
+            String::new(),
+        );
+        #[cfg(test)]
+        let (mask_line, extra_zero_t) = if spec.causal {
+            (
+                format!(
+                    "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({mask_ty}, tensor<{hc}x{r}x{r}xf32>, tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>"
+                ),
+                String::new(),
             )
         } else {
-            format!(
-                "        %wscores = stablehlo.add %wscores_raw, %wzero_t : tensor<{hc}x{r}x{r}xf32>"
-            )
-        };
-        let extra_zero_t = if spec.causal {
-            String::new()
-        } else {
-            format!(
-                "        %wzero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+            (
+                format!(
+                    "        %wscores = stablehlo.add %wscores_raw, %wzero_t : tensor<{hc}x{r}x{r}xf32>"
+                ),
+                format!(
+                    "        %wzero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
         %wzero_t = stablehlo.broadcast_in_dim %wzero_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>\n"
+                ),
             )
         };
         writeln!(
@@ -3116,12 +3163,37 @@ pub fn emit_f32_conv2d(spec: &Conv2dHloSpec) -> Result<String> {
     Ok(out)
 }
 
-/// Emits `encoder.conv_in` (3x3 stride-1 F32 conv with 1-px spatial reflect pad, or zero pad for control).
+/// Emits `encoder.conv_in` (3x3 stride-1 F32 conv with 1-px spatial reflect pad).
 pub fn emit_h3_vae_enc_conv_in(
     batch: usize,
     (in_ch, out_ch): (usize, usize),
     (h, w): (usize, usize),
+) -> Result<String> {
+    #[cfg(not(test))]
+    {
+        emit_h3_vae_enc_conv_in_inner(batch, (in_ch, out_ch), (h, w))
+    }
+    #[cfg(test)]
+    {
+        emit_h3_vae_enc_conv_in_with_pad(batch, (in_ch, out_ch), (h, w), false)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn emit_h3_vae_enc_conv_in_with_pad(
+    batch: usize,
+    (in_ch, out_ch): (usize, usize),
+    (h, w): (usize, usize),
     zero_pad: bool,
+) -> Result<String> {
+    emit_h3_vae_enc_conv_in_inner(batch, (in_ch, out_ch), (h, w), zero_pad)
+}
+
+fn emit_h3_vae_enc_conv_in_inner(
+    batch: usize,
+    (in_ch, out_ch): (usize, usize),
+    (h, w): (usize, usize),
+    #[cfg(test)] zero_pad: bool,
 ) -> Result<String> {
     ensure!(
         batch > 0 && in_ch > 0 && out_ch > 0 && h >= 2 && w >= 2,
@@ -3137,6 +3209,7 @@ pub fn emit_h3_vae_enc_conv_in(
     %b: tensor<{out_ch}xf32>
   ) -> tensor<{batch}x{out_ch}x{h}x{w}xf32> {{"
     )?;
+    #[cfg(test)]
     if zero_pad {
         let conv = Conv2dHloSpec {
             batch,
@@ -3153,24 +3226,30 @@ pub fn emit_h3_vae_enc_conv_in(
             rhs_dilate: [1, 1],
         };
         push_f32_conv2d(&mut out, "out", "%x", ("%w", "%b"), &conv)?;
-    } else {
-        push_reflect_pad_2d(&mut out, "xp", "%x", (batch, in_ch, h, w), ([1, 1], [1, 1]))?;
-        let conv = Conv2dHloSpec {
-            batch,
-            in_ch,
-            out_ch,
-            in_h: h + 2,
-            in_w: w + 2,
-            kh: 3,
-            kw: 3,
-            stride: [1, 1],
-            pad_h: [0, 0],
-            pad_w: [0, 0],
-            lhs_dilate: [1, 1],
-            rhs_dilate: [1, 1],
-        };
-        push_f32_conv2d(&mut out, "out", "%xp", ("%w", "%b"), &conv)?;
+        writeln!(
+            out,
+            "    func.return %out : tensor<{batch}x{out_ch}x{h}x{w}xf32>
+  }}
+}}"
+        )?;
+        return Ok(out);
     }
+    push_reflect_pad_2d(&mut out, "xp", "%x", (batch, in_ch, h, w), ([1, 1], [1, 1]))?;
+    let conv = Conv2dHloSpec {
+        batch,
+        in_ch,
+        out_ch,
+        in_h: h + 2,
+        in_w: w + 2,
+        kh: 3,
+        kw: 3,
+        stride: [1, 1],
+        pad_h: [0, 0],
+        pad_w: [0, 0],
+        lhs_dilate: [1, 1],
+        rhs_dilate: [1, 1],
+    };
+    push_f32_conv2d(&mut out, "out", "%xp", ("%w", "%b"), &conv)?;
     writeln!(
         out,
         "    func.return %out : tensor<{batch}x{out_ch}x{h}x{w}xf32>
@@ -3227,6 +3306,7 @@ pub fn emit_h3_vae_enc_resnet(spec: &VaeEncResnetHloSpec) -> Result<String> {
         (b, ic, h, w),
         (spec.groups, spec.eps, true),
     )?;
+    #[cfg(test)]
     if spec.zero_pad {
         let c1 = Conv2dHloSpec {
             batch: b,
@@ -3261,6 +3341,25 @@ pub fn emit_h3_vae_enc_resnet(spec: &VaeEncResnetHloSpec) -> Result<String> {
         };
         push_f32_conv2d(&mut out, "c1", "%h1p", ("%c1_w", "%c1_b"), &c1)?;
     }
+    #[cfg(not(test))]
+    {
+        push_reflect_pad_2d(&mut out, "h1p", "%h1", (b, ic, h, w), ([1, 1], [1, 1]))?;
+        let c1 = Conv2dHloSpec {
+            batch: b,
+            in_ch: ic,
+            out_ch: oc,
+            in_h: h + 2,
+            in_w: w + 2,
+            kh: 3,
+            kw: 3,
+            stride: [1, 1],
+            pad_h: [0, 0],
+            pad_w: [0, 0],
+            lhs_dilate: [1, 1],
+            rhs_dilate: [1, 1],
+        };
+        push_f32_conv2d(&mut out, "c1", "%h1p", ("%c1_w", "%c1_b"), &c1)?;
+    }
     push_f32_group_norm(
         &mut out,
         "h2",
@@ -3269,6 +3368,7 @@ pub fn emit_h3_vae_enc_resnet(spec: &VaeEncResnetHloSpec) -> Result<String> {
         (b, oc, h, w),
         (spec.groups, spec.eps, true),
     )?;
+    #[cfg(test)]
     if spec.zero_pad {
         let c2 = Conv2dHloSpec {
             batch: b,
@@ -3286,6 +3386,25 @@ pub fn emit_h3_vae_enc_resnet(spec: &VaeEncResnetHloSpec) -> Result<String> {
         };
         push_f32_conv2d(&mut out, "c2", "%h2", ("%c2_w", "%c2_b"), &c2)?;
     } else {
+        push_reflect_pad_2d(&mut out, "h2p", "%h2", (b, oc, h, w), ([1, 1], [1, 1]))?;
+        let c2 = Conv2dHloSpec {
+            batch: b,
+            in_ch: oc,
+            out_ch: oc,
+            in_h: h + 2,
+            in_w: w + 2,
+            kh: 3,
+            kw: 3,
+            stride: [1, 1],
+            pad_h: [0, 0],
+            pad_w: [0, 0],
+            lhs_dilate: [1, 1],
+            rhs_dilate: [1, 1],
+        };
+        push_f32_conv2d(&mut out, "c2", "%h2p", ("%c2_w", "%c2_b"), &c2)?;
+    }
+    #[cfg(not(test))]
+    {
         push_reflect_pad_2d(&mut out, "h2p", "%h2", (b, oc, h, w), ([1, 1], [1, 1]))?;
         let c2 = Conv2dHloSpec {
             batch: b,
@@ -3343,7 +3462,32 @@ pub fn emit_h3_vae_enc_downsample(
     batch: usize,
     ch: usize,
     (h, w): (usize, usize),
+) -> Result<String> {
+    #[cfg(not(test))]
+    {
+        emit_h3_vae_enc_downsample_inner(batch, ch, (h, w))
+    }
+    #[cfg(test)]
+    {
+        emit_h3_vae_enc_downsample_with_pad(batch, ch, (h, w), false)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn emit_h3_vae_enc_downsample_with_pad(
+    batch: usize,
+    ch: usize,
+    (h, w): (usize, usize),
     zero_pad: bool,
+) -> Result<String> {
+    emit_h3_vae_enc_downsample_inner(batch, ch, (h, w), zero_pad)
+}
+
+fn emit_h3_vae_enc_downsample_inner(
+    batch: usize,
+    ch: usize,
+    (h, w): (usize, usize),
+    #[cfg(test)] zero_pad: bool,
 ) -> Result<String> {
     ensure!(
         batch > 0 && ch > 0 && h >= 2 && w >= 2 && h.is_multiple_of(2) && w.is_multiple_of(2),
@@ -3360,6 +3504,7 @@ pub fn emit_h3_vae_enc_downsample(
     %b: tensor<{ch}xf32>
   ) -> tensor<{batch}x{ch}x{oh}x{ow}xf32> {{"
     )?;
+    #[cfg(test)]
     if zero_pad {
         let conv = Conv2dHloSpec {
             batch,
@@ -3376,24 +3521,30 @@ pub fn emit_h3_vae_enc_downsample(
             rhs_dilate: [1, 1],
         };
         push_f32_conv2d(&mut out, "out", "%x", ("%w", "%b"), &conv)?;
-    } else {
-        push_reflect_pad_2d(&mut out, "xp", "%x", (batch, ch, h, w), ([0, 1], [0, 1]))?;
-        let conv = Conv2dHloSpec {
-            batch,
-            in_ch: ch,
-            out_ch: ch,
-            in_h: h + 1,
-            in_w: w + 1,
-            kh: 3,
-            kw: 3,
-            stride: [2, 2],
-            pad_h: [0, 0],
-            pad_w: [0, 0],
-            lhs_dilate: [1, 1],
-            rhs_dilate: [1, 1],
-        };
-        push_f32_conv2d(&mut out, "out", "%xp", ("%w", "%b"), &conv)?;
+        writeln!(
+            out,
+            "    func.return %out : tensor<{batch}x{ch}x{oh}x{ow}xf32>
+  }}
+}}"
+        )?;
+        return Ok(out);
     }
+    push_reflect_pad_2d(&mut out, "xp", "%x", (batch, ch, h, w), ([0, 1], [0, 1]))?;
+    let conv = Conv2dHloSpec {
+        batch,
+        in_ch: ch,
+        out_ch: ch,
+        in_h: h + 1,
+        in_w: w + 1,
+        kh: 3,
+        kw: 3,
+        stride: [2, 2],
+        pad_h: [0, 0],
+        pad_w: [0, 0],
+        lhs_dilate: [1, 1],
+        rhs_dilate: [1, 1],
+    };
+    push_f32_conv2d(&mut out, "out", "%xp", ("%w", "%b"), &conv)?;
     writeln!(
         out,
         "    func.return %out : tensor<{batch}x{ch}x{oh}x{ow}xf32>
@@ -3408,7 +3559,34 @@ pub fn emit_h3_vae_enc_out_head(
     batch: usize,
     (in_ch, out_ch): (usize, usize),
     (h, w): (usize, usize),
+    (groups, eps): (usize, f32),
+) -> Result<String> {
+    #[cfg(not(test))]
+    {
+        emit_h3_vae_enc_out_head_inner(batch, (in_ch, out_ch), (h, w), (groups, eps))
+    }
+    #[cfg(test)]
+    {
+        emit_h3_vae_enc_out_head_with_pad(batch, (in_ch, out_ch), (h, w), (groups, eps, false))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn emit_h3_vae_enc_out_head_with_pad(
+    batch: usize,
+    (in_ch, out_ch): (usize, usize),
+    (h, w): (usize, usize),
     (groups, eps, zero_pad): (usize, f32, bool),
+) -> Result<String> {
+    emit_h3_vae_enc_out_head_inner(batch, (in_ch, out_ch), (h, w), (groups, eps), zero_pad)
+}
+
+fn emit_h3_vae_enc_out_head_inner(
+    batch: usize,
+    (in_ch, out_ch): (usize, usize),
+    (h, w): (usize, usize),
+    (groups, eps): (usize, f32),
+    #[cfg(test)] zero_pad: bool,
 ) -> Result<String> {
     ensure!(
         batch > 0
@@ -3445,6 +3623,7 @@ pub fn emit_h3_vae_enc_out_head(
         (batch, in_ch, h, w),
         (groups, eps, true),
     )?;
+    #[cfg(test)]
     if zero_pad {
         let co = Conv2dHloSpec {
             batch,
@@ -3462,6 +3641,31 @@ pub fn emit_h3_vae_enc_out_head(
         };
         push_f32_conv2d(&mut out, "co", "%hn", ("%cout_w", "%cout_b"), &co)?;
     } else {
+        push_reflect_pad_2d(
+            &mut out,
+            "hnp",
+            "%hn",
+            (batch, in_ch, h, w),
+            ([1, 1], [1, 1]),
+        )?;
+        let co = Conv2dHloSpec {
+            batch,
+            in_ch,
+            out_ch,
+            in_h: h + 2,
+            in_w: w + 2,
+            kh: 3,
+            kw: 3,
+            stride: [1, 1],
+            pad_h: [0, 0],
+            pad_w: [0, 0],
+            lhs_dilate: [1, 1],
+            rhs_dilate: [1, 1],
+        };
+        push_f32_conv2d(&mut out, "co", "%hnp", ("%cout_w", "%cout_b"), &co)?;
+    }
+    #[cfg(not(test))]
+    {
         push_reflect_pad_2d(
             &mut out,
             "hnp",
@@ -3594,7 +3798,9 @@ pub fn emit_qwen3_vl_vision_block(spec: &Qwen3VlVisionBlockHloSpec) -> Result<St
     push_bidirectional_chunked_attention(
         &mut out,
         (r, h, hd, hc),
-        (spec.q_tile, false),
+        spec.q_tile,
+        #[cfg(test)]
+        false,
         &scale_hex,
     )?;
     writeln!(
@@ -4544,11 +4750,11 @@ mod tests {
         assert_f32_conv_highest(&conv, 1);
         assert!(conv.contains("-> tensor<4x128x256x256xf32>"));
 
-        let cin_ref = emit_h3_vae_enc_conv_in(4, (3, 128), (256, 256), false)?;
+        let cin_ref = emit_h3_vae_enc_conv_in(4, (3, 128), (256, 256))?;
         assert_f32_conv_highest(&cin_ref, 1);
         assert!(cin_ref.contains("tensor<4x3x258x258xf32>"));
         assert!(cin_ref.contains("pad = [[0, 0], [0, 0]]"));
-        let cin_z = emit_h3_vae_enc_conv_in(4, (3, 128), (256, 256), true)?;
+        let cin_z = emit_h3_vae_enc_conv_in_with_pad(4, (3, 128), (256, 256), true)?;
         assert_f32_conv_highest(&cin_z, 1);
         assert!(cin_z.contains("pad = [[1, 1], [1, 1]]"));
 
@@ -4578,14 +4784,14 @@ mod tests {
         })?;
         assert_f32_conv_highest(&res_id, 2);
 
-        let ds = emit_h3_vae_enc_downsample(4, 128, (256, 256), false)?;
+        let ds = emit_h3_vae_enc_downsample(4, 128, (256, 256))?;
         assert_f32_conv_highest(&ds, 1);
         assert!(ds.contains("tensor<4x128x257x257xf32>"));
         assert!(ds.contains("-> tensor<4x128x128x128xf32>"));
-        let ds_z = emit_h3_vae_enc_downsample(4, 128, (256, 256), true)?;
+        let ds_z = emit_h3_vae_enc_downsample_with_pad(4, 128, (256, 256), true)?;
         assert!(ds_z.contains("pad = [[0, 1], [0, 1]]"));
 
-        let oh = emit_h3_vae_enc_out_head(4, (1024, 48), (16, 16), (32, 1e-6, false))?;
+        let oh = emit_h3_vae_enc_out_head(4, (1024, 48), (16, 16), (32, 1e-6))?;
         assert_f32_conv_highest(&oh, 2);
         assert!(oh.contains("-> tensor<4x48x16x16xf32>"));
 
@@ -4944,6 +5150,7 @@ pub struct AudioVaeLevelHloSpec {
     pub up_stride: usize,
     pub resblock_kernels: [usize; 3],
     pub resblock_dilations: [usize; 3],
+    #[cfg(test)]
     pub alias_free: bool,
 }
 
@@ -5308,16 +5515,16 @@ pub fn push_clamp_f32(
     Ok(())
 }
 
-/// Appends BigVGAN F32 `Activation1d`: `UpSample1d(2, 12) -> SnakeBeta -> DownSample1d(2, 12)`,
-/// or raw `SnakeBeta` when `alias_free` is `false`.
+/// Appends BigVGAN F32 `Activation1d`: `UpSample1d(2, 12) -> SnakeBeta -> DownSample1d(2, 12)`.
 pub fn push_activation1d_f32(
     out: &mut String,
     prefix: &str,
     input: &str,
     (alpha, beta, up_filt, dn_filt): (&str, &str, &str, &str),
     (b, c, len): (usize, usize, usize),
-    alias_free: bool,
+    #[cfg(test)] alias_free: bool,
 ) -> Result<()> {
+    #[cfg(test)]
     if !alias_free {
         return push_snake_beta_f32(out, prefix, input, (alpha, beta), (b, c, len));
     }
@@ -5415,7 +5622,8 @@ pub fn push_activation1d_f32(
 }
 
 /// Emits a standalone F32 `Activation1d` module (`[B, C, L]`, `alpha [C]`, `beta [C]`, `up_f [12]`, `dn_f [12]`).
-pub fn emit_activation1d_f32(
+#[cfg(test)]
+pub(crate) fn emit_activation1d_f32(
     batch: usize,
     channels: usize,
     len: usize,
@@ -5622,6 +5830,7 @@ pub fn emit_h3_audio_vae_level(spec: &AudioVaeLevelHloSpec) -> Result<String> {
                     &format!("%r{r}_df{a1}"),
                 ),
                 (b, oc, out_len),
+                #[cfg(test)]
                 spec.alias_free,
             )?;
             let c1 = format!("r{r}_j{j}_c1");
@@ -5657,6 +5866,7 @@ pub fn emit_h3_audio_vae_level(spec: &AudioVaeLevelHloSpec) -> Result<String> {
                     &format!("%r{r}_df{a2}"),
                 ),
                 (b, oc, out_len),
+                #[cfg(test)]
                 spec.alias_free,
             )?;
             let c2 = format!("r{r}_j{j}_c2");
@@ -5704,11 +5914,32 @@ pub fn emit_h3_audio_vae_level(spec: &AudioVaeLevelHloSpec) -> Result<String> {
 }
 
 /// Emits BigVGAN Audio VAE post-stage: `activation_post` -> `conv_post (k=7, pad=3, no bias)` -> `clamp[-1, 1]`.
-pub fn emit_h3_audio_vae_post(
+pub fn emit_h3_audio_vae_post(batch: usize, channels: usize, len: usize) -> Result<String> {
+    #[cfg(not(test))]
+    {
+        emit_h3_audio_vae_post_inner(batch, channels, len)
+    }
+    #[cfg(test)]
+    {
+        emit_h3_audio_vae_post_with_control(batch, channels, len, true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn emit_h3_audio_vae_post_with_control(
     batch: usize,
     channels: usize,
     len: usize,
     alias_free: bool,
+) -> Result<String> {
+    emit_h3_audio_vae_post_inner(batch, channels, len, alias_free)
+}
+
+fn emit_h3_audio_vae_post_inner(
+    batch: usize,
+    channels: usize,
+    len: usize,
+    #[cfg(test)] alias_free: bool,
 ) -> Result<String> {
     ensure!(
         batch > 0 && channels > 0 && len > 0,
@@ -5733,6 +5964,7 @@ pub fn emit_h3_audio_vae_post(
         "%x",
         ("%alpha", "%beta", "%up_f", "%dn_f"),
         (batch, channels, len),
+        #[cfg(test)]
         alias_free,
     )?;
     push_conv1d_f32(
@@ -6139,7 +6371,7 @@ mod track_b_ops_tests {
         // 1 upsample + 3 * 6 convs = 19 convs when alias-free resampling is bypassed.
         assert_all_convs_f32_highest(&lvl_no_af, 19);
 
-        let post = emit_h3_audio_vae_post(2, 8, 12800, true)?;
+        let post = emit_h3_audio_vae_post(2, 8, 12800)?;
         assert_all_convs_f32_highest(&post, 3);
         assert!(post.contains("stablehlo.maximum"));
         assert!(post.contains("stablehlo.minimum"));

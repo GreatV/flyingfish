@@ -66,9 +66,7 @@ impl VideoSessionShape {
 pub struct TpuVideoSessionOptions {
     pub lora_path: Option<PathBuf>,
     pub hbm_reserve_bytes: u64,
-    pub host_available_cap_bytes: Option<u64>,
     pub require_no_disk_spill: bool,
-    pub dit_options: TpuVideoDitOptions,
 }
 
 /// Per-call telemetry returned by [`TpuVideoSession::render_latents`].
@@ -105,11 +103,9 @@ impl TpuVideoSession {
         let vae = VaeSpec::read(model_dir)?;
         let audio = AudioVaeSpec::read(model_dir)?;
         let shape = VideoSessionShape::from_parts(geometry, layout, evaluations, shifts);
-        let mut dit_opts = opts.dit_options;
-        dit_opts.hbm_reserve_bytes = dit_opts.hbm_reserve_bytes.max(opts.hbm_reserve_bytes);
-        if opts.host_available_cap_bytes.is_some() {
-            dit_opts.host_available_cap_bytes = opts.host_available_cap_bytes;
-        }
+        let dit_opts = TpuVideoDitOptions {
+            hbm_reserve_bytes: opts.hbm_reserve_bytes,
+        };
         let transformer_dir = model_dir.join("transformer");
         let dit = TpuVideoDit::load(
             dev,

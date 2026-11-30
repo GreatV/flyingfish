@@ -29,8 +29,9 @@ const VISION_Q_TILE_THRESHOLD: usize = 1024;
 const VISION_Q_TILE: usize = 256;
 
 /// Optional overrides for discriminating vision tower gate controls.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct VisionOptions {
+pub(crate) struct VisionOptions {
     /// Shifts deepstack tap indices by +1 (`[8, 16, 24] -> [9, 17, 25]`).
     pub shift_deepstack_taps: bool,
 }
@@ -270,7 +271,59 @@ impl TpuVisionTower {
         dev: &TpuDevice,
         grids: &[ImageGrid],
         pixel_values_f32: &[f32],
+    ) -> Result<(VisionOutput, VisionReport)> {
+        let deepstack_taps: Vec<usize> = self
+            .vision
+            .deepstack
+            .iter()
+            .map(|&idx| {
+                let tap = idx as usize;
+                ensure!(
+                    tap < self.blocks.len(),
+                    "deepstack tap {tap} out of range ({})",
+                    self.blocks.len()
+                );
+                Ok(tap)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.encode_with_taps(dev, grids, pixel_values_f32, &deepstack_taps)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_with_controls(
+        &mut self,
+        dev: &TpuDevice,
+        grids: &[ImageGrid],
+        pixel_values_f32: &[f32],
         opts: &VisionOptions,
+    ) -> Result<(VisionOutput, VisionReport)> {
+        let deepstack_taps: Vec<usize> = self
+            .vision
+            .deepstack
+            .iter()
+            .map(|&idx| {
+                let tap = if opts.shift_deepstack_taps {
+                    idx as usize + 1
+                } else {
+                    idx as usize
+                };
+                ensure!(
+                    tap < self.blocks.len(),
+                    "deepstack tap {tap} out of range ({})",
+                    self.blocks.len()
+                );
+                Ok(tap)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.encode_with_taps(dev, grids, pixel_values_f32, &deepstack_taps)
+    }
+
+    fn encode_with_taps(
+        &mut self,
+        dev: &TpuDevice,
+        grids: &[ImageGrid],
+        pixel_values_f32: &[f32],
+        deepstack_taps: &[usize],
     ) -> Result<(VisionOutput, VisionReport)> {
         ensure!(!grids.is_empty(), "vision tower requires at least one grid");
         let t0 = Instant::now();
@@ -299,25 +352,6 @@ impl TpuVisionTower {
             pixel_values_f32.iter().all(|v| v.is_finite()),
             "vision pixel_values contains non-finite value"
         );
-
-        let deepstack_taps: Vec<usize> = self
-            .vision
-            .deepstack
-            .iter()
-            .map(|&idx| {
-                let shifted = if opts.shift_deepstack_taps {
-                    idx as usize + 1
-                } else {
-                    idx as usize
-                };
-                ensure!(
-                    shifted < self.blocks.len(),
-                    "deepstack tap {shifted} out of range ({})",
-                    self.blocks.len()
-                );
-                Ok(shifted)
-            })
-            .collect::<Result<Vec<_>>>()?;
 
         let total_merged = total_patches / merge_sq;
         let mut all_merged = Vec::with_capacity(total_merged * out_hidden);
@@ -529,10 +563,9 @@ pub fn run_vision_tower_with_device(
     model: &Path,
     grids: &[ImageGrid],
     pixel_values_f32: &[f32],
-    opts: &VisionOptions,
 ) -> Result<(VisionOutput, VisionReport)> {
     let mut tower = TpuVisionTower::load(dev, model)?;
-    tower.encode(dev, grids, pixel_values_f32, opts)
+    tower.encode(dev, grids, pixel_values_f32)
 }
 
 /// Bilinearly interpolates the learned `[side * side, hidden]` `pos_embed` table to each patch in F32, then casts to BF16.

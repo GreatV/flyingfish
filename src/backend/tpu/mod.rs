@@ -12,6 +12,16 @@ pub mod video_session;
 pub mod video_vae;
 pub mod vision;
 
+#[cfg(test)]
+#[path = "audio_video_vae_gate_tests.rs"]
+mod audio_video_vae_gate_tests;
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod gate_tests;
+#[cfg(test)]
+#[path = "video_gate_tests.rs"]
+mod video_gate_tests;
+
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use pjrt::{
