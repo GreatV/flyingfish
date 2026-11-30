@@ -150,7 +150,7 @@ struct BlockCaseReport {
     execute_ms: f64,
     active_weight_bytes: u64,
     used_pinned_host_copy: bool,
-    compiled_memory_stats: Option<CompiledMemoryStats>,
+    compiled_memory_stats: CompiledMemoryStats,
     hbm_before_bytes: i64,
     hbm_after_drop_bytes: i64,
     hbm_peak_bytes: Option<i64>,
@@ -959,9 +959,8 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
             controls.push(c3);
             drop((out_c3, swapped_block));
         } else {
-            if let Some(cs) = exec.compiled_memory_stats.as_ref() {
-                last_compiled_peak_4103 = u64::try_from(cs.peak_memory_in_bytes.max(0))?;
-            }
+            last_compiled_peak_4103 =
+                exec.compiled_peak_bytes(active_bytes, "step2 4103 DiT block")?;
             if timing.h2d_ms > 0.0 {
                 last_h2d_bps_4103 = Some(active_bytes as f64 / (timing.h2d_ms * 1e-3));
             }
@@ -992,7 +991,7 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
     let persistent_hbm_bytes =
         (spec.layers as u64) * (last_adaln_pairs as u64) * 6 * (spec.hidden as u64) * 2
             + 128 * 1024 * 1024;
-    let compiled_peak = last_compiled_peak_4103.max(active_bytes);
+    let compiled_peak = last_compiled_peak_4103;
     let footprint = ModelFootprint {
         persistent_hbm_bytes,
         compiled_block_peak_bytes: compiled_peak,
@@ -1494,10 +1493,7 @@ fn run_step4c_qtiled_4102_probe(
     let out_bytes = rows * spec.hidden * 2;
 
     let untiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), 0)?;
-    let untiled_peak_bytes = untiled_exec
-        .compiled_memory_stats
-        .as_ref()
-        .map(|s| s.peak_memory_in_bytes);
+    let untiled_peak_bytes = Some(untiled_exec.compiled_memory_stats.peak_memory_in_bytes);
     let _ = untiled_exec.execute(&args, &[out_bytes])?;
     let t_u = Instant::now();
     let untiled_outs = untiled_exec.execute(&args, &[out_bytes])?;
@@ -1506,10 +1502,7 @@ fn run_step4c_qtiled_4102_probe(
     drop((untiled_outs, untiled_exec));
 
     let qtiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), q_tile)?;
-    let qtiled_peak_bytes = qtiled_exec
-        .compiled_memory_stats
-        .as_ref()
-        .map(|s| s.peak_memory_in_bytes);
+    let qtiled_peak_bytes = Some(qtiled_exec.compiled_memory_stats.peak_memory_in_bytes);
     let _ = qtiled_exec.execute(&args, &[out_bytes])?;
     let t_q = Instant::now();
     let qtiled_outs = qtiled_exec.execute(&args, &[out_bytes])?;
@@ -1837,7 +1830,10 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     );
     let (res_load_open_ms, res_load_read_ms, res_load_h2d_ms) = cond_res.load_timings_ms();
     let res_load_unaligned = cond_res.unaligned_scratch_tensors().to_vec();
-    let res_hbm_layers = cond_res.plan().count(BlockPlacement::HbmResident);
+    let res_hbm_layers = cond_res
+        .plan()
+        .context("resident conditioner missing measured execution plan")?
+        .count(BlockPlacement::HbmResident);
     drop(cond_res);
     let cond_res_hbm_after = dev.memory_stats()?.bytes_in_use;
     let cond_res_hbm_ok = cond_res_hbm_after <= cond_res_hbm_before + HBM_RELEASE_SLACK_BYTES;

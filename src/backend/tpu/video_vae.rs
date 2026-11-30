@@ -385,20 +385,7 @@ impl TpuVideoVae {
         })?)?;
         let load_compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
-        let compiled_peak = block_exec
-            .compiled_memory_stats
-            .as_ref()
-            .and_then(|s| (s.peak_memory_in_bytes > 0).then_some(s.peak_memory_in_bytes as u64))
-            .unwrap_or_else(|| {
-                block_bytes
-                    + estimated_block_workspace_bytes(
-                        tile_batch,
-                        tokens,
-                        spec.dim,
-                        spec.ffn,
-                        qtiled_attention,
-                    )
-            });
+        let compiled_peak = block_exec.compiled_peak_bytes(block_bytes, "video VAE block")?;
         let stream_buf_bytes = (tile_batch * tokens * spec.dim * 4) as u64;
         let footprint = ModelFootprint {
             persistent_hbm_bytes: fixed_bytes + stream_buf_bytes,

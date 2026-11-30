@@ -1192,7 +1192,7 @@ impl PjrtApi {
     pub(crate) fn loaded_executable_metadata(
         &self,
         loaded: *mut c_void,
-    ) -> Result<(usize, Result<CompiledMemoryStats>)> {
+    ) -> Result<(usize, CompiledMemoryStats)> {
         let mut get_args = PjrtLoadedExecutableGetExecutableArgs {
             struct_size: offset_of!(PjrtLoadedExecutableGetExecutableArgs, executable)
                 + size_of::<*mut c_void>(),
@@ -1215,7 +1215,7 @@ impl PjrtApi {
         let num_outputs = self.executable_num_outputs(exec);
         let stats = self.executable_compiled_memory_stats(exec);
         self.destroy_executable(exec);
-        Ok((num_outputs?, stats))
+        Ok((num_outputs?, stats?))
     }
 
     fn executable_num_outputs(&self, executable: *mut c_void) -> Result<usize> {

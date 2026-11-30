@@ -1464,17 +1464,8 @@ impl TpuVideoDit {
             lora_rank,
             "transformer_blocks.0",
         )?;
-        let compiled_block_peak_bytes = block_exec
-            .compiled_memory_stats
-            .as_ref()
-            .map(|s| u64::try_from(s.peak_memory_in_bytes.max(0)).unwrap_or(0))
-            .filter(|&v| v > active_block_bytes)
-            .unwrap_or_else(|| {
-                let ffn_rows = if ffn_chunk > 0 { ffn_chunk } else { total_rows };
-                let act_bytes = (total_rows as u64) * (spec.hidden as u64) * 14
-                    + (ffn_rows as u64) * (spec.ffn as u64) * 6;
-                active_block_bytes + act_bytes
-            });
+        let compiled_block_peak_bytes =
+            block_exec.compiled_peak_bytes(active_block_bytes, "video DiT block")?;
         let adaln_total_bytes = (spec.layers * adaln_pairs * 6 * spec.hidden * 2) as u64;
         let residual_pair_bytes = (total_rows * spec.hidden * 2 * 2) as u64;
         let persistent_hbm_bytes = adaln_total_bytes
@@ -2063,11 +2054,8 @@ pub(crate) fn run_single_video_block_isolated(
         norm_eps: spec.norm_eps,
         qk_norm_eps: spec.qk_norm_eps,
     })?)?;
-    let compiled_peak_bytes = exec
-        .compiled_memory_stats
-        .as_ref()
-        .map(|s| u64::try_from(s.peak_memory_in_bytes.max(0)).unwrap_or(0))
-        .unwrap_or(0);
+    let compiled_peak_bytes =
+        exec.compiled_peak_bytes(active_block_bytes, "isolated video DiT block")?;
 
     let sem = HostSemantics::ImmutableOnlyDuringCall;
     let x_buf = dev.upload_bf16(input.x, &[rows as i64, spec.hidden as i64], sem)?;

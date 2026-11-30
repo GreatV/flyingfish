@@ -5,7 +5,7 @@ use super::dit_block::compile_h3_dit_block_tiled_with_control;
 use super::{
     TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     dit_block::{
-        DitBlockStack, PrefetchStep, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
+        DitBlockStack, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
         compile_h3_dit_block_tiled, compute_all_adaln_tables, default_dit_q_tile,
         log_unaligned_scratch_once, plan_prefetch_schedule, prefetch_dit_block_mmap,
         prefetch_mmap_slice, read_bf16_ckpt, read_f32_ckpt, read_f32_narrow_bf16_ckpt,
@@ -57,7 +57,6 @@ use std::{
 const DIT_ACTIVE_BLOCK_BYTES_HEADROOM: u64 = 64 * 1024 * 1024;
 const COND_DIRECT_ATTN_MAX_ROWS: usize = 128;
 const REFINER_DIRECT_ATTN_MAX_ROWS: usize = 128;
-const COND_WORKSPACE_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 const VAE_MAX_TILE_BATCH: usize = 16;
 
 /// Optional overrides for discriminating conditioner controls.
@@ -187,6 +186,80 @@ fn qwen_layer_bytes(spec: &ModelSpec) -> u64 {
     (d + qw * d + 2 * kvw * d + 2 * hd + d * qw + d + 2 * inter * d + d * inter) * 2
 }
 
+fn derive_conditioner_host_placements(
+    topology: &TpuTopology,
+    layer_bytes: u64,
+    layers: usize,
+) -> Result<Vec<BlockPlacement>> {
+    ensure!(layers > 0, "conditioner has zero layers");
+    let usable_hbm = topology.usable_hbm_bytes();
+    ensure!(
+        layer_bytes <= usable_hbm,
+        "single conditioner layer ({layer_bytes} B) exceeds usable HBM ({usable_hbm} B) on {}",
+        topology.chip_kind
+    );
+    let usable_host = topology.usable_host_bytes();
+    let host_tier = if topology.has_pinned_host {
+        BlockPlacement::PinnedHostStreamed
+    } else {
+        BlockPlacement::PageableHostStreamed
+    };
+    let mut placements = Vec::with_capacity(layers);
+    let mut host_staged_bytes = 0u64;
+    for _ in 0..layers {
+        if host_staged_bytes.saturating_add(layer_bytes) <= usable_host {
+            host_staged_bytes += layer_bytes;
+            placements.push(host_tier);
+        } else {
+            placements.push(BlockPlacement::DiskStreamed);
+        }
+    }
+    Ok(placements)
+}
+
+fn conditioner_persistent_hbm_bytes(
+    rows: usize,
+    hidden: usize,
+    head_dim: usize,
+    deepstack_layers: usize,
+) -> Result<u64> {
+    let act_bytes = u64::try_from(rows)
+        .context("conditioner rows overflow u64")?
+        .checked_mul(u64::try_from(hidden).context("conditioner hidden overflow u64")?)
+        .and_then(|v| v.checked_mul(2))
+        .context("conditioner activation bytes overflow u64")?;
+    let rope_bytes = u64::try_from(rows)
+        .context("conditioner rows overflow u64")?
+        .checked_mul(u64::try_from(head_dim).context("conditioner head_dim overflow u64")?)
+        .and_then(|v| v.checked_mul(2))
+        .context("conditioner rope bytes overflow u64")?;
+    // Two BF16 activation buffers (x + output/deepstack) plus rope and deepstack deltas.
+    let act_count = u64::try_from(deepstack_layers)
+        .context("deepstack layer count overflow u64")?
+        .checked_add(2)
+        .context("conditioner activation count overflow u64")?;
+    act_bytes
+        .checked_mul(act_count)
+        .and_then(|v| v.checked_add(rope_bytes))
+        .context("conditioner persistent HBM bytes overflow u64")
+}
+
+fn derive_conditioner_exec_plan(
+    topology: &TpuTopology,
+    layer_bytes: u64,
+    layers: usize,
+    persistent_hbm_bytes: u64,
+    compiled_block_peak_bytes: u64,
+) -> Result<TpuPlacementPlan> {
+    let footprint = ModelFootprint {
+        persistent_hbm_bytes,
+        compiled_block_peak_bytes,
+        compiled_block_weight_arg_bytes: layer_bytes,
+        block_weight_bytes: vec![layer_bytes; layers],
+    };
+    TpuPlacementPlan::derive_host_streamed(topology, &footprint)
+}
+
 enum PlacedConditionerLayer {
     PinnedHost(Vec<TpuBuffer>),
     DiskStreamed { layer: usize },
@@ -197,9 +270,11 @@ pub struct TpuConditioner {
     spec: ModelSpec,
     mrope_section: [u32; 3],
     ckpt: MappedCheckpoint,
-    live_plan: TpuPlacementPlan,
+    layer_bytes: u64,
+    load_host_available_bytes: u64,
+    block_placements: Vec<BlockPlacement>,
+    last_plan: Option<TpuPlacementPlan>,
     layers: Vec<PlacedConditionerLayer>,
-    schedule: Vec<PrefetchStep>,
     unaligned_scratch_tensors: Vec<String>,
     logged_runtime_unaligned: bool,
     load_open_ms: f64,
@@ -263,14 +338,9 @@ impl TpuConditioner {
             live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
         }
         let layer_bytes = qwen_layer_bytes(&spec);
-        let footprint = ModelFootprint {
-            persistent_hbm_bytes: 32 * 1024 * 1024,
-            compiled_block_peak_bytes: layer_bytes + COND_WORKSPACE_HEADROOM_BYTES,
-            compiled_block_weight_arg_bytes: layer_bytes,
-            block_weight_bytes: vec![layer_bytes; TEXT_ENCODER_LAYER],
-        };
-        let live_plan = TpuPlacementPlan::derive_host_streamed(&live_topology, &footprint)?;
-        let schedule = plan_prefetch_schedule(&live_plan.blocks, live_plan.prefetch_depth)?;
+        let load_host_available_bytes = live_topology.host_available_bytes;
+        let block_placements =
+            derive_conditioner_host_placements(&live_topology, layer_bytes, TEXT_ENCODER_LAYER)?;
 
         let pinned_mem = dev.pinned_host_memory();
         let mut layers = Vec::with_capacity(TEXT_ENCODER_LAYER);
@@ -278,11 +348,11 @@ impl TpuConditioner {
         let mut load_read_ms = 0.0f64;
         let mut load_h2d_ms = 0.0f64;
 
-        if live_plan.blocks.first() == Some(&BlockPlacement::PinnedHostStreamed) {
+        if block_placements.first() == Some(&BlockPlacement::PinnedHostStreamed) {
             prefetch_qwen_layer_mmap(&ckpt, &spec, 0);
         }
-        for (layer, &tier) in live_plan.blocks.iter().enumerate() {
-            if live_plan.blocks.get(layer + 1) == Some(&BlockPlacement::PinnedHostStreamed) {
+        for (layer, &tier) in block_placements.iter().enumerate() {
+            if block_placements.get(layer + 1) == Some(&BlockPlacement::PinnedHostStreamed) {
                 prefetch_qwen_layer_mmap(&ckpt, &spec, layer + 1);
             }
             let placed = match tier {
@@ -322,9 +392,11 @@ impl TpuConditioner {
             spec,
             mrope_section,
             ckpt,
-            live_plan,
+            layer_bytes,
+            load_host_available_bytes,
+            block_placements,
+            last_plan: None,
             layers,
-            schedule,
             unaligned_scratch_tensors: unaligned,
             logged_runtime_unaligned: false,
             load_open_ms,
@@ -335,8 +407,8 @@ impl TpuConditioner {
         })
     }
 
-    pub fn plan(&self) -> &TpuPlacementPlan {
-        &self.live_plan
+    pub fn plan(&self) -> Option<&TpuPlacementPlan> {
+        self.last_plan.as_ref()
     }
 
     /// Returns `(open_ms, read_ms, h2d_ms)` spent during `TpuConditioner::load`.
@@ -541,6 +613,30 @@ impl TpuConditioner {
             slot.insert(dev.compile_mlir(&emit_bf16_add_2d(rows, hidden)?)?);
             compile_ms += t_comp.elapsed().as_secs_f64() * 1e3;
         }
+        let compiled_block_peak_bytes = self
+            .exec_cache
+            .get(&key)
+            .context("conditioner executable missing from cache")?
+            .compiled_peak_bytes(self.layer_bytes, "conditioner layer")?;
+        let mut exec_topology = TpuTopology::detect(dev, None)?;
+        exec_topology.host_available_bytes = self.load_host_available_bytes;
+        let deepstack_layers = if use_deepstack {
+            input.deepstack.len()
+        } else {
+            0
+        };
+        let persistent_hbm_bytes =
+            conditioner_persistent_hbm_bytes(rows, hidden, head_dim, deepstack_layers)?;
+        let exec_plan = derive_conditioner_exec_plan(
+            &exec_topology,
+            self.layer_bytes,
+            TEXT_ENCODER_LAYER,
+            persistent_hbm_bytes,
+            compiled_block_peak_bytes,
+        )?;
+        let schedule = plan_prefetch_schedule(&self.block_placements, exec_plan.prefetch_depth)?;
+        self.last_plan = Some(exec_plan);
+
         let exec = self
             .exec_cache
             .get(&key)
@@ -572,7 +668,7 @@ impl TpuConditioner {
 
         let mut active_slot: Option<(usize, Vec<TpuBuffer>)> = None;
         let mut prefetched_slot: Option<(usize, Vec<TpuBuffer>)> = None;
-        for step in &self.schedule {
+        for step in &schedule {
             let layer = step.block;
             if let Some(load_l) = step.load_before {
                 ensure!(
@@ -656,14 +752,24 @@ impl TpuConditioner {
             self.logged_runtime_unaligned = true;
         }
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
+        let pinned_host_layers = self
+            .block_placements
+            .iter()
+            .filter(|&&p| p == BlockPlacement::PinnedHostStreamed)
+            .count();
+        let disk_layers = self
+            .block_placements
+            .iter()
+            .filter(|&&p| p == BlockPlacement::DiskStreamed)
+            .count();
         Ok((
             output,
             ConditionerReport {
                 prompt_rows: rows,
                 hidden,
                 layers_run: TEXT_ENCODER_LAYER,
-                pinned_host_layers: self.live_plan.count(BlockPlacement::PinnedHostStreamed),
-                disk_layers: self.live_plan.count(BlockPlacement::DiskStreamed),
+                pinned_host_layers,
+                disk_layers,
                 unaligned_scratch_tensors: runtime_unaligned,
                 open_ms,
                 compile_ms,
@@ -876,6 +982,24 @@ fn run_conditioner_multimodal_inner(
         None
     };
     let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+    let layer_bytes = qwen_layer_bytes(&spec);
+    let compiled_block_peak_bytes = exec.compiled_peak_bytes(layer_bytes, "conditioner layer")?;
+    let live_topology = TpuTopology::detect(dev, None)?;
+    let deepstack_layers = if use_deepstack {
+        input.deepstack.len()
+    } else {
+        0
+    };
+    let persistent_hbm_bytes =
+        conditioner_persistent_hbm_bytes(rows, hidden, head_dim, deepstack_layers)?;
+    let exec_plan = derive_conditioner_exec_plan(
+        &live_topology,
+        layer_bytes,
+        TEXT_ENCODER_LAYER,
+        persistent_hbm_bytes,
+        compiled_block_peak_bytes,
+    )?;
+    let overlap_next = exec_plan.prefetch_depth >= 2;
 
     let t_in = Instant::now();
     let sem = HostSemantics::ImmutableOnlyDuringCall;
@@ -893,7 +1017,9 @@ fn run_conditioner_multimodal_inner(
     let out_bytes = rows * hidden * 2;
 
     prefetch_qwen_layer_mmap(&ckpt, &spec, 0);
-    prefetch_qwen_layer_mmap(&ckpt, &spec, 1);
+    if overlap_next && TEXT_ENCODER_LAYER > 1 {
+        prefetch_qwen_layer_mmap(&ckpt, &spec, 1);
+    }
     let (mut cur_weights, r0, h0) =
         stage_qwen_layer_from_mmap(dev, &ckpt, &spec, 0, None, &mut unaligned)?;
     read_ms += r0;
@@ -915,7 +1041,7 @@ fn run_conditioner_multimodal_inner(
         let t_launch = Instant::now();
         let (mut outs, ev) = exec.execute_async(&args, &[out_bytes])?;
         let launch_ms = t_launch.elapsed().as_secs_f64() * 1e3;
-        let next_weights = if layer + 1 < TEXT_ENCODER_LAYER {
+        let mut next_weights = if overlap_next && layer + 1 < TEXT_ENCODER_LAYER {
             if layer + 2 < TEXT_ENCODER_LAYER {
                 prefetch_qwen_layer_mmap(&ckpt, &spec, layer + 2);
             }
@@ -941,6 +1067,14 @@ fn run_conditioner_multimodal_inner(
             exec_ms += t_ds.elapsed().as_secs_f64() * 1e3;
         }
         drop(cur_weights);
+        if !overlap_next && layer + 1 < TEXT_ENCODER_LAYER {
+            prefetch_qwen_layer_mmap(&ckpt, &spec, layer + 1);
+            let (bufs, r_ms, h_ms) =
+                stage_qwen_layer_from_mmap(dev, &ckpt, &spec, layer + 1, None, &mut unaligned)?;
+            read_ms += r_ms;
+            h2d_ms += h_ms;
+            next_weights = Some(bufs);
+        }
         cur_weights = next_weights.unwrap_or_default();
     }
     let t_dl = Instant::now();
@@ -1197,12 +1331,8 @@ impl TpuImageDit {
             live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
         }
         let active_block_bytes = active_dit_block_bytes(&spec);
-        let compiled_block_peak = block_exec
-            .compiled_memory_stats
-            .as_ref()
-            .map(|s| u64::try_from(s.peak_memory_in_bytes.max(0)).unwrap_or(0))
-            .filter(|&v| v > active_block_bytes)
-            .unwrap_or(active_block_bytes + 640 * 1024 * 1024);
+        let compiled_block_peak =
+            block_exec.compiled_peak_bytes(active_block_bytes, "image DiT block")?;
         let adaln_tables_bytes =
             (spec.layers * adaln_plan.pairs.len() * 6 * spec.hidden * 2) as u64;
         let persistent_hbm_bytes = adaln_tables_bytes
@@ -3382,6 +3512,84 @@ mod tests {
         // Step 0: ref rows [4..8] differ from target rows [8..12] in both timestep and pair index.
         assert_ne!(adaln.row_timesteps[0][4], adaln.row_timesteps[0][8]);
         assert_ne!(adaln.row_pairs[0][4], adaln.row_pairs[0][8]);
+        Ok(())
+    }
+
+    #[test]
+    fn conditioner_plan_uses_measured_peak_and_rejects_hbm_overflow() -> Result<()> {
+        let layer_bytes = 975_200_000u64;
+        let gib = 1024 * 1024 * 1024u64;
+        let mib = 1024 * 1024u64;
+        let persistent = conditioner_persistent_hbm_bytes(1024, 5120, 128, 3)?;
+        assert_eq!(persistent, 5 * 1024 * 5120 * 2 + 1024 * 128 * 2);
+
+        // Tight HBM where old hand constants (32 MiB + 128 MiB) fit, while measured peak overflows.
+        let tight_topo = TpuTopology {
+            chip_kind: "TPU test".into(),
+            hbm_limit_bytes: 2 * gib,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: 32 * gib,
+            has_pinned_host: true,
+            h2d_bytes_per_s: None,
+        };
+        let host_placements =
+            derive_conditioner_host_placements(&tight_topo, layer_bytes, TEXT_ENCODER_LAYER)?;
+        assert_eq!(host_placements.len(), TEXT_ENCODER_LAYER);
+        assert!(
+            host_placements
+                .iter()
+                .all(|&p| p != BlockPlacement::HbmResident)
+        );
+        let err = derive_conditioner_exec_plan(
+            &tight_topo,
+            layer_bytes,
+            TEXT_ENCODER_LAYER,
+            persistent,
+            layer_bytes + 700 * mib,
+        )
+        .expect_err("measured peak exceeding usable HBM must error");
+        assert!(
+            err.to_string().contains("exceeds usable HBM"),
+            "unexpected error: {err:#}"
+        );
+
+        // Usable HBM fitting 1 block + measured workspace but not 2 drops prefetch_depth from 2 to 1.
+        let single_buf_topo = TpuTopology {
+            hbm_limit_bytes: 3 * gib,
+            ..tight_topo.clone()
+        };
+        let single_plan = derive_conditioner_exec_plan(
+            &single_buf_topo,
+            layer_bytes,
+            TEXT_ENCODER_LAYER,
+            persistent,
+            layer_bytes + 700 * mib,
+        )?;
+        assert_eq!(single_plan.prefetch_depth, 1);
+        assert_eq!(single_plan.count(BlockPlacement::HbmResident), 0);
+
+        // v6e1 32 GiB HBM gets double-buffered host-streamed execution with 0 HBM-resident layers.
+        let v6e1_topo = TpuTopology {
+            chip_kind: "TPU v6 lite".into(),
+            hbm_limit_bytes: 32 * gib,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: 160 * gib,
+            has_pinned_host: true,
+            h2d_bytes_per_s: None,
+        };
+        let v6e1_plan = derive_conditioner_exec_plan(
+            &v6e1_topo,
+            layer_bytes,
+            TEXT_ENCODER_LAYER,
+            persistent,
+            layer_bytes + 700 * mib,
+        )?;
+        assert_eq!(v6e1_plan.prefetch_depth, 2);
+        assert_eq!(v6e1_plan.count(BlockPlacement::HbmResident), 0);
+        assert_eq!(
+            v6e1_plan.blocks,
+            derive_conditioner_host_placements(&v6e1_topo, layer_bytes, TEXT_ENCODER_LAYER)?
+        );
         Ok(())
     }
 }
