@@ -486,7 +486,14 @@ fn stage_read_rates(
     let mut readers = [0.0; 4];
     for (stage, (rate, (dir, manifest))) in disk.iter_mut().zip(stages).enumerate() {
         let drives = super::block_drive_count(dir)?.0;
-        let read = stage_read(dir, manifest, runtime, (workers, drives), stage == 0)?;
+        let read = stage_read(
+            dir,
+            manifest,
+            runtime,
+            (workers, drives),
+            super::STAGE_READ_LIMIT,
+            stage == 0,
+        )?;
         *rate = read.rate();
         if stage == 0 {
             readers = read

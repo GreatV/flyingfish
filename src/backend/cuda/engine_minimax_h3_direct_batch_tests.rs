@@ -991,14 +991,12 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
                 .collect::<Vec<_>>(),
             [("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)]
         );
+        // A pass the test expects complete runs without a limit: no elapsed time exceeds
+        // Duration::MAX, so what the pass reads does not depend on the drive's rate.
+        let whole = std::time::Duration::MAX;
         // Each pass reads rounds of one window a shard: three, then two, two and two. The
         // short shard's window is read and is no member of a class.
-        let probe = stage_probe(
-            &dir,
-            &files,
-            (2, 4),
-            (false, std::time::Duration::from_secs(60)),
-        )?;
+        let probe = stage_probe(&dir, &files, (2, 4), (false, whole))?;
         ensure!(
             probe.windows == 18
                 && probe.read == 18
@@ -1120,7 +1118,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         // Measured and kept first. One leaf drive behind the directory: a pass still reads
         // the least 48 windows, 16 of every long shard. The record carries the rate at every
         // reader count, its own at the calibrated count; the file keeps none of them.
-        let first = stage_read(&dir, &manifest, &runtime, (2, 1), true)?;
+        let first = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
         ensure!(
             first.windows == 66 + 4 * 3
                 && first.read == 66 + 4 * 3
@@ -1146,7 +1144,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         // A recorded class survives a later probe of the same shards that finds none, in the
         // session and in the record, and that probe is a new measurement.
         plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
-        let again = stage_read(&dir, &short, &runtime, (2, 4), true)?;
+        let again = stage_read(&dir, &short, &runtime, (2, 4), whole, true)?;
         ensure!(
             again.windows == 18
                 && again.read == 18
@@ -1164,7 +1162,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         let mut bare: StageRead = kept_record()?;
         bare.slow = None;
         std::fs::write(&record, serde_json::to_vec(&bare)?)?;
-        let again = stage_read(&dir, &short, &runtime, (2, 4), false)?;
+        let again = stage_read(&dir, &short, &runtime, (2, 4), whole, false)?;
         ensure!(
             again.windows == 6
                 && again.read == 6
@@ -1177,7 +1175,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         let mut more = std::fs::read(dir.join("s.bin"))?;
         more.push(0);
         std::fs::write(dir.join("s.bin"), &more)?;
-        let remeasured = stage_read(&dir, &short, &runtime, (2, 8), false)?;
+        let remeasured = stage_read(&dir, &short, &runtime, (2, 8), whole, false)?;
         ensure!(
             remeasured.windows == 6
                 && remeasured.read == 6

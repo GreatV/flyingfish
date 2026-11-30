@@ -6412,15 +6412,16 @@ fn anchored_rates(priced: f64, rounds: [(usize, f64); 4], workers: usize) -> [f6
 /// a pass reads of every shard. Under `runtime` the measurement is kept for the directory's
 /// device and inode beside its file set: behind a record of the same shards a class once recorded
 /// is kept at a bound that only goes down, and behind a record of other shards a class found takes
-/// the recorded rate at most. A probe that stopped at its limit is kept as any other. With `every`
-/// the record carries the stage's rate at every reader count of [`READER_COUNTS`]: its rate at
-/// `workers`, the aggregate or the slow class's bound, scaled by each count's first-round rate
-/// over the one measured at `workers`.
+/// the recorded rate at most. A probe that stopped at its limit is kept as any other. `limit` is
+/// the time a pass may take past its first round. With `every` the record carries the stage's
+/// rate at every reader count of [`READER_COUNTS`]: its rate at `workers`, the aggregate or the
+/// slow class's bound, scaled by each count's first-round rate over the one measured at `workers`.
 fn stage_read(
     dir: &Path,
     manifest: &TensorManifest,
     runtime: &Path,
     (workers, drives): (usize, usize),
+    limit: std::time::Duration,
     every: bool,
 ) -> Result<StageRead> {
     use std::os::unix::fs::MetadataExt;
@@ -6451,7 +6452,7 @@ fn stage_read(
         .checked_mul(drives)
         .context("stage read window count overflow")?
         .max(STAGE_READ_LEAST.div_ceil(files.len()));
-    let probe = stage_probe(dir, &files, (workers, count), (every, STAGE_READ_LIMIT))?;
+    let probe = stage_probe(dir, &files, (workers, count), (every, limit))?;
     let class = slow_windows(&probe.alone);
     let slow = match &prior {
         Some(prior) if prior.files == files => kept(class, prior.slow),
