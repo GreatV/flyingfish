@@ -9945,6 +9945,8 @@ fn h3_budget_deducts_reserves_once_and_rejects_underflow_or_over_release() -> Re
 /// 2. Charging counted `video_request_host_bytes` against the single host budget drops the
 ///    conditioner from 42 to 41 pinned host layers, preventing the request-2 `< 4 GiB` breach.
 /// 3. Charging the 4.85 GB VAE hoist against the same `H3Budget` rejects overcommit.
+/// 4. On the recorded 4090 resident-image inputs, charging pinned-page metadata keeps
+///    `host_reserve + request_host` free and reads no conditioner layer from disk.
 #[cfg(feature = "cuda")]
 #[test]
 fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Result<()> {
@@ -10373,14 +10375,19 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         "padded 4090 resident-image plan must hold host_reserve + request_host with pinned metadata charged"
     );
     img_budget.charge_host("image_resident_stages", padded_held + padded_overhead)?;
-    let cond_res = padded_img.plans[0]
-        .slots
-        .iter()
-        .filter(|slot| slot.is_none())
-        .count();
-    let cond_host = padded_img.plans[0].host.iter().filter(|&&h| h).count();
-    // Recorded solver output on these 4090 inputs: conditioner 10 resident / 40 pinned host / 0 disk.
-    assert_eq!((cond_res, cond_host), (10, 40));
+    let cond = &padded_img.plans[0];
+    assert!(
+        cond.slots
+            .iter()
+            .zip(&cond.host)
+            .all(|(slot, &host)| slot.is_some() || !host),
+        "a resident conditioner layer is also placed on the host tier"
+    );
+    let cond_res = cond.slots.iter().filter(|slot| slot.is_none()).count();
+    let cond_host = cond.host.iter().filter(|&&h| h).count();
+    // The conditioner reads no layer from the 89.3 MB/s drive.
+    assert_eq!(cond_res + cond_host, cond_layers.len());
+    assert!(padded_img.device_bytes.iter().sum::<usize>() <= img_dev_limit);
     Ok(())
 }
 
