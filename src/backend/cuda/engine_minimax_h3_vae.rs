@@ -2741,6 +2741,34 @@ fn single_frame_weight(weight: &[f32], out: usize, input: usize, k: usize) -> Ve
     sliced
 }
 
+/// Charges the F32 keyframe encoder's retained device bytes: one third of each `[out, input, 3, 3, 3]` weight (the
+/// slice `Conv::load` keeps), every other tensor in full. The largest full `k = 3` weight coexists with them while it
+/// loads and must fit on top. Returns the retained bytes.
+fn charge_keyframe_encoder<'a>(
+    budget: &mut super::H3Budget,
+    shapes: impl Iterator<Item = &'a [usize]>,
+) -> Result<usize> {
+    let (mut retained, mut transient) = (0usize, 0usize);
+    for shape in shapes {
+        let full = shape
+            .iter()
+            .try_fold(4usize, |n, &d| n.checked_mul(d))
+            .context("encoder tensor bytes overflow")?;
+        let kept = if shape.len() == 5 && shape[2..] == [3, 3, 3] {
+            transient = transient.max(full);
+            full / 3
+        } else {
+            full
+        };
+        retained = retained
+            .checked_add(kept)
+            .context("encoder retained bytes overflow")?;
+    }
+    budget.charge_device("vae_encoder_weights", retained)?;
+    budget.device_available_after("vae_encoder_weight_load", transient)?;
+    Ok(retained)
+}
+
 /// A causal 3D convolution `[out, input, k, k, k]` with bias, published F32, applied to one frame.
 struct Conv {
     weight: CudaSlice<f32>,
@@ -2883,11 +2911,12 @@ impl KeyframeEncoder {
             .filter(|name| name.starts_with("encoder.") || name.starts_with("quant_conv."))
             .cloned()
             .collect();
-        let required: usize = expected
-            .iter()
-            .map(|name| manifest.entries[name].bytes)
-            .sum();
-        budget.charge_device("vae_encoder_weights", required)?;
+        let retained = charge_keyframe_encoder(
+            budget,
+            expected
+                .iter()
+                .map(|name| manifest.entries[name].shape.as_slice()),
+        )?;
         ensure!(
             spec.in_channels == VAE_PIXEL_MEAN.len(),
             "{} input channels, pixel normalisation has {}",
@@ -2980,7 +3009,7 @@ impl KeyframeEncoder {
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"h3_vae_encoder_placement": {"mode": "resident", "weight_bytes": bytes,
+                serde_json::json!({"h3_vae_encoder_placement": {"mode": "resident", "loaded_bytes": bytes, "retained_bytes": retained,
                     "tensors":consumed.len(),"image":image,
                     "device_remaining_before_bytes": device_before, "device_remaining_after_bytes": budget.device_remaining, "total_bytes": budget.device_total}})
             );
@@ -3546,6 +3575,35 @@ pub(crate) mod image_tests {
         assert_eq!(fp16_linear_blend(0x3c00, 0x4000, 0, 4), 0x3c00);
         assert_eq!(fp16_linear_blend(0x3c00, 0x4000, 1, 2), 0x3e00);
         assert_eq!(fp16_linear_blend(0x3c00, 0x4000, 1, 3), 0x3d56);
+    }
+
+    #[test]
+    fn keyframe_encoder_charges_retained_slices_and_checks_the_load_peak() -> Result<()> {
+        let shapes: [&[usize]; 5] = [
+            &[64, 48, 3, 3, 3],
+            &[96, 64, 3, 3, 3],
+            &[64, 64, 3, 3, 3],
+            &[96, 96, 1, 1, 1],
+            &[64],
+        ];
+        let full = 4 * (64 * 48 * 27 + 96 * 64 * 27 + 64 * 64 * 27 + 96 * 96 + 64);
+        let retained = 4 * (64 * 48 * 9 + 96 * 64 * 9 + 64 * 64 * 9 + 96 * 96 + 64);
+        let peak = 4 * 96 * 64 * 27;
+        assert!(retained + peak < full);
+        let total = 16 << 20;
+        let budget = |remaining: usize| {
+            super::super::H3Budget::from_measured(total / 16 + remaining, total, 1, 8 << 30)
+        };
+        let mut fits = budget(retained + peak)?;
+        assert_eq!(
+            charge_keyframe_encoder(&mut fits, shapes.into_iter())?,
+            retained
+        );
+        assert_eq!(fits.device_remaining, peak);
+        assert!(
+            charge_keyframe_encoder(&mut budget(retained + peak - 1)?, shapes.into_iter()).is_err()
+        );
+        Ok(())
     }
 
     #[test]
