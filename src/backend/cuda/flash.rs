@@ -3,7 +3,8 @@ use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, Device
 use crate::backend::setup::{CONDITIONER_D128, IMAGE_D128_RESIDUAL, VAE_D64_WINDOWS};
 #[cfg(feature = "cuda")]
 use crate::backend::setup::{
-    DeviceArchitecture, IMAGE_D128_SINGLE_PV, VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128,
+    DeviceArchitecture, IMAGE_D128_SINGLE_PV, SM90_D64_SMEM_BYTES, SM90_D64_WINDOWS_SINGLE_PV,
+    SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES, VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128,
 };
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -118,6 +119,10 @@ pub struct Flash {
     pub(super) lse: CudaSlice<f32>,
     sink_rescale: CudaFunction,
     native: Vec<CudaFunction>,
+    #[cfg(feature = "cuda")]
+    sm90_d128: Option<Sm90Kernel>,
+    #[cfg(feature = "cuda")]
+    sm90_d64_windows: Option<Sm90Kernel>,
     geometry: [usize; 3],
     score: Option<Score>,
     tile: usize,
@@ -126,6 +131,146 @@ pub struct Flash {
     windows: Option<Windows>,
     position: u64,
     position_limit: u32,
+}
+
+#[cfg(feature = "cuda")]
+struct Sm90Kernel {
+    function: CudaFunction,
+    shared: u32,
+    tiles: u32,
+}
+
+#[cfg(feature = "cuda")]
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+struct TensorMapArg(cudarc::driver::sys::CUtensorMap);
+
+#[cfg(feature = "cuda")]
+unsafe impl DeviceRepr for TensorMapArg {}
+
+#[cfg(feature = "cuda")]
+fn sm90_tma_geometry(
+    base: u64,
+    dims: [usize; 3],
+    strides_elems: [usize; 2],
+    box_dims: [u32; 3],
+) -> Result<([u64; 3], [u64; 2], [u32; 3])> {
+    ensure!(
+        base != 0 && base.is_multiple_of(16),
+        "sm90 TMA base pointer 0x{base:x} is not 16-byte aligned"
+    );
+    ensure!(
+        dims.iter().all(|&d| d > 0 && d <= u32::MAX as usize),
+        "sm90 TMA dimensions {dims:?} out of range"
+    );
+    ensure!(
+        box_dims[0] == 64 && box_dims.iter().all(|&b| b > 0 && b <= 256),
+        "sm90 TMA box {box_dims:?} requires 128B-swizzle 64-BF16 inner slab"
+    );
+    let mut strides_bytes = [0u64; 2];
+    for (dst, &elems) in strides_bytes.iter_mut().zip(&strides_elems) {
+        let bytes = (elems as u64)
+            .checked_mul(2)
+            .context("sm90 TMA stride overflow")?;
+        ensure!(
+            bytes > 0 && bytes.is_multiple_of(16) && bytes < (1u64 << 40),
+            "sm90 TMA byte stride {bytes} violates 16B alignment or 40-bit limit"
+        );
+        *dst = bytes;
+    }
+    Ok((
+        [dims[0] as u64, dims[1] as u64, dims[2] as u64],
+        strides_bytes,
+        box_dims,
+    ))
+}
+
+#[cfg(feature = "cuda")]
+fn encode_tma_3d_bf16(
+    base: u64,
+    dims: [usize; 3],
+    strides_elems: [usize; 2],
+    box_dims: [u32; 3],
+) -> Result<TensorMapArg> {
+    use cudarc::driver::sys::{
+        CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
+        CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeTiled,
+    };
+    let (global_dim, global_strides, box_dim) =
+        sm90_tma_geometry(base, dims, strides_elems, box_dims)?;
+    let element_strides = [1u32, 1, 1];
+    let mut map = CUtensorMap { opaque: [0; 16] };
+    let status = unsafe {
+        cuTensorMapEncodeTiled(
+            &mut map,
+            CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+            3,
+            base as *mut c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    };
+    ensure!(
+        status == CUresult::CUDA_SUCCESS,
+        "cuTensorMapEncodeTiled failed: {status:?}"
+    );
+    Ok(TensorMapArg(map))
+}
+
+#[cfg(feature = "cuda")]
+fn load_sm90_function(
+    ctx: &Arc<crate::backend::gpu::CudaContext>,
+    name: &str,
+    dynamic_shared: u32,
+) -> Result<CudaFunction> {
+    use cudarc::driver::sys::CUfunction_attribute as F;
+    let module = super::cubin::module(ctx, "attention_sm90")?;
+    let function = module
+        .load_function(name)
+        .with_context(|| format!("load {name}"))?;
+    let shared = function
+        .get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+        .with_context(|| format!("{name} SHARED_SIZE_BYTES"))?;
+    let local = function
+        .get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)
+        .with_context(|| format!("{name} LOCAL_SIZE_BYTES"))?;
+    let registers = function
+        .get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)
+        .with_context(|| format!("{name} NUM_REGS"))?;
+    let optin = super::optin_shared_bytes(ctx)
+        .with_context(|| format!("{name} opt-in shared memory limit"))?;
+    ensure!(
+        local == 0 && (1..=255).contains(&registers),
+        "{name} resource limit: registers={registers} local={local}"
+    );
+    ensure!(
+        usize::try_from(dynamic_shared as i32 + shared)? <= optin,
+        "{name} shared memory exceeds opt-in limit {optin}"
+    );
+    super::set_max_dynamic_shared_bytes(&function, dynamic_shared)?;
+    let active = function
+        .occupancy_max_active_blocks_per_multiprocessor(384, dynamic_shared as usize, None)
+        .with_context(|| format!("{name} active blocks per SM"))?;
+    ensure!(active > 0, "{name} has zero active blocks per SM");
+    if crate::backend::diagnostics_enabled() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"attention_sm90": {
+                "symbol": name,
+                "registers": registers,
+                "local_bytes": local,
+                "dynamic_shared_bytes": dynamic_shared,
+                "resident_blocks": active
+            }})
+        );
+    }
+    Ok(function)
 }
 
 struct Windows {
@@ -467,7 +612,16 @@ impl Flash {
             use cudarc::driver::sys::CUfunction_attribute as F;
             let ctx = this.stream.context();
             let sm = super::cubin::capability(ctx)?;
-            let name = DeviceArchitecture::Cuda(sm).image_d128_full_symbol();
+            let arch = DeviceArchitecture::Cuda(sm);
+            let optin = super::optin_shared_bytes(ctx)?;
+            if arch.sm90_wgmma_d128_eligible(optin) {
+                this.sm90_d128 = Some(Sm90Kernel {
+                    function: load_sm90_function(ctx, SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES)?,
+                    shared: SM90_D128_SMEM_BYTES,
+                    tiles: 0,
+                });
+            }
+            let name = arch.image_d128_full_symbol();
             if name == IMAGE_D128_SINGLE_PV {
                 let module = super::cubin::module(ctx, "attention_native")?;
                 let function = module.load_function(name)?;
@@ -799,6 +953,10 @@ impl Flash {
             lse,
             sink_rescale,
             native,
+            #[cfg(feature = "cuda")]
+            sm90_d128: None,
+            #[cfg(feature = "cuda")]
+            sm90_d64_windows: None,
             geometry: [heads, kv_heads, head_dim],
             score,
             tile,
@@ -887,6 +1045,8 @@ impl Flash {
                 lse,
                 sink_rescale,
                 native,
+                sm90_d128: None,
+                sm90_d64_windows: None,
                 geometry: [heads, kv_heads, head_dim],
                 score: Some(score),
                 tile,
@@ -940,24 +1100,61 @@ impl Flash {
             "grouped BF16 windows require an unmasked fixed score"
         );
         #[cfg(feature = "cuda")]
-        let (symbol, tile, shared) = {
+        {
             let ctx = self.stream.context();
+            let sm = super::cubin::capability(ctx).context("D64 window compute capability")?;
+            let optin = super::optin_shared_bytes(ctx)?;
+            let arch = DeviceArchitecture::Cuda(sm);
             let longest = offsets
                 .windows(2)
                 .map(|v| v[1].saturating_sub(v[0]))
                 .max()
                 .unwrap_or(0);
-            DeviceArchitecture::Cuda(
-                super::cubin::capability(ctx).context("D64 window compute capability")?,
-            )
-            .vae_d64_window_plan(video, longest, super::optin_shared_bytes(ctx)?)
-        };
+            if arch.sm90_wgmma_d64_eligible(video, longest, optin) {
+                let (rows, count, tiles) = Self::window_geometry(
+                    offsets,
+                    i32::MAX as u32,
+                    self.geometry[0],
+                    self.lse.len(),
+                    128,
+                )?;
+                let [max_grid_x, _, max_grid_z] = super::max_grid_dim(ctx)?;
+                ensure!(
+                    count <= max_grid_z && tiles <= max_grid_x,
+                    "attention windows exceed device grid limits"
+                );
+                let function =
+                    load_sm90_function(ctx, SM90_D64_WINDOWS_SINGLE_PV, SM90_D64_SMEM_BYTES)?;
+                let offsets = self.stream.clone_htod(offsets)?;
+                self.sm90_d64_windows = Some(Sm90Kernel {
+                    function,
+                    shared: SM90_D64_SMEM_BYTES,
+                    tiles,
+                });
+                self.windows = Some(Windows {
+                    offsets,
+                    rows,
+                    count,
+                    tiles,
+                    shared: SM90_D64_SMEM_BYTES,
+                });
+                return Ok(());
+            }
+            self.sm90_d64_windows = None;
+            let (symbol, tile, shared) = arch.vae_d64_window_plan(video, longest, optin);
+            self.bind_windows(offsets, i32::MAX as u32, symbol, tile, shared)
+        }
         #[cfg(feature = "rocm")]
-        let (symbol, tile, shared) = {
+        {
             let _ = video;
-            (VAE_D64_WINDOWS, u32::try_from(self.tile)?, self.shared)
-        };
-        self.bind_windows(offsets, i32::MAX as u32, symbol, tile, shared)
+            self.bind_windows(
+                offsets,
+                i32::MAX as u32,
+                VAE_D64_WINDOWS,
+                u32::try_from(self.tile)?,
+                self.shared,
+            )
+        }
     }
 
     fn window_geometry(
@@ -1394,6 +1591,103 @@ impl Flash {
         let v = v + (v_offset * 2) as u64;
         let out = out + (out_offset * 2) as u64;
         let (lse, _lse) = self.lse.device_ptr_mut(&self.stream);
+        #[cfg(feature = "cuda")]
+        if let (Some(windows), Some(sm90)) = (windows, self.sm90_d64_windows.as_ref()) {
+            ensure!(
+                shape.start == 0 && shape.q_heads == shape.kv_heads,
+                "sm90 D64 windows require start=0 and multi-head layout"
+            );
+            let score = self.score.context("BF16 grouped score missing")?;
+            let tmap_q = encode_tma_3d_bf16(
+                q,
+                [64, shape.q_heads, shape.rows],
+                [64, q_row_stride],
+                [64, 1, 64],
+            )?;
+            let tmap_k = encode_tma_3d_bf16(
+                k,
+                [64, shape.rows, shape.kv_heads],
+                [64, shape.capacity * 64],
+                [64, 128, 1],
+            )?;
+            let tmap_v = encode_tma_3d_bf16(
+                v,
+                [64, shape.rows, shape.kv_heads],
+                [64, shape.capacity * 64],
+                [64, 128, 1],
+            )?;
+            let windows_i = i32::try_from(windows.count)?;
+            let rows_i = i32::try_from(shape.rows)?;
+            let q_heads_i = i32::try_from(shape.q_heads)?;
+            unsafe {
+                self.stream
+                    .launch_builder(&sm90.function)
+                    .arg(&tmap_q)
+                    .arg(&tmap_k)
+                    .arg(&tmap_v)
+                    .arg(&out)
+                    .arg(&lse)
+                    .arg(&windows.offsets)
+                    .arg(&windows_i)
+                    .arg(&rows_i)
+                    .arg(&q_heads_i)
+                    .arg(&score.scale)
+                    .launch(LaunchConfig {
+                        grid_dim: (sm90.tiles, shape.q_heads as u32, windows.count),
+                        block_dim: (384, 1, 1),
+                        shared_mem_bytes: sm90.shared,
+                    })?;
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(sm90) = self.sm90_d128.as_ref().filter(|_| {
+            mode == 1 && windows.is_none() && image_blocks.is_none() && self.position == 0
+        }) {
+            let tmap_q = encode_tma_3d_bf16(
+                q,
+                [128, shape.q_heads, shape.rows],
+                [128, q_row_stride],
+                [64, 1, 64],
+            )?;
+            let tmap_k = encode_tma_3d_bf16(
+                k,
+                [128, keys, shape.kv_heads],
+                [128, shape.capacity * 128],
+                [64, 128, 1],
+            )?;
+            let tmap_v = encode_tma_3d_bf16(
+                v,
+                [128, keys, shape.kv_heads],
+                [128, shape.capacity * 128],
+                [64, 128, 1],
+            )?;
+            let rows_i = i32::try_from(shape.rows)?;
+            let keys_i = i32::try_from(keys)?;
+            let q_heads_i = i32::try_from(shape.q_heads)?;
+            let group_i = i32::try_from(shape.q_heads / shape.kv_heads)?;
+            let scale = std::f32::consts::FRAC_1_SQRT_2 / 8.0f32;
+            unsafe {
+                self.stream
+                    .launch_builder(&sm90.function)
+                    .arg(&tmap_q)
+                    .arg(&tmap_k)
+                    .arg(&tmap_v)
+                    .arg(&out)
+                    .arg(&lse)
+                    .arg(&rows_i)
+                    .arg(&keys_i)
+                    .arg(&q_heads_i)
+                    .arg(&group_i)
+                    .arg(&scale)
+                    .launch(LaunchConfig {
+                        grid_dim: (shape.rows.div_ceil(128) as u32, shape.q_heads as u32, 1),
+                        block_dim: (384, 1, 1),
+                        shared_mem_bytes: sm90.shared,
+                    })?;
+            }
+            return Ok(());
+        }
         if !self.native.is_empty() {
             ensure!(
                 shape.window_left.is_none()
@@ -2098,6 +2392,34 @@ mod tests {
         assert!(Flash::window_geometry(&[0, 1], 1, usize::MAX, 1, tile).is_err());
         assert!(Flash::window_geometry(&[0, 49], 48, 1, 49, tile).is_err());
         assert!(Flash::window_geometry(&[0, 1], 48, 1, 1, 0).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_tma_tensor_map_layout_and_alignment() -> Result<()> {
+        assert_eq!(std::mem::size_of::<TensorMapArg>(), 128);
+        assert!(std::mem::align_of::<TensorMapArg>() >= 64);
+        assert_eq!(
+            sm90_tma_geometry(0x1000, [128, 30, 4437], [128, 3840], [64, 1, 64])?,
+            ([128, 30, 4437], [256, 7680], [64, 1, 64])
+        );
+        assert_eq!(
+            sm90_tma_geometry(0x2000, [64, 1797, 32], [64, 1797 * 64], [64, 128, 1])?,
+            ([64, 1797, 32], [128, 1797 * 128], [64, 128, 1])
+        );
+        assert!(sm90_tma_geometry(0, [128, 30, 64], [128, 3840], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x1008, [128, 30, 64], [128, 3840], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x1000, [128, 30, 64], [128, 3844], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x1000, [128, 30, 64], [128, 3840], [32, 1, 64]).is_err());
+        if super::super::cubin::arches().contains(&90) {
+            let bytes = super::super::cubin::bytes("attention_sm90", 90)
+                .context("attention_sm90 sm_90 cubin missing")?;
+            assert_eq!(&bytes[..4], b"\x7fELF");
+        }
+        if super::super::cubin::arches().contains(&89) {
+            assert!(super::super::cubin::bytes("attention_sm90", 89).is_none());
+        }
         Ok(())
     }
 

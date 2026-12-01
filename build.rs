@@ -684,6 +684,21 @@ fn main() {
         for (suffix, defines) in variants {
             let name = format!("{name}{suffix}");
             for sm in &archs {
+                let arch_specific = if name.ends_with("_sm90") {
+                    Some(90)
+                } else if name.ends_with("_sm120") {
+                    Some(120)
+                } else {
+                    None
+                };
+                if arch_specific.is_some_and(|target| *sm != target) {
+                    continue;
+                }
+                let arch_flag = if arch_specific.is_some() {
+                    format!("-arch=sm_{sm}a")
+                } else {
+                    format!("-arch=sm_{sm}")
+                };
                 let filename = format!("{name}_sm{sm}.cubin");
                 let cubin = out.join(&filename);
                 fs::create_dir_all(cubin.parent().expect("cubin has no parent"))
@@ -692,7 +707,7 @@ fn main() {
                     .env("TMPDIR", &temp)
                     .args(["--cubin", "--threads=1", "-O3", "--std=c++17"])
                     .args(*defines)
-                    .arg(format!("-arch=sm_{sm}"))
+                    .arg(&arch_flag)
                     .arg(&file)
                     .arg("-o")
                     .arg(&cubin)
