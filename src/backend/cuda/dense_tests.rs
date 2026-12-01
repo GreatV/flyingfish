@@ -2131,7 +2131,6 @@ fn masked_attention_reference(
     out
 }
 
-#[cfg(feature = "rocm")]
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a GPU lease"]
@@ -2336,6 +2335,7 @@ fn tcmqa_d128_precision_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "rocm")]
 fn tcmqa_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,

@@ -124,7 +124,7 @@ impl Verification {
         Self::with_storage(ctx, stream, c, shape, selected, false)
     }
 
-    pub(super) fn with_storage(
+    pub(in crate::backend) fn with_storage(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
         c: &Config,
