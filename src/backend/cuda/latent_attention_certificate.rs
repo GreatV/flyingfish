@@ -36,6 +36,30 @@ fn certified_fp32_store_keeps_both_midpoint_sides() {
     .bf16();
     assert_eq!(interval.lo, -0.2099609375);
     assert_eq!(interval.hi, -0.208984375);
+    let a = [-0.209_472_73_f32];
+    let b = [-0.209_472_57_f32];
+    let mut proof = Proof {
+        inputs: Inputs {
+            layer: 0,
+            position: 0,
+            query: [&[], &[]],
+            sink: &[],
+            candidate: &a,
+            publisher: &b,
+            output: &[],
+            expected: &[],
+        },
+        result: Certificate {
+            output_differences: 0,
+            store_defects: 0,
+            operand_defects: 0,
+        },
+    };
+    let bits = [0xbe57, 0xbe56];
+    proof.check_bf16_store("output", 0, bits);
+    assert_eq!(proof.result.store_defects, 0);
+    proof.check_bf16_store("output", 0, [bits[1], bits[0]]);
+    assert_eq!(proof.result.store_defects, 2);
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +215,18 @@ impl Proof<'_> {
         }
     }
 
+    fn check_bf16_store(&mut self, name: &str, source: usize, bits: [u16; 2]) {
+        let floats = [self.inputs.candidate[source], self.inputs.publisher[source]];
+        for (side, (observed, stored)) in floats.into_iter().zip(bits).enumerate() {
+            if !observed.is_finite() || bf16::from_f32(observed).to_bits() != stored {
+                self.result.store_defects += 1;
+                println!(
+                    "ATTENTION_CAST_DEFECT store={name} source={source} side={side} fp32={observed} bf16={stored:04x}"
+                );
+            }
+        }
+    }
+
     fn head(&mut self, head: usize) {
         let bad: Vec<_> = (0..512)
             .map(|d| {
@@ -321,6 +357,14 @@ impl Proof<'_> {
                     rn(self.a(SCORE + j) - self.a(MAX + i)).exp(),
                     rn(self.b(SCORE + j) - self.b(MAX + i)).exp(),
                 ];
+                let stored = [self.inputs.candidate[PB + j], self.inputs.publisher[PB + j]];
+                self.result.store_defects +=
+                    stored.iter().filter(|v| v.to_bits() & 0xffff != 0).count();
+                self.check_bf16_store(
+                    "probability_bf16",
+                    P + j,
+                    stored.map(|v| (v.to_bits() >> 16) as u16),
+                );
                 for (name, offset, interval) in [
                     ("probability32", P, probability),
                     ("probability_bf16", PB, probability.bf16()),
@@ -493,6 +537,11 @@ impl Proof<'_> {
                 sum_abs: [0.0; 2],
                 focus: bad[d],
             });
+            self.check_bf16_store(
+                "output_bf16",
+                DIV + i,
+                [self.inputs.output[i].to_bits(), self.inputs.expected[i]],
+            );
             self.values(
                 &Store {
                     name: "output_bf16",
