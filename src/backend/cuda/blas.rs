@@ -537,6 +537,7 @@ pub struct Blas {
     fp8: Option<super::linear::Fp8Ops>,
     nvfp4: Option<super::linear::NvFp4Ops>,
     skinny: CudaFunction,
+    skinny_fault: Option<Arc<super::skinny_fault::StoreFault>>,
     skinny_device: (usize, usize),
     skinny_plans: RefCell<BTreeMap<(usize, usize), (LaunchConfig, bool)>>,
     invariant_rows: usize,
@@ -687,9 +688,11 @@ impl Blas {
                 }
                 blas.linear(&w, &x.slice(..), &mut y.slice_mut(..), 8, output, input)?;
                 if graph {
-                    let captured = stream
-                        .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-                        .context("Lt gate captured no graph")?;
+                    let captured = crate::backend::cuda::skinny_fault::end_capture(
+                        stream.clone(),
+                        cudarc::driver::sys::CUgraphInstantiate_flags(0),
+                    )?
+                    .context("Lt gate captured no graph")?;
                     captured.launch()?;
                     stream.synchronize()?;
                 }
@@ -752,6 +755,14 @@ impl Blas {
             .result()?;
         }
         let workspace = stream.alloc_zeros::<u8>(4 * 1024 * 1024)?;
+        let skinny_module = cubin::module(&device.ctx, "gemm_skinny")?;
+        let skinny = skinny_module.load_function("gemm_skinny_bf16")?;
+        let skinny_fault = device
+            .info
+            .arch
+            .fp16_stored_half()
+            .then(|| super::skinny_fault::StoreFault::new(skinny_module, &stream))
+            .transpose()?;
         let handle = lt::create_handle()?;
         Ok(Self {
             choices: RefCell::new(BTreeMap::new()),
@@ -759,7 +770,8 @@ impl Blas {
             calibration,
             fp8: None,
             nvfp4: None,
-            skinny: cubin::module(&device.ctx, "gemm_skinny")?.load_function("gemm_skinny_bf16")?,
+            skinny,
+            skinny_fault,
             skinny_device: (device.info.sms, device.info.l2_bytes),
             skinny_plans: RefCell::new(BTreeMap::new()),
             invariant_rows: 0,
@@ -982,20 +994,27 @@ impl Blas {
         if tiny {
             launch.grid_dim.1 = shape.rows as u32;
         }
-        unsafe {
-            self.stream
-                .launch_builder(&self.skinny)
-                .arg(&wp)
-                .arg(&xp)
-                .arg(&yp)
-                .arg(&(shape.output as i32))
-                .arg(&(shape.input as i32))
-                .arg(&(shape.input as i64))
-                .arg(&(shape.rows as i32))
-                .arg(&i32::from(tiny))
-                .launch(launch)?;
+        let launch = || -> Result<()> {
+            unsafe {
+                self.stream
+                    .launch_builder(&self.skinny)
+                    .arg(&wp)
+                    .arg(&xp)
+                    .arg(&yp)
+                    .arg(&(shape.output as i32))
+                    .arg(&(shape.input as i32))
+                    .arg(&(shape.input as i64))
+                    .arg(&(shape.rows as i32))
+                    .arg(&i32::from(tiny))
+                    .launch(launch)?;
+            }
+            Ok(())
+        };
+        if let Some(fault) = &self.skinny_fault {
+            fault.run(&self.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn prepare_skinny(&self, shape: LinearShape) -> Result<()> {
         let mut plans = self.skinny_plans.borrow_mut();
@@ -3105,8 +3124,10 @@ mod tests {
                         shape.input,
                     );
                     if graph {
-                        let captured =
-                            stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                        let captured = crate::backend::cuda::skinny_fault::end_capture(
+                            stream.clone(),
+                            cudarc::driver::sys::CUgraphInstantiate_flags(0),
+                        );
                         launch?;
                         captured?.context("M1 gate captured no graph")?.launch()?;
                     } else {
@@ -3505,8 +3526,127 @@ mod tests {
         Ok(pass)
     }
 
+    fn check_skinny_range(
+        stream: &Arc<CudaStream>,
+        module: &Arc<cudarc::driver::CudaModule>,
+    ) -> Result<()> {
+        use crate::backend::cuda::skinny_fault::{StoreFault, end_capture};
+        use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+        let store = StoreFault::new(module.clone(), stream)?;
+        let half = module.load_function("gemm_skinny_bf16")?;
+        let wide = module.load_function("gemm_skinny_bf16_f32")?;
+        let (out, k) = (32usize, 256usize);
+        let mut weights = vec![f16::ZERO; out * k];
+        for row in weights.chunks_exact_mut(k) {
+            row[0] = f16::from_f32(256.0);
+            row[1] = f16::ONE;
+        }
+        let weights = stream.clone_htod(&weights)?;
+        let (wp, _wg) = weights.device_ptr(stream);
+        for m in [1usize, 16] {
+            let mut x = stream.alloc_zeros::<f16>(m * k)?;
+            let safe = stream.alloc_zeros::<f16>(m * k)?;
+            let mut y = stream.alloc_zeros::<f16>(m * out)?;
+            let mut safe_y = stream.alloc_zeros::<f16>(m * out)?;
+            let mut wide_y = stream.alloc_zeros::<f32>(m * out)?;
+            let xp = x.device_ptr(stream).0;
+            let safe_xp = safe.device_ptr(stream).0;
+            let yp = y.device_ptr_mut(stream).0;
+            let safe_yp = safe_y.device_ptr_mut(stream).0;
+            let wide_yp = wide_y.device_ptr_mut(stream).0;
+            for tiny in [0, 1] {
+                let project = |x, y| {
+                    store.run(stream, || {
+                        launch_row(
+                            stream,
+                            &half,
+                            Row {
+                                w: wp,
+                                x,
+                                y,
+                                out: out as i32,
+                                k: k as i32,
+                                m: m as i32,
+                                tiny,
+                            },
+                        )
+                    })
+                };
+                stream.synchronize()?;
+                stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                let captured = project(xp, yp).and_then(|()| project(safe_xp, safe_yp));
+                let graph = end_capture(stream.clone(), CUgraphInstantiate_flags(0));
+                captured?;
+                let graph = graph?.context("skinny range graph is empty")?;
+                for replay in [false, true] {
+                    for (first, second, valid) in [
+                        (256.0, -32.0, true),
+                        (256.0, 0.0, false),
+                        (256.0, -32.0, true),
+                        (-256.0, 0.0, false),
+                        (-256.0, 32.0, true),
+                        (f32::NAN, 0.0, false),
+                        (256.0, -32.0, true),
+                    ] {
+                        let mut input = vec![f16::ZERO; m * k];
+                        for row in input.chunks_exact_mut(k) {
+                            row[0] = f16::from_f32(first);
+                            row[1] = f16::from_f32(second);
+                        }
+                        stream.memcpy_htod(&input, &mut x)?;
+                        let result = if replay {
+                            graph.launch()
+                        } else {
+                            project(xp, yp)
+                        };
+                        if valid {
+                            result?;
+                            let expected = f16::from_f32(first * 256.0 + second);
+                            ensure!(
+                                stream.clone_dtoh(&y)?.iter().all(|v| *v == expected),
+                                "skinny store value m={m} tiny={tiny} replay={replay} expected={expected}"
+                            );
+                        } else {
+                            let err = result.expect_err("skinny GEMM accepted overflow or NaN");
+                            ensure!(
+                                err.to_string().contains("skinny GEMM FP16 output"),
+                                "unexpected skinny error: {err:#}"
+                            );
+                        }
+                        if first == 256.0 && second == 0.0 && !valid && !replay && tiny == 0 {
+                            unsafe {
+                                stream
+                                    .launch_builder(&wide)
+                                    .arg(&wp)
+                                    .arg(&xp)
+                                    .arg(&wide_yp)
+                                    .arg(&(out as i32))
+                                    .arg(&(k as i32))
+                                    .arg(&(k as i64))
+                                    .arg(&(m as i32))
+                                    .launch(Blas::skinny_launch(
+                                        LinearShape {
+                                            rows: m,
+                                            output: out,
+                                            input: k,
+                                        },
+                                        false,
+                                    )?)?;
+                            }
+                            ensure!(
+                                stream.clone_dtoh(&wide_y)?.iter().all(|&v| v == 65_536.0),
+                                "F32 skinny GEMM lost exact +65536 at m={m}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
-    #[ignore = "4090 FP16 skinny GEMM against the production BF16 kernel"]
+    #[ignore = "FP16 skinny GEMM boundaries and BF16 production floor"]
     fn gemm_skinny_fp16_matches_bf16_floor_gpu() -> Result<()> {
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -3514,15 +3654,21 @@ mod tests {
         );
         let device = Device::new(0)?;
         let sm = cubin::capability(&device.ctx)?;
-        let path = PathBuf::from(env!("OUT_DIR")).join(format!("gemm_skinny_fp16_sm{sm}.cubin"));
-        let bytes = std::fs::read(&path).with_context(|| format!("missing fp16 cubin sm_{sm}"))?;
-        let fp16_module = device
-            .ctx
-            .load_module(cudarc::nvrtc::Ptx::from_binary(bytes))?;
+        let name = if sm == 75 {
+            "gemm_skinny"
+        } else {
+            "gemm_skinny_fp16"
+        };
+        let fp16_module = cubin::module(&device.ctx, name)?;
+        let stream = &device.stream;
+        check_skinny_range(stream, &fp16_module)?;
+        println!("SKINNY_FP16_RANGE_SUMMARY sm={sm} half_cases=56 wide_cases=2 defects=0");
+        if sm == 75 {
+            return Ok(());
+        }
         let fp16 = fp16_module.load_function("gemm_skinny_bf16")?;
         let bf16_module = cubin::module(&device.ctx, "gemm_skinny")?;
         let bf16_fn = bf16_module.load_function("gemm_skinny_bf16")?;
-        let stream = &device.stream;
         println!("GPU sm_{sm}");
         let mut draw = Draw(1);
         let mut defects = 0usize;

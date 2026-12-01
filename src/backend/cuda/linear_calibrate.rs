@@ -211,7 +211,10 @@ impl Environment {
             s.synchronize()?;
             s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
             let launched = launch(&implementation, &mut out);
-            let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+            let captured = crate::backend::cuda::skinny_fault::end_capture(
+                s.clone(),
+                sys::CUgraphInstantiate_flags(0),
+            );
             launched?;
             let graph = captured?.context("empty linear candidate Graph")?;
             graph.upload()?;

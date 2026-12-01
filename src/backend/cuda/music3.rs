@@ -425,7 +425,10 @@ impl Runtime {
         s.synchronize()?;
         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         let result = program(self);
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            s.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         result?;
         let graph = captured?.context("Music3 graph capture was empty")?;
         graph.upload()?;

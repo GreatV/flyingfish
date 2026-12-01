@@ -13191,7 +13191,12 @@ impl ProducerCase<'_> {
         )?);
         Ok(result)
     }
-    fn capture(&self, blas: &Blas, fused: bool, gemm: bool) -> Result<cudarc::driver::CudaGraph> {
+    fn capture(
+        &self,
+        blas: &Blas,
+        fused: bool,
+        gemm: bool,
+    ) -> Result<crate::backend::gpu::CudaGraph> {
         use cudarc::driver::sys;
         self.device.finish_upload()?;
         self.device
@@ -13200,10 +13205,10 @@ impl ProducerCase<'_> {
         let launch = self
             .produce(fused)
             .and_then(|_| if gemm { self.gemm(blas) } else { Ok(()) });
-        let graph = self
-            .device
-            .stream
-            .end_capture(sys::CUgraphInstantiate_flags(0));
+        let graph = crate::backend::cuda::skinny_fault::end_capture(
+            self.device.stream.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         launch?;
         graph?.context("producer graph missing")
     }

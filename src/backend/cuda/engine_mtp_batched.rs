@@ -1,12 +1,13 @@
 //! Fixed-row Prefill verification on the same Engine. The policy controller
 //! owns commit/rollback; this adapter owns the CUDA graphs and hidden frame.
 use super::*;
+use crate::backend::gpu::CudaGraph;
 use crate::{
     backend::cuda::{linear::LinearWeightRef, ops::grid},
     backend::{Head, Input, Mask, Step},
     mtp::batched::{self as policy, BatchRound, BatchedBackend},
 };
-use cudarc::driver::{CudaGraph, sys};
+use cudarc::driver::sys;
 
 fn optional_verify_graphs<G>(
     graph: bool,
@@ -186,7 +187,10 @@ impl Engine {
                 );
                 s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let launches = self.mtp_batch_launch(batch, rows);
-                let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+                let captured = crate::backend::cuda::skinny_fault::end_capture(
+                    s.clone(),
+                    sys::CUgraphInstantiate_flags(0),
+                );
                 launches?;
                 #[cfg(test)]
                 ensure!(

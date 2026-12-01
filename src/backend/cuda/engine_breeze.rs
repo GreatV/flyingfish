@@ -542,9 +542,10 @@ fn with_graph(k: &Kern, kind: Replay, mut body: impl FnMut() -> Result<()>) -> R
         )
         .context("graph begin")?;
     let ran = body();
-    let captured = k
-        .stream
-        .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+    let captured = crate::backend::cuda::skinny_fault::end_capture(
+        k.stream.clone(),
+        cudarc::driver::sys::CUgraphInstantiate_flags(0),
+    );
     ran.context("graph body")?;
     let graph = captured?.context("empty graph")?;
     graph.upload().context("graph upload")?;
