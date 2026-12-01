@@ -20,6 +20,7 @@ pub struct GgufFile {
     map: Mmap,
     header: GgufHeader,
     tensors: Vec<GgufTensor>,
+    tensor_order: Vec<usize>,
     data_start: u64,
     orig_shapes: BTreeMap<String, Vec<u32>>,
 }
@@ -94,6 +95,7 @@ impl GgufFile {
             map,
             header: parsed.header,
             tensors: parsed.tensors,
+            tensor_order: parsed.tensor_order,
             data_start: parsed.data_start,
             orig_shapes: parsed.orig_shapes,
         })
@@ -122,20 +124,16 @@ impl GgufFile {
     }
 
     pub fn tensor(&self, name: &str) -> Option<&GgufTensor> {
-        self.tensors.iter().find(|t| t.name == name)
+        let pos = self
+            .tensor_order
+            .binary_search_by(|&idx| self.tensors[idx].name.as_str().cmp(name))
+            .ok()?;
+        Some(&self.tensors[self.tensor_order[pos]])
     }
 
     pub fn tensors(&self) -> impl Iterator<Item = &GgufTensor> {
         self.tensors.iter()
     }
-}
-
-enum MetaValue {
-    U32(u32),
-    I32(i32),
-    I32Array(Vec<i32>),
-    Str(String),
-    Other,
 }
 
 struct SliceReader<'a> {
@@ -171,11 +169,6 @@ impl<'a> SliceReader<'a> {
         Ok(self.take(1, what)?[0])
     }
 
-    fn u16(&mut self, what: &str) -> Result<u16> {
-        let b = self.take(2, what)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
     fn u32(&mut self, what: &str) -> Result<u32> {
         let b = self.take(4, what)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -192,22 +185,20 @@ impl<'a> SliceReader<'a> {
         ]))
     }
 
-    fn f32(&mut self, what: &str) -> Result<f32> {
-        let b = self.take(4, what)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn f64(&mut self, what: &str) -> Result<f64> {
-        let b = self.take(8, what)?;
-        Ok(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn string(&mut self, what: &str) -> Result<String> {
+    fn str(&mut self, what: &str) -> Result<&'a str> {
         let len = usize::try_from(self.u64(what)?).context("GGUF string length overflow")?;
         let bytes = self.take(len, what)?;
-        String::from_utf8(bytes.to_vec()).with_context(|| format!("invalid UTF-8 in {what}"))
+        std::str::from_utf8(bytes).with_context(|| format!("invalid UTF-8 in {what}"))
+    }
+
+    fn bounded_str(&mut self, max_len: usize, what: &str) -> Result<&'a str> {
+        let len = usize::try_from(self.u64(what)?).context("GGUF string length overflow")?;
+        ensure!(
+            len <= max_len,
+            "{what} is {len} bytes, over the {max_len}-byte limit"
+        );
+        let bytes = self.take(len, what)?;
+        std::str::from_utf8(bytes).with_context(|| format!("invalid UTF-8 in {what}"))
     }
 }
 
@@ -228,6 +219,7 @@ fn ensure_capacity(
 struct ParsedGguf {
     header: GgufHeader,
     tensors: Vec<GgufTensor>,
+    tensor_order: Vec<usize>,
     data_start: u64,
     orig_shapes: BTreeMap<String, Vec<u32>>,
 }
@@ -259,29 +251,55 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
     let mut alignment = DEFAULT_ALIGNMENT;
     let mut architecture = None;
     let mut orig_shapes = BTreeMap::new();
+    let mut seen_keys = HashSet::new();
     for _ in 0..kv_count {
-        let key = r.string("metadata key")?;
+        let key = r.str("metadata key")?;
+        ensure!(seen_keys.insert(key), "duplicate metadata key {key:?}");
         let value_type = r.u32("metadata value type")?;
-        let value = read_meta_value(&mut r, value_type, &key, 0)?;
-        match value {
-            MetaValue::U32(v) if key == "general.alignment" => alignment = v,
-            MetaValue::Str(s) if key == "general.architecture" => architecture = Some(s),
-            MetaValue::I32(v) => {
-                if let Some(name) = key.strip_prefix("comfy.gguf.orig_shape.") {
+        if key == "general.alignment" {
+            ensure!(
+                value_type == 4,
+                "metadata {key:?} must be u32 (type 4), got type {value_type}"
+            );
+            alignment = r.u32(key)?;
+        } else if key == "general.architecture" {
+            ensure!(
+                value_type == 8,
+                "metadata {key:?} must be string (type 8), got type {value_type}"
+            );
+            architecture = Some(r.str(key)?.to_owned());
+        } else if let Some(name) = key.strip_prefix("comfy.gguf.orig_shape.") {
+            ensure!(!name.is_empty(), "metadata {key:?} has empty tensor name");
+            match value_type {
+                5 => {
+                    let v = r.i32(key)?;
                     ensure!(v > 0, "metadata {key:?} has non-positive value {v}");
                     orig_shapes.insert(name.to_owned(), vec![v as u32]);
                 }
-            }
-            MetaValue::I32Array(values) => {
-                if let Some(name) = key.strip_prefix("comfy.gguf.orig_shape.") {
+                9 => {
+                    let element_type = r.u32("array element type")?;
                     ensure!(
-                        values.iter().all(|&v| v > 0),
-                        "metadata {key:?} has a non-positive dimension"
+                        element_type == 5,
+                        "metadata {key:?} array must hold i32 (type 5), got type {element_type}"
                     );
-                    orig_shapes.insert(name.to_owned(), values.iter().map(|&v| v as u32).collect());
+                    let len = usize::try_from(r.u64("array length")?)
+                        .context("GGUF array length overflow")?;
+                    ensure!(len > 0, "metadata {key:?} has empty shape array");
+                    ensure_capacity(r.remaining(), len, 4, "metadata i32 array")?;
+                    let mut dims = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let v = r.i32(key)?;
+                        ensure!(v > 0, "metadata {key:?} has a non-positive dimension");
+                        dims.push(v as u32);
+                    }
+                    orig_shapes.insert(name.to_owned(), dims);
                 }
+                other => bail!(
+                    "metadata {key:?} must be i32 (type 5) or i32 array (type 9), got type {other}"
+                ),
             }
-            _ => {}
+        } else {
+            skip_meta_value(&mut r, value_type, key, 0)?;
         }
     }
 
@@ -298,12 +316,9 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
     )?;
     let mut tensors = Vec::with_capacity(tensor_count);
     for _ in 0..tensor_count {
-        let name = r.string("tensor name")?;
-        ensure!(
-            name.len() <= MAX_TENSOR_NAME_BYTES,
-            "tensor name {name:?} is {} bytes, over the {MAX_TENSOR_NAME_BYTES}-byte limit",
-            name.len()
-        );
+        let name = r
+            .bounded_str(MAX_TENSOR_NAME_BYTES, "tensor name")?
+            .to_owned();
         let n_dimensions = r.u32("tensor dimension count")?;
         ensure!(
             n_dimensions <= MAX_TENSOR_DIMS,
@@ -358,18 +373,13 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
         );
     }
 
-    ensure_capacity(
-        buf.len(),
-        tensors.len(),
-        MIN_TENSOR_RECORD_BYTES,
-        "tensor name set",
-    )?;
-    let mut names = HashSet::with_capacity(tensors.len());
-    for t in &tensors {
+    let mut tensor_order: Vec<usize> = (0..tensors.len()).collect();
+    tensor_order.sort_unstable_by(|&a, &b| tensors[a].name.cmp(&tensors[b].name));
+    for pair in tensor_order.windows(2) {
         ensure!(
-            names.insert(t.name.as_str()),
+            tensors[pair[0]].name != tensors[pair[1]].name,
             "duplicate tensor name {:?}",
-            t.name
+            tensors[pair[0]].name
         );
     }
 
@@ -381,73 +391,83 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
             architecture,
         },
         tensors,
+        tensor_order,
         data_start,
         orig_shapes,
     })
 }
 
-fn read_meta_value(
-    r: &mut SliceReader,
-    value_type: u32,
-    key: &str,
-    depth: u32,
-) -> Result<MetaValue> {
+fn scalar_meta_width(value_type: u32) -> Option<usize> {
+    match value_type {
+        0 | 1 => Some(1),
+        2 | 3 => Some(2),
+        4 | 5 | 6 => Some(4),
+        10 | 11 | 12 => Some(8),
+        _ => None,
+    }
+}
+
+fn skip_meta_value(r: &mut SliceReader<'_>, value_type: u32, key: &str, depth: u32) -> Result<()> {
     ensure!(
         depth <= MAX_META_NESTING,
         "metadata {key:?} nests deeper than {MAX_META_NESTING} arrays"
     );
-    Ok(match value_type {
-        0 | 1 => {
-            r.u8(key)?;
-            MetaValue::Other
-        }
-        2 | 3 => {
-            r.u16(key)?;
-            MetaValue::Other
-        }
-        4 => MetaValue::U32(r.u32(key)?),
-        5 => MetaValue::I32(r.i32(key)?),
-        6 => {
-            r.f32(key)?;
-            MetaValue::Other
-        }
+    if let Some(width) = scalar_meta_width(value_type) {
+        r.take(width, key)?;
+        return Ok(());
+    }
+    match value_type {
         7 => {
             let b = r.u8(key)?;
             ensure!(
                 b == 0 || b == 1,
                 "metadata {key:?} has invalid bool value {b}"
             );
-            MetaValue::Other
+            Ok(())
         }
-        8 => MetaValue::Str(r.string(key)?),
+        8 => {
+            r.str(key)?;
+            Ok(())
+        }
         9 => {
             let element_type = r.u32("array element type")?;
             let len =
                 usize::try_from(r.u64("array length")?).context("GGUF array length overflow")?;
-            if element_type == 5 {
-                ensure_capacity(r.remaining(), len, 4, "metadata i32 array")?;
-                let mut values = Vec::with_capacity(len);
-                for _ in 0..len {
-                    values.push(r.i32(key)?);
+            if let Some(width) = scalar_meta_width(element_type) {
+                ensure_capacity(r.remaining(), len, width, "metadata array")?;
+                r.take(len * width, key)?;
+                return Ok(());
+            }
+            match element_type {
+                7 => {
+                    ensure_capacity(r.remaining(), len, 1, "metadata bool array")?;
+                    for &b in r.take(len, key)? {
+                        ensure!(
+                            b == 0 || b == 1,
+                            "metadata {key:?} has invalid bool value {b}"
+                        );
+                    }
+                    Ok(())
                 }
-                MetaValue::I32Array(values)
-            } else {
-                for _ in 0..len {
-                    read_meta_value(r, element_type, key, depth + 1)?;
+                8 => {
+                    ensure_capacity(r.remaining(), len, 8, "metadata string array")?;
+                    for _ in 0..len {
+                        r.str(key)?;
+                    }
+                    Ok(())
                 }
-                MetaValue::Other
+                9 => {
+                    ensure_capacity(r.remaining(), len, 12, "metadata nested array")?;
+                    for _ in 0..len {
+                        skip_meta_value(r, 9, key, depth + 1)?;
+                    }
+                    Ok(())
+                }
+                other => bail!("metadata {key:?} has unknown array element type {other}"),
             }
         }
-        10 | 11 => {
-            r.u64(key)?;
-            MetaValue::Other
-        }
-        12 => {
-            r.f64(key)?;
-            MetaValue::Other
-        }
         other => bail!("metadata {key:?} has unknown value type {other}"),
-    })
+    }
 }
 
 fn tensor_nbytes(name: &str, ggml_type: GgmlType, dims: &[u64]) -> Result<usize> {
@@ -455,20 +475,23 @@ fn tensor_nbytes(name: &str, ggml_type: GgmlType, dims: &[u64]) -> Result<usize>
         (Some(size), Some(bytes)) => (size as u128, bytes as u128),
         _ => bail!("tensor {name:?} has unsupported type {ggml_type:?}"),
     };
+    ensure!(!dims.is_empty(), "tensor {name:?} has zero dimensions");
+    for &d in dims {
+        ensure!(d > 0, "tensor {name:?} has a zero dimension");
+    }
+    ensure!(
+        u128::from(dims[0]).is_multiple_of(block_size),
+        "tensor {name:?} innermost dimension {} is not a multiple of block size {block_size}",
+        dims[0]
+    );
     let elements = dims
         .iter()
         .try_fold(1u128, |acc, &d| acc.checked_mul(u128::from(d)))
         .context("GGUF tensor element count overflow")?;
-    ensure!(
-        elements.is_multiple_of(block_size),
-        "tensor {name:?} has {elements} elements, not a multiple of block size {block_size}"
-    );
-    let nbytes = elements / block_size * block_bytes;
-    ensure!(
-        nbytes <= usize::MAX as u128,
-        "tensor {name:?} is {nbytes} bytes, too large"
-    );
-    Ok(nbytes as usize)
+    let nbytes = (elements / block_size)
+        .checked_mul(block_bytes)
+        .context("GGUF tensor byte count overflow")?;
+    usize::try_from(nbytes).with_context(|| format!("tensor {name:?} is {nbytes} bytes, too large"))
 }
 
 #[cfg(test)]
@@ -691,5 +714,177 @@ mod tests {
             parse(&nested(MAX_META_NESTING as usize)).is_ok(),
             "rejected metadata nested exactly at the limit"
         );
+    }
+
+    #[test]
+    fn tensor_nbytes_rejects_overflow_empty_zero_and_misaligned_ne0() -> Result<()> {
+        assert!(tensor_nbytes("empty", GgmlType::F32, &[]).is_err());
+        assert!(tensor_nbytes("zero", GgmlType::F32, &[32, 0]).is_err());
+        assert!(tensor_nbytes("misaligned_q4", GgmlType::Q4_0, &[16, 2]).is_err());
+        assert!(tensor_nbytes("overflow", GgmlType::F32, &[1u64 << 63, 1u64 << 63]).is_err());
+        assert_eq!(tensor_nbytes("ok_q4", GgmlType::Q4_0, &[32, 2])?, 36);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_tensor_name_is_rejected_before_slice_read() {
+        let mut bytes = Vec::new();
+        put_u32(&mut bytes, MAGIC);
+        put_u32(&mut bytes, 3);
+        put_u64(&mut bytes, 1);
+        put_u64(&mut bytes, 0);
+        put_u64(&mut bytes, 1 << 30);
+        bytes.resize(128, 0);
+        let err = parse(&bytes)
+            .err()
+            .expect("oversized name accepted")
+            .to_string();
+        assert!(err.contains("over the 64-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn metadata_strict_validation_rejects_duplicates_wrong_types_and_bad_arrays() {
+        let make = |write_kvs: &dyn Fn(&mut Vec<u8>), kv_count: u64| {
+            let mut b = Vec::new();
+            put_u32(&mut b, MAGIC);
+            put_u32(&mut b, 3);
+            put_u64(&mut b, 0);
+            put_u64(&mut b, kv_count);
+            write_kvs(&mut b);
+            while b.len() % 32 != 0 {
+                b.push(0);
+            }
+            b
+        };
+
+        let dup = make(
+            &|b| {
+                put_str(b, "dup.key");
+                put_u32(b, 4);
+                put_u32(b, 1);
+                put_str(b, "dup.key");
+                put_u32(b, 4);
+                put_u32(b, 2);
+            },
+            2,
+        );
+        assert!(parse(&dup).is_err());
+
+        let wrong_align = make(
+            &|b| {
+                put_str(b, "general.alignment");
+                put_u32(b, 5);
+                put_u32(b, 32);
+            },
+            1,
+        );
+        assert!(parse(&wrong_align).is_err());
+
+        let wrong_arch = make(
+            &|b| {
+                put_str(b, "general.architecture");
+                put_u32(b, 4);
+                put_u32(b, 7);
+            },
+            1,
+        );
+        assert!(parse(&wrong_arch).is_err());
+
+        let empty_orig_name = make(
+            &|b| {
+                put_str(b, "comfy.gguf.orig_shape.");
+                put_u32(b, 5);
+                put_u32(b, 16);
+            },
+            1,
+        );
+        assert!(parse(&empty_orig_name).is_err());
+
+        let empty_orig_arr = make(
+            &|b| {
+                put_str(b, "comfy.gguf.orig_shape.w");
+                put_u32(b, 9);
+                put_u32(b, 5);
+                put_u64(b, 0);
+            },
+            1,
+        );
+        assert!(parse(&empty_orig_arr).is_err());
+
+        let bad_empty_elem = make(
+            &|b| {
+                put_str(b, "bad.array");
+                put_u32(b, 9);
+                put_u32(b, 99);
+                put_u64(b, 0);
+            },
+            1,
+        );
+        assert!(parse(&bad_empty_elem).is_err());
+
+        let bad_bool = make(
+            &|b| {
+                put_str(b, "flags");
+                put_u32(b, 9);
+                put_u32(b, 7);
+                put_u64(b, 2);
+                b.extend_from_slice(&[1, 2]);
+            },
+            1,
+        );
+        assert!(parse(&bad_bool).is_err());
+
+        let valid_skipped = make(
+            &|b| {
+                put_str(b, "scores");
+                put_u32(b, 9);
+                put_u32(b, 6);
+                put_u64(b, 4);
+                b.extend_from_slice(&[0u8; 16]);
+                put_str(b, "tokens");
+                put_u32(b, 9);
+                put_u32(b, 8);
+                put_u64(b, 2);
+                put_str(b, "hello");
+                put_str(b, "world");
+                put_str(b, "comfy.gguf.orig_shape.w");
+                put_u32(b, 9);
+                put_u32(b, 5);
+                put_u64(b, 2);
+                put_u32(b, 16);
+                put_u32(b, 32);
+            },
+            3,
+        );
+        let parsed = parse(&valid_skipped).expect("valid skipped arrays");
+        assert_eq!(parsed.orig_shapes.get("w"), Some(&vec![16, 32]));
+    }
+
+    #[test]
+    fn indexed_tensor_lookup_handles_miss_and_rejects_duplicate_names() -> Result<()> {
+        let tmp = TempGguf::new(&synthetic())?;
+        let file = GgufFile::open(&tmp.0)?;
+        assert!(file.tensor("f32.tensor").is_some());
+        assert!(file.tensor("q4.tensor").is_some());
+        assert!(file.tensor("missing.tensor").is_none());
+
+        let mut dup = Vec::new();
+        put_u32(&mut dup, MAGIC);
+        put_u32(&mut dup, 3);
+        put_u64(&mut dup, 2);
+        put_u64(&mut dup, 0);
+        for off in [0u64, 32] {
+            put_str(&mut dup, "same");
+            put_u32(&mut dup, 1);
+            put_u64(&mut dup, 4);
+            put_u32(&mut dup, 0);
+            put_u64(&mut dup, off);
+        }
+        while dup.len() % 32 != 0 {
+            dup.push(0);
+        }
+        dup.extend_from_slice(&[0u8; 64]);
+        assert!(parse(&dup).is_err());
+        Ok(())
     }
 }
