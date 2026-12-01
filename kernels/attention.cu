@@ -86,13 +86,38 @@ constexpr int DH  = 128;                // head_dim
 constexpr int TP  = 16;                 // lanes cooperating on one key position
 constexpr float SCALE = 0.08838834764831845f;   // 1/sqrt(128)
 
-// Load 8 bf16 (one 16B vector) and widen to 8 floats.
+__device__ __forceinline__ float2 decode_widen_pair(__nv_bfloat162 word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  __half2 pair;
+  __builtin_memcpy(&pair, &word, sizeof(pair));
+  return __half22float2(pair);
+#else
+  return __bfloat1622float2(word);
+#endif
+}
+__device__ __forceinline__ float decode_widen(bf16 word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
+#else
+  return __bfloat162float(word);
+#endif
+}
+__device__ __forceinline__ bf16 decode_round(float value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  if (!(fabsf(value) <= 65504.0f)) __trap();
+  return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+#else
+  return __float2bfloat16(value);
+#endif
+}
+
+// Eight physical 16-bit words occupy one 16-byte vector.
 __device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
   const uint4 r = *reinterpret_cast<const uint4*>(p);
   const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float2 f = __bfloat1622float2(h[i]);
+    const float2 f = decode_widen_pair(h[i]);
     out[2 * i]     = f.x;
     out[2 * i + 1] = f.y;
   }
@@ -100,8 +125,8 @@ __device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
 __device__ __forceinline__ void ld_bf4(const bf16* __restrict__ p, float* out) {
   const uint2 r = *reinterpret_cast<const uint2*>(p);
   const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
-  const float2 f0 = __bfloat1622float2(h[0]);
-  const float2 f1 = __bfloat1622float2(h[1]);
+  const float2 f0 = decode_widen_pair(h[0]);
+  const float2 f1 = decode_widen_pair(h[1]);
   out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
 }
 __device__ __forceinline__ void st_f8(float* __restrict__ p, const float* v) {
@@ -111,7 +136,7 @@ __device__ __forceinline__ void st_f8(float* __restrict__ p, const float* v) {
 __device__ __forceinline__ void st_f4(float* __restrict__ p, const float* v) {
   *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
 }
-// VPR bf16 in, VPR fp32 out; 16B loads when VPR % 8 == 0, else 8B loads.
+// VPR physical words widen to FP32 in 16-byte or 8-byte loads.
 template <int VPR>
 __device__ __forceinline__ void ld_vec(const bf16* __restrict__ p, float* out) {
   static_assert(VPR % 4 == 0, "VPR must be a multiple of 4 for vectorized loads");
@@ -360,7 +385,7 @@ __device__ __forceinline__ void fd_phase2_body(const float* __restrict__ p_m,
     __syncthreads();
   }
   float sink = -3.0e38f;
-  if constexpr (SINK) sink = __bfloat162float(sinks[qh]);
+  if constexpr (SINK) sink = decode_widen(sinks[qh]);
   float M = red[0];
   if constexpr (SINK) M = fmaxf(M, sink);
 
@@ -392,7 +417,7 @@ __device__ __forceinline__ void fd_phase2_body(const float* __restrict__ p_m,
   }
 
   const float inv = (lse > 0.0f) ? (1.0f / lse) : 0.0f;
-  if (g == 0) o[qh * DH + d] = __float2bfloat16(acc * inv);   // only group 0 holds the reduced acc
+  if (g == 0) o[qh * DH + d] = decode_round(acc * inv);   // only group 0 holds the reduced acc
   if (output_lse && tid == 0) output_lse[qh] = M + logf(lse);
 }
 
@@ -543,9 +568,9 @@ extern "C" __global__ void attention_sink_rescale(
        i += (long long)gridDim.x * blockDim.x) {
     const int row = (int)(i / (heads * 128));
     const int head = (int)(i / 128) % heads;
-    const float logit = __bfloat162float(sinks[head]);
+    const float logit = decode_widen(sinks[head]);
     const float denominator = 1.0f + __expf(logit - lse[(long long)head * rows + row]);
-    output[i] = __float2bfloat16(__bfloat162float(output[i]) / denominator);
+    output[i] = decode_round(decode_widen(output[i]) / denominator);
   }
 }
 
@@ -839,7 +864,7 @@ __device__ __forceinline__ void fdmq_phase2_body(const float* __restrict__ p_m,
   const float inv = (lse > 0.0f) ? (1.0f / lse) : 0.0f;
   // only group 0 holds the reduced acc
   if (g == 0) o[(size_t)qi * o_tok_stride + (size_t)qh * o_head_stride + d] =
-      __float2bfloat16(acc * inv);
+      decode_round(acc * inv);
 }
 
 #define FD_GUARD_MQ(QP) do { \
