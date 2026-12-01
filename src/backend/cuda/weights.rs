@@ -3617,6 +3617,35 @@ impl WeightCatalog {
         anyhow::bail!("dense disk staging extent did not converge")
     }
 
+    fn qwen_backbone_half(layer: Option<u32>, role: &str) -> bool {
+        if layer.is_some() {
+            matches!(
+                role,
+                "input_layernorm.weight"
+                    | "post_attention_layernorm.weight"
+                    | "self_attn.q_norm.weight"
+                    | "self_attn.k_norm.weight"
+                    | "linear_attn.conv1d.weight"
+                    | "linear_attn.A_log"
+                    | "linear_attn.dt_bias"
+                    | "linear_attn.norm.weight"
+            )
+        } else {
+            matches!(
+                role,
+                "model.embed_tokens.weight"
+                    | "model.norm.weight"
+                    | "lm_head.weight"
+                    | "model.language_model.embed_tokens.weight"
+                    | "model.language_model.norm.weight"
+                    | "language_model.embed_tokens.weight"
+                    | "language_model.norm.weight"
+                    | "lm.embed_tokens.weight"
+                    | "lm.norm.weight"
+            )
+        }
+    }
+
     fn select_dense_half(
         loader: &mut Loader<'_>,
         manifest: &TensorManifest,
@@ -3627,10 +3656,15 @@ impl WeightCatalog {
             && spec.moe.is_none()
             && spec.linear_format == crate::model_spec::LinearFormat::Bf16
         {
+            use crate::model_spec::Architecture;
+            let qwen = matches!(
+                spec.architecture,
+                Architecture::Qwen3 | Architecture::Qwen35Text
+            );
             loader.select_fp16(manifest, |e| {
                 e.scope == crate::checkpoint::TensorScope::Text
-                    && e.layer.is_some()
-                    && e.is_linear_projection()
+                    && ((e.layer.is_some() && e.is_linear_projection())
+                        || (qwen && Self::qwen_backbone_half(e.layer, &e.role)))
             });
         }
     }
@@ -4313,6 +4347,157 @@ mod tests {
     use super::*;
     use half::bf16;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn qwen_dense_backbone_half_roles() {
+        for role in [
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+            "lm.embed_tokens.weight",
+            "lm.norm.weight",
+        ] {
+            assert!(WeightCatalog::qwen_backbone_half(None, role));
+            assert!(!WeightCatalog::qwen_backbone_half(Some(3), role));
+        }
+        for role in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.k_norm.weight",
+            "linear_attn.conv1d.weight",
+            "linear_attn.A_log",
+            "linear_attn.dt_bias",
+            "linear_attn.norm.weight",
+        ] {
+            assert!(WeightCatalog::qwen_backbone_half(Some(3), role));
+            assert!(!WeightCatalog::qwen_backbone_half(None, role));
+        }
+        assert!(!WeightCatalog::qwen_backbone_half(
+            None,
+            "codec.embed_tokens.weight"
+        ));
+        assert!(!WeightCatalog::qwen_backbone_half(
+            Some(0),
+            "self_attn.A_log"
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn qwen_dense_global_half_upload_gpu() -> Result<()> {
+        use crate::backend::gpu::DevicePtr;
+        use crate::backend::setup::DeviceArchitecture;
+        let device = Device::new(0)?;
+        let mut root = std::env::temp_dir();
+        root.push(format!("ff-qwen-dense-global-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let config =
+                serde_json::from_str(include_str!("../../../tests/data/music3-qwen3-config.json"))?;
+            let spec = crate::model_spec::ModelSpec::qwen3(&config)?;
+            for (case, tied, bad) in [(0, true, false), (1, false, false), (2, true, true)] {
+                let dir = root.join(case.to_string());
+                std::fs::create_dir(&dir)?;
+                let mut tensors = crate::tensors::Tensors::default();
+                let mut entries = BTreeMap::new();
+                for (name, values) in [
+                    (
+                        "model.embed_tokens.weight",
+                        vec![1.0, -1.0, 65280.0, -65280.0],
+                    ),
+                    (
+                        "model.norm.weight",
+                        vec![if bad { -65536.0 } else { 1.0 }, 2.0],
+                    ),
+                    ("lm_head.weight", vec![2.0, -2.0, 3.0, -3.0]),
+                ] {
+                    if tied && name == "lm_head.weight" {
+                        continue;
+                    }
+                    let shape = if values.len() == 4 {
+                        vec![2, 2]
+                    } else {
+                        vec![2]
+                    };
+                    let words: Vec<_> = values.into_iter().map(bf16::from_f32).collect();
+                    tensors.bf16(name.to_owned(), shape.clone(), &words)?;
+                    entries.insert(
+                        name.to_owned(),
+                        TensorEntry {
+                            dtype: Dtype::BF16,
+                            shape,
+                            bytes: words.len() * 2,
+                            shard: "model.safetensors".into(),
+                            load: true,
+                            data_start: 0,
+                            data_offsets: [0, 0],
+                            scope: crate::checkpoint::TensorScope::Text,
+                            layer: None,
+                            role: name.into(),
+                            scale_name: None,
+                            quant: None,
+                            swap_halves: false,
+                        },
+                    );
+                }
+                tensors.save_new(&dir.join("model.safetensors"))?;
+                let mapped = MappedCheckpoint::open(&dir)?;
+                let manifest = TensorManifest {
+                    resident_bytes: entries.values().map(|e| e.bytes).sum(),
+                    entries,
+                };
+                for arch in [DeviceArchitecture::Cuda(75), device.info.arch.clone()] {
+                    let loaded = checkpoint_mapped(&mapped, &device, None, false, |loader| {
+                        WeightCatalog::select_dense_half(loader, &manifest, &spec, &arch);
+                        manifest
+                            .entries
+                            .iter()
+                            .map(|(name, entry)| {
+                                Ok((name.clone(), StoredTensor::load(loader, name, entry)?))
+                            })
+                            .collect::<Result<BTreeMap<_, _>>>()
+                    });
+                    if bad && arch.fp16_stored_half() {
+                        let error = loaded.err().context("overflowing norm accepted")?;
+                        ensure!(
+                            format!("{error:#}").contains("model.norm.weight"),
+                            "{error:#}"
+                        );
+                        continue;
+                    }
+                    let mut catalog = WeightCatalog {
+                        dense: None,
+                        classic: None,
+                        linear_format: spec.linear_format,
+                        tensors: loaded?.0,
+                        manifest: manifest.clone(),
+                        bytes: manifest.resident_bytes,
+                        upload_content_sha256: None,
+                        upload_hashed_bytes: None,
+                        load_wall_ms: 0.0,
+                    };
+                    let globals = catalog.take_globals()?;
+                    let embedding = globals.embedding();
+                    assert_eq!(
+                        embedding.device_ptr(&device.stream).0
+                            == globals.head.device_ptr(&device.stream).0,
+                        tied
+                    );
+                    let words = device.stream.clone_dtoh(embedding)?;
+                    let bits = words.into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+                    if arch.fp16_stored_half() {
+                        assert_eq!(bits, [0x3c00, 0xbc00, 0x7bf8, 0xfbf8]);
+                    } else {
+                        assert_eq!(bits, [0x3f80, 0xbf80, 0x477f, 0xc77f]);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
+    }
 
     /// The supply's published reads that no upload retired and that wait in no slot.
     fn released_entries(dense: &DenseStreaming) -> u64 {
