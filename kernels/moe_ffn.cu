@@ -454,6 +454,7 @@ __device__ __forceinline__ void moe_act_quant(
   const int lane = int(threadIdx.x % 32);
   const size_t base = (size_t)group * W4A8_SCALE_BLOCK;
   const float value = __bfloat162float(x[base + lane]);
+  if (!isfinite(value)) __trap();
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[base + lane] = code;
