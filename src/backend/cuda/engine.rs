@@ -647,7 +647,8 @@ enum CaptureFault {
 enum SetupMode {
     Ready,
     Media {
-        reserved_bytes: usize,
+        // Indexed by the device's fp16_stored_half() result.
+        reserved_bytes: [usize; 2],
     },
     Prepare,
     #[cfg(feature = "cuda")]
@@ -950,7 +951,8 @@ impl Engine {
                 "requested prefill chunk cannot fit a complete image block"
             );
         }
-        let (audio, vision, request) = Self::multimodal_request_bytes(&spec, input, capacity)?;
+        let (audio, vision, request) =
+            Self::multimodal_request_bytes(&spec, input, &plan, capacity)?;
         let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
         let mut reserved_bytes = request;
         for (present, policy) in [
@@ -958,10 +960,13 @@ impl Engine {
             (vision != 0, crate::checkpoint::LoadPolicy::VisionOnly),
         ] {
             if present {
-                reserved_bytes = reserved_bytes
-                    .checked_add(checkpoint.manifest(&spec, policy)?.resident_bytes)
-                    .and_then(|n| n.checked_add(1024 * 1024))
-                    .context("media setup reservation overflow")?;
+                let weights = checkpoint.manifest(&spec, policy)?.resident_bytes;
+                for bytes in &mut reserved_bytes {
+                    *bytes = bytes
+                        .checked_add(weights)
+                        .and_then(|n| n.checked_add(1024 * 1024))
+                        .context("media setup reservation overflow")?;
+                }
             }
         }
         Self::load_kind_for(
