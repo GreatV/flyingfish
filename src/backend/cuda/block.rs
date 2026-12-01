@@ -32,6 +32,18 @@ fn dense<T: crate::backend::gpu::DeviceRepr + Copy>(
     view(buffer, stream, 0, [rows, width], [u64::from(width), 1])
 }
 
+fn rotary_table(
+    arch: &crate::backend::setup::DeviceArchitecture,
+    rope: &crate::model_spec::RopeSpec,
+    capacity: u32,
+) -> Result<Vec<bf16>> {
+    let mut table = rope.table(rope.denominator, capacity as usize)?;
+    if arch.fp16_stored_half() {
+        crate::tensors::bf16_table_to_runtime_half("Clover rotary table", &mut table)?;
+    }
+    Ok(table)
+}
+
 fn heads(
     buffer: &CudaSlice<bf16>,
     stream: &Arc<CudaStream>,
@@ -1106,7 +1118,7 @@ impl BlockForward {
             pair_stride: spec.rotary_dim / 2,
             denominator: spec.rotary_dim,
         };
-        let table = s.clone_htod(&rope.table(64, capacity as usize)?)?;
+        let table = s.clone_htod(&rotary_table(&device.info.arch, &rope, capacity)?)?;
         let layers = (0..spec.layers.len())
             .map(|layer| Self::layer(device, &blas, &weights, &spec, layer, &table, capacity))
             .collect::<Result<Vec<_>>>()?;
