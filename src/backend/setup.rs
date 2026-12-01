@@ -67,6 +67,25 @@ pub struct DeviceInfo {
     pub memory_bytes_per_second: f64,
 }
 
+/// Dense FP16/BF16-input FP32-accumulate FLOPs per SM clock, counting two FLOPs per FMA.
+pub(crate) fn cuda_dense_fp32_accumulate_ops(sm: u32, name: &str) -> Result<u32> {
+    match (sm, name) {
+        (75, "Tesla T4" | "NVIDIA T4")
+        | (86, "NVIDIA RTX A4000")
+        | (89, "NVIDIA L4")
+        | (
+            120,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+            | "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+            | "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+        ) => Ok(1024),
+        (75 | 86 | 87 | 89 | 120, _) => Ok(512),
+        (80, _) => Ok(2048),
+        (90 | 100, _) => Ok(4096),
+        _ => bail!("no tensor-core rate defined for device architecture {sm} (int8=false)"),
+    }
+}
+
 impl DeviceInfo {
     pub fn require_cuda_tensor_ops(&self, operation: &str) -> Result<()> {
         ensure!(
@@ -88,17 +107,11 @@ impl DeviceInfo {
             self.clock_khz
         );
         let ops_per_sm_clock: u32 = match (&self.arch, int8) {
-            (DeviceArchitecture::Cuda(120), false) => match self.name.as_str() {
-                "NVIDIA RTX PRO 6000 Blackwell Server Edition"
-                | "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
-                | "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition" => 1024,
-                _ => 512,
-            },
-            (DeviceArchitecture::Cuda(75 | 86 | 87 | 89), false) => 512,
+            (DeviceArchitecture::Cuda(sm), false) => {
+                cuda_dense_fp32_accumulate_ops(*sm, &self.name)?
+            }
             (DeviceArchitecture::Cuda(75 | 86 | 87 | 89 | 120), true) => 2048,
-            (DeviceArchitecture::Cuda(80), false) => 2048,
             (DeviceArchitecture::Cuda(80), true) => 4096,
-            (DeviceArchitecture::Cuda(90 | 100), false) => 4096,
             (DeviceArchitecture::Cuda(90 | 100), true) => 8192,
             (DeviceArchitecture::Hip(arch), false) if arch.starts_with("gfx11") => 512,
             (DeviceArchitecture::Hip(arch), true) if arch.starts_with("gfx11") => 512,
@@ -1027,6 +1040,12 @@ mod long_tests {
         let max_q = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition";
         let other_pro = "NVIDIA RTX PRO 5000 Blackwell";
         for (name, sm, sms, clock_khz, dense, int8) in [
+            ("Tesla T4", 75, 40, 1_590_000, 65.1, 130.3),
+            ("NVIDIA T4", 75, 40, 1_590_000, 65.1, 130.3),
+            ("NVIDIA L4", 89, 58, 2_040_000, 121.2, 242.3),
+            ("NVIDIA RTX A4000", 86, 48, 1_560_000, 76.7, 153.4),
+            ("NVIDIA GeForce RTX 2080", 75, 46, 1_710_000, 40.3, 161.1),
+            ("NVIDIA GeForce RTX 3070", 86, 46, 1_725_000, 40.6, 162.5),
             (server, 120, 188, 2_430_000, 467.8, 935.6),
             (workstation, 120, 188, 2_617_000, 503.8, 1007.6),
             (max_q, 120, 188, 2_280_000, 438.9, 877.9),

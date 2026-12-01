@@ -402,8 +402,13 @@ impl NvFp4Ops {
         );
         let memory_bytes_per_second =
             2.0 * (f64::from(memory_clock_khz) * 1000.0) * (f64::from(memory_bus_bits) / 8.0);
-        let plan =
-            crate::linear_plan::NvFp4MMaxPlan::derive(sm, sms, clock_khz, memory_bytes_per_second)?;
+        let plan = crate::linear_plan::NvFp4MMaxPlan::derive(
+            sm,
+            &ctx.name()?,
+            sms,
+            clock_khz,
+            memory_bytes_per_second,
+        )?;
         eprintln!("{}", serde_json::json!({"nvfp4_prefill_plan": &plan}));
         let module = super::cubin::module(ctx, "nvfp4_linear")?;
         let small = (1..=rows)

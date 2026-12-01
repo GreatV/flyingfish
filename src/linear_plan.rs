@@ -9,13 +9,13 @@ pub const MAX_SKINNY_ROWS: usize = 16;
 
 /// Dense BF16-input FP32-accumulate m16n8k16 Tensor Core FLOPs per SM clock.
 #[cfg(any(feature = "cuda", test))]
-pub(crate) fn tc_flops_per_sm_clock(sm: u32) -> Result<u32> {
+pub(crate) fn tc_flops_per_sm_clock(sm: u32, name: &str) -> Result<u32> {
     match sm {
-        80 => Ok(2048),
-        86 | 87 | 89 => Ok(512),
+        80 | 86 | 87 | 89 | 100 | 120 => {
+            crate::backend::setup::cuda_dense_fp32_accumulate_ops(sm, name)
+        }
+        // The prefill kernel issues warp-level MMA on Hopper.
         90 => Ok(2048),
-        100 => Ok(4096),
-        120 => Ok(512),
         other => anyhow::bail!(
             "NVFP4 fused prefill unsupported compute capability sm_{other}: no BF16 Tensor Core rate defined"
         ),
@@ -39,11 +39,12 @@ pub(crate) struct NvFp4MMaxPlan {
 impl NvFp4MMaxPlan {
     pub(crate) fn derive(
         sm: u32,
+        name: &str,
         sms: usize,
         clock_khz: i32,
         memory_bytes_per_second: f64,
     ) -> Result<Self> {
-        let rate = tc_flops_per_sm_clock(sm)?;
+        let rate = tc_flops_per_sm_clock(sm, name)?;
         ensure!(
             sms > 0
                 && clock_khz > 0
@@ -615,23 +616,55 @@ mod tests {
             (100, 4096),
             (120, 512),
         ] {
-            assert_eq!(tc_flops_per_sm_clock(sm)?, want);
+            assert_eq!(tc_flops_per_sm_clock(sm, "")?, want);
         }
         for unknown in [0, 70, 75, 88, 91, 101, 121] {
-            let err = tc_flops_per_sm_clock(unknown).unwrap_err().to_string();
+            let err = tc_flops_per_sm_clock(unknown, "").unwrap_err().to_string();
             assert!(err.contains(&format!("sm_{unknown}")), "{err}");
         }
-        let rtx4090 = NvFp4MMaxPlan::derive(89, 128, 2_520_000, 1_008_096_000_000.0)?;
-        assert_eq!(rtx4090.m_max, 385);
-        let rtx4090_oc = NvFp4MMaxPlan::derive(89, 128, 2_640_000, 1_008_096_000_000.0)?;
-        assert_eq!(rtx4090_oc.m_max, 385);
-        let a4000 = NvFp4MMaxPlan::derive(86, 48, 1_560_000, 448_064_000_000.0)?;
-        assert_eq!(a4000.m_max, 148);
-        assert!(NvFp4MMaxPlan::derive(88, 128, 2_520_000, 1.0e12).is_err());
-        assert!(NvFp4MMaxPlan::derive(89, 0, 2_520_000, 1.0e12).is_err());
-        assert!(NvFp4MMaxPlan::derive(89, 128, 0, 1.0e12).is_err());
-        assert!(NvFp4MMaxPlan::derive(89, 128, 2_520_000, 0.0).is_err());
-        assert!(NvFp4MMaxPlan::derive(100, 256, 3_000_000, 1.0e12).is_err());
+        let geforce = "NVIDIA GeForce RTX 4090";
+        for (sm, name, sms, clock, bandwidth, rate, m_max) in [
+            (89, geforce, 128, 2_520_000, 1_008_096_000_000.0, 512, 385),
+            (89, geforce, 128, 2_640_000, 1_008_096_000_000.0, 512, 385),
+            (
+                86,
+                "NVIDIA RTX A4000",
+                48,
+                1_560_000,
+                448_064_000_000.0,
+                1024,
+                385,
+            ),
+            (
+                89,
+                "NVIDIA L4",
+                58,
+                2_040_000,
+                300_000_000_000.0,
+                1024,
+                1755,
+            ),
+            (
+                120,
+                "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                188,
+                2_430_000,
+                1_792_000_000_000.0,
+                1024,
+                678,
+            ),
+        ] {
+            let plan = NvFp4MMaxPlan::derive(sm, name, sms, clock, bandwidth)?;
+            assert_eq!(plan.m_max, m_max, "{name}");
+            assert_eq!(plan.tc_flops_per_sm_clock, rate, "{name}");
+        }
+        assert!(tc_flops_per_sm_clock(75, "Tesla T4").is_err());
+        assert_eq!(tc_flops_per_sm_clock(86, "NVIDIA L4")?, 512);
+        assert!(NvFp4MMaxPlan::derive(88, geforce, 128, 2_520_000, 1.0e12).is_err());
+        assert!(NvFp4MMaxPlan::derive(89, geforce, 0, 2_520_000, 1.0e12).is_err());
+        assert!(NvFp4MMaxPlan::derive(89, geforce, 128, 0, 1.0e12).is_err());
+        assert!(NvFp4MMaxPlan::derive(89, geforce, 128, 2_520_000, 0.0).is_err());
+        assert!(NvFp4MMaxPlan::derive(100, "", 256, 3_000_000, 1.0e12).is_err());
         Ok(())
     }
 }
