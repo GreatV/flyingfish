@@ -76,6 +76,8 @@ pub mod selection;
 #[cfg(feature = "cuda")]
 mod sparse;
 pub mod state;
+#[cfg(feature = "cuda")]
+mod top2;
 pub(crate) mod tree;
 pub mod verification;
 pub(crate) mod vision;

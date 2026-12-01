@@ -4548,14 +4548,14 @@ impl Engine {
                 .clone_dtoh(logits)
                 .context("read FP32 logits");
         }
-        let values = if self.qwen.is_some() {
-            self.read_decode_logits_bf16()?
-        } else {
-            self.device
-                .stream
-                .clone_dtoh(&self.work.logits.slice(..self.config.vocab_size))?
-        };
-        Ok(values.into_iter().map(bf16::to_f32).collect())
+        if self.qwen.is_some() {
+            return self.read_decode_logits_f32();
+        }
+        let words = self
+            .device
+            .stream
+            .clone_dtoh(&self.work.logits.slice(..self.config.vocab_size))?;
+        Ok(words.into_iter().map(bf16::to_f32).collect())
     }
 
     #[cfg(feature = "rocm")]
