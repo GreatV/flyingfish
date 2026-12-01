@@ -69,6 +69,10 @@ fn compile_device(
         }
         let rustflags = if sm < 80 {
             format!("-C target-cpu=sm_{sm} --cfg ff_sm75")
+        } else if sm == 80 {
+            format!("-C target-cpu=sm_{sm} --cfg ff_sm80")
+        } else if sm == 120 {
+            format!("-C target-cpu=sm_{sm} --cfg ff_sm120")
         } else {
             format!("-C target-cpu=sm_{sm}")
         };
