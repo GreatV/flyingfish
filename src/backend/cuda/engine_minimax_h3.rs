@@ -1,4 +1,5 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
+use crate::backend::cuda::cubin::{finish_fp16_store_at, prepare_fp16_store_at};
 use crate::backend::cuda::disk_read::{block_drive_count, claim_order, dense_supply_workers};
 #[cfg(test)]
 use crate::backend::cuda::disk_read::{
@@ -5098,65 +5099,6 @@ struct ModulateRows {
     dim: usize,
     stride: usize,
     entries: u32,
-}
-
-// Only FP16-store targets (CUDA below sm80) define ff_fp16_store_fault in kernels.
-pub(super) fn prepare_fp16_store_at(
-    fp16_store: bool,
-    s: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
-) -> Result<()> {
-    if !fp16_store {
-        return Ok(());
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (s, module);
-        bail!("FP16 store check requires CUDA");
-    }
-    #[cfg(feature = "cuda")]
-    {
-        let mut symbol = module.get_global("ff_fp16_store_fault", s)?;
-        ensure!(
-            symbol.len() == 4,
-            "ff_fp16_store_fault is {} bytes",
-            symbol.len()
-        );
-        s.memcpy_htod(&[0u8; 4], &mut symbol)?;
-        Ok(())
-    }
-}
-
-pub(super) fn finish_fp16_store_at(
-    fp16_store: bool,
-    s: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
-    tensor: &str,
-) -> Result<()> {
-    if !fp16_store {
-        return Ok(());
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (s, module, tensor);
-        bail!("FP16 store check requires CUDA");
-    }
-    #[cfg(feature = "cuda")]
-    {
-        let mut symbol = module.get_global("ff_fp16_store_fault", s)?;
-        ensure!(
-            symbol.len() == 4,
-            "ff_fp16_store_fault is {} bytes",
-            symbol.len()
-        );
-        let bytes = s.clone_dtoh(&symbol)?;
-        s.memcpy_htod(&[0u8; 4], &mut symbol)?;
-        ensure!(
-            bytes == [0u8; 4],
-            "FP16 store of {tensor} is non-finite or above 65504"
-        );
-        Ok(())
-    }
 }
 
 impl BlockKernels {
