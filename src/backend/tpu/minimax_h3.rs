@@ -28,10 +28,10 @@ use crate::{
     checkpoint::MappedCheckpoint,
     minimax_h3::{
         AdalnPlan, ImageLatents, ImageLayout, ImageRequest, ImageRunOptions, ImageSchedule,
-        ImageSpec, ImageVaeSpec, KEYFRAME_NOISE_AUG, TEXT_ENCODER_LAYER, VAE_PIXEL_MEAN,
-        VAE_PIXEL_STD, VaeTiles, image_canvas, image_latent_extent, image_layout, image_noise_draw,
-        image_presentation, image_reference_vae_input, image_rgb8, image_row_plan, mrope_table,
-        patchify_latents, rotary_rows, unpatchify_latents,
+        ImageSpec, ImageVaeSpec, TEXT_ENCODER_LAYER, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VaeTiles,
+        image_canvas, image_latent_extent, image_layout, image_noise_draw, image_presentation,
+        image_reference_vae_input, image_rgb8, image_row_plan, mix_and_patchify_reference_latent,
+        mrope_table, rotary_rows, unpatchify_latents,
     },
     model_spec::{Architecture, ModelSpec},
     vision_input::PositionPlan,
@@ -2282,7 +2282,6 @@ pub fn image_latents_with_device(
         let mut encoder = TpuImageVaeEncoder::load(dev, model)?;
         let mut post_cursor = 0usize;
         let mut mix_cursor = mix_at;
-        let mix_scale = KEYFRAME_NOISE_AUG as f32;
         for (idx, pref) in prepared_refs.iter().enumerate() {
             let eps = &noise[post_cursor..post_cursor + pref.posterior];
             post_cursor += pref.posterior;
@@ -2308,20 +2307,12 @@ pub fn image_latents_with_device(
             }
             let mix = &noise[mix_cursor..mix_cursor + pref.cropped];
             mix_cursor += pref.cropped;
-            let mixed: Vec<f32> = latent
-                .iter()
-                .zip(mix)
-                .map(|(&val, &draw)| mix_scale * val + (1.0 - mix_scale) * draw)
-                .collect();
-            ensure!(
-                mixed.iter().all(|v| v.is_finite()),
-                "non-finite mixed reference latent"
-            );
-            reference_rows.extend(patchify_latents(
-                &mixed,
-                (spec.in_channels, 1, ref_lh, ref_lw),
-                spec.patch,
-            ));
+            reference_rows.extend(mix_and_patchify_reference_latent(
+                &spec,
+                &latent,
+                mix,
+                pref.latent_extent,
+            )?);
             reference_extents.push((ref_lh, ref_lw));
         }
         ensure!(

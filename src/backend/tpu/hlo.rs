@@ -541,7 +541,13 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
     }
 
     // 1. Pre-attention RMSNorm + AdaLN modulate
-    push_rms_norm_2d(&mut out, "n1", "%x", "%norm1_w", spec)?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("n1", "%x", "%norm1_w"),
+        &[spec.rows],
+        spec.hidden,
+        spec.norm_eps,
+    )?;
     push_adaln_gather(&mut out, "shift_msa", 0, spec)?;
     push_adaln_gather(&mut out, "scale_msa", 1, spec)?;
     writeln!(
@@ -596,8 +602,20 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
     )?;
 
     // 3. QK-RMSNorm
-    push_rms_norm_3d(&mut out, "qn", "%q_3d", "%norm_q_w", spec)?;
-    push_rms_norm_3d(&mut out, "kn", "%k_3d", "%norm_k_w", spec)?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("qn", "%q_3d", "%norm_q_w"),
+        &[spec.rows, spec.heads],
+        spec.head_dim,
+        spec.qk_norm_eps,
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("kn", "%k_3d", "%norm_k_w"),
+        &[spec.rows, spec.heads],
+        spec.head_dim,
+        spec.qk_norm_eps,
+    )?;
 
     // 4. 3D RoPE on leading rotary_dim channels, passing trailing channels unchanged
     writeln!(
@@ -673,7 +691,13 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
     )?;
 
     // 7. Pre-FFN RMSNorm + AdaLN modulate
-    push_rms_norm_2d(&mut out, "n2", "%x_mid", "%norm2_w", spec)?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("n2", "%x_mid", "%norm2_w"),
+        &[spec.rows],
+        spec.hidden,
+        spec.norm_eps,
+    )?;
     push_adaln_gather(&mut out, "shift_mlp", 3, spec)?;
     push_adaln_gather(&mut out, "scale_mlp", 4, spec)?;
     writeln!(
@@ -1381,167 +1405,55 @@ fn push_adaln_gather(
     Ok(())
 }
 
-fn push_rms_norm_2d(
+/// Emits BF16->F32->BF16 RMSNorm over the trailing axis `dim` for rank `leading_dims.len() + 1`.
+fn push_rms_norm_bf16(
     out: &mut String,
-    prefix: &str,
-    input: &str,
-    weight: &str,
-    spec: &DitBlockHloSpec,
+    (prefix, input, weight): (&str, &str, &str),
+    leading_dims: &[usize],
+    dim: usize,
+    eps: f32,
 ) -> Result<()> {
-    let rows = spec.rows;
-    let dim = spec.hidden;
+    ensure!(
+        !leading_dims.is_empty() && leading_dims.iter().all(|&d| d > 0) && dim > 0,
+        "rms_norm dims must be positive: leading={leading_dims:?} dim={dim}"
+    );
+    ensure!(eps.is_finite() && eps > 0.0, "rms_norm eps invalid: {eps}");
+    let reduce_dim = leading_dims.len();
+    let mut lead_shape = String::new();
+    let mut lead_axes = String::new();
+    for (idx, &d) in leading_dims.iter().enumerate() {
+        if idx > 0 {
+            lead_shape.push('x');
+            lead_axes.push_str(", ");
+        }
+        write!(lead_shape, "{d}")?;
+        write!(lead_axes, "{idx}")?;
+    }
+    let full_shape = format!("{lead_shape}x{dim}");
     let inv_d = f32_hex(1.0f32 / dim as f32);
-    let eps_hex = f32_hex(spec.norm_eps);
+    let eps_hex = f32_hex(eps);
     writeln!(
         out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{rows}x{dim}xbf16>) -> tensor<{rows}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_sq = stablehlo.multiply %{prefix}_f32, %{prefix}_f32 : tensor<{rows}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
+        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{full_shape}xbf16>) -> tensor<{full_shape}xf32>
+    %{prefix}_sq = stablehlo.multiply %{prefix}_f32, %{prefix}_f32 : tensor<{full_shape}xf32>
+    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
       ^bb0(%a: tensor<f32>, %b: tensor<f32>):
         %s = stablehlo.add %a, %b : tensor<f32>
         stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 1>}} : (tensor<{rows}x{dim}xf32>, tensor<f32>) -> tensor<{rows}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{rows}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{rows}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{rows}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{rows}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{rows}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0] : (tensor<{rows}xf32>) -> tensor<{rows}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_norm = stablehlo.multiply %{prefix}_f32, %{prefix}_rstd_b : tensor<{rows}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_wf32 = stablehlo.convert {weight} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_wb = stablehlo.broadcast_in_dim %{prefix}_wf32, dims = [1] : (tensor<{dim}xf32>) -> tensor<{rows}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{rows}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix} = stablehlo.convert %{prefix}_scaled : (tensor<{rows}x{dim}xf32>) -> tensor<{rows}x{dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_rms_norm_3d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    weight: &str,
-    spec: &DitBlockHloSpec,
-) -> Result<()> {
-    let rows = spec.rows;
-    let heads = spec.heads;
-    let dim = spec.head_dim;
-    let inv_d = f32_hex(1.0f32 / dim as f32);
-    let eps_hex = f32_hex(spec.qk_norm_eps);
-    writeln!(
-        out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{rows}x{heads}x{dim}xbf16>) -> tensor<{rows}x{heads}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_sq = stablehlo.multiply %{prefix}_f32, %{prefix}_f32 : tensor<{rows}x{heads}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-        %s = stablehlo.add %a, %b : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 2>}} : (tensor<{rows}x{heads}x{dim}xf32>, tensor<f32>) -> tensor<{rows}x{heads}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{heads}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{rows}x{heads}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{heads}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{rows}x{heads}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{rows}x{heads}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0, 1] : (tensor<{rows}x{heads}xf32>) -> tensor<{rows}x{heads}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_norm = stablehlo.multiply %{prefix}_f32, %{prefix}_rstd_b : tensor<{rows}x{heads}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_wf32 = stablehlo.convert {weight} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_wb = stablehlo.broadcast_in_dim %{prefix}_wf32, dims = [2] : (tensor<{dim}xf32>) -> tensor<{rows}x{heads}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{rows}x{heads}x{dim}xf32>"
-    )?;
-    writeln!(
-        out,
-        "    %{prefix} = stablehlo.convert %{prefix}_scaled : (tensor<{rows}x{heads}x{dim}xf32>) -> tensor<{rows}x{heads}x{dim}xbf16>"
+    }}) {{dimensions = array<i64: {reduce_dim}>}} : (tensor<{full_shape}xf32>, tensor<f32>) -> tensor<{lead_shape}xf32>
+    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>
+    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{lead_shape}xf32>
+    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{lead_shape}xf32>
+    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>
+    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{lead_shape}xf32>
+    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{lead_shape}xf32>
+    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{lead_shape}xf32>
+    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [{lead_axes}] : (tensor<{lead_shape}xf32>) -> tensor<{full_shape}xf32>
+    %{prefix}_norm = stablehlo.multiply %{prefix}_f32, %{prefix}_rstd_b : tensor<{full_shape}xf32>
+    %{prefix}_wf32 = stablehlo.convert {weight} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>
+    %{prefix}_wb = stablehlo.broadcast_in_dim %{prefix}_wf32, dims = [{reduce_dim}] : (tensor<{dim}xf32>) -> tensor<{full_shape}xf32>
+    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{full_shape}xf32>
+    %{prefix} = stablehlo.convert %{prefix}_scaled : (tensor<{full_shape}xf32>) -> tensor<{full_shape}xbf16>"
     )?;
     Ok(())
 }
@@ -1673,7 +1585,7 @@ pub fn emit_bf16_rms_norm(rows: usize, dim: usize, eps: f32) -> Result<String> {
   func.func public @main(%x: tensor<{rows}x{dim}xbf16>, %w: tensor<{dim}xbf16>) -> tensor<{rows}x{dim}xbf16> {{
     %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>"
     )?;
-    push_rms_norm_2d_raw(&mut out, "n", "%x", "%w", (rows, dim, eps))?;
+    push_rms_norm_bf16(&mut out, ("n", "%x", "%w"), &[rows], dim, eps)?;
     writeln!(
         out,
         "    func.return %n : tensor<{rows}x{dim}xbf16>\n  }}\n}}"
@@ -1756,7 +1668,7 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
             "    %lora_scale_s = stablehlo.reshape %lora_scale : (tensor<1xf32>) -> tensor<f32>"
         )?;
     }
-    push_rms_norm_2d_raw(&mut out, "h1", "%x", "%norm1_w", (r, d, spec.norm_eps))?;
+    push_rms_norm_bf16(&mut out, ("h1", "%x", "%norm1_w"), &[r], d, spec.norm_eps)?;
     let q_lora = (lr > 0).then_some(("%wq_a", "%wq_b", "%lora_scale_s", lr));
     let k_lora = (lr > 0).then_some(("%wk_a", "%wk_b", "%lora_scale_s", lr));
     let v_lora = (lr > 0).then_some(("%wv_a", "%wv_b", "%lora_scale_s", lr));
@@ -1793,19 +1705,19 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
         out,
         "    %v_3d = stablehlo.reshape %v_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>"
     )?;
-    push_rms_norm_3d_raw(
+    push_rms_norm_bf16(
         &mut out,
-        "qn",
-        "%q_3d",
-        "%norm_q_w",
-        (r, h, hd, spec.qk_norm_eps),
+        ("qn", "%q_3d", "%norm_q_w"),
+        &[r, h],
+        hd,
+        spec.qk_norm_eps,
     )?;
-    push_rms_norm_3d_raw(
+    push_rms_norm_bf16(
         &mut out,
-        "kn",
-        "%k_3d",
-        "%norm_k_w",
-        (r, h, hd, spec.qk_norm_eps),
+        ("kn", "%k_3d", "%norm_k_w"),
+        &[r, h],
+        hd,
+        spec.qk_norm_eps,
     )?;
     if chunks == 1 {
         writeln!(
@@ -1911,7 +1823,13 @@ pub fn emit_h3_dit_refiner_block(spec: &DitRefinerBlockHloSpec) -> Result<String
         out,
         "    %x_mid = stablehlo.add %x, %aout : tensor<{r}x{d}xbf16>"
     )?;
-    push_rms_norm_2d_raw(&mut out, "h2", "%x_mid", "%norm2_w", (r, d, spec.norm_eps))?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("h2", "%x_mid", "%norm2_w"),
+        &[r],
+        d,
+        spec.norm_eps,
+    )?;
     let ff0_lora = (lr > 0).then_some(("%wff0_a", "%wff0_b", "%lora_scale_s", lr));
     let ff2_lora = (lr > 0).then_some(("%wff2_a", "%wff2_b", "%lora_scale_s", lr));
     push_bf16_linear(
@@ -2043,12 +1961,12 @@ pub fn emit_h3_video_norm_out_heads(spec: &VideoNormOutHeadsHloSpec) -> Result<S
     %xa = \"stablehlo.slice\"(%x) {{start_indices = array<i64: {a_s}, 0>, limit_indices = array<i64: {g_s}, {d}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{d}xbf16>) -> tensor<{a}x{d}xbf16>
     %tsa = \"stablehlo.slice\"(%row_timesteps) {{start_indices = array<i64: {a_s}>, limit_indices = array<i64: {g_s}>, strides = array<i64: 1>}} : (tensor<{r}xi32>) -> tensor<{a}xi32>"
     )?;
-    push_rms_norm_2d_raw(
+    push_rms_norm_bf16(
         &mut out,
-        "na",
-        "%xa",
-        "%norm_w",
-        (a, d, spec.final_norm_eps),
+        ("na", "%xa", "%norm_w"),
+        &[a],
+        d,
+        spec.final_norm_eps,
     )?;
     writeln!(
         out,
@@ -2066,12 +1984,12 @@ pub fn emit_h3_video_norm_out_heads(spec: &VideoNormOutHeadsHloSpec) -> Result<S
     %tsg = \"stablehlo.slice\"(%row_timesteps) {{start_indices = array<i64: {g_s}>, limit_indices = array<i64: {r}>, strides = array<i64: 1>}} : (tensor<{r}xi32>) -> tensor<{g}xi32>"
     )?;
     if rc == 0 {
-        push_rms_norm_2d_raw(
+        push_rms_norm_bf16(
             &mut out,
-            "ng",
-            "%xg",
-            "%norm_w",
-            (g, d, spec.final_norm_eps),
+            ("ng", "%xg", "%norm_w"),
+            &[g],
+            d,
+            spec.final_norm_eps,
         )?;
         writeln!(
             out,
@@ -2225,7 +2143,13 @@ pub fn emit_h3_dit_norm_out(spec: &DitNormOutSpec) -> Result<String> {
     %bf16_one_s = stablehlo.convert %f32_one : (tensor<f32>) -> tensor<bf16>
     %bf16_one = stablehlo.broadcast_in_dim %bf16_one_s, dims = [] : (tensor<bf16>) -> tensor<{r}x{d}xbf16>"
     )?;
-    push_rms_norm_2d_raw(&mut out, "n", "%x", "%norm_w", (r, d, spec.final_norm_eps))?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("n", "%x", "%norm_w"),
+        &[r],
+        d,
+        spec.final_norm_eps,
+    )?;
     writeln!(
         out,
         "    %shift_3d = \"stablehlo.slice\"(%norm_adaln) {{start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: {ts}, 1, {d}>, strides = array<i64: 1, 1, 1>}} : (tensor<{ts}x2x{d}xbf16>) -> tensor<{ts}x1x{d}xbf16>
@@ -2599,7 +2523,13 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
   ) -> tensor<{r}x{d}xbf16> {{
     %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>"
     )?;
-    push_rms_norm_2d_raw(&mut out, "h1", "%x", "%norm1_w", (r, d, spec.rms_norm_eps))?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("h1", "%x", "%norm1_w"),
+        &[r],
+        d,
+        spec.rms_norm_eps,
+    )?;
     writeln!(
         out,
         "    %q_f32 = stablehlo.dot_general %h1, %wq, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{d}xbf16>, tensor<{q_width}x{d}xbf16>) -> tensor<{r}x{q_width}xf32>
@@ -2612,19 +2542,19 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     %v_2d = stablehlo.convert %v_f32 : (tensor<{r}x{kv_width}xf32>) -> tensor<{r}x{kv_width}xbf16>
     %v_3d = stablehlo.reshape %v_2d : (tensor<{r}x{kv_width}xbf16>) -> tensor<{r}x{kvh}x{hd}xbf16>"
     )?;
-    push_rms_norm_3d_raw(
+    push_rms_norm_bf16(
         &mut out,
-        "qn",
-        "%q_3d",
-        "%qn_w",
-        (r, h, hd, spec.rms_norm_eps),
+        ("qn", "%q_3d", "%qn_w"),
+        &[r, h],
+        hd,
+        spec.rms_norm_eps,
     )?;
-    push_rms_norm_3d_raw(
+    push_rms_norm_bf16(
         &mut out,
-        "kn",
-        "%k_3d",
-        "%kn_w",
-        (r, kvh, hd, spec.rms_norm_eps),
+        ("kn", "%k_3d", "%kn_w"),
+        &[r, kvh],
+        hd,
+        spec.rms_norm_eps,
     )?;
     writeln!(
         out,
@@ -2809,12 +2739,12 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     %aout = stablehlo.convert %aout_f32 : (tensor<{r}x{d}xf32>) -> tensor<{r}x{d}xbf16>
     %x_mid = stablehlo.add %x, %aout : tensor<{r}x{d}xbf16>"
     )?;
-    push_rms_norm_2d_raw(
+    push_rms_norm_bf16(
         &mut out,
-        "h2",
-        "%x_mid",
-        "%norm2_w",
-        (r, d, spec.rms_norm_eps),
+        ("h2", "%x_mid", "%norm2_w"),
+        &[r],
+        d,
+        spec.rms_norm_eps,
     )?;
     writeln!(
         out,
@@ -2835,76 +2765,6 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
 }}"
     )?;
     Ok(out)
-}
-
-fn push_rms_norm_2d_raw(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    weight: &str,
-    (rows, dim, eps): (usize, usize, f32),
-) -> Result<()> {
-    let inv_d = f32_hex(1.0f32 / dim as f32);
-    let eps_hex = f32_hex(eps);
-    writeln!(
-        out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{rows}x{dim}xbf16>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_sq = stablehlo.multiply %{prefix}_f32, %{prefix}_f32 : tensor<{rows}x{dim}xf32>
-    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-        %s = stablehlo.add %a, %b : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 1>}} : (tensor<{rows}x{dim}xf32>, tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>
-    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{rows}xf32>
-    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>
-    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{rows}xf32>
-    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{rows}xf32>
-    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0] : (tensor<{rows}xf32>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_norm = stablehlo.multiply %{prefix}_f32, %{prefix}_rstd_b : tensor<{rows}x{dim}xf32>
-    %{prefix}_wf32 = stablehlo.convert {weight} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>
-    %{prefix}_wb = stablehlo.broadcast_in_dim %{prefix}_wf32, dims = [1] : (tensor<{dim}xf32>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{rows}x{dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_scaled : (tensor<{rows}x{dim}xf32>) -> tensor<{rows}x{dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_rms_norm_3d_raw(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    weight: &str,
-    (rows, heads, dim, eps): (usize, usize, usize, f32),
-) -> Result<()> {
-    let inv_d = f32_hex(1.0f32 / dim as f32);
-    let eps_hex = f32_hex(eps);
-    writeln!(
-        out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{rows}x{heads}x{dim}xbf16>) -> tensor<{rows}x{heads}x{dim}xf32>
-    %{prefix}_sq = stablehlo.multiply %{prefix}_f32, %{prefix}_f32 : tensor<{rows}x{heads}x{dim}xf32>
-    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-        %s = stablehlo.add %a, %b : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 2>}} : (tensor<{rows}x{heads}x{dim}xf32>, tensor<f32>) -> tensor<{rows}x{heads}xf32>
-    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>
-    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{heads}xf32>
-    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{rows}x{heads}xf32>
-    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>
-    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{heads}xf32>
-    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{rows}x{heads}xf32>
-    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{rows}x{heads}xf32>
-    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0, 1] : (tensor<{rows}x{heads}xf32>) -> tensor<{rows}x{heads}x{dim}xf32>
-    %{prefix}_norm = stablehlo.multiply %{prefix}_f32, %{prefix}_rstd_b : tensor<{rows}x{heads}x{dim}xf32>
-    %{prefix}_wf32 = stablehlo.convert {weight} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>
-    %{prefix}_wb = stablehlo.broadcast_in_dim %{prefix}_wf32, dims = [2] : (tensor<{dim}xf32>) -> tensor<{rows}x{heads}x{dim}xf32>
-    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{rows}x{heads}x{dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_scaled : (tensor<{rows}x{heads}x{dim}xf32>) -> tensor<{rows}x{heads}x{dim}xbf16>"
-    )?;
-    Ok(())
 }
 
 fn push_full_rope_3d(
@@ -6401,6 +6261,43 @@ mod track_b_ops_tests {
         assert!(emit_h3_vae_block_qtiled(&spec, 3, 256).is_err());
         assert!(emit_h3_vae_block_qtiled(&spec, 1, 1797).is_err());
         assert!(emit_h3_vae_block_qtiled(&spec, 1, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn push_rms_norm_bf16_matches_exact_2d_and_3d_stablehlo() -> Result<()> {
+        let mut ir2 = String::new();
+        push_rms_norm_bf16(&mut ir2, ("n1", "%x", "%w"), &[17], 64, 1e-5)?;
+        let inv64 = f32_hex(1.0f32 / 64.0);
+        let eps5 = f32_hex(1e-5);
+        assert!(ir2.contains("(tensor<17x64xbf16>) -> tensor<17x64xf32>"));
+        assert!(ir2.contains(
+            "{dimensions = array<i64: 1>} : (tensor<17x64xf32>, tensor<f32>) -> tensor<17xf32>"
+        ));
+        assert!(ir2.contains(&format!("dense<{inv64}>")));
+        assert!(ir2.contains(&format!("dense<{eps5}>")));
+        assert!(ir2.contains("%n1_rstd_b = stablehlo.broadcast_in_dim %n1_rstd, dims = [0] : (tensor<17xf32>) -> tensor<17x64xf32>"));
+        assert!(ir2.contains("%n1_wb = stablehlo.broadcast_in_dim %n1_wf32, dims = [1] : (tensor<64xf32>) -> tensor<17x64xf32>"));
+        assert!(ir2.contains(
+            "%n1 = stablehlo.convert %n1_scaled : (tensor<17x64xf32>) -> tensor<17x64xbf16>"
+        ));
+
+        let mut ir3 = String::new();
+        push_rms_norm_bf16(&mut ir3, ("qn", "%q_3d", "%qw"), &[17, 42], 128, 1e-6)?;
+        assert!(ir3.contains("(tensor<17x42x128xbf16>) -> tensor<17x42x128xf32>"));
+        assert!(ir3.contains("{dimensions = array<i64: 2>} : (tensor<17x42x128xf32>, tensor<f32>) -> tensor<17x42xf32>"));
+        assert!(ir3.contains("%qn_rstd_b = stablehlo.broadcast_in_dim %qn_rstd, dims = [0, 1] : (tensor<17x42xf32>) -> tensor<17x42x128xf32>"));
+        assert!(ir3.contains("%qn_wb = stablehlo.broadcast_in_dim %qn_wf32, dims = [2] : (tensor<128xf32>) -> tensor<17x42x128xf32>"));
+        assert!(ir3.contains(
+            "%qn = stablehlo.convert %qn_scaled : (tensor<17x42x128xf32>) -> tensor<17x42x128xbf16>"
+        ));
+
+        let mut bad = String::new();
+        assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[], 64, 1e-5).is_err());
+        assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[0], 64, 1e-5).is_err());
+        assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[8], 0, 1e-5).is_err());
+        assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[8], 64, 0.0).is_err());
+        assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[8], 64, f32::NAN).is_err());
         Ok(())
     }
 }

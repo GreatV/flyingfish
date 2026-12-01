@@ -170,6 +170,36 @@ pub fn convert_loaded_weight(
     bf16_weight_to_fp16(name, bytes, false)
 }
 
+/// Narrows little-endian F32 weight bytes into FP16 (`fp16 == true`) or BF16 (`fp16 == false`),
+/// rejecting non-finite source values and target overflows with errors naming `name`.
+pub fn narrow_f32_weight_bytes(name: &str, src: &[u8], dst: &mut [u8], fp16: bool) -> Result<()> {
+    ensure!(
+        src.len().is_multiple_of(4) && dst.len() == src.len() / 2,
+        "{name}: F32 weight narrow slice mismatch ({} -> {} bytes)",
+        src.len(),
+        dst.len()
+    );
+    for (src_word, dst_word) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<2>().0)
+    {
+        let value = f32::from_le_bytes(*src_word);
+        ensure!(value.is_finite(), "{name}: nonfinite value");
+        if fp16 {
+            let narrowed = half::f16::from_f32(value);
+            ensure!(narrowed.is_finite(), "FP16 overflow for {name}");
+            *dst_word = narrowed.to_bits().to_le_bytes();
+        } else {
+            let narrowed = half::bf16::from_f32(value);
+            ensure!(narrowed.is_finite(), "BF16 overflow for {name}");
+            *dst_word = narrowed.to_bits().to_le_bytes();
+        }
+    }
+    Ok(())
+}
+
 fn fp16_from_bf16_bits(bits: u16) -> Result<(u16, bool), ()> {
     let exp = (bits >> 7) & 0xFF;
     let man = bits & 0x7F;
@@ -370,5 +400,53 @@ mod tests {
             1
         );
         assert_eq!(stored, [0, 0]);
+    }
+
+    #[test]
+    fn narrow_f32_weight_bytes_narrows_and_rejects_nonfinite_or_overflow() {
+        let name = "decoder.blocks.0.proj.weight";
+        let values = [0.0f32, -0.0, 1.5, -65504.0, 1.0e-4];
+        let src: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut dst_fp16 = vec![0u8; values.len() * 2];
+        narrow_f32_weight_bytes(name, &src, &mut dst_fp16, true).unwrap();
+        let expected_fp16: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        assert_eq!(dst_fp16, expected_fp16);
+
+        let mut dst_bf16 = vec![0u8; values.len() * 2];
+        narrow_f32_weight_bytes(name, &src, &mut dst_bf16, false).unwrap();
+        let expected_bf16: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        assert_eq!(dst_bf16, expected_bf16);
+
+        // 70000.0 fits BF16 but overflows FP16 with an error naming `name`.
+        let over_fp16 = 70_000.0f32.to_le_bytes();
+        let mut out2 = [0u8; 2];
+        narrow_f32_weight_bytes(name, &over_fp16, &mut out2, false).unwrap();
+        assert_eq!(out2, half::bf16::from_f32(70_000.0).to_bits().to_le_bytes());
+        let err = narrow_f32_weight_bytes(name, &over_fp16, &mut out2, true).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("FP16 overflow for {name}")));
+
+        // f32::MAX rounds past finite BF16 range to +Inf.
+        let over_bf16 = f32::MAX.to_le_bytes();
+        let err = narrow_f32_weight_bytes(name, &over_bf16, &mut out2, false).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("BF16 overflow for {name}")));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for fp16 in [false, true] {
+                let err =
+                    narrow_f32_weight_bytes(name, &bad.to_le_bytes(), &mut out2, fp16).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains(name) && msg.contains("nonfinite"), "{msg}");
+            }
+        }
+
+        let err = narrow_f32_weight_bytes(name, &src, &mut dst_fp16[..2], false).unwrap_err();
+        assert!(format!("{err:#}").contains(name));
     }
 }

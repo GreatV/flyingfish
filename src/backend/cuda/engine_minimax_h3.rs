@@ -1593,26 +1593,12 @@ impl EntryReader {
                 crate::tensors::bf16_weight_to_fp16(name, output, true)?;
             }
             FillCast::F32ToBf16 | FillCast::F32ToFp16 => {
-                let output = &mut destination[..filled];
-                let fp16 = cast == FillCast::F32ToFp16;
-                for (value, dst) in source
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(output.as_chunks_mut::<2>().0)
-                {
-                    let value = f32::from_le_bytes(*value);
-                    ensure!(value.is_finite(), "{name}: nonfinite value");
-                    if fp16 {
-                        let narrowed = half::f16::from_f32(value);
-                        ensure!(narrowed.is_finite(), "FP16 overflow for {name}");
-                        *dst = narrowed.to_bits().to_le_bytes();
-                    } else {
-                        let narrowed = bf16::from_f32(value);
-                        ensure!(narrowed.is_finite(), "BF16 overflow for {name}");
-                        *dst = narrowed.to_bits().to_le_bytes();
-                    }
-                }
+                crate::tensors::narrow_f32_weight_bytes(
+                    name,
+                    source,
+                    &mut destination[..filled],
+                    cast == FillCast::F32ToFp16,
+                )?;
             }
         }
         Ok(())
