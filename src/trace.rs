@@ -92,19 +92,21 @@ impl Trace {
     }
 
     pub fn add(&mut self, name: String, shape: Vec<usize>, data: Vec<f32>) -> Result<()> {
+        ensure!(!self.tensors.contains_key(&name), "duplicate trace {name}");
         ensure!(
             data.iter().all(|v| v.is_finite()),
             "nonfinite tensor {name}"
         );
-        ensure!(
-            shape.iter().product::<usize>() == data.len(),
-            "trace shape mismatch {name}"
-        );
-        let bytes = data.into_iter().flat_map(f32::to_le_bytes).collect();
-        ensure!(
-            self.tensors.insert(name.clone(), (shape, bytes)).is_none(),
-            "duplicate trace {name}"
-        );
+        let expected_len = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| anyhow::anyhow!("trace shape overflow {name}"))?;
+        ensure!(expected_len == data.len(), "trace shape mismatch {name}");
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in &data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.tensors.insert(name, (shape, bytes));
         Ok(())
     }
 
@@ -202,5 +204,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             bits
         );
+    }
+
+    #[test]
+    fn trace_add_rejects_duplicate_without_clobber_and_shape_overflow() -> Result<()> {
+        let mut trace = Trace::default();
+        trace.add("layer.0".into(), vec![2], vec![1.5, -2.5])?;
+        assert!(
+            trace
+                .add("layer.0".into(), vec![2], vec![9.0, 9.0])
+                .is_err()
+        );
+        assert_eq!(trace.values("layer.0")?, vec![1.5, -2.5]);
+        assert!(
+            trace
+                .add("overflow".into(), vec![usize::MAX, 2], vec![])
+                .is_err()
+        );
+        assert!(!trace.names().contains(&"overflow"));
+        Ok(())
     }
 }

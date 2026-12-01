@@ -13,6 +13,20 @@ pub struct Tensors {
     values: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
 }
 
+fn le_bytes<T, const N: usize>(values: &[T], to_le: fn(&T) -> [u8; N]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * N);
+    for value in values {
+        out.extend_from_slice(&to_le(value));
+    }
+    out
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 impl Tensors {
     fn add(&mut self, name: String, dtype: Dtype, shape: Vec<usize>, bytes: Vec<u8>) -> Result<()> {
         let n = shape.iter().try_fold(1usize, |a, &b| {
@@ -39,7 +53,7 @@ impl Tensors {
             name,
             Dtype::F32,
             shape,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            le_bytes(values, |v| v.to_le_bytes()),
         )
     }
     pub fn i32(&mut self, name: String, shape: Vec<usize>, values: &[i32]) -> Result<()> {
@@ -47,7 +61,7 @@ impl Tensors {
             name,
             Dtype::I32,
             shape,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            le_bytes(values, |v| v.to_le_bytes()),
         )
     }
     pub fn i64(&mut self, name: String, shape: Vec<usize>, values: &[i64]) -> Result<()> {
@@ -55,7 +69,7 @@ impl Tensors {
             name,
             Dtype::I64,
             shape,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            le_bytes(values, |v| v.to_le_bytes()),
         )
     }
     #[cfg(test)]
@@ -68,7 +82,7 @@ impl Tensors {
             name,
             Dtype::BF16,
             shape,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            le_bytes(values, |v| v.to_le_bytes()),
         )
     }
     pub fn u64(&mut self, name: String, shape: Vec<usize>, values: &[u64]) -> Result<()> {
@@ -76,11 +90,12 @@ impl Tensors {
             name,
             Dtype::U64,
             shape,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            le_bytes(values, |v| v.to_le_bytes()),
         )
     }
     pub fn save_new(&self, path: &Path, metadata: HashMap<String, String>) -> Result<()> {
-        let parent = path.parent().unwrap_or(Path::new(".")).canonicalize()?;
+        static NEXT_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let parent = parent_dir(path).canonicalize()?;
         ensure!(
             !parent
                 .components()
@@ -91,7 +106,8 @@ impl Tensors {
             path.file_name()
                 .ok_or_else(|| anyhow::anyhow!("dump filename missing"))?,
         );
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -124,17 +140,14 @@ pub fn bf16_weight_to_fp16(name: &str, bytes: &mut [u8], report: bool) -> Result
     );
     for pair in bytes.as_chunks::<2>().0 {
         let bits = u16::from_le_bytes(*pair);
-        if fp16_from_bf16_bits(bits).is_err() {
+        if (bits & 0x7F80) >= (143 << 7) {
             anyhow::bail!("{name}: BF16 weight is non-finite or above 65504");
         }
     }
     let mut flushed = 0u64;
     for pair in bytes.as_chunks_mut::<2>().0 {
         let bits = u16::from_le_bytes(*pair);
-        let (out, flush) = match fp16_from_bf16_bits(bits) {
-            Ok(mapped) => mapped,
-            Err(()) => anyhow::bail!("{name}: BF16 weight is non-finite or above 65504"),
-        };
+        let (out, flush) = fp16_from_valid_bf16_bits(bits);
         flushed += u64::from(flush);
         *pair = out.to_le_bytes();
     }
@@ -146,13 +159,14 @@ pub fn bf16_weight_to_fp16(name: &str, bytes: &mut [u8], report: bool) -> Result
 
 /// Generated BF16 table words become the FP16 encoding [`bf16_weight_to_fp16`] stores.
 pub fn bf16_table_to_runtime_half(name: &str, table: &mut [half::bf16]) -> Result<()> {
-    let mut bytes = Vec::with_capacity(table.len() * 2);
     for value in table.iter() {
-        bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+        if (value.to_bits() & 0x7F80) >= (143 << 7) {
+            anyhow::bail!("{name}: BF16 weight is non-finite or above 65504");
+        }
     }
-    bf16_weight_to_fp16(name, &mut bytes, false)?;
-    for (value, pair) in table.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        *value = half::bf16::from_bits(u16::from_le_bytes(*pair));
+    for value in table.iter_mut() {
+        let (out, _) = fp16_from_valid_bf16_bits(value.to_bits());
+        *value = half::bf16::from_bits(out);
     }
     Ok(())
 }
@@ -200,38 +214,30 @@ pub fn narrow_f32_weight_bytes(name: &str, src: &[u8], dst: &mut [u8], fp16: boo
     Ok(())
 }
 
-fn fp16_from_bf16_bits(bits: u16) -> Result<(u16, bool), ()> {
+/// Precondition: `(bits & 0x7F80) < (143 << 7)` (BF16 exponent <= 142).
+#[inline]
+fn fp16_from_valid_bf16_bits(bits: u16) -> (u16, bool) {
     let exp = (bits >> 7) & 0xFF;
     let man = bits & 0x7F;
     let sign = bits >> 15;
-    if exp == 255 || exp >= 143 {
-        return Err(());
-    }
     if exp == 0 && man == 0 {
-        return Ok((sign << 15, false));
+        return (sign << 15, false);
     }
     if exp <= 102 {
-        return Ok((0, true));
+        return (0, true);
     }
-    let mag = fp16_magnitude(exp, man)?;
-    Ok(((sign << 15) | mag, false))
-}
-
-fn fp16_magnitude(exp: u16, man: u16) -> Result<u16, ()> {
-    let sig = 128u32 + u32::from(man);
     let mag = if exp >= 113 {
-        let fp_exp = u32::from(exp - 112);
-        let fp_man = u32::from(man) << 3;
-        (fp_exp << 10) | fp_man
+        ((exp - 112) << 10) | (man << 3)
     } else {
+        let sig = 128u32 + u32::from(man);
         let shift = 110 - i32::from(exp);
         if shift > 0 {
-            round_ties_to_even(sig, shift.unsigned_abs())
+            round_ties_to_even(sig, shift.unsigned_abs()) as u16
         } else {
-            sig << shift.unsigned_abs()
+            (sig << shift.unsigned_abs()) as u16
         }
     };
-    u16::try_from(mag).map_err(|_| ())
+    ((sign << 15) | mag, false)
 }
 
 fn round_ties_to_even(value: u32, shift: u32) -> u32 {
@@ -448,5 +454,89 @@ mod tests {
 
         let err = narrow_f32_weight_bytes(name, &src, &mut dst_fp16[..2], false).unwrap_err();
         assert!(format!("{err:#}").contains(name));
+    }
+
+    #[test]
+    fn parent_dir_handles_bare_relative_filename_and_save_new_uses_unique_temp_files() -> Result<()>
+    {
+        assert_eq!(parent_dir(Path::new("dump.safetensors")), Path::new("."));
+        assert_eq!(
+            parent_dir(Path::new("sub/dump.safetensors")),
+            Path::new("sub")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "flyingfish-tensors-save-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let mut t = Tensors::default();
+        t.f32("f".into(), vec![2], &[1.25, -2.5])?;
+        t.i32("i32".into(), vec![2], &[-7, 42])?;
+        t.i64("i64".into(), vec![2], &[i64::MIN, i64::MAX])?;
+        t.bf16(
+            "b".into(),
+            vec![2],
+            &[half::bf16::from_f32(1.0), half::bf16::from_f32(-0.5)],
+        )?;
+        t.u64("u64".into(), vec![1], &[0xdead_beef_cafe_babe])?;
+        let p1 = dir.join("a.safetensors");
+        let p2 = dir.join("b.safetensors");
+        t.save_new(&p1, HashMap::new())?;
+        t.save_new(&p2, HashMap::new())?;
+        assert!(t.save_new(&p1, HashMap::new()).is_err());
+        let raw = std::fs::read(&p1)?;
+        let loaded = safetensors::SafeTensors::deserialize(&raw)?;
+        assert_eq!(loaded.tensor("f")?.data().len(), 8);
+        assert_eq!(loaded.tensor("i64")?.data().len(), 16);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_to_fp16_exhaustive_all_65536_bit_patterns() {
+        let mut valid_words = Vec::new();
+        let mut valid_table = Vec::new();
+        for bits in 0u16..=u16::MAX {
+            let exp = (bits >> 7) & 0xFF;
+            let man = bits & 0x7F;
+            let sign = bits >> 15;
+            let mut single = bits.to_le_bytes();
+            let mut tbl = [half::bf16::from_bits(bits)];
+            if exp >= 143 {
+                assert!(bf16_weight_to_fp16("t", &mut single, false).is_err());
+                assert_eq!(single, bits.to_le_bytes());
+                assert!(bf16_table_to_runtime_half("t", &mut tbl).is_err());
+                assert_eq!(tbl[0].to_bits(), bits);
+            } else {
+                let flushed = bf16_weight_to_fp16("t", &mut single, false).unwrap();
+                bf16_table_to_runtime_half("t", &mut tbl).unwrap();
+                let got = u16::from_le_bytes(single);
+                assert_eq!(
+                    tbl[0].to_bits(),
+                    got,
+                    "table/weight mismatch bits={bits:#06x}"
+                );
+                if exp == 0 && man == 0 {
+                    assert_eq!(flushed, 0);
+                    assert_eq!(got, sign << 15);
+                } else if exp <= 102 {
+                    assert_eq!(flushed, 1);
+                    assert_eq!(got, 0);
+                } else {
+                    assert_eq!(flushed, 0);
+                    let expected = half::f16::from_f32(half::bf16::from_bits(bits).to_f32());
+                    assert_eq!(got, expected.to_bits(), "bits={bits:#06x}");
+                }
+                valid_words.extend_from_slice(&bits.to_le_bytes());
+                valid_table.push(half::bf16::from_bits(bits));
+            }
+        }
+        bf16_weight_to_fp16("bulk", &mut valid_words, false).unwrap();
+        bf16_table_to_runtime_half("bulk", &mut valid_table).unwrap();
+        for (pair, cell) in valid_words.as_chunks::<2>().0.iter().zip(&valid_table) {
+            assert_eq!(u16::from_le_bytes(*pair), cell.to_bits());
+        }
     }
 }

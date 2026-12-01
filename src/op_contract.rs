@@ -68,8 +68,12 @@ impl AttentionWorkspace {
             "invalid attention limits"
         );
         ensure!(
-            key_chunk > 0 && key_chunk.is_multiple_of(32),
-            "key_chunk must be a positive multiple of narrow KT=32"
+            u64::from(capacity) * u64::from(spec.d) <= i32::MAX as u64,
+            "attention capacity * head_dim exceeds i32"
+        );
+        ensure!(
+            key_chunk > 0 && key_chunk.is_multiple_of(32) && key_chunk <= capacity,
+            "key_chunk must be a positive multiple of narrow KT=32 within capacity"
         );
         let max_parts = u64::from(capacity).div_ceil(u64::from(key_chunk));
         let segment_rows = u64::from(max_rows.min(64));
@@ -129,13 +133,15 @@ impl FullAttentionSpec {
     }
 
     pub fn kernel_module(&self) -> Result<&'static str> {
-        match (self.hq, self.hkv) {
-            (24, 4) => Ok("tcmqa_d256"),
-            (16, 2) => Ok("tcmqa_d256_q16_kv2"),
-            (16, 4) => Ok("tcmqa_d256_q16_kv4"),
-            (8, 2) => Ok("tcmqa_d256_q8_kv2"),
+        let module = match (self.hq, self.hkv) {
+            (24, 4) => "tcmqa_d256",
+            (16, 2) => "tcmqa_d256_q16_kv2",
+            (16, 4) => "tcmqa_d256_q16_kv4",
+            (8, 2) => "tcmqa_d256_q8_kv2",
             _ => anyhow::bail!("unsupported attention hq={} hkv={}", self.hq, self.hkv),
-        }
+        };
+        self.validate()?;
+        Ok(module)
     }
 
     pub const fn q38() -> Self {
@@ -254,25 +260,29 @@ impl GdnSpec {
         }
     }
     pub fn kernel_suffix(&self) -> Result<&'static str> {
-        match self.gate_mode {
-            GdnGateMode::PerChannel { .. } => Ok("_per_channel"),
+        let suffix = match self.gate_mode {
+            GdnGateMode::PerChannel { .. } => "_per_channel",
             GdnGateMode::PerHead => match self.hv {
-                48 => Ok(""),
-                32 => Ok("_h32"),
+                48 => "",
+                32 => "_h32",
                 _ => anyhow::bail!("unsupported GDN hv={}", self.hv),
             },
-        }
+        };
+        self.validate()?;
+        Ok(suffix)
     }
 
     pub fn gate_kernel(&self) -> Result<&'static str> {
-        match self.gate_mode {
-            GdnGateMode::PerChannel { .. } => Ok("gdn_gates_per_channel"),
+        let kernel = match self.gate_mode {
+            GdnGateMode::PerChannel { .. } => "gdn_gates_per_channel",
             GdnGateMode::PerHead => match self.hv {
-                48 => Ok("q38_gdn_gates"),
-                32 => Ok("gdn_gates_h32"),
+                48 => "q38_gdn_gates",
+                32 => "gdn_gates_h32",
                 _ => anyhow::bail!("unsupported GDN hv={}", self.hv),
             },
-        }
+        };
+        self.validate()?;
+        Ok(kernel)
     }
 
     /// Ordered recurrent rows supported by the geometry's snapshot kernels.
@@ -522,7 +532,10 @@ impl DsaSpec {
     }
     pub fn index_workspace_bytes(&self, rows: u32) -> Result<u64> {
         self.validate()?;
-        ensure!(rows > 0, "DSA workspace rows must be positive");
+        ensure!(
+            rows > 0 && rows <= i32::MAX as u32,
+            "DSA workspace rows outside positive i32"
+        );
         let per_row =
             u64::from(self.selected_pools()) * 8 + 4 + u64::from(self.selected_width()) * 4;
         per_row
@@ -722,5 +735,48 @@ mod tests {
         )?;
         assert_eq!(DsaSpec::from_model(&model)?, spec);
         Ok(())
+    }
+
+    #[test]
+    fn kernel_dispatch_and_workspace_reject_invalid_specs_and_i32_bounds() {
+        let bad_attn = FullAttentionSpec {
+            d: 128,
+            ..FullAttentionSpec::q38()
+        };
+        assert!(bad_attn.kernel_module().is_err());
+
+        let bad_rotary = FullAttentionSpec {
+            rotary_dim: 128,
+            ..FullAttentionSpec::q38()
+        };
+        assert!(bad_rotary.kernel_module().is_err());
+
+        let bad_gdn_head = GdnSpec {
+            dk: 64,
+            ..GdnSpec::q38()
+        };
+        assert!(bad_gdn_head.kernel_suffix().is_err());
+        assert!(bad_gdn_head.gate_kernel().is_err());
+
+        let bad_gdn_chan = GdnSpec {
+            gate_mode: GdnGateMode::PerChannel { lower_bound: None },
+            hk: 16,
+            hv: 48,
+            ..GdnSpec::q38()
+        };
+        assert!(bad_gdn_chan.kernel_suffix().is_err());
+        assert!(bad_gdn_chan.gate_kernel().is_err());
+
+        assert!(AttentionWorkspace::new(&FullAttentionSpec::q38(), 1, 64, 128).is_err());
+        let cap_over_i32_d = (i32::MAX as u32 / 256) + 1;
+        assert!(
+            AttentionWorkspace::new(&FullAttentionSpec::q38(), 1, cap_over_i32_d, 128).is_err()
+        );
+
+        assert!(
+            DsaSpec::glm53()
+                .index_workspace_bytes(i32::MAX as u32 + 1)
+                .is_err()
+        );
     }
 }

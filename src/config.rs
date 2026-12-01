@@ -71,15 +71,27 @@ impl Config {
             "invalid GQA head counts"
         );
         ensure!(
-            c.hidden_size == c.num_attention_heads * c.head_dim,
+            c.num_attention_heads.checked_mul(c.head_dim) == Some(c.hidden_size),
             "hidden_size does not match heads * head_dim"
         );
         ensure!(
             c.hidden_size > 0
                 && c.intermediate_size > 0
                 && c.vocab_size > 0
-                && c.num_hidden_layers > 0,
+                && c.num_hidden_layers > 0
+                && c.max_position_embeddings > 0,
             "zero model dimension"
+        );
+        let kv_dim = c
+            .num_key_value_heads
+            .checked_mul(c.head_dim)
+            .context("kv_dim overflows")?;
+        ensure!(
+            kv_dim
+                .checked_mul(2)
+                .and_then(|two_kv| c.hidden_size.checked_add(two_kv))
+                .is_some(),
+            "qkv_dim overflows"
         );
         ensure!(
             c.rms_norm_eps.is_finite()
@@ -88,6 +100,7 @@ impl Config {
                 && c.rope_theta > 0.0,
             "invalid norm epsilon or rope theta"
         );
+        ensure!(!c.eos_token_id.is_empty(), "EOS token list is empty");
         ensure!(
             c.eos_token_id.iter().all(|&x| (x as usize) < c.vocab_size),
             "EOS outside vocabulary"
@@ -100,5 +113,68 @@ impl Config {
     }
     pub fn qkv_dim(&self) -> usize {
         self.hidden_size + 2 * self.kv_dim()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn read_json(value: &serde_json::Value) -> Result<Config> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "flyingfish-config-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("config.json"), serde_json::to_vec(value)?)?;
+        let res = Config::read(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn base_config() -> serde_json::Value {
+        serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 1000,
+            "max_position_embeddings": 4096,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "rope_scaling": null,
+            "hidden_act": "silu",
+            "tie_word_embeddings": false,
+            "torch_dtype": "bfloat16",
+            "eos_token_id": [1, 2]
+        })
+    }
+
+    #[test]
+    fn config_read_rejects_overflow_zero_max_pos_and_empty_eos() -> Result<()> {
+        let valid = read_json(&base_config())?;
+        assert_eq!(valid.kv_dim(), 256);
+        assert_eq!(valid.qkv_dim(), 1536);
+
+        let mut zero_pos = base_config();
+        zero_pos["max_position_embeddings"] = serde_json::json!(0);
+        assert!(read_json(&zero_pos).is_err());
+
+        let mut empty_eos = base_config();
+        empty_eos["eos_token_id"] = serde_json::json!([]);
+        assert!(read_json(&empty_eos).is_err());
+
+        let mut overflow_heads = base_config();
+        overflow_heads["num_attention_heads"] = serde_json::json!((1usize << 57) + 1);
+        overflow_heads["num_key_value_heads"] = serde_json::json!(1);
+        overflow_heads["hidden_size"] = serde_json::json!(128);
+        assert!(read_json(&overflow_heads).is_err());
+        Ok(())
     }
 }
