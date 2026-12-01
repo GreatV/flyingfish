@@ -590,14 +590,8 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d128_bidirectional_single_pv
     p: Attention,
     keys: u32,
 ) {
-    #[cfg(ff_sm75)]
     unsafe {
-        let _ = (p, keys);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
-    unsafe {
-        attention::<128, 16, 1, 128, false, false, false>(
+        attention::<128, 16, 1, 128, SM75_F16, false, false>(
             resolve_position(p),
             keys,
             0,
@@ -738,7 +732,6 @@ macro_rules! d64_window_kernel {
 }
 
 d64_window_kernel!(attention_prefill_d64_bidirectional_windows, true);
-#[cfg(not(ff_sm75))]
 d64_window_kernel!(attention_prefill_d64_bidirectional_windows_single_pv, false);
 
 /// # Safety

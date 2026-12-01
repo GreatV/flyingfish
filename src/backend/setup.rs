@@ -431,16 +431,16 @@ impl DeviceArchitecture {
     #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn vae_d64_window_symbol(&self, video: bool) -> &'static str {
         match self {
-            Self::Cuda(sm) if video && *sm >= 80 => VAE_D64_SINGLE_PV,
+            Self::Cuda(sm) if video && *sm >= 75 => VAE_D64_SINGLE_PV,
             _ => VAE_D64_WINDOWS,
         }
     }
 
-    /// Image D128 full attention. sm80+ keeps the single-probability body.
+    /// Image D128 full attention. sm75+ keeps the single-probability body.
     #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn image_d128_full_symbol(&self) -> &'static str {
         match self {
-            Self::Cuda(sm) if *sm >= 80 => IMAGE_D128_SINGLE_PV,
+            Self::Cuda(sm) if *sm >= 75 => IMAGE_D128_SINGLE_PV,
             Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => IMAGE_D128_RESIDUAL,
         }
     }
@@ -873,7 +873,8 @@ mod long_tests {
 
         assert_eq!(info89.arch.image_d128_full_symbol(), IMAGE_D128_SINGLE_PV);
         assert_eq!(info80.arch.image_d128_full_symbol(), IMAGE_D128_SINGLE_PV);
-        assert_eq!(info75.arch.image_d128_full_symbol(), IMAGE_D128_RESIDUAL);
+        assert_eq!(info75.arch.image_d128_full_symbol(), IMAGE_D128_SINGLE_PV);
+        assert_eq!(info70.arch.image_d128_full_symbol(), IMAGE_D128_RESIDUAL);
         assert_eq!(hip.arch.image_d128_full_symbol(), IMAGE_D128_RESIDUAL);
         assert_eq!(CONDITIONER_D128, "attention_prefill_d128");
         assert_eq!(
@@ -881,12 +882,12 @@ mod long_tests {
             "attention_prefill_d64_bidirectional_windows"
         );
 
-        for sm in [80, 86, 89, 90, 120] {
+        for sm in [75, 80, 86, 89, 90, 120] {
             let arch = DeviceArchitecture::Cuda(sm);
             assert_eq!(arch.vae_d64_window_symbol(true), VAE_D64_SINGLE_PV);
             assert_eq!(arch.vae_d64_window_symbol(false), VAE_D64_WINDOWS);
         }
-        assert_eq!(info75.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
+        assert_eq!(info70.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
         assert_eq!(hip.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
 
         let narrow = "decoder.mid_block.resnets.0.conv1.weight";
