@@ -108,13 +108,20 @@ pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
     Ok(bytes)
 }
 
+/// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
+/// The holders of one kernel share its function, so a smaller request keeps the larger limit.
 pub(crate) fn set_max_dynamic_shared_bytes(function: &CudaFunction, bytes: u32) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        function.set_attribute(
-            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            i32::try_from(bytes)?,
-        )?;
+        use cudarc::driver::sys::CUfunction_attribute_enum as Attribute;
+        let current =
+            function.get_attribute(Attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)?;
+        if i64::from(bytes) > i64::from(current) {
+            function.set_attribute(
+                Attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                i32::try_from(bytes)?,
+            )?;
+        }
         Ok(())
     }
     #[cfg(feature = "rocm")]
@@ -815,6 +822,32 @@ mod music3_syn_ops_tests;
 #[cfg(feature = "cuda")]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn dynamic_shared_limit_is_never_lowered() -> Result<()> {
+        use cudarc::driver::sys::CUfunction_attribute_enum as Attribute;
+        let ctx = CudaContext::new(0)?;
+        let function =
+            cubin::module(&ctx, "gdn/gdn_chunked_h32")?.load_function("gdn_chunked_core_v1")?;
+        let limit = || -> Result<i64> {
+            Ok(i64::from(function.get_attribute(
+                Attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            )?))
+        };
+        let base = limit()?;
+        set_max_dynamic_shared_bytes(&function, 49_152)?;
+        assert_eq!(limit()?, base.max(49_152));
+        set_max_dynamic_shared_bytes(&function, 61_440)?;
+        assert_eq!(limit()?, base.max(61_440));
+        set_max_dynamic_shared_bytes(&function, 49_152)?;
+        assert_eq!(
+            limit()?,
+            base.max(61_440),
+            "a smaller request keeps the limit"
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires fixture binding manifest and reference paths; CPU only"]
