@@ -182,6 +182,12 @@ impl DensePlacement {
             slot_count,
         )?
         .with_context(|| format!("dense fixed tensors and {slot_count} layer slots exceed VRAM"))?;
+        let key: Vec<_> = (0..layers.len())
+            .map(|i| (layers[i], slot_layers[i], host_layers[i]))
+            .collect();
+        let streamed: Vec<usize> = (0..layers.len()).filter(|&i| !resident[i]).collect();
+        let spread = spread_streamed(&key, &streamed);
+        let resident: Vec<bool> = (0..layers.len()).map(|i| !spread.contains(&i)).collect();
         plan.slot_bytes = slot;
         plan.resident_bytes = kept;
         let mut order: Vec<_> = (0..layers.len()).collect();
@@ -426,19 +432,18 @@ pub(crate) fn supply_reserve(
         .context("dense supply reserve overflow")
 }
 
-/// The layers of `streamed` re-chosen so each device size's count is spread evenly over that size's
-/// layers: the `j`-th of `m` streamed layers of a size held by `g` layers (ascending) is the
-/// `((j + 1) g / m - 1)`-th of them, so the last of that size is streamed and the first streamed one
+/// The layers of `streamed` re-chosen so each key's count is spread evenly over that key's layers:
+/// the `j`-th of `m` streamed layers of a key held by `g` layers (ascending) is the
+/// `((j + 1) g / m - 1)`-th of them, so the last of that key is streamed and the first streamed one
 /// follows `g / m - 1` resident ones.
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-fn spread_streamed(device: &[usize], streamed: &[usize]) -> Vec<usize> {
-    let mut sizes: Vec<usize> = streamed.iter().map(|&index| device[index]).collect();
-    sizes.sort_unstable();
-    sizes.dedup();
+fn spread_streamed<K: Copy + Ord>(key: &[K], streamed: &[usize]) -> Vec<usize> {
+    let mut keys: Vec<K> = streamed.iter().map(|&index| key[index]).collect();
+    keys.sort_unstable();
+    keys.dedup();
     let mut out = Vec::with_capacity(streamed.len());
-    for size in sizes {
-        let group: Vec<usize> = (0..device.len()).filter(|&i| device[i] == size).collect();
-        let m = streamed.iter().filter(|&&i| device[i] == size).count();
+    for size in keys {
+        let group: Vec<usize> = (0..key.len()).filter(|&i| key[i] == size).collect();
+        let m = streamed.iter().filter(|&&i| key[i] == size).count();
         out.extend((0..m).map(|j| group[(j + 1) * group.len() / m - 1]));
     }
     out
@@ -1310,6 +1315,55 @@ mod tests {
         assert!(
             (suffix - 2.253_827_794_041_356).abs() < 1e-9,
             "tail waits {suffix}"
+        );
+        Ok(())
+    }
+
+    /// The same A100 t2i layers through the one-shot placement (`with_allocations`, room for 40
+    /// resident layers and 2 slots, host room for the 10 streamed): the streamed layers are every 5th
+    /// (4, 9, ..., 49), all on the host, with the stage's spread wait of 0.000928 s; device, host and
+    /// slot bytes are those of the tail placement.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn one_shot_placement_interleaves_equal_streamed_layers() -> anyhow::Result<()> {
+        use super::{DensePlacement, DenseStage};
+        let layers = [770_703_360usize; 50];
+        let plan = DensePlacement::with_allocations(
+            &layers,
+            &layers,
+            None,
+            42 * 770_703_360,
+            10 * 770_703_360,
+            0,
+            2,
+        )?;
+        let streamed: Vec<usize> = (0..50).filter(|&i| plan.slots[i].is_some()).collect();
+        assert_eq!(streamed, (0..10).map(|j| 5 * j + 4).collect::<Vec<_>>());
+        assert!(streamed.iter().all(|&i| plan.host[i]));
+        assert_eq!(
+            (
+                plan.resident_bytes,
+                plan.host_bytes,
+                plan.slot_bytes,
+                plan.disk_bytes
+            ),
+            (40 * 770_703_360, 10 * 770_703_360, 770_703_360, 0)
+        );
+        let stage = DenseStage {
+            device: &layers,
+            source: &layers,
+            visits: 6,
+            load_scratch: 0,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0156,
+        };
+        let wait = stage.price(&plan, (12_320_461_881.227_264, 1.0), 0.0156);
+        assert!(
+            (wait - 9.284_742_551_689_540e-4).abs() < 1e-9,
+            "one-shot waits {wait}"
         );
         Ok(())
     }
