@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -96,6 +99,7 @@ fn tool_output_with_stdin(
         .name(format!("{tool}-wait"))
         .spawn(move || {
             let deadline = std::time::Instant::now() + timeout;
+            let mut poll = Duration::from_millis(1);
             let exit = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break ToolExit::Status(status),
@@ -106,19 +110,28 @@ fn tool_output_with_stdin(
                         break ToolExit::WaitFailed(error.to_string());
                     }
                 }
-                if stop_rx.try_recv().is_ok() {
-                    let _ = child.kill();
-                    break child.wait().map_or_else(
-                        |error| ToolExit::WaitFailed(error.to_string()),
-                        ToolExit::Status,
-                    );
-                }
-                if std::time::Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     break ToolExit::TimedOut;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                match stop_rx.recv_timeout(poll.min(remaining)) {
+                    Ok(()) => {
+                        let _ = child.kill();
+                        break child.wait().map_or_else(
+                            |error| ToolExit::WaitFailed(error.to_string()),
+                            ToolExit::Status,
+                        );
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        poll = (poll * 2).min(Duration::from_millis(10));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        std::thread::sleep(poll.min(remaining));
+                        poll = (poll * 2).min(Duration::from_millis(10));
+                    }
+                }
             };
             let _ = exit_tx.send(exit);
         })
@@ -164,7 +177,7 @@ fn tool_output_with_stdin(
         })
         .context("spawn tool stderr reader")?;
     let mut received = 0usize;
-    let mut chunk = vec![0u8; 1 << 20];
+    let mut chunk = vec![0u8; limit.clamp(4096, 1 << 20)];
     let mut failure = None;
     loop {
         match stdout.read(&mut chunk) {
@@ -314,12 +327,16 @@ fn write_png_color(
         .and_then(|n| n.checked_mul(channels))
         .context("PNG extent overflow")?;
     ensure!(expected > 0 && data.len() == expected, "PNG pixel extent");
-    let mut encoder = png::Encoder::new(writer, width, height);
+    let mut buffered = BufWriter::with_capacity(64 * 1024, writer);
+    let mut encoder = png::Encoder::new(&mut buffered, width, height);
     encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
+    // Selects fdeflate + single-pass Up filter (~10x faster on large RGB frames, lossless).
+    encoder.set_compression(png::Compression::Fastest);
     let mut writer = encoder.write_header()?;
     writer.write_image_data(data)?;
     writer.finish()?;
+    buffered.flush()?;
     Ok(())
 }
 
@@ -367,9 +384,17 @@ pub fn write_wav(
     writer.write_all(&16u16.to_le_bytes())?;
     writer.write_all(b"data")?;
     writer.write_all(&data_bytes.to_le_bytes())?;
-    for &sample in samples {
-        let quantized = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-        writer.write_all(&quantized.to_le_bytes())?;
+    let mut pcm_chunk = [0u8; 8192];
+    for chunk in samples.chunks(pcm_chunk.len() / 2) {
+        let mut cursor = 0usize;
+        for &sample in chunk {
+            let quantized = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            let bytes = quantized.to_le_bytes();
+            pcm_chunk[cursor] = bytes[0];
+            pcm_chunk[cursor + 1] = bytes[1];
+            cursor += 2;
+        }
+        writer.write_all(&pcm_chunk[..cursor])?;
     }
     writer.flush()?;
     Ok(())
@@ -391,8 +416,31 @@ fn y4m_extents(width: usize, height: usize, frames: usize, video: &[u8]) -> Resu
     Ok((frame_bytes, width * height))
 }
 
-/// Converts `2 * pair_rows` RGB rows into Y, U and V planes in one i32 pass.
-fn convert_y4m_row_pairs(
+#[inline]
+fn convert_y4m_pixel_pair(
+    p0: &[u8; 6],
+    p1: &[u8; 6],
+    y0_pair: &mut [u8; 2],
+    y1_pair: &mut [u8; 2],
+    u_out: &mut u8,
+    v_out: &mut u8,
+) {
+    let (r00, g00, b00) = (i32::from(p0[0]), i32::from(p0[1]), i32::from(p0[2]));
+    let (r01, g01, b01) = (i32::from(p0[3]), i32::from(p0[4]), i32::from(p0[5]));
+    let (r10, g10, b10) = (i32::from(p1[0]), i32::from(p1[1]), i32::from(p1[2]));
+    let (r11, g11, b11) = (i32::from(p1[3]), i32::from(p1[4]), i32::from(p1[5]));
+    y0_pair[0] = ((19595 * r00 + 38470 * g00 + 7471 * b00 + 32768) >> 16) as u8;
+    y0_pair[1] = ((19595 * r01 + 38470 * g01 + 7471 * b01 + 32768) >> 16) as u8;
+    y1_pair[0] = ((19595 * r10 + 38470 * g10 + 7471 * b10 + 32768) >> 16) as u8;
+    y1_pair[1] = ((19595 * r11 + 38470 * g11 + 7471 * b11 + 32768) >> 16) as u8;
+    let sr = r00 + r01 + r10 + r11;
+    let sg = g00 + g01 + g10 + g11;
+    let sb = b00 + b01 + b10 + b11;
+    *u_out = (((-11058 * sr - 21710 * sg + 32768 * sb + 131072) >> 18) + 128).clamp(0, 255) as u8;
+    *v_out = (((32768 * sr - 27439 * sg - 5329 * sb + 131072) >> 18) + 128).clamp(0, 255) as u8;
+}
+
+fn convert_y4m_row_pairs_scalar(
     rgb_rows: &[u8],
     width: usize,
     y_rows: &mut [u8],
@@ -418,23 +466,211 @@ fn convert_y4m_row_pairs(
             .zip(y1.as_chunks_mut::<2>().0)
             .zip(u_row.iter_mut().zip(v_row.iter_mut()))
         {
-            let (r00, g00, b00) = (i32::from(p0[0]), i32::from(p0[1]), i32::from(p0[2]));
-            let (r01, g01, b01) = (i32::from(p0[3]), i32::from(p0[4]), i32::from(p0[5]));
-            let (r10, g10, b10) = (i32::from(p1[0]), i32::from(p1[1]), i32::from(p1[2]));
-            let (r11, g11, b11) = (i32::from(p1[3]), i32::from(p1[4]), i32::from(p1[5]));
-            y0_pair[0] = ((19595 * r00 + 38470 * g00 + 7471 * b00 + 32768) >> 16) as u8;
-            y0_pair[1] = ((19595 * r01 + 38470 * g01 + 7471 * b01 + 32768) >> 16) as u8;
-            y1_pair[0] = ((19595 * r10 + 38470 * g10 + 7471 * b10 + 32768) >> 16) as u8;
-            y1_pair[1] = ((19595 * r11 + 38470 * g11 + 7471 * b11 + 32768) >> 16) as u8;
-            let sr = r00 + r01 + r10 + r11;
-            let sg = g00 + g01 + g10 + g11;
-            let sb = b00 + b01 + b10 + b11;
-            *u_out = (((-11058 * sr - 21710 * sg + 32768 * sb + 131072) >> 18) + 128).clamp(0, 255)
-                as u8;
-            *v_out =
-                (((32768 * sr - 27439 * sg - 5329 * sb + 131072) >> 18) + 128).clamp(0, 255) as u8;
+            convert_y4m_pixel_pair(p0, p1, y0_pair, y1_pair, u_out, v_out);
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_y4m_row_pairs_avx2(
+    rgb_rows: &[u8],
+    width: usize,
+    y_rows: &mut [u8],
+    u_rows: &mut [u8],
+    v_rows: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+    let row_stride = width * 3;
+    let chroma_width = width / 2;
+    let pairs_vec = chroma_width / 8;
+    let tail_start = pairs_vec * 8;
+    unsafe {
+        let cy_r = _mm256_set1_epi32(19595);
+        let cy_g = _mm256_set1_epi32(38470);
+        let cy_b = _mm256_set1_epi32(7471);
+        let cy_rnd = _mm256_set1_epi32(32768);
+        let cu_r = _mm256_set1_epi32(-11058);
+        let cu_g = _mm256_set1_epi32(-21710);
+        let cu_b = _mm256_set1_epi32(32768);
+        let cv_r = _mm256_set1_epi32(32768);
+        let cv_g = _mm256_set1_epi32(-27439);
+        let cv_b = _mm256_set1_epi32(-5329);
+        let c_rnd = _mm256_set1_epi32(131072);
+        let c_128 = _mm256_set1_epi32(128);
+        let c_0 = _mm256_setzero_si256();
+        let c_255 = _mm256_set1_epi32(255);
+
+        for (((rgb_pair, y_pair), u_row), v_row) in rgb_rows
+            .chunks_exact(row_stride * 2)
+            .zip(y_rows.chunks_exact_mut(width * 2))
+            .zip(u_rows.chunks_exact_mut(chroma_width))
+            .zip(v_rows.chunks_exact_mut(chroma_width))
+        {
+            let (rgb0, rgb1) = rgb_pair.split_at(row_stride);
+            let (y0, y1) = y_pair.split_at_mut(width);
+            for block in 0..pairs_vec {
+                let p_off = block * 48;
+                let y_off = block * 16;
+                let uv_off = block * 8;
+                let (mut r0e, mut g0e, mut b0e) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+                let (mut r0o, mut g0o, mut b0o) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+                let (mut r1e, mut g1e, mut b1e) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+                let (mut r1o, mut g1o, mut b1o) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+                for lane in 0..8 {
+                    let i = p_off + lane * 6;
+                    r0e[lane] = i32::from(rgb0[i]);
+                    g0e[lane] = i32::from(rgb0[i + 1]);
+                    b0e[lane] = i32::from(rgb0[i + 2]);
+                    r0o[lane] = i32::from(rgb0[i + 3]);
+                    g0o[lane] = i32::from(rgb0[i + 4]);
+                    b0o[lane] = i32::from(rgb0[i + 5]);
+                    r1e[lane] = i32::from(rgb1[i]);
+                    g1e[lane] = i32::from(rgb1[i + 1]);
+                    b1e[lane] = i32::from(rgb1[i + 2]);
+                    r1o[lane] = i32::from(rgb1[i + 3]);
+                    g1o[lane] = i32::from(rgb1[i + 4]);
+                    b1o[lane] = i32::from(rgb1[i + 5]);
+                }
+                let vr0e = _mm256_loadu_si256(r0e.as_ptr().cast());
+                let vg0e = _mm256_loadu_si256(g0e.as_ptr().cast());
+                let vb0e = _mm256_loadu_si256(b0e.as_ptr().cast());
+                let vr0o = _mm256_loadu_si256(r0o.as_ptr().cast());
+                let vg0o = _mm256_loadu_si256(g0o.as_ptr().cast());
+                let vb0o = _mm256_loadu_si256(b0o.as_ptr().cast());
+                let vr1e = _mm256_loadu_si256(r1e.as_ptr().cast());
+                let vg1e = _mm256_loadu_si256(g1e.as_ptr().cast());
+                let vb1e = _mm256_loadu_si256(b1e.as_ptr().cast());
+                let vr1o = _mm256_loadu_si256(r1o.as_ptr().cast());
+                let vg1o = _mm256_loadu_si256(g1o.as_ptr().cast());
+                let vb1o = _mm256_loadu_si256(b1o.as_ptr().cast());
+
+                let vy0e = _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(cy_r, vr0e),
+                        _mm256_mullo_epi32(cy_g, vg0e),
+                    ),
+                    _mm256_add_epi32(_mm256_mullo_epi32(cy_b, vb0e), cy_rnd),
+                ));
+                let vy0o = _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(cy_r, vr0o),
+                        _mm256_mullo_epi32(cy_g, vg0o),
+                    ),
+                    _mm256_add_epi32(_mm256_mullo_epi32(cy_b, vb0o), cy_rnd),
+                ));
+                let vy1e = _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(cy_r, vr1e),
+                        _mm256_mullo_epi32(cy_g, vg1e),
+                    ),
+                    _mm256_add_epi32(_mm256_mullo_epi32(cy_b, vb1e), cy_rnd),
+                ));
+                let vy1o = _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(cy_r, vr1o),
+                        _mm256_mullo_epi32(cy_g, vg1o),
+                    ),
+                    _mm256_add_epi32(_mm256_mullo_epi32(cy_b, vb1o), cy_rnd),
+                ));
+
+                let y0_pack =
+                    _mm256_packus_epi32(_mm256_or_si256(vy0e, _mm256_slli_epi32::<8>(vy0o)), c_0);
+                let y0_lo = _mm_cvtsi128_si64(_mm256_castsi256_si128(y0_pack)) as u64;
+                let y0_hi = _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(y0_pack)) as u64;
+                y0[y_off..y_off + 8].copy_from_slice(&y0_lo.to_le_bytes());
+                y0[y_off + 8..y_off + 16].copy_from_slice(&y0_hi.to_le_bytes());
+
+                let y1_pack =
+                    _mm256_packus_epi32(_mm256_or_si256(vy1e, _mm256_slli_epi32::<8>(vy1o)), c_0);
+                let y1_lo = _mm_cvtsi128_si64(_mm256_castsi256_si128(y1_pack)) as u64;
+                let y1_hi = _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(y1_pack)) as u64;
+                y1[y_off..y_off + 8].copy_from_slice(&y1_lo.to_le_bytes());
+                y1[y_off + 8..y_off + 16].copy_from_slice(&y1_hi.to_le_bytes());
+
+                let sr =
+                    _mm256_add_epi32(_mm256_add_epi32(vr0e, vr0o), _mm256_add_epi32(vr1e, vr1o));
+                let sg =
+                    _mm256_add_epi32(_mm256_add_epi32(vg0e, vg0o), _mm256_add_epi32(vg1e, vg1o));
+                let sb =
+                    _mm256_add_epi32(_mm256_add_epi32(vb0e, vb0o), _mm256_add_epi32(vb1e, vb1o));
+
+                let vu = _mm256_min_epi32(
+                    c_255,
+                    _mm256_max_epi32(
+                        c_0,
+                        _mm256_add_epi32(
+                            _mm256_srai_epi32::<18>(_mm256_add_epi32(
+                                _mm256_add_epi32(
+                                    _mm256_mullo_epi32(cu_r, sr),
+                                    _mm256_mullo_epi32(cu_g, sg),
+                                ),
+                                _mm256_add_epi32(_mm256_mullo_epi32(cu_b, sb), c_rnd),
+                            )),
+                            c_128,
+                        ),
+                    ),
+                );
+                let vv = _mm256_min_epi32(
+                    c_255,
+                    _mm256_max_epi32(
+                        c_0,
+                        _mm256_add_epi32(
+                            _mm256_srai_epi32::<18>(_mm256_add_epi32(
+                                _mm256_add_epi32(
+                                    _mm256_mullo_epi32(cv_r, sr),
+                                    _mm256_mullo_epi32(cv_g, sg),
+                                ),
+                                _mm256_add_epi32(_mm256_mullo_epi32(cv_b, sb), c_rnd),
+                            )),
+                            c_128,
+                        ),
+                    ),
+                );
+                let u8_v = _mm256_packus_epi16(_mm256_packus_epi32(vu, c_0), c_0);
+                let u_lo = _mm_cvtsi128_si32(_mm256_castsi256_si128(u8_v)) as u32;
+                let u_hi = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(u8_v)) as u32;
+                u_row[uv_off..uv_off + 4].copy_from_slice(&u_lo.to_le_bytes());
+                u_row[uv_off + 4..uv_off + 8].copy_from_slice(&u_hi.to_le_bytes());
+
+                let v8_v = _mm256_packus_epi16(_mm256_packus_epi32(vv, c_0), c_0);
+                let v_lo = _mm_cvtsi128_si32(_mm256_castsi256_si128(v8_v)) as u32;
+                let v_hi = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(v8_v)) as u32;
+                v_row[uv_off..uv_off + 4].copy_from_slice(&v_lo.to_le_bytes());
+                v_row[uv_off + 4..uv_off + 8].copy_from_slice(&v_hi.to_le_bytes());
+            }
+            if tail_start < chroma_width {
+                for ((((p0, p1), y0_pair), y1_pair), (u_out, v_out)) in rgb0[tail_start * 6..]
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .zip(rgb1[tail_start * 6..].as_chunks::<6>().0)
+                    .zip(y0[tail_start * 2..].as_chunks_mut::<2>().0)
+                    .zip(y1[tail_start * 2..].as_chunks_mut::<2>().0)
+                    .zip(u_row[tail_start..].iter_mut().zip(&mut v_row[tail_start..]))
+                {
+                    convert_y4m_pixel_pair(p0, p1, y0_pair, y1_pair, u_out, v_out);
+                }
+            }
+        }
+    }
+}
+
+/// Converts `2 * pair_rows` RGB rows into Y, U and V planes in one i32 pass.
+fn convert_y4m_row_pairs(
+    rgb_rows: &[u8],
+    width: usize,
+    y_rows: &mut [u8],
+    u_rows: &mut [u8],
+    v_rows: &mut [u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if width >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified at runtime via is_x86_feature_detected.
+        unsafe { convert_y4m_row_pairs_avx2(rgb_rows, width, y_rows, u_rows, v_rows) };
+        return;
+    }
+    convert_y4m_row_pairs_scalar(rgb_rows, width, y_rows, u_rows, v_rows);
 }
 
 fn spawn_y4m_frame<'scope, 'env>(
@@ -477,48 +713,19 @@ fn spawn_y4m_frame<'scope, 'env>(
     }
 }
 
-fn spawn_y4m_frames<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    rgb_batch: &'env [u8],
-    (width, height, frame_bytes, frame_out_bytes): (usize, usize, usize, usize),
-    out_batch: &'env mut [u8],
-    workers: usize,
-) {
-    let count = out_batch.len() / frame_out_bytes;
-    if count == 1 {
-        spawn_y4m_frame(scope, rgb_batch, (width, height), out_batch, workers);
-        return;
-    }
-    let threads = workers.min(count);
-    let convert_serial = move |rgb_chunk: &[u8], out_chunk: &mut [u8]| {
-        let pixels = width * height;
-        let chroma_pixels = pixels / 4;
-        for (rgb, out) in rgb_chunk
-            .chunks_exact(frame_bytes)
-            .zip(out_chunk.chunks_exact_mut(frame_out_bytes))
-        {
-            out[..6].copy_from_slice(b"FRAME\n");
-            let (y_plane, uv_planes) = out[6..].split_at_mut(pixels);
-            let (u_plane, v_plane) = uv_planes.split_at_mut(chroma_pixels);
-            convert_y4m_row_pairs(rgb, width, y_plane, u_plane, v_plane);
-        }
-    };
-    if threads <= 1 {
-        convert_serial(rgb_batch, out_batch);
-        return;
-    }
-    let base = count / threads;
-    let extra = count % threads;
-    let mut rgb_rest = rgb_batch;
-    let mut out_rest = out_batch;
-    for index in 0..threads {
-        let chunk_frames = base + usize::from(index < extra);
-        let (rgb_chunk, next_rgb) = rgb_rest.split_at(chunk_frames * frame_bytes);
-        let (out_chunk, next_out) = out_rest.split_at_mut(chunk_frames * frame_out_bytes);
-        rgb_rest = next_rgb;
-        out_rest = next_out;
-        scope.spawn(move || convert_serial(rgb_chunk, out_chunk));
-    }
+fn convert_y4m_single_frame(rgb: &[u8], width: usize, pixels: usize, out: &mut [u8]) {
+    out[..6].copy_from_slice(b"FRAME\n");
+    let chroma_pixels = pixels / 4;
+    let (y_plane, uv_planes) = out[6..].split_at_mut(pixels);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(chroma_pixels);
+    convert_y4m_row_pairs(rgb, width, y_plane, u_plane, v_plane);
+}
+
+struct Y4mPoolState {
+    next_frame: usize,
+    abort: bool,
+    free: Vec<Vec<u8>>,
+    ready: Vec<(usize, Vec<u8>)>,
 }
 
 pub fn write_y4m(
@@ -543,69 +750,86 @@ pub fn write_y4m(
     let workers = std::thread::available_parallelism()
         .context("detect available parallelism for Y4M write")?
         .get();
-    let shape = (width, height, frame_bytes, frame_out_bytes);
     if workers <= 1 {
         let mut out = vec![0u8; frame_out_bytes];
-        let chroma_pixels = pixels / 4;
         for rgb in video.chunks_exact(frame_bytes) {
-            out[..6].copy_from_slice(b"FRAME\n");
-            let (y_plane, uv_planes) = out[6..].split_at_mut(pixels);
-            let (u_plane, v_plane) = uv_planes.split_at_mut(chroma_pixels);
-            convert_y4m_row_pairs(rgb, width, y_plane, u_plane, v_plane);
+            convert_y4m_single_frame(rgb, width, pixels, &mut out);
             writer.write_all(&out)?;
         }
         return Ok(());
     }
-    if frames <= workers {
-        let out_bytes = frames
-            .checked_mul(frame_out_bytes)
-            .context("Y4M batch extent overflow")?;
-        let mut current = vec![0u8; out_bytes];
+    if frames == 1 {
+        let mut out = vec![0u8; frame_out_bytes];
         std::thread::scope(|scope| {
-            spawn_y4m_frames(scope, video, shape, &mut current, workers);
+            spawn_y4m_frame(scope, video, (width, height), &mut out, workers.min(8));
         });
-        writer.write_all(&current)?;
+        writer.write_all(&out)?;
         return Ok(());
     }
-    let convert_workers = workers - 1;
-    let batch = convert_workers;
-    let batch_bytes = batch
-        .checked_mul(frame_out_bytes)
-        .context("Y4M batch extent overflow")?;
-    let mut current = vec![0u8; batch_bytes];
-    let mut next = vec![0u8; batch_bytes];
-    std::thread::scope(|scope| {
-        spawn_y4m_frames(
-            scope,
-            &video[..batch * frame_bytes],
-            shape,
-            &mut current,
-            workers,
-        );
-    });
-    let mut offset = batch;
-    let mut current_len = batch_bytes;
-    while offset < frames {
-        let count = batch.min(frames - offset);
-        let next_len = count * frame_out_bytes;
-        let rgb_slice = &video[offset * frame_bytes..(offset + count) * frame_bytes];
-        std::thread::scope(|scope| -> Result<()> {
-            spawn_y4m_frames(
-                scope,
-                rgb_slice,
-                shape,
-                &mut next[..next_len],
-                convert_workers,
-            );
-            writer.write_all(&current[..current_len])?;
-            Ok(())
-        })?;
-        std::mem::swap(&mut current, &mut next);
-        current_len = next_len;
-        offset += count;
+    // Persistent worker pool capped at 8 threads with a bounded 2x ring streams
+    // frames in order without per-batch thread churn or core oversubscription.
+    let convert_workers = (workers - 1).clamp(1, 8).min(frames);
+    let slots = (convert_workers * 2).min(frames);
+    let mut free = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        free.push(vec![0u8; frame_out_bytes]);
     }
-    writer.write_all(&current[..current_len])?;
-    Ok(())
+    let state = Mutex::new(Y4mPoolState {
+        next_frame: 0,
+        abort: false,
+        free,
+        ready: Vec::with_capacity(slots),
+    });
+    let cv_free = Condvar::new();
+    let cv_ready = Condvar::new();
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..convert_workers {
+            scope.spawn(|| {
+                loop {
+                    let (frame_idx, mut buf) = {
+                        let mut guard = state.lock().expect("y4m pool mutex poisoned");
+                        loop {
+                            if guard.abort || guard.next_frame >= frames {
+                                return;
+                            }
+                            if let Some(buf) = guard.free.pop() {
+                                let idx = guard.next_frame;
+                                guard.next_frame += 1;
+                                break (idx, buf);
+                            }
+                            guard = cv_free.wait(guard).expect("y4m pool mutex poisoned");
+                        }
+                    };
+                    let rgb = &video[frame_idx * frame_bytes..(frame_idx + 1) * frame_bytes];
+                    convert_y4m_single_frame(rgb, width, pixels, &mut buf);
+                    let mut guard = state.lock().expect("y4m pool mutex poisoned");
+                    guard.ready.push((frame_idx, buf));
+                    cv_ready.notify_one();
+                }
+            });
+        }
+        for want in 0..frames {
+            let buf = {
+                let mut guard = state.lock().expect("y4m pool mutex poisoned");
+                loop {
+                    if let Some(pos) = guard.ready.iter().position(|(idx, _)| *idx == want) {
+                        break guard.ready.swap_remove(pos).1;
+                    }
+                    guard = cv_ready.wait(guard).expect("y4m pool mutex poisoned");
+                }
+            };
+            if let Err(error) = writer.write_all(&buf) {
+                let mut guard = state.lock().expect("y4m pool mutex poisoned");
+                guard.abort = true;
+                cv_free.notify_all();
+                return Err(error.into());
+            }
+            let mut guard = state.lock().expect("y4m pool mutex poisoned");
+            guard.free.push(buf);
+            cv_free.notify_one();
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug)]
@@ -659,7 +883,8 @@ fn mux_with_tool(
     ensure!(fps.0 > 0 && fps.1 > 0, "invalid MP4 frame rate");
     let scratch = match audio {
         Some((rate, channels, samples)) => {
-            let mut bytes = Vec::new();
+            let cap = samples.len().saturating_mul(2).saturating_add(44);
+            let mut bytes = Vec::with_capacity(cap);
             write_wav(&mut bytes, rate, channels, samples)?;
             Some(ScratchFile::write_in(parent, &bytes, "wav")?)
         }
@@ -668,7 +893,7 @@ fn mux_with_tool(
     let mut args = vec![
         "-v".to_string(),
         "warning".to_string(),
-        "-y".to_string(),
+        "-n".to_string(),
         "-f".to_string(),
         "yuv4mpegpipe".to_string(),
         "-color_range".to_string(),
@@ -695,6 +920,8 @@ fn mux_with_tool(
     args.extend([
         "-c:v".into(),
         "libx264".into(),
+        "-preset".into(),
+        "ultrafast".into(),
         "-crf".into(),
         "0".into(),
         "-vf".into(),
@@ -853,7 +1080,7 @@ fn milliseconds(seconds: f64) -> Result<u64> {
     ensure!(seconds.is_finite() && seconds >= 0.0, "invalid timestamp");
     let millis = (seconds * 1000.0).round();
     ensure!(
-        millis >= 0.0 && millis <= u64::MAX as f64,
+        millis >= 0.0 && millis < u64::MAX as f64,
         "timestamp overflow"
     );
     Ok(millis as u64)
@@ -958,7 +1185,7 @@ impl MeshWrite<'_> {
 /// publisher's mesh export stores vertex colours as bytes scaled linearly
 /// from the attribute values (o_voxel postprocess.py:281-284); no sRGB
 /// conversion is applied here either.
-pub fn write_ply(mut writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
+pub fn write_ply(writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
     let rows = mesh.rows()?;
     let faces = mesh.triangles.len() / 3;
     let mut header = format!(
@@ -973,6 +1200,7 @@ pub fn write_ply(mut writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
     header.push_str(&format!(
         "element face {faces}\nproperty list uchar int vertex_index\nend_header\n"
     ));
+    let mut writer = BufWriter::with_capacity(64 * 1024, writer);
     writer.write_all(header.as_bytes())?;
     let mut vertex = Vec::with_capacity(12 + 3 + 4 * mesh.extras.len());
     for row in 0..rows {
@@ -988,20 +1216,24 @@ pub fn write_ply(mut writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
         }
         writer.write_all(&vertex)?;
     }
+    let mut face_buf = [0u8; 13];
+    face_buf[0] = 3;
     for face in mesh.triangles.as_chunks::<3>().0 {
-        writer.write_all(&3u8.to_le_bytes())?;
-        for index in face {
-            writer.write_all(&index.to_le_bytes())?;
-        }
+        face_buf[1..5].copy_from_slice(&face[0].to_le_bytes());
+        face_buf[5..9].copy_from_slice(&face[1].to_le_bytes());
+        face_buf[9..13].copy_from_slice(&face[2].to_le_bytes());
+        writer.write_all(&face_buf)?;
     }
+    writer.flush()?;
     Ok(())
 }
 
 /// OBJ with v x y z r g b (the common vertex-colour extension, RGB as [0, 1]
 /// floats from the byte channels) and 1-based f v1 v2 v3 triangles. Extra
 /// float channels have no OBJ slot and are not written.
-pub fn write_obj(mut writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
+pub fn write_obj(writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
     let rows = mesh.rows()?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, writer);
     for row in 0..rows {
         let [x, y, z] = [
             mesh.positions[row * 3],
@@ -1020,8 +1252,18 @@ pub fn write_obj(mut writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()> {
         }
     }
     for face in mesh.triangles.as_chunks::<3>().0 {
-        writeln!(writer, "f {} {} {}", face[0] + 1, face[1] + 1, face[2] + 1)?;
+        let mut one_based = [0i32; 3];
+        for (slot, &index) in one_based.iter_mut().zip(face) {
+            ensure!(index >= 0, "negative OBJ face index {index}");
+            *slot = index.checked_add(1).context("OBJ face index overflow")?;
+        }
+        writeln!(
+            writer,
+            "f {} {} {}",
+            one_based[0], one_based[1], one_based[2]
+        )?;
     }
+    writer.flush()?;
     Ok(())
 }
 
@@ -1057,6 +1299,7 @@ fn read_ply(bytes: &[u8]) -> Result<MeshRead> {
         "only binary little-endian PLY is supported"
     );
     let mut vertex_properties = 0usize;
+    let mut leading_floats = 0usize;
     let mut vertex_bytes = 0usize;
     let mut faces = 0usize;
     let mut rows = 0usize;
@@ -1080,23 +1323,46 @@ fn read_ply(bytes: &[u8]) -> Result<MeshRead> {
                 }
             }
             (Some("property"), true) => {
-                vertex_properties += 1;
-                vertex_bytes += match words.get(1).copied() {
-                    Some("float") | Some("float32") => 4,
+                let prop_bytes = match words.get(1).copied() {
+                    Some("float") | Some("float32") => {
+                        if vertex_properties < 3 {
+                            leading_floats += 1;
+                        }
+                        4usize
+                    }
                     Some("uchar") | Some("uint8") => 1,
                     Some("int") | Some("int32") => 4,
                     other => bail!("unsupported PLY property type {other:?}"),
                 };
+                vertex_properties += 1;
+                vertex_bytes = vertex_bytes
+                    .checked_add(prop_bytes)
+                    .context("PLY vertex stride overflow")?;
             }
             _ => {}
         }
     }
     ensure!(
-        vertex_properties >= 3 && vertex_bytes >= 12,
-        "PLY vertex properties carry no x y z"
+        vertex_properties >= 3 && leading_floats == 3 && vertex_bytes >= 12,
+        "PLY vertex properties must begin with float x y z"
     );
     let mut body = &bytes[header_end..];
-    let mut positions = Vec::with_capacity(rows * 3);
+    let needed_vertex_bytes = rows
+        .checked_mul(vertex_bytes)
+        .context("PLY vertex byte count overflow")?;
+    let needed_face_bytes = faces
+        .checked_mul(13)
+        .context("PLY face byte count overflow")?;
+    let needed_total = needed_vertex_bytes
+        .checked_add(needed_face_bytes)
+        .context("PLY body size overflow")?;
+    ensure!(
+        body.len() >= needed_total,
+        "truncated PLY body: need {needed_total} bytes, have {}",
+        body.len()
+    );
+    let pos_len = rows.checked_mul(3).context("PLY position count overflow")?;
+    let mut positions = Vec::with_capacity(pos_len);
     for _ in 0..rows {
         let row = body.get(..vertex_bytes).context("truncated PLY vertex")?;
         body = &body[vertex_bytes..];
@@ -1108,7 +1374,10 @@ fn read_ply(bytes: &[u8]) -> Result<MeshRead> {
                 .map(|value| f32::from_le_bytes(*value)),
         );
     }
-    let mut triangles = Vec::with_capacity(faces * 3);
+    let tri_len = faces
+        .checked_mul(3)
+        .context("PLY triangle count overflow")?;
+    let mut triangles = Vec::with_capacity(tri_len);
     for _ in 0..faces {
         let count = *body.first().context("truncated PLY face count")? as usize;
         ensure!(count == 3, "PLY face with {count} vertices");
@@ -1141,6 +1410,10 @@ fn read_obj(bytes: &[u8]) -> Result<MeshRead> {
                     .map(|word| word.parse::<f32>())
                     .collect::<Result<_, _>>()
                     .context("OBJ vertex")?;
+                ensure!(
+                    values.len() == 3 && values.iter().all(|v| v.is_finite()),
+                    "OBJ vertex requires 3 finite coordinates"
+                );
                 positions.extend(values);
             }
             Some("f") => {
@@ -1149,6 +1422,7 @@ fn read_obj(bytes: &[u8]) -> Result<MeshRead> {
                 // references). Polygons other than triangles are rejected,
                 // not truncated.
                 let rows = positions.len() / 3;
+                let rows_i64 = i64::try_from(rows).context("OBJ vertex count overflow")?;
                 let indices: Vec<i32> = words
                     .map(|word| {
                         word.split('/')
@@ -1164,17 +1438,19 @@ fn read_obj(bytes: &[u8]) -> Result<MeshRead> {
                 );
                 let resolved: Vec<i32> = indices
                     .iter()
-                    .map(|index| {
-                        let zero_based = if *index > 0 {
-                            index - 1
+                    .map(|&index| {
+                        let zero_based = if index > 0 {
+                            i64::from(index) - 1
                         } else {
-                            rows as i32 + *index
+                            rows_i64
+                                .checked_add(i64::from(index))
+                                .context("OBJ relative face index overflow")?
                         };
                         ensure!(
-                            zero_based >= 0 && (zero_based as usize) < rows,
+                            zero_based >= 0 && zero_based < rows_i64,
                             "OBJ face index {index} outside the {rows} defined vertices"
                         );
-                        Ok(zero_based)
+                        i32::try_from(zero_based).context("OBJ resolved face index exceeds i32")
                     })
                     .collect::<Result<_>>()?;
                 triangles.extend(resolved);
@@ -1244,6 +1520,91 @@ mod tests {
         assert!(polygon.is_err(), "non-triangular OBJ face accepted");
         let short = read_mesh("v 0 0 0\nv 1 0 0\nf 1 2\n".as_bytes(), "obj");
         assert!(short.is_err(), "two-reference OBJ face accepted");
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_and_timestamp_guards_reject_malformed_inputs_and_y4m_avx2_is_bit_exact() -> Result<()> {
+        // Oversized PLY vertex count must error before allocation.
+        let huge_ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 6148914691236517206\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nend_header\n";
+        assert!(read_mesh(huge_ply, "ply").is_err());
+
+        // PLY whose first 3 properties are not float/float32 must be rejected.
+        let mut bad_order = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty uchar red\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nend_header\n".to_vec();
+        bad_order.extend_from_slice(&[0u8; 13]);
+        assert!(read_mesh(&bad_order, "ply").is_err());
+
+        // OBJ vertex with < 3 coordinates or non-finite coordinate must fail.
+        assert!(read_mesh(b"v 1.0 2.0\nv 3.0 4.0 5.0\n", "obj").is_err());
+        assert!(read_mesh(b"v 1.0 NaN 3.0\n", "obj").is_err());
+        assert!(read_mesh(b"v 0 0 0\nf -2147483648 1 1\n", "obj").is_err());
+
+        // write_obj rejects negative and i32::MAX face indices.
+        assert!(
+            write_obj(
+                Vec::new(),
+                &MeshWrite {
+                    positions: &[0.0, 0.0, 0.0],
+                    triangles: &[-1, 0, 0],
+                    rgb: None,
+                    extras: &[],
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            write_obj(
+                Vec::new(),
+                &MeshWrite {
+                    positions: &[0.0, 0.0, 0.0],
+                    triangles: &[i32::MAX, 0, 0],
+                    rgb: None,
+                    extras: &[],
+                },
+            )
+            .is_err()
+        );
+
+        // milliseconds rejects 2^64 (u64::MAX as f64) instead of saturating.
+        assert!(milliseconds((u64::MAX as f64) / 1000.0).is_err());
+
+        // Multi-frame Y4M with AVX2-wide (64) and tail-carrying (18) widths matches serial byte-for-byte.
+        for &(width, height, frames) in &[(64usize, 16usize, 17usize), (18, 6, 5), (20, 4, 1)] {
+            let mut rgb = vec![0u8; width * height * 3 * frames];
+            for (idx, byte) in rgb.iter_mut().enumerate() {
+                *byte = ((idx.wrapping_mul(131) ^ (idx >> 5).wrapping_mul(17)) & 0xff) as u8;
+            }
+            // Inject extreme RGB corners on frame 0 to test clamp boundaries.
+            let corners: [[u8; 3]; 5] = [
+                [0, 0, 0],
+                [255, 255, 255],
+                [255, 0, 0],
+                [0, 255, 0],
+                [0, 0, 255],
+            ];
+            for (c_idx, rgb_c) in corners.iter().enumerate() {
+                let off = c_idx * 3;
+                rgb[off..off + 3].copy_from_slice(rgb_c);
+            }
+            let mut serial = Vec::new();
+            let mut fast = Vec::new();
+            write_y4m_serial(&mut serial, width, height, (24, 1), frames, &rgb)?;
+            write_y4m(&mut fast, width, height, (24, 1), frames, &rgb)?;
+            assert_eq!(fast, serial, "Y4M mismatch for {width}x{height}x{frames}");
+        }
+
+        // Fast PNG path preserves 64x64 RGB pixels losslessly.
+        let mut img = vec![0u8; 64 * 64 * 3];
+        for (idx, byte) in img.iter_mut().enumerate() {
+            *byte = ((idx * 73 + 19) & 0xff) as u8;
+        }
+        let mut png_bytes = Vec::new();
+        write_png(&mut png_bytes, 64, 64, &img)?;
+        let mut dec = png::Decoder::new(Cursor::new(png_bytes));
+        let mut reader = dec.read_info()?;
+        let mut decoded = vec![0u8; reader.output_buffer_size().context("png buf")?];
+        let info = reader.next_frame(&mut decoded)?;
+        assert_eq!(&decoded[..info.buffer_size()], img.as_slice());
         Ok(())
     }
 
