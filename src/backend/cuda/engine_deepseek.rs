@@ -3482,6 +3482,27 @@ fn expert_index(name: &str) -> Option<(usize, usize)> {
     Some((layer, expert))
 }
 
+/// Whole expert slots of `slot_bytes` admitted from `(free, total)` device bytes read after the
+/// state is allocated: free less `total / 16`, the dense resident bytes, the workspace, the DSA
+/// scratch and a 512 MiB margin.
+fn admitted_expert_slots(
+    (free, total): (usize, usize),
+    (dense, workspace, scratch): (usize, usize, usize),
+    slot_bytes: usize,
+) -> Result<usize> {
+    ensure!(slot_bytes > 0, "DeepSeek-V4.1 expert slot holds no bytes");
+    let held = (total / 16)
+        .checked_add(dense)
+        .and_then(|n| n.checked_add(workspace))
+        .and_then(|n| n.checked_add(scratch))
+        .and_then(|n| n.checked_add(512 * 1024 * 1024))
+        .context("DeepSeek-V4.1 fixed residency overflow")?;
+    let available = free.checked_sub(held).context(
+        "DeepSeek-V4.1 dense resident weights/workspace exceed the device memory budget",
+    )?;
+    Ok(available / slot_bytes)
+}
+
 /// Dense-load class of one Text-scope tensor name (the audited names; the
 /// mHC, projection, FFN-shared and router tensors are resident, and the
 /// sparse-attention, engram, vision-token and per-expert tensors stay with
@@ -3611,17 +3632,15 @@ impl Engine {
             .as_ref()
             .context("DSA geometry missing")?
             .selection;
-        let fixed = dense_bytes
-            .checked_add(state.bytes())
-            .and_then(|n| n.checked_add(workspace_rows * row_bytes))
-            .and_then(|n| n.checked_add(dsa::scratch_bytes(workspace_rows, capacity, &dsa_shape)))
-            .and_then(|n| n.checked_add(512 * 1024 * 1024))
-            .context("DeepSeek-V4.1 fixed residency overflow")?;
-        let (free, total) = device.ctx.mem_get_info()?;
-        let available = free.checked_sub(total / 16 + fixed).context(
-            "DeepSeek-V4.1 dense resident weights/workspace exceed the device memory budget",
+        let admitted_total = admitted_expert_slots(
+            device.ctx.mem_get_info()?,
+            (
+                dense_bytes,
+                workspace_rows * row_bytes,
+                dsa::scratch_bytes(workspace_rows, capacity, &dsa_shape),
+            ),
+            slot_bytes,
         )?;
-        let admitted_total = available / slot_bytes;
         #[cfg(test)]
         let full_residency_layer = match std::env::var("FF_DS41_FULL_RESIDENCY_LAYER") {
             Ok(value) => value
@@ -4156,6 +4175,27 @@ mod tests {
             );
             Ok(pass && self.control_defects > 0)
         }
+    }
+
+    #[test]
+    fn expert_admission_counts_the_allocated_state_once() -> Result<()> {
+        let (mib, gib) = (1usize << 20, 1usize << 30);
+        let total = 24 * gib;
+        let slot = 18_874_368;
+        let (dense, workspace, scratch) = (6 * gib, 300 * mib, 40 * mib);
+        let state = 700 * mib;
+        // Free read after the state's 700 MiB were allocated.
+        let free = 23 * gib - state;
+        let held = total / 16 + dense + workspace + scratch + 512 * mib;
+        let admitted = admitted_expert_slots((free, total), (dense, workspace, scratch), slot)?;
+        assert_eq!(admitted, (free - held) / slot);
+        // Planted mutant: the state charged again lowers admission by 39 whole slots.
+        let charged_twice = (free - held - state) / slot;
+        assert_eq!((admitted, admitted - charged_twice), (795, 39));
+        assert!(
+            admitted_expert_slots((held - 1, total), (dense, workspace, scratch), slot).is_err()
+        );
+        Ok(())
     }
 
     #[test]
