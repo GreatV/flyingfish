@@ -1,6 +1,6 @@
 // HD256 full attention.
-// Shape: (q_heads, kv_heads) = (24, 4), (16, 2) or (8, 2), head_dim=256, scale=1/16.
-// Tile: MT=64 pair rows, KT=32 KV positions, 4 warps / 128 threads, dynamic smem SMEM_NARROW.
+// Shape: (q_heads, kv_heads) = (24, 4), (16, 2), (16, 4) or (8, 2), head_dim=256, scale=1/16.
+// Each warp covers 16 pair rows. Turing uses two warps, other targets use four. KT=32 KV positions.
 // Array extents and unrolled loop bounds are written in DH/HQ/HKV through
 // NSLICE = DH/8 and KSLICE = DH/16; no dimension is a literal.
 // Partials (fixed-Pmax SoA):

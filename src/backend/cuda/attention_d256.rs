@@ -894,7 +894,7 @@ mod tests {
             if fp16 { (64, 51200) } else { (128, 68096) }
         );
         let (rows, capacity, prefix, hq, hkv, d) =
-            (33usize, 96usize, 32usize, 16usize, 4usize, 256usize);
+            (33usize, 2240usize, 2176usize, 16usize, 4usize, 256usize);
         let mut queries = vec![word(0.0); rows * hq * d];
         let mut keys = vec![word(0.0); hkv * capacity * d];
         let mut values = vec![word(0.0); hkv * capacity * d];
@@ -913,17 +913,29 @@ mod tests {
         let v = s.clone_htod(&values)?;
         let mask = s.clone_htod(&(0..64).map(|i| u64::MAX >> (63 - i)).collect::<Vec<_>>())?;
         let (metadata, _) = meta_device(s, prefix as i32, rows as i32, capacity as i32, 1)?;
-        let cursor = s.clone_htod(&[0i32, 0])?;
-        let parts = 3usize;
+        let cursor = s.clone_htod(&[prefix as i32, 128])?;
+        let parts = capacity.div_ceil(32);
+        let k_code = s.alloc_zeros::<u8>(hkv * capacity * d)?;
+        let mut codes = vec![0u8; hkv * capacity * d];
+        let mut value_stats = Vec::with_capacity(2 * hkv * capacity);
+        for group in 0..hkv {
+            codes[(group * capacity + 64) * d..(group * capacity + 128) * d].fill(4);
+            for _ in 0..capacity {
+                value_stats.extend_from_slice(&[group as f32, 1.0]);
+            }
+        }
+        let v_code = s.clone_htod(&codes)?;
+        let key_stats = s.clone_htod(&[0.0f32, 1.0].repeat(hkv * capacity.div_ceil(128) * d))?;
+        let value_stats = s.clone_htod(&value_stats)?;
         let mut max = s.alloc_zeros::<f32>(hq * rows * parts)?;
         let mut sum = s.alloc_zeros::<f32>(hq * rows * parts)?;
         let mut partial = s.alloc_zeros::<f32>(hq * rows * parts * d)?;
         let module = cubin::module(&device.ctx, "tcmqa_d256_q16_kv4")?;
         let cache = super::super::state::CacheView {
-            k_code: 0,
-            v_code: 0,
-            k_stats: 0,
-            v_stats: 0,
+            k_code: k_code.device_ptr(s).0,
+            v_code: v_code.device_ptr(s).0,
+            k_stats: key_stats.device_ptr(s).0,
+            v_stats: value_stats.device_ptr(s).0,
             k_ring: k.device_ptr(s).0,
             v_ring: v.device_ptr(s).0,
             cursor: cursor.device_ptr(s).0,
@@ -1008,12 +1020,124 @@ mod tests {
                 let head = i % hq;
                 let count = (prefix + i / hq + 1) as f32;
                 let boost = if head % 2 == 1 { 16.0f32.exp() } else { 1.0 };
-                let expected = (head / (hq / hkv)) as f32 + 8.0 * boost / (boost + count - 1.0);
+                let sealed = if compact { 64.0 * 4.0 } else { 0.0 };
+                let expected =
+                    (head / (hq / hkv)) as f32 + (8.0 * boost + sealed) / (boost + count - 1.0);
                 ensure!(
                     row.iter().all(|&x| (widen(x) - expected).abs() <= 0.033),
                     "HD256 mismatch row/head {i} compact={compact}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn haru_hd256_rotary_cache_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let module = cubin::module(&device.ctx, "tcmqa_d256_q16_kv4")?;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let word = |x: f32| {
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(x).to_bits())
+            } else {
+                bf16::from_f32(x)
+            }
+        };
+        let (rows, prefix, cap, hq, hkv, d) = (2usize, 3usize, 8usize, 16usize, 4usize, 256usize);
+        let (meta, _) = meta_device(s, prefix as i32, rows as i32, cap as i32, 1)?;
+        let axes = [4i32, 7, 11, 5, 9, 13];
+        let positions = s.clone_htod(&axes)?;
+        let row = |head: usize, lane: usize| {
+            if lane < 32 {
+                1.0 + head as f32 * 0.125
+            } else if lane < 64 {
+                -0.5
+            } else {
+                2.0
+            }
+        };
+        for axis in [false, true] {
+            let suffix = if axis { "_axes" } else { "" };
+            let qr = module.load_function(&format!("tcmqa_d256_rope_q{suffix}"))?;
+            let kr = module.load_function(&format!("tcmqa_d256_rope_k_scatter{suffix}"))?;
+            let vr = module.load_function("tcmqa_d256_v_scatter")?;
+            let data = |heads: usize| {
+                (0..rows * heads * d)
+                    .map(|i| word(row(i / d % heads, i % d)))
+                    .collect::<Vec<_>>()
+            };
+            let mut q = s.clone_htod(&data(hq))?;
+            let k = s.clone_htod(&data(hkv))?;
+            let v = s.clone_htod(
+                &(0..rows * hkv * d)
+                    .map(|i| word(6.0 + (i / d) as f32))
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut kc = s.clone_htod(&vec![word(-9.0); hkv * cap * d])?;
+            let mut vc = s.clone_htod(&vec![word(-9.0); hkv * cap * d])?;
+            let qs = (hq * d) as i32;
+            let ks = (hkv * d) as i32;
+            let hs = (cap * d) as i32;
+            let ds = d as i32;
+            unsafe {
+                let mut call = s.launch_builder(&qr);
+                call.arg(&mut q).arg(&meta);
+                if axis {
+                    call.arg(&positions);
+                }
+                call.arg(&qs)
+                    .launch(super::super::ops::flat(rows * hq * 32))?;
+                let mut call = s.launch_builder(&kr);
+                call.arg(&k).arg(&mut kc).arg(&meta);
+                if axis {
+                    call.arg(&positions);
+                }
+                call.arg(&ks)
+                    .arg(&hs)
+                    .arg(&ds)
+                    .launch(super::super::ops::flat(rows * hkv * d))?;
+                s.launch_builder(&vr)
+                    .arg(&v)
+                    .arg(&mut vc)
+                    .arg(&meta)
+                    .arg(&ks)
+                    .arg(&hs)
+                    .arg(&ds)
+                    .launch(super::super::ops::flat(rows * hkv * d))?;
+            }
+            let q = s.clone_dtoh(&q)?;
+            let kc = s.clone_dtoh(&kc)?;
+            let vc = s.clone_dtoh(&vc)?;
+            for r in 0..rows {
+                for h in 0..hq {
+                    let base = (r * hq + h) * d;
+                    for j in 0..3 {
+                        let pos = if axis {
+                            axes[3 * r + j] as f32
+                        } else {
+                            (prefix + r) as f32
+                        };
+                        let (sn, cs) = (pos / 1.0e7f32.powf(2.0 * j as f32 / 64.0)).sin_cos();
+                        let a = row(h, j);
+                        let b = row(h, j + 32);
+                        for (lane, expected) in
+                            [(j, a * cs - b * sn), (32 + j, b * cs + a * sn), (68, 2.0)]
+                        {
+                            assert_eq!(q[base + lane], word(expected));
+                            if h < hkv {
+                                let slot = (h * cap + prefix + r) * d + lane;
+                                assert_eq!(kc[slot], word(expected));
+                                assert_eq!(vc[slot], word(6.0 + (r * hkv + h) as f32));
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(kc[0], word(-9.0));
         }
         Ok(())
     }
