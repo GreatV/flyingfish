@@ -78,7 +78,14 @@ impl RowWorkSpec {
                 intermediate = 0;
                 (0, 0, false, 0)
             }
-            Architecture::LoopVl => (2 * q + 2 * kv, q, false, 0),
+            Architecture::LoopVl => (
+                q.checked_mul(2)
+                    .and_then(|n| kv.checked_mul(2).and_then(|m| n.checked_add(m)))
+                    .context("LoopVl projection width overflow")?,
+                q,
+                false,
+                0,
+            ),
             Architecture::Llama | Architecture::Qwen3 => (
                 q.checked_add(kv.checked_mul(2).context("KV width overflow")?)
                     .context("projection width overflow")?,
@@ -112,9 +119,13 @@ impl RowWorkSpec {
                 let ab = value
                     .checked_add(g.value_heads)
                     .context("KDA gate width overflow")?;
+                let dsa_mixer = d
+                    .q_heads
+                    .checked_mul(d.v_dim)
+                    .context("DSA mixer width overflow")?;
                 (
                     (kda_projection as usize).max(dsa_projection),
-                    value.max(d.q_heads * d.v_dim) as usize,
+                    value.max(dsa_mixer) as usize,
                     true,
                     ab as usize,
                 )
@@ -170,7 +181,12 @@ impl RowWorkSpec {
                     intermediate = intermediate.max(geometry.intermediate as usize);
                 }
                 if let Some(width) = spec.per_layer_input {
-                    intermediate = intermediate.max(spec.layers.len() * width as usize);
+                    let per_layer = spec
+                        .layers
+                        .len()
+                        .checked_mul(width as usize)
+                        .context("per-layer input width overflow")?;
+                    intermediate = intermediate.max(per_layer);
                 }
                 (qkv, q, false, 0)
             }
@@ -180,11 +196,14 @@ impl RowWorkSpec {
                 let gqkv = g.conv_dim()? as usize;
                 let full = q
                     .checked_mul(2)
-                    .and_then(|n| n.checked_add(2 * kv))
+                    .and_then(|n| kv.checked_mul(2).and_then(|m| n.checked_add(m)))
                     .context("Q/gate/K/V width overflow")?;
+                let gdn_mixer = (g.hv as usize)
+                    .checked_mul(g.dv as usize)
+                    .context("GDN mixer width overflow")?;
                 (
                     full.max(gqkv),
-                    q.max((g.hv * g.dv) as usize),
+                    q.max(gdn_mixer),
                     true,
                     g.ab_width()? as usize,
                 )
@@ -224,5 +243,52 @@ impl RowWorkSpec {
     }
     pub fn elements(rows: usize, width: usize) -> Result<usize> {
         rows.checked_mul(width).context("row allocation overflow")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q38_spec() -> ModelSpec {
+        ModelSpec::qwen(
+            &serde_json::from_str(include_str!("../tests/data/q38-config.json")).unwrap(),
+            &serde_json::Value::Null,
+        )
+        .unwrap()
+    }
+
+    fn glm53_spec() -> ModelSpec {
+        ModelSpec::glm5_next(
+            &serde_json::from_str(include_str!("../tests/data/glm53-flash-config.json")).unwrap(),
+            &serde_json::json!({"eos_token_id": [154820, 154827, 154829]}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn row_work_spec_computes_known_models_and_rejects_width_overflow() -> Result<()> {
+        let q38 = RowWorkSpec::new(&q38_spec())?;
+        assert!(q38.row_bytes()? > 0);
+        let glm = RowWorkSpec::new(&glm53_spec())?;
+        assert!(glm.row_bytes()? > 0);
+
+        // kv = u32::MAX * u32::MAX fits in usize on 64-bit, then 2 * kv overflows usize.
+        let mut loop_vl = q38_spec();
+        loop_vl.architecture = Architecture::LoopVl;
+        loop_vl.kv_heads = u32::MAX;
+        loop_vl.head_dim = u32::MAX;
+        assert!(RowWorkSpec::new(&loop_vl).is_err());
+
+        let huge = RowWorkSpec {
+            hidden: usize::MAX / 2,
+            intermediate: 0,
+            projection: 0,
+            mixer: 0,
+            extra_mixer: false,
+            ab: 0,
+        };
+        assert!(huge.row_bytes().is_err());
+        Ok(())
     }
 }

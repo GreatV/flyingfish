@@ -163,7 +163,7 @@ impl MtpPlan {
         Ok(())
     }
     pub fn key_chunk(&self) -> u32 {
-        256.min((self.capacity / 32 * 32) as u32)
+        256.min(u32::try_from(self.capacity / 32 * 32).unwrap_or(u32::MAX))
     }
     pub fn memory(&self, spec: &ModelSpec) -> Result<MtpMemory> {
         self.memory_with_head_rows(spec, self.max_rows)
@@ -220,6 +220,8 @@ fn runtime_row_bytes(spec: &ModelSpec) -> Result<usize> {
         .context("MTP runtime row bytes overflow")
 }
 fn scratch_bytes(capacity: usize, rows: usize) -> Result<usize> {
+    ensure!(capacity >= 32, "MTP scratch capacity below 32");
+    let cap_u32 = u32::try_from(capacity).context("MTP scratch capacity exceeds u32")?;
     let prep = rows
         .checked_mul(2048)
         .and_then(|n| n.checked_add(255))
@@ -229,8 +231,8 @@ fn scratch_bytes(capacity: usize, rows: usize) -> Result<usize> {
         AttentionWorkspace::new(
             &crate::op_contract::FullAttentionSpec::q38(),
             rows.min(4) as u32,
-            capacity as u32,
-            256.min((capacity / 32 * 32) as u32),
+            cap_u32,
+            256.min(cap_u32 / 32 * 32),
         )?
         .bytes,
     )?;
@@ -288,7 +290,10 @@ pub(crate) fn checkpoint_bytes(spec: &ModelSpec, rows: usize) -> Result<usize> {
             if owner as usize >= spec.layers.len() {
                 continue;
             }
-            let ratio = usize::from(ds.compress_ratios[owner as usize]);
+            let ratio =
+                usize::from(*ds.compress_ratios.get(owner as usize).with_context(|| {
+                    format!("missing compress ratio for KV owner layer {owner}")
+                })?);
             if ratio == 0 {
                 continue;
             }
@@ -300,7 +305,14 @@ pub(crate) fn checkpoint_bytes(spec: &ModelSpec, rows: usize) -> Result<usize> {
                 .context("compressed journal bytes overflow")?;
         }
         for &owner in &ds.index_source_layer_ids {
-            if owner as usize >= spec.layers.len() || ds.compress_ratios[owner as usize] == 0 {
+            if owner as usize >= spec.layers.len() {
+                continue;
+            }
+            let ratio = *ds
+                .compress_ratios
+                .get(owner as usize)
+                .with_context(|| format!("missing compress ratio for index owner layer {owner}"))?;
+            if ratio == 0 {
                 continue;
             }
             bytes = rows
@@ -470,13 +482,22 @@ pub(crate) fn glm_mtp_dsa_truncation(
     active_rows: usize,
     accepted: usize,
 ) -> Result<GlmMtpDsaTruncation> {
+    spec.validate()?;
     let cap_u32 = u32::try_from(capacity)?;
     ensure!(
-        accepted > 0 && accepted < active_rows && prefix + active_rows <= capacity,
+        accepted > 0
+            && accepted < active_rows
+            && prefix
+                .checked_add(active_rows)
+                .is_some_and(|end| end <= capacity),
         "invalid DSA prefix truncation prefix={prefix} active_rows={active_rows} accepted={accepted} capacity={capacity}"
     );
     let pool_size = spec.pool as usize;
     let pool_cap = spec.pool_capacity(cap_u32) as usize;
+    ensure!(
+        pool_size > 0 && pool_cap > 0,
+        "invalid DSA pool geometry pool={pool_size} pool_cap={pool_cap}"
+    );
     let restore_slots = (accepted..active_rows)
         .map(|row| (prefix + row) % capacity)
         .collect();
@@ -544,65 +565,85 @@ pub(crate) fn glm_attachment_bytes(
         .filter(|l| l.mixer == crate::model_spec::Mixer::Gdn)
         .count();
     let dsa_layers = spec.layers.len() - gdn_layers;
-    let expert_proj_bytes = inter * h + (inter / 128) * (h / 128) * 4;
-    let runtime_weights = (5 * h
-        + h * 2 * h
-        + 512 * h
-        + 512
-        + 32768 * 512
-        + 1536 * h
-        + 1536
-        + 16384 * 1536
-        + h * 16384
-        + experts * h
-        + 4096 * 1536
-        + 2 * 128 * h
-        + 32 * h
-        + 2 * 128
-        + 4 * 128)
-        * 2
-        + experts * 4
-        + 3 * expert_proj_bytes
-        + experts * 6 * 8
-        + experts * 4
-        + top_k * 3 * expert_proj_bytes;
-    let native_moe_shared = 2 * (h + (h / 128) * 4) + (inter + (inter / 128) * 4);
-    let native_moe_buffers = experts * 4
-        + 2 * top_k * 4
-        + h
-        + (h / 128) * 4
-        + 3 * top_k * inter * 2
-        + top_k * inter
-        + top_k * (inter / 128) * 4
-        + 2 * top_k * h * 2
-        + 3 * inter * 2
-        + h * 2
-        + 2 * top_k * 4
-        + 2 * 8 * 4
-        + 4
-        + 4 * 1024 * 1024;
-    let runtime_scratch = (12 * h + 2 * h + 2 * 512 + 2 * 1536 + 2 * 16384) * 2
-        + vocab * 4
-        + 2051 * 4
-        + (4096 + 2 * 128 + 32 + 257) * 2
-        + (2 * 512 + 1) * 4;
-    [
+    let mul = |a: usize, b: usize| a.checked_mul(b).context("GLM MTP attachment byte overflow");
+    let add = |a: usize, b: usize| a.checked_add(b).context("GLM MTP attachment byte overflow");
+    let sum_all =
+        |items: &[usize]| -> Result<usize> { items.iter().copied().try_fold(0usize, add) };
+    let h_blocks = h.div_ceil(128);
+    let inter_blocks = inter.div_ceil(128);
+    let expert_proj_bytes = add(mul(inter, h)?, mul(mul(inter_blocks, h_blocks)?, 4)?)?;
+    let runtime_weights_bf16 = sum_all(&[
+        mul(5, h)?,
+        mul(h, mul(2, h)?)?,
+        mul(512, h)?,
+        512,
+        32768 * 512,
+        mul(1536, h)?,
+        1536,
+        16384 * 1536,
+        mul(h, 16384)?,
+        mul(experts, h)?,
+        4096 * 1536,
+        mul(256, h)?,
+        mul(32, h)?,
+        2 * 128,
+        4 * 128,
+    ])?;
+    let runtime_weights = sum_all(&[
+        mul(runtime_weights_bf16, 2)?,
+        mul(experts, 4)?,
+        mul(3, expert_proj_bytes)?,
+        mul(experts, 6 * 8)?,
+        mul(experts, 4)?,
+        mul(mul(top_k, 3)?, expert_proj_bytes)?,
+    ])?;
+    let native_moe_shared = add(
+        mul(2, add(h, mul(h_blocks, 4)?)?)?,
+        add(inter, mul(inter_blocks, 4)?)?,
+    )?;
+    let native_moe_buffers = sum_all(&[
+        mul(experts, 4)?,
+        mul(mul(2, top_k)?, 4)?,
+        h,
+        mul(h_blocks, 4)?,
+        mul(mul(mul(3, top_k)?, inter)?, 2)?,
+        mul(top_k, inter)?,
+        mul(mul(top_k, inter_blocks)?, 4)?,
+        mul(mul(mul(2, top_k)?, h)?, 2)?,
+        mul(mul(3, inter)?, 2)?,
+        mul(h, 2)?,
+        mul(mul(2, top_k)?, 4)?,
+        2 * 8 * 4,
+        4,
+        4 * 1024 * 1024,
+    ])?;
+    let runtime_scratch = sum_all(&[
+        mul(
+            sum_all(&[mul(12, h)?, mul(2, h)?, 2 * 512, 2 * 1536, 2 * 16384])?,
+            2,
+        )?,
+        mul(vocab, 4)?,
+        2051 * 4,
+        (4096 + 2 * 128 + 32 + 257) * 2,
+        (2 * 512 + 1) * 4,
+    ])?;
+    let checkpoint_total = add(
+        add(mul(gdn_layers, gdn_bytes)?, mul(dsa_layers, dsa_bytes)?)?,
+        36,
+    )?;
+    let head_buf = add(mul(add(mul(4, h)?, vocab)?, 2)?, 8)?;
+    sum_all(&[
         runtime_weights,
         native_moe_shared,
         native_moe_buffers,
         runtime_scratch,
         dsa_bytes,
-        gdn_layers * gdn_bytes + dsa_layers * dsa_bytes + 36,
-        dsa_bytes + 4,
+        checkpoint_total,
+        add(dsa_bytes, 4)?,
         snapshot_bytes_for_rows(spec, verify_rows)?,
-        verify_rows * vocab * 4,
-        (4 * HIDDEN + vocab) * 2 + 8,
-    ]
-    .into_iter()
-    .try_fold(0usize, |sum, n| {
-        sum.checked_add(n)
-            .context("GLM MTP attachment byte overflow")
-    })
+        mul(mul(verify_rows, vocab)?, 4)?,
+        head_buf,
+    ])
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
@@ -1001,6 +1042,61 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glm_attachment_uses_model_hidden_div_ceil_and_checked_bounds() -> Result<()> {
+        let mut glm = glm_spec();
+        // Verify head_buf scales with spec.hidden (4*h*2), not Q38 HIDDEN (5120).
+        let mut zero_moe = glm.clone();
+        let mut zm = zero_moe.moe.unwrap();
+        zm.experts = 0;
+        zm.experts_per_tok = 0;
+        zm.expert_intermediate = 0;
+        zero_moe.moe = Some(zm);
+        zero_moe.hidden = 4096;
+        let at_4096 = glm_attachment_bytes(&zero_moe, 64, 2)?;
+        zero_moe.hidden = 4224;
+        let at_4224 = glm_attachment_bytes(&zero_moe, 64, 2)?;
+        assert_eq!(
+            at_4224 - at_4096,
+            4 * (4224 * 4224 - 4096 * 4096) + 37491 * 128 + 12
+        );
+
+        // Changing expert_intermediate from 128 to 129 must bump block count via div_ceil(128).
+        let mut moe_128 = glm.moe.unwrap();
+        moe_128.expert_intermediate = 128;
+        glm.moe = Some(moe_128);
+        let at_128 = glm_attachment_bytes(&glm, 64, 2)?;
+        let mut moe_129 = moe_128;
+        moe_129.expert_intermediate = 129;
+        glm.moe = Some(moe_129);
+        let at_129 = glm_attachment_bytes(&glm, 64, 2)?;
+        let expected_linear_delta = (3 + moe_128.experts_per_tok as usize * 3)
+            * glm.hidden as usize
+            + 1
+            + moe_128.experts_per_tok as usize * 7
+            + 6;
+        assert!(at_129 - at_128 > expected_linear_delta);
+
+        // Overflowing prefix + active_rows or invalid DsaSpec (pool == 0) must return Err.
+        let mut bad_dsa = crate::op_contract::DsaSpec::glm53();
+        bad_dsa.pool = 0;
+        assert!(glm_mtp_dsa_truncation(bad_dsa, 64, 2, 2, 1).is_err());
+        assert!(
+            glm_mtp_dsa_truncation(crate::op_contract::DsaSpec::glm53(), 64, usize::MAX, 2, 1)
+                .is_err()
+        );
+
+        // Capacities above u32::MAX must not silently truncate in key_chunk or scratch_bytes.
+        let huge_cap = (u32::MAX as usize) + 1;
+        let wide = MtpPlan {
+            capacity: huge_cap,
+            ..plan()
+        };
+        assert_eq!(wide.key_chunk(), 256);
+        assert!(scratch_bytes(huge_cap, 1).is_err());
         Ok(())
     }
 }

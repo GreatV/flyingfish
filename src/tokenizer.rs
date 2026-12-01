@@ -39,13 +39,20 @@ pub(crate) fn sentencepiece_pieces(bytes: &[u8]) -> Result<Vec<String>> {
             let mut entry = ProtoReader {
                 data: reader.bytes()?,
             };
+            let mut text: Option<String> = None;
             while let Some((entry_field, entry_wire)) = entry.tag()? {
                 if entry_field == 1 && entry_wire == 2 {
-                    pieces.push(String::from_utf8(entry.bytes()?.to_vec())?);
+                    ensure!(
+                        text.is_none(),
+                        "duplicate piece string in sentencepiece entry {}",
+                        pieces.len()
+                    );
+                    text = Some(String::from_utf8(entry.bytes()?.to_vec())?);
                 } else if !entry.skip(entry_wire)? {
                     bail!("sentencepiece piece field {entry_field} wire {entry_wire}");
                 }
             }
+            pieces.push(text.unwrap_or_default());
         } else if !reader.skip(wire)? {
             bail!("sentencepiece proto field {field} wire {wire}");
         }
@@ -67,10 +74,9 @@ impl<'a> ProtoReader<'a> {
             return Ok(None);
         }
         let key = self.varint().context("proto tag")?;
-        Ok(Some((
-            u32::try_from(key >> 3).context("proto field number")?,
-            (key & 7) as u8,
-        )))
+        let field = u32::try_from(key >> 3).context("proto field number")?;
+        ensure!(field != 0, "invalid proto field number 0");
+        Ok(Some((field, (key & 7) as u8)))
     }
 
     fn varint(&mut self) -> Result<u64> {
@@ -78,6 +84,9 @@ impl<'a> ProtoReader<'a> {
         for index in 0..10 {
             let byte = *self.data.first().context("truncated proto varint")?;
             self.data = &self.data[1..];
+            if index == 9 && byte > 1 {
+                bail!("proto varint overflows u64");
+            }
             value |= u64::from(byte & 0x7f) << (index * 7);
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -170,5 +179,39 @@ mod tests {
     fn sentencepiece_pieces_reject_truncated_models() {
         let error = sentencepiece_pieces(&[0x0a, 0x10, 0x0a]).unwrap_err();
         assert!(error.to_string().contains("truncated"), "{error}");
+    }
+
+    #[test]
+    fn sentencepiece_preserves_missing_text_and_rejects_duplicate_zero_field_and_overflow_varint()
+    -> Result<()> {
+        // Entry without field 1 must preserve id alignment as an empty piece.
+        let mut proto = piece("<unk>", 2);
+        proto.extend_from_slice(&[0x0a, 0x02, 0x18, 0x06]);
+        proto.extend_from_slice(&piece("b", 6));
+        assert_eq!(sentencepiece_pieces(&proto)?, ["<unk>", "", "b"]);
+
+        // Duplicate field 1 inside a single SentencePiece entry must error.
+        let mut dup = piece("<unk>", 2);
+        dup.extend_from_slice(&[0x0a, 0x06, 0x0a, 0x01, b'a', 0x0a, 0x01, b'b']);
+        assert!(sentencepiece_pieces(&dup).is_err());
+
+        // Field number 0 tag must error.
+        let mut field_zero = piece("<unk>", 2);
+        field_zero.extend_from_slice(&[0x00, 0x00]);
+        assert!(sentencepiece_pieces(&field_zero).is_err());
+
+        // 10th varint byte > 1 overflows u64 and must error; byte == 1 (u64::MAX) is valid.
+        let mut bad_varint = piece("<unk>", 2);
+        bad_varint.extend_from_slice(&[
+            0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+        ]);
+        assert!(sentencepiece_pieces(&bad_varint).is_err());
+
+        let mut max_varint = piece("<unk>", 2);
+        max_varint.extend_from_slice(&[
+            0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ]);
+        assert_eq!(sentencepiece_pieces(&max_varint)?, ["<unk>"]);
+        Ok(())
     }
 }

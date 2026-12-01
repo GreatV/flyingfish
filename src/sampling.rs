@@ -47,52 +47,76 @@ impl Sampling {
             !logits.is_empty() && logits.len() <= 4096,
             "sampling vocabulary"
         );
-        let mut seen = vec![false; logits.len()];
+        let apply_penalty = self.repetition_penalty != 1.0 && !generated.is_empty();
+        let mut seen = [0u64; 64];
         for &id in generated {
-            ensure!((id as usize) < logits.len(), "sampling history id {id}");
-            seen[id as usize] = true;
+            let idx = id as usize;
+            ensure!(idx < logits.len(), "sampling history id {id}");
+            if apply_penalty {
+                seen[idx >> 6] |= 1u64 << (idx & 63);
+            }
         }
+        let penalty = f64::from(self.repetition_penalty);
         let mut ranked = Vec::with_capacity(logits.len());
         for (id, &logit) in logits.iter().enumerate() {
-            let id = u32::try_from(id)?;
-            let masked = id >= reserved.0 && id <= reserved.1 && allow != Some(id);
+            let id_u32 = u32::try_from(id)?;
+            let masked = id_u32 >= reserved.0 && id_u32 <= reserved.1 && allow != Some(id_u32);
             if masked {
                 continue;
             }
-            ensure!(logit.is_finite(), "non-finite sampling logit at {id}");
-            let penalized = if self.repetition_penalty != 1.0 && seen[id as usize] {
-                if logit < 0.0 {
-                    logit * self.repetition_penalty
+            ensure!(logit.is_finite(), "non-finite sampling logit at {id_u32}");
+            let value = f64::from(logit);
+            let penalized = if apply_penalty && (seen[id >> 6] & (1u64 << (id & 63))) != 0 {
+                if value < 0.0 {
+                    value * penalty
                 } else {
-                    logit / self.repetition_penalty
+                    value / penalty
                 }
             } else {
-                logit
+                value
             };
-            ranked.push((id, penalized / self.temperature));
+            ranked.push((id_u32, penalized));
         }
         ensure!(!ranked.is_empty(), "sampling vocabulary is fully masked");
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let cutoff = ranked[self.top_k.min(ranked.len()) - 1].1;
-        ranked.truncate(ranked.partition_point(|&(_, score)| score >= cutoff));
+        let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let k = self.top_k.min(ranked.len());
+        if k < ranked.len() {
+            let (_, nth, rest) = ranked.select_nth_unstable_by(k - 1, cmp);
+            let cutoff = nth.1;
+            let mut keep_len = k;
+            for i in 0..rest.len() {
+                if rest[i].1 >= cutoff {
+                    rest.swap(keep_len - k, i);
+                    keep_len += 1;
+                }
+            }
+            ranked.truncate(keep_len);
+        }
+        ranked.sort_unstable_by(cmp);
         let max = ranked[0].1;
+        let temperature = f64::from(self.temperature);
         let mut weights: Vec<(u32, f64)> = ranked
             .into_iter()
-            .map(|(id, logit)| (id, f64::from(logit - max).exp()))
+            .map(|(id, logit)| (id, ((logit - max) / temperature).exp()))
             .collect();
         let total: f64 = weights.iter().map(|item| item.1).sum();
         ensure!(total.is_finite() && total > 0.0, "sampling normalization");
-        let mut cumulative = 0.0;
-        let mut keep = 0usize;
-        for &(_, weight) in &weights {
-            cumulative += weight / total;
-            keep += 1;
-            if cumulative > f64::from(self.top_p) {
-                break;
+        let retained = if self.top_p < 1.0 {
+            let threshold = f64::from(self.top_p) * total;
+            let mut cumulative = 0.0;
+            let mut keep = 0usize;
+            for &(_, weight) in &weights {
+                cumulative += weight;
+                keep += 1;
+                if cumulative > threshold {
+                    break;
+                }
             }
-        }
-        weights.truncate(keep);
-        let retained: f64 = weights.iter().map(|item| item.1).sum();
+            weights.truncate(keep);
+            cumulative
+        } else {
+            total
+        };
         ensure!(
             retained.is_finite() && retained > 0.0,
             "sampling top-p mass"
@@ -105,6 +129,7 @@ impl Sampling {
     }
 }
 
+#[inline]
 pub fn philox_words(seed: u64, stream: u64, counter: u64) -> [u32; 4] {
     let mut key = [seed as u32, (seed >> 32) as u32];
     let mut state = [
@@ -252,6 +277,23 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sampling_guards_extreme_temperature_and_top_p_one_ulp_drift() -> Result<()> {
+        let extreme = Sampling::new(1e-20, 4, 1.0, 1.0)?;
+        let probs = extreme.probabilities(&[1e30, 1e30 - 1.0, -1e30, 0.0], &[], (99, 99), None)?;
+        assert_eq!(probs[0], 1.0);
+        assert!(probs.iter().all(|v| v.is_finite()));
+
+        // Uniform 257-way distribution: naive cumulative += w / total exceeds 1.0 via rounding.
+        let logits = vec![0.0f32; 257];
+        let uniform =
+            Sampling::new(1.0, 257, 1.0, 1.0)?.probabilities(&logits, &[], (9999, 9999), None)?;
+        assert!(uniform.iter().all(|&p| p > 0.0));
+        let sum: f64 = uniform.iter().map(|&p| f64::from(p)).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
         Ok(())
     }
 }

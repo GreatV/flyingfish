@@ -1,6 +1,6 @@
 //! Batched verification commits a retained recurrent prefix without target replay.
 use super::{
-    MtpOptions,
+    MAX_VERIFY_ROWS, MtpOptions,
     transaction::{self, Backend, Round},
 };
 use anyhow::{Result, ensure};
@@ -123,9 +123,10 @@ pub fn run<B: BatchedBackend>(
             fault,
         )?;
         ensure!(proposals.len() == k, "draft prediction count mismatch");
-        let inputs: Vec<_> = std::iter::once(anchor)
-            .chain(proposals.iter().copied())
-            .collect();
+        let mut inputs_buf = [0u32; MAX_VERIFY_ROWS];
+        inputs_buf[0] = anchor;
+        inputs_buf[1..1 + k].copy_from_slice(&proposals);
+        let inputs = &inputs_buf[..1 + k];
         ensure!(
             verify.len() == inputs.len(),
             "batch verifier prediction count mismatch"
@@ -163,7 +164,8 @@ pub fn run<B: BatchedBackend>(
             b.position() == position + committed.len() && b.pending()? == pending,
             "M2b committed metadata/pending mismatch"
         );
-        let mut tokens = proposals[..accepted].to_vec();
+        let mut tokens = Vec::with_capacity(accepted + 1);
+        tokens.extend_from_slice(&proposals[..accepted]);
         tokens.push(pending);
         ensure!(tokens.len() <= remaining, "M2b output exceeds budget");
         #[cfg(test)]

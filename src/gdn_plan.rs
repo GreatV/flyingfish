@@ -66,7 +66,24 @@ pub const fn cw_p2_bytes(spec: &GdnSpec, max_rows: u32) -> u64 {
         crate::op_contract::GdnGateMode::PerHead => CW_P2_SLOT_BYTES,
         crate::op_contract::GdnGateMode::PerChannel { .. } => cw_p2::KEY_SLOT_BYTES,
     };
-    chunks as u64 * spec.hv as u64 * slot_bytes
+    (chunks as u64)
+        .checked_mul(spec.hv as u64)
+        .expect("GDN chunkwise-P2 slot count overflow")
+        .checked_mul(slot_bytes)
+        .expect("GDN chunkwise-P2 workspace overflow")
+}
+
+fn cw_p2_bytes_checked(spec: &GdnSpec, max_rows: u32) -> Result<u64> {
+    let chunks = if max_rows == 0 {
+        0
+    } else {
+        u64::from((max_rows - 1) / CW_P2_CHUNK + 1)
+    };
+    let slot_bytes = match spec.gate_mode {
+        crate::op_contract::GdnGateMode::PerHead => CW_P2_SLOT_BYTES,
+        crate::op_contract::GdnGateMode::PerChannel { .. } => cw_p2::KEY_SLOT_BYTES,
+    };
+    mul(mul(chunks, u64::from(spec.hv))?, slot_bytes)
 }
 
 /// The chunkwise-P2 stage ABI: field order is the argument order in `kernels/gdn/gdn_cw_p2.cu`.
@@ -182,10 +199,7 @@ fn align(n: u64) -> Result<u64> {
 }
 
 impl GdnWorkspace {
-    /// CPU-only checked sizing; `max_rows` is a workspace capacity, not a device row count.
-    pub fn new(spec: &GdnSpec, max_rows: u32, p2: bool) -> Result<Self> {
-        spec.validate()?;
-        ensure!(max_rows > 0, "GDN max_rows must be positive");
+    fn layout_regions(spec: &GdnSpec, max_rows: u32, p2: bool) -> Result<([Region; 9], u64, u32)> {
         let conv_dim = u64::from(spec.conv_dim()?);
         let rows = u64::from(max_rows);
         let hd = u64::from(spec.hv);
@@ -232,8 +246,20 @@ impl GdnWorkspace {
             };
             off = align(add(off, padded)?)?;
         }
+        Ok((r, off, qk_heads))
+    }
+
+    /// CPU-only checked sizing; `max_rows` is a workspace capacity, not a device row count.
+    pub fn new(spec: &GdnSpec, max_rows: u32, p2: bool) -> Result<Self> {
+        spec.validate()?;
+        ensure!(max_rows > 0, "GDN max_rows must be positive");
+        let (r, off, qk_heads) = Self::layout_regions(spec, max_rows, p2)?;
+        let chunk_bytes = if p2 {
+            cw_p2_bytes_checked(spec, CW_P2_CHUNK)?
+        } else {
+            0
+        };
         let (p2_region, p2_group_rows) = if p2 {
-            let chunk_bytes = cw_p2_bytes(spec, CW_P2_CHUNK);
             let alias_chunks =
                 (r[6].bytes / chunk_bytes).min(u64::from(max_rows.div_ceil(CW_P2_CHUNK)));
             let chunks = alias_chunks.max(1);
@@ -255,9 +281,13 @@ impl GdnWorkspace {
         };
         let mut bytes = off.max(add(p2_region.offset, p2_region.bytes)?);
         if p2 && p2_region.offset < off {
-            let first_alias_rows = cw_p2_bytes(spec, CW_P2_CHUNK).div_ceil(mul(hd_dv, 4)?);
-            let short_rows = u32::try_from(first_alias_rows - 1)?;
-            bytes = bytes.max(Self::new(spec, short_rows, true)?.bytes);
+            let row_v_bytes = mul(mul(u64::from(spec.hv), u64::from(spec.dv))?, 4)?;
+            let first_alias_rows = chunk_bytes.saturating_sub(255).max(1).div_ceil(row_v_bytes);
+            if first_alias_rows > 1 {
+                let short_rows = u32::try_from(first_alias_rows - 1)?;
+                let (_, short_off, _) = Self::layout_regions(spec, short_rows, true)?;
+                bytes = bytes.max(add(short_off, chunk_bytes)?);
+            }
         }
         Ok(Self {
             conv_out: r[0],
@@ -475,6 +505,24 @@ mod tests {
             } else {
                 assert_eq!(ws.p2.bytes, 0);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cw_p2_checked_rejects_overflow_and_non_recursive_short_plan_is_monotone() -> Result<()> {
+        let huge = GdnSpec {
+            hv: u32::MAX,
+            ..GdnSpec::q38()
+        };
+        assert!(cw_p2_bytes_checked(&huge, u32::MAX).is_err());
+        // Verify exact monotonicity across the alias boundary (rows 114..=118 for hv=48).
+        let spec = GdnSpec::q38();
+        let mut prev = 0u64;
+        for rows in 114..=118 {
+            let ws = GdnWorkspace::new(&spec, rows, true)?;
+            assert!(ws.bytes >= prev, "non-monotone at rows={rows}");
+            prev = ws.bytes;
         }
         Ok(())
     }
