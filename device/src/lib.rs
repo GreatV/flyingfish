@@ -735,6 +735,483 @@ d64_window_kernel!(attention_prefill_d64_bidirectional_windows, true);
 d64_window_kernel!(attention_prefill_d64_bidirectional_windows_single_pv, false);
 
 /// # Safety
+/// Offsets delimit disjoint BF16 D64 windows; launch uses 128 threads, 32768 shared bytes, grid X covering ceil(longest/128), Z windows.
+#[cfg(any(ff_sm80, ff_sm120))]
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn attention_prefill_d64_bidirectional_windows_single_pv_q128(
+    mut p: Attention,
+    keys: u32,
+    scale: f32,
+    offsets: *const u32,
+    windows: u32,
+) {
+    unsafe {
+        let window: u32;
+        asm!("mov.u32 {w}, %ctaid.z;", w=out(reg32) window);
+        assert!(!offsets.is_null() && window < windows && keys == p.rows);
+        let first = *offsets.add(window as usize);
+        let end = *offsets.add(window as usize + 1);
+        assert!(first < end && end <= p.rows);
+        window_attention!(p, first, end, 64);
+        let tile: u32;
+        asm!("mov.u32 {b}, %ctaid.x;", b=out(reg32) tile);
+        if tile * 128 >= p.rows {
+            return;
+        }
+        attention_d64_bidir_single_pv_q128(p, p.rows, scale);
+    }
+}
+
+#[cfg(any(ff_sm80, ff_sm120))]
+#[inline(always)]
+unsafe fn attention_d64_bidir_single_pv_q128(p: Attention, end: u32, scale: f32) {
+    unsafe {
+        let (tid, tile, head, sm): (u32, u32, u32, u32);
+        asm!("mov.u32 {t}, %tid.x; mov.u32 {b}, %ctaid.x; mov.u32 {h}, %ctaid.y; mov.u32 {s}, attention_shared;",
+            t=out(reg32) tid,b=out(reg32) tile,h=out(reg32) head,s=out(reg32) sm);
+        let lane = tid & 31;
+        let warp = tid >> 5;
+        let qstart = tile * 128;
+        let sk = sm + 16384;
+        let sv = sm + 24576;
+        let copy_row = tid / 8;
+        let copy_lane = tid % 8;
+        let copy_col = copy_lane * 8;
+        let copy_shared = [
+            address(0, copy_row, copy_col, 64),
+            address(0, copy_row + 16, copy_col, 64),
+        ];
+        let kv = (head / p.group) as usize * p.capacity as usize * 64;
+        let mut kp =
+            p.k.wrapping_add(kv + copy_row as usize * 64 + copy_col as usize);
+        let mut vp =
+            p.v.wrapping_add(kv + copy_row as usize * 64 + copy_col as usize);
+        macro_rules! copy_q {
+            ($i:expr) => {{
+                let row = copy_row + $i * 16;
+                copy(
+                    sm + copy_shared[$i % 2] + ($i / 2) * 4096,
+                    p.q.wrapping_add(
+                        (qstart + row) as usize * p.q_stride as usize
+                            + head as usize * 64
+                            + copy_col as usize,
+                    ),
+                    qstart + row < p.rows,
+                );
+            }};
+        }
+        eight!(copy_q);
+        copy_kv::<64, 64, true>(
+            [sk + copy_shared[0], sk + copy_shared[1]],
+            kp,
+            copy_row,
+            end,
+            copy_col,
+        );
+        commit();
+        wait();
+        let qr = warp * 32 + (lane & 15);
+        let qc = (lane >> 4) * 8;
+        let kr = (lane & 7) + (lane >> 4) * 8;
+        let kc = ((lane >> 3) & 1) * 8;
+        let vr = lane & 15;
+        let vc = (lane >> 4) * 8;
+        let qb = [
+            address(sm, qr, qc, 64),
+            address(sm, qr, qc + 16, 64),
+            address(sm, qr, qc + 32, 64),
+            address(sm, qr, qc + 48, 64),
+        ];
+        let kb = [
+            address(sk, kr, kc, 64),
+            address(sk, kr, kc + 16, 64),
+            address(sk, kr, kc + 32, 64),
+            address(sk, kr, kc + 48, 64),
+        ];
+        let vb = [
+            address(sv, vr, vc, 64),
+            address(sv, vr, vc + 16, 64),
+            address(sv, vr, vc + 32, 64),
+            address(sv, vr, vc + 48, 64),
+        ];
+        let mut output = [[[0.0f32; 4]; 8]; 2];
+        let mut peak = [[f32::NEG_INFINITY; 2]; 2];
+        let mut denominator = [[0.0f32; 2]; 2];
+        let mut key = 0u32;
+        macro_rules! tile_step_q128 {
+            ($masked:expr) => {{
+                copy_kv::<64, 64, $masked>(
+                    [sv + copy_shared[0], sv + copy_shared[1]],
+                    vp,
+                    key + copy_row,
+                    end,
+                    copy_col,
+                );
+                commit();
+                let mut scores = [[[0.0f32; 4]; 8]; 2];
+                let mut a0_cur = ld4::<0>(qb[0]);
+                let mut a1_cur = ld4::<2048>(qb[0]);
+                let mut b_cur = ld4::<0>(kb[0]);
+                macro_rules! qk_pairs012 {
+                    ($inner:literal) => {{
+                        let b1 = ld4::<2048>(kb[$inner]);
+                        scores[0][0] = mma::<false>(a0_cur, [b_cur[0], b_cur[1]], scores[0][0]);
+                        scores[0][1] = mma::<false>(a0_cur, [b_cur[2], b_cur[3]], scores[0][1]);
+                        scores[1][0] = mma::<false>(a1_cur, [b_cur[0], b_cur[1]], scores[1][0]);
+                        scores[1][1] = mma::<false>(a1_cur, [b_cur[2], b_cur[3]], scores[1][1]);
+                        let b2 = ld4::<4096>(kb[$inner]);
+                        scores[0][2] = mma::<false>(a0_cur, [b1[0], b1[1]], scores[0][2]);
+                        scores[0][3] = mma::<false>(a0_cur, [b1[2], b1[3]], scores[0][3]);
+                        scores[1][2] = mma::<false>(a1_cur, [b1[0], b1[1]], scores[1][2]);
+                        scores[1][3] = mma::<false>(a1_cur, [b1[2], b1[3]], scores[1][3]);
+                        let b3 = ld4::<6144>(kb[$inner]);
+                        scores[0][4] = mma::<false>(a0_cur, [b2[0], b2[1]], scores[0][4]);
+                        scores[0][5] = mma::<false>(a0_cur, [b2[2], b2[3]], scores[0][5]);
+                        scores[1][4] = mma::<false>(a1_cur, [b2[0], b2[1]], scores[1][4]);
+                        scores[1][5] = mma::<false>(a1_cur, [b2[2], b2[3]], scores[1][5]);
+                        b_cur = b3;
+                    }};
+                }
+                macro_rules! qk_step_q128 {
+                    ($inner:literal, $next:literal) => {{
+                        qk_pairs012!($inner);
+                        let a0_next = ld4::<0>(qb[$next]);
+                        let a1_next = ld4::<2048>(qb[$next]);
+                        let b_next = ld4::<0>(kb[$next]);
+                        scores[0][6] = mma::<false>(a0_cur, [b_cur[0], b_cur[1]], scores[0][6]);
+                        scores[0][7] = mma::<false>(a0_cur, [b_cur[2], b_cur[3]], scores[0][7]);
+                        scores[1][6] = mma::<false>(a1_cur, [b_cur[0], b_cur[1]], scores[1][6]);
+                        scores[1][7] = mma::<false>(a1_cur, [b_cur[2], b_cur[3]], scores[1][7]);
+                        a0_cur = a0_next;
+                        a1_cur = a1_next;
+                        b_cur = b_next;
+                    }};
+                    ($inner:literal) => {{
+                        qk_pairs012!($inner);
+                        scores[0][6] = mma::<false>(a0_cur, [b_cur[0], b_cur[1]], scores[0][6]);
+                        scores[0][7] = mma::<false>(a0_cur, [b_cur[2], b_cur[3]], scores[0][7]);
+                        scores[1][6] = mma::<false>(a1_cur, [b_cur[0], b_cur[1]], scores[1][6]);
+                        scores[1][7] = mma::<false>(a1_cur, [b_cur[2], b_cur[3]], scores[1][7]);
+                    }};
+                }
+                qk_step_q128!(0, 1);
+                qk_step_q128!(1, 2);
+                qk_step_q128!(2, 3);
+                qk_step_q128!(3);
+                wait();
+                let next_key = key + 64;
+                kp = kp.wrapping_add(64 * 64);
+                if next_key < end {
+                    let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
+                    if next_key + 64 <= end {
+                        copy_kv::<64, 64, false>(
+                            destinations,
+                            kp,
+                            next_key + copy_row,
+                            end,
+                            copy_col,
+                        );
+                    } else {
+                        copy_kv::<64, 64, true>(
+                            destinations,
+                            kp,
+                            next_key + copy_row,
+                            end,
+                            copy_col,
+                        );
+                    }
+                    commit();
+                }
+                let mut next = peak;
+                macro_rules! mask_max_m {
+                    ($m:literal, $n:expr) => {{
+                        if $masked {
+                            let col = key + $n * 8 + (lane & 3) * 2;
+                            if col >= end {
+                                scores[$m][$n][0] = f32::NEG_INFINITY;
+                                scores[$m][$n][2] = f32::NEG_INFINITY;
+                            }
+                            if col + 1 >= end {
+                                scores[$m][$n][1] = f32::NEG_INFINITY;
+                                scores[$m][$n][3] = f32::NEG_INFINITY;
+                            }
+                        }
+                        next[$m][0] =
+                            maximum(next[$m][0], maximum(scores[$m][$n][0], scores[$m][$n][1]));
+                        next[$m][1] =
+                            maximum(next[$m][1], maximum(scores[$m][$n][2], scores[$m][$n][3]));
+                    }};
+                }
+                macro_rules! mask_max_both {
+                    ($n:expr) => {{
+                        mask_max_m!(0, $n);
+                        mask_max_m!(1, $n);
+                    }};
+                }
+                eight!(mask_max_both);
+                for m in 0..2 {
+                    next[m][0] = maximum(next[m][0], shuffle(next[m][0], 1));
+                    next[m][0] = maximum(next[m][0], shuffle(next[m][0], 2));
+                    next[m][1] = maximum(next[m][1], shuffle(next[m][1], 1));
+                    next[m][1] = maximum(next[m][1], shuffle(next[m][1], 2));
+                }
+                let neg_scale = -(core::f32::consts::LOG2_E * scale);
+                let negative_peak = [
+                    [next[0][0] * neg_scale, next[0][1] * neg_scale],
+                    [next[1][0] * neg_scale, next[1][1] * neg_scale],
+                ];
+                let alpha = [
+                    [
+                        probability::<64>(peak[0][0] - next[0][0], 0.0, scale),
+                        probability::<64>(peak[0][1] - next[0][1], 0.0, scale),
+                    ],
+                    [
+                        probability::<64>(peak[1][0] - next[1][0], 0.0, scale),
+                        probability::<64>(peak[1][1] - next[1][1], 0.0, scale),
+                    ],
+                ];
+                peak = next;
+                macro_rules! rescale_q128 {
+                    ($n:expr) => {{
+                        output[0][$n][0] *= alpha[0][0];
+                        output[0][$n][1] *= alpha[0][0];
+                        output[0][$n][2] *= alpha[0][1];
+                        output[0][$n][3] *= alpha[0][1];
+                        output[1][$n][0] *= alpha[1][0];
+                        output[1][$n][1] *= alpha[1][0];
+                        output[1][$n][2] *= alpha[1][1];
+                        output[1][$n][3] *= alpha[1][1];
+                    }};
+                }
+                eight!(rescale_q128);
+                let mut sum = [[0.0f32; 2]; 2];
+                let mut v_cur = ld4_trans::<0>(vb[0]);
+                macro_rules! pack_chunk_m {
+                    ($m:literal, $inner:literal) => {{
+                        let a0 = probability::<64>(
+                            scores[$m][$inner * 2][0],
+                            negative_peak[$m][0],
+                            scale,
+                        );
+                        let b0 = probability::<64>(
+                            scores[$m][$inner * 2][1],
+                            negative_peak[$m][0],
+                            scale,
+                        );
+                        let c0 = probability::<64>(
+                            scores[$m][$inner * 2][2],
+                            negative_peak[$m][1],
+                            scale,
+                        );
+                        let d0 = probability::<64>(
+                            scores[$m][$inner * 2][3],
+                            negative_peak[$m][1],
+                            scale,
+                        );
+                        sum[$m][0] += a0 + b0;
+                        sum[$m][1] += c0 + d0;
+                        let p0 = pack::<false>(a0, b0);
+                        let p1 = pack::<false>(c0, d0);
+                        let a1 = probability::<64>(
+                            scores[$m][$inner * 2 + 1][0],
+                            negative_peak[$m][0],
+                            scale,
+                        );
+                        let b1 = probability::<64>(
+                            scores[$m][$inner * 2 + 1][1],
+                            negative_peak[$m][0],
+                            scale,
+                        );
+                        let c1 = probability::<64>(
+                            scores[$m][$inner * 2 + 1][2],
+                            negative_peak[$m][1],
+                            scale,
+                        );
+                        let d1 = probability::<64>(
+                            scores[$m][$inner * 2 + 1][3],
+                            negative_peak[$m][1],
+                            scale,
+                        );
+                        sum[$m][0] += a1 + b1;
+                        sum[$m][1] += c1 + d1;
+                        [p0, p1, pack::<false>(a1, b1), pack::<false>(c1, d1)]
+                    }};
+                }
+                macro_rules! pv_pairs012 {
+                    ($inner:literal, $p0:ident, $p1:ident) => {{
+                        let v1 = ld4_trans::<{ $inner * 2048 }>(vb[1]);
+                        output[0][0] = mma::<false>($p0, [v_cur[0], v_cur[1]], output[0][0]);
+                        output[0][1] = mma::<false>($p0, [v_cur[2], v_cur[3]], output[0][1]);
+                        output[1][0] = mma::<false>($p1, [v_cur[0], v_cur[1]], output[1][0]);
+                        output[1][1] = mma::<false>($p1, [v_cur[2], v_cur[3]], output[1][1]);
+                        let v2 = ld4_trans::<{ $inner * 2048 }>(vb[2]);
+                        output[0][2] = mma::<false>($p0, [v1[0], v1[1]], output[0][2]);
+                        output[0][3] = mma::<false>($p0, [v1[2], v1[3]], output[0][3]);
+                        output[1][2] = mma::<false>($p1, [v1[0], v1[1]], output[1][2]);
+                        output[1][3] = mma::<false>($p1, [v1[2], v1[3]], output[1][3]);
+                        let v3 = ld4_trans::<{ $inner * 2048 }>(vb[3]);
+                        output[0][4] = mma::<false>($p0, [v2[0], v2[1]], output[0][4]);
+                        output[0][5] = mma::<false>($p0, [v2[2], v2[3]], output[0][5]);
+                        output[1][4] = mma::<false>($p1, [v2[0], v2[1]], output[1][4]);
+                        output[1][5] = mma::<false>($p1, [v2[2], v2[3]], output[1][5]);
+                        v_cur = v3;
+                    }};
+                }
+                macro_rules! pv_step_q128 {
+                    ($inner:literal, $next:literal) => {{
+                        let p0 = pack_chunk_m!(0, $inner);
+                        let p1 = pack_chunk_m!(1, $inner);
+                        pv_pairs012!($inner, p0, p1);
+                        let v_next = ld4_trans::<{ $next * 2048 }>(vb[0]);
+                        output[0][6] = mma::<false>(p0, [v_cur[0], v_cur[1]], output[0][6]);
+                        output[0][7] = mma::<false>(p0, [v_cur[2], v_cur[3]], output[0][7]);
+                        output[1][6] = mma::<false>(p1, [v_cur[0], v_cur[1]], output[1][6]);
+                        output[1][7] = mma::<false>(p1, [v_cur[2], v_cur[3]], output[1][7]);
+                        v_cur = v_next;
+                    }};
+                    ($inner:literal) => {{
+                        let p0 = pack_chunk_m!(0, $inner);
+                        let p1 = pack_chunk_m!(1, $inner);
+                        pv_pairs012!($inner, p0, p1);
+                        output[0][6] = mma::<false>(p0, [v_cur[0], v_cur[1]], output[0][6]);
+                        output[0][7] = mma::<false>(p0, [v_cur[2], v_cur[3]], output[0][7]);
+                        output[1][6] = mma::<false>(p1, [v_cur[0], v_cur[1]], output[1][6]);
+                        output[1][7] = mma::<false>(p1, [v_cur[2], v_cur[3]], output[1][7]);
+                    }};
+                }
+                pv_step_q128!(0, 1);
+                pv_step_q128!(1, 2);
+                pv_step_q128!(2, 3);
+                pv_step_q128!(3);
+                for m in 0..2 {
+                    denominator[m][0] = denominator[m][0] * alpha[m][0] + sum[m][0];
+                    denominator[m][1] = denominator[m][1] * alpha[m][1] + sum[m][1];
+                }
+                wait();
+            }};
+        }
+        while key + 64 <= end {
+            tile_step_q128!(false);
+            key += 64;
+            vp = vp.wrapping_add(64 * 64);
+        }
+        while key < end {
+            tile_step_q128!(true);
+            key += 64;
+            vp = vp.wrapping_add(64 * 64);
+        }
+        let (tid, tile, head, sm): (u32, u32, u32, u32);
+        asm!("mov.u32 {t}, %tid.x; mov.u32 {b}, %ctaid.x; mov.u32 {h}, %ctaid.y; mov.u32 {s}, attention_shared;",
+            t=out(reg32) tid,b=out(reg32) tile,h=out(reg32) head,s=out(reg32) sm);
+        let lane = tid & 31;
+        let warp = tid >> 5;
+        let qstart = tile * 128;
+        let copy_row = tid / 8;
+        let copy_lane = tid % 8;
+        let copy_col = copy_lane * 8;
+        let mut norm = [[0.0f32; 2]; 2];
+        for m in 0..2 {
+            denominator[m][0] += shuffle(denominator[m][0], 1);
+            denominator[m][0] += shuffle(denominator[m][0], 2);
+            denominator[m][1] += shuffle(denominator[m][1], 1);
+            denominator[m][1] += shuffle(denominator[m][1], 2);
+            norm[m] = [reciprocal(denominator[m][0]), reciprocal(denominator[m][1])];
+            let r0 = warp * 32 + (m as u32) * 16 + (lane >> 2);
+            let r1 = r0 + 8;
+            if lane & 3 == 0 {
+                if qstart + r0 < p.rows {
+                    p.lse
+                        .add((head * p.rows + qstart + r0) as usize)
+                        .write(peak[m][0] * scale + logarithm(denominator[m][0]));
+                }
+                if qstart + r1 < p.rows {
+                    p.lse
+                        .add((head * p.rows + qstart + r1) as usize)
+                        .write(peak[m][1] * scale + logarithm(denominator[m][1]));
+                }
+            }
+        }
+        macro_rules! stage_slice {
+            ($m:literal, $group:literal) => {{
+                let base = sm + (warp * 2 + $m) * 2048 + $group * 1024 + (lane ^ $group) * 16;
+                store_shared4(
+                    base,
+                    [
+                        pack::<false>(
+                            output[$m][$group * 4][0] * norm[$m][0],
+                            output[$m][$group * 4][1] * norm[$m][0],
+                        ),
+                        pack::<false>(
+                            output[$m][$group * 4 + 1][0] * norm[$m][0],
+                            output[$m][$group * 4 + 1][1] * norm[$m][0],
+                        ),
+                        pack::<false>(
+                            output[$m][$group * 4 + 2][0] * norm[$m][0],
+                            output[$m][$group * 4 + 2][1] * norm[$m][0],
+                        ),
+                        pack::<false>(
+                            output[$m][$group * 4 + 3][0] * norm[$m][0],
+                            output[$m][$group * 4 + 3][1] * norm[$m][0],
+                        ),
+                    ],
+                );
+                store_shared4(
+                    base + 512,
+                    [
+                        pack::<false>(
+                            output[$m][$group * 4][2] * norm[$m][1],
+                            output[$m][$group * 4][3] * norm[$m][1],
+                        ),
+                        pack::<false>(
+                            output[$m][$group * 4 + 1][2] * norm[$m][1],
+                            output[$m][$group * 4 + 1][3] * norm[$m][1],
+                        ),
+                        pack::<false>(
+                            output[$m][$group * 4 + 2][2] * norm[$m][1],
+                            output[$m][$group * 4 + 2][3] * norm[$m][1],
+                        ),
+                        pack::<false>(
+                            output[$m][$group * 4 + 3][2] * norm[$m][1],
+                            output[$m][$group * 4 + 3][3] * norm[$m][1],
+                        ),
+                    ],
+                );
+            }};
+        }
+        stage_slice!(0, 0);
+        stage_slice!(0, 1);
+        stage_slice!(1, 0);
+        stage_slice!(1, 1);
+        barrier();
+        macro_rules! write_output_q128 {
+            ($step:expr) => {{
+                let row = copy_row + $step * 16;
+                if qstart + row < p.rows {
+                    let base = sm
+                        + (row / 16) * 2048
+                        + (copy_lane / 4) * 1024
+                        + ((row / 8) & 1) * 512
+                        + (copy_lane & 3) * 4;
+                    let source = ((row & 7) * 4) ^ (copy_lane / 4);
+                    let values = [
+                        load_shared(base + source * 16),
+                        load_shared(base + (source ^ 1) * 16),
+                        load_shared(base + (source ^ 2) * 16),
+                        load_shared(base + (source ^ 3) * 16),
+                    ];
+                    let dst = p.out.wrapping_add(
+                        ((qstart + row) as usize * p.q_heads as usize + head as usize) * 64
+                            + copy_col as usize,
+                    );
+                    store_global4(dst, values);
+                }
+            }};
+        }
+        eight!(write_output_q128);
+    }
+}
+
+/// # Safety
 /// Heads have 96 F16 columns; launch uses 128 threads and 36864 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d96_bidirectional_f16(
