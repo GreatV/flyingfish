@@ -50,6 +50,7 @@ enum Control {
 
 pub(crate) struct MtpRuntime {
     plan: MtpPlan,
+    fp16: bool,
     work: Work,
     embedding: CudaSlice<bf16>,
     hidden: CudaSlice<bf16>,
@@ -169,6 +170,7 @@ impl MtpRuntime {
         let common = CommonOpsRef::new(&device.ctx)?;
         let mut runtime = Self {
             plan,
+            fp16: device.info.arch.fp16_stored_half(),
             work,
             embedding,
             hidden,
@@ -435,9 +437,10 @@ impl MtpRuntime {
             "MTP call does not match bound rows/hidden"
         );
         ensure!(
-            ids.iter().all(|&t| (t as usize) < VOCAB) && hidden.iter().all(|h| h.is_finite()),
-            "invalid MTP inputs"
+            ids.iter().all(|&t| (t as usize) < VOCAB),
+            "invalid MTP token"
         );
+        let hidden = mtp_hidden_words(hidden, self.fp16)?;
         let s = &device.stream;
         if let Some((source, _, flag)) = device_ids {
             source.validate()?;
@@ -492,7 +495,7 @@ impl MtpRuntime {
                 }
             }
         } else {
-            s.memcpy_htod(hidden, &mut self.hidden.slice_mut(..rows * HIDDEN))?;
+            s.memcpy_htod(hidden.as_ref(), &mut self.hidden.slice_mut(..rows * HIDDEN))?;
         }
         let axes: Vec<i32> = (0..if device_ids.is_none() { rows } else { 0 })
             .flat_map(|r| {
@@ -516,7 +519,10 @@ impl MtpRuntime {
             },
             eps: 1e-6,
         };
-        let mut dump = Dump::default();
+        let mut dump = Dump {
+            fp16: self.fp16,
+            ..Dump::default()
+        };
         let dumping = detailed || output == OutputMode::Predict;
         if dumping {
             dump.i32("positions", vec![rows, 3], &axes)?;
@@ -793,7 +799,7 @@ impl MtpRuntime {
                 ensure!(
                     s.clone_dtoh(&self.work.n.slice(..rows * HIDDEN))?
                         .iter()
-                        .all(|h| h.is_finite()),
+                        .all(|&h| stored_half_finite(h, self.fp16)),
                     "nonfinite MTP normalized hidden"
                 );
             } else {
@@ -894,8 +900,203 @@ struct RunInput<'a> {
     detailed: bool,
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires CUDA and compute_75 PTX for a cross-device FP16 control"]
+fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
+    use std::process::Command;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let virtual_75 = !device.info.arch.fp16_stored_half();
+    let module = |name: &str, key: &str| -> Result<_> {
+        if virtual_75 {
+            let ptx = std::fs::read_to_string(std::env::var(key)?)?;
+            Ok(device.ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx))?)
+        } else {
+            cubin::module(&device.ctx, name)
+        }
+    };
+    let copy =
+        module("q38_common", "FF_MTP_COPY_SM75_PTX")?.load_function("q38_copy_finite_bf16")?;
+    let sample = module("sample", "FF_MTP_SAMPLE_SM75_PTX")?;
+    let finite = sample.load_function("finite_bf16")?;
+    let argmax = sample.load_function("argmax")?;
+    let vocab = 248320usize;
+    let mut words = vec![bf16::from_bits(0x3800); vocab];
+    words[7] = bf16::from_bits(0x3c00);
+    words[1025] = words[7];
+    let bad_copy = std::env::var_os("FF_MTP_FP16_COPY_CONTROL").is_some();
+    if bad_copy {
+        words[vocab - 1] = bf16::from_bits(0x7e00);
+    }
+    let mut input = s.clone_htod(&words)?;
+    let mut output = s.alloc_zeros::<bf16>(vocab)?;
+    let mut id = s.alloc_zeros::<u32>(1)?;
+    let mut flag = s.alloc_zeros::<u32>(1)?;
+    device.finish_upload()?;
+    let copied = unsafe {
+        s.launch_builder(&copy)
+            .arg(&input)
+            .arg(&mut output)
+            .arg(&(vocab as u64))
+            .launch(flat(vocab))
+    };
+    if bad_copy {
+        let status = copied.and_then(|_| s.synchronize());
+        use cudarc::driver::sys::CUresult::{
+            CUDA_ERROR_ILLEGAL_INSTRUCTION, CUDA_ERROR_LAUNCH_FAILED,
+        };
+        ensure!(
+            matches!(
+                status,
+                Err(cudarc::driver::DriverError(
+                    CUDA_ERROR_ILLEGAL_INSTRUCTION | CUDA_ERROR_LAUNCH_FAILED
+                ))
+            ),
+            "FP16 nonfinite copy control returned {status:?}"
+        );
+        println!("MTP_FP16_COPY_CONTROL rejected {status:?}");
+        std::io::Write::flush(&mut std::io::stdout())?;
+        std::process::exit(0);
+    }
+    copied?;
+    ensure!(
+        s.clone_dtoh(&output)? == words,
+        "finite FP16 copy changed bits"
+    );
+    for (bad, expected_flag) in [
+        (0x3800, 0),
+        (0x7c00, 1),
+        (0x7e00, 1),
+        (0xfc00, 1),
+        (0x3800, 0),
+    ] {
+        s.memcpy_htod(&[bf16::from_bits(bad)], &mut input.slice_mut(vocab - 1..))?;
+        s.memset_zeros(&mut flag)?;
+        unsafe {
+            s.launch_builder(&finite)
+                .arg(&input)
+                .arg(&mut flag)
+                .arg(&(vocab as u64))
+                .launch(flat(vocab))?;
+            s.launch_builder(&argmax)
+                .arg(&input)
+                .arg(&mut id)
+                .arg(&(vocab as i32))
+                .launch(crate::backend::cuda::ops::grid(1, 1024))?;
+        }
+        ensure!(
+            s.clone_dtoh(&flag)? == [expected_flag],
+            "MTP operand finite control differs"
+        );
+        if expected_flag == 0 {
+            ensure!(s.clone_dtoh(&id)? == [7], "MTP FP16 tie differs");
+        }
+    }
+    let result = Command::new(std::env::current_exe()?)
+        .args([
+            "backend::cuda::engine::mtp::mtp_physical_half_copy_and_sampler_gpu",
+            "--exact",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("FF_MTP_FP16_COPY_CONTROL", "1")
+        .output()?;
+    ensure!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout).contains("MTP_FP16_COPY_CONTROL rejected"),
+        "FP16 copy child control failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+fn mtp_hidden_words(hidden: &[bf16], fp16: bool) -> Result<std::borrow::Cow<'_, [bf16]>> {
+    let mut words = std::borrow::Cow::Borrowed(hidden);
+    if fp16 && !words.is_empty() {
+        crate::tensors::bf16_table_to_runtime_half("MTP input hidden", words.to_mut())?;
+    } else {
+        ensure!(
+            words.iter().all(|h| h.is_finite()),
+            "nonfinite MTP input hidden"
+        );
+    }
+    Ok(words)
+}
+
+fn stored_half_finite(word: bf16, fp16: bool) -> bool {
+    if fp16 {
+        half::f16::from_bits(word.to_bits()).is_finite()
+    } else {
+        word.is_finite()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mtp_checks_physical_half_words_and_preserves_dump_format() -> Result<()> {
+    let published = [bf16::from_f32(1.0), bf16::from_f32(0.5)];
+    ensure!(
+        mtp_hidden_words(&published, true)?
+            .as_ref()
+            .iter()
+            .map(|v| v.to_bits())
+            .eq([0x3c00, 0x3800]),
+        "physical MTP hidden conversion"
+    );
+    ensure!(
+        matches!(
+            mtp_hidden_words(&published, false)?,
+            std::borrow::Cow::Borrowed(_)
+        ),
+        "BF16 MTP input copy"
+    );
+    let overflow = mtp_hidden_words(&[bf16::from_f32(65536.0)], true)
+        .expect_err("MTP FP16 input overflow accepted");
+    ensure!(
+        overflow.to_string().contains("MTP input hidden"),
+        "MTP FP16 input error lacks tensor name"
+    );
+    for bits in [0x7c00, 0xfc00, 0x7e00, 0xfe00] {
+        let word = bf16::from_bits(bits);
+        ensure!(
+            !stored_half_finite(word, true) && stored_half_finite(word, false),
+            "incorrect FP16 exponent check"
+        );
+        let mut dump = Dump {
+            fp16: true,
+            ..Dump::default()
+        };
+        ensure!(
+            dump.bf16("hidden", vec![1], vec![word]).is_err(),
+            "nonfinite physical MTP dump accepted"
+        );
+    }
+    let mut half = Dump {
+        fp16: true,
+        ..Dump::default()
+    };
+    half.bf16(
+        "hidden",
+        vec![3],
+        vec![
+            bf16::from_bits(0x3c00),
+            bf16::from_bits(0x3800),
+            bf16::from_bits(0x8000),
+        ],
+    )?;
+    let (dtype, _, bytes) = &half.tensors["hidden"];
+    ensure!(
+        *dtype == safetensors::Dtype::BF16 && bytes.as_slice() == [0x80, 0x3f, 0, 0x3f, 0, 0x80],
+        "physical MTP values changed in the BF16 reference dump"
+    );
+    Ok(())
+}
+
 #[derive(Default)]
 struct Dump {
+    fp16: bool,
     prediction: Option<u32>,
     tensors: BTreeMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
 }
@@ -915,11 +1116,16 @@ impl Dump {
         );
         Ok(())
     }
-    fn bf16(&mut self, name: &str, shape: Vec<usize>, data: Vec<bf16>) -> Result<()> {
+    fn bf16(&mut self, name: &str, shape: Vec<usize>, mut data: Vec<bf16>) -> Result<()> {
         ensure!(
-            data.iter().all(|x| x.is_finite()),
+            data.iter().all(|&x| stored_half_finite(x, self.fp16)),
             "nonfinite MTP dump {name}"
         );
+        if self.fp16 {
+            for word in &mut data {
+                *word = bf16::from_f32(half::f16::from_bits(word.to_bits()).to_f32());
+            }
+        }
         self.insert(
             name,
             safetensors::Dtype::BF16,

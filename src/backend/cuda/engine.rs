@@ -4867,6 +4867,11 @@ impl Engine {
             self.run_step(step, trace)?;
         }
         let spec = self.spec.as_ref().context("draft State is not enabled")?;
+        #[cfg(feature = "cuda")]
+        spec.tree
+            .as_ref()
+            .context("tree state missing")?
+            .check_rope()?;
         let values = self
             .device
             .stream

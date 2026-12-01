@@ -8,6 +8,131 @@ use cudarc::driver::sys;
 use half::bf16;
 use std::path::PathBuf;
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA, a MiniCPM configuration and compute_75 PTX for cross-device replay"]
+fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
+    let config = Config::read(&PathBuf::from(std::env::var("FF_SMALL_OPS_MODEL")?))?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let native_fp16 = device.info.arch.fp16_stored_half();
+    let budget = 8usize;
+    let capacity = 10usize;
+    let mut kv = Vec::new();
+    for _ in 0..42 {
+        kv.push(Kv {
+            compact: None,
+            k: s.alloc_zeros(capacity * 256)?,
+            v: s.alloc_zeros(capacity * 256)?,
+        });
+    }
+    let tree = Tree::edges(&[0], &[-1], 1, capacity)?;
+    let mut qkv = s.alloc_zeros(budget * 2560)?;
+    device.finish_upload()?;
+    for virtual_75 in [false, true]
+        .into_iter()
+        .take(if native_fp16 { 1 } else { 2 })
+    {
+        let mut state = State::new(&device, &config, &kv, capacity, budget)?;
+        if virtual_75 {
+            let ptx = std::fs::read_to_string(std::env::var("FF_TREE_ROPE_SM75_PTX")?)?;
+            let module = device.ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx))?;
+            state.kernels.rope_kv = module.load_function("tree_rope_kv")?;
+            state.rope_fault = Some(s.alloc_zeros(1)?);
+        }
+        let fp16 = native_fp16 || virtual_75;
+        let encode = |v: f32| {
+            if fp16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                bf16::from_f32(v).to_bits()
+            }
+        };
+        let round = |v: f32| {
+            if fp16 {
+                half::f16::from_f32(v).to_f32()
+            } else {
+                bf16::from_f32(v).to_f32()
+            }
+        };
+        let (c, sn) = (round(1.0f32.cos()), round(1.0f32.sin()));
+        let expected = [
+            encode(round(c) - round(0.5 * sn)),
+            encode(round(0.5 * c) + round(sn)),
+        ];
+        if fp16 {
+            ensure!(expected == [0x2fac, 0x3c72], "T4 RoPE scalar control");
+        }
+        state.load(&tree)?;
+        s.memcpy_htod(&[1i32], &mut state.prefix)?;
+        s.memcpy_htod(&[1i32], &mut state.positions.slice_mut(..1))?;
+        let cache = &mut kv[0];
+        s.synchronize()?;
+        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let launched = state.rope_kv(&mut qkv, &mut cache.k, &mut cache.v);
+        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        launched?;
+        let graph = captured?.context("empty tree rotation graph")?;
+        graph.upload()?;
+        for fault in [0, 1, 2, 0].into_iter().take(if fp16 { 4 } else { 1 }) {
+            state.load(&tree)?;
+            let mut input = vec![bf16::from_bits(encode(7.0)); budget * 2560];
+            for head in 0..20 {
+                input[head * 128] = bf16::from_bits(encode(1.0));
+                input[head * 128 + 64] = bf16::from_bits(encode(0.5));
+            }
+            if fault == 1 {
+                input[0] = bf16::from_bits(encode(65504.0));
+                input[64] = input[0];
+            } else if fault == 2 {
+                input[18 * 128] = bf16::from_bits(0x7e00);
+            }
+            s.memcpy_htod(&input, &mut qkv)?;
+            graph.launch()?;
+            if fault != 0 {
+                let error = state
+                    .check_rope()
+                    .expect_err("nonfinite tree RoPE accepted");
+                ensure!(
+                    error.to_string().contains(&format!("flags={fault}")),
+                    "unexpected RoPE fault {error}"
+                );
+                continue;
+            }
+            state.check_rope()?;
+            let output = s.clone_dtoh(&qkv)?;
+            let k = s.clone_dtoh(&cache.k)?;
+            let v = s.clone_dtoh(&cache.v)?;
+            for head in 0..18 {
+                let start = head * 128;
+                ensure!(
+                    [output[start].to_bits(), output[start + 64].to_bits()] == expected,
+                    "incorrect Q/K pair"
+                );
+                if head >= 16 {
+                    let at = ((head - 16) * capacity + 1) * 128;
+                    ensure!(
+                        [k[at].to_bits(), k[at + 64].to_bits()] == expected,
+                        "incorrect K cache pair"
+                    );
+                }
+            }
+            for head in 0..2 {
+                let at = (head * capacity + 1) * 128;
+                ensure!(
+                    v[at..at + 128] == input[(head + 18) * 128..(head + 19) * 128],
+                    "V copy differs"
+                );
+            }
+            ensure!(
+                output[2560..].iter().all(|v| v.to_bits() == 0),
+                "tree padding differs"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A graph captured with a narrow tree replays a wider tree bit for bit against eager.
 #[test]
 #[ignore = "requires a reserved GPU window and FF_SMALL_OPS_MODEL (a model directory)"]

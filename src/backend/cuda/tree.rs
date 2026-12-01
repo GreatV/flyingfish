@@ -31,6 +31,8 @@ pub(crate) struct State {
     budget: usize,
     vocab: usize,
     theta: f32,
+    #[cfg(feature = "cuda")]
+    rope_fault: Option<CudaSlice<u32>>,
     tree: Option<Tree>,
     keep: usize,
     tokens: CudaSlice<u32>,
@@ -154,6 +156,12 @@ impl State {
             budget,
             vocab: config.vocab_size,
             theta: config.rope_theta,
+            #[cfg(feature = "cuda")]
+            rope_fault: if device.info.arch.fp16_stored_half() {
+                Some(stream.alloc_zeros(1)?)
+            } else {
+                None
+            },
             tree: None,
             keep: 0,
             tokens: stream.alloc_zeros(budget)?,
@@ -216,6 +224,10 @@ impl State {
 
     pub(crate) fn load(&mut self, tree: &Tree) -> Result<()> {
         self.outside_capture()?;
+        #[cfg(feature = "cuda")]
+        if let Some(fault) = self.rope_fault.as_mut() {
+            self.stream.memset_zeros(fault)?;
+        }
         let n = tree.nodes().len();
         ensure!(
             n > 0 && n <= self.budget && tree.prefix() <= self.capacity - self.budget,
@@ -397,8 +409,8 @@ impl State {
         let budget = self.budget as i32;
         let capacity = self.capacity as i32;
         unsafe {
-            self.stream
-                .launch_builder(&self.kernels.rope_kv)
+            let mut launch = self.stream.launch_builder(&self.kernels.rope_kv);
+            launch
                 .arg(qkv)
                 .arg(&mut *k)
                 .arg(&mut *v)
@@ -410,9 +422,28 @@ impl State {
                 .arg(&16i32)
                 .arg(&2i32)
                 .arg(&128i32)
-                .arg(&self.theta)
+                .arg(&self.theta);
+            #[cfg(feature = "cuda")]
+            if let Some(fault) = self.rope_fault.as_ref() {
+                launch.arg(fault);
+            }
+            launch
                 .launch(flat(self.budget * 20 * 64))
                 .context("tree indexed RoPE and KV write")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn check_rope(&self) -> Result<()> {
+        if let Some(fault) = self.rope_fault.as_ref() {
+            let mut bits = [0u32];
+            self.stream.memcpy_dtoh(fault, &mut bits)?;
+            ensure!(
+                bits[0] == 0,
+                "tree RoPE Q/K or cached V exceeds finite FP16 (flags={})",
+                bits[0]
+            );
         }
         Ok(())
     }
