@@ -260,21 +260,20 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         assert_eq!(kernel.shared_mem_bytes(&rtx4090.arch), smem);
         assert_eq!(kernel.symbol_name_for(&a100.arch), symbol);
         assert_eq!(kernel.symbol_name_for(&h100.arch), symbol);
+        assert_eq!(kernel.symbol_name_for(&g4.arch), symbol);
+        assert_eq!(kernel.shared_mem_bytes(&g4.arch), smem);
     }
+    let g4_one_barrier = ProductKernel::MFastStriped {
+        tiles: 59,
+        stripes: 5,
+        one_barrier: true,
+        stages: 2,
+    };
     assert_eq!(
-        ProductKernel::MFastLdsm { stages: 2 }.symbol_name_for(&g4.arch),
-        "convrot_product_m_fast"
-    );
-    assert_eq!(
-        ProductKernel::MFastStriped {
-            tiles: 59,
-            stripes: 5,
-            one_barrier: true,
-            stages: 2,
-        }
-        .symbol_name_for(&g4.arch),
+        g4_one_barrier.symbol_name_for(&g4.arch),
         "convrot_product_m_fast_one_barrier"
     );
+    assert_eq!(g4_one_barrier.shared_mem_bytes(&g4.arch), 49_152);
     assert_eq!(
         ProductKernel::MFastLdsm { stages: 2 }.symbol_name_for(&gfx1100.arch),
         "convrot_product_m_fast"
@@ -356,12 +355,11 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         None
     );
 
-    for info in [&a100, &a4000, &l4, &rtx4090, &h100] {
+    for info in [&a100, &a4000, &l4, &rtx4090, &h100, &g4] {
         assert_eq!(m_fast_stage(info), Some(4));
     }
     assert_eq!(m_fast_stage(&optin_72k), Some(3));
     assert_eq!(m_fast_stage(&low_smem), Some(2));
-    assert_eq!(m_fast_stage(&g4), Some(2));
     assert_eq!(m_fast_stage(&gfx1100), Some(2));
     assert_eq!(m_fast_stage(&gfx1100_low_smem), Some(2));
     assert_eq!(
@@ -482,9 +480,26 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         [NFast; 2]
     );
     assert_eq!(
-        gate_up_products(&g4, 1, [9935, 37_717], gate_up, 2),
+        gate_up_products(&g4, 1, [9935, 37_717], gate_up, 4),
         [
-            MFastLdsm { stages: 2 },
+            MFastLdsm { stages: 4 },
+            MFastStriped {
+                tiles: 59,
+                stripes: 5,
+                one_barrier: true,
+                stages: 2,
+            }
+        ]
+    );
+    assert_eq!(
+        gate_up_products(&g4, 1, [39_740, 37_717], gate_up, 4),
+        [
+            MFastStriped {
+                tiles: 63,
+                stripes: 5,
+                one_barrier: false,
+                stages: 4,
+            },
             MFastStriped {
                 tiles: 59,
                 stripes: 5,
@@ -1959,17 +1974,17 @@ mod device {
 
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a reserved sm80..sm90 GPU window; small fixture for compute-sanitizer"]
+    #[ignore = "requires a reserved sm >= 80 GPU window; small fixture for compute-sanitizer"]
     fn convrot_m_fast_racecheck_small_gpu() -> Result<()> {
         let device = Device::new(0)?;
         if !matches!(
             device.info.arch,
-            crate::backend::setup::DeviceArchitecture::Cuda(sm) if (80..120).contains(&sm)
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
         ) {
             return Ok(());
         }
         let max_stage =
-            m_fast_stage(&device.info).context("expected pipelined M-fast stage on sm80..90")?;
+            m_fast_stage(&device.info).context("expected pipelined M-fast stage on sm >= 80")?;
         check_pipelined_short_k(&device, max_stage, |stages, rows| {
             ProductKernel::MFastStriped {
                 tiles: 1,
@@ -2024,7 +2039,7 @@ mod device {
         #[cfg(feature = "cuda")]
         if matches!(
             device.info.arch,
-            crate::backend::setup::DeviceArchitecture::Cuda(sm) if (80..120).contains(&sm)
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
         ) {
             check_pipelined_short_k(device, stages, |s, _| ProductKernel::MFastLdsm {
                 stages: s,
@@ -2286,27 +2301,23 @@ mod device {
                 resources.status
             );
             let mut kernels = vec![
-                ("convrot_product", 54, 0, 2),
-                ("convrot_product_n_fast_ldsm", 6, 12, 2),
+                ("convrot_product", 32, 54, 0, 2),
+                ("convrot_product_n_fast_ldsm", 32, 6, 12, 2),
             ];
             let mut absent = Vec::new();
-            if sm == 120 {
-                kernels.push(("convrot_product_m_fast", 6, 12, 2));
-                absent.extend_from_slice(&[
-                    "convrot_product_m_fast_s2",
-                    "convrot_product_m_fast_s3",
-                    "convrot_product_m_fast_s4",
-                ]);
-            } else if sm >= 80 {
+            if sm >= 80 {
                 kernels.extend_from_slice(&[
-                    ("convrot_product_m_fast_s2", 6, 12, 6),
-                    ("convrot_product_m_fast_s3", 6, 12, 4),
-                    ("convrot_product_m_fast_s4", 6, 12, 4),
+                    ("convrot_product_m_fast_s2", 32, 6, 12, 6),
+                    ("convrot_product_m_fast_s3", 32, 6, 12, 4),
+                    ("convrot_product_m_fast_s4", 32, 6, 12, 4),
                 ]);
-                absent.extend_from_slice(&[
-                    "convrot_product_m_fast",
-                    "convrot_product_m_fast_one_barrier",
-                ]);
+                absent.push("convrot_product_m_fast");
+                if sm == 120 {
+                    // Peeled kt=0 + steady-state loop: 2*(32 IMMA, 12 LDSM, 1 BAR) and 3*3 @!PT LDS RZ cp.async placeholders.
+                    kernels.push(("convrot_product_m_fast_one_barrier", 64, 9, 24, 2));
+                } else {
+                    absent.push("convrot_product_m_fast_one_barrier");
+                }
             } else {
                 absent.extend_from_slice(&[
                     "convrot_product_m_fast",
@@ -2318,9 +2329,9 @@ mod device {
             }
             if sm >= 80 {
                 kernels.extend_from_slice(&[
-                    ("convrot_product_n_fast_swizzled", 6, 12, 2),
-                    ("convrot_product_n_fast_swizzled_s3", 6, 12, 2),
-                    ("convrot_product_n_fast_swizzled_s4", 6, 12, 2),
+                    ("convrot_product_n_fast_swizzled", 32, 6, 12, 2),
+                    ("convrot_product_n_fast_swizzled_s3", 32, 6, 12, 2),
+                    ("convrot_product_n_fast_swizzled_s4", 32, 6, 12, 2),
                 ]);
             }
             for name in absent {
@@ -2329,7 +2340,7 @@ mod device {
                     "sm_{sm} unexpectedly contains unreachable {name}"
                 );
             }
-            for (name, want_lds, want_ldsm, want_bars) in kernels {
+            for (name, want_imma, want_lds, want_ldsm, want_bars) in kernels {
                 let body = function_sass(&text, name)
                     .with_context(|| format!("{name} missing from cuobjdump"))?;
                 let ops = sass_ops(body);
@@ -2364,9 +2375,24 @@ mod device {
                     continue;
                 }
                 ensure!(
-                    imma == 32 && lds == want_lds && ldsm == want_ldsm && barriers == want_bars,
+                    imma == want_imma
+                        && lds == want_lds
+                        && ldsm == want_ldsm
+                        && barriers == want_bars,
                     "sm_{sm} {name} IMMA={imma} LDS={lds} LDSM={ldsm} BAR={barriers}"
                 );
+                if name == "convrot_product_m_fast_one_barrier" {
+                    let scalar_lds = body
+                        .lines()
+                        .filter(|line| {
+                            line.contains(" LDS ") && !line.contains("@!PT LDS RZ, [RZ]")
+                        })
+                        .count();
+                    ensure!(
+                        scalar_lds == 0,
+                        "sm_{sm} {name} unexpected scalar LDS={scalar_lds}"
+                    );
+                }
                 if name.starts_with("convrot_product_m_fast") {
                     ensure!(
                         body.contains("SR_CTAID.Z"),

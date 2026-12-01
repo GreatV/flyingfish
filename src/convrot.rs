@@ -349,6 +349,9 @@ mod plan {
         ) -> u32 {
             match arch {
                 crate::backend::setup::DeviceArchitecture::Cuda(_) => match self {
+                    Self::MFastStriped {
+                        one_barrier: true, ..
+                    } => 2 * 24_576,
                     Self::MFastLdsm { stages }
                     | Self::MFastStriped { stages, .. }
                     | Self::NFastSwizzled { stages } => u32::from(stages) * 24_576,
@@ -416,9 +419,7 @@ mod plan {
                     one_barrier: true, ..
                 } => Self::ONE_BARRIER_SYMBOL,
                 Self::MFastLdsm { stages } | Self::MFastStriped { stages, .. } => match arch {
-                    crate::backend::setup::DeviceArchitecture::Cuda(sm)
-                        if (80..120).contains(sm) =>
-                    {
+                    crate::backend::setup::DeviceArchitecture::Cuda(sm) if *sm >= 80 => {
                         match stages {
                             2 => "convrot_product_m_fast_s2",
                             3 => "convrot_product_m_fast_s3",
@@ -426,8 +427,7 @@ mod plan {
                             _ => "convrot_product_m_fast_unsupported",
                         }
                     }
-                    crate::backend::setup::DeviceArchitecture::Cuda(120)
-                    | crate::backend::setup::DeviceArchitecture::Hip(_) => "convrot_product_m_fast",
+                    crate::backend::setup::DeviceArchitecture::Hip(_) => "convrot_product_m_fast",
                     crate::backend::setup::DeviceArchitecture::Cuda(_)
                     | crate::backend::setup::DeviceArchitecture::Tpu(_) => {
                         "convrot_product_m_fast_unsupported"
@@ -465,14 +465,14 @@ mod plan {
             && k.saturating_mul(n) <= info.l2_bytes
     }
 
-    /// Maximum M-fast pipeline stages fitting `info.optin_shared_bytes` (`2..=4` on CUDA sm80..90, `2` on sm120/gfx11).
+    /// Maximum M-fast pipeline stages fitting `info.optin_shared_bytes` (`2..=4` on CUDA sm80+, `2` on gfx11).
     pub(super) fn m_fast_stage(info: &crate::backend::setup::DeviceInfo) -> Option<u8> {
         use crate::backend::setup::DeviceArchitecture::Cuda;
         if info.warp != 32 || info.sms == 0 {
             return None;
         }
         match &info.arch {
-            Cuda(sm) if (80..120).contains(sm) => [4u8, 3, 2].into_iter().find(|&stages| {
+            Cuda(sm) if *sm >= 80 => [4u8, 3, 2].into_iter().find(|&stages| {
                 info.optin_shared_bytes
                     >= ProductKernel::MFastLdsm { stages }.shared_mem_bytes(&info.arch) as usize
             }),
@@ -541,14 +541,15 @@ mod plan {
                     }
                     // A wave straddles at most two stripes.
                     if working_set(tiles * bm, tiles) < l2 / 2 {
+                        let one_barrier = info.arch
+                            == crate::backend::setup::DeviceArchitecture::Cuda(120)
+                            && (rows, k, n, tiles, m_tiles.div_ceil(tiles))
+                                == (37_717, 5376, 28_672, 59, 5);
                         return ProductKernel::MFastStriped {
                             tiles: tiles as u32,
                             stripes: m_tiles.div_ceil(tiles) as u32,
-                            one_barrier: info.arch
-                                == crate::backend::setup::DeviceArchitecture::Cuda(120)
-                                && (rows, k, n, tiles, m_tiles.div_ceil(tiles))
-                                    == (37_717, 5376, 28_672, 59, 5),
-                            stages,
+                            one_barrier,
+                            stages: if one_barrier { 2 } else { stages },
                         };
                     }
                 }
@@ -797,7 +798,7 @@ mod runtime {
         {
             let stages_to_try: &[u8] = if matches!(
                 info.arch,
-                crate::backend::setup::DeviceArchitecture::Cuda(sm) if (80..120).contains(&sm)
+                crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
             ) {
                 &[4, 3, 2]
             } else {
@@ -1064,18 +1065,13 @@ mod runtime {
             ]
         };
         let m_fast = match &arch {
-            crate::backend::setup::DeviceArchitecture::Cuda(sm)
-                if (80..120).contains(sm) && striped =>
-            {
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if *sm >= 80 && striped => {
                 load_staged_products(&module, &arch, optin, |stages| ProductKernel::MFastLdsm {
                     stages,
                 })?
             }
-            other
-                if (other == &crate::backend::setup::DeviceArchitecture::Cuda(120)
-                    && sm120_binary)
-                    || (matches!(other, crate::backend::setup::DeviceArchitecture::Hip(gfx) if gfx.starts_with("gfx11"))
-                        && striped) =>
+            crate::backend::setup::DeviceArchitecture::Hip(gfx)
+                if gfx.starts_with("gfx11") && striped =>
             {
                 [
                     load_staged_slot(
