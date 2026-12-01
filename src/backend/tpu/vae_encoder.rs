@@ -105,6 +105,63 @@ pub struct TpuImageVaeEncoder {
     load_weights_ms: f64,
 }
 
+fn extract_conv3d_temporal_slice_f32(
+    bytes: &[u8],
+    (out_ch, in_ch, kt, kh, kw): (usize, usize, usize, usize, usize),
+    dt: usize,
+    name: &str,
+) -> Result<Vec<f32>> {
+    ensure!(dt < kt, "temporal slice {dt} >= kt {kt} for {name}");
+    let plane = kh
+        .checked_mul(kw)
+        .context("VAE encoder conv3d kernel plane overflow")?;
+    let pairs = out_ch
+        .checked_mul(in_ch)
+        .context("VAE encoder conv3d channel pair overflow")?;
+    let slice_elems = pairs
+        .checked_mul(plane)
+        .context("VAE encoder conv3d slice extent overflow")?;
+    let total_elems = slice_elems
+        .checked_mul(kt)
+        .context("VAE encoder conv3d total extent overflow")?;
+    let expected_bytes = total_elems
+        .checked_mul(4)
+        .context("VAE encoder conv3d byte length overflow")?;
+    ensure!(
+        bytes.len() == expected_bytes,
+        "tensor {name} byte len {} != expected {expected_bytes}",
+        bytes.len()
+    );
+    let chunks = bytes.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity(slice_elems);
+    if kt == 1 {
+        for &chunk in chunks {
+            let v = f32::from_le_bytes(chunk);
+            ensure!(v.is_finite(), "tensor {name} contains non-finite value");
+            out.push(v);
+        }
+        return Ok(out);
+    }
+    let frame_stride = kt
+        .checked_mul(plane)
+        .context("VAE encoder conv3d frame stride overflow")?;
+    let dt_off = dt
+        .checked_mul(plane)
+        .context("VAE encoder conv3d temporal offset overflow")?;
+    for pair in 0..pairs {
+        let pair_base = pair * frame_stride;
+        let pair_chunks = &chunks[pair_base..pair_base + frame_stride];
+        for (idx, &chunk) in pair_chunks.iter().enumerate() {
+            let v = f32::from_le_bytes(chunk);
+            ensure!(v.is_finite(), "tensor {name} contains non-finite value");
+            if idx >= dt_off && idx < dt_off + plane {
+                out.push(v);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn read_conv3d_temporal_slice_f32(
     ckpt: &MappedCheckpoint,
     name: &str,
@@ -112,15 +169,20 @@ fn read_conv3d_temporal_slice_f32(
     dt: usize,
 ) -> Result<Vec<f32>> {
     ensure!(dt < kt, "temporal slice {dt} >= kt {kt} for {name}");
-    let raw = read_f32_ckpt(ckpt, name, &[out_ch, in_ch, kt, kh, kw])?;
-    let plane = kh * kw;
-    let mut out = Vec::with_capacity(out_ch * in_ch * plane);
-    for o in 0..out_ch {
-        for i in 0..in_ch {
-            let base = ((o * in_ch + i) * kt + dt) * plane;
-            out.extend_from_slice(&raw[base..base + plane]);
-        }
-    }
+    let view = ckpt.tensor(name)?;
+    ensure!(
+        view.dtype() == safetensors::Dtype::F32,
+        "tensor {name} dtype {:?} != F32",
+        view.dtype()
+    );
+    let expected = [out_ch, in_ch, kt, kh, kw];
+    ensure!(
+        view.shape() == expected,
+        "tensor {name} shape {:?} != {expected:?}",
+        view.shape()
+    );
+    let out =
+        extract_conv3d_temporal_slice_f32(view.data(), (out_ch, in_ch, kt, kh, kw), dt, name)?;
     Ok(out)
 }
 
@@ -289,28 +351,13 @@ impl TpuImageVaeEncoder {
         let c_lat = self.spec.latent_channels;
         let c_mom = 2 * c_lat;
 
+        let ([crop_h, crop_w], [lat_h, lat_w], [out_h, out_w]) =
+            validate_encode_shape(ratio, c_in, c_lat, extent, rgb_hwc.len(), epsilon.len())?;
         ensure!(
-            extent[0] >= 2 * ratio && extent[1] >= 2 * ratio,
-            "VAE encoder extent {extent:?} smaller than 2*ratio"
-        );
-        ensure!(
-            rgb_hwc.len() == extent[0] * extent[1] * c_in
-                && rgb_hwc
-                    .iter()
-                    .all(|v| v.is_finite() && (0.0..=255.0).contains(v)),
+            rgb_hwc
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=255.0).contains(v)),
             "VAE encoder RGB extent or range invalid"
-        );
-        let lat_h = extent[0] / ratio;
-        let lat_w = extent[1] / ratio;
-        let crop_h = lat_h * ratio;
-        let crop_w = lat_w * ratio;
-        let out_h = lat_h / 2 * 2;
-        let out_w = lat_w / 2 * 2;
-        ensure!(
-            out_h > 0 && out_w > 0 && epsilon.len() == c_lat * lat_h * lat_w,
-            "VAE encoder posterior noise len {} != {}",
-            epsilon.len(),
-            c_lat * lat_h * lat_w
         );
         ensure!(
             epsilon.iter().all(|v| v.is_finite()),
@@ -434,16 +481,27 @@ impl TpuImageVaeEncoder {
 
         // Extract and normalize all tiles to NCHW F32.
         let te = Instant::now();
-        let tile_in_elems = c_in * tile_h * tile_w;
-        let tile_mom_elems = c_mom * tile_lh * tile_lw;
-        let mut all_tile_moments = Vec::with_capacity(tile_count * tile_mom_elems);
+        let tile_plane = tile_h
+            .checked_mul(tile_w)
+            .context("VAE encoder tile plane overflow")?;
+        let tile_in_elems = c_in
+            .checked_mul(tile_plane)
+            .context("VAE encoder tile input extent overflow")?;
+        let tile_mom_elems = c_mom
+            .checked_mul(tile_lh)
+            .and_then(|v| v.checked_mul(tile_lw))
+            .context("VAE encoder tile moments extent overflow")?;
+        let total_mom_elems = tile_count
+            .checked_mul(tile_mom_elems)
+            .context("VAE encoder total moments extent overflow")?;
+        let mut all_tile_moments = Vec::with_capacity(total_mom_elems);
         let mut coords = Vec::with_capacity(tile_count);
         for &y0 in &tiles.rows.0 {
             for &x0 in &tiles.cols.0 {
                 coords.push((y0, x0));
             }
         }
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         #[cfg(not(test))]
         let conv_in_w = &self.conv_in_w;
         #[cfg(test)]
@@ -452,13 +510,22 @@ impl TpuImageVaeEncoder {
         } else {
             &self.conv_in_w
         };
+        let batch_in_elems = tile_batch
+            .checked_mul(tile_in_elems)
+            .context("VAE encoder batch input extent overflow")?;
+        let mut batch_in = vec![0.0f32; batch_in_elems];
+        let conv_in_bytes =
+            checked_f32_bytes(tile_batch, self.spec.block_out_channels[0], tile_h, tile_w)?;
+        let out_head_bytes = tile_batch
+            .checked_mul(tile_mom_elems)
+            .and_then(|v| v.checked_mul(4))
+            .context("VAE encoder out_head byte length overflow")?;
+        let chunk_ops_cap = 2 + self.down_blocks.len() * (self.spec.layers_per_block + 1);
 
         for chunk in coords.chunks(tile_batch) {
             let valid = chunk.len();
-            let mut batch_in = vec![0.0f32; tile_batch * tile_in_elems];
             for (bi, &(y0, x0)) in chunk.iter().enumerate() {
                 let dst = &mut batch_in[bi * tile_in_elems..(bi + 1) * tile_in_elems];
-                let plane = tile_h * tile_w;
                 for y in 0..tile_h {
                     let src_y = y0 + y;
                     for x in 0..tile_w {
@@ -466,25 +533,25 @@ impl TpuImageVaeEncoder {
                         let pix = (src_y * extent[1] + src_x) * c_in;
                         let off = y * tile_w + x;
                         for ch in 0..c_in {
-                            dst[ch * plane + off] = (rgb_hwc[pix + ch] / 255.0
+                            dst[ch * tile_plane + off] = (rgb_hwc[pix + ch] / 255.0
                                 - VAE_PIXEL_MEAN[ch] as f32)
                                 / VAE_PIXEL_STD[ch] as f32;
                         }
                     }
                 }
             }
+            zero_unused_tile_slots(&mut batch_in, valid, tile_in_elems);
             let x_buf = dev.upload_f32(
                 &batch_in,
                 &[tile_batch as i64, c_in as i64, tile_h as i64, tile_w as i64],
                 sem,
             )?;
-            let c0 = self.spec.block_out_channels[0];
-            let mut h = execs
+            let mut events = Vec::with_capacity(chunk_ops_cap);
+            let (mut conv_outs, conv_ev) = execs
                 .conv_in
-                .execute(
-                    &[&x_buf, conv_in_w, &self.conv_in_b],
-                    &[tile_batch * c0 * tile_h * tile_w * 4],
-                )?
+                .execute_async(&[&x_buf, conv_in_w, &self.conv_in_b], &[conv_in_bytes])?;
+            events.push(conv_ev);
+            let mut h = conv_outs
                 .pop()
                 .context("VAE encoder conv_in returned zero outputs")?;
             drop(x_buf);
@@ -497,23 +564,22 @@ impl TpuImageVaeEncoder {
                         .resnets
                         .get(&(cur_in, blk.out_ch, cur_h, cur_w))
                         .context("missing VAE encoder resnet executable")?;
-                    let out_bytes = tile_batch * blk.out_ch * cur_h * cur_w * 4;
-                    let mut args: Vec<&TpuBuffer> = Vec::with_capacity(11);
-                    args.push(&h);
-                    args.push(&rn.gn1_w);
-                    args.push(&rn.gn1_b);
-                    args.push(&rn.c1_w);
-                    args.push(&rn.c1_b);
-                    args.push(&rn.gn2_w);
-                    args.push(&rn.gn2_b);
-                    args.push(&rn.c2_w);
-                    args.push(&rn.c2_b);
-                    if let Some((ref sw, ref sb)) = rn.shortcut {
-                        args.push(sw);
-                        args.push(sb);
-                    }
-                    h = rexec
-                        .execute(&args, &[out_bytes])?
+                    let out_bytes = checked_f32_bytes(tile_batch, blk.out_ch, cur_h, cur_w)?;
+                    let (mut outs, ev) = if let Some((ref sw, ref sb)) = rn.shortcut {
+                        let args = [
+                            &h, &rn.gn1_w, &rn.gn1_b, &rn.c1_w, &rn.c1_b, &rn.gn2_w, &rn.gn2_b,
+                            &rn.c2_w, &rn.c2_b, sw, sb,
+                        ];
+                        rexec.execute_async(&args, &[out_bytes])?
+                    } else {
+                        let args = [
+                            &h, &rn.gn1_w, &rn.gn1_b, &rn.c1_w, &rn.c1_b, &rn.gn2_w, &rn.gn2_b,
+                            &rn.c2_w, &rn.c2_b,
+                        ];
+                        rexec.execute_async(&args, &[out_bytes])?
+                    };
+                    events.push(ev);
+                    h = outs
                         .pop()
                         .context("VAE encoder resnet returned zero outputs")?;
                     cur_in = blk.out_ch;
@@ -525,33 +591,37 @@ impl TpuImageVaeEncoder {
                         .context("missing VAE encoder downsample executable")?;
                     cur_h /= 2;
                     cur_w /= 2;
-                    let out_bytes = tile_batch * blk.out_ch * cur_h * cur_w * 4;
-                    h = dexec
-                        .execute(&[&h, dw, db], &[out_bytes])?
+                    let out_bytes = checked_f32_bytes(tile_batch, blk.out_ch, cur_h, cur_w)?;
+                    let (mut outs, ev) = dexec.execute_async(&[&h, dw, db], &[out_bytes])?;
+                    events.push(ev);
+                    h = outs
                         .pop()
                         .context("VAE encoder downsample returned zero outputs")?;
                 }
             }
 
-            let mom_buf = execs
-                .out_head
-                .execute(
-                    &[
-                        &h,
-                        &self.norm_out_w,
-                        &self.norm_out_b,
-                        &self.conv_out_w,
-                        &self.conv_out_b,
-                        &self.quant_conv_w,
-                        &self.quant_conv_b,
-                    ],
-                    &[tile_batch * tile_mom_elems * 4],
-                )?
+            let (mut mom_outs, head_ev) = execs.out_head.execute_async(
+                &[
+                    &h,
+                    &self.norm_out_w,
+                    &self.norm_out_b,
+                    &self.conv_out_w,
+                    &self.conv_out_b,
+                    &self.quant_conv_w,
+                    &self.quant_conv_b,
+                ],
+                &[out_head_bytes],
+            )?;
+            events.push(head_ev);
+            let mom_buf = mom_outs
                 .pop()
                 .context("VAE encoder out_head returned zero outputs")?;
             drop(h);
             let mom_host = mom_buf.download_f32()?;
             drop(mom_buf);
+            for ev in events {
+                ev.wait()?;
+            }
             all_tile_moments.extend_from_slice(&mom_host[..valid * tile_mom_elems]);
         }
         let exec_ms = te.elapsed().as_secs_f64() * 1e3;
@@ -614,6 +684,115 @@ pub fn image_encode_with_device(
     enc.encode(dev, extent, rgb_hwc, epsilon)
 }
 
+fn validate_encode_shape(
+    ratio: usize,
+    c_in: usize,
+    c_lat: usize,
+    extent: [usize; 2],
+    rgb_len: usize,
+    eps_len: usize,
+) -> Result<([usize; 2], [usize; 2], [usize; 2])> {
+    ensure!(ratio > 0, "VAE encoder spatial_ratio must be non-zero");
+    ensure!(
+        c_in == VAE_PIXEL_MEAN.len(),
+        "VAE encoder in_channels {c_in} != {}",
+        VAE_PIXEL_MEAN.len()
+    );
+    let min_extent = ratio
+        .checked_mul(2)
+        .context("VAE encoder minimum extent overflow")?;
+    ensure!(
+        extent[0] >= min_extent && extent[1] >= min_extent,
+        "VAE encoder extent {extent:?} smaller than 2*ratio"
+    );
+    let expected_rgb = extent[0]
+        .checked_mul(extent[1])
+        .and_then(|v| v.checked_mul(c_in))
+        .context("VAE encoder RGB extent overflow")?;
+    ensure!(
+        rgb_len == expected_rgb,
+        "VAE encoder RGB extent or range invalid"
+    );
+    let lat_h = extent[0] / ratio;
+    let lat_w = extent[1] / ratio;
+    let crop_h = lat_h
+        .checked_mul(ratio)
+        .context("VAE encoder crop height overflow")?;
+    let crop_w = lat_w
+        .checked_mul(ratio)
+        .context("VAE encoder crop width overflow")?;
+    let out_h = lat_h / 2 * 2;
+    let out_w = lat_w / 2 * 2;
+    let expected_eps = c_lat
+        .checked_mul(lat_h)
+        .and_then(|v| v.checked_mul(lat_w))
+        .context("VAE encoder posterior noise extent overflow")?;
+    ensure!(
+        out_h > 0 && out_w > 0 && eps_len == expected_eps,
+        "VAE encoder posterior noise len {eps_len} != {expected_eps}"
+    );
+    Ok(([crop_h, crop_w], [lat_h, lat_w], [out_h, out_w]))
+}
+
+fn checked_f32_bytes(batch: usize, ch: usize, h: usize, w: usize) -> Result<usize> {
+    batch
+        .checked_mul(ch)
+        .and_then(|v| v.checked_mul(h))
+        .and_then(|v| v.checked_mul(w))
+        .and_then(|v| v.checked_mul(4))
+        .context("VAE encoder activation byte length overflow")
+}
+
+fn zero_unused_tile_slots(batch_in: &mut [f32], valid: usize, tile_in_elems: usize) {
+    let used = valid.saturating_mul(tile_in_elems);
+    if used < batch_in.len() {
+        batch_in[used..].fill(0.0);
+    }
+}
+
+fn validate_tile_axis(
+    starts: &[usize],
+    overlaps: &[usize],
+    tile_side: usize,
+    canvas_side: usize,
+    axis: &str,
+) -> Result<()> {
+    ensure!(
+        !starts.is_empty() && tile_side > 0 && canvas_side > 0,
+        "stitch_tiles_f32 invalid {axis} tile geometry"
+    );
+    ensure!(
+        overlaps.len() == starts.len() - 1,
+        "stitch_tiles_f32 {axis} overlap count {} != {}",
+        overlaps.len(),
+        starts.len() - 1
+    );
+    ensure!(starts[0] == 0, "stitch_tiles_f32 {axis} start[0] != 0");
+    for i in 1..starts.len() {
+        let ov = overlaps[i - 1];
+        ensure!(
+            ov <= tile_side,
+            "stitch_tiles_f32 {axis} overlap {ov} > tile side {tile_side}"
+        );
+        let expected = starts[i - 1]
+            .checked_add(tile_side - ov)
+            .context("stitch_tiles_f32 tile start overflow")?;
+        ensure!(
+            starts[i] == expected,
+            "stitch_tiles_f32 {axis} start[{i}] {} != {expected}",
+            starts[i]
+        );
+    }
+    let cover = starts[starts.len() - 1]
+        .checked_add(tile_side)
+        .context("stitch_tiles_f32 canvas coverage overflow")?;
+    ensure!(
+        cover == canvas_side,
+        "stitch_tiles_f32 {axis} tile coverage {cover} != canvas {canvas_side}"
+    );
+    Ok(())
+}
+
 /// Stitches raw planar F32 tiles `[rows * cols, channels, tile_h, tile_w]` onto `[channels, h, w]`
 /// with vertical blend against the raw tile above followed by horizontal blend against the raw tile left.
 pub(crate) fn stitch_tiles_f32(
@@ -627,14 +806,30 @@ pub(crate) fn stitch_tiles_f32(
     let cols = tiles.cols.0.len();
     let tile_h = tiles.height;
     let tile_w = tiles.width;
-    let tile_plane = tile_h * tile_w;
-    let tile_size = channels * tile_plane;
+    ensure!(channels > 0, "stitch_tiles_f32 channels must be non-zero");
+    validate_tile_axis(&tiles.rows.0, &tiles.rows.1, tile_h, canvas_h, "row")?;
+    validate_tile_axis(&tiles.cols.0, &tiles.cols.1, tile_w, canvas_w, "col")?;
+    let tile_plane = tile_h
+        .checked_mul(tile_w)
+        .context("stitch_tiles_f32 tile plane overflow")?;
+    let tile_size = channels
+        .checked_mul(tile_plane)
+        .context("stitch_tiles_f32 tile size overflow")?;
+    let expected_tiles = rows
+        .checked_mul(cols)
+        .and_then(|v| v.checked_mul(tile_size))
+        .context("stitch_tiles_f32 tile buffer extent overflow")?;
     ensure!(
-        tiles_data.len() == rows * cols * tile_size,
+        tiles_data.len() == expected_tiles,
         "stitch_tiles_f32 tile buffer length mismatch"
     );
-    let canvas_plane = canvas_h * canvas_w;
-    let mut canvas = vec![0.0f32; channels * canvas_plane];
+    let canvas_plane = canvas_h
+        .checked_mul(canvas_w)
+        .context("stitch_tiles_f32 canvas plane overflow")?;
+    let canvas_elems = channels
+        .checked_mul(canvas_plane)
+        .context("stitch_tiles_f32 canvas extent overflow")?;
+    let mut canvas = vec![0.0f32; canvas_elems];
     let row_starts = &tiles.rows.0;
     let row_overlaps = &tiles.rows.1;
     let col_starts = &tiles.cols.0;
@@ -686,17 +881,44 @@ pub(crate) fn sample_crop_normalize_posterior(
     (latents_mean, latents_std): (&[f32], &[f32]),
 ) -> Result<Vec<f32>> {
     let channels = latents_mean.len();
-    let in_plane = lat_h * lat_w;
-    let out_plane = out_h * out_w;
+    let in_plane = lat_h
+        .checked_mul(lat_w)
+        .context("posterior input plane overflow")?;
+    let out_plane = out_h
+        .checked_mul(out_w)
+        .context("posterior output plane overflow")?;
+    let eps_elems = channels
+        .checked_mul(in_plane)
+        .context("posterior epsilon extent overflow")?;
+    let mom_elems = eps_elems
+        .checked_mul(2)
+        .context("posterior moments extent overflow")?;
+    let out_elems = channels
+        .checked_mul(out_plane)
+        .context("posterior output extent overflow")?;
     ensure!(
-        channels == latents_std.len()
+        channels > 0
+            && channels == latents_std.len()
             && out_h <= lat_h
             && out_w <= lat_w
-            && moments.len() == 2 * channels * in_plane
-            && epsilon.len() == channels * in_plane,
+            && moments.len() == mom_elems
+            && epsilon.len() == eps_elems,
         "posterior sample shape mismatch"
     );
-    let mut out = vec![0.0f32; channels * out_plane];
+    ensure!(
+        latents_mean.iter().all(|v| v.is_finite())
+            && latents_std.iter().all(|v| v.is_finite() && *v > 0.0),
+        "invalid VAE latent normalization stats"
+    );
+    ensure!(
+        moments.iter().all(|v| v.is_finite()),
+        "non-finite VAE encoder moments"
+    );
+    ensure!(
+        epsilon.iter().all(|v| v.is_finite()),
+        "non-finite VAE posterior noise"
+    );
+    let mut out = vec![0.0f32; out_elems];
     for c in 0..channels {
         let mean_off = c * in_plane;
         let logvar_off = (channels + c) * in_plane;
@@ -722,6 +944,152 @@ pub(crate) fn sample_crop_normalize_posterior(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_shape_stitch_and_posterior_reject_overflow_and_corrupt_inputs() -> Result<()> {
+        assert_eq!(
+            validate_encode_shape(16, 3, 24, [270, 286], 270 * 286 * 3, 24 * 16 * 17)?,
+            ([256, 272], [16, 17], [16, 16])
+        );
+        assert!(validate_encode_shape(16, 3, 24, [usize::MAX, 32], 0, 0).is_err());
+        assert!(validate_encode_shape(16, 3, 24, [1usize << 35, 1usize << 34], 0, 0).is_err());
+        assert!(validate_encode_shape(16, 4, 24, [32, 32], 32 * 32 * 4, 24 * 2 * 2).is_err());
+        assert!(validate_encode_shape(16, 3, 24, [31, 32], 31 * 32 * 3, 24 * 2).is_err());
+
+        let single = VaeTiles {
+            height: 4,
+            width: 4,
+            rows: (vec![0], vec![]),
+            cols: (vec![0], vec![]),
+        };
+        assert!(stitch_tiles_f32(&vec![1.0; 16], &single, 1, [2, 6]).is_err());
+        assert!(
+            stitch_tiles_f32(
+                &[],
+                &VaeTiles {
+                    height: 1usize << 32,
+                    width: 1usize << 32,
+                    rows: (vec![0], vec![]),
+                    cols: (vec![0], vec![]),
+                },
+                1,
+                [1, 1],
+            )
+            .is_err()
+        );
+        for bad in [
+            VaeTiles {
+                height: 4,
+                width: 4,
+                rows: (vec![0, 2], vec![]),
+                cols: (vec![0], vec![]),
+            },
+            VaeTiles {
+                height: 4,
+                width: 4,
+                rows: (vec![0, 2], vec![5]),
+                cols: (vec![0], vec![]),
+            },
+            VaeTiles {
+                height: 4,
+                width: 4,
+                rows: (vec![1], vec![]),
+                cols: (vec![0], vec![]),
+            },
+            VaeTiles {
+                height: 4,
+                width: 4,
+                rows: (vec![], vec![]),
+                cols: (vec![0], vec![]),
+            },
+        ] {
+            assert!(stitch_tiles_f32(&vec![0.0; 32], &bad, 1, [4, 4]).is_err());
+        }
+
+        assert!(
+            sample_crop_normalize_posterior(
+                &[],
+                &[],
+                [1usize << 32, 1usize << 32],
+                [1, 1],
+                (&[0.0], &[1.0])
+            )
+            .is_err()
+        );
+        assert!(
+            sample_crop_normalize_posterior(
+                &[0.5, f32::NEG_INFINITY],
+                &[1.0],
+                [1, 1],
+                [1, 1],
+                (&[0.0], &[1.0])
+            )
+            .is_err()
+        );
+        assert!(
+            sample_crop_normalize_posterior(
+                &[0.5, f32::INFINITY],
+                &[0.0],
+                [1, 1],
+                [1, 1],
+                (&[0.0], &[1.0])
+            )
+            .is_err()
+        );
+        let mut border_nan = vec![0.0f32; 18];
+        border_nan[8] = f32::NAN;
+        assert!(
+            sample_crop_normalize_posterior(
+                &border_nan,
+                &[0.0; 9],
+                [3, 3],
+                [2, 2],
+                (&[0.0], &[1.0])
+            )
+            .is_err()
+        );
+        assert!(
+            sample_crop_normalize_posterior(&[0.0, 0.0], &[0.0], [1, 1], [1, 1], (&[0.0], &[-0.5]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conv3d_temporal_slice_streams_from_bytes_and_zeros_unused_slots() -> Result<()> {
+        let mut vals = Vec::new();
+        for idx in 0..(2 * 3 * 3 * 2 * 2) {
+            vals.push(idx as f32 + 1.0);
+        }
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let got = extract_conv3d_temporal_slice_f32(&bytes, (2, 3, 3, 2, 2), 2, "w")?;
+        let mut want = Vec::new();
+        for pair in 0..6 {
+            let base = (pair * 3 + 2) * 4;
+            want.extend_from_slice(&vals[base..base + 4]);
+        }
+        assert_eq!(got, want);
+
+        let kt1_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            extract_conv3d_temporal_slice_f32(&kt1_bytes, (2, 2, 1, 1, 1), 0, "s")?,
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert!(extract_conv3d_temporal_slice_f32(&bytes, (2, 3, 3, 2, 2), 3, "w").is_err());
+        assert!(extract_conv3d_temporal_slice_f32(&bytes[..4], (2, 3, 3, 2, 2), 2, "w").is_err());
+        let mut bad_bytes = bytes;
+        bad_bytes[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(extract_conv3d_temporal_slice_f32(&bad_bytes, (2, 3, 3, 2, 2), 2, "w").is_err());
+
+        let mut batch = vec![7.0f32; 3 * 4];
+        zero_unused_tile_slots(&mut batch, 1, 4);
+        assert_eq!(&batch[..4], &[7.0; 4]);
+        assert_eq!(&batch[4..], &[0.0; 8]);
+        Ok(())
+    }
 
     #[test]
     fn f32_tile_stitch_and_fp16_posterior_roundtrip_match_reference() -> Result<()> {
