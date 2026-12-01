@@ -515,7 +515,7 @@ impl EouSpec {
     }
 }
 
-fn unigram_decode(vocabulary: &str, ids: &[u32]) -> Result<String> {
+fn unigram(vocabulary: &str) -> Result<tokenizers::Tokenizer> {
     let mut pieces = Vec::new();
     for line in vocabulary.lines() {
         let (piece, score) = line.rsplit_once('\t').context("EOU vocabulary row")?;
@@ -525,35 +525,24 @@ fn unigram_decode(vocabulary: &str, ids: &[u32]) -> Result<String> {
     }
     let model = tokenizers::models::unigram::Unigram::from(pieces, Some(0), false)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let builder: tokenizers::tokenizer::TokenizerBuilder<
-        _,
-        tokenizers::normalizers::NormalizerWrapper,
-        tokenizers::pre_tokenizers::PreTokenizerWrapper,
-        tokenizers::processors::PostProcessorWrapper,
-        tokenizers::decoders::DecoderWrapper,
-    > = tokenizers::tokenizer::TokenizerBuilder::new();
-    let builder = builder.with_model(model).with_decoder(Some(
-        tokenizers::decoders::DecoderWrapper::Metaspace(
-            tokenizers::pre_tokenizers::metaspace::Metaspace::new(
-                '▁',
-                tokenizers::pre_tokenizers::metaspace::PrependScheme::Always,
-                true,
-            ),
-        ),
-    ));
-    let tokenizer = builder
-        .build()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    tokenizer
-        .decode(ids, true)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    let mut tokenizer = tokenizers::Tokenizer::new(model);
+    tokenizer.with_decoder(Some(tokenizers::pre_tokenizers::metaspace::Metaspace::new(
+        '▁',
+        tokenizers::pre_tokenizers::metaspace::PrependScheme::Always,
+        true,
+    )));
+    Ok(tokenizer)
 }
 
 pub fn eou_decode(nemo: &Path, ids: &[u32]) -> Result<String> {
+    crate::tokenizer::decode_with(&eou_tokenizer(nemo)?, ids)
+}
+
+fn eou_tokenizer(nemo: &Path) -> Result<tokenizers::Tokenizer> {
     let file = File::open(nemo)?;
     let map = unsafe { MmapOptions::new().map(&file)? };
     let bytes = &map[crate::checkpoint::tar_member_suffix(&map, "_tokenizer.vocab")?];
-    unigram_decode(std::str::from_utf8(bytes)?, ids)
+    unigram(std::str::from_utf8(bytes)?)
 }
 
 #[cfg(feature = "cuda")]
@@ -571,17 +560,20 @@ pub fn transcribe(
     if stream {
         let (utterances, _) = model.stream_decode_timed(&features)?;
         let mut segments = Vec::new();
-        let mut start = 0.0;
-        for utterance in utterances {
-            let ids: Vec<_> = utterance
-                .tokens
-                .into_iter()
-                .filter(|token| *token != spec.vocab_size - 2)
-                .collect();
-            let text = eou_decode(nemo, &ids)?;
-            let end = utterance.end_step as f64 * 0.08;
-            segments.push(crate::media::TextSegment { start, end, text });
-            start = end;
+        if !utterances.is_empty() {
+            let mut start = 0.0;
+            let tokenizer = eou_tokenizer(nemo)?;
+            for utterance in utterances {
+                let ids: Vec<_> = utterance
+                    .tokens
+                    .into_iter()
+                    .filter(|token| *token != spec.vocab_size - 2)
+                    .collect();
+                let text = crate::tokenizer::decode_with(&tokenizer, &ids)?;
+                let end = utterance.end_step as f64 * 0.08;
+                segments.push(crate::media::TextSegment { start, end, text });
+                start = end;
+            }
         }
         let text = segments
             .iter()
@@ -609,11 +601,16 @@ mod tests {
 
     #[test]
     fn unigram_decodes_published_vocabulary_form() -> Result<()> {
-        let decoded = unigram_decode(
-            "<unk>\t0.0\n▁hello\t-1.0\n▁world\t-2.0\n▁again\t-3.0",
-            &[1, 2],
-        )?;
-        assert_eq!(decoded, "hello world");
+        let tokenizer = unigram("<unk>\t0.0\n▁hello\t-1.0\n▁world\t-2.0\n▁again\t-3.0")?;
+        assert_eq!(
+            crate::tokenizer::decode_with(&tokenizer, &[1, 2])?,
+            "hello world"
+        );
+        assert_eq!(
+            crate::tokenizer::decode_with(&tokenizer, &[3, 1])?,
+            "again hello"
+        );
+        assert!(unigram("<unk>\tNaN").is_err());
         Ok(())
     }
 
