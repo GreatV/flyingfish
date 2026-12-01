@@ -11,6 +11,7 @@ pub mod video_dit;
 pub mod video_session;
 pub mod video_vae;
 pub mod vision;
+pub mod vision_vae_hlo;
 
 #[cfg(test)]
 #[path = "audio_video_vae_gate_tests.rs"]
