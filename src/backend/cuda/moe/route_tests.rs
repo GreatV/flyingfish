@@ -111,7 +111,7 @@ fn compare_case(
             let (got, expected) = (got.to_f32(), expected.to_f32());
             let dev = (got - expected).abs();
             let rounding = crate::backend::cuda::gamma(k + 1, f64::from(f32::EPSILON) / 2.0) as f32;
-            let tol = reference::bf16_ulp(expected) + expected.abs() * rounding;
+            let tol = reference::bf16_ulp(expected)? + expected.abs() * rounding;
             max_weight_dev = max_weight_dev.max(dev);
             ensure!(
                 dev <= tol,
@@ -382,7 +382,7 @@ fn sigmoid_route(device: &Device, ops: &RouteOps) -> Result<()> {
         for (got, expected) in weights[row * k..(row + 1) * k].iter().zip(&want.weights) {
             let got = got.to_f32();
             let expected = expected.to_f32();
-            let tolerance = reference::bf16_ulp(expected) + f32::EPSILON;
+            let tolerance = reference::bf16_ulp(expected)? + f32::EPSILON;
             ensure!(
                 (got - expected).abs() <= tolerance,
                 "sigmoid route row={row} weight {got:e} != {expected:e}"
@@ -885,7 +885,7 @@ fn noaux_route(device: &Device, ops: &RouteOps) -> Result<()> {
                 {
                     let actual = actual.to_f32();
                     let expected = *expected;
-                    let tolerance = reference::bf16_ulp(expected) + 2.0 * f32::EPSILON;
+                    let tolerance = reference::bf16_ulp(expected)? + 2.0 * f32::EPSILON;
                     ensure!(
                         (actual - expected).abs() <= tolerance,
                         "noaux {mode} top_k={top_k} row={row} choice={choice} actual={actual} expected={expected} tolerance={tolerance}"
@@ -961,7 +961,7 @@ fn noaux_route(device: &Device, ops: &RouteOps) -> Result<()> {
         {
             let actual = actual.to_f32();
             let expected = *expected;
-            let tolerance = reference::bf16_ulp(expected) + 2.0 * f32::EPSILON;
+            let tolerance = reference::bf16_ulp(expected)? + 2.0 * f32::EPSILON;
             ensure!(
                 (actual - expected).abs() <= tolerance,
                 "noaux {mode} experts={experts} choice={choice} actual={actual} expected={expected} tolerance={tolerance}"

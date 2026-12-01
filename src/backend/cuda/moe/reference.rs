@@ -618,14 +618,33 @@ pub(crate) struct CombineNoise {
 }
 
 impl CombineNoise {
-    pub fn tolerance(self) -> f32 {
-        self.ascending_vs_descending.max(self.ascending_vs_fp32) + bf16_ulp(self.max_abs)
+    pub fn tolerance(self) -> Result<f32> {
+        ensure!(
+            [
+                self.ascending_vs_descending,
+                self.ascending_vs_fp32,
+                self.max_abs
+            ]
+            .iter()
+            .all(|x| x.is_finite() && *x >= 0.0),
+            "Runner FAIL invalid combine noise"
+        );
+        let bound =
+            self.ascending_vs_descending.max(self.ascending_vs_fp32) + bf16_ulp(self.max_abs)?;
+        ensure!(bound.is_finite(), "Runner FAIL combine bound overflow");
+        Ok(bound)
     }
 }
 
-pub(crate) fn bf16_ulp(value: f32) -> f32 {
-    let value = bf16::from_f32(value.abs());
-    bf16::from_bits(value.to_bits() + 1).to_f32() - value.to_f32()
+pub(crate) fn bf16_ulp(value: f32) -> Result<f32> {
+    let rounded = bf16::from_f32(value.abs());
+    ensure!(
+        rounded.is_finite(),
+        "Runner FAIL non-finite BF16 oracle {value}"
+    );
+    let bits = rounded.to_bits();
+    let low = if bits == 0x7f7f { bits - 1 } else { bits };
+    Ok(bf16::from_bits(low + 1).to_f32() - bf16::from_bits(low).to_f32())
 }
 
 pub(crate) fn row_noise(
@@ -634,7 +653,7 @@ pub(crate) fn row_noise(
     ids: &[i32],
     weights: &[bf16],
     keep: &[usize],
-) -> CombineNoise {
+) -> Result<CombineNoise> {
     let asc = moe_row_ids(fx, row, ids, weights, keep, Combine::AscendingBf16);
     let desc = moe_row_ids(fx, row, ids, weights, keep, Combine::DescendingBf16);
     let f32c = moe_row_ids(fx, row, ids, weights, keep, Combine::Fp32);
@@ -645,14 +664,18 @@ pub(crate) fn row_noise(
     };
     for ((asc, desc), fp32) in asc.iter().zip(&desc).zip(&f32c) {
         let (asc, desc, fp32) = (asc.to_f32(), desc.to_f32(), fp32.to_f32());
+        ensure!(
+            [asc, desc, fp32].iter().all(|v| v.is_finite()),
+            "Runner FAIL non-finite MoE combine row {row}"
+        );
         noise.ascending_vs_descending = noise.ascending_vs_descending.max((asc - desc).abs());
         noise.ascending_vs_fp32 = noise.ascending_vs_fp32.max((asc - fp32).abs());
         noise.max_abs = noise.max_abs.max(asc.abs()).max(desc.abs()).max(fp32.abs());
     }
-    noise
+    Ok(noise)
 }
 
-pub(crate) fn combine_noise(fx: &MoeFixture, rows: &[usize]) -> CombineNoise {
+pub(crate) fn combine_noise(fx: &MoeFixture, rows: &[usize]) -> Result<CombineNoise> {
     let mut noise = CombineNoise {
         ascending_vs_descending: 0.0,
         ascending_vs_fp32: 0.0,
@@ -662,19 +685,29 @@ pub(crate) fn combine_noise(fx: &MoeFixture, rows: &[usize]) -> CombineNoise {
         assert!(row < fx.dims.rows);
         let all = choice_all(fx);
         let route = route_row(fx, row);
-        let measured = row_noise(fx, row, &route.ids, &route.weights, &all);
+        let measured = row_noise(fx, row, &route.ids, &route.weights, &all)?;
         noise.ascending_vs_descending = noise
             .ascending_vs_descending
             .max(measured.ascending_vs_descending);
         noise.ascending_vs_fp32 = noise.ascending_vs_fp32.max(measured.ascending_vs_fp32);
         noise.max_abs = noise.max_abs.max(measured.max_abs);
     }
-    noise
+    Ok(noise)
 }
 
 /// Measured combine-order spread plus one BF16 ulp at the largest reference output.
-pub(crate) fn tolerance(fx: &MoeFixture, rows: &[usize]) -> f32 {
-    combine_noise(fx, rows).tolerance()
+pub(crate) fn tolerance(fx: &MoeFixture, rows: &[usize]) -> Result<f32> {
+    combine_noise(fx, rows)?.tolerance()
+}
+
+fn score_bounds(bound: &serde_json::Value) -> Result<(f64, f64)> {
+    let field = |name: &str| {
+        bound[name]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| anyhow::anyhow!("Runner FAIL invalid MoE bound {name}"))
+    };
+    Ok((field("max_abs")?, field("relative_l2")?))
 }
 
 pub(crate) struct CloverMoeFixture {
@@ -714,7 +747,7 @@ impl CloverMoeFixture {
         use safetensors::Dtype;
         let archive = safetensors::SafeTensors::deserialize(&self.bytes)?;
         let tensor = archive.tensor(name)?;
-        let values = match tensor.dtype() {
+        let values: Vec<f32> = match tensor.dtype() {
             Dtype::BF16 => tensor
                 .data()
                 .as_chunks::<2>()
@@ -738,6 +771,10 @@ impl CloverMoeFixture {
                 .collect(),
             dtype => anyhow::bail!("Runner FAIL fixture dtype {name}: {dtype:?}"),
         };
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "Runner FAIL non-finite MoE oracle tensor {name}"
+        );
         Ok(values)
     }
 
@@ -764,8 +801,8 @@ impl CloverMoeFixture {
         )?;
         let maximum = measured.max_abs;
         let relative = measured.rel_rmse;
-        let pass = maximum <= bound["max_abs"].as_f64().unwrap()
-            && relative <= bound["relative_l2"].as_f64().unwrap();
+        let (max_abs, relative_l2) = score_bounds(bound)?;
+        let pass = maximum <= max_abs && relative <= relative_l2;
         println!(
             "CLOVER_MOE {} tag={tag} metric={metric} max_abs={maximum:.9e} relative_l2={relative:.9e} bound={bound}",
             if pass { "PASS" } else { "DEFECT" }
@@ -819,9 +856,34 @@ mod tests {
     }
 
     #[test]
+    fn finite_end_bin_and_malformed_floors() -> Result<()> {
+        let gap = bf16::from_bits(0x7f7f).to_f32() - bf16::from_bits(0x7f7e).to_f32();
+        for word in [0x7f7e, 0x7f7f, 0xff7f] {
+            assert_eq!(bf16_ulp(bf16::from_bits(word).to_f32())?, gap);
+        }
+        assert!(bf16_ulp(f32::NAN).is_err());
+        assert!(
+            CombineNoise {
+                ascending_vs_descending: f32::NAN,
+                ascending_vs_fp32: 0.0,
+                max_abs: 1.0
+            }
+            .tolerance()
+            .is_err()
+        );
+        for table in [
+            serde_json::json!({"max_abs":0}),
+            serde_json::json!({"max_abs":-1,"relative_l2":0}),
+        ] {
+            assert!(score_bounds(&table).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn combine_order_noise_is_pinned() {
         let fx = fixture(MoeDims::minicpm47(8), 0);
-        let noise = combine_noise(&fx, &[0, 1]);
+        let noise = combine_noise(&fx, &[0, 1]).unwrap();
         assert_eq!(
             noise.ascending_vs_descending.to_bits(),
             0.001953125f32.to_bits()
