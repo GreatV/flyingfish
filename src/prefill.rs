@@ -1091,8 +1091,14 @@ mod tests {
         use super::{DensePlacement, KvDemand, kv_capacity};
         // MiniCPM-V KV row: 10 full-attention layers x 2 KV heads x 256 x 4 B.
         let (row, tile, max_position) = (20_480, 256, 262_144);
-        assert_eq!(kv_capacity(KvDemand::Request(4097), row, tile, max_position)?, 4352);
-        assert_eq!(kv_capacity(KvDemand::Request(262_144), row, tile, max_position)?, 262_144);
+        assert_eq!(
+            kv_capacity(KvDemand::Request(4097), row, tile, max_position)?,
+            4352
+        );
+        assert_eq!(
+            kv_capacity(KvDemand::Request(262_144), row, tile, max_position)?,
+            262_144
+        );
         assert!(kv_capacity(KvDemand::Request(262_145), row, tile, max_position).is_err());
         let resident = |plan: &DensePlacement| plan.slots.iter().filter(|s| s.is_none()).count();
         // 64 layers of 380,000,000 B on 17 GB: 42 resident beside two slots, 280,000,000 B left.
