@@ -20,6 +20,7 @@ use serde::Serialize;
 use std::{path::Path, time::Instant};
 
 const MIB: u64 = 1024 * 1024;
+#[cfg(test)]
 const GIB: u64 = 1024 * MIB;
 const MAX_VMEM_SCORE_TILE_BYTES: usize = 14 * 1024 * 1024;
 
@@ -1042,6 +1043,10 @@ fn estimated_block_workspace_bytes(
     base + attn + 128 * MIB
 }
 
+/// Derives tile batch size in `1..=tile_count` minimizing iteration count (`ceil(tile_count / b)`)
+/// under both VMEM score-tile legality (`b * tokens * 4 * 128 <= MAX_VMEM_SCORE_TILE_BYTES` when
+/// Q-tiled) and continuous transient HBM workspace budget (`<= usable_hbm / 12` and fitting
+/// `total_weight_bytes + ws <= usable_hbm`).
 fn select_tile_batch(
     tile_count: usize,
     usable_hbm: u64,
@@ -1051,14 +1056,19 @@ fn select_tile_batch(
     ffn: usize,
     qtiled: bool,
 ) -> usize {
-    let cap = if usable_hbm >= 20 * GIB { 14 } else { 7 };
-    let max_b = tile_count.min(cap).max(1);
+    let vmem_cap = if qtiled && tokens > 256 {
+        (MAX_VMEM_SCORE_TILE_BYTES / (tokens * 4 * 128)).max(1)
+    } else {
+        tile_count.max(1)
+    };
+    let max_b = tile_count.min(vmem_cap).max(1);
+    let ws_budget = usable_hbm / 12;
     let mut best_b = 1usize;
     let mut best_iters = tile_count;
     for b in (1..=max_b).rev() {
         let iters = tile_count.div_ceil(b);
         let ws = estimated_block_workspace_bytes(b, tokens, dim, ffn, qtiled);
-        let fits_all = total_weight_bytes.saturating_add(ws) <= usable_hbm;
+        let fits_all = ws <= ws_budget && total_weight_bytes.saturating_add(ws) <= usable_hbm;
         if fits_all && (iters < best_iters || (iters == best_iters && b < best_b)) {
             best_b = b;
             best_iters = iters;
@@ -1069,10 +1079,7 @@ fn select_tile_batch(
 
 /// Builds 3D partial RoPE `[tokens, rope_dims]` BF16 (`[0..half] = cos`, `[half..rope_dims] = sin`)
 /// for `(tile_lf, tile_lh, tile_lw)` patches followed by `registers + 1` zero-position suffix tokens.
-pub fn vae_3d_rotary_table(
-    spec: &VaeSpec,
-    (lf, lh, lw): (usize, usize, usize),
-) -> Result<Vec<bf16>> {
+fn vae_3d_rotary_table(spec: &VaeSpec, (lf, lh, lw): (usize, usize, usize)) -> Result<Vec<bf16>> {
     #[cfg(not(test))]
     {
         vae_3d_rotary_table_inner(spec, (lf, lh, lw))
@@ -1084,7 +1091,7 @@ pub fn vae_3d_rotary_table(
 }
 
 #[cfg(test)]
-pub(crate) fn vae_3d_rotary_table_with_transpose(
+fn vae_3d_rotary_table_with_transpose(
     spec: &VaeSpec,
     (lf, lh, lw): (usize, usize, usize),
     transpose_hw: bool,
@@ -1150,7 +1157,7 @@ fn vae_3d_rotary_table_inner(
 }
 
 /// Unpatchifies `[lf*lh*lw, C*tr*sr*sr]` BF16 tile output into planar `[C * (lf*tr), lh*sr, lw*sr]` BF16.
-pub(crate) fn unpatchify_video_tile_bf16(
+fn unpatchify_video_tile_bf16(
     patches: &[bf16],
     planar: &mut [bf16],
     (lf, lh, lw): (usize, usize, usize),
@@ -1495,6 +1502,20 @@ mod tests {
         assert_eq!(v5e_b, 7);
         let v6e_b = select_tile_batch(28, 30 * GIB, blk * 36 + fixed, 1797, 2048, 8192, true);
         assert_eq!(v6e_b, 14);
+        // Continuous HBM/VMEM scaling with no 20 GiB cliff: 18 GiB picks 10 (3 iters), 10 GiB drops below 7,
+        // and 64 GiB with smaller 512-token tiles batches all 28 tiles (exceeding the old hardcoded cap of 14).
+        assert_eq!(
+            select_tile_batch(28, 18 * GIB, blk * 36 + fixed, 1797, 2048, 8192, true),
+            10
+        );
+        assert_eq!(
+            select_tile_batch(28, 10 * GIB, blk * 36 + fixed, 1797, 2048, 8192, true),
+            5
+        );
+        assert_eq!(
+            select_tile_batch(28, 64 * GIB, blk * 36 + fixed, 512, 2048, 8192, true),
+            28
+        );
         assert_eq!(select_qtiled_params(7, 1797, 32), (1, 256));
         assert_eq!(select_qtiled_params(14, 1797, 32), (1, 128));
 

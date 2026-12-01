@@ -2,10 +2,10 @@ use crate::{
     backend::tpu::{
         TpuDevice,
         dit_block::{
-            BlockRunInputs, DIT_Q_TILE_ROWS, StreamedDitBlock, TpuAdalnCache, compile_h3_dit_block,
+            BlockRunInputs, StreamedDitBlock, TpuAdalnCache, compile_h3_dit_block,
             compile_h3_dit_block_tiled, compute_block_adaln_table,
             load_block_active_weights_from_shard, load_block_adaln_proj_from_shard,
-            load_time_embedder_from_shard,
+            load_time_embedder_from_shard, select_dit_attention_plan,
         },
         hlo::{
             Conv2dHloSpec, emit_bf16_attention, emit_bf16_gelu_exact, emit_bf16_gelu_tanh,
@@ -1428,8 +1428,8 @@ fn run_step4c_qtiled_4102_probe(
     let row_plan = image_row_plan(&layout, &schedule)?;
     let adaln_plan = AdalnPlan::from_tags(&layout.token_tags, &row_plan)?;
     let pairs = adaln_plan.pairs.len();
-    let head_chunk = 2usize;
-    let q_tile = DIT_Q_TILE_ROWS;
+    let (head_chunk, q_tile) =
+        select_dit_attention_plan(rows, spec.heads, 15 * 1024 * 1024 * 1024)?;
 
     let shard0 = model
         .join("transformer_diffusers")
@@ -1647,7 +1647,7 @@ fn run_step3_dit_controls(
         &fix.init_noise,
         &fix.cond_ref_bf16,
         &DitSampleOptions {
-            force_q_tile: Some(DIT_Q_TILE_ROWS),
+            force_q_tile: Some(256),
             mask_last_key_tile: true,
             stop_after_step0: true,
             ..Default::default()
@@ -1909,7 +1909,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         &fix.init_noise,
         &fix.cond_ref_bf16,
         &DitSampleOptions {
-            force_q_tile: Some(DIT_Q_TILE_ROWS),
+            force_q_tile: Some(256),
             stop_after_step0: true,
             ..Default::default()
         },
@@ -3089,7 +3089,13 @@ fn run_step5b_dit_and_e2e(
     let two_media_rgb8_diff = compute_rgb8_metrics(&rgb8_b, &rgb8_a)?;
     let two_media_not_byte_identical = rgb8_a != rgb8_b;
 
-    let passed = dit_iso_report.q_tile == DIT_Q_TILE_ROWS
+    let (_, expected_q_tile) = select_dit_attention_plan(
+        layout.rows(),
+        spec.heads,
+        dit_iso_report.live_topology.usable_hbm_bytes(),
+    )?;
+    let passed = expected_q_tile > 0
+        && dit_iso_report.q_tile == expected_q_tile
         && iso_ref_bit_diffs == 0
         && e2e_ref_bit_diffs == 0
         && step0_tgt_metrics.all_finite
