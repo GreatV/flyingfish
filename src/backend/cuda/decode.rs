@@ -20,7 +20,7 @@ pub struct Attention {
     second_launch: LaunchConfig,
     head_stride: i32,
     chunk: usize,
-    max_chunks: usize,
+    capacity: i32,
     q_heads: i32,
     kv_heads: i32,
     plan: AttentionPlan,
@@ -687,6 +687,51 @@ impl CausalDecodeD512 {
     }
 }
 
+fn decode_row_span(
+    label: &str,
+    elements: usize,
+    offset: usize,
+    width: usize,
+) -> Result<std::ops::Range<usize>> {
+    let end = offset
+        .checked_add(width)
+        .with_context(|| format!("D128 {label} row end overflows"))?;
+    ensure!(
+        end <= elements,
+        "D128 {label} row {offset}..{end} exceeds {elements} elements"
+    );
+    Ok(offset..end)
+}
+
+fn decode_kv_length(value: i32, capacity: i32) -> Result<u32> {
+    ensure!(
+        (1..=capacity).contains(&value),
+        "D128 KV length {value} outside 1..={capacity}"
+    );
+    Ok(value as u32)
+}
+
+#[test]
+fn d128_exact_length_and_offsets() -> Result<()> {
+    for n in [128, 129] {
+        assert_eq!(decode_kv_length(n, 129)?, n as u32);
+    }
+    for n in [-1, 0, 130, 256] {
+        assert!(decode_kv_length(n, 129).is_err());
+    }
+    let width = 32 * 128;
+    assert_eq!(decode_row_span("Q", width + 8, 8, width)?, 8..width + 8);
+    for (elements, offset) in [
+        (width - 1, 0),
+        (width + 8, 9),
+        (width, width + 1),
+        (width, usize::MAX),
+    ] {
+        assert!(decode_row_span("output", elements, offset, width).is_err());
+    }
+    Ok(())
+}
+
 impl Attention {
     pub fn phase1_blocks_per_sm(&self) -> Result<usize> {
         Ok(self.first.occupancy_max_active_blocks_per_multiprocessor(
@@ -717,12 +762,12 @@ impl Attention {
         check_decode_attention_shape(c, settings.qpack)?;
         let chunk = settings.chunk;
         ensure!(
-            chunk > 0 && chunk <= i32::MAX as usize - capacity,
-            "attention chunk and cache length must fit a positive int"
+            (1..=i32::MAX as usize / 128).contains(&capacity),
+            "D128 attention capacity {capacity} is outside the positive KV stride range"
         );
         ensure!(
-            capacity <= i32::MAX as usize / 128,
-            "attention KV head stride exceeds int range"
+            chunk > 0 && chunk <= i32::MAX as usize - capacity,
+            "attention chunk and cache length must fit a positive int"
         );
         ensure!(
             settings.threads >= 32
@@ -791,7 +836,7 @@ impl Attention {
             second_launch,
             head_stride: (capacity * 128) as i32,
             chunk,
-            max_chunks: chunks,
+            capacity: capacity as i32,
             q_heads: c.num_attention_heads as i32,
             kv_heads: c.num_key_value_heads as i32,
             plan: settings,
@@ -841,13 +886,12 @@ impl Attention {
         } = input;
         let chunk = self.chunk as i32;
         let gqa = self.q_heads / self.kv_heads;
-        ensure!(
-            q.len() - q_offset >= self.q_heads as usize * 128
-                && output.len() - output_offset >= self.q_heads as usize * 128,
-            "decode attention Q/output offsets exceed their buffers"
-        );
-        let q = q.slice(q_offset..);
-        let mut output = output.slice_mut(output_offset..);
+        let width = self.q_heads as usize * 128;
+        let q_span = decode_row_span("Q", q.len(), q_offset, width)?;
+        let output_span = decode_row_span("output", output.len(), output_offset, width)?;
+        ensure!(!length.is_empty(), "D128 KV length buffer is empty");
+        let q = q.slice(q_span);
+        let mut output = output.slice_mut(output_span);
         let (len_ptr, _len_guard) = length.device_ptr(stream);
         unsafe {
             if let Some(window) = window {
@@ -925,15 +969,10 @@ impl Attention {
         value: i32,
         length: &mut CudaSlice<i32>,
     ) -> Result<()> {
-        ensure!(
-            value > 0 && usize::try_from(value)? <= self.max_chunks * self.chunk,
-            "decode attention length {value} exceeds launched chunks {} chunk {}",
-            self.max_chunks,
-            self.chunk
-        );
+        let bits = decode_kv_length(value, self.capacity)?;
+        ensure!(!length.is_empty(), "D128 KV length buffer is empty");
         let (ptr, _length) = length.device_ptr_mut(stream);
         stream.context().bind_to_thread()?;
-        let bits = u32::try_from(value)?;
         unsafe {
             #[cfg(feature = "cuda")]
             cudarc::driver::sys::cuMemsetD32Async(ptr, bits, 1, stream.cu_stream()).result()?;
