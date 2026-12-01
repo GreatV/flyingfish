@@ -4441,7 +4441,7 @@ mod tests {
                         },
                     );
                 }
-                tensors.save_new(&dir.join("model.safetensors"))?;
+                tensors.save_new(&dir.join("model.safetensors"), Default::default())?;
                 let mapped = MappedCheckpoint::open(&dir)?;
                 let manifest = TensorManifest {
                     resident_bytes: entries.values().map(|e| e.bytes).sum(),
