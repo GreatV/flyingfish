@@ -269,13 +269,55 @@ pub(super) fn phase1_bits(
     function: &CudaFunction,
     state: &Phase1State<'_>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+    let live = state.shape.tiles() * state.p;
+    ensure!(
+        state.partial_top.len() == live * 8 && state.partial_lse.len() == live * 2,
+        "Markov calibration output extent at P={}",
+        state.p
+    );
     unsafe {
         phase1_launch(s, function, state)?;
     }
     s.synchronize()?;
     let top = s.clone_dtoh(state.partial_top)?;
     let lse = s.clone_dtoh(state.partial_lse)?;
+    validate_phase1_words(state.shape, state.p, &top, &lse)?;
     Ok((top, lse))
+}
+
+#[cfg(feature = "cuda")]
+pub(super) fn validate_phase1_words(
+    shape: MarkovShape,
+    p: usize,
+    top: &[f32],
+    lse: &[f32],
+) -> Result<()> {
+    let live = shape.tiles() * p;
+    ensure!(
+        p > 0 && top.len() == live * 8 && lse.len() == live * 2,
+        "Markov partial shape mismatch"
+    );
+    for (row, (pairs, ml)) in top.chunks_exact(8).zip(lse.chunks_exact(2)).enumerate() {
+        let start = (row / p) * 256;
+        let end = (start + 256).min(shape.vocab);
+        ensure!(
+            ml[0].is_finite() && ml[1].is_finite() && ml[1] > 0.0,
+            "Markov unwritten or invalid LSE at row {row}"
+        );
+        for (rank, pair) in pairs.chunks_exact(2).enumerate() {
+            let id = pair[1].to_bits();
+            let valid = if rank < end - start {
+                pair[0].is_finite() && (start..end).contains(&(id as usize))
+            } else {
+                pair[0] == f32::NEG_INFINITY && id == u32::MAX
+            };
+            ensure!(
+                valid,
+                "Markov unwritten or invalid top-4 at row {row}, rank {rank}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn check_requests(requests: &[(u8, u32)], shape: MarkovShape) -> Result<()> {
