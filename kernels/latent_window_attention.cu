@@ -31,6 +31,28 @@
 #include "q38_contract.cuh"
 #include <math.h>
 #include <stdint.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+#endif
+
+// Activations and sm_75 MMA operands use FP16 stored half; non-finite or |v| > 65504 traps.
+__device__ __forceinline__ float lwa_load_half(__nv_bfloat16 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return ff_f32_from_f16(v);
+#else
+  return __bfloat162float(v);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 lwa_store_half(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+  if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+  return rounded;
+#else
+  return __float2bfloat16_rn(v);
+#endif
+}
 
 #define LWA_THREADS 256
 // E4M3 codes per E8M0 scale along the head vector.
@@ -44,8 +66,8 @@ __device__ __forceinline__ float lwa_value(uint8_t code, uint8_t scale) {
 }
 
 __device__ __forceinline__ uint32_t lwa_bf16_pair(float a, float b) {
-  return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
-         (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
+  return uint32_t(__bfloat16_as_ushort(lwa_store_half(a))) |
+         (uint32_t(__bfloat16_as_ushort(lwa_store_half(b))) << 16);
 }
 
 template <bool MMA>
@@ -86,7 +108,7 @@ __device__ __forceinline__ void latent_window_attention_core(
   const int per_lane = head_dim / 32;
 
   const __nv_bfloat16* q_row = q + (size_t)head * head_dim;
-  for (int d = tid; d < head_dim; d += nthr) s_q[d] = __bfloat162float(q_row[d]);
+  for (int d = tid; d < head_dim; d += nthr) s_q[d] = lwa_load_half(q_row[d]);
   // Every thread writes its own s_q elements and then reads all of them in the score loop.
   __syncthreads();
 
@@ -129,8 +151,12 @@ __device__ __forceinline__ void latent_window_attention_core(
             lwa_value(k_codes[key_row * head_dim + d + 8], k_scales[key_row * nblocks + (d + 8) / 32]),
             lwa_value(k_codes[key_row * head_dim + d + 9], k_scales[key_row * nblocks + (d + 9) / 32])) : 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        asm volatile("trap;" ::"f"(accum[0]), "f"(accum[1]), "f"(accum[2]), "f"(accum[3]), "r"(a0),
-                     "r"(a1), "r"(b0), "r"(b1));
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%4}, {%6}, {%0,%1,%2,%3};\n\t"
+                     "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%5,%5}, {%7}, {%0,%1,%2,%3};"
+                     : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+                     : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 #else
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                      "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
@@ -174,7 +200,7 @@ __device__ __forceinline__ void latent_window_attention_core(
       __syncthreads();
     }
     if constexpr (MMA) {
-      if (tid < 64) probabilities[tid] = __float2bfloat16_rn(0.0f);
+      if (tid < 64) probabilities[tid] = lwa_store_half(0.0f);
       __syncthreads();
     }
     float bsum = 0.0f;
@@ -185,9 +211,9 @@ __device__ __forceinline__ void latent_window_attention_core(
       const float p = expf(s_scores[s] - bmax);
       bsum += p;
       if (MMA && tid == 0) softmax_probabilities[s - t] = p;
-      const float w = p_mode == 1 ? p : __bfloat162float(__float2bfloat16_rn(p));
+      const float w = p_mode == 1 ? p : lwa_load_half(lwa_store_half(p));
       if constexpr (MMA) {
-        if (tid == 0) probabilities[s - t] = __float2bfloat16_rn(w);
+        if (tid == 0) probabilities[s - t] = lwa_store_half(w);
       } else {
       for (int d = tid; d < head_dim; d += nthr)
         s_acc[d] = fmaf(w, lwa_value(k_row[d], sc_row[d / LWA_SCALE_BLOCK]), s_acc[d]);
@@ -218,8 +244,12 @@ __device__ __forceinline__ void latent_window_attention_core(
               key + 8 < hi ? lwa_value(k_codes[row8 * head_dim + column], k_scales[row8 * nblocks + column / 32]) : 0.0f,
               key + 9 < hi ? lwa_value(k_codes[row9 * head_dim + column], k_scales[row9 * nblocks + column / 32]) : 0.0f);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-          asm volatile("trap;" ::"f"(accum[0]), "f"(accum[1]), "f"(accum[2]), "f"(accum[3]),
-                       "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+          asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%4}, {%6}, {%0,%1,%2,%3};\n\t"
+                       "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%5,%5}, {%7}, {%0,%1,%2,%3};"
+                       : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+                       : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 #else
           asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                        "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
@@ -259,7 +289,7 @@ __device__ __forceinline__ void latent_window_attention_core(
   }
   const float denom = sum_exp + expf(sk - m_run);
   for (int d = tid; d < head_dim; d += nthr)
-    s_acc[d] = __bfloat162float(__float2bfloat16_rn(s_acc[d] / denom));
+    s_acc[d] = lwa_load_half(lwa_store_half(s_acc[d] / denom));
   __syncthreads();
   const int tail = head_dim - rope_tail;
   for (int i = tid; i < rope_tail / 2; i += nthr) {
@@ -271,7 +301,7 @@ __device__ __forceinline__ void latent_window_attention_core(
   }
   __syncthreads();
   __nv_bfloat16* out_row = out + (size_t)head * head_dim;
-  for (int d = tid; d < head_dim; d += nthr) out_row[d] = __float2bfloat16_rn(s_acc[d]);
+  for (int d = tid; d < head_dim; d += nthr) out_row[d] = lwa_store_half(s_acc[d]);
 }
 
 
@@ -320,7 +350,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_ring_write(
   const int group = warp % groups;
   const int slot = (position + row) % window;
   const float value =
-      __bfloat162float(kv[(size_t)row * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane]);
+      lwa_load_half(kv[(size_t)row * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane]);
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[(size_t)slot * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane] = code;
@@ -340,7 +370,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_act_quant(
   if ((long long)warp >= rows * groups) return;
   const int lane = int(threadIdx.x % 32);
   const size_t base = (size_t)warp * LWA_SCALE_BLOCK;
-  const float value = __bfloat162float(x[base + lane]);
+  const float value = lwa_load_half(x[base + lane]);
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[base + lane] = code;
@@ -436,7 +466,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_group_project(
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
     acc += __shfl_xor_sync(FF_WARP_MASK, acc, off);
-  if (lane == 0) out[(size_t)row * groups * rank + col] = __float2bfloat16_rn(acc);
+  if (lane == 0) out[(size_t)row * groups * rank + col] = lwa_store_half(acc);
 }
 
 // Raw and compressed rows are separate entries, including overlapping token ranges.
@@ -482,7 +512,7 @@ __device__ __forceinline__ void indexed_attention_core(
   float* scores = qv + width;
   float* acc = scores + count;
   for (int d = tid; d < width; d += 256) {
-    qv[d] = __bfloat162float(q[int64_t(head) * width + d]);
+    qv[d] = lwa_load_half(q[int64_t(head) * width + d]);
     acc[d] = 0.0f;
   }
   __syncthreads();
@@ -566,7 +596,7 @@ __device__ __forceinline__ void indexed_attention_core(
   __syncthreads();
   for (int d = tid; d < width; d += 256) {
     if (!isfinite(acc[d])) __trap();
-    output[int64_t(head)*width+d] = __float2bfloat16_rn(acc[d]);
+    output[int64_t(head)*width+d] = lwa_store_half(acc[d]);
   }
 }
 
