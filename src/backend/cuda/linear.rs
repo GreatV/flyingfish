@@ -2456,6 +2456,17 @@ impl LayerLinearPlan {
         for p in self.projections.values() {
             #[cfg(feature = "cuda")]
             let Some(weight) = p.prefill else {
+                ensure!(
+                    p.native.borrow().is_some()
+                        || !matches!(
+                            p.resident,
+                            LinearWeightRef::Fp8 {
+                                scale: Fp8ScaleRef::F32(_),
+                                ..
+                            }
+                        ),
+                    "F32-scale FP8 weights need their native projection before the linear plans"
+                );
                 continue;
             };
             #[cfg(feature = "rocm")]
@@ -2469,18 +2480,20 @@ impl LayerLinearPlan {
                     input: weight.shape[1] as usize,
                 })?;
             }
-            let direct_bound = if matches!(p.resident, LinearWeightRef::NvFp4 { .. }) {
-                #[cfg(feature = "cuda")]
-                {
-                    *blas.direct_quant_rows().end()
-                }
-                #[cfg(feature = "rocm")]
-                {
-                    crate::linear_plan::MAX_SKINNY_ROWS
-                }
-            } else {
-                p.invariant_rows
-            };
+            #[cfg(feature = "cuda")]
+            let direct_bound = direct_plan_bound(
+                p.resident,
+                p.invariant_rows,
+                *blas.direct_fp8_rows().end(),
+                *blas.direct_quant_rows().end(),
+            );
+            #[cfg(feature = "rocm")]
+            let direct_bound = direct_plan_bound(
+                p.resident,
+                p.invariant_rows,
+                0,
+                crate::linear_plan::MAX_SKINNY_ROWS,
+            );
             if rows as usize > direct_bound {
                 blas.prepare_fixed(rows, weight.shape[0], weight.shape[1])?;
             }
@@ -2642,6 +2655,45 @@ pub(crate) fn lower_wave_index(waves: &[f64]) -> Result<usize> {
         }
     }
     Ok(best)
+}
+
+/// The last row count a projection runs on its own kernels before its Lt plans: an NVFP4 weight
+/// up to `quant_rows`, an FP8 weight up to `fp8_rows` and at least `invariant_rows`.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+fn direct_plan_bound(
+    resident: LinearWeightRef,
+    invariant_rows: usize,
+    fp8_rows: usize,
+    quant_rows: usize,
+) -> usize {
+    match resident {
+        LinearWeightRef::NvFp4 { .. } => quant_rows,
+        LinearWeightRef::Fp8 { .. } => fp8_rows.max(invariant_rows),
+        LinearWeightRef::Bf16(_) => invariant_rows,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_plan_bound_leaves_the_rows_of_a_formats_own_kernels_unplanned() -> Result<()> {
+    let bf16 = LinearWeightRef::Bf16(unsafe { Tensor::new(4096, [8, 16], [16, 1], 256)? });
+    let fp8 = LinearWeightRef::Fp8 {
+        codes: unsafe { Tensor::new(8192, [8, 16], [16, 1], 128)? },
+        scale: Fp8ScaleRef::F32(unsafe { Tensor::new(16_384, [8, 1], [1, 1], 32)? }),
+        layout: crate::fp8::Fp8ScaleLayout::Block(crate::fp8::Fp8BlockScale::new(
+            [128, 128],
+            safetensors::Dtype::F32,
+        )?),
+    };
+    assert_eq!(direct_plan_bound(bf16, 0, 5, 384), 0);
+    assert_eq!(direct_plan_bound(bf16, 16, 5, 384), 16);
+    assert_eq!(
+        direct_plan_bound(fp8, 0, 5, 384),
+        5,
+        "the FP8 rows below the direct bound"
+    );
+    assert_eq!(direct_plan_bound(fp8, 16, 16, 384), 16);
+    Ok(())
 }
 
 #[cfg(test)]
