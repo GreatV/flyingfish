@@ -910,7 +910,7 @@ pub fn select_verify_rows(
                 .min_survival
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            && confidences.iter().all(|v| v.is_finite()),
+            && confidences.iter().all(|v| (0.0..=1.0).contains(v)),
         "invalid DSpark verify row selection min_rows={min_rows} max_rows={} confidences={} step_tau={}",
         schedule.max_rows,
         confidences.len(),
@@ -1005,7 +1005,28 @@ mod tests {
             select_verify_rows(&[0.95; 15], MIN_MOE_VERIFY_ROWS, &unconstrained).unwrap(),
             MAX_MOE_VERIFY_ROWS
         );
-        assert!(select_verify_rows(&[f32::NAN; 15], 2, &unconstrained).is_err());
+        for value in [
+            2.0,
+            -f32::EPSILON,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut confidences = [0.9; 15];
+            confidences[0] = value;
+            assert!(select_verify_rows(&confidences, 2, &unconstrained).is_err());
+            confidences[0] = 0.0;
+            confidences[14] = value;
+            assert!(select_verify_rows(&confidences, 2, &unconstrained).is_err());
+        }
+        assert_eq!(
+            select_verify_rows(&[0.0; 15], 2, &unconstrained).unwrap(),
+            2
+        );
+        assert_eq!(
+            select_verify_rows(&[1.0; 15], 2, &unconstrained).unwrap(),
+            MAX_MOE_VERIFY_ROWS
+        );
         assert!(select_verify_rows(&[0.9; 15], 1, &unconstrained).is_err());
         assert!(select_verify_rows(&[0.9; 6], 2, &unconstrained).is_err());
     }
