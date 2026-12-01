@@ -69,6 +69,7 @@ pub struct HcLayerWeights {
 }
 
 pub struct HcRuntime {
+    pair: StreamPair,
     ops: MhcOps,
     embed_streams: CudaFunction,
     pub(crate) binding: HcBinding,
@@ -96,6 +97,13 @@ pub struct HcRuntime {
     /// `[rows, mult]` f32 constant one-hot on copy 0: the carried pre-mix of
     /// the first layer of a forward; bound with the carry.
     one_hot: Option<CudaSlice<f32>>,
+}
+
+#[derive(Clone, Copy)]
+enum StreamPair {
+    Standalone,
+    Attention,
+    Ffn(usize),
 }
 
 #[cfg(feature = "cuda")]
@@ -237,6 +245,7 @@ impl HcRuntime {
         let (mult, hidden) = (mult as usize, binding.params.hidden as usize);
         let carries = binding.policy.attention == HcPreSource::Carried;
         Ok(Self {
+            pair: StreamPair::Standalone,
             ops: MhcOps::new(ctx)?,
             embed_streams: cubin::module(ctx, "embed")?.load_function("embed_streams")?,
             binding,
@@ -656,6 +665,41 @@ impl HcRuntime {
         )
     }
 
+    pub(crate) fn begin_stream_pair(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self.pair, StreamPair::Standalone),
+            "mHC stream pair already open"
+        );
+        self.pair = StreamPair::Attention;
+        Ok(())
+    }
+
+    pub(crate) fn finish_stream_pair(
+        &mut self,
+        s: &Arc<CudaStream>,
+        completed: bool,
+    ) -> Result<()> {
+        let state = std::mem::replace(&mut self.pair, StreamPair::Standalone);
+        if let StreamPair::Ffn(rows) = state {
+            std::mem::swap(&mut self.stream, &mut self.stream_next);
+            self.publish_next(s, rows)?;
+        }
+        ensure!(
+            !completed || matches!(state, StreamPair::Standalone),
+            "incomplete mHC stream pair"
+        );
+        Ok(())
+    }
+
+    fn publish_next(&mut self, s: &Arc<CudaStream>, rows: usize) -> Result<()> {
+        let count = rows * self.binding.params.mult as usize * self.binding.params.hidden as usize;
+        s.memcpy_dtod(
+            &self.stream_next.slice(..count),
+            &mut self.stream.slice_mut(..count),
+        )?;
+        Ok(())
+    }
+
     /// HcPost: residual update of the sublayer output into a new stream.
     pub fn hc_post(
         &mut self,
@@ -667,6 +711,11 @@ impl HcRuntime {
     ) -> Result<()> {
         self.check_rows(rows)?;
         self.sublayer(layer, sublayer)?;
+        match (self.pair, sublayer) {
+            (StreamPair::Standalone, _) | (StreamPair::Attention, HcSublayer::Attention) => {}
+            (StreamPair::Ffn(active), HcSublayer::Ffn) if active == rows => {}
+            _ => anyhow::bail!("mHC stream pair stage or row count changed"),
+        }
         let (_, post, comb) = self.mix_views(s, rows)?;
         let (mult, hidden) = (self.binding.params.mult, self.binding.params.hidden);
         self.ops.update(
@@ -687,11 +736,14 @@ impl HcRuntime {
                 [u64::from(mult * hidden), u64::from(hidden), 1],
             )?),
         )?;
-        let count = rows * (mult * hidden) as usize;
-        s.memcpy_dtod(
-            &self.stream_next.slice(..count),
-            &mut self.stream.slice_mut(..count),
-        )?;
+        if matches!(self.pair, StreamPair::Standalone) {
+            return self.publish_next(s, rows);
+        }
+        std::mem::swap(&mut self.stream, &mut self.stream_next);
+        self.pair = match sublayer {
+            HcSublayer::Attention => StreamPair::Ffn(rows),
+            HcSublayer::Ffn => StreamPair::Standalone,
+        };
         Ok(())
     }
 

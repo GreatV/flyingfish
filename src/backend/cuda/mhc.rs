@@ -1866,6 +1866,7 @@ mod tests {
 
     fn glm_runtime_policy(device: &Device) -> Result<()> {
         use crate::backend::cuda::hc::{HcRuntime, HcSublayerWeights, glm_binding};
+        use crate::backend::gpu::DevicePtr;
         use crate::model::{HcPreSource, HcSublayer};
         let config = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1908,7 +1909,7 @@ mod tests {
             })
         };
         let mut controls = 0usize;
-        for graph in [false, true] {
+        for (graph, paired) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut runtime = HcRuntime::new(&device.ctx, s, binding, 1, rows)?;
             runtime.bind_layer(0, upload(&attn)?, upload(&ffn)?)?;
             let embedded = s.clone_htod(&attn.sublayer)?;
@@ -1927,6 +1928,10 @@ mod tests {
             let mut host_stream = attn.stream.clone();
             let mut branch = s.alloc_zeros(rows * hidden)?;
             let mut prior_pre = vec![0f32; rows * mult];
+            let canonical = runtime.stream.device_ptr(s).0;
+            if paired {
+                runtime.begin_stream_pair()?;
+            }
             for (stage, fx) in [(HcSublayer::Attention, &attn), (HcSublayer::Ffn, &ffn)] {
                 let weights: Vec<_> = fx
                     .fn_w
@@ -2016,6 +2021,10 @@ mod tests {
                     let mut run = post_run;
                     run()?;
                 }
+                assert_eq!(
+                    runtime.stream.device_ptr(s).0 != canonical,
+                    paired && stage == HcSublayer::Attention
+                );
                 let updated = s.clone_dtoh(&runtime.stream)?;
                 for row in 0..rows {
                     let ps: Vec<_> = post[row * mult..(row + 1) * mult]
@@ -2040,6 +2049,9 @@ mod tests {
                     );
                 }
                 host_stream = updated;
+            }
+            if paired {
+                runtime.finish_stream_pair(s, true)?;
             }
             let final_run = || runtime.collapse_final(s, rows, &mut branch);
             if graph {
@@ -2066,8 +2078,31 @@ mod tests {
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
             }
+            if paired {
+                let before = s.clone_dtoh(&runtime.stream)?;
+                let width = mult * hidden;
+                #[cfg(feature = "cuda")]
+                let checkpoint = {
+                    let mut saved = runtime.checkpoint(rows, s)?;
+                    runtime.save_checkpoint(&mut saved, s)?;
+                    saved
+                };
+                runtime.begin_stream_pair()?;
+                runtime.hc_post(s, 0, HcSublayer::Attention, 1, &branch)?;
+                let updated = s.clone_dtoh(&runtime.stream.slice(..width))?;
+                runtime.finish_stream_pair(s, false)?;
+                assert_eq!(runtime.stream.device_ptr(s).0, canonical);
+                let restored = s.clone_dtoh(&runtime.stream)?;
+                assert_eq!(&restored[..width], &updated);
+                assert_eq!(&restored[width..], &before[width..]);
+                #[cfg(feature = "cuda")]
+                {
+                    runtime.select_checkpoint(&checkpoint, 0, s)?;
+                    assert_eq!(s.clone_dtoh(&runtime.stream)?, before);
+                }
+            }
             println!(
-                "PASS GLM_MHC_RUNTIME rows={rows} mult={mult} hidden={hidden} graph={graph} own_own=true post_bits=0 uniform_head_bits=0"
+                "PASS GLM_MHC_RUNTIME rows={rows} mult={mult} hidden={hidden} graph={graph} paired={paired} own_own=true post_bits=0 uniform_head_bits=0"
             );
         }
         ensure!(controls > 0, "GLM stale-pre policy control escaped");
