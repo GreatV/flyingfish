@@ -332,37 +332,82 @@ fn pick_disk_workers(rates: &[f64; 4]) -> Result<usize> {
     Ok(READER_COUNTS[picked])
 }
 
-/// Process-wide first calibration (probe bytes, rate at the picked count, count):
-/// seeded from the persisted calibration of the shard directory where a runtime dir is
-/// known, otherwise measured at first need.
-static DENSE_SUPPLY_WORKERS: std::sync::OnceLock<(usize, f64, usize)> = std::sync::OnceLock::new();
-
-/// Seeds [`dense_supply_workers`] from the persisted calibration of `dir`'s shard directory,
-/// measuring when no cache holds. Returns the probe bytes, the rate at the picked
-/// count, and the count.
-pub(in crate::backend::cuda) fn seed_dense_supply_workers(
-    dir: &Path,
-    manifest: &TensorManifest,
-    runtime: &Path,
-) -> Result<(usize, f64, usize)> {
-    if let Some(picked) = DENSE_SUPPLY_WORKERS.get() {
-        return Ok(*picked);
-    }
-    let picked = disk_reader_calibration(dir, manifest, Some(runtime))?;
-    let _ = DENSE_SUPPLY_WORKERS.set(picked);
-    Ok(picked)
+/// One directory's reader-count calibration: the probe bytes, the rate at the picked count, the
+/// count, and whether an earlier process measured it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::backend::cuda) struct ReaderCalibration {
+    pub(in crate::backend::cuda) probe_bytes: usize,
+    pub(in crate::backend::cuda) rate: f64,
+    pub(in crate::backend::cuda) workers: usize,
+    /// Set when the count came from the directory's record.
+    pub(in crate::backend::cuda) from_record: bool,
 }
 
+impl ReaderCalibration {
+    /// The calibration as a plan line prints it.
+    pub(in crate::backend::cuda) fn report(&self) -> serde_json::Value {
+        serde_json::json!({
+            "probe_bytes": self.probe_bytes,
+            "rate_bytes_per_second": self.rate,
+            "workers": self.workers,
+            "from_record": self.from_record,
+        })
+    }
+}
+
+/// The calibrations a process holds, one a directory.
+struct ReaderCalibrations {
+    directories: BTreeMap<(u64, u64), ReaderCalibration>,
+}
+
+/// The device and inode of directory `dir`.
+fn directory_key(dir: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+impl ReaderCalibrations {
+    const fn new() -> Self {
+        Self {
+            directories: BTreeMap::new(),
+        }
+    }
+
+    /// The calibration of `dir`'s directory: the one held, else one taken now and held.
+    fn get(
+        &mut self,
+        dir: &Path,
+        manifest: &TensorManifest,
+        runtime: Option<&Path>,
+    ) -> Result<ReaderCalibration> {
+        let key = directory_key(dir)?;
+        if let Some(&calibration) = self.directories.get(&key) {
+            return Ok(calibration);
+        }
+        let calibration = disk_reader_calibration(dir, manifest, runtime, key)?;
+        self.directories.insert(key, calibration);
+        Ok(calibration)
+    }
+}
+
+static CALIBRATIONS: std::sync::Mutex<ReaderCalibrations> =
+    std::sync::Mutex::new(ReaderCalibrations::new());
+
+/// The reader-count calibration of `dir`'s shard directory: the one this process holds for that
+/// directory, otherwise its record under `runtime` when that file exists, otherwise measured
+/// and written under `runtime`. The calibrations are locked across a lookup, so a directory is
+/// probed once a process. A directory is known by its device and inode: one deleted and
+/// recreated while the process lives keeps the entry of the earlier one.
 pub(in crate::backend::cuda) fn dense_supply_workers(
     dir: &Path,
     manifest: &TensorManifest,
-) -> Result<usize> {
-    if let Some(&(_, _, workers)) = DENSE_SUPPLY_WORKERS.get() {
-        return Ok(workers);
-    }
-    let picked = disk_reader_calibration(dir, manifest, None)?;
-    let _ = DENSE_SUPPLY_WORKERS.set(picked);
-    Ok(picked.2)
+    runtime: Option<&Path>,
+) -> Result<ReaderCalibration> {
+    CALIBRATIONS
+        .lock()
+        .expect("reader calibrations")
+        .get(dir, manifest, runtime)
 }
 
 /// Sample tensors of the calibration probe: one request per largest reader candidate, so
@@ -425,19 +470,17 @@ fn disk_read_samples(manifest: &TensorManifest) -> Result<Vec<(&str, &TensorEntr
     Ok(samples)
 }
 
-/// The dense-streaming worker count for `dir`'s text shards: each candidate's aggregate rate
-/// through the fill reader over the same samples, picked by [`pick_disk_workers`]. Under
-/// `runtime` the count comes from the calibration persisted for the shard directory's device
-/// and inode when that file holds one, and is measured and persisted otherwise. Returns the
-/// probe bytes, the rate at the picked count, and the count.
+/// The reader-count calibration of `dir`'s shards: each candidate's aggregate rate through the
+/// fill reader over the same samples, picked by [`pick_disk_workers`]. Under `runtime` the count
+/// comes from the record persisted for the directory `key` names when that file holds one, and
+/// is measured and persisted otherwise.
 fn disk_reader_calibration(
     dir: &Path,
     manifest: &TensorManifest,
     runtime: Option<&Path>,
-) -> Result<(usize, f64, usize)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(dir)?;
-    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    key: (u64, u64),
+) -> Result<ReaderCalibration> {
+    let (st_dev, st_ino) = key;
     if let Some(runtime) = runtime {
         std::fs::create_dir_all(runtime)
             .with_context(|| format!("create runtime directory {}", runtime.display()))?;
@@ -475,7 +518,12 @@ fn disk_reader_calibration(
             .iter()
             .position(|&workers| workers == cache.workers)
             .expect("persisted worker is a candidate")];
-        return Ok((cache.probe_bytes, rate, cache.workers));
+        return Ok(ReaderCalibration {
+            probe_bytes: cache.probe_bytes,
+            rate,
+            workers: cache.workers,
+            from_record: true,
+        });
     }
     let samples = disk_read_samples(manifest)?;
     let mut bufs: Vec<_> = samples
@@ -533,7 +581,12 @@ fn disk_reader_calibration(
         .iter()
         .position(|&candidate| candidate == workers)
         .expect("picked worker is a candidate")];
-    Ok((probe_bytes, rate, workers))
+    Ok(ReaderCalibration {
+        probe_bytes,
+        rate,
+        workers,
+        from_record: false,
+    })
 }
 
 /// Reads every sample of `samples` into its buffer with `workers` readers, as a fill reads its
@@ -1344,80 +1397,105 @@ mod tests {
     }
 
     #[test]
-    fn persisted_disk_calibration_is_read_without_a_probe() -> Result<()> {
+    fn every_directory_keeps_its_own_reader_count() -> Result<()> {
         let root = std::env::temp_dir().join(format!("ff-disk-calibration-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("model"))?;
-        let runtime = root.join("runtime");
         let result = (|| -> Result<()> {
-            let dir = root.join("model");
-            let manifest = TensorManifest {
+            let runtime = root.join("runtime");
+            let mut calibrations = ReaderCalibrations::new();
+            std::fs::create_dir_all(&runtime)?;
+            let empty = TensorManifest {
                 entries: BTreeMap::new(),
                 resident_bytes: 0,
             };
-            // Without a persisted calibration the probe reads a sample tensor, and the
-            // manifest holds none; the runtime directory is created before that.
-            let absent = disk_reader_calibration(&dir, &manifest, Some(&runtime))
+            // Two directories hold records at different counts.
+            let first = root.join("first");
+            let second = root.join("second");
+            std::fs::create_dir_all(&first)?;
+            std::fs::create_dir_all(&second)?;
+            plant_reader_calibration(&runtime, &first, [2.0; 4])?;
+            plant_reader_calibration(&runtime, &second, [0.5, 3.0e9, 3.0e9, 3.0e9])?;
+            let one = calibrations.get(&first, &empty, Some(&runtime))?;
+            ensure!(
+                one == ReaderCalibration {
+                    probe_bytes: 83_886_080,
+                    rate: 2.0,
+                    workers: 1,
+                    from_record: true
+                },
+                "the first directory's calibration is {one:?}"
+            );
+            let two = calibrations.get(&second, &empty, Some(&runtime))?;
+            ensure!(
+                two == ReaderCalibration {
+                    probe_bytes: 83_886_080,
+                    rate: 3.0e9,
+                    workers: 2,
+                    from_record: true
+                },
+                "the second directory's calibration is {two:?}"
+            );
+            // The third directory holds no record: its rate is measured on its shards and kept.
+            let third = root.join("third");
+            let kib = 1usize << 10;
+            std::fs::create_dir_all(&third)?;
+            std::fs::write(third.join("shard.bin"), vec![0u8; 128 * kib])?;
+            let entry = |offset: u64| TensorEntry {
+                dtype: Dtype::BF16,
+                shape: vec![32 * kib],
+                shard: "shard.bin".to_owned(),
+                bytes: 64 * kib,
+                load: true,
+                data_start: 0,
+                data_offsets: [offset, offset + (64 * kib) as u64],
+                scope: crate::checkpoint::TensorScope::Text,
+                layer: None,
+                role: String::new(),
+                scale_name: None,
+                quant: None,
+                swap_halves: false,
+            };
+            let manifest = TensorManifest {
+                entries: [
+                    ("t0".to_owned(), entry(0)),
+                    ("t1".to_owned(), entry((64 * kib) as u64)),
+                ]
+                .into_iter()
+                .collect(),
+                resident_bytes: 0,
+            };
+            let measured = calibrations.get(&third, &manifest, Some(&runtime))?;
+            ensure!(
+                !measured.from_record
+                    && measured.rate.is_finite()
+                    && measured.rate > 0.0
+                    && READER_COUNTS.contains(&measured.workers),
+                "the third directory's calibration is {measured:?}"
+            );
+            let key = directory_key(&third)?;
+            let record = runtime.join(format!(
+                "disk-read-workers-v{DISK_READ_SCHEMA}-{}-{}.json",
+                key.0, key.1
+            ));
+            ensure!(record.is_file(), "the measured calibration was not written");
+            ensure!(
+                std::fs::read_dir(&runtime)?.count() == 3,
+                "three directories left another number of records"
+            );
+            // Without its shards and its record the third directory is served from the held calibrations.
+            std::fs::remove_file(third.join("shard.bin"))?;
+            std::fs::remove_file(&record)?;
+            let again = calibrations.get(&third, &manifest, Some(&runtime))?;
+            ensure!(
+                again == measured,
+                "the third directory's calibration changed to {again:?}"
+            );
+            let fresh = ReaderCalibrations::new()
+                .get(&third, &manifest, Some(&runtime))
                 .unwrap_err()
                 .to_string();
             ensure!(
-                absent.contains("resident disk rate needs a published conditioner read sample"),
-                "{absent}"
-            );
-            ensure!(runtime.is_dir(), "runtime directory not created");
-            // Writes the calibration of `directory` under the runtime directory.
-            fn record(
-                runtime: &Path,
-                directory: &Path,
-                probe_bytes: usize,
-                rates: [f64; 4],
-                workers: usize,
-            ) -> Result<()> {
-                use std::os::unix::fs::MetadataExt;
-                let metadata = std::fs::metadata(directory)?;
-                std::fs::write(
-                    runtime.join(format!(
-                        "disk-read-workers-v{DISK_READ_SCHEMA}-{}-{}.json",
-                        metadata.dev(),
-                        metadata.ino()
-                    )),
-                    serde_json::to_vec(&DiskReadWorkers {
-                        schema: DISK_READ_SCHEMA,
-                        st_dev: metadata.dev(),
-                        st_ino: metadata.ino(),
-                        probe_bytes,
-                        rates,
-                        workers,
-                    })?,
-                )?;
-                Ok(())
-            }
-            record(&runtime, &dir, 83_886_080, [2.0; 4], 1)?;
-            let calibration = disk_reader_calibration(&dir, &manifest, Some(&runtime))?;
-            ensure!(
-                calibration == (83_886_080, 2.0, 1),
-                "persisted calibration read back as {calibration:?}"
-            );
-            // A second shard directory on the same device keeps its own record and rate.
-            let other = root.join("other");
-            std::fs::create_dir_all(&other)?;
-            record(&runtime, &other, 41_943_040, [0.5, 3.0e9, 3.0e9, 3.0e9], 2)?;
-            let calibration = disk_reader_calibration(&other, &manifest, Some(&runtime))?;
-            ensure!(
-                calibration == (41_943_040, 3.0e9, 2),
-                "the second directory's calibration read back as {calibration:?}"
-            );
-            let calibration = disk_reader_calibration(&dir, &manifest, Some(&runtime))?;
-            ensure!(
-                calibration == (83_886_080, 2.0, 1),
-                "the second directory's record replaced the first's: {calibration:?}"
-            );
-            let records = std::fs::read_dir(&runtime)?
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            ensure!(
-                records.len() == 2,
-                "two shard directories left {} calibration records",
-                records.len()
+                fresh.contains("shard.bin"),
+                "a new process calibrated the third directory without its shards or record: {fresh}"
             );
             Ok(())
         })();

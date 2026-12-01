@@ -2270,10 +2270,10 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
             stages,
             (available, full, 1 << 30, page),
             (10e9, 1e9),
-            2,
+            [2, 2],
         )
     };
-    let (batch, _, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
+    let (batch, _, _, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
     let price = |tiles| {
         alternatives
             .iter()

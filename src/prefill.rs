@@ -969,8 +969,8 @@ pub(crate) fn try_price_dense_stages(
     })
 }
 
-/// The least priced placement over the first stage's reader counts, the other stages at
-/// `ring_workers` readers: `rates.readers` holds the first stage's read rate at every count of
+/// The least priced placement over the first stage's reader counts, the second and the third
+/// stage at `other_workers`: `rates.readers` holds the first stage's read rate at every count of
 /// [`READER_COUNTS`]. Of two counts whose placements differ in keeping the decoder's preload
 /// ring the one that keeps it comes first; then the least price wins, and a count priced within
 /// [`READER_MARGIN`] of the least takes fewer readers. Returns with the placement the price at
@@ -981,7 +981,7 @@ pub(crate) fn try_price_reader_counts(
     (device_limit, host_limit, device_page): (usize, usize, usize),
     rates: StageRates,
     decoder_stream_layer_seconds: f64,
-    ring_workers: usize,
+    other_workers: [usize; 2],
 ) -> Result<Option<(PricedDense, [ReaderPrice; 4])>> {
     ensure!(
         rates
@@ -1003,7 +1003,7 @@ pub(crate) fn try_price_reader_counts(
                 readers: rates.readers,
             },
             decoder_stream_layer_seconds,
-            [count, ring_workers, ring_workers],
+            [count, other_workers[0], other_workers[1]],
         )?;
     }
     let ring = solved
@@ -1038,6 +1038,52 @@ pub(crate) fn try_price_reader_counts(
         })
         .expect("the least priced placement keeps the ring flag and lies within its own margin");
     Ok(Some((priced, prices)))
+}
+
+/// [`try_price_reader_counts`] with the device mapping pages of the supplies' host slots held
+/// out of the device limit first. A supply spawns one pinned host slot a reader, never more than
+/// its stage's layers, and a pinned buffer takes a device mapping page. The first stage is held
+/// at its greatest count of [`READER_COUNTS`]. Returns the placement, its prices and the bytes
+/// held; `None` where the held bytes or no placement fit.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn try_price_reader_counts_mapped(
+    stages: [DenseStage<'_>; 3],
+    (device_limit, host_limit, device_page): (usize, usize, usize),
+    rates: impl Into<StageRates>,
+    decoder_stream_layer_seconds: f64,
+    other_workers: [usize; 2],
+) -> Result<Option<(PricedDense, [ReaderPrice; 4], usize)>> {
+    let rates = rates.into();
+    let counts = [
+        READER_COUNTS[READER_COUNTS.len() - 1],
+        other_workers[0],
+        other_workers[1],
+    ];
+    let slots = stages
+        .iter()
+        .zip(counts)
+        .try_fold(0usize, |slots, (stage, count)| {
+            slots
+                .checked_add(count.min(stage.source.len()))
+                .context("resident supply slot count overflow")
+        })?;
+    let held = slots
+        .checked_mul(device_page)
+        .context("resident supply mapping bytes overflow")?;
+    let Some(room) = device_limit.checked_sub(held) else {
+        return Ok(None);
+    };
+    let Some((priced, prices)) = try_price_reader_counts(
+        stages,
+        (room, host_limit, device_page),
+        rates,
+        decoder_stream_layer_seconds,
+        other_workers,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((priced, prices, held)))
 }
 
 #[cfg(test)]
@@ -1331,7 +1377,7 @@ mod tests {
                     readers,
                 },
                 0.0,
-                4,
+                [4, 4],
             )
         };
         let seconds = |prices: &[super::ReaderPrice; 4]| {
@@ -1405,12 +1451,135 @@ mod tests {
                 readers: [500.0, 1000.0, 1000.0, 1000.0],
             },
             0.0,
-            4,
+            [4, 4],
         )?
         .expect("one reader keeps the ring");
         assert_eq!(priced.stage_workers, [1, 4, 4]);
         assert!(priced.keeps_preload_ring);
         assert_eq!(seconds(&prices), [Some(8.0), Some(3.0), None, None]);
+        // The second and the third stage run at their own counts.
+        let (priced, _) = try_price_reader_counts(
+            stages,
+            (3005, 3000, 1),
+            StageRates {
+                pcie: 1e12,
+                disk: [0.0, 1e9, 1e9],
+                readers: [500.0, 1000.0, 1000.0, 1000.0],
+            },
+            0.0,
+            [2, 1],
+        )?
+        .expect("a placement fits at two and one reader");
+        assert_eq!(priced.stage_workers[1..], [2, 1]);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count()
+    -> anyhow::Result<()> {
+        use super::{
+            DenseStage, PricedDense, StageRates, try_price_reader_counts,
+            try_price_reader_counts_mapped,
+        };
+        use anyhow::Context;
+        // The recorded inputs of a resident image edit session (MiniMax-H3-Image, a 2048 x 2048
+        // canvas, one reference image): its stages, its limits and its transfer rates.
+        let conditioner = [975_175_680; 50];
+        let transformer = [770_703_360; 50];
+        let transformer_fill = [308_281_344; 50];
+        let decoder = [33_593_344; 24];
+        let decoder_source = [67_174_400; 24];
+        let stages = [
+            DenseStage {
+                device: &conditioner,
+                source: &conditioner,
+                visits: 1,
+                load_scratch: 262_144_000,
+                device_staging: 0,
+                fill_largest: &[],
+                fill_workers: 0,
+                resident_preload_bytes: 0,
+                compute_floor: 0.0,
+            },
+            DenseStage {
+                device: &transformer,
+                source: &transformer,
+                visits: 6,
+                load_scratch: 308_281_344,
+                device_staging: 0,
+                fill_largest: &transformer_fill,
+                fill_workers: 8,
+                resident_preload_bytes: 0,
+                compute_floor: 0.008_713_199_590_558_766,
+            },
+            DenseStage {
+                device: &decoder,
+                source: &decoder_source,
+                visits: 1,
+                load_scratch: 33_554_432,
+                device_staging: 67_174_400,
+                fill_largest: &[],
+                fill_workers: 0,
+                resident_preload_bytes: 37_773_312,
+                compute_floor: 0.0,
+            },
+        ];
+        let limits = (16_129_794_048, 41_925_820_416, 2_097_152);
+        let rates = StageRates {
+            pcie: 19_351_555_477.157_642,
+            disk: [
+                66_681_648.032_045_95,
+                5_413_668_311.989_934,
+                8_776_737_263.641_38,
+            ],
+            readers: [
+                66_681_648.032_045_95,
+                70_250_892.582_437_65,
+                72_921_646.428_750_2,
+                73_183_509.188_580_13,
+            ],
+        };
+        // The device bytes a plan takes: what it charges, which holds a mapping page a pinned
+        // layer, and a mapping page a host slot of each supply, one a reader over the disk
+        // layers the plan leaves the supply.
+        let need = |priced: &PricedDense| {
+            priced
+                .device_bytes
+                .iter()
+                .zip(&priced.plans)
+                .zip(priced.stage_workers)
+                .map(|((&bytes, plan), workers)| {
+                    bytes + workers.min(plan.slots.iter().flatten().count()) * limits.2
+                })
+                .sum::<usize>()
+        };
+        for decoder_readers in [1, 2, 4, 8] {
+            let (priced, _, held) =
+                try_price_reader_counts_mapped(stages, limits, rates, 0.0, [8, decoder_readers])?
+                    .with_context(|| format!("no placement at {decoder_readers} decoder readers"))?;
+            assert_eq!(
+                held,
+                (16 + decoder_readers.min(decoder.len())) * limits.2,
+                "the supplies' mapping pages are not held at {decoder_readers} decoder readers"
+            );
+            assert!(
+                need(&priced) <= limits.0,
+                "{decoder_readers} decoder readers: the plan takes {} of {}",
+                need(&priced),
+                limits.0
+            );
+        }
+        // Without the held pages the plan at two decoder readers is the one the recorded session
+        // failed to open: its charged bytes leave 2,695,168 B of the limit and the mapping pages
+        // of its supplies take nine pages more.
+        let (priced, _) = try_price_reader_counts(stages, limits, rates, 0.0, [8, 2])?
+            .context("the recorded placement fits without the held pages")?;
+        assert_eq!(
+            priced.device_bytes,
+            [13_723_762_688, 1_547_698_176, 855_638_016]
+        );
+        assert_eq!(need(&priced), 16_145_973_248);
         Ok(())
     }
 

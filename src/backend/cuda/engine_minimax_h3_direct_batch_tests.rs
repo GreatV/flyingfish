@@ -673,13 +673,13 @@ fn bf16_to_fp16_fill_flushes_and_rejects_overflow() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires GPU and a dense streaming window; runs alone, it seeds the worker count"]
+#[ignore = "requires GPU and a dense streaming window"]
 fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
     use crate::backend::cuda::weights::DenseStreaming;
     use crate::prefill::DensePlacement;
     use std::io::Write;
     let root = std::env::temp_dir().join(format!("ff-dense-loaded-{}", std::process::id()));
-    std::fs::create_dir_all(root.join("runtime"))?;
+    std::fs::create_dir_all(&root)?;
     let result = (|| -> Result<()> {
         let device = Device::new(0)?;
         let shape = [384usize, 64];
@@ -743,29 +743,14 @@ fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
             entries,
             resident_bytes: per_layer * 3,
         };
-        // One supply worker from the persisted calibration of the fixture's device.
-        let runtime = root.join("runtime");
-        plant_reader_calibration(&runtime, &root, [1.0; 4])?;
-        let (_, _, workers) = seed_dense_supply_workers(&root, &manifest, &runtime)?;
-        ensure!(
-            workers == 1,
-            "the supply worker count is already seeded at {workers}; this test runs alone"
-        );
+        // One supply worker.
         let plan = DensePlacement::new(&[per_layer; 3], None, 2 * per_layer, 0)?;
         ensure!(
             plan.slots == [Some(0), Some(1), Some(0)],
             "loaded-layer test slots: {:?}",
             plan.slots
         );
-        let mut dense = DenseStreaming::new(
-            &root,
-            &manifest,
-            plan,
-            &device,
-            None,
-            Some(3),
-            dense_supply_workers(&root, &manifest)?,
-        )?;
+        let mut dense = DenseStreaming::new(&root, &manifest, plan, &device, None, Some(3), 1)?;
         ensure!(
             dense.supply_workers() == 1,
             "the supply spawned {} workers",

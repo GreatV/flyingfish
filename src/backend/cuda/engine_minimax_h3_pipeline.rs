@@ -15,7 +15,9 @@ use super::{
     image_encode_with_device, image_runs, image_sample_with_device, stored_allocation_bytes,
     stored_allocation_granularity,
 };
-use crate::backend::cuda::disk_read::{STAGE_READ_LIMIT, seed_dense_supply_workers, stage_read};
+use crate::backend::cuda::disk_read::{
+    ReaderCalibration, STAGE_READ_LIMIT, dense_supply_workers, stage_read,
+};
 use crate::backend::cuda::{
     Device, blas::Blas, closure::Closure, cubin, ops::Ops, weights::WeightCatalog,
 };
@@ -154,7 +156,7 @@ fn condition_prompt(
         .image_token;
     let manifest = MappedCheckpoint::open_component(&encoder, "model")?
         .minimax_h3_conditioner_manifest(&spec, TEXT_ENCODER_LAYER)?;
-    seed_dense_supply_workers(&encoder, &manifest, runtime)?;
+    let workers = dense_supply_workers(&encoder, &manifest, Some(runtime))?.workers;
     let hidden = spec.hidden as usize;
     let fp16 = device.info.arch.fp16_stored_half();
     let table = conditioner_table(&encoder, &manifest, prompt, image_token, hidden, fp16)?;
@@ -174,6 +176,7 @@ fn condition_prompt(
                 Source::new(&encoder, &manifest, fp16),
                 Placement::Derived,
                 1,
+                workers,
             )?,
             Vec::new(),
             None,
@@ -210,6 +213,7 @@ fn condition_prompt(
             Source::new(&encoder, &manifest, fp16),
             Placement::Derived,
             1,
+            workers,
         )?;
         let prepared = tower.prepare(device, blas, &input, count, 0)?;
         let encoded = tower.encode(&device.stream, blas, prepared, None)?;
@@ -478,11 +482,12 @@ struct VideoTransformer {
 /// The rate each priced stage is priced at, measured on the files that stage loads: one probe
 /// a stage, its windows spread over the leaf drives behind the directory's device. The first
 /// stage is probed at every reader count too: the second array is its rate at each, in
-/// [`READER_COUNTS`] order.
+/// [`READER_COUNTS`] order. The third array holds each stage directory's reader-count
+/// calibration.
 fn stage_read_rates(
     (runtime, workers): (&Path, usize),
     stages: [(&Path, &TensorManifest); 3],
-) -> Result<([f64; 3], [f64; 4])> {
+) -> Result<([f64; 3], [f64; 4], [ReaderCalibration; 3])> {
     let mut disk = [0.0; 3];
     let mut readers = [0.0; 4];
     for (stage, (rate, (dir, manifest))) in disk.iter_mut().zip(stages).enumerate() {
@@ -502,13 +507,36 @@ fn stage_read_rates(
                 .expect("the first stage's probe reads every reader count");
         }
     }
-    Ok((disk, readers))
+    let [text, transformer, decoder] =
+        stages.map(|(dir, manifest)| dense_supply_workers(dir, manifest, Some(runtime)));
+    Ok((disk, readers, [text?, transformer?, decoder?]))
 }
 
-/// The decoder groups a video placement priced: the chosen group's tile batch, stage limit,
-/// placement, inputs and reader prices, and every group's price.
+/// The reader-count calibrations of the conditioner's, the transformer's and the decoder's
+/// directories as a plan line prints them.
+fn calibration_report(
+    [text, transformer, decoder]: [&Path; 3],
+    calibrations: [ReaderCalibration; 3],
+) -> serde_json::Value {
+    let entry = |dir: &Path, calibration: ReaderCalibration| {
+        serde_json::json!({
+            "directory": dir.file_name().and_then(|name| name.to_str()).unwrap_or(""),
+            "calibration": calibration.report(),
+        })
+    };
+    serde_json::json!({
+        "conditioner": entry(text, calibrations[0]),
+        "dit": entry(transformer, calibrations[1]),
+        "decoder": entry(decoder, calibrations[2]),
+    })
+}
+
+/// The decoder groups a video placement priced: the chosen group's tile batch, stage limit, the
+/// bytes held for the supplies' mapping pages, placement, inputs and reader prices, and every
+/// group's price.
 #[cfg(feature = "cuda")]
 type PricedGroups = (
+    usize,
     usize,
     usize,
     crate::prefill::PricedDense,
@@ -1710,16 +1738,17 @@ impl DecoderVisitCost {
         mut stages: [crate::prefill::DenseStage<'_>; 3],
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
         rates: impl Into<crate::prefill::StageRates>,
-        ring_workers: usize,
+        other_workers: [usize; 2],
     ) -> Result<PricedGroups> {
-        use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts};
+        use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts_mapped};
         let rates = rates.into();
         let slots = geometry.tiles.count();
-        // A decoder group's ring flag and price, its tile batch and stage limit, its placement,
-        // inputs and reader prices.
+        // A decoder group's ring flag and price, its tile batch, its stage limit, the bytes held
+        // for the supplies' mapping pages, its placement, inputs and reader prices.
         type Best = (
             bool,
             f64,
+            usize,
             usize,
             usize,
             PricedDense,
@@ -1748,12 +1777,12 @@ impl DecoderVisitCost {
             let visits = geometry.chunks * groups;
             stages[2].visits = visits;
             let stage_limit = stage_and_work - charged;
-            let Some((priced, prices)) = try_price_reader_counts(
+            let Some((priced, prices, supply_mapping)) = try_price_reader_counts_mapped(
                 stages,
                 (stage_limit, host, page),
                 rates,
                 self.streamed_block_seconds(),
-                ring_workers,
+                other_workers,
             )?
             else {
                 continue;
@@ -1773,6 +1802,7 @@ impl DecoderVisitCost {
             };
             alternatives.push(serde_json::json!({
                 "batch": batch, "visits": visits, "work_charge": charged, "stage_limit": stage_limit,
+                "supply_mapping_bytes": supply_mapping,
                 "source_bytes": demand(false), "disk_bytes": demand(true),
                 "decoder_weight_bytes": visits * self.weight_bytes,
                 "decoder_launches": visits * (self.launches + 12 * streamed),
@@ -1782,7 +1812,7 @@ impl DecoderVisitCost {
             }));
             let inputs = placement_inputs(
                 &stages,
-                (stage_limit, host, page),
+                (stage_limit - supply_mapping, host, page),
                 priced.rates,
                 (self.streamed_block_seconds(), priced.stage_workers),
             );
@@ -1801,16 +1831,26 @@ impl DecoderVisitCost {
                     seconds,
                     batch,
                     stage_limit,
+                    supply_mapping,
                     priced,
                     inputs,
                     prices,
                 ));
             }
         }
-        let (_, _, batch, device_budget, priced, inputs, prices) = best.with_context(|| format!(
-            "resident video has no decoder group and dense placement within device={stage_and_work} host={host} bytes"
-        ))?;
-        Ok((batch, device_budget, priced, inputs, prices, alternatives))
+        let (_, _, batch, device_budget, supply_mapping, priced, inputs, prices) =
+            best.with_context(|| format!(
+                "resident video has no decoder group and dense placement within device={stage_and_work} host={host} bytes"
+            ))?;
+        Ok((
+            batch,
+            device_budget,
+            supply_mapping,
+            priced,
+            inputs,
+            prices,
+            alternatives,
+        ))
     }
 
     fn group_seconds(&self) -> f64 {
@@ -2431,18 +2471,20 @@ impl VideoSession {
             .context("video decoder lacks blocks")?;
         let fixed = stored_allocation_bytes(text_fixed, page)?
             + stored_allocation_bytes(decoder_fixed, page)?;
-        let (disk_probe_bytes, disk, ring_workers) =
-            seed_dense_supply_workers(&text_dir, &text_manifest, &options.runtime_dir)?;
+        let text = dense_supply_workers(&text_dir, &text_manifest, Some(&options.runtime_dir))?;
+        let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
         let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&device)?;
         let (dit_dir, dit_manifest) = transformer_source((&transformer, gguf), &spec)?;
-        let (disk_rates, readers) = stage_read_rates(
-            (&options.runtime_dir, ring_workers),
-            [
-                (&text_dir, &text_manifest),
-                (&dit_dir, &dit_manifest),
-                (&vae_dir, &vae_manifest),
-            ],
-        )?;
+        let directories: [(&Path, &TensorManifest); 3] = [
+            (&text_dir, &text_manifest),
+            (&dit_dir, &dit_manifest),
+            (&vae_dir, &vae_manifest),
+        ];
+        let (disk_rates, readers, calibrations) =
+            stage_read_rates((&options.runtime_dir, ring_workers), directories)?;
+        let stage_calibrations = calibration_report(directories.map(|(dir, _)| dir), calibrations);
+        // The transformer's and the decoder's supplies run at their own directories' counts.
+        let other_workers = [calibrations[1].workers, calibrations[2].workers];
         let rates = crate::prefill::StageRates {
             pcie,
             disk: disk_rates,
@@ -2528,13 +2570,13 @@ impl VideoSession {
                 let stage_and_work =
                     budget.device_available_after("video_stages", fixed + transient)?;
                 let host = budget.spendable_pinned_host();
-                let (batch, device_budget, priced, inputs, prices, alternatives) = visit
-                    .price_groups(
+                let (batch, device_budget, supply_mapping, priced, inputs, prices, alternatives) =
+                    visit.price_groups(
                         (&vae, &decode_geometry, cap),
                         stages,
                         (stage_and_work, work_budget, host, page),
                         rates,
-                        ring_workers,
+                        other_workers,
                     )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
                 let bytes = TileWork::charged_bytes(
@@ -2560,6 +2602,9 @@ impl VideoSession {
                     (batch, slots),
                     (3, decode_geometry.rgb_bytes),
                 )?;
+                // The supplies' mapping pages are device bytes the placement left room for: the budget
+                // holds them from here, so no later charge takes that room.
+                budget.charge_device_exact("video_supply_mapping", supply_mapping)?;
                 budget.charge_device_exact("video_decoder_work", tile_charge)?;
                 let stages_device: usize = priced.device_bytes.iter().sum();
                 budget.charge_device_exact(
@@ -2642,6 +2687,9 @@ impl VideoSession {
                 }) {
                     plan_fields.extend(extra);
                 }
+                // The json! literals above are at the macro's recursion limit.
+                plan_fields.insert("stage_calibrations".to_owned(), stage_calibrations.clone());
+                plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
                 eprintln!("{}", serde_json::json!({"h3_video_plan": plan_fields}));
                 later = Some((
                     text,
@@ -2666,6 +2714,7 @@ impl VideoSession {
             ),
             (Placement::Derived, Some((text_plan, text_workers))),
             request_count,
+            ring_workers,
         )?;
         conditioner.prepare(&text_blas, count)?;
         let video = VideoDecoder::with_plan(
@@ -2673,6 +2722,7 @@ impl VideoSession {
             (&vae, &vae_dir, &vae_manifest),
             decode_plan,
             &budget,
+            &options.runtime_dir,
         )?;
         video.bind_groups(&mut sample_blas, &work, cap)?;
         let rgb_staging = crate::backend::cuda::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
@@ -2999,8 +3049,8 @@ impl ImageSession {
             .iter()
             .max()
             .context("image VAE has no decoder layers")?;
-        let (disk_probe_bytes, disk, ring_workers) =
-            seed_dense_supply_workers(&dir, &text_manifest, &options.runtime_dir)?;
+        let text = dense_supply_workers(&dir, &text_manifest, Some(&options.runtime_dir))?;
+        let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
         let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&d)?;
         let device_fixed = stored_allocation_bytes(conditioner_fixed, device_page)?
             .checked_add(stored_allocation_bytes(decoder_fixed, device_page)?)
@@ -3008,14 +3058,16 @@ impl ImageSession {
         let transformer = model.join("transformer_diffusers");
         let manifest = MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
             .minimax_h3_image_manifest(&image)?;
-        let (disk_rates, readers) = stage_read_rates(
-            (&options.runtime_dir, ring_workers),
-            [
-                (&dir, &text_manifest),
-                (&transformer, &manifest),
-                (&vae_dir, &vae_manifest),
-            ],
-        )?;
+        let directories: [(&Path, &TensorManifest); 3] = [
+            (&dir, &text_manifest),
+            (&transformer, &manifest),
+            (&vae_dir, &vae_manifest),
+        ];
+        let (disk_rates, readers, calibrations) =
+            stage_read_rates((&options.runtime_dir, ring_workers), directories)?;
+        let stage_calibrations = calibration_report(directories.map(|(dir, _)| dir), calibrations);
+        // The transformer's and the decoder's supplies run at their own directories' counts.
+        let other_workers = [calibrations[1].workers, calibrations[2].workers];
         let rates = crate::prefill::StageRates {
             pcie,
             disk: disk_rates,
@@ -3046,7 +3098,7 @@ impl ImageSession {
             // One supply serves every request of the session.
             crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
             &mut |budget, args, bind_ffn| {
-                use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts};
+                use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts_mapped};
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
@@ -3126,18 +3178,21 @@ impl ImageSession {
                 stages[2].visits = decoder_visits;
                 let device = budget.device_available_after("image_stages", fixed + temporary)?;
                 let host = budget.spendable_pinned_host();
-                let (priced, prices) = try_price_reader_counts(
+                let (priced, prices, supply_mapping) = try_price_reader_counts_mapped(
                     stages,
                     (device, host, device_page),
                     rates,
                     0.0,
-                    ring_workers,
+                    other_workers,
                 )?
                 .with_context(|| {
                     format!(
                         "resident image slots and weights cannot fit device={device} host={host} bytes"
                     )
                 })?;
+                // The supplies' mapping pages are device bytes the placement left room for: the budget
+                // holds them from here, so no later charge takes that room.
+                budget.charge_device_exact("image_supply_mapping", supply_mapping)?;
                 let stages_device: usize = priced.device_bytes.iter().sum();
                 budget.charge_device_exact(
                     "image_resident_stages",
@@ -3214,10 +3269,13 @@ impl ImageSession {
                     "conditioner": &text, "dit": &dit, "decoder": &decode,
                     "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
                     "placement_inputs": placement_inputs(
-                        &stages, (device, host, device_page), priced_rates, (0.0, stage_workers)),
+                        &stages, (device - supply_mapping, host, device_page), priced_rates, (0.0, stage_workers)),
                 }) {
                     plan_fields.extend(extra);
                 }
+                // The json! literals above are at the macro's recursion limit.
+                plan_fields.insert("stage_calibrations".to_owned(), stage_calibrations.clone());
+                plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
                 eprintln!("{}", serde_json::json!({"h3_image_plan": plan_fields}));
                 later = Some((
                     text,
@@ -3247,6 +3305,7 @@ impl ImageSession {
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
             (Placement::Derived, Some((text_plan, text_workers))),
             request_count,
+            ring_workers,
         )?;
         conditioner.prepare(&text_blas, count)?;
         let decode = ImageDecodeStage::bind(

@@ -316,12 +316,23 @@ pub struct Blas {
     pitched_b: RefCell<BTreeMap<PitchedBinding, Arc<Plan>>>,
     row_families: RefCell<BTreeSet<(usize, usize)>>,
     family_plans: RefCell<BTreeSet<LinearShape>>,
+    runtime: Option<std::path::PathBuf>,
 }
 impl Blas {
     pub(crate) fn is_not_supported(error: &anyhow::Error) -> bool {
         error
             .downcast_ref::<HipBlasStatus>()
             .is_some_and(|e| e.status == HIPBLAS_STATUS_NOT_SUPPORTED)
+    }
+
+    /// Names the runtime directory this `Blas` keeps its records under.
+    pub fn set_runtime(&mut self, runtime: &std::path::Path) {
+        self.runtime = Some(runtime.to_path_buf());
+    }
+
+    /// The runtime directory this `Blas` keeps its records under, when one was named.
+    pub(crate) fn runtime(&self) -> Option<&std::path::Path> {
+        self.runtime.as_deref()
     }
 
     pub fn new(stream: Arc<CudaStream>) -> Result<Self> {
@@ -378,6 +389,7 @@ impl Blas {
             pitched_b: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeSet::new()),
             family_plans: RefCell::new(BTreeSet::new()),
+            runtime: None,
         };
         let handles =
             Arc::get_mut(&mut result.handles).context("HIP library handles already shared")?;

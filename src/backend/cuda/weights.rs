@@ -2607,6 +2607,9 @@ impl DenseStreaming {
         )
     }
 
+    /// `order` names the tensors of every layer and `narrow` the ones stored as F32 and read as
+    /// BF16. `visits` is the count of visits the stage makes of its layers, when it declares it,
+    /// and `workers` the reader count of the disk supply, the count of `dir`'s directory.
     pub(crate) fn with_f32_cast(
         dir: &Path,
         manifest: &TensorManifest,
@@ -2614,14 +2617,14 @@ impl DenseStreaming {
         d: &Device,
         order: &[Vec<String>],
         narrow: fn(&str) -> bool,
-        visits: Option<usize>,
+        (visits, workers): (Option<usize>, usize),
     ) -> Result<Self> {
         Self::allocate(
             dir,
             Some(DenseInput {
                 manifest,
                 order: Some(order),
-                workers: super::disk_read::dense_supply_workers(dir, manifest)?,
+                workers,
             }),
             plan,
             d,
@@ -3637,8 +3640,8 @@ impl WeightCatalog {
         let available_host = available_host
             .checked_sub(host_bytes)
             .context("dense host feature reservation exceeds available RAM")?;
-        let (_, _, supply_workers) =
-            super::disk_read::seed_dense_supply_workers(dir, &manifest, runtime)?;
+        let supply_workers =
+            super::disk_read::dense_supply_workers(dir, &manifest, Some(runtime))?.workers;
         let (_, plan) =
             Self::dense_host_fixed(&layers, &ranges, budget, available_host, supply_workers)?;
         let memory_bus_bits = d
@@ -5036,7 +5039,8 @@ mod tests {
                 &device,
                 None,
                 Some(2),
-                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest)?,
+                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest, None)?
+                    .workers,
             )
             .and_then(|mut dense| {
                 populate(&mut dense)?;
@@ -5084,7 +5088,8 @@ mod tests {
                     &device,
                     None,
                     Some(repeats),
-                    crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest)?,
+                    crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest, None)?
+                        .workers,
                 )?;
                 if host_layers == 4 {
                     ensure!(
@@ -5189,7 +5194,8 @@ mod tests {
                 &device,
                 None,
                 None,
-                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest)?,
+                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest, None)?
+                    .workers,
             )?;
             let layer = dense
                 .layers
@@ -5389,7 +5395,7 @@ mod tests {
                 &device,
                 &order,
                 |name| name.ends_with(".cast.weight"),
-                None,
+                (None, 1),
             )?;
             let mut f32_inputs = Vec::new();
             let mut bf16_inputs = Vec::new();
@@ -5475,7 +5481,7 @@ mod tests {
                 &device,
                 &order,
                 |name| name.ends_with(".cast.weight"),
-                None,
+                (None, 1),
             )?;
             nan_dense.host_layer(0)?.context("nan host")?[0..4]
                 .copy_from_slice(&f32::NAN.to_le_bytes());
@@ -5574,7 +5580,8 @@ mod tests {
                 &device,
                 Some(&q_order),
                 None,
-                crate::backend::cuda::disk_read::dense_supply_workers(&root, &q_manifest)?,
+                crate::backend::cuda::disk_read::dense_supply_workers(&root, &q_manifest, None)?
+                    .workers,
             )?;
             let make_q4_blocks = |blocks: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
                 let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];

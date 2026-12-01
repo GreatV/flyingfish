@@ -789,6 +789,11 @@ impl Blas {
         &self.stream
     }
 
+    /// The runtime directory this `Blas` keeps its records under.
+    pub(crate) fn runtime(&self) -> Option<&Path> {
+        Some(self.calibration.runtime())
+    }
+
     pub fn declare(&mut self, rows: usize, pairs: &std::collections::BTreeSet<(usize, usize)>) {
         self.coverage = Some((rows, pairs.clone()));
     }
