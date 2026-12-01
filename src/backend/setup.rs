@@ -88,7 +88,13 @@ impl DeviceInfo {
             self.clock_khz
         );
         let ops_per_sm_clock: u32 = match (&self.arch, int8) {
-            (DeviceArchitecture::Cuda(75 | 86 | 87 | 89 | 120), false) => 512,
+            (DeviceArchitecture::Cuda(120), false) => match self.name.as_str() {
+                "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+                | "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+                | "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition" => 1024,
+                _ => 512,
+            },
+            (DeviceArchitecture::Cuda(75 | 86 | 87 | 89), false) => 512,
             (DeviceArchitecture::Cuda(75 | 86 | 87 | 89 | 120), true) => 2048,
             (DeviceArchitecture::Cuda(80), false) => 2048,
             (DeviceArchitecture::Cuda(80), true) => 4096,
@@ -1015,6 +1021,29 @@ mod long_tests {
                 (info.peak_tensor_ops_per_second(true)? - (sms as f64) * int8_rate * hz).abs()
                     < 1.0
             );
+        }
+        let server = "NVIDIA RTX PRO 6000 Blackwell Server Edition";
+        let workstation = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition";
+        let max_q = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition";
+        let other_pro = "NVIDIA RTX PRO 5000 Blackwell";
+        for (name, sm, sms, clock_khz, dense, int8) in [
+            (server, 120, 188, 2_430_000, 467.8, 935.6),
+            (workstation, 120, 188, 2_617_000, 503.8, 1007.6),
+            (max_q, 120, 188, 2_280_000, 438.9, 877.9),
+            ("NVIDIA GeForce RTX 5090", 120, 170, 2_407_000, 209.5, 838.0),
+            ("NVIDIA GeForce RTX 4090", 89, 128, 2_520_000, 165.2, 660.6),
+            // Only the device name differs from the Server Edition case.
+            (other_pro, 120, 188, 2_430_000, 233.9, 935.6),
+        ] {
+            let mut info = make(DeviceArchitecture::Cuda(sm), sms, clock_khz);
+            info.name = name.into();
+            for (use_int8, expected) in [(false, dense), (true, int8)] {
+                let tops = info.peak_tensor_ops_per_second(use_int8)? / 1e12;
+                assert!(
+                    (tops - expected).abs() < 0.05,
+                    "{name} int8={use_int8} expected {expected} TOPS, got {tops}"
+                );
+            }
         }
         assert!(
             make(DeviceArchitecture::Cuda(70), 80, 1_530_000)
