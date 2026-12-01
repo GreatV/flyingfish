@@ -1769,6 +1769,15 @@ struct TextGeometry {
 
 impl TextGeometry {
     fn read(t: &Value, model_type: &str) -> Result<Self> {
+        Self::read_embeddings(t, model_type, false)
+    }
+
+    /// [`Self::read`] for a text model whose output embedding is its input embedding.
+    fn read_tied(t: &Value, model_type: &str) -> Result<Self> {
+        Self::read_embeddings(t, model_type, true)
+    }
+
+    fn read_embeddings(t: &Value, model_type: &str, tied: bool) -> Result<Self> {
         equal(t, "model_type", model_type.into())?;
         if let Some(dtype) = t.get("dtype") {
             ensure!(
@@ -1788,7 +1797,7 @@ impl TextGeometry {
         equal(t, "attention_bias", false.into())?;
         equal(t, "attn_output_gate", true.into())?;
         equal(t, "attention_dropout", 0.0.into())?;
-        equal(t, "tie_word_embeddings", false.into())?;
+        equal(t, "tie_word_embeddings", tied.into())?;
         if let Some(bias) = t.get("mlp_bias") {
             ensure!(
                 bias == &Value::Bool(false),
@@ -2547,6 +2556,22 @@ impl ModelSpec {
             None,
         )
     }
+
+    /// Haru's text backbone: the `lm` block of its config, a Qwen3.5 text model with a tied
+    /// output embedding and no vision tower.
+    pub(crate) fn haru_lm(root: &Value) -> Result<Self> {
+        let text = TextGeometry::read_tied(root, "qwen3_5_text")?;
+        Self::from_text(
+            Architecture::Qwen35Text,
+            text,
+            root,
+            &Value::Null,
+            None,
+            LinearFormat::Bf16,
+            None,
+        )
+    }
+
     /// Qwen3-VL: dense full-attention text decoder (GQA, per-head q/k RMSNorm, interleaved mRoPE) with a
     /// deepstack vision tower.
     pub fn qwen3_vl(root: &Value) -> Result<Self> {
