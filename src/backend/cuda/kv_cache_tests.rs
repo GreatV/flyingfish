@@ -2810,6 +2810,128 @@ fn kv_cache_kernel_gpu() -> Result<()> {
     Ok(())
 }
 
+fn prefix_wrap_roundtrip(
+    device: &Device,
+    spec: &crate::model_spec::ModelSpec,
+    k: &CudaSlice<bf16>,
+    v: &CudaSlice<bf16>,
+    capacity: usize,
+) -> Result<()> {
+    let s = &device.stream;
+    let prefix = 2431;
+    let mut source = StateStore::new_with_format(spec, capacity, KvFormat::Affine8, s)?;
+    let mut target = StateStore::new_with_format(spec, capacity, KvFormat::Affine8, s)?;
+    source.set_sequence(s, 0, prefix as u32, prefix as u32)?;
+    let kv = &source.kv[0];
+    let c = kv.compact.as_ref().context("missing source compact KV")?;
+    c.finish(
+        c.view(&kv.k, &kv.v, s),
+        source.seq_ref(s)?,
+        Some((k, v, prefix)),
+        true,
+        s,
+    )?;
+    let ring_tokens = c.layout.ring;
+    let before = CommittedKv::capture(kv, prefix, s)?;
+    let mut staging = unsafe { device.ctx.alloc_pinned_with_flags::<u8>(64 << 10, 0)? };
+    let mut small = unsafe { device.ctx.alloc_pinned_with_flags::<u8>(16 << 10, 0)? };
+    let group = crate::kv::GROUP_TOKENS;
+    let wrap = ring_tokens / group * group;
+    ensure!(
+        wrap < ring_tokens && ring_tokens < wrap + group,
+        "fixture must wrap inside a block"
+    );
+    for start in (0..prefix).step_by(group) {
+        let span = start..(start + group).min(prefix);
+        let save = if start == wrap {
+            c"kv.prefix.save.wrap"
+        } else {
+            c"kv.prefix.save.contiguous"
+        };
+        let restore = if start == wrap {
+            c"kv.prefix.restore.wrap"
+        } else {
+            c"kv.prefix.restore.contiguous"
+        };
+        let measured = start == wrap || start + group == wrap;
+        let bytes = {
+            let _range = super::profile::Range::new(measured, save);
+            source.kv[0].compact_prefix_block(span.clone(), prefix, s, &mut staging, None)?
+        };
+        if start == wrap {
+            let mut expected = Vec::new();
+            for tensor in [k, v] {
+                for h in 0..4 {
+                    let row = (h * capacity + start) * 256;
+                    for word in s.clone_dtoh(&tensor.slice(row..row + group * 256))? {
+                        expected.extend_from_slice(&word.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            ensure!(
+                bytes == expected,
+                "wrapped prefix differs from logical head-major BF16"
+            );
+            let cut = (ring_tokens - start) * 512;
+            ensure!(
+                expected[cut - 512..cut] != expected[cut..cut + 512],
+                "indistinguishable rows across wrap"
+            );
+            let _range = super::profile::Range::new(true, c"kv.prefix.save.small");
+            ensure!(
+                source.kv[0].compact_prefix_block(span.clone(), prefix, s, &mut small, None)?
+                    == expected,
+                "small pinned staging changed payload"
+            );
+        }
+        let _range = super::profile::Range::new(measured, restore);
+        target.kv[0].compact_prefix_block(span, prefix, s, &mut staging, Some(&bytes))?;
+    }
+    target.set_sequence(s, prefix as u32, 1, 1)?;
+    let kv = &target.kv[0];
+    let c = kv.compact.as_ref().context("missing restored compact KV")?;
+    c.cursor_mode(c.view(&kv.k, &kv.v, s), target.seq_ref(s)?, 2, s)?;
+    ensure!(
+        before.differences(kv, s)? == 0,
+        "restored physical KV differs"
+    );
+    let end = prefix + 1;
+    ensure!(
+        crate::kv::sealed_until(end) == crate::kv::sealed_until(prefix) + group,
+        "continuation must seal a group"
+    );
+    for state in [&mut source, &mut target] {
+        state.set_sequence(s, end as u32, 1, 1)?;
+        let seq = state.seq_ref(s)?;
+        let kv = &mut state.kv[0];
+        let slot = crate::kv::ring_slot(prefix, ring_tokens)?;
+        for (input, output) in [(k, &mut kv.k), (v, &mut kv.v)] {
+            for h in 0..4 {
+                let from = (h * capacity + prefix) * 256;
+                let to = (h * ring_tokens + slot) * 256;
+                s.memcpy_dtod(
+                    &input.slice(from..from + 256),
+                    &mut output.slice_mut(to..to + 256),
+                )?;
+            }
+        }
+        let c = kv
+            .compact
+            .as_ref()
+            .context("missing continuation compact KV")?;
+        c.finish(c.view(&kv.k, &kv.v, s), seq, None, true, s)?;
+    }
+    let after = CommittedKv::capture(&source.kv[0], end, s)?;
+    ensure!(
+        after.differences(&target.kv[0], s)? == 0,
+        "continuation KV is not bit-identical"
+    );
+    println!(
+        "PASS kv_prefix_wrap prefix={prefix} continuation={end} wrapped_block={wrap} storage_differences=0"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "authorized component GPU window required"]
 fn kv_cache_prefix_request_history_gpu() -> Result<()> {
@@ -2893,5 +3015,10 @@ fn kv_cache_prefix_request_history_gpu() -> Result<()> {
     println!(
         "PREFIX_HISTORY_VALIDITY_PASS: affine8; two engine-owned state stores; different previous requests; prefix payload comparison recorded"
     );
-    Ok(())
+    ensure!(
+        identical,
+        "identical requests produced different prefix bytes"
+    );
+    drop(stores);
+    prefix_wrap_roundtrip(&device, &spec, &k, &v, cap)
 }

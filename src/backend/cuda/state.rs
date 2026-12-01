@@ -257,21 +257,26 @@ impl PrefixTransfer<'_> {
                 .is_some_and(|end| end <= tensor.len()),
             "prefix segment outside tensor"
         );
+        let end = self
+            .offset
+            .checked_add(bytes)
+            .context("prefix payload offset overflow")?;
         if let Some(data) = self.restore {
             let data = data
-                .get(self.offset..self.offset + bytes)
+                .get(self.offset..end)
                 .context("compact prefix payload extent")?;
             super::engine::htod_pinned_chunks(self.stream, tensor, start, data, self.ring)?;
         } else {
-            self.bytes.extend(super::engine::dtoh_pinned_chunks(
+            super::engine::dtoh_pinned_chunks(
                 self.stream,
                 tensor,
                 start,
                 bytes,
                 self.ring,
-            )?);
+                &mut self.bytes,
+            )?;
         }
-        self.offset += bytes;
+        self.offset = end;
         Ok(())
     }
 }
@@ -290,10 +295,12 @@ impl Kv {
             .as_mut()
             .context("compact prefix format missing")?;
         let (start, valid) = (span.start, span.len());
-        let encoded = span
-            .end
-            .min(crate::kv::sealed_until(prefix))
-            .saturating_sub(start);
+        ensure!(
+            prefix <= c.layout.capacity,
+            "compact prefix exceeds KV capacity"
+        );
+        let sealed = crate::kv::sealed_until(prefix);
+        let encoded = span.end.min(sealed).saturating_sub(start);
         let expected = crate::kv::KvFormat::Affine8.block_bytes(start, valid, prefix, 4, 256)?;
         if let Some(data) = restore {
             ensure!(data.len() == expected, "compact prefix payload byte count");
@@ -324,16 +331,23 @@ impl Kv {
         for h in 0..4 {
             transfer.segment(&mut c.v_stats, h * vpitch + vstart, vn)?;
         }
+        let sink = crate::kv::SINK_TOKENS;
+        let mut live = [start.min(sink)..span.end.min(sink), 0..0, 0..0];
+        let recent = start.max(sink).max(sealed);
+        if recent < span.end {
+            let slot = crate::kv::ring_slot(recent, c.layout.ring)?;
+            let count = span.end - recent;
+            let first = count.min(c.layout.ring - slot);
+            live[1] = slot..slot + first;
+            live[2] = sink..sink + (count - first);
+        }
         for tensor in [&mut self.k, &mut self.v] {
             for h in 0..4 {
-                for pos in span
-                    .clone()
-                    .filter(|&p| p < crate::kv::SINK_TOKENS || p >= crate::kv::sealed_until(prefix))
-                {
+                for slots in live.iter().filter(|s| !s.is_empty()) {
                     transfer.segment(
                         tensor,
-                        (h * c.layout.ring + crate::kv::ring_slot(pos, c.layout.ring)?) * 256,
-                        256,
+                        (h * c.layout.ring + slots.start) * 256,
+                        slots.len() * 256,
                     )?;
                 }
             }

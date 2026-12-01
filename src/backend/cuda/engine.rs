@@ -811,8 +811,9 @@ pub(super) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>(
     source_element_offset: usize,
     bytes: usize,
     ring: &mut PinnedHostSlice<u8>,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(bytes);
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(!ring.is_empty(), "empty prefix D2H staging buffer");
     let mut source_byte_offset = source_element_offset
         .checked_mul(std::mem::size_of::<T>())
         .context("prefix D2H source offset overflow")?;
@@ -825,8 +826,7 @@ pub(super) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>(
         source_byte_offset += chunk;
         left -= chunk;
     }
-    ensure!(out.len() == bytes, "prefix D2H byte count mismatch");
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -837,6 +837,10 @@ pub(super) fn htod_pinned_chunks<T: cudarc::driver::DeviceRepr>(
     bytes: &[u8],
     ring: &mut PinnedHostSlice<u8>,
 ) -> Result<()> {
+    ensure!(!ring.is_empty(), "empty prefix H2D staging buffer");
+    let base = destination_element_offset
+        .checked_mul(std::mem::size_of::<T>())
+        .context("prefix H2D destination offset overflow")?;
     let mut offset = 0usize;
     while offset < bytes.len() {
         let chunk = (bytes.len() - offset).min(ring.len());
@@ -847,7 +851,8 @@ pub(super) fn htod_pinned_chunks<T: cudarc::driver::DeviceRepr>(
         copy::htod_bytes(
             stream,
             destination,
-            destination_element_offset * std::mem::size_of::<T>() + offset,
+            base.checked_add(offset)
+                .context("prefix H2D destination extent overflow")?,
             ring,
             0,
             chunk,
@@ -3730,14 +3735,14 @@ impl Engine {
                         let tensor_index = usize::from(std::ptr::eq(tensor, &kv.v));
                         for head in 0..builder.geometry.kv_heads {
                             let source_element_offset = head * capacity * dim;
-                            let bytes = dtoh_pinned_chunks(
+                            dtoh_pinned_chunks(
                                 &stream,
                                 tensor,
                                 source_element_offset,
                                 prefix_bytes,
                                 ring,
+                                &mut resident[tensor_index],
                             )?;
-                            resident[tensor_index].extend_from_slice(&bytes);
                         }
                     }
                     for block in 0..prefix_tokens.div_ceil(block_tokens) {
@@ -3766,20 +3771,24 @@ impl Engine {
                 crate::model_spec::Mixer::Gdn => {
                     let state_index = layer.state_index as usize;
                     let state = &self.state.gdn[state_index];
-                    let s = dtoh_pinned_chunks(
+                    let mut s = Vec::with_capacity(builder.geometry.gdn_s_bytes);
+                    dtoh_pinned_chunks(
                         &stream,
                         &state.s,
                         0,
                         builder.geometry.gdn_s_bytes,
                         ring,
+                        &mut s,
                     )?;
                     builder.add(PrefixRecordKind::GdnS, physical, 0, s)?;
-                    let history = dtoh_pinned_chunks(
+                    let mut history = Vec::with_capacity(builder.geometry.gdn_history_bytes);
+                    dtoh_pinned_chunks(
                         &stream,
                         &state.history,
                         0,
                         builder.geometry.gdn_history_bytes,
                         ring,
+                        &mut history,
                     )?;
                     builder.add(PrefixRecordKind::GdnHistory, physical, 0, history)?;
                 }
