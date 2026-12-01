@@ -18,7 +18,6 @@ const SLOT_ERROR_GET_CODE: usize = 5;
 const SLOT_PLUGIN_INITIALIZE: usize = 6;
 const SLOT_PLUGIN_ATTRIBUTES: usize = 7;
 const SLOT_EVENT_DESTROY: usize = 8;
-const SLOT_EVENT_ERROR: usize = 10;
 const SLOT_EVENT_AWAIT: usize = 11;
 const SLOT_CLIENT_CREATE: usize = 13;
 const SLOT_CLIENT_DESTROY: usize = 14;
@@ -79,7 +78,7 @@ union PjrtNamedValueUnion {
     int64_value: i64,
     int64_array_value: *const i64,
     float_value: f32,
-    bool_value: bool,
+    bool_value: u8,
 }
 
 #[repr(C)]
@@ -276,27 +275,27 @@ struct PjrtDeviceMemoryStatsArgs {
     device: *mut c_void,
     bytes_in_use: i64,
     peak_bytes_in_use: i64,
-    peak_bytes_in_use_is_set: bool,
+    peak_bytes_in_use_is_set: u8,
     num_allocs: i64,
-    num_allocs_is_set: bool,
+    num_allocs_is_set: u8,
     largest_alloc_size: i64,
-    largest_alloc_size_is_set: bool,
+    largest_alloc_size_is_set: u8,
     bytes_limit: i64,
-    bytes_limit_is_set: bool,
+    bytes_limit_is_set: u8,
     bytes_reserved: i64,
-    bytes_reserved_is_set: bool,
+    bytes_reserved_is_set: u8,
     peak_bytes_reserved: i64,
-    peak_bytes_reserved_is_set: bool,
+    peak_bytes_reserved_is_set: u8,
     bytes_reservable_limit: i64,
-    bytes_reservable_limit_is_set: bool,
+    bytes_reservable_limit_is_set: u8,
     largest_free_block_bytes: i64,
-    largest_free_block_bytes_is_set: bool,
+    largest_free_block_bytes_is_set: u8,
     pool_bytes: i64,
-    pool_bytes_is_set: bool,
+    pool_bytes_is_set: u8,
     peak_pool_bytes: i64,
-    peak_pool_bytes_is_set: bool,
+    peak_pool_bytes_is_set: u8,
     peak_allocated_bytes: i64,
-    peak_allocated_bytes_is_set: bool,
+    peak_allocated_bytes_is_set: u8,
 }
 
 #[repr(C)]
@@ -798,7 +797,7 @@ impl PjrtApi {
             num_attributes: 0,
         };
         unsafe { self.call_status(SLOT_PLUGIN_ATTRIBUTES, "PJRT_Plugin_Attributes", &mut args)? };
-        Ok(decode_named_values(args.attributes, args.num_attributes))
+        decode_named_values(args.attributes, args.num_attributes)
     }
 
     pub(crate) fn await_and_destroy_event(&self, event: *mut c_void, context: &str) -> Result<()> {
@@ -810,16 +809,9 @@ impl PjrtApi {
             extension_start: ptr::null_mut(),
             event,
         };
+        // PJRT_Event_Await blocks until ready and returns the event error status directly.
         let await_res =
             unsafe { self.call_status(SLOT_EVENT_AWAIT, "PJRT_Event_Await", &mut await_args) };
-
-        let mut err_args = PjrtEventArgs {
-            struct_size: offset_of!(PjrtEventArgs, event) + size_of::<*mut c_void>(),
-            extension_start: ptr::null_mut(),
-            event,
-        };
-        let event_err =
-            unsafe { self.call_status(SLOT_EVENT_ERROR, "PJRT_Event_Error", &mut err_args) };
 
         let mut destroy_args = PjrtEventArgs {
             struct_size: offset_of!(PjrtEventArgs, event) + size_of::<*mut c_void>(),
@@ -830,8 +822,7 @@ impl PjrtApi {
             self.call_status(SLOT_EVENT_DESTROY, "PJRT_Event_Destroy", &mut destroy_args)
         };
 
-        await_res.with_context(|| format!("await {context}"))?;
-        event_err.with_context(|| format!("event status {context}"))
+        await_res.with_context(|| format!("await {context}"))
     }
 
     pub(crate) fn create_client(&self) -> Result<*mut c_void> {
@@ -884,7 +875,7 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        Ok(bytes_to_string(args.data, args.size))
+        checked_bytes_to_string(args.data, args.size, "PJRT_Client_PlatformName")
     }
 
     pub(crate) fn client_platform_version(&self, client: *mut c_void) -> Result<String> {
@@ -902,7 +893,7 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        Ok(bytes_to_string(args.data, args.size))
+        checked_bytes_to_string(args.data, args.size, "PJRT_Client_PlatformVersion")
     }
 
     pub(crate) fn client_devices(
@@ -926,11 +917,7 @@ impl PjrtApi {
             num_devices: 0,
         };
         unsafe { self.call_status(slot, name, &mut args)? };
-        if args.num_devices == 0 {
-            return Ok(Vec::new());
-        }
-        ensure!(!args.devices.is_null(), "{name} returned null device slice");
-        Ok(unsafe { slice::from_raw_parts(args.devices, args.num_devices) }.to_vec())
+        Ok(unsafe { checked_raw_slice(args.devices, args.num_devices, name)? }.to_vec())
     }
 
     pub(crate) fn device_description(&self, device: *mut c_void) -> Result<*mut c_void> {
@@ -1013,16 +1000,19 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        if args.num_memories == 0 {
-            return Ok(Vec::new());
-        }
-        ensure!(
-            !args.memories.is_null(),
-            "PJRT_Device_AddressableMemories returned null"
-        );
-        let handles = unsafe { slice::from_raw_parts(args.memories, args.num_memories) };
+        let handles = unsafe {
+            checked_raw_slice(
+                args.memories,
+                args.num_memories,
+                "PJRT_Device_AddressableMemories",
+            )?
+        };
         let mut out = Vec::with_capacity(handles.len());
         for &handle in handles {
+            ensure!(
+                !handle.is_null(),
+                "PJRT_Device_AddressableMemories returned null handle"
+            );
             let kind = self.memory_kind(handle)?;
             out.push(MemoryKindInfo { kind, handle });
         }
@@ -1038,38 +1028,38 @@ impl PjrtApi {
             kind_size: 0,
         };
         unsafe { self.call_status(SLOT_MEMORY_KIND, "PJRT_Memory_Kind", &mut args)? };
-        Ok(bytes_to_string(args.kind, args.kind_size))
+        checked_bytes_to_string(args.kind, args.kind_size, "PJRT_Memory_Kind")
     }
 
     pub(crate) fn device_memory_stats(&self, device: *mut c_void) -> Result<MemoryStats> {
         let mut args = PjrtDeviceMemoryStatsArgs {
             struct_size: offset_of!(PjrtDeviceMemoryStatsArgs, peak_allocated_bytes_is_set)
-                + size_of::<bool>(),
+                + size_of::<u8>(),
             extension_start: ptr::null_mut(),
             device,
             bytes_in_use: 0,
             peak_bytes_in_use: 0,
-            peak_bytes_in_use_is_set: false,
+            peak_bytes_in_use_is_set: 0,
             num_allocs: 0,
-            num_allocs_is_set: false,
+            num_allocs_is_set: 0,
             largest_alloc_size: 0,
-            largest_alloc_size_is_set: false,
+            largest_alloc_size_is_set: 0,
             bytes_limit: 0,
-            bytes_limit_is_set: false,
+            bytes_limit_is_set: 0,
             bytes_reserved: 0,
-            bytes_reserved_is_set: false,
+            bytes_reserved_is_set: 0,
             peak_bytes_reserved: 0,
-            peak_bytes_reserved_is_set: false,
+            peak_bytes_reserved_is_set: 0,
             bytes_reservable_limit: 0,
-            bytes_reservable_limit_is_set: false,
+            bytes_reservable_limit_is_set: 0,
             largest_free_block_bytes: 0,
-            largest_free_block_bytes_is_set: false,
+            largest_free_block_bytes_is_set: 0,
             pool_bytes: 0,
-            pool_bytes_is_set: false,
+            pool_bytes_is_set: 0,
             peak_pool_bytes: 0,
-            peak_pool_bytes_is_set: false,
+            peak_pool_bytes_is_set: 0,
             peak_allocated_bytes: 0,
-            peak_allocated_bytes_is_set: false,
+            peak_allocated_bytes_is_set: 0,
         };
         unsafe {
             self.call_status(
@@ -1080,28 +1070,22 @@ impl PjrtApi {
         };
         Ok(MemoryStats {
             bytes_in_use: args.bytes_in_use,
-            peak_bytes_in_use: args
-                .peak_bytes_in_use_is_set
+            peak_bytes_in_use: (args.peak_bytes_in_use_is_set != 0)
                 .then_some(args.peak_bytes_in_use),
-            num_allocs: args.num_allocs_is_set.then_some(args.num_allocs),
-            largest_alloc_size: args
-                .largest_alloc_size_is_set
+            num_allocs: (args.num_allocs_is_set != 0).then_some(args.num_allocs),
+            largest_alloc_size: (args.largest_alloc_size_is_set != 0)
                 .then_some(args.largest_alloc_size),
-            bytes_limit: args.bytes_limit_is_set.then_some(args.bytes_limit),
-            bytes_reserved: args.bytes_reserved_is_set.then_some(args.bytes_reserved),
-            peak_bytes_reserved: args
-                .peak_bytes_reserved_is_set
+            bytes_limit: (args.bytes_limit_is_set != 0).then_some(args.bytes_limit),
+            bytes_reserved: (args.bytes_reserved_is_set != 0).then_some(args.bytes_reserved),
+            peak_bytes_reserved: (args.peak_bytes_reserved_is_set != 0)
                 .then_some(args.peak_bytes_reserved),
-            bytes_reservable_limit: args
-                .bytes_reservable_limit_is_set
+            bytes_reservable_limit: (args.bytes_reservable_limit_is_set != 0)
                 .then_some(args.bytes_reservable_limit),
-            largest_free_block_bytes: args
-                .largest_free_block_bytes_is_set
+            largest_free_block_bytes: (args.largest_free_block_bytes_is_set != 0)
                 .then_some(args.largest_free_block_bytes),
-            pool_bytes: args.pool_bytes_is_set.then_some(args.pool_bytes),
-            peak_pool_bytes: args.peak_pool_bytes_is_set.then_some(args.peak_pool_bytes),
-            peak_allocated_bytes: args
-                .peak_allocated_bytes_is_set
+            pool_bytes: (args.pool_bytes_is_set != 0).then_some(args.pool_bytes),
+            peak_pool_bytes: (args.peak_pool_bytes_is_set != 0).then_some(args.peak_pool_bytes),
+            peak_allocated_bytes: (args.peak_allocated_bytes_is_set != 0)
                 .then_some(args.peak_allocated_bytes),
         })
     }
@@ -1138,7 +1122,7 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        Ok(bytes_to_string(args.data, args.size))
+        checked_bytes_to_string(args.data, args.size, "PJRT_DeviceDescription_Kind")
     }
 
     pub(crate) fn description_debug_string(&self, desc: *mut c_void) -> Result<String> {
@@ -1156,7 +1140,7 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        Ok(bytes_to_string(args.data, args.size))
+        checked_bytes_to_string(args.data, args.size, "PJRT_DeviceDescription_DebugString")
     }
 
     pub(crate) fn description_attributes(
@@ -1178,7 +1162,7 @@ impl PjrtApi {
                 &mut args,
             )?
         };
-        Ok(decode_named_values(args.attributes, args.num_attributes))
+        decode_named_values(args.attributes, args.num_attributes)
     }
 
     pub(crate) fn compile_mlir(
@@ -1462,6 +1446,22 @@ impl PjrtApi {
         let mut out_storage = vec![ptr::null_mut(); num_outputs];
         let out_lists = [out_storage.as_mut_ptr()];
         let mut complete_event: *mut c_void = ptr::null_mut();
+        for (idx, &input) in inputs.iter().enumerate() {
+            ensure!(
+                !input.is_null(),
+                "PJRT_LoadedExecutable_Execute input[{idx}] is null"
+            );
+        }
+        let arg_lists = if inputs.is_empty() {
+            [ptr::null()]
+        } else {
+            arg_lists
+        };
+        let out_lists = if num_outputs == 0 {
+            [ptr::null_mut()]
+        } else {
+            out_lists
+        };
 
         let mut args = single_device_execute_args(
             (executable, execute_device),
@@ -1470,13 +1470,22 @@ impl PjrtApi {
             out_lists.as_ptr(),
             &mut complete_event,
         )?;
-        unsafe {
+        if let Err(err) = unsafe {
             self.call_status(
                 SLOT_LOADED_EXECUTABLE_EXECUTE,
                 "PJRT_LoadedExecutable_Execute",
                 &mut args,
-            )?
-        };
+            )
+        } {
+            let _ = self.await_and_destroy_event(
+                complete_event,
+                "PJRT_LoadedExecutable_Execute error cleanup",
+            );
+            for &out in &out_storage {
+                self.destroy_buffer(out);
+            }
+            return Err(err);
+        }
         for (idx, &buf) in out_storage.iter().enumerate() {
             if buf.is_null() {
                 let _ = self.await_and_destroy_event(
@@ -1497,6 +1506,33 @@ impl PjrtApi {
         client: *mut c_void,
         spec: HostBufferSpec<'_>,
     ) -> Result<(*mut c_void, *mut c_void)> {
+        ensure!(
+            !client.is_null(),
+            "PJRT_Client_BufferFromHostBuffer client is null"
+        );
+        ensure!(
+            spec.device.is_null() != spec.memory.is_null(),
+            "PJRT_Client_BufferFromHostBuffer requires exactly one of device or memory"
+        );
+        let mut elems = 1usize;
+        for &dim in spec.dims {
+            ensure!(
+                dim >= 0,
+                "PJRT_Client_BufferFromHostBuffer negative dim {dim}"
+            );
+            elems = elems
+                .checked_mul(usize::try_from(dim).context("BufferFromHostBuffer dim overflow")?)
+                .context("BufferFromHostBuffer element count overflow")?;
+        }
+        ensure!(
+            elems == 0 || !spec.data.is_null(),
+            "PJRT_Client_BufferFromHostBuffer data is null for non-empty buffer"
+        );
+        let dims_ptr = if spec.dims.is_empty() {
+            ptr::null()
+        } else {
+            spec.dims.as_ptr()
+        };
         let mut args = PjrtBufferFromHostBufferArgs {
             struct_size: offset_of!(PjrtBufferFromHostBufferArgs, buffer)
                 + size_of::<*mut c_void>(),
@@ -1504,7 +1540,7 @@ impl PjrtApi {
             client,
             data: spec.data,
             buffer_type: spec.buffer_type as c_int,
-            dims: spec.dims.as_ptr(),
+            dims: dims_ptr,
             num_dims: spec.dims.len(),
             byte_strides: ptr::null(),
             num_byte_strides: 0,
@@ -1515,13 +1551,20 @@ impl PjrtApi {
             done_with_host_buffer: ptr::null_mut(),
             buffer: ptr::null_mut(),
         };
-        unsafe {
+        if let Err(err) = unsafe {
             self.call_status(
                 SLOT_CLIENT_BUFFER_FROM_HOST_BUFFER,
                 "PJRT_Client_BufferFromHostBuffer",
                 &mut args,
-            )?
-        };
+            )
+        } {
+            let _ = self.await_and_destroy_event(
+                args.done_with_host_buffer,
+                "BufferFromHostBuffer.done_with_host_buffer error cleanup",
+            );
+            self.destroy_buffer(args.buffer);
+            return Err(err);
+        }
         if args.buffer.is_null() {
             let _ = self.await_and_destroy_event(
                 args.done_with_host_buffer,
@@ -1541,10 +1584,6 @@ impl PjrtApi {
         if let Err(err) =
             self.await_and_destroy_event(done_event, "BufferFromHostBuffer.done_with_host_buffer")
         {
-            self.destroy_buffer(buffer);
-            return Err(err);
-        }
-        if let Err(err) = self.await_buffer_ready(buffer) {
             self.destroy_buffer(buffer);
             return Err(err);
         }
@@ -1581,6 +1620,7 @@ impl PjrtApi {
     }
 
     pub(crate) fn buffer_dimensions(&self, buffer: *mut c_void) -> Result<Vec<i64>> {
+        ensure!(!buffer.is_null(), "PJRT_Buffer_Dimensions buffer is null");
         let mut args = PjrtBufferDimensionsArgs {
             struct_size: offset_of!(PjrtBufferDimensionsArgs, num_dims) + size_of::<usize>(),
             extension_start: ptr::null_mut(),
@@ -1589,23 +1629,40 @@ impl PjrtApi {
             num_dims: 0,
         };
         unsafe { self.call_status(SLOT_BUFFER_DIMENSIONS, "PJRT_Buffer_Dimensions", &mut args)? };
-        if args.num_dims == 0 {
-            return Ok(Vec::new());
-        }
-        ensure!(
-            !args.dims.is_null(),
-            "PJRT_Buffer_Dimensions returned null dims with num_dims={}",
-            args.num_dims
-        );
         // SAFETY: `args.dims` points to `args.num_dims` `i64` elements valid for `buffer`'s lifetime.
-        let slice = unsafe { std::slice::from_raw_parts(args.dims, args.num_dims) };
+        let slice =
+            unsafe { checked_raw_slice(args.dims, args.num_dims, "PJRT_Buffer_Dimensions")? };
         Ok(slice.to_vec())
+    }
+
+    fn buffer_rank(&self, buffer: *mut c_void) -> Result<usize> {
+        ensure!(!buffer.is_null(), "PJRT_Buffer_Dimensions buffer is null");
+        let mut args = PjrtBufferDimensionsArgs {
+            struct_size: offset_of!(PjrtBufferDimensionsArgs, num_dims) + size_of::<usize>(),
+            extension_start: ptr::null_mut(),
+            buffer,
+            dims: ptr::null(),
+            num_dims: 0,
+        };
+        unsafe { self.call_status(SLOT_BUFFER_DIMENSIONS, "PJRT_Buffer_Dimensions", &mut args)? };
+        Ok(args.num_dims)
     }
 
     /// Copies a device buffer to `dst` in explicit C row-major (`[rank-1, ..., 0]`) host layout.
     pub(crate) fn buffer_to_host(&self, buffer: *mut c_void, dst: &mut [u8]) -> Result<()> {
-        let dims = self.buffer_dimensions(buffer)?;
-        let minor_to_major = row_major_minor_to_major(dims.len());
+        let rank = self.buffer_rank(buffer)?;
+        let mut stack_order = [0i64; 8];
+        let heap_order: Option<Vec<i64>>;
+        let minor_to_major: &[i64] = if rank <= stack_order.len() {
+            for (i, slot) in stack_order.iter_mut().take(rank).enumerate() {
+                *slot = (rank - 1 - i) as i64;
+            }
+            heap_order = None;
+            &stack_order[..rank]
+        } else {
+            heap_order = Some(row_major_minor_to_major(rank));
+            heap_order.as_deref().unwrap_or(&[])
+        };
         let mut host_layout = PjrtBufferMemoryLayout {
             struct_size: offset_of!(PjrtBufferMemoryLayout, layout_type) + size_of::<c_int>(),
             extension_start: ptr::null_mut(),
@@ -1626,24 +1683,60 @@ impl PjrtApi {
         } else {
             &mut host_layout as *mut PjrtBufferMemoryLayout
         };
-        let mut args = PjrtBufferToHostArgs {
+        let mut query = PjrtBufferToHostArgs {
             struct_size: offset_of!(PjrtBufferToHostArgs, event) + size_of::<*mut c_void>(),
             extension_start: ptr::null_mut(),
             src: buffer,
             host_layout: host_layout_ptr,
-            dst: dst.as_mut_ptr() as *mut c_void,
-            dst_size: dst.len(),
+            dst: ptr::null_mut(),
+            dst_size: 0,
             event: ptr::null_mut(),
         };
         unsafe {
             self.call_status(
                 SLOT_BUFFER_TO_HOST_BUFFER,
-                "PJRT_Buffer_ToHostBuffer",
-                &mut args,
+                "PJRT_Buffer_ToHostBuffer(size)",
+                &mut query,
             )?
         };
-        let res = self.await_and_destroy_event(args.event, "PJRT_Buffer_ToHostBuffer");
-        drop((host_layout, minor_to_major));
+        ensure!(
+            dst.len() == query.dst_size,
+            "PJRT_Buffer_ToHostBuffer dst len {} != required {}",
+            dst.len(),
+            query.dst_size
+        );
+        // Non-null stack placeholder avoids dangling 0x1 on 0-byte buffers and preserves PJRT error checks.
+        let mut empty_placeholder = 0u8;
+        let dst_ptr = if dst.is_empty() {
+            (&mut empty_placeholder as *mut u8).cast::<c_void>()
+        } else {
+            dst.as_mut_ptr().cast::<c_void>()
+        };
+        let mut args = PjrtBufferToHostArgs {
+            struct_size: offset_of!(PjrtBufferToHostArgs, event) + size_of::<*mut c_void>(),
+            extension_start: ptr::null_mut(),
+            src: buffer,
+            host_layout: host_layout_ptr,
+            dst: dst_ptr,
+            dst_size: dst.len(),
+            event: ptr::null_mut(),
+        };
+        let status = unsafe {
+            self.call_status(
+                SLOT_BUFFER_TO_HOST_BUFFER,
+                "PJRT_Buffer_ToHostBuffer",
+                &mut args,
+            )
+        };
+        let res = match status {
+            Ok(()) => self.await_and_destroy_event(args.event, "PJRT_Buffer_ToHostBuffer"),
+            Err(err) => {
+                let _ = self
+                    .await_and_destroy_event(args.event, "PJRT_Buffer_ToHostBuffer error cleanup");
+                Err(err)
+            }
+        };
+        drop((host_layout, heap_order));
         res
     }
 
@@ -1705,6 +1798,9 @@ impl PjrtApi {
         data: *mut c_void,
         size: usize,
     ) -> Result<()> {
+        ensure!(!client.is_null(), "PJRT_Client_DmaMap client is null");
+        ensure!(!data.is_null(), "PJRT_Client_DmaMap data is null");
+        ensure!(size > 0, "PJRT_Client_DmaMap size must be non-zero");
         let mut args = PjrtClientDmaMapArgs {
             struct_size: offset_of!(PjrtClientDmaMapArgs, size) + size_of::<usize>(),
             extension_start: ptr::null_mut(),
@@ -1716,6 +1812,8 @@ impl PjrtApi {
     }
 
     pub(crate) unsafe fn dma_unmap(&self, client: *mut c_void, data: *mut c_void) -> Result<()> {
+        ensure!(!client.is_null(), "PJRT_Client_DmaUnmap client is null");
+        ensure!(!data.is_null(), "PJRT_Client_DmaUnmap data is null");
         let mut args = PjrtClientDmaUnmapArgs {
             struct_size: offset_of!(PjrtClientDmaUnmapArgs, data) + size_of::<*mut c_void>(),
             extension_start: ptr::null_mut(),
@@ -1738,44 +1836,66 @@ fn dlerror_string() -> String {
     }
 }
 
+unsafe fn checked_raw_slice<'a, T>(ptr: *const T, len: usize, context: &str) -> Result<&'a [T]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    ensure!(
+        !ptr.is_null(),
+        "{context} returned null pointer with len={len}"
+    );
+    ensure!(ptr.is_aligned(), "{context} returned unaligned pointer");
+    let max_elems = isize::MAX as usize / size_of::<T>().max(1);
+    ensure!(len <= max_elems, "{context} len={len} exceeds isize::MAX");
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
 fn bytes_to_string(ptr: *const c_char, len: usize) -> String {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return String::new();
     }
     let bytes = unsafe { slice::from_raw_parts(ptr as *const u8, len) };
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn decode_named_values(ptr: *const PjrtNamedValue, count: usize) -> BTreeMap<String, AttrValue> {
+fn checked_bytes_to_string(ptr: *const c_char, len: usize, context: &str) -> Result<String> {
+    let bytes = unsafe { checked_raw_slice(ptr.cast::<u8>(), len, context)? };
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn decode_named_values(
+    ptr: *const PjrtNamedValue,
+    count: usize,
+) -> Result<BTreeMap<String, AttrValue>> {
     let mut out = BTreeMap::new();
-    if ptr.is_null() || count == 0 {
-        return out;
-    }
-    let values = unsafe { slice::from_raw_parts(ptr, count) };
+    let values = unsafe { checked_raw_slice(ptr, count, "PJRT_NamedValue slice")? };
     for item in values {
-        let key = bytes_to_string(item.name, item.name_size);
+        let key = checked_bytes_to_string(item.name, item.name_size, "PJRT_NamedValue.name")?;
         let val = match item.value_type {
-            0 => AttrValue::String(bytes_to_string(
+            0 => AttrValue::String(checked_bytes_to_string(
                 unsafe { item.value.string_value },
                 item.value_size,
-            )),
+                "PJRT_NamedValue.string_value",
+            )?),
             1 => AttrValue::Int64(unsafe { item.value.int64_value }),
             2 => {
-                let p = unsafe { item.value.int64_array_value };
-                let list = if p.is_null() || item.value_size == 0 {
-                    Vec::new()
-                } else {
-                    unsafe { slice::from_raw_parts(p, item.value_size) }.to_vec()
-                };
+                let list = unsafe {
+                    checked_raw_slice(
+                        item.value.int64_array_value,
+                        item.value_size,
+                        "PJRT_NamedValue.int64_array_value",
+                    )?
+                }
+                .to_vec();
                 AttrValue::Int64List(list)
             }
             3 => AttrValue::Float(unsafe { item.value.float_value }),
-            4 => AttrValue::Bool(unsafe { item.value.bool_value }),
+            4 => AttrValue::Bool(unsafe { item.value.bool_value } != 0),
             other => AttrValue::String(format!("<unknown PJRT_NamedValue_Type={other}>")),
         };
         out.insert(key, val);
     }
-    out
+    Ok(out)
 }
 
 /// Minor-to-major physical dimension order for C row-major storage (`[rank-1, ..., 0]`).
@@ -1902,6 +2022,10 @@ fn single_device_execute_args(
     device_complete_events: *mut *mut c_void,
 ) -> Result<PjrtLoadedExecutableExecuteArgs> {
     ensure!(
+        !executable.is_null(),
+        "PJRT_LoadedExecutable_Execute executable is null"
+    );
+    ensure!(
         !execute_device.is_null(),
         "PJRT_LoadedExecutable_Execute execute_device is null"
     );
@@ -1983,7 +2107,7 @@ mod tests {
             56
         );
         assert_eq!(
-            offset_of!(PjrtDeviceMemoryStatsArgs, peak_allocated_bytes_is_set) + size_of::<bool>(),
+            offset_of!(PjrtDeviceMemoryStatsArgs, peak_allocated_bytes_is_set) + size_of::<u8>(),
             201
         );
         assert_eq!(
@@ -2017,6 +2141,320 @@ mod tests {
         assert_eq!(BufferType::Bf16 as i32, 13);
         assert_eq!(HostSemantics::ImmutableOnlyDuringCall as i32, 0);
         assert_eq!(HostSemantics::ImmutableUntilTransferCompletes as i32, 1);
+    }
+
+    #[test]
+    fn pjrt_event_d2h_named_values_handles_and_upload_sync_contracts() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[repr(C)]
+        struct FakeTable {
+            header: PjrtApiHeader,
+            slots: [*const c_void; 113],
+        }
+        static FAKE_TAG: u8 = 1;
+        static EVENT_ERR_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static EVENT_AWAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static EVENT_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static BUF_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static READY_EVENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MEM_KIND_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static TO_HOST_REQ_BYTES: AtomicUsize = AtomicUsize::new(8);
+        static TO_HOST_FAIL_WITH_EVENT: AtomicUsize = AtomicUsize::new(0);
+        static TO_HOST_SAW_BAD_EMPTY_PTR: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn err_destroy(_: *mut PjrtErrorDestroyArgs) {}
+        unsafe extern "C" fn err_message(args: *mut PjrtErrorMessageArgs) {
+            unsafe {
+                (*args).message = b"mock".as_ptr().cast::<c_char>();
+                (*args).message_size = 4;
+            }
+        }
+        unsafe extern "C" fn err_code(args: *mut PjrtErrorGetCodeArgs) -> *mut c_void {
+            unsafe {
+                (*args).code = 3;
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn event_err_trap(_: *mut PjrtEventArgs) -> *mut c_void {
+            EVENT_ERR_CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn event_await_ok(_: *mut PjrtEventArgs) -> *mut c_void {
+            EVENT_AWAIT_CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn event_await_fail(_: *mut PjrtEventArgs) -> *mut c_void {
+            EVENT_AWAIT_CALLS.fetch_add(1, Ordering::SeqCst);
+            (&raw const FAKE_TAG).cast_mut().cast::<c_void>()
+        }
+        unsafe extern "C" fn event_destroy(_: *mut PjrtEventArgs) -> *mut c_void {
+            EVENT_DESTROY_CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn buf_destroy(_: *mut PjrtBufferDestroyArgs) -> *mut c_void {
+            BUF_DESTROY_CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn buf_ready_trap(_: *mut PjrtBufferReadyEventArgs) -> *mut c_void {
+            READY_EVENT_CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn mem_kind_trap(_: *mut PjrtMemoryKindArgs) -> *mut c_void {
+            MEM_KIND_CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn addr_mems_null(
+            args: *mut PjrtDeviceAddressableMemoriesArgs,
+        ) -> *mut c_void {
+            static NULL_MEM: [*mut c_void; 1] = [ptr::null_mut()];
+            unsafe {
+                (*args).memories = NULL_MEM.as_ptr();
+                (*args).num_memories = 1;
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn buf_dims_2d(args: *mut PjrtBufferDimensionsArgs) -> *mut c_void {
+            static DIMS: [i64; 2] = [2, 2];
+            unsafe {
+                (*args).dims = DIMS.as_ptr();
+                (*args).num_dims = 2;
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn buf_to_host_mock(args: *mut PjrtBufferToHostArgs) -> *mut c_void {
+            let need = TO_HOST_REQ_BYTES.load(Ordering::SeqCst);
+            unsafe {
+                if (*args).dst.is_null() {
+                    (*args).dst_size = need;
+                    return ptr::null_mut();
+                }
+                if need == 0 && ((*args).dst as usize) == 1 {
+                    TO_HOST_SAW_BAD_EMPTY_PTR.fetch_add(1, Ordering::SeqCst);
+                }
+                if TO_HOST_FAIL_WITH_EVENT.load(Ordering::SeqCst) != 0 {
+                    (*args).event = (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+                    return (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+                }
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn upload_ok(args: *mut PjrtBufferFromHostBufferArgs) -> *mut c_void {
+            unsafe {
+                (*args).buffer = (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+                (*args).done_with_host_buffer = (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn upload_fail_with_res(
+            args: *mut PjrtBufferFromHostBufferArgs,
+        ) -> *mut c_void {
+            unsafe {
+                (*args).buffer = (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+                (*args).done_with_host_buffer = (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+            }
+            (&raw const FAKE_TAG).cast_mut().cast::<c_void>()
+        }
+
+        let make_table = |await_fn: *const c_void, upload_fn: *const c_void| -> FakeTable {
+            let mut tbl = FakeTable {
+                header: PjrtApiHeader {
+                    struct_size: size_of::<FakeTable>(),
+                    extension_start: ptr::null_mut(),
+                    version: PjrtApiVersion {
+                        struct_size: size_of::<PjrtApiVersion>(),
+                        extension_start: ptr::null_mut(),
+                        major_version: 0,
+                        minor_version: 90,
+                    },
+                },
+                slots: [ptr::null(); 113],
+            };
+            tbl.slots[SLOT_ERROR_DESTROY - 3] = err_destroy as *const c_void;
+            tbl.slots[SLOT_ERROR_MESSAGE - 3] = err_message as *const c_void;
+            tbl.slots[SLOT_ERROR_GET_CODE - 3] = err_code as *const c_void;
+            tbl.slots[SLOT_EVENT_DESTROY - 3] = event_destroy as *const c_void;
+            tbl.slots[10 - 3] = event_err_trap as *const c_void;
+            tbl.slots[SLOT_EVENT_AWAIT - 3] = await_fn;
+            tbl.slots[SLOT_CLIENT_BUFFER_FROM_HOST_BUFFER - 3] = upload_fn;
+            tbl.slots[SLOT_DEVICE_ADDRESSABLE_MEMORIES - 3] = addr_mems_null as *const c_void;
+            tbl.slots[SLOT_MEMORY_KIND - 3] = mem_kind_trap as *const c_void;
+            tbl.slots[SLOT_BUFFER_DESTROY - 3] = buf_destroy as *const c_void;
+            tbl.slots[SLOT_BUFFER_DIMENSIONS - 3] = buf_dims_2d as *const c_void;
+            tbl.slots[SLOT_BUFFER_TO_HOST_BUFFER - 3] = buf_to_host_mock as *const c_void;
+            tbl.slots[SLOT_BUFFER_READY_EVENT - 3] = buf_ready_trap as *const c_void;
+            tbl
+        };
+        let as_api = |tbl: &FakeTable| PjrtApi {
+            header: &tbl.header as *const PjrtApiHeader,
+            struct_size: size_of::<FakeTable>(),
+            major_version: 0,
+            minor_version: 90,
+        };
+        let fake_ptr = (&raw const FAKE_TAG).cast_mut().cast::<c_void>();
+
+        // 1. await_and_destroy_event never invokes slot 10 (PJRT_Event_Error).
+        let tbl_ok = make_table(event_await_ok as *const c_void, upload_ok as *const c_void);
+        let api_ok = as_api(&tbl_ok);
+        let d0 = EVENT_DESTROY_CALLS.load(Ordering::SeqCst);
+        api_ok.await_and_destroy_event(fake_ptr, "ok")?;
+        assert_eq!(EVENT_DESTROY_CALLS.load(Ordering::SeqCst), d0 + 1);
+        let tbl_fail = make_table(
+            event_await_fail as *const c_void,
+            upload_fail_with_res as *const c_void,
+        );
+        let api_fail = as_api(&tbl_fail);
+        assert!(api_fail.await_and_destroy_event(fake_ptr, "fail").is_err());
+        assert_eq!(EVENT_DESTROY_CALLS.load(Ordering::SeqCst), d0 + 2);
+        assert!(EVENT_AWAIT_CALLS.load(Ordering::SeqCst) >= 2);
+        assert_eq!(EVENT_ERR_CALLS.load(Ordering::SeqCst), 0);
+
+        // 2. buffer_to_host rejects oversized dst, avoids 0x1 on empty dst, and cleans up event on error.
+        TO_HOST_REQ_BYTES.store(8, Ordering::SeqCst);
+        TO_HOST_FAIL_WITH_EVENT.store(0, Ordering::SeqCst);
+        assert!(api_ok.buffer_to_host(fake_ptr, &mut [0u8; 16]).is_err());
+        api_ok.buffer_to_host(fake_ptr, &mut [0u8; 8])?;
+        TO_HOST_REQ_BYTES.store(0, Ordering::SeqCst);
+        api_ok.buffer_to_host(fake_ptr, &mut [])?;
+        assert_eq!(TO_HOST_SAW_BAD_EMPTY_PTR.load(Ordering::SeqCst), 0);
+        TO_HOST_REQ_BYTES.store(8, Ordering::SeqCst);
+        TO_HOST_FAIL_WITH_EVENT.store(1, Ordering::SeqCst);
+        let d1 = EVENT_DESTROY_CALLS.load(Ordering::SeqCst);
+        assert!(api_ok.buffer_to_host(fake_ptr, &mut [0u8; 8]).is_err());
+        assert_eq!(EVENT_DESTROY_CALLS.load(Ordering::SeqCst), d1 + 1);
+
+        // 3. decode_named_values / checked_bytes_to_string null checks & u8 C bool safety.
+        assert!(decode_named_values(ptr::null(), 1).is_err());
+        assert!(checked_bytes_to_string(ptr::null(), 4, "test").is_err());
+        let name = b"flag";
+        let bad_arr = PjrtNamedValue {
+            struct_size: size_of::<PjrtNamedValue>(),
+            extension_start: ptr::null_mut(),
+            name: name.as_ptr().cast::<c_char>(),
+            name_size: name.len(),
+            value_type: 2,
+            value: PjrtNamedValueUnion {
+                int64_array_value: ptr::null(),
+            },
+            value_size: 3,
+        };
+        assert!(decode_named_values(&bad_arr, 1).is_err());
+        let raw_bool = PjrtNamedValue {
+            struct_size: size_of::<PjrtNamedValue>(),
+            extension_start: ptr::null_mut(),
+            name: name.as_ptr().cast::<c_char>(),
+            name_size: name.len(),
+            value_type: 4,
+            value: PjrtNamedValueUnion { bool_value: 2u8 },
+            value_size: 0,
+        };
+        let decoded = decode_named_values(&raw_bool, 1)?;
+        assert!(matches!(decoded.get("flag"), Some(AttrValue::Bool(true))));
+
+        // 4. Null-handle guards and error-path cleanup.
+        let mut opts = PjrtExecuteOptions {
+            struct_size: offset_of!(PjrtExecuteOptions, num_custom_options) + size_of::<usize>(),
+            extension_start: ptr::null_mut(),
+            send_callbacks: ptr::null_mut(),
+            recv_callbacks: ptr::null_mut(),
+            num_send_ops: 0,
+            num_recv_ops: 0,
+            launch_id: 0,
+            non_donatable_input_indices: ptr::null(),
+            num_non_donatable_input_indices: 0,
+            context: ptr::null_mut(),
+            call_location: ptr::null(),
+            num_tasks: 0,
+            task_ids: ptr::null_mut(),
+            incarnation_ids: ptr::null_mut(),
+            multi_slice_config: ptr::null_mut(),
+            use_major_to_minor_data_layout_for_callbacks: false,
+            hlo_output_callbacks: ptr::null_mut(),
+            num_hlo_output_callbacks: 0,
+            custom_options: ptr::null(),
+            num_custom_options: 0,
+        };
+        let mut ev = ptr::null_mut();
+        assert!(
+            single_device_execute_args(
+                (ptr::null_mut(), fake_ptr),
+                &mut opts,
+                (ptr::null(), 0),
+                ptr::null(),
+                &mut ev,
+            )
+            .is_err()
+        );
+        assert!(api_ok.device_addressable_memories(fake_ptr).is_err());
+        assert_eq!(MEM_KIND_CALLS.load(Ordering::SeqCst), 0);
+        let data = [1.0f32; 4];
+        let make_spec =
+            |dims: &'static [i64], device: *mut c_void, memory: *mut c_void| HostBufferSpec {
+                data: data.as_ptr().cast::<c_void>(),
+                buffer_type: BufferType::F32,
+                dims,
+                semantics: HostSemantics::ImmutableUntilTransferCompletes,
+                device,
+                memory,
+            };
+        assert!(
+            unsafe {
+                api_ok.buffer_from_host_buffer_async(
+                    ptr::null_mut(),
+                    make_spec(&[4], fake_ptr, ptr::null_mut()),
+                )
+            }
+            .is_err()
+        );
+        assert!(
+            unsafe {
+                api_ok.buffer_from_host_buffer_async(
+                    fake_ptr,
+                    make_spec(&[4], ptr::null_mut(), ptr::null_mut()),
+                )
+            }
+            .is_err()
+        );
+        assert!(
+            unsafe {
+                api_ok.buffer_from_host_buffer_async(fake_ptr, make_spec(&[4], fake_ptr, fake_ptr))
+            }
+            .is_err()
+        );
+        assert!(
+            unsafe {
+                api_ok.buffer_from_host_buffer_async(
+                    fake_ptr,
+                    make_spec(&[-1], fake_ptr, ptr::null_mut()),
+                )
+            }
+            .is_err()
+        );
+        let b0 = BUF_DESTROY_CALLS.load(Ordering::SeqCst);
+        let d2 = EVENT_DESTROY_CALLS.load(Ordering::SeqCst);
+        assert!(
+            unsafe {
+                api_fail.buffer_from_host_buffer_async(
+                    fake_ptr,
+                    make_spec(&[4], fake_ptr, ptr::null_mut()),
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(BUF_DESTROY_CALLS.load(Ordering::SeqCst), b0 + 1);
+        assert_eq!(EVENT_DESTROY_CALLS.load(Ordering::SeqCst), d2 + 1);
+        assert!(unsafe { api_ok.dma_map(fake_ptr, fake_ptr, 0) }.is_err());
+        assert!(unsafe { api_ok.dma_map(fake_ptr, ptr::null_mut(), 16) }.is_err());
+        assert!(unsafe { api_ok.dma_unmap(fake_ptr, ptr::null_mut()) }.is_err());
+
+        // 5. buffer_from_host_buffer skips redundant PJRT_Buffer_ReadyEvent sync.
+        let r0 = READY_EVENT_CALLS.load(Ordering::SeqCst);
+        let uploaded = unsafe {
+            api_ok.buffer_from_host_buffer(fake_ptr, make_spec(&[4], fake_ptr, ptr::null_mut()))?
+        };
+        assert_eq!(uploaded, fake_ptr);
+        assert_eq!(READY_EVENT_CALLS.load(Ordering::SeqCst), r0);
+        Ok(())
     }
 
     #[test]
