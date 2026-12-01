@@ -552,6 +552,22 @@ mod tests {
         bound: f64,
     }
 
+    fn validate_pool_owners(owners: &mut [(usize, usize)]) -> Result<()> {
+        owners.sort_unstable();
+        ensure!(
+            owners == [(2, 2), (8, 2), (14, 2), (20, 1)],
+            "compressor owner/ratio coverage"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compressor_coverage_rejects_repeated_ratio_two_owner() -> Result<()> {
+        validate_pool_owners(&mut [(20, 1), (14, 2), (2, 2), (8, 2)])?;
+        assert!(validate_pool_owners(&mut [(20, 1), (2, 2), (2, 2), (2, 2)]).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires GPU lease and D1_OP_REFERENCE isolated publisher operands"]
     fn compressor_publisher_operands_gpu() -> Result<()> {
@@ -567,16 +583,27 @@ mod tests {
             record.reference_only && !record.candidate_seen && record.compressions.len() == 4,
             "compressor reference scope"
         );
-        let ctx = CudaContext::new(0)?;
-        let (mut defects, mut cases, mut controls) = (0, 0, 0);
-        for cell in record.compressions.iter().filter(|v| v.ratio == 2) {
+        validate_pool_owners(
+            &mut record
+                .compressions
+                .iter()
+                .map(|c| (c.owner, c.ratio))
+                .collect::<Vec<_>>(),
+        )?;
+        for cell in &record.compressions {
             ensure!(
                 cell.rows == 129
-                    && cell.pooled.len() == 64 * 512
+                    && cell.values.len() == 129 * 512
+                    && cell.scores.len() == if cell.ratio == 2 { 129 * 512 } else { 0 }
+                    && cell.pooled.len() == (129 / cell.ratio) * 512
                     && cell.bound.is_finite()
                     && cell.bound >= 0.0,
                 "compressor reference dimensions/bound"
             );
+        }
+        let ctx = CudaContext::new(0)?;
+        let (mut defects, mut cases, mut controls) = (0, 0, 0);
+        for cell in record.compressions.iter().filter(|v| v.ratio == 2) {
             let baseline = trace_operands(&ctx, &cell.values, &cell.scores, 1, [false, false])?;
             for initial in [1, 5, 17, 129] {
                 for graph in [false, true] {
