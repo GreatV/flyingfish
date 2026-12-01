@@ -32,6 +32,7 @@ pub mod gdn_plan;
 pub mod gguf;
 pub mod kv;
 pub mod linear_plan;
+pub mod magi2;
 pub mod media;
 pub mod minimax_h3;
 pub mod model;
