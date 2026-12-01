@@ -567,75 +567,20 @@ impl MappedCheckpoint {
         match spec.architecture {
             Architecture::Qwen35Text => {
                 if policy.selects(TensorScope::Vision) {
-                    spec.vision
-                        .as_ref()
-                        .context("vision load policy requires vision configuration")?
-                        .validate(Architecture::Qwen35Text)?;
+                    ensure!(
+                        spec.vision.is_some(),
+                        "vision load policy requires vision configuration"
+                    );
                 }
-                #[derive(Deserialize)]
-                struct Skipped {
-                    name: String,
-                    dtype: Dtype,
-                    shape: Vec<usize>,
-                }
-                // The closed-world skipped-tensor manifest is a required build input.
-                let declared_mtp_layers = spec.mtp_layers;
-                // The merger's output projection feeds the text hidden size:
-                // its shapes derive from the spec, not the frozen file.
                 if spec.vision.is_some() {
-                    put(
-                        &mut expected,
-                        "model.visual.merger.linear_fc2.weight".into(),
-                        Dtype::BF16,
-                        vec![spec.hidden as usize, 4608],
-                        TensorScope::Vision,
-                    );
-                    put(
-                        &mut expected,
-                        "model.visual.merger.linear_fc2.bias".into(),
-                        Dtype::BF16,
-                        vec![spec.hidden as usize],
-                        TensorScope::Vision,
-                    );
+                    Self::qwen_vision_entries(spec, Architecture::Qwen35Text, &mut expected)?;
                 }
-                for item in serde_json::from_str::<Vec<Skipped>>(include_str!(
-                    "checkpoint/q38_skipped.json"
-                ))? {
-                    if item.name.starts_with("mtp.") {
-                        // The MTP skip set exists only when the publisher
-                        // declares the decoder. Undeclared entries are
-                        // omitted; the census still fails loudly if the
-                        // checkpoint ships them (unexpected) or omits
-                        // declared ones (missing).
-                        if declared_mtp_layers == 0 {
-                            continue;
-                        }
-                        put(
-                            &mut expected,
-                            item.name,
-                            item.dtype,
-                            item.shape,
-                            TensorScope::Mtp,
-                        );
-                    } else {
-                        ensure!(
-                            item.name.starts_with("model.visual."),
-                            "unknown non-text scope"
-                        );
-                        if spec.vision.is_some() {
-                            put(
-                                &mut expected,
-                                item.name,
-                                item.dtype,
-                                item.shape,
-                                TensorScope::Vision,
-                            );
-                        }
-                    }
-                }
+                Self::qwen35_mtp_entries(spec, &mut expected);
             }
             Architecture::MiniCpmV47 => Self::minicpm_vision_entries(spec, &mut expected)?,
-            Architecture::Qwen3Vl => Self::qwen3_vl_vision_entries(spec, &mut expected)?,
+            Architecture::Qwen3Vl => {
+                Self::qwen_vision_entries(spec, Architecture::Qwen3Vl, &mut expected)?
+            }
             Architecture::Flint
             | Architecture::Clover
             | Architecture::Qwen3
@@ -2380,17 +2325,18 @@ impl MappedCheckpoint {
         Ok(())
     }
 
-    /// Qwen3-VL vision tower: patch embedding, learned positions, `depth` LayerNorm blocks, the final merger (LayerNorm
-    /// per patch) and one deepstack merger per tap (LayerNorm over the merged row), all BF16.
-    fn qwen3_vl_vision_entries(
+    /// Qwen3-VL and Qwen3.5 vision tower: patch embedding, learned positions, `depth` LayerNorm blocks, the final merger
+    /// (LayerNorm per patch) and one deepstack merger per tap (LayerNorm over the merged row), all BF16.
+    fn qwen_vision_entries(
         spec: &crate::model_spec::ModelSpec,
+        architecture: crate::model_spec::Architecture,
         expected: &mut BTreeMap<String, ExpectedTensor>,
     ) -> Result<()> {
         let v = spec
             .vision
             .as_ref()
-            .context("Qwen3-VL vision configuration missing")?;
-        v.validate(crate::model_spec::Architecture::Qwen3Vl)?;
+            .context("Qwen vision configuration missing")?;
+        v.validate(architecture)?;
         let (hidden, mlp, output) = (
             v.hidden as usize,
             v.intermediate as usize,
@@ -2447,6 +2393,67 @@ impl MappedCheckpoint {
             add(format!("{p}.linear_fc2.bias"), vec![output]);
         }
         Ok(())
+    }
+
+    /// Qwen3.5 MTP decoder: `mtp_layers` full-attention dense layers in the text layers' linear format, the
+    /// `[hidden, 2 * hidden]` BF16 fusion projection and three BF16 RMSNorms; none when `mtp_layers` is 0.
+    fn qwen35_mtp_entries(
+        spec: &crate::model_spec::ModelSpec,
+        expected: &mut BTreeMap<String, ExpectedTensor>,
+    ) {
+        if spec.mtp_layers == 0 {
+            return;
+        }
+        let hidden = spec.hidden as usize;
+        let head_dim = spec.head_dim as usize;
+        let q_width = spec.q_width as usize;
+        let kv_width = spec.kv_heads as usize * head_dim;
+        let intermediate = spec.intermediate as usize;
+        let fp8 = spec.linear_format.fp8_layout();
+        let dense_fp8 = fp8.filter(|layout| layout.block_scale().is_some());
+        let mut norm = |name: String, width: usize| {
+            put(expected, name, Dtype::BF16, vec![width], TensorScope::Mtp)
+        };
+        for name in ["norm", "pre_fc_norm_embedding", "pre_fc_norm_hidden"] {
+            norm(format!("mtp.{name}.weight"), hidden);
+        }
+        for i in 0..spec.mtp_layers {
+            let p = format!("mtp.layers.{i}");
+            for name in ["input_layernorm", "post_attention_layernorm"] {
+                norm(format!("{p}.{name}.weight"), hidden);
+            }
+            for name in ["q_norm", "k_norm"] {
+                norm(format!("{p}.self_attn.{name}.weight"), head_dim);
+            }
+        }
+        put(
+            expected,
+            "mtp.fc.weight".into(),
+            Dtype::BF16,
+            vec![hidden, 2 * hidden],
+            TensorScope::Mtp,
+        );
+        for i in 0..spec.mtp_layers {
+            let p = format!("mtp.layers.{i}");
+            for (role, n, k, layout) in [
+                ("self_attn.q_proj", 2 * q_width, hidden, fp8),
+                ("self_attn.k_proj", kv_width, hidden, fp8),
+                ("self_attn.v_proj", kv_width, hidden, fp8),
+                ("self_attn.o_proj", hidden, q_width, fp8),
+                ("mlp.gate_proj", intermediate, hidden, dense_fp8),
+                ("mlp.up_proj", intermediate, hidden, dense_fp8),
+                ("mlp.down_proj", hidden, intermediate, dense_fp8),
+            ] {
+                projection_scoped(
+                    expected,
+                    format!("{p}.{role}"),
+                    n,
+                    k,
+                    layout,
+                    TensorScope::Mtp,
+                );
+            }
+        }
     }
 
     fn minicpm_vision_entries(
@@ -3251,7 +3258,11 @@ impl MappedCheckpoint {
         );
         let mut expected = BTreeMap::new();
         Self::text_entries(spec, &mut expected)?;
-        Self::qwen3_vl_vision_entries(spec, &mut expected)?;
+        Self::qwen_vision_entries(
+            spec,
+            crate::model_spec::Architecture::Qwen3Vl,
+            &mut expected,
+        )?;
         for (name, (_, _, scope)) in expected.iter_mut() {
             let layer = name
                 .strip_prefix("model.language_model.layers.")
@@ -3285,7 +3296,11 @@ impl MappedCheckpoint {
         );
         let mut expected = BTreeMap::new();
         Self::text_entries(spec, &mut expected)?;
-        Self::qwen3_vl_vision_entries(spec, &mut expected)?;
+        Self::qwen_vision_entries(
+            spec,
+            crate::model_spec::Architecture::Qwen3Vl,
+            &mut expected,
+        )?;
         for (name, (_, _, scope)) in expected.iter_mut() {
             let layer = name
                 .strip_prefix("model.language_model.layers.")
@@ -4337,6 +4352,36 @@ impl MappedCheckpoint {
 #[cfg(test)]
 mod component_tests {
     use super::*;
+
+    /// Counts and bytes of the published Qwen3.8-27B-FP8 vision and MTP tensors (vision 333 / 921,460,192 B,
+    /// MTP 22 / 477,199,744 B).
+    #[test]
+    fn q38_vision_and_mtp_census_is_derived_from_config() -> Result<()> {
+        let mut spec = crate::model_spec::ModelSpec::qwen(
+            &serde_json::from_str(include_str!("../tests/data/q38-config.json"))?,
+            &serde_json::Value::Null,
+        )?;
+        let census = |spec: &crate::model_spec::ModelSpec| -> Result<[(usize, usize); 2]> {
+            let mut expected = BTreeMap::new();
+            MappedCheckpoint::qwen_vision_entries(
+                spec,
+                crate::model_spec::Architecture::Qwen35Text,
+                &mut expected,
+            )?;
+            MappedCheckpoint::qwen35_mtp_entries(spec, &mut expected);
+            let mut out = [(0, 0); 2];
+            for (dtype, shape, scope) in expected.values() {
+                let slot = &mut out[usize::from(*scope == TensorScope::Mtp)];
+                slot.0 += 1;
+                slot.1 += tensor_bytes(*dtype, shape)?;
+            }
+            Ok(out)
+        };
+        assert_eq!(census(&spec)?, [(333, 921_460_192), (22, 477_199_744)]);
+        spec.mtp_layers = 0;
+        assert_eq!(census(&spec)?, [(333, 921_460_192), (0, 0)]);
+        Ok(())
+    }
 
     #[test]
     fn flat_llama_manifest_census_is_derived_from_config() -> Result<()> {
