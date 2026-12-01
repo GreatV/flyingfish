@@ -73,7 +73,7 @@ pub(crate) struct IndexedAttentionPlan {
 
 impl IndexedAttentionPlan {
     pub(crate) fn new(
-        ctx: &Arc<CudaContext>,
+        kernel: &CudaFunction,
         inputs: IndexedInputs,
         output: Tensor<bf16, 2>,
         query: u32,
@@ -134,8 +134,7 @@ impl IndexedAttentionPlan {
             "indexed attention extent overflow"
         );
         Ok(Self {
-            kernel: cubin::module(ctx, "latent_window_attention")?
-                .load_function("latent_indexed_attention")?,
+            kernel: kernel.clone(),
             inputs,
             output,
             shape: shape.map(|v| v as i32),
@@ -414,6 +413,7 @@ fn validate_group_project(
 
 /// Latent window attention over a ring of FP8 latent K rows.
 pub struct LatentWindowAttention {
+    pub(crate) indexed: CudaFunction,
     kernel: CudaFunction,
     kernel_mma: CudaFunction,
     ring_write: CudaFunction,
@@ -428,6 +428,7 @@ impl LatentWindowAttention {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = cubin::module(ctx, "latent_window_attention")?;
         Ok(Self {
+            indexed: module.load_function("latent_indexed_attention")?,
             kernel: module.load_function("latent_window_attention")?,
             kernel_mma: module.load_function("latent_window_attention_mma")?,
             ring_write: module.load_function("latent_ring_write")?,
@@ -1641,6 +1642,68 @@ mod indexed_tests {
     use crate::backend::gpu::DevicePtr;
     use anyhow::Context;
 
+    #[test]
+    #[ignore = "requires a GPU window acknowledged by FF_DS41_GPU_WINDOW"]
+    fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
+        ensure!(std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"));
+        #[cfg(feature = "cuda")]
+        let contexts = [CudaContext::new(0)?, CudaContext::new_non_primary(0, 0)?];
+        #[cfg(feature = "rocm")]
+        let contexts = [CudaContext::new(0)?];
+        for ctx in contexts {
+            let s = ctx.new_stream()?;
+            let ops = LatentWindowAttention::new(&ctx)?;
+            let q = s.alloc_zeros::<bf16>(512)?;
+            let mut raw = vec![0x38u8; 128 * 512];
+            raw[512..1024].fill(0x40);
+            let raw = s.clone_htod(&raw)?;
+            let scales = s.clone_htod(&[127u8; 128 * 16])?;
+            let slots = s.alloc_zeros::<i32>(128)?;
+            let sink = s.alloc_zeros::<f32>(1)?;
+            let inverse = s.clone_htod(&[1.0f32, 0.0])?;
+            let packed = s.alloc_zeros::<u8>(256)?;
+            let packed_scales = s.alloc_zeros::<u8>(32)?;
+            let selected = s.clone_htod(&[-1i32; 1024])?;
+            let count = s.clone_htod(&[1u32])?;
+            let meta = s.clone_htod(&[0i32, 2, 2, 128, 1, 0, 0, 0])?;
+            let output = s.clone_htod(&[bf16::NEG_ONE; 2 * 512 + 1])?;
+            let inputs = IndexedInputs {
+                window: LwaInputs {
+                    q: view(&q, &s, 0, [1, 512], [512, 1])?,
+                    k_codes: view(&raw, &s, 0, [128, 512], [512, 1])?,
+                    k_scales: view(&scales, &s, 0, [128, 16], [16, 1])?,
+                    slot_ids: view(&slots, &s, 0, [128], [1])?,
+                    sink: view(&sink, &s, 0, [1], [1])?,
+                    inv_rotary: view(&inverse, &s, 0, [2], [1])?,
+                },
+                packed: view(&packed, &s, 0, [1, 256], [256, 1])?,
+                scales: view(&packed_scales, &s, 0, [1, 32], [32, 1])?,
+                selected: view(&selected, &s, 0, [2, 512], [512, 1])?,
+                committed: view(&count, &s, 0, [1], [1])?,
+                sequence: SeqRef {
+                    ptr: meta.device_ptr(&s).0,
+                },
+                ratio: 2,
+            };
+            for row in [1usize, 0, 1] {
+                let plan = IndexedAttentionPlan::new(
+                    &ops.indexed,
+                    inputs,
+                    view(&output, &s, row * 512, [1, 512], [512, 1])?,
+                    row as u32,
+                )?;
+                #[cfg(feature = "cuda")]
+                assert_eq!(plan.kernel.cu_function(), ops.indexed.cu_function());
+                plan.run(&s)?;
+            }
+            let result = s.clone_dtoh(&output)?;
+            ensure!(result[..512].iter().all(|&v| v == bf16::from_f32(0.5)));
+            ensure!(result[512..1024].iter().all(|&v| v == bf16::ONE));
+            ensure!(result[1024] == bf16::NEG_ONE);
+        }
+        Ok(())
+    }
+
     #[derive(serde::Deserialize)]
     struct Cell {
         layer: usize,
@@ -1676,6 +1739,7 @@ mod indexed_tests {
 
     fn cell(
         ctx: &Arc<CudaContext>,
+        indexed: &CudaFunction,
         record: &Cell,
         graph: bool,
         control: bool,
@@ -1716,7 +1780,7 @@ mod indexed_tests {
         ])?;
         let out = s.clone_htod(&vec![bf16::from_f32(127.0); 64 * 512 + 16])?;
         let plan = IndexedAttentionPlan::new(
-            ctx,
+            indexed,
             IndexedInputs {
                 window: LwaInputs {
                     q: view(&q, &s, 0, [64, 512], [512, 1])?,
@@ -1860,6 +1924,7 @@ mod indexed_tests {
             "mixed floor not reference-only"
         );
         let ctx = CudaContext::new(0)?;
+        let ops = LatentWindowAttention::new(&ctx)?;
         let mut defects = 0;
         let mut controls = std::collections::BTreeSet::new();
         let mut cases = 0;
@@ -1884,7 +1949,7 @@ mod indexed_tests {
                 .map(|b| f32::from_le_bytes(*b))
                 .collect();
             for graph in [false, true] {
-                let result = cell(&ctx, record, graph, false, &publisher)?;
+                let result = cell(&ctx, &ops.indexed, record, graph, false, &publisher)?;
                 println!(
                     "MIXED_ATTENTION layer={} position={} graph={graph} max={:e} limit={:e} raw={} exempt={} defects={}",
                     record.layer,
@@ -1902,7 +1967,7 @@ mod indexed_tests {
                 cases += 1;
             }
             if !record.selected.is_empty() && !controls.contains(&record.layer) {
-                let result = cell(&ctx, record, false, true, &publisher)?;
+                let result = cell(&ctx, &ops.indexed, record, false, true, &publisher)?;
                 let bad = result.defects;
                 let max = result.maximum;
                 println!(
