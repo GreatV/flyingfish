@@ -6388,8 +6388,9 @@ impl Engine {
                 .filter(|catalog| catalog.classic_layers() > 0)
                 .map(|catalog| catalog.classic_layer(0))
                 .transpose()?;
+            let fp16 = self.device.info.arch.fp16_stored_half();
             for &shape in &profile.linear {
-                let values = super::random(shape.rows * shape.input, 1);
+                let values = super::linear_calibrate::stimulus(shape.rows * shape.input, 1, fp16);
                 let input = self.device.stream.clone_htod(&values)?;
                 if shape.output == c.vocab_size && shape.input == c.hidden_size {
                     self.blas

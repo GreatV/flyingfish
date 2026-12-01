@@ -33,6 +33,54 @@ struct Cache {
     wall_ms: f64,
 }
 
+pub(super) fn stimulus(n: usize, seed: u32, fp16: bool) -> Vec<bf16> {
+    if fp16 {
+        super::random_values(n, seed)
+            .map(|x| bf16::from_bits(half::f16::from_f32(x).to_bits()))
+            .collect()
+    } else {
+        super::random(n, seed)
+    }
+}
+
+fn cache_schema(fp16: bool) -> u32 {
+    2 + u32::from(fp16)
+}
+
+fn rounding_bound(input: usize, fp16: bool) -> f64 {
+    if fp16 {
+        2.0 * (2f64.powi(-11) + super::gamma(input, 2f64.powi(-24)))
+    } else {
+        bf16_chain_bound(1, &[input])
+    }
+}
+
+fn relative_error(reference: &[bf16], actual: &[bf16], fp16: bool) -> Result<f64> {
+    ensure!(
+        !reference.is_empty() && reference.len() == actual.len(),
+        "linear calibration output extents differ or are empty"
+    );
+    let decode = |word: bf16| {
+        if fp16 {
+            f64::from(half::f16::from_bits(word.to_bits()).to_f32())
+        } else {
+            f64::from(word.to_f32())
+        }
+    };
+    let mut signal = 0.0;
+    let mut error = 0.0;
+    for (&expected, &observed) in reference.iter().zip(actual) {
+        let (a, b) = (decode(expected), decode(observed));
+        ensure!(
+            a.is_finite() && b.is_finite(),
+            "nonfinite linear calibration output"
+        );
+        signal += a * a;
+        error += (a - b) * (a - b);
+    }
+    Ok((error / signal.max(1e-30)).sqrt())
+}
+
 pub(super) fn supports(shape: LinearShape) -> bool {
     shape.rows > 0
         && shape.rows <= 16
@@ -67,6 +115,7 @@ pub(super) struct Environment {
     stream: Arc<CudaStream>,
     residual: CudaFunction,
     l2_bytes: usize,
+    fp16: bool,
     runtime: PathBuf,
     closure: Rc<Closure>,
 }
@@ -83,6 +132,7 @@ impl Environment {
             stream: d.stream.clone(),
             residual: ops.residual.clone(),
             l2_bytes: d.info.l2_bytes,
+            fp16: d.info.arch.fp16_stored_half(),
             runtime: runtime.to_path_buf(),
             closure,
         })
@@ -94,7 +144,8 @@ impl Environment {
 
     pub fn path(&self, shape: LinearShape) -> PathBuf {
         self.runtime.join(format!(
-            "linear-v2-m{}-o{}-i{}-{}.json",
+            "linear-v{}-m{}-o{}-i{}-{}.json",
+            cache_schema(self.fp16),
             shape.rows,
             shape.output,
             shape.input,
@@ -109,7 +160,7 @@ impl Environment {
             path.display()
         );
         let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)?;
-        check(&cache, &self.key, shape)?;
+        check(&cache, &self.key, shape, self.fp16)?;
         Ok(cache.choice)
     }
     pub fn load(
@@ -126,11 +177,11 @@ impl Environment {
         let path = self.path(shape);
         let (cache, hit) = if self.closure.access(&path)? {
             let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)?;
-            check(&cache, &self.key, shape)?;
+            check(&cache, &self.key, shape, self.fp16)?;
             (cache, true)
         } else {
             let cache = self.measure(shape, algorithms, launch)?;
-            check(&cache, &self.key, shape)?;
+            check(&cache, &self.key, shape, self.fp16)?;
             super::closure::write_cache(&path, &cache)?;
             (cache, false)
         };
@@ -158,9 +209,7 @@ impl Environment {
             .context("no linear algorithm candidates")?;
         launch(reference_impl, &mut out)?;
         let reference = s.clone_dtoh(&out)?;
-        let signal: f64 = reference.iter().map(|v| (v.to_f32() as f64).powi(2)).sum();
-        // One BF16 output rounding and one FP32 reduction over `input` per GEMM.
-        let bound = bf16_chain_bound(1, &[shape.input]);
+        let bound = rounding_bound(shape.input, self.fp16);
         let mut rel_rmse = 0.0f64;
         for implementation in algorithms
             .iter()
@@ -170,16 +219,8 @@ impl Environment {
         {
             launch(&implementation, &mut out)?;
             let actual = s.clone_dtoh(&out)?;
-            ensure!(
-                reference.iter().chain(&actual).all(|v| v.is_finite()),
-                "nonfinite linear calibration output: {shape:?}"
-            );
-            let error: f64 = actual
-                .iter()
-                .zip(&reference)
-                .map(|(a, b)| (a.to_f32() as f64 - b.to_f32() as f64).powi(2))
-                .sum();
-            let candidate = (error / signal.max(1e-30)).sqrt();
+            let candidate = relative_error(&reference, &actual, self.fp16)
+                .with_context(|| format!("linear calibration {implementation:?} {shape:?}"))?;
             ensure!(
                 candidate <= bound,
                 "{implementation:?} calibration rel_rmse={candidate} exceeds {bound} for {shape:?}"
@@ -243,7 +284,7 @@ impl Environment {
         }
         let best = best(&trials)?;
         Ok(Cache {
-            schema: 2,
+            schema: cache_schema(self.fp16),
             choice: LinearChoice {
                 shape,
                 key: self.key.clone(),
@@ -268,9 +309,11 @@ fn best(trials: &[Trial]) -> Result<&Trial> {
         .context("empty linear candidate measurements")
 }
 
-fn check(cache: &Cache, key: &CacheKey, shape: LinearShape) -> Result<()> {
+fn check(cache: &Cache, key: &CacheKey, shape: LinearShape, fp16: bool) -> Result<()> {
     ensure!(
-        cache.schema == 2 && cache.choice.key == *key && cache.choice.shape == shape,
+        cache.schema == cache_schema(fp16)
+            && cache.choice.key == *key
+            && cache.choice.shape == shape,
         "linear cache identity mismatch"
     );
     let lt: Vec<_> = cache
@@ -322,7 +365,7 @@ fn check(cache: &Cache, key: &CacheKey, shape: LinearShape) -> Result<()> {
     );
     ensure!(
         cache.rel_rmse.is_finite()
-            && cache.rel_rmse <= bf16_chain_bound(1, &[shape.input])
+            && cache.rel_rmse <= rounding_bound(shape.input, fp16)
             && cache.rel_rmse >= 0.0
             && cache.trials.iter().all(|t| t.samples >= 12
                 && t.median_us.is_finite()
@@ -345,6 +388,130 @@ fn check(cache: &Cache, key: &CacheKey, shape: LinearShape) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_decodes_the_stored_half() -> Result<()> {
+        for bits in [0x7c00, 0xfc00] {
+            let pair = [bf16::from_bits(bits)];
+            assert_eq!(relative_error(&pair, &pair, false)?, 0.0);
+            assert!(relative_error(&pair, &pair, true).is_err());
+        }
+        for bits in [0x7bff, 0xfbff] {
+            let value = [bf16::from_bits(bits)];
+            assert_eq!(relative_error(&value, &value, true)?, 0.0);
+        }
+        let one = [bf16::from_bits(0x3c00)];
+        let twice = [bf16::from_bits(0x4000)];
+        assert_eq!(relative_error(&one, &twice, true)?, 1.0);
+        assert_eq!(relative_error(&one, &twice, false)?, 255.0);
+        let raw = super::super::random_values(257, 1);
+        let fp16 = stimulus(257, 1, true);
+        let bf16 = stimulus(257, 1, false);
+        assert!(raw.zip(fp16).zip(bf16).all(|((x, a), b)| {
+            a.to_bits() == half::f16::from_f32(x).to_bits() && b == half::bf16::from_f32(x)
+        }));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "CUDA correctness window and an empty runtime directory"]
+    fn native_and_skinny_stored_half_gpu() -> Result<()> {
+        use super::super::blas::Blas;
+        use std::collections::BTreeSet;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let ops = Ops::new(&device.ctx)?;
+        device.finish_upload()?;
+        let stream = &device.stream;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let runtime = PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime directory required")?,
+        );
+        ensure!(
+            runtime.read_dir()?.next().is_none(),
+            "empty runtime required"
+        );
+        let (output, input) = (1024, 2048);
+        let select = |o: usize| (29 * o + 7) % input;
+        let mut weights = vec![bf16::ZERO; output * input];
+        for o in 0..output {
+            weights[o * input + select(o)] = if fp16 {
+                bf16::from_bits(0x3c00)
+            } else {
+                bf16::ONE
+            };
+        }
+        let w = stream.clone_htod(&weights)?;
+        for rows in [1, 2, 16] {
+            let shape = LinearShape {
+                rows,
+                output,
+                input,
+            };
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                Rc::new(Closure::new(false, "stored half gate".into())),
+            )?;
+            let native = if rows == 1 {
+                LinearImpl::Cublas
+            } else {
+                blas.bind_row_family(shape)?;
+                blas.prepare_row_family(shape)?;
+                LinearImpl::CublasLt(blas.row_family_identity(shape)?)
+            };
+            let values = stimulus(rows * input, 1, fp16);
+            let expected: Vec<_> = values
+                .chunks_exact(input)
+                .flat_map(|row| (0..output).map(move |o| row[select(o)]))
+                .collect();
+            let x = stream.clone_htod(&values)?;
+            let mut y = stream.alloc_zeros(rows * output)?;
+            for winner in [native.clone(), LinearImpl::Skinny] {
+                let trials = [native.clone(), LinearImpl::Skinny]
+                    .into_iter()
+                    .map(|implementation| {
+                        let median = if implementation == winner { 1.0 } else { 2.0 };
+                        Trial {
+                            implementation,
+                            samples: 12,
+                            median_us: median,
+                            p10_us: median,
+                            p90_us: median,
+                        }
+                    })
+                    .collect();
+                let cache = Cache {
+                    schema: cache_schema(fp16),
+                    choice: LinearChoice {
+                        shape,
+                        key: device.key.clone(),
+                        implementation: winner.clone(),
+                        median_us: 1.0,
+                    },
+                    trials,
+                    rel_rmse: 0.0,
+                    wall_ms: 1.0,
+                };
+                super::super::closure::write_cache(&blas.choice_path(shape), &cache)?;
+                blas.load_choices(&BTreeSet::from([shape]))?;
+                blas.linear(&w, &x.slice(..), &mut y.slice_mut(..), rows, output, input)?;
+                let actual = stream.clone_dtoh(&y)?;
+                ensure!(
+                    relative_error(&expected, &actual, fp16)? == 0.0,
+                    "stored-half calibration {shape:?} {winner:?}"
+                );
+            }
+        }
+        println!(
+            "PASS linear_calibration_stored_half fp16={fp16} rows=1,2,16 weight=1024x2048 arms=6 error=0"
+        );
+        Ok(())
+    }
 
     #[test]
     fn cache_rejects_stale_identity_and_wrong_winner() {
@@ -425,21 +592,27 @@ mod tests {
             rel_rmse: 0.003,
             wall_ms: 50.0,
         };
-        check(&cache, &key, shape).unwrap();
+        check(&cache, &key, shape, false).unwrap();
+        assert!(check(&cache, &key, shape, true).is_err());
+        cache.schema = cache_schema(true);
+        assert!(check(&cache, &key, shape, true).is_err());
+        cache.rel_rmse = 0.0;
+        check(&cache, &key, shape, true).unwrap();
+        cache.schema = cache_schema(false);
         let mut stale = key.clone();
         stale.cublaslt_version += 1;
-        assert!(check(&cache, &stale, shape).is_err());
+        assert!(check(&cache, &stale, shape, false).is_err());
         stale = key.clone();
         stale.driver_version = "new driver".into();
         assert!(
-            check(&cache, &stale, shape)
+            check(&cache, &stale, shape, false)
                 .unwrap_err()
                 .to_string()
                 .contains("identity")
         );
         cache.choice.implementation = identities[0].clone();
         assert!(
-            check(&cache, &key, shape)
+            check(&cache, &key, shape, false)
                 .unwrap_err()
                 .to_string()
                 .contains("winner")
@@ -447,7 +620,7 @@ mod tests {
         cache.choice.implementation = LinearImpl::Skinny;
         cache.trials[1].median_us = f64::NAN;
         assert!(
-            check(&cache, &key, shape)
+            check(&cache, &key, shape, false)
                 .unwrap_err()
                 .to_string()
                 .contains("measurements")
