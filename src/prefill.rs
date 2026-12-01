@@ -78,6 +78,22 @@ pub(crate) fn placement_visits(per_request: usize, requests: usize) -> Result<us
         .context("dense placement visit count overflow")
 }
 
+/// Device memory reserve (`total / 16`) held back for driver, pools, and fragmentation.
+pub fn device_reserve(total: usize) -> usize {
+    total / 16
+}
+
+/// Host RAM reserve (`(available / 4).clamp(1 GiB, 4 GiB)`). Equals 4 GiB at 16 GiB+ available;
+/// scales on smaller hosts and exceeds `available` below 1 GiB so `checked_sub` errors.
+pub fn host_reserve(available: usize) -> usize {
+    (available / 4).clamp(1usize << 30, 4usize << 30)
+}
+
+/// Pinned-page kernel and driver metadata charge: measured 25-26 B per 4 KiB page, bounded at 32 B (`div_ceil(128)` of page-rounded bytes).
+pub fn pinned_host_overhead(bytes: usize) -> usize {
+    bytes.div_ceil(4096).saturating_mul(32)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DensePlacement {
     pub slots: Vec<Option<usize>>,
@@ -96,7 +112,7 @@ impl DensePlacement {
         transient: usize,
         media: usize,
     ) -> Result<usize> {
-        free.checked_sub(total / 16)
+        free.checked_sub(device_reserve(total))
             .and_then(|n| n.checked_sub(fixed))
             .and_then(|n| n.checked_sub(transient))
             .and_then(|n| n.checked_sub(media))
@@ -332,7 +348,7 @@ impl Plan {
             "invalid prefill alignment or row size"
         );
         ensure!(free <= total, "free VRAM exceeds total VRAM");
-        let reserve_bytes = total / 16;
+        let reserve_bytes = device_reserve(total);
         let available = free
             .checked_sub(reserve_bytes)
             .and_then(|n| n.checked_sub(fixed_transient_bytes))
@@ -3113,5 +3129,31 @@ mod admission_tests {
             single_adm.budget_bytes_per_token
         );
         Ok(())
+    }
+
+    #[test]
+    fn device_and_host_reserves_match_capacity_rules() {
+        let gib = 1usize << 30;
+        assert_eq!(device_reserve(24 * gib), 3 * gib / 2);
+        assert_eq!(device_reserve(16 * gib), gib);
+        assert_eq!(device_reserve(160_000), 10_000);
+        // Below 1 GiB available, host_reserve exceeds available so checked_sub errors.
+        assert!(512usize.checked_sub(host_reserve(512)).is_none());
+        assert!((gib - 1).checked_sub(host_reserve(gib - 1)).is_none());
+        assert_eq!(host_reserve(gib), gib);
+        assert_eq!(host_reserve(4 * gib), gib);
+        assert_eq!(host_reserve(8 * gib), 2 * gib);
+        assert_eq!(host_reserve(12 * gib), 3 * gib);
+        assert_eq!(host_reserve(16 * gib), 4 * gib);
+        assert_eq!(host_reserve(62 * gib), 4 * gib);
+        assert_eq!(pinned_host_overhead(0), 0);
+        assert_eq!(pinned_host_overhead(1), 32);
+        assert_eq!(pinned_host_overhead(4096), 32);
+        assert_eq!(pinned_host_overhead(4097), 64);
+        assert_eq!(pinned_host_overhead(40 * gib), 320 << 20);
+        // Any payload fitting within `spendable - pinned_host_overhead(spendable)` stays within `spendable`.
+        let spendable = 42_351_974_400usize;
+        let limit = spendable - pinned_host_overhead(spendable);
+        assert!(limit + pinned_host_overhead(limit) <= spendable);
     }
 }

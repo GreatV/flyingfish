@@ -174,9 +174,10 @@ impl AudioDecoder {
         spec: &AudioVaeSpec,
         audio_dir: &Path,
         manifest: &TensorManifest,
+        budget: &mut super::H3Budget,
     ) -> Result<Self> {
         let s = &d.stream;
-        let (free, total) = d.ctx.mem_get_info()?;
+        let device_before = budget.device_remaining;
         let q38 = cubin::module(s.context(), "q38_common")?;
         let vision = cubin::module(s.context(), "vision_ops")?;
         let kernels = AudioKernels {
@@ -265,12 +266,13 @@ impl AudioDecoder {
         let conv_post = load.conv("decoder.conv_post", (1, channels, EDGE_KERNEL, 1), false)?;
         let bytes = load.bytes;
         drop(load);
+        budget.charge_device("audio_decoder", bytes)?;
         s.synchronize()?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
                 serde_json::json!({"h3_audio_decoder_placement": {"mode": "resident", "published_bytes": bytes,
-                    "free_before_bytes": free, "free_after_bytes": d.ctx.mem_get_info()?.0, "total_bytes": total}})
+                    "device_remaining_before_bytes": device_before, "device_remaining_after_bytes": budget.device_remaining, "total_bytes": budget.device_total}})
             );
         }
         Ok(Self {
@@ -531,7 +533,7 @@ impl AudioDecoder {
             eprintln!(
                 "{}",
                 serde_json::json!({"h3_audio_decode": {"channels": channels, "frames": frames, "samples": samples,
-                    "alias_free": self.alias_free, "free_bytes": s.context().mem_get_info()?.0}})
+                    "alias_free": self.alias_free, "work_bytes": Self::work_bytes(&self.spec, (channels, frames))?}})
             );
         }
         for b in 0..channels {

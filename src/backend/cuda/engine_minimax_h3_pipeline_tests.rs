@@ -717,6 +717,27 @@ impl CompositionGate {
 
 #[cfg(test)]
 #[test]
+fn one_shot_request_host_buffers_reduce_the_dit_host_budget() -> Result<()> {
+    let gib = 1usize << 30;
+    let sample = || H3Budget::from_measured(8 * gib, 16 * gib, 2 << 20, 20 * gib);
+    let mut budget = sample()?;
+    let (host_before, pinned_before) = (budget.host_remaining, budget.spendable_pinned_host());
+    let live = [3 * (1 << 20) + 7, 640 << 10, 5];
+    let charged = charge_request_host(&mut budget, "video_request_host", &live)?;
+    assert_eq!(charged, live.iter().sum::<usize>());
+    assert_eq!(budget.host_remaining, host_before - charged);
+    assert!(budget.spendable_pinned_host() < pinned_before);
+    let mut tight = sample()?;
+    let remaining = tight.host_remaining;
+    assert!(charge_request_host(&mut tight, "video_request_host", &[remaining, 1]).is_err());
+    assert!(charge_request_host(&mut tight, "video_request_host", &[usize::MAX, 1]).is_err());
+    assert_eq!(charge_request_host(&mut tight, "video_request_host", &[remaining])?, remaining);
+    assert_eq!(tight.host_remaining, 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "GPU; FF_MODEL, FF_HYPERFLOW_MODEL, FF_HYPERFLOW_COMPOSITION, FF_HYPERFLOW_CASE and FF_H3_CAPTURE"]
 fn hyperflow_anchor_and_decoders_match_frozen_references() -> Result<()> {
     conv_decoder_gate::<false>(true, super::Placement::Derived)
@@ -866,7 +887,8 @@ fn conv_decoder_gate<const SERIAL: bool>(
             }
             Some(device.stream.clone_htod(&values)?)
         };
-        let produced = keyframes(&device, &blas, &model, &request, eps.as_ref())?;
+        let mut budget = H3Budget::sample(&device)?;
+        let produced = keyframes((&device, &blas, &mut budget), &model, &request, eps.as_ref())?;
         ensure!(
             produced.len() == anchors.len(),
             "Runner FAIL conv anchor count"
@@ -887,13 +909,13 @@ fn conv_decoder_gate<const SERIAL: bool>(
             &format!("arm-a/replay-a/{case}/decoder-audio-input"),
             &[2, 32, 207],
         )?;
+        let mut decode_budget = H3Budget::sample(&device)?;
         let generated = decode::<false, SERIAL>(
-            &device,
-            &mut blas,
+            (&device, &mut blas, &mut decode_budget),
             (&model, &request, None),
             (&geometry, &vae, &audio),
             (video, audio_input),
-            (device.ctx.mem_get_info()?.0, placement),
+            placement,
         )?;
         gate.exact(
             &format!("arm-a/replay-a/{case}/decoder-video-input"),
@@ -1142,7 +1164,13 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                     &runtime,
                     Rc::new(Closure::new(false, "HyperFlow producers".into())),
                 )?;
-                let conditioner = condition(&device, &mut blas, &model, &request, &runtime)?;
+                let mut budget = H3Budget::sample(&device)?;
+                let conditioner = condition(
+                    (&device, &mut blas, &mut budget.clone()),
+                    &model,
+                    &request,
+                    &runtime,
+                )?;
                 gate.conditioner(case, &conditioner)?;
                 if case == "both" {
                     gate.conditioner_reading(&conditioner)?;
@@ -1152,7 +1180,12 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 } else {
                     Some(device.stream.clone_htod(&input.draws[0])?)
                 };
-                let produced = keyframes(&device, &blas, &model, &request, posterior.as_ref())?;
+                let produced = keyframes(
+                    (&device, &blas, &mut budget.clone()),
+                    &model,
+                    &request,
+                    posterior.as_ref(),
+                )?;
                 ensure!(
                     produced.len() == anchor_count,
                     "Runner FAIL producer anchor count"
@@ -1173,7 +1206,12 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                         control.pixel_values != request.pixel_values,
                         "Runner FAIL media-control input identical"
                     );
-                    let output = condition(&device, &mut blas, &model, &control, &runtime)?;
+                    let output = condition(
+                        (&device, &mut blas, &mut budget),
+                        &model,
+                        &control,
+                        &runtime,
+                    )?;
                     let distance =
                         crate::verify::metrics("conditioner-media-control", &output, &conditioner)?;
                     let reached = !distance.exact;
@@ -1204,6 +1242,8 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 Rc::new(Closure::new(false, "HyperFlow teacher".into())),
             )?;
             let (_, layout) = request.layout(&spec)?;
+            let mut budget = H3Budget::sample(&device)?;
+            let visits = crate::prefill::placement_visits(request.evaluations, 1)?;
             let VideoTransformer {
                 mut dit,
                 table,
@@ -1211,11 +1251,18 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 scale,
                 ..
             } = prepare_transformer(
-                (&device, &mut blas),
+                (&device, &mut blas, &mut budget),
                 (&component, None, None),
                 (&spec, &layout),
                 (request.evaluations, 1, request.shifts),
-                None,
+                &mut |budget, args, bind_ffn| {
+                    choose_single_video_dit(
+                        budget,
+                        args,
+                        bind_ffn,
+                        (true, Placement::Derived, visits, 0),
+                    )
+                },
             )?;
             ensure!(
                 input.teacher_inputs.len() == plan.row_pairs.len(),
@@ -1332,13 +1379,13 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                     gate.seen
                         .insert(format!("replay/{case}/decoder-{role}-input"));
                 }
+                let mut budget = H3Budget::sample(&device)?;
                 decode::<false, false>(
-                    &device,
-                    &mut blas,
+                    (&device, &mut blas, &mut budget),
                     (&model, request, None),
                     (&geometry, &vae, &audio_spec),
                     latents,
-                    (device.ctx.mem_get_info()?.0, super::Placement::Derived),
+                    super::Placement::Derived,
                 )?
             };
             gate.media(case, "replay", &decoded)?;
@@ -1884,7 +1931,13 @@ fn hyperflow_conditioner_effect_gpu() -> Result<()> {
                 &runtime,
                 Rc::new(Closure::new(false, "conditioner effect producer".into())),
             )?;
-            Some(condition(&device, &mut blas, &model, &request, &runtime)?)
+            let mut cond_budget = H3Budget::sample(&device)?;
+            Some(condition(
+                (&device, &mut blas, &mut cond_budget),
+                &model,
+                &request,
+                &runtime,
+            )?)
         } else {
             None
         };
@@ -1949,6 +2002,8 @@ fn hyperflow_conditioner_effect_gpu() -> Result<()> {
             }
             conditioning.push(("native", values));
         }
+        let mut dit_budget = H3Budget::sample(&device)?;
+        let visits = crate::prefill::placement_visits(request.evaluations, 1)?;
         let VideoTransformer {
             mut dit,
             table,
@@ -1956,11 +2011,18 @@ fn hyperflow_conditioner_effect_gpu() -> Result<()> {
             scale,
             ..
         } = prepare_transformer(
-            (&device, &mut blas),
+            (&device, &mut blas, &mut dit_budget),
             (&component, None, None),
             (&spec, &layout),
             (request.evaluations, 1, request.shifts),
-            None,
+            &mut |budget, args, bind_ffn| {
+                choose_single_video_dit(
+                    budget,
+                    args,
+                    bind_ffn,
+                    (true, Placement::Derived, visits, 0),
+                )
+            },
         )?;
         let s = &device.stream;
         let kernels = BlockKernels::new(&device)?;

@@ -10,8 +10,10 @@ use super::vae::{
 };
 use super::{
     AdalnTable, BlockContext, BlockKernels, Conditioner, ConditionerInput, ConditionerPrompt, Dit,
-    ImageDit, Placement, Source, conditioner_embeds, conditioner_rope, embedding_rows, image_runs,
-    stored_allocation_bytes, stored_allocation_granularity,
+    H3Budget, ImageDit, Placement, PlacementFacts, Source, choose_single_video_dit,
+    conditioner_embeds, conditioner_rope, embedding_rows, image_decode_with_device,
+    image_encode_with_device, image_runs, image_sample_with_device, stored_allocation_bytes,
+    stored_allocation_granularity,
 };
 use crate::backend::cuda::disk_read::{STAGE_READ_LIMIT, seed_dense_supply_workers, stage_read};
 use crate::backend::cuda::{
@@ -103,8 +105,7 @@ struct Replay {
 /// Conditioner stage: Qwen3-VL decoder layers `0..TEXT_ENCODER_LAYER` (released on return) map the prompt to the
 /// transformer's BF16 text rows `[rows, hidden]`. A prompt with image tokens also loads the vision tower.
 fn condition(
-    device: &Device,
-    blas: &mut Blas,
+    (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     model: &Path,
     request: &H3Request,
     runtime: &Path,
@@ -117,8 +118,7 @@ fn condition(
         .context("text encoder without vision")?
         .image_token;
     condition_prompt(
-        device,
-        blas,
+        (device, blas, budget),
         model,
         &video_conditioner_prompt(request, image_token),
         runtime,
@@ -139,8 +139,7 @@ fn video_conditioner_prompt(request: &H3Request, image_token: u32) -> Conditione
 }
 
 fn condition_prompt(
-    device: &Device,
-    blas: &mut Blas,
+    (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     model: &Path,
     prompt: &ConditionerPrompt,
     runtime: &Path,
@@ -169,7 +168,7 @@ fn condition_prompt(
     let (mut conditioner, merged, encoded) = if runs.is_empty() {
         (
             Conditioner::new(
-                device,
+                (device, budget),
                 &spec,
                 (TEXT_ENCODER_LAYER, count, 0),
                 Source::new(&encoder, &manifest, fp16),
@@ -182,6 +181,7 @@ fn condition_prompt(
     } else {
         let mut catalog =
             WeightCatalog::load_with_policy(&encoder, &spec, device, LoadPolicy::VisionOnly)?;
+        let vision_weight_bytes = catalog.bytes;
         let tower = super::super::vision_runtime::LayerNormTower::from_catalog(
             &spec,
             &mut catalog,
@@ -193,6 +193,7 @@ fn condition_prompt(
             "vision binding left unloaded owners"
         );
         device.finish_upload()?;
+        budget.charge_device("vision_tower", vision_weight_bytes)?;
         let input = crate::vision_input::MultimodalInput {
             input_ids: &prompt.tokens,
             modality_ids: &prompt.modality,
@@ -203,7 +204,7 @@ fn condition_prompt(
         let media =
             super::super::vision_runtime::LayerNormTower::request_bytes(&spec, &input, count)?;
         let conditioner = Conditioner::new(
-            device,
+            (device, budget),
             &spec,
             (TEXT_ENCODER_LAYER, count, media),
             Source::new(&encoder, &manifest, fp16),
@@ -287,8 +288,7 @@ fn finish_conditioner(
 
 /// Each ordered keyframe maps to normalized `[latent_channels, height / r, width / r]` latents.
 fn keyframes(
-    device: &Device,
-    blas: &Blas,
+    (device, blas, budget): (&Device, &Blas, &mut H3Budget),
     model: &Path,
     request: &H3Request,
     eps: Option<&CudaSlice<f32>>,
@@ -302,7 +302,7 @@ fn keyframes(
     let manifest = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?
         .minimax_h3_vae_manifest(&spec)?;
     let mut stage = VideoEncodeStage::new(
-        device,
+        (device, budget),
         (&spec, &vae_dir, &manifest),
         [request.height, request.width],
     )?;
@@ -317,13 +317,14 @@ struct VideoEncodeStage {
 
 impl VideoEncodeStage {
     fn new(
-        device: &Device,
+        (device, budget): (&Device, &mut H3Budget),
         (spec, dir, manifest): (&VaeSpec, &Path, &TensorManifest),
         [height, width]: [usize; 2],
     ) -> Result<Self> {
-        let encoder = KeyframeEncoder::new(device, spec, dir, manifest)?;
+        let encoder = KeyframeEncoder::new(device, spec, dir, manifest, budget)?;
         let tiles = VaeTiles::released(spec, height, width)?;
         let work = EncodeWork::new(&device.stream, &encoder, (tiles.height, tiles.width))?;
+        budget.charge_device("video_encode_work", work.device_bytes())?;
         Ok(Self {
             encoder,
             tiles,
@@ -559,11 +560,11 @@ fn transformer_source(
 }
 
 fn prepare_transformer(
-    (device, blas): (&Device, &mut Blas),
+    (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     (transformer, lora, gguf): (&Path, Option<&Path>, Option<&Path>),
     (spec, layout): (&H3Spec, &PackedLayout),
     (evaluations, requests, shifts): (usize, usize, (f64, f64)),
-    choose: Option<&mut super::VideoPlacementChooser<'_>>,
+    choose: &mut super::VideoPlacementChooser<'_>,
 ) -> Result<VideoTransformer> {
     let hyperflow = spec.is_hyperflow()?;
     #[cfg(feature = "cuda")]
@@ -610,23 +611,19 @@ fn prepare_transformer(
     };
     let adaln_plan = AdalnPlan::build(layout, &plan)?;
     let table = AdalnTable::build(device, blas, &source_dir, &manifest, spec, &adaln_plan)?;
+    budget.charge_device("adaln_table", table.device_bytes())?;
     let base = Source::new(&source_dir, &manifest, device.info.arch.fp16_stored_half());
     let lora = adapter
         .as_ref()
         .map(|(dir, manifest, _)| Source::new(dir, manifest, device.info.arch.fp16_stored_half()));
     let dit = Dit::with_placement(
-        device,
-        blas,
+        (device, blas, budget),
         spec,
         (rank, layout, &table),
-        base,
-        lora,
-        (
-            Placement::Derived,
-            // One supply serves every request of the session.
-            crate::prefill::placement_visits(plan.len(), requests)?,
-            choose,
-        ),
+        (base, lora),
+        // One supply serves every request of the session.
+        crate::prefill::placement_visits(plan.len(), requests)?,
+        choose,
     )?;
     Ok(VideoTransformer {
         dit,
@@ -786,12 +783,25 @@ fn run_mode<const SETUP_ONLY: bool>(
     let audio_spec = AudioVaeSpec::read(model)?;
     let (geometry, layout) = request.layout(&spec)?;
     let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
+    let kernels = BlockKernels::new(&device)?;
+    let mut budget = H3Budget::sample(&device)?;
     let noise = video_noise(
         (&device, &normal),
         (&spec, &vae),
         (&geometry, &layout),
         request,
         &draws,
+    )?;
+    let noise_device_bytes =
+        (noise.audio.len() + noise.posterior_eps.as_ref().map_or(0, |b| b.len())) * 4;
+    let noise_charged = budget.charge_device("video_noise", noise_device_bytes)?;
+    charge_request_host(
+        &mut budget,
+        "video_noise_host",
+        &[
+            std::mem::size_of_val(noise.anchor.as_slice()),
+            std::mem::size_of_val(noise.video.as_slice()),
+        ],
     )?;
     let (text, anchors) = match &draws {
         #[cfg(test)]
@@ -802,10 +812,26 @@ fn run_mode<const SETUP_ONLY: bool>(
             }
             (text, input.anchors.clone())
         }
-        NoiseDraws::Seed(_) => (
-            condition(&device, &mut blas, model, request, runtime)?,
-            keyframes(&device, &blas, model, request, noise.posterior_eps.as_ref())?,
-        ),
+        NoiseDraws::Seed(_) => {
+            let ws_before = blas.workspace_bytes();
+            let text = condition(
+                (&device, &mut blas, &mut budget.clone()),
+                model,
+                request,
+                runtime,
+            )?;
+            budget.charge_device(
+                "conditioner_blas_workspace",
+                blas.workspace_bytes().saturating_sub(ws_before),
+            )?;
+            let anchors = keyframes(
+                (&device, &blas, &mut budget.clone()),
+                model,
+                request,
+                noise.posterior_eps.as_ref(),
+            )?;
+            (text, anchors)
+        }
     };
     #[cfg(test)]
     let mut replay = match &draws {
@@ -831,7 +857,23 @@ fn run_mode<const SETUP_ONLY: bool>(
         replay.initial = (video_rows.clone(), s.clone_dtoh(audio)?);
     }
 
-    let (video, audio, free_before, mut hoist) = {
+    charge_request_host(
+        &mut budget,
+        "video_request_host",
+        &[
+            std::mem::size_of_val(text.as_slice()),
+            anchors
+                .iter()
+                .map(|anchor| std::mem::size_of_val(anchor.as_slice()))
+                .sum(),
+            std::mem::size_of_val(video_rows.as_slice()),
+        ],
+    )?;
+    let sample_transient = video_rows.len() * 4 + text.len() * 2 + layout.rows() * 8;
+    let ws_before_dit = blas.workspace_bytes();
+    let (video, audio, mut hoist) = {
+        let mut dit_budget = budget.clone();
+        let visits = crate::prefill::placement_visits(request.evaluations, 1)?;
         let VideoTransformer {
             mut dit,
             table,
@@ -840,11 +882,18 @@ fn run_mode<const SETUP_ONLY: bool>(
             audio_grid,
             scale,
         } = prepare_transformer(
-            (&device, &mut blas),
+            (&device, &mut blas, &mut dit_budget),
             (transformer, lora, gguf),
             (&spec, &layout),
             (request.evaluations, 1, request.shifts),
-            None,
+            &mut |budget, args, bind_ffn| {
+                choose_single_video_dit(
+                    budget,
+                    args,
+                    bind_ffn,
+                    (hyperflow, Placement::Derived, visits, sample_transient),
+                )
+            },
         )?;
         #[cfg(test)]
         if let Some(replay) = &mut replay {
@@ -854,7 +903,6 @@ fn run_mode<const SETUP_ONLY: bool>(
                 dit.trace_gate = Some((input.case, Rc::clone(&input.gate)));
             }
         }
-        let kernels = BlockKernels::new(&device)?;
         let context = BlockContext {
             s,
             blas: &blas,
@@ -866,7 +914,7 @@ fn run_mode<const SETUP_ONLY: bool>(
         let text = s.clone_htod(&text)?;
         let hoist = {
             let disk_tier = !dit.hoist_ready()?;
-            super::vae::hoist_video_vae(model, disk_tier, &device.info.arch)?
+            super::vae::hoist_video_vae(model, disk_tier, &device.info.arch, &mut dit_budget)?
         };
         dit.sample(
             &context,
@@ -887,8 +935,16 @@ fn run_mode<const SETUP_ONLY: bool>(
                 .context("RUNNER_FAIL refiner trace missing")?;
         }
         let (video, audio) = (s.clone_dtoh(&video)?, s.clone_dtoh(audio)?);
-        (video, audio, device.ctx.mem_get_info()?.0, hoist)
+        (video, audio, hoist)
     };
+    drop(noise);
+    budget.release_device(noise_charged)?;
+    budget.charge_device(
+        "dit_blas_workspace",
+        blas.workspace_bytes().saturating_sub(ws_before_dit),
+    )?;
+    let hoist_bytes = hoist.as_ref().map_or(0, |h| h.arena_bytes());
+    budget.charge_host("vae_hoist", hoist_bytes)?;
     s.synchronize()?;
     ensure!(
         video.iter().chain(&audio).all(|v| v.is_finite()),
@@ -901,12 +957,11 @@ fn run_mode<const SETUP_ONLY: bool>(
         (&video, &audio),
     )?;
     let generated = decode::<SETUP_ONLY, false>(
-        &device,
-        &mut blas,
-        (model, request, hoist.as_mut()),
+        (&device, &mut blas, &mut budget),
+        (model, request, hoist.take()),
         (&geometry, &vae, &audio_spec),
         (video_latents, audio_latents),
-        (free_before, super::Placement::Derived),
+        super::Placement::Derived,
     )?;
     #[cfg(test)]
     let generated = Generated {
@@ -978,12 +1033,11 @@ fn video_decode_device(
 }
 
 fn decode<const SETUP_ONLY: bool, const SERIAL: bool>(
-    device: &Device,
-    blas: &mut Blas,
-    (model, request, hoist): (&Path, &H3Request, Option<&mut super::vae::VaeHoist>),
+    (device, blas, parent_budget): (&Device, &mut Blas, &mut H3Budget),
+    (model, request, mut hoist): (&Path, &H3Request, Option<super::vae::VaeHoist>),
     (geometry, vae, audio_spec): (&Geometry, &VaeSpec, &AudioVaeSpec),
     (video_latents, audio_latents): (Vec<f32>, Vec<f32>),
-    (free_before, placement): (usize, super::Placement),
+    placement: super::Placement,
 ) -> Result<Generated> {
     let s = &device.stream;
     let r = vae.spatial_ratio;
@@ -1018,33 +1072,48 @@ fn decode<const SETUP_ONLY: bool, const SERIAL: bool>(
         + 4 * audio_latents.len()
         + AudioDecoder::work_bytes(audio_spec, (2, latents))?;
     let planned = weights + work_bytes;
-    let (free_after, total) = device.ctx.mem_get_info()?;
     if crate::backend::diagnostics_enabled() {
         eprintln!(
             "{}",
-            serde_json::json!({"h3_release": {"free_before_release_bytes": free_before,
-                "free_after_release_bytes": free_after,
+            serde_json::json!({"h3_release": {
+                "device_remaining_bytes": parent_budget.device_remaining,
                 "decoder_weight_bytes": weights, "decode_work_bytes": work_bytes,
-                "planned_bytes": planned, "total_bytes": total}})
+                "planned_bytes": planned, "total_bytes": parent_budget.device_total}})
         );
     }
     let decoder_weights = decoder_weight_bytes(&vae_manifest);
     let future =
         work_bytes + weights - decoder_weights + 3 * decode_plan.frames * pixels + (1 << 30);
+    let mut video_budget = parent_budget.clone();
+    let hoist_bytes = hoist.as_ref().map_or(0, |h| h.arena_bytes());
     let decoder = VideoDecoder::new(
         device,
         vae,
         &vae_dir,
         &vae_manifest,
         (future, placement),
-        hoist,
+        hoist.as_mut(),
+        &mut video_budget,
     )?;
+    drop(hoist);
+    if hoist_bytes > 0 {
+        video_budget.release_host(hoist_bytes)?;
+        parent_budget.release_host(hoist_bytes)?;
+    }
     #[cfg(test)]
     if SETUP_ONLY {
-        decoder.batch_setup(device, blas, &tiles, (latent_frames, lh, lw))?;
+        decoder.batch_setup(
+            device,
+            blas,
+            &tiles,
+            (latent_frames, lh, lw),
+            &mut video_budget,
+        )?;
         anyhow::bail!("H3_VAE_SETUP_COMPLETE");
     }
-    let mut work = decoder.work(device, &tiles, (latent_frames, lh, lw))?;
+    let work_before = video_budget.device_remaining;
+    let mut work = decoder.work(device, &tiles, (latent_frames, lh, lw), &mut video_budget)?;
+    let work_charged = work_before - video_budget.device_remaining;
     #[cfg(test)]
     if SERIAL {
         drop(work);
@@ -1059,16 +1128,30 @@ fn decode<const SETUP_ONLY: bool, const SERIAL: bool>(
     )?;
     let frames = geometry.frames;
     drop(work);
+    video_budget.release_device(work_charged)?;
+    video_budget.charge_device("video_decoded_output", decoded.len() * 2)?;
     #[cfg(test)]
     let video_decoded = s
         .clone_dtoh(&decoded)?
         .into_iter()
         .map(bf16::to_f32)
         .collect();
-    let rgb = decoder.rgb(device, &decoded, (frames, total_frames, pixels))?;
+    let rgb = decoder.rgb(
+        device,
+        &decoded,
+        (frames, total_frames, pixels),
+        &video_budget,
+    )?;
     let video_u8 = s.clone_dtoh(&rgb)?;
     drop((rgb, decoded, decoder));
-    let audio_decoder = AudioDecoder::new(device, audio_spec, &audio_dir, &audio_manifest)?;
+    let mut audio_budget = parent_budget.clone();
+    let audio_decoder = AudioDecoder::new(
+        device,
+        audio_spec,
+        &audio_dir,
+        &audio_manifest,
+        &mut audio_budget,
+    )?;
     let audio_device = s.clone_htod(&audio_latents)?;
     let pcm = s.clone_dtoh(&audio_decoder.decode((s, blas), &audio_device, (2, latents))?)?;
 
@@ -1180,6 +1263,7 @@ fn expand_prompt(
     Ok(caption.to_string())
 }
 
+#[cfg(test)]
 pub(super) fn image_condition(
     model: &Path,
     options: &crate::minimax_h3::ImageRunOptions,
@@ -1193,17 +1277,13 @@ pub(super) fn image_condition(
         &options.runtime_dir,
         Rc::new(Closure::new(true, "MiniMax-H3-Image conditioner".into())),
     )?;
-    condition_prompt(&device, &mut blas, model, prompt, &options.runtime_dir)
-}
-
-fn image_noise(
-    options: &crate::minimax_h3::ImageRunOptions,
-    seed: u64,
-    count: usize,
-) -> Result<Vec<f32>> {
-    let device = Device::new(options.device)?;
-    let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
-    image_noise_draws(&device, &normal, seed, count)
+    let mut budget = H3Budget::sample(&device)?;
+    condition_prompt(
+        (&device, &mut blas, &mut budget),
+        model,
+        prompt,
+        &options.runtime_dir,
+    )
 }
 
 fn image_noise_draws(
@@ -2000,6 +2080,170 @@ impl VideoSession {
     }
 }
 
+/// Host bytes held by three priced dense stages: `(total_held, pinned_bytes, deferred_supply_scratch)`.
+/// `total_held` is pinned host tiers plus full disk supply reserves; `pinned_bytes` is the
+/// pinned subset (host tiers plus supply ring slots); `deferred_supply_scratch` is the pageable
+/// worker bounce memory that `LayerSupply` grows lazily on the first disk read.
+pub(super) fn priced_host_bytes(
+    stages: &[crate::prefill::DenseStage<'_>; 3],
+    priced: &crate::prefill::PricedDense,
+) -> Result<(usize, usize, usize)> {
+    let mut total = 0usize;
+    let mut pinned = 0usize;
+    let mut deferred_scratch = 0usize;
+    for ((stage, plan), &workers) in stages.iter().zip(&priced.plans).zip(&priced.stage_workers) {
+        let disk_layers = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        let active_workers = workers.min(disk_layers);
+        let ring_slot = plan.slot_bytes.max(stage.device_staging);
+        let ring_bytes = active_workers
+            .checked_mul(ring_slot)
+            .context("resident supply ring overflow")?;
+        let scratch_bytes = active_workers
+            .checked_mul(stage.load_scratch)
+            .context("resident supply scratch overflow")?;
+        let reserve =
+            crate::prefill::supply_reserve((ring_slot, stage.load_scratch, disk_layers, workers))?;
+        debug_assert_eq!(reserve, ring_bytes + scratch_bytes);
+        total = total
+            .checked_add(plan.host_bytes)
+            .and_then(|n| n.checked_add(reserve))
+            .context("resident priced host bytes overflow")?;
+        pinned = pinned
+            .checked_add(plan.host_bytes)
+            .and_then(|n| n.checked_add(ring_bytes))
+            .context("resident pinned host bytes overflow")?;
+        deferred_scratch = deferred_scratch
+            .checked_add(scratch_bytes)
+            .context("resident deferred supply scratch overflow")?;
+    }
+    Ok((total, pinned, deferred_scratch))
+}
+
+/// Peak host bytes held by one resident video request across sampling and decode readback.
+#[cfg(feature = "cuda")]
+pub(super) fn video_request_host_bytes(
+    (spec, vae, audio): (&H3Spec, &VaeSpec, &AudioVaeSpec),
+    (geometry, layout, rgb_bytes): (&Geometry, &PackedLayout, usize),
+    anchors: usize,
+) -> Result<usize> {
+    let anchor_elems = vae
+        .latent_channels
+        .checked_mul(geometry.latent_height)
+        .and_then(|n| n.checked_mul(geometry.latent_width))
+        .and_then(|n| n.checked_mul(anchors))
+        .context("video request anchor host extent overflow")?;
+    let video_latent_elems = vae
+        .latent_channels
+        .checked_mul(geometry.latent_frames)
+        .and_then(|n| n.checked_mul(geometry.latent_height))
+        .and_then(|n| n.checked_mul(geometry.latent_width))
+        .context("video request latent host extent overflow")?;
+    let video_rows_bytes = layout
+        .video_indices
+        .len()
+        .checked_mul(spec.video_row_width())
+        .and_then(|n| n.checked_mul(4))
+        .context("video request rows host extent overflow")?;
+    let text_bytes = layout
+        .text_indices
+        .len()
+        .checked_mul(spec.text_dim)
+        .and_then(|n| n.checked_mul(2))
+        .context("video request text host extent overflow")?;
+    let audio_latent_bytes = layout
+        .audio_indices
+        .len()
+        .checked_mul(spec.audio_in_channels)
+        .and_then(|n| n.checked_mul(4))
+        .context("video request audio latent host extent overflow")?;
+    let audio_upsample = audio
+        .decoder_rates
+        .iter()
+        .try_fold(1usize, |prod, &r| prod.checked_mul(r))
+        .context("audio decoder upsample overflow")?;
+    let audio_pcm_bytes = geometry
+        .audio_latents
+        .checked_mul(audio_upsample)
+        .and_then(|n| n.checked_mul(8))
+        .context("video request audio PCM host extent overflow")?;
+    let sample_host = anchor_elems
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(video_latent_elems.checked_mul(4)?))
+        .and_then(|n| n.checked_add(text_bytes))
+        .and_then(|n| n.checked_add(video_rows_bytes.checked_mul(2)?))
+        .and_then(|n| n.checked_add(audio_latent_bytes))
+        .context("video sample host extent overflow")?;
+    let decode_host = video_latent_elems
+        .checked_mul(6)
+        .and_then(|n| n.checked_add(audio_latent_bytes))
+        .and_then(|n| n.checked_add(rgb_bytes))
+        .and_then(|n| n.checked_add(audio_pcm_bytes))
+        .context("video decode host extent overflow")?;
+    Ok(sample_host.max(decode_host))
+}
+
+/// Charges the host bytes of one-shot request buffers that stay alive while the DiT is placed and sampled.
+fn charge_request_host(budget: &mut H3Budget, stage: &str, live: &[usize]) -> Result<usize> {
+    let bytes = live
+        .iter()
+        .try_fold(0usize, |sum, &n| sum.checked_add(n))
+        .with_context(|| format!("{stage} host bytes overflow"))?;
+    budget.charge_host(stage, bytes)?;
+    Ok(bytes)
+}
+
+/// Peak host bytes held by one resident image request across sampling and decode.
+fn image_request_host_bytes(
+    image: &ImageSpec,
+    spec: &H3Spec,
+    shape: &ImageShape,
+    layout: &ImageLayout,
+) -> Result<usize> {
+    let image_rows_bytes = layout
+        .image_indices
+        .len()
+        .checked_mul(image.row_width())
+        .and_then(|n| n.checked_mul(4))
+        .context("image request rows host extent overflow")?;
+    let text_bytes = layout
+        .text_indices
+        .len()
+        .checked_mul(spec.text_dim)
+        .and_then(|n| n.checked_mul(2))
+        .context("image request text host extent overflow")?;
+    let latent_bytes = shape.latent[0]
+        .checked_mul(shape.latent[1])
+        .and_then(|n| n.checked_mul(image.in_channels))
+        .and_then(|n| n.checked_mul(4))
+        .context("image request latent host extent overflow")?;
+    let canvas_bytes = shape.canvas[0]
+        .checked_mul(shape.canvas[1])
+        .and_then(|n| n.checked_mul(12))
+        .context("image request canvas host extent overflow")?;
+    let rgb_bytes = shape.output[0]
+        .checked_mul(shape.output[1])
+        .and_then(|n| n.checked_mul(3))
+        .context("image request rgb host extent overflow")?;
+    let ref_bytes = shape.reference.map_or(Ok(0usize), |[h, w]| {
+        h.checked_mul(w)
+            .and_then(|n| n.checked_mul(12))
+            .context("image request reference host extent overflow")
+    })?;
+    image_rows_bytes
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(text_bytes))
+        .and_then(|n| n.checked_add(latent_bytes))
+        .and_then(|n| n.checked_add(canvas_bytes))
+        .and_then(|n| n.checked_add(rgb_bytes))
+        .and_then(|n| n.checked_add(ref_bytes))
+        .context("image request host extent overflow")
+}
+
 #[cfg(feature = "cuda")]
 impl VideoSession {
     pub fn open(
@@ -2069,6 +2313,15 @@ impl VideoSession {
             )
         };
         let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
+        let kernels = BlockKernels::new(&device)?;
+        let text_blas = blas("H3 conditioner")?;
+        let mut sample_blas = blas("MiniMax-H3 generate")?;
+        let encode_blas = if shape.anchors.is_empty() {
+            None
+        } else {
+            Some(blas("H3 keyframe encoder")?)
+        };
+        let mut budget = H3Budget::sample(&device)?;
         let text_manifest = MappedCheckpoint::open_component(&text_dir, "model")?
             .minimax_h3_conditioner_manifest(&text_spec, TEXT_ENCODER_LAYER)?;
         let vision = if shape.anchors.is_empty() {
@@ -2080,6 +2333,7 @@ impl VideoSession {
                 &device,
                 LoadPolicy::VisionOnly,
             )?;
+            let vision_weight_bytes = catalog.bytes;
             let tower = LayerNormTower::from_catalog(
                 &text_spec,
                 &mut catalog,
@@ -2091,32 +2345,45 @@ impl VideoSession {
                 "vision binding left unloaded owners"
             );
             device.finish_upload()?;
+            budget.charge_device("vision_tower", vision_weight_bytes)?;
             Some(tower)
         };
         let vae_dir = companion_model.join("vae");
         let vae_manifest = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?
             .minimax_h3_vae_manifest(&vae)?;
-        let encode = if shape.anchors.is_empty() {
-            None
-        } else {
-            Some((
+        let encode = match encode_blas {
+            None => None,
+            Some(encoder_blas) => Some((
                 VideoEncodeStage::new(
-                    &device,
+                    (&device, &mut budget),
                     (&vae, &vae_dir, &vae_manifest),
                     [geometry.height, geometry.width],
                 )?,
-                blas("H3 keyframe encoder")?,
-            ))
+                encoder_blas,
+            )),
         };
         let audio_dir = companion_model.join("audio_vae");
         let audio_manifest =
             MappedCheckpoint::open_component(&audio_dir, "diffusion_pytorch_model")?
                 .minimax_h3_audio_vae_manifest(&audio)?;
-        let audio_decoder = AudioDecoder::new(&device, &audio, &audio_dir, &audio_manifest)?;
+        let audio_decoder =
+            AudioDecoder::new(&device, &audio, &audio_dir, &audio_manifest, &mut budget)?;
         let decode_geometry = VideoDecodeGeometry::new(&vae, &geometry)?;
         let rgb_staging_bytes = decode_geometry
             .rgb_bytes
             .min(crate::backend::cuda::weights::UPLOAD_CHUNK_BYTES);
+        let request_host_bytes = video_request_host_bytes(
+            (&spec, &vae, &audio),
+            (&geometry, &layout, decode_geometry.rgb_bytes),
+            shape.anchors.len(),
+        )?;
+        budget.charge_host(
+            "rgb_d2h_staging",
+            rgb_staging_bytes
+                .checked_add(crate::prefill::pinned_host_overhead(rgb_staging_bytes))
+                .context("rgb staging host overhead overflow")?,
+        )?;
+        budget.charge_host("video_request_host", request_host_bytes)?;
         let slots = decode_geometry.tiles.count();
         let cap = VideoDecoder::work_batch_cap(&device, &vae, decode_geometry.tile, slots)?;
         let one_tile = TileWork::charged_bytes(
@@ -2187,29 +2454,29 @@ impl VideoSession {
             vae.layers,
             decoder_weight_bytes(&vae_manifest),
         )?;
-        let text_blas = blas("H3 conditioner")?;
-        let mut sample_blas = blas("MiniMax-H3 generate")?;
         let mut later = None;
         let transform = prepare_transformer(
-            (&device, &mut sample_blas),
+            (&device, &mut sample_blas, &mut budget),
             (&transformer, lora, gguf),
             (&spec, &layout),
             (evaluations, request_count, shifts),
-            Some(&mut |sizing, charged, owned, bind_ffn| {
-                let (dit_layers, dit_source): (Vec<_>, Vec<_>) = charged
+            &mut |budget, args, bind_ffn| {
+                let (dit_layers, dit_source): (Vec<_>, Vec<_>) = args
+                    .charged_device
                     .iter()
                     .copied()
-                    .zip(sizing.source_layers.iter().copied())
+                    .zip(args.sizing.source_layers.iter().copied())
                     .filter(|&(_, source)| source != 0)
                     .unzip();
-                let dit_fill_largest: Vec<_> = sizing
+                let dit_fill_largest: Vec<_> = args
+                    .sizing
                     .fill_largest
                     .iter()
                     .copied()
-                    .zip(sizing.source_layers.iter().copied())
+                    .zip(args.sizing.source_layers.iter().copied())
                     .filter_map(|(largest, source)| (source != 0).then_some(largest))
                     .collect();
-                let fixed = fixed + stored_allocation_bytes(owned, page)?;
+                let fixed = fixed + stored_allocation_bytes(args.owned, page)?;
                 let compute_floor =
                     attention_floor((layout.rows(), spec.heads * spec.head_dim), &device.info)?;
                 let stages = [
@@ -2228,10 +2495,10 @@ impl VideoSession {
                         device: &dit_layers,
                         source: &dit_source,
                         visits: evaluations,
-                        load_scratch: sizing.largest,
+                        load_scratch: args.sizing.largest,
                         device_staging: 0,
                         fill_largest: &dit_fill_largest,
-                        fill_workers: sizing.fill_workers,
+                        fill_workers: args.sizing.fill_workers,
                         resident_preload_bytes: 0,
                         compute_floor,
                     },
@@ -2250,28 +2517,22 @@ impl VideoSession {
                 let floors = stages.iter().try_fold(fixed + transient, |sum, stage| {
                     Ok::<_, anyhow::Error>(sum + stage.minimum_device_bytes(page)?)
                 })?;
-                bind_ffn(floors + stored_allocation_bytes(one_tile, page)?).with_context(|| {
-                    format!(
-                        "resident video FFN with {one_tile} bytes reserved for one decoder tile"
-                    )
-                })?;
-                device.ctx.synchronize()?;
-                let (free, total) = device.ctx.mem_get_info()?;
-                let remaining = DensePlacement::device_budget(free, total, floors, 0, 0)?;
-                let budget = remaining - remaining % page;
+                let ffn = bind_ffn(budget, floors + stored_allocation_bytes(one_tile, page)?)
+                    .with_context(|| {
+                        format!(
+                            "resident video FFN with {one_tile} bytes reserved for one decoder tile"
+                        )
+                    })?;
+                let remaining = budget.device_available_after("video_decoder_work", floors)?;
+                let work_budget = remaining - remaining % page;
                 let stage_and_work =
-                    DensePlacement::device_budget(free, total, fixed, 0, transient)?;
-                let available =
-                    usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
-                let host = available
-                    .checked_sub(4 << 30)
-                    .and_then(|bytes| bytes.checked_sub(rgb_staging_bytes))
-                    .context("resident video host reserve")?;
+                    budget.device_available_after("video_stages", fixed + transient)?;
+                let host = budget.spendable_pinned_host();
                 let (batch, device_budget, priced, inputs, prices, alternatives) = visit
                     .price_groups(
                         (&vae, &decode_geometry, cap),
                         stages,
-                        (stage_and_work, budget, host, page),
+                        (stage_and_work, work_budget, host, page),
                         rates,
                         ring_workers,
                     )?;
@@ -2284,6 +2545,14 @@ impl VideoSession {
                     1,
                     decode_geometry.rgb_bytes,
                 )?;
+                let tile_charge = TileWork::charged_bytes(
+                    &vae,
+                    decode_geometry.tile,
+                    batch,
+                    slots,
+                    page,
+                    decode_geometry.rgb_bytes,
+                )?;
                 let work = TileWork::with_output(
                     &device.stream,
                     &vae,
@@ -2291,13 +2560,24 @@ impl VideoSession {
                     (batch, slots),
                     (3, decode_geometry.rgb_bytes),
                 )?;
-                device.ctx.synchronize()?;
-                let (free, total) = device.ctx.mem_get_info()?;
-                let live_budget = DensePlacement::device_budget(free, total, fixed, 0, transient)?;
-                ensure!(
-                    priced.device_bytes.iter().sum::<usize>() <= live_budget,
-                    "resident video stage placement exceeds the live budget {live_budget} after allocating {batch} tiles"
-                );
+                budget.charge_device_exact("video_decoder_work", tile_charge)?;
+                let stages_device: usize = priced.device_bytes.iter().sum();
+                budget.charge_device_exact(
+                    "video_resident_stages",
+                    fixed
+                        .checked_add(stages_device)
+                        .context("resident video stage device sum overflow")?,
+                )?;
+                budget.require_device("video_transient", transient)?;
+                let (priced_host, pinned_host, deferred_supply_scratch) =
+                    priced_host_bytes(&stages, &priced)?;
+                let pinned_host_overhead = crate::prefill::pinned_host_overhead(pinned_host);
+                budget.charge_host(
+                    "video_resident_stages",
+                    priced_host
+                        .checked_add(pinned_host_overhead)
+                        .context("resident video stage host sum overflow")?,
+                )?;
                 let stage_workers = priced.stage_workers;
                 let PricedDense {
                     plans: [text, dit, decoder],
@@ -2309,7 +2589,7 @@ impl VideoSession {
                     keeps_preload_ring,
                     ..
                 } = priced;
-                let dit_fill_bounce = sizing.fill_workers
+                let dit_fill_bounce = args.sizing.fill_workers
                     * dit
                         .host
                         .iter()
@@ -2323,42 +2603,60 @@ impl VideoSession {
                         "disk_bytes": visits * plan.disk_bytes,
                     })
                 };
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"h3_video_resident_plan": {
-                        "device_budget": device_budget, "host_budget": host, "transient_bytes": transient,
-                        "shared_ffn_rgb_bytes": decode_geometry.rgb_bytes, "rgb_d2h_staging_bytes": rgb_staging_bytes,
-                        "dit_fill_bounce_bytes": dit_fill_bounce,
-                        "decoder_preload_ring_bytes": if decoder.resident_bytes > 0 { decoder_preload_ring } else { 0 },
-                        "keeps_decoder_preload_ring": keeps_preload_ring,
-                        "decoder_group_prices": alternatives,
-                        "decoder_launch_seconds": visit.launch_seconds, "decoder_handoff_seconds": visit.handoff_seconds,
-                        "device_memory_bytes_per_second": device.info.memory_bytes_per_second,
-                        "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes,
-                        "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
-                        "reader_prices": prices, "stage_workers": stage_workers,
-                        "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
-                        "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
-                        "dit_rows": layout.rows(), "dit_compute_floor_seconds": compute_floor,
-                        "conditioner": &text, "dit": &dit, "decoder": &decoder,
-                        "request_demand": {
-                            "conditioner": demand(&text, 1), "dit": demand(&dit, evaluations),
-                            "decoder": demand(&decoder, decoder_visits),
-                        },
-                        "decoder_tile_batch": batch, "decoder_tile_cap": cap, "decoder_work_budget": budget, "decoder_work_bytes": bytes,
-                        "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
-                        "dit_visits": evaluations, "decoder_visits": decoder_visits,
-                        "placement_inputs": inputs,
-                    }})
-                );
-                later = Some((text, stage_workers[0], decoder, work));
-                Ok(dit)
-            }),
+                let mut plan_fields = match serde_json::json!({
+                    "mode": "resident",
+                    "hyperflow": hyperflow,
+                    "budget": &budget,
+                    "ffn": ffn.json(),
+                    "device_budget": device_budget, "host_budget": host, "transient_bytes": transient,
+                    "request_host_bytes": request_host_bytes,
+                    "pinned_host_overhead_bytes": pinned_host_overhead,
+                    "deferred_supply_scratch_bytes": deferred_supply_scratch,
+                    "shared_ffn_rgb_bytes": decode_geometry.rgb_bytes, "rgb_d2h_staging_bytes": rgb_staging_bytes,
+                    "dit_fill_bounce_bytes": dit_fill_bounce,
+                    "decoder_preload_ring_bytes": if decoder.resident_bytes > 0 { decoder_preload_ring } else { 0 },
+                    "keeps_decoder_preload_ring": keeps_preload_ring,
+                    "decoder_group_prices": alternatives,
+                    "decoder_launch_seconds": visit.launch_seconds, "decoder_handoff_seconds": visit.handoff_seconds,
+                    "device_memory_bytes_per_second": device.info.memory_bytes_per_second,
+                    "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes,
+                }) {
+                    serde_json::Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let serde_json::Value::Object(extra) = serde_json::json!({
+                    "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                    "reader_prices": prices, "stage_workers": stage_workers,
+                    "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
+                    "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
+                    "dit_rows": layout.rows(), "dit_compute_floor_seconds": compute_floor,
+                    "conditioner": &text, "dit": &dit, "decoder": &decoder,
+                    "request_demand": {
+                        "conditioner": demand(&text, 1), "dit": demand(&dit, evaluations),
+                        "decoder": demand(&decoder, decoder_visits),
+                    },
+                    "decoder_tile_batch": batch, "decoder_tile_cap": cap, "decoder_work_budget": work_budget, "decoder_work_bytes": bytes,
+                    "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
+                    "dit_visits": evaluations, "decoder_visits": decoder_visits,
+                    "placement_inputs": inputs,
+                }) {
+                    plan_fields.extend(extra);
+                }
+                eprintln!("{}", serde_json::json!({"h3_video_plan": plan_fields}));
+                later = Some((
+                    text,
+                    stage_workers[0],
+                    decoder,
+                    work,
+                    deferred_supply_scratch,
+                ));
+                Ok((dit, stage_workers[1], ffn))
+            },
         )?;
-        let (text_plan, text_workers, decode_plan, work) =
+        let (text_plan, text_workers, decode_plan, work, deferred_supply_scratch) =
             later.context("resident video placement was not bound")?;
         let conditioner = Conditioner::with_plan(
-            &device,
+            (&device, &mut budget),
             &text_spec,
             (TEXT_ENCODER_LAYER, count, transient),
             Source::new(
@@ -2370,9 +2668,13 @@ impl VideoSession {
             request_count,
         )?;
         conditioner.prepare(&text_blas, count)?;
-        let video = VideoDecoder::with_plan(&device, (&vae, &vae_dir, &vae_manifest), decode_plan)?;
+        let video = VideoDecoder::with_plan(
+            &device,
+            (&vae, &vae_dir, &vae_manifest),
+            decode_plan,
+            &budget,
+        )?;
         video.bind_groups(&mut sample_blas, &work, cap)?;
-        let kernels = BlockKernels::new(&device)?;
         let rgb_staging = crate::backend::cuda::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
         let untimed = Some(crate::backend::gpu::EVENT_DISABLE_TIMING);
         let rgb_ready = device.ctx.new_event(untimed)?;
@@ -2381,11 +2683,31 @@ impl VideoSession {
             device.ctx.new_event(untimed)?,
         ];
         device.finish_upload()?;
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, _) = device.ctx.mem_get_info()?;
+        let required_device = budget
+            .device_reserve
+            .checked_add(transient)
+            .context("resident video device reserve overflow")?;
         ensure!(
-            free >= total / 16 + transient,
-            "resident video needs {} free bytes for transient work and reserve, found {free}",
-            total / 16 + transient
+            free >= required_device,
+            "resident video needs {required_device} free device bytes for transient work and reserve, found {free}"
+        );
+        let host_free = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        let required_host = budget
+            .host_reserve
+            .checked_add(request_host_bytes)
+            .context("resident video host reserve overflow")?;
+        ensure!(
+            host_free >= required_host,
+            "resident video needs {required_host} available host bytes for request work and reserve, found {host_free}"
+        );
+        let steady_host = host_free.saturating_add(super::live_fill_bounce_bytes());
+        let steady_required = required_host
+            .checked_add(deferred_supply_scratch)
+            .context("resident video steady host reserve overflow")?;
+        ensure!(
+            steady_host >= steady_required,
+            "resident video steady state needs {steady_required} host bytes (reserve + request + {deferred_supply_scratch} deferred supply scratch), found {steady_host} (live_free={host_free})"
         );
         Ok(Self {
             device,
@@ -2624,11 +2946,22 @@ impl ImageSession {
             )
         };
         let normal = cubin::module(&d.ctx, "sample")?.load_function("philox_normal_f32")?;
+        let kernels = BlockKernels::new(&d)?;
+        let mut decode_blas = blas("image VAE")?;
+        let text_blas = blas("MiniMax-H3-Image conditioner")?;
+        let mut sample_blas = blas("MiniMax-H3-Image")?;
+        let encoder_blas = if shape.reference.is_some() {
+            Some(blas("image VAE encoder")?)
+        } else {
+            None
+        };
+        let mut budget = H3Budget::sample(&d)?;
         let text_manifest = MappedCheckpoint::open_component(&dir, "model")?
             .minimax_h3_conditioner_manifest(&text_spec, TEXT_ENCODER_LAYER)?;
         let vision = if shape.reference.is_some() {
             let mut catalog =
                 WeightCatalog::load_with_policy(&dir, &text_spec, &d, LoadPolicy::VisionOnly)?;
+            let vision_weight_bytes = catalog.bytes;
             let tower = LayerNormTower::from_catalog(
                 &text_spec,
                 &mut catalog,
@@ -2640,10 +2973,13 @@ impl ImageSession {
                 "vision binding left unloaded owners"
             );
             d.finish_upload()?;
+            budget.charge_device("vision_tower", vision_weight_bytes)?;
             Some(tower)
         } else {
             None
         };
+        let request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?;
+        budget.charge_host("image_request_host", request_host_bytes)?;
         let (conditioner_layers, conditioner_largest) =
             Conditioner::layer_sizes(&text_manifest, TEXT_ENCODER_LAYER)?;
         let conditioner_fixed =
@@ -2666,8 +3002,6 @@ impl ImageSession {
         let (disk_probe_bytes, disk, ring_workers) =
             seed_dense_supply_workers(&dir, &text_manifest, &options.runtime_dir)?;
         let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&d)?;
-        let mut decode_blas = blas("image VAE")?;
-        let text_blas = blas("MiniMax-H3-Image conditioner")?;
         let device_fixed = stored_allocation_bytes(conditioner_fixed, device_page)?
             .checked_add(stored_allocation_bytes(decoder_fixed, device_page)?)
             .context("resident image fixed weights overflow")?;
@@ -2687,24 +3021,34 @@ impl ImageSession {
             disk: disk_rates,
             readers,
         };
-        let mut sample_blas = blas("MiniMax-H3-Image")?;
+        let mut encoder = match (shape.reference, encoder_blas) {
+            (Some(extent), Some(encoder_blas)) => {
+                let setup = ImageEncodeSetup::new(
+                    &d,
+                    (&vae_dir, &vae, &vae_manifest),
+                    extent,
+                    &mut budget,
+                )?;
+                Some((setup, encoder_blas))
+            }
+            (None, None) => None,
+            _ => anyhow::bail!("resident image encoder handle mismatch"),
+        };
         let table =
             AdalnTable::build(&d, &mut sample_blas, &transformer, &manifest, &spec, &adaln)?;
+        budget.charge_device("adaln_table", table.device_bytes())?;
         let mut later = None;
         let dit = ImageDit::resident(
-            &d,
-            &mut sample_blas,
+            (&d, &mut sample_blas, &mut budget),
             (&spec, &image),
             &layout,
             (&transformer, &manifest),
             // One supply serves every request of the session.
             crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
-            &mut |sizing, owned, bind_ffn| {
-                use crate::prefill::{
-                    DensePlacement, DenseStage, PricedDense, try_price_reader_counts,
-                };
+            &mut |budget, args, bind_ffn| {
+                use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts};
                 let fixed = device_fixed
-                    .checked_add(stored_allocation_bytes(owned, device_page)?)
+                    .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
                 let compute_floor =
                     attention_floor((layout.rows(), spec.heads * spec.head_dim), &d.info)?;
@@ -2721,13 +3065,13 @@ impl ImageSession {
                         compute_floor: 0.0,
                     },
                     DenseStage {
-                        device: &sizing.layers,
-                        source: &sizing.source_layers,
+                        device: &args.sizing.layers,
+                        source: &args.sizing.source_layers,
                         visits: schedule.timesteps.len(),
-                        load_scratch: sizing.largest,
+                        load_scratch: args.sizing.largest,
                         device_staging: 0,
-                        fill_largest: &sizing.fill_largest,
-                        fill_workers: sizing.fill_workers,
+                        fill_largest: &args.sizing.fill_largest,
+                        fill_workers: args.sizing.fill_workers,
                         resident_preload_bytes: 0,
                         compute_floor,
                     },
@@ -2743,15 +3087,7 @@ impl ImageSession {
                         compute_floor: 0.0,
                     },
                 ];
-                let encoder = shape
-                    .reference
-                    .map(|extent| -> Result<_> {
-                        let encoder_blas = blas("image VAE encoder")?;
-                        let setup =
-                            ImageEncodeSetup::new(&d, (&vae_dir, &vae, &vae_manifest), extent)?;
-                        Ok((setup, encoder_blas))
-                    })
-                    .transpose()?;
+                let encoder = encoder.take();
                 let (encoder_work, encoder_transient) =
                     encoder.as_ref().map_or((0, 0), |(setup, _)| {
                         (setup.minimum_work(), setup.transient_bytes)
@@ -2778,21 +3114,18 @@ impl ImageSession {
                 let ffn_pending = decoder_pending
                     .checked_add(stored_allocation_bytes(encoder_work, device_page)?)
                     .context("resident image encoder floor overflow")?;
-                let ffn = bind_ffn(ffn_pending)?;
+                let ffn = bind_ffn(budget, ffn_pending)?;
                 let encode = encoder
                     .map(|(setup, blas)| -> Result<_> {
-                        Ok((setup.bind(&d, decoder_pending)?, blas))
+                        Ok((setup.bind(&d, decoder_pending, budget)?, blas))
                     })
                     .transpose()?;
-                let decoder_work = ImageDecodeStage::prepare_work(&d, &vae, shape.canvas, pending)?;
+                let decoder_work =
+                    ImageDecodeStage::prepare_work(&d, &vae, shape.canvas, pending, budget)?;
                 let decoder_visits = decoder_work.visits();
                 stages[2].visits = decoder_visits;
-                d.ctx.synchronize()?;
-                let (free, total) = d.ctx.mem_get_info()?;
-                let host_available =
-                    usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
-                let host = host_available.saturating_sub(4 << 30);
-                let device = DensePlacement::device_budget(free, total, fixed, 0, temporary)?;
+                let device = budget.device_available_after("image_stages", fixed + temporary)?;
+                let host = budget.spendable_pinned_host();
                 let (priced, prices) = try_price_reader_counts(
                     stages,
                     (device, host, device_page),
@@ -2805,6 +3138,23 @@ impl ImageSession {
                         "resident image slots and weights cannot fit device={device} host={host} bytes"
                     )
                 })?;
+                let stages_device: usize = priced.device_bytes.iter().sum();
+                budget.charge_device_exact(
+                    "image_resident_stages",
+                    fixed
+                        .checked_add(stages_device)
+                        .context("resident image stage device sum overflow")?,
+                )?;
+                budget.require_device("image_transient", temporary)?;
+                let (priced_host, pinned_host, deferred_supply_scratch) =
+                    priced_host_bytes(&stages, &priced)?;
+                let pinned_host_overhead = crate::prefill::pinned_host_overhead(pinned_host);
+                budget.charge_host(
+                    "image_resident_stages",
+                    priced_host
+                        .checked_add(pinned_host_overhead)
+                        .context("resident image stage host sum overflow")?,
+                )?;
                 let (stage_workers, priced_rates) = (priced.stage_workers, priced.rates);
                 let PricedDense {
                     plans: [text, dit, decode],
@@ -2816,40 +3166,59 @@ impl ImageSession {
                     keeps_preload_ring,
                     ..
                 } = priced;
-                let dit_fill_bounce = sizing.fill_workers
+                let dit_fill_bounce = args.sizing.fill_workers
                     * dit
                         .host
                         .iter()
-                        .zip(&sizing.fill_largest)
+                        .zip(&args.sizing.fill_largest)
                         .filter_map(|(&pinned, &largest)| pinned.then_some(largest))
                         .max()
                         .unwrap_or(0);
-                let device_after = device_fixed + temporary + device_bytes[0] + device_bytes[2];
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"h3_image_resident_plan": {
-                        "canvas": shape.canvas, "packed_rows": layout.rows(),
-                        "device_free_before_placement": free, "device_budget": device, "host_available_bytes": host_available, "host_budget": host,
-                        "dit_fill_bounce_bytes": dit_fill_bounce,
-                        "decoder_preload_ring_bytes": if decode.resident_bytes > 0 { decoder_preload_ring } else { 0 },
-                        "keeps_decoder_preload_ring": keeps_preload_ring,
-                        "transient_device_bytes": temporary, "decoder_fixed_gpu_bytes": decoder_fixed,
-                        "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes, "disk_ring_workers": ring_workers,
-                        "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
-                        "reader_prices": prices, "stage_workers": stage_workers,
-                        "device_allocation_granularity": device_page,
-                        "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
-                        "dit_compute_floor_seconds": compute_floor,
-                        "conditioner_charged_device_bytes": device_bytes[0],
-                        "dit_charged_device_bytes": device_bytes[1],
-                        "decoder_charged_device_bytes": device_bytes[2],
-                        "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
-                        "conditioner": &text, "dit": &dit, "decoder": &decode,
-                        "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
-                        "placement_inputs": placement_inputs(
-                            &stages, (device, host, device_page), priced_rates, (0.0, stage_workers)),
-                    }})
-                );
+                let facts = PlacementFacts {
+                    free_bytes: budget.device_remaining + budget.device_reserve,
+                    total_bytes: budget.device_total,
+                    owned_bytes: args.owned,
+                    largest_bytes: args.sizing.largest,
+                    host_available_bytes: Some(host),
+                    device_budget: dit.resident_bytes + 2 * dit.slot_bytes,
+                    host_budget: dit.host_bytes,
+                };
+                let mut plan_fields = match serde_json::json!({
+                    "mode": "resident",
+                    "budget": &budget,
+                    "ffn": ffn.json(),
+                    "canvas": shape.canvas, "packed_rows": layout.rows(),
+                    "device_budget": device, "host_budget": host,
+                    "request_host_bytes": request_host_bytes,
+                    "pinned_host_overhead_bytes": pinned_host_overhead,
+                    "deferred_supply_scratch_bytes": deferred_supply_scratch,
+                    "dit_fill_bounce_bytes": dit_fill_bounce,
+                    "decoder_preload_ring_bytes": if decode.resident_bytes > 0 { decoder_preload_ring } else { 0 },
+                    "keeps_decoder_preload_ring": keeps_preload_ring,
+                    "transient_device_bytes": temporary, "decoder_fixed_gpu_bytes": decoder_fixed,
+                    "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes, "disk_ring_workers": ring_workers,
+                }) {
+                    serde_json::Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let serde_json::Value::Object(extra) = serde_json::json!({
+                    "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                    "reader_prices": prices, "stage_workers": stage_workers,
+                    "device_allocation_granularity": device_page,
+                    "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
+                    "dit_compute_floor_seconds": compute_floor,
+                    "conditioner_charged_device_bytes": device_bytes[0],
+                    "dit_charged_device_bytes": device_bytes[1],
+                    "decoder_charged_device_bytes": device_bytes[2],
+                    "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
+                    "conditioner": &text, "dit": &dit, "decoder": &decode,
+                    "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
+                    "placement_inputs": placement_inputs(
+                        &stages, (device, host, device_page), priced_rates, (0.0, stage_workers)),
+                }) {
+                    plan_fields.extend(extra);
+                }
+                eprintln!("{}", serde_json::json!({"h3_image_plan": plan_fields}));
                 later = Some((
                     text,
                     stage_workers[0],
@@ -2857,14 +3226,22 @@ impl ImageSession {
                     decoder_work,
                     encode,
                     temporary,
+                    deferred_supply_scratch,
                 ));
-                Ok((dit, device_after, ffn))
+                Ok((dit, stage_workers[1], ffn, facts))
             },
         )?;
-        let (text_plan, text_workers, decode_plan, decoder_work, encode, temporary) =
-            later.context("resident image placement was not bound")?;
+        let (
+            text_plan,
+            text_workers,
+            decode_plan,
+            decoder_work,
+            encode,
+            temporary,
+            deferred_supply_scratch,
+        ) = later.context("resident image placement was not bound")?;
         let conditioner = Conditioner::with_plan(
-            &d,
+            (&d, &mut budget),
             &text_spec,
             (TEXT_ENCODER_LAYER, count, temporary),
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
@@ -2878,16 +3255,34 @@ impl ImageSession {
             (&vae_dir, &vae, &vae_manifest),
             decoder_work,
             decode_plan,
+            &budget,
         )?;
-        let kernels = BlockKernels::new(&d)?;
         d.finish_upload()?;
-        let (free, total) = d.ctx.mem_get_info()?;
-        let required = (total / 16)
+        let (free, _) = d.ctx.mem_get_info()?;
+        let required_device = budget
+            .device_reserve
             .checked_add(temporary)
-            .context("resident reserve overflow")?;
+            .context("resident image device reserve overflow")?;
         ensure!(
-            free >= required,
-            "resident image setup needs {required} free bytes for transient work and reserve, found {free}"
+            free >= required_device,
+            "resident image setup needs {required_device} free device bytes for transient work and reserve, found {free}"
+        );
+        let host_free = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        let required_host = budget
+            .host_reserve
+            .checked_add(request_host_bytes)
+            .context("resident image host reserve overflow")?;
+        ensure!(
+            host_free >= required_host,
+            "resident image setup needs {required_host} available host bytes for request work and reserve, found {host_free}"
+        );
+        let steady_host = host_free.saturating_add(super::live_fill_bounce_bytes());
+        let steady_required = required_host
+            .checked_add(deferred_supply_scratch)
+            .context("resident image steady host reserve overflow")?;
+        ensure!(
+            steady_host >= steady_required,
+            "resident image steady state needs {steady_required} host bytes (reserve + request + {deferred_supply_scratch} deferred supply scratch), found {steady_host} (live_free={host_free})"
         );
         let text = ConditionerStage {
             dir,
@@ -2937,14 +3332,26 @@ enum ImageStages<'a> {
         model: &'a Path,
         options: &'a ImageRunOptions,
         prompt: String,
+        device: Box<Device>,
+        normal: crate::backend::gpu::CudaFunction,
+        blas: Box<Blas>,
+        budget: H3Budget,
     },
     Resident(&'a mut ImageSession, &'a ImageInput),
 }
 
 impl ImageStages<'_> {
+    /// A resident session charged `image_request_host_bytes` at open.
+    fn charge_request_host(&mut self, live: &[usize]) -> Result<()> {
+        if let Self::Single { budget, .. } = self {
+            charge_request_host(budget, "image_request_host", live)?;
+        }
+        Ok(())
+    }
+
     fn noise(&self, seed: u64, count: usize) -> Result<Vec<f32>> {
         match self {
-            Self::Single { options, .. } => image_noise(options, seed, count),
+            Self::Single { device, normal, .. } => image_noise_draws(device, normal, seed, count),
             Self::Resident(session, _) => {
                 image_noise_draws(&session.d, &session.normal, seed, count)
             }
@@ -2958,13 +3365,28 @@ impl ImageStages<'_> {
         epsilon: &[f32],
     ) -> Result<(Vec<f32>, [usize; 2])> {
         match self {
-            Self::Single { model, options, .. } => super::image_encode(
+            Self::Single {
                 model,
-                (options.device, &options.runtime_dir),
-                extent,
-                rgb,
-                epsilon,
-            ),
+                device,
+                blas,
+                budget,
+                ..
+            } => {
+                let ws_before = blas.workspace_bytes();
+                let mut stage_budget = budget.clone();
+                let out = image_encode_with_device(
+                    (device.as_ref(), blas.as_ref(), &mut stage_budget),
+                    model,
+                    extent,
+                    rgb,
+                    epsilon,
+                )?;
+                budget.charge_device(
+                    "image_encode_blas_workspace",
+                    blas.workspace_bytes().saturating_sub(ws_before),
+                )?;
+                Ok(out)
+            }
             Self::Resident(session, _) => {
                 let (stage, blas) = session
                     .encode
@@ -2987,6 +3409,10 @@ impl ImageStages<'_> {
                 model,
                 options,
                 prompt,
+                device,
+                blas,
+                budget,
+                ..
             } => {
                 let pres = crate::minimax_h3::image_presentation(
                     model,
@@ -3012,7 +3438,18 @@ impl ImageStages<'_> {
                     grids: pres.grids,
                     pixels: pres.pixel_values,
                 };
-                let text = image_condition(model, options, &prompt)?;
+                let ws_before = blas.workspace_bytes();
+                let mut stage_budget = budget.clone();
+                let text = condition_prompt(
+                    (device.as_ref(), blas.as_mut(), &mut stage_budget),
+                    model,
+                    &prompt,
+                    &options.runtime_dir,
+                )?;
+                budget.charge_device(
+                    "image_condition_blas_workspace",
+                    blas.workspace_bytes().saturating_sub(ws_before),
+                )?;
                 (layout, text)
             }
             Self::Resident(session, input) => {
@@ -3029,13 +3466,28 @@ impl ImageStages<'_> {
 
     fn sample(&mut self, layout: &ImageLayout, rows: &[f32], text: &[bf16]) -> Result<Vec<f32>> {
         match self {
-            Self::Single { model, options, .. } => super::image_sample(
+            Self::Single {
                 model,
-                layout,
-                (options.device, &options.runtime_dir),
-                rows,
-                text,
-            ),
+                device,
+                blas,
+                budget,
+                ..
+            } => {
+                let ws_before = blas.workspace_bytes();
+                let mut stage_budget = budget.clone();
+                let out = image_sample_with_device(
+                    (device.as_ref(), blas.as_mut(), &mut stage_budget),
+                    model,
+                    layout,
+                    (rows, text),
+                    (None, None),
+                )?;
+                budget.charge_device(
+                    "image_sample_blas_workspace",
+                    blas.workspace_bytes().saturating_sub(ws_before),
+                )?;
+                Ok(out)
+            }
             Self::Resident(session, _) => {
                 let context = BlockContext {
                     s: &session.d.stream,
@@ -3057,12 +3509,21 @@ impl ImageStages<'_> {
 
     fn decode(&mut self, extent: [usize; 2], values: &[f32]) -> Result<Vec<f32>> {
         match self {
-            Self::Single { model, options, .. } => super::image_decode(
+            Self::Single {
                 model,
-                (options.device, &options.runtime_dir),
-                extent,
-                values,
-            ),
+                device,
+                blas,
+                budget,
+                ..
+            } => {
+                let mut stage_budget = budget.clone();
+                image_decode_with_device(
+                    (device.as_ref(), blas.as_mut(), &mut stage_budget),
+                    model,
+                    extent,
+                    values,
+                )
+            }
             Self::Resident(session, _) => {
                 session.decode.run(&session.d, &session.decode_blas, values)
             }
@@ -3096,6 +3557,16 @@ pub(crate) fn image_pass(
         None => request.prompt.clone(),
     };
     let spec = ImageSpec::read(model)?;
+    let device = Device::new(options.device)?;
+    let ops = Ops::new(&device.ctx)?;
+    let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
+    let blas = super::open_blas(
+        &device,
+        &ops,
+        &options.runtime_dir,
+        Rc::new(Closure::new(true, "MiniMax-H3-Image".into())),
+    )?;
+    let budget = H3Budget::sample(&device)?;
     image_render(
         request,
         &spec,
@@ -3104,6 +3575,10 @@ pub(crate) fn image_pass(
             model,
             options,
             prompt,
+            device: Box::new(device),
+            normal,
+            blas: Box::new(blas),
+            budget,
         },
     )
 }
@@ -3181,6 +3656,18 @@ fn image_render(
         )?);
     }
     ensure!(mix_cursor == noise.len(), "mix draw extent");
+    stages.charge_request_host(&[
+        std::mem::size_of_val(noise.as_slice()),
+        prepared
+            .iter()
+            .map(|pref| std::mem::size_of_val(pref.rgb_f32.as_slice()))
+            .sum(),
+        encoded
+            .iter()
+            .map(|latent| std::mem::size_of_val(latent.as_slice()))
+            .sum(),
+        std::mem::size_of_val(reference_rows.as_slice()),
+    ])?;
     let (layout, text) =
         stages.condition(spec, request, &reference_extents, [latent_h, latent_w])?;
     let generated = &noise[generated_at..mix_at];
@@ -3190,6 +3677,10 @@ fn image_render(
     );
     let mut rows = reference_rows.clone();
     rows.extend_from_slice(generated);
+    stages.charge_request_host(&[
+        std::mem::size_of_val(rows.as_slice()),
+        std::mem::size_of_val(text.as_slice()),
+    ])?;
     let sampled = stages.sample(&layout, &rows, &text)?;
     let prefix = layout.reference_rows * width;
     ensure!(

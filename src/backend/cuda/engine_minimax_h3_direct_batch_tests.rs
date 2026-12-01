@@ -534,12 +534,19 @@ fn fill_schedule_keeps_serial_when_the_derived_host_budget_does_not_fit() -> Res
     let request = owned(entry, &mut arena, 0);
     let counter = || LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
     let before = counter();
-    let schedule = schedule_fill("gate", &dir, Vec::new(), 0)?;
+    let host_remaining = 16usize << 30;
+    let schedule = schedule_fill("gate", &dir, Vec::new(), host_remaining, 0)?;
     ensure!(
         matches!(schedule, FillSchedule::Serial(_)),
         "empty batch scheduled in the background"
     );
-    let schedule = schedule_fill("gate", &dir, vec![request.clone()], usize::MAX / 2)?;
+    let schedule = schedule_fill(
+        "gate",
+        &dir,
+        vec![request.clone()],
+        host_remaining,
+        usize::MAX / 2,
+    )?;
     ensure!(
         matches!(schedule, FillSchedule::Serial(_)),
         "unusable host budget scheduled in the background"
@@ -548,7 +555,7 @@ fn fill_schedule_keeps_serial_when_the_derived_host_budget_does_not_fit() -> Res
         counter() == before,
         "a serial fill kept a bounce reservation"
     );
-    match schedule_fill("gate", &dir, vec![request], 0)? {
+    match schedule_fill("gate", &dir, vec![request], host_remaining, 0)? {
         FillSchedule::Background(fill) => {
             ensure!(
                 counter() > before,
@@ -828,23 +835,14 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
         32
     ];
     // 4090 cold one-shot: drives=3, 43 GiB available -> in_flight=6, chunk=32 MiB.
-    let p4090_dit = derive_resident_ring(
-        &dit_specs,
-        (3, 3),
-        (43 * gib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let reserve = crate::prefill::host_reserve(16 << 30);
+    let p4090_dit = derive_resident_ring(&dit_specs, (3, 3), (43 * gib, reserve), 4096)?;
     assert!(p4090_dit.ring);
     assert_eq!(p4090_dit.in_flight, 6);
     assert_eq!(p4090_dit.chunk_bytes, 32 * mib);
     assert_eq!(p4090_dit.slot_bytes, 32 * mib);
     assert_eq!(p4090_dit.ring_bytes, 192 * mib);
-    let p4090_vae = derive_resident_ring(
-        &vae_specs,
-        (3, 3),
-        (6 * gib + 440 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let p4090_vae = derive_resident_ring(&vae_specs, (3, 3), (6 * gib + 440 * mib, reserve), 4096)?;
     assert!(p4090_vae.ring);
     assert_eq!(p4090_vae.in_flight, 6);
     assert_eq!(p4090_vae.chunk_bytes, 32 * mib);
@@ -860,63 +858,35 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
         };
         12
     ];
-    let t4_fresh = derive_resident_ring(
-        &t4_specs,
-        (1, 3),
-        (10 * gib + 512 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let t4_fresh = derive_resident_ring(&t4_specs, (1, 3), (10 * gib + 512 * mib, reserve), 4096)?;
     assert!(t4_fresh.ring);
     assert_eq!(t4_fresh.in_flight, 4);
     assert_eq!(t4_fresh.chunk_bytes, 32 * mib);
     assert_eq!(t4_fresh.ring_bytes, 128 * mib);
 
-    let t4_tight = derive_resident_ring(
-        &t4_specs,
-        (1, 3),
-        (4 * gib + 512 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let t4_tight = derive_resident_ring(&t4_specs, (1, 3), (4 * gib + 512 * mib, reserve), 4096)?;
     assert!(t4_tight.ring);
     assert_eq!(t4_tight.in_flight, 4);
     assert_eq!(t4_tight.chunk_bytes, 8 * mib);
 
-    let t4_very_tight = derive_resident_ring(
-        &t4_specs,
-        (1, 3),
-        (4 * gib + 100 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let t4_very_tight =
+        derive_resident_ring(&t4_specs, (1, 3), (4 * gib + 100 * mib, reserve), 4096)?;
     assert!(t4_very_tight.ring);
     assert_eq!(t4_very_tight.in_flight, 4);
     assert_eq!(t4_very_tight.chunk_bytes, 8 * mib);
 
-    let t4_min_chunk = derive_resident_ring(
-        &t4_specs,
-        (1, 3),
-        (4 * gib + 40 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let t4_min_chunk =
+        derive_resident_ring(&t4_specs, (1, 3), (4 * gib + 40 * mib, reserve), 4096)?;
     assert!(t4_min_chunk.ring);
     assert_eq!(t4_min_chunk.in_flight, 4);
     assert_eq!(t4_min_chunk.chunk_bytes, 4 * mib);
 
-    let t4_extreme = derive_resident_ring(
-        &t4_specs,
-        (1, 3),
-        (4 * gib + 20 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let t4_extreme = derive_resident_ring(&t4_specs, (1, 3), (4 * gib + 20 * mib, reserve), 4096)?;
     assert!(t4_extreme.ring);
     assert_eq!(t4_extreme.in_flight, 2);
     assert_eq!(t4_extreme.chunk_bytes, 4 * mib);
 
-    let t4_serial = derive_resident_ring(
-        &t4_specs,
-        (1, 3),
-        (4 * gib + 5 * mib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let t4_serial = derive_resident_ring(&t4_specs, (1, 3), (4 * gib + 5 * mib, reserve), 4096)?;
     assert!(!t4_serial.ring);
     assert_eq!(t4_serial.in_flight, 1);
 
@@ -928,12 +898,7 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
         };
         1
     ];
-    let p_small = derive_resident_ring(
-        &two_chunks,
-        (3, 1),
-        (43 * gib, RESIDENT_RING_HOST_RESERVE),
-        4096,
-    )?;
+    let p_small = derive_resident_ring(&two_chunks, (3, 1), (43 * gib, reserve), 4096)?;
     assert!(p_small.ring);
     assert_eq!(p_small.chunks, 2);
     assert_eq!(p_small.in_flight, 2);
@@ -949,7 +914,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     // Recorded 4090 HyperFlow (#360 q3-B1) host/device budgets and stage geometries.
     let avail_4090 = 46_762_835_968usize;
     let rgb_staging = 33_554_432usize;
-    let host_budget_4090 = avail_4090 - RESIDENT_RING_HOST_RESERVE - rgb_staging;
+    let host_budget_4090 = avail_4090 - crate::prefill::host_reserve(16 << 30) - rgb_staging;
     let device_budget_4090 = 12_679_979_008usize;
     let rates_4090 = (19_185_568_991.886_97, 5_278_244_568.499_23);
     let cond_layer = 975_175_680usize;
@@ -1132,7 +1097,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let uncounted_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (uncounted_vae_avail, RESIDENT_RING_HOST_RESERVE),
+        (uncounted_vae_avail, crate::prefill::host_reserve(16 << 30)),
         4096,
     )?;
     assert!(!uncounted_ring.ring);
@@ -1164,7 +1129,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let fixed_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (fixed_vae_avail, RESIDENT_RING_HOST_RESERVE),
+        (fixed_vae_avail, crate::prefill::host_reserve(16 << 30)),
         4096,
     )?;
     assert!(fixed_ring.ring);
@@ -1229,7 +1194,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     assert!(one_short.keeps_preload_ring);
     assert_eq!(one_short.plans[0].host.iter().filter(|&&h| h).count(), 1);
     assert_eq!(one_short.plans[1].host.iter().filter(|&&h| h).count(), 4);
-    let one_short_avail = RESIDENT_RING_HOST_RESERVE + (exact_for_two - 1)
+    let one_short_avail = crate::prefill::host_reserve(16 << 30) + (exact_for_two - 1)
         - one_short.plans[0].host_bytes
         - 2 * 110 * MIB
         - one_short.plans[1].host_bytes
@@ -1237,7 +1202,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let one_short_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (one_short_avail, RESIDENT_RING_HOST_RESERVE),
+        (one_short_avail, crate::prefill::host_reserve(16 << 30)),
         4096,
     )?;
     assert!(one_short_ring.ring);
@@ -1254,7 +1219,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     assert!(exact.keeps_preload_ring);
     assert_eq!(exact.plans[0].host.iter().filter(|&&h| h).count(), 2);
     assert_eq!(exact.plans[1].host.iter().filter(|&&h| h).count(), 4);
-    let exact_avail = RESIDENT_RING_HOST_RESERVE + exact_for_two
+    let exact_avail = crate::prefill::host_reserve(16 << 30) + exact_for_two
         - exact.plans[0].host_bytes
         - 2 * 110 * MIB
         - exact.plans[1].host_bytes
@@ -1262,7 +1227,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let exact_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (exact_avail, RESIDENT_RING_HOST_RESERVE),
+        (exact_avail, crate::prefill::host_reserve(16 << 30)),
         4096,
     )?;
     assert!(exact_ring.ring);
@@ -1650,7 +1615,7 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             ring_bytes: 4 * chunk_bytes,
             bounce_bound_bytes: 4 * (chunk_bytes + 4096),
             host_available_bytes: 16 << 30,
-            host_reserve_bytes: RESIDENT_RING_HOST_RESERVE,
+            host_reserve_bytes: crate::prefill::host_reserve(16 << 30),
         };
         execute_resident_ring(&device, &dir, &requests, &chunks, &plan)?;
 

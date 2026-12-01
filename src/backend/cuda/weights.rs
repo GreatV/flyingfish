@@ -3511,7 +3511,7 @@ impl WeightCatalog {
             !layers.is_empty() && layer_staging.iter().all(|&n| n > 0),
             "invalid dense layer staging extent"
         );
-        let base_reserve = 4usize << 30;
+        let base_reserve = crate::prefill::host_reserve(available_host);
         if available_host >= base_reserve {
             let host_only =
                 DensePlacement::new(layers, None, budget, available_host - base_reserve)?;
@@ -4883,28 +4883,32 @@ mod tests {
                 max_staging > UPLOAD_CHUNK_BYTES,
                 "test largest tensor staging {max_staging} does not exceed UPLOAD_CHUNK_BYTES"
             );
+            let host_only_avail = (1 << 30) + 4 * per_layer;
+            let host_only_reserve = crate::prefill::host_reserve(host_only_avail);
             let (host_fixed, host_only_plan) = WeightCatalog::dense_host_fixed(
                 &[per_layer; 4],
                 &ranges,
                 2 * per_layer,
-                (4 << 30) + 4 * per_layer,
+                host_only_avail,
                 1,
             )?;
             ensure!(
-                host_fixed == (4 << 30)
+                host_fixed == host_only_reserve
                     && host_only_plan.host_bytes == 4 * per_layer
                     && host_only_plan.disk_bytes == 0,
                 "host-only placement reserved disk staging bytes: host_fixed={host_fixed} plan={host_only_plan:?}"
             );
+            let disk_avail = (1 << 30) + per_layer + max_staging;
+            let disk_reserve = crate::prefill::host_reserve(disk_avail);
             let (disk_fixed, disk_plan) = WeightCatalog::dense_host_fixed(
                 &[per_layer; 4],
                 &ranges,
                 2 * per_layer,
-                (4 << 30) + per_layer + max_staging,
+                disk_avail,
                 1,
             )?;
             ensure!(
-                disk_fixed == (4 << 30) + per_layer + max_staging
+                disk_fixed == disk_reserve + per_layer + max_staging
                     && disk_plan.host_bytes == 0
                     && disk_plan.disk_bytes == 4 * per_layer,
                 "disk-spill placement did not reserve the spawned supply slot and bounce: disk_fixed={disk_fixed} max_staging={max_staging} plan={disk_plan:?}"
@@ -6270,7 +6274,7 @@ mod tests {
             crate::experts::disk::DiskReader::aligned_staging_bytes(offset, len, 8192)?;
         assert_eq!(staging_4096, 100_003_840);
         assert_eq!(staging_8192, staging_4096 + 4096);
-        let base_reserve = 4usize << 30;
+        let base_reserve = 1usize << 30;
         let layers = [per_layer; 16];
         for (alignment, staging) in [(8192u64, staging_8192), (4096, staging_4096)] {
             let ranges: [(_, u64, u64, u64); 16] =
@@ -6278,11 +6282,13 @@ mod tests {
             for workers in [1usize, 2, 4, 8] {
                 // Every layer on disk: one slot and one bounce per worker the plan spawns.
                 let spawned = workers.min(16) * (per_layer + staging);
+                let avail_all_disk = base_reserve + spawned;
+                assert_eq!(crate::prefill::host_reserve(avail_all_disk), base_reserve);
                 let (fixed, plan) = WeightCatalog::dense_host_fixed(
                     &layers,
                     &ranges,
                     2 * per_layer,
-                    base_reserve + spawned,
+                    avail_all_disk,
                     workers,
                 )?;
                 assert_eq!(
@@ -6298,6 +6304,7 @@ mod tests {
                 // layer stays on the host tier only while every bounce holds the 4096 extent.
                 let available =
                     base_reserve + workers.min(15) * (per_layer + staging_4096) + per_layer;
+                assert_eq!(crate::prefill::host_reserve(available), base_reserve);
                 let (fixed, plan) = WeightCatalog::dense_host_fixed(
                     &layers,
                     &ranges,

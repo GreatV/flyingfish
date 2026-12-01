@@ -1573,7 +1573,6 @@ impl Blas {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn workspace_bytes(&self) -> usize {
         self.workspace.borrow().len()
     }
