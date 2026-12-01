@@ -179,6 +179,29 @@ fn matrix(
     view(x, stream, 0, [rows, width], [u64::from(width), 1])
 }
 
+fn copy_rows(
+    stream: &Arc<CudaStream>,
+    source: &CudaSlice<f32>,
+    rows: std::ops::Range<usize>,
+    width: usize,
+    target: &mut CudaSlice<f32>,
+) -> Result<()> {
+    ensure!(
+        width > 0
+            && rows.start <= rows.end
+            && rows.end <= source.len() / width
+            && rows.len() <= target.len() / width,
+        "diarization contiguous row extent"
+    );
+    if !rows.is_empty() {
+        stream.memcpy_dtod(
+            &source.slice(rows.start * width..rows.end * width),
+            &mut target.slice_mut(..rows.len() * width),
+        )?;
+    }
+    Ok(())
+}
+
 fn gather_rows(
     stream: &Arc<CudaStream>,
     kernel: &CudaFunction,
@@ -855,18 +878,26 @@ impl Diarization {
         rows: u32,
         valid: u32,
         mask: &[bool],
+        emitted_frames: std::ops::Range<usize>,
         update: Option<(usize, u32)>,
     ) -> Result<(Vec<f32>, Option<CacheUpdate>)> {
         self.calls[1] += 1;
         self.encode(rows, valid)?;
         self.classify(rows)?;
-        let count = (rows as usize) * (self.spec.factor as usize) * (self.spec.speakers as usize);
-        let logits = self
-            .stream
-            .clone_dtoh(&self.workspace.logits.slice(..count))?;
-        let probs = self.pool_probs(rows, mask)?;
+        let speakers = self.spec.speakers as usize;
+        ensure!(
+            emitted_frames.start <= emitted_frames.end
+                && emitted_frames.end <= rows as usize * self.spec.factor as usize,
+            "diarization emitted frame extent"
+        );
+        let logits = self.stream.clone_dtoh(
+            &self
+                .workspace
+                .logits
+                .slice(emitted_frames.start * speakers..emitted_frames.end * speakers),
+        )?;
         let update = match update {
-            Some((state, chunk)) => self.update_state(state, rows, chunk, mask, &probs)?,
+            Some((state, chunk)) => self.update_state(state, rows, chunk, mask)?,
             None => None,
         };
         Ok((logits, update))
@@ -878,28 +909,20 @@ impl Diarization {
         rows: u32,
         num_chunk_frames: u32,
         mask: &[bool],
-        probs: &[f32],
     ) -> Result<Option<CacheUpdate>> {
         ensure!(state_index < 2, "diarization state index");
         let hidden = self.spec.hidden as usize;
         let speakers = self.spec.speakers as usize;
         let capacity = self.spec.cache.frames as usize;
         let input_rows = rows as usize;
-        ensure!(
-            mask.len() == input_rows && probs.len() == input_rows * speakers,
-            "diarization update extent"
+        ensure!(mask.len() == input_rows, "diarization update extent");
+        let state = &self.states[state_index];
+        let (cache_len, fifo_len, fifo_capacity, update_period) = (
+            state.cache_len,
+            state.fifo_len,
+            state.fifo_capacity,
+            state.update_period,
         );
-        let (cache_len, fifo_len, fifo_capacity, update_period, compressed, stored_probs) = {
-            let state = &self.states[state_index];
-            (
-                state.cache_len,
-                state.fifo_len,
-                state.fifo_capacity,
-                state.update_period,
-                state.compressed,
-                state.probs.clone(),
-            )
-        };
         let chunk = num_chunk_frames as usize;
         let fifo_rows = fifo_len + chunk;
         let fifo_end = fifo_source_span(cache_len, fifo_len, chunk);
@@ -912,26 +935,21 @@ impl Diarization {
         } else {
             update_period.max(fifo_rows - fifo_capacity).min(fifo_rows)
         };
-        let in_rows = u32::try_from(self.workspace.embeds.len() / hidden)?;
         if num_popped == 0 {
-            let indices: Vec<i32> = (cache_len..cache_len + fifo_rows)
-                .map(|row| row as i32)
-                .collect();
-            gather_rows(
+            copy_rows(
                 &self.stream,
-                &self.kernels.gather,
                 &self.workspace.embeds,
-                &indices,
-                in_rows,
-                self.spec.hidden,
+                cache_len..fifo_end,
+                hidden,
                 &mut self.states[state_index].fifo,
             )?;
             self.states[state_index].fifo_len = fifo_rows;
             self.states[state_index].initialized = true;
             return Ok(None);
         }
-        let mut cache_probs = if compressed {
-            stored_probs[..cache_len * speakers].to_vec()
+        let probs = self.pool_probs(rows, mask)?;
+        let mut cache_probs = if state.compressed {
+            state.probs[..cache_len * speakers].to_vec()
         } else {
             probs[..cache_len * speakers].to_vec()
         };
@@ -1008,14 +1026,11 @@ impl Diarization {
                 selected_probs,
             });
         } else {
-            let indices: Vec<i32> = (0..cache_rows).map(|row| row as i32).collect();
-            gather_rows(
+            copy_rows(
                 &self.stream,
-                &self.kernels.gather,
                 &self.workspace.embeds,
-                &indices,
-                in_rows,
-                self.spec.hidden,
+                0..cache_rows,
+                hidden,
                 &mut self.states[state_index].cache,
             )?;
             self.states[state_index].cache_len = cache_rows;
@@ -1027,14 +1042,11 @@ impl Diarization {
             );
             self.states[state_index].probs[..probability_len].copy_from_slice(&cache_probs);
         }
-        let fifo_indices: Vec<i32> = (fifo_begin..fifo_end).map(|row| row as i32).collect();
-        gather_rows(
+        copy_rows(
             &self.stream,
-            &self.kernels.gather,
             &self.workspace.embeds,
-            &fifo_indices,
-            in_rows,
-            self.spec.hidden,
+            fifo_begin..fifo_end,
+            hidden,
             &mut self.states[state_index].fifo,
         )?;
         self.states[state_index].fifo_len = fifo_end - fifo_begin;
@@ -1142,8 +1154,7 @@ impl Diarization {
             logits,
             &mut self.workspace.logits.slice_mut(..rows * factor * speakers),
         )?;
-        let probs = self.pool_probs(rows as u32, mask)?;
-        self.update_state(state, rows as u32, num_chunk_frames as u32, mask, &probs)
+        self.update_state(state, rows as u32, num_chunk_frames as u32, mask)
     }
 
     pub fn offline(
@@ -1211,17 +1222,21 @@ impl Diarization {
             )?;
             let chunk_mask = step_mask(mask, start * factor, chunk_rows, cached, factor);
             let valid = chunk_mask.iter().filter(|flag| **flag).count() as u32;
-            let (step_logits, update) =
-                self.run_embeddings(rows as u32, valid, &chunk_mask, Some((state, chunk as u32)))?;
-            let begin = cached * factor * speakers;
-            let stop = (cached + chunk) * factor * speakers;
-            logits.extend_from_slice(&step_logits[begin..stop]);
+            let begin = cached * factor;
+            let count = (chunk * factor).min(feature_frames - start * factor);
+            let (step_logits, update) = self.run_embeddings(
+                rows as u32,
+                valid,
+                &chunk_mask,
+                begin..begin + count,
+                Some((state, chunk as u32)),
+            )?;
+            logits.extend(step_logits);
             if let Some(update) = update {
                 updates.push(update);
             }
             start = end;
         }
-        logits.truncate(feature_frames * speakers);
         Ok((logits, updates))
     }
 
@@ -1236,7 +1251,6 @@ impl Diarization {
         ensure!(state < 2, "diarization state index");
         let mel_bins = self.spec.mel.mel_bins as usize;
         let factor = self.spec.factor as usize;
-        let speakers = self.spec.speakers as usize;
         let hidden = self.spec.hidden as usize;
         let feature_frames = features.len() / mel_bins;
         ensure!(
@@ -1277,13 +1291,15 @@ impl Diarization {
         let chunk_mask = step_mask(mask, 0, num_embeds, cached, factor);
         self.embed_features(&chunk_features, num_embeds as u32, cached * hidden)?;
         let valid = chunk_mask.iter().filter(|flag| **flag).count() as u32;
-        let (step_logits, update) =
-            self.run_embeddings(rows as u32, valid, &chunk_mask, Some((state, chunk as u32)))?;
-        let begin = cached * factor * speakers;
-        let stop = (cached + chunk) * factor * speakers;
-        let mut logits = step_logits[begin..stop].to_vec();
-        logits.truncate(feature_frames * speakers);
-        Ok((logits, update))
+        let begin = cached * factor;
+        let count = (chunk * factor).min(feature_frames);
+        self.run_embeddings(
+            rows as u32,
+            valid,
+            &chunk_mask,
+            begin..begin + count,
+            Some((state, chunk as u32)),
+        )
     }
 
     fn encode(&self, rows: u32, valid: u32) -> Result<()> {
@@ -1440,7 +1456,13 @@ impl Diarization {
         self.embed_features(padded.as_ref(), rows, 0)?;
         let valid = u32::try_from(valid_frames.div_ceil(self.spec.factor as usize))?;
         let mask = vec![true; rows as usize];
-        let (logits, _) = self.run_embeddings(rows, valid, &mask, None)?;
+        let (logits, _) = self.run_embeddings(
+            rows,
+            valid,
+            &mask,
+            0..rows as usize * self.spec.factor as usize,
+            None,
+        )?;
         Ok(logits)
     }
 
@@ -1877,6 +1899,7 @@ mod tests {
                         hidden,
                         config,
                     )?;
+                    let other = (stream == 1).then(|| engine.snapshot(0)).transpose()?;
                     engine.configure(stream, config)?;
                     engine.restore(stream, &before)?;
                     let update = engine.update_cache(
@@ -1888,6 +1911,16 @@ mod tests {
                         num_chunk_frames,
                     )?;
                     updates.push(update);
+                    if let Some(other) = other {
+                        let peer = engine.snapshot(0)?;
+                        defects += usize::from(
+                            (peer.cache_len, peer.fifo_len, peer.compressed)
+                                != (other.cache_len, other.fifo_len, other.compressed)
+                                || peer.cache != other.cache
+                                || peer.fifo != other.fifo
+                                || peer.probs != other.probs,
+                        );
+                    }
                     let snapshot = engine.snapshot(stream)?;
                     let prefix = format!("cache/{case}-b{batch_size}.safetensors");
                     if !measure(
@@ -2215,8 +2248,25 @@ mod tests {
                             }
                         }
                         let before = engine.snapshot(0)?;
-                        let (step_logits, update) =
-                            engine.stream_step(&features, &mask, config, last, 0)?;
+                        let profile_step = clip == "meeting" && mode == "low_latency" && step < 30;
+                        let (step_logits, update) = {
+                            if profile_step {
+                                engine.stream.synchronize()?;
+                            }
+                            let _range = crate::backend::cuda::profile::Range::new(
+                                profile_step,
+                                if step < 29 {
+                                    c"diarization.fifo"
+                                } else {
+                                    c"diarization.pop"
+                                },
+                            );
+                            let result = engine.stream_step(&features, &mask, config, last, 0)?;
+                            if profile_step {
+                                engine.stream.synchronize()?;
+                            }
+                            result
+                        };
                         if let Some(update) = update {
                             updates.push(update);
                         }
