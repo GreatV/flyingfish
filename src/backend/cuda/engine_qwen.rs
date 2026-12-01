@@ -7869,12 +7869,27 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn read_glm_cached_logits(
+    pub(super) fn read_cached_logits(
         stream: &Arc<CudaStream>,
         words: &crate::backend::gpu::CudaView<'_, bf16>,
         arch: &crate::backend::setup::DeviceArchitecture,
+        softcap: Option<(&CudaFunction, f32)>,
     ) -> Result<Vec<f32>> {
-        let words = stream.clone_dtoh(words)?;
+        let words = if let Some((kernel, cap)) = softcap {
+            let mut staged = stream.clone_dtod(words)?;
+            let count = words.len();
+            unsafe {
+                stream
+                    .launch_builder(kernel)
+                    .arg(&mut staged)
+                    .arg(&(count as i64))
+                    .arg(&cap)
+                    .launch(flat(count))?;
+            }
+            stream.clone_dtoh(&staged)?
+        } else {
+            stream.clone_dtoh(words)?
+        };
         Ok(if arch.fp16_stored_half() {
             words
                 .into_iter()
@@ -7886,32 +7901,20 @@ impl Engine {
     }
 
     pub(super) fn read_decode_logits_f32(&self) -> Result<Vec<f32>> {
-        let s = &self.device.stream;
-        let vocab = self.model_spec.vocab as usize;
-        let slice = self.work.logits.slice(..vocab);
-        if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
-            return Self::read_glm_cached_logits(s, &slice, &self.device.info.arch);
-        }
-        if let Some(ops) = self.qwen.as_ref().and_then(|q| q.gemma.as_ref()) {
-            let cap = self.model_spec.logit_softcap.context("softcap missing")?;
-            let mut staged = s.clone_dtod(&slice)?;
-            unsafe {
-                s.launch_builder(&ops.softcap)
-                    .arg(&mut staged)
-                    .arg(&(vocab as i64))
-                    .arg(&cap)
-                    .launch(flat(vocab))?;
-            }
-            return Ok(s
-                .clone_dtoh(&staged)?
-                .into_iter()
-                .map(bf16::to_f32)
-                .collect());
-        }
-        Ok(s.clone_dtoh(&slice)?
-            .into_iter()
-            .map(bf16::to_f32)
-            .collect())
+        let softcap = if let Some(ops) = self.qwen.as_ref().and_then(|q| q.gemma.as_ref()) {
+            Some((
+                &ops.softcap,
+                self.model_spec.logit_softcap.context("softcap missing")?,
+            ))
+        } else {
+            None
+        };
+        Self::read_cached_logits(
+            &self.device.stream,
+            &self.work.logits.slice(..self.model_spec.vocab as usize),
+            &self.device.info.arch,
+            softcap,
+        )
     }
 
     #[cfg(all(test, feature = "cuda"))]
@@ -8186,6 +8189,90 @@ mod composition_tests;
 #[cfg(test)]
 mod tests {
     use super::default_chunk;
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires CUDA and the compute_75 softcap PTX fixture"]
+    fn qwen_gemma_cached_logits_physical_gpu() -> Result<()> {
+        use crate::backend::setup::DeviceArchitecture;
+        let device = crate::backend::cuda::Device::new(0)?;
+        let stream = &device.stream;
+        let cap = 30.0f32;
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0009766,
+            0.125,
+            3.5,
+            30.0,
+            -65504.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for sm in [75, 89] {
+            if sm >= 80 && device.info.arch.fp16_stored_half() {
+                continue;
+            }
+            let arch = DeviceArchitecture::Cuda(sm);
+            let half = arch.fp16_stored_half();
+            let encode = |x| {
+                if half {
+                    half::f16::from_f32(x).to_bits()
+                } else {
+                    bf16::from_f32(x).to_bits()
+                }
+            };
+            let decode = |u| {
+                if half {
+                    half::f16::from_bits(u).to_f32()
+                } else {
+                    bf16::from_bits(u).to_f32()
+                }
+            };
+            let round = |x| decode(encode(x));
+            let words = values.map(|x| bf16::from_bits(encode(x)));
+            let cache = stream.clone_htod(&words)?;
+            let module =
+                if half && !device.info.arch.fp16_stored_half() {
+                    let path = std::env::var_os("FF_SM75_ACT_PTX")
+                        .context("compute_75 act PTX fixture missing")?;
+                    device.ctx.load_module(cudarc::nvrtc::Ptx::from_file(
+                        std::path::PathBuf::from(path),
+                    ))?
+                } else {
+                    crate::backend::cuda::cubin::module(&device.ctx, "act")?
+                };
+            let kernel = module.load_function("softcap")?;
+            let raw = Engine::read_cached_logits(stream, &cache.slice(..), &arch, None)?;
+            let capped =
+                Engine::read_cached_logits(stream, &cache.slice(..), &arch, Some((&kernel, cap)))?;
+            for ((&x, y), z) in values.iter().zip(raw).zip(capped) {
+                assert_eq!(y.to_bits(), round(x).to_bits());
+                let expected = round(round(round(round(x) / cap).tanh()) * cap);
+                assert_eq!(z.to_bits(), expected.to_bits());
+            }
+            assert_eq!(
+                stream
+                    .clone_dtoh(&cache)?
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                words.map(bf16::to_bits)
+            );
+            if half {
+                assert_eq!(words[2].to_bits(), 0x3c00);
+                assert_eq!(words[9].to_bits(), 0x7c00);
+                assert_ne!(words[2].to_f32(), 1.0);
+                assert!(words[9].is_finite());
+            }
+            println!(
+                "PASS physical logit reads sm_{sm}: regular, staged softcap, nonfinite and unchanged cache words"
+            );
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     #[test]
