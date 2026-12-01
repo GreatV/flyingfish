@@ -48,6 +48,7 @@ pub mod prefill;
 pub mod prefix_state;
 pub mod sampling;
 pub mod serve;
+pub mod sophon;
 pub mod spec;
 pub mod tensors;
 pub mod tokenizer;
