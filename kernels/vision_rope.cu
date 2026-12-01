@@ -18,6 +18,14 @@
 #include "gpu_compat.cuh"
 #else
 #include <cuda_bf16.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#include "ff_sm75_f16.cuh"
+#define __bfloat162float(v) ff_f32_from_f16((v))
+#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
+#define __hadd(a, b) ff_hadd((a), (b))
+#define __hmul(a, b) ff_hmul((a), (b))
+#endif
 #endif
 #include <stdint.h>
 
@@ -63,7 +71,11 @@ static_assert(HALF == 2 * NFREQ, "two axes of NFREQ frequencies fill half the he
 
 __device__ __forceinline__ float2 load_bf16x2(const bf16* p) {
   const __nv_bfloat162 t = *reinterpret_cast<const __nv_bfloat162*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return ff_f32x2(t);
+#else
   return make_float2(__low2float(t), __high2float(t));
+#endif
 }
 __device__ __forceinline__ void store_bf16x2(bf16* p, float lo, float hi) {
   const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);

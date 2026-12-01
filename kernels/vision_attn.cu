@@ -1,6 +1,6 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// sm75: cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32. mma.bf16 traps.
-// Vision attention: MHA 16 x 72, non-causal, per-image blocks, BF16.
+// sm75: cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32; operands use FP16 mma.m16n8k8.
+// Vision attention: MHA 16 x 72, non-causal, per-image blocks, FP16 stored half on sm75.
 // Model definition geometry: 16 Q heads = 16 KV heads, head_dim 72, scaling head_dim**-0.5,
 // non-causal, no mask, no dropout, no softcap, no Q/K norm. Sequences are per image, taken
 // from cu_seqlens; a key outside its own image block carries no weight.
@@ -17,6 +17,7 @@
 #else
 #include <cuda_bf16.h>
 #include <math_constants.h>
+#include "ff_sm75_f16.cuh"
 #endif
 #include <stdint.h>
 
@@ -55,17 +56,26 @@ __device__ __forceinline__ void ldsm_x1(unsigned& r, const void* p) {
                : "=r"(r) : "r"(smem_u32(p)));
 }
 __device__ __forceinline__ void mma_1688(float (&d)[4], const unsigned (&a)[2], unsigned b) {
-  asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a[0]), "r"(a[1]), "r"(b));
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(b));
 }
 
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
-  asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a[0]), "r"(a[1]), "r"(a[2]),
-               "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(a[2]), "r"(a[3]), "r"(b[1]));
 }
 
 __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
-  const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
+  const __nv_bfloat162 t = ff_f16x2(lo, hi);
   return *reinterpret_cast<const unsigned*>(&t);
 }
 // sz == 0 writes 16 zero bytes and does not load.
