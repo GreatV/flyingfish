@@ -8786,6 +8786,14 @@ mod tests {
             head: Head::None,
             mask: Mask::Causal,
         };
+        let cursor = s.clone_dtoh(&engine.work.token)?;
+        ensure!(
+            engine.rewind(0, 1).is_err()
+                && engine.position() == 0
+                && engine.pending_token.is_none()
+                && s.clone_dtoh(&engine.work.token)? == cursor,
+            "DeepSeek scalar rewind changed engine state"
+        );
         let ids = [0u32, 3, 5];
         s.memcpy_htod(&ids, &mut engine.work.ids.slice_mut(..ROWS))?;
         engine.run_operator(Operator::Embed, 0, step, &mut None)?;

@@ -698,6 +698,66 @@ fn target_capture_wave_offsets_gpu() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a GPU window and the MiniCPM5 target"]
+fn rewind_preserves_the_committed_cursor_gpu() -> Result<()> {
+    let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Chain,
+        spec_graph: true,
+        draft_model: None,
+        runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
+        prefix_cache: false,
+        device_budget_gib: None,
+        kv_format: crate::kv::KvFormat::Bf16,
+    };
+    Engine::calibrate(&target, 0, 64, Some(16), settings.clone())?;
+    let mut model = Engine::load(&target, 0, 64, Some(16), settings)?;
+    let prompt = [17, 131, 31];
+    let pending = model.prefill(&prompt, None)?;
+    let expected_id = model.decode(false, None)?;
+    let expected_logits = model.decode_logits()?;
+    let expected_kv = model.kv_snapshot(0, model.position())?;
+    let boundary = |engine: &Engine| -> Result<_> {
+        let stream = &engine.device.stream;
+        Ok((
+            engine.position(),
+            engine.committed_prefix_ids.clone(),
+            engine.pending_token,
+            stream.clone_dtoh(&engine.work.position)?,
+            stream.clone_dtoh(&engine.work.length)?,
+            engine.token()?,
+            engine.decode_logits()?,
+            engine.kv_snapshot(0, engine.position())?,
+        ))
+    };
+    let before = boundary(&model)?;
+    ensure!(
+        model.rewind(1, model.config.vocab_size as u32).is_err(),
+        "invalid rewind token accepted"
+    );
+    ensure!(
+        before == boundary(&model)?,
+        "failed rewind changed the cursor, KV or logits"
+    );
+    model.rewind(prompt.len(), pending)?;
+    ensure!(
+        model.decode_logits().is_err(),
+        "rewind published suffix logits"
+    );
+    ensure!(
+        model.decode(false, None)? == expected_id
+            && model.decode_logits()? == expected_logits
+            && model.kv_snapshot(0, model.position())? == expected_kv,
+        "rewind continuation differs"
+    );
+    println!(
+        "PASS rewind invalid input preserved state and successful rewind reproduced continuation"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn rms_add_fp32_boundary_gpu() -> Result<()> {
     use super::super::contracts::{RowDomain, SeqRef, TensorMut};
