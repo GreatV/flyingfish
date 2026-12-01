@@ -568,8 +568,11 @@ impl Processor {
         );
         ensure!(options.max_num_frames > 0, "zero max_num_frames");
         ensure!(token_limit > 0, "zero video token capacity");
-        let bytes = load_encoded_video(url)?;
-        let (source, probed) = probe_video(&bytes)?;
+        let source = {
+            let bytes = load_encoded_video(url)?;
+            write_video_scratch(&bytes)?
+        };
+        let probed = probe_scratch_video(&source)?;
         self.plan_probed_video(source, probed, options, token_limit)
     }
 
@@ -1938,6 +1941,23 @@ pub fn load_image(url: &str) -> Result<RgbImage> {
     decode_image(&bytes, Some(&mime))
 }
 
+const MAX_BASE64_LEN: usize = MAX_ENCODED_BYTES.div_ceil(3) * 4;
+
+fn decode_base64_bounded(data: &str, label: &str) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() <= MAX_BASE64_LEN,
+        "encoded {label} exceeds byte limit"
+    );
+    let mut bytes = Vec::with_capacity(data.len().div_ceil(8).saturating_mul(6));
+    base64::decode_config_buf(data, base64::STANDARD, &mut bytes)
+        .with_context(|| format!("{label} data URL is not valid base64"))?;
+    ensure!(
+        bytes.len() <= MAX_ENCODED_BYTES,
+        "encoded {label} exceeds byte limit"
+    );
+    Ok(bytes)
+}
+
 fn load_encoded(url: &str) -> Result<(Vec<u8>, String)> {
     let (bytes, mime) = if url.starts_with("data:") {
         let (header, data) = url.split_once(',').context("invalid image data URL")?;
@@ -1949,11 +1969,7 @@ fn load_encoded(url: &str) -> Result<(Vec<u8>, String)> {
             matches!(mime, "image/png" | "image/jpeg" | "image/jpg"),
             "only PNG and JPEG image URLs are supported"
         );
-        ensure!(
-            data.len() <= MAX_ENCODED_BYTES * 4 / 3 + 4,
-            "encoded image exceeds byte limit"
-        );
-        (base64::decode(data)?, mime.to_owned())
+        (decode_base64_bounded(data, "image")?, mime.to_owned())
     } else {
         bail!("image URL must be a base64 data URL");
     };
@@ -1971,15 +1987,10 @@ fn load_encoded_video(url: &str) -> Result<Vec<u8>> {
         .and_then(|h| h.strip_suffix(";base64"))
         .context("video data URL must use base64")?;
     ensure!(mime == "video/mp4", "only MP4 video URLs are supported");
-    ensure!(
-        data.len() <= MAX_ENCODED_BYTES * 4 / 3 + 4,
-        "encoded video exceeds byte limit"
-    );
-    base64::decode(data).context("video data URL is not valid base64")
+    decode_base64_bounded(data, "video")
 }
 
-/// Probes one MP4 container: frame geometry, rational rate and decoded frame count.
-fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
+fn write_video_scratch(bytes: &[u8]) -> Result<ScratchVideo> {
     #[cfg(test)]
     if bytes == b"flyingfish-admission-probe-trap" {
         VIDEO_PROBE_TRAP_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1990,7 +2001,10 @@ fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
         bytes.len() <= MAX_ENCODED_BYTES,
         "encoded video exceeds byte limit"
     );
-    let source = ScratchVideo::write(bytes, "mp4")?;
+    ScratchVideo::write(bytes, "mp4")
+}
+
+fn probe_scratch_video(source: &ScratchVideo) -> Result<ProbedVideo> {
     let path = source
         .path()
         .to_str()
@@ -2019,7 +2033,13 @@ fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
         MAX_ENCODED_BYTES,
     )
     .map_err(|error| redact_scratch(error, path))?;
-    let probed = parse_probe(&probe)?;
+    parse_probe(&probe)
+}
+
+/// Probes one MP4 container: frame geometry, rational rate and decoded frame count.
+fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
+    let source = write_video_scratch(bytes)?;
+    let probed = probe_scratch_video(&source)?;
     Ok((source, probed))
 }
 
