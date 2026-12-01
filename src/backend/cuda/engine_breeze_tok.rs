@@ -1,8 +1,8 @@
 //! F32 audio-tokenizer decoder. Rows are time-major. Codes are `[frames, 16]` in `0..=2047`.
 use super::{
     Device,
-    blas::linear_f32_on,
-    contracts::{TensorMut, view},
+    blas::{linear_f32_on, linear_f32_tf32_on},
+    contracts::{Tensor, TensorMut, view},
     cubin,
     flash::{F32Attention, F32Mask},
     ops,
@@ -88,6 +88,8 @@ struct Causal {
     kernel: i32,
     dilation: i32,
     groups: i32,
+    /// `weight` is `[kernel, out, in]` and runs as TF32 per-tap GEMMs; else `[kernel, in, out]`.
+    taps: bool,
 }
 
 struct Trans {
@@ -98,6 +100,8 @@ struct Trans {
     kernel: i32,
     stride: i32,
     trimmed: bool,
+    /// `weight` is `[kernel, out, in]` and runs as TF32 per-tap GEMMs; else the published `[in, out, kernel]`.
+    taps: bool,
 }
 
 struct Layer {
@@ -277,6 +281,15 @@ impl Tokenizer {
     }
 
     pub fn load_for_frames(path: &Path, device: &Device, capacity: usize) -> Result<Self> {
+        let tf32 = matches!(
+            device.info.arch,
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
+        );
+        Self::load_with(path, device, capacity, tf32)
+    }
+
+    /// `tf32`: the dense convolutions run as TF32 per-tap GEMMs.
+    fn load_with(path: &Path, device: &Device, capacity: usize, tf32: bool) -> Result<Self> {
         ensure!((1..=CODEC_MAX_FRAMES).contains(&capacity), "codec capacity");
         // Two streams enable event waits. Capture rejects a wait recorded outside it.
         unsafe {
@@ -357,6 +370,7 @@ impl Tokenizer {
                 groups: 1,
                 bias: false,
             },
+            tf32,
         )?;
         let quant_rest = causal_conv(
             &st,
@@ -371,6 +385,7 @@ impl Tokenizer {
                 groups: 1,
                 bias: false,
             },
+            tf32,
         )?;
         let pre_conv = causal_conv(
             &st,
@@ -385,6 +400,7 @@ impl Tokenizer {
                 groups: 1,
                 bias: true,
             },
+            tf32,
         )?;
         let input_w = f32_tensor(
             &st,
@@ -446,12 +462,14 @@ impl Tokenizer {
                     stride: 2,
                     trimmed: false,
                 },
+                tf32,
             )?);
             nexts.push(load_next(
                 &st,
                 &stream,
                 &mut weight_bytes,
                 &format!("decoder.upsample.{index}.1"),
+                tf32,
             )?);
         }
         let dec0 = causal_conv(
@@ -467,6 +485,7 @@ impl Tokenizer {
                 groups: 1,
                 bias: true,
             },
+            tf32,
         )?;
         let specs = [(1536, 768, 8), (768, 384, 5), (384, 192, 4), (192, 96, 3)];
         let mut blocks = Vec::with_capacity(4);
@@ -476,9 +495,8 @@ impl Tokenizer {
                 &stream,
                 &mut weight_bytes,
                 index + 1,
-                in_dim,
-                out_dim,
-                rate,
+                (in_dim, out_dim, rate),
+                tf32,
             )?);
         }
         let tail_act = snake(&st, &stream, &mut weight_bytes, "decoder.decoder.5", 96)?;
@@ -495,6 +513,7 @@ impl Tokenizer {
                 groups: 1,
                 bias: true,
             },
+            tf32,
         )?;
         let zeros = |n: usize| stream.alloc_zeros::<f32>(n).context("activation buffer");
         let peak = capacity * FRAME_SAMPLES * 96;
@@ -673,6 +692,23 @@ fn pack_causal(published: &[f32], out: usize, in_pg: usize, kernel: usize) -> Ve
     device
 }
 
+/// `[kernel, out, input]` from published values; `source(o, c, k)` is the published index of tap `k`.
+fn pack_taps(
+    published: &[f32],
+    (out, input, kernel): (usize, usize, usize),
+    source: impl Fn(usize, usize, usize) -> usize,
+) -> Vec<f32> {
+    let mut device = vec![0f32; published.len()];
+    for k in 0..kernel {
+        for o in 0..out {
+            for c in 0..input {
+                device[(k * out + o) * input + c] = published[source(o, c, k)];
+            }
+        }
+    }
+    device
+}
+
 struct CausalSpec {
     out_dim: usize,
     in_dim: usize,
@@ -696,6 +732,7 @@ fn causal_conv(
     bytes: &mut u64,
     prefix: &str,
     spec: CausalSpec,
+    tf32: bool,
 ) -> Result<Causal> {
     ensure!(
         spec.groups > 0
@@ -710,7 +747,14 @@ fn causal_conv(
         &[spec.out_dim, in_pg, spec.kernel],
     )?;
     *bytes += (published.len() * 4) as u64;
-    let packed = pack_causal(&published, spec.out_dim, in_pg, spec.kernel);
+    let taps = tf32 && spec.groups == 1 && spec.out_dim.is_multiple_of(4);
+    let packed = if taps {
+        pack_taps(&published, (spec.out_dim, in_pg, spec.kernel), |o, c, k| {
+            (o * in_pg + c) * spec.kernel + k
+        })
+    } else {
+        pack_causal(&published, spec.out_dim, in_pg, spec.kernel)
+    };
     let weight = stream
         .clone_htod(&packed)
         .with_context(|| format!("upload {prefix}.weight"))?;
@@ -735,6 +779,7 @@ fn causal_conv(
         kernel: i32::try_from(spec.kernel)?,
         dilation: i32::try_from(spec.dilation)?,
         groups: i32::try_from(spec.groups)?,
+        taps,
     })
 }
 
@@ -744,20 +789,31 @@ fn trans_conv(
     bytes: &mut u64,
     prefix: &str,
     spec: TransSpec,
+    tf32: bool,
 ) -> Result<Trans> {
     if spec.trimmed {
         ensure!(spec.kernel == 2 * spec.stride, "{prefix} trim geometry");
     } else {
         ensure!(spec.kernel == spec.stride, "{prefix} transpose geometry");
     }
+    let shape = [spec.in_dim, spec.out_dim, spec.kernel];
+    let taps = tf32 && spec.out_dim.is_multiple_of(4);
+    let weight = if taps {
+        let published = read_f32(st, &format!("{prefix}.weight"), &shape)?;
+        *bytes += (published.len() * 4) as u64;
+        let packed = pack_taps(
+            &published,
+            (spec.out_dim, spec.in_dim, spec.kernel),
+            |o, c, k| (c * spec.out_dim + o) * spec.kernel + k,
+        );
+        stream
+            .clone_htod(&packed)
+            .with_context(|| format!("upload {prefix}.weight"))?
+    } else {
+        f32_tensor(st, stream, bytes, &format!("{prefix}.weight"), &shape)?
+    };
     Ok(Trans {
-        weight: f32_tensor(
-            st,
-            stream,
-            bytes,
-            &format!("{prefix}.weight"),
-            &[spec.in_dim, spec.out_dim, spec.kernel],
-        )?,
+        weight,
         bias: f32_tensor(
             st,
             stream,
@@ -770,6 +826,7 @@ fn trans_conv(
         kernel: i32::try_from(spec.kernel)?,
         stride: i32::try_from(spec.stride)?,
         trimmed: spec.trimmed,
+        taps,
     })
 }
 
@@ -816,6 +873,7 @@ fn load_next(
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
+    tf32: bool,
 ) -> Result<ConvNext> {
     Ok(ConvNext {
         dw: causal_conv(
@@ -831,6 +889,7 @@ fn load_next(
                 groups: LATENT,
                 bias: true,
             },
+            tf32,
         )?,
         norm_w: f32_tensor(
             st,
@@ -879,6 +938,7 @@ fn load_unit(
     prefix: &str,
     channels: usize,
     dilation: usize,
+    tf32: bool,
 ) -> Result<Unit> {
     Ok(Unit {
         act1: snake(st, stream, bytes, &format!("{prefix}.act1"), channels)?,
@@ -895,6 +955,7 @@ fn load_unit(
                 groups: 1,
                 bias: true,
             },
+            tf32,
         )?,
         act2: snake(st, stream, bytes, &format!("{prefix}.act2"), channels)?,
         conv1: causal_conv(
@@ -910,6 +971,7 @@ fn load_unit(
                 groups: 1,
                 bias: true,
             },
+            tf32,
         )?,
     })
 }
@@ -919,9 +981,8 @@ fn load_block(
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     index: usize,
-    in_dim: usize,
-    out_dim: usize,
-    rate: usize,
+    (in_dim, out_dim, rate): (usize, usize, usize),
+    tf32: bool,
 ) -> Result<DecBlock> {
     let prefix = format!("decoder.decoder.{index}.block");
     Ok(DecBlock {
@@ -938,11 +999,12 @@ fn load_block(
                 stride: rate,
                 trimmed: true,
             },
+            tf32,
         )?,
         units: [
-            load_unit(st, stream, bytes, &format!("{prefix}.2"), out_dim, 1)?,
-            load_unit(st, stream, bytes, &format!("{prefix}.3"), out_dim, 3)?,
-            load_unit(st, stream, bytes, &format!("{prefix}.4"), out_dim, 9)?,
+            load_unit(st, stream, bytes, &format!("{prefix}.2"), out_dim, 1, tf32)?,
+            load_unit(st, stream, bytes, &format!("{prefix}.3"), out_dim, 3, tf32)?,
+            load_unit(st, stream, bytes, &format!("{prefix}.4"), out_dim, 9, tf32)?,
         ],
         stride: i32::try_from(rate)?,
     })
@@ -1009,11 +1071,21 @@ fn row_bias(
     width: usize,
 ) -> Result<()> {
     fits(y, rows, width)?;
+    bias_at(op, bias, dev(y, op.stream), rows, width)
+}
+
+/// `y[r, c] += bias[c]` over `rows` dense rows of `width` at `yp`.
+fn bias_at(
+    op: &mut Op<'_>,
+    bias: &CudaSlice<f32>,
+    yp: u64,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
     ensure!(bias.len() >= width, "bias width");
     let rows_u = u32::try_from(rows)?;
     let width_u = u32::try_from(width)?;
     let count = rows_u.checked_mul(width_u).context("bias count")? as usize;
-    let yp = dev(y, op.stream);
     let bp = dev(bias, op.stream);
     unsafe {
         op.stream
@@ -1128,6 +1200,9 @@ fn add_rows(op: &mut Op<'_>, y: &CudaSlice<f32>, x: &CudaSlice<f32>, rows: i32) 
 
 fn causal(op: &mut Op<'_>, conv: &Causal, x: u64, y: u64, rows: i32, residual: u64) -> Result<()> {
     ensure!(rows > 0, "causal rows");
+    if conv.taps {
+        return causal_taps(op, conv, (x, y, residual), usize::try_from(rows)?);
+    }
     let y_blocks = u32::try_from(conv.out_dim)?.div_ceil(256);
     let wp = dev(&conv.weight, op.stream);
     let bp = dev(&conv.bias, op.stream);
@@ -1156,8 +1231,104 @@ fn causal(op: &mut Op<'_>, conv: &Causal, x: u64, y: u64, rows: i32, residual: u
     Ok(())
 }
 
+/// Rows `[rows, width]` of F32 at `ptr`, `pitch` elements apart.
+fn rows_view(ptr: u64, rows: usize, width: usize, pitch: usize) -> Result<Tensor<f32, 2>> {
+    let elements = (rows - 1)
+        .checked_mul(pitch)
+        .and_then(|extent| extent.checked_add(width))
+        .context("row view extent")?;
+    unsafe {
+        Tensor::new(
+            ptr,
+            [u32::try_from(rows)?, u32::try_from(width)?],
+            [u64::try_from(pitch)?, 1],
+            u64::try_from(elements * 4)?,
+        )
+    }
+}
+
+/// Tap `k` at row shift `(kernel - 1 - k) * dilation` as one TF32 GEMM over the rows it reaches, the
+/// shift-0 tap first with `beta = 0`, then bias, then `residual` when non-null.
+fn causal_taps(
+    op: &mut Op<'_>,
+    conv: &Causal,
+    (x, y, residual): (u64, u64, u64),
+    rows: usize,
+) -> Result<()> {
+    let input = usize::try_from(conv.in_dim)?;
+    let output = usize::try_from(conv.out_dim)?;
+    let kernel = usize::try_from(conv.kernel)?;
+    let dilation = usize::try_from(conv.dilation)?;
+    for k in (0..kernel).rev() {
+        let shift = (kernel - 1 - k) * dilation;
+        if shift >= rows {
+            break;
+        }
+        let weight = view(
+            &conv.weight,
+            op.stream,
+            k * output * input,
+            [u32::try_from(output)?, u32::try_from(input)?],
+            [input as u64, 1],
+        )?;
+        let source = rows_view(x, rows - shift, input, input)?;
+        let target = y + u64::try_from(shift * output * 4)?;
+        let mut target = TensorMut(rows_view(target, rows - shift, output, output)?);
+        linear_f32_tf32_on(op.blas, weight, source, &mut target, shift > 0)?;
+        op.tick();
+    }
+    bias_at(op, &conv.bias, y, rows, output)?;
+    if residual != 0 {
+        let count = i64::try_from(rows * output)?;
+        let scale = 1.0f32;
+        unsafe {
+            op.stream
+                .launch_builder(&op.kernels.add)
+                .arg(&y)
+                .arg(&residual)
+                .arg(&count)
+                .arg(&scale)
+                .launch(ops::flat(rows * output))?;
+        }
+        op.tick();
+    }
+    Ok(())
+}
+
+/// Tap `j` writes output rows `t * stride + j` from input row `t` as one TF32 GEMM with row pitch
+/// `stride * out`; taps `j >= stride` (trimmed) accumulate onto rows the taps `j - stride` wrote. Then bias.
+fn transpose_taps(op: &mut Op<'_>, conv: &Trans, x: u64, y: u64, rows: usize) -> Result<()> {
+    let input = usize::try_from(conv.in_dim)?;
+    let output = usize::try_from(conv.out_dim)?;
+    let kernel = usize::try_from(conv.kernel)?;
+    let stride = usize::try_from(conv.stride)?;
+    for j in 0..kernel {
+        let accumulate = j >= stride;
+        let count = if accumulate { rows - 1 } else { rows };
+        if count == 0 {
+            continue;
+        }
+        let weight = view(
+            &conv.weight,
+            op.stream,
+            j * output * input,
+            [u32::try_from(output)?, u32::try_from(input)?],
+            [input as u64, 1],
+        )?;
+        let source = rows_view(x, count, input, input)?;
+        let target = y + u64::try_from(j * output * 4)?;
+        let mut target = TensorMut(rows_view(target, count, output, stride * output)?);
+        linear_f32_tf32_on(op.blas, weight, source, &mut target, accumulate)?;
+        op.tick();
+    }
+    bias_at(op, &conv.bias, y, rows * stride, output)
+}
+
 fn transpose(op: &mut Op<'_>, conv: &Trans, x: u64, y: u64, rows: i32) -> Result<()> {
     ensure!(rows > 0, "transpose rows");
+    if conv.taps {
+        return transpose_taps(op, conv, x, y, usize::try_from(rows)?);
+    }
     let out_rows = rows.checked_mul(conv.stride).context("transpose rows")?;
     let wp = dev(&conv.weight, op.stream);
     let bp = dev(&conv.bias, op.stream);
@@ -2338,6 +2509,129 @@ mod gate {
         listen("real.wav", &real_n.samples)?;
         listen("clone-a.wav", &left.samples)?;
         listen("clone-b.wav", &right.samples)?;
+        finish_gate(defect, protocol)
+    }
+
+    #[test]
+    #[ignore = "requires GPU lease, frozen floors, and external fixtures"]
+    fn tf32_taps_match_the_tf32_publisher_arm() -> Result<()> {
+        let floors_path = env_file("N8_M2_FLOORS")?;
+        let weights = env_file("N8_M2_WEIGHTS")?;
+        let publisher = env_file("N8_M2_PUBLISHER_WAV")?;
+        let short_path = env_file("N8_M2_SHORT_CODES")?;
+        let real_path = env_file("N8_M2_REAL_CODES")?;
+        let floors: Value = serde_json::from_slice(&std::fs::read(&floors_path).context("floors")?)
+            .context("floors")?;
+        ensure!(floors["schema"].as_str() == Some("n8-m2-wav-v1"), "schema");
+        let cells = [
+            (
+                "short",
+                host_codes(&short_path, 4)?,
+                7680,
+                lock_cell(
+                    &floors,
+                    "short",
+                    7680,
+                    4,
+                    SHORT_MAX.to_bits(),
+                    SHORT_RMSE.to_bits(),
+                )?,
+            ),
+            (
+                "syn",
+                synthetic(80),
+                153_600,
+                lock_cell(
+                    &floors,
+                    "syn",
+                    153_600,
+                    80,
+                    SYN_MAX.to_bits(),
+                    SYN_RMSE.to_bits(),
+                )?,
+            ),
+            (
+                "real",
+                host_codes(&real_path, 80)?,
+                153_600,
+                lock_cell(
+                    &floors,
+                    "real",
+                    153_600,
+                    80,
+                    REAL_MAX.to_bits(),
+                    REAL_RMSE.to_bits(),
+                )?,
+            ),
+        ];
+        let device = super::super::Device::new(0)?;
+        ensure!(
+            matches!(
+                device.info.arch,
+                crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
+            ),
+            "Runner FAIL TF32 needs sm80 or newer"
+        );
+        let mut tf32 = super::Tokenizer::load(&weights, &device)?;
+        ensure!(
+            tf32.pre_conv.taps
+                && tf32.ups[0].taps
+                && tf32.blocks[3].units[2].conv7.taps
+                && !tf32.nexts[0].dw.taps
+                && !tf32.tail_conv.taps,
+            "Runner FAIL TF32 layer selection"
+        );
+        let mut plain = super::Tokenizer::load_with(&weights, &device, MAX_FRAMES, false)?;
+        ensure!(
+            !plain.pre_conv.taps && !plain.ups[0].taps,
+            "Runner FAIL F32 layer selection"
+        );
+        plain.set_graph(false);
+        let mut defect = false;
+        let mut protocol = false;
+        for (name, codes, samples, (tau_max, tau_rmse)) in &cells {
+            let expected = host_f32(&publisher, &format!("{name}_nominal"), *samples)?;
+            tf32.set_graph(false);
+            let eager = decoded(&mut tf32, codes, *samples)?;
+            let planted = decoded(&mut tf32, &plant(codes, codes.len() / BOOKS - 1)?, *samples)?;
+            tf32.set_graph(true);
+            let graph = decoded(&mut tf32, codes, *samples)?;
+            let full = decoded(&mut plain, codes, *samples)?;
+            record(
+                score_nominal(
+                    &format!("{name}_tf32"),
+                    &eager.samples,
+                    &expected,
+                    *tau_max,
+                    *tau_rmse,
+                )?,
+                &mut defect,
+                &mut protocol,
+            );
+            let (max_abs, rmse) = difference(&full.samples, &expected)?;
+            println!(
+                "MEASURE tensor={name}_f32 plant=nominal bar_source=unscored max_abs={max_abs:?} rmse={rmse:?} status=UNSCORED"
+            );
+            record(
+                score_causal(&format!("{name}_tf32"), &planted.samples, &eager.samples)?,
+                &mut defect,
+                &mut protocol,
+            );
+            let differs = !same_bytes(&eager.samples, &full.samples);
+            println!(
+                "METRIC tensor={name}_tf32_path plant=f32_layout bar_source=bit_identity detect=bits differs={differs} status={}",
+                if differs { "PASS" } else { "PROTOCOL_FAIL" }
+            );
+            protocol |= !differs;
+            ensure!(
+                same_bytes(&graph.samples, &eager.samples),
+                "graph waveform {name}"
+            );
+            ensure!(
+                graph.launches == eager.launches,
+                "Runner FAIL launch count {name}"
+            );
+        }
         finish_gate(defect, protocol)
     }
 

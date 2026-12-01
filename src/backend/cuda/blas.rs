@@ -2833,6 +2833,42 @@ pub(crate) fn linear_f32_on(
     x: super::contracts::Tensor<f32, 2>,
     y: &mut super::contracts::TensorMut<f32, 2>,
 ) -> Result<()> {
+    linear_f32_with(
+        blas,
+        (weight, x, y),
+        bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        0.0,
+    )
+}
+
+/// `y = x weight^T + beta y` with TF32 tensor-core products (`CUBLAS_COMPUTE_32F_FAST_TF32`), sm80 and
+/// newer; `beta` is 1 when `accumulate`, else 0.
+pub(crate) fn linear_f32_tf32_on(
+    blas: &CudaBlas,
+    weight: super::contracts::Tensor<f32, 2>,
+    x: super::contracts::Tensor<f32, 2>,
+    y: &mut super::contracts::TensorMut<f32, 2>,
+    accumulate: bool,
+) -> Result<()> {
+    linear_f32_with(
+        blas,
+        (weight, x, y),
+        bs::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+        if accumulate { 1.0 } else { 0.0 },
+    )
+}
+
+/// Dense F32 operands; the output is column-major, or row-major with a row pitch of at least its width.
+fn linear_f32_with(
+    blas: &CudaBlas,
+    (weight, x, y): (
+        super::contracts::Tensor<f32, 2>,
+        super::contracts::Tensor<f32, 2>,
+        &mut super::contracts::TensorMut<f32, 2>,
+    ),
+    compute: bs::cublasComputeType_t,
+    beta: f32,
+) -> Result<()> {
     weight.validate()?;
     x.validate()?;
     y.0.validate()?;
@@ -2841,12 +2877,13 @@ pub(crate) fn linear_f32_on(
     let output = weight.shape[0] as usize;
     checked_dims(rows, output, input)?;
     let column_major = y.0.stride[0] == 1 && y.0.stride[1] >= rows as u64;
+    let row_major = y.0.stride[1] == 1 && y.0.stride[0] >= output as u64;
     ensure!(
         weight.shape == [output as u32, input as u32]
             && weight.stride == [input as u64, 1]
             && x.stride == [input as u64, 1]
             && y.0.shape == [rows as u32, output as u32]
-            && (y.0.stride == [output as u64, 1] || column_major),
+            && (row_major || column_major),
         "FP32 linear requires dense operands and row/column-major output"
     );
     let (m, n, a, b, ld) = if column_major {
@@ -2858,11 +2895,16 @@ pub(crate) fn linear_f32_on(
             usize::try_from(y.0.stride[1])?,
         )
     } else {
-        (output, rows, weight.ptr, x.ptr, output)
+        (
+            output,
+            rows,
+            weight.ptr,
+            x.ptr,
+            usize::try_from(y.0.stride[0])?,
+        )
     };
     ensure!(ld <= i32::MAX as usize, "FP32 linear output pitch overflow");
     let alpha = 1f32;
-    let beta = 0f32;
     unsafe {
         bs::cublasGemmEx(
             *blas.handle(),
@@ -2882,7 +2924,7 @@ pub(crate) fn linear_f32_on(
             y.0.ptr as *mut core::ffi::c_void,
             bs::cudaDataType_t::CUDA_R_32F,
             ld as i32,
-            bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            compute,
             bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
         )
         .result()?;
