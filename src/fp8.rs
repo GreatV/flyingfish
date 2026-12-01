@@ -67,25 +67,48 @@ impl Fp8BlockScale {
 }
 
 pub fn decode_e4m3(code: u8) -> f32 {
-    let sign = u32::from(code & 0x80) << 24;
-    let magnitude = code & 0x7f;
-    if magnitude == 0x7f {
-        return f32::from_bits(sign | 0x7fc0_0000);
-    }
-    let exponent = magnitude >> 3;
-    let mantissa = magnitude & 7;
-    if exponent == 0 {
-        let value = f32::from(mantissa) * (1.0 / 512.0);
-        return f32::from_bits(value.to_bits() | sign);
-    }
-    f32::from_bits(sign | ((u32::from(exponent) + 120) << 23) | (u32::from(mantissa) << 20))
+    const E4M3_F32_BITS: [u32; 256] = {
+        const SUBNORMAL: [u32; 8] = [
+            0,
+            118 << 23,
+            119 << 23,
+            (119 << 23) | (1 << 22),
+            120 << 23,
+            (120 << 23) | (1 << 21),
+            (120 << 23) | (2 << 21),
+            (120 << 23) | (3 << 21),
+        ];
+        let mut table = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let sign = ((i as u32) & 0x80) << 24;
+            let magnitude = (i as u32) & 0x7f;
+            table[i] = if magnitude == 0x7f {
+                sign | 0x7fc0_0000
+            } else {
+                let exponent = magnitude >> 3;
+                let mantissa = magnitude & 7;
+                if exponent == 0 {
+                    sign | SUBNORMAL[mantissa as usize]
+                } else {
+                    sign | ((exponent + 120) << 23) | (mantissa << 20)
+                }
+            };
+            i += 1;
+        }
+        table
+    };
+    f32::from_bits(E4M3_F32_BITS[code as usize])
 }
 
-/// E4M3 code of a value in [-448, 448], round-to-nearest-even.
+/// E4M3 code of a value in [-448, 448], round-to-nearest-even with SATFINITE clamping.
 pub fn encode_e4m3(value: f32) -> u8 {
     let bits = value.to_bits();
     let sign = ((bits >> 31) & 1) as u8;
     let magnitude = bits & 0x7FFF_FFFF;
+    if magnitude > 0x7F80_0000 {
+        return (sign << 7) | 0x7F;
+    }
     if magnitude == 0 {
         return sign << 7;
     }
@@ -114,7 +137,7 @@ pub fn encode_e4m3(value: f32) -> u8 {
             e += 1;
         }
     }
-    if e > 15 {
+    if e > 15 || (e == 15 && m == 7) {
         return (sign << 7) | 0x7E;
     }
     (sign << 7) | ((e as u8) << 3) | m as u8
@@ -580,5 +603,59 @@ mod tests {
             eprintln!("{want_name}: {} weights bitwise-equal", code_b.len());
         }
         Ok(())
+    }
+
+    #[test]
+    fn decode_e4m3_lut_is_bitwise_exact_for_all_256_codes() {
+        for code in 0u8..=255 {
+            let sign = u32::from(code & 0x80) << 24;
+            let magnitude = code & 0x7f;
+            let expected = if magnitude == 0x7f {
+                f32::from_bits(sign | 0x7fc0_0000)
+            } else {
+                let exponent = magnitude >> 3;
+                let mantissa = magnitude & 7;
+                if exponent == 0 {
+                    let value = f32::from(mantissa) * (1.0 / 512.0);
+                    f32::from_bits(value.to_bits() | sign)
+                } else {
+                    f32::from_bits(
+                        sign | ((u32::from(exponent) + 120) << 23) | (u32::from(mantissa) << 20),
+                    )
+                }
+            };
+            assert_eq!(
+                decode_e4m3(code).to_bits(),
+                expected.to_bits(),
+                "decode_e4m3 LUT mismatch at code 0x{code:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_e4m3_clamps_overflow_range_and_preserves_nan() {
+        // Finite values in (464, 496) previously encoded as E4M3 NaN (0x7f/0xff).
+        assert_eq!(encode_e4m3(448.0), 0x7e);
+        assert_eq!(encode_e4m3(464.0), 0x7e);
+        assert_eq!(encode_e4m3(464.0f32.next_up()), 0x7e);
+        assert_eq!(encode_e4m3(480.0), 0x7e);
+        assert_eq!(encode_e4m3(-480.0), 0xfe);
+        assert_eq!(encode_e4m3(495.99997), 0x7e);
+        assert_eq!(encode_e4m3(496.0), 0x7e);
+        assert_eq!(encode_e4m3(f32::INFINITY), 0x7e);
+        assert_eq!(encode_e4m3(f32::NEG_INFINITY), 0xfe);
+        // NaN inputs must encode to signed E4M3 NaN, never +448.0.
+        assert_eq!(encode_e4m3(f32::NAN), 0x7f);
+        assert_eq!(encode_e4m3(-f32::NAN), 0xff);
+        assert_eq!(encode_e4m3(f32::from_bits(0x7f80_0001)), 0x7f);
+        assert_eq!(encode_e4m3(f32::from_bits(0xff80_0001)), 0xff);
+        // Exhaustive check over every f32 in [448.0, 512.0] and [-512.0, -448.0].
+        let mut bits = 448.0f32.to_bits();
+        let end = 512.0f32.to_bits();
+        while bits <= end {
+            assert_eq!(encode_e4m3(f32::from_bits(bits)), 0x7e);
+            assert_eq!(encode_e4m3(f32::from_bits(bits | 0x8000_0000)), 0xfe);
+            bits += 1;
+        }
     }
 }
