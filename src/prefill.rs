@@ -1040,50 +1040,50 @@ pub(crate) fn try_price_reader_counts(
     Ok(Some((priced, prices)))
 }
 
-/// [`try_price_reader_counts`] with the device mapping pages of the supplies' host slots held
-/// out of the device limit first. A supply spawns one pinned host slot a reader, never more than
-/// its stage's layers, and a pinned buffer takes a device mapping page. The first stage is held
-/// at its greatest count of [`READER_COUNTS`]. Returns the placement, its prices and the bytes
-/// held; `None` where the held bytes or no placement fit.
+/// The device mapping pages of the supplies' host slots: a supply spawns one pinned host slot a
+/// reader, never more than its stage's layers, and a pinned buffer takes a device mapping page.
+/// The first stage is taken at its greatest count of [`READER_COUNTS`]. A resident session holds
+/// these bytes above the floors its workspaces are chosen within and out of the device limit its
+/// placement is priced in.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub(crate) fn try_price_reader_counts_mapped(
+pub(crate) fn supply_mapping_bytes(
     stages: [DenseStage<'_>; 3],
-    (device_limit, host_limit, device_page): (usize, usize, usize),
-    rates: impl Into<StageRates>,
-    decoder_stream_layer_seconds: f64,
     other_workers: [usize; 2],
-) -> Result<Option<(PricedDense, [ReaderPrice; 4], usize)>> {
-    let rates = rates.into();
+    device_page: usize,
+) -> Result<usize> {
     let counts = [
         READER_COUNTS[READER_COUNTS.len() - 1],
         other_workers[0],
         other_workers[1],
     ];
-    let slots = stages
+    stages
         .iter()
         .zip(counts)
         .try_fold(0usize, |slots, (stage, count)| {
             slots
                 .checked_add(count.min(stage.source.len()))
                 .context("resident supply slot count overflow")
-        })?;
-    let held = slots
+        })?
         .checked_mul(device_page)
-        .context("resident supply mapping bytes overflow")?;
-    let Some(room) = device_limit.checked_sub(held) else {
-        return Ok(None);
-    };
-    let Some((priced, prices)) = try_price_reader_counts(
-        stages,
-        (room, host_limit, device_page),
-        rates,
-        decoder_stream_layer_seconds,
-        other_workers,
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((priced, prices, held)))
+        .context("resident supply mapping bytes overflow")
+}
+
+/// The device bytes a resident session holds before its workspaces are chosen: `base`, the
+/// stages' tier floors and the supplies' mapping pages.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn stage_floors(
+    stages: [DenseStage<'_>; 3],
+    (base, supply_mapping, device_page): (usize, usize, usize),
+) -> Result<usize> {
+    stages
+        .iter()
+        .try_fold(base, |bytes, stage| {
+            bytes
+                .checked_add(stage.minimum_device_bytes(device_page)?)
+                .context("resident tier floor overflow")
+        })?
+        .checked_add(supply_mapping)
+        .context("resident supply mapping floor overflow")
 }
 
 #[cfg(test)]
@@ -1479,8 +1479,7 @@ mod tests {
     fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count()
     -> anyhow::Result<()> {
         use super::{
-            DenseStage, PricedDense, StageRates, try_price_reader_counts,
-            try_price_reader_counts_mapped,
+            DenseStage, PricedDense, StageRates, supply_mapping_bytes, try_price_reader_counts,
         };
         use anyhow::Context;
         // The recorded inputs of a resident image edit session (MiniMax-H3-Image, a 2048 x 2048
@@ -1555,14 +1554,20 @@ mod tests {
                 .sum::<usize>()
         };
         for decoder_readers in [1, 2, 4, 8] {
-            let (priced, _, held) =
-                try_price_reader_counts_mapped(stages, limits, rates, 0.0, [8, decoder_readers])?
-                    .with_context(|| format!("no placement at {decoder_readers} decoder readers"))?;
+            let held = supply_mapping_bytes(stages, [8, decoder_readers], limits.2)?;
             assert_eq!(
                 held,
                 (16 + decoder_readers.min(decoder.len())) * limits.2,
                 "the supplies' mapping pages are not held at {decoder_readers} decoder readers"
             );
+            let (priced, _) = try_price_reader_counts(
+                stages,
+                (limits.0 - held, limits.1, limits.2),
+                rates,
+                0.0,
+                [8, decoder_readers],
+            )?
+            .with_context(|| format!("no placement at {decoder_readers} decoder readers"))?;
             assert!(
                 need(&priced) <= limits.0,
                 "{decoder_readers} decoder readers: the plan takes {} of {}",
@@ -1580,6 +1585,48 @@ mod tests {
             [13_723_762_688, 1_547_698_176, 855_638_016]
         );
         assert_eq!(need(&priced), 16_145_973_248);
+        Ok(())
+    }
+
+    /// The floors a resident session chooses its workspaces within carry the supplies' mapping
+    /// pages over its base and the stages' tier floors.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn the_stage_floors_hold_the_supplies_mapping_pages() -> anyhow::Result<()> {
+        use super::{DenseStage, stage_floors};
+        let tensors = [1200; 4];
+        fn stage<'a>(device: &'a [usize], source: &'a [usize]) -> DenseStage<'a> {
+            DenseStage {
+                device,
+                source,
+                visits: 1,
+                load_scratch: 300,
+                device_staging: 0,
+                fill_largest: &[],
+                fill_workers: 0,
+                resident_preload_bytes: 0,
+                compute_floor: 0.0,
+            }
+        }
+        let stages = [
+            stage(&tensors, &tensors),
+            stage(&tensors, &tensors),
+            stage(&tensors, &tensors),
+        ];
+        let page = 4096;
+        let tier_floors = stages
+            .iter()
+            .map(|stage| stage.minimum_device_bytes(page))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter()
+            .sum::<usize>();
+        let bare = stage_floors(stages, (70, 0, page))?;
+        assert_eq!(bare, 70 + tier_floors, "the floors without mapping pages");
+        assert_eq!(
+            stage_floors(stages, (70, 18 * page, page))?,
+            bare + 18 * page,
+            "the floors drop the supplies' mapping pages"
+        );
         Ok(())
     }
 

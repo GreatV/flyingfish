@@ -1052,6 +1052,8 @@ pub(crate) fn stage_read(
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
     let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    #[cfg(all(test, feature = "cuda"))]
+    PROBED_COUNTS.with(|probed| probed.borrow_mut().push(((st_dev, st_ino), workers)));
     std::fs::create_dir_all(runtime)
         .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     let path = runtime.join(format!(
@@ -1169,6 +1171,40 @@ pub(crate) fn plant_reader_calibration(
         })?,
     )?;
     Ok(workers)
+}
+
+// The reader counts `stage_read` probed at in this thread, a directory an entry: a test reads them.
+#[cfg(all(test, feature = "cuda"))]
+thread_local! {
+    static PROBED_COUNTS: std::cell::RefCell<Vec<((u64, u64), usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The reader counts `stage_read` probed `dir`'s directory at in this thread.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn probed_counts(dir: &Path) -> Result<Vec<usize>> {
+    let key = directory_key(dir)?;
+    Ok(PROBED_COUNTS.with(|probed| {
+        probed
+            .borrow()
+            .iter()
+            .filter(|(at, _)| *at == key)
+            .map(|(_, workers)| *workers)
+            .collect()
+    }))
+}
+
+/// Forgets the calibration the process holds for `dir`'s directory: a test's directory can carry
+/// the inode of one an earlier test of the process calibrated.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn forget_reader_calibration(dir: &Path) -> Result<()> {
+    let key = directory_key(dir)?;
+    CALIBRATIONS
+        .lock()
+        .expect("reader calibrations")
+        .directories
+        .remove(&key);
+    Ok(())
 }
 
 #[cfg(test)]

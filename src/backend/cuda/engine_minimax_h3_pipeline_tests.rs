@@ -2271,9 +2271,10 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
             (available, full, 1 << 30, page),
             (10e9, 1e9),
             [2, 2],
+            0,
         )
     };
-    let (batch, _, _, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
+    let (batch, _, _, _, _, alternatives) = select_priced(full + (180 << 20))?;
     let price = |tiles| {
         alternatives
             .iter()
@@ -2470,4 +2471,98 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
     );
     drop(_guard);
     Ok(())
+}
+
+/// Every stage is priced at the rate measured at its own directory's reader count: with the three
+/// directories calibrated at eight, four and two readers, the three probes run at those counts.
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
+    use crate::backend::cuda::disk_read::{
+        forget_reader_calibration, plant_reader_calibration, probed_counts,
+    };
+    use anyhow::ensure;
+    let root = std::env::temp_dir().join(format!("ff-stage-rates-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let result = (|| -> Result<()> {
+        let runtime = root.join("runtime");
+        std::fs::create_dir_all(&runtime)?;
+        let kib = 1usize << 10;
+        let directories = ["text", "transformer", "decoder"].map(|name| root.join(name));
+        for dir in &directories {
+            std::fs::create_dir_all(dir)?;
+            forget_reader_calibration(dir)?;
+            // A direct read of a range held dirty waits for its write.
+            let shard = dir.join("shard.bin");
+            std::fs::write(&shard, vec![0u8; 128 * kib])?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&shard)?
+                .sync_all()?;
+        }
+        let entry = |offset: u64| crate::checkpoint::TensorEntry {
+            dtype: safetensors::Dtype::BF16,
+            shape: vec![32 * kib],
+            shard: "shard.bin".to_owned(),
+            bytes: 64 * kib,
+            load: true,
+            data_start: 0,
+            data_offsets: [offset, offset + (64 * kib) as u64],
+            scope: crate::checkpoint::TensorScope::Text,
+            layer: None,
+            role: String::new(),
+            scale_name: None,
+            quant: None,
+            swap_halves: false,
+        };
+        let manifest = TensorManifest {
+            entries: [
+                ("t0".to_owned(), entry(0)),
+                ("t1".to_owned(), entry((64 * kib) as u64)),
+            ]
+            .into_iter()
+            .collect(),
+            resident_bytes: 0,
+        };
+        // The rule's pick over each directory's planted record: eight, four and two readers.
+        let eight = plant_reader_calibration(&runtime, &directories[0], [1.0, 1.0, 1.0, 100.0])?;
+        let four = plant_reader_calibration(&runtime, &directories[1], [1.0, 1.0, 100.0, 100.0])?;
+        let two = plant_reader_calibration(&runtime, &directories[2], [1.0, 100.0, 100.0, 100.0])?;
+        ensure!(
+            [eight, four, two] == [8, 4, 2],
+            "the planted records pick {eight}, {four} and {two} readers"
+        );
+        let stages = [
+            (directories[0].as_path(), &manifest),
+            (directories[1].as_path(), &manifest),
+            (directories[2].as_path(), &manifest),
+        ];
+        let (disk, readers, calibrations) = stage_read_rates((&runtime, eight), stages)?;
+        ensure!(
+            calibrations.map(|calibration| calibration.workers) == [8, 4, 2],
+            "the three directories are calibrated at {:?} readers",
+            calibrations.map(|calibration| calibration.workers)
+        );
+        for (dir, (stage, count)) in directories.iter().zip(
+            ["conditioner", "transformer", "decoder"]
+                .into_iter()
+                .zip([8usize, 4, 2]),
+        ) {
+            let probed = probed_counts(dir)?;
+            ensure!(
+                probed == [count],
+                "the {stage}'s probe ran at {probed:?} readers, not {count}"
+            );
+        }
+        ensure!(
+            readers
+                .iter()
+                .chain(&disk)
+                .all(|rate| rate.is_finite() && *rate > 0.0),
+            "the probes price the stages at {disk:?} and the first at {readers:?}"
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).ok();
+    result
 }

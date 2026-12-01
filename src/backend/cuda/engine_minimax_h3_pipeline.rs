@@ -479,37 +479,39 @@ struct VideoTransformer {
     scale: f32,
 }
 
-/// The rate each priced stage is priced at, measured on the files that stage loads: one probe
-/// a stage, its windows spread over the leaf drives behind the directory's device. The first
-/// stage is probed at every reader count too: the second array is its rate at each, in
-/// [`READER_COUNTS`] order. The third array holds each stage directory's reader-count
-/// calibration.
+/// The rate each priced stage is priced at, measured on the files that stage loads at the reader
+/// count its directory's calibration gives: one probe a stage, its windows spread over the leaf
+/// drives behind the directory's device. The first stage is probed at `workers` and at every
+/// reader count too: the second array is its rate at each, in [`READER_COUNTS`] order. The third
+/// array holds each stage directory's reader-count calibration.
 fn stage_read_rates(
     (runtime, workers): (&Path, usize),
     stages: [(&Path, &TensorManifest); 3],
 ) -> Result<([f64; 3], [f64; 4], [ReaderCalibration; 3])> {
+    let [text, transformer, decoder] =
+        stages.map(|(dir, manifest)| dense_supply_workers(dir, manifest, Some(runtime)));
+    let calibrations = [text?, transformer?, decoder?];
+    let counts = [workers, calibrations[1].workers, calibrations[2].workers];
     let mut disk = [0.0; 3];
     let mut readers = [0.0; 4];
-    for (stage, (rate, (dir, manifest))) in disk.iter_mut().zip(stages).enumerate() {
+    for (stage, ((dir, manifest), count)) in stages.into_iter().zip(counts).enumerate() {
         let drives = crate::backend::cuda::disk_read::block_drive_count(dir)?.0;
         let read = stage_read(
             dir,
             manifest,
             runtime,
-            (workers, drives),
+            (count, drives),
             STAGE_READ_LIMIT,
             stage == 0,
         )?;
-        *rate = read.rate();
+        disk[stage] = read.rate();
         if stage == 0 {
             readers = read
                 .rounds
                 .expect("the first stage's probe reads every reader count");
         }
     }
-    let [text, transformer, decoder] =
-        stages.map(|(dir, manifest)| dense_supply_workers(dir, manifest, Some(runtime)));
-    Ok((disk, readers, [text?, transformer?, decoder?]))
+    Ok((disk, readers, calibrations))
 }
 
 /// The reader-count calibrations of the conditioner's, the transformer's and the decoder's
@@ -531,12 +533,10 @@ fn calibration_report(
     })
 }
 
-/// The decoder groups a video placement priced: the chosen group's tile batch, stage limit, the
-/// bytes held for the supplies' mapping pages, placement, inputs and reader prices, and every
-/// group's price.
+/// The decoder groups a video placement priced: the chosen group's tile batch, stage limit,
+/// placement, inputs and reader prices, and every group's price.
 #[cfg(feature = "cuda")]
 type PricedGroups = (
-    usize,
     usize,
     usize,
     crate::prefill::PricedDense,
@@ -1739,16 +1739,16 @@ impl DecoderVisitCost {
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
         rates: impl Into<crate::prefill::StageRates>,
         other_workers: [usize; 2],
+        supply_mapping: usize,
     ) -> Result<PricedGroups> {
-        use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts_mapped};
+        use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts};
         let rates = rates.into();
         let slots = geometry.tiles.count();
-        // A decoder group's ring flag and price, its tile batch, its stage limit, the bytes held
-        // for the supplies' mapping pages, its placement, inputs and reader prices.
+        // A decoder group's ring flag and price, its tile batch, its stage limit, its placement,
+        // inputs and reader prices.
         type Best = (
             bool,
             f64,
-            usize,
             usize,
             usize,
             PricedDense,
@@ -1777,9 +1777,13 @@ impl DecoderVisitCost {
             let visits = geometry.chunks * groups;
             stages[2].visits = visits;
             let stage_limit = stage_and_work - charged;
-            let Some((priced, prices, supply_mapping)) = try_price_reader_counts_mapped(
+            // The placement is priced inside the stage limit less the supplies' mapping pages.
+            let Some(stage_room) = stage_limit.checked_sub(supply_mapping) else {
+                continue;
+            };
+            let Some((priced, prices)) = try_price_reader_counts(
                 stages,
-                (stage_limit, host, page),
+                (stage_room, host, page),
                 rates,
                 self.streamed_block_seconds(),
                 other_workers,
@@ -1831,26 +1835,17 @@ impl DecoderVisitCost {
                     seconds,
                     batch,
                     stage_limit,
-                    supply_mapping,
                     priced,
                     inputs,
                     prices,
                 ));
             }
         }
-        let (_, _, batch, device_budget, supply_mapping, priced, inputs, prices) =
+        let (_, _, batch, device_budget, priced, inputs, prices) =
             best.with_context(|| format!(
                 "resident video has no decoder group and dense placement within device={stage_and_work} host={host} bytes"
             ))?;
-        Ok((
-            batch,
-            device_budget,
-            supply_mapping,
-            priced,
-            inputs,
-            prices,
-            alternatives,
-        ))
+        Ok((batch, device_budget, priced, inputs, prices, alternatives))
     }
 
     fn group_seconds(&self) -> f64 {
@@ -2556,9 +2551,14 @@ impl VideoSession {
                         compute_floor: 0.0,
                     },
                 ];
-                let floors = stages.iter().try_fold(fixed + transient, |sum, stage| {
-                    Ok::<_, anyhow::Error>(sum + stage.minimum_device_bytes(page)?)
-                })?;
+                // The supplies' mapping pages are device bytes the FFN plan and the decoder's
+                // work leave room for: they belong to the floors both are chosen within.
+                let supply_mapping =
+                    crate::prefill::supply_mapping_bytes(stages, other_workers, page)?;
+                let floors = crate::prefill::stage_floors(
+                    stages,
+                    (fixed + transient, supply_mapping, page),
+                )?;
                 let ffn = bind_ffn(budget, floors + stored_allocation_bytes(one_tile, page)?)
                     .with_context(|| {
                         format!(
@@ -2570,13 +2570,14 @@ impl VideoSession {
                 let stage_and_work =
                     budget.device_available_after("video_stages", fixed + transient)?;
                 let host = budget.spendable_pinned_host();
-                let (batch, device_budget, supply_mapping, priced, inputs, prices, alternatives) =
-                    visit.price_groups(
+                let (batch, device_budget, priced, inputs, prices, alternatives) = visit
+                    .price_groups(
                         (&vae, &decode_geometry, cap),
                         stages,
                         (stage_and_work, work_budget, host, page),
                         rates,
                         other_workers,
+                        supply_mapping,
                     )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
                 let bytes = TileWork::charged_bytes(
@@ -3098,7 +3099,7 @@ impl ImageSession {
             // One supply serves every request of the session.
             crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
             &mut |budget, args, bind_ffn| {
-                use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts_mapped};
+                use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts};
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
@@ -3149,13 +3150,15 @@ impl ImageSession {
                 let fixed_and_transient = fixed
                     .checked_add(temporary)
                     .context("resident image fixed and transient reserve overflow")?;
-                let pending = stages
-                    .iter()
-                    .try_fold(fixed_and_transient, |bytes, stage| {
-                        bytes
-                            .checked_add(stage.minimum_device_bytes(device_page)?)
-                            .context("resident image tier floor overflow")
-                    })?;
+                // The supplies' mapping pages are device bytes the FFN plan, the encoder and the
+                // decoder's work leave room for: they belong to the floors all three are chosen
+                // within.
+                let supply_mapping =
+                    crate::prefill::supply_mapping_bytes(stages, other_workers, device_page)?;
+                let pending = crate::prefill::stage_floors(
+                    stages,
+                    (fixed_and_transient, supply_mapping, device_page),
+                )?;
                 let decoder_floor = stored_allocation_bytes(
                     ImageDecodeStage::minimum_work(&vae, shape.canvas)?,
                     device_page,
@@ -3178,9 +3181,13 @@ impl ImageSession {
                 stages[2].visits = decoder_visits;
                 let device = budget.device_available_after("image_stages", fixed + temporary)?;
                 let host = budget.spendable_pinned_host();
-                let (priced, prices, supply_mapping) = try_price_reader_counts_mapped(
+                // The placement is priced inside the device limit less the supplies' mapping pages.
+                let room = device
+                    .checked_sub(supply_mapping)
+                    .context("resident image device room under the supplies' mapping pages")?;
+                let (priced, prices) = try_price_reader_counts(
                     stages,
-                    (device, host, device_page),
+                    (room, host, device_page),
                     rates,
                     0.0,
                     other_workers,
