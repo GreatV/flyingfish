@@ -40,9 +40,11 @@ const SLOT_DEVICE_MEMORY_STATS: usize = 37;
 const SLOT_MEMORY_KIND: usize = 39;
 const SLOT_EXECUTABLE_DESTROY: usize = 43;
 const SLOT_EXECUTABLE_NUM_OUTPUTS: usize = 47;
+const SLOT_EXECUTABLE_SERIALIZE: usize = 52;
 const SLOT_LOADED_EXECUTABLE_DESTROY: usize = 53;
 const SLOT_LOADED_EXECUTABLE_GET_EXECUTABLE: usize = 54;
 const SLOT_LOADED_EXECUTABLE_EXECUTE: usize = 58;
+const SLOT_EXECUTABLE_DESERIALIZE_AND_LOAD: usize = 59;
 const SLOT_BUFFER_DESTROY: usize = 61;
 const SLOT_BUFFER_DIMENSIONS: usize = 63;
 const SLOT_BUFFER_ON_DEVICE_SIZE_IN_BYTES: usize = 67;
@@ -378,6 +380,30 @@ struct PjrtLoadedExecutableGetExecutableArgs {
 }
 
 #[repr(C)]
+struct PjrtExecutableSerializeArgs {
+    struct_size: usize,
+    extension_start: *mut c_void,
+    executable: *const c_void,
+    serialized_bytes: *const c_char,
+    serialized_bytes_size: usize,
+    serialized_executable: *mut c_void,
+    serialized_executable_deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[repr(C)]
+struct PjrtExecutableDeserializeAndLoadArgs {
+    struct_size: usize,
+    extension_start: *mut c_void,
+    client: *mut c_void,
+    serialized_executable: *const c_char,
+    serialized_executable_size: usize,
+    loaded_executable: *mut c_void,
+    overridden_serialized_compile_options: *const c_char,
+    overridden_serialized_compile_options_size: usize,
+    load_options: *mut c_void,
+}
+
+#[repr(C)]
 struct PjrtExecuteOptions {
     struct_size: usize,
     extension_start: *mut c_void,
@@ -600,11 +626,21 @@ impl PjrtApi {
 
         let c_path = CString::new(key.as_bytes())
             .with_context(|| format!("PJRT library path contains NUL byte: {key}"))?;
-        // SAFETY: `c_path` is a valid NUL-terminated path; handle stays mapped for process life.
+        // SAFETY: `c_path` is a valid NUL-terminated path; closed on init failure, kept mapped once cached.
         let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
             bail!("dlopen({key}) failed: {}", dlerror_string());
         }
+        struct DlHandleGuard(*mut c_void);
+        impl Drop for DlHandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an uncached handle returned by `dlopen`.
+                    unsafe { libc::dlclose(self.0) };
+                }
+            }
+        }
+        let mut dl_guard = DlHandleGuard(handle);
 
         let sym_name = c"GetPjrtApi";
         // SAFETY: `handle` is a valid dlopen handle and `sym_name` is NUL-terminated.
@@ -641,6 +677,7 @@ impl PjrtApi {
             minor_version: version.minor_version,
         });
         api.plugin_initialize()?;
+        dl_guard.0 = ptr::null_mut();
         guard.insert(key, Arc::clone(&api));
         Ok(api)
     }
@@ -1218,6 +1255,110 @@ impl PjrtApi {
         Ok((num_outputs?, stats?))
     }
 
+    pub(crate) fn serialize_loaded_executable(&self, loaded: *mut c_void) -> Result<Vec<u8>> {
+        let mut get_args = PjrtLoadedExecutableGetExecutableArgs {
+            struct_size: offset_of!(PjrtLoadedExecutableGetExecutableArgs, executable)
+                + size_of::<*mut c_void>(),
+            extension_start: ptr::null_mut(),
+            loaded_executable: loaded,
+            executable: ptr::null_mut(),
+        };
+        unsafe {
+            self.call_status(
+                SLOT_LOADED_EXECUTABLE_GET_EXECUTABLE,
+                "PJRT_LoadedExecutable_GetExecutable",
+                &mut get_args,
+            )?
+        };
+        ensure!(
+            !get_args.executable.is_null(),
+            "PJRT_LoadedExecutable_GetExecutable returned null"
+        );
+        struct ExecGuard<'a> {
+            api: &'a PjrtApi,
+            exec: *mut c_void,
+        }
+        impl Drop for ExecGuard<'_> {
+            fn drop(&mut self) {
+                self.api.destroy_executable(self.exec);
+            }
+        }
+        let exec_guard = ExecGuard {
+            api: self,
+            exec: get_args.executable,
+        };
+        let mut ser_args = PjrtExecutableSerializeArgs {
+            struct_size: offset_of!(PjrtExecutableSerializeArgs, serialized_executable_deleter)
+                + size_of::<Option<unsafe extern "C" fn(*mut c_void)>>(),
+            extension_start: ptr::null_mut(),
+            executable: exec_guard.exec.cast_const(),
+            serialized_bytes: ptr::null(),
+            serialized_bytes_size: 0,
+            serialized_executable: ptr::null_mut(),
+            serialized_executable_deleter: None,
+        };
+        unsafe {
+            self.call_status(
+                SLOT_EXECUTABLE_SERIALIZE,
+                "PJRT_Executable_Serialize",
+                &mut ser_args,
+            )?
+        };
+        struct SerializedGuard {
+            handle: *mut c_void,
+            deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+        }
+        impl Drop for SerializedGuard {
+            fn drop(&mut self) {
+                if !self.handle.is_null()
+                    && let Some(deleter) = self.deleter
+                {
+                    unsafe { deleter(self.handle) };
+                }
+            }
+        }
+        let _ser_guard = SerializedGuard {
+            handle: ser_args.serialized_executable,
+            deleter: ser_args.serialized_executable_deleter,
+        };
+        ensure!(
+            !ser_args.serialized_bytes.is_null() && ser_args.serialized_bytes_size > 0,
+            "PJRT_Executable_Serialize returned empty serialized payload"
+        );
+        // SAFETY: `serialized_bytes` is valid for `serialized_bytes_size` bytes until `_ser_guard` drops.
+        let bytes = unsafe {
+            slice::from_raw_parts(
+                ser_args.serialized_bytes.cast::<u8>(),
+                ser_args.serialized_bytes_size,
+            )
+        };
+        Ok(bytes.to_vec())
+    }
+
+    pub(crate) fn deserialize_and_load_executable(
+        &self,
+        client: *mut c_void,
+        serialized: &[u8],
+    ) -> Result<*mut c_void> {
+        ensure!(
+            !serialized.is_empty(),
+            "PJRT_Executable_DeserializeAndLoad serialized payload is empty"
+        );
+        let mut args = deserialize_and_load_args(client, serialized);
+        unsafe {
+            self.call_status(
+                SLOT_EXECUTABLE_DESERIALIZE_AND_LOAD,
+                "PJRT_Executable_DeserializeAndLoad",
+                &mut args,
+            )?
+        };
+        ensure!(
+            !args.loaded_executable.is_null(),
+            "PJRT_Executable_DeserializeAndLoad returned null executable"
+        );
+        Ok(args.loaded_executable)
+    }
+
     fn executable_num_outputs(&self, executable: *mut c_void) -> Result<usize> {
         let mut args = PjrtExecutableNumOutputsArgs {
             struct_size: offset_of!(PjrtExecutableNumOutputsArgs, num_outputs) + size_of::<usize>(),
@@ -1312,30 +1453,10 @@ impl PjrtApi {
         executable: *mut c_void,
         execute_device: *mut c_void,
         inputs: &[*mut c_void],
+        non_donatable_input_indices: &[i64],
         num_outputs: usize,
     ) -> Result<(Vec<*mut c_void>, *mut c_void)> {
-        let mut options = PjrtExecuteOptions {
-            struct_size: offset_of!(PjrtExecuteOptions, num_custom_options) + size_of::<usize>(),
-            extension_start: ptr::null_mut(),
-            send_callbacks: ptr::null_mut(),
-            recv_callbacks: ptr::null_mut(),
-            num_send_ops: 0,
-            num_recv_ops: 0,
-            launch_id: 0,
-            non_donatable_input_indices: ptr::null(),
-            num_non_donatable_input_indices: 0,
-            context: ptr::null_mut(),
-            call_location: ptr::null(),
-            num_tasks: 0,
-            task_ids: ptr::null_mut(),
-            incarnation_ids: ptr::null_mut(),
-            multi_slice_config: ptr::null_mut(),
-            use_major_to_minor_data_layout_for_callbacks: false,
-            hlo_output_callbacks: ptr::null_mut(),
-            num_hlo_output_callbacks: 0,
-            custom_options: ptr::null(),
-            num_custom_options: 0,
-        };
+        let mut options = execute_options_with_non_donatable(non_donatable_input_indices);
         let arg_list_ptr = inputs.as_ptr();
         let arg_lists = [arg_list_ptr];
         let mut out_storage = vec![ptr::null_mut(); num_outputs];
@@ -1725,6 +1846,54 @@ fn client_compile_args(
     }
 }
 
+fn deserialize_and_load_args(
+    client: *mut c_void,
+    serialized: &[u8],
+) -> PjrtExecutableDeserializeAndLoadArgs {
+    PjrtExecutableDeserializeAndLoadArgs {
+        struct_size: offset_of!(PjrtExecutableDeserializeAndLoadArgs, loaded_executable)
+            + size_of::<*mut c_void>(),
+        extension_start: ptr::null_mut(),
+        client,
+        serialized_executable: serialized.as_ptr().cast::<c_char>(),
+        serialized_executable_size: serialized.len(),
+        loaded_executable: ptr::null_mut(),
+        overridden_serialized_compile_options: ptr::null(),
+        overridden_serialized_compile_options_size: 0,
+        load_options: ptr::null_mut(),
+    }
+}
+
+fn execute_options_with_non_donatable(non_donatable: &[i64]) -> PjrtExecuteOptions {
+    let (ptr, len) = if non_donatable.is_empty() {
+        (ptr::null(), 0)
+    } else {
+        (non_donatable.as_ptr(), non_donatable.len())
+    };
+    PjrtExecuteOptions {
+        struct_size: offset_of!(PjrtExecuteOptions, num_custom_options) + size_of::<usize>(),
+        extension_start: ptr::null_mut(),
+        send_callbacks: ptr::null_mut(),
+        recv_callbacks: ptr::null_mut(),
+        num_send_ops: 0,
+        num_recv_ops: 0,
+        launch_id: 0,
+        non_donatable_input_indices: ptr,
+        num_non_donatable_input_indices: len,
+        context: ptr::null_mut(),
+        call_location: ptr::null(),
+        num_tasks: 0,
+        task_ids: ptr::null_mut(),
+        incarnation_ids: ptr::null_mut(),
+        multi_slice_config: ptr::null_mut(),
+        use_major_to_minor_data_layout_for_callbacks: false,
+        hlo_output_callbacks: ptr::null_mut(),
+        num_hlo_output_callbacks: 0,
+        custom_options: ptr::null(),
+        num_custom_options: 0,
+    }
+}
+
 fn single_device_execute_args(
     (executable, execute_device): (*mut c_void, *mut c_void),
     options: *mut PjrtExecuteOptions,
@@ -1775,7 +1944,13 @@ mod tests {
             216
         );
         assert_eq!(PjrtApi::slot_offset(SLOT_DEVICE_MEMORY_STATS), 312);
+        assert_eq!(PjrtApi::slot_offset(SLOT_EXECUTABLE_SERIALIZE), 432);
+        assert_eq!(PjrtApi::slot_offset(SLOT_LOADED_EXECUTABLE_DESTROY), 440);
         assert_eq!(PjrtApi::slot_offset(SLOT_LOADED_EXECUTABLE_EXECUTE), 480);
+        assert_eq!(
+            PjrtApi::slot_offset(SLOT_EXECUTABLE_DESERIALIZE_AND_LOAD),
+            488
+        );
         assert_eq!(PjrtApi::slot_offset(SLOT_BUFFER_DIMENSIONS), 520);
         assert_eq!(PjrtApi::slot_offset(SLOT_BUFFER_COPY_TO_MEMORY), 776);
         assert_eq!(
@@ -1784,6 +1959,23 @@ mod tests {
         );
         assert_eq!(PjrtApi::slot_offset(SLOT_CLIENT_DMA_MAP), 920);
         assert_eq!(PjrtApi::slot_offset(SLOT_CLIENT_DMA_UNMAP), 928);
+        assert_eq!(
+            offset_of!(PjrtExecutableSerializeArgs, serialized_executable_deleter)
+                + size_of::<Option<unsafe extern "C" fn(*mut c_void)>>(),
+            56
+        );
+        assert_eq!(size_of::<PjrtExecutableSerializeArgs>(), 56);
+        assert_eq!(
+            offset_of!(PjrtExecutableDeserializeAndLoadArgs, loaded_executable)
+                + size_of::<*mut c_void>(),
+            48
+        );
+        assert_eq!(
+            offset_of!(PjrtExecutableDeserializeAndLoadArgs, load_options)
+                + size_of::<*mut c_void>(),
+            72
+        );
+        assert_eq!(size_of::<PjrtExecutableDeserializeAndLoadArgs>(), 72);
 
         // Trailing-padding checks matching PJRT_STRUCT_SIZE(T, last_field).
         assert_eq!(
@@ -1957,6 +2149,67 @@ mod tests {
                 &mut event,
             )
             .is_err()
+        );
+
+        // Inspect raw C struct bytes for PJRT_Executable_DeserializeAndLoad_Args and non_donatable options.
+        let payload = [0x11u8, 0x22, 0x33, 0x44];
+        let deser_args =
+            deserialize_and_load_args(ptr::from_mut(&mut fake_client).cast::<c_void>(), &payload);
+        assert_eq!(
+            read_usize_at(
+                &deser_args,
+                offset_of!(PjrtExecutableDeserializeAndLoadArgs, struct_size)
+            ),
+            48
+        );
+        assert_eq!(
+            read_usize_at(
+                &deser_args,
+                offset_of!(PjrtExecutableDeserializeAndLoadArgs, serialized_executable)
+            ),
+            payload.as_ptr() as usize
+        );
+        assert_eq!(
+            read_usize_at(
+                &deser_args,
+                offset_of!(
+                    PjrtExecutableDeserializeAndLoadArgs,
+                    serialized_executable_size
+                )
+            ),
+            payload.len()
+        );
+
+        let non_donatable = [0i64, 3i64];
+        let opts_nd = execute_options_with_non_donatable(&non_donatable);
+        assert_eq!(
+            read_usize_at(
+                &opts_nd,
+                offset_of!(PjrtExecuteOptions, non_donatable_input_indices)
+            ),
+            non_donatable.as_ptr() as usize
+        );
+        assert_eq!(
+            read_usize_at(
+                &opts_nd,
+                offset_of!(PjrtExecuteOptions, num_non_donatable_input_indices)
+            ),
+            non_donatable.len()
+        );
+        let opts_empty = execute_options_with_non_donatable(&[]);
+        assert_eq!(
+            read_usize_at(
+                &opts_empty,
+                offset_of!(PjrtExecuteOptions, non_donatable_input_indices)
+            ),
+            0
+        );
+        assert_eq!(
+            read_usize_at(
+                &opts_empty,
+                offset_of!(PjrtExecuteOptions, num_non_donatable_input_indices)
+            ),
+            0
         );
         Ok(())
     }
