@@ -19,14 +19,21 @@ pub(crate) const D: u32 = 256;
 const KT: u32 = 32;
 /// Maximum query rows in one phase-1/phase-2 segment (the 64-row pair tile).
 const SEG_MAX: u32 = 64;
-const PHASE1_THREADS: u32 = 128;
 const PHASE2_THREADS: u32 = D;
 const PREP_THREADS: u32 = 256;
-/// CUDA `(MT + 2*KT) * (D + 8) * 2 + 64*8` bytes; HIP tile layout uses 62720 bytes.
-#[cfg(feature = "cuda")]
-const PHASE1_SMEM: u32 = 68096;
-#[cfg(feature = "rocm")]
-const PHASE1_SMEM: u32 = 62720;
+fn phase1_shape(ctx: &CudaContext) -> Result<(u32, u32)> {
+    #[cfg(feature = "cuda")]
+    {
+        let warps = if cubin::capability(ctx)? < 80 { 2 } else { 4 };
+        let tile = warps * 16;
+        Ok((warps * 32, (tile + 2 * KT) * (D + 8) * 2 + SEG_MAX * 8))
+    }
+    #[cfg(feature = "rocm")]
+    {
+        let _ = ctx;
+        Ok((128, 62720))
+    }
+}
 pub(super) const MASK_LEN: u32 = 64;
 
 fn rotary_query_extent(spec: &FullAttentionSpec, rows: u32) -> Result<u32> {
@@ -113,7 +120,8 @@ impl FullAttentionPlan {
         );
         self.segment_rows = 1;
         self.segments = self.limits.max_rows;
-        self.phase1_cfg.grid_dim.2 = (self.spec.hq / self.spec.hkv).div_ceil(SEG_MAX);
+        self.phase1_cfg.grid_dim.2 =
+            (self.spec.hq / self.spec.hkv).div_ceil(self.phase1_cfg.block_dim.0 / 2);
         self.phase2_cfg.grid_dim.0 = self.spec.hq;
         Ok(self)
     }
@@ -170,7 +178,8 @@ impl FullAttentionPlan {
         let mut rope_q_cfg = self.rope_q_cfg;
         rope_q_cfg.grid_dim.0 = rotary_query_extent(&self.spec, rows)?.div_ceil(PREP_THREADS);
         let mut phase1_cfg = self.phase1_cfg;
-        phase1_cfg.grid_dim.2 = ((self.spec.hq / self.spec.hkv) * segment_rows).div_ceil(SEG_MAX);
+        phase1_cfg.grid_dim.2 =
+            ((self.spec.hq / self.spec.hkv) * segment_rows).div_ceil(phase1_cfg.block_dim.0 / 2);
         let mut phase2_cfg = self.phase2_cfg;
         phase2_cfg.grid_dim.0 = self.spec.hq * segment_rows;
         Ok(Self {
@@ -351,9 +360,10 @@ impl FullAttentionOps {
         #[cfg(feature = "rocm")]
         let sms = u64::try_from(ctx.properties.compute_units)?;
         ensure!(sms > 0, "decode attention device has no multiprocessors");
+        let (phase1_threads, phase1_smem) = phase1_shape(ctx)?;
         let optin = i32::try_from(super::optin_shared_bytes(ctx)?)?;
         ensure!(
-            optin >= PHASE1_SMEM as i32,
+            optin >= phase1_smem as i32,
             "decode attention phase1 shared memory exceeds opt-in limit"
         );
         let module = cubin::module(ctx, spec.kernel_module()?)?;
@@ -365,12 +375,12 @@ impl FullAttentionOps {
         #[cfg(feature = "cuda")]
         function.set_attribute(
             F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            PHASE1_SMEM as i32,
+            phase1_smem as i32,
         )?;
         let resident = function
             .occupancy_max_active_blocks_per_multiprocessor(
-                PHASE1_THREADS,
-                PHASE1_SMEM as usize,
+                phase1_threads,
+                phase1_smem as usize,
                 None,
             )
             .context("decode attention phase1 occupancy query")?;
@@ -392,7 +402,7 @@ impl FullAttentionOps {
                 "sms":sms,"resident_blocks_per_sm":resident,"compact":compact,
                 "hq":spec.hq,"hkv":spec.hkv,"capacity":capacity,
                 "key_chunk":chunk,"max_parts":capacity.div_ceil(chunk),
-                "phase1_threads":PHASE1_THREADS,"phase1_smem_bytes":PHASE1_SMEM
+                "phase1_threads":phase1_threads,"phase1_smem_bytes":phase1_smem
             }})
         );
         Ok(chunk)
@@ -449,9 +459,10 @@ impl FullAttentionOps {
                 .context("phase-2 shared memory overflow")?,
         )
         .context("phase-2 shared memory exceeds u32")?;
+        let (phase1_threads, phase1_smem) = phase1_shape(ctx)?;
         let optin = super::optin_shared_bytes(ctx)? as u64;
         for (name, bytes) in [
-            ("phase 1", u64::from(PHASE1_SMEM)),
+            ("phase 1", u64::from(phase1_smem)),
             ("phase 2", u64::from(phase2_smem)),
         ] {
             ensure!(
@@ -481,7 +492,7 @@ impl FullAttentionOps {
             })?;
             let phase2 = module.load_function("tcmqa_d256_phase2")?;
             #[cfg(feature = "cuda")]
-            for (function, bytes) in [(&phase1, PHASE1_SMEM), (&phase2, phase2_smem)] {
+            for (function, bytes) in [(&phase1, phase1_smem), (&phase2, phase2_smem)] {
                 if bytes > 48 * 1024 {
                     function.set_attribute(
                     cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -531,10 +542,10 @@ impl FullAttentionOps {
             grid_dim: (
                 max_parts,
                 spec.hkv,
-                ((spec.hq / spec.hkv) * segment_rows).div_ceil(SEG_MAX),
+                ((spec.hq / spec.hkv) * segment_rows).div_ceil(phase1_threads / 2),
             ),
-            block_dim: (PHASE1_THREADS, 1, 1),
-            shared_mem_bytes: PHASE1_SMEM,
+            block_dim: (phase1_threads, 1, 1),
+            shared_mem_bytes: phase1_smem,
         };
         let phase2_cfg = LaunchConfig {
             grid_dim: (spec.hq * segment_rows, 1, 1),
@@ -833,7 +844,7 @@ impl FullAttentionPlan {
 
     /// Phase-1 dynamic shared memory per CTA.
     pub(crate) fn phase1_smem_bytes(&self) -> u32 {
-        PHASE1_SMEM
+        self.phase1_cfg.shared_mem_bytes
     }
 
     /// Phase-2 dynamic shared memory per CTA: `(2*max_parts + 256) * 4`.
@@ -854,6 +865,158 @@ mod tests {
     use crate::backend::cuda::{Device, bf16_chain_bound};
     use crate::backend::gpu::{CudaSlice, DevicePtr};
     use crate::op_contract::SequenceMeta;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn haru_hd256_phase_storage_gpu() -> Result<()> {
+        use cudarc::driver::sys::CUfunction_attribute_enum as F;
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let word = |x: f32| {
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(x).to_bits())
+            } else {
+                bf16::from_f32(x)
+            }
+        };
+        let widen = |x: bf16| {
+            if fp16 {
+                half::f16::from_bits(x.to_bits()).to_f32()
+            } else {
+                x.to_f32()
+            }
+        };
+        let (threads, smem) = phase1_shape(&device.ctx)?;
+        assert_eq!(
+            (threads, smem),
+            if fp16 { (64, 51200) } else { (128, 68096) }
+        );
+        let (rows, capacity, prefix, hq, hkv, d) =
+            (33usize, 96usize, 32usize, 16usize, 4usize, 256usize);
+        let mut queries = vec![word(0.0); rows * hq * d];
+        let mut keys = vec![word(0.0); hkv * capacity * d];
+        let mut values = vec![word(0.0); hkv * capacity * d];
+        for (i, row) in queries.chunks_mut(d).enumerate() {
+            row[0] = word(if i % 2 == 1 { 16.0 } else { 0.0 });
+        }
+        for group in 0..hkv {
+            keys[group * capacity * d] = word(16.0);
+            for pos in 0..capacity {
+                values[(group * capacity + pos) * d..(group * capacity + pos + 1) * d]
+                    .fill(word(group as f32 + if pos == 0 { 8.0 } else { 0.0 }));
+            }
+        }
+        let q = s.clone_htod(&queries)?;
+        let k = s.clone_htod(&keys)?;
+        let v = s.clone_htod(&values)?;
+        let mask = s.clone_htod(&(0..64).map(|i| u64::MAX >> (63 - i)).collect::<Vec<_>>())?;
+        let (metadata, _) = meta_device(s, prefix as i32, rows as i32, capacity as i32, 1)?;
+        let cursor = s.clone_htod(&[0i32, 0])?;
+        let parts = 3usize;
+        let mut max = s.alloc_zeros::<f32>(hq * rows * parts)?;
+        let mut sum = s.alloc_zeros::<f32>(hq * rows * parts)?;
+        let mut partial = s.alloc_zeros::<f32>(hq * rows * parts * d)?;
+        let module = cubin::module(&device.ctx, "tcmqa_d256_q16_kv4")?;
+        let cache = super::super::state::CacheView {
+            k_code: 0,
+            v_code: 0,
+            k_stats: 0,
+            v_stats: 0,
+            k_ring: k.device_ptr(s).0,
+            v_ring: v.device_ptr(s).0,
+            cursor: cursor.device_ptr(s).0,
+            capacity: capacity as i32,
+            ring: capacity as i32,
+        };
+        for compact in [false, true] {
+            let phase = module.load_function(if compact {
+                "tcmqa_d256_phase1_compact"
+            } else {
+                "tcmqa_d256_phase1"
+            })?;
+            phase.set_attribute(
+                F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                smem as i32,
+            )?;
+            ensure!(
+                phase.occupancy_max_active_blocks_per_multiprocessor(
+                    threads,
+                    smem as usize,
+                    None
+                )? > 0,
+                "empty HD256 occupancy"
+            );
+            let mut out = s.alloc_zeros::<bf16>(rows * hq * d)?;
+            let first = LaunchConfig {
+                grid_dim: (
+                    parts as u32,
+                    hkv as u32,
+                    ((hq / hkv * rows) as u32).div_ceil(threads / 2),
+                ),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: smem,
+            };
+            let second = LaunchConfig {
+                grid_dim: ((hq * rows) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: ((2 * parts + d) * 4) as u32,
+            };
+            let stride = (hq * d) as i32;
+            let head = (capacity * d) as i32;
+            let dim = d as i32;
+            let ps = parts as i32;
+            let extent = rows as i32;
+            unsafe {
+                let mut call = s.launch_builder(&phase);
+                call.arg(&q)
+                    .arg(&k)
+                    .arg(&v)
+                    .arg(&mut max)
+                    .arg(&mut sum)
+                    .arg(&mut partial)
+                    .arg(&mask)
+                    .arg(&metadata)
+                    .arg(&stride)
+                    .arg(&head)
+                    .arg(&dim)
+                    .arg(&head)
+                    .arg(&dim)
+                    .arg(&32i32)
+                    .arg(&ps)
+                    .arg(&extent)
+                    .arg(&0i32);
+                if compact {
+                    call.arg(&cache);
+                }
+                call.launch(first)?;
+                s.launch_builder(&module.load_function("tcmqa_d256_phase2")?)
+                    .arg(&max)
+                    .arg(&sum)
+                    .arg(&partial)
+                    .arg(&mut out)
+                    .arg(&metadata)
+                    .arg(&stride)
+                    .arg(&32i32)
+                    .arg(&ps)
+                    .arg(&extent)
+                    .arg(&0i32)
+                    .launch(second)?;
+            }
+            for (i, row) in s.clone_dtoh(&out)?.chunks(d).enumerate() {
+                let head = i % hq;
+                let count = (prefix + i / hq + 1) as f32;
+                let boost = if head % 2 == 1 { 16.0f32.exp() } else { 1.0 };
+                let expected = (head / (hq / hkv)) as f32 + 8.0 * boost / (boost + count - 1.0);
+                ensure!(
+                    row.iter().all(|&x| (widen(x) - expected).abs() <= 0.033),
+                    "HD256 mismatch row/head {i} compact={compact}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn new_head_geometry_rejects_old_kv_projection_and_cache_strides() -> Result<()> {
