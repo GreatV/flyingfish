@@ -6,9 +6,9 @@ use super::{
     TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
     dit_block::{
         DitBlockStack, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
-        compile_h3_dit_block_tiled, compute_all_adaln_tables, default_dit_q_tile,
-        log_unaligned_scratch_once, plan_prefetch_schedule, prefetch_dit_block_mmap,
-        prefetch_mmap_slice, read_bf16_ckpt, read_f32_ckpt, read_f32_narrow_bf16_ckpt,
+        compile_h3_dit_block_tiled, compute_all_adaln_tables, log_unaligned_scratch_once,
+        plan_prefetch_schedule, prefetch_dit_block_mmap, prefetch_mmap_slice, read_bf16_ckpt,
+        read_f32_ckpt, read_f32_narrow_bf16_ckpt, select_dit_attention_plan,
         stage_bf16_tensor_from_mmap, stage_dit_block_from_mmap, validate_bf16_view_parallel,
     },
     hlo::{
@@ -51,7 +51,6 @@ use std::{
 const DIT_ACTIVE_BLOCK_BYTES_HEADROOM: u64 = 64 * 1024 * 1024;
 const COND_DIRECT_ATTN_MAX_ROWS: usize = 128;
 const REFINER_DIRECT_ATTN_MAX_ROWS: usize = 128;
-const VAE_MAX_TILE_BATCH: usize = 16;
 
 /// Optional overrides for discriminating conditioner controls.
 #[cfg(test)]
@@ -893,7 +892,7 @@ pub fn run_conditioner_multimodal_with_device(
 }
 
 #[cfg(test)]
-pub(crate) fn run_conditioner_multimodal_with_device_controls(
+fn run_conditioner_multimodal_with_device_controls(
     dev: &TpuDevice,
     model: &Path,
     input: &MultimodalConditionerInput<'_>,
@@ -1229,8 +1228,9 @@ impl TpuImageDit {
 
         // Compile DiT executables and upload persistent small weights and step index tables.
         let t_compile = Instant::now();
-        let head_chunk = if total_rows <= 1024 { 4 } else { 2 };
-        let q_tile = default_dit_q_tile(total_rows);
+        let compile_topology = TpuTopology::detect(dev, None)?;
+        let (head_chunk, q_tile) =
+            select_dit_attention_plan(total_rows, spec.heads, compile_topology.usable_hbm_bytes())?;
         let adaln_pairs = adaln_plan.pairs.len();
         let block_exec =
             compile_h3_dit_block_tiled(dev, &spec, (total_rows, adaln_pairs, head_chunk), q_tile)?;
@@ -1343,7 +1343,7 @@ impl TpuImageDit {
             dev,
             &spec,
             &ckpt,
-            live_plan.clone(),
+            &live_plan,
             (adaln_cache.layers(), adaln_plan.pairs.len()),
             &mut unaligned,
         )?;
@@ -1878,8 +1878,11 @@ impl TpuImageVae {
         let patches = tile_lh * tile_lw;
         let tokens = patches + vae_spec.registers + 1;
         let tile_count = tiles.count();
-        let tile_batch = tile_count.min(VAE_MAX_TILE_BATCH);
         let patch_w = single.patch_width();
+        let topology = TpuTopology::detect(dev, None)?;
+        let usable_hbm = topology.usable_hbm_bytes();
+        let tile_batch =
+            select_image_vae_tile_batch(&vae_spec, tile_count, tokens, patch_w, usable_hbm)?;
 
         let ckpt = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?;
         let _manifest = ckpt.minimax_h3_image_vae_manifest(&vae_spec)?;
@@ -1913,6 +1916,19 @@ impl TpuImageVae {
             norm_eps: vae_spec.norm_eps,
         })?)?;
         let load_compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
+
+        let block_bytes = image_vae_block_runtime_bytes(&vae_spec);
+        let pre_peak = pre_exec.compiled_peak_bytes(0, "image VAE pre")?;
+        let block_peak = block_exec.compiled_peak_bytes(block_bytes, "image VAE block")?;
+        let post_peak = post_exec.compiled_peak_bytes(0, "image VAE post")?;
+        let max_exec_ws = pre_peak
+            .max(block_peak.saturating_sub(block_bytes))
+            .max(post_peak);
+        let total_weights = image_vae_total_weight_bytes(&vae_spec, tokens, patch_w);
+        ensure!(
+            total_weights.saturating_add(max_exec_ws) <= usable_hbm,
+            "image VAE weights ({total_weights} B) + compiled workspace ({max_exec_ws} B) exceed usable HBM ({usable_hbm} B) for tile_batch={tile_batch}"
+        );
 
         let mut origins = Vec::with_capacity(tile_count);
         for &ry in &tiles.rows.0 {
@@ -3039,12 +3055,80 @@ impl VaeDecoderHbmWeights {
     }
 }
 
-/// 2D ViT decoder rotary table `[tokens, rope_dims]` BF16: `[cos_h, cos_w, sin_h, sin_w]`.
-pub(crate) fn vae_2d_rotary_table(
+fn image_vae_block_runtime_bytes(spec: &ImageVaeSpec) -> u64 {
+    let d = spec.dim as u64;
+    let f = spec.ffn as u64;
+    let f32_elems = 4 * d;
+    let bf16_elems = 4 * d * d + 5 * d + 3 * f * d + 2 * f;
+    f32_elems * 4 + bf16_elems * 2
+}
+
+fn image_vae_fixed_runtime_bytes(spec: &ImageVaeSpec, tokens: usize, patch_w: usize) -> u64 {
+    let c = spec.latent_channels as u64;
+    let d = spec.dim as u64;
+    let r = spec.registers as u64;
+    let pw = patch_w as u64;
+    let bf16_elems =
+        c * c + c + d * c + d + r * d + pw * d + pw + (tokens as u64) * (spec.rope_dims as u64);
+    let f32_elems = 2 * d;
+    bf16_elems * 2 + f32_elems * 4
+}
+
+fn image_vae_total_weight_bytes(spec: &ImageVaeSpec, tokens: usize, patch_w: usize) -> u64 {
+    image_vae_fixed_runtime_bytes(spec, tokens, patch_w)
+        + image_vae_block_runtime_bytes(spec) * (spec.layers as u64)
+}
+
+fn image_vae_block_workspace_bytes(spec: &ImageVaeSpec, batch: usize, tokens: usize) -> u64 {
+    let b = batch as u64;
+    let t = tokens as u64;
+    let d = spec.dim as u64;
+    let h = spec.heads as u64;
+    let f = spec.ffn as u64;
+    let base = b
+        .saturating_mul(t)
+        .saturating_mul(d * 4 + 3 * d * 2 + 3 * f * 2);
+    let attn = b
+        .saturating_mul(h)
+        .saturating_mul(t)
+        .saturating_mul(t)
+        .saturating_mul(6);
+    base.saturating_add(attn).saturating_add(128 * 1024 * 1024)
+}
+
+/// Derives Image VAE tile batch size in `1..=tile_count` minimizing decode iterations under sensed `usable_hbm`.
+fn select_image_vae_tile_batch(
     spec: &ImageVaeSpec,
-    tile_lh: usize,
-    tile_lw: usize,
-) -> Result<Vec<bf16>> {
+    tile_count: usize,
+    tokens: usize,
+    patch_w: usize,
+    usable_hbm: u64,
+) -> Result<usize> {
+    ensure!(tile_count > 0, "image VAE tile_count must be positive");
+    let total_weights = image_vae_total_weight_bytes(spec, tokens, patch_w);
+    let mut best_b = 0usize;
+    let mut best_iters = usize::MAX;
+    for b in (1..=tile_count).rev() {
+        let ws = image_vae_block_workspace_bytes(spec, b, tokens);
+        if total_weights.saturating_add(ws) <= usable_hbm {
+            let iters = tile_count.div_ceil(b);
+            if iters < best_iters || (iters == best_iters && b < best_b) {
+                best_b = b;
+                best_iters = iters;
+            }
+        }
+    }
+    if best_b == 0 {
+        let min_ws = image_vae_block_workspace_bytes(spec, 1, tokens);
+        bail!(
+            "image VAE weights ({total_weights} B) + 1-tile workspace ({min_ws} B) exceed usable HBM ({usable_hbm} B)"
+        );
+    }
+    Ok(best_b)
+}
+
+/// 2D ViT decoder rotary table `[tokens, rope_dims]` BF16: `[cos_h, cos_w, sin_h, sin_w]`.
+fn vae_2d_rotary_table(spec: &ImageVaeSpec, tile_lh: usize, tile_lw: usize) -> Result<Vec<bf16>> {
     #[cfg(not(test))]
     {
         vae_2d_rotary_table_inner(spec, tile_lh, tile_lw)
@@ -3056,7 +3140,7 @@ pub(crate) fn vae_2d_rotary_table(
 }
 
 #[cfg(test)]
-pub(crate) fn vae_2d_rotary_table_with_transpose(
+fn vae_2d_rotary_table_with_transpose(
     spec: &ImageVaeSpec,
     tile_lh: usize,
     tile_lw: usize,
@@ -3114,7 +3198,7 @@ fn vae_2d_rotary_table_inner(
 }
 
 /// Unpatchifies one decoded tile `[tile_lh * tile_lw, out_channels * ratio * ratio]` to planar `[out_channels, tile_h, tile_w]`.
-pub(crate) fn unpatchify_vae_tile_bf16(
+fn unpatchify_vae_tile_bf16(
     src: &[bf16],
     dst: &mut [bf16],
     (tile_lh, tile_lw, channels, ratio): (usize, usize, usize, usize),
@@ -3439,6 +3523,43 @@ mod tests {
             v6e1_plan.blocks,
             derive_conditioner_host_placements(&v6e1_topo, layer_bytes, TEXT_ENCODER_LAYER)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn select_image_vae_tile_batch_scales_with_hbm_and_rejects_overflow() -> Result<()> {
+        let spec = test_vae_spec();
+        let patch_w = spec.single_frame().patch_width();
+        let tokens = 16 * 16 + spec.registers + 1;
+        let gib = 1024 * 1024 * 1024u64;
+        let total_weights = image_vae_total_weight_bytes(&spec, tokens, patch_w);
+
+        // 1024x1024 (25 tiles) fits in a single pass on v5e1 (15 GiB) and v6e1 (30 GiB) without a 16-tile cap.
+        assert_eq!(
+            select_image_vae_tile_batch(&spec, 25, tokens, patch_w, 15 * gib)?,
+            25
+        );
+        assert_eq!(
+            select_image_vae_tile_batch(&spec, 25, tokens, patch_w, 30 * gib)?,
+            25
+        );
+
+        // Tight 1 GiB HBM where hardcoded 16-tile batch overflows (~1.11 GiB) scales down cleanly to 8 tiles (2 passes).
+        let ws16 = image_vae_block_workspace_bytes(&spec, 16, tokens);
+        assert!(total_weights + ws16 > gib);
+        let tight_b = select_image_vae_tile_batch(&spec, 16, tokens, patch_w, gib)?;
+        assert_eq!(tight_b, 8);
+        assert!(total_weights + image_vae_block_workspace_bytes(&spec, tight_b, tokens) <= gib);
+
+        // Usable HBM below 1-tile requirement errors explicitly.
+        let min_need = total_weights + image_vae_block_workspace_bytes(&spec, 1, tokens);
+        let err = select_image_vae_tile_batch(&spec, 16, tokens, patch_w, min_need - 1)
+            .expect_err("HBM below 1-tile footprint must error");
+        assert!(
+            err.to_string().contains("exceed usable HBM"),
+            "unexpected error: {err:#}"
+        );
+        assert!(select_image_vae_tile_batch(&spec, 0, tokens, patch_w, 15 * gib).is_err());
         Ok(())
     }
 }

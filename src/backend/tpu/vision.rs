@@ -569,7 +569,7 @@ pub fn run_vision_tower_with_device(
 }
 
 /// Bilinearly interpolates the learned `[side * side, hidden]` `pos_embed` table to each patch in F32, then casts to BF16.
-pub(crate) fn bilinear_pos_embed_bf16(
+fn bilinear_pos_embed_bf16(
     pos_table: &[bf16],
     vis_pos: &VisionPositions,
     hidden: usize,
@@ -598,7 +598,7 @@ pub(crate) fn bilinear_pos_embed_bf16(
 }
 
 /// Qwen3-VL axial 2D vision RoPE table `[rows, head_dim]` F32: `[cos_h(D/4), cos_w(D/4), sin_h(D/4), sin_w(D/4)]`.
-pub(crate) fn vision_2d_rotary_table_f32(
+fn vision_2d_rotary_table_f32(
     vis_pos: &VisionPositions,
     head_dim: usize,
     theta: f32,

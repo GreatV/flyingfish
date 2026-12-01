@@ -624,7 +624,7 @@ fn read_folded_weight_norm(
 }
 
 /// Folds PyTorch `weight_norm` along dim 0: `out[r, i] = g[r] * v[r, i] / ||v[r, :]||_2`.
-pub(crate) fn fold_weight_norm_f32(
+fn fold_weight_norm_f32(
     name: &str,
     g: &[f32],
     v: &[f32],

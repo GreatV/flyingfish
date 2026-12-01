@@ -20,14 +20,14 @@ use std::{cell::Cell, fs::File, path::Path, time::Instant};
 /// Cache key of setup-time AdaLN modulation tables derived from the active [`AdalnPlan`].
 /// Recompute triggers whenever schedule timesteps, HyperFlow endpoints, or addressed `(timestep, modality)` pairs change.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdalnTableKey {
-    pub timesteps_bits: Vec<u32>,
-    pub endpoints_bits: Vec<u32>,
-    pub pairs: Vec<(u32, u8)>,
+struct AdalnTableKey {
+    timesteps_bits: Vec<u32>,
+    endpoints_bits: Vec<u32>,
+    pairs: Vec<(u32, u8)>,
 }
 
 impl AdalnTableKey {
-    pub fn from_plan(plan: &AdalnPlan) -> Self {
+    fn from_plan(plan: &AdalnPlan) -> Self {
         Self {
             timesteps_bits: plan.timesteps.iter().map(|v| v.to_bits()).collect(),
             endpoints_bits: plan.endpoints.iter().map(|v| v.to_bits()).collect(),
@@ -39,32 +39,30 @@ impl AdalnTableKey {
 /// Schedule-keyed cache holding per-layer compact `[pairs, 6, hidden]` BF16 AdaLN tables
 /// and optional `[timesteps, 2, hidden]` `norm_out` table.
 #[derive(Default)]
-pub struct TpuAdalnCache {
+pub(crate) struct TpuAdalnCache {
     key: Option<AdalnTableKey>,
     layers: Vec<Vec<bf16>>,
     norm_out: Vec<bf16>,
 }
 
 impl TpuAdalnCache {
-    pub fn key(&self) -> Option<&AdalnTableKey> {
-        self.key.as_ref()
-    }
-
-    pub fn layer(&self, index: usize) -> Option<&[bf16]> {
+    #[cfg(test)]
+    pub(crate) fn layer(&self, index: usize) -> Option<&[bf16]> {
         self.layers.get(index).map(Vec::as_slice)
     }
 
-    pub fn layers(&self) -> &[Vec<bf16>] {
+    pub(crate) fn layers(&self) -> &[Vec<bf16>] {
         &self.layers
     }
 
-    pub fn norm_out(&self) -> &[bf16] {
+    pub(crate) fn norm_out(&self) -> &[bf16] {
         &self.norm_out
     }
 
     /// Recomputes cached layer tables when `plan` differs from the stored [`AdalnTableKey`].
     /// Returns `true` when recomputation ran and `false` on a cache hit.
-    pub fn ensure_for_plan<F>(&mut self, plan: &AdalnPlan, compute: F) -> Result<bool>
+    #[cfg(test)]
+    pub(crate) fn ensure_for_plan<F>(&mut self, plan: &AdalnPlan, compute: F) -> Result<bool>
     where
         F: FnOnce(&AdalnPlan) -> Result<Vec<Vec<bf16>>>,
     {
@@ -80,7 +78,7 @@ impl TpuAdalnCache {
     }
 
     /// Recomputes cached per-layer and `norm_out` tables when `plan` differs from [`AdalnTableKey`].
-    pub fn ensure_all_for_plan<F>(&mut self, plan: &AdalnPlan, compute: F) -> Result<bool>
+    pub(crate) fn ensure_all_for_plan<F>(&mut self, plan: &AdalnPlan, compute: F) -> Result<bool>
     where
         F: FnOnce(&AdalnPlan) -> Result<(Vec<Vec<bf16>>, Vec<bf16>)>,
     {
@@ -265,19 +263,53 @@ impl StreamedDitBlock {
     }
 }
 
-pub const DIT_Q_TILE_THRESHOLD_ROWS: usize = 1024;
-pub const DIT_Q_TILE_ROWS: usize = 256;
-
-/// Default query tile size for DiT attention (`256` for `rows > 1024`, `0` untiled for `rows <= 1024`).
-pub fn default_dit_q_tile(rows: usize) -> usize {
-    if rows > DIT_Q_TILE_THRESHOLD_ROWS {
-        DIT_Q_TILE_ROWS
-    } else {
-        0
+/// Derives `(head_chunk, q_tile)` (`q_tile == 0` untiled) for DiT attention from the F32+BF16
+/// attention score-tensor footprint (`6 B` per element) bounded by sensed `usable_hbm`.
+pub(crate) fn select_dit_attention_plan(
+    rows: usize,
+    heads: usize,
+    usable_hbm: u64,
+) -> Result<(usize, usize)> {
+    ensure!(
+        rows > 0 && heads > 0,
+        "DiT attention plan requires positive rows ({rows}) and heads ({heads})"
+    );
+    const MIB: u64 = 1024 * 1024;
+    let score_budget = (usable_hbm / 256).clamp(32 * MIB, 64 * MIB);
+    let untiled_per_head = (rows as u64)
+        .checked_mul(rows as u64)
+        .and_then(|n| n.checked_mul(6))
+        .unwrap_or(u64::MAX);
+    let untiled_budget = score_budget / 2;
+    if let Some(hc) = (1..=heads.min(4)).rev().find(|&hc| {
+        heads.is_multiple_of(hc) && (hc as u64).saturating_mul(untiled_per_head) <= untiled_budget
+    }) {
+        return Ok((hc, 0));
     }
+    let tiled_hc = (1..=heads.min(2))
+        .rev()
+        .find(|&hc| heads.is_multiple_of(hc))
+        .unwrap_or(1);
+    for &qt in &[256usize, 128] {
+        if qt < rows {
+            let bytes = (tiled_hc as u64)
+                .saturating_mul(qt as u64)
+                .saturating_mul(rows as u64)
+                .saturating_mul(6);
+            if bytes <= score_budget {
+                return Ok((tiled_hc, qt));
+            }
+        }
+    }
+    let denom = (rows as u64).saturating_mul(6).max(1);
+    let max_qt = (score_budget / denom) as usize;
+    let max_valid = rows.saturating_sub(1).max(1);
+    let min_qt = 64usize.min(max_valid);
+    let qt = (max_qt / 64 * 64).clamp(min_qt, max_valid);
+    Ok((1, if qt < rows { qt } else { 0 }))
 }
 
-/// Compiles one MiniMax-H3-Image DiT main block for `(rows, adaln_pairs, head_chunk)` using the default Q-tiling.
+/// Compiles one MiniMax-H3-Image DiT main block for `(rows, adaln_pairs, head_chunk)` using HBM-derived Q-tiling.
 pub fn compile_h3_dit_block(
     dev: &TpuDevice,
     spec: &ImageSpec,
@@ -285,16 +317,13 @@ pub fn compile_h3_dit_block(
     adaln_pairs: usize,
     head_chunk: usize,
 ) -> Result<TpuExecutable> {
-    compile_h3_dit_block_tiled(
-        dev,
-        spec,
-        (rows, adaln_pairs, head_chunk),
-        default_dit_q_tile(rows),
-    )
+    let usable_hbm = super::plan::TpuTopology::detect(dev, None)?.usable_hbm_bytes();
+    let (_, q_tile) = select_dit_attention_plan(rows, spec.heads, usable_hbm)?;
+    compile_h3_dit_block_tiled(dev, spec, (rows, adaln_pairs, head_chunk), q_tile)
 }
 
 /// Compiles one MiniMax-H3-Image DiT main block with explicit `q_tile` (`0` = untiled).
-pub fn compile_h3_dit_block_tiled(
+pub(crate) fn compile_h3_dit_block_tiled(
     dev: &TpuDevice,
     spec: &ImageSpec,
     (rows, adaln_pairs, head_chunk): (usize, usize, usize),
@@ -405,7 +434,7 @@ pub fn compute_block_adaln_table(
 
 /// Projects `adaln_input(timesteps)` through every block's `adaln_proj.linear` and `norm_out.linear`
 /// on TPU, pipelining zero-copy mmap validation and async uploads across layers.
-pub fn compute_all_adaln_tables(
+pub(crate) fn compute_all_adaln_tables(
     dev: &TpuDevice,
     spec: &ImageSpec,
     ckpt: &MappedCheckpoint,
@@ -729,15 +758,15 @@ fn extract_tag_adaln_bytes<'a>(
 
 /// Deterministic HBM staging action for one block in a denoising pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrefetchStep {
-    pub block: usize,
-    pub load_before: Option<usize>,
-    pub prefetch_during: Option<usize>,
-    pub release_after: bool,
+pub(crate) struct PrefetchStep {
+    pub(crate) block: usize,
+    pub(crate) load_before: Option<usize>,
+    pub(crate) prefetch_during: Option<usize>,
+    pub(crate) release_after: bool,
 }
 
 /// Derives per-block load, overlapped prefetch, and HBM release actions bounded by `prefetch_depth`.
-pub fn plan_prefetch_schedule(
+pub(crate) fn plan_prefetch_schedule(
     placements: &[BlockPlacement],
     prefetch_depth: usize,
 ) -> Result<Vec<PrefetchStep>> {
@@ -925,9 +954,9 @@ enum PlacedDitBlock {
 }
 
 /// Multi-tier 50-block DiT stack executing the setup-derived [`TpuPlacementPlan`] with async prefetch overlap.
-pub struct DitBlockStack {
+pub(crate) struct DitBlockStack {
     spec: ImageSpec,
-    plan: TpuPlacementPlan,
+    prefetch_depth: usize,
     schedule: Vec<PrefetchStep>,
     blocks: Vec<PlacedDitBlock>,
     adaln_hbm: Vec<TpuBuffer>,
@@ -935,11 +964,11 @@ pub struct DitBlockStack {
 }
 
 impl DitBlockStack {
-    pub fn load(
+    pub(crate) fn load(
         dev: &TpuDevice,
         spec: &ImageSpec,
         ckpt: &MappedCheckpoint,
-        plan: TpuPlacementPlan,
+        plan: &TpuPlacementPlan,
         (adaln_tables, adaln_pairs): (&[Vec<bf16>], usize),
         unaligned: &mut Vec<String>,
     ) -> Result<Self> {
@@ -1008,16 +1037,12 @@ impl DitBlockStack {
         }
         Ok(Self {
             spec: spec.clone(),
-            plan,
+            prefetch_depth: plan.prefetch_depth,
             schedule,
             blocks,
             adaln_hbm,
             logged_runtime_unaligned: Cell::new(false),
         })
-    }
-
-    pub fn plan(&self) -> &TpuPlacementPlan {
-        &self.plan
     }
 
     fn stage_block_to_hbm_async(
@@ -1069,7 +1094,7 @@ impl DitBlockStack {
 
     /// Runs all 50 blocks for one denoising step, dispatching HBM-resident blocks asynchronously
     /// and overlapping next-block H2D copies with TPU compute.
-    pub fn run_step(
+    pub(crate) fn run_step(
         &self,
         dev: &TpuDevice,
         exec: &TpuExecutable,
@@ -1167,7 +1192,7 @@ impl DitBlockStack {
             out_bytes: rows * self.spec.hidden * 2,
             x: Some(x),
         };
-        let stats = run_step_schedule(&self.schedule, self.plan.prefetch_depth, &mut runner)?;
+        let stats = run_step_schedule(&self.schedule, self.prefetch_depth, &mut runner)?;
         let out_x = runner.x.context("missing output activation after step")?;
         Ok((out_x, stats))
     }
@@ -1263,7 +1288,7 @@ pub(crate) fn h3_lora_tensor_specs(
 }
 
 /// Derives active BF16 bytes of one MiniMax-H3 transformer block (plus optional online LoRA) from `spec`.
-pub fn active_h3_block_bytes_from_spec(spec: &H3Spec, lora_rank: usize) -> u64 {
+pub(crate) fn active_h3_block_bytes_from_spec(spec: &H3Spec, lora_rank: usize) -> u64 {
     let base: u64 = h3_block_tensor_specs(spec, "b")
         .iter()
         .map(|(_, shape)| shape.iter().product::<usize>() as u64 * 2)
@@ -1280,7 +1305,7 @@ pub fn active_h3_block_bytes_from_spec(spec: &H3Spec, lora_rank: usize) -> u64 {
 }
 
 /// Derives active BF16 bytes of `prefix` directly from safetensors headers and verifies consistency with `spec`.
-pub fn active_h3_block_bytes_from_ckpt(
+pub(crate) fn active_h3_block_bytes_from_ckpt(
     base_ckpt: &MappedCheckpoint,
     lora_ckpt: Option<&MappedCheckpoint>,
     spec: &H3Spec,
@@ -1323,7 +1348,7 @@ pub fn active_h3_block_bytes_from_ckpt(
     Ok(total)
 }
 
-pub(crate) fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String, Vec<usize>); 10] {
+fn dit_block_tensor_specs(spec: &ImageSpec, prefix: &str) -> [(String, Vec<usize>); 10] {
     h3_block_tensor_specs(&spec.to_h3_spec(), prefix)
 }
 
@@ -2143,11 +2168,6 @@ mod tests {
 
     #[test]
     fn async_hbm_dispatch_drains_at_first_streamed_block_and_step_end() -> Result<()> {
-        assert_eq!(default_dit_q_tile(519), 0);
-        assert_eq!(default_dit_q_tile(1024), 0);
-        assert_eq!(default_dit_q_tile(1025), 256);
-        assert_eq!(default_dit_q_tile(4102), 256);
-
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Op {
             Stage(usize),
@@ -2273,6 +2293,24 @@ mod tests {
         assert_eq!(tr_disk.ops[5], Op::Release(0));
         assert_eq!(tr_disk.ops[tr_disk.ops.len() - 2], Op::Wait(49));
         assert_eq!(tr_disk.ops[tr_disk.ops.len() - 1], Op::Release(49));
+        Ok(())
+    }
+
+    #[test]
+    fn select_dit_attention_plan_derives_head_chunk_and_q_tile_from_budget() -> Result<()> {
+        let gib = 1024 * 1024 * 1024u64;
+        assert_eq!(select_dit_attention_plan(519, 56, 15 * gib)?, (4, 0));
+        assert_eq!(select_dit_attention_plan(1024, 56, 15 * gib)?, (4, 0));
+        assert_eq!(select_dit_attention_plan(519, 42, 15 * gib)?, (3, 0));
+        assert_eq!(select_dit_attention_plan(1024, 32, 4 * gib)?, (2, 0));
+        assert_eq!(select_dit_attention_plan(3092, 56, 15 * gib)?, (2, 256));
+        assert_eq!(select_dit_attention_plan(4160, 56, 15 * gib)?, (2, 256));
+        assert_eq!(select_dit_attention_plan(4160, 56, 30 * gib)?, (2, 256));
+        assert_eq!(select_dit_attention_plan(25_000, 42, 15 * gib)?, (2, 128));
+        assert_eq!(select_dit_attention_plan(60_000, 42, 15 * gib)?, (1, 128));
+        assert_eq!(select_dit_attention_plan(4160, 15, 15 * gib)?, (1, 256));
+        assert!(select_dit_attention_plan(0, 56, 15 * gib).is_err());
+        assert!(select_dit_attention_plan(4160, 0, 15 * gib).is_err());
         Ok(())
     }
 }
