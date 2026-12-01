@@ -2295,6 +2295,31 @@ mod tests {
                     "causal D256 mismatch at row/head {i} of {rows}"
                 );
             }
+            if rows == 65 {
+                let one = s.clone_dtod(&q.slice((rows - 1) * hq * d..rows * hq * d))?;
+                let mut tail = s.alloc_zeros::<bf16>(hq * d)?;
+                flash.run(
+                    &one,
+                    hq * d,
+                    &k,
+                    &v,
+                    &mut tail,
+                    Shape {
+                        rows: 1,
+                        start: prefix + rows - 1,
+                        q_heads: hq,
+                        kv_heads: hkv,
+                        capacity: cap,
+                        head_dim: d,
+                        causal: true,
+                        window_left: None,
+                    },
+                )?;
+                assert_eq!(
+                    s.clone_dtoh(&tail)?,
+                    s.clone_dtoh(&out.slice((rows - 1) * hq * d..rows * hq * d))?
+                );
+            }
         }
         Ok(())
     }

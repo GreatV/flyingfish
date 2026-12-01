@@ -420,7 +420,7 @@ unsafe fn copy_kv<const D: usize, const L: usize, const MASK: bool>(
 }
 
 /// # Safety
-/// Launch uses 128 threads, 98304 shared bytes, disjoint BF16 Q/K/V/output and F32 LSE buffers covering the declared extents.
+/// Launch uses 128 threads and disjoint Q/K/V/output and F32 LSE buffers. Turing uses FP16 and 65536 shared bytes. BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256(p: Attention) {
     unsafe {
