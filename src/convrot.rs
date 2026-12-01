@@ -379,7 +379,6 @@ mod plan {
             }
         }
 
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
         pub(super) fn threads(self, arch: &crate::backend::setup::DeviceArchitecture) -> u32 {
             match arch {
                 crate::backend::setup::DeviceArchitecture::Cuda(_) => 512,
@@ -388,6 +387,55 @@ mod plan {
                     Self::NFastLdsm | Self::NFastSwizzled { .. } => 512,
                 },
                 crate::backend::setup::DeviceArchitecture::Tpu(_) => 0,
+            }
+        }
+
+        pub(super) fn grid(
+            self,
+            arch: &crate::backend::setup::DeviceArchitecture,
+            rows: u32,
+            n: u32,
+        ) -> (u32, u32, u32) {
+            let (bm, bn) = self.tile_dims(arch);
+            match self {
+                Self::MFastStriped { tiles, stripes, .. } => (tiles, n.div_ceil(bn), stripes),
+                Self::MFastLdsm { .. } => (rows.div_ceil(bm), n.div_ceil(bn), 1),
+                Self::NFast | Self::NFastLdsm | Self::NFastSwizzled { .. } => {
+                    (n.div_ceil(bn), rows.div_ceil(bm), 1)
+                }
+            }
+        }
+
+        pub(super) fn check_grid(
+            self,
+            arch: &crate::backend::setup::DeviceArchitecture,
+            rows: usize,
+            n: usize,
+            limits: [u32; 3],
+        ) -> Result<()> {
+            let rows = u32::try_from(rows)?;
+            let (x, y, z) = self.grid(arch, rows, u32::try_from(n)?);
+            ensure!(
+                x > 0 && x <= limits[0] && y > 0 && y <= limits[1] && z > 0 && z <= limits[2],
+                "ConvRot {self:?} grid ({x}, {y}, {z}) exceeds device limits {limits:?}"
+            );
+            if let Self::MFastStriped { tiles, stripes, .. } = self {
+                let bm = self.tile_dims(arch).0;
+                let m_tiles = rows.div_ceil(bm);
+                // The stripe entry computes the origin of padded CTAs in u32 before its row guard.
+                ensure!(
+                    tiles <= m_tiles
+                        && stripes == m_tiles.div_ceil(tiles)
+                        && (u64::from(tiles) * u64::from(stripes) - 1) <= u64::from(u32::MAX / bm),
+                    "ConvRot striped grid {self:?} exceeds the row tile extent for {rows} rows"
+                );
+            }
+            Ok(())
+        }
+
+        pub(super) fn qualify_one_barrier(&mut self, two_ctas: usize, one_ctas: Option<usize>) {
+            if let Self::MFastStriped { one_barrier, .. } = self {
+                *one_barrier &= two_ctas > 0 && one_ctas == Some(two_ctas);
             }
         }
 
@@ -451,18 +499,45 @@ mod plan {
         }
     }
 
+    pub(super) fn product_extents_fit(rows: usize, k: usize, n: usize) -> bool {
+        // A signed I8 product is at most 128². I32 extents bound all I8/BF16 byte offsets in i64.
+        rows > 0
+            && rows <= i32::MAX as usize
+            && n > 0
+            && n <= i32::MAX as usize
+            && k > 0
+            && k.is_multiple_of(64)
+            && k <= i32::MAX as usize / (128 * 128)
+    }
+
     pub(crate) fn qkv_product_eligible(
         info: &crate::backend::setup::DeviceInfo,
         rows: usize,
         (k, n): (usize, usize),
     ) -> bool {
-        arch_supported(&info.arch)
-            && info.warp == 32
-            && info.optin_shared_bytes
-                >= ProductKernel::NFastLdsm.shared_mem_bytes(&info.arch) as usize
-            && rows >= TENSOR_CORE_ROWS
-            && (k, n) == (5376, 7168)
-            && k.saturating_mul(n) <= info.l2_bytes
+        let product = ProductKernel::NFastLdsm;
+        if !arch_supported(&info.arch)
+            || info.warp != 32
+            || info.sms == 0
+            || info.max_threads < product.threads(&info.arch)
+            || info.optin_shared_bytes.min(info.sm_shared_bytes)
+                < product.shared_mem_bytes(&info.arch) as usize
+            || rows < TENSOR_CORE_ROWS
+            || !product_extents_fit(rows, k, n)
+            || k.checked_mul(n).is_none_or(|bytes| bytes > info.l2_bytes)
+        {
+            return false;
+        }
+        let (bm, bn) = product.tile_dims(&info.arch);
+        let (_, base_bn) = ProductKernel::NFast.tile_dims(&info.arch);
+        if bn == base_bn {
+            return true;
+        }
+        let wide_tiles = n.div_ceil(bn as usize);
+        let base_tiles = n.div_ceil(base_bn as usize);
+        // Equal padded columns, fewer A-panel reads, and at least one wide CTA per CU.
+        wide_tiles * bn as usize == base_tiles * base_bn as usize
+            && rows.div_ceil(bm as usize).saturating_mul(wide_tiles) >= info.sms
     }
 
     /// Maximum M-fast pipeline stages fitting `info.optin_shared_bytes` (`2..=4` on CUDA sm80+, `2` on gfx11).
@@ -508,13 +583,16 @@ mod plan {
         let ldsm = ProductKernel::MFastLdsm { stages };
         if !arch_supported(&info.arch)
             || info.warp != 32
+            || info.sms == 0
+            || info.max_threads < ldsm.threads(&info.arch)
             || info.optin_shared_bytes < ldsm.shared_mem_bytes(&info.arch) as usize
             || active_ctas == 0
+            || !product_extents_fit(row_counts[0].max(row_counts[1]), k, n)
             || n.saturating_mul(k) <= l2
         {
             return row_counts.map(|rows| n_fast_fallback(info, rows, (k, n)));
         }
-        let wave = info.sms * active_ctas;
+        let wave = info.sms.saturating_mul(active_ctas);
         let (bm_u32, bn_u32) = ldsm.tile_dims(&info.arch);
         let (bm, bn) = (bm_u32 as usize, bn_u32 as usize);
         let n_tiles = n.div_ceil(bn);
@@ -541,10 +619,10 @@ mod plan {
                     }
                     // A wave straddles at most two stripes.
                     if working_set(tiles * bm, tiles) < l2 / 2 {
+                        // Deeper pipelines retain their stages when the final stripe has padded CTAs.
                         let one_barrier = info.arch
                             == crate::backend::setup::DeviceArchitecture::Cuda(120)
-                            && (rows, k, n, tiles, m_tiles.div_ceil(tiles))
-                                == (37_717, 5376, 28_672, 59, 5);
+                            && (stages == 2 || m_tiles.is_multiple_of(tiles));
                         return ProductKernel::MFastStriped {
                             tiles: tiles as u32,
                             stripes: m_tiles.div_ceil(tiles) as u32,
@@ -584,7 +662,8 @@ mod plan {
 mod runtime {
     use super::plan::{
         ProductKernel, RotatePlan, arch_supported, fwht_max_dynamic_smem, gate_up_products,
-        m_fast_stage, n_fast_swizzle_stage, qkv_product_eligible, select_rotate_plan,
+        m_fast_stage, n_fast_swizzle_stage, product_extents_fit, qkv_product_eligible,
+        select_rotate_plan,
     };
     use super::{TENSOR_CORE_ROWS, power_of_four};
     use anyhow::{Context, Result, ensure};
@@ -741,16 +820,27 @@ mod runtime {
         Ok(Ok(usize::try_from(active)?))
     }
 
-    pub(super) fn product_active_ctas(
+    pub(super) fn product_residency(
         device: &crate::backend::cuda::Device,
         product: ProductKernel,
-    ) -> Result<usize> {
-        probe_product_stage(device, product)?.map_err(|reason| {
-            anyhow::anyhow!(
-                "ConvRot {} {reason}",
-                product.symbol_name_for(&device.info.arch)
-            )
-        })
+    ) -> Result<Option<usize>> {
+        match probe_product_stage(device, product)? {
+            Ok(active) => Ok(Some(active)),
+            Err(reason) => {
+                if crate::backend::diagnostics_enabled() {
+                    let kind = if matches!(product, ProductKernel::MFastStriped { .. }) {
+                        "CONVROT_M_FAST_DECLINE"
+                    } else {
+                        "CONVROT_N_FAST_DECLINE"
+                    };
+                    eprintln!(
+                        "{kind} kernel={} reason={reason}",
+                        product.symbol_name_for(&device.info.arch)
+                    );
+                }
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) fn n_fast_product(
@@ -758,19 +848,28 @@ mod runtime {
         rows: usize,
         dims: (usize, usize),
     ) -> Result<ProductKernel> {
+        if rows < TENSOR_CORE_ROWS {
+            return Ok(ProductKernel::NFast);
+        }
+        ensure!(
+            product_extents_fit(rows, dims.0, dims.1),
+            "ConvRot product exceeds signed dot or tensor extents: rows={rows} dims={dims:?}"
+        );
         let info = &device.info;
+        let checked = |product: ProductKernel| -> Result<ProductKernel> {
+            product.check_grid(
+                &info.arch,
+                rows,
+                dims.1,
+                crate::backend::cuda::max_grid_dim(&device.ctx)?,
+            )?;
+            Ok(product)
+        };
         if let Some(max_stages) = n_fast_swizzle_stage(info, rows, dims) {
             for stages in [4u8, 3, 2].into_iter().filter(|&s| s <= max_stages) {
                 let kernel = ProductKernel::NFastSwizzled { stages };
-                match probe_product_stage(device, kernel)? {
-                    Ok(_active) => return Ok(kernel),
-                    Err(reason) if crate::backend::diagnostics_enabled() => {
-                        eprintln!(
-                            "CONVROT_N_FAST_DECLINE kernel={} reason={reason}",
-                            kernel.symbol_name_for(&info.arch)
-                        );
-                    }
-                    Err(_) => {}
+                if product_residency(device, kernel)?.is_some() {
+                    return checked(kernel);
                 }
             }
         } else if crate::backend::diagnostics_enabled() {
@@ -779,11 +878,12 @@ mod runtime {
                 info.arch, info.warp, info.optin_shared_bytes, rows
             );
         }
-        if qkv_product_eligible(info, rows, dims) {
-            product_active_ctas(device, ProductKernel::NFastLdsm)?;
-            return Ok(ProductKernel::NFastLdsm);
+        if qkv_product_eligible(info, rows, dims)
+            && product_residency(device, ProductKernel::NFastLdsm)?.is_some()
+        {
+            return checked(ProductKernel::NFastLdsm);
         }
-        Ok(ProductKernel::NFast)
+        checked(ProductKernel::NFast)
     }
 
     pub(crate) fn gate_up_product_order(
@@ -792,6 +892,11 @@ mod runtime {
         (k, n): (usize, usize),
     ) -> Result<[ProductKernel; 2]> {
         let info = &device.info;
+        let rows = row_counts[0].max(row_counts[1]);
+        ensure!(
+            rows < TENSOR_CORE_ROWS || product_extents_fit(rows, k, n),
+            "ConvRot gate/up exceeds signed dot or tensor extents: row_counts={row_counts:?} k={k} n={n}"
+        );
         let mut selected = [ProductKernel::NFast; 2];
         if n.saturating_mul(k) > info.l2_bytes
             && let Some(max_stages) = m_fast_stage(info)
@@ -808,7 +913,8 @@ mod runtime {
                 let probe = ProductKernel::MFastLdsm { stages };
                 match probe_product_stage(device, probe)? {
                     Ok(active) => {
-                        let candidate = gate_up_products(info, active, row_counts, (k, n), stages);
+                        let mut candidate =
+                            gate_up_products(info, active, row_counts, (k, n), stages);
                         if let Some(&kernel) = candidate.iter().find(|p| {
                             matches!(
                                 p,
@@ -818,10 +924,28 @@ mod runtime {
                                 }
                             )
                         }) {
-                            ensure!(
-                                product_active_ctas(device, kernel)? == active,
-                                "one-barrier stripe residency changed"
-                            );
+                            let limits = crate::backend::cuda::max_grid_dim(&device.ctx)?;
+                            let one_ctas = product_residency(device, kernel)?;
+                            for (product, rows) in candidate.iter_mut().zip(row_counts) {
+                                if matches!(
+                                    product,
+                                    ProductKernel::MFastStriped {
+                                        one_barrier: true,
+                                        ..
+                                    }
+                                ) {
+                                    product.check_grid(&info.arch, rows, n, limits)?;
+                                    product.qualify_one_barrier(active, one_ctas);
+                                    if let ProductKernel::MFastStriped {
+                                        one_barrier: false,
+                                        stages: selected,
+                                        ..
+                                    } = product
+                                    {
+                                        *selected = stages;
+                                    }
+                                }
+                            }
                         }
                         selected = candidate;
                         break;
@@ -1206,40 +1330,38 @@ mod runtime {
             args.rows > 0 && args.n > 0 && args.k > 0 && args.k % 64 == 0,
             "convrot product shape"
         );
-        let (bm, bn) = args.product.tile_dims(&fns.arch);
-        let m = (args.rows as u32).div_ceil(bm);
-        let n = (args.n as u32).div_ceil(bn);
-        let (product, grid) = match args.product {
-            ProductKernel::NFast => (&fns.product[0], (n, m, 1)),
-            ProductKernel::MFastLdsm { stages } => (
-                staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?,
-                (m, n, 1),
-            ),
+        let grid = args
+            .product
+            .grid(&fns.arch, args.rows as u32, args.n as u32);
+        let product = match args.product {
+            ProductKernel::NFast => &fns.product[0],
+            ProductKernel::MFastLdsm { stages } => {
+                staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
+            }
             ProductKernel::MFastStriped {
                 tiles,
                 stripes,
                 one_barrier,
                 stages,
             } => {
+                let m = (args.rows as u32).div_ceil(args.product.tile_dims(&fns.arch).0);
                 ensure!(
                     fns.striped && tiles > 0 && tiles <= m && stripes == m.div_ceil(tiles),
                     "ConvRot striped product arch={} m_tiles={m} tiles={tiles} stripes={stripes}",
                     fns.arch
                 );
-                let kernel = if one_barrier {
+                if one_barrier {
                     fns.m_fast_one_barrier
                         .as_ref()
                         .context("one-barrier product requires sm120")?
                 } else {
                     staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
-                };
-                (kernel, (tiles, n, stripes))
+                }
             }
-            ProductKernel::NFastLdsm => (&fns.product[1], (n, m, 1)),
-            ProductKernel::NFastSwizzled { stages } => (
-                staged_product_kernel(&fns.n_fast_swizzled, stages, "swizzled N-fast", &fns.arch)?,
-                (n, m, 1),
-            ),
+            ProductKernel::NFastLdsm => &fns.product[1],
+            ProductKernel::NFastSwizzled { stages } => {
+                staged_product_kernel(&fns.n_fast_swizzled, stages, "swizzled N-fast", &fns.arch)?
+            }
         };
         unsafe {
             stream

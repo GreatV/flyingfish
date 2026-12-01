@@ -315,7 +315,7 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
 
     assert!(qkv_product_eligible(&a100, 37_717, (5376, 7168)));
     assert!(!qkv_product_eligible(&a100, 16, (5376, 7168)));
-    assert!(!qkv_product_eligible(&a100, 37_717, (5376, 7169)));
+    assert!(qkv_product_eligible(&a100, 37_717, (5376, 7169)));
     assert!(!qkv_product_eligible(&a4000, 37_717, (5376, 7168)));
     assert!(qkv_product_eligible(&a4000_large_l2, 37_717, (5376, 7168)));
     assert!(qkv_product_eligible(&rtx4090, 37_717, (5376, 7168)));
@@ -552,6 +552,92 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     );
 }
 
+#[test]
+fn convrot_cached_products_and_ragged_stripes_accept_noncanonical_shapes() {
+    let gfx = mock_hip_device_info("gfx1100", 48, 6 << 20, 65_536);
+    let g4 = mock_device_info(120, 188, 128 << 20, 101_376);
+    let [stripe, tail] = gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 2);
+    assert_eq!(
+        (qkv_product_eligible(&gfx, 1025, (2048, 2047)), stripe, tail),
+        (
+            true,
+            ProductKernel::MFastStriped {
+                tiles: 60,
+                stripes: 5,
+                one_barrier: true,
+                stages: 2
+            },
+            ProductKernel::NFast
+        )
+    );
+}
+
+#[test]
+fn convrot_product_bounds_cover_cache_wave_dot_and_grid_edges() -> Result<()> {
+    let (rows, k, n) = (1025, 2048, 2047);
+    let mut gfx = mock_hip_device_info("gfx1100", 72, k * n, 49_152);
+    assert!(qkv_product_eligible(&gfx, rows, (k, n)));
+    assert!(!qkv_product_eligible(&gfx, rows - 1, (k, n)));
+    assert!(!qkv_product_eligible(&gfx, rows, (k, 1920)));
+    gfx.l2_bytes -= 1;
+    assert!(!qkv_product_eligible(&gfx, rows, (k, n)));
+    gfx.l2_bytes += 1;
+    gfx.max_threads = 511;
+    assert!(!qkv_product_eligible(&gfx, rows, (k, n)));
+    let mut g4 = mock_device_info(120, 188, 128 << 20, 101_376);
+    for (m, width, cols, fits) in [
+        (16, 64, 1, false),
+        (17, 64, 1, true),
+        (17, 0, 1, false),
+        (17, 65, 1, false),
+        (17, 64, 0, false),
+        (17, 131_008, 1, true),
+        (17, 131_072, 1, false),
+        (usize::MAX, 64, 1, false),
+        (17, 64, usize::MAX, false),
+    ] {
+        assert_eq!(qkv_product_eligible(&g4, m, (width, cols)), fits);
+    }
+    let cached = ProductKernel::NFastLdsm;
+    cached.check_grid(&gfx.arch, rows, n, [8, 9, 1])?;
+    assert!(cached.check_grid(&gfx.arch, rows, n, [8, 8, 1]).is_err());
+    let [stripe, _] = gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 2);
+    stripe.check_grid(&g4.arch, 37_845, 28_672, [60, 112, 5])?;
+    for limits in [[59, 112, 5], [60, 111, 5], [60, 112, 4]] {
+        assert!(stripe.check_grid(&g4.arch, 37_845, 28_672, limits).is_err());
+    }
+    assert!(matches!(
+        gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 3)[0],
+        ProductKernel::MFastStriped {
+            one_barrier: false,
+            stages: 3,
+            ..
+        }
+    ));
+    for (two, one, expected) in [(1, Some(1), true), (2, Some(1), false), (1, None, false)] {
+        let mut qualified = stripe;
+        qualified.qualify_one_barrier(two, one);
+        assert_eq!(
+            qualified,
+            ProductKernel::MFastStriped {
+                tiles: 60,
+                stripes: 5,
+                one_barrier: expected,
+                stages: 2
+            }
+        );
+    }
+    g4.max_threads = 511;
+    assert!(!matches!(
+        gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 2)[0],
+        ProductKernel::MFastStriped {
+            one_barrier: true,
+            ..
+        }
+    ));
+    Ok(())
+}
+
 fn row(r: usize, i: usize) -> f32 {
     ((((r * 17 + i * 3) % 23) as f64) * 0.05 - 0.4) as f32
 }
@@ -640,7 +726,7 @@ mod device {
         fwht_max_dynamic_smem, gate_up_products, m_fast_stage, n_fast_swizzle_stage,
         qkv_product_eligible,
     };
-    use super::super::runtime::product_active_ctas;
+    use super::super::runtime::product_residency;
     use super::super::{H4, TENSOR_CORE_ROWS, int8_product, power_of_four, write_product_row};
     use super::linear_omitting_rotation;
     use crate::backend::cuda::Device;
@@ -1763,10 +1849,46 @@ mod device {
                         k,
                         (0, 0, order(true)),
                     )?;
-                    ensure!(diff(&stale) > 0, "stale third panel matched at {rows} rows");
+                    let changed = diff(&stale);
+                    ensure!(changed > 0, "stale third panel matched at {rows} rows");
+                    println!("CONVROT_STALE_PANEL rows={rows} k={k} n={n} changed={changed}");
                 }
             }
         }
+        let (rows, k, n) = (37_845, 5376, 28_672);
+        let [selected, tail] = gate_up_product_order(&device, [rows, 0], (k, n))?;
+        let ProductKernel::MFastStriped {
+            tiles,
+            stripes,
+            one_barrier: true,
+            stages: 2,
+        } = selected
+        else {
+            anyhow::bail!(
+                "ragged two-stage one-barrier gate requires a qualifying sm120: {selected:?}"
+            );
+        };
+        ensure!(tail == ProductKernel::NFast && tiles * stripes > rows.div_ceil(128) as u32);
+        let (codes, scales, weights, wscale) = fixture(rows, k, n);
+        let diff = fixture_product_oracle(&codes, &scales, &weights, &wscale, k);
+        let output = launch_product_at(
+            &device,
+            &codes,
+            &scales,
+            &weights,
+            &wscale,
+            k,
+            (0, 0, selected),
+        )?;
+        let differ = diff(&output);
+        ensure!(
+            output.len() == rows * n && differ == 0,
+            "ragged stripe oracle differs in {differ} words"
+        );
+        println!(
+            "CONVROT_RAGGED_ONE_BARRIER rows={rows} k={k} n={n} tiles={tiles} stripes={stripes} words={} differ={differ}",
+            output.len()
+        );
         Ok(())
     }
 
@@ -1785,7 +1907,8 @@ mod device {
             return Ok(());
         };
         let m_fast_kernel = ProductKernel::MFastLdsm { stages };
-        let active = product_active_ctas(device, m_fast_kernel)?;
+        let active =
+            product_residency(device, m_fast_kernel)?.context("M-fast product residency")?;
         let expected_order = gate_up_products(&device.info, active, [rows, 1501], (k, n), stages);
         ensure!(
             gate_up_product_order(device, [rows, 1501], (k, n))? == expected_order,
@@ -2052,8 +2175,18 @@ mod device {
             })?;
         }
         let (rows, k, n) = (37_717, 5376, 28_672);
-        let active = product_active_ctas(device, ProductKernel::MFastLdsm { stages })?;
-        let expected = gate_up_products(&device.info, active, [rows, 0], (k, n), stages)[0];
+        let active = product_residency(device, ProductKernel::MFastLdsm { stages })?
+            .context("M-fast stripe residency")?;
+        let mut expected = gate_up_products(&device.info, active, [rows, 0], (k, n), stages)[0];
+        if matches!(
+            expected,
+            ProductKernel::MFastStriped {
+                one_barrier: true,
+                ..
+            }
+        ) {
+            expected.qualify_one_barrier(active, product_residency(device, expected)?);
+        }
         let [selected, _] = gate_up_product_order(device, [rows, 0], (k, n))?;
         ensure!(
             selected == expected,
@@ -2151,6 +2284,39 @@ mod device {
         let device = Device::new(0)?;
         check_gate_up_product(&device)?;
         check_gate_up_stripes(&device)?;
+        let (rows, k, n) = (1025, 2048, 2047);
+        let selected = n_fast_product(&device, rows, (k, n))?;
+        ensure!(n_fast_product(&device, 0, (k, n))? == ProductKernel::NFast);
+        if matches!(
+            device.info.arch,
+            crate::backend::setup::DeviceArchitecture::Hip(_)
+        ) {
+            let wide = ProductKernel::NFastLdsm;
+            let eligible = qkv_product_eligible(&device.info, rows, (k, n))
+                && product_residency(&device, wide)?.is_some();
+            ensure!(selected == if eligible { wide } else { ProductKernel::NFast });
+        }
+        let (codes, scales, weights, wscale) = fixture(rows, k, n);
+        let diff = fixture_product_oracle(&codes, &scales, &weights, &wscale, k);
+        let output = launch_product_at(
+            &device,
+            &codes,
+            &scales,
+            &weights,
+            &wscale,
+            k,
+            (0, 0, selected),
+        )?;
+        let differ = diff(&output);
+        ensure!(
+            output.len() == rows * n && differ == 0,
+            "ragged cached product differs in {differ} words"
+        );
+        println!(
+            "CONVROT_CACHED_PRODUCT kernel={} rows={rows} k={k} n={n} words={} differ={differ}",
+            selected.symbol_name_for(&device.info.arch),
+            output.len()
+        );
         let mut products = vec![ProductKernel::NFast, ProductKernel::NFastLdsm];
         if let Some(stages) = m_fast_stage(&device.info) {
             products.push(ProductKernel::MFastLdsm { stages });
@@ -3144,8 +3310,9 @@ mod device {
         let expected_qkv = if let Some(stages) = n_fast_swizzle_stage(&device.info, 37_717, (k, n))
         {
             ProductKernel::NFastSwizzled { stages }
-        } else if qkv_product_eligible(&device.info, 37_717, (k, n)) {
-            product_active_ctas(&device, ProductKernel::NFastLdsm)?;
+        } else if qkv_product_eligible(&device.info, 37_717, (k, n))
+            && product_residency(&device, ProductKernel::NFastLdsm)?.is_some()
+        {
             ProductKernel::NFastLdsm
         } else {
             ProductKernel::NFast
