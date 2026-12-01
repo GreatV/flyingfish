@@ -295,10 +295,68 @@ impl SynSpec {
 
     /// Latent length for a frame count: int(frames * out_rate * in_hop /
     /// (in_rate * out_hop)), at least 1.
-    pub fn latent_length(&self, frames: usize) -> usize {
-        let numerator = self.output_rate as u64 * self.input_hop as u64 * frames as u64;
-        let denominator = self.input_rate as u64 * self.output_hop as u64;
-        usize::max(1, (numerator / denominator) as usize)
+    pub fn latent_length(&self, frames: usize) -> Result<usize> {
+        ensure!(
+            self.input_rate > 0
+                && self.output_rate > 0
+                && self.input_hop > 0
+                && self.output_hop > 0,
+            "Music3 frame rate or hop is zero"
+        );
+        let numerator = u128::from(self.output_rate) * u128::from(self.input_hop) * frames as u128;
+        let denominator = u128::from(self.input_rate) * u128::from(self.output_hop);
+        usize::try_from((numerator / denominator).max(1))
+            .context("Music3 latent length exceeds usize")
+    }
+
+    fn validate_geometry(&self) -> Result<()> {
+        self.latent_length(0)?;
+        ensure!(
+            [
+                self.flow_heads,
+                self.flow_head_dim,
+                self.flow_layers,
+                self.flow_ff_inner,
+                self.fourier_dim,
+                self.in_channels,
+                self.condition_dim,
+                self.cond_hidden,
+                self.cond_layers,
+                self.latent_channels,
+                self.decoder_input,
+                self.decoder_hidden
+            ]
+            .iter()
+            .all(|v| *v > 0),
+            "zero Music3 synthesis dimension"
+        );
+        let width = self
+            .flow_heads
+            .checked_mul(self.flow_head_dim)
+            .context("Music3 flow width overflow")?;
+        self.in_channels
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(self.condition_dim))
+            .context("Music3 concatenation width overflow")?;
+        let hop = self
+            .upsampling
+            .iter()
+            .try_fold(1u32, |n, &ratio| n.checked_mul(ratio))
+            .context("Music3 vocoder hop overflow")?;
+        ensure!(
+            self.upsampling.len() == 4 && hop == self.output_hop,
+            "Music3 vocoder upsampling differs from output hop"
+        );
+        ensure!(
+            self.latent_channels == self.in_channels
+                && self.latent_channels.is_multiple_of(2)
+                && self.flow_ff_inner.is_multiple_of(2)
+                && self.fourier_dim.is_multiple_of(2)
+                && self.condition_dim == self.cond_out
+                && self.condition_dim == width,
+            "inconsistent synthesis geometry"
+        );
+        Ok(())
     }
 
     pub fn read(dir: &Path) -> Result<Self> {
@@ -420,7 +478,6 @@ impl SynSpec {
                     .context("upsampling ratio overflows u32")
             })
             .collect::<Result<Vec<u32>>>()?;
-        ensure!(upsampling.len() == 4, "vocoder needs 4 upsampling stages");
 
         let spec = Self {
             flow_layers: int(&flow, "num_layers")?,
@@ -447,15 +504,7 @@ impl SynSpec {
             vocoder.get("sampling_rate") == Some(&serde_json::json!(spec.output_rate)),
             "vocoder sampling_rate differs from the condition output rate"
         );
-        ensure!(
-            spec.latent_channels.is_multiple_of(2)
-                && spec.flow_dim() > 0
-                && spec.flow_ff_inner.is_multiple_of(2)
-                && spec.fourier_dim.is_multiple_of(2)
-                && spec.condition_dim == spec.cond_out
-                && spec.condition_dim == spec.flow_dim(),
-            "inconsistent synthesis geometry"
-        );
+        spec.validate_geometry()?;
         let _ = (&bad, &int);
         Ok(spec)
     }
@@ -955,6 +1004,83 @@ fn product(values: &[usize]) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synthesis_frame_geometry_checks_rates_strides_and_limits() -> anyhow::Result<()> {
+        let spec = super::SynSpec {
+            flow_layers: 36,
+            flow_heads: 32,
+            flow_head_dim: 64,
+            flow_ff_inner: 8192,
+            fourier_dim: 256,
+            in_channels: 128,
+            condition_dim: 2048,
+            rotary_dim: 32,
+            cond_hidden: 4096,
+            cond_layers: 8,
+            cond_out: 2048,
+            latent_channels: 128,
+            decoder_input: 1024,
+            decoder_hidden: 1536,
+            upsampling: vec![8, 8, 4, 2],
+            input_hop: 960,
+            input_rate: 24000,
+            output_hop: 512,
+            output_rate: 44100,
+        };
+        spec.validate_geometry()?;
+        assert_eq!(
+            [
+                spec.latent_length(0)?,
+                spec.latent_length(25)?,
+                spec.latent_length(9000)?
+            ],
+            [1, 86, 31007]
+        );
+        assert!(spec.latent_length(usize::MAX).is_err());
+        let unit = super::SynSpec {
+            input_rate: spec.output_rate,
+            input_hop: spec.output_hop,
+            ..spec.clone()
+        };
+        assert_eq!(unit.latent_length(usize::MAX)?, usize::MAX);
+        for invalid in [
+            super::SynSpec {
+                input_hop: 0,
+                ..spec.clone()
+            },
+            super::SynSpec {
+                input_rate: 0,
+                ..spec.clone()
+            },
+            super::SynSpec {
+                output_hop: 0,
+                ..spec.clone()
+            },
+            super::SynSpec {
+                output_rate: 0,
+                ..spec.clone()
+            },
+            super::SynSpec {
+                flow_heads: u32::MAX,
+                ..spec.clone()
+            },
+            super::SynSpec {
+                in_channels: u32::MAX,
+                ..spec.clone()
+            },
+            super::SynSpec {
+                upsampling: vec![8, 8, 4, 0],
+                ..spec.clone()
+            },
+            super::SynSpec {
+                upsampling: vec![8, 8, 4, 1],
+                ..spec
+            },
+        ] {
+            assert!(invalid.validate_geometry().is_err());
+        }
+        Ok(())
+    }
     use super::*;
     use anyhow::Context;
 
