@@ -483,6 +483,20 @@ mod plan {
         }
     }
 
+    fn n_fast_fallback(
+        info: &crate::backend::setup::DeviceInfo,
+        rows: usize,
+        dims: (usize, usize),
+    ) -> ProductKernel {
+        if let Some(stages) = n_fast_swizzle_stage(info, rows, dims) {
+            ProductKernel::NFastSwizzled { stages }
+        } else if qkv_product_eligible(info, rows, dims) {
+            ProductKernel::NFastLdsm
+        } else {
+            ProductKernel::NFast
+        }
+    }
+
     pub(super) fn gate_up_products(
         info: &crate::backend::setup::DeviceInfo,
         active_ctas: usize,
@@ -498,7 +512,7 @@ mod plan {
             || active_ctas == 0
             || n.saturating_mul(k) <= l2
         {
-            return [ProductKernel::NFast; 2];
+            return row_counts.map(|rows| n_fast_fallback(info, rows, (k, n)));
         }
         let wave = info.sms * active_ctas;
         let (bm_u32, bn_u32) = ldsm.tile_dims(&info.arch);
@@ -514,7 +528,7 @@ mod plan {
         row_counts.map(|rows| {
             let m_tiles = rows.div_ceil(bm);
             if m_tiles < 2 {
-                return ProductKernel::NFast;
+                return n_fast_fallback(info, rows, (k, n));
             }
             if working_set(rows, m_tiles) < l2 {
                 return ldsm;
@@ -539,7 +553,7 @@ mod plan {
                     }
                 }
             }
-            ProductKernel::NFast
+            n_fast_fallback(info, rows, (k, n))
         })
     }
 
@@ -819,6 +833,16 @@ mod runtime {
                     }
                     Err(_) => {}
                 }
+            }
+        }
+        for (slot, rows) in selected.iter_mut().zip(row_counts) {
+            if rows >= TENSOR_CORE_ROWS
+                && !matches!(
+                    *slot,
+                    ProductKernel::MFastLdsm { .. } | ProductKernel::MFastStriped { .. }
+                )
+            {
+                *slot = n_fast_product(device, rows, (k, n))?;
             }
         }
         if crate::backend::diagnostics_enabled() {

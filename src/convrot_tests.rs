@@ -226,7 +226,7 @@ fn mock_hip_device_info(
 
 #[test]
 fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
-    use ProductKernel::{MFastLdsm, MFastStriped, NFast};
+    use ProductKernel::{MFastLdsm, MFastStriped, NFast, NFastSwizzled};
 
     let a100 = mock_device_info(80, 108, 40 << 20, 166_912);
     let a4000 = mock_device_info(86, 48, 4 << 20, 101_376);
@@ -383,31 +383,31 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     );
     assert_eq!(
         gate_up_products(&a100, 1, [5678, 39_740], gate_up, 4),
-        [NFast; 2]
+        [NFastSwizzled { stages: 4 }; 2]
     );
     assert_eq!(
         gate_up_products(&a100, 1, [37_717, 128], gate_up, 4),
-        [NFast; 2]
+        [NFastSwizzled { stages: 4 }; 2]
     );
     assert_eq!(
         gate_up_products(&a100, 1, [128, 129], gate_up, 4),
-        [NFast; 2]
+        [NFastSwizzled { stages: 4 }; 2]
     );
     assert_eq!(
         gate_up_products(&a100, 1, [128, 513], gate_up, 4),
-        [NFast, MFastLdsm { stages: 4 }]
+        [NFastSwizzled { stages: 4 }, MFastLdsm { stages: 4 }]
     );
     assert_eq!(
         gate_up_products(&a4000, 1, [1509, 1501], gate_up, 4),
-        [NFast; 2]
+        [NFastSwizzled { stages: 4 }; 2]
     );
     assert_eq!(
         gate_up_products(&a4000, 1, [256, 37_717], gate_up, 4),
-        [NFast; 2]
+        [NFastSwizzled { stages: 4 }; 2]
     );
     assert_eq!(
         gate_up_products(&a4000_large_l2, 1, [128, 129], gate_up, 4),
-        [NFast, MFastLdsm { stages: 4 }]
+        [NFastSwizzled { stages: 4 }, MFastLdsm { stages: 4 }]
     );
     assert_eq!(
         gate_up_products(&a4000_large_l2, 1, [1509, 37_717], gate_up, 4),
@@ -435,7 +435,7 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     );
     assert_eq!(
         gate_up_products(&h100, 1, [1509, 37_717], gate_up, 4),
-        [MFastLdsm { stages: 4 }, NFast]
+        [MFastLdsm { stages: 4 }, NFastSwizzled { stages: 4 }]
     );
     assert_eq!(
         gate_up_products(&rtx4090, 1, [9935, 39_740], gate_up, 4),
@@ -520,6 +520,20 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     assert_eq!(
         gate_up_products(&gfx1030, 2, [1509, 37_717], gate_up, 2),
         [NFast; 2]
+    );
+    // Stage step-down on 72 KiB / 48 KiB opt-in SMEM, below-TC tail stays NFast, and L2-fit shape uses NFastSwizzled.
+    let small_l2_72k = mock_device_info(86, 48, 4 << 20, 73_728);
+    assert_eq!(
+        gate_up_products(&small_l2_72k, 1, [37_717, 16], gate_up, 3),
+        [NFastSwizzled { stages: 3 }, NFast]
+    );
+    assert_eq!(
+        gate_up_products(&low_smem, 1, [37_717, 16], gate_up, 2),
+        [NFastSwizzled { stages: 2 }, NFast]
+    );
+    assert_eq!(
+        gate_up_products(&a100, 1, [37_717, 0], (5376, 7168), 4),
+        [NFastSwizzled { stages: 4 }, NFast]
     );
 }
 
@@ -1745,7 +1759,11 @@ mod device {
         let (rows, k, n) = (1509, 5376, 28672);
         let Some(stages) = m_fast_stage(&device.info) else {
             ensure!(
-                gate_up_product_order(device, [rows, 1501], (k, n))? == [ProductKernel::NFast; 2],
+                gate_up_product_order(device, [rows, 1501], (k, n))?
+                    == [
+                        n_fast_product(device, rows, (k, n))?,
+                        n_fast_product(device, 1501, (k, n))?,
+                    ],
                 "gate/up M-fast enabled without stage support on {}",
                 device.info.arch
             );
@@ -1759,9 +1777,14 @@ mod device {
             "gate/up M-fast selection mismatch on {}",
             device.info.arch
         );
+        let small_tail = gate_up_product_order(device, [39_740, 42], (k, n))?[1];
         ensure!(
-            gate_up_product_order(device, [39_740, 42], (k, n))?[1] == ProductKernel::NFast,
-            "gate/up M-fast enabled below 2 M tiles"
+            small_tail == n_fast_product(device, 42, (k, n))?
+                && !matches!(
+                    small_tail,
+                    ProductKernel::MFastLdsm { .. } | ProductKernel::MFastStriped { .. }
+                ),
+            "gate/up M-fast enabled below 2 M tiles: {small_tail:?}"
         );
         let (codes, scales, qweight, wscale) = fixture(rows, k, n);
         let diff = fixture_product_oracle(&codes, &scales, &qweight, &wscale, k);
