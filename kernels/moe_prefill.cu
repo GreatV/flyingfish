@@ -6,6 +6,13 @@
 #include <type_traits>
 #include "q38_contract.cuh"
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+#define MOE_SM75 1
+#else
+#define MOE_SM75 0
+#endif
+
 using bf16 = __nv_bfloat16;
 
 // Sixteen K-strided FMA accumulators and the CPU expert's pairwise tree.
@@ -33,9 +40,15 @@ __device__ __forceinline__ void moe_lane16(
     if constexpr (FP8) {
       const unsigned char* codes = reinterpret_cast<const unsigned char*>(matrices[problem]);
       const bf16* scales = reinterpret_cast<const bf16*>(codes + scale_offset);
+#if MOE_SM75
+      const __half value = __float2half_rn(
+          e4m3_decode(codes[(size_t)column * inner + k]) * __bfloat162float(scales[column]));
+      sum = __fmaf_rn(ff_f32_from_f16(x[k]), __half2float(value), sum);
+#else
       const bf16 value = __float2bfloat16_rn(
           e4m3_decode(codes[(size_t)column * inner + k]) * __bfloat162float(scales[column]));
       sum = __fmaf_rn(__bfloat162float(x[k]), __bfloat162float(value), sum);
+#endif
     } else {
       sum = __fmaf_rn(__bfloat162float(x[k]), __bfloat162float(weight[k]), sum);
     }
@@ -46,6 +59,10 @@ __device__ __forceinline__ void moe_lane16(
   if (lane == 0) {
     if constexpr (std::is_same_v<Out, float>) {
       y[column] = sum;
+#if MOE_SM75
+    } else if constexpr (FP8) {
+      y[column] = ff_f16_from_f32<Out>(sum);
+#endif
     } else {
       y[column] = __float2bfloat16_rn(sum);
     }
@@ -80,12 +97,25 @@ __device__ __forceinline__ float decode_e4m3_byte(unsigned code) {
 }
 
 __device__ __forceinline__ unsigned decode_e4m3x2(unsigned short pair, float scale) {
+#if MOE_SM75
+  const unsigned short lo = __half_as_ushort(__float2half_rn(decode_e4m3_byte(pair & 0xffu) * scale));
+  const unsigned short hi = __half_as_ushort(__float2half_rn(decode_e4m3_byte(pair >> 8) * scale));
+#else
   const unsigned short lo = __bfloat16_as_ushort(
       __float2bfloat16_rn(decode_e4m3_byte(pair & 0xFFu) * scale));
   const unsigned short hi = __bfloat16_as_ushort(
       __float2bfloat16_rn(decode_e4m3_byte(pair >> 8) * scale));
+#endif
   return (unsigned)lo | ((unsigned)hi << 16);
 }
+
+#if MOE_SM75
+__device__ __forceinline__ void moe_mma_k8(float* d, unsigned lo, unsigned hi, unsigned x) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(lo), "r"(hi), "r"(x));
+}
+#endif
 
 #if defined(__HIP__)
 using MoeBf16 = short __attribute__((ext_vector_type(16)));
@@ -303,9 +333,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
             : "=r"(b0), "=r"(b1) : "r"(address));
         float* d = accum[n];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a0), "r"(a1),
-                     "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#if MOE_SM75
+        moe_mma_k8(d, a0, a1, b0);
+        moe_mma_k8(d, a2, a3, b1);
 #else
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -322,9 +352,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
           asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
               : "=r"(b0), "=r"(b1) : "r"(address));
           float* d = accum[n];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-          asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a0), "r"(a1),
-                       "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#if MOE_SM75
+          moe_mma_k8(d, a0, a1, b0);
+          moe_mma_k8(d, a2, a3, b1);
 #else
           asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -344,7 +374,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
       const int row = m0 + wm + (lane >> 2) + (d >> 1) * 8;
       const int col = n0 + n * 8 + (lane & 3) * 2 + (d & 1);
       if (row < columns && col < acts)
+#if MOE_SM75
+        output[(size_t)col * columns + row] = ff_f16_from_f32<bf16>(accum[n][d]);
+#else
         output[(size_t)col * columns + row] = __float2bfloat16_rn(accum[n][d]);
+#endif
     }
   }
 }
@@ -472,7 +506,12 @@ extern "C" __global__ void moe_count_scan(
 }
 
 // One CTA copies one compact assignment into its expert segment.
+#if MOE_SM75
+template <bool Half>
+__device__ __forceinline__ void moe_permute_rows(
+#else
 extern "C" __global__ void moe_permute(
+#endif
     const int* __restrict__ ids, const bf16* __restrict__ x,
     const int* __restrict__ offsets,
     int* __restrict__ cursor, const unsigned* __restrict__ valid,
@@ -501,6 +540,13 @@ extern "C" __global__ void moe_permute(
   __syncthreads();
   const bf16* __restrict__ src = x + (long long)row * hidden;
   bf16* __restrict__ dst = x_perm + (long long)spos * hidden;
+#if MOE_SM75
+  if constexpr (Half) {
+    for (long long c = threadIdx.x; c < hidden; c += 256)
+      dst[c] = ff_f16_from_f32<bf16>(__bfloat162float(src[c]));
+    return;
+  }
+#endif
   if (hidden % 8 == 0) {
     for (long long c = threadIdx.x; c < hidden / 8; c += 256)
       reinterpret_cast<float4*>(dst)[c] = reinterpret_cast<const float4*>(src)[c];
@@ -508,6 +554,36 @@ extern "C" __global__ void moe_permute(
     for (long long c = threadIdx.x; c < hidden; c += 256) dst[c] = src[c];
   }
 }
+
+#if MOE_SM75
+extern "C" __global__ void moe_permute(
+    const int* __restrict__ ids, const bf16* __restrict__ x,
+    const int* __restrict__ offsets,
+    int* __restrict__ cursor, const unsigned* __restrict__ valid,
+    const unsigned long long* __restrict__ generation,
+    const unsigned long long* __restrict__ assignment_gen,
+    const int* __restrict__ compact, const int* __restrict__ active_total,
+    unsigned* __restrict__ done, int* __restrict__ pos_of,
+    bf16* __restrict__ x_perm, int rows, int top_k,
+    int experts, long long hidden, int mask_from_slots) {
+  moe_permute_rows<false>(ids, x, offsets, cursor, valid, generation, assignment_gen, compact,
+                         active_total, done, pos_of, x_perm, rows, top_k, experts, hidden, mask_from_slots);
+}
+
+extern "C" __global__ void moe_permute_w8a16(
+    const int* __restrict__ ids, const bf16* __restrict__ x,
+    const int* __restrict__ offsets,
+    int* __restrict__ cursor, const unsigned* __restrict__ valid,
+    const unsigned long long* __restrict__ generation,
+    const unsigned long long* __restrict__ assignment_gen,
+    const int* __restrict__ compact, const int* __restrict__ active_total,
+    unsigned* __restrict__ done, int* __restrict__ pos_of,
+    bf16* __restrict__ x_perm, int rows, int top_k,
+    int experts, long long hidden, int mask_from_slots) {
+  moe_permute_rows<true>(ids, x, offsets, cursor, valid, generation, assignment_gen, compact,
+                         active_total, done, pos_of, x_perm, rows, top_k, experts, hidden, mask_from_slots);
+}
+#endif
 
 template <class T, class W>
 __device__ __forceinline__ void moe_scatter_rows(
@@ -537,6 +613,9 @@ __device__ __forceinline__ void moe_scatter_rows(
       for (int v = 0; v < 8; ++v) {
         float value;
         if constexpr (std::is_same_v<T, bf16>) value = __bfloat162float(values[v]);
+#if MOE_SM75
+        else if constexpr (std::is_same_v<T, __half>) value = __half2float(values[v]);
+#endif
         else value = routed_weight_fp32 ? values[v] : __bfloat162float(__float2bfloat16(values[v]));
         output[v] = __float2bfloat16(value * w);
       }
@@ -546,6 +625,9 @@ __device__ __forceinline__ void moe_scatter_rows(
     for (long long c = threadIdx.x; c < hidden; c += 256) {
       float value;
       if constexpr (std::is_same_v<T, bf16>) value = __bfloat162float(src[c]);
+#if MOE_SM75
+      else if constexpr (std::is_same_v<T, __half>) value = __half2float(src[c]);
+#endif
       else value = routed_weight_fp32 ? src[c] : __bfloat162float(__float2bfloat16(src[c]));
       dst[c] = __float2bfloat16(value * w);
     }
@@ -560,6 +642,17 @@ extern "C" __global__ void moe_scatter(
   moe_scatter_rows(y_perm, weights, pos_of, compact, contributions,
                    assignments, hidden, active_total, 0);
 }
+
+#if MOE_SM75
+extern "C" __global__ void moe_scatter_w8a16(
+    const __half* __restrict__ y_perm, const bf16* __restrict__ weights,
+    const int* __restrict__ pos_of, const int* __restrict__ compact,
+    bf16* __restrict__ contributions, long long assignments,
+    long long hidden, int active_total) {
+  moe_scatter_rows(y_perm, weights, pos_of, compact, contributions,
+                   assignments, hidden, active_total, 0);
+}
+#endif
 
 extern "C" __global__ void moe_scatter_f32(
     const float* __restrict__ y_perm, const bf16* __restrict__ weights,

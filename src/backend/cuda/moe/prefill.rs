@@ -8,8 +8,8 @@ use crate::backend::cuda::ops::grid;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::blas::Blas as CudaBlas;
 use crate::backend::gpu::{
-    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice,
-    PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
+    PinnedHostSlice, PushKernelArg,
 };
 use crate::experts::catalogue::{ExpertGeometry, ExpertLayout, Fp8Slot};
 use crate::model_spec::ExpertFormat;
@@ -516,7 +516,7 @@ pub(crate) struct PrefillLayout {
     pub(crate) pos_of: u64,
     pub(crate) compact_active: u64,
     compact_capacity: usize,
-    x_perm: u64,
+    pub(super) x_perm: u64,
     pub(crate) h1: u64,
     pub(crate) act: u64,
     pub(crate) y_perm: u64,
@@ -913,7 +913,15 @@ fn fused_act_mode(rounding: crate::model_spec::SwigluRounding) -> Result<i32> {
     })
 }
 
+struct Fp16Prefill {
+    permute: CudaFunction,
+    scatter: CudaFunction,
+    projections: Arc<CudaModule>,
+    activation: Arc<CudaModule>,
+}
+
 pub(crate) struct PrefillOps {
+    fp16: Option<Fp16Prefill>,
     fp8: Option<(CudaFunction, CudaFunction)>,
     count_scan: CudaFunction,
     count_state: CudaSlice<u32>,
@@ -1001,7 +1009,21 @@ impl PrefillOps {
             count_blocks > 0,
             "moe count kernel has no resident CTA capacity"
         );
+        #[cfg(feature = "cuda")]
+        let fp16 = if format == ExpertFormat::Fp8W8a16 && cubin::capability(ctx)? == 75 {
+            Some(Fp16Prefill {
+                permute: module.load_function("moe_permute_w8a16")?,
+                scatter: module.load_function("moe_scatter_w8a16")?,
+                projections: module.clone(),
+                activation: act.clone(),
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "rocm")]
+        let fp16 = None;
         Ok(Self {
+            fp16,
             fp8: (format == ExpertFormat::Fp8W8a16)
                 .then(|| -> Result<_> {
                     Ok((
@@ -1089,6 +1111,16 @@ impl PrefillOps {
             .wave
             .map_or(plan.assignments as usize, |(_, _, count)| count as usize)
             .max(1);
+        let mut guard = self
+            .stage
+            .lock()
+            .map_err(|_| anyhow::anyhow!("moe prefill stage mutex is poisoned"))?;
+        let stage: &mut Stage = &mut guard;
+        let half = input.fp8_slot.and(self.fp16.as_ref());
+        if let Some(half) = half {
+            cubin::prepare_fp16_store_at(true, stream, &half.projections)?;
+            cubin::prepare_fp16_store_at(true, stream, &half.activation)?;
+        }
         let (count_state, _state) = self.count_state.device_ptr(stream);
         unsafe {
             stream
@@ -1113,7 +1145,7 @@ impl PrefillOps {
                 .arg(&mask_from_slots)
                 .launch(grid(count_blocks, BLOCK_THREADS))?;
             stream
-                .launch_builder(&self.permute)
+                .launch_builder(half.map_or(&self.permute, |half| &half.permute))
                 .arg(&input.ids.ptr)
                 .arg(&input.x.ptr)
                 .arg(&offsets_at)
@@ -1137,14 +1169,12 @@ impl PrefillOps {
         // Count sync: the grouped-GEMM m/n/k/ld arrays are host-side in
         // cuBLAS, so one pinned D2H moves counts, the active total and the
         // scan total to the host and the stream synchronizes once per call.
-        let mut guard = self
-            .stage
-            .lock()
-            .map_err(|_| anyhow::anyhow!("moe prefill stage mutex is poisoned"))?;
-        let stage: &mut Stage = &mut guard;
         let d2h_words = d2h_window_words(experts);
         unsafe { dtoh_window(stream, counts_at, &mut stage.d2h, d2h_words)? };
         stream.synchronize()?;
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE input permutation")?;
+        }
         let window = stage.d2h.as_slice()?;
         let active_total_word = d2h_active_total_word(experts);
         let counts = &window[..experts];
@@ -1287,6 +1317,9 @@ impl PrefillOps {
             )?;
         }
 
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE gate/up")?;
+        }
         let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(
             active_total as usize,
             inter as usize,
@@ -1302,6 +1335,10 @@ impl PrefillOps {
                 .arg(&(inter as i32))
                 .arg(&fused_act_mode(self.swiglu_rounding)?)
                 .launch(silu_cfg)?;
+        }
+
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.activation, "MoE SiLU product")?;
         }
 
         // GEMM2: one problem per active expert over the expert's whole
@@ -1369,6 +1406,9 @@ impl PrefillOps {
                 None,
             )?;
         }
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE down")?;
+        }
         if let Some(reader) = input.reader_event {
             reader.record(stream)?;
         }
@@ -1392,7 +1432,7 @@ impl PrefillOps {
                     .launch(grid(active_total as usize, BLOCK_THREADS))?;
             } else {
                 stream
-                    .launch_builder(&self.scatter)
+                    .launch_builder(half.map_or(&self.scatter, |half| &half.scatter))
                     .arg(&y_perm_at)
                     .arg(&input.weights.ptr)
                     .arg(&pos_of_at)

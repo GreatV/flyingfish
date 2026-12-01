@@ -236,6 +236,10 @@ fn fp8_prefill_gpu() -> Result<()> {
     let d = crate::backend::cuda::Device::new(0)?;
     let s = &d.stream;
     let ops = PrefillOps::new(&d.ctx, s, ExpertFormat::Fp8W8a16)?;
+    #[cfg(feature = "cuda")]
+    if d.info.arch.fp16_stored_half() {
+        return fp16_prefill_boundaries(&d, &mut fx, slot, &native, &ops);
+    }
     let native_buf = s.clone_htod(&native)?;
     let native_base = native_buf.device_ptr(s).0;
     let addresses = (0..experts)
@@ -543,6 +547,234 @@ fn fp8_prefill_gpu() -> Result<()> {
         }
     );
     ensure!(defects == 0, "FP8 prefill DEFECT cases={defects}");
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn fp16_prefill_boundaries(
+    d: &crate::backend::cuda::Device,
+    fx: &mut MoeFixture,
+    slot: &crate::experts::catalogue::Fp8Slot,
+    anchor: &[u8],
+    ops: &PrefillOps,
+) -> Result<()> {
+    use half::f16;
+    let s = &d.stream;
+    let (h, i, e, k) = (
+        fx.dims.hidden,
+        fx.dims.inter,
+        fx.dims.experts,
+        fx.dims.top_k,
+    );
+    let mut native = vec![0u8; slot.down_scale.end as usize];
+    let mut weights = [Vec::new(), Vec::new(), Vec::new()];
+    for (op, (codes, scales, rows, cols)) in [
+        (&slot.gate, &slot.gate_scale, i, h),
+        (&slot.up, &slot.up_scale, i, h),
+        (&slot.down, &slot.down_scale, h, i),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for row in 0..rows {
+            let start = codes.start as usize + row * cols;
+            let at = scales.start as usize + row * 2;
+            let (col, code, scale) = match (op, row) {
+                (_, 0) => (0, 0x38, bf16::ONE),
+                (0, 1) => (9, 0x38, bf16::ONE),
+                (1, 1) => (9, 0, bf16::ONE),
+                (2, 1) => (0, 0x78, bf16::ONE),
+                _ => {
+                    let col = 32 + (row * 37 + op * 19) % (cols - 32);
+                    (
+                        col,
+                        anchor[start + col],
+                        bf16::from_le_bytes(anchor[at..at + 2].try_into()?),
+                    )
+                }
+            };
+            native[start + col] = code;
+            native[at..at + 2].copy_from_slice(&scale.to_le_bytes());
+            weights[op].push((
+                col,
+                f16::from_f32(crate::fp8::decode_e4m3(code) * scale.to_f32()).to_f32(),
+            ));
+        }
+        crate::fp8::validate_fp16_rows(
+            ["gate", "up", "down"][op],
+            &native[codes.start as usize..codes.end as usize],
+            &native[scales.start as usize..scales.end as usize],
+            cols,
+        )?;
+    }
+    native[slot.gate.start as usize + h + 17] = 0x38;
+    for (r, input) in fx.x.chunks_exact_mut(h).take(65).enumerate() {
+        for (c, x) in input.iter_mut().enumerate() {
+            *x = bf16::from_f32([-1.0, 0.5, 2.0, -0.25, 1.0][(r * 3 + c * 7) % 5]);
+        }
+        input[0] = bf16::from_bits(0x3f80);
+        input[9] = bf16::from_f32(if r % 2 == 0 { 65280.0 } else { -65280.0 });
+        input[17] = bf16::from_f32(if r % 2 == 0 { 224.0 } else { -224.0 });
+    }
+
+    let half = |v: f32| f16::from_f32(v).to_f32();
+    let mut expected: [Vec<u16>; 5] = Default::default();
+    let mut reference_disagreements = 0;
+    let route = |r: usize| bf16::from_f32(if r % 2 == 0 { 0.5 } else { 0.75 });
+    for (r, input) in fx.x.chunks_exact(h).take(65).enumerate() {
+        expected[0].extend(input.iter().map(|x| f16::from_f32(x.to_f32()).to_bits()));
+        let mut activation = Vec::with_capacity(i);
+        for (op, projection) in weights.iter().take(2).enumerate() {
+            for (row, &(col, w)) in projection.iter().enumerate() {
+                let second = if op == 0 && row == 1 {
+                    input[17].to_f32()
+                } else {
+                    0.0
+                };
+                expected[1].push(f16::from_f32(w.mul_add(input[col].to_f32(), second)).to_bits());
+            }
+        }
+        let offset = 2 * r * i;
+        for c in 0..i {
+            let g = f16::from_bits(expected[1][offset + c]).to_f32();
+            let u = f16::from_bits(expected[1][offset + i + c]).to_f32();
+            let f = f16::from_f32(half(g / (1.0 + (-g).exp())) * u);
+            let gd = f64::from(g);
+            let f64_reference =
+                f16::from_f64(f16::from_f64(gd / (1.0 + (-gd).exp())).to_f64() * f64::from(u));
+            reference_disagreements += usize::from(f != f64_reference);
+            activation.push(f.to_f32());
+            expected[2].push(f.to_bits());
+        }
+        for &(col, w) in &weights[2] {
+            let y = f16::from_f32(w * activation[col] + 0.0);
+            expected[3].push(y.to_bits());
+            expected[4].push(bf16::from_f32(y.to_f32() * route(r).to_f32()).to_bits());
+        }
+    }
+    anyhow::ensure!(
+        reference_disagreements == 0,
+        "Runner FAIL staged FP16 reference floor differs at {reference_disagreements} values"
+    );
+    let misread = f16::from_bits(0x3f80).to_f32();
+    let wrong = half(half(misread / (1.0 + (-misread).exp())) * misread);
+    anyhow::ensure!(
+        expected[0][0] == 0x3c00
+            && expected[1][1] == 0x7bff
+            && expected[4][0] != bf16::from_f32(wrong * route(0).to_f32()).to_bits(),
+        "Runner FAIL 0x3f80 encoding or finite-limit control"
+    );
+    println!(
+        "FP8_PREFILL_SM75_REFERENCE staged_f32_f64_mismatches=0 tolerance_bits=0 control=0x3f80 finite_limit=65504"
+    );
+    let native = s.clone_htod(&native)?;
+    let ptr = native.device_ptr(s).0;
+    let slots = device_slots(s, vec![ptr; e], vec![ptr; e], vec![1; e], vec![1; e])?;
+    let shared = SharedBufs {
+        sg: s.clone_htod(&fx.shared_gate)?,
+        su: s.clone_htod(&fx.shared_up)?,
+        sd: s.clone_htod(&fx.shared_down)?,
+        seg: s.clone_htod(&fx.shared_expert_gate)?,
+    };
+    d.finish_upload()?;
+    let mut defects = 0;
+    for rows in [1usize, 16, 17, 32, 33, 64, 65] {
+        let assignments = rows * k;
+        let ids: Vec<_> = (0..assignments).map(|a| (a % k) as i32).collect();
+        let active: Vec<_> = ids.iter().map(|&expert| u32::from(expert == 0)).collect();
+        let routes: Vec<_> = (0..assignments).map(|a| route(a / k)).collect();
+        let layout = prefill_layout(rows, rows, k, e, h, i, Some(slot))?;
+        let bytes = prefill_scratch_bytes(rows, rows, k, e, h, i, Some(slot))?;
+        let scratch_buf = s.alloc_zeros::<u8>(bytes as usize)?;
+        let base = scratch_buf.device_ptr(s).0;
+        let scratch = Scratch { ptr: base, bytes };
+        for lane16 in [false, true] {
+            let mask = vec![lane16; e];
+            let run = |fx: &MoeFixture| -> Result<CohortBufs> {
+                let b = case_bufs(s, fx, rows, &ids, &active, &routes, &vec![1; assignments])?;
+                let c = CohortBufs {
+                    contributions: s.alloc_zeros(assignments * h)?,
+                    done: s.alloc_zeros(assignments)?,
+                };
+                let mut input = contribute_input(s, fx, rows, &b, &slots, &shared, &c)?;
+                input.fp8_slot = Some(slot);
+                input.cpu_arithmetic = &mask;
+                ops.prefill_contribute(s, input, &scratch)?;
+                Ok(c)
+            };
+            if rows == 17 {
+                for (col, value, stage) in [
+                    (0, 65536.0, "input permutation"),
+                    (17, 256.0, "gate/up"),
+                    (0, 256.0, "SiLU product"),
+                    (0, 16.0, "down"),
+                    (17, f32::NAN, "input permutation"),
+                ] {
+                    let saved = fx.x[col];
+                    fx.x[col] = bf16::from_f32(value);
+                    let result = run(fx);
+                    fx.x[col] = saved;
+                    let detected = result
+                        .err()
+                        .is_some_and(|err| err.to_string().contains(stage));
+                    defects += usize::from(!detected);
+                    println!(
+                        "FP8_PREFILL_SM75_OVERFLOW lane16={lane16} col={col} value={value} stage={stage} {}",
+                        if detected { "PASS" } else { "DEFECT" }
+                    );
+                }
+            }
+            let c = run(fx)?;
+            let mut positions = vec![0i32; assignments];
+            raw_dtoh(s, base + layout.pos_of, &mut positions)?;
+            let done = s.clone_dtoh(&c.done)?;
+            let outputs = s.clone_dtoh(&c.contributions)?;
+            let mut errors = [0usize; 5];
+            let mut seen = vec![false; rows];
+            for r in 0..rows {
+                let p = usize::try_from(positions[r * k])?;
+                anyhow::ensure!(p < rows && !seen[p], "Runner FAIL expert segment position");
+                seen[p] = true;
+            }
+            for (j, (at, width)) in [
+                (layout.x_perm, h),
+                (layout.h1, 2 * i),
+                (layout.act, i),
+                (layout.y_perm, h),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut actual = vec![0u16; rows * width];
+                raw_dtoh(s, base + at, &mut actual)?;
+                for r in 0..rows {
+                    let p = positions[r * k] as usize;
+                    errors[j] += actual[p * width..(p + 1) * width]
+                        .iter()
+                        .zip(&expected[j][r * width..(r + 1) * width])
+                        .filter(|&(a, b)| a != b && (*a | *b) & 0x7fff != 0)
+                        .count();
+                }
+            }
+            for a in 0..assignments {
+                for (col, v) in outputs[a * h..(a + 1) * h].iter().enumerate() {
+                    let bits = if active[a] == 1 {
+                        expected[4][(a / k) * h + col]
+                    } else {
+                        0
+                    };
+                    errors[4] += usize::from(*v != bf16::from_bits(bits));
+                }
+            }
+            let ok = errors == [0; 5] && done == active;
+            defects += usize::from(!ok);
+            println!(
+                "FP8_PREFILL_SM75 expert_rows={rows} lane16={lane16} stage_errors={errors:?} {}",
+                if ok { "PASS" } else { "DEFECT" }
+            );
+        }
+    }
+    anyhow::ensure!(defects == 0, "FP8_PREFILL_SM75 {defects} defective arms");
     Ok(())
 }
 

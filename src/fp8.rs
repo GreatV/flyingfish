@@ -66,6 +66,37 @@ impl Fp8BlockScale {
     }
 }
 
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn validate_fp16_rows(
+    name: &str,
+    codes: &[u8],
+    scales: &[u8],
+    columns: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        columns > 0
+            && !codes.is_empty()
+            && codes.len().is_multiple_of(columns)
+            && scales.len().is_multiple_of(2)
+            && scales.len() / 2 == codes.len() / columns,
+        "{name} has inconsistent per-channel scales or FP8 row width"
+    );
+    for (row, (codes, scale)) in codes
+        .chunks_exact(columns)
+        .zip(scales.as_chunks::<2>().0)
+        .enumerate()
+    {
+        let scale = bf16::from_le_bytes(*scale).to_f32();
+        let largest = codes.iter().fold(0, |max, code| max.max(code & 0x7f));
+        let peak = decode_e4m3(largest) * scale;
+        anyhow::ensure!(
+            peak.is_finite() && peak.abs() <= 65504.0,
+            "{name} row {row} exceeds finite FP16 range (E4M3 magnitude {largest:#04x}, BF16 scale {scale})"
+        );
+    }
+    Ok(())
+}
+
 pub fn decode_e4m3(code: u8) -> f32 {
     let sign = u32::from(code & 0x80) << 24;
     let magnitude = code & 0x7f;
@@ -343,6 +374,20 @@ pub(crate) fn nvfp4_linear_reference(
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn fp16_expert_weight_range() {
+        let name = "model.language_model.layers.2.mlp.experts.3.down_proj.weight";
+        let scales = |b| [bf16::ONE.to_le_bytes(), bf16::from_f32(b).to_le_bytes()].concat();
+        let codes = [0x38, 0x7e, 0x00, 0xf8];
+        assert!(validate_fp16_rows(name, &codes, &scales(255.0), 2).is_ok());
+        for (last, scale) in [(0xf8, 256.0), (0x7f, 0.0), (0xff, 1.0), (0, f32::INFINITY)] {
+            let err = validate_fp16_rows(name, &[0x38, 0x7e, 0, last], &scales(scale), 2)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name) && err.contains("row 1"), "{err}");
+        }
+    }
 
     #[test]
     fn nvfp4_e2m1_and_effective_weight_contract() {
