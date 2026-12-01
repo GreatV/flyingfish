@@ -1006,3 +1006,74 @@ extern "C" const int kVisionTileSpec[1][3] = {
 
 VISION_ATTN_ENTRY(vision_attn_kernel, TILE_M64_ROWS, TILE_M64_KEYS, TILE_M64_WARPS, TILE_M64_MINB)
 #endif /* ff-sm80 */
+
+// Window attention: MHA 16 x 72 inside windows of 4 consecutive rows (merge 2 x 2), non-causal,
+// keys unpadded (k_bases == cu_seqlens). One thread per (row, head): scores over the window's
+// 4 keys and P*V in FP32 from the stored 16-bit inputs; FP16 stored half below sm80.
+// Layouts: q, k, v head-major [head][row][72]; o token-major [row][head][72].
+// Launch: grid ceil(rows * HQ / 128), block 128.
+namespace vision_window_attn {
+constexpr int HQ = 16;
+constexpr int D = 72;
+constexpr int W = 4;
+// fp32 nearest to 72**-0.5.
+constexpr float SCALE = 0.11785113066434860f;
+
+__device__ __forceinline__ float load(__nv_bfloat16 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return ff_f32_from_f16(v);
+#else
+  return __bfloat162float(v);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 store(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return ff_f16_from_f32<__nv_bfloat16>(v);
+#else
+  return __float2bfloat16(v);
+#endif
+}
+}  // namespace vision_window_attn
+
+extern "C" __global__ void __launch_bounds__(128) vision_window_attn_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ o,
+    const int* __restrict__ cu_seqlens, const int* __restrict__ k_bases, int nblocks) {
+  using namespace vision_window_attn;
+  if (blockDim.x != 128) __trap();
+  const int rows = cu_seqlens[nblocks];
+  if (rows != nblocks * W || k_bases[nblocks] != rows) __trap();
+  const long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (long long)rows * HQ) return;
+  const int h = (int)(t % HQ);
+  const int row = (int)(t / HQ);
+  const int base = row - row % W;
+  const __nv_bfloat16* qr = q + ((size_t)h * rows + row) * D;
+  float s[W];
+  float mx = -3.402823466e38f;
+#pragma unroll
+  for (int j = 0; j < W; ++j) {
+    const __nv_bfloat16* kr = k + ((size_t)h * rows + base + j) * D;
+    float dot = 0.0f;
+#pragma unroll 8
+    for (int c = 0; c < D; ++c) dot = fmaf(load(qr[c]), load(kr[c]), dot);
+    s[j] = dot * SCALE;
+    mx = fmaxf(mx, s[j]);
+  }
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < W; ++j) {
+    s[j] = expf(s[j] - mx);
+    sum += s[j];
+  }
+  const float inv = 1.0f / sum;
+  __nv_bfloat16* out = o + ((size_t)row * HQ + h) * D;
+#pragma unroll 8
+  for (int c = 0; c < D; ++c) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < W; ++j) acc = fmaf(s[j], load(v[((size_t)h * rows + base + j) * D + c]), acc);
+    out[c] = store(acc * inv);
+  }
+}

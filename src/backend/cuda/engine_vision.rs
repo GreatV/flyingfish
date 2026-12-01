@@ -1677,7 +1677,7 @@ impl VisionPackings {
             down.real_rows() * merge * merge == tower.real_rows(),
             "insert merger row count mismatch"
         );
-        let mut windows = Vec::new();
+        let mut windows = 0usize;
         for g in grids {
             ensure!(
                 g.h.is_multiple_of(merge * merge) && g.w.is_multiple_of(merge * merge),
@@ -1686,11 +1686,9 @@ impl VisionPackings {
                 g.w,
                 merge * merge
             );
-            for _ in 0..(g.h / merge) * (g.w / merge) {
-                windows.push(PatchGrid { h: merge, w: merge });
-            }
+            windows += (g.h / merge) as usize * (g.w / merge) as usize;
         }
-        let window = PatchPacking::build(&windows)?;
+        let window = PatchPacking::windows(windows)?;
         ensure!(
             window.real_rows() == tower.real_rows(),
             "window packing row count mismatch"
@@ -11965,6 +11963,25 @@ mod tests {
             deepstack: None,
         }
     }
+    #[test]
+    fn minicpm_window_attention_holds_no_key_tile_padding() -> Result<()> {
+        let root = serde_json::from_str(include_str!("../../../tests/data/minicpm-config.json"))?;
+        let model =
+            ModelSpec::minicpm(&root, &serde_json::json!({"eos_token_id":[248044,248046]}))?;
+        let geometry = VisionGeometry::from_model(&model)?;
+        // One image of 1,120 patches, the recorded 4090 media request.
+        let grid = [crate::vision_input::ImageGrid { t: 1, h: 28, w: 40 }];
+        let mut packings = VisionPackings::new(&geometry, &grid)?;
+        let window = packings.window.as_ref().context("insert window packing")?;
+        assert_eq!((window.real_rows(), window.padded_rows()), (1120, 1120));
+        let prefix = if cfg!(feature = "rocm") { 5_160_960 } else { 0 };
+        assert_eq!(tower_bytes(&geometry, &packings)?.0, 54_704_920 + prefix);
+        // Planted mutant: the windows padded to the key tile, the recorded request bytes.
+        packings.window = Some(PatchPacking::build(&[PatchGrid { h: 2, w: 2 }; 280])?);
+        assert_eq!(tower_bytes(&geometry, &packings)?.0, 131_971_864 + prefix);
+        Ok(())
+    }
+
     #[test]
     fn tower_budget_includes_image_padding_and_merger_output() -> Result<()> {
         let packing = PatchPacking::build(&[PatchGrid { h: 2, w: 2 }, PatchGrid { h: 2, w: 4 }])?;
