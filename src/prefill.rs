@@ -400,8 +400,8 @@ pub(crate) struct DenseStage<'a> {
     pub fill_largest: &'a [usize],
     pub fill_workers: usize,
     pub resident_preload_bytes: usize,
-    /// Lower bound on the compute of one streamed layer in seconds. The fill of a layer hides
-    /// behind the compute of the streamed layer before it; 0 hides nothing.
+    /// Lower bound on the compute of one layer in seconds. The fill of a streamed layer hides
+    /// behind the compute of the layers before it; 0 hides nothing.
     pub compute_floor: f64,
 }
 
@@ -424,6 +424,24 @@ pub(crate) fn supply_reserve(
         .checked_add(scratch)
         .and_then(|per_worker| workers.min(disk_layers).checked_mul(per_worker))
         .context("dense supply reserve overflow")
+}
+
+/// The layers of `streamed` re-chosen so each device size's count is spread evenly over that size's
+/// layers: the `j`-th of `m` streamed layers of a size held by `g` layers (ascending) is the
+/// `((j + 1) g / m - 1)`-th of them, so the last of that size is streamed and the first streamed one
+/// follows `g / m - 1` resident ones.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn spread_streamed(device: &[usize], streamed: &[usize]) -> Vec<usize> {
+    let mut sizes: Vec<usize> = streamed.iter().map(|&index| device[index]).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    let mut out = Vec::with_capacity(streamed.len());
+    for size in sizes {
+        let group: Vec<usize> = (0..device.len()).filter(|&i| device[i] == size).collect();
+        let m = streamed.iter().filter(|&&i| device[i] == size).count();
+        out.extend((0..m).map(|j| group[(j + 1) * group.len() / m - 1]));
+    }
+    out
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -458,8 +476,12 @@ impl DenseStage<'_> {
                 .context("resident stage device allocation overflow")
         };
         for first in 0..=order.len() {
-            let streamed = &order[first..];
-            let slot_bytes = streamed.first().map_or(0, |&index| self.device[index]);
+            let streamed = spread_streamed(self.device, &order[first..]);
+            let slot_bytes = streamed
+                .iter()
+                .map(|&index| self.device[index])
+                .max()
+                .unwrap_or(0);
             let slots = charge(slot_bytes)?
                 .checked_add(if streamed.is_empty() { 0 } else { page })
                 .and_then(|n| n.checked_mul(2))
@@ -511,8 +533,8 @@ impl DenseStage<'_> {
     }
 
     /// Seconds over the visits that the stream waits on weights: the end of the last layer's
-    /// compute less the compute itself. An upload waits for its read, for the upload before it
-    /// and for the compute that frees its device slot.
+    /// compute less the compute itself, every layer computing for `compute`. An upload waits for
+    /// its read, for the upload before it and for the compute that frees its device slot.
     fn price(self, plan: &DensePlacement, (pcie, disk): (f64, f64), compute: f64) -> f64 {
         let mut read_at = 0.0f64;
         let mut upload_at = 0.0f64;
@@ -523,6 +545,8 @@ impl DenseStage<'_> {
         let mut next = 0;
         for (layer, slot) in plan.slots.iter().enumerate() {
             let Some(slot) = *slot else {
+                compute_at += compute;
+                compute_sum += compute;
                 continue;
             };
             let bytes = self.source[layer] as f64;
@@ -1230,6 +1254,62 @@ mod tests {
         assert!(
             price_dense_stages(stages, (2004, 3299, 1), (1.0, 100.0), 4).is_err(),
             "a host limit below the disk-only plan placed a stage without a mapping page"
+        );
+        Ok(())
+    }
+
+    /// The A100 t2i DiT stage (50 layers of 770,703,360 B, 6 visits, 12,320,461,881 B/s link, 15.6 ms a
+    /// layer) at the limit of 40 resident layers and 2 slots: the 10 streamed layers are every 5th
+    /// (4, 9, ..., 49), which waits 0.000928 s over the visits; the same 10 at the tail (the old
+    /// suffix order) waits 2.2538 s, as the profiled steps did.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn resident_stage_interleaves_equal_streamed_layers() -> anyhow::Result<()> {
+        use super::{DensePlacement, DenseStage};
+        let layers = [770_703_360usize; 50];
+        let stage = DenseStage {
+            device: &layers,
+            source: &layers,
+            visits: 6,
+            load_scratch: 0,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.0156,
+        };
+        let page = 2_097_152;
+        let charged = 770_703_360usize.div_ceil(page) * page;
+        let limit = 40 * charged + 2 * (charged + page);
+        let (_, mut plan) = stage
+            .choices(limit, page)?
+            .into_iter()
+            .find(|(_, plan)| plan.resident_bytes == 40 * 770_703_360)
+            .expect("a 40-resident placement");
+        let streamed: Vec<usize> = (0..50).filter(|&i| plan.slots[i].is_some()).collect();
+        assert_eq!(streamed, (0..10).map(|j| 5 * j + 4).collect::<Vec<_>>());
+        for &i in &streamed {
+            plan.host[i] = true;
+        }
+        let rates = (12_320_461_881.227_264, 1.0);
+        let spread = stage.price(&plan, rates, 0.0156);
+        let mut tail = DensePlacement {
+            slots: vec![None; 50],
+            host: vec![false; 50],
+            ..plan.clone()
+        };
+        for (k, i) in (40..50).enumerate() {
+            tail.slots[i] = Some(k % 2);
+            tail.host[i] = true;
+        }
+        let suffix = stage.price(&tail, rates, 0.0156);
+        assert!(
+            (spread - 9.284_742_551_689_540e-4).abs() < 1e-9,
+            "spread waits {spread}"
+        );
+        assert!(
+            (suffix - 2.253_827_794_041_356).abs() < 1e-9,
+            "tail waits {suffix}"
         );
         Ok(())
     }

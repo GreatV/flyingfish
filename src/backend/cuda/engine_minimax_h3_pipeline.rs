@@ -1611,6 +1611,41 @@ fn attention_floor(
     Ok(4.0 * rows as f64 * rows as f64 * width as f64 / rate)
 }
 
+/// Least linear seconds of one transformer block over `rows` rows at the tensor peak: dense and
+/// rank-factorized products (`2 rows rank (in + out)`) at the 16-bit rate, int8 products at the int8
+/// rate.
+fn linear_floor(
+    spec: &H3Spec,
+    rows: usize,
+    info: &crate::backend::setup::DeviceInfo,
+) -> Result<f64> {
+    use crate::minimax_h3::LinearStorage;
+    let (half, int8) = (
+        info.peak_tensor_ops_per_second(false)?,
+        info.peak_tensor_ops_per_second(true)?,
+    );
+    let mut blocks: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for (name, out, input) in spec.block_linears() {
+        let Some((block, _)) = name
+            .strip_prefix("transformer_blocks.")
+            .and_then(|rest| rest.split_once('.'))
+        else {
+            continue;
+        };
+        let ops = 2.0 * rows as f64;
+        let seconds = match spec.linear_storage(&name)? {
+            LinearStorage::Dense => ops * (out * input) as f64 / half,
+            LinearStorage::Int8 { .. } => ops * (out * input) as f64 / int8,
+            LinearStorage::LowRank { rank } => ops * (rank * (out + input)) as f64 / half,
+        };
+        *blocks.entry(block.to_string()).or_default() += seconds;
+    }
+    blocks
+        .into_values()
+        .reduce(f64::min)
+        .context("the spec has no transformer block linear")
+}
+
 #[cfg(test)]
 #[test]
 fn attention_floor_is_the_block_attention_over_the_dense_rate() -> Result<()> {
@@ -1662,6 +1697,39 @@ fn attention_floor_is_the_block_attention_over_the_dense_rate() -> Result<()> {
             && attention_floor((rows, width), &rdna2).is_err()
             && attention_floor((rows, width), &unclocked).is_err(),
         "an architecture or clock without a dense rate placed a floor"
+    );
+    Ok(())
+}
+
+/// MiniMax-H3 (dense, 50 blocks of 3 x 7,168 x 5,376 + 5,376 x 7,168 + 28,672 x 5,376 + 5,376 x
+/// 14,336 = 385,351,680 products a row) at the A100 t2i's 4,103 rows over 108 SMs x 2,048 x 1.41 GHz:
+/// 2 x 4,103 x 385,351,680 / 3.1187e14 = 0.010139486 s; refiner blocks are not counted.
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+#[test]
+fn linear_floor_is_the_least_block_product_over_the_tensor_rate() -> Result<()> {
+    use crate::backend::setup::{DeviceArchitecture, DeviceInfo};
+    let spec = H3Spec::parse(&serde_json::from_str(include_str!(
+        "../../../tests/data/minimax-h3-transformer-config.json"
+    ))?)?;
+    let a100 = DeviceInfo {
+        name: String::new(),
+        arch: DeviceArchitecture::Cuda(80),
+        sms: 108,
+        l2_bytes: 0,
+        warp: 32,
+        max_threads: 1024,
+        shared_bytes: 0,
+        sm_shared_bytes: 0,
+        cooperative: false,
+        optin_shared_bytes: 0,
+        clock_khz: 1_410_000,
+        memory_bytes_per_second: 1.0,
+    };
+    let floor = linear_floor(&spec, 4_103, &a100)?;
+    ensure!(
+        (floor - 1.013_948_620_961_387e-2).abs() < 1e-12,
+        "linear floor {floor}"
     );
     Ok(())
 }
@@ -2515,7 +2583,8 @@ impl VideoSession {
                     .collect();
                 let fixed = fixed + stored_allocation_bytes(args.owned, page)?;
                 let compute_floor =
-                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &device.info)?;
+                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &device.info)?
+                        + linear_floor(&spec, layout.rows(), &device.info)?;
                 let stages = [
                     DenseStage {
                         device: &text_layers,
@@ -3104,7 +3173,8 @@ impl ImageSession {
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
                 let compute_floor =
-                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &d.info)?;
+                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &d.info)?
+                        + linear_floor(&spec, layout.rows(), &d.info)?;
                 let mut stages = [
                     DenseStage {
                         device: &conditioner_layers,
