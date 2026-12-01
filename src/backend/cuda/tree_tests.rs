@@ -300,3 +300,116 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     ensure!(diffs == 0, "wider-tree graph replay diverged from eager");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a reserved GPU window and FF_SMALL_OPS_MODEL"]
+fn tree_compact_commit_matches_source_rows() -> Result<()> {
+    let config = Config::read(&PathBuf::from(std::env::var("FF_SMALL_OPS_MODEL")?))?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    device.finish_upload()?;
+    let word =
+        |index: usize, salt: usize| bf16::from_bits((1 + (index * 29 + salt * 113) % 30011) as u16);
+    for budget in [8usize, 16, 32, 64] {
+        let capacity = budget + 4;
+        let prefix = 2;
+        let mut kv = Vec::new();
+        for _ in 0..42 {
+            kv.push(Kv {
+                compact: None,
+                k: s.alloc_zeros(capacity * 256)?,
+                v: s.alloc_zeros(capacity * 256)?,
+            });
+        }
+        let mut state = State::new(&device, &config, &kv, capacity, budget)?;
+        ensure!(
+            state.compact.len() == 8 * 42 * 512 && state.hidden.len() == 8 * 10240,
+            "compact allocation differs from maximum path"
+        );
+        let input: Vec<_> = (0..budget * 10240).map(|i| word(i, 97)).collect();
+        let hidden = s.clone_htod(&input)?;
+        let tokens: Vec<u32> = (1..=budget as u32).collect();
+        let path = [0, 1, 2, 3, 4, 5, 6, budget - 1];
+        let mut parents = vec![0; budget];
+        let mut predictions = vec![0; budget];
+        parents[0] = -1;
+        for edge in path.windows(2) {
+            parents[edge[1]] = edge[0] as i32;
+            predictions[edge[0]] = tokens[edge[1]];
+        }
+        let tree = Tree::edges(&tokens, &parents, prefix, capacity)?;
+        state.load(&tree)?;
+        state.load_commit(&tree.select(&predictions, 1, &[])?)?;
+        s.synchronize()?;
+        #[cfg(feature = "cuda")]
+        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        #[cfg(feature = "rocm")]
+        let capture = s.begin_capture()?;
+        let launched = state
+            .gather_path(&kv, &hidden)
+            .and_then(|()| state.scatter(&mut kv));
+        #[cfg(feature = "cuda")]
+        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        #[cfg(feature = "rocm")]
+        let captured = capture.finish().map(Some);
+        launched?;
+        let graph = captured?.context("empty commit graph")?;
+        graph.upload()?;
+        for (take, replay) in [(1, false), (1, true), (8, true), (8, false)] {
+            state.load_commit(&tree.select(&predictions, take, &[])?)?;
+            s.memset_zeros(&mut state.hidden)?;
+            s.memset_zeros(&mut state.compact)?;
+            for (layer, cache) in kv.iter_mut().enumerate() {
+                for (kind, buffer) in [&mut cache.k, &mut cache.v].into_iter().enumerate() {
+                    let src: Vec<_> = (0..capacity * 256)
+                        .map(|i| word(i, layer * 2 + kind))
+                        .collect();
+                    s.memcpy_htod(&src, buffer)?;
+                }
+            }
+            if replay {
+                graph.launch()?;
+            } else {
+                state.gather_path(&kv, &hidden)?;
+                state.scatter(&mut kv)?;
+            }
+            let packed = s.clone_dtoh(&state.hidden)?;
+            for (row, data) in packed.chunks_exact(10240).enumerate() {
+                if row < take {
+                    ensure!(
+                        data == &input[path[row] * 10240..(path[row] + 1) * 10240],
+                        "hidden tap differs at {row}"
+                    );
+                } else {
+                    ensure!(
+                        data.iter().all(|x| x.to_bits() == 0),
+                        "hidden guard overwritten"
+                    );
+                }
+            }
+            let compact = s.clone_dtoh(&state.compact)?;
+            ensure!(
+                compact[take * 42 * 512..].iter().all(|x| x.to_bits() == 0),
+                "compact guard overwritten"
+            );
+            for (layer, cache) in kv.iter().enumerate() {
+                for (kind, buffer) in [&cache.k, &cache.v].into_iter().enumerate() {
+                    let data = s.clone_dtoh(buffer)?;
+                    for (i, value) in data.into_iter().enumerate() {
+                        let slot = (i / 128) % capacity;
+                        let src = if (prefix..prefix + take).contains(&slot) {
+                            i - slot * 128 + (prefix + path[slot - prefix]) * 128
+                        } else {
+                            i
+                        };
+                        ensure!(
+                            value == word(src, layer * 2 + kind),
+                            "KV row/guard mismatch at layer {layer} kind {kind} element {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

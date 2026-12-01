@@ -12,6 +12,8 @@ use cudarc::driver::sys;
 use half::bf16;
 use std::sync::Arc;
 
+const COMMIT_ROWS: usize = 8;
+
 struct Kernels {
     prepare_embed_norm: CudaFunction,
     rope_kv: CudaFunction,
@@ -166,8 +168,8 @@ impl State {
             addresses: keys.iter().copied().zip(values.iter().copied()).collect(),
             k: stream.clone_htod(&keys)?,
             v: stream.clone_htod(&values)?,
-            compact: stream.alloc_zeros(42 * 512 * budget)?,
-            hidden: stream.alloc_zeros(budget * 10240)?,
+            compact: stream.alloc_zeros(42 * 512 * COMMIT_ROWS)?,
+            hidden: stream.alloc_zeros(COMMIT_ROWS * 10240)?,
             stream,
         })
     }
@@ -264,7 +266,7 @@ impl State {
         let take = commit.rows.len();
         ensure!(
             take > 0
-                && take <= 8
+                && take <= COMMIT_ROWS
                 && take <= tree.nodes().len()
                 && commit.output.len() == take
                 && commit.rows[0] == 0
@@ -405,7 +407,7 @@ impl State {
                 .arg(&self.prefix)
                 .arg(&capacity)
                 .arg(&42i32)
-                .launch(flat(42 * 512 * self.budget))
+                .launch(flat(42 * 512 * COMMIT_ROWS))
                 .context("tree target KV gather")?;
             self.stream
                 .launch_builder(&self.kernels.hidden_gather)
@@ -415,7 +417,7 @@ impl State {
                 .arg(&self.count)
                 .arg(&self.rows)
                 .arg(&10240i32)
-                .launch(flat(self.budget * 10240))
+                .launch(flat(COMMIT_ROWS * 10240))
                 .context("tree five-layer hidden gather")?;
         }
         Ok(())
@@ -435,7 +437,7 @@ impl State {
                 .arg(&self.prefix)
                 .arg(&capacity)
                 .arg(&42i32)
-                .launch(flat(42 * 512 * self.budget))
+                .launch(flat(42 * 512 * COMMIT_ROWS))
                 .context("tree target KV scatter")?;
         }
         Ok(())
