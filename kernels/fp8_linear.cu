@@ -64,6 +64,14 @@ __device__ __forceinline__ uint32_t fp8_block_codes(
     return packed;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+__device__ __forceinline__ uint32_t fp8_block_f16(uint32_t packed) {
+    const float2 value = e4m3_decode_pair(uint16_t(packed));
+    return uint32_t(__half_as_ushort(__float2half_rn(value.x))) |
+           (uint32_t(__half_as_ushort(__float2half_rn(value.y))) << 16);
+}
+#endif
+
 __device__ __forceinline__ uint32_t fp8_block_bf16(uint32_t packed) {
     const float2 value = e4m3_decode_pair(uint16_t(packed));
     return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(value.x))) |
@@ -99,6 +107,26 @@ __device__ __forceinline__ void fp8_block_mma(
                          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
         }
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        #pragma unroll
+        for (int offset = 0; offset < BLOCK; offset += 16) {
+            const uint64_t inner = scale_col * BLOCK + offset + 2 * thread;
+            const uint32_t a0 = fp8_block_f16(fp8_block_codes<2>(x, row_base + group, inner, m, k));
+            const uint32_t a1 = fp8_block_f16(fp8_block_codes<2>(x, row_base + group + 8, inner, m, k));
+            const uint32_t b0 = fp8_block_f16(fp8_block_codes<2>(w, col_base + group, inner, n, k));
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                         : "r"(a0), "r"(a1), "r"(b0));
+            const uint32_t a2 = fp8_block_f16(fp8_block_codes<2>(x, row_base + group, inner + 8, m, k));
+            const uint32_t a3 = fp8_block_f16(fp8_block_codes<2>(x, row_base + group + 8, inner + 8, m, k));
+            const uint32_t b1 = fp8_block_f16(fp8_block_codes<2>(w, col_base + group, inner + 8, n, k));
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                         : "r"(a2), "r"(a3), "r"(b1));
+        }
+#else
         #pragma unroll
         for (int offset = 0; offset < BLOCK; offset += 16) {
             const uint64_t inner = scale_col * BLOCK + offset + 2 * thread;
@@ -108,16 +136,12 @@ __device__ __forceinline__ void fp8_block_mma(
             const uint32_t a3 = fp8_block_bf16(fp8_block_codes<2>(x, row_base + group + 8, inner + 8, m, k));
             const uint32_t b0 = fp8_block_bf16(fp8_block_codes<2>(w, col_base + group, inner, n, k));
             const uint32_t b1 = fp8_block_bf16(fp8_block_codes<2>(w, col_base + group, inner + 8, n, k));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            asm volatile("trap;" ::"f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "r"(a0), "r"(a1),
-                         "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
         }
+#endif
 #endif
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
