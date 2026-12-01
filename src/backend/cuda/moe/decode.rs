@@ -713,11 +713,56 @@ mod native {
         views: NativeMoeViews,
     }
 
+    struct RouteReadback {
+        words: crate::backend::gpu::CudaSlice<u32>,
+        shape: [u32; 2],
+    }
+
+    impl RouteReadback {
+        fn new(stream: &Arc<CudaStream>, rows: u32, k: u32) -> Result<Self> {
+            let assignments = rows as usize * k as usize;
+            Ok(Self {
+                words: stream.alloc_zeros(assignments.next_multiple_of(4) + assignments)?,
+                shape: [rows, k],
+            })
+        }
+
+        fn planes(&self, stream: &Arc<CudaStream>) -> Result<(Tensor<i32, 2>, Tensor<f32, 2>)> {
+            use crate::backend::gpu::DevicePtr;
+            let [rows, k] = self.shape;
+            let n = u64::from(rows) * u64::from(k);
+            let stride = [u64::from(k), 1];
+            let (ptr, _guard) = self.words.device_ptr(stream);
+            // Both dense 32-bit planes are 16-byte aligned and share the owned allocation lifetime.
+            unsafe {
+                Ok((
+                    Tensor::new(ptr, self.shape, stride, n * 4)?,
+                    Tensor::new(ptr + n.next_multiple_of(4) * 4, self.shape, stride, n * 4)?,
+                ))
+            }
+        }
+
+        fn read(&self, stream: &Arc<CudaStream>) -> Result<(Vec<i32>, Vec<f32>)> {
+            let words = stream.clone_dtoh(&self.words)?;
+            let n = self.shape[0] as usize * self.shape[1] as usize;
+            Ok(Self::unpack(&words, n))
+        }
+
+        fn unpack(words: &[u32], n: usize) -> (Vec<i32>, Vec<f32>) {
+            (
+                words[..n].iter().map(|&w| w as i32).collect(),
+                words[n.next_multiple_of(4)..]
+                    .iter()
+                    .map(|&w| f32::from_bits(w))
+                    .collect(),
+            )
+        }
+    }
+
     /// Allocation keepalive for the setup-bound `NativeMoeViews`.
     struct NativeMoeBuffers {
         _logits: crate::backend::gpu::CudaSlice<f32>,
-        _ids: crate::backend::gpu::CudaSlice<i32>,
-        _route_weights: crate::backend::gpu::CudaSlice<f32>,
+        route_ids_and_weights: RouteReadback,
         _codes: crate::backend::gpu::CudaSlice<u8>,
         _scales: crate::backend::gpu::CudaSlice<f32>,
         _gate: crate::backend::gpu::CudaSlice<bf16>,
@@ -765,6 +810,99 @@ mod native {
         shared_activation2: Tensor<bf16, 2>,
         shared_out: Tensor<bf16, 2>,
         shared_meta_ptr: u64,
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn route_plane_padding() {
+        let words = [
+            u32::MAX,
+            0,
+            7,
+            0xdeadc0de,
+            0x80000000,
+            0x3f800000,
+            0x7fc00017,
+        ];
+        let (ids, weights) = RouteReadback::unpack(&words, 3);
+        assert_eq!(ids, [-1, 0, 7]);
+        assert_eq!(
+            weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            words[4..]
+        );
+        for n in 1usize..=512 {
+            let split = n.next_multiple_of(4);
+            assert!(split >= n && split - n <= 3 && (split * 4).is_multiple_of(16));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a GPU window"]
+    fn packed_route_readback_gpu() -> Result<()> {
+        use crate::backend::cuda::{Device, moe::testing};
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        for (r, k) in [(1, 8), (16, 8), (1, 3), (16, 3)] {
+            let n = (r * k) as usize;
+            let mut buf = RouteReadback::new(s, r, k)?;
+            let mut seeded = vec![0xdeadc0de; buf.words.len()];
+            for a in 0..n {
+                seeded[a] = (-(a as i32) - 1) as u32;
+                seeded[n.next_multiple_of(4) + a] = 0x80000000 + a as u32;
+            }
+            s.memcpy_htod(&seeded, &mut buf.words)?;
+            let (signed, bits) = buf.read(s)?;
+            ensure!(
+                signed
+                    .iter()
+                    .enumerate()
+                    .all(|(a, &v)| v == -(a as i32) - 1)
+                    && bits
+                        .iter()
+                        .enumerate()
+                        .all(|(a, v)| v.to_bits() == 0x80000000 + a as u32)
+            );
+            let (ids, weights) = buf.planes(s)?;
+            let zeros = s.alloc_zeros::<f32>(r as usize * 32)?;
+            let bias_buf = s.alloc_zeros::<f32>(r as usize * 32)?;
+            let logits = testing::dense(&zeros, s, r, 32)?;
+            let bias = testing::dense(&bias_buf, s, r, 32)?;
+            let ops = route::RouteOps::new(&device.ctx, s, 32, r as usize)?;
+            let run = || {
+                ops.topk_noaux_f32::<_, false>(
+                    logits,
+                    Some(bias),
+                    &mut TensorMut(ids),
+                    &mut TensorMut(weights),
+                    crate::model_spec::RouterScore::Sigmoid,
+                    1.0,
+                )
+            };
+            run()?;
+            let graph = testing::capture(s, run)?;
+            let layers = if (r, k) == (1, 8) { 42 } else { 1 };
+            for captured in [false, true] {
+                for _ in 0..layers {
+                    if captured {
+                        graph.launch()?;
+                    } else {
+                        run()?;
+                    }
+                    let (got, values) = buf.read(s)?;
+                    ensure!(
+                        got.iter()
+                            .enumerate()
+                            .all(|(a, &id)| id == (a % k as usize) as i32)
+                            && values
+                                .iter()
+                                .all(|v| v.to_bits() == (1.0 / k as f32).to_bits())
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     impl NativeMoe {
@@ -843,8 +981,7 @@ mod native {
             let module = cubin::module(ctx, "moe_ffn")
                 .map_err(|e| e.context("NativeMoe::new: loading moe_ffn cubin"))?;
             let logits_buf = stream.alloc_zeros(m * g.experts as usize)?;
-            let ids_buf = stream.alloc_zeros(assignments)?;
-            let route_weights_buf = stream.alloc_zeros(assignments)?;
+            let route_buffer = RouteReadback::new(stream, rows, g.top_k)?;
             let codes_buf = stream.alloc_zeros(m * h)?;
             let scales_buf = stream.alloc_zeros(m * h / 128)?;
             let gate_buf = stream.alloc_zeros(assignments * i)?;
@@ -883,9 +1020,7 @@ mod native {
                     [rows, g.experts],
                     [u64::from(g.experts), 1],
                 )?;
-                let ids_view = view(&ids_buf, stream, 0, [rows, g.top_k], ids_stride)?;
-                let route_weights_view =
-                    view(&route_weights_buf, stream, 0, [rows, g.top_k], ids_stride)?;
+                let (ids_view, route_weights_view) = route_buffer.planes(stream)?;
                 let gate_view = view(
                     &gate_buf,
                     stream,
@@ -960,7 +1095,7 @@ mod native {
                     scales_buf.device_ptr(stream).0,
                     gate_buf.device_ptr(stream).0,
                     up_buf.device_ptr(stream).0,
-                    ids_buf.device_ptr(stream).0,
+                    ids_view.ptr,
                 );
                 NativeMoeViews {
                     ids_ptr,
@@ -1016,8 +1151,7 @@ mod native {
                     .map_err(|e| anyhow::anyhow!("moe_ffn: moe_ffn_weight_f32: {e}"))?,
                 _buffers: NativeMoeBuffers {
                     _logits: logits_buf,
-                    _ids: ids_buf,
-                    _route_weights: route_weights_buf,
+                    route_ids_and_weights: route_buffer,
                     _codes: codes_buf,
                     _scales: scales_buf,
                     _gate: gate_buf,
@@ -1052,12 +1186,11 @@ mod native {
                     .map(super::super::super::linear::NativeProjection::allocation_bytes)
                     .sum::<usize>()
                 + (b._logits.len()
-                    + b._route_weights.len()
+                    + b.route_ids_and_weights.words.len()
                     + b._scales.len()
                     + b._down_scales.len())
                     * std::mem::size_of::<f32>()
-                + (b._ids.len() + b._routed_meta.len() + b._shared_meta.len())
-                    * std::mem::size_of::<i32>()
+                + (b._routed_meta.len() + b._shared_meta.len()) * std::mem::size_of::<i32>()
                 + (b._done.len() + b._active.len()) * std::mem::size_of::<u32>()
                 + b._codes.len()
                 + b._down_codes.len()
@@ -1168,10 +1301,7 @@ mod native {
         }
 
         pub(crate) fn read_route(&self, stream: &Arc<CudaStream>) -> Result<(Vec<i32>, Vec<f32>)> {
-            Ok((
-                stream.clone_dtoh(&self._buffers._ids)?,
-                stream.clone_dtoh(&self._buffers._route_weights)?,
-            ))
+            self._buffers.route_ids_and_weights.read(stream)
         }
 
         #[cfg(all(test, feature = "cuda"))]
