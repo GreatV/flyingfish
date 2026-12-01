@@ -716,7 +716,11 @@ impl Fp8Ops {
         };
         Ok(Self {
             fake_quant: module.load_function("e4m3_fake_quant_bf16")?,
-            quant_block_f32: module.load_function("fp8_quant_f32_128")?,
+            quant_block_f32: module.load_function(if super::cubin::capability(ctx)? < 80 {
+                "fp8_quant_f32_128_fp16"
+            } else {
+                "fp8_quant_f32_128"
+            })?,
             dequant: [
                 module.load_function("fp8_dequant_bf16")?,
                 module.load_function("fp8_dequant_bf16_per_channel")?,
@@ -2142,6 +2146,188 @@ mod tests {
     }
 
     #[test]
+    fn w8a8_block128_storage_word_controls() {
+        let fp16_word = half::f16::ONE.to_bits();
+        let wrong = bf16::from_bits(fp16_word).to_f32();
+        let inv = 1.0f32 / 448.0;
+        assert_eq!(inv, 128.0 * (wrong * inv));
+        assert_eq!(crate::fp8::encode_e4m3(1.0 / inv), 0x7e);
+        assert_eq!(half::f16::from_bits(bf16::ONE.to_bits()).to_f32(), 1.875);
+        assert_eq!(
+            half::f16::from_bits(bf16::from_f32(65536.0).to_bits()).to_f32(),
+            7.5
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA lease"]
+    fn w8a8_block128_runtime_words_gpu() -> Result<()> {
+        use crate::backend::cuda::contracts::view;
+        use crate::fp8::Fp8BlockScale;
+        use cudarc::driver::sys::CUresult;
+        use safetensors::Dtype;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let control = std::env::var("FF_W8A8_RANGE_CHILD").ok();
+        let cases = match control.as_deref() {
+            None => vec![
+                (1usize, 129usize),
+                (8, 129),
+                (9, 129),
+                (16, 129),
+                (1, 4096),
+                (8, 4096),
+                (9, 4096),
+                (16, 4096),
+            ],
+            Some("decode") if fp16 => vec![(1, 129)],
+            Some("mma") if fp16 => vec![(9, 129)],
+            Some("quant") if fp16 => vec![(1, 129)],
+            _ => anyhow::bail!("unknown W8A8 control or device"),
+        };
+        let s = &device.stream;
+        let ops = Fp8Ops::new(&device.ctx)?;
+        let store = |v: f32| {
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(v).to_bits())
+            } else {
+                bf16::from_f32(v)
+            }
+        };
+        let layout = Fp8ScaleLayout::Block(Fp8BlockScale::new([128, 128], Dtype::F32)?);
+        for (m, k) in cases {
+            let n = 33usize;
+            let groups = k.div_ceil(128);
+            let magnitude = |row: usize, g: usize| (1u32 << ((row + g) % 3)) as f32;
+            let value = |row: usize, g: usize| {
+                if (row + g).is_multiple_of(2) {
+                    magnitude(row, g)
+                } else {
+                    -magnitude(row, g)
+                }
+            };
+            let column = |col: usize| [0, k / 2, k - 1][col % 3];
+            let mut wc = vec![0u8; n * k];
+            for col in 0..n {
+                wc[col * k + column(col)] = 0x38;
+            }
+            let w = s.clone_htod(&wc)?;
+            let weight_scale = if matches!(control.as_deref(), Some("decode" | "mma")) {
+                65536.0f32
+            } else {
+                1.0
+            };
+            let ws = s.clone_htod(&vec![weight_scale; groups])?;
+            let weight = LinearWeightRef::Fp8 {
+                codes: view(&w, s, 0, [n as u32, k as u32], [k as u64, 1])?,
+                scale: Fp8ScaleRef::F32(view(&ws, s, 0, [1, groups as u32], [groups as u64, 1])?),
+                layout,
+            };
+            let sentinel = bf16::from_bits(0x55aa);
+            let y = s.clone_htod(&vec![sentinel; m * n + 16])?;
+            let output = TensorMut(view(&y, s, 0, [m as u32, n as u32], [n as u64, 1])?);
+            let direct_codes = s.clone_htod(&vec![0x38u8; m * k])?;
+            let direct_scales = s.clone_htod(&vec![1.0f32; m * groups])?;
+            let epilogue = ops.bind_block(
+                weight,
+                view(&direct_codes, s, 0, [m as u32, k as u32], [k as u64, 1])?,
+                Fp8ScaleRef::F32(view(
+                    &direct_scales,
+                    s,
+                    0,
+                    [m as u32, groups as u32],
+                    [groups as u64, 1],
+                )?),
+                &output,
+            )?;
+            let input = (0..m * k)
+                .map(|i| store(value(i / k, i % k / 128)))
+                .collect::<Vec<_>>();
+            let x = s.clone_htod(&input)?;
+            if let Some(case) = control.as_deref() {
+                s.synchronize()?;
+                if case == "quant" {
+                    let invalid = s.clone_htod(&vec![bf16::from_bits(0x7e00); m * k])?;
+                    let mut codes = s.alloc_zeros::<u8>(m * k)?;
+                    let mut scales = s.alloc_zeros::<f32>(m * groups)?;
+                    unsafe {
+                        s.launch_builder(&ops.quant_block_f32)
+                            .arg(&invalid)
+                            .arg(&mut codes)
+                            .arg(&mut scales)
+                            .arg(&(m as i32))
+                            .arg(&(k as i32))
+                            .launch(super::super::ops::grid((m * groups).div_ceil(4), 128))?;
+                    }
+                } else {
+                    epilogue.run(s)?;
+                }
+                let error = s.synchronize().expect_err("W8A8 range control escaped");
+                ensure!(
+                    matches!(
+                        error.0,
+                        CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+                            | CUresult::CUDA_ERROR_LAUNCH_FAILED
+                    ),
+                    "unrelated CUDA error {error:?}"
+                );
+                std::process::exit(83);
+            }
+            epilogue.run(s)?;
+            let direct = s.clone_dtoh(&y)?;
+            assert!(direct[..m * n].iter().all(|&v| v == store(1.0)));
+            assert!(direct[m * n..].iter().all(|&v| v == sentinel));
+            let x_view = view(&x, s, 0, [m as u32, k as u32], [k as u64, 1])?;
+            let projection = NativeProjection::new(&ops, s, weight, m as u32)?;
+            projection.run(&ops, s, x_view, &output)?;
+            let codes = s.clone_dtoh(&projection._keepalive.0)?;
+            let scales = s.clone_dtoh(&projection._keepalive.1)?;
+            let result = s.clone_dtoh(&y)?;
+            for row in 0..m {
+                for g in 0..groups {
+                    assert_eq!(
+                        scales[row * groups + g].to_bits(),
+                        (magnitude(row, g) * (1.0f32 / 448.0)).to_bits()
+                    );
+                    let code = if value(row, g) > 0.0 { 0x7e } else { 0xfe };
+                    assert!(
+                        codes[row * k + g * 128..row * k + ((g + 1) * 128).min(k)]
+                            .iter()
+                            .all(|&x| x == code)
+                    );
+                }
+                for col in 0..n {
+                    assert_eq!(
+                        result[row * n + col].to_bits(),
+                        store(value(row, column(col) / 128)).to_bits()
+                    );
+                }
+            }
+            assert!(result[m * n..].iter().all(|&v| v == sentinel));
+        }
+        if fp16 {
+            for case in ["quant", "decode", "mma"] {
+                let child = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "backend::cuda::linear::tests::w8a8_block128_runtime_words_gpu",
+                        "--exact",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env("FF_W8A8_RANGE_CHILD", case)
+                    .status()?;
+                assert_eq!(child.code(), Some(83), "W8A8 {case} control");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "GPU native FP8 block-scale linear correctness"]
     fn fp8_native_block_linear_matches_fp64() -> Result<()> {
         use crate::fp8::Fp8BlockScale;
@@ -2156,6 +2342,14 @@ mod tests {
             (Dtype::F8_E8M0, 32usize, [1280usize, 5120usize]),
         ] {
             let layout = Fp8ScaleLayout::Block(Fp8BlockScale::new([block as u32; 2], dtype)?);
+            let physical = dtype == Dtype::F32 && device.info.arch.fp16_stored_half();
+            let decode = |value: bf16| {
+                if physical {
+                    half::f16::from_bits(value.to_bits()).to_f32()
+                } else {
+                    value.to_f32()
+                }
+            };
             for [n, k] in [[block * 2 + 3, block * 2 + 5], [block * 2, 32], production] {
                 let groups = k.div_ceil(block);
                 let weight: Vec<_> = (0..n * k)
@@ -2297,7 +2491,7 @@ mod tests {
                         stream.synchronize()?;
                         let got = stream.clone_dtoh(&output)?;
                         ensure!(
-                            got[..m * n].iter().all(|v| v.is_finite()),
+                            got[..m * n].iter().all(|&v| decode(v).is_finite()),
                             "non-finite native FP8 output"
                         );
                         ensure!(
@@ -2308,7 +2502,7 @@ mod tests {
                             .iter()
                             .zip(&oracle)
                             .filter(|(value, (reference, bound))| {
-                                (f64::from(value.to_f32()) - reference).abs() > *bound
+                                (f64::from(decode(**value)) - reference).abs() > *bound
                             })
                             .count();
                         defects += bad;
@@ -2343,7 +2537,14 @@ mod tests {
                             block,
                             false,
                         );
-                        let x = stream.clone_htod(&values)?;
+                        let mut stored = values;
+                        if physical {
+                            crate::tensors::bf16_table_to_runtime_half(
+                                "W8A8 activation fixture",
+                                &mut stored,
+                            )?;
+                        }
+                        let x = stream.clone_htod(&stored)?;
                         let x_view = super::super::contracts::view(
                             &x,
                             stream,
@@ -2381,7 +2582,7 @@ mod tests {
                             );
                             let got = stream.clone_dtoh(&output)?;
                             ensure!(
-                                got[..m * n].iter().all(|v| v.is_finite())
+                                got[..m * n].iter().all(|&v| decode(v).is_finite())
                                     && got[m * n..].iter().all(|v| v.to_bits() == canary.to_bits()),
                                 "native BF16-input FP8 output finite/guard DEFECT"
                             );
@@ -2389,7 +2590,7 @@ mod tests {
                                 .iter()
                                 .zip(&oracle)
                                 .filter(|(value, (reference, bound))| {
-                                    (f64::from(value.to_f32()) - reference).abs() > *bound
+                                    (f64::from(decode(**value)) - reference).abs() > *bound
                                 })
                                 .count();
                             defects += bad;

@@ -9,8 +9,14 @@
 #include <stdint.h>
 #include "q38_contract.cuh"
 
-extern "C" __global__ void fp8_quant_f32_128(
-        const __nv_bfloat16* x, uint8_t* codes, float* scales, int m, int k) {
+#define QUANT_F32_128_PARAMS const __nv_bfloat16* x, uint8_t* codes, float* scales, int m, int k
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+template<bool PhysicalHalf>
+__device__ __forceinline__ void quant_f32_128(QUANT_F32_128_PARAMS) {
+#else
+extern "C" __global__ void fp8_quant_f32_128(QUANT_F32_128_PARAMS) {
+#endif
     if (m <= 0 || k <= 0 || blockDim.x != 128 || blockDim.y != 1 ||
         blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1) { __trap(); return; }
     const uint64_t groups = (uint64_t(k) + 127) / 128;
@@ -22,6 +28,10 @@ extern "C" __global__ void fp8_quant_f32_128(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint64_t col = first + lane + 32 * i;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        if constexpr (PhysicalHalf) values[i] = col < uint64_t(k) ? ff_f32_from_f16(x[row * k + col]) : 0.0f;
+        else
+#endif
         values[i] = col < uint64_t(k) ? __bfloat162float(x[row * k + col]) : 0.0f;
         if (!isfinite(values[i])) { __trap(); return; }
         maximum = fmaxf(maximum, fabsf(values[i]));
@@ -47,6 +57,25 @@ extern "C" __global__ void fp8_quant_f32_128(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void fp8_quant_f32_128(QUANT_F32_128_PARAMS) {
+    quant_f32_128<false>(x, codes, scales, m, k);
+}
+extern "C" __global__ void fp8_quant_f32_128_fp16(QUANT_F32_128_PARAMS) {
+    quant_f32_128<true>(x, codes, scales, m, k);
+}
+#endif
+
+template<int BLOCK> struct Fp8ProjectionWord : Fp8BlockBf16Word {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+template<> struct Fp8ProjectionWord<128> {
+    __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
+        if (!(fabsf(value) <= 65504.0f)) { __trap(); return __float2bfloat16_rn(0.0f); }
+        return ff_f16_from_f32<__nv_bfloat16>(value);
+    }
+};
+#endif
+
 #if !defined(__HIP__)
 template <int COUNT>
 __device__ __forceinline__ uint32_t fp8_block_codes(
@@ -63,6 +92,16 @@ __device__ __forceinline__ uint32_t fp8_block_codes(
         if (col + i < uint64_t(k)) packed |= uint32_t(data[row * k + col + i]) << (8 * i);
     return packed;
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+__device__ __forceinline__ uint32_t fp8_block_f16_codes(
+        const uint8_t* data, uint64_t row, uint64_t col, int rows, int k) {
+    if (col >= uint64_t(k)) return 0;
+    const float2 value = e4m3_decode_pair(uint16_t(fp8_block_codes<2>(data, row, col, rows, k)));
+    return uint32_t(__half_as_ushort(__float2half_rn(value.x))) |
+           (uint32_t(__half_as_ushort(__float2half_rn(value.y))) << 16);
+}
+#endif
 
 __device__ __forceinline__ uint32_t fp8_block_bf16(uint32_t packed) {
     const float2 value = e4m3_decode_pair(uint16_t(packed));
@@ -99,6 +138,26 @@ __device__ __forceinline__ void fp8_block_mma(
                          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
         }
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        #pragma unroll
+        for (int offset = 0; offset < BLOCK; offset += 16) {
+            const uint64_t inner = scale_col * BLOCK + offset + 2 * thread;
+            const uint32_t a0 = fp8_block_f16_codes(x, row_base + group, inner, m, k);
+            const uint32_t a1 = fp8_block_f16_codes(x, row_base + group + 8, inner, m, k);
+            const uint32_t b0 = fp8_block_f16_codes(w, col_base + group, inner, n, k);
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                         : "r"(a0), "r"(a1), "r"(b0));
+            const uint32_t a2 = fp8_block_f16_codes(x, row_base + group, inner + 8, m, k);
+            const uint32_t a3 = fp8_block_f16_codes(x, row_base + group + 8, inner + 8, m, k);
+            const uint32_t b1 = fp8_block_f16_codes(w, col_base + group, inner + 8, n, k);
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                         : "r"(a2), "r"(a3), "r"(b1));
+        }
+#else
         #pragma unroll
         for (int offset = 0; offset < BLOCK; offset += 16) {
             const uint64_t inner = scale_col * BLOCK + offset + 2 * thread;
@@ -108,16 +167,12 @@ __device__ __forceinline__ void fp8_block_mma(
             const uint32_t a3 = fp8_block_bf16(fp8_block_codes<2>(x, row_base + group + 8, inner + 8, m, k));
             const uint32_t b0 = fp8_block_bf16(fp8_block_codes<2>(w, col_base + group, inner, n, k));
             const uint32_t b1 = fp8_block_bf16(fp8_block_codes<2>(w, col_base + group, inner + 8, n, k));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            asm volatile("trap;" ::"f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "r"(a0), "r"(a1),
-                         "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
         }
+#endif
 #endif
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -135,7 +190,7 @@ __device__ __forceinline__ void fp8_block_mma(
         const uint64_t row = row_base + group + (i / 2) * 8;
         const uint64_t col = col_base + 2 * thread + (i & 1);
         if (row < uint64_t(m) && col < uint64_t(n))
-            y[row * n + col] = __float2bfloat16_rn(result[i]);
+            y[row * n + col] = Fp8ProjectionWord<BLOCK>::encode(result[i]);
     }
 }
 
@@ -200,7 +255,7 @@ extern "C" __global__ void NAME( \
         __trap(); return; \
     } \
     if constexpr (TILED) fp8_block_mma<SCALE, BLOCK>(w, sw, x, sx, y, m, n, k); \
-    else fp8_block_decode<SCALE, BLOCK>(w, sw, x, sx, y, m, n, k, blockIdx.x); \
+    else fp8_block_decode<SCALE, BLOCK, false, Fp8ProjectionWord<BLOCK>>(w, sw, x, sx, y, m, n, k, blockIdx.x); \
 }
 FP8_BLOCK_ENTRY(fp8_block_f32_128_decode, float, 128, false)
 FP8_BLOCK_ENTRY(fp8_block_f32_128_mma, float, 128, true)
