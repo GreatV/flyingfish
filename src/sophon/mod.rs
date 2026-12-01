@@ -11,6 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserializer;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 
 pub type Census = BTreeMap<String, TensorHeader>;
@@ -110,41 +112,122 @@ pub fn read_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
     parse_header(header_len, &bytes, file_len)
 }
 
+struct TensorFields {
+    dtype: Value,
+    shape: Value,
+    data_offsets: Value,
+}
+
+struct FieldSeed<'a> {
+    name: &'a str,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for FieldSeed<'a> {
+    type Value = TensorFields;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(FieldVisitor { name: self.name })
+    }
+}
+
+struct FieldVisitor<'a> {
+    name: &'a str,
+}
+
+impl<'de, 'a> Visitor<'de> for FieldVisitor<'a> {
+    type Value = TensorFields;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("tensor header")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let tensor = self.name;
+        let mut dtype = None;
+        let mut shape = None;
+        let mut data_offsets = None;
+        while let Some(key) = access.next_key::<String>()? {
+            let known = matches!(key.as_str(), "dtype" | "shape" | "data_offsets");
+            if !known {
+                let _: IgnoredAny = access.next_value()?;
+                return Err(serde::de::Error::custom(format!("{tensor} field {key}")));
+            }
+            let present = match key.as_str() {
+                "dtype" => dtype.is_some(),
+                "shape" => shape.is_some(),
+                "data_offsets" => data_offsets.is_some(),
+                _ => false,
+            };
+            if present {
+                let _: IgnoredAny = access.next_value()?;
+                return Err(serde::de::Error::custom(format!(
+                    "{tensor} duplicate key {key}"
+                )));
+            }
+            match key.as_str() {
+                "dtype" => dtype = Some(access.next_value()?),
+                "shape" => shape = Some(access.next_value()?),
+                _ => data_offsets = Some(access.next_value()?),
+            }
+        }
+        Ok(TensorFields {
+            dtype: dtype.ok_or_else(|| serde::de::Error::custom(format!("{tensor} dtype")))?,
+            shape: shape.ok_or_else(|| serde::de::Error::custom(format!("{tensor} shape")))?,
+            data_offsets: data_offsets
+                .ok_or_else(|| serde::de::Error::custom(format!("{tensor} data_offsets")))?,
+        })
+    }
+}
+
+struct HeaderVisitor;
+
+impl<'de> Visitor<'de> for HeaderVisitor {
+    type Value = Vec<(String, TensorFields)>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("safetensors header object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut names = BTreeSet::new();
+        let mut entries = Vec::new();
+        while let Some(name) = access.next_key::<String>()? {
+            if name == "__metadata__" {
+                if names.contains("__metadata__") {
+                    let _: IgnoredAny = access.next_value()?;
+                    return Err(serde::de::Error::custom("duplicate key __metadata__"));
+                }
+                names.insert(name);
+                let _: IgnoredAny = access.next_value()?;
+                continue;
+            }
+            if names.contains(&name) {
+                let _: IgnoredAny = access.next_value()?;
+                return Err(serde::de::Error::custom(format!("duplicate tensor {name}")));
+            }
+            let fields = access.next_value_seed(FieldSeed { name: &name })?;
+            names.insert(name.clone());
+            entries.push((name, fields));
+        }
+        Ok(entries)
+    }
+}
+
 fn parse_header(header_len: u64, bytes: &[u8], file_len: u64) -> Result<SafetensorsHeader> {
-    let document: Value = serde_json::from_slice(bytes).context("safetensors json")?;
-    let object = document.as_object().context("safetensors header object")?;
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let entries =
+        Deserializer::deserialize_map(&mut decoder, HeaderVisitor).context("safetensors json")?;
+    decoder.end().context("safetensors json")?;
     let mut tensors = Census::new();
     let mut spans = Vec::new();
-    for (name, value) in object {
-        if name == "__metadata__" {
-            continue;
-        }
-        let entry = value.as_object().with_context(|| format!("{name} entry"))?;
-        for key in entry.keys() {
-            ensure!(
-                key == "dtype" || key == "shape" || key == "data_offsets",
-                "{name} field {key}"
-            );
-        }
-        let dtype = parse_dtype(
-            entry
-                .get("dtype")
-                .with_context(|| format!("{name} dtype"))?,
-            name,
-        )?;
-        let shape = parse_shape(
-            entry
-                .get("shape")
-                .with_context(|| format!("{name} shape"))?,
-            name,
-        )?;
+    for (name, entry) in entries {
+        let dtype = parse_dtype(&entry.dtype, &name)?;
+        let shape = parse_shape(&entry.shape, &name)?;
         let header = TensorHeader::new(dtype, &shape).with_context(|| name.to_string())?;
-        let (start, end) = parse_offsets(
-            entry
-                .get("data_offsets")
-                .with_context(|| format!("{name} data_offsets"))?,
-            name,
-        )?;
+        let (start, end) = parse_offsets(&entry.data_offsets, &name)?;
         ensure!(end >= start, "{name} offset order");
         let nbytes = header.nbytes()?;
         ensure!(
@@ -1401,7 +1484,7 @@ mod tests {
     }
 
     fn assert_err(result: super::Result<()>, needle: &str) {
-        let message = result.expect_err("expected an error").to_string();
+        let message = format!("{:#}", result.expect_err("expected an error"));
         assert!(message.contains(needle), "{message}");
     }
 
@@ -1778,6 +1861,23 @@ mod tests {
             super::read_safetensors_header(&path).map(|_| ()),
             "header length",
         );
+    }
+
+    fn parse_bytes(json: &str, payload: u64) -> super::Result<()> {
+        let header_len = u64::try_from(json.len()).unwrap();
+        super::parse_header(header_len, json.as_bytes(), 8 + header_len + payload).map(|_| ())
+    }
+
+    #[test]
+    fn duplicate_header_keys_are_rejected() {
+        let duplicate_tensor = concat!(
+            r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"#,
+            r#""w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
+        );
+        assert_err(parse_bytes(duplicate_tensor, 4), "duplicate tensor w");
+        let duplicate_field =
+            r#"{"w":{"dtype":"F32","dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        assert_err(parse_bytes(duplicate_field, 4), "w duplicate key dtype");
     }
 
     #[test]
