@@ -1,9 +1,7 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
 use crate::backend::cuda::disk_read::{block_drive_count, claim_order, dense_supply_workers};
 #[cfg(test)]
-use crate::backend::cuda::disk_read::{
-    plant_reader_calibration, plant_stage_bound, seed_dense_supply_workers,
-};
+use crate::backend::cuda::disk_read::{plant_reader_calibration, plant_stage_bound};
 use crate::backend::cuda::weights::{
     DequantCopy, QuantKernels, dequantizes, device_slot_bytes, quant_source_finite,
 };
@@ -63,8 +61,10 @@ pub(super) fn open_blas(
     }
     #[cfg(feature = "rocm")]
     {
-        let _ = (ops, runtime, closure);
-        Blas::new(Arc::clone(&device.stream))
+        let _ = (ops, closure);
+        let mut blas = Blas::new(Arc::clone(&device.stream))?;
+        blas.set_runtime(runtime);
+        Ok(blas)
     }
 }
 
@@ -5950,13 +5950,14 @@ fn charge_dense_placement(
 /// Dense streaming of `layers` (per-layer device matrix bytes, `largest` device matrix) beside `owned` resident bytes:
 /// placement derived from `budget`, or forced streamed / disk-only. `source_layers` sizes the
 /// host/disk tier; it equals `layers` for a native BF16 manifest and is the stored source size for a quantized one.
-/// Host-tier copies are filled from `base` in `roles` order before the first `begin`.
+/// Host-tier copies are filled from `base` in `roles` order before the first `begin`. `workers` is the reader count
+/// of `base`'s directory's disk supply.
 fn place_layers(
     component: &'static str,
     (d, budget): (&Device, &mut H3Budget),
     base: &mut Source<'_>,
     (layers, source_layers, largest, owned, media): (&[usize], &[usize], usize, usize, usize),
-    (placement, visits): (Placement, usize),
+    (placement, visits, workers): (Placement, usize, usize),
     name: impl Fn(usize) -> String,
     roles: &[&str],
 ) -> Result<Option<DenseTier>> {
@@ -5976,11 +5977,7 @@ fn place_layers(
         .iter()
         .try_fold(0usize, |sum, &bytes| sum.checked_add(bytes))
         .context("dense weight extent overflow")?;
-    let supply_workers = if extent > device_budget {
-        dense_supply_workers(&base.reader.dir, base.manifest)?
-    } else {
-        0
-    };
+    let supply_workers = if extent > device_budget { workers } else { 0 };
     let (plan, facts) = plan_dense_layers(
         (layers, source_layers, largest, owned, media),
         placement,
@@ -7694,6 +7691,7 @@ impl Dit {
             "HyperFlow requires no LoRA and rank0; MiniMax-H3 requires a LoRA source"
         );
         let s = &d.stream;
+        let runtime = blas.runtime().map(Path::to_path_buf);
         let ranges = Ranges::of(layout)?;
         let (h, r) = (spec.hidden, rank);
         let patch = spec.video_row_width();
@@ -7883,7 +7881,8 @@ impl Dit {
                 .context("HyperFlow wscale bytes")?;
         }
         let ffn_profile = FfnBlockProfile::from_manifest(spec, base.manifest, r, &d.info)?;
-        let workers = dense_supply_workers(&base.reader.dir, base.manifest)?;
+        let workers =
+            dense_supply_workers(&base.reader.dir, base.manifest, runtime.as_deref())?.workers;
         let stored_table = if hyperflow {
             let (_, charged_owned) =
                 stored_allocation_costs(base.manifest, spec, budget.device_granularity, owned)?;
@@ -8893,7 +8892,8 @@ impl ImageDit {
             spec.layers * 2 * (2 * h + 2 * spec.head_dim) + sizing.staging + sizing.transient;
         let name = |layer| format!("transformer_blocks.{layer}");
         let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
-        let workers = dense_supply_workers(&base.reader.dir, base.manifest)?;
+        let workers =
+            dense_supply_workers(&base.reader.dir, base.manifest, blas.runtime())?.workers;
         let (plan, dit_workers, bound_ffn, placement_facts) = {
             let mut bind_ffn = |budget: &mut H3Budget, later: usize| -> Result<BoundFfn> {
                 let ffn_budget = budget.device_available_after("image_ffn", later)?;
@@ -9726,6 +9726,7 @@ impl Conditioner {
         base: Source<'_>,
         placement: Placement,
         requests: usize,
+        workers: usize,
     ) -> Result<Self> {
         Self::with_plan(
             (d, budget),
@@ -9734,9 +9735,11 @@ impl Conditioner {
             base,
             (placement, None),
             requests,
+            workers,
         )
     }
 
+    /// `workers` is the reader count of `base`'s directory's disk supply when no plan is given.
     pub(super) fn with_plan(
         (d, budget): (&Device, &mut H3Budget),
         spec: &crate::model_spec::ModelSpec,
@@ -9744,6 +9747,7 @@ impl Conditioner {
         mut base: Source<'_>,
         (placement, plan): (Placement, Option<(crate::prefill::DensePlacement, usize)>),
         requests: usize,
+        workers: usize,
     ) -> Result<Self> {
         ensure!(
             spec.architecture == crate::model_spec::Architecture::Qwen3Vl
@@ -9803,7 +9807,7 @@ impl Conditioner {
                 (d, budget),
                 &mut base,
                 (&bytes, &bytes, largest, owned, media),
-                (placement, visits),
+                (placement, visits, workers),
                 name,
                 &TEXT_ROLES,
             )?

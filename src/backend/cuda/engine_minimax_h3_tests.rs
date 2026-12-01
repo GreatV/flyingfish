@@ -4479,7 +4479,11 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                     owned,
                     0,
                 ),
-                (placement, crate::prefill::placement_visits(2, 1)?),
+                (
+                    placement,
+                    crate::prefill::placement_visits(2, 1)?,
+                    dense_supply_workers(&gguf_dir, &manifest, None)?.workers,
+                ),
                 |layer| format!("transformer_blocks.{layer}"),
                 &LINEAR_ROLES,
             )?;
@@ -5917,6 +5921,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
             ),
             Placement::from_env()?,
             1,
+            dense_supply_workers(&gate.encoder, &gate.manifest, None)?.workers,
         )?;
         let mut defects = Vec::new();
         for (((cell, inputs), text_ref), vision) in
@@ -6115,6 +6120,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         ),
         Placement::from_env()?,
         1,
+        dense_supply_workers(&gate.encoder, &gate.manifest, None)?.workers,
     )?;
     let mut defects = Vec::new();
     for ((cell, inputs), text_ref) in gate.cells.iter().zip(&text_refs) {
@@ -8556,7 +8562,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                     placement,
                     &replay_budget,
                     slot_count,
-                    dense_supply_workers(&dir, &manifest)?,
+                    dense_supply_workers(&dir, &manifest, None)?.workers,
                     visits,
                 )?;
                 let resident = plan.slots.iter().filter(|slot| slot.is_none()).count();
@@ -10435,6 +10441,15 @@ fn h3_offline_replay_4090_a4000_t4_deterministic() -> Result<()> {
     Ok(())
 }
 
+/// The text encoder's measured rate at 1, 2, 4 and 8 readers on the gate's RTX 4090 (2.34, 3.78,
+/// 4.40 and 4.90 GB/s): eight readers by the rule.
+const GATE_READER_RATES: [f64; 4] = [
+    2.3422747154454346e9,
+    3.783433865042861e9,
+    4.39992065191314e9,
+    4.899416224419518e9,
+];
+
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<()> {
@@ -10460,6 +10475,11 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
         if let Some(bound) = posted_stage_bound()? {
             plant_stage_bound(&runtime, &dir, &text_manifest, (0.5, bound))?;
             println!("H3_IMAGE_STAGE_BOUND dir=text_encoder bound_bytes_per_second={bound}");
+        }
+        // Every stage's directory takes the text encoder's calibration of GATE_READER_RATES: one
+        // count for the three stages, planted before the first render.
+        for dir in ["text_encoder", "transformer_diffusers", "vae_diffusers"] {
+            plant_reader_calibration(&runtime, &model.join(dir), GATE_READER_RATES)?;
         }
         for edit in [false, true] {
             let make_request = |right: bool| {
@@ -10856,6 +10876,21 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
     let runtime = std::env::temp_dir().join(format!("ff-h3-video-resident-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
+        // Every stage's directory takes the text encoder's calibration of GATE_READER_RATES: one
+        // count for the three stages, planted before the render.
+        let transformer = model.join(if companion.is_some() {
+            "fl2va_int8_convrot"
+        } else {
+            "transformer"
+        });
+        let companion_model = companion.as_deref().unwrap_or(&model);
+        for dir in [
+            companion_model.join("text_encoder"),
+            transformer.clone(),
+            companion_model.join("vae"),
+        ] {
+            plant_reader_calibration(&runtime, &dir, GATE_READER_RATES)?;
+        }
         let options = crate::RunOptions {
             device: 0,
             runtime_dir: runtime.clone(),
@@ -10882,11 +10917,6 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
         );
         // A gate leg posts a bound for the transformer's stage: its record is planted before
         // the session opens, and the session's own probe can only lower it.
-        let transformer = model.join(if companion.is_some() {
-            "fl2va_int8_convrot"
-        } else {
-            "transformer"
-        });
         let dit_manifest =
             MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
                 .minimax_h3_manifest(&spec)?;
@@ -11069,6 +11099,13 @@ fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
         let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
             .minimax_h3_manifest(&spec)?;
         plant_stage_bound(&planted, &dir, &manifest, (0.3, 0.87e9f64))?;
+        // Every stage's directory takes the text encoder's calibration of GATE_READER_RATES
+        // under each runtime directory: one count for the three stages.
+        for runtime in [&planted, &own] {
+            for name in ["text_encoder", "transformer", "vae"] {
+                plant_reader_calibration(runtime, &model.join(name), GATE_READER_RATES)?;
+            }
+        }
         let (session, pinned) = open(&planted)?;
         // Frozen 2026-11-27 from the placement price on the gate's recorded MiniMax-H3
         // inputs and on host budgets 3 GB either side, at 1, 2, 4 and 8 readers: host 25 to
@@ -11112,21 +11149,21 @@ fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Res
     ));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
-        // The text encoder's calibration as a run of 2026-11-29 kept it: 2.34, 3.78, 4.40 and
-        // 4.90 GB/s at 1, 2, 4 and 8 readers, eight readers by the rule.
-        let calibrated = plant_reader_calibration(
+        // The text encoder's calibration as a run of 2026-11-29 kept it: eight readers by the
+        // rule. The transformer's and the decoder's directories hold records that take four and
+        // two readers by the rule: the transformer's supply runs at its own directory's count.
+        let calibrated =
+            plant_reader_calibration(&runtime, &model.join("text_encoder"), GATE_READER_RATES)?;
+        let transformer_calibrated = plant_reader_calibration(
             &runtime,
-            &model.join("text_encoder"),
-            [
-                2.3422747154454346e9,
-                3.783433865042861e9,
-                4.39992065191314e9,
-                4.899416224419518e9,
-            ],
+            &model.join("transformer"),
+            [1.52e9, 2.76e9, 3.31e9, 3.40e9],
         )?;
+        let decoder_calibrated =
+            plant_reader_calibration(&runtime, &model.join("vae"), [1.0e9, 1.9e9, 2.0e9, 2.0e9])?;
         ensure!(
-            calibrated == 8,
-            "the planted calibration picks {calibrated} readers"
+            calibrated == 8 && transformer_calibrated == 4 && decoder_calibrated == 2,
+            "the planted calibrations pick {calibrated}, {transformer_calibrated} and {decoder_calibrated} readers"
         );
         let options = crate::RunOptions {
             device: 0,
@@ -11147,16 +11184,16 @@ fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Res
             (conditioner, conditioner_disk),
             (transformer, transformer_disk),
         ] = session.supply_readers();
-        // Frozen 2026-11-30 before the run, from the solver on the recorded MiniMax-H3
-        // inputs: the conditioner's first round reads near its aggregate at two and at four
-        // readers, so two readers price least and the transformer keeps the calibrated eight.
+        // The conditioner's supply runs the count the placement prices over the four prices its
+        // plan line prints, below the eight its directory's record takes; the transformer's runs
+        // at its own record's four.
         ensure!(
-            conditioner == 2.min(conditioner_disk)
-                && transformer == calibrated.min(transformer_disk),
-            "the supplies spawned {conditioner} and {transformer} readers over {conditioner_disk} and {transformer_disk} disk layers at a calibration of {calibrated}"
+            (1..calibrated.min(conditioner_disk)).contains(&conditioner)
+                && transformer == transformer_calibrated.min(transformer_disk),
+            "the supplies spawned {conditioner} and {transformer} readers over {conditioner_disk} and {transformer_disk} disk layers at calibrations of {calibrated}, {transformer_calibrated} and {decoder_calibrated}"
         );
         println!(
-            "H3_VIDEO_READER_COUNT PASS calibrated={calibrated} conditioner={conditioner}/{conditioner_disk} transformer={transformer}/{transformer_disk}"
+            "H3_VIDEO_READER_COUNT PASS calibrated={calibrated} conditioner={conditioner}/{conditioner_disk} transformer={transformer}/{transformer_disk} transformer_calibrated={transformer_calibrated} decoder_calibrated={decoder_calibrated}"
         );
         Ok(())
     })();

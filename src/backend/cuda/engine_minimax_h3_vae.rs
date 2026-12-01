@@ -465,8 +465,15 @@ impl ImageDecodeStage {
         plan: crate::prefill::DensePlacement,
         budget: &super::H3Budget,
     ) -> Result<Self> {
-        let loader =
-            DecoderWeightLoad::with_plan("image-vae", device, spec, dir, manifest, plan, budget)?;
+        let loader = DecoderWeightLoad::with_plan(
+            "image-vae",
+            device,
+            spec,
+            dir,
+            manifest,
+            (plan, budget),
+            blas.runtime(),
+        )?;
         let decoder = ImageDecoder::from_weights(device, spec, loader)?;
         decoder.core.bind(blas, &work.core)?;
         Ok(Self { decoder, work })
@@ -1150,19 +1157,23 @@ impl<'a> DecoderWeightLoad<'a> {
         super::run_resident_ring(d, &dir, &requests, &plan)
     }
 
+    /// `runtime` names the directory that holds the record of `dir`'s reader count.
     fn with_plan(
         component: &'static str,
         device: &Device,
         spec: &VaeSpec,
         dir: &Path,
         manifest: &'a TensorManifest,
-        plan: crate::prefill::DensePlacement,
-        budget: &super::H3Budget,
+        (plan, budget): (crate::prefill::DensePlacement, &super::H3Budget),
+        runtime: Option<&Path>,
     ) -> Result<Self> {
         let mut loader = DecoderWeightLoad::new(dir, manifest, device.info.arch.clone());
         if plan.slot_bytes > 0 {
             let order = decoder_layer_names(manifest, spec.layers);
             let slots = plan.slots.clone();
+            let workers =
+                crate::backend::cuda::disk_read::dense_supply_workers(dir, manifest, runtime)?
+                    .workers;
             let mut dense = DenseStreaming::with_f32_cast(
                 dir,
                 manifest,
@@ -1170,7 +1181,7 @@ impl<'a> DecoderWeightLoad<'a> {
                 device,
                 &order,
                 |name| decoder_weight_width(name) == 2,
-                None,
+                (None, workers),
             )?;
             let mut requests = Vec::new();
             let mut checks = Vec::new();
@@ -1709,9 +1720,17 @@ impl VideoDecoder {
         (spec, dir, manifest): (&VaeSpec, &Path, &TensorManifest),
         plan: crate::prefill::DensePlacement,
         budget: &super::H3Budget,
+        runtime: &Path,
     ) -> Result<Self> {
-        let weights =
-            DecoderWeightLoad::with_plan("video-vae", device, spec, dir, manifest, plan, budget)?;
+        let weights = DecoderWeightLoad::with_plan(
+            "video-vae",
+            device,
+            spec,
+            dir,
+            manifest,
+            (plan, budget),
+            Some(runtime),
+        )?;
         Self::from_weights(device, spec, weights)
     }
 
