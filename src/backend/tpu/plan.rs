@@ -1,12 +1,288 @@
 //! Hardware-adaptive TPU weight placement planner derived from sensed HBM and host RAM.
 
 use super::TpuDevice;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+
+/// Hardware MXU and VMEM geometry sensed from `TpuDevice.attributes.chip_kind` once at setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct TpuChipProfile {
+    pub mxu_dim: usize,
+    pub vmem_bytes: u64,
+    pub vmem_score_budget_bytes: u64,
+}
+
+impl TpuChipProfile {
+    /// Derives MXU and VMEM capacity from PJRT `chip_kind`; errors on unrecognized TPU generations.
+    pub fn from_chip_kind(chip_kind: &str) -> Result<Self> {
+        let lower = chip_kind.trim().to_ascii_lowercase();
+        if lower.contains("v6") {
+            Ok(Self {
+                mxu_dim: 256,
+                vmem_bytes: 32 * MIB,
+                vmem_score_budget_bytes: 28 * MIB,
+            })
+        } else if lower.contains("v5 lite") || lower.contains("v5e") {
+            Ok(Self {
+                mxu_dim: 128,
+                vmem_bytes: 16 * MIB,
+                vmem_score_budget_bytes: 14 * MIB,
+            })
+        } else if lower.contains("v5") {
+            Ok(Self {
+                mxu_dim: 128,
+                vmem_bytes: 32 * MIB,
+                vmem_score_budget_bytes: 28 * MIB,
+            })
+        } else if lower.contains("v4") {
+            Ok(Self {
+                mxu_dim: 128,
+                vmem_bytes: 16 * MIB,
+                vmem_score_budget_bytes: 14 * MIB,
+            })
+        } else {
+            bail!("unrecognized TPU chip_kind `{chip_kind}` for MXU/VMEM profile")
+        }
+    }
+}
+
+/// Largest divisor of `n` that does not exceed `cap`.
+pub fn largest_divisor_le(n: usize, cap: usize) -> Result<usize> {
+    ensure!(
+        n > 0 && cap > 0,
+        "largest_divisor_le requires positive args: n={n} cap={cap}"
+    );
+    let limit = n.min(cap);
+    for d in (1..=limit).rev() {
+        if n.is_multiple_of(d) {
+            return Ok(d);
+        }
+    }
+    Ok(1)
+}
+
+/// VMEM-derived FlashAttention tiling plan for TPU video DiT blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct VideoDitAttentionPlan {
+    pub head_chunk: usize,
+    pub q_tile: usize,
+    pub k_tile: usize,
+    pub score_tile_bytes: u64,
+}
+
+/// Derives `(head_chunk, q_tile, k_tile)` for video DiT attention from sensed chip VMEM and MXU geometry.
+/// Uses `profile.vmem_bytes / 4` (`4 MiB` on v5e, `8 MiB` on v6e) for the F32 score tile so Q/K/V/O
+/// and online-softmax temporaries stay resident in VMEM while maximizing `q_tile` (`1024`) to cut K/V HBM rereads 4x.
+pub fn select_video_dit_attention_plan(
+    profile: &TpuChipProfile,
+    rows: usize,
+    heads: usize,
+) -> Result<VideoDitAttentionPlan> {
+    ensure!(
+        rows > 0 && heads > 0,
+        "video DiT attention plan requires positive rows ({rows}) and heads ({heads})"
+    );
+    let score_budget = profile.vmem_bytes / 4;
+    let untiled_per_head = (rows as u64)
+        .checked_mul(rows as u64)
+        .and_then(|v| v.checked_mul(4))
+        .unwrap_or(u64::MAX);
+    if rows <= 1024
+        && let Some(hc) = (1..=heads.min(4)).rev().find(|&hc| {
+            heads.is_multiple_of(hc) && (hc as u64).saturating_mul(untiled_per_head) <= score_budget
+        })
+    {
+        return Ok(VideoDitAttentionPlan {
+            head_chunk: hc,
+            q_tile: 0,
+            k_tile: 0,
+            score_tile_bytes: (hc as u64) * untiled_per_head,
+        });
+    }
+    if rows <= 1024 {
+        let q_tile = if rows > 1 {
+            profile.mxu_dim.min(rows - 1)
+        } else {
+            0
+        };
+        let per_head = (q_tile as u64) * (rows as u64) * 4;
+        let hc = (1..=heads.min(4))
+            .rev()
+            .find(|&hc| {
+                heads.is_multiple_of(hc) && (hc as u64).saturating_mul(per_head) <= score_budget
+            })
+            .unwrap_or(1);
+        return Ok(VideoDitAttentionPlan {
+            head_chunk: hc,
+            q_tile,
+            k_tile: 0,
+            score_tile_bytes: (hc as u64) * per_head,
+        });
+    }
+    // Online-softmax Q+K tiling for long video sequences (rows > 1024).
+    let max_tile = rows - 1;
+    let q_candidates = [1024usize, 512, 256, 128];
+    let k_candidates = [2048usize, 1024, 512, 256, 128];
+    for &qt in &q_candidates {
+        if qt > max_tile {
+            continue;
+        }
+        for &kt in &k_candidates {
+            if kt > max_tile {
+                continue;
+            }
+            let per_head = (qt as u64) * (kt as u64) * 4;
+            if per_head <= score_budget {
+                let max_hc = (score_budget / per_head) as usize;
+                let hc = largest_divisor_le(heads, max_hc.clamp(1, 4))?;
+                return Ok(VideoDitAttentionPlan {
+                    head_chunk: hc,
+                    q_tile: qt,
+                    k_tile: kt,
+                    score_tile_bytes: (hc as u64) * per_head,
+                });
+            }
+        }
+    }
+    let q_tile = max_tile.min(128);
+    let k_tile = max_tile.min(128);
+    Ok(VideoDitAttentionPlan {
+        head_chunk: 1,
+        q_tile,
+        k_tile,
+        score_tile_bytes: (q_tile as u64) * (k_tile as u64) * 4,
+    })
+}
+
+/// VMEM-derived Q-tiled attention plan for 3D Video VAE decoder blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct VideoVaeAttentionPlan {
+    pub head_chunk: usize,
+    pub q_tile: usize,
+    pub score_tile_bytes: u64,
+    pub vmem_score_budget_bytes: u64,
+}
+
+/// Derives `(head_chunk, q_tile)` for Q-tiled 3D Video VAE attention from sensed chip VMEM.
+/// Unlocks `q_tile = 256` on v6e (`32 MiB` VMEM -> `28 MiB` budget, `2x` 256x256 MXU utilization)
+/// and steps down to `64`/`32` when large batches would exceed v5e's `14 MiB` budget.
+pub fn select_video_vae_qtiled_plan(
+    profile: &TpuChipProfile,
+    batch: usize,
+    tokens: usize,
+    heads: usize,
+) -> Result<VideoVaeAttentionPlan> {
+    ensure!(
+        batch > 0 && tokens > 1 && heads > 0,
+        "video VAE Q-tiled plan requires batch>0, tokens>1, heads>0: b={batch} tok={tokens} h={heads}"
+    );
+    let budget = profile.vmem_score_budget_bytes;
+    let row_bytes = (batch as u64)
+        .checked_mul(tokens as u64)
+        .and_then(|v| v.checked_mul(4))
+        .context("video VAE score row bytes overflow")?;
+    let max_valid_q = tokens - 1;
+    let q_tile = [256usize, 128, 64, 32]
+        .into_iter()
+        .find(|&q| q <= max_valid_q && (q as u64).saturating_mul(row_bytes) <= budget)
+        .unwrap_or_else(|| {
+            let max_fit = (budget / row_bytes.max(1)) as usize;
+            max_fit.clamp(1, max_valid_q)
+        });
+    let per_head = (q_tile as u64).saturating_mul(row_bytes);
+    let max_hc = if per_head == 0 {
+        1
+    } else {
+        (budget / per_head) as usize
+    };
+    let head_chunk = if max_hc >= 1 {
+        largest_divisor_le(heads, max_hc.min(4))?
+    } else {
+        1
+    };
+    Ok(VideoVaeAttentionPlan {
+        head_chunk,
+        q_tile,
+        score_tile_bytes: (head_chunk as u64).saturating_mul(per_head),
+        vmem_score_budget_bytes: budget,
+    })
+}
+
+/// Model geometry inputs for streaming-aware 3D Video VAE tile batch selection.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoVaeTileBatchSpec {
+    pub tile_count: usize,
+    pub usable_hbm_bytes: u64,
+    pub total_weight_bytes: u64,
+    pub single_block_bytes: u64,
+    pub fixed_weight_bytes: u64,
+    pub tokens: usize,
+    pub dim: usize,
+    pub heads: usize,
+    pub ffn: usize,
+    pub qtiled: bool,
+}
+
+/// Derives 3D Video VAE tile batch size minimizing tile iterations while fitting sensed HBM and VMEM.
+/// Unlike an all-resident check that collapses to `batch = 1` whenever caller HBM reserve forces
+/// pinned-host block streaming, this accounts for double-buffered streaming slots when weights spill.
+pub fn select_video_vae_tile_batch_streaming(
+    profile: &TpuChipProfile,
+    spec: &VideoVaeTileBatchSpec,
+) -> Result<usize> {
+    ensure!(
+        spec.tile_count > 0 && spec.tokens > 0 && spec.dim > 0 && spec.heads > 0 && spec.ffn > 0,
+        "invalid VideoVaeTileBatchSpec: {spec:?}"
+    );
+    let min_q_for_batch = if spec.qtiled && spec.tokens > 256 {
+        profile.mxu_dim.min(128)
+    } else {
+        1
+    };
+    let vmem_cap = if spec.qtiled && spec.tokens > 256 {
+        let denom = (spec.tokens as u64) * 4 * (min_q_for_batch as u64);
+        ((profile.vmem_score_budget_bytes / denom.max(1)) as usize).max(1)
+    } else {
+        spec.tile_count
+    };
+    let max_b = spec.tile_count.min(vmem_cap);
+    let ws_budget = spec.usable_hbm_bytes / 12;
+    let min_weight_hbm = spec.total_weight_bytes.min(
+        spec.fixed_weight_bytes
+            .saturating_add(spec.single_block_bytes.saturating_mul(2)),
+    );
+
+    let estimate_ws = |b: usize| -> u64 {
+        let b64 = b as u64;
+        let t = spec.tokens as u64;
+        let d = spec.dim as u64;
+        let f = spec.ffn as u64;
+        let base = b64 * t * (d * 4 + 3 * d * 2 + 3 * f * 2);
+        let attn = if spec.qtiled {
+            profile.vmem_score_budget_bytes.saturating_mul(2)
+        } else {
+            b64 * (spec.heads as u64) * t * t * 6
+        };
+        base + attn + 128 * MIB
+    };
+
+    let mut best_b = 1usize;
+    let mut best_iters = spec.tile_count;
+    for b in (1..=max_b).rev() {
+        let iters = spec.tile_count.div_ceil(b);
+        let ws = estimate_ws(b);
+        let fits = ws <= ws_budget && min_weight_hbm.saturating_add(ws) <= spec.usable_hbm_bytes;
+        if fits && (iters < best_iters || (iters == best_iters && b < best_b)) {
+            best_b = b;
+            best_iters = iters;
+        }
+    }
+    Ok(best_b)
+}
 
 /// Sensed TPU device and host memory capabilities at setup.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -50,6 +326,11 @@ impl TpuTopology {
         self.hbm_limit_bytes
             .saturating_sub(self.hbm_baseline_used_bytes)
             .saturating_sub(reserve)
+    }
+
+    /// Derives hardware MXU and VMEM profile from the sensed `chip_kind`.
+    pub fn chip_profile(&self) -> Result<TpuChipProfile> {
+        TpuChipProfile::from_chip_kind(&self.chip_kind)
     }
 
     /// Usable host RAM for weight staging after reserving `min(host / 4, max(2 GiB, host / 8))` for OS and process.
@@ -545,5 +826,94 @@ mod tests {
         })();
         let _ = std::fs::remove_dir_all(&root);
         result
+    }
+
+    #[test]
+    fn chip_profile_and_video_dit_plan_scale_v5e_vs_v6e_vmem_and_cut_kv_rereads() -> Result<()> {
+        let v5e = TpuChipProfile::from_chip_kind("TPU v5 lite")?;
+        assert_eq!(v5e.mxu_dim, 128);
+        assert_eq!(v5e.vmem_bytes, 16 * MIB);
+        assert_eq!(v5e.vmem_score_budget_bytes, 14 * MIB);
+
+        let v6e = TpuChipProfile::from_chip_kind("TPU v6e")?;
+        assert_eq!(v6e.mxu_dim, 256);
+        assert_eq!(v6e.vmem_bytes, 32 * MIB);
+        assert_eq!(v6e.vmem_score_budget_bytes, 28 * MIB);
+        assert_eq!(TpuChipProfile::from_chip_kind("TPU v6 lite")?, v6e);
+        assert!(TpuChipProfile::from_chip_kind("TPU v99 unknown").is_err());
+
+        // Checked head_chunk divisor avoids crashes on non-power-of-two head counts (e.g. 56, 28, 12, 15).
+        assert_eq!(largest_divisor_le(56, 4)?, 4);
+        assert_eq!(largest_divisor_le(15, 8)?, 5);
+        assert_eq!(largest_divisor_le(13, 8)?, 1);
+        assert!(largest_divisor_le(0, 4).is_err());
+
+        // 5s video (R=34000) and 14.375s video (R=106301): q_tile=1024 cuts K/V rereads 4x vs old q_tile=256.
+        let p5_5s = select_video_dit_attention_plan(&v5e, 34_000, 56)?;
+        assert_eq!(
+            (p5_5s.head_chunk, p5_5s.q_tile, p5_5s.k_tile),
+            (1, 1024, 1024)
+        );
+        assert_eq!(p5_5s.score_tile_bytes, 4 * MIB);
+
+        let p6_5s = select_video_dit_attention_plan(&v6e, 34_000, 56)?;
+        assert_eq!(
+            (p6_5s.head_chunk, p6_5s.q_tile, p6_5s.k_tile),
+            (1, 1024, 2048)
+        );
+        assert_eq!(p6_5s.score_tile_bytes, 8 * MIB);
+
+        let p6_14s = select_video_dit_attention_plan(&v6e, 106_301, 56)?;
+        assert_eq!(
+            (p6_14s.head_chunk, p6_14s.q_tile, p6_14s.k_tile),
+            (1, 1024, 2048)
+        );
+        let old_q_tiles = 106_301usize.div_ceil(256);
+        let new_q_tiles = 106_301usize.div_ceil(p6_14s.q_tile);
+        assert_eq!(old_q_tiles, 416);
+        assert_eq!(new_q_tiles, 104);
+        assert_eq!(old_q_tiles / new_q_tiles, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn video_vae_v6e_unlocks_qtile_256_and_streaming_batch_avoids_batch1_collapse() -> Result<()> {
+        let v5e = TpuChipProfile::from_chip_kind("TPU v5 lite")?;
+        let v6e = TpuChipProfile::from_chip_kind("TPU v6e")?;
+
+        // v6e 28 MiB VMEM score budget unlocks q_tile=256 at B=14, tok=1797 (24.57 MiB <= 28 MiB).
+        let vae_v6 = select_video_vae_qtiled_plan(&v6e, 14, 1797, 32)?;
+        assert_eq!((vae_v6.head_chunk, vae_v6.q_tile), (1, 256));
+        assert!(vae_v6.score_tile_bytes <= v6e.vmem_score_budget_bytes);
+
+        // High-token batch on v5e steps down to q_tile=64 instead of overflowing 14 MiB VMEM at q_tile=128.
+        let vae_v5_big = select_video_vae_qtiled_plan(&v5e, 14, 3500, 32)?;
+        assert_eq!(vae_v5_big.q_tile, 64);
+        assert!(vae_v5_big.score_tile_bytes <= v5e.vmem_score_budget_bytes);
+
+        // Resident session with reserved HBM: weights (5.8 GiB) exceed 4 GiB remaining HBM -> blocks spill
+        // to pinned host, yet streaming-aware tile_batch keeps batching instead of collapsing to 1.
+        let single_blk = 160 * MIB;
+        let total_w = single_blk * 36 + 64 * MIB;
+        let b_stream = select_video_vae_tile_batch_streaming(
+            &v6e,
+            &VideoVaeTileBatchSpec {
+                tile_count: 28,
+                usable_hbm_bytes: 5 * GIB,
+                total_weight_bytes: total_w,
+                single_block_bytes: single_blk,
+                fixed_weight_bytes: 64 * MIB,
+                tokens: 1797,
+                dim: 2048,
+                heads: 32,
+                ffn: 8192,
+                qtiled: true,
+            },
+        )?;
+        assert!(
+            b_stream >= 2,
+            "expected non-1 streaming tile_batch, got {b_stream}"
+        );
+        Ok(())
     }
 }
