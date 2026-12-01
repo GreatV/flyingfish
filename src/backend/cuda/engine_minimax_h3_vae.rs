@@ -1763,6 +1763,12 @@ impl VideoDecoder {
                     .count(),
             "VAE decoder tensor inventory mismatch"
         );
+        ensure!(
+            spec.head_dim <= 64 && spec.head_dim % 2 == 0 && spec.rope_dims % 2 == 0,
+            "rms_rotary_pack_qkv_lanes_bf16 takes an even head_dim of at most 64 and even rotary dims, not {} and {}",
+            spec.head_dim,
+            spec.rope_dims
+        );
         Ok(Self {
             spec: spec.clone(),
             post_quant,
@@ -1780,7 +1786,7 @@ impl VideoDecoder {
                 stitch: vision.load_function("tile_stitch_bf16")?,
                 append: vision.load_function("append_register_rows_bf16_to_f32")?,
                 rms: vision.load_function("vision_rms_scale_f32")?,
-                head_pack: vision.load_function("rms_rotary_pack_qkv_bf16")?,
+                head_pack: vision.load_function("rms_rotary_pack_qkv_lanes_bf16")?,
                 norm_out: common.load_function("layer_norm_f32_to_bf16")?,
                 residual: vision.load_function("scaled_residual_f32")?,
                 residual_rms: vision.load_function("scaled_residual_rms_f32")?,
@@ -2047,7 +2053,7 @@ impl VideoDecoder {
                     .arg(&(spec.head_dim as u32))
                     .arg(&(spec.rope_dims as u32))
                     .arg(&spec.norm_eps)
-                    .launch(ops::grid((rows * spec.heads).div_ceil(8), 256))?;
+                    .launch(ops::grid((rows * spec.heads).div_ceil(32), 256))?;
             }
             Ok(())
         })?;
@@ -4870,6 +4876,89 @@ pub(crate) mod image_tests {
         let e0 = (partials[0] + partials[4]) + (partials[2] + partials[6]);
         let e1 = (partials[1] + partials[5]) + (partials[3] + partials[7]);
         1.0f32 / ((e0 + e1) / (dim as f32) + eps).sqrt()
+    }
+
+    /// `rms_rotary_pack_qkv_lanes_bf16` against `rms_rotary_pack_qkv_bf16` on the video (heads 32, dim 64, rotary
+    /// 48, 2 x 1,797-token tiles), image (rotary 32) and a narrow odd shape (37 rows, 3 heads, dim 40, rotary 24, a
+    /// partial last item group): q, k and v bit-identical, and the q/k outputs differ from their inputs.
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+    fn head_pack_lanes_match_the_shared_memory_kernel_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let module = cubin::module(&device.ctx, "vision_ops")?;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let mut pass = true;
+        for (label, rows, tokens, heads, dim, rotary) in [
+            ("video", 2 * 1797, 1797, 32, 64, 48),
+            ("image", 2 * 261, 261, 32, 64, 32),
+            ("narrow", 37, 37, 3, 40, 24),
+        ] {
+            let elements = rows * heads * dim;
+            let mut state = 0x51ed_270bu32;
+            let qkv: Vec<u16> = (0..3 * elements)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = ((state >> 20) as f32 - 2048.0) / 512.0;
+                    if fp16 {
+                        half::f16::from_f32(v).to_bits()
+                    } else {
+                        bf16::from_f32(v).to_bits()
+                    }
+                })
+                .collect();
+            let table: Vec<f32> = (0..tokens * rotary)
+                .map(|i| ((i * 37 % 1009) as f32 / 1009.0 * 6.2832).sin())
+                .collect();
+            let (qkv_d, table_d) = (s.clone_htod(&qkv)?, s.clone_htod(&table)?);
+            let run = |name: &str, per_block: usize| -> Result<Vec<u16>> {
+                let function = module.load_function(name)?;
+                let mut out = s.alloc_zeros::<u16>(3 * elements)?;
+                let (q, rest) = out.split_at_mut(elements);
+                let (k, v) = rest.split_at_mut(elements);
+                let (mut q, mut k, mut v) = (q, k, v);
+                unsafe {
+                    s.launch_builder(&function)
+                        .arg(&qkv_d)
+                        .arg(&table_d)
+                        .arg(&mut q)
+                        .arg(&mut k)
+                        .arg(&mut v)
+                        .arg(&(rows as u32))
+                        .arg(&(tokens as u32))
+                        .arg(&(heads as u32))
+                        .arg(&(dim as u32))
+                        .arg(&(rotary as u32))
+                        .arg(&1e-5f32)
+                        .launch(ops::grid((rows * heads).div_ceil(per_block), 256))?;
+                }
+                drop((q, k, v));
+                Ok(s.clone_dtoh(&out)?)
+            };
+            let old = run("rms_rotary_pack_qkv_bf16", 8)?;
+            let new = run("rms_rotary_pack_qkv_lanes_bf16", 32)?;
+            let differing = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+            let changed = new[..elements]
+                .iter()
+                .zip(&qkv[..elements])
+                .any(|(a, b)| a != b);
+            let ok = differing == 0 && changed;
+            pass &= ok;
+            println!(
+                "H3_HEAD_PACK_LANES shape={label} fp16={fp16} values={} differing={differing} q_changed={changed} {}",
+                new.len(),
+                if ok { "PASS" } else { "FAIL" }
+            );
+        }
+        ensure!(
+            pass,
+            "a head-pack shape differs from rms_rotary_pack_qkv_bf16"
+        );
+        Ok(())
     }
 
     #[test]
