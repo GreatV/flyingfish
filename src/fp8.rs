@@ -345,6 +345,23 @@ mod tests {
     use anyhow::Context;
 
     #[test]
+    fn e4m3_to_fp16_is_exact_for_all_256_codes() {
+        for code in 0u8..=255 {
+            let f32_val = decode_e4m3(code);
+            let f16_val = half::f16::from_f32(f32_val);
+            if (code & 0x7f) == 0x7f {
+                assert!(f16_val.is_nan(), "E4M3 NaN code 0x{code:02x}");
+            } else {
+                assert_eq!(
+                    f16_val.to_f32().to_bits(),
+                    f32_val.to_bits(),
+                    "E4M3 code 0x{code:02x} not exact in FP16"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn nvfp4_e2m1_and_effective_weight_contract() {
         let magnitudes = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
         for code in 0u8..16 {
