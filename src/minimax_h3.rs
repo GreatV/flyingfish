@@ -2966,6 +2966,42 @@ pub fn image_reference_vae_input(
     })
 }
 
+/// Mixes one cropped reference VAE latent `[C, H, W]` with `mix_noise` at [`KEYFRAME_NOISE_AUG`]
+/// and patchifies it into DiT input rows.
+pub fn mix_and_patchify_reference_latent(
+    spec: &ImageSpec,
+    latent: &[f32],
+    mix_noise: &[f32],
+    [lat_h, lat_w]: [usize; 2],
+) -> Result<Vec<f32>> {
+    let expected = spec
+        .in_channels
+        .checked_mul(lat_h)
+        .and_then(|n| n.checked_mul(lat_w))
+        .context("reference latent extent overflows")?;
+    ensure!(
+        latent.len() == expected && mix_noise.len() == expected,
+        "reference latent mix extent mismatch: latent={}, noise={}, expected={expected}",
+        latent.len(),
+        mix_noise.len()
+    );
+    let mix_scale = KEYFRAME_NOISE_AUG as f32;
+    let mixed: Vec<f32> = latent
+        .iter()
+        .zip(mix_noise)
+        .map(|(&value, &draw)| mix_scale * value + (1.0 - mix_scale) * draw)
+        .collect();
+    ensure!(
+        mixed.iter().all(|value| value.is_finite()),
+        "non-finite reference row"
+    );
+    Ok(patchify_latents(
+        &mixed,
+        (spec.in_channels, 1, lat_h, lat_w),
+        spec.patch,
+    ))
+}
+
 /// Tokenized text/edit prompt, row modality tags, validated mRoPE positions, and packed vision inputs.
 #[derive(Clone, Debug)]
 pub struct ImagePresentation {
@@ -3985,5 +4021,41 @@ fn consolidated_image_host_helpers_match_geometry_and_adaln_compaction() -> Resu
         prepared.cropped,
         spec.in_channels * prepared.latent_extent[0] * prepared.latent_extent[1]
     );
+
+    let [lat_h, lat_w] = [2usize, 4usize];
+    let total = spec.in_channels * lat_h * lat_w;
+    let latent: Vec<f32> = (0..total)
+        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.25)
+        .collect();
+    let mix_noise: Vec<f32> = (0..total)
+        .map(|i| (((i * 23 + 7) % 31) as f32 - 15.0) * 0.5)
+        .collect();
+    let rows = mix_and_patchify_reference_latent(&spec, &latent, &mix_noise, [lat_h, lat_w])?;
+    let t = KEYFRAME_NOISE_AUG as f32;
+    let expected_mixed: Vec<f32> = latent
+        .iter()
+        .zip(&mix_noise)
+        .map(|(&v, &n)| t * v + (1.0 - t) * n)
+        .collect();
+    assert_eq!(
+        rows,
+        patchify_latents(
+            &expected_mixed,
+            (spec.in_channels, 1, lat_h, lat_w),
+            spec.patch
+        )
+    );
+    assert!(
+        mix_and_patchify_reference_latent(&spec, &latent[..total - 1], &mix_noise, [lat_h, lat_w])
+            .is_err()
+    );
+    let mut bad_latent = latent.clone();
+    bad_latent[5] = f32::NAN;
+    assert!(
+        mix_and_patchify_reference_latent(&spec, &bad_latent, &mix_noise, [lat_h, lat_w]).is_err()
+    );
+    let mut bad_noise = mix_noise.clone();
+    bad_noise[7] = f32::INFINITY;
+    assert!(mix_and_patchify_reference_latent(&spec, &latent, &bad_noise, [lat_h, lat_w]).is_err());
     Ok(())
 }

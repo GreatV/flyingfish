@@ -987,36 +987,18 @@ fn read_decoder_weight_chunk(
         destination_offset / width * 4,
         dst.len() / width * 4,
     )?;
-    ensure!(
-        <f32 as Element>::finite(src),
-        "nonfinite video weight {name}"
-    );
     if width == 4 {
+        ensure!(
+            <f32 as Element>::finite(src),
+            "nonfinite video weight {name}"
+        );
         dst.copy_from_slice(src);
     } else {
-        for (src, dst) in src
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst.as_chunks_mut::<2>().0)
-        {
-            let value = f32::from_le_bytes(*src);
-            if matches!(
-                arch.decoder_weight_narrow(name),
-                crate::backend::setup::DecoderNarrow::F32ToFp16
-            ) {
-                let narrowed = half::f16::from_f32(value);
-                ensure!(narrowed.is_finite(), "FP16 overflow for {name}");
-                *dst = narrowed.to_bits().to_le_bytes();
-            } else {
-                let narrowed = bf16::from_f32(value);
-                ensure!(
-                    narrowed.is_finite(),
-                    "BF16 overflow for video weight {name}"
-                );
-                *dst = narrowed.to_bits().to_le_bytes();
-            }
-        }
+        let fp16 = matches!(
+            arch.decoder_weight_narrow(name),
+            crate::backend::setup::DecoderNarrow::F32ToFp16
+        );
+        crate::tensors::narrow_f32_weight_bytes(name, src, dst, fp16)?;
     }
     Ok(())
 }

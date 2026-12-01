@@ -3169,26 +3169,16 @@ fn image_render(
         reference_extents.push((lat_h, lat_w));
     }
     ensure!(cursor == generated_at, "posterior draw extent");
-    let mix_scale = crate::minimax_h3::KEYFRAME_NOISE_AUG as f32;
     let mut mix_cursor = mix_at;
     for (latent, pref) in encoded.iter().zip(&prepared) {
-        let [lat_h, lat_w] = pref.latent_extent;
         let mix = &noise[mix_cursor..mix_cursor + pref.cropped];
         mix_cursor += pref.cropped;
-        let mixed: Vec<f32> = latent
-            .iter()
-            .zip(mix)
-            .map(|(&value, &draw)| mix_scale * value + (1.0 - mix_scale) * draw)
-            .collect();
-        ensure!(
-            mixed.iter().all(|value| value.is_finite()),
-            "non-finite reference row"
-        );
-        reference_rows.extend(crate::minimax_h3::patchify_latents(
-            &mixed,
-            (spec.in_channels, 1, lat_h, lat_w),
-            spec.patch,
-        ));
+        reference_rows.extend(crate::minimax_h3::mix_and_patchify_reference_latent(
+            spec,
+            latent,
+            mix,
+            pref.latent_extent,
+        )?);
     }
     ensure!(mix_cursor == noise.len(), "mix draw extent");
     let (layout, text) =
