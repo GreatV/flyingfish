@@ -153,7 +153,7 @@ impl FullAttentionPlan {
             max_rows: rows,
             ..self.limits
         };
-        check_limits(limits)?;
+        check_limits(&self.spec, limits)?;
         check_bindings(&bindings, limits, &self.spec)?;
         let ws = AttentionWorkspace::new(&self.spec, rows, limits.capacity, limits.key_chunk)?;
         let segment_rows = u32::try_from(ws.segment_rows)?;
@@ -194,7 +194,12 @@ impl FullAttentionPlan {
 
 pub(crate) struct FullAttentionOps;
 
-fn check_limits(limits: AttentionLimits) -> Result<()> {
+fn check_limits(spec: &FullAttentionSpec, limits: AttentionLimits) -> Result<()> {
+    spec.validate()?;
+    ensure!(
+        u64::from(limits.max_rows) * u64::from(spec.hq) * u64::from(D) <= i32::MAX as u64,
+        "HD256 query grid exceeds signed kernel indexing"
+    );
     ensure!(limits.causal <= 1, "invalid full attention causal mode");
     ensure!(
         limits.capacity > 0 && limits.capacity <= i32::MAX as u32,
@@ -255,6 +260,10 @@ fn check_bindings(
     let cap = b.compact.map_or(limits.capacity, |v| v.ring as u32);
     let input_width = if b.gate.is_some() { 2 * D } else { D };
     want(&b.q_gate, [rows, spec.hq, input_width], "q_gate")?;
+    ensure!(
+        i32::try_from(b.q_gate.stride[0]).is_ok(),
+        "HD256 projection row stride exceeds the signed kernel ABI"
+    );
     ensure!(
         (if b.gate.is_some() {
             b.q_gate.stride[0] == u64::from(spec.hq) * u64::from(input_width)
@@ -403,8 +412,7 @@ impl FullAttentionOps {
         spec: &FullAttentionSpec,
         limits: AttentionLimits,
     ) -> Result<WorkspaceReq> {
-        spec.validate()?;
-        check_limits(limits)?;
+        check_limits(spec, limits)?;
         let ws = AttentionWorkspace::new(spec, limits.max_rows, limits.capacity, limits.key_chunk)?;
         Ok(WorkspaceReq {
             bytes: ws.bytes,
@@ -432,8 +440,7 @@ impl FullAttentionOps {
         common: CommonOpsRef,
         template: Option<&FullAttentionPlan>,
     ) -> Result<FullAttentionPlan> {
-        spec.validate()?;
-        check_limits(limits)?;
+        check_limits(spec, limits)?;
         check_bindings(&bindings, limits, spec)?;
         #[cfg(feature = "rocm")]
         ctx.require_wmma().context("HD256 full attention")?;
@@ -564,7 +571,7 @@ impl FullAttentionOps {
         spec: &FullAttentionSpec,
         limits: AttentionLimits,
     ) -> Result<WorkspaceReq> {
-        check_limits(limits)?;
+        check_limits(spec, limits)?;
         let ws = AttentionWorkspace::new(spec, limits.max_rows, limits.capacity, limits.key_chunk)?;
         Ok(WorkspaceReq {
             bytes: ws.bytes - ws.k_norm,
@@ -915,8 +922,35 @@ mod tests {
         bindings.norm_mode = RmsMode::Standard;
         draft_spec.validate()?;
         check_bindings(&bindings, limits, &draft_spec)?;
+        bindings.q_gate =
+            unsafe { Tensor::new(0x1000, [37, 8, 256], [i32::MAX as u64, 256, 1], 1 << 38)? };
+        check_bindings(&bindings, limits, &draft_spec)?;
+        bindings.q_gate =
+            unsafe { Tensor::new(0x1000, [37, 8, 256], [i32::MAX as u64 + 1, 256, 1], 1 << 38)? };
+        assert!(check_bindings(&bindings, limits, &draft_spec).is_err());
+        bindings.q_gate = view([37, 8, 256], [3072, 256, 1])?;
         bindings.q_gate.stride[1] = 512;
         assert!(check_bindings(&bindings, limits, &draft_spec).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn signed_flat_query_limit_is_checked_before_allocation() -> Result<()> {
+        let spec = FullAttentionSpec::q38();
+        let limits = AttentionLimits {
+            capacity: 349_536,
+            max_rows: 349_525,
+            key_chunk: 128,
+            causal: 1,
+        };
+        FullAttentionOps::workspace(&spec, limits)?;
+        FullAttentionOps::preprocess_workspace(&spec, limits)?;
+        let overflow = AttentionLimits {
+            max_rows: 349_526,
+            ..limits
+        };
+        assert!(FullAttentionOps::workspace(&spec, overflow).is_err());
+        assert!(FullAttentionOps::preprocess_workspace(&spec, overflow).is_err());
         Ok(())
     }
 
