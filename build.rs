@@ -658,6 +658,8 @@ fn main() {
                 ("_h32", &["-DGDN_HEADS=32"]),
                 ("_per_channel", &["-DGDN_HEADS=64", "-DGDN_KHEADS=64"]),
             ]
+        } else if name == "tcmqa" {
+            &[("", &[]), ("_native_half", &["-DTCMQA_NATIVE_HALF"])]
         } else if name == "tcmqa_d256" {
             &[
                 ("", &[]),
@@ -684,6 +686,9 @@ fn main() {
         for (suffix, defines) in variants {
             let name = format!("{name}{suffix}");
             for sm in &archs {
+                if *suffix == "_native_half" && *sm != 75 {
+                    continue;
+                }
                 let arch_specific = if name.ends_with("_sm90") {
                     Some(90)
                 } else if name.ends_with("_sm120") {

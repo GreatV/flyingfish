@@ -77,6 +77,38 @@
 
 using bf16 = __nv_bfloat16;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+#include <assert.h>
+#include <cuda_fp16.h>
+
+__device__ __forceinline__ __half tcmqa_checked_half(float value) {
+  assert(isfinite(value) && fabsf(value) <= 65504.0f && "TCMQA FP16 activation outside finite range");
+  return __float2half_rn(value);
+}
+
+__device__ __forceinline__ unsigned tcmqa_half_pair(unsigned pair) {
+#ifdef TCMQA_NATIVE_HALF
+  const __half2 value = __halves2half2(__ushort_as_half(pair), __ushort_as_half(pair >> 16));
+  assert(isfinite(__low2float(value)) && isfinite(__high2float(value)) && "TCMQA nonfinite FP16 input");
+  return pair;
+#else
+  const float lo = __uint_as_float(pair << 16);
+  const float hi = __uint_as_float(pair & 0xffff0000u);
+  return unsigned(__half_as_ushort(tcmqa_checked_half(lo))) |
+         (unsigned(__half_as_ushort(tcmqa_checked_half(hi))) << 16);
+#endif
+}
+
+__device__ __forceinline__ bf16 tcmqa_output(float value) {
+  const __half h = tcmqa_checked_half(value);
+#ifdef TCMQA_NATIVE_HALF
+  return __ushort_as_bfloat16(__half_as_ushort(h));
+#else
+  return __float2bfloat16_rn(__half2float(h));
+#endif
+}
+#endif
+
 constexpr int HQ  = 16;                 // q heads
 constexpr int HKV = 2;                  // kv heads
 constexpr int GQA = HQ / HKV;           // 8 q heads per kv head
@@ -214,8 +246,14 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned (&r)[2], const void* p) {
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a[0]), "r"(a[1]),
-               "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #else
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -226,8 +264,13 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
 }
 // Pack two fp32 into one bf16x2 register (round-to-nearest).
 __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+  return unsigned(__half_as_ushort(tcmqa_checked_half(lo))) |
+         (unsigned(__half_as_ushort(tcmqa_checked_half(hi))) << 16);
+#else
   const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const unsigned*>(&t);
+#endif
 }
 // cp.async 16B copy; sz = 0 zero-fills the destination (dead rows).
 __device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
@@ -238,6 +281,10 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
                  : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
                  : "l"(src));
   }
+  x = tcmqa_half_pair(x);
+  y = tcmqa_half_pair(y);
+  z = tcmqa_half_pair(z);
+  w = tcmqa_half_pair(w);
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_u32(dst)), "r"(x), "r"(y),
                "r"(z), "r"(w));
 #else
@@ -304,6 +351,10 @@ __device__ __forceinline__ void tcmqa_phase1_body(
         val = *reinterpret_cast<const uint4*>(q + (size_t)(p % M) * q_tok_stride +
                                               (size_t)(kv * GQA + p / M) * q_head_stride +
                                               seg * 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+      val = make_uint4(tcmqa_half_pair(val.x), tcmqa_half_pair(val.y),
+                       tcmqa_half_pair(val.z), tcmqa_half_pair(val.w));
+#endif
       const int qseg = SWZ ? ((seg ^ (r & 7)) * 8) : (seg * 8);
       *reinterpret_cast<uint4*>(qsm + r * LDSQ + qseg) = val;
     }
@@ -572,7 +623,11 @@ __device__ __forceinline__ void tcmqa_phase2_body(const float* __restrict__ p_m,
   const float inv = (lse > 0.0f) ? (1.0f / lse) : 0.0f;
   // only group 0 holds the reduced acc
   if (g == 0) o[(size_t)qi * o_tok_stride + (size_t)qh * o_head_stride + d] =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+      tcmqa_output(acc * inv);
+#else
       __float2bfloat16(acc * inv);
+#endif
 }
 
 __device__ __forceinline__ void tcmqa_phase2_short_body(
@@ -640,7 +695,11 @@ __device__ __forceinline__ void tcmqa_phase2_short_body(
     for (int k = 1; k < groups; ++k) acc += red[k * DH + d];
     const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
     o[(size_t)qi * o_tok_stride + (size_t)qh * o_head_stride + d] =
-        __float2bfloat16(acc * inv);
+  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+      tcmqa_output(acc * inv);
+#else
+      __float2bfloat16(acc * inv);
+#endif
   }
 }
 

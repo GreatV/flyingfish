@@ -2132,6 +2132,210 @@ fn masked_attention_reference(
 }
 
 #[cfg(feature = "rocm")]
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU lease"]
+fn tcmqa_d128_precision_gpu() -> Result<()> {
+    use crate::backend::cuda::verification::{Query, Verification};
+    use half::f16;
+    ensure!(
+        std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let c = config()?;
+    let capacity = 129;
+    let rows = 3;
+    let convert = |v: &[bf16], half| {
+        v.iter()
+            .map(|x| {
+                if half {
+                    bf16::from_bits(f16::from_f32(x.to_f32()).to_bits())
+                } else {
+                    *x
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let occupancy = verification::phase1_residency(&d.ctx)?;
+    ensure!(
+        occupancy[1..].iter().all(|&v| v > 0),
+        "D128 phase 1 has zero resident CTAs"
+    );
+    let mut defects = 0;
+    for start in [0usize, 31, 63, 65] {
+        let mut q = vec![bf16::ZERO; rows * 2560];
+        let mut k = vec![bf16::ZERO; 2 * capacity * 128];
+        let mut v = vec![bf16::ZERO; k.len()];
+        for r in 0..rows {
+            for head in 0..16 {
+                let col = (head * 19 + 11) % 128;
+                q[r * 2560 + head * 128 + col] = bf16::from_bits(0x3f80);
+            }
+        }
+        for group in 0..2 {
+            for pos in 0..capacity {
+                let at = (group * capacity + pos) * 128;
+                for head in 0..8 {
+                    let mark = if head % 2 == 0 { start } else { start + 1 };
+                    let col = ((group * 8 + head) * 19 + 11) % 128;
+                    k[at + col] = bf16::from_f32(if pos == mark { 512.0 } else { 0.0 });
+                }
+                for col in 0..128 {
+                    let offset = if pos == start || pos == start + 1 {
+                        8
+                    } else {
+                        0
+                    };
+                    v[at + col] = bf16::from_f32((1 + group * 16 + col % 7 + offset) as f32);
+                }
+            }
+        }
+        for tree in [false, true] {
+            let masks = if tree { [1, 3, 5] } else { [1, 3, 7] };
+            let reference = masked_attention_reference(&q, &k, &v, start, capacity, &masks);
+            let mut exact = Vec::with_capacity(rows * 2048);
+            for (r, &mask) in masks.iter().enumerate() {
+                for head in 0..16 {
+                    let mark = usize::from(head % 2 != 0);
+                    let visible = mask & (1 << mark) != 0;
+                    let live = start + mask.count_ones() as usize;
+                    let marked = (mask & 3).count_ones() as usize;
+                    for col in 0..128 {
+                        let base = 1 + head / 8 * 16 + col % 7;
+                        let mean = if visible {
+                            (base + 8) as f32
+                        } else {
+                            base as f32 + 8.0 * marked as f32 / live as f32
+                        };
+                        exact.push(mean);
+                    }
+                }
+                ensure!(exact.len() == (r + 1) * 2048, "reference row extent");
+            }
+            ensure!(
+                reference
+                    .iter()
+                    .zip(&exact)
+                    .all(|(actual, &want)| *actual == bf16::from_f32(want)),
+                "Runner FAIL D128 analytic and numerical references diverged"
+            );
+            for native_half in [false, true] {
+                if native_half && !d.info.arch.fp16_stored_half() {
+                    continue;
+                }
+                let expected: Vec<u16> = exact
+                    .iter()
+                    .map(|&v| {
+                        if native_half {
+                            f16::from_f32(v).to_bits()
+                        } else if d.info.arch.fp16_stored_half() {
+                            bf16::from_f32(f16::from_f32(v).to_f32()).to_bits()
+                        } else {
+                            bf16::from_f32(v).to_bits()
+                        }
+                    })
+                    .collect();
+                let dq = s.clone_htod(&convert(&q, native_half))?;
+                let dk = s.clone_htod(&convert(&k, native_half))?;
+                let dv = s.clone_htod(&convert(&v, native_half))?;
+                let prefix = s.clone_htod(&[start as i32])?;
+                let ancestors = s.clone_htod(&masks)?;
+                for op in [
+                    MultiImpl::Tcmqa,
+                    MultiImpl::TcmqaShort,
+                    MultiImpl::TcmqaW,
+                    MultiImpl::TcmqaWShort,
+                    MultiImpl::TcmqaWs,
+                ] {
+                    let threads = if op.phase1() == MultiImpl::Tcmqa {
+                        128
+                    } else {
+                        256
+                    };
+                    let plan = MultiPlan {
+                        implementation: op,
+                        launch: AttentionPlan {
+                            chunk: 64,
+                            qpack: 8,
+                            threads,
+                            merge_threads: 256,
+                        },
+                    };
+                    let mut kernel = Verification::with_storage(
+                        &d.ctx,
+                        s,
+                        &c,
+                        MultiShape {
+                            rows,
+                            capacity,
+                            causal: !tree,
+                        },
+                        plan,
+                        native_half,
+                    )?;
+                    let shape = verification::Shape {
+                        rows,
+                        start,
+                        q_heads: 16,
+                        kv_heads: 2,
+                        head_dim: 128,
+                        capacity,
+                        causal: !tree,
+                        window_left: None,
+                    };
+                    let mut out = s.alloc_zeros::<bf16>((rows + 1) * 2048)?;
+                    for graph in [false, true] {
+                        s.memset_zeros(&mut out)?;
+                        if graph {
+                            s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                        }
+                        let launch = if tree {
+                            kernel.run_tree(
+                                Query {
+                                    qkv: &dq,
+                                    k: &dk,
+                                    v: &dv,
+                                    out: &mut out,
+                                    prefix: &prefix,
+                                    shape,
+                                },
+                                &ancestors,
+                            )
+                        } else {
+                            kernel.run(&dq, &dk, &dv, &mut out, &prefix, shape)
+                        };
+                        if graph {
+                            let captured =
+                                s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                            launch?;
+                            captured?.context("empty D128 capture")?.launch()?;
+                        } else {
+                            launch?;
+                        }
+                        let got = s.clone_dtoh(&out)?;
+                        let bad = got[..rows * 2048]
+                            .iter()
+                            .zip(&expected)
+                            .filter(|(a, b)| a.to_bits() != **b)
+                            .count();
+                        let ok = bad == 0 && got[rows * 2048..].iter().all(|&x| x == bf16::ZERO);
+                        defects += usize::from(!ok);
+                        println!(
+                            "D128_PRECISION start={start} tree={tree} native_half={native_half} op={op:?} graph={graph} mismatches={bad} {}",
+                            if ok { "PASS" } else { "DEFECT" }
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!("D128_PRECISION_SUMMARY defects={defects}");
+    ensure!(defects == 0, "D128 precision defects {defects}");
+    Ok(())
+}
+
 fn tcmqa_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
