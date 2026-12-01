@@ -1615,6 +1615,36 @@ impl Music3SynWeights {
 }
 
 impl Loader<'_> {
+    #[cfg(feature = "cuda")]
+    fn check_nvfp4_f16(&self, stem: &str) -> Result<()> {
+        let tensor = |suffix: &str| {
+            let name = format!("{stem}.{suffix}");
+            let file = self
+                .index
+                .weight_map
+                .get(&name)
+                .with_context(|| format!("missing NVFP4 tensor {name}"))?;
+            self.tensors
+                .get(file)
+                .with_context(|| format!("missing shard for {name}"))?
+                .tensor(&name)
+                .with_context(|| format!("reading {name}"))
+        };
+        let global = tensor("weight_scale_2")?;
+        let global = f32::from_le_bytes(
+            global
+                .data()
+                .try_into()
+                .with_context(|| format!("invalid {stem}.weight_scale_2 extent"))?,
+        );
+        crate::fp8::check_nvfp4_f16_range(
+            stem,
+            tensor("weight")?.data(),
+            tensor("weight_scale")?.data(),
+            global,
+        )
+    }
+
     pub(super) fn load_bytes(
         &mut self,
         name: &str,
@@ -4048,6 +4078,18 @@ impl WeightCatalog {
         let phase = Instant::now();
         let ((tensors, bytes, upload_timings), upload_digest) =
             checkpoint_mapped(&mapped, d, Some(&manifest), hash_uploads, |loader| {
+                #[cfg(feature = "cuda")]
+                if spec.linear_format == crate::model_spec::LinearFormat::NvFp4
+                    && d.info.arch.fp16_stored_half()
+                {
+                    for (name, entry) in &manifest.entries {
+                        if entry.load
+                            && let Some(stem) = name.strip_suffix(".weight_scale_2")
+                        {
+                            loader.check_nvfp4_f16(stem)?;
+                        }
+                    }
+                }
                 let mut tensors = BTreeMap::new();
                 let mut processed = BTreeSet::new();
                 let mut iter = manifest.entries.iter().peekable();

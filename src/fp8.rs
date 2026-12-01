@@ -120,7 +120,7 @@ pub fn encode_e4m3(value: f32) -> u8 {
     (sign << 7) | ((e as u8) << 3) | m as u8
 }
 
-#[cfg(test)]
+#[cfg(any(feature = "cuda", test))]
 fn decode_e2m1(code: u8) -> f32 {
     let magnitude = match code & 7 {
         0 => return 0.0f32,
@@ -133,6 +133,51 @@ fn decode_e2m1(code: u8) -> f32 {
         _ => 6.0,
     };
     f32::from_bits(magnitude.to_bits() | (u32::from(code & 8) << 28))
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn check_nvfp4_f16_range(
+    stem: &str,
+    packed: &[u8],
+    scales: &[u8],
+    global: f32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        global.is_finite(),
+        "nonfinite NVFP4 global scale {stem}.weight_scale_2"
+    );
+    anyhow::ensure!(
+        scales.len().checked_mul(8) == Some(packed.len()),
+        "invalid NVFP4 group extent for {stem}.weight"
+    );
+    // Every E4M3 scale byte also receives the native upload finiteness check.
+    if global.abs() * 448.0 * 6.0 <= 65504.0 {
+        return Ok(());
+    }
+    for (group, (&scale, bytes)) in scales.iter().zip(packed.chunks_exact(8)).enumerate() {
+        anyhow::ensure!(
+            scale & 0x7f != 0x7f,
+            "nonfinite {stem}.weight_scale group {group}"
+        );
+        let factor = decode_e4m3(scale) * global;
+        anyhow::ensure!(
+            factor.is_finite(),
+            "nonfinite {stem}.weight_scale × {stem}.weight_scale_2 at group {group}"
+        );
+        if factor.abs() * 6.0 <= 65504.0 {
+            continue;
+        }
+        for &byte in bytes {
+            for code in [byte & 15, byte >> 4] {
+                let value = decode_e2m1(code) * factor;
+                anyhow::ensure!(
+                    half::f16::from_f32(value).is_finite(),
+                    "NVFP4 weight outside FP16 range in {stem}.weight group {group}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn effective_weight(code: u8, scale: bf16) -> bf16 {
@@ -342,6 +387,34 @@ pub(crate) fn nvfp4_linear_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvfp4_f16_range_checks_actual_codes_when_the_envelope_exceeds_fp16() {
+        let name = "projection";
+        let codes = [0x22; 8];
+        check_nvfp4_f16_range(name, &codes, &[0x38], 65504.0).unwrap();
+        for sign in [1.0, -1.0] {
+            check_nvfp4_f16_range(name, &codes, &[0x38], sign * 65519.0).unwrap();
+            let error = check_nvfp4_f16_range(name, &codes, &[0x38], sign * 65520.0).unwrap_err();
+            assert!(error.to_string().contains("projection.weight group"));
+        }
+        check_nvfp4_f16_range(name, &[0; 8], &[0x7e], 1000.0).unwrap();
+        for packed in [0x27, 0x72] {
+            let mut bad = codes;
+            bad[7] = packed;
+            let error = check_nvfp4_f16_range(name, &bad, &[0x38], 11000.0).unwrap_err();
+            assert!(error.to_string().contains("projection.weight group"));
+        }
+        for (scale, global) in [(0x38, f32::NAN), (0x38, f32::INFINITY), (0xff, 65504.0)] {
+            let error = check_nvfp4_f16_range(name, &codes, &[scale], global).unwrap_err();
+            let tensor = if global.is_finite() {
+                "projection.weight_scale group"
+            } else {
+                "projection.weight_scale_2"
+            };
+            assert!(error.to_string().contains(tensor));
+        }
+    }
     use anyhow::Context;
 
     #[test]

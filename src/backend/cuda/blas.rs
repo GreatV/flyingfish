@@ -1195,9 +1195,9 @@ impl Blas {
         self.fp8 = Some(fp8);
         Ok(())
     }
-    pub(crate) fn enable_nvfp4(&mut self, ctx: &Arc<cudarc::driver::CudaContext>) -> Result<()> {
+    pub(crate) fn enable_nvfp4(&mut self, device: &super::Device) -> Result<()> {
         ensure!(self.nvfp4.is_none(), "NVFP4 operators already bound");
-        let nvfp4 = super::linear::NvFp4Ops::new(ctx)?;
+        let nvfp4 = super::linear::NvFp4Ops::new(device)?;
         nvfp4.require_rows(crate::linear_plan::MAX_SKINNY_ROWS)?;
         self.nvfp4 = Some(nvfp4);
         Ok(())
