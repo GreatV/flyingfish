@@ -555,10 +555,12 @@ impl PreNormBlock {
             mul(rows, u64::from(moe.experts) * 6)?,
             add(assignments * 24, u64::from(moe.experts) * 36 + rows * 4)?,
         )?;
-        let sampler = add(
-            mul(rows, u64::from(spec.vocab) * 6)?,
-            super::sample::BlockSampler::work_bytes(rows as u32, spec.vocab, spec.eos.len())?,
+        let logits = mul(
+            rows * u64::from(spec.vocab),
+            (size_of::<bf16>() + size_of::<f32>()) as u64,
         )?;
+        let sampler =
+            super::sample::BlockSampler::work_bytes(rows as u32, spec.vocab, spec.eos.len())?;
         let rotary = mul(u64::from(capacity), u64::from(spec.rotary_dim) * 2)?;
         let mut work = 4 << 20;
         for bytes in [
@@ -569,6 +571,7 @@ impl PreNormBlock {
             moe_scratch,
             contributions,
             routes,
+            logits,
             sampler,
             rotary,
         ] {
