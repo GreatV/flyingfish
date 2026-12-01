@@ -499,6 +499,7 @@ pub(crate) struct GdnBindings {
 }
 
 struct Kernels {
+    half_norm: Option<CudaFunction>,
     step: Option<CudaFunction>,
     gate: CudaFunction,
     conv: CudaFunction,
@@ -867,6 +868,24 @@ impl GdnOps {
         bindings: GdnBindings,
         cw_p2: bool,
     ) -> Result<GdnPlan> {
+        #[cfg(feature = "cuda")]
+        let half = cubin::capability(ctx)? < 80;
+        #[cfg(feature = "rocm")]
+        let half = false;
+        Self::prepare_modules(ctx, spec, max_rows, bindings, cw_p2, half, |name| {
+            cubin::module(ctx, name)
+        })
+    }
+
+    fn prepare_modules(
+        ctx: &Arc<CudaContext>,
+        spec: &GdnSpec,
+        max_rows: u32,
+        bindings: GdnBindings,
+        cw_p2: bool,
+        half: bool,
+        load: impl Fn(&str) -> Result<Arc<crate::backend::gpu::CudaModule>>,
+    ) -> Result<GdnPlan> {
         spec.validate()?;
         let ws = GdnWorkspace::new(spec, max_rows, cw_p2)?;
         let compact = ws.q_bf16.bytes > 0;
@@ -910,7 +929,7 @@ impl GdnOps {
             );
         }
 
-        let module = |name| cubin::module(ctx, &format!("gdn/{name}{suffix}"));
+        let module = |name| load(&format!("gdn/{name}{suffix}"));
         let conv = module("gdn_conv")?;
         let chunked_mod = module("gdn_chunked")?;
         let prep_mod = module("gdn_prep")?;
@@ -984,12 +1003,15 @@ impl GdnOps {
             })
         };
         let kernels = Kernels {
+            half_norm: half
+                .then(|| prep_mod.load_function("gdn_half_gated_norm"))
+                .transpose()?,
             step: if fused_step_geometry(spec) {
                 Some(module("gdn_rstep")?.load_function("gdn_step_fused")?)
             } else {
                 None
             },
-            gate: cubin::module(ctx, "q38_common")?.load_function(spec.gate_kernel()?)?,
+            gate: load("q38_common")?.load_function(spec.gate_kernel()?)?,
             hist_snapshot,
             core_snapshot,
             rstep,
@@ -1142,6 +1164,43 @@ impl GdnOps {
                 Self::run_verify(plan, stream, meta, scratch)?;
             } else {
                 Self::run(plan, stream, meta, phase, scratch)?;
+            }
+            if let (Some(kernel), Some(input)) = (&plan.kernels.half_norm, gated) {
+                let output = &plan.bindings.core_out.0;
+                input.x.validate()?;
+                input.gate.validate()?;
+                input.weight.validate()?;
+                ensure!(
+                    input.x.ptr == output.ptr
+                        && input.x.shape == output.shape
+                        && input.x.stride == output.stride
+                        && input.gate.shape == output.shape
+                        && input.gate.stride == output.stride
+                        && input.weight.shape == [DV]
+                        && input.weight.stride == [1],
+                    "GDN FP16 gated norm layout mismatch"
+                );
+                let mode = match input.mode {
+                    super::ops::GatedRmsMode::SiluBf16 => 0i32,
+                    super::ops::GatedRmsMode::SiluF32 => 1,
+                    super::ops::GatedRmsMode::SigmoidF32 => 2,
+                };
+                unsafe {
+                    stream
+                        .launch_builder(kernel)
+                        .arg(&output.ptr)
+                        .arg(&input.weight.ptr)
+                        .arg(&input.gate.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&mode)
+                        .arg(&plan.spec.rms_eps)
+                        .launch(LaunchConfig {
+                            grid_dim: (plan.spec.hv, plan.max_rows, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                return Ok(true);
             }
             return Ok(false);
         }
@@ -1734,6 +1793,349 @@ fn check_bindings(b: &GdnBindings, rows: u32, conv_dim: u32, hv: u32) -> Result<
 mod tests {
     use super::prep_grids;
     use crate::backend::gpu::{DevicePtr, LaunchConfig};
+
+    #[cfg(feature = "cuda")]
+    fn gdn_half_module(
+        ctx: &Arc<CudaContext>,
+        name: &str,
+    ) -> Result<Arc<crate::backend::gpu::CudaModule>> {
+        if cubin::capability(ctx)? < 80 {
+            return cubin::module(ctx, name);
+        }
+        let dir =
+            std::env::var_os("FF_GDN_COMPUTE75_PTX").context("missing compute_75 GDN modules")?;
+        let file = std::path::PathBuf::from(dir).join(format!("{name}.ptx"));
+        Ok(ctx.load_module(cudarc::nvrtc::Ptx::from_file(file))?)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gdn_half_rows(
+        device: &crate::backend::cuda::Device,
+        spec: GdnSpec,
+        rows: u32,
+        graph: bool,
+    ) -> Result<()> {
+        use cudarc::driver::sys;
+        let stream = &device.stream;
+        let verify = rows == 4;
+        let valid = if verify { 3 } else { rows };
+        let hv = spec.hv as usize;
+        let hk = spec.hk as usize;
+        let cd = spec.conv_dim()? as usize;
+        let word = |v| bf16::from_bits(half::f16::from_f32(v).to_bits());
+        let round = |v| half::f16::from_f32(v).to_f32();
+        let mut buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
+        let mut raw = vec![word(0.0); rows as usize * cd];
+        for (r, row) in raw.chunks_exact_mut(cd).enumerate() {
+            for h in 0..hk {
+                row[128 * h + 3] = word(1.);
+                row[(hk + h) * 128 + 3] = word(1.);
+            }
+            for h in 0..hv {
+                row[(2 * hk + h) * 128 + 7] =
+                    word(if (r + h).is_multiple_of(2) { 1. } else { -1. });
+            }
+            row[0] = word(if r.is_multiple_of(2) { 65504. } else { -65504. });
+        }
+        let mut conv = vec![word(0.); cd * 4];
+        for c in 1..cd {
+            conv[c * 4 + 3] = word(1.);
+        }
+        buffers.qkv = stream.clone_htod(&raw)?;
+        buffers.conv = stream.clone_htod(&conv)?;
+        buffers.history = stream.alloc_zeros(cd * 3)?;
+        buffers.state = stream.alloc_zeros(hv * 128 * 128)?;
+        buffers.a = stream.clone_htod(&vec![word(1.0); buffers.a.len()])?;
+        buffers.b = stream.clone_htod(&vec![word(-1.0); buffers.b.len()])?;
+        buffers.decay = match buffers.decay {
+            GeometryDecay::Bf16(a, b) => GeometryDecay::Bf16(
+                stream.clone_htod(&vec![word(-0.25); a.len()])?,
+                stream.clone_htod(&vec![word(0.125); b.len()])?,
+            ),
+            GeometryDecay::F32(a, b) => GeometryDecay::F32(
+                stream.clone_htod(&vec![-0.25; a.len()])?,
+                stream.clone_htod(&vec![0.125; b.len()])?,
+            ),
+        };
+        let bound = GdnOps::prepare_modules(
+            &device.ctx,
+            &spec,
+            rows,
+            buffers.bindings(stream, spec, rows, 0)?,
+            false,
+            true,
+            |name| gdn_half_module(&device.ctx, name),
+        )?;
+        let plan = if verify {
+            bound.for_rows(rows, Some(buffers.bind_snapshots(stream, spec)?))?
+        } else {
+            bound
+        };
+        let workspace = stream.alloc_zeros::<u8>(plan.ws.bytes as usize)?;
+        let scratch = Scratch {
+            ptr: workspace.device_ptr(stream).0,
+            bytes: plan.ws.bytes,
+        };
+        let metadata = geometry_meta(stream, 0, valid)?;
+        let meta = SeqRef {
+            ptr: metadata.device_ptr(stream).0,
+        };
+        let norm = stream.clone_htod(&[word(1.); 128])?;
+        let z = stream.clone_htod(&vec![word(1.); rows as usize * hv * 128])?;
+        let gated = GatedRmsInput {
+            x: plan.bindings.core_out.0,
+            weight: geometry_view(&norm, stream, [128], [1], 0)?,
+            gate: geometry_view(
+                &z,
+                stream,
+                [rows, spec.hv, 128],
+                [u64::from(spec.hv) * 128, 128, 1],
+                0,
+            )?,
+            mode: if hk == 64 {
+                super::super::ops::GatedRmsMode::SigmoidF32
+            } else {
+                super::super::ops::GatedRmsMode::SiluBf16
+            },
+        };
+        let execute = || -> Result<()> {
+            let phase = if rows == 1 {
+                ExecutionPhase::Decode
+            } else {
+                ExecutionPhase::Prefill
+            };
+            ensure!(GdnOps::run_step(
+                &plan,
+                stream,
+                meta,
+                phase,
+                scratch,
+                verify,
+                Some(&gated)
+            )?);
+            Ok(())
+        };
+        if graph {
+            stream.synchronize()?;
+            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let result = execute();
+            let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            result?;
+            captured?.context("empty GDN word-format graph")?.launch()?;
+        } else {
+            execute()?;
+        }
+        let output = stream.clone_dtoh(&buffers.out)?;
+        let state = stream.clone_dtoh(&buffers.state)?;
+        let history = stream.clone_dtoh(&buffers.history)?;
+        let snapshots = buffers
+            .snapshots
+            .as_ref()
+            .map(|(s, h)| -> Result<_> { Ok((stream.clone_dtoh(s)?, stream.clone_dtoh(h)?)) })
+            .transpose()?;
+        let sig = |x: f32| 1. / (1. + (-x).exp());
+        let decay = (-(-0.25f32).exp() * 1.125f32.exp().ln_1p()).exp();
+        let beta = round(sig(-1.0));
+        let key = round(sig(1.));
+        let k = key / (key * key + spec.l2_eps).sqrt();
+        for h in 0..hv {
+            let index = (h * 128 + 3) * 128 + 7;
+            let mut cell = 0.0;
+            for r in 0..valid as usize {
+                let sign = if (r + h).is_multiple_of(2) { 1. } else { -1. };
+                let v = round(sign * sig(sign));
+                let decayed = decay * cell;
+                cell = decayed + k * beta * (v - k * decayed);
+                let o = round((k / 128f32.sqrt()) * cell);
+                let scale = o / (o * o / 128. + spec.rms_eps).sqrt();
+                let want = round(if hk == 64 {
+                    scale * sig(1.)
+                } else {
+                    round(scale) * sig(1.)
+                });
+                let row = &output[(r * hv + h) * 128..(r * hv + h + 1) * 128];
+                // The fused and split reductions may straddle a single FP16 rounding boundary.
+                ensure!(
+                    row[7].to_bits().abs_diff(word(want).to_bits()) <= 1
+                        && row
+                            .iter()
+                            .enumerate()
+                            .all(|(d, x)| d == 7 || x.to_bits() & 0x7fff == 0),
+                    "GDN output h={h} row={r} expected {want} bits={:04x}",
+                    row[7].to_bits()
+                );
+                if let Some((snap, _)) = &snapshots
+                    && r + 1 < valid as usize
+                {
+                    ensure!(
+                        (snap[r * state.len() + index] - cell).abs() < 0.00002,
+                        "GDN state snapshot {r}/{h}"
+                    );
+                }
+            }
+            ensure!((state[index] - cell).abs() < 0.00002, "GDN state head {h}");
+            ensure!(
+                state[h * 16384..(h + 1) * 16384]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &v)| i == 3 * 128 + 7 || v == 0.0)
+            );
+        }
+        let check_history = |hist: &[f32], end: usize| -> Result<()> {
+            for (c, lanes) in hist.chunks_exact(3).enumerate() {
+                for (j, &value) in lanes.iter().enumerate() {
+                    let expected = (end + j).checked_sub(3).map_or(0., |r| {
+                        half::f16::from_bits(raw[r * cd + c].to_bits()).to_f32()
+                    });
+                    ensure!(
+                        value == expected,
+                        "GDN history row {end} channel {c} tap {j} {value} != {expected}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        check_history(&history, valid as usize)?;
+        if let Some((s, h)) = snapshots {
+            let written = valid as usize - 1;
+            for i in 0..written {
+                check_history(&h[i * cd * 3..(i + 1) * cd * 3], i + 1)?;
+            }
+            ensure!(
+                s[written * state.len()..]
+                    .iter()
+                    .chain(&h[written * cd * 3..])
+                    .all(|x| x.to_bits() == 0x7fc1_0001)
+            );
+        }
+        println!(
+            "PASS GDN FP16 channels={cd} rows={rows} valid={valid} graph={graph} output state history snapshot suffix"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires exclusive CUDA and compute_75 kernels on newer hardware"]
+    fn gdn_physical_half_rows_gpu() -> Result<()> {
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = crate::backend::cuda::Device::new(0)?;
+        ensure!(
+            half::f16::from_bits(0x3c00).to_f32() == 1.
+                && bf16::from_bits(0x3c00).to_f32() == 1. / 128.
+        );
+        for hv in [32, 48, 64] {
+            let spec = GdnSpec {
+                hv,
+                rms_eps: if hv == 64 { 1e-5 } else { 1e-6 },
+                hk: if hv == 64 { 64 } else { 16 },
+                gate_mode: if hv == 64 {
+                    GdnGateMode::PerChannel { lower_bound: None }
+                } else {
+                    GdnGateMode::PerHead
+                },
+                ..GdnSpec::q38()
+            };
+            for rows in [1, 4, 33] {
+                for graph in [false, true] {
+                    gdn_half_rows(&device, spec, rows, graph)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gdn_half_preview_commit(amplitude: f32) -> Result<()> {
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = crate::backend::cuda::Device::new(0)?;
+        let s = &device.stream;
+        let module = gdn_half_module(&device.ctx, "gdn/gdn_conv_h32")?;
+        let cd = 8192usize;
+        let word = |v| half::f16::from_f32(v).to_bits();
+        let mut raw = vec![0u16; 3 * cd];
+        let mut taps = vec![0u16; 4 * cd];
+        raw[13] = word(amplitude);
+        raw[cd + 13] = word(17.0);
+        raw[2 * cd + 13] = word(-1.0);
+        taps[13 * 4 + 3] = word(2.0);
+        let raw = s.clone_htod(&raw)?;
+        let taps = s.clone_htod(&taps)?;
+        let right = s.alloc_zeros::<u16>(3 * cd)?;
+        let hist = s.alloc_zeros::<f32>(3 * cd)?;
+        let out = s.alloc_zeros::<u16>(3 * cd)?;
+        let mask = s.clone_htod(&[1i32, 0, 1])?;
+        let overflow = amplitude.abs() > 65504. / 2.;
+        for preview in [!overflow, false] {
+            let kernel = module.load_function(if preview {
+                "gdn_conv_right_preview"
+            } else {
+                "gdn_conv_bf16_products_commit"
+            })?;
+            unsafe {
+                let mut args = s.launch_builder(&kernel);
+                args.arg(&raw).arg(&taps);
+                if preview {
+                    args.arg(&right);
+                }
+                args.arg(&hist)
+                    .arg(&mask)
+                    .arg(&out)
+                    .arg(&3i32)
+                    .launch(cfg(((cd / 256) as u32, if preview { 3 } else { 1 }, 1)))?;
+            }
+            let status = s.synchronize();
+            if overflow {
+                let fault = status.expect_err("overflowing FP16 GDN store succeeded");
+                ensure!(
+                    fault.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+                        || fault.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_LAUNCH_FAILED,
+                    "unexpected device error {fault}"
+                );
+                println!("PASS GDN rejected signed FP16 intermediate {amplitude} * 2");
+                return Ok(());
+            }
+            status?;
+            let h = s.clone_dtoh(&hist)?;
+            let expected_history = if preview {
+                [0., 0., 0.]
+            } else {
+                [0., amplitude, -1.]
+            };
+            ensure!(h[13 * 3..14 * 3] == expected_history);
+            let output = s.clone_dtoh(&out)?;
+            for (r, x) in [2. * amplitude, 0., -2.0].into_iter().enumerate() {
+                let expected = word(x / (1. + (-x).exp()));
+                ensure!(
+                    output[r * cd + 13].abs_diff(expected) <= 1,
+                    "GDN physical output mismatch at row {r} preview={preview}"
+                );
+            }
+        }
+        println!("PASS GDN preview preserves history and commit consumes only valid FP16 rows");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires exclusive CUDA and compute_75 kernels on newer hardware"]
+    fn gdn_half_masked_preview_commit_gpu() -> Result<()> {
+        gdn_half_preview_commit(1.)
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires an isolated CUDA context for the positive overflow fault"]
+    fn gdn_half_positive_overflow_gpu() -> Result<()> {
+        gdn_half_preview_commit(65504.)
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires an isolated CUDA context for the negative overflow fault"]
+    fn gdn_half_negative_overflow_gpu() -> Result<()> {
+        gdn_half_preview_commit(-65504.)
+    }
 
     #[test]
     fn fused_step_requires_compiled_geometry() {

@@ -551,6 +551,7 @@ extern "C" __global__ void q38_gate(
         y[row*ys0+h*ys1+d*ys2]=__float2bfloat16_rn(out);
     }
 }
+#include "gdn/gdn_half.cuh"
 #define GDN_GATES(HEADS, NAME) \
 extern "C" __global__ void NAME( \
     const __nv_bfloat16* a,const __nv_bfloat16* b,const __nv_bfloat16* a_log,const __nv_bfloat16* dt, \
@@ -615,6 +616,12 @@ extern "C" __global__ void gdn_gates_per_channel(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#undef __bfloat162float
+#undef __float2bfloat16_rn
+#undef bround
+#endif
 
 // Stateless LayerNorm: every declared row is valid. No text sequence/causal metadata.
 // One CTA per [row,head]; FP32 centered variance and affine, BF16 input/output.

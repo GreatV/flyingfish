@@ -17,6 +17,7 @@
 #include "../gpu_compat.cuh"
 #include <stdint.h>
 #include "../q38_contract.cuh"
+#include "gdn_half.cuh"
 #include "gdn_gate.cuh"
 
 #define GDN_THREADS 512
