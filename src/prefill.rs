@@ -83,6 +83,50 @@ pub fn device_reserve(total: usize) -> usize {
     total / 16
 }
 
+/// What sizes the KV cache when no capacity is given.
+#[derive(Clone, Copy, Debug)]
+pub enum KvDemand {
+    /// The request's rows: prompt plus generated tokens.
+    Request(usize),
+    /// Device bytes the weight placement left unused, and the fewest rows a session needs.
+    Remainder { bytes: usize, minimum: usize },
+}
+
+/// KV rows of `row_bytes` each: a request's rows rounded up to `tile`, or the rows the remainder
+/// holds floored to `tile`; at most `max_position`.
+pub fn kv_capacity(
+    demand: KvDemand,
+    row_bytes: usize,
+    tile: usize,
+    max_position: usize,
+) -> Result<usize> {
+    ensure!(
+        row_bytes > 0 && tile > 0 && max_position > 0,
+        "invalid KV geometry: row_bytes={row_bytes} tile={tile} max_position={max_position}"
+    );
+    match demand {
+        KvDemand::Request(need) => {
+            ensure!(
+                (1..=max_position).contains(&need),
+                "request needs {need} KV rows outside 1..={max_position}"
+            );
+            Ok(need
+                .div_ceil(tile)
+                .checked_mul(tile)
+                .context("KV capacity overflow")?
+                .min(max_position))
+        }
+        KvDemand::Remainder { bytes, minimum } => {
+            let rows = (bytes / row_bytes).min(max_position) / tile * tile;
+            ensure!(
+                rows >= minimum,
+                "{bytes} device bytes left by the weight placement hold {rows} KV rows of {row_bytes} bytes, below the {minimum} a session needs"
+            );
+            Ok(rows)
+        }
+    }
+}
+
 /// Host RAM reserve (`(available / 4).clamp(1 GiB, 4 GiB)`). Equals 4 GiB at 16 GiB+ available;
 /// scales on smaller hosts and exceeds `available` below 1 GiB so `checked_sub` errors.
 pub fn host_reserve(available: usize) -> usize {
@@ -1042,6 +1086,35 @@ pub(crate) fn try_price_reader_counts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kv_capacity_takes_only_what_the_weight_placement_leaves() -> anyhow::Result<()> {
+        use super::{DensePlacement, KvDemand, kv_capacity};
+        // MiniCPM-V KV row: 10 full-attention layers x 2 KV heads x 256 x 4 B.
+        let (row, tile, max_position) = (20_480, 256, 262_144);
+        assert_eq!(kv_capacity(KvDemand::Request(4097), row, tile, max_position)?, 4352);
+        assert_eq!(kv_capacity(KvDemand::Request(262_144), row, tile, max_position)?, 262_144);
+        assert!(kv_capacity(KvDemand::Request(262_145), row, tile, max_position).is_err());
+        let resident = |plan: &DensePlacement| plan.slots.iter().filter(|s| s.is_none()).count();
+        // 64 layers of 380,000,000 B on 17 GB: 42 resident beside two slots, 280,000,000 B left.
+        let budget = 17_000_000_000usize;
+        let weights = DensePlacement::new(&[380_000_000; 64], None, budget, 0)?;
+        assert_eq!(resident(&weights), 42);
+        let left = budget - weights.resident_bytes - 2 * weights.slot_bytes;
+        assert_eq!(left, 280_000_000);
+        let minimum = tile;
+        let remainder = |bytes| KvDemand::Remainder { bytes, minimum };
+        let rows = kv_capacity(remainder(left), row, tile, max_position)?;
+        assert_eq!(rows, 13_568);
+        let beside = DensePlacement::new(&[380_000_000; 64], None, budget - rows * row, 0)?;
+        assert_eq!(resident(&beside), 42);
+        // Planted mutant: KV sized before the weights takes max_position rows and moves 14 layers.
+        let first = kv_capacity(remainder(budget), row, tile, max_position)?;
+        let moved = DensePlacement::new(&[380_000_000; 64], None, budget - first * row, 0)?;
+        assert_eq!((first, resident(&moved)), (262_144, 28));
+        assert!(kv_capacity(remainder(1_000_000), row, tile, max_position).is_err());
+        Ok(())
+    }
+
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn resident_stage_rates_select_different_decoder_tiers() -> anyhow::Result<()> {
