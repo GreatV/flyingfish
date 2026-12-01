@@ -25,6 +25,7 @@ struct Kernels {
 
 pub(crate) struct State {
     stream: Arc<CudaStream>,
+    upload: Arc<CudaStream>,
     kernels: Kernels,
     capacity: usize,
     budget: usize,
@@ -147,6 +148,7 @@ impl State {
             logits: module.load_function("tree_logits")?,
         };
         Ok(Self {
+            upload: device.upload.clone(),
             kernels,
             capacity,
             budget,
@@ -315,6 +317,31 @@ impl State {
         c: &Config,
     ) -> Result<()> {
         ensure!(self.tree.is_some(), "tree prepare requires loaded metadata");
+        ensure!(
+            c.hidden_size == 2048
+                && c.vocab_size == self.vocab
+                && c.rms_norm_eps.is_finite()
+                && c.rms_norm_eps >= 0.0,
+            "tree embedding geometry differs from setup"
+        );
+        let elements = self
+            .vocab
+            .checked_mul(c.hidden_size)
+            .context("tree embedding extent overflow")?;
+        ensure!(
+            table.len() >= elements
+                && Arc::ptr_eq(table.context(), self.stream.context())
+                && (Arc::ptr_eq(table.stream(), &self.stream)
+                    || Arc::ptr_eq(table.stream(), &self.upload)),
+            "tree embedding table extent/context/stream mismatch"
+        );
+        weight.validate()?;
+        ensure!(
+            weight.shape == [c.hidden_size as u32]
+                && weight.stride == [1]
+                && weight.ptr.is_multiple_of(16),
+            "tree embedding norm requires a dense aligned hidden vector"
+        );
         let EmbedOut { ids, x, y } = out;
         self.buffer(prefix, 1)?;
         self.buffer(ids, self.budget)?;
