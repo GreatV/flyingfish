@@ -795,6 +795,14 @@ fn run_mode<const SETUP_ONLY: bool>(
     let noise_device_bytes =
         (noise.audio.len() + noise.posterior_eps.as_ref().map_or(0, |b| b.len())) * 4;
     let noise_charged = budget.charge_device("video_noise", noise_device_bytes)?;
+    charge_request_host(
+        &mut budget,
+        "video_noise_host",
+        &[
+            std::mem::size_of_val(noise.anchor.as_slice()),
+            std::mem::size_of_val(noise.video.as_slice()),
+        ],
+    )?;
     let (text, anchors) = match &draws {
         #[cfg(test)]
         NoiseDraws::Recorded(input) => {
@@ -849,6 +857,18 @@ fn run_mode<const SETUP_ONLY: bool>(
         replay.initial = (video_rows.clone(), s.clone_dtoh(audio)?);
     }
 
+    charge_request_host(
+        &mut budget,
+        "video_request_host",
+        &[
+            std::mem::size_of_val(text.as_slice()),
+            anchors
+                .iter()
+                .map(|anchor| std::mem::size_of_val(anchor.as_slice()))
+                .sum(),
+            std::mem::size_of_val(video_rows.as_slice()),
+        ],
+    )?;
     let sample_transient = video_rows.len() * 4 + text.len() * 2 + layout.rows() * 8;
     let ws_before_dit = blas.workspace_bytes();
     let (video, audio, mut hoist) = {
@@ -2167,6 +2187,16 @@ pub(super) fn video_request_host_bytes(
     Ok(sample_host.max(decode_host))
 }
 
+/// Charges the host bytes of one-shot request buffers that stay alive while the DiT is placed and sampled.
+fn charge_request_host(budget: &mut H3Budget, stage: &str, live: &[usize]) -> Result<usize> {
+    let bytes = live
+        .iter()
+        .try_fold(0usize, |sum, &n| sum.checked_add(n))
+        .with_context(|| format!("{stage} host bytes overflow"))?;
+    budget.charge_host(stage, bytes)?;
+    Ok(bytes)
+}
+
 /// Peak host bytes held by one resident image request across sampling and decode.
 fn image_request_host_bytes(
     image: &ImageSpec,
@@ -3311,6 +3341,14 @@ enum ImageStages<'a> {
 }
 
 impl ImageStages<'_> {
+    /// A resident session charged `image_request_host_bytes` at open.
+    fn charge_request_host(&mut self, live: &[usize]) -> Result<()> {
+        if let Self::Single { budget, .. } = self {
+            charge_request_host(budget, "image_request_host", live)?;
+        }
+        Ok(())
+    }
+
     fn noise(&self, seed: u64, count: usize) -> Result<Vec<f32>> {
         match self {
             Self::Single { device, normal, .. } => image_noise_draws(device, normal, seed, count),
@@ -3628,6 +3666,18 @@ fn image_render(
         ));
     }
     ensure!(mix_cursor == noise.len(), "mix draw extent");
+    stages.charge_request_host(&[
+        std::mem::size_of_val(noise.as_slice()),
+        prepared
+            .iter()
+            .map(|pref| std::mem::size_of_val(pref.rgb_f32.as_slice()))
+            .sum(),
+        encoded
+            .iter()
+            .map(|latent| std::mem::size_of_val(latent.as_slice()))
+            .sum(),
+        std::mem::size_of_val(reference_rows.as_slice()),
+    ])?;
     let (layout, text) =
         stages.condition(spec, request, &reference_extents, [latent_h, latent_w])?;
     let generated = &noise[generated_at..mix_at];
@@ -3637,6 +3687,10 @@ fn image_render(
     );
     let mut rows = reference_rows.clone();
     rows.extend_from_slice(generated);
+    stages.charge_request_host(&[
+        std::mem::size_of_val(rows.as_slice()),
+        std::mem::size_of_val(text.as_slice()),
+    ])?;
     let sampled = stages.sample(&layout, &rows, &text)?;
     let prefix = layout.reference_rows * width;
     ensure!(

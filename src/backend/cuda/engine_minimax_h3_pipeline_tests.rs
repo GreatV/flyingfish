@@ -717,6 +717,27 @@ impl CompositionGate {
 
 #[cfg(test)]
 #[test]
+fn one_shot_request_host_buffers_reduce_the_dit_host_budget() -> Result<()> {
+    let gib = 1usize << 30;
+    let sample = || H3Budget::from_measured(8 * gib, 16 * gib, 2 << 20, 20 * gib);
+    let mut budget = sample()?;
+    let (host_before, pinned_before) = (budget.host_remaining, budget.spendable_pinned_host());
+    let live = [3 * (1 << 20) + 7, 640 << 10, 5];
+    let charged = charge_request_host(&mut budget, "video_request_host", &live)?;
+    assert_eq!(charged, live.iter().sum::<usize>());
+    assert_eq!(budget.host_remaining, host_before - charged);
+    assert!(budget.spendable_pinned_host() < pinned_before);
+    let mut tight = sample()?;
+    let remaining = tight.host_remaining;
+    assert!(charge_request_host(&mut tight, "video_request_host", &[remaining, 1]).is_err());
+    assert!(charge_request_host(&mut tight, "video_request_host", &[usize::MAX, 1]).is_err());
+    assert_eq!(charge_request_host(&mut tight, "video_request_host", &[remaining])?, remaining);
+    assert_eq!(tight.host_remaining, 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "GPU; FF_MODEL, FF_HYPERFLOW_MODEL, FF_HYPERFLOW_COMPOSITION, FF_HYPERFLOW_CASE and FF_H3_CAPTURE"]
 fn hyperflow_anchor_and_decoders_match_frozen_references() -> Result<()> {
     conv_decoder_gate::<false>(true, super::Placement::Derived)
