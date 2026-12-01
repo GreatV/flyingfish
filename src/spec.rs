@@ -34,10 +34,10 @@ pub fn check_tree_greedy(
         options.ignore_eos,
         "strict tree greedy check requires --ignore-eos"
     );
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(report)?;
+    ensure!(
+        options.count > 1,
+        "strict tree greedy check requires count > 1 to execute at least one speculative round"
+    );
     let mut model = Model::load(
         target,
         options.device,
@@ -46,6 +46,10 @@ pub fn check_tree_greedy(
         options.backend.with_draft(draft),
     )?;
     check(ids, options, model.draft_config()?)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(report)?;
 
     let mut plain_settings = options.backend.clone();
     plain_settings.draft_model = None;
@@ -84,6 +88,10 @@ pub fn check_tree_greedy(
         }
         rounds.push(round);
     }
+    ensure!(
+        !rounds.is_empty() || divergence.is_some(),
+        "strict tree greedy check executed zero speculative rounds"
+    );
     let count = rounds.len().max(1) as f64;
     let result = serde_json::json!({"schema":"m6-strict-greedy-v1","budget":options.backend.spec_budget,"strict":true,"ignore_eos":true,
         "ordinary_ids":ordinary_ids,"generated_ids":generated,"rounds":rounds,
@@ -116,7 +124,7 @@ pub fn compare_padding(
         options.backend.spec_budget.is_tree()
             && nodes > 1
             && nodes < options.backend.spec_budget.rows(),
-        "padding comparison requires1<N<tree budget"
+        "padding comparison requires 1 < N < tree budget"
     );
     let mut model = Model::load(
         target,
@@ -151,31 +159,46 @@ pub fn compare_padding(
     ensure!(got == expected, "padding poison changed target predictions");
     let poisoned_hidden = model.tree_hidden()?;
     ensure!(
-        hidden
-            .iter()
-            .zip(&poisoned_hidden)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        hidden.len() == poisoned_hidden.len()
+            && hidden
+                .iter()
+                .zip(&poisoned_hidden)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
         "padding poison changed valid hidden bits"
     );
     for (row, old) in logits.iter().enumerate() {
         let new = model.verification_logits(row)?;
         ensure!(
-            old.iter()
-                .zip(&new)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "padding poison changed valid logits at row{row}"
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(&new)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "padding poison changed valid logits at row {row}"
         );
     }
+    let poison_desc = format!(
+        "all {} layers K/V [L+N,L+budget) BF16 NaN",
+        model.config.num_hidden_layers
+    );
     println!(
         "{}",
         serde_json::json!({"tree_padding_compare":{"N":nodes,"budget":options.backend.spec_budget.rows(),
-        "graph":options.backend.spec_graph,"poison":"all42 layers K/V [L+N,L+budget) BF16 NaN","finite":true,"bitwise":true,"pass":true,
+        "graph":options.backend.spec_graph,"poison":poison_desc,"finite":true,"bitwise":true,"pass":true,
         "scope":"structural negative control; no generated accuracy reference"}})
     );
     Ok(())
 }
 
 pub fn compare_graph(target: &Path, draft: &Path, ids: &[u32], options: &Options) -> Result<()> {
+    ensure!(
+        options.backend.spec_graph,
+        "compare-graph requires --spec-graph true"
+    );
+    ensure!(
+        options.count > 1,
+        "compare-graph requires count > 1 to execute at least one speculative round"
+    );
     let mut model = Model::load(
         target,
         options.device,
@@ -266,6 +289,25 @@ pub enum Step<'a> {
     Round(&'a Round),
 }
 
+fn truncate_round_at_eos(round: &mut Round, eos_ids: &[u32]) -> Option<(usize, u32)> {
+    let index = round.output.iter().position(|v| eos_ids.contains(v))?;
+    if index + 1 >= round.output.len() {
+        return None;
+    }
+    round.output.truncate(index + 1);
+    let new_committed = round.output.len();
+    let position = round.position - round.committed + new_committed;
+    round.committed = new_committed;
+    round.accepted = round.accepted.min(new_committed - 1);
+    round.logits_rows.truncate(new_committed);
+    round.position = position;
+    Some((position, *round.output.last().expect("nonempty EOS prefix")))
+}
+
+fn rate_tok_s(tokens: usize, ms: f64) -> Option<f64> {
+    (tokens > 0 && ms.is_finite() && ms > 0.0).then(|| tokens as f64 * 1000.0 / ms)
+}
+
 /// `on_step` runs for the first emitted token and after each committed
 /// round; returning false stops the loop (abort) and the returned Output
 /// reflects the rounds completed.
@@ -319,21 +361,18 @@ pub fn produce_events(
                 .eos_token_id
                 .contains(output.last().expect("nonempty output")))
     {
-        let prefix = format!("round{}", rounds.len() + 1);
+        let prefix = if trace.is_some() {
+            format!("round{}", rounds.len() + 1)
+        } else {
+            String::new()
+        };
         let mut round =
             m.spec_round(options.count - output.len(), trace.as_deref_mut(), &prefix)?;
         if !options.ignore_eos
-            && let Some(index) = round
-                .output
-                .iter()
-                .position(|v| m.config.eos_token_id.contains(v))
-            && index + 1 < round.output.len()
+            && let Some((position, last)) =
+                truncate_round_at_eos(&mut round, &m.config.eos_token_id)
         {
-            round.output.truncate(index + 1);
-            let position = round.position - round.committed + round.output.len();
-            m.rewind(position, *round.output.last().expect("nonempty EOS prefix"))?;
-            round.committed = round.output.len();
-            round.position = position;
+            m.rewind(position, last)?;
         }
         output.extend(&round.output);
         let stop = !on_step(Step::Round(&round));
@@ -343,12 +382,13 @@ pub fn produce_events(
         }
     }
     m.synchronize()?;
+    let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     m.check_logits()?;
     m.check_ready()?;
     Ok(Output {
         ids: output,
         rounds,
-        decode_ms: start.elapsed().as_secs_f64() * 1000.0,
+        decode_ms,
         prefill_ms,
     })
 }
@@ -504,9 +544,11 @@ pub fn generate(
     }
     // SGLang acceptance = output tokens / verify rounds, including the first prefill token.
     let sglang_accept_len = result.ids.len() as f64 / result.rounds.len().max(1) as f64;
+    let decode_tok_s = rate_tok_s(result.ids.len().saturating_sub(1), result.decode_ms);
+    let end_to_end_tok_s = rate_tok_s(result.ids.len(), result.prefill_ms + result.decode_ms);
     println!(
         "{}",
-        serde_json::json!({"spec_generation":{"mode":"draft","mtp_depth":0,"input_ids":ids,"generated_ids":result.ids,"text":tokenizer::decode(target,&result.ids)?,"prefill_ms":result.prefill_ms,"decode_ms":result.decode_ms,"decode_tok_s":(result.ids.len()-1) as f64*1000.0/result.decode_ms,"sglang_accept_len":sglang_accept_len,"end_to_end_tok_s":result.ids.len() as f64*1000.0/(result.prefill_ms+result.decode_ms),"mean_accept_including_bonus":result.rounds.iter().map(|r|r.accepted+1).sum::<usize>() as f64/result.rounds.len().max(1) as f64,"ignore_eos":options.ignore_eos,"draft_attention":"noncausal full block","verify_attention":model.verification_impl()}})
+        serde_json::json!({"spec_generation":{"mode":"draft","mtp_depth":0,"input_ids":ids,"generated_ids":result.ids,"text":tokenizer::decode(target,&result.ids)?,"prefill_ms":result.prefill_ms,"decode_ms":result.decode_ms,"decode_tok_s":decode_tok_s,"sglang_accept_len":sglang_accept_len,"end_to_end_tok_s":end_to_end_tok_s,"mean_accept_including_bonus":result.rounds.iter().map(|r|r.accepted+1).sum::<usize>() as f64/result.rounds.len().max(1) as f64,"ignore_eos":options.ignore_eos,"draft_attention":"noncausal full block","verify_attention":model.verification_impl()}})
     );
     Ok(())
 }
@@ -560,13 +602,14 @@ pub fn bench(
     // SGLang acceptance = output tokens / verify rounds, including the first prefill token.
     let sglang_accept_len = options.count as f64 * runs as f64 / rounds;
     let trees: Vec<_> = all_rounds.iter().filter_map(|r| r.tree.as_ref()).collect();
+    let tree_rounds = trees.len() as f64;
     let tree_summary = (!trees.is_empty()).then(|| serde_json::json!({
         "builder": options.backend.tree_builder,
-        "base_ms_per_round": trees.iter().map(|t| t.base_ms).sum::<f64>() / rounds,
-        "build_ms_per_round": trees.iter().map(|t| t.build_ms).sum::<f64>() / rounds,
-        "waves_per_round": trees.iter().map(|t| t.waves).sum::<usize>() as f64 / rounds,
-        "requests_per_round": trees.iter().map(|t| t.requests).sum::<usize>() as f64 / rounds,
-        "used_requests_per_round": trees.iter().map(|t| t.used_requests).sum::<usize>() as f64 / rounds,
+        "base_ms_per_round": trees.iter().map(|t| t.base_ms).sum::<f64>() / tree_rounds,
+        "build_ms_per_round": trees.iter().map(|t| t.build_ms).sum::<f64>() / tree_rounds,
+        "waves_per_round": trees.iter().map(|t| t.waves).sum::<usize>() as f64 / tree_rounds,
+        "requests_per_round": trees.iter().map(|t| t.requests).sum::<usize>() as f64 / tree_rounds,
+        "used_requests_per_round": trees.iter().map(|t| t.used_requests).sum::<usize>() as f64 / tree_rounds,
     }));
     println!(
         "{}",
@@ -580,6 +623,10 @@ pub fn compare_builders(target: &Path, draft: &Path, ids: &[u32], options: &Opti
         options.backend.spec_budget.is_tree(),
         "builder comparison requires a tree budget"
     );
+    ensure!(
+        options.count > 1,
+        "builder comparison requires count > 1 to execute at least one speculative round"
+    );
     let mut model = Model::load(
         target,
         options.device,
@@ -591,6 +638,10 @@ pub fn compare_builders(target: &Path, draft: &Path, ids: &[u32], options: &Opti
 
     model.compare_tree_builders(true)?;
     let result = produce(&mut model, ids, options, None)?;
+    ensure!(
+        !result.rounds.is_empty(),
+        "builder comparison executed zero speculative rounds"
+    );
     for (index, round) in result.rounds.iter().enumerate() {
         let tree = round
             .tree
@@ -615,6 +666,10 @@ pub fn compare_builders(target: &Path, draft: &Path, ids: &[u32], options: &Opti
 }
 
 pub fn profile(target: &Path, draft: &Path, ids: &[u32], options: &Options) -> Result<()> {
+    ensure!(
+        !cfg!(feature = "rocm"),
+        "HIP speculative round profiling is unsupported"
+    );
     let mut model = Model::load(
         target,
         options.device,
@@ -679,6 +734,7 @@ pub fn verify_greedy(
     );
     let mut plain_settings = options.backend.clone();
     plain_settings.draft_model = None;
+    plain_settings.spec_budget = crate::backend::SpecBudget::Chain;
     let mut plain = Model::load(
         target,
         options.device,
@@ -702,9 +758,15 @@ pub fn verify_greedy(
         logit_metrics.push(rules.check_step(&spec.decode_logits()?, reference, 0, spec_first)?);
     }
     let expected_first = reference.as_ref().map_or(first, |r| r.tokens[0]);
-    let first_near = reference
-        .as_ref()
-        .is_some_and(|r| (r.margins[0] as f64) < limits[0]);
+    let first_near = if let Some(r) = reference.as_ref() {
+        (r.margins[0] as f64) < limits[0]
+    } else if first != spec_first {
+        let (_, first_margin) =
+            crate::verify::top_two("spec.verify.step0", &plain.decode_logits()?)?;
+        first_margin < limits[0]
+    } else {
+        false
+    };
     ensure!(
         (first == expected_first && spec_first == expected_first) || first_near,
         "plain/spec prefill first token differs from reference outside near-tie"
@@ -731,11 +793,8 @@ pub fn verify_greedy(
             }
             let ordinary = plain.decode(true, None)?;
             let logits = plain.decode_logits()?;
-            let mut order: Vec<usize> = (0..logits.len()).collect();
-            order.select_nth_unstable_by(1, |&a, &b| {
-                logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
-            });
-            let ordinary_margin = (logits[order[0]] - logits[order[1]]) as f64;
+            let (_, ordinary_margin) =
+                crate::verify::top_two(&format!("spec.verify.step{emitted}"), &logits)?;
             let (expected, margin) = reference.as_ref().map_or((ordinary, ordinary_margin), |r| {
                 (r.tokens[emitted], r.margins[emitted] as f64)
             });
@@ -771,16 +830,10 @@ pub fn verify_greedy(
         );
         let a = spec.kv_snapshot(start, committed)?;
         let b = plain.kv_snapshot(start, committed)?;
-        let (max, _) = crate::verify::max_abs_rmse(&format!("spec.kv.round{rounds}"), &a, &b)?;
-        let error = a
-            .iter()
-            .zip(&b)
-            .map(|(&a, &b)| ((a - b) as f64).powi(2))
-            .sum::<f64>();
-        let scale = b.iter().map(|&b| (b as f64).powi(2)).sum::<f64>();
+        let (_, max, rel, _) = errors_and_peak(&format!("spec.kv.round{rounds}"), &a, &b)?;
         println!(
             "{}",
-            serde_json::json!({"spec_kv_round":rounds,"position":spec.position(),"rows":committed,"rel_rmse":(error/scale.max(f64::MIN_POSITIVE)).sqrt(),"max_abs":max,"gate":"diagnostic; peer numerical thresholds pending"})
+            serde_json::json!({"spec_kv_round":rounds,"position":spec.position(),"rows":committed,"rel_rmse":rel.is_finite().then_some(rel),"max_abs":max,"gate":"diagnostic; peer numerical thresholds pending"})
         );
         rounds += 1;
     }
@@ -809,78 +862,143 @@ pub struct ReplayRound {
     pub inject: std::path::PathBuf,
 }
 
-fn errors(cell: &str, a: &[f32], b: &[f32]) -> Result<(f64, f64, f64)> {
-    let (max, _) = crate::verify::max_abs_rmse(cell, a, b)?;
-    let mean = a
-        .iter()
-        .zip(b)
-        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
-        .sum::<f64>()
-        / a.len() as f64;
-    let square = a
-        .iter()
-        .zip(b)
-        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
-        .sum::<f64>();
-    let norm = b.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
-    Ok((mean, max, (square / norm.max(f64::MIN_POSITIVE)).sqrt()))
+const MAX_EXACT_F32_INT: f32 = 16_777_216.0;
+
+fn parse_exact_f32_usize(label: &str, value: f32) -> Result<usize> {
+    ensure!(
+        value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= MAX_EXACT_F32_INT,
+        "invalid integer {label}: {value}"
+    );
+    Ok(value as usize)
+}
+
+fn parse_f32_token(label: &str, value: f32, vocab_size: usize) -> Result<u32> {
+    let id = parse_exact_f32_usize(label, value)?;
+    ensure!(
+        id < vocab_size,
+        "{label} token {id} outside vocab {vocab_size}"
+    );
+    u32::try_from(id).map_err(|_| anyhow::anyhow!("{label} token {id} exceeds u32"))
+}
+
+fn errors_and_peak(cell: &str, a: &[f32], b: &[f32]) -> Result<(f64, f64, f64, (usize, f32, f32))> {
+    ensure!(
+        !a.is_empty() && a.len() == b.len(),
+        "Runner FAIL {cell}: shape mismatch ({} vs {})",
+        a.len(),
+        b.len()
+    );
+    let mut sum_abs = 0.0f64;
+    let mut max_abs = 0.0f64;
+    let mut square = 0.0f64;
+    let mut norm = 0.0f64;
+    let mut peak = (0usize, a[0], b[0]);
+    for (index, (&av, &bv)) in a.iter().zip(b).enumerate() {
+        ensure!(
+            av.is_finite() && bv.is_finite(),
+            "Runner FAIL {cell}: non-finite value at [{index}] ({av}, {bv})"
+        );
+        let af = f64::from(av);
+        let bf = f64::from(bv);
+        let diff = (af - bf).abs();
+        sum_abs += diff;
+        square += diff * diff;
+        norm += bf * bf;
+        if index == 0 || diff > max_abs {
+            max_abs = diff;
+            peak = (index, av, bv);
+        }
+    }
+    ensure!(
+        sum_abs.is_finite() && square.is_finite() && norm.is_finite(),
+        "Runner FAIL {cell}: error accumulator overflow"
+    );
+    let mean = sum_abs / a.len() as f64;
+    let rel = if norm == 0.0 {
+        if square == 0.0 { 0.0 } else { f64::INFINITY }
+    } else {
+        square.sqrt() / norm.sqrt()
+    };
+    Ok((mean, max_abs, rel, peak))
 }
 
 fn inject_reference(m: &mut Model, path: &Path, rules: &crate::dspark::Rules) -> Result<usize> {
+    let draft = m.draft_config()?;
+    let capture_width = draft.capture_width();
+    let num_layers = draft.num_hidden_layers;
+    let kv_dim = draft.kv_dim();
     let data = Trace::read(path)?;
     let hidden = data.values("inject_hidden")?;
     let positions = data.values("inject_positions")?;
-    let rows = data.shape("inject_hidden")?[0];
+    let hidden_shape = data.shape("inject_hidden")?;
+    ensure!(
+        !hidden_shape.is_empty(),
+        "invalid injection hidden tensor rank"
+    );
+    let rows = hidden_shape[0];
     let commit_values = data.values("inject_commit_lens")?;
     ensure!(
-        commit_values.len() == 1
-            && commit_values[0].is_finite()
-            && commit_values[0] > 0.0
-            && commit_values[0].fract() == 0.0,
-        "invalid injection commit length"
+        commit_values.len() == 1,
+        "invalid injection commit length count"
     );
-    let commit = commit_values[0] as usize;
+    let commit = parse_exact_f32_usize("inject_commit_lens", commit_values[0])?;
     ensure!(
         positions.len() == rows && commit > 0 && commit <= rows,
         "invalid injection positions/commit length"
     );
-    let start = positions[0] as usize;
+    let start = parse_exact_f32_usize("inject_positions[0]", positions[0])?;
+    let end_pos = start
+        .checked_add(rows)
+        .ok_or_else(|| anyhow::anyhow!("injection position range overflow"))?;
+    ensure!(
+        end_pos <= MAX_EXACT_F32_INT as usize,
+        "injection positions exceed exact f32 integer range"
+    );
     ensure!(
         positions
             .iter()
             .enumerate()
-            .all(|(i, &v)| v == (start + i) as f32),
+            .all(|(i, &v)| v.is_finite() && v == (start + i) as f32),
         "replay requires contiguous integer injection positions"
     );
-    m.inject_hidden(&hidden[..commit * 10240], start, commit)?;
+    let hidden_elems = commit
+        .checked_mul(capture_width)
+        .ok_or_else(|| anyhow::anyhow!("injection hidden slice extent overflow"))?;
+    ensure!(
+        hidden.len() >= hidden_elems,
+        "reference inject_hidden has {} values, expected at least {hidden_elems}",
+        hidden.len()
+    );
+    let kv_elems = commit
+        .checked_mul(kv_dim)
+        .ok_or_else(|| anyhow::anyhow!("injection KV slice extent overflow"))?;
+    m.inject_hidden(&hidden[..hidden_elems], start, commit)?;
     let mut actual = Trace::default();
     m.draft_kv(&mut actual, start, commit)?;
-    for layer in 0..5 {
+    for layer in 0..num_layers {
         for kind in ["k", "v"] {
             let name = format!("kv_{kind}_{layer}");
-            {
-                let expected = data.values(&name)?;
-                ensure!(
-                    expected.len() >= commit * 256,
-                    "reference {name} is shorter than committed rows"
-                );
-                let (mean, max, rel) = errors(
-                    &format!("spec.kv.{name}"),
-                    &actual.values(&name)?,
-                    &expected[..commit * 256],
-                )?;
-                let pass = rel <= rules.kv_rel;
-                println!(
-                    "{}",
-                    serde_json::json!({"replay_inject":path,"tensor":name,"mean_abs":mean,"max_abs":max,"rel_rmse":rel,"rel_limit":rules.kv_rel,"gate":"hard","pass":pass})
-                );
-                ensure!(
-                    pass,
-                    "DSpark injection {} {name} rel_rmse {rel} exceeds {}",
-                    path.display(),
-                    rules.kv_rel
-                );
-            }
+            let expected = data.values(&name)?;
+            ensure!(
+                expected.len() >= kv_elems,
+                "reference {name} is shorter than committed rows"
+            );
+            let (mean, max, rel, _) = errors_and_peak(
+                &format!("spec.kv.{name}"),
+                &actual.values(&name)?,
+                &expected[..kv_elems],
+            )?;
+            let pass = rel <= rules.kv_rel;
+            println!(
+                "{}",
+                serde_json::json!({"replay_inject":path,"tensor":name,"mean_abs":mean,"max_abs":max,"rel_rmse":rel.is_finite().then_some(rel),"rel_limit":rules.kv_rel,"gate":"hard","pass":pass})
+            );
+            ensure!(
+                pass,
+                "DSpark injection {} {name} rel_rmse {rel} exceeds {}",
+                path.display(),
+                rules.kv_rel
+            );
         }
     }
     Ok(start + commit)
@@ -906,6 +1024,11 @@ pub fn replay(
         options.chunk,
         options.backend.with_draft(draft),
     )?;
+    let block_size = model.draft_config()?.block_size;
+    let vocab_size = model.config.vocab_size;
+    let expected_scores = block_size
+        .checked_mul(vocab_size)
+        .ok_or_else(|| anyhow::anyhow!("draft replay score extent overflow"))?;
     let mut position = inject_reference(&mut model, &replay.initial, &rules)?;
     let mut near = 0;
     let mut exact = 0;
@@ -916,34 +1039,46 @@ pub fn replay(
         let proposals = expected.values("proposals")?;
         let scores = expected.values("s")?;
         ensure!(
-            block.len() == 7 && proposals.len() == 7 && scores.len() == 7 * model.config.vocab_size,
+            block.len() == block_size
+                && proposals.len() == block_size
+                && scores.len() == expected_scores,
             "invalid draft replay block"
         );
+        let seed_token = parse_f32_token("draft_block_ids[0]", block[0], vocab_size)?;
+        let reference_tokens = proposals
+            .iter()
+            .enumerate()
+            .map(|(row, &v)| parse_f32_token(&format!("proposals[{row}]"), v, vocab_size))
+            .collect::<Result<Vec<u32>>>()?;
         let mut actual = Trace::default();
-        let reference_tokens: Vec<u32> = proposals.iter().map(|&v| v as u32).collect();
         let got = model.draft_proposals(
-            block[0] as u32,
+            seed_token,
             position,
             &mut actual,
             "draft",
             Some(&reference_tokens),
         )?;
+        ensure!(
+            got.len() == block_size,
+            "draft proposals returned {} tokens, expected {block_size}",
+            got.len()
+        );
         for (name, reference) in [("H", "draft_hidden"), ("B", "B"), ("s", "s")] {
             let actual_values = actual.values(&format!("draft.{name}"))?;
-            let expected_values = expected.values(reference)?;
-            let (mean, max, rel) = errors(
+            let owned_expected;
+            let expected_values: &[f32] = if reference == "s" {
+                &scores
+            } else {
+                owned_expected = expected.values(reference)?;
+                &owned_expected
+            };
+            let (mean, max, rel, (peak_idx, peak_actual, peak_ref)) = errors_and_peak(
                 &format!("spec.draft.{name}.r{index}"),
                 &actual_values,
-                &expected_values,
+                expected_values,
             )?;
-            let peak = actual_values
-                .iter()
-                .zip(&expected_values)
-                .enumerate()
-                .max_by(|(_, (a, b)), (_, (c, d))| ((*a - *b).abs()).total_cmp(&((*c - *d).abs())))
-                .map(
-                    |(index, (&a, &b))| serde_json::json!({"index":index,"actual":a,"reference":b}),
-                );
+            let peak =
+                serde_json::json!({"index":peak_idx,"actual":peak_actual,"reference":peak_ref});
             println!(
                 "{}",
                 serde_json::json!({"replay_peak":name,"round":index,"value":peak})
@@ -957,16 +1092,14 @@ pub fn replay(
             pass &= gate;
             println!(
                 "{}",
-                serde_json::json!({"replay_round":index,"tensor":name,"mean_abs":mean,"max_abs":max,"rel_rmse":rel,"pass":gate,"gate":"formal §13; max_abs diagnostic"})
+                serde_json::json!({"replay_round":index,"tensor":name,"mean_abs":mean,"max_abs":max,"rel_rmse":rel.is_finite().then_some(rel),"pass":gate,"gate":"formal §13; max_abs diagnostic"})
             );
         }
-        for row in 0..7 {
-            let s = &scores[row * model.config.vocab_size..(row + 1) * model.config.vocab_size];
-            let mut order: Vec<usize> = (0..s.len()).collect();
-            order.select_nth_unstable_by(1, |&a, &b| s[b].total_cmp(&s[a]).then(a.cmp(&b)));
-            let margin = s[order[0]] - s[order[1]];
-            let matched = got[row] == proposals[row] as u32;
-            let tie = !matched && (margin as f64) < rules.margin;
+        for (row, &expected_token) in reference_tokens.iter().enumerate() {
+            let s = &scores[row * vocab_size..(row + 1) * vocab_size];
+            let (_, margin) = crate::verify::top_two(&format!("spec.replay.r{index}.row{row}"), s)?;
+            let matched = got[row] == expected_token;
+            let tie = !matched && margin < rules.margin;
             if matched {
                 exact += 1;
             }
@@ -976,7 +1109,7 @@ pub fn replay(
             pass &= matched || tie;
             println!(
                 "{}",
-                serde_json::json!({"replay_round":index,"proposal_row":row,"actual":got[row],"expected":proposals[row] as u32,"margin":margin,"near_tie":tie,"pass":matched||tie})
+                serde_json::json!({"replay_round":index,"proposal_row":row,"actual":got[row],"expected":expected_token,"margin":margin,"near_tie":tie,"pass":matched||tie})
             );
         }
         position = inject_reference(&mut model, &round.inject, &rules)?;
@@ -987,4 +1120,58 @@ pub fn replay(
     );
     ensure!(pass, "SGLang draft replay failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod p9_tests {
+    use super::*;
+
+    #[test]
+    fn eos_truncation_keeps_accepted_and_logits_rows_consistent() {
+        let mut round = Round {
+            proposals: vec![10, 11, 12],
+            predictions: vec![10, 2, 13, 14],
+            accepted: 3,
+            committed: 4,
+            output: vec![10, 2, 13, 14],
+            position: 104,
+            logits_rows: vec![0, 1, 2, 3],
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            inject_ms: 0.0,
+            tree: None,
+        };
+        let rewound = truncate_round_at_eos(&mut round, &[2]);
+        assert_eq!(rewound, Some((102, 2)));
+        assert_eq!(round.output, vec![10, 2]);
+        assert_eq!(round.committed, 2);
+        assert_eq!(round.accepted, 1);
+        assert_eq!(round.logits_rows, vec![0, 1]);
+        assert_eq!(round.position, 102);
+        assert_eq!(truncate_round_at_eos(&mut round, &[2]), None);
+    }
+
+    #[test]
+    fn exact_f32_parsing_errors_and_rates_reject_edge_cases() -> Result<()> {
+        assert_eq!(parse_exact_f32_usize("pos", 16_777_216.0)?, 16_777_216);
+        for bad in [-1.0, 1.5, f32::NAN, f32::INFINITY, 16_777_218.0, 1e30] {
+            assert!(parse_exact_f32_usize("pos", bad).is_err());
+        }
+        assert_eq!(parse_f32_token("tok", 7.0, 10)?, 7);
+        assert!(parse_f32_token("tok", 10.0, 10).is_err());
+        assert!(parse_f32_token("tok", f32::NAN, 10).is_err());
+
+        assert_eq!(rate_tok_s(0, 0.0), None);
+        assert_eq!(rate_tok_s(10, 0.0), None);
+        assert_eq!(rate_tok_s(10, f64::NAN), None);
+        assert_eq!(rate_tok_s(10, 1000.0), Some(10.0));
+
+        let (mean, max, rel, peak) = errors_and_peak("zero_ref", &[0.0, 0.0], &[0.0, 0.0])?;
+        assert_eq!((mean, max, rel, peak), (0.0, 0.0, 0.0, (0, 0.0, 0.0)));
+        let (_, _, rel_inf, _) = errors_and_peak("zero_ref_nz", &[1.0, 0.0], &[0.0, 0.0])?;
+        assert!(rel_inf.is_infinite());
+        assert!(errors_and_peak("nan", &[f32::NAN], &[0.0]).is_err());
+        assert!(errors_and_peak("shape", &[0.0], &[0.0, 0.0]).is_err());
+        Ok(())
+    }
 }
