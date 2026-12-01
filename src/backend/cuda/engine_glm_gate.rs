@@ -1087,6 +1087,83 @@ fn load_layer_weights(
     Ok(weights)
 }
 
+struct LayerRoutingTables {
+    slots: CudaSlice<u64>,
+    valid: CudaSlice<u32>,
+    bias: CudaSlice<f32>,
+    experts: u32,
+}
+
+impl LayerRoutingTables {
+    fn upload(
+        stream: &Arc<CudaStream>,
+        slots: &[[u64; 6]],
+        bias: &CudaSlice<u8>,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let experts = u32::try_from(slots.len())?;
+        ensure!(
+            experts > 0 && max_rows > 0 && bias.len() == size_of::<f32>() * slots.len(),
+            "invalid GLM routing table geometry"
+        );
+        let bias_bytes = stream.clone_dtoh(bias)?;
+        let row: Vec<_> = bias_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v))
+            .collect();
+        Ok(Self {
+            slots: stream.clone_htod(slots.as_flattened())?,
+            valid: stream.clone_htod(&vec![1u32; slots.len()])?,
+            bias: stream.clone_htod(&row.repeat(max_rows))?,
+            experts,
+        })
+    }
+
+    fn bias_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        rows: u32,
+    ) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
+        view(
+            &self.bias,
+            stream,
+            0,
+            [rows, self.experts],
+            [u64::from(self.experts), 1],
+        )
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA lease"]
+fn glm_routing_table_tail_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let slots: Vec<[u64; 6]> = (0..288u64)
+        .map(|expert| std::array::from_fn(|j| expert * 6 + j as u64 + 1))
+        .collect();
+    let bias: Vec<f32> = (0..288).map(|id| (id as f32 - 143.0) / 256.0).collect();
+    let bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let source = s.clone_htod(&bytes)?;
+    let tables = LayerRoutingTables::upload(s, &slots, &source, 16)?;
+    assert_eq!(s.clone_dtoh(&tables.slots)?, slots.as_flattened());
+    assert_eq!(s.clone_dtoh(&tables.valid)?, vec![1u32; 288]);
+    for rows in [16, 16, 16, 16, 16, 5] {
+        let bound = tables.bias_rows(s, rows)?;
+        assert_eq!(bound.shape, [rows, 288]);
+        assert_eq!(bound.span_bytes, u64::from(rows) * 288 * 4);
+        assert_eq!(bound.ptr, tables.bias.device_ptr(s).0);
+        assert_eq!(
+            s.clone_dtoh(&tables.bias.slice(..rows as usize * 288))?,
+            bias.repeat(rows as usize)
+        );
+    }
+    assert!(tables.bias_rows(s, 17).is_err());
+    Ok(())
+}
+
 fn pointer_set(stream: &Arc<CudaStream>, tensor: &CudaSlice<u8>) -> u64 {
     tensor.device_ptr(stream).0
 }
@@ -1714,6 +1791,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             &st,
             &tensor_name("post_attention_layernorm.0"),
         )?)?;
+        let chunk_sizes = [16usize, 16, 16, 16, 16, 5];
         let mut moe_offset = 0usize;
         match &ffn {
             GlmGateFfnWeights::Dense(projections) => {
@@ -1729,7 +1807,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                         .fp8_layout()
                         .context("GLM native FP8 layout missing")?,
                 };
-                for chunk_rows in [16usize, 16, 16, 16, 16, 5] {
+                for chunk_rows in chunk_sizes {
                     let x = view(
                         &post_norm_reference,
                         s,
@@ -1753,34 +1831,39 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             } => {
                 let moe = spec.moe.as_ref().context("GLM MoE geometry missing")?;
                 let expert_count = moe.experts as usize;
+                ensure!(
+                    experts.len() == expert_count,
+                    "GLM expert slot count mismatch"
+                );
+                let pointers: Vec<[u64; 6]> = experts
+                    .iter()
+                    .map(|expert| {
+                        std::array::from_fn(|j| {
+                            pointer_set(
+                                s,
+                                if j % 2 == 0 {
+                                    &expert.codes[j / 2]
+                                } else {
+                                    &expert.scales[j / 2]
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+                let tables = LayerRoutingTables::upload(
+                    s,
+                    &pointers,
+                    bias,
+                    *chunk_sizes
+                        .iter()
+                        .max()
+                        .context("empty GLM routing chunks")?,
+                )?;
                 let run_moe_chunk = |chunk_rows: usize,
                                      x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
                                      output_offset: usize,
                                      output: &mut CudaSlice<bf16>|
                  -> Result<()> {
-                    let mut slots = vec![0u64; expert_count * 6];
-                    let valid = s.clone_htod(&vec![1u32; expert_count])?;
-                    for (id, expert) in experts.iter().enumerate() {
-                        for projection in 0..3 {
-                            slots[id * 6 + projection * 2] =
-                                pointer_set(s, &expert.codes[projection]);
-                            slots[id * 6 + projection * 2 + 1] =
-                                pointer_set(s, &expert.scales[projection]);
-                        }
-                    }
-                    let slots_gpu = s.clone_htod(&slots)?;
-                    let bias_bytes = s.clone_dtoh(bias)?;
-                    let bias_values: Vec<f32> = bias_bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|value| f32::from_le_bytes(*value))
-                        .collect();
-                    let mut bias_tiled = Vec::<f32>::with_capacity(chunk_rows * expert_count);
-                    for _ in 0..chunk_rows {
-                        bias_tiled.extend_from_slice(&bias_values);
-                    }
-                    let bias_gpu: CudaSlice<f32> = s.clone_htod(&bias_tiled)?;
                     let intermediate = moe.shared_intermediate as usize;
                     let shared_codes = [
                         view(
@@ -1856,14 +1939,9 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                                     [expert_count as u32, hidden as u32],
                                     [hidden as u64, 1],
                                 )?,
-                                bias: crate::backend::cuda::contracts::Tensor::new(
-                                    bias_gpu.device_ptr(s).0,
-                                    [chunk_rows as u32, expert_count as u32],
-                                    [expert_count as u64, 1],
-                                    (chunk_rows * expert_count * std::mem::size_of::<f32>()) as u64,
-                                )?,
-                                slots: view(&slots_gpu, s, 0, [expert_count as u32, 6], [6, 1])?,
-                                valid: view(&valid, s, 0, [expert_count as u32], [1])?,
+                                bias: tables.bias_rows(s, chunk_rows as u32)?,
+                                slots: view(&tables.slots, s, 0, [expert_count as u32, 6], [6, 1])?,
+                                valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
                                 shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
                                     codes: shared_codes[index],
                                     scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
@@ -1892,7 +1970,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                         )?),
                     )
                 };
-                for chunk_rows in [16usize, 16, 16, 16, 16, 5] {
+                for chunk_rows in chunk_sizes {
                     let x = view(
                         &post_norm_reference,
                         s,
