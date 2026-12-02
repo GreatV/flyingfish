@@ -782,7 +782,15 @@ impl Flash {
     ) -> Result<Self> {
         let tile = Self::tile(head_dim)?;
         #[cfg(feature = "cuda")]
-        let dynamic_shared = if head_dim == 512 {
+        let turing_d256 = head_dim == 256 && super::cubin::capability(stream.context())? < 80;
+        #[cfg(feature = "cuda")]
+        let dynamic_shared = if turing_d256 {
+            ensure!(
+                score.is_none(),
+                "Turing D256 prefill requires the causal model scale"
+            );
+            2 * 64 * 256 * 2
+        } else if head_dim == 512 {
             90112
         } else {
             (384 * if head_dim == 72 { 128 } else { head_dim }) as u32
@@ -823,7 +831,9 @@ impl Flash {
                     heads <= super::max_grid_dim(ctx)?[1] as usize,
                     "prefill heads exceed grid limit"
                 );
-                let names: &[&str] = if matches!(head_dim, 64 | 72) {
+                let names: &[&str] = if turing_d256 {
+                    &["attention_prefill_d256"]
+                } else if matches!(head_dim, 64 | 72) {
                     if head_dim == 72 {
                         &["attention_prefill_d72_bidirectional"]
                     } else {
@@ -2559,6 +2569,104 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Attention, rows), 40);
         assert_eq!(std::mem::offset_of!(Attention, q_stride), 48);
         assert_eq!(std::mem::offset_of!(Attention, start), 60);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let s = ctx.new_stream()?;
+        let fp16 = super::super::cubin::capability(&ctx)? < 80;
+        let word = |x: f32| {
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(x).to_bits())
+            } else {
+                bf16::from_f32(x)
+            }
+        };
+        let (hq, hkv, d, prefix, cap) = (16usize, 4usize, 256usize, 7usize, 96usize);
+        let mut flash = Flash::new(s.clone(), 65, hq, hkv, d)?;
+        assert_eq!(flash.shared, if fp16 { 65536 } else { 98304 });
+        let mut keys = vec![word(0.0); hkv * cap * d];
+        let mut values = vec![word(0.0); hkv * cap * d];
+        for group in 0..hkv {
+            keys[group * cap * d] = word(16.0);
+            for pos in 0..cap {
+                values[(group * cap + pos) * d..(group * cap + pos + 1) * d]
+                    .fill(word(group as f32 + if pos == 0 { 8.0 } else { 0.0 }));
+            }
+        }
+        let k = s.clone_htod(&keys)?;
+        let v = s.clone_htod(&values)?;
+        for rows in [1, 31, 32, 33, 65] {
+            let mut q = vec![word(0.0); rows * hq * d];
+            for (i, x) in q.chunks_mut(d).enumerate() {
+                x[0] = word(if i % 2 == 1 { 16.0 } else { 0.0 });
+            }
+            let q = s.clone_htod(&q)?;
+            let mut out = s.alloc_zeros::<bf16>(rows * hq * d)?;
+            flash.run(
+                &q,
+                hq * d,
+                &k,
+                &v,
+                &mut out,
+                Shape {
+                    rows,
+                    start: prefix,
+                    q_heads: hq,
+                    kv_heads: hkv,
+                    capacity: cap,
+                    head_dim: d,
+                    causal: true,
+                    window_left: None,
+                },
+            )?;
+            for (i, row) in s.clone_dtoh(&out)?.chunks(d).enumerate() {
+                let head = i % hq;
+                let boost = if head % 2 == 1 { 16.0f32.exp() } else { 1.0 };
+                let expected =
+                    (head / (hq / hkv)) as f32 + 8.0 * boost / (boost + (prefix + i / hq) as f32);
+                ensure!(
+                    row.iter().all(|v| {
+                        let x = if fp16 {
+                            half::f16::from_bits(v.to_bits()).to_f32()
+                        } else {
+                            v.to_f32()
+                        };
+                        (x - expected).abs() <= 0.033
+                    }),
+                    "causal D256 mismatch at row/head {i} of {rows}"
+                );
+            }
+            if rows == 65 {
+                let one = s.clone_dtod(&q.slice((rows - 1) * hq * d..rows * hq * d))?;
+                let mut tail = s.alloc_zeros::<bf16>(hq * d)?;
+                flash.run(
+                    &one,
+                    hq * d,
+                    &k,
+                    &v,
+                    &mut tail,
+                    Shape {
+                        rows: 1,
+                        start: prefix + rows - 1,
+                        q_heads: hq,
+                        kv_heads: hkv,
+                        capacity: cap,
+                        head_dim: d,
+                        causal: true,
+                        window_left: None,
+                    },
+                )?;
+                assert_eq!(
+                    s.clone_dtoh(&tail)?,
+                    s.clone_dtoh(&out.slice((rows - 1) * hq * d..rows * hq * d))?
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
