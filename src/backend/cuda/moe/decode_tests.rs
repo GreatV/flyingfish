@@ -92,8 +92,10 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
     let active = stream.clone_htod(&[1u32; 2])?;
     let generation = stream.clone_htod(&[1u64; 2])?;
     let weights = stream.clone_htod(&[bf16::from_f32(0.375); 2])?;
-    let zeros = stream.alloc_zeros::<bf16>(H * I)?;
-    let seg = stream.alloc_zeros::<bf16>(H)?;
+    let mut shared_words = vec![bf16::ZERO; H * I];
+    shared_words[0] = bf16::ONE;
+    let shared_weight = stream.clone_htod(&shared_words)?;
+    let seg = stream.clone_htod(&shared_words[..H])?;
     let scratch_mem = stream.alloc_zeros::<u8>(decode_scratch_bytes(2, 1, I) as usize)?;
     let scratch = Scratch {
         ptr: scratch_mem.device_ptr(stream).0,
@@ -104,6 +106,28 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
     input[0] = pack(if over { 65_504.0 } else { 1.0 });
     input[H] = pack(-2.0);
     let x = stream.clone_htod(&input)?;
+    if !over {
+        let router = super::route::RouteOps::for_decode(&device.ctx, stream, 2, 2, half)?;
+        let logits = stream.alloc_zeros::<bf16>(4)?;
+        let route_ids = stream.alloc_zeros::<i32>(2)?;
+        let route_weights = stream.alloc_zeros::<bf16>(2)?;
+        router.route(
+            testing::dense(&x, stream, 2, H as u32)?,
+            testing::dense(&shared_weight, stream, 2, H as u32)?,
+            &mut testing::dense_mut(&route_ids, stream, 2, 1)?,
+            &mut testing::dense_mut(&route_weights, stream, 2, 1)?,
+            &mut testing::dense_mut(&logits, stream, 2, 2)?,
+            crate::model_spec::RouterScore::Softmax,
+        )?;
+        assert_eq!(
+            stream
+                .clone_dtoh(&logits)?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            [pack(1.0).to_bits(), 0, pack(-2.0).to_bits(), 0]
+        );
+    }
     let rt = Routing {
         ids: testing::dense(&ids, stream, 2, 1)?,
         weights: testing::dense(&weights, stream, 2, 1)?,
@@ -129,9 +153,9 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
             ops: &ops,
             s: stream,
             x: testing::dense(&x, stream, 2, H as u32)?,
-            shared_gate: testing::dense(&zeros, stream, I as u32, H as u32)?,
-            shared_up: testing::dense(&zeros, stream, I as u32, H as u32)?,
-            shared_down: testing::dense(&zeros, stream, H as u32, I as u32)?,
+            shared_gate: testing::dense(&shared_weight, stream, I as u32, H as u32)?,
+            shared_up: testing::dense(&shared_weight, stream, I as u32, H as u32)?,
+            shared_down: testing::dense(&shared_weight, stream, H as u32, I as u32)?,
             seg: testing::view(&seg, stream, [H as u32], [1])?,
             valid: testing::view(&table.valid, stream, [1], [1])?,
             slot_bytes: layout.slot_bytes(),
@@ -150,6 +174,19 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
             }
             anyhow::bail!("finite FP16 range assertion missing");
         }
+        {
+            let input = gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
+            ops.contribute_shared(stream, &input, &scratch, I as u32, true)?;
+        }
+        let scales = stream.alloc_zeros::<bf16>(2)?;
+        combine.shared_scale(
+            stream,
+            gate.x,
+            gate.seg,
+            &mut testing::dense_mut(&scales, stream, 2, 1)?,
+        )?;
+        let scales = stream.clone_dtoh(&scales)?;
+        let shared = stream.clone_dtoh(&io._shared_out_dev)?;
         combine.combine_residual(
             stream,
             &super::combine::MoeCombineResidual {
@@ -159,7 +196,7 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
                 contributions: io.contributions,
                 shared_out: io.shared_out.read(),
                 x: gate.x,
-                shared_expert_gate: None,
+                shared_expert_gate: Some(gate.seg),
                 residual: None,
                 y_out: Some(io.y),
             },
@@ -171,13 +208,23 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
         assert_eq!(stream.clone_dtoh(&io._done_dev)?, [1, 1]);
         for (row, a) in [1.0f32, -2.0].into_iter().enumerate() {
             let h = round(round(a / (1.0 + (-a).exp())) * (2.0 * a));
+            let scale = round(1.0 / (1.0 + (-a).exp()));
+            let shared0 = round(round(a / (1.0 + (-a).exp())) * a);
+            assert_eq!(scales[row].to_bits(), pack(scale).to_bits());
+            assert_eq!(shared[row * H].to_bits(), pack(shared0).to_bits());
             let index = 2 * row * I;
             assert_eq!(
                 u16::from_le_bytes(intermediates[index..index + 2].try_into()?),
                 pack(h).to_bits()
             );
             for (col, got) in y[row * H..][..H].iter().enumerate() {
-                let target = round(h * if col % 2 == 0 { 0.5 } else { -0.5 }) * 0.375;
+                let routed = round(round(h * if col % 2 == 0 { 0.5 } else { -0.5 }) * 0.375);
+                let target = routed
+                    + if col == 0 {
+                        round(scale * shared0)
+                    } else {
+                        0.0
+                    };
                 assert_eq!(
                     got.to_bits(),
                     pack(target).to_bits(),

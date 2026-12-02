@@ -146,7 +146,7 @@ __device__ __forceinline__ bf16 moe_row_scale(const bf16* __restrict__ xr,
   __shared__ float scale;
   float part = 0.0f;
   for (long long c = tid; c < hidden; c += blockDim.x)
-    part += MoeWord<Half>::read(xr[c]) * MoeWord<Half>::read(seg[c]);
+    part += MoeWord<Half>::read(xr[c]) * __bfloat162float(seg[c]);
   for (int off = 16; off > 0; off >>= 1)
     part += __shfl_down_sync(FF_WARP_MASK, part, off);
   if ((tid & 31) == 0) red[tid >> 5] = part;
@@ -164,6 +164,16 @@ __device__ __forceinline__ bf16 moe_row_scale(const bf16* __restrict__ xr,
   __syncthreads();
   return MoeWord<Half>::store(scale);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void moe_shared_scale_fp16(const bf16* x, const bf16* seg,
+                                                bf16* scale, int rows, long long hidden,
+                                                long long x_stride) {
+  if (blockDim.x != 256 || blockIdx.x >= (unsigned)rows) __trap();
+  const bf16 word = moe_row_scale<true>(x + (long long)blockIdx.x * x_stride, seg, hidden);
+  if (threadIdx.x == 0) scale[blockIdx.x] = word;
+}
+#endif
 
 // The final-active contributions of one row in ascending expert id, summed
 // in FP32 into one accumulator per element of the lane group.

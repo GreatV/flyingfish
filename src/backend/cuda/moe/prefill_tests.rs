@@ -636,27 +636,27 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
     native[slot.gate.start as usize + h + 17] = 0x38;
     for (r, input) in fx.x.chunks_exact_mut(h).take(65).enumerate() {
         for (c, x) in input.iter_mut().enumerate() {
-            *x = bf16::from_f32([-1.0, 0.5, 2.0, -0.25, 1.0][(r * 3 + c * 7) % 5]);
+            *x = bf16::from_bits(bits([-1.0, 0.5, 2.0, -0.25, 1.0][(r * 3 + c * 7) % 5]));
         }
-        input[0] = bf16::from_bits(0x3f80);
-        input[9] = bf16::from_f32(if r % 2 == 0 { 65280.0 } else { -65280.0 });
-        input[17] = bf16::from_f32(if r % 2 == 0 { 224.0 } else { -224.0 });
+        input[0] = bf16::from_bits(bits(1.0));
+        input[9] = bf16::from_bits(bits(if r % 2 == 0 { 65280.0 } else { -65280.0 }));
+        input[17] = bf16::from_bits(bits(if r % 2 == 0 { 224.0 } else { -224.0 }));
     }
 
     let mut expected: [Vec<u16>; 5] = Default::default();
     let mut reference_disagreements = 0;
     let route = |r: usize| bf16::from_f32(if r.is_multiple_of(2) { 0.5 } else { 0.75 });
     for (r, input) in fx.x.chunks_exact(h).take(65).enumerate() {
-        expected[0].extend(input.iter().map(|x| bits(x.to_f32())));
+        expected[0].extend(input.iter().map(|x| x.to_bits()));
         let mut activation = Vec::with_capacity(i);
         for (op, projection) in weights.iter().take(2).enumerate() {
             for (row, &(col, w)) in projection.iter().enumerate() {
                 let second = if op == 0 && row == 1 {
-                    input[17].to_f32()
+                    value(input[17].to_bits())
                 } else {
                     0.0
                 };
-                expected[1].push(bits(w.mul_add(input[col].to_f32(), second)));
+                expected[1].push(bits(w.mul_add(value(input[col].to_bits()), second)));
             }
         }
         let offset = 2 * r * i;
@@ -673,7 +673,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
         for &(col, w) in &weights[2] {
             let y = round(w * activation[col] + 0.0);
             expected[3].push(bits(y));
-            expected[4].push(bf16::from_f32(y * route(r).to_f32()).to_bits());
+            expected[4].push(bits(y * route(r).to_f32()));
         }
     }
     anyhow::ensure!(
@@ -686,7 +686,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
         expected[0][0] == if fp16 { 0x3c00 } else { 0x3f80 }
             && expected[1][1] == bits(65504.0)
             && expected[1][2 * i + 1] == bits(-65504.0)
-            && expected[4][0] != bf16::from_f32(wrong * route(0).to_f32()).to_bits(),
+            && expected[4][0] != bits(wrong * route(0).to_f32()),
         "Runner FAIL 0x3f80 encoding or finite-limit control"
     );
     println!(
@@ -715,8 +715,16 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
         let scratch = Scratch { ptr: base, bytes };
         for lane16 in [false, true] {
             let mask = vec![lane16; e];
-            let run = |fx: &MoeFixture| -> Result<CohortBufs> {
-                let b = case_bufs(s, fx, rows, &ids, &active, &routes, &vec![1; assignments])?;
+            let run = |fx: &MoeFixture, route_words: &[bf16]| -> Result<CohortBufs> {
+                let b = case_bufs(
+                    s,
+                    fx,
+                    rows,
+                    &ids,
+                    &active,
+                    route_words,
+                    &vec![1; assignments],
+                )?;
                 let c = CohortBufs {
                     contributions: s.alloc_zeros(assignments * h)?,
                     done: s.alloc_zeros(assignments)?,
@@ -753,8 +761,8 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
                     ),
                 ] {
                     let saved = fx.x[col];
-                    fx.x[col] = bf16::from_f32(input);
-                    let result = run(&fx);
+                    fx.x[col] = bf16::from_bits(bits(input));
+                    let result = run(&fx, &routes);
                     fx.x[col] = saved;
                     let detected = if fp16 {
                         result
@@ -778,7 +786,21 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
                     );
                 }
             }
-            let c = run(&fx)?;
+            if rows == 17 {
+                let mut large = routes.clone();
+                large[0] = bf16::from_f32(131_072.0);
+                let result = run(&fx, &large);
+                let detected = if fp16 {
+                    result
+                        .err()
+                        .is_some_and(|err| err.to_string().contains("MoE weighted scatter"))
+                } else {
+                    s.clone_dtoh(&result?.contributions.slice(..1))?[0].to_bits()
+                        == bits(value(expected[3][0]) * large[0].to_f32())
+                };
+                defects += usize::from(!detected);
+            }
+            let c = run(&fx, &routes)?;
             let mut positions = vec![0i32; assignments];
             raw_dtoh(s, base + layout.pos_of, &mut positions)?;
             let done = s.clone_dtoh(&c.done)?;
@@ -817,7 +839,8 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
                     } else {
                         0
                     };
-                    errors[4] += usize::from(*v != bf16::from_bits(bits));
+                    errors[4] +=
+                        usize::from(v.to_bits() != bits && (v.to_bits() | bits) & 0x7fff != 0);
                 }
             }
             let ok = errors == [0; 5] && done == active;
@@ -828,7 +851,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
             );
         }
     }
-    println!("FP8_PREFILL_BOUNDARY_SUMMARY arms=14 controls=12 defects={defects} fp16={fp16}");
+    println!("FP8_PREFILL_BOUNDARY_SUMMARY arms=14 controls=14 defects={defects} fp16={fp16}");
     anyhow::ensure!(
         defects == 0,
         "FP8_PREFILL_BOUNDARY {defects} defective arms"

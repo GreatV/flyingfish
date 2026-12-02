@@ -542,8 +542,11 @@ extern "C" __global__ void moe_permute(
   bf16* __restrict__ dst = x_perm + (long long)spos * hidden;
 #if MOE_SM75
   if constexpr (Half) {
-    for (long long c = threadIdx.x; c < hidden; c += 256)
-      dst[c] = ff_f16_from_f32<bf16>(__bfloat162float(src[c]));
+    for (long long c = threadIdx.x; c < hidden; c += 256) {
+      const bf16 word = src[c];
+      ff_fp16_store_check(ff_f32_from_f16(word));
+      dst[c] = word;
+    }
     return;
   }
 #endif
@@ -585,6 +588,18 @@ extern "C" __global__ void moe_permute_w8a16(
 }
 #endif
 
+template <class T>
+__device__ __forceinline__ bf16 moe_weighted_word(T x, float w, int routed_weight_fp32) {
+  if constexpr (std::is_same_v<T, bf16>)
+    return __float2bfloat16(__bfloat162float(x) * w);
+#if MOE_SM75
+  else if constexpr (std::is_same_v<T, __half>)
+    return ff_f16_from_f32<bf16>(__half2float(x) * w);
+#endif
+  else
+    return __float2bfloat16((routed_weight_fp32 ? x : __bfloat162float(__float2bfloat16(x))) * w);
+}
+
 template <class T, class W>
 __device__ __forceinline__ void moe_scatter_rows(
     const T* __restrict__ y_perm, const W* __restrict__ weights,
@@ -610,26 +625,12 @@ __device__ __forceinline__ void moe_scatter_rows(
       for (int v = 0; v < (int)(sizeof(T) * 8 / 16); ++v)
         reinterpret_cast<float4*>(values)[v] = reinterpret_cast<const float4*>(src + c)[v];
 #pragma unroll
-      for (int v = 0; v < 8; ++v) {
-        float value;
-        if constexpr (std::is_same_v<T, bf16>) value = __bfloat162float(values[v]);
-#if MOE_SM75
-        else if constexpr (std::is_same_v<T, __half>) value = __half2float(values[v]);
-#endif
-        else value = routed_weight_fp32 ? values[v] : __bfloat162float(__float2bfloat16(values[v]));
-        output[v] = __float2bfloat16(value * w);
-      }
+      for (int v = 0; v < 8; ++v) output[v] = moe_weighted_word(values[v], w, routed_weight_fp32);
       *reinterpret_cast<float4*>(dst + c) = *reinterpret_cast<float4*>(output);
     }
   } else {
     for (long long c = threadIdx.x; c < hidden; c += 256) {
-      float value;
-      if constexpr (std::is_same_v<T, bf16>) value = __bfloat162float(src[c]);
-#if MOE_SM75
-      else if constexpr (std::is_same_v<T, __half>) value = __half2float(src[c]);
-#endif
-      else value = routed_weight_fp32 ? src[c] : __bfloat162float(__float2bfloat16(src[c]));
-      dst[c] = __float2bfloat16(value * w);
+      dst[c] = moe_weighted_word(src[c], w, routed_weight_fp32);
     }
   }
 }

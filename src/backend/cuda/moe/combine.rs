@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::backend::cuda::ops::grid;
 
 pub struct CombineOps {
+    physical_half: bool,
     shared_scale: CudaFunction,
     combine: CudaFunction,
     combine_ungated: CudaFunction,
@@ -433,7 +434,8 @@ impl CombineOps {
             }
         };
         Ok(Self {
-            shared_scale: module.load_function("moe_shared_scale")?,
+            physical_half,
+            shared_scale: decode("moe_shared_scale")?,
             combine: module.load_function("moe_combine")?,
             combine_ungated: module.load_function("moe_combine_ungated")?,
             combine_accum: module.load_function("moe_combine_accum")?,
@@ -484,6 +486,10 @@ impl CombineOps {
     }
 
     pub fn combine_bf16(&self, stream: &Arc<CudaStream>, input: &MoeCombine) -> Result<()> {
+        ensure!(
+            !self.physical_half,
+            "combine_bf16 requires BF16 activation words"
+        );
         let (rows, top_k, hidden) = input.validate()?;
         ensure!(
             input.shared_expert_gate.is_none() && input.scale.is_none(),
@@ -507,6 +513,10 @@ impl CombineOps {
     }
 
     pub fn combine(&self, stream: &Arc<CudaStream>, input: &MoeCombine) -> Result<()> {
+        ensure!(
+            !self.physical_half,
+            "combine requires BF16 activation words"
+        );
         let (rows, top_k, hidden) = input.validate()?;
         // SAFETY: all validated views cover rows*top_k choices and rows*hidden output values.
         if let (Some(_), Some(scale)) = (&input.shared_expert_gate, &input.scale) {
@@ -552,6 +562,10 @@ impl CombineOps {
     /// weight-1 shared row, one BF16 round at the output (the DeepSeek-V4.1
     /// model definition MoE.forward accumulator).
     pub fn combine_accum(&self, stream: &Arc<CudaStream>, input: &MoeCombineAccum) -> Result<()> {
+        ensure!(
+            !self.physical_half,
+            "combine_accum requires BF16 activation words"
+        );
         let (rows, top_k, hidden) = input.validate()?;
         let fp32 = match input.accumulator {
             Accumulator::Fp32 => 1i32,
@@ -757,6 +771,10 @@ impl CombineOps {
     }
 
     pub fn join_routed(&self, stream: &Arc<CudaStream>, input: &MoeJoinRouted) -> Result<()> {
+        ensure!(
+            !self.physical_half,
+            "join_routed requires BF16 activation words"
+        );
         let (rows, hidden) = input.validate()?;
         let scale_ptr = input.scale.as_ref().map_or(0u64, |s| s.ptr);
         // SAFETY: all validated views cover rows*hidden values and optional rows scale values.

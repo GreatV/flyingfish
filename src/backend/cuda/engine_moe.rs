@@ -827,7 +827,8 @@ impl Engine {
         }
         executor.form = crate::cpu::expert_ffn::Form::Lane16;
         eprintln!(
-            "draft_target_arithmetic lane16_routed=true skinny_shared=true skinny_typed=true rows={}",
+            "draft_target_arithmetic lane16_routed=true skinny_shared={} skinny_typed=true rows={}",
+            !executor.physical_half,
             crate::linear_plan::MAX_SKINNY_ROWS
         );
         Ok(())

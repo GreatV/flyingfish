@@ -15,6 +15,7 @@ pub(crate) struct DecodeOps {
     gate_up: CudaFunction,
     down: CudaFunction,
     invariant: Option<(CudaFunction, CudaFunction)>,
+    shared_w8a16_in_lane16: bool,
     gate_up_w8a16: CudaFunction,
     down_w8a16: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
@@ -330,6 +331,7 @@ impl DecodeOps {
             gate_up: module.load_function("moe_ffn_gate_up")?,
             down: module.load_function("moe_ffn_down")?,
             invariant: None,
+            shared_w8a16_in_lane16: false,
             gate_up_w8a16: module.load_function("moe_ffn_gate_up_w8a16")?,
             down_w8a16: module.load_function("moe_ffn_down_w8a16")?,
             swiglu_rounding,
@@ -358,6 +360,10 @@ impl DecodeOps {
                 cubin::module(ctx, "gemm_skinny")?.load_function("gemm_skinny_bf16")?,
                 cubin::module(ctx, "act")?.load_function("silu_mul_split")?,
             )),
+            #[cfg(feature = "cuda")]
+            shared_w8a16_in_lane16: cubin::capability(ctx)? == 75,
+            #[cfg(not(feature = "cuda"))]
+            shared_w8a16_in_lane16: false,
             #[cfg(test)]
             combine: CombineOps::new(ctx)?,
         })
@@ -372,14 +378,7 @@ impl DecodeOps {
         expert_inter: u32,
     ) -> Result<()> {
         let dims = validate(input, scratch, expert_inter)?;
-        self.launch(
-            stream,
-            input,
-            scratch,
-            dims,
-            (&self.gate_up, &self.down),
-            LaunchMode::All,
-        )
+        self.launch(stream, input, scratch, dims, false, LaunchMode::All)
     }
 
     pub fn contribute_routed(
@@ -390,14 +389,7 @@ impl DecodeOps {
         expert_inter: u32,
     ) -> Result<()> {
         let dims = validate(input, scratch, expert_inter)?;
-        self.launch(
-            stream,
-            input,
-            scratch,
-            dims,
-            (&self.gate_up, &self.down),
-            LaunchMode::Routed,
-        )
+        self.launch(stream, input, scratch, dims, false, LaunchMode::Routed)
     }
 
     pub fn contribute_shared(
@@ -409,18 +401,7 @@ impl DecodeOps {
         w8a16: bool,
     ) -> Result<()> {
         let dims = validate(input, scratch, expert_inter)?;
-        self.launch(
-            stream,
-            input,
-            scratch,
-            dims,
-            if w8a16 {
-                (&self.gate_up_w8a16, &self.down_w8a16)
-            } else {
-                (&self.gate_up, &self.down)
-            },
-            LaunchMode::Shared,
-        )
+        self.launch(stream, input, scratch, dims, w8a16, LaunchMode::Shared)
     }
 
     fn launch(
@@ -429,7 +410,7 @@ impl DecodeOps {
         input: &MoeDecode<'_>,
         scratch: &Scratch,
         dims: DecodeDims,
-        functions: (&CudaFunction, &CudaFunction),
+        w8a16: bool,
         mode: LaunchMode,
     ) -> Result<()> {
         let DecodeDims {
@@ -453,7 +434,13 @@ impl DecodeOps {
             "invariant shared expert requires hidden>=2*expert_inter and 256-aligned widths: hidden={hidden} inter={inter} shared_inter={shared_inter}"
         );
         let invariant = u32::from(self.invariant.is_some());
-        let gate_inter = if invariant == 1 {
+        let functions = if w8a16 {
+            (&self.gate_up_w8a16, &self.down_w8a16)
+        } else {
+            (&self.gate_up, &self.down)
+        };
+        let skinny_shared = self.invariant.is_some() && !(w8a16 && self.shared_w8a16_in_lane16);
+        let gate_inter = if skinny_shared {
             inter
         } else {
             inter.max(shared_inter)
@@ -461,9 +448,13 @@ impl DecodeOps {
         let h_bytes = u64::from(rows) * u64::from(top_k) * u64::from(inter) * 2;
         let h_ptr = scratch.ptr;
         let hs_ptr = scratch.ptr + h_bytes;
-        if mode != LaunchMode::Shared || self.invariant.is_none() {
+        if mode != LaunchMode::Shared || !skinny_shared {
             let (top_k_arg, grid_z, mode_gate_inter) = match mode {
-                LaunchMode::All => (top_k as i32, top_k + 1 - invariant, gate_inter),
+                LaunchMode::All => (
+                    top_k as i32,
+                    top_k + 1 - u32::from(skinny_shared),
+                    gate_inter,
+                ),
                 LaunchMode::Routed => (top_k as i32, top_k, inter),
                 LaunchMode::Shared => (0i32, 1, shared_inter),
             };
@@ -522,7 +513,8 @@ impl DecodeOps {
                     })?;
             }
         }
-        if mode != LaunchMode::Routed
+        if skinny_shared
+            && mode != LaunchMode::Routed
             && let Some((skinny, silu)) = &self.invariant
         {
             let shared = input.shared_out.read().ptr;
@@ -652,14 +644,7 @@ impl DecodeOps {
         expert_inter: u32,
     ) -> Result<()> {
         let dims = validate_w8a16(input, slot, scratch, expert_inter)?;
-        self.launch(
-            stream,
-            input,
-            scratch,
-            dims,
-            (&self.gate_up_w8a16, &self.down_w8a16),
-            LaunchMode::All,
-        )
+        self.launch(stream, input, scratch, dims, true, LaunchMode::All)
     }
 
     pub fn contribute_routed_w8a16(
@@ -671,14 +656,7 @@ impl DecodeOps {
         expert_inter: u32,
     ) -> Result<()> {
         let dims = validate_w8a16(input, slot, scratch, expert_inter)?;
-        self.launch(
-            stream,
-            input,
-            scratch,
-            dims,
-            (&self.gate_up_w8a16, &self.down_w8a16),
-            LaunchMode::Routed,
-        )
+        self.launch(stream, input, scratch, dims, true, LaunchMode::Routed)
     }
 }
 

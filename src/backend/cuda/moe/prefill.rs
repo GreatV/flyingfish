@@ -1444,6 +1444,9 @@ impl PrefillOps {
                     .launch(grid(active_total as usize, BLOCK_THREADS))?;
             }
         }
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE weighted scatter")?;
+        }
         Ok(())
     }
 

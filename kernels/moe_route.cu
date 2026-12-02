@@ -397,7 +397,7 @@ __device__ __forceinline__ float moe_route_dot8(uint4 a, uint4 b, float acc) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float2 fa = MoeWord<Half>::pair(ha[j]);
-      const float2 fb = MoeWord<Half>::pair(hb[j]);
+      const float2 fb = __bfloat1622float2(hb[j]);
       acc = fmaf(fa.x, fb.x, acc);
       acc = fmaf(fa.y, fb.y, acc);
     }
