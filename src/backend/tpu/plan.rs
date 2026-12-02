@@ -123,7 +123,8 @@ pub struct TpuPlacementPlan {
 }
 
 impl TpuPlacementPlan {
-    /// Derives the fastest placement that fits `topology` without exceeding usable HBM or host RAM.
+    /// Derives the fastest placement that fits `topology` without exceeding usable HBM or host RAM. The `m` streamed
+    /// blocks of `n` sit end-aligned at `(j + 1) * n / m - 1`, host tier first, so resident blocks run between them.
     pub fn derive(topology: &TpuTopology, footprint: &ModelFootprint) -> Result<Self> {
         Self::derive_with_mode(topology, footprint, true)
     }
@@ -219,6 +220,26 @@ impl TpuPlacementPlan {
             } else {
                 disk_streamed_bytes += bytes;
                 blocks.push(BlockPlacement::DiskStreamed);
+            }
+        }
+
+        let streamed: Vec<BlockPlacement> = blocks
+            .iter()
+            .copied()
+            .filter(|&placement| placement != BlockPlacement::HbmResident)
+            .collect();
+        if !streamed.is_empty() && streamed.len() < blocks.len() {
+            ensure!(
+                footprint
+                    .block_weight_bytes
+                    .iter()
+                    .all(|&bytes| bytes == max_block),
+                "interleaved placement needs equal block weight bytes"
+            );
+            let count = blocks.len();
+            blocks.fill(BlockPlacement::HbmResident);
+            for (j, placement) in streamed.iter().enumerate() {
+                blocks[(j + 1) * count / streamed.len() - 1] = *placement;
             }
         }
 
@@ -352,21 +373,50 @@ mod tests {
         assert_eq!(resident + pinned + disk, H3_IMAGE_LAYERS);
         assert!(plan.host_staged_bytes <= plan.usable_host_bytes);
         assert!(plan.host_staged_bytes + H3_IMAGE_ACTIVE_BLOCK_BYTES > plan.usable_host_bytes);
-        // Placement must be monotonic: HbmResident -> PinnedHostStreamed -> DiskStreamed.
-        assert!(
-            plan.blocks[..resident]
-                .iter()
-                .all(|&p| p == BlockPlacement::HbmResident)
+        let streamed = pinned + disk;
+        let expected: Vec<BlockPlacement> = (0..H3_IMAGE_LAYERS)
+            .map(|block| {
+                match (0..streamed).find(|j| (j + 1) * H3_IMAGE_LAYERS / streamed - 1 == block) {
+                    Some(j) if j < pinned => BlockPlacement::PinnedHostStreamed,
+                    Some(_) => BlockPlacement::DiskStreamed,
+                    None => BlockPlacement::HbmResident,
+                }
+            })
+            .collect();
+        assert_eq!(plan.blocks, expected);
+        assert_eq!(
+            plan.blocks[H3_IMAGE_LAYERS - 1],
+            BlockPlacement::DiskStreamed
         );
-        assert!(
-            plan.blocks[resident..resident + pinned]
+        assert_eq!(plan.blocks[0], BlockPlacement::HbmResident);
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_streamed_blocks_are_prefetched_three_blocks_ahead() -> Result<()> {
+        let mut placements = vec![BlockPlacement::HbmResident; 31];
+        placements.extend([BlockPlacement::PinnedHostStreamed; 16]);
+        let count = placements.len();
+        let streamed = 16;
+        let mut spread = vec![BlockPlacement::HbmResident; count];
+        for j in 0..streamed {
+            spread[(j + 1) * count / streamed - 1] = BlockPlacement::PinnedHostStreamed;
+        }
+        let tail = super::super::dit_block::plan_prefetch_schedule(&placements, 2)?;
+        let interleaved = super::super::dit_block::plan_prefetch_schedule(&spread, 2)?;
+        let lead = |schedule: &[super::super::dit_block::PrefetchStep]| -> Vec<usize> {
+            schedule
                 .iter()
-                .all(|&p| p == BlockPlacement::PinnedHostStreamed)
+                .filter_map(|step| step.prefetch_during.map(|target| target - step.block))
+                .collect()
+        };
+        assert_eq!(
+            lead(&tail),
+            [31].into_iter().chain([1; 15]).collect::<Vec<_>>()
         );
-        assert!(
-            plan.blocks[resident + pinned..]
-                .iter()
-                .all(|&p| p == BlockPlacement::DiskStreamed)
+        assert_eq!(
+            lead(&interleaved),
+            [1].into_iter().chain([3; 15]).collect::<Vec<_>>()
         );
         Ok(())
     }

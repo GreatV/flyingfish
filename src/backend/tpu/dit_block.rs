@@ -765,7 +765,8 @@ pub(crate) struct PrefetchStep {
     pub(crate) release_after: bool,
 }
 
-/// Derives per-block load, overlapped prefetch, and HBM release actions bounded by `prefetch_depth`.
+/// Derives per-block load, overlapped prefetch, and HBM release actions bounded by `prefetch_depth`. With depth 2
+/// the next streamed block, at any distance, is prefetched during the first block that finds the prefetch slot free.
 pub(crate) fn plan_prefetch_schedule(
     placements: &[BlockPlacement],
     prefetch_depth: usize,
@@ -777,6 +778,14 @@ pub(crate) fn plan_prefetch_schedule(
             !any_streamed,
             "prefetch_depth=0 cannot execute streamed blocks"
         );
+    }
+    let mut next_streamed = vec![None; placements.len()];
+    for block in (0..placements.len().saturating_sub(1)).rev() {
+        next_streamed[block] = if placements[block + 1] == BlockPlacement::HbmResident {
+            next_streamed[block + 1]
+        } else {
+            Some(block + 1)
+        };
     }
     let mut steps = Vec::with_capacity(placements.len());
     let mut prefetched: Option<usize> = None;
@@ -790,12 +799,9 @@ pub(crate) fn plan_prefetch_schedule(
         if prefetched == Some(block) {
             prefetched = None;
         }
-        let prefetch_during = if prefetch_depth >= 2
-            && block + 1 < placements.len()
-            && placements[block + 1] != BlockPlacement::HbmResident
-        {
-            prefetched = Some(block + 1);
-            Some(block + 1)
+        let prefetch_during = if prefetch_depth >= 2 && prefetched.is_none() {
+            prefetched = next_streamed[block];
+            prefetched
         } else {
             None
         };
@@ -1847,7 +1853,15 @@ mod tests {
                 );
             }
             if let Some(nb) = step.prefetch_during {
-                assert_eq!(nb, step.block + 1);
+                assert!(
+                    nb > step.block
+                        && placements[nb] != BlockPlacement::HbmResident
+                        && placements[step.block + 1..nb]
+                            .iter()
+                            .all(|&p| p == BlockPlacement::HbmResident),
+                    "block {} prefetches {nb}, not the next streamed block",
+                    step.block
+                );
                 assert!(!live.contains(&nb));
                 live.push(nb);
                 overlaps += 1;
@@ -1885,6 +1899,15 @@ mod tests {
         let (peak3, overlaps3) = simulate_prefetch(&three_tier, 2)?;
         assert_eq!(peak3, 2);
         assert_eq!(overlaps3, 33);
+
+        // The same tiers interleaved end-aligned: every streamed block is still overlapped within 2 slots.
+        let mut spread = vec![BlockPlacement::HbmResident; 50];
+        for (j, &tier) in three_tier[17..].iter().enumerate() {
+            spread[(j + 1) * 50 / 33 - 1] = tier;
+        }
+        let (peak_s, overlaps_s) = simulate_prefetch(&spread, 2)?;
+        assert_eq!(peak_s, 2);
+        assert_eq!(overlaps_s, 33);
 
         // All-streamed (0 HBM) with depth=2: block 0 loads synchronously, 49 blocks overlap.
         let all_disk = vec![BlockPlacement::DiskStreamed; 50];
@@ -2246,8 +2269,8 @@ mod tests {
         assert_eq!(st_v6.overlapped_prefetches, 12);
         assert_eq!(st_v6.peak_staging_slots, 2);
 
-        let mut expected_v6: Vec<Op> = (0..38).map(Op::Exec).collect();
-        expected_v6.push(Op::Stage(38));
+        let mut expected_v6 = vec![Op::Exec(0), Op::Stage(38)];
+        expected_v6.extend((1..38).map(Op::Exec));
         expected_v6.extend((0..38).map(Op::Wait));
         for b in 38..50 {
             expected_v6.push(Op::Await(b));
