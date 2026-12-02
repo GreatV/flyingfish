@@ -18,7 +18,7 @@ struct MoeWord<true> {
     }
     __device__ static __forceinline__ Word store(float value) {
         if (!(fabsf(value) <= 65504.0f))
-            __assertfail("expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__, sizeof(char));
+            __assert_fail("expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__);
         return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
     }
     __device__ static __forceinline__ float2 pair(__nv_bfloat162 value) {

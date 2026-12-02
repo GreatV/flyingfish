@@ -65,7 +65,7 @@ extern "C" __global__ void moe_convert_peer_words(bf16* words, uint64_t count, i
     if (to_half) {
       const float value = __bfloat162float(words[i]);
       if (!(fabsf(value) <= 65504.0f))
-        __assertfail("peer expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__, sizeof(char));
+        __assert_fail("peer expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__);
       words[i] = __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
     } else {
       const float value = __half2float(__ushort_as_half(__bfloat16_as_ushort(words[i])));
