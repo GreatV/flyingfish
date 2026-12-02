@@ -1035,6 +1035,29 @@ extern "C" __global__ void transpose_f32(const float* __restrict__ in,
 
 // Conv1d im2col over a zero-padded buffer: A[t, c*K + k] = padded[t + k*d, c],
 // with A row-major [rows, width*K] and padded [rows + 2*pad, width].
+// The 16 x 16 tile uses one 32-bit shared bank word per stored 16-bit value.
+extern "C" __global__ void transpose_bf16_tile16(const uint16_t* __restrict__ in,
+    uint16_t* __restrict__ out, long long channels, long long length) {
+    if (channels != 64 || length <= 0 || uint64_t(length) > INT64_MAX / 64 || blockDim.x != 256) {
+        __trap();
+        return;
+    }
+    __shared__ uint32_t tile[16][16];
+    const int row = threadIdx.x / 16;
+    const int col = threadIdx.x % 16;
+    const uint64_t tiles = 4 * ((uint64_t(length) - 1) / 16 + 1);
+    for (uint64_t id = blockIdx.x; id < tiles; id += gridDim.x) {
+        const uint64_t time = (id / 4) * 16;
+        const int channel = int(id % 4) * 16;
+        if (time + col < uint64_t(length))
+            tile[row][col ^ row] = in[(channel + row) * uint64_t(length) + time + col];
+        __syncthreads();
+        if (time + row < uint64_t(length))
+            out[(time + row) * 64 + channel + col] = uint16_t(tile[col][row ^ col]);
+        if (id + gridDim.x < tiles) __syncthreads();
+    }
+}
+
 extern "C" __global__ void conv_im2col_f32(const float* __restrict__ padded,
     float* __restrict__ a, long long rows, int width, int kernel, int dilation) {
     if (!padded || !a || !rows || !width || !kernel || !dilation) { __trap(); return; }
