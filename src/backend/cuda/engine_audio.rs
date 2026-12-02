@@ -239,6 +239,11 @@ impl EncoderAudioRuntime {
         else {
             anyhow::bail!("encoder audio configuration required");
         };
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "Gemma4 audio encoder requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         let h = a.hidden;
         let s = &device.stream;
         let module = cubin::module(&device.ctx, "vision_ops")?;
@@ -1634,6 +1639,58 @@ mod raw_tests {
         println!(
             "PASS RAW_AUDIO_PHYSICAL frame={frame} output={width} physical_fp16={fp16} rows=3 clips=2 direct=true mixed=true"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an admitted GPU for the Turing encoder audio refusal"]
+    fn encoder_audio_refuses_fp16_stored_half_before_binding_weights_gpu() -> Result<()> {
+        use crate::backend::cuda::{closure::Closure, ops::Ops};
+        use crate::backend::setup::DeviceArchitecture;
+        let spec = ModelSpec::gemma4(
+            &serde_json::from_str(include_str!("../../../tests/data/gemma4-e2b-config.json"))?,
+            &serde_json::Value::Null,
+        )?;
+        ensure!(
+            matches!(spec.audio, Some(AudioConfig::Encoder(_))),
+            "encoder audio config missing"
+        );
+        let device = Device::new(0)?;
+        let mut blas = Blas::new(
+            &device,
+            &Ops::new(&device.ctx)?,
+            &std::env::temp_dir(),
+            std::rc::Rc::new(Closure::new(false, "encoder audio refusal".into())),
+        )?;
+        for (sm, refused) in [(75, true), (80, false), (89, false)] {
+            let mut d = device.clone();
+            d.info.arch = DeviceArchitecture::Cuda(sm);
+            let mut catalog = WeightCatalog {
+                dense: None,
+                classic: None,
+                linear_format: crate::model_spec::LinearFormat::Bf16,
+                tensors: Default::default(),
+                manifest: crate::checkpoint::TensorManifest {
+                    entries: Default::default(),
+                    resident_bytes: 0,
+                },
+                bytes: 0,
+                upload_content_sha256: None,
+                upload_hashed_bytes: None,
+                load_wall_ms: 0.0,
+            };
+            let common = CommonOpsRef::new(&d.ctx)?;
+            let error = match AudioRuntime::from_catalog(&spec, &mut catalog, &d, &mut blas, common)
+            {
+                Ok(_) => anyhow::bail!("sm{sm} bound encoder audio from an empty catalog"),
+                Err(error) => format!("{error:#}"),
+            };
+            ensure!(
+                error.contains("requires native BF16 support") == refused,
+                "sm{sm}: {error}"
+            );
+        }
+        println!("PASS ENCODER_AUDIO_SM75_REFUSAL sm75=refused sm80=passed sm89=passed");
         Ok(())
     }
 }
