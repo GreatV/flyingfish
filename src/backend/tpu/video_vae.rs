@@ -1689,13 +1689,13 @@ fn unpatchify_video_tile_bf16(
 }
 
 #[derive(Clone, Copy)]
-struct BlendWeights {
+pub(super) struct BlendWeights {
     inv: f32,
     w: f32,
 }
 
 impl BlendWeights {
-    fn new(position: usize, extent: usize) -> Self {
+    pub(super) fn new(position: usize, extent: usize) -> Self {
         let p = bf16::from_f32(position as f32).to_f32();
         let w = bf16::from_f32(p / extent as f32);
         let inv = bf16::from_f32(1.0_f32 - w.to_f32());
@@ -1714,7 +1714,7 @@ impl BlendWeights {
     }
 
     #[inline(always)]
-    fn apply(self, a: bf16, b: bf16) -> bf16 {
+    pub(super) fn apply(self, a: bf16, b: bf16) -> bf16 {
         let ta = bf16::from_f32(a.to_f32() * self.inv);
         let tb = bf16::from_f32(b.to_f32() * self.w);
         bf16::from_f32(ta.to_f32() + tb.to_f32())
@@ -1783,30 +1783,12 @@ impl SpatialStitchPlan {
         let cols = tiles.cols.0.len();
         let tile_h = tiles.height;
         let tile_w = tiles.width;
-        ensure!(
-            canvas_h > 0
-                && canvas_w > 0
-                && rows > 0
-                && cols > 0
-                && tile_h > 0
-                && tile_w > 0
-                && tiles.rows.1.len() + 1 == rows
-                && tiles.cols.1.len() + 1 == cols,
-            "invalid spatial stitch geometry: canvas={canvas_extent:?} tiles={tiles:?}"
-        );
         let row_starts = &tiles.rows.0;
         let row_overlaps = &tiles.rows.1;
         let col_starts = &tiles.cols.0;
         let col_overlaps = &tiles.cols.1;
-        ensure!(
-            row_starts[0] == 0
-                && col_starts[0] == 0
-                && row_starts.windows(2).all(|w| w[0] < w[1])
-                && col_starts.windows(2).all(|w| w[0] < w[1])
-                && row_overlaps.iter().all(|&ov| ov <= tile_h)
-                && col_overlaps.iter().all(|&ov| ov <= tile_w),
-            "invalid spatial tile starts or overlaps: {tiles:?}"
-        );
+        super::minimax_h3::validate_stitch_axis(row_starts, row_overlaps, tile_h, canvas_h, "row")?;
+        super::minimax_h3::validate_stitch_axis(col_starts, col_overlaps, tile_w, canvas_w, "col")?;
 
         let mut row_info = Vec::with_capacity(canvas_h);
         let mut r = 0usize;
@@ -1845,11 +1827,8 @@ impl SpatialStitchPlan {
         let mut horiz_weights = Vec::new();
         for c_tile in 0..cols {
             let x_out_begin = col_starts[c_tile];
-            if x_out_begin >= canvas_w {
-                break;
-            }
             let x_out_end = if c_tile + 1 < cols {
-                col_starts[c_tile + 1].min(canvas_w)
+                col_starts[c_tile + 1]
             } else {
                 canvas_w
             };
@@ -2364,7 +2343,7 @@ fn fuse_clip_stitch_and_blend(
     Ok(())
 }
 
-fn bf16_as_le_bytes(vals: &[bf16]) -> &[u8] {
+pub(super) fn bf16_as_le_bytes(vals: &[bf16]) -> &[u8] {
     const _: () = assert!(cfg!(target_endian = "little"));
     const _: () = assert!(std::mem::size_of::<bf16>() == 2);
     // SAFETY: `bf16` is 2-byte little-endian with no padding bytes; `vals` is live and valid.
@@ -2457,7 +2436,7 @@ fn narrow_f32_bytes_to_bf16(data: &[u8], expected_elems: usize, name: &str) -> R
     Ok(out)
 }
 
-fn read_f32_cast_bf16(
+pub(super) fn read_f32_cast_bf16(
     ckpt: &MappedCheckpoint,
     name: &str,
     expected_shape: &[usize],
@@ -3404,6 +3383,29 @@ mod tests {
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "mid-fade trimmed fused stitch differed from naive reference"
         );
+
+        // 7. Malformed spatial tile geometry (mismatched step, ov == tile_len, trailing OOB tile) rejected.
+        let bad_step = VaeTiles {
+            height: 4,
+            width: 4,
+            rows: (vec![0, 2], vec![3]),
+            cols: (vec![0], vec![]),
+        };
+        assert!(SpatialStitchPlan::new(&bad_step, [6, 4]).is_err());
+        let bad_ov = VaeTiles {
+            height: 4,
+            width: 4,
+            rows: (vec![0, 0], vec![4]),
+            cols: (vec![0], vec![]),
+        };
+        assert!(SpatialStitchPlan::new(&bad_ov, [4, 4]).is_err());
+        let trailing_oob = VaeTiles {
+            height: 4,
+            width: 4,
+            rows: (vec![0], vec![]),
+            cols: (vec![0, 4], vec![0]),
+        };
+        assert!(SpatialStitchPlan::new(&trailing_oob, [4, 4]).is_err());
         Ok(())
     }
 }

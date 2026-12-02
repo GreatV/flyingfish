@@ -22,9 +22,8 @@ use half::bf16;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    mem::{size_of, size_of_val},
+    mem::size_of,
     path::Path,
-    slice,
     time::Instant,
 };
 
@@ -383,7 +382,7 @@ impl TpuVisionTower {
                     // entries stay immutable once pushed, and `done_events` drops before `aligned_scratch`.
                     unsafe {
                         dev.upload_bf16_bytes_async(
-                            bf16_slice_as_le_bytes(slot),
+                            super::video_vae::bf16_as_le_bytes(slot),
                             &weight_spec.tpu_dims,
                             sem,
                             None,
@@ -651,7 +650,7 @@ impl TpuVisionTower {
             // completion (including on error drop) before `all_patches_bf16` drops.
             let (patches_buf, patches_done) = unsafe {
                 dev.upload_bf16_bytes_async(
-                    bf16_slice_as_le_bytes(slice_bf16),
+                    super::video_vae::bf16_as_le_bytes(slice_bf16),
                     &[rows_i64, patch_dim_i64],
                     sem,
                     None,
@@ -663,7 +662,7 @@ impl TpuVisionTower {
             // SAFETY: `pos_embeds` is declared before `pos_done` and not mutated before `pos_done` completes.
             let (pos_buf, pos_done) = unsafe {
                 dev.upload_bf16_bytes_async(
-                    bf16_slice_as_le_bytes(&pos_embeds),
+                    super::video_vae::bf16_as_le_bytes(&pos_embeds),
                     &[rows_i64, hidden_i64],
                     sem,
                     None,
@@ -846,11 +845,6 @@ pub fn run_vision_tower_with_device(
     report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
     report.elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok((out, report))
-}
-
-fn bf16_slice_as_le_bytes(vals: &[bf16]) -> &[u8] {
-    // SAFETY: `bf16` is a 2-byte `#[repr(transparent)]` value with no padding; `size_of_val` is exact.
-    unsafe { slice::from_raw_parts(vals.as_ptr().cast::<u8>(), size_of_val(vals)) }
 }
 
 /// Narrows F32 pixels to BF16, rejecting non-finite inputs and BF16 overflow (`|v| >= ~3.396e38`).

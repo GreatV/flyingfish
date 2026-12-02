@@ -404,6 +404,15 @@ fn validate_audio_vae_spec(spec: &AudioVaeSpec) -> Result<([usize; 3], [usize; 3
         "audio VAE decoder_rates must be positive: {:?}",
         spec.decoder_rates
     );
+    ensure!(
+        spec.decoder_rates
+            .iter()
+            .zip(&spec.decoder_kernels)
+            .all(|(&r, &k)| k > r && (k - r).is_multiple_of(2)),
+        "audio VAE decoder_kernels {:?} must exceed decoder_rates {:?} by a positive even margin",
+        spec.decoder_kernels,
+        spec.decoder_rates
+    );
     let levels = spec.decoder_rates.len();
     ensure!(
         levels < usize::BITS as usize && spec.decoder_dim.is_multiple_of(1usize << levels),
@@ -1291,6 +1300,10 @@ mod tests {
         let mut short_dil = spec.clone();
         short_dil.resblock_dilations = vec![vec![1, 3]; 3];
         assert!(validate_audio_vae_spec(&short_dil).is_err());
+
+        let mut bad_dec_k = spec.clone();
+        bad_dec_k.decoder_kernels[0] = bad_dec_k.decoder_rates[0];
+        assert!(validate_audio_vae_spec(&bad_dec_k).is_err());
 
         let mut bad_kernels = spec;
         bad_kernels.resblock_kernels = vec![3, 7];

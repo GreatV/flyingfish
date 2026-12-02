@@ -757,32 +757,7 @@ fn validate_tile_axis(
     canvas_side: usize,
     axis: &str,
 ) -> Result<()> {
-    ensure!(
-        !starts.is_empty() && tile_side > 0 && canvas_side > 0,
-        "stitch_tiles_f32 invalid {axis} tile geometry"
-    );
-    ensure!(
-        overlaps.len() == starts.len() - 1,
-        "stitch_tiles_f32 {axis} overlap count {} != {}",
-        overlaps.len(),
-        starts.len() - 1
-    );
-    ensure!(starts[0] == 0, "stitch_tiles_f32 {axis} start[0] != 0");
-    for i in 1..starts.len() {
-        let ov = overlaps[i - 1];
-        ensure!(
-            ov <= tile_side,
-            "stitch_tiles_f32 {axis} overlap {ov} > tile side {tile_side}"
-        );
-        let expected = starts[i - 1]
-            .checked_add(tile_side - ov)
-            .context("stitch_tiles_f32 tile start overflow")?;
-        ensure!(
-            starts[i] == expected,
-            "stitch_tiles_f32 {axis} start[{i}] {} != {expected}",
-            starts[i]
-        );
-    }
+    super::minimax_h3::validate_stitch_axis(starts, overlaps, tile_side, canvas_side, axis)?;
     let cover = starts[starts.len() - 1]
         .checked_add(tile_side)
         .context("stitch_tiles_f32 canvas coverage overflow")?;
@@ -1106,6 +1081,15 @@ mod tests {
         let stitched = stitch_tiles_f32(&raw, &tiles, 1, [6, 6])?;
         assert!((stitched[2 * 6 + 2] - 5.0).abs() < 1e-6);
         assert!((stitched[3 * 6 + 3] - 5.5).abs() < 1e-6);
+
+        // Non-advancing overlap == tile_side must be rejected.
+        let dup_origin = VaeTiles {
+            height: 4,
+            width: 4,
+            rows: (vec![0, 0], vec![4]),
+            cols: (vec![0], vec![]),
+        };
+        assert!(stitch_tiles_f32(&raw[..32], &dup_origin, 1, [4, 4]).is_err());
 
         // Posterior with FP16 round-trip and odd-dimension crop (3x3 -> 2x2).
         let mut moments = vec![0.0f32; 2 * 9];

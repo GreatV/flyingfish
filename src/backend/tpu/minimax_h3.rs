@@ -3306,47 +3306,6 @@ struct VaeDecoderHbmWeights {
     proj_out_b: TpuBuffer,
 }
 
-fn read_vae_bf16_weight(
-    ckpt: &MappedCheckpoint,
-    name: &str,
-    file_shape: &[usize],
-) -> Result<Vec<bf16>> {
-    let view = ckpt.tensor(name)?;
-    let elems = file_shape.iter().try_fold(1usize, |acc, &dim| {
-        acc.checked_mul(dim)
-            .with_context(|| format!("VAE tensor {name} shape overflow: {file_shape:?}"))
-    })?;
-    if view.dtype() != Dtype::F32 || elems <= 1024 {
-        return read_f32_narrow_bf16_ckpt(ckpt, name, file_shape);
-    }
-    ensure!(
-        view.shape() == file_shape,
-        "tensor {name} shape {:?} != {file_shape:?}",
-        view.shape()
-    );
-    let data = view.data();
-    let expected_bytes = elems
-        .checked_mul(4)
-        .with_context(|| format!("tensor {name} byte len overflow"))?;
-    ensure!(
-        data.len() == expected_bytes,
-        "tensor {name} byte len {} != expected {expected_bytes}",
-        data.len()
-    );
-    let mut out = Vec::with_capacity(elems);
-    for &chunk in data.as_chunks::<4>().0 {
-        let v = f32::from_le_bytes(chunk);
-        ensure!(v.is_finite(), "tensor {name} contains non-finite value");
-        let b = bf16::from_f32(v);
-        ensure!(
-            b.is_finite(),
-            "tensor {name} narrowed to non-finite BF16 from {v}"
-        );
-        out.push(b);
-    }
-    Ok(out)
-}
-
 struct Bf16AsyncUploadBatch {
     // Declared before `host_bufs` so struct field drop awaits PJRT events before freeing host slices.
     done_events: Vec<TpuEvent>,
@@ -3362,15 +3321,11 @@ impl Bf16AsyncUploadBatch {
     }
 
     fn upload(&mut self, dev: &TpuDevice, vals: Vec<bf16>, tpu_dims: &[i64]) -> Result<TpuBuffer> {
+        let idx = self.host_bufs.len();
         self.host_bufs.push(vals);
-        let stored = self.host_bufs.last().expect("just pushed");
+        let stored = &self.host_bufs[idx];
+        let bytes = super::video_vae::bf16_as_le_bytes(stored);
         // SAFETY: `stored` heap buffer stays live in `self.host_bufs` until `self.done_events` completes or drops.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                stored.as_ptr().cast::<u8>(),
-                stored.len() * std::mem::size_of::<bf16>(),
-            )
-        };
         let (buf, ev) = unsafe {
             dev.upload_bf16_bytes_async(
                 bytes,
@@ -3403,14 +3358,19 @@ impl VaeDecoderHbmWeights {
         let c = spec.latent_channels;
         let d = spec.dim;
         let f = spec.ffn;
-        let mut bf16_batch = Bf16AsyncUploadBatch::with_capacity(spec.layers * 12 + 7);
+        let mut bf16_batch =
+            Bf16AsyncUploadBatch::with_capacity(spec.layers.saturating_mul(12).saturating_add(7));
         let mut queue_bf16 =
             |name: &str, file_shape: &[usize], tpu_dims: &[i64]| -> Result<TpuBuffer> {
                 ensure!(
                     !decoder_weight_is_raw_f32(name),
                     "expected BF16-narrowed VAE weight, got raw F32 {name}"
                 );
-                let v = read_vae_bf16_weight(ckpt, name, file_shape)?;
+                let v = if ckpt.tensor(name)?.dtype() == Dtype::F32 {
+                    super::video_vae::read_f32_cast_bf16(ckpt, name, file_shape)?
+                } else {
+                    read_f32_narrow_bf16_ckpt(ckpt, name, file_shape)?
+                };
                 bf16_batch.upload(dev, v, tpu_dims)
             };
         let read_f32 = |name: &str, shape: &[usize]| -> Result<Vec<f32>> {
@@ -3598,9 +3558,8 @@ fn image_vae_block_workspace_bytes(spec: &ImageVaeSpec, batch: usize, tokens: us
     let d = spec.dim as u64;
     let h = spec.heads as u64;
     let f = spec.ffn as u64;
-    let base = b
-        .saturating_mul(t)
-        .saturating_mul(d * 4 + 3 * d * 2 + 3 * f * 2);
+    let per_tok = d.saturating_mul(10).saturating_add(f.saturating_mul(6));
+    let base = b.saturating_mul(t).saturating_mul(per_tok);
     let attn = b
         .saturating_mul(h)
         .saturating_mul(t)
@@ -3669,7 +3628,11 @@ fn vae_2d_rotary_table_inner(
     #[cfg(test)] transpose_hw: bool,
 ) -> Result<Vec<bf16>> {
     ensure!(
-        spec.rope_dims.is_multiple_of(4) && tile_lh > 0 && tile_lw > 0,
+        spec.rope_dims.is_multiple_of(4)
+            && spec.rope_theta.is_finite()
+            && spec.rope_theta > 0.0
+            && tile_lh > 0
+            && tile_lw > 0,
         "invalid VAE 2D RoPE geometry"
     );
     let per_axis = spec.rope_dims / 4;
@@ -3685,9 +3648,18 @@ fn vae_2d_rotary_table_inner(
         .map(|x| 2.0 * ((x as f32 + 0.5) / tile_lw as f32) - 1.0)
         .collect();
 
-    let suffix = spec.registers + 1;
-    let tokens = tile_lh * tile_lw + suffix;
-    let mut table = Vec::with_capacity(tokens * spec.rope_dims);
+    let suffix = spec
+        .registers
+        .checked_add(1)
+        .context("VAE 2D RoPE suffix overflow")?;
+    let tokens = tile_lh
+        .checked_mul(tile_lw)
+        .and_then(|n| n.checked_add(suffix))
+        .context("VAE 2D RoPE token count overflow")?;
+    let table_elems = tokens
+        .checked_mul(spec.rope_dims)
+        .context("VAE 2D RoPE table size overflow")?;
+    let mut table = Vec::with_capacity(table_elems);
     let mut angles = vec![0.0f32; half];
     for &hy in &h_grid {
         for &wx in &w_grid {
@@ -3737,22 +3709,7 @@ fn unpatchify_vae_tile_bf16(
     }
 }
 
-#[inline]
-fn blend_weights_bf16(position: usize, extent: usize) -> (f32, f32) {
-    let p = bf16::from_f32(position as f32).to_f32();
-    let w = bf16::from_f32(p / extent as f32).to_f32();
-    let inv = bf16::from_f32(1.0f32 - w).to_f32();
-    (w, inv)
-}
-
-#[inline]
-fn apply_blend_bf16(a: bf16, b: bf16, w: f32, inv: f32) -> bf16 {
-    let ta = bf16::from_f32(a.to_f32() * inv);
-    let tb = bf16::from_f32(b.to_f32() * w);
-    bf16::from_f32(ta.to_f32() + tb.to_f32())
-}
-
-fn validate_stitch_axis(
+pub(super) fn validate_stitch_axis(
     starts: &[usize],
     overlaps: &[usize],
     tile_len: usize,
@@ -3871,12 +3828,14 @@ pub(crate) fn stitch_tiles_bf16(
             (start, len, ov, above_y0)
         })
         .collect();
-    let row_weights: Vec<Vec<(f32, f32)>> = (0..rows)
+    let row_weights: Vec<Vec<super::video_vae::BlendWeights>> = (0..rows)
         .map(|r| {
             let ov = row_spans[r].2;
             if r > 0 && ov > 0 {
                 let full_ov = row_overlaps[r - 1];
-                (0..ov).map(|y| blend_weights_bf16(y, full_ov)).collect()
+                (0..ov)
+                    .map(|y| super::video_vae::BlendWeights::new(y, full_ov))
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -3901,12 +3860,14 @@ pub(crate) fn stitch_tiles_bf16(
             (start, len, ov, left_x0)
         })
         .collect();
-    let col_weights: Vec<Vec<(f32, f32)>> = (0..cols)
+    let col_weights: Vec<Vec<super::video_vae::BlendWeights>> = (0..cols)
         .map(|c_tile| {
             let ov = col_spans[c_tile].2;
             if c_tile > 0 && ov > 0 {
                 let full_ov = col_overlaps[c_tile - 1];
-                (0..ov).map(|x| blend_weights_bf16(x, full_ov)).collect()
+                (0..ov)
+                    .map(|x| super::video_vae::BlendWeights::new(x, full_ov))
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -3933,7 +3894,7 @@ pub(crate) fn stitch_tiles_bf16(
                 };
 
                 // Rows `0..v_ov`: vertical blend against tile above, then horizontal blend on `0..h_ov`.
-                for (y, &(wy, inv_wy)) in r_w.iter().enumerate() {
+                for (y, &vy) in r_w.iter().enumerate() {
                     let dst_off = (row_start + y) * canvas_w + col_start;
                     let dst_row = &mut canvas_ch[dst_off..dst_off + c_len];
                     let cur_off = cur_base + y * tile_w;
@@ -3943,15 +3904,15 @@ pub(crate) fn stitch_tiles_bf16(
                     if h_ov > 0 {
                         let left_off = left_base + y * tile_w + left_x0;
                         let left_ov = &tiles_data[left_off..left_off + h_ov];
-                        for ((((dst, &cur), &above), &left), &(wx, inv_wx)) in dst_row[..h_ov]
+                        for ((((dst, &cur), &above), &left), &hx) in dst_row[..h_ov]
                             .iter_mut()
                             .zip(&cur_row[..h_ov])
                             .zip(&above_row[..h_ov])
                             .zip(left_ov)
                             .zip(c_w)
                         {
-                            let vert = apply_blend_bf16(above, cur, wy, inv_wy);
-                            *dst = apply_blend_bf16(left, vert, wx, inv_wx);
+                            let vert = vy.apply(above, cur);
+                            *dst = hx.apply(left, vert);
                         }
                     }
                     for ((dst, &cur), &above) in dst_row[h_ov..]
@@ -3959,7 +3920,7 @@ pub(crate) fn stitch_tiles_bf16(
                         .zip(&cur_row[h_ov..])
                         .zip(&above_row[h_ov..])
                     {
-                        *dst = apply_blend_bf16(above, cur, wy, inv_wy);
+                        *dst = vy.apply(above, cur);
                     }
                 }
 
@@ -3972,13 +3933,13 @@ pub(crate) fn stitch_tiles_bf16(
                     if h_ov > 0 {
                         let left_off = left_base + y * tile_w + left_x0;
                         let left_ov = &tiles_data[left_off..left_off + h_ov];
-                        for (((dst, &cur), &left), &(wx, inv_wx)) in dst_row[..h_ov]
+                        for (((dst, &cur), &left), &hx) in dst_row[..h_ov]
                             .iter_mut()
                             .zip(&cur_row[..h_ov])
                             .zip(left_ov)
                             .zip(c_w)
                         {
-                            *dst = apply_blend_bf16(left, cur, wx, inv_wx);
+                            *dst = hx.apply(left, cur);
                         }
                     }
                     dst_row[h_ov..].copy_from_slice(&cur_row[h_ov..]);
