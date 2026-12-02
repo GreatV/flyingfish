@@ -64,8 +64,6 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
             ensure!(expected == [0x2fac, 0x3c72], "T4 RoPE scalar control");
         }
         state.load(&tree)?;
-        s.memcpy_htod(&[1i32], &mut state.prefix)?;
-        s.memcpy_htod(&[1i32], &mut state.positions.slice_mut(..1))?;
         let cache = &mut kv[0];
         s.synchronize()?;
         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
@@ -74,8 +72,11 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
         launched?;
         let graph = captured?.context("empty tree rotation graph")?;
         graph.upload()?;
+        let mut preserved_then_reset = [false; 2];
         for fault in [0, 1, 2, 0].into_iter().take(if fp16 { 4 } else { 1 }) {
             state.load(&tree)?;
+            s.memcpy_htod(&[1i32], &mut state.prefix)?;
+            s.memcpy_htod(&[1i32], &mut state.positions.slice_mut(..1))?;
             let mut input = vec![bf16::from_bits(encode(7.0)); budget * 2560];
             for head in 0..20 {
                 input[head * 128] = bf16::from_bits(encode(1.0));
@@ -97,6 +98,17 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
                     error.to_string().contains(&format!("flags={fault}")),
                     "unexpected RoPE fault {error}"
                 );
+                if fault == 1 {
+                    let invalid = Tree::edges(&[state.vocab as u32], &[-1], 1, capacity)?;
+                    ensure!(state.load(&invalid).is_err(), "invalid tree token accepted");
+                    assert_eq!(state.tree.as_ref().unwrap().nodes(), tree.nodes());
+                    preserved_then_reset[0] = state
+                        .check_rope()
+                        .is_err_and(|latched| latched.to_string() == error.to_string());
+                } else {
+                    state.reset_setup()?;
+                    preserved_then_reset[1] = state.check_rope().is_ok();
+                }
                 continue;
             }
             state.check_rope()?;
@@ -128,6 +140,9 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
                 output[2560..].iter().all(|v| v.to_bits() == 0),
                 "tree padding differs"
             );
+        }
+        if fp16 {
+            assert_eq!(preserved_then_reset, [true; 2], "tree fault lifecycle");
         }
     }
     Ok(())

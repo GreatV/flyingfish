@@ -318,6 +318,13 @@ mod tests {
                 },
             )?;
             drop(range);
+            let eager_heads = engine
+                .qwen
+                .as_ref()
+                .and_then(|qwen| qwen.glm_calls.as_ref())
+                .context("GLM execution counters missing")?
+                .borrow()[0][9];
+            assert_eq!(eager_heads, if graph { 1 } else { 2 });
             ensure!(
                 got.ids.len() == 2
                     && calls == [(vec![got.ids[0]], 0), (vec![got.ids[1]], 0)]

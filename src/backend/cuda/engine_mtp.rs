@@ -921,6 +921,7 @@ fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
     let sample = module("sample", "FF_MTP_SAMPLE_SM75_PTX")?;
     let finite = sample.load_function("finite_bf16")?;
     let argmax = sample.load_function("argmax")?;
+    let argmax_rows = sample.load_function("argmax_rows_bf16")?;
     let head = sample.load_function("lm_head_f32")?;
     let head_input = s.clone_htod(&[bf16::from_bits(0x4000)])?;
     let head_weight = s.clone_htod(&[bf16::ONE])?;
@@ -978,34 +979,60 @@ fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
         s.clone_dtoh(&output)? == words,
         "finite FP16 copy changed bits"
     );
-    for (bad, expected_flag) in [
-        (0x3800, 0),
-        (0x7c00, 1),
-        (0x7e00, 1),
-        (0xfc00, 1),
-        (0x3800, 0),
+    for (width, last_word, expected_flag, expected_id) in [
+        (vocab, 0x3800, 0, 7),
+        (vocab, 0x7c00, 1, (vocab - 1) as u32),
+        (vocab, 0x7e00, 1, 7),
+        (vocab, 0xfc00, 1, 7),
+        (vocab, 0x3800, 0, 7),
+        (vocab - 1, 0x7e00, 1, 7),
     ] {
-        s.memcpy_htod(&[bf16::from_bits(bad)], &mut input.slice_mut(vocab - 1..))?;
+        s.memcpy_htod(
+            &[bf16::from_bits(last_word)],
+            &mut input.slice_mut(width - 1..width),
+        )?;
         s.memset_zeros(&mut flag)?;
         unsafe {
             s.launch_builder(&finite)
                 .arg(&input)
                 .arg(&mut flag)
-                .arg(&(vocab as u64))
-                .launch(flat(vocab))?;
+                .arg(&(width as u64))
+                .launch(flat(width))?;
             s.launch_builder(&argmax)
                 .arg(&input)
                 .arg(&mut id)
-                .arg(&(vocab as i32))
+                .arg(&(width as i32))
                 .launch(crate::backend::cuda::ops::grid(1, 1024))?;
         }
-        ensure!(
-            s.clone_dtoh(&flag)? == [expected_flag],
-            "MTP operand finite control differs"
+        assert_eq!(s.clone_dtoh(&flag)?, [expected_flag]);
+        assert_eq!(
+            s.clone_dtoh(&id)?,
+            [expected_id],
+            "argmax {width} {last_word:#06x}"
         );
-        if expected_flag == 0 {
-            ensure!(s.clone_dtoh(&id)? == [7], "MTP FP16 tie differs");
+    }
+    let valid_rows = s.clone_htod(&[2i32])?;
+    for width in [32, 31] {
+        let mut rows = vec![bf16::from_bits(0xfe00); 3 * width];
+        rows[..width].fill(bf16::from_bits(0x3800));
+        rows[7] = bf16::from_bits(0x3c00);
+        rows[23] = rows[7];
+        rows[width - 1] = bf16::from_bits(0x7e00);
+        let logits = s.clone_htod(&rows)?;
+        let mut ids = s.clone_htod(&[13u32; 3])?;
+        unsafe {
+            s.launch_builder(&argmax_rows)
+                .arg(&logits)
+                .arg(&mut ids)
+                .arg(&(width as i32))
+                .arg(&valid_rows)
+                .launch(crate::backend::cuda::ops::grid(3, 1024))?;
         }
+        assert_eq!(
+            s.clone_dtoh(&ids)?,
+            [7, u32::MAX, 13],
+            "batched argmax {width}"
+        );
     }
     let result = Command::new(std::env::current_exe()?)
         .args([

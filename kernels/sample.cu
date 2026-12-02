@@ -313,7 +313,7 @@ extern "C" __global__ void __launch_bounds__(1024) argmax_rows_bf16(
             const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float2 f = __bfloat1622float2(h[j]);
+                const float2 f = sample_logits(h[j]);
                 const uint32_t base = (uint32_t)i * 8 + (uint32_t)j * 2;
                 if (f.x > best || (f.x == best && base < id))     { best = f.x; id = base; }
                 if (f.y > best || (f.y == best && base + 1 < id)) { best = f.y; id = base + 1; }
@@ -321,7 +321,7 @@ extern "C" __global__ void __launch_bounds__(1024) argmax_rows_bf16(
         }
     } else {
         for (int i = tid; i < vocab; i += nthr) {
-            const float v = __bfloat162float(p[i]);
+            const float v = sample_logit(p[i]);
             if (v > best || (v == best && (uint32_t)i < id)) { best = v; id = i; }
         }
     }

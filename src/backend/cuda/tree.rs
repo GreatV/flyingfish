@@ -65,6 +65,10 @@ impl State {
         self.outside_capture()?;
         self.tree = None;
         self.keep = 0;
+        #[cfg(feature = "cuda")]
+        if let Some(fault) = self.rope_fault.as_mut() {
+            self.stream.memset_zeros(fault)?;
+        }
         self.stream.memset_zeros(&mut self.tokens)?;
         self.stream.memset_zeros(&mut self.anc)?;
         for value in [
@@ -224,10 +228,6 @@ impl State {
 
     pub(crate) fn load(&mut self, tree: &Tree) -> Result<()> {
         self.outside_capture()?;
-        #[cfg(feature = "cuda")]
-        if let Some(fault) = self.rope_fault.as_mut() {
-            self.stream.memset_zeros(fault)?;
-        }
         let n = tree.nodes().len();
         ensure!(
             n > 0 && n <= self.budget && tree.prefix() <= self.capacity - self.budget,
@@ -264,6 +264,10 @@ impl State {
         self.stream
             .memcpy_htod(&[tree.prefix() as i32], &mut self.expected)
             .context("tree prefix upload")?;
+        #[cfg(feature = "cuda")]
+        if let Some(fault) = self.rope_fault.as_mut() {
+            self.stream.memset_zeros(fault)?;
+        }
         self.stream
             .memcpy_htod(&[0i32], &mut self.count)
             .context("tree commit count reset")?;
