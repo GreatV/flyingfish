@@ -1209,6 +1209,115 @@ impl GdnVerifyInput {
     }
 }
 
+struct DsaWindow {
+    words: [std::ops::Range<usize>; 3],
+    ids: [std::ops::Range<usize>; 3],
+}
+
+impl DsaWindow {
+    fn new(prefix: usize, rows: usize, capacity: usize) -> Result<Self> {
+        let end = prefix.checked_add(rows).context("DSA window overflow")?;
+        ensure!(rows > 0 && end <= capacity, "DSA window outside capacity");
+        let spec = crate::op_contract::DsaSpec::glm53();
+        let tokens = prefix..end;
+        let pool = spec.pool as usize;
+        let pools = prefix / pool..end.div_ceil(pool);
+        let scale = |span: &std::ops::Range<usize>, width: u32| -> Result<_> {
+            let width = width as usize;
+            let first = span
+                .start
+                .checked_mul(width)
+                .context("DSA offset overflow")?;
+            let end = span.end.checked_mul(width).context("DSA extent overflow")?;
+            Ok(first..end)
+        };
+        Ok(Self {
+            words: [
+                scale(&tokens, spec.latent_dim)?,
+                scale(&tokens, spec.packed_width())?,
+                scale(&pools, spec.index_dim)?,
+            ],
+            ids: [tokens, pools, 0..8],
+        })
+    }
+
+    fn copy<T: DeviceRepr>(
+        stream: &Arc<CudaStream>,
+        spans: &[std::ops::Range<usize>; 3],
+        buffers: [(&CudaSlice<T>, &mut CudaSlice<T>); 3],
+    ) -> Result<()> {
+        for (span, (source, target)) in spans.iter().zip(buffers) {
+            ensure!(
+                span.end <= source.len() && span.end <= target.len(),
+                "DSA checkpoint subview outside allocation"
+            );
+            stream.memcpy_dtod(
+                &source.slice(span.clone()),
+                &mut target.slice_mut(span.clone()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl DsaCheckpointState {
+    fn save_window(
+        &mut self,
+        state: &super::dsa::DsaState,
+        prefix: usize,
+        rows: usize,
+        stream: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let window = DsaWindow::new(prefix, rows, state.token_ids.len())?;
+        DsaWindow::copy(
+            stream,
+            &window.words,
+            [
+                (&state.latent, &mut self.latent),
+                (&state.packed, &mut self.packed),
+                (&state.pool_keys, &mut self.pool_keys),
+            ],
+        )?;
+        DsaWindow::copy(
+            stream,
+            &window.ids,
+            [
+                (&state.token_ids, &mut self.token_ids),
+                (&state.pool_ids, &mut self.pool_ids),
+                (&state.meta, &mut self.meta),
+            ],
+        )
+    }
+
+    fn restore_window(
+        &self,
+        state: &mut super::dsa::DsaState,
+        prefix: usize,
+        rows: usize,
+        stream: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let window = DsaWindow::new(prefix, rows, state.token_ids.len())?;
+        DsaWindow::copy(
+            stream,
+            &window.words,
+            [
+                (&self.latent, &mut state.latent),
+                (&self.packed, &mut state.packed),
+                (&self.pool_keys, &mut state.pool_keys),
+            ],
+        )?;
+        DsaWindow::copy(
+            stream,
+            &window.ids,
+            [
+                (&self.token_ids, &mut state.token_ids),
+                (&self.pool_ids, &mut state.pool_ids),
+                (&self.meta, &mut state.meta),
+            ],
+        )
+    }
+}
+
 /// Preallocated snapshot for capture/warmup. Only the KV slots that can be written
 /// are copied; every recurrent state/history element is copied.
 pub struct DsaCheckpointState {
@@ -1530,12 +1639,7 @@ impl StateCheckpoint {
             stream.memcpy_dtod(&src.history, &mut dst.history)?;
         }
         for (src, dst) in store.dsa.iter().zip(&mut self.dsa) {
-            stream.memcpy_dtod(&src.latent, &mut dst.latent)?;
-            stream.memcpy_dtod(&src.packed, &mut dst.packed)?;
-            stream.memcpy_dtod(&src.pool_keys, &mut dst.pool_keys)?;
-            stream.memcpy_dtod(&src.token_ids, &mut dst.token_ids)?;
-            stream.memcpy_dtod(&src.pool_ids, &mut dst.pool_ids)?;
-            stream.memcpy_dtod(&src.meta, &mut dst.meta)?;
+            dst.save_window(src, prefix, active_rows, stream)?;
         }
         for (((src, dst), cap), (heads, dim)) in store
             .kv
@@ -1618,12 +1722,7 @@ impl StateCheckpoint {
             stream.memcpy_dtod(&src.history, &mut dst.history)?;
         }
         for (src, dst) in self.dsa.iter().zip(&mut store.dsa) {
-            stream.memcpy_dtod(&src.latent, &mut dst.latent)?;
-            stream.memcpy_dtod(&src.packed, &mut dst.packed)?;
-            stream.memcpy_dtod(&src.pool_keys, &mut dst.pool_keys)?;
-            stream.memcpy_dtod(&src.token_ids, &mut dst.token_ids)?;
-            stream.memcpy_dtod(&src.pool_ids, &mut dst.pool_ids)?;
-            stream.memcpy_dtod(&src.meta, &mut dst.meta)?;
+            src.restore_window(dst, self.prefix, self.active_rows, stream)?;
         }
         self.restore_kv_rows(store, 0, self.active_rows, stream)?;
         if let (Some(saved), Some(seq)) = (&self.sequence, &mut store.sequence) {
@@ -1691,12 +1790,7 @@ impl StateCheckpoint {
             }
             for (saved, state) in self.dsa.iter().zip(&mut store.dsa) {
                 if accepted == 0 {
-                    stream.memcpy_dtod(&saved.latent, &mut state.latent)?;
-                    stream.memcpy_dtod(&saved.packed, &mut state.packed)?;
-                    stream.memcpy_dtod(&saved.pool_keys, &mut state.pool_keys)?;
-                    stream.memcpy_dtod(&saved.token_ids, &mut state.token_ids)?;
-                    stream.memcpy_dtod(&saved.pool_ids, &mut state.pool_ids)?;
-                    stream.memcpy_dtod(&saved.meta, &mut state.meta)?;
+                    saved.restore_window(state, self.prefix, self.active_rows, stream)?;
                 } else {
                     let spec = state.spec();
                     let trunc = crate::mtp::glm_mtp_dsa_truncation(
@@ -1782,12 +1876,7 @@ impl StateCheckpoint {
                 stream.memcpy_dtod(&saved.history, &mut state.history)?;
             }
             for (saved, state) in self.dsa.iter().zip(&mut store.dsa) {
-                stream.memcpy_dtod(&saved.latent, &mut state.latent)?;
-                stream.memcpy_dtod(&saved.packed, &mut state.packed)?;
-                stream.memcpy_dtod(&saved.pool_keys, &mut state.pool_keys)?;
-                stream.memcpy_dtod(&saved.token_ids, &mut state.token_ids)?;
-                stream.memcpy_dtod(&saved.pool_ids, &mut state.pool_ids)?;
-                stream.memcpy_dtod(&saved.meta, &mut state.meta)?;
+                saved.restore_window(state, self.prefix, self.active_rows, stream)?;
             }
         }
         self.restore_kv_rows(store, committed, verified_rows, stream)
@@ -1894,6 +1983,22 @@ impl StateCheckpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsa_verify_window_copies_only_touched_rows_and_pools() -> Result<()> {
+        for (prefix, expected) in [(2, 3376), (3, 3636), (16382, 3376)] {
+            let w = DsaWindow::new(prefix, 2, 16384)?;
+            let bytes = w.words.iter().map(|r| r.len() * 2).sum::<usize>()
+                + w.ids.iter().map(|r| r.len() * 4).sum::<usize>();
+            assert_eq!(bytes, expected);
+            assert_eq!(w.ids[0], prefix..prefix + 2);
+            assert_eq!(w.ids[1], prefix / 4..(prefix + 2).div_ceil(4));
+            assert_eq!(w.ids[2], 0..8);
+        }
+        assert!(DsaWindow::new(16383, 2, 16384).is_err());
+        assert!(DsaWindow::new(usize::MAX, 1, 16384).is_err());
+        Ok(())
+    }
 
     fn deepseek_spec() -> crate::model_spec::ModelSpec {
         let root: serde_json::Value = serde_json::from_str(include_str!(

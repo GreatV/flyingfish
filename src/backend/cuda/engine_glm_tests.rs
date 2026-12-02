@@ -2616,7 +2616,7 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
     let mut store_1row = StateStore::new(&mini_spec, cap, stream)?;
     let mut store_2row = StateStore::new(&mini_spec, cap, stream)?;
     let mut ckpt = StateCheckpoint::new(&store_2row, &mini_spec, 2, stream)?;
-    let tok_buf = stream.alloc_zeros::<u32>(1)?;
+    let mut tok_buf = stream.alloc_zeros::<u32>(1)?;
     let snap = vec![GdnState {
         s: stream.alloc_zeros(store_2row.gdn[0].s.len())?,
         history: stream.alloc_zeros(store_2row.gdn[0].history.len())?,
@@ -2799,6 +2799,15 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
         bytes: ws_bytes,
     };
 
+    let mut nested = StateCheckpoint::new(&store_2row, &mini_spec, 2, stream)?;
+    for store in [&mut store_1row, &mut store_2row] {
+        let state = &mut store.dsa[0];
+        stream.memcpy_htod(&[73i32], &mut state.pool_ids.slice_mut(1..2))?;
+        stream.memcpy_htod(&[91i32], &mut state.token_ids.slice_mut(cap - 1..cap))?;
+        let last = state.latent.len() - 1;
+        stream.memcpy_htod(&[bf16::from_f32(17.0)], &mut state.latent.slice_mut(last..))?;
+    }
+
     // Seed prefix = 2 identically on both stores.
     load_rows(0, 2, &mut bufs)?;
     for store in [&mut store_1row, &mut store_2row] {
@@ -2852,6 +2861,7 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
         )?;
         store_1row.set_sequence(stream, (prefix + 1) as u32, 1, 8)?;
 
+        let before = state_store_bytes(&store_2row, stream)?;
         ckpt.save_rows(&store_2row, &tok_buf, prefix, 2, stream, None)?;
         load_rows(prefix, 2, &mut bufs)?;
         store_2row.set_sequence(stream, prefix as u32, 2, 8)?;
@@ -2875,6 +2885,20 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
             },
             stream,
         )?;
+        let verified = state_store_bytes(&store_2row, stream)?;
+        ckpt.select_prefix(&mut store_2row, &snap, 2, stream)?;
+        assert_eq!(state_store_bytes(&store_2row, stream)?, verified);
+        nested.save_rows(&store_2row, &tok_buf, prefix, 2, stream, None)?;
+        let last_pool = stream.clone_dtoh(&store_2row.dsa[0].pool_ids.slice(1..2))?;
+        ckpt.select_prefix(&mut store_2row, &snap, 0, stream)?;
+        store_2row.set_sequence(stream, prefix as u32, 1, 8)?;
+        assert_eq!(state_store_bytes(&store_2row, stream)?, before);
+        if prefix == 3 {
+            stream.memcpy_htod(&last_pool, &mut store_2row.dsa[0].pool_ids.slice_mut(1..2))?;
+            assert_ne!(state_store_bytes(&store_2row, stream)?, before);
+        }
+        nested.restore(&mut store_2row, &mut tok_buf, stream)?;
+        assert_eq!(state_store_bytes(&store_2row, stream)?, verified);
         ckpt.select_prefix(&mut store_2row, &snap, 1, stream)?;
         store_2row.set_sequence(stream, (prefix + 1) as u32, 1, 8)?;
 
@@ -2886,8 +2910,24 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
             "DEFECT select_prefix(1) kernel oracle differed from 1-row execution at prefix={prefix}: {diffs} byte diffs"
         );
     }
+    store_2row.set_sequence(stream, (cap - 1) as u32, 1, 8)?;
+    let before = state_store_bytes(&store_2row, stream)?;
+    ckpt.save_rows(&store_2row, &tok_buf, cap - 1, 2, stream, None)?;
+    stream.memcpy_htod(
+        &[37i32],
+        &mut store_2row.dsa[0].token_ids.slice_mut(cap - 1..),
+    )?;
+    ckpt.restore_for_replay(&mut store_2row, 0, 1, stream)?;
+    assert_eq!(state_store_bytes(&store_2row, stream)?, before);
     stream.synchronize()?;
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA for the bounded GLM verification checkpoint"]
+fn glm_dsa_verify_window_gpu() -> Result<()> {
+    verify_select_prefix_kernel_oracle()
 }
 
 #[cfg(feature = "cuda")]
