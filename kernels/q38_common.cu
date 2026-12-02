@@ -551,6 +551,7 @@ extern "C" __global__ void q38_gate(
         y[row*ys0+h*ys1+d*ys2]=__float2bfloat16_rn(out);
     }
 }
+#include "gdn/gdn_half.cuh"
 #define GDN_GATES(HEADS, NAME) \
 extern "C" __global__ void NAME( \
     const __nv_bfloat16* a,const __nv_bfloat16* b,const __nv_bfloat16* a_log,const __nv_bfloat16* dt, \
@@ -563,10 +564,10 @@ extern "C" __global__ void NAME( \
     for(uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*256) { \
         uint64_t row=uint64_t(row_base)+i/HEADS; if(row>=uint64_t(meta->valid_rows))continue; \
         uint32_t h=i%HEADS; \
-        float t=__fadd_rn(__bfloat162float(a[row*as0+h]),__bfloat162float(dt[h])); \
+        float t=__fadd_rn(__bfloat162float(a[row*as0+h]),gdn_weight(dt[h])); \
         float soft=t>20.0f?t:log1pf(expf(t)); \
         beta[row*betas0+h]=__float2bfloat16_rn(sigmoid(__bfloat162float(b[row*bs0+h]))); \
-        g[row*gs0+h]=-expf(__bfloat162float(a_log[h]))*soft; \
+        g[row*gs0+h]=-expf(gdn_weight(a_log[h]))*soft; \
     } \
 }
 GDN_GATES(48, q38_gdn_gates)
@@ -615,6 +616,12 @@ extern "C" __global__ void gdn_gates_per_channel(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#undef __bfloat162float
+#undef __float2bfloat16_rn
+#undef bround
+#endif
 
 // Stateless LayerNorm: every declared row is valid. No text sequence/causal metadata.
 // One CTA per [row,head]; FP32 centered variance and affine, BF16 input/output.

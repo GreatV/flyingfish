@@ -3,6 +3,7 @@
 #include "../gpu_compat.cuh"
 #include <stdint.h>
 #include "../q38_contract.cuh"
+#include "gdn_half.cuh"
 
 #ifndef GDN_HEADS
 #define GDN_HEADS 48
@@ -122,10 +123,41 @@ extern "C" __global__ void gdn_block_l2_gates(
     if (threadIdx.x < GDN_HEADS / GDN_KHEADS) {
         const int head = blockIdx.y * (GDN_HEADS / GDN_KHEADS) + threadIdx.x;
         const int index = blockIdx.z * GDN_HEADS + head;
-        const float x = __bfloat162float(a[index]) + __bfloat162float(dt[head]);
+        const float x = __bfloat162float(a[index]) + gdn_weight(dt[head]);
         const float softplus = x > 20.0f ? x : log1pf(expf(x));
-        g[index] = -expf(__bfloat162float(a_log[head])) * softplus;
+        g[index] = -expf(gdn_weight(a_log[head])) * softplus;
         if (!preview)
             beta[index] = __bfloat162float(__float2bfloat16_rn(sigmoid(__bfloat162float(b[index]))));
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+// One warp normalizes 128 contiguous core channels.
+extern "C" __global__ void gdn_half_gated_norm(
+        const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* z,
+        __nv_bfloat16* y, const Q38SequenceMeta* meta, unsigned row_base, int mode, float eps) {
+    q38_meta_guard(meta);
+    const unsigned row = row_base + blockIdx.y, head = blockIdx.x, lane = threadIdx.x;
+    if (row >= unsigned(meta->valid_rows)) return;
+    const size_t base = (size_t(row) * GDN_PREP_HEADS + head) * 128;
+    float values[4], sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        values[i] = gdn_half_load(x[base + 32 * i + lane]);
+        sum = __fadd_rn(sum, __fmul_rn(values[i], values[i]));
+    }
+    for (int delta = 16; delta; delta >>= 1)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));
+    const float inv = rsqrtf(__fadd_rn(__shfl_sync(0xffffffff, sum, 0) / 128.0f, eps));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned d = 32 * i + lane;
+        const float gate = gdn_half_load(z[base + d]);
+        float scaled = __fmul_rn(values[i], inv);
+        if (mode == 0) scaled = bround(scaled);
+        scaled = __fmul_rn(scaled, gdn_weight(w[d]));
+        if (mode == 0) scaled = bround(scaled);
+        y[base + d] = gdn_half_store(__fmul_rn(scaled, mode == 2 ? sigmoid(gate) : silu(gate)));
+    }
+}
+#endif

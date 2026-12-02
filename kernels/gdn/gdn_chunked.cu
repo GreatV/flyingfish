@@ -18,6 +18,7 @@
 #include "../gpu_compat.cuh"
 #include <stdint.h>
 #include "../q38_contract.cuh"
+#include "gdn_half.cuh"
 #include "gdn_gate.cuh"
 
 #ifndef GDN_CHUNK

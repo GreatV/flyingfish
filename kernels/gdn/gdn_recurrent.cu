@@ -35,10 +35,10 @@ void gdn_block_softmax_history_preview(
     if (key_valid) {
         score = 0.0f;
         for (int j = 0; j < 128; ++j) score = fmaf(queries[warp][j], keys[j][lane], score);
-        score *= __bfloat162float(logit_scale[head]);
+        score *= gdn_weight(logit_scale[head]);
     }
-    const float history_logit = __fadd_rn(__bfloat162float(history_bias[head]),
-        __fmul_rn(__bfloat162float(history_c[head]), logf(float(max(count, 1)) / 32.0f)));
+    const float history_logit = __fadd_rn(gdn_weight(history_bias[head]),
+        __fmul_rn(gdn_weight(history_c[head]), logf(float(max(count, 1)) / 32.0f)));
     float maximum = score;
     #pragma unroll
     for (int delta = 16; delta > 0; delta >>= 1)
