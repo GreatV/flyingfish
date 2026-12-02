@@ -94,7 +94,7 @@ impl StoreFault {
         }
         match status {
             sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE => {
-                ensure!(!graph.is_null(), "skinny GEMM capture has no graph");
+                ensure!(!graph.is_null(), "{} capture has no graph", self.operation);
                 let mut captures = CAPTURES
                     .lock()
                     .map_err(|_| anyhow::anyhow!("skinny capture mutex poisoned"))?;
@@ -122,7 +122,7 @@ impl StoreFault {
                 self.check(stream)?;
                 Ok(result)
             }
-            other => anyhow::bail!("skinny GEMM capture is {other:?}"),
+            other => anyhow::bail!("{} capture is {other:?}", self.operation),
         }
     }
 }

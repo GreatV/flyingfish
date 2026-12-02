@@ -103,7 +103,8 @@ struct W4A8Dims {
 }
 
 pub(crate) struct RoutedActivation<'a> {
-    storage: &'a Tensor<u8, 1>,
+    pub(super) storage: &'a Tensor<u8, 1>,
+    stream: usize,
     source: u64,
     width: u32,
     codes: u64,
@@ -111,12 +112,28 @@ pub(crate) struct RoutedActivation<'a> {
 }
 
 impl RoutedActivation<'_> {
+    fn stream_id(stream: &CudaStream) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            stream.cu_stream() as usize
+        }
+        #[cfg(feature = "rocm")]
+        {
+            stream.raw() as usize
+        }
+    }
+
     pub(super) fn bind(
         &self,
+        stream: &CudaStream,
         x: &Tensor<bf16, 1>,
         scratch: &Tensor<u8, 1>,
         out: &Tensor<bf16, 1>,
     ) -> Result<(u64, u64)> {
+        ensure!(
+            Self::stream_id(stream) == self.stream,
+            "routed activation belongs to another stream"
+        );
         ensure!(
             x.ptr == self.source && x.shape == [self.width] && x.stride == [1],
             "routed activation belongs to another input row"
@@ -381,7 +398,7 @@ impl MoeExpertW4A8 {
     /// Stream order serializes the shared scratch reuse.
     pub(crate) fn run_dispatch<'a, const ACCURATE: bool>(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &'a Arc<CudaStream>,
         input: W4A8Dispatch<'_>,
         scratch: &'a Tensor<u8, 1>,
     ) -> Result<Option<RoutedActivation<'a>>> {
@@ -480,6 +497,7 @@ impl MoeExpertW4A8 {
         }
         Ok((rows == 1).then_some(RoutedActivation {
             storage: scratch,
+            stream: RoutedActivation::stream_id(stream),
             source: input.x.ptr,
             width: hidden,
             codes,

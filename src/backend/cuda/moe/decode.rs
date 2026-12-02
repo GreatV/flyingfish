@@ -349,13 +349,13 @@ pub(crate) fn validate_invariant_widths(
     shared: Option<u32>,
 ) -> Result<()> {
     ensure!(
-        hidden.is_multiple_of(256) && inter.is_multiple_of(256),
-        "invariant decode requires 256-aligned hidden={hidden} expert_inter={inter}"
+        hidden > 0 && inter > 0 && hidden.is_multiple_of(256) && inter.is_multiple_of(256),
+        "invariant decode requires positive 256-aligned hidden={hidden} expert_inter={inter}"
     );
     if let Some(shared) = shared {
         ensure!(
-            shared.is_multiple_of(256) && shared <= hidden / 2,
-            "invariant shared projections require 256-aligned shared_inter={shared} and two planes within hidden={hidden}"
+            shared > 0 && shared.is_multiple_of(256) && shared <= hidden / 2,
+            "invariant shared projections require positive 256-aligned shared_inter={shared} and two planes within hidden={hidden}"
         );
     }
     Ok(())

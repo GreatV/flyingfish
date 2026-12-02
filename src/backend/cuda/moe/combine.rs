@@ -219,6 +219,7 @@ impl MoeCombine {
                     gate.shape == [hidden] && gate.stride == [1],
                     "moe combine shared gate must be dense [hidden]"
                 );
+                no_overlap(&self.y.0, &scale.0, "y", "scale")?;
             }
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => {
@@ -229,6 +230,11 @@ impl MoeCombine {
             (1..=32).contains(&top_k),
             "moe combine top_k {top_k} outside [1,32]"
         );
+        no_overlap(&self.y.0, &self.ids, "y", "ids")?;
+        no_overlap(&self.y.0, &self.final_active, "y", "final active")?;
+        no_overlap(&self.y.0, &self.done, "y", "done")?;
+        no_overlap(&self.y.0, &self.contributions, "y", "contributions")?;
+        no_overlap(&self.y.0, &self.shared_out, "y", "shared_out")?;
         routed_index_extent(rows, top_k)?;
         Ok((rows, top_k, hidden))
     }
@@ -652,7 +658,7 @@ impl CombineOps {
             hidden_blocks > 0
                 && hidden_blocks <= max_blocks
                 && u64::from(rows) * u64::from(hidden_blocks) <= i32::MAX as u64,
-            "moe combine_residual hidden blocks {hidden_blocks} outside [1,{max_blocks}]"
+            "moe combine_residual grid requires 1..={max_blocks} hidden blocks and rows * hidden blocks <= i32::MAX (rows={rows}, hidden_blocks={hidden_blocks})"
         );
         // The 16-byte group path needs hidden % 8 == 0, one hidden block and
         // the in-place residual output; every other form uses the scalar entry.
@@ -729,7 +735,7 @@ impl CombineOps {
             hidden_blocks > 0
                 && hidden_blocks <= max_blocks
                 && u64::from(rows) * u64::from(hidden_blocks) <= i32::MAX as u64,
-            "moe join_routed_residual hidden blocks {hidden_blocks} outside [1,{max_blocks}]"
+            "moe join_routed_residual grid requires 1..={max_blocks} hidden blocks and rows * hidden blocks <= i32::MAX (rows={rows}, hidden_blocks={hidden_blocks})"
         );
         // The 16-byte group path needs hidden % 8 == 0, one hidden block and
         // the in-place residual output; every other form uses the scalar entry.
@@ -970,6 +976,30 @@ mod tests {
         join.validate()?;
         join.scale = Some(fake(join.y.0.ptr + 16, [4, 1], [1, 1], 8)?);
         assert!(join.validate().is_err());
+        let scale = fake(0xa000, [4, 1], [1, 1], 8)?;
+        let mut combine = MoeCombine {
+            ids: inputs.ids,
+            final_active: inputs.final_active,
+            done: inputs.done,
+            contributions: inputs.contributions,
+            shared_out: inputs.shared_out,
+            x: inputs.x,
+            shared_expert_gate: inputs.shared_expert_gate,
+            scale: Some(TensorMut(scale)),
+            y: TensorMut(fake(0x8000, [4, 16], [16, 1], 128)?),
+        };
+        combine.validate()?;
+        for ptr in [
+            inputs.ids.ptr,
+            inputs.final_active.ptr,
+            inputs.done.ptr,
+            inputs.contributions.ptr,
+            inputs.shared_out.ptr,
+            scale.ptr,
+        ] {
+            combine.y.0.ptr = ptr - 16;
+            assert!(combine.validate().is_err());
+        }
         routed_index_extent(1 << 26, 32)?;
         assert!(routed_index_extent((1 << 26) + 1, 32).is_err());
         Ok(())

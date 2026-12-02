@@ -294,7 +294,7 @@ impl MoeSharedW8A8 {
         let (hidden_i32, intermediate_i32) = (hidden as i32, intermediate as i32);
         let (offsets, _) = scratch_layout(hidden, intermediate);
         let (codes, scales) = match input.routed {
-            Some(activation) => activation.bind(&input.x, scratch, &out.0)?,
+            Some(activation) => activation.bind(stream, &input.x, scratch, &out.0)?,
             None => (scratch.ptr + offsets[0], scratch.ptr + offsets[1]),
         };
         let state = scratch.ptr + offsets[2];
@@ -315,6 +315,9 @@ impl MoeSharedW8A8 {
             no_overlap(&capture, scratch, "capture", "scratch")?;
             no_overlap(&capture, &input.x, "capture", "x")?;
             no_overlap(&capture, &out.0, "capture", "out")?;
+            if let Some(routed) = input.routed {
+                no_overlap(&capture, routed.storage, "capture", "routed activation")?;
+            }
             capture.ptr
         } else {
             projected
@@ -1027,15 +1030,8 @@ mod tests {
         let s = &d.stream;
         let (h, i) = (HIDDEN as u32, INTERMEDIATE as u32);
         let n = HIDDEN * INTERMEDIATE;
-        let physical = |v| {
-            if d.info.arch.fp16_stored_half() {
-                bf16::from_bits(half::f16::from_f32(v).to_bits())
-            } else {
-                bf16::from_f32(v)
-            }
-        };
         let values: Vec<_> = (0..rows)
-            .flat_map(|r| std::iter::repeat_n(physical((r + 1) as f32 / 2.0), HIDDEN))
+            .flat_map(|r| std::iter::repeat_n(bf16::from_f32((r + 1) as f32 / 2.0), HIDDEN))
             .collect();
         let x = s.clone_htod(&values)?;
         let ids = s.alloc_zeros::<i32>(rows as usize)?;
@@ -1060,7 +1056,8 @@ mod tests {
         for reuse in [false, true] {
             let route_len = u32::try_from(w4a8::scratch_bytes(h, i))?;
             let shared_len = u32::try_from(scratch_bytes(h, i))?;
-            let route_storage = s.clone_htod(&vec![0xA5; route_len as usize])?;
+            let route_bytes = (route_len as usize).max(6 * INTERMEDIATE);
+            let route_storage = s.clone_htod(&vec![0xA5; route_bytes])?;
             let shared_storage = s.clone_htod(&vec![0x5A; shared_len as usize])?;
             let route_tmp = view(&route_storage, s, 0, [route_len], [1])?;
             let shared_tmp = view(&shared_storage, s, 0, [shared_len], [1])?;
@@ -1099,6 +1096,25 @@ mod tests {
                 };
                 let mut output = TensorMut(view(&delta, s, offset, [h], [1])?);
                 if let Some(act) = activation.as_ref() {
+                    assert!(
+                        act.bind(&d.upload, &input.x, &shared_tmp, &output.0)
+                            .is_err()
+                    );
+                    if ACCURATE && reuse {
+                        // SAFETY: route_storage holds at least three BF16 projection rows.
+                        let capture = unsafe {
+                            Tensor::new(route_tmp.ptr, [3, i], [u64::from(i), 1], 6 * u64::from(i))?
+                        };
+                        let aliased = W8A8Inputs {
+                            projection_capture: Some(capture),
+                            ..input
+                        };
+                        assert!(
+                            shared
+                                .run::<ACCURATE>(s, aliased, &shared_tmp, &mut output)
+                                .is_err()
+                        );
+                    }
                     let wrong = W8A8Inputs {
                         x: view(&contributions, s, 0, [h], [1])?,
                         routed: Some(act),
@@ -1114,14 +1130,8 @@ mod tests {
             }
             let a = s.clone_dtoh(&contributions)?;
             let b = s.clone_dtoh(&delta)?;
-            assert!(a.iter().chain(&b).all(|v| {
-                let value = if d.info.arch.fp16_stored_half() {
-                    half::f16::from_bits(v.to_bits()).to_f32()
-                } else {
-                    v.to_f32()
-                };
-                value.is_finite() && value > 0.0
-            }));
+            let positive = |v: &bf16| v.is_finite() && v.to_f32() > 0.0;
+            assert!(a.iter().chain(&b).all(positive));
             if rows > 1 {
                 assert_ne!(b[0].to_bits(), b[HIDDEN].to_bits());
             }

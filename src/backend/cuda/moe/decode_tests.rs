@@ -1981,4 +1981,7 @@ fn invariant_shared_projection_capacity() {
     }
     assert!(validate_invariant_widths(2048, 512, Some(1280)).is_err());
     assert!(validate_invariant_widths(2048, 1280, None).is_ok());
+    assert!(validate_invariant_widths(0, 512, None).is_err());
+    assert!(validate_invariant_widths(2048, 0, None).is_err());
+    assert!(validate_invariant_widths(2048, 512, Some(0)).is_err());
 }
