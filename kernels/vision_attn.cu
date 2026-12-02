@@ -1009,7 +1009,7 @@ VISION_ATTN_ENTRY(vision_attn_kernel, TILE_M64_ROWS, TILE_M64_KEYS, TILE_M64_WAR
 
 // Window attention: MHA 16 x 72 inside windows of 4 consecutive rows (merge 2 x 2), non-causal,
 // keys unpadded (k_bases == cu_seqlens). One thread per (row, head): scores over the window's
-// 4 keys and P*V in FP32 from the stored 16-bit inputs; FP16 stored half below sm80.
+// 4 keys and P*V in FP32 from the stored 16-bit inputs; FP16 stored half below sm80; below sm80 a non-finite or |v| > 65504 output traps.
 // Layouts: q, k, v head-major [head][row][72]; o token-major [row][head][72].
 // Launch: grid ceil(rows * HQ / 128), block 128.
 namespace vision_window_attn {
@@ -1029,7 +1029,7 @@ __device__ __forceinline__ float load(__nv_bfloat16 v) {
 
 __device__ __forceinline__ __nv_bfloat16 store(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return ff_f16_from_f32<__nv_bfloat16>(v);
+  return vision_attn::store_f16_checked(v);
 #else
   return __float2bfloat16(v);
 #endif
