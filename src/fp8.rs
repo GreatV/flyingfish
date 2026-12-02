@@ -367,6 +367,93 @@ pub(crate) fn linear_reference_f32(
     Ok(output)
 }
 
+/// The parts the per-channel GEMV of one row sums the row's `k` columns in: four when the rows leave
+/// fewer than 8 warps an SM, each with one tile of 512 codes and its activations, 1536 bytes, in
+/// flight, and each part is whole tiles of 512 columns; one otherwise.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn gemv_splits(n: usize, k: usize, sms: usize) -> usize {
+    if n < 8 * sms && k.is_multiple_of(2048) {
+        4
+    } else {
+        1
+    }
+}
+
+/// The per-channel GEMV of one row in the stored half's rounding.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn gemv_reference(
+    weight: &[bf16],
+    x: &[bf16],
+    k: usize,
+    splits: usize,
+) -> anyhow::Result<Vec<bf16>> {
+    Ok(gemv_reference_f32(weight, x, k, splits)?
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect())
+}
+
+/// The per-channel GEMV's accumulators in their order of summing for one row of activations: the
+/// `splits` parts of the columns, each a warp's sums as the kernel adds them, then
+/// ((p0 + p1) + (p2 + p3)) of the parts.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn gemv_reference_f32(
+    weight: &[bf16],
+    x: &[bf16],
+    k: usize,
+    splits: usize,
+) -> anyhow::Result<Vec<f32>> {
+    anyhow::ensure!(
+        k > 0
+            && (splits == 1 || splits == 4)
+            && k.is_multiple_of(splits)
+            && weight.len().is_multiple_of(k)
+            && x.len() == k,
+        "invalid GEMV reference extents"
+    );
+    let span = k / splits;
+    let mut output = Vec::with_capacity(weight.len() / k);
+    for row in weight.chunks_exact(k) {
+        let mut parts = [0.0f32; 4];
+        for (part, sum) in parts.iter_mut().enumerate().take(splits) {
+            let first = part * span;
+            let mut lanes = [0.0f32; 32];
+            for (lane, value) in lanes.iter_mut().enumerate() {
+                let mut sums = [0.0f32; 4];
+                if span.is_multiple_of(512) {
+                    for base in (first..first + span).step_by(512) {
+                        for word in 0..4 {
+                            let column = base + lane * 16 + word * 4;
+                            for (byte, sum) in sums.iter_mut().enumerate() {
+                                let input = x[column + byte].to_f32();
+                                *sum = row[column + byte].to_f32().mul_add(input, *sum);
+                            }
+                        }
+                    }
+                } else {
+                    for column in (first + lane..first + span).step_by(32) {
+                        sums[0] = row[column].to_f32().mul_add(x[column].to_f32(), sums[0]);
+                    }
+                }
+                *value = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+            }
+            for shift in [16, 8, 4, 2, 1] {
+                let prior = lanes;
+                for lane in 0..32 - shift {
+                    lanes[lane] += prior[lane + shift];
+                }
+            }
+            *sum = lanes[0];
+        }
+        output.push(if splits == 1 {
+            parts[0]
+        } else {
+            (parts[0] + parts[1]) + (parts[2] + parts[3])
+        });
+    }
+    Ok(output)
+}
+
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn nvfp4_linear_reference(
     weight: &[bf16],
@@ -452,6 +539,24 @@ mod tests {
         }
     }
     use anyhow::Context;
+
+    /// The 512-row projections split on the classes of 58 SMs or fewer never and on those of 108 SMs
+    /// or more always; the 2048-row projection splits on none of them; a row whose columns are not
+    /// whole tiles for each part never splits.
+    #[test]
+    fn per_channel_gemv_splits_the_underfilled_rows() {
+        for sms in [40, 46, 58, 108, 128, 132, 188] {
+            assert_eq!(gemv_splits(512, 2048, sms), if sms < 64 { 1 } else { 4 });
+        }
+        for sms in [40, 108, 132, 188] {
+            assert_eq!(gemv_splits(2048, 4096, sms), 1);
+            assert_eq!(gemv_splits(8192, 2048, sms), 1);
+        }
+        assert_eq!(gemv_splits(512, 512, 108), 1);
+        assert_eq!(gemv_splits(512, 1024, 108), 1);
+        assert_eq!(gemv_splits(512, 6144, 188), 4);
+        assert_eq!(gemv_splits(1, 2048, 40), 4);
+    }
 
     #[test]
     fn e4m3_to_fp16_is_exact_for_all_256_codes() {
