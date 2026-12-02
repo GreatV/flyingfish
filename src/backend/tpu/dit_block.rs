@@ -1900,14 +1900,18 @@ mod tests {
         assert_eq!(peak3, 2);
         assert_eq!(overlaps3, 33);
 
-        // The same tiers interleaved end-aligned: every streamed block is still overlapped within 2 slots.
+        // The same tiers interleaved end-aligned with block 0 resident: every streamed block is still overlapped
+        // within 2 slots. Control: the rule that streams block 0 overlaps 32.
         let mut spread = vec![BlockPlacement::HbmResident; 50];
+        let mut block0_streamed = spread.clone();
         for (j, &tier) in three_tier[17..].iter().enumerate() {
-            spread[(j + 1) * 50 / 33 - 1] = tier;
+            spread[49 - (32 - j) * 50 / 33] = tier;
+            block0_streamed[(j + 1) * 50 / 33 - 1] = tier;
         }
         let (peak_s, overlaps_s) = simulate_prefetch(&spread, 2)?;
         assert_eq!(peak_s, 2);
         assert_eq!(overlaps_s, 33);
+        assert_eq!(simulate_prefetch(&block0_streamed, 2)?.1, 32);
 
         // All-streamed (0 HBM) with depth=2: block 0 loads synchronously, 49 blocks overlap.
         let all_disk = vec![BlockPlacement::DiskStreamed; 50];

@@ -410,7 +410,8 @@ fn check_live_plan(
     let host_count = pinned + pageable;
     let streamed = spec.layers - resident;
     let interleaved = (0..spec.layers).all(|block| {
-        let slot = (0..streamed).find(|j| (j + 1) * spec.layers / streamed - 1 == block);
+        let slot = (0..streamed)
+            .find(|j| spec.layers - 1 - (streamed - 1 - j) * spec.layers / streamed == block);
         plan.blocks[block]
             == match slot {
                 Some(j) if j < host_count => host_tier,
