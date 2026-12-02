@@ -193,6 +193,7 @@ pub(crate) fn select_prefix_row<T: DeviceRepr>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub struct Rect {
     pub rows: usize,
     pub width: usize,
@@ -240,10 +241,12 @@ pub fn columns_from(
     );
     s.context().bind_to_thread()?;
     let (dst, _dst) = dst.device_ptr_mut(s);
-    columns_raw(s, src, dst, r, 2)
+    unsafe { columns_raw(s, src, dst, r, 2) }
 }
 
-fn columns_raw(
+/// # Safety
+/// Both pitched spans stay live and ordered on the stream through completion.
+pub(super) unsafe fn columns_raw(
     s: &Arc<CudaStream>,
     src: u64,
     dst: u64,
@@ -408,20 +411,22 @@ impl RingCopyCall {
             let count = remaining
                 .min(source_capacity - source_row)
                 .min(target_capacity - target_row);
-            columns_raw(
-                stream,
-                src,
-                dst,
-                Rect {
-                    rows: heads,
-                    width: count * head_dim,
-                    src_pitch: source_capacity * head_dim,
-                    src_col: source_row * head_dim,
-                    dst_pitch: target_capacity * head_dim,
-                    dst_col: target_row * head_dim,
-                },
-                element_bytes,
-            )?;
+            unsafe {
+                columns_raw(
+                    stream,
+                    src,
+                    dst,
+                    Rect {
+                        rows: heads,
+                        width: count * head_dim,
+                        src_pitch: source_capacity * head_dim,
+                        src_col: source_row * head_dim,
+                        dst_pitch: target_capacity * head_dim,
+                        dst_col: target_row * head_dim,
+                    },
+                    element_bytes,
+                )?
+            };
             remaining -= count;
             source_row = (source_row + count) % source_capacity;
             target_row = (target_row + count) % target_capacity;
