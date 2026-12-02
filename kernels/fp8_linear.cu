@@ -316,6 +316,8 @@ template <> struct Fp8Half<__nv_bfloat16> {
     }
     static __device__ __forceinline__ __nv_bfloat16 store(float v) { return __float2bfloat16_rn(v); }
     static __device__ __forceinline__ __nv_bfloat16 stored(__nv_bfloat16 v) { return v; }
+    // An entry of a row table: the weight as this half stores it.
+    static __device__ __forceinline__ float table_entry(__nv_bfloat16 v) { return __bfloat162float(v); }
 };
 
 template <bool PER_CHANNEL>
@@ -376,6 +378,13 @@ __device__ __forceinline__ float2 gemv_decode_pair(uint16_t packed) {
 }
 
 #include "ff_sm75_f16.cuh"
+// The F16 word of a BF16 weight for a table entry: the quiet NaN 0x7e00 where F16 has no finite value
+// for it (a NaN weight, or a magnitude above 65504). Nothing latches here.
+__device__ __forceinline__ unsigned short f16_table_word(__nv_bfloat16 v) {
+    const float value = __bfloat162float(v);
+    const bool finite = (__float_as_uint(value) & 0x7fffffffu) <= 0x477fe000u;
+    return finite ? __half_as_ushort(__float2half_rn(value)) : 0x7e00u;
+}
 template <> struct Fp8Half<__half> {
     static __device__ __forceinline__ float f32(__half v) { return __half2float(v); }
     static __device__ __forceinline__ float bits(uint16_t v) {
@@ -387,6 +396,11 @@ template <> struct Fp8Half<__half> {
     }
     static __device__ __forceinline__ __half stored(__nv_bfloat16 v) {
         return store(__bfloat162float(v));
+    }
+    // An entry of a row table: its f16_table_word as F32; the build latches nothing, and a weight that
+    // reads such an entry makes its output NaN, whose store latches.
+    static __device__ __forceinline__ float table_entry(__nv_bfloat16 v) {
+        return __half2float(__ushort_as_half(f16_table_word(v)));
     }
 };
 
@@ -498,7 +512,8 @@ __device__ __forceinline__ uint4 gemv_codes16(const uint8_t* first) {
 }
 
 // The 256 weights of a per-channel row in shared memory, one table a warp: each the BF16 rounding
-// of its E4M3 value times the row's scale, in the device's stored half, as `weight_at` rounds it.
+// of its E4M3 value times the row's scale, in the device's stored half, as `weight_at` rounds it; an
+// entry the stored half cannot hold finite is its quiet NaN.
 template <typename Half>
 __device__ __forceinline__ void gemv_row_table(
         float* __restrict__ table, const __nv_bfloat16* __restrict__ scale, uint32_t lane) {
@@ -507,8 +522,8 @@ __device__ __forceinline__ void gemv_row_table(
     for (int pair=0; pair<4; ++pair) {
         const int code = 2 * (lane + 32 * pair);
         const float2 weights = gemv_decode_pair(uint16_t(code) | (uint16_t(code + 1) << 8));
-        table[code] = Fp8Half<Half>::f32(Fp8Half<Half>::stored(__float2bfloat16_rn(weights.x * value)));
-        table[code + 1] = Fp8Half<Half>::f32(Fp8Half<Half>::stored(__float2bfloat16_rn(weights.y * value)));
+        table[code] = Fp8Half<Half>::table_entry(__float2bfloat16_rn(weights.x * value));
+        table[code + 1] = Fp8Half<Half>::table_entry(__float2bfloat16_rn(weights.y * value));
     }
     __syncwarp();
 }
