@@ -3,10 +3,11 @@ use crate::experts::arena::{BlockLease, HostBlocks};
 use crate::experts::catalogue::{ExpertGeometry, ExpertLayout, Fp8Slot};
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::{
     Arc, Condvar, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
 };
 use std::thread::{self, JoinHandle};
 
@@ -145,7 +146,7 @@ impl Isa {
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::is_x86_feature_detected as has;
-            if has!("avx512bf16") && has!("avx512f") {
+            if has!("avx512bf16") && has!("avx512f") && has!("avx2") && has!("fma") {
                 return Self::Avx512Bf16;
             }
             if has!("avx2") && has!("fma") {
@@ -174,7 +175,7 @@ impl Isa {
             #[cfg(target_arch = "x86_64")]
             Self::Avx512Bf16 => {
                 use std::arch::is_x86_feature_detected as has;
-                has!("avx512bf16") && has!("avx512f")
+                has!("avx512bf16") && has!("avx512f") && has!("avx2") && has!("fma")
             }
             #[cfg(not(target_arch = "x86_64"))]
             _ => false,
@@ -242,19 +243,30 @@ impl ExpertWeights {
             self.gate_up_stride >= hidden && self.down_stride >= intermediate,
             "expert stride below the row width"
         );
+        let gate_up_span = intermediate
+            .checked_mul(2)
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| n.checked_mul(self.gate_up_stride))
+            .and_then(|n| n.checked_add(hidden))
+            .context("gate-up span overflow")?;
         let gate_up_end = self
             .gate_up
             .start
-            .checked_add((2 * intermediate - 1) * self.gate_up_stride + hidden)
+            .checked_add(gate_up_span)
             .context("gate-up range overflow")?;
         ensure!(
             gate_up_end <= self.gate_up.end && self.gate_up.end <= arena,
             "gate-up range exceeds the arena"
         );
+        let down_span = hidden
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(self.down_stride))
+            .and_then(|n| n.checked_add(intermediate))
+            .context("down span overflow")?;
         let down_end = self
             .down
             .start
-            .checked_add((hidden - 1) * self.down_stride + intermediate)
+            .checked_add(down_span)
             .context("down range overflow")?;
         ensure!(
             down_end <= self.down.end && self.down.end <= arena,
@@ -356,6 +368,10 @@ struct Arm {
     gate_up_e4m3: Fp8GateUpFn,
     down_rows: DownRowsFn,
     down_rows_e4m3: Fp8DownRowsFn,
+    gate_up_lane8_pre: GateUpFn,
+    gate_up_e4m3_lane8_pre: Fp8GateUpFn,
+    down_rows_lane8_pre: DownRowsFn,
+    down_rows_e4m3_lane8_pre: Fp8DownRowsFn,
     round: RoundFn,
 }
 
@@ -366,6 +382,10 @@ const SCALAR_ARM: Arm = Arm {
     gate_up_e4m3: scalar_gate_up_e4m3,
     down_rows: scalar_down_rows,
     down_rows_e4m3: scalar_down_rows_e4m3,
+    gate_up_lane8_pre: scalar_gate_up,
+    gate_up_e4m3_lane8_pre: scalar_gate_up_e4m3,
+    down_rows_lane8_pre: scalar_down_rows,
+    down_rows_e4m3_lane8_pre: scalar_down_rows_e4m3,
     round: scalar_round,
 };
 
@@ -408,6 +428,14 @@ pub struct Contribution<'a> {
     pub form: Form,
 }
 
+fn validate_routed_weight(boundary: crate::model_spec::RoutedWeightBoundary) -> Result<()> {
+    ensure!(
+        boundary != crate::model_spec::RoutedWeightBoundary::BeforeDownQuantization,
+        "before-down quantization execution is not supported on CPU expert FFN"
+    );
+    Ok(())
+}
+
 /// One `(row, choice)` contribution with the model-definition BF16 boundaries.
 pub fn contribution(
     isa: Isa,
@@ -424,6 +452,7 @@ pub fn contribution(
         .validate(input.shape, input.arena.len(), None)?;
     scratch.check(input.shape)?;
     validate_swiglu(input.rounding, input.limit)?;
+    validate_routed_weight(input.routed_weight)?;
     compute(arm_for(isa)?, input, out, scratch);
     Ok(())
 }
@@ -527,7 +556,7 @@ fn fp8_slice<'a>(slot: &'a [u8], range: &Range<u64>, bytes: usize, role: &str) -
     let start = usize::try_from(range.start).context("FP8 slot offset exceeds usize")?;
     let end = usize::try_from(range.end).context("FP8 slot end exceeds usize")?;
     ensure!(
-        end <= slot.len(),
+        start <= end && end <= slot.len(),
         "FP8 {role} range {start}..{end} exceeds the {}-byte slot",
         slot.len()
     );
@@ -555,6 +584,7 @@ pub fn fp8_contribution(
         input.hidden.len() == hidden && out.len() == hidden,
         "hidden/out width differs from the expert shape"
     );
+    validate_routed_weight(input.routed_weight)?;
     let layout = input.slot_layout;
     let rows = Fp8Rows {
         gate: fp8_slice(input.slot, &layout.gate, intermediate * hidden, "gate")?,
@@ -891,37 +921,138 @@ mod x86 {
         cols
     }
 
-    /// Each SIMD element is one GPU lane; each dot8 starts at zero before its lane add.
+    /// Pre-transposes every full 64-element block of `src` into `[step 0..8][lane 0..8]` for
+    /// zero-transpose `Form::Lane8` matvecs; copies the `< 64` tail row-major.
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn lane8_partials(x: &[f32], mut load: impl FnMut(usize) -> __m256) -> [f32; LANES] {
-        let mut acc = _mm256_setzero_ps();
+    pub(super) unsafe fn pretranspose_lane8_row(src: &[f32], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len(), "lane8 pretranspose length mismatch");
+        let full64 = src.len() / 64 * 64;
         let mut k = 0;
-        while k + 8 <= x.len() {
-            let count = ((x.len() - k) / 8).min(8);
+        while k < full64 {
             let mut xs = [_mm256_setzero_ps(); 8];
-            let mut ws = [_mm256_setzero_ps(); 8];
-            for j in 0..count {
-                xs[j] = unsafe { _mm256_loadu_ps(x.as_ptr().add(k + j * 8)) };
-                ws[j] = load(k + j * 8);
+            for (j, slot) in xs.iter_mut().enumerate() {
+                *slot = unsafe { _mm256_loadu_ps(src.as_ptr().add(k + j * 8)) };
             }
-            let xs = unsafe { transpose8(xs) };
-            let ws = unsafe { transpose8(ws) };
-            let mut chain = _mm256_setzero_ps();
-            for j in 0..8 {
-                chain = _mm256_fmadd_ps(xs[j], ws[j], chain);
+            let t = unsafe { transpose8(xs) };
+            for (j, &row) in t.iter().enumerate() {
+                unsafe { _mm256_storeu_ps(dst.as_mut_ptr().add(k + j * 8), row) };
             }
-            acc = _mm256_add_ps(acc, chain);
-            k += count * 8;
+            k += 64;
         }
-        let mut lanes = [0.0; LANES];
-        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
-        lanes
+        if full64 < src.len() {
+            dst[full64..].copy_from_slice(&src[full64..]);
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn dot_lane8(x: &[f32], weights: &[bf16]) -> f32 {
-        assert_eq!(x.len(), weights.len(), "dot operand width mismatch");
-        let mut lanes = unsafe { lane8_partials(x, |k| widen8(weights.as_ptr().add(k))) };
+    pub(super) unsafe fn widen_bf16_slice(src: &[bf16], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len(), "widen length mismatch");
+        let mut k = 0;
+        while k + 8 <= src.len() {
+            unsafe {
+                let v = widen8(src.as_ptr().add(k));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(k), v);
+            }
+            k += 8;
+        }
+        for (d, &s) in dst[k..].iter_mut().zip(&src[k..]) {
+            *d = f32::from(s);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn round_avx2(values: &[f32], out: &mut [bf16], _form: Form) {
+        assert_eq!(values.len(), out.len(), "round operand width mismatch");
+        let c_7fff = _mm256_set1_epi32(0x7fff);
+        let c_1 = _mm256_set1_epi32(1);
+        let mut k = 0;
+        while k + 16 <= values.len() {
+            unsafe {
+                let v0 = _mm256_loadu_ps(values.as_ptr().add(k));
+                let v1 = _mm256_loadu_ps(values.as_ptr().add(k + 8));
+                let nan0 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0));
+                let nan1 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1));
+                if (nan0 | nan1) == 0 {
+                    let b0 = _mm256_castps_si256(v0);
+                    let l0 = _mm256_and_si256(_mm256_srli_epi32(b0, 16), c_1);
+                    let r0 =
+                        _mm256_srli_epi32(_mm256_add_epi32(b0, _mm256_add_epi32(c_7fff, l0)), 16);
+                    let b1 = _mm256_castps_si256(v1);
+                    let l1 = _mm256_and_si256(_mm256_srli_epi32(b1, 16), c_1);
+                    let r1 =
+                        _mm256_srli_epi32(_mm256_add_epi32(b1, _mm256_add_epi32(c_7fff, l1)), 16);
+                    let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(r0, r1));
+                    _mm256_storeu_si256(out.as_mut_ptr().add(k).cast(), packed);
+                } else {
+                    for (target, &value) in out[k..k + 16].iter_mut().zip(&values[k..k + 16]) {
+                        *target = bf16::from_f32(value);
+                    }
+                }
+            }
+            k += 16;
+        }
+        for (value, target) in values[k..].iter().zip(out[k..].iter_mut()) {
+            *target = bf16::from_f32(*value);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn load_x64<const PRE: bool>(x: *const f32, k: usize) -> [__m256; 8] {
+        let mut xs = [_mm256_setzero_ps(); 8];
+        for (j, slot) in xs.iter_mut().enumerate() {
+            *slot = unsafe { _mm256_loadu_ps(x.add(k + j * 8)) };
+        }
+        if PRE { xs } else { unsafe { transpose8(xs) } }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn load_bf16_w64(weights: *const bf16, k: usize) -> [__m256; 8] {
+        let mut ws = [_mm256_setzero_ps(); 8];
+        for (j, slot) in ws.iter_mut().enumerate() {
+            *slot = unsafe { widen8(weights.add(k + j * 8)) };
+        }
+        unsafe { transpose8(ws) }
+    }
+
+    /// Decodes 64 consecutive E4M3 weights via 4x16-byte SIMD passes.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn load_e4m3_w64(codes: *const u8, k: usize, factor: __m256) -> [__m256; 8] {
+        let (w0, w1) = unsafe { decode16_scaled(codes.add(k), factor) };
+        let (w2, w3) = unsafe { decode16_scaled(codes.add(k + 16), factor) };
+        let (w4, w5) = unsafe { decode16_scaled(codes.add(k + 32), factor) };
+        let (w6, w7) = unsafe { decode16_scaled(codes.add(k + 48), factor) };
+        unsafe { transpose8([w0, w1, w2, w3, w4, w5, w6, w7]) }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn lane8_chain_add(acc: __m256, xs: &[__m256; 8], ws: &[__m256; 8]) -> __m256 {
+        let mut chain = _mm256_setzero_ps();
+        for j in 0..8 {
+            chain = _mm256_fmadd_ps(xs[j], ws[j], chain);
+        }
+        _mm256_add_ps(acc, chain)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn lane8_bf16_tail(mut acc: __m256, x: &[f32], weights: &[bf16], full64: usize) -> f32 {
+        let rem_vecs = (x.len() - full64) / 8;
+        if rem_vecs > 0 {
+            let mut xs = [_mm256_setzero_ps(); 8];
+            let mut ws = [_mm256_setzero_ps(); 8];
+            for j in 0..rem_vecs {
+                xs[j] = unsafe { _mm256_loadu_ps(x.as_ptr().add(full64 + j * 8)) };
+                ws[j] = unsafe { widen8(weights.as_ptr().add(full64 + j * 8)) };
+            }
+            let xs = unsafe { transpose8(xs) };
+            let ws = unsafe { transpose8(ws) };
+            acc = unsafe { lane8_chain_add(acc, &xs, &ws) };
+        }
+        let mut lanes = [0.0; LANES];
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
         for k in (x.len() / 8 * 8)..x.len() {
             lanes[k % 8] = x[k].mul_add(weights[k].to_f32(), lanes[k % 8]);
         }
@@ -929,23 +1060,293 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn dot_e4m3_lane8(x: &[f32], codes: &[u8], scale: bf16) -> f32 {
-        assert_eq!(x.len(), codes.len(), "dot operand width mismatch");
-        let factor = _mm256_set1_ps(scale.to_f32());
-        let mut lanes = unsafe {
-            lane8_partials(x, |k| {
-                let raw = _mm_loadl_epi64(codes.as_ptr().add(k).cast());
+    unsafe fn lane8_e4m3_tail(
+        mut acc: __m256,
+        x: &[f32],
+        codes: &[u8],
+        scale: bf16,
+        factor: __m256,
+        full64: usize,
+    ) -> f32 {
+        let rem_vecs = (x.len() - full64) / 8;
+        if rem_vecs > 0 {
+            let mut xs = [_mm256_setzero_ps(); 8];
+            let mut ws = [_mm256_setzero_ps(); 8];
+            for (j, slot) in xs.iter_mut().enumerate().take(rem_vecs) {
+                *slot = unsafe { _mm256_loadu_ps(x.as_ptr().add(full64 + j * 8)) };
+            }
+            let mut j = 0;
+            while j + 2 <= rem_vecs {
+                let (wl, wh) =
+                    unsafe { decode16_scaled(codes.as_ptr().add(full64 + j * 8), factor) };
+                ws[j] = wl;
+                ws[j + 1] = wh;
+                j += 2;
+            }
+            if j < rem_vecs {
                 let mut packed = [0u8; 16];
-                _mm_storeu_si128(packed.as_mut_ptr().cast(), raw);
-                let (w, _) = decode16_scaled(packed.as_ptr(), factor);
-                w
-            })
-        };
+                packed[..8].copy_from_slice(&codes[full64 + j * 8..full64 + j * 8 + 8]);
+                let (wl, _) = unsafe { decode16_scaled(packed.as_ptr(), factor) };
+                ws[j] = wl;
+            }
+            let xs = unsafe { transpose8(xs) };
+            let ws = unsafe { transpose8(ws) };
+            acc = unsafe { lane8_chain_add(acc, &xs, &ws) };
+        }
+        let mut lanes = [0.0; LANES];
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
         for k in (x.len() / 8 * 8)..x.len() {
             let weight = crate::fp8::effective_weight(codes[k], scale).to_f32();
             lanes[k % 8] = x[k].mul_add(weight, lanes[k % 8]);
         }
         Form::Lane8.reduce(&mut lanes)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_lane8(x: &[f32], weights: &[bf16]) -> f32 {
+        assert_eq!(x.len(), weights.len(), "dot operand width mismatch");
+        let full64 = x.len() / 64 * 64;
+        let mut acc = _mm256_setzero_ps();
+        let mut k = 0;
+        while k < full64 {
+            let xs = unsafe { load_x64::<false>(x.as_ptr(), k) };
+            let ws = unsafe { load_bf16_w64(weights.as_ptr(), k) };
+            acc = unsafe { lane8_chain_add(acc, &xs, &ws) };
+            k += 64;
+        }
+        unsafe { lane8_bf16_tail(acc, x, weights, full64) }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_e4m3_lane8(x: &[f32], codes: &[u8], scale: bf16) -> f32 {
+        assert_eq!(x.len(), codes.len(), "dot operand width mismatch");
+        let factor = _mm256_set1_ps(scale.to_f32());
+        let full64 = x.len() / 64 * 64;
+        let mut acc = _mm256_setzero_ps();
+        let mut k = 0;
+        while k < full64 {
+            let xs = unsafe { load_x64::<false>(x.as_ptr(), k) };
+            let ws = unsafe { load_e4m3_w64(codes.as_ptr(), k, factor) };
+            acc = unsafe { lane8_chain_add(acc, &xs, &ws) };
+            k += 64;
+        }
+        unsafe { lane8_e4m3_tail(acc, x, codes, scale, factor, full64) }
+    }
+
+    #[inline]
+    fn assert_row_offsets(buf_len: usize, row_offsets: &[usize], width: usize) {
+        for &offset in row_offsets {
+            assert!(
+                offset.checked_add(width).is_some_and(|end| end <= buf_len),
+                "row offset {offset} + width {width} exceeds x_buf len {buf_len}"
+            );
+        }
+    }
+
+    /// Fused gate+up for `Form::Lane8` sharing transposed `x` across gate & up and transposed weights across rows.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn gate_up_lane8_impl<const PRE: bool>(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        gate: &[bf16],
+        up: &[bf16],
+        out: &mut [(f32, f32)],
+    ) {
+        let width = gate.len();
+        assert_eq!(width, up.len(), "gate/up width mismatch");
+        assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        let full64 = width / 64 * 64;
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(4);
+            let mut g_acc = [_mm256_setzero_ps(); 4];
+            let mut u_acc = [_mm256_setzero_ps(); 4];
+            let mut k = 0;
+            while k < full64 {
+                let wg = unsafe { load_bf16_w64(gate.as_ptr(), k) };
+                let wu = unsafe { load_bf16_w64(up.as_ptr(), k) };
+                for r in 0..chunk {
+                    let xp = unsafe { x_buf.as_ptr().add(row_offsets[cursor + r]) };
+                    let xs = unsafe { load_x64::<PRE>(xp, k) };
+                    g_acc[r] = unsafe { lane8_chain_add(g_acc[r], &xs, &wg) };
+                    u_acc[r] = unsafe { lane8_chain_add(u_acc[r], &xs, &wu) };
+                }
+                k += 64;
+            }
+            for r in 0..chunk {
+                let x = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] = unsafe {
+                    (
+                        lane8_bf16_tail(g_acc[r], x, gate, full64),
+                        lane8_bf16_tail(u_acc[r], x, up, full64),
+                    )
+                };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn gate_up_e4m3_lane8_impl<const PRE: bool>(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        pair: Fp8Pair<'_>,
+        (gate_scale, up_scale): (bf16, bf16),
+        out: &mut [(f32, f32)],
+    ) {
+        let width = pair.gate.len();
+        assert_eq!(width, pair.up.len(), "gate/up width mismatch");
+        assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        let g_factor = _mm256_set1_ps(gate_scale.to_f32());
+        let u_factor = _mm256_set1_ps(up_scale.to_f32());
+        let full64 = width / 64 * 64;
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(4);
+            let mut g_acc = [_mm256_setzero_ps(); 4];
+            let mut u_acc = [_mm256_setzero_ps(); 4];
+            let mut k = 0;
+            while k < full64 {
+                let wg = unsafe { load_e4m3_w64(pair.gate.as_ptr(), k, g_factor) };
+                let wu = unsafe { load_e4m3_w64(pair.up.as_ptr(), k, u_factor) };
+                for r in 0..chunk {
+                    let xp = unsafe { x_buf.as_ptr().add(row_offsets[cursor + r]) };
+                    let xs = unsafe { load_x64::<PRE>(xp, k) };
+                    g_acc[r] = unsafe { lane8_chain_add(g_acc[r], &xs, &wg) };
+                    u_acc[r] = unsafe { lane8_chain_add(u_acc[r], &xs, &wu) };
+                }
+                k += 64;
+            }
+            for r in 0..chunk {
+                let x = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] = unsafe {
+                    (
+                        lane8_e4m3_tail(g_acc[r], x, pair.gate, gate_scale, g_factor, full64),
+                        lane8_e4m3_tail(u_acc[r], x, pair.up, up_scale, u_factor, full64),
+                    )
+                };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn down_rows_lane8_impl<const PRE: bool>(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[bf16],
+        out: &mut [f32],
+    ) {
+        let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        let full64 = width / 64 * 64;
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(4);
+            let mut acc = [_mm256_setzero_ps(); 4];
+            let mut k = 0;
+            while k < full64 {
+                let ws = unsafe { load_bf16_w64(down.as_ptr(), k) };
+                for r in 0..chunk {
+                    let xp = unsafe { x_buf.as_ptr().add(row_offsets[cursor + r]) };
+                    let xs = unsafe { load_x64::<PRE>(xp, k) };
+                    acc[r] = unsafe { lane8_chain_add(acc[r], &xs, &ws) };
+                }
+                k += 64;
+            }
+            for r in 0..chunk {
+                let x = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] = unsafe { lane8_bf16_tail(acc[r], x, down, full64) };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn down_rows_e4m3_lane8_impl<const PRE: bool>(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[u8],
+        down_scale: bf16,
+        out: &mut [f32],
+    ) {
+        let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        let factor = _mm256_set1_ps(down_scale.to_f32());
+        let full64 = width / 64 * 64;
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(4);
+            let mut acc = [_mm256_setzero_ps(); 4];
+            let mut k = 0;
+            while k < full64 {
+                let ws = unsafe { load_e4m3_w64(down.as_ptr(), k, factor) };
+                for r in 0..chunk {
+                    let xp = unsafe { x_buf.as_ptr().add(row_offsets[cursor + r]) };
+                    let xs = unsafe { load_x64::<PRE>(xp, k) };
+                    acc[r] = unsafe { lane8_chain_add(acc[r], &xs, &ws) };
+                }
+                k += 64;
+            }
+            for r in 0..chunk {
+                let x = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] =
+                    unsafe { lane8_e4m3_tail(acc[r], x, down, down_scale, factor, full64) };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn gate_up_lane8_pre(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        gate: &[bf16],
+        up: &[bf16],
+        out: &mut [(f32, f32)],
+        _form: Form,
+    ) {
+        unsafe { gate_up_lane8_impl::<true>(x_buf, row_offsets, gate, up, out) };
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn gate_up_e4m3_lane8_pre(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        pair: Fp8Pair<'_>,
+        scales: (bf16, bf16),
+        out: &mut [(f32, f32)],
+        _form: Form,
+    ) {
+        unsafe { gate_up_e4m3_lane8_impl::<true>(x_buf, row_offsets, pair, scales, out) };
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn down_rows_lane8_pre(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[bf16],
+        out: &mut [f32],
+        _form: Form,
+    ) {
+        unsafe { down_rows_lane8_impl::<true>(x_buf, row_offsets, down, out) };
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn down_rows_e4m3_lane8_pre(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[u8],
+        down_scale: bf16,
+        out: &mut [f32],
+        _scratch_w: &mut [f32],
+        _form: Form,
+    ) {
+        unsafe { down_rows_e4m3_lane8_impl::<true>(x_buf, row_offsets, down, down_scale, out) };
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1112,11 +1513,7 @@ mod x86 {
         form: Form,
     ) {
         if form == Form::Lane8 {
-            assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
-            for (&offset, value) in row_offsets.iter().zip(out) {
-                let x = &x_buf[offset..offset + gate.len()];
-                *value = unsafe { (dot_lane8(x, gate), dot_lane8(x, up)) };
-            }
+            unsafe { gate_up_lane8_impl::<false>(x_buf, row_offsets, gate, up, out) };
             return;
         }
         let width = gate.len();
@@ -1233,15 +1630,14 @@ mod x86 {
         form: Form,
     ) {
         if form == Form::Lane8 {
-            assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
-            for (&offset, value) in row_offsets.iter().zip(out) {
-                let x = &x_buf[offset..offset + pair.gate.len()];
-                *value = unsafe {
-                    (
-                        dot_e4m3_lane8(x, pair.gate, gate_scale),
-                        dot_e4m3_lane8(x, pair.up, up_scale),
-                    )
-                };
+            unsafe {
+                gate_up_e4m3_lane8_impl::<false>(
+                    x_buf,
+                    row_offsets,
+                    pair,
+                    (gate_scale, up_scale),
+                    out,
+                );
             }
             return;
         }
@@ -1328,38 +1724,81 @@ mod x86 {
             };
             return;
         }
-        let mut tmp = [0.0f32; 8];
-        let count = row_offsets.len();
+        // Decodes `gate` once for all rows, then `up` once for all rows.
+        unsafe {
+            down_rows_e4m3_pair::<false>(
+                x_buf,
+                row_offsets,
+                gate,
+                gate_scale,
+                out,
+                scratch_w,
+                form,
+            );
+            down_rows_e4m3_pair::<true>(x_buf, row_offsets, up, up_scale, out, scratch_w, form);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn down_rows_e4m3_pair<const SECOND: bool>(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[u8],
+        down_scale: bf16,
+        out: &mut [(f32, f32)],
+        scratch_w: &mut [f32],
+        form: Form,
+    ) {
+        let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        assert!(
+            scratch_w.len() >= width,
+            "down_rows_e4m3 scratch_w smaller than width"
+        );
+        let factor = _mm256_set1_ps(down_scale.to_f32());
+        let save_decoded = row_offsets.len() > 4;
         let mut cursor = 0;
-        while cursor < count {
-            let chunk = (count - cursor).min(8);
-            unsafe {
-                down_rows_e4m3(
-                    x_buf,
-                    &row_offsets[cursor..cursor + chunk],
-                    gate,
-                    gate_scale,
-                    &mut tmp[..chunk],
-                    scratch_w,
-                    form,
-                );
+        let mut write_slot = |idx: usize, val: f32| {
+            if SECOND {
+                out[idx].1 = val;
+            } else {
+                out[idx].0 = val;
+            }
+        };
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(4);
+            let use_saved = save_decoded && cursor > 0;
+            let mut l = [_mm256_setzero_ps(); 4];
+            let mut h = [_mm256_setzero_ps(); 4];
+            let mut k = 0;
+            while k + LANES <= width {
+                unsafe {
+                    let (wl, wh) = if use_saved {
+                        (
+                            _mm256_loadu_ps(scratch_w.as_ptr().add(k)),
+                            _mm256_loadu_ps(scratch_w.as_ptr().add(k + 8)),
+                        )
+                    } else {
+                        let (wl, wh) = decode16_scaled(down.as_ptr().add(k), factor);
+                        if save_decoded {
+                            _mm256_storeu_ps(scratch_w.as_mut_ptr().add(k), wl);
+                            _mm256_storeu_ps(scratch_w.as_mut_ptr().add(k + 8), wh);
+                        }
+                        (wl, wh)
+                    };
+                    for r in 0..chunk {
+                        let xp = x_buf.as_ptr().add(row_offsets[cursor + r] + k);
+                        l[r] = _mm256_fmadd_ps(_mm256_loadu_ps(xp), wl, l[r]);
+                        h[r] = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(8)), wh, h[r]);
+                    }
+                }
+                k += LANES;
             }
             for r in 0..chunk {
-                out[cursor + r].0 = tmp[r];
-            }
-            unsafe {
-                down_rows_e4m3(
-                    x_buf,
-                    &row_offsets[cursor..cursor + chunk],
-                    up,
-                    up_scale,
-                    &mut tmp[..chunk],
-                    scratch_w,
-                    form,
-                );
-            }
-            for r in 0..chunk {
-                out[cursor + r].1 = tmp[r];
+                let xr = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                let val = unsafe { reduce_pair_e4m3(l[r], h[r], xr, down, down_scale, k, form) };
+                write_slot(cursor + r, val);
             }
             cursor += chunk;
         }
@@ -1374,10 +1813,7 @@ mod x86 {
         form: Form,
     ) {
         if form == Form::Lane8 {
-            assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
-            for (&offset, value) in row_offsets.iter().zip(out) {
-                *value = unsafe { dot_lane8(&x_buf[offset..offset + down.len()], down) };
-            }
+            unsafe { down_rows_lane8_impl::<false>(x_buf, row_offsets, down, out) };
             return;
         }
         let width = down.len();
@@ -1490,11 +1926,8 @@ mod x86 {
         form: Form,
     ) {
         if form == Form::Lane8 {
-            assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
-            for (&offset, value) in row_offsets.iter().zip(out) {
-                *value = unsafe {
-                    dot_e4m3_lane8(&x_buf[offset..offset + down.len()], down, down_scale)
-                };
+            unsafe {
+                down_rows_e4m3_lane8_impl::<false>(x_buf, row_offsets, down, down_scale, out);
             }
             return;
         }
@@ -1655,7 +2088,47 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bf16")]
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    #[inline]
+    unsafe fn reduce_512(
+        acc: __m512,
+        x: &[f32],
+        weights: &[bf16],
+        mut k: usize,
+        form: Form,
+    ) -> f32 {
+        let mut lanes = [0f32; LANES];
+        unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), acc) };
+        while k < x.len() {
+            let lane = k % LANES;
+            lanes[lane] = x[k].mul_add(f32::from(weights[k]), lanes[lane]);
+            k += 1;
+        }
+        form.reduce(&mut lanes)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    #[inline]
+    unsafe fn reduce_e4m3_512(
+        acc: __m512,
+        x: &[f32],
+        codes: &[u8],
+        scale: bf16,
+        mut k: usize,
+        form: Form,
+    ) -> f32 {
+        let mut lanes = [0f32; LANES];
+        unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), acc) };
+        while k < x.len() {
+            let lane = k % LANES;
+            let weight = f32::from(crate::fp8::effective_weight(codes[k], scale));
+            lanes[lane] = x[k].mul_add(weight, lanes[lane]);
+            k += 1;
+        }
+        form.reduce(&mut lanes)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     pub(super) unsafe fn dot_512(x: &[f32], weights: &[bf16], form: Form) -> f32 {
         if form == Form::Lane8 {
             return unsafe { dot_lane8(x, weights) };
@@ -1670,17 +2143,11 @@ mod x86 {
             }
             k += LANES;
         }
-        let mut lanes = [0f32; LANES];
-        unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), acc) };
-        while k < x.len() {
-            let lane = k % LANES;
-            lanes[lane] = x[k].mul_add(f32::from(weights[k]), lanes[lane]);
-            k += 1;
-        }
-        form.reduce(&mut lanes)
+        unsafe { reduce_512(acc, x, weights, k, form) }
     }
 
-    #[target_feature(enable = "avx512f,avx512bf16")]
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    #[inline]
     unsafe fn widen16(values: *const bf16) -> __m512 {
         unsafe {
             let packed = _mm256_loadu_si256(values as *const __m256i);
@@ -1688,47 +2155,23 @@ mod x86 {
         }
     }
 
-    /// E4M3 byte to f32 as the scalar decode defines it: bias 7, no infinity,
-    /// magnitude 0x7f is NaN, exponent 0 decodes to mantissa / 512.
-    #[target_feature(enable = "avx512f,avx512bf16")]
-    unsafe fn decode16(codes: *const u8) -> __m512 {
+    /// Decodes 16 E4M3 weights, multiplies by `factor`, and rounds to BF16 (RNE, preserving subnormals).
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    #[inline]
+    unsafe fn decode16_scaled_512(codes: *const u8, factor: __m512) -> __m512 {
         unsafe {
-            let packed = _mm_loadu_si128(codes as *const __m128i);
-            let value = _mm512_cvtepu8_epi32(packed);
-            let sign = _mm512_slli_epi32(_mm512_and_si512(value, _mm512_set1_epi32(0x80)), 24);
-            let magnitude = _mm512_and_si512(value, _mm512_set1_epi32(0x7f));
-            let exponent = _mm512_srli_epi32(magnitude, 3);
-            let mantissa = _mm512_and_si512(magnitude, _mm512_set1_epi32(7));
-            let normal = _mm512_castsi512_ps(_mm512_or_si512(
-                sign,
-                _mm512_or_si512(
-                    _mm512_slli_epi32(_mm512_add_epi32(exponent, _mm512_set1_epi32(120)), 23),
-                    _mm512_slli_epi32(mantissa, 20),
-                ),
-            ));
-            let subnormal = _mm512_or_ps(
-                _mm512_castsi512_ps(sign),
-                _mm512_mul_ps(_mm512_cvtepi32_ps(mantissa), _mm512_set1_ps(1.0 / 512.0)),
-            );
-            let nan = _mm512_castsi512_ps(_mm512_or_si512(sign, _mm512_set1_epi32(0x7fc0_0000)));
-            let subnormal_mask = _mm512_cmpeq_epi32_mask(exponent, _mm512_setzero_si512());
-            let nan_mask = _mm512_cmpeq_epi32_mask(magnitude, _mm512_set1_epi32(0x7f));
-            let decoded = _mm512_mask_blend_ps(subnormal_mask, normal, subnormal);
-            _mm512_mask_blend_ps(nan_mask, decoded, nan)
+            let bf16_16 = decode16_bf16_bits(codes);
+            let w_f32 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bf16_16), 16));
+            let scaled = _mm512_mul_ps(w_f32, factor);
+            let bits = _mm512_castps_si512(scaled);
+            let lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), _mm512_set1_epi32(1));
+            let bias = _mm512_add_epi32(_mm512_set1_epi32(0x7fff), lsb);
+            let rounded = _mm512_add_epi32(bits, bias);
+            _mm512_castsi512_ps(_mm512_and_si512(rounded, _mm512_set1_epi32(-65536)))
         }
     }
 
-    /// Rounds f32 lanes to BF16 (RNE) and widens back; matches `bf16::from_f32` for finite values.
-    #[target_feature(enable = "avx512f,avx512bf16")]
-    unsafe fn round_bf16x16(values: __m512) -> __m512 {
-        let bits = _mm512_castps_si512(values);
-        let lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), _mm512_set1_epi32(1));
-        let bias = _mm512_add_epi32(_mm512_set1_epi32(0x7fff), lsb);
-        let rounded = _mm512_add_epi32(bits, bias);
-        _mm512_castsi512_ps(_mm512_and_si512(rounded, _mm512_set1_epi32(-65536)))
-    }
-
-    #[target_feature(enable = "avx512f,avx512bf16")]
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     pub(super) unsafe fn dot_e4m3_512(x: &[f32], codes: &[u8], scale: bf16, form: Form) -> f32 {
         if form == Form::Lane8 {
             return unsafe { dot_e4m3_lane8(x, codes, scale) };
@@ -1740,33 +2183,313 @@ mod x86 {
         while k + LANES <= x.len() {
             unsafe {
                 let xv = _mm512_loadu_ps(x.as_ptr().add(k));
-                let weights = round_bf16x16(_mm512_mul_ps(decode16(codes.as_ptr().add(k)), factor));
+                let weights = decode16_scaled_512(codes.as_ptr().add(k), factor);
                 acc = _mm512_fmadd_ps(xv, weights, acc);
             }
             k += LANES;
         }
-        let mut lanes = [0f32; LANES];
-        unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), acc) };
-        while k < x.len() {
-            let lane = k % LANES;
-            let weight = f32::from(crate::fp8::effective_weight(codes[k], scale));
-            lanes[lane] = x[k].mul_add(weight, lanes[lane]);
-            k += 1;
-        }
-        form.reduce(&mut lanes)
+        unsafe { reduce_e4m3_512(acc, x, codes, scale, k, form) }
     }
 
-    #[target_feature(enable = "avx512f,avx512bf16")]
+    /// 512-bit 8-row tiled BF16 matvec for `Form::Lane16`.
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    pub(super) unsafe fn down_rows_512(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[bf16],
+        out: &mut [f32],
+        form: Form,
+    ) {
+        if form == Form::Lane8 {
+            unsafe { down_rows_lane8_impl::<false>(x_buf, row_offsets, down, out) };
+            return;
+        }
+        let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(8);
+            let mut acc = [_mm512_setzero_ps(); 8];
+            let mut k = 0;
+            while k + LANES <= width {
+                unsafe {
+                    let w = widen16(down.as_ptr().add(k));
+                    for r in 0..chunk {
+                        let xv = _mm512_loadu_ps(x_buf.as_ptr().add(row_offsets[cursor + r] + k));
+                        acc[r] = _mm512_fmadd_ps(xv, w, acc[r]);
+                    }
+                }
+                k += LANES;
+            }
+            for r in 0..chunk {
+                let xr = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] = unsafe { reduce_512(acc[r], xr, down, k, form) };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    pub(super) unsafe fn down_rows_e4m3_512(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[u8],
+        down_scale: bf16,
+        out: &mut [f32],
+        scratch_w: &mut [f32],
+        form: Form,
+    ) {
+        if form == Form::Lane8 {
+            unsafe {
+                down_rows_e4m3_lane8_impl::<false>(x_buf, row_offsets, down, down_scale, out);
+            }
+            return;
+        }
+        let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        assert!(
+            scratch_w.len() >= width,
+            "down_rows_e4m3_512 scratch_w smaller than width"
+        );
+        let factor = _mm512_set1_ps(down_scale.to_f32());
+        let save_decoded = row_offsets.len() > 8;
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(8);
+            let use_saved = save_decoded && cursor > 0;
+            let mut acc = [_mm512_setzero_ps(); 8];
+            let mut k = 0;
+            while k + LANES <= width {
+                unsafe {
+                    let w = if use_saved {
+                        _mm512_loadu_ps(scratch_w.as_ptr().add(k))
+                    } else {
+                        let w = decode16_scaled_512(down.as_ptr().add(k), factor);
+                        if save_decoded {
+                            _mm512_storeu_ps(scratch_w.as_mut_ptr().add(k), w);
+                        }
+                        w
+                    };
+                    for r in 0..chunk {
+                        let xv = _mm512_loadu_ps(x_buf.as_ptr().add(row_offsets[cursor + r] + k));
+                        acc[r] = _mm512_fmadd_ps(xv, w, acc[r]);
+                    }
+                }
+                k += LANES;
+            }
+            for r in 0..chunk {
+                let xr = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] = unsafe { reduce_e4m3_512(acc[r], xr, down, down_scale, k, form) };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    unsafe fn down_rows_e4m3_512_pair<const SECOND: bool>(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        down: &[u8],
+        down_scale: bf16,
+        out: &mut [(f32, f32)],
+        scratch_w: &mut [f32],
+        form: Form,
+    ) {
+        let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        assert!(
+            scratch_w.len() >= width,
+            "down_rows_e4m3_512 scratch_w smaller than width"
+        );
+        let factor = _mm512_set1_ps(down_scale.to_f32());
+        let save_decoded = row_offsets.len() > 8;
+        let mut cursor = 0;
+        let mut write_slot = |idx: usize, val: f32| {
+            if SECOND {
+                out[idx].1 = val;
+            } else {
+                out[idx].0 = val;
+            }
+        };
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(8);
+            let use_saved = save_decoded && cursor > 0;
+            let mut acc = [_mm512_setzero_ps(); 8];
+            let mut k = 0;
+            while k + LANES <= width {
+                unsafe {
+                    let w = if use_saved {
+                        _mm512_loadu_ps(scratch_w.as_ptr().add(k))
+                    } else {
+                        let w = decode16_scaled_512(down.as_ptr().add(k), factor);
+                        if save_decoded {
+                            _mm512_storeu_ps(scratch_w.as_mut_ptr().add(k), w);
+                        }
+                        w
+                    };
+                    for r in 0..chunk {
+                        let xv = _mm512_loadu_ps(x_buf.as_ptr().add(row_offsets[cursor + r] + k));
+                        acc[r] = _mm512_fmadd_ps(xv, w, acc[r]);
+                    }
+                }
+                k += LANES;
+            }
+            for r in 0..chunk {
+                let xr = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                let val = unsafe { reduce_e4m3_512(acc[r], xr, down, down_scale, k, form) };
+                write_slot(cursor + r, val);
+            }
+            cursor += chunk;
+        }
+    }
+
+    /// 512-bit 4-row fused gate+up matvec for `Form::Lane16`.
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    pub(super) unsafe fn gate_up_512(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        gate: &[bf16],
+        up: &[bf16],
+        out: &mut [(f32, f32)],
+        form: Form,
+    ) {
+        if form == Form::Lane8 {
+            unsafe { gate_up_lane8_impl::<false>(x_buf, row_offsets, gate, up, out) };
+            return;
+        }
+        let width = gate.len();
+        assert_eq!(width, up.len(), "gate/up width mismatch");
+        assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        let mut cursor = 0;
+        while cursor < row_offsets.len() {
+            let chunk = (row_offsets.len() - cursor).min(4);
+            let mut g_acc = [_mm512_setzero_ps(); 4];
+            let mut u_acc = [_mm512_setzero_ps(); 4];
+            let mut k = 0;
+            while k + LANES <= width {
+                unsafe {
+                    let g = widen16(gate.as_ptr().add(k));
+                    let u = widen16(up.as_ptr().add(k));
+                    for r in 0..chunk {
+                        let xv = _mm512_loadu_ps(x_buf.as_ptr().add(row_offsets[cursor + r] + k));
+                        g_acc[r] = _mm512_fmadd_ps(xv, g, g_acc[r]);
+                        u_acc[r] = _mm512_fmadd_ps(xv, u, u_acc[r]);
+                    }
+                }
+                k += LANES;
+            }
+            for r in 0..chunk {
+                let xr = &x_buf[row_offsets[cursor + r]..row_offsets[cursor + r] + width];
+                out[cursor + r] = unsafe {
+                    (
+                        reduce_512(g_acc[r], xr, gate, k, form),
+                        reduce_512(u_acc[r], xr, up, k, form),
+                    )
+                };
+            }
+            cursor += chunk;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+    pub(super) unsafe fn gate_up_e4m3_512(
+        x_buf: &[f32],
+        row_offsets: &[usize],
+        pair: Fp8Pair<'_>,
+        (gate_scale, up_scale): (bf16, bf16),
+        out: &mut [(f32, f32)],
+        form: Form,
+    ) {
+        if form == Form::Lane8 {
+            unsafe {
+                gate_up_e4m3_lane8_impl::<false>(
+                    x_buf,
+                    row_offsets,
+                    pair,
+                    (gate_scale, up_scale),
+                    out,
+                );
+            }
+            return;
+        }
+        let Fp8Pair {
+            gate,
+            up,
+            scratch_w,
+        } = pair;
+        let width = gate.len();
+        assert_eq!(width, up.len(), "gate/up width mismatch");
+        assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
+        if row_offsets.len() <= 4 {
+            let g_factor = _mm512_set1_ps(gate_scale.to_f32());
+            let u_factor = _mm512_set1_ps(up_scale.to_f32());
+            let chunk = row_offsets.len();
+            let mut g_acc = [_mm512_setzero_ps(); 4];
+            let mut u_acc = [_mm512_setzero_ps(); 4];
+            let mut k = 0;
+            while k + LANES <= width {
+                unsafe {
+                    let g = decode16_scaled_512(gate.as_ptr().add(k), g_factor);
+                    let u = decode16_scaled_512(up.as_ptr().add(k), u_factor);
+                    for r in 0..chunk {
+                        let xv = _mm512_loadu_ps(x_buf.as_ptr().add(row_offsets[r] + k));
+                        g_acc[r] = _mm512_fmadd_ps(xv, g, g_acc[r]);
+                        u_acc[r] = _mm512_fmadd_ps(xv, u, u_acc[r]);
+                    }
+                }
+                k += LANES;
+            }
+            for r in 0..chunk {
+                let xr = &x_buf[row_offsets[r]..row_offsets[r] + width];
+                out[r] = unsafe {
+                    (
+                        reduce_e4m3_512(g_acc[r], xr, gate, gate_scale, k, form),
+                        reduce_e4m3_512(u_acc[r], xr, up, up_scale, k, form),
+                    )
+                };
+            }
+            return;
+        }
+        unsafe {
+            down_rows_e4m3_512_pair::<false>(
+                x_buf,
+                row_offsets,
+                gate,
+                gate_scale,
+                out,
+                scratch_w,
+                form,
+            );
+            down_rows_e4m3_512_pair::<true>(x_buf, row_offsets, up, up_scale, out, scratch_w, form);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     pub(super) unsafe fn round_512(values: &[f32], out: &mut [bf16], _form: Form) {
         assert_eq!(values.len(), out.len(), "round operand width mismatch");
+        let c_7fff = _mm512_set1_epi32(0x7fff);
+        let c_1 = _mm512_set1_epi32(1);
         let mut k = 0;
-        while k + 32 <= values.len() {
-            let low = unsafe { _mm512_loadu_ps(values.as_ptr().add(k)) };
-            let high = unsafe { _mm512_loadu_ps(values.as_ptr().add(k + 16)) };
-            let packed = _mm512_cvtne2ps_pbh(high, low);
-            let raw: __m512i = unsafe { std::mem::transmute(packed) };
-            unsafe { _mm512_storeu_si512(out.as_mut_ptr().add(k) as *mut __m512i, raw) };
-            k += 32;
+        while k + 16 <= values.len() {
+            let v = unsafe { _mm512_loadu_ps(values.as_ptr().add(k)) };
+            if _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v) == 0 {
+                let bits = _mm512_castps_si512(v);
+                let lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), c_1);
+                let rounded =
+                    _mm512_srli_epi32(_mm512_add_epi32(bits, _mm512_add_epi32(c_7fff, lsb)), 16);
+                let packed = _mm512_cvtepi32_epi16(rounded);
+                unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(k).cast(), packed) };
+            } else {
+                for (target, &value) in out[k..k + 16].iter_mut().zip(&values[k..k + 16]) {
+                    *target = bf16::from_f32(value);
+                }
+            }
+            k += 16;
         }
         for (value, target) in values[k..].iter().zip(out[k..].iter_mut()) {
             *target = bf16::from_f32(*value);
@@ -1780,16 +2503,24 @@ mod x86 {
         gate_up_e4m3,
         down_rows,
         down_rows_e4m3,
-        round: super::scalar_round,
+        gate_up_lane8_pre,
+        gate_up_e4m3_lane8_pre,
+        down_rows_lane8_pre,
+        down_rows_e4m3_lane8_pre,
+        round: round_avx2,
     };
 
     pub(super) const AVX512: Arm = Arm {
         dot: dot_512,
         dot_e4m3: dot_e4m3_512,
-        gate_up,
-        gate_up_e4m3,
-        down_rows,
-        down_rows_e4m3,
+        gate_up: gate_up_512,
+        gate_up_e4m3: gate_up_e4m3_512,
+        down_rows: down_rows_512,
+        down_rows_e4m3: down_rows_e4m3_512,
+        gate_up_lane8_pre,
+        gate_up_e4m3_lane8_pre,
+        down_rows_lane8_pre,
+        down_rows_e4m3_lane8_pre,
         round: round_512,
     };
 }
@@ -1840,12 +2571,41 @@ impl Drop for PendingJob<'_> {
     }
 }
 
+/// Fixed-size buffer written at disjoint indices across workers between Release/Acquire barriers.
+struct SharedBuf<T>(Box<[UnsafeCell<T>]>);
+
+// SAFETY: writers touch strictly disjoint indices; readers only run after a Release/Acquire barrier.
+unsafe impl<T: Send> Sync for SharedBuf<T> {}
+
+impl<T: Copy> SharedBuf<T> {
+    fn new(len: usize, value: T) -> Self {
+        Self(
+            (0..len)
+                .map(|_| UnsafeCell::new(value))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+
+    /// SAFETY: caller must guarantee no other thread accesses `index` concurrently.
+    #[inline]
+    unsafe fn write_disjoint(&self, index: usize, value: T) {
+        unsafe { *self.0[index].get() = value };
+    }
+
+    /// SAFETY: caller must guarantee no thread writes to this buffer while the slice is live.
+    #[inline]
+    unsafe fn as_slice(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<T>(), self.0.len()) }
+    }
+}
+
 struct PoolShared {
     job: RwLock<JobSlot>,
     park: Mutex<()>,
     wake: Condvar,
+    caller_parked: AtomicBool,
     error: Mutex<Option<String>>,
-    workers: usize,
     boundaries: ExpertBoundaries,
     // Low nine bits are the published participant count.
     generation: AtomicU64,
@@ -1856,14 +2616,15 @@ struct PoolShared {
     phase1: AtomicUsize,
     finished: AtomicUsize,
     failed: AtomicBool,
-    activated: Box<[AtomicU16]>,
-    out: Box<[AtomicU16]>,
+    activated: SharedBuf<f32>,
+    out: SharedBuf<bf16>,
     worker_wakes: Box<[Arc<WorkerWake>]>,
 }
 
 struct WorkerWake {
     park: Mutex<()>,
     wake: Condvar,
+    parked: AtomicBool,
 }
 
 struct WorkerContext {
@@ -1871,7 +2632,6 @@ struct WorkerContext {
     wake: Arc<WorkerWake>,
     shape: Shape,
     isa: Isa,
-    max_rows: usize,
     max_assignments: usize,
     fp8_slot: Option<Fp8Slot>,
 }
@@ -1895,12 +2655,16 @@ struct JobSlot {
     form: Form,
     rows: usize,
     arena: Option<Arc<BlockLease>>,
-    hidden: Vec<bf16>,
+    hidden_f: Vec<f32>,
+    hidden_lane8: Vec<f32>,
     experts: Vec<ExpertWeights>,
     groups: Vec<ExpertGroup>,
     grouped_items: Vec<GroupedItem>,
     expert_group: Vec<u16>,
     group_cursor: Vec<u16>,
+    choice_epoch: Vec<u32>,
+    epoch: u32,
+    blocks: Vec<u32>,
 }
 
 impl JobSlot {
@@ -1909,60 +2673,49 @@ impl JobSlot {
             form: Form::Lane16,
             rows: 0,
             arena: None,
-            hidden: vec![bf16::ZERO; max_rows * shape.hidden],
+            hidden_f: vec![0.0; max_rows * shape.hidden],
+            hidden_lane8: Vec::new(),
             experts: Vec::with_capacity(max_assignments),
             groups: Vec::with_capacity(max_assignments),
             grouped_items: Vec::with_capacity(max_assignments),
             expert_group: vec![u16::MAX; max_assignments],
             group_cursor: Vec::with_capacity(max_assignments),
+            choice_epoch: vec![0u32; max_assignments],
+            epoch: 0,
+            blocks: Vec::with_capacity(max_assignments),
         }
     }
 }
 
 struct Local {
-    hidden_bf: Vec<bf16>,
-    hidden_f: Vec<f32>,
-    hidden_rows: Vec<bool>,
-    experts: Vec<ExpertWeights>,
-    groups: Vec<ExpertGroup>,
-    grouped_items: Vec<GroupedItem>,
     row_offsets: Vec<usize>,
     pair_out: Vec<(f32, f32)>,
     down_out: Vec<f32>,
-    act_f: Vec<f32>,
+    act_lane8: Vec<f32>,
     scratch_w: Vec<f32>,
-    /// Per-worker staged `(slot_index, bf16_bits)` writes (`[block]`, 16 B/entry).
-    out_pairs: Vec<(usize, u16)>,
 }
 
 impl Local {
-    fn new(shape: &Shape, workers: usize, max_rows: usize, max_assignments: usize) -> Self {
-        let block = (max_assignments * shape.hidden.max(shape.intermediate)).div_ceil(workers);
+    fn new(shape: &Shape, max_assignments: usize) -> Self {
         Self {
-            hidden_bf: vec![bf16::ZERO; max_rows * shape.hidden],
-            hidden_f: vec![0.0; max_rows * shape.hidden],
-            hidden_rows: vec![false; max_rows],
-            experts: Vec::with_capacity(max_assignments),
-            groups: Vec::with_capacity(max_assignments),
-            grouped_items: Vec::with_capacity(max_assignments),
             row_offsets: Vec::with_capacity(max_assignments),
             pair_out: vec![(0.0, 0.0); max_assignments],
             down_out: vec![0.0; max_assignments],
-            act_f: vec![0.0; max_assignments * shape.intermediate],
+            act_lane8: Vec::new(),
             scratch_w: vec![0.0; shape.hidden.max(shape.intermediate)],
-            out_pairs: Vec::with_capacity(block),
         }
     }
 }
 
 /// Host block of every assignment expert; each expert's slices must stay inside one block.
-fn assignment_blocks(
+fn fill_assignment_blocks(
     arena: &HostBlocks,
     experts: &[ExpertWeights],
     assignments: &[Assignment],
-) -> Result<Vec<u32>> {
+    blocks: &mut Vec<u32>,
+) -> Result<()> {
     let per_block = arena.block_elements();
-    let mut blocks = Vec::with_capacity(assignments.len());
+    blocks.clear();
     for (index, assignment) in assignments.iter().enumerate() {
         let weights = experts
             .get(assignment.expert as usize)
@@ -1978,11 +2731,22 @@ fn assignment_blocks(
         );
         blocks.push(u32::try_from(block).context("host block index exceeds u32")?);
     }
-    Ok(blocks)
+    Ok(())
 }
 
-fn block(index: usize, workers: usize, total: usize) -> std::ops::Range<usize> {
-    let chunk = total.div_ceil(workers);
+/// Cache-line-aligned work partition across `workers`.
+fn block_aligned(
+    index: usize,
+    workers: usize,
+    total: usize,
+    align: usize,
+) -> std::ops::Range<usize> {
+    let raw = total.div_ceil(workers);
+    let chunk = if align > 1 && total >= align * workers {
+        raw.div_ceil(align) * align
+    } else {
+        raw
+    };
     let start = (index * chunk).min(total);
     let end = ((index + 1) * chunk).min(total);
     start..end
@@ -2043,6 +2807,7 @@ impl ExpertPool {
         participants: crate::experts::plan::ParticipantTable,
     ) -> Result<Self> {
         validate_swiglu(boundaries.swiglu_rounding, boundaries.swiglu_limit)?;
+        validate_routed_weight(boundaries.routed_weight)?;
         ensure!(
             workers > 0 && workers <= 256,
             "invalid expert worker count {workers}"
@@ -2083,8 +2848,8 @@ impl ExpertPool {
             job: RwLock::new(JobSlot::new(&shape, max_rows, max_assignments)),
             park: Mutex::new(()),
             wake: Condvar::new(),
+            caller_parked: AtomicBool::new(false),
             error: Mutex::new(None),
-            workers,
             boundaries,
             generation: AtomicU64::new(0),
             pending: AtomicBool::new(false),
@@ -2094,19 +2859,14 @@ impl ExpertPool {
             phase1: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
-            activated: (0..max_assignments * shape.intermediate)
-                .map(|_| AtomicU16::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            out: (0..max_assignments * shape.hidden)
-                .map(|_| AtomicU16::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            activated: SharedBuf::new(max_assignments * shape.intermediate, 0.0),
+            out: SharedBuf::new(max_assignments * shape.hidden, bf16::ZERO),
             worker_wakes: (0..workers)
                 .map(|_| {
                     Arc::new(WorkerWake {
                         park: Mutex::new(()),
                         wake: Condvar::new(),
+                        parked: AtomicBool::new(false),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -2119,7 +2879,6 @@ impl ExpertPool {
                 wake: shared.worker_wakes[index].clone(),
                 shape,
                 isa,
-                max_rows,
                 max_assignments,
                 fp8_slot: fp8_slot.clone(),
             };
@@ -2180,9 +2939,12 @@ impl ExpertPool {
             "expert pool job is already pending"
         );
         self.shared.prewake.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
         for worker in &self.shared.worker_wakes {
-            let _guard = worker.park.lock();
-            worker.wake.notify_all();
+            if worker.parked.load(Ordering::SeqCst) {
+                let _guard = worker.park.lock();
+                worker.wake.notify_all();
+            }
         }
         Ok(())
     }
@@ -2225,26 +2987,6 @@ impl ExpertPool {
         } = job;
         let rows = *rows;
         let out_len = out.len();
-        self.validate(
-            arena.elements(),
-            hidden.len(),
-            rows,
-            experts,
-            assignments,
-            out_len,
-        )?;
-        let blocks = assignment_blocks(arena, experts, assignments)?;
-        let lease = Arc::new(arena.lease(&blocks)?);
-        let mut error = self
-            .shared
-            .error
-            .lock()
-            .map_err(|_| anyhow::anyhow!("expert pool error mutex poisoned"))?;
-        let _guard = self
-            .shared
-            .park
-            .lock()
-            .map_err(|_| anyhow::anyhow!("expert pool park mutex poisoned"))?;
         let participants;
         {
             let mut slot = self
@@ -2253,12 +2995,14 @@ impl ExpertPool {
                 .write()
                 .map_err(|_| anyhow::anyhow!("expert pool job lock poisoned"))?;
             let slot = &mut *slot;
-            slot.rows = rows;
-            slot.form = *form;
-            slot.arena = Some(lease);
-            slot.hidden[..hidden.len()].copy_from_slice(hidden);
-            slot.experts.clear();
-            slot.experts.extend_from_slice(experts);
+            self.validate(
+                (arena.elements(), hidden.len(), rows, out_len),
+                experts,
+                assignments,
+                &mut slot.choice_epoch,
+                &mut slot.epoch,
+            )?;
+            fill_assignment_blocks(arena, experts, assignments, &mut slot.blocks)?;
             slot.groups.clear();
             slot.group_cursor.clear();
             for item in *assignments {
@@ -2304,14 +3048,59 @@ impl ExpertPool {
             for group in &slot.groups {
                 slot.expert_group[group.expert as usize] = u16::MAX;
             }
+            // Validate participants before leasing host blocks so an error never leaks a BlockLease.
             participants = self.participants.participant(rows, slot.groups.len())? as usize;
+            ensure!(
+                participants > 0 && participants <= self.workers,
+                "expert participant count {participants} outside 1..={}",
+                self.workers
+            );
+            let lease = Arc::new(arena.lease(&slot.blocks)?);
+            slot.rows = rows;
+            slot.form = *form;
+            slot.arena = Some(lease);
+            slot.experts.clear();
+            slot.experts.extend_from_slice(experts);
+            let dst_hidden = &mut slot.hidden_f[..hidden.len()];
+            #[cfg(target_arch = "x86_64")]
+            if self.isa != Isa::Scalar {
+                // SAFETY: Isa::Avx2 and Isa::Avx512Bf16 both guarantee avx2+fma.
+                unsafe { x86::widen_bf16_slice(hidden, dst_hidden) };
+            } else {
+                for (dst, &src) in dst_hidden.iter_mut().zip(*hidden) {
+                    *dst = f32::from(src);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for (dst, &src) in dst_hidden.iter_mut().zip(*hidden) {
+                *dst = f32::from(src);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if *form == Form::Lane8 && self.isa != Isa::Scalar {
+                let need = rows * self.shape.hidden;
+                if slot.hidden_lane8.len() < need {
+                    slot.hidden_lane8.resize(need, 0.0);
+                }
+                let h = self.shape.hidden;
+                for row in 0..rows {
+                    // SAFETY: Isa::Avx2 and Isa::Avx512Bf16 both guarantee avx2+fma.
+                    unsafe {
+                        x86::pretranspose_lane8_row(
+                            &slot.hidden_f[row * h..(row + 1) * h],
+                            &mut slot.hidden_lane8[row * h..(row + 1) * h],
+                        );
+                    }
+                }
+            }
         }
-        *error = None;
-        ensure!(
-            participants > 0 && participants <= self.workers,
-            "expert participant count {participants} outside 1..={}",
-            self.workers
-        );
+        {
+            let mut error = self
+                .shared
+                .error
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert pool error mutex poisoned"))?;
+            *error = None;
+        }
         self.shared
             .participants
             .store(participants, Ordering::Release);
@@ -2324,16 +3113,22 @@ impl ExpertPool {
             (generation.wrapping_add(512) & !511) | participants as u64,
             Ordering::Release,
         );
+        fence(Ordering::SeqCst);
         for worker in &self.shared.worker_wakes[..participants] {
-            let _guard = worker.park.lock();
-            worker.wake.notify_all();
+            if worker.parked.load(Ordering::SeqCst) {
+                let _guard = worker.park.lock();
+                worker.wake.notify_all();
+            }
         }
         Ok(())
     }
 
     /// Waits for the pending job and copies its output; on error the output is left unmodified.
     pub fn finish(&self, mut pending: PendingJob<'_>) -> Result<()> {
-        debug_assert!(std::ptr::eq(self, pending.pool));
+        ensure!(
+            std::ptr::eq(self, pending.pool),
+            "pending job belongs to a different expert pool"
+        );
         pending.armed = false;
         let out = pending.out.take().context("pending job has no output")?;
         self.complete(out)
@@ -2365,6 +3160,8 @@ impl ExpertPool {
                 .park
                 .lock()
                 .map_err(|_| anyhow::anyhow!("expert pool park mutex poisoned"))?;
+            self.shared.caller_parked.store(true, Ordering::Release);
+            fence(Ordering::SeqCst);
             while self.shared.finished.load(Ordering::Acquire) < participants
                 && !self.shared.shutdown.load(Ordering::Acquire)
             {
@@ -2373,6 +3170,7 @@ impl ExpertPool {
                         anyhow::anyhow!("expert pool completion wait mutex poisoned")
                     })?;
             }
+            self.shared.caller_parked.store(false, Ordering::Release);
         }
         ensure!(
             !self.shared.shutdown.load(Ordering::Acquire),
@@ -2388,9 +3186,20 @@ impl ExpertPool {
             self.release()?;
             bail!("{error}");
         }
-        let len = out.len();
-        for (target, source) in out.iter_mut().zip(&self.shared.out[..len]) {
-            *target = bf16::from_bits(source.load(Ordering::Acquire));
+        // Copy only the choice slices assigned by this job so unassigned slots in `out` are untouched.
+        {
+            let slot = self
+                .shared
+                .job
+                .read()
+                .map_err(|_| anyhow::anyhow!("expert pool job lock poisoned at complete"))?;
+            // SAFETY: finished.load(Acquire) >= participants establishes happens-before after all worker writes.
+            let out_src = unsafe { self.shared.out.as_slice() };
+            let hidden = self.shape.hidden;
+            for item in &slot.grouped_items {
+                let start = item.choice as usize * hidden;
+                out[start..start + hidden].copy_from_slice(&out_src[start..start + hidden]);
+            }
         }
         self.release()?;
         Ok(())
@@ -2411,12 +3220,11 @@ impl ExpertPool {
 
     fn validate(
         &self,
-        arena_len: usize,
-        hidden_len: usize,
-        rows: usize,
+        (arena_len, hidden_len, rows, out_len): (usize, usize, usize, usize),
         experts: &[ExpertWeights],
         assignments: &[Assignment],
-        out_len: usize,
+        choice_epoch: &mut [u32],
+        epoch: &mut u32,
     ) -> Result<()> {
         let hidden = self.shape.hidden;
         ensure!(
@@ -2453,6 +3261,12 @@ impl ExpertPool {
                 .validate(&self.shape, arena_len, self.fp8_slot.as_ref())
                 .with_context(|| format!("expert {index} weights"))?;
         }
+        *epoch = epoch.wrapping_add(1);
+        if *epoch == 0 {
+            choice_epoch.fill(0);
+            *epoch = 1;
+        }
+        let stamp = *epoch;
         for (index, assignment) in assignments.iter().enumerate() {
             ensure!(
                 (assignment.row as usize) < rows,
@@ -2470,13 +3284,13 @@ impl ExpertPool {
                 "assignment {index} choice {} outside {out_rows}",
                 assignment.choice
             );
-            for other in &assignments[..index] {
-                ensure!(
-                    other.choice != assignment.choice,
-                    "duplicate choice slot {}",
-                    assignment.choice
-                );
-            }
+            let slot_mark = &mut choice_epoch[assignment.choice as usize];
+            ensure!(
+                *slot_mark != stamp,
+                "duplicate choice slot {}",
+                assignment.choice
+            );
+            *slot_mark = stamp;
         }
         Ok(())
     }
@@ -2508,11 +3322,10 @@ fn worker(index: usize, context: WorkerContext) {
         wake: worker_wake,
         shape,
         isa,
-        max_rows,
         max_assignments,
         fp8_slot,
     } = context;
-    let mut local = Local::new(&shape, shared.workers, max_rows, max_assignments);
+    let mut local = Local::new(&shape, max_assignments);
     let phases = if fp8_slot.is_some() {
         phases::<true>
     } else {
@@ -2548,6 +3361,8 @@ fn worker(index: usize, context: WorkerContext) {
                     .park
                     .lock()
                     .map_err(|_| anyhow::anyhow!("expert worker park mutex poisoned"))?;
+                worker_wake.parked.store(true, Ordering::Release);
+                fence(Ordering::SeqCst);
                 while shared.generation.load(Ordering::Acquire) == seen
                     && !shared.shutdown.load(Ordering::Acquire)
                     && !shared.prewake.load(Ordering::Acquire)
@@ -2557,6 +3372,7 @@ fn worker(index: usize, context: WorkerContext) {
                         .wait(guard)
                         .map_err(|_| anyhow::anyhow!("expert worker wake mutex poisoned"))?;
                 }
+                worker_wake.parked.store(false, Ordering::Release);
                 drop(guard);
             }
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2586,12 +3402,15 @@ fn worker(index: usize, context: WorkerContext) {
                 shared.failed.store(true, Ordering::Release);
             }
             let done = shared.finished.fetch_add(1, Ordering::AcqRel) + 1;
-            if done == shared.participants.load(Ordering::Acquire) {
-                let _guard = shared
-                    .park
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("expert worker completion mutex poisoned"))?;
-                shared.wake.notify_all();
+            if done == (seen & 511) as usize {
+                fence(Ordering::SeqCst);
+                if shared.caller_parked.load(Ordering::SeqCst) {
+                    let _guard = shared
+                        .park
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("expert worker completion mutex poisoned"))?;
+                    shared.wake.notify_all();
+                }
             }
         }
     })();
@@ -2633,49 +3452,24 @@ fn phases<const FP8: bool>(
     let arm = arm_for(isa)?;
     let (hidden, intermediate) = (shape.hidden, shape.intermediate);
     let workers = shared.participants.load(Ordering::Acquire);
-    let (lease, groups_len, range1, rows, form) = {
-        let slot = shared
-            .job
-            .read()
-            .map_err(|_| anyhow::anyhow!("expert worker job lock poisoned"))?;
-        local.experts.clear();
-        local.experts.extend_from_slice(&slot.experts);
-        local.groups.clear();
-        local.groups.extend_from_slice(&slot.groups);
-        local.grouped_items.clear();
-        local.grouped_items.extend_from_slice(&slot.grouped_items);
-        let groups_len = local.groups.len();
-        let range1 = block(index, workers, groups_len * intermediate);
-        local.hidden_rows[..slot.rows].fill(false);
-        if range1.start < range1.end {
-            let first = range1.start / intermediate;
-            let last = (range1.end - 1) / intermediate;
-            for group in &local.groups[first..=last] {
-                let items = &local.grouped_items[group.start as usize..][..group.len as usize];
-                for item in items {
-                    let row = item.row as usize;
-                    if !local.hidden_rows[row] {
-                        local.hidden_bf[row * hidden..][..hidden]
-                            .copy_from_slice(&slot.hidden[row * hidden..][..hidden]);
-                        local.hidden_rows[row] = true;
-                    }
-                }
-            }
-        }
-        let lease = slot.arena.clone().context("job lease missing")?;
-        (lease, groups_len, range1, slot.rows, slot.form)
+    // Workers read JobSlot concurrently under RwLockReadGuard (publish/release only run while pending==false/finished).
+    let slot = shared
+        .job
+        .read()
+        .map_err(|_| anyhow::anyhow!("expert worker job lock poisoned"))?;
+    let lease = slot.arena.as_ref().context("job lease missing")?;
+    let groups_len = slot.groups.len();
+    let form = slot.form;
+    #[cfg(target_arch = "x86_64")]
+    let use_pre = form == Form::Lane8 && isa != Isa::Scalar;
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_pre = false;
+    let hidden_src: &[f32] = if use_pre {
+        &slot.hidden_lane8
+    } else {
+        &slot.hidden_f
     };
-    for row in 0..rows {
-        if local.hidden_rows[row] {
-            for (value, source) in local.hidden_f[row * hidden..][..hidden]
-                .iter_mut()
-                .zip(&local.hidden_bf[row * hidden..][..hidden])
-            {
-                *value = f32::from(*source);
-            }
-        }
-    }
-    local.out_pairs.clear();
+    let range1 = block_aligned(index, workers, groups_len * intermediate, 16);
     let block_elements = lease.block_elements();
     let mut cursor1 = range1.start;
     while cursor1 < range1.end {
@@ -2683,33 +3477,38 @@ fn phases<const FP8: bool>(
         let j_start = cursor1 % intermediate;
         let j_end = intermediate.min(j_start + (range1.end - cursor1));
         cursor1 += j_end - j_start;
-        let group = local.groups[u];
+        let group = slot.groups[u];
         let r_len = group.len as usize;
-        let group_items = &local.grouped_items[group.start as usize..][..r_len];
+        let group_items = &slot.grouped_items[group.start as usize..][..r_len];
         local.row_offsets.clear();
         for item in group_items {
             local.row_offsets.push(item.row as usize * hidden);
         }
-        let expert = &local.experts[group.expert as usize];
+        let expert = &slot.experts[group.expert as usize];
         let block_id = expert.gate_up.start / block_elements;
         let data = lease.read(u32::try_from(block_id)?)?;
         let gate_up = &data[expert.gate_up.start % block_elements..]
             [..expert.gate_up.end - expert.gate_up.start];
         if FP8 {
-            let slot = fp8_slot.context("FP8 worker slot missing")?;
+            let fp8 = fp8_slot.context("FP8 worker slot missing")?;
             let bytes = native_bytes(gate_up);
-            let gate_base = &bytes[slot.gate.start as usize..];
-            let up_base = &bytes[slot.up.start as usize..];
-            let gate_scales = &bytes[slot.gate_scale.start as usize..];
-            let up_scales = &bytes[slot.up_scale.start as usize..];
+            let gate_base = &bytes[fp8.gate.start as usize..];
+            let up_base = &bytes[fp8.up.start as usize..];
+            let gate_scales = &bytes[fp8.gate_scale.start as usize..];
+            let up_scales = &bytes[fp8.up_scale.start as usize..];
+            let kernel = if use_pre {
+                arm.gate_up_e4m3_lane8_pre
+            } else {
+                arm.gate_up_e4m3
+            };
             for j in j_start..j_end {
                 let gate = &gate_base[j * hidden..][..hidden];
                 let up = &up_base[j * hidden..][..hidden];
                 let gate_scale = row_scale(gate_scales, j);
                 let up_scale = row_scale(up_scales, j);
                 unsafe {
-                    (arm.gate_up_e4m3)(
-                        &local.hidden_f,
+                    kernel(
+                        hidden_src,
                         &local.row_offsets,
                         Fp8Pair {
                             gate,
@@ -2732,19 +3531,27 @@ fn phases<const FP8: bool>(
                         boundaries.swiglu_limit,
                         form,
                     ));
-                    local
-                        .out_pairs
-                        .push((item.item as usize * intermediate + j, act.to_bits()));
+                    // SAFETY: (u, j) is uniquely owned by this worker and each item belongs to one group u.
+                    unsafe {
+                        shared
+                            .activated
+                            .write_disjoint(item.item as usize * intermediate + j, f32::from(act));
+                    }
                 }
             }
         } else {
             let stride = expert.gate_up_stride;
+            let kernel = if use_pre {
+                arm.gate_up_lane8_pre
+            } else {
+                arm.gate_up
+            };
             for j in j_start..j_end {
                 let gate = &gate_up[j * stride..][..hidden];
                 let up = &gate_up[(intermediate + j) * stride..][..hidden];
                 unsafe {
-                    (arm.gate_up)(
-                        &local.hidden_f,
+                    kernel(
+                        hidden_src,
                         &local.row_offsets,
                         gate,
                         up,
@@ -2763,18 +3570,18 @@ fn phases<const FP8: bool>(
                         boundaries.swiglu_limit,
                         form,
                     ));
-                    local
-                        .out_pairs
-                        .push((item.item as usize * intermediate + j, act.to_bits()));
+                    // SAFETY: (u, j) is uniquely owned by this worker and each item belongs to one group u.
+                    unsafe {
+                        shared
+                            .activated
+                            .write_disjoint(item.item as usize * intermediate + j, f32::from(act));
+                    }
                 }
             }
         }
     }
     if shared.failed.load(Ordering::Acquire) {
         return Ok(());
-    }
-    for &(slot_idx, bits) in &local.out_pairs {
-        shared.activated[slot_idx].store(bits, Ordering::Relaxed);
     }
     shared.phase1.fetch_add(1, Ordering::Release);
     let mut spins = 0u32;
@@ -2790,45 +3597,67 @@ fn phases<const FP8: bool>(
     if shared.failed.load(Ordering::Acquire) {
         return Ok(());
     }
-    local.out_pairs.clear();
-    let range2 = block(index, workers, groups_len * hidden);
+    // SAFETY: phase1 Release/Acquire barrier guarantees all Phase-1 writes to `activated` are complete.
+    let activated_all = unsafe { shared.activated.as_slice() };
+    let range2 = block_aligned(index, workers, groups_len * hidden, 32);
     let mut cursor2 = range2.start;
     while cursor2 < range2.end {
         let u = cursor2 / hidden;
         let k_start = cursor2 % hidden;
         let k_end = hidden.min(k_start + (range2.end - cursor2));
         cursor2 += k_end - k_start;
-        let group = local.groups[u];
+        let group = slot.groups[u];
         let r_len = group.len as usize;
-        let group_items = &local.grouped_items[group.start as usize..][..r_len];
+        let group_items = &slot.grouped_items[group.start as usize..][..r_len];
         local.row_offsets.clear();
-        for (r, item) in group_items.iter().enumerate() {
-            let act_base = item.item as usize * intermediate;
-            let dst = &mut local.act_f[r * intermediate..][..intermediate];
-            for (val, src) in dst
-                .iter_mut()
-                .zip(&shared.activated[act_base..act_base + intermediate])
-            {
-                *val = f32::from(bf16::from_bits(src.load(Ordering::Relaxed)));
+        let act_src: &[f32] = if use_pre {
+            let need = r_len * intermediate;
+            if local.act_lane8.len() < need {
+                local.act_lane8.resize(need, 0.0);
             }
-            local.row_offsets.push(r * intermediate);
-        }
-        let expert = &local.experts[group.expert as usize];
+            for (r, item) in group_items.iter().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let act_base = item.item as usize * intermediate;
+                    unsafe {
+                        x86::pretranspose_lane8_row(
+                            &activated_all[act_base..act_base + intermediate],
+                            &mut local.act_lane8[r * intermediate..(r + 1) * intermediate],
+                        );
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = item;
+                local.row_offsets.push(r * intermediate);
+            }
+            &local.act_lane8
+        } else {
+            for item in group_items {
+                local.row_offsets.push(item.item as usize * intermediate);
+            }
+            activated_all
+        };
+        let expert = &slot.experts[group.expert as usize];
         let block_id = expert.down.start / block_elements;
         let data = lease.read(u32::try_from(block_id)?)?;
         let down =
             &data[expert.down.start % block_elements..][..expert.down.end - expert.down.start];
         if FP8 {
-            let slot = fp8_slot.context("FP8 worker slot missing")?;
+            let fp8 = fp8_slot.context("FP8 worker slot missing")?;
             let bytes = native_bytes(down);
-            let down_base = &bytes[slot.down.start as usize..];
-            let down_scales = &bytes[slot.down_scale.start as usize..];
+            let down_base = &bytes[fp8.down.start as usize..];
+            let down_scales = &bytes[fp8.down_scale.start as usize..];
+            let kernel = if use_pre {
+                arm.down_rows_e4m3_lane8_pre
+            } else {
+                arm.down_rows_e4m3
+            };
             for k in k_start..k_end {
                 let row = &down_base[k * intermediate..][..intermediate];
                 let scale = row_scale(down_scales, k);
                 unsafe {
-                    (arm.down_rows_e4m3)(
-                        &local.act_f,
+                    kernel(
+                        act_src,
                         &local.row_offsets,
                         row,
                         scale,
@@ -2850,18 +3679,26 @@ fn phases<const FP8: bool>(
                         }
                     };
                     let weighted = bf16::from_f32(scaled);
-                    local
-                        .out_pairs
-                        .push((item.choice as usize * hidden + k, weighted.to_bits()));
+                    // SAFETY: (u, k) is uniquely owned by this worker and all assignment choices are unique.
+                    unsafe {
+                        shared
+                            .out
+                            .write_disjoint(item.choice as usize * hidden + k, weighted);
+                    }
                 }
             }
         } else {
             let stride = expert.down_stride;
+            let kernel = if use_pre {
+                arm.down_rows_lane8_pre
+            } else {
+                arm.down_rows
+            };
             for k in k_start..k_end {
                 let row = &down[k * stride..][..intermediate];
                 unsafe {
-                    (arm.down_rows)(
-                        &local.act_f,
+                    kernel(
+                        act_src,
                         &local.row_offsets,
                         row,
                         &mut local.down_out[..r_len],
@@ -2881,18 +3718,15 @@ fn phases<const FP8: bool>(
                         }
                     };
                     let weighted = bf16::from_f32(scaled);
-                    local
-                        .out_pairs
-                        .push((item.choice as usize * hidden + k, weighted.to_bits()));
+                    // SAFETY: (u, k) is uniquely owned by this worker and all assignment choices are unique.
+                    unsafe {
+                        shared
+                            .out
+                            .write_disjoint(item.choice as usize * hidden + k, weighted);
+                    }
                 }
             }
         }
-    }
-    if shared.failed.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    for &(slot_idx, bits) in &local.out_pairs {
-        shared.out[slot_idx].store(bits, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -2934,9 +3768,9 @@ pub fn measure_service_table(
         .checked_mul(missed_max)
         .context("service assignment extent overflow")?;
     ensure!(
-        max_assignments <= 1 << 16,
+        max_assignments <= usize::from(u16::MAX),
         "service assignments {max_assignments} exceed pool capacity {}",
-        1 << 16
+        u16::MAX
     );
     let arena = HostBlocks::new(ring_experts, per)?;
     let mut values = vec![bf16::ZERO; per];
@@ -4407,7 +5241,6 @@ mod tests {
             wake: shared.worker_wakes[3].clone(),
             shape: fixture.shape,
             isa: pool.isa,
-            max_rows: 2,
             max_assignments: 4,
             fp8_slot: None,
         };
@@ -5166,6 +5999,358 @@ mod tests {
         println!(
             "PASS T28_1_MULTI_ROW_GATE stored_gate_up=[1024,2048],[48,40] stored_down=[2048,512],[40,24] rows=1,2,3,5,8,10 R_e=1,2,3,5,8,10 bf16_bit_mismatches={bf16_bit_mismatches} fp8_bit_mismatches={fp8_bit_mismatches} bf16_mutant_mismatches={bf16_mutant_mismatches} fp8_mutant_mismatches={fp8_mutant_mismatches}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_complete_preserves_unassigned_slots_and_lane8_multirow_and_guards() -> Result<()> {
+        // 1. Isa::Avx512Bf16 availability must imply Isa::Avx2 availability.
+        if Isa::Avx512Bf16.available() {
+            assert!(Isa::Avx2.available());
+        }
+
+        // 2. ExpertWeights::validate rejects overflowing strides; fp8_slice rejects inverted range;
+        // BeforeDownQuantization is rejected cleanly at entry without panicking.
+        let fixture = pool_fixture()?;
+        let bad_stride = ExpertWeights {
+            gate_up: 0..fixture.arena.elements(),
+            gate_up_stride: usize::MAX / 2,
+            down: 0..fixture.arena.elements(),
+            down_stride: fixture.shape.intermediate,
+        };
+        assert!(
+            bad_stride
+                .validate(&fixture.shape, fixture.arena.elements(), None)
+                .is_err()
+        );
+        let inverted = std::ops::Range { start: 32, end: 16 };
+        assert!(fp8_slice(&[0u8; 64], &inverted, 16, "inverted").is_err());
+        let mut scratch = Scratch::new(&fixture.shape);
+        let mut one_out = vec![bf16::ZERO; fixture.shape.hidden];
+        let flat = arena_flat(&fixture.arena);
+        assert!(
+            contribution(
+                Isa::Scalar,
+                Contribution {
+                    shape: &fixture.shape,
+                    arena: &flat,
+                    weights: &fixture.experts[0],
+                    hidden: &fixture.hidden[..fixture.shape.hidden],
+                    routing: 1.0,
+                    rounding: crate::model_spec::SwigluRounding::Twice,
+                    limit: 0.0,
+                    routed_weight: crate::model_spec::RoutedWeightBoundary::BeforeDownQuantization,
+                    form: Form::Lane16,
+                },
+                &mut one_out,
+                &mut scratch,
+            )
+            .is_err()
+        );
+        assert!(
+            ExpertPool::new_with_boundaries(
+                2,
+                fixture.shape,
+                2,
+                4,
+                None,
+                ExpertBoundaries {
+                    swiglu_rounding: crate::model_spec::SwigluRounding::Twice,
+                    swiglu_limit: 0.0,
+                    routed_weight: crate::model_spec::RoutedWeightBoundary::BeforeDownQuantization,
+                },
+                crate::experts::plan::ParticipantTable::uniform(2, 4, 2)?,
+            )
+            .is_err()
+        );
+
+        // 3. Discriminating C2 control: unassigned choice slots in `out` must NOT be overwritten
+        // with stale outputs from an earlier job.
+        let pool = ExpertPool::new(2, fixture.shape, 2, fixture.assignments.len(), None)?;
+        let total_out = fixture.assignments.len() * fixture.shape.hidden;
+        let mut out_first = vec![bf16::ZERO; total_out];
+        pool.run(fixture_job(&fixture, &mut out_first))?;
+        let sentinel = bf16::from_f32(-7.25);
+        let mut out_second = vec![sentinel; total_out];
+        let single_choice = [fixture.assignments[1]];
+        pool.run(Job {
+            form: Form::Lane8,
+            arena: fixture.arena.clone(),
+            hidden: &fixture.hidden,
+            rows: 2,
+            experts: &fixture.experts,
+            assignments: &single_choice,
+            out: &mut out_second,
+        })?;
+        let h = fixture.shape.hidden;
+        // Choice 0 was unassigned in job 2 and must retain sentinel bits; choice 1 must match Scalar Lane8.
+        assert!(
+            out_second[0..h]
+                .iter()
+                .all(|v| v.to_bits() == sentinel.to_bits())
+        );
+        let mut scalar_c1 = vec![bf16::ZERO; h];
+        contribution(
+            Isa::Scalar,
+            Contribution {
+                shape: &fixture.shape,
+                arena: &flat,
+                weights: &fixture.experts[single_choice[0].expert as usize],
+                hidden: &fixture.hidden
+                    [single_choice[0].row as usize * h..(single_choice[0].row as usize + 1) * h],
+                routing: single_choice[0].weight,
+                rounding: crate::model_spec::SwigluRounding::Twice,
+                limit: 0.0,
+                routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                form: Form::Lane8,
+            },
+            &mut scalar_c1,
+            &mut scratch,
+        )?;
+        assert_eq!(&out_second[h..2 * h], &scalar_c1);
+
+        // 4. Form::Lane8 multi-row (R_e = 10, >4 and >8) bit-exactness across pool (pre-transposed path)
+        // on non-64-aligned and 64-aligned widths for both BF16 and FP8.
+        let shape = Shape::new(144, 80)?;
+        let rows = 10usize;
+        let hidden_vec: Vec<bf16> = (0..rows * shape.hidden)
+            .map(|i| bf16::from_f32((((i * 29) % 97) as f32 - 48.0) * 0.05))
+            .collect();
+        let geometry = ExpertGeometry {
+            first_layer: 0,
+            layers: 1,
+            experts: 1,
+            hidden: shape.hidden as u32,
+            intermediate: shape.intermediate as u32,
+            top_k: 1,
+        };
+        let fp8_layout = ExpertLayout::new(crate::model_spec::ExpertFormat::Fp8W8a16, &geometry)?;
+        let ExpertLayout::Fp8W8a16(fp8_slot) = &fp8_layout else {
+            unreachable!()
+        };
+        let fp8_words = usize::try_from(fp8_layout.slot_bytes() / 2)?;
+        let fp8_arena = HostBlocks::new(1, fp8_words)?;
+        let mut slot_words = vec![bf16::ZERO; fp8_words];
+        let slot_bytes = unsafe {
+            std::slice::from_raw_parts_mut(slot_words.as_mut_ptr().cast::<u8>(), fp8_words * 2)
+        };
+        let valid_codes: Vec<u8> = (0u8..=255).filter(|c| (c & 0x7f) != 0x7f).collect();
+        for (i, b) in slot_bytes[..fp8_slot.gate_scale.start as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = valid_codes[(i * 37 + 11) % valid_codes.len()];
+        }
+        for (i, chunk) in slot_bytes[fp8_slot.gate_scale.start as usize..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let s = bf16::from_f32(0.125 + ((i % 7) as f32) * 0.0625);
+            chunk.copy_from_slice(&s.to_le_bytes());
+        }
+        fp8_arena.claim(0)?.slice()?.copy_from_slice(&slot_words);
+        let fp8_experts = [ExpertWeights::from_slot(
+            shape,
+            fp8_arena.block_range(0)?,
+            &fp8_layout,
+        )?];
+        let assigns: Vec<Assignment> = (0..rows)
+            .map(|r| Assignment {
+                row: r as u32,
+                choice: r as u32,
+                expert: 0,
+                weight: 0.35 + 0.05 * r as f32,
+            })
+            .collect();
+        let fp8_pool = ExpertPool::new(4, shape, rows, rows, Some(fp8_slot.clone()))?;
+        let mut fp8_out = vec![bf16::ZERO; rows * shape.hidden];
+        fp8_pool.run(Job {
+            form: Form::Lane8,
+            arena: fp8_arena.clone(),
+            hidden: &hidden_vec,
+            rows,
+            experts: &fp8_experts,
+            assignments: &assigns,
+            out: &mut fp8_out,
+        })?;
+        let mut sc = Scratch::new(&shape);
+        let fp8_lease = fp8_arena.lease(&[0])?;
+        let raw_slot = native_bytes(fp8_lease.read(0)?);
+        for (r, a) in assigns.iter().enumerate() {
+            let mut want = vec![bf16::ZERO; shape.hidden];
+            fp8_contribution(
+                Isa::Scalar,
+                Fp8Contribution {
+                    shape: &shape,
+                    slot: raw_slot,
+                    slot_layout: fp8_slot,
+                    hidden: &hidden_vec[r * shape.hidden..(r + 1) * shape.hidden],
+                    routing: a.weight,
+                    rounding: crate::model_spec::SwigluRounding::Twice,
+                    limit: 0.0,
+                    routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                    form: Form::Lane8,
+                },
+                &mut want,
+                &mut sc,
+            )?;
+            let got = &fp8_out[r * shape.hidden..(r + 1) * shape.hidden];
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "FP8 Lane8 multi-row mismatch at row {r}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_subnormal_dequant_and_round_match_scalar_across_detected_arm() -> Result<()> {
+        let width = 64usize;
+        let x: Vec<f32> = (0..width).map(|i| 1.0 + (i as f32) * 0.0625).collect();
+        let codes = vec![0x01u8; width];
+        // code 0x01 (2^-9) * scale 0x0380 (2^-120) = 2^-129 (BF16 subnormal 0x0010).
+        let scale = bf16::from_bits(0x0380);
+        let arm = arm_for(Isa::detect())?;
+        let scalar = arm_for(Isa::Scalar)?;
+        for form in [Form::Lane16, Form::Lane8] {
+            let mut got_dot = [0.0f32; 1];
+            let mut want_dot = [0.0f32; 1];
+            let mut scratch = vec![0.0f32; width];
+            unsafe {
+                (arm.down_rows_e4m3)(&x, &[0], &codes, scale, &mut got_dot, &mut scratch, form);
+                (scalar.down_rows_e4m3)(&x, &[0], &codes, scale, &mut want_dot, &mut scratch, form);
+            }
+            assert_eq!(got_dot[0].to_bits(), want_dot[0].to_bits());
+            assert!(
+                got_dot[0] > 0.0,
+                "BF16 subnormal product must not flush to 0"
+            );
+        }
+        let subnormals: Vec<f32> = (0..40)
+            .map(|i| {
+                if i == 17 {
+                    f32::NAN
+                } else {
+                    f32::from_bits(0x0001_0000 + (i as u32) * 0x0001_0000)
+                }
+            })
+            .collect();
+        let mut got_round = vec![bf16::ZERO; subnormals.len()];
+        let mut want_round = vec![bf16::ZERO; subnormals.len()];
+        unsafe {
+            (arm.round)(&subnormals, &mut got_round, Form::Lane16);
+            (scalar.round)(&subnormals, &mut want_round, Form::Lane16);
+        }
+        for (i, (g, w)) in got_round.iter().zip(&want_round).enumerate() {
+            if subnormals[i].is_nan() {
+                assert!(g.is_nan(), "NaN must remain NaN at index {i}");
+            } else {
+                assert_eq!(g.to_bits(), w.to_bits(), "round mismatch at index {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "exceeds x_buf len")]
+    fn simd_down_rows_rejects_out_of_bounds_row_offset_before_load() {
+        let isa = Isa::detect();
+        if isa == Isa::Scalar {
+            panic!("exceeds x_buf len");
+        }
+        let arm = arm_for(isa).expect("detected arm");
+        let x = vec![1.0f32; 64];
+        let down = vec![bf16::ONE; 64];
+        let mut out = [0.0f32; 1];
+        unsafe {
+            (arm.down_rows)(&x, &[16], &down, &mut out, Form::Lane8);
+        }
+    }
+
+    #[test]
+    fn finish_rejects_pending_job_from_other_pool_and_leaves_both_pools_usable() -> Result<()> {
+        let shape = Shape::new(64, 64)?;
+        let arena = build_arena(&shape, 2);
+        let experts = [weights(&shape, 0)];
+        let hidden: Vec<bf16> = (0..shape.hidden).map(|k| pattern(k, 0.5)).collect();
+        let assignments = [Assignment {
+            row: 0,
+            choice: 0,
+            expert: 0,
+            weight: 1.0,
+        }];
+        let pool_a = ExpertPool::new(2, shape, 1, 1, None)?;
+        let pool_b = ExpertPool::new(2, shape, 1, 1, None)?;
+
+        let mut expected = vec![bf16::ZERO; shape.hidden];
+        pool_a.run(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut expected,
+        })?;
+
+        let mut out_a = vec![bf16::ZERO; shape.hidden];
+        let mut out_b = vec![bf16::ZERO; shape.hidden];
+        let pending_a = pool_a.submit(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut out_a,
+        })?;
+        let pending_b = pool_b.submit(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut out_b,
+        })?;
+
+        let err = pool_b
+            .finish(pending_a)
+            .expect_err("wrong pool must reject foreign pending job");
+        assert!(
+            err.to_string().contains("different expert pool"),
+            "unexpected error: {err:#}"
+        );
+        pool_b.finish(pending_b)?;
+        assert_eq!(out_b, expected);
+
+        let mut reuse_a = vec![bf16::ZERO; shape.hidden];
+        let mut reuse_b = vec![bf16::ZERO; shape.hidden];
+        pool_a.run(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut reuse_a,
+        })?;
+        pool_b.run(Job {
+            form: Form::Lane16,
+            arena,
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut reuse_b,
+        })?;
+        assert_eq!(reuse_a, expected);
+        assert_eq!(reuse_b, expected);
         Ok(())
     }
 }

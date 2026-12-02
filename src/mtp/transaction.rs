@@ -90,18 +90,15 @@ pub fn run<B: Backend>(
             inject(fault, Fault::AfterDraft(depth))?;
         }
         let mut matched = 0;
-        let mut matching = true;
-        for (row, input) in std::iter::once(anchor)
-            .chain(proposals.iter().copied())
-            .enumerate()
-        {
+        for row in 0..k {
+            let input = if row == 0 { anchor } else { proposals[row - 1] };
             let expected = backend.target_decode(input)?;
-            if row < k {
-                matching &= expected == proposals[row];
-                matched += usize::from(matching);
-            }
             #[cfg(test)]
             inject(fault, Fault::AfterVerify(row))?;
+            if expected != proposals[row] {
+                break;
+            }
+            matched += 1;
         }
         let accepted = proposals[..matched]
             .iter()
@@ -126,7 +123,8 @@ pub fn run<B: Backend>(
             #[cfg(test)]
             inject(fault, Fault::AfterReplay(row))?;
         }
-        let mut tokens = proposals[..accepted].to_vec();
+        let mut tokens = Vec::with_capacity(accepted + 1);
+        tokens.extend_from_slice(&proposals[..accepted]);
         tokens.push(pending);
         ensure!(
             tokens.len() <= remaining && tokens.len() == accepted + 1,
@@ -285,7 +283,7 @@ mod tests {
         let opt = options(3, H2::PreFinalNorm, H5::PostMtpNorm);
         let mut points = vec![Fault::AfterRestore, Fault::BeforePublish];
         points.extend((0..3).map(Fault::AfterDraft));
-        points.extend((0..4).map(Fault::AfterVerify));
+        points.extend((0..3).map(Fault::AfterVerify));
         points.extend((0..4).map(Fault::AfterCanonical));
         points.extend((0..4).map(Fault::AfterReplay));
         for point in points {
@@ -345,5 +343,61 @@ mod tests {
         let mut b = Mock::new(vec![]);
         assert!(run(&mut b, MtpOptions { depth: 5, ..opt }, 1, &[], None).is_err());
         assert!(b.snapshot.is_none());
+    }
+
+    #[test]
+    fn verify_exits_on_first_mismatch_and_skips_discarded_final_row() {
+        struct CountingMock {
+            inner: Mock,
+            target_calls: usize,
+        }
+        impl Backend for CountingMock {
+            fn position(&self) -> usize {
+                self.inner.position()
+            }
+            fn capacity(&self) -> usize {
+                self.inner.capacity()
+            }
+            fn pending(&self) -> Result<u32> {
+                self.inner.pending()
+            }
+            fn save(&mut self, rows: usize) -> Result<()> {
+                self.inner.save(rows)
+            }
+            fn restore(&mut self, replay: bool) -> Result<()> {
+                self.inner.restore(replay)
+            }
+            fn poison(&mut self) {
+                self.inner.poison()
+            }
+            fn draft(&mut self, input: u32, depth: usize) -> Result<u32> {
+                self.inner.draft(input, depth)
+            }
+            fn target_decode(&mut self, input: u32) -> Result<u32> {
+                self.target_calls += 1;
+                self.inner.target_decode(input)
+            }
+            fn canonical_row(&mut self, input: u32) -> Result<()> {
+                self.inner.canonical_row(input)
+            }
+        }
+        let opt = options(4, H2::PreFinalNorm, H5::PostMtpNorm);
+        let mut reject = CountingMock {
+            inner: Mock::new(vec![999, 12, 13, 14]),
+            target_calls: 0,
+        };
+        let r = run(&mut reject, opt, 64, &[], None).unwrap();
+        assert_eq!(r.accepted, 0);
+        // 1 verify pass (immediate mismatch break) + 1 replay pass = 2.
+        assert_eq!(reject.target_calls, 2);
+
+        let mut accept = CountingMock {
+            inner: Mock::new(vec![11, 12, 13, 14]),
+            target_calls: 0,
+        };
+        let r = run(&mut accept, opt, 64, &[], None).unwrap();
+        assert_eq!(r.accepted, 4);
+        // 4 verify passes (skipping discarded row == k) + 5 replay passes = 9.
+        assert_eq!(accept.target_calls, 9);
     }
 }

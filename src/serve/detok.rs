@@ -7,7 +7,10 @@ use tokenizers::{Tokenizer, decoders::DecoderWrapper};
 pub struct Shared {
     tokenizer: Arc<Tokenizer>,
     byte_level: bool,
+    pure_byte_level: bool,
     byte_fallback: bool,
+    hold_back_fffd: bool,
+    has_strip: bool,
 }
 
 pub struct Detok {
@@ -18,10 +21,40 @@ pub struct Detok {
     prefix: String,
     prefix_index: usize,
     deferred: Vec<u32>,
+    pending_bytes: Vec<u8>,
+    pending_byte_ids: Vec<u32>,
     byte_level: bool,
+    pure_byte_level: bool,
     byte_fallback: bool,
+    hold_back_fffd: bool,
+    has_strip: bool,
     #[cfg(test)]
     decode_visits: std::cell::Cell<usize>,
+}
+
+const BYTE_LEVEL_CHAR_TO_BYTE: [i16; 324] = {
+    let mut table = [-1i16; 324];
+    let mut next = 256usize;
+    let mut b = 0usize;
+    while b < 256 {
+        let direct = matches!(b, 33..=126 | 161..=172 | 174..=255);
+        if direct {
+            table[b] = b as i16;
+        } else {
+            table[next] = b as i16;
+            next += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
+fn has_byte_level(decoder: &DecoderWrapper) -> bool {
+    match decoder {
+        DecoderWrapper::ByteLevel(_) => true,
+        DecoderWrapper::Sequence(sequence) => sequence.get_decoders().iter().any(has_byte_level),
+        _ => false,
+    }
 }
 
 fn has_byte_fallback(decoder: &DecoderWrapper) -> bool {
@@ -30,6 +63,132 @@ fn has_byte_fallback(decoder: &DecoderWrapper) -> bool {
         DecoderWrapper::Sequence(sequence) => sequence.get_decoders().iter().any(has_byte_fallback),
         _ => false,
     }
+}
+
+fn is_pure_byte_level(decoder: &DecoderWrapper) -> bool {
+    match decoder {
+        DecoderWrapper::ByteLevel(_) => true,
+        DecoderWrapper::Sequence(sequence) => {
+            let decoders = sequence.get_decoders();
+            decoders.len() == 1 && is_pure_byte_level(&decoders[0])
+        }
+        _ => false,
+    }
+}
+
+fn has_strip(decoder: &DecoderWrapper) -> bool {
+    match decoder {
+        DecoderWrapper::Strip(_) => true,
+        DecoderWrapper::Sequence(sequence) => sequence.get_decoders().iter().any(has_strip),
+        _ => false,
+    }
+}
+
+fn replace_preserves_byte_tokens(replace: &tokenizers::normalizers::Replace) -> bool {
+    use tokenizers::Decoder;
+    let probes = (0u8..=255)
+        .map(|b| format!("<0x{b:02X}>"))
+        .chain((0u8..=255).map(|b| format!("<0x{b:02x}>")))
+        .collect::<Vec<_>>();
+    replace
+        .decode_chain(probes.clone())
+        .is_ok_and(|out| out == probes)
+}
+
+fn is_streaming_byte_fallback(decoder: &DecoderWrapper) -> bool {
+    match decoder {
+        DecoderWrapper::ByteFallback(_) => true,
+        DecoderWrapper::Sequence(sequence) => {
+            let mut saw_bf = false;
+            let mut saw_fuse = false;
+            let mut saw_strip = false;
+            for step in sequence.get_decoders() {
+                match step {
+                    DecoderWrapper::Replace(replace)
+                        if !saw_bf && replace_preserves_byte_tokens(replace) => {}
+                    DecoderWrapper::ByteFallback(_) if !saw_bf => saw_bf = true,
+                    DecoderWrapper::Fuse(_) if saw_bf && !saw_fuse && !saw_strip => {
+                        saw_fuse = true;
+                    }
+                    DecoderWrapper::Strip(strip)
+                        if saw_bf && saw_fuse && !saw_strip && strip.stop == 0 =>
+                    {
+                        saw_strip = true;
+                    }
+                    _ => return false,
+                }
+            }
+            saw_bf
+        }
+        _ => false,
+    }
+}
+
+fn parse_byte_fallback_token(token: &str) -> Option<u8> {
+    let bytes = token.as_bytes();
+    if bytes.len() == 6 && bytes.starts_with(b"<0x") && bytes[5] == b'>' {
+        u8::from_str_radix(&token[3..5], 16).ok()
+    } else {
+        None
+    }
+}
+
+fn append_byte_level_token(token: &str, pending: &mut Vec<u8>) {
+    let start = pending.len();
+    for ch in token.chars() {
+        let code = ch as usize;
+        if code < BYTE_LEVEL_CHAR_TO_BYTE.len() && BYTE_LEVEL_CHAR_TO_BYTE[code] >= 0 {
+            pending.push(BYTE_LEVEL_CHAR_TO_BYTE[code] as u8);
+        } else {
+            pending.truncate(start);
+            pending.extend_from_slice(token.as_bytes());
+            return;
+        }
+    }
+}
+
+fn drain_utf8_bytes(pending: &mut Vec<u8>, out: &mut String, flush_all: bool) {
+    let mut consumed = 0usize;
+    while consumed < pending.len() {
+        match std::str::from_utf8(&pending[consumed..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                consumed = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&pending[consumed..consumed + valid_len])
+                        .expect("valid UTF-8 prefix");
+                    out.push_str(valid);
+                    consumed += valid_len;
+                }
+                if let Some(bad_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    consumed += bad_len;
+                } else if flush_all {
+                    out.push('\u{FFFD}');
+                    consumed = pending.len();
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if consumed > 0 {
+        pending.drain(..consumed);
+    }
+}
+
+fn flush_byte_fallback_run(pending: &mut Vec<u8>, pending_ids: &mut Vec<u32>, out: &mut String) {
+    match std::str::from_utf8(pending) {
+        Ok(valid) => out.push_str(valid),
+        Err(_) => out.extend(std::iter::repeat_n('\u{FFFD}', pending.len())),
+    }
+    pending.clear();
+    pending_ids.clear();
 }
 
 impl Shared {
@@ -41,9 +200,16 @@ impl Shared {
     }
 
     pub(super) fn new(tokenizer: Tokenizer) -> Self {
+        let byte_level = tokenizer.get_decoder().is_some_and(has_byte_level);
+        let hold_back_fffd = byte_level || tokenizer.get_decoder().is_some_and(has_byte_fallback);
         Self {
-            byte_level: matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_))),
-            byte_fallback: tokenizer.get_decoder().is_some_and(has_byte_fallback),
+            byte_level,
+            pure_byte_level: tokenizer.get_decoder().is_some_and(is_pure_byte_level),
+            byte_fallback: tokenizer
+                .get_decoder()
+                .is_some_and(is_streaming_byte_fallback),
+            hold_back_fffd,
+            has_strip: tokenizer.get_decoder().is_some_and(has_strip),
             tokenizer: Arc::new(tokenizer),
         }
     }
@@ -80,17 +246,56 @@ impl Shared {
             prefix: String::new(),
             prefix_index: 0,
             deferred: Vec::new(),
+            pending_bytes: Vec::new(),
+            pending_byte_ids: Vec::new(),
             byte_level: self.byte_level,
+            pure_byte_level: self.pure_byte_level,
             byte_fallback: self.byte_fallback,
+            hold_back_fffd: self.hold_back_fffd,
+            has_strip: self.has_strip,
             #[cfg(test)]
             decode_visits: std::cell::Cell::new(0),
         }
+    }
+
+    pub fn decode_ids(&self, ids: &[u32]) -> Result<String> {
+        for &id in ids {
+            self.tokenizer
+                .id_to_token(id)
+                .with_context(|| format!("token id {id} outside vocabulary"))?;
+        }
+        self.tokenizer
+            .decode(ids, true)
+            .map_err(|e| anyhow::anyhow!("tokenizer decode: {e}"))
     }
 }
 
 impl Detok {
     /// Returns stable text from the new IDs; incomplete UTF-8 stays in context.
     pub fn push(&mut self, ids: &[u32]) -> Result<String> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        if self.pure_byte_level && ids.len() == 1 {
+            let id = ids[0];
+            let token = self
+                .tokenizer
+                .id_to_token(id)
+                .with_context(|| format!("token id {id} outside vocabulary"))?;
+            self.ids.push(id);
+            let mut suffix = String::new();
+            if !self
+                .tokenizer
+                .get_added_vocabulary()
+                .is_special_token(&token)
+                && !token.is_empty()
+            {
+                append_byte_level_token(&token, &mut self.pending_bytes);
+                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false);
+            }
+            self.full.push_str(&suffix);
+            return Ok(suffix);
+        }
         let tokens = ids
             .iter()
             .map(|&id| {
@@ -101,6 +306,22 @@ impl Detok {
             .collect::<Result<Vec<_>>>()?;
         self.ids.extend_from_slice(ids);
         let mut suffix = String::new();
+        if self.pure_byte_level {
+            for token in tokens {
+                if self
+                    .tokenizer
+                    .get_added_vocabulary()
+                    .is_special_token(&token)
+                    || token.is_empty()
+                {
+                    continue;
+                }
+                append_byte_level_token(&token, &mut self.pending_bytes);
+            }
+            drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false);
+            self.full.push_str(&suffix);
+            return Ok(suffix);
+        }
         for (&id, token) in ids.iter().zip(tokens) {
             if self
                 .tokenizer
@@ -110,17 +331,40 @@ impl Detok {
             {
                 continue;
             }
-            self.deferred.push(id);
             if self.byte_fallback
-                && token.len() == 6
-                && token.starts_with("<0x")
-                && token.ends_with('>')
-                && u8::from_str_radix(&token[3..5], 16).is_ok()
+                && let Some(byte) = parse_byte_fallback_token(&token)
             {
+                if !self.deferred.is_empty() {
+                    self.step_stream(&mut suffix)?;
+                }
+                self.pending_bytes.push(byte);
+                if self.has_strip && self.full.is_empty() && suffix.is_empty() {
+                    self.pending_byte_ids.push(id);
+                } else {
+                    self.pending_byte_ids.clear();
+                }
                 continue;
             }
-            suffix.push_str(&self.step()?);
-            suffix.push_str(&self.compact_replacements()?);
+            if !self.pending_bytes.is_empty() {
+                if self.has_strip
+                    && self.full.is_empty()
+                    && suffix.is_empty()
+                    && !self.pending_byte_ids.is_empty()
+                {
+                    self.deferred.append(&mut self.pending_byte_ids);
+                    self.pending_bytes.clear();
+                } else {
+                    flush_byte_fallback_run(
+                        &mut self.pending_bytes,
+                        &mut self.pending_byte_ids,
+                        &mut suffix,
+                    );
+                }
+            }
+            self.deferred.push(id);
+        }
+        if !self.deferred.is_empty() {
+            self.step_stream(&mut suffix)?;
         }
         self.full.push_str(&suffix);
         Ok(suffix)
@@ -128,13 +372,34 @@ impl Detok {
 
     /// Flush everything held back; call once when generation is complete.
     pub fn finish(&mut self) -> Result<String> {
-        let full = self.decode(&self.ids)?;
-        ensure!(
-            full.starts_with(&self.full),
-            "tokenizer changed the committed streaming prefix"
-        );
-        let suffix = full[self.full.len()..].to_string();
-        self.full = full;
+        let mut suffix = String::new();
+        if !self.pending_bytes.is_empty() {
+            if self.pure_byte_level {
+                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, true);
+            } else if self.has_strip && self.full.is_empty() && !self.pending_byte_ids.is_empty() {
+                self.deferred.append(&mut self.pending_byte_ids);
+                self.pending_bytes.clear();
+            } else {
+                flush_byte_fallback_run(
+                    &mut self.pending_bytes,
+                    &mut self.pending_byte_ids,
+                    &mut suffix,
+                );
+            }
+        }
+        if !self.deferred.is_empty() {
+            self.context.extend_from_slice(&self.deferred);
+            self.deferred.clear();
+        }
+        if self.context.len() > self.prefix_index {
+            let decoded = self.decode(&self.context)?;
+            ensure!(
+                decoded.starts_with(&self.prefix),
+                "tokenizer changed the committed streaming prefix"
+            );
+            suffix.push_str(&decoded[self.prefix.len()..]);
+        }
+        self.full.push_str(&suffix);
         self.context.clear();
         self.deferred.clear();
         self.prefix.clear();
@@ -150,39 +415,57 @@ impl Detok {
             .map_err(|e| anyhow::anyhow!("tokenizer decode: {e}"))
     }
 
-    fn step(&mut self) -> Result<String> {
-        #[cfg(test)]
-        let (old, empty, extended) = (
-            self.context.len(),
-            self.prefix.is_empty(),
-            self.context.len() + self.deferred.len(),
-        );
-        let result = tokenizers::tokenizer::step_decode_stream(
-            &*self.tokenizer,
-            std::mem::take(&mut self.deferred),
-            true,
-            &mut self.context,
-            &mut self.prefix,
-            &mut self.prefix_index,
-        )
-        .map_err(|error| anyhow::anyhow!("tokenizer stream: {error}"))?;
-        #[cfg(test)]
-        self.decode_visits.set(
-            self.decode_visits.get()
-                + extended
-                + if empty { old } else { 0 }
-                + if result.is_some() {
-                    self.context.len()
+    fn step_stream(&mut self, out: &mut String) -> Result<()> {
+        if self.prefix.is_empty() && !self.context.is_empty() {
+            let new_prefix = self.decode(&self.context)?;
+            if !self.hold_back_fffd || !new_prefix.ends_with('\u{FFFD}') {
+                self.prefix = new_prefix;
+                self.prefix_index = self.context.len();
+            }
+        }
+        self.context.extend_from_slice(&self.deferred);
+        self.deferred.clear();
+        let decoded = self.decode(&self.context)?;
+        let hold_back = self.hold_back_fffd && decoded.ends_with('\u{FFFD}');
+        if decoded.len() > self.prefix.len() && !hold_back {
+            ensure!(
+                decoded.starts_with(&self.prefix),
+                "tokenizer changed the rolling streaming prefix"
+            );
+            out.push_str(&decoded[self.prefix.len()..]);
+            if self.has_strip {
+                let mut drop_n = self.prefix_index;
+                let mut next_prefix = None;
+                while drop_n > 0 {
+                    let candidate = self.decode(&self.context[drop_n..])?;
+                    if !candidate.is_empty() {
+                        next_prefix = Some(candidate);
+                        break;
+                    }
+                    drop_n -= 1;
+                }
+                if let Some(candidate) = next_prefix {
+                    self.context.drain(..drop_n);
+                    self.prefix = candidate;
                 } else {
-                    0
-                },
-        );
-        Ok(result.unwrap_or_default())
+                    self.prefix = decoded;
+                }
+            } else {
+                self.context.drain(..self.prefix_index);
+                self.prefix = self.decode(&self.context)?;
+            }
+            self.prefix_index = self.context.len();
+            return Ok(());
+        }
+        if hold_back {
+            self.compact_replacements(out)?;
+        }
+        Ok(())
     }
 
-    fn compact_replacements(&mut self) -> Result<String> {
-        if !self.byte_level || self.context.len() - self.prefix_index <= 8 {
-            return Ok(String::new());
+    fn compact_replacements(&mut self, out: &mut String) -> Result<()> {
+        if !self.hold_back_fffd || self.context.len() - self.prefix_index <= 8 {
+            return Ok(());
         }
         let decoded = self.decode(&self.context)?;
         ensure!(
@@ -193,11 +476,11 @@ impl Detok {
             let tail = self.decode(&self.context[first..])?;
             let stable = decoded.len().saturating_sub(tail.len());
             if decoded.ends_with(&tail) && stable >= self.prefix.len() {
-                let suffix = decoded[self.prefix.len()..stable].to_string();
+                out.push_str(&decoded[self.prefix.len()..stable]);
                 self.context.drain(..first);
                 self.prefix.clear();
                 self.prefix_index = 0;
-                return Ok(suffix);
+                return Ok(());
             }
         }
         anyhow::bail!("byte-level tokenizer has no stable UTF-8 streaming boundary")
@@ -410,5 +693,213 @@ mod tests {
         assert_eq!(detok.ids(), ids.as_slice());
         assert_eq!(detok.text(), text);
         assert_eq!(emitted, text);
+    }
+
+    #[test]
+    fn byte_fallback_matches_atomic_run_semantics_for_valid_and_invalid_runs() -> Result<()> {
+        let shared = streaming_fixture(true)?;
+        // Consecutive valid UTF-8 byte run "你好🌍" = [E4 BD A0, E5 A5 BD, F0 9F 8C 8D].
+        let bytes = [
+            0xE4u32, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD, 0xF0, 0x9F, 0x8C, 0x8D,
+        ];
+        check_stream(&shared, &bytes, false)?;
+        check_stream(&shared, &bytes, true)?;
+
+        // Valid runs separated by ordinary tokens flush at each non-byte token boundary.
+        let mut sep = shared.detok();
+        assert_eq!(sep.push(&[0xE4, 0xBD, 0xA0])?, "");
+        assert_eq!(sep.push(&[256])?, "你a");
+        assert_eq!(sep.push(&[0xE5, 0xA5, 0xBD])?, "");
+        assert_eq!(sep.push(&[257])?, "好b");
+        assert_eq!(sep.push(&[0xF0, 0x9F, 0x8C, 0x8D])?, "");
+        assert_eq!(sep.finish()?, "🌍");
+        assert_eq!(sep.text(), "你a好b🌍");
+
+        // Invalid/truncated byte inside a consecutive run replaces every byte in that run with U+FFFD.
+        for ids in [
+            vec![0xE4u32, 0xBD, 0xA0, 0xE5],
+            vec![0xE4, 0xBD, 0xA0, 0xE5, 256],
+            vec![0xE4, 0xBD, 0xA0, 0xFF, 256],
+            vec![256, 0xE4, 0xBD, 0xA0, 0xE5, 257],
+        ] {
+            for grouped in [false, true] {
+                check_stream(&shared, &ids, grouped)?;
+            }
+        }
+        assert_eq!(
+            shared.decode_ids(&[0xE4, 0xBD, 0xA0, 0xE5])?,
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(
+            shared.decode_ids(&[0xE4, 0xBD, 0xA0, 0xE5, 256])?,
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}a"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_wrapped_byte_level_and_literal_fffd_stream_in_linear_work() -> Result<()> {
+        // Sequence([ByteLevel, Strip]) must detect recursive byte_level and stay O(N).
+        let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect::<Vec<_>>();
+        alphabet.sort_unstable();
+        let vocab: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, ch)| (ch.to_string(), id as u32))
+            .chain([("[UNK]".into(), 256)])
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, Vec::new())
+            .unk_token("[UNK]".into())
+            .build()
+            .map_err(|e| anyhow::anyhow!("bpe: {e}"))?;
+        let mut tok = Tokenizer::new(model);
+        tok.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(vec![
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::default().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 0, 0).into(),
+        ])));
+        let wrapped = Shared::new(tok);
+        assert!(wrapped.byte_level);
+        assert!(!wrapped.pure_byte_level);
+        let invalid = wrapped.token_id("ÿ")?;
+        let ordinary = wrapped.token_id("a")?;
+        let mut seq_ids = vec![invalid; 2048];
+        seq_ids.push(ordinary);
+        check_stream(&wrapped, &seq_ids, false)?;
+
+        // Literal U+FFFD in non-ByteLevel WordLevel must stream immediately in O(N), not O(N^2).
+        let wl_vocab = [
+            ("\u{FFFD}".into(), 0u32),
+            ("a".into(), 1),
+            ("[UNK]".into(), 2),
+        ]
+        .into_iter()
+        .collect();
+        let wl = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab(wl_vocab)
+            .unk_token("[UNK]".into())
+            .build()
+            .map_err(|e| anyhow::anyhow!("wl: {e}"))?;
+        let mut wl_tok = Tokenizer::new(wl);
+        wl_tok.with_decoder(Some(tokenizers::decoders::fuse::Fuse::new()));
+        let wl_shared = Shared::new(wl_tok);
+        let mut fffd_ids = vec![0u32; 2048];
+        fffd_ids.push(1);
+        let mut d = wl_shared.detok();
+        assert_eq!(d.push(&[0])?, "\u{FFFD}");
+        check_stream(&wl_shared, &fffd_ids, false)?;
+
+        // decode_ids matches batch decode and rejects out-of-vocab IDs.
+        assert_eq!(wl_shared.decode_ids(&[0, 1])?, "\u{FFFD}a");
+        assert!(wl_shared.decode_ids(&[u32::MAX]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn byte_fallback_strip_and_downstream_decoders_match_batch() -> Result<()> {
+        let make_bf = |decoders: Vec<DecoderWrapper>| -> Result<Shared> {
+            let vocab = (0..256)
+                .map(|byte| (format!("<0x{byte:02X}>"), byte))
+                .chain([
+                    (String::new(), 256),
+                    ("a".into(), 257),
+                    ("[UNK]".into(), 258),
+                    (" ".into(), 259),
+                    (" b".into(), 260),
+                    (" a".into(), 261),
+                ])
+                .collect();
+            let model = tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab(vocab)
+                .unk_token("[UNK]".into())
+                .build()
+                .map_err(|e| anyhow::anyhow!("wl: {e}"))?;
+            let mut tok = Tokenizer::new(model);
+            tok.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(
+                decoders,
+            )));
+            Ok(Shared::new(tok))
+        };
+
+        // Leading Strip(' ', 2, 0) must strip multiple leading <0x20> tokens and preserve interior spaces.
+        let strip2 = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 2, 0).into(),
+        ])?;
+        assert!(strip2.byte_fallback);
+        assert!(strip2.hold_back_fffd);
+        assert!(strip2.has_strip);
+        for ids in [
+            vec![0x20, 0x20, 0x61, 0x20],
+            vec![256, 0x20, 0x20, 0x61],
+            vec![0x20, 0x20, 257, 0x20],
+            vec![257, 259, 260],
+            vec![0x20, 0x20, 0x20, 261],
+            vec![257, 259, 259, 259, 260],
+            vec![0x20, 0x20, 0xE4, 0xBD, 0xA0, 0xE5],
+            vec![0x20, 0x20, 0xE4, 0xBD, 0xA0, 0xE5, 257],
+        ] {
+            for grouped in [false, true] {
+                check_stream(&strip2, &ids, grouped)?;
+            }
+        }
+
+        // Non-byte-fallback Strip(' ', 2, 0) must retain non-empty decoded suffix on drain.
+        let plain_strip2 = make_bf(vec![
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 2, 0).into(),
+        ])?;
+        assert!(!plain_strip2.byte_fallback);
+        assert!(plain_strip2.has_strip);
+        for ids in [vec![257, 259, 260], vec![257, 259, 259, 259, 260]] {
+            for grouped in [false, true] {
+                check_stream(&plain_strip2, &ids, grouped)?;
+            }
+        }
+
+        // Trailing truncated byte on finish() must still pass through Strip when prefix is empty.
+        let strip_fffd = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new('\u{FFFD}', 1, 0).into(),
+        ])?;
+        check_stream(&strip_fffd, &[0xE5], false)?;
+
+        // Downstream Replace after ByteFallback disables the fast path but still holds back FFFD for multi-byte UTF-8.
+        let downstream_replace = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::normalizers::replace::Replace::new("a", "b")
+                .map_err(|e| anyhow::anyhow!("replace: {e}"))?
+                .into(),
+        ])?;
+        assert!(!downstream_replace.byte_fallback);
+        assert!(downstream_replace.hold_back_fffd);
+        for ids in [
+            vec![0x61, 257],
+            vec![0xC3, 0xA9],
+            vec![0xE4, 0xBD, 0xA0],
+            vec![0x61, 0xC3, 0xA9, 257, 0xE4, 0xBD, 0xA0],
+        ] {
+            for grouped in [false, true] {
+                check_stream(&downstream_replace, &ids, grouped)?;
+            }
+        }
+
+        // Strip with stop > 0 disables the fast path but still holds back FFFD for multi-byte UTF-8.
+        let trailing_strip = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 0, 1).into(),
+        ])?;
+        assert!(!trailing_strip.byte_fallback);
+        assert!(trailing_strip.hold_back_fffd);
+        for ids in [vec![0x61, 0x20], vec![0xC3, 0xA9, 0x20]] {
+            check_stream(&trailing_strip, &ids, false)?;
+        }
+        Ok(())
     }
 }

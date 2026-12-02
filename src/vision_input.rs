@@ -43,6 +43,12 @@ pub struct WindowGather {
     pub cu_seqlens: Vec<i32>,
 }
 
+#[inline]
+fn is_bf16_finite(v: f32) -> bool {
+    // Largest finite BF16 is 0x7F7F (f32 0x7F7F_0000); midpoint 0x7F7F_8000 rounds to even 0x7F80 (+Inf).
+    (v.to_bits() & 0x7FFF_FFFF) < 0x7F7F_8000
+}
+
 /// Nearest-bucket ids into a `side × side` learned table: `bucketize(right=True)` of `i / extent`
 /// against `(j + 1) / side`, flattened as `bucket_h * side + bucket_w`, image after image.
 pub fn nearest_position_ids(grids: &[ImageGrid], side: u32) -> Result<Vec<i32>> {
@@ -51,24 +57,33 @@ pub fn nearest_position_ids(grids: &[ImageGrid], side: u32) -> Result<Vec<i32>> 
         side <= 46340,
         "position table side exceeds the i32 id range"
     );
-    let bucket = |value: f32| -> i32 {
+    let side_i32 = side as i32;
+    let inv_side = f64::from(side);
+    let compute_axis = |extent: u32| -> Vec<i32> {
+        let mut out = Vec::with_capacity(extent as usize);
         let mut count = 0i32;
-        while count < side as i32 {
-            let boundary = ((count + 1) as f64 / f64::from(side)) as f32;
-            if boundary > value {
-                break;
+        for i in 0..extent {
+            let value = i as f32 / extent as f32;
+            while count < side_i32 {
+                let boundary = ((count + 1) as f64 / inv_side) as f32;
+                if boundary > value {
+                    break;
+                }
+                count += 1;
             }
-            count += 1;
+            out.push(count);
         }
-        count
+        out
     };
     let mut ids = Vec::new();
     for grid in grids {
         ids.reserve(grid.patch_rows()?);
-        for row in 0..grid.h {
-            let base = bucket(row as f32 / grid.h as f32) * side as i32;
-            for column in 0..grid.w {
-                ids.push(base + bucket(column as f32 / grid.w as f32));
+        let row_buckets = compute_axis(grid.h);
+        let col_buckets = compute_axis(grid.w);
+        for &rb in &row_buckets {
+            let base = rb * side_i32;
+            for &cb in &col_buckets {
+                ids.push(base + cb);
             }
         }
     }
@@ -192,10 +207,7 @@ impl AudioClip<'_> {
         ensure!(
             !self.mask.is_empty()
                 && self.mask.len().checked_mul(frame) == Some(self.features.len())
-                && self
-                    .features
-                    .iter()
-                    .all(|&v| v.is_finite() && half::bf16::from_f32(v).is_finite()),
+                && self.features.iter().all(|&v| is_bf16_finite(v)),
             "audio requires finite frame features and matching frame masks"
         );
         let rows = self
@@ -558,7 +570,7 @@ impl MultimodalInput<'_> {
                 && self
                     .pixel_values
                     .iter()
-                    .all(|&v| v.is_finite() && half::bf16::from_f32(2.0 * (v - 0.5)).is_finite()),
+                    .all(|&v| is_bf16_finite(2.0 * (v - 0.5))),
             "image pixels require finite rescaled [patch,patch_y,patch_x,channel] values"
         );
         Ok(plan)
@@ -695,8 +707,12 @@ impl MultimodalInput<'_> {
             n.checked_add(g.patch_rows()?)
                 .context("packed patch count overflow")
         })?;
+        let merge = vision.merge;
+        let merge_sq = (merge as usize)
+            .checked_mul(merge as usize)
+            .context("vision merge area overflow")?;
         ensure!(
-            patch_rows / 4 <= len,
+            patch_rows / merge_sq <= len,
             "more image features than prompt tokens"
         );
         let elements = patch_rows
@@ -708,9 +724,7 @@ impl MultimodalInput<'_> {
             self.pixel_values.len()
         );
         ensure!(
-            self.pixel_values
-                .iter()
-                .all(|&v| v.is_finite() && half::bf16::from_f32(v).is_finite()),
+            self.pixel_values.iter().all(|&v| is_bf16_finite(v)),
             "nonfinite packed pixel or BF16 overflow"
         );
 
@@ -721,7 +735,7 @@ impl MultimodalInput<'_> {
             capacity,
             rope_delta: 0,
             patch_rows,
-            feature_rows: patch_rows / 4,
+            feature_rows: patch_rows / merge_sq,
         };
         let (mut cursor, mut current, mut patch, mut feature) = (0usize, 0i64, 0usize, 0usize);
         while cursor < len {
@@ -778,8 +792,8 @@ impl MultimodalInput<'_> {
                 cursor - start == features,
                 "image placeholder count does not match grid"
             );
-            for row in 0..grid.h / 2 {
-                for col in 0..grid.w / 2 {
+            for row in 0..grid.h / merge {
+                for col in 0..grid.w / merge {
                     for (axis, offset) in [0i64, i64::from(row), i64::from(col)]
                         .into_iter()
                         .enumerate()
@@ -796,7 +810,7 @@ impl MultimodalInput<'_> {
             });
             patch += patches;
             feature += features;
-            current += i64::from(grid.h.max(grid.w) / 2);
+            current += i64::from(grid.h.max(grid.w) / merge);
         }
         ensure!(
             plan.slots.len() == self.grids.len() && patch == patch_rows,
@@ -863,9 +877,7 @@ impl MultimodalInput<'_> {
             self.pixel_values.len()
         );
         ensure!(
-            self.pixel_values
-                .iter()
-                .all(|&v| v.is_finite() && half::bf16::from_f32(v).is_finite()),
+            self.pixel_values.iter().all(|&v| is_bf16_finite(v)),
             "nonfinite packed pixel or BF16 overflow"
         );
 
@@ -877,6 +889,11 @@ impl MultimodalInput<'_> {
         let mut opened = false;
         while cursor < len {
             if self.modality_ids[cursor] == 0 {
+                let id = self.input_ids[cursor];
+                ensure!(
+                    id != vision.image_token && id != vision.video_token,
+                    "visual placeholder is marked as text"
+                );
                 cursor += 1;
                 continue;
             }
@@ -905,11 +922,14 @@ impl MultimodalInput<'_> {
                 cursor - start == features,
                 "visual placeholder count does not match grid"
             );
-            let before = start
+            let before_idx = start
                 .checked_sub(1)
-                .and_then(|i| self.input_ids.get(i))
-                .copied()
                 .context("image run lacks its opening marker")?;
+            ensure!(
+                self.modality_ids[before_idx] == 0,
+                "image run opening marker has non-text modality"
+            );
+            let before = self.input_ids[before_idx];
             let close = if before == vision.start_token {
                 opened = true;
                 vision.end_token
@@ -921,7 +941,8 @@ impl MultimodalInput<'_> {
                 markers.slice_end_token
             };
             ensure!(
-                self.input_ids.get(cursor) == Some(&close),
+                self.input_ids.get(cursor) == Some(&close)
+                    && self.modality_ids.get(cursor) == Some(&0),
                 "image run lacks its closing marker"
             );
             slots.push(ImageSlot {
@@ -1301,46 +1322,44 @@ impl VisionPositions {
         // `max(0, 1 - |src - floor - k|)`, k in {0, 1}. Q38: the linspace coordinate and `1 - d` / `d` weights.
         let closed_form = architecture == Architecture::Qwen3Vl;
         let closed = |i: u32, n: u32| (i as f32 * (side - 1) as f32) / (n.max(2) - 1) as f32;
+        let axis_table = |n: u32| -> Vec<(i32, i32, f32, f32)> {
+            let near = |d: f32| (1.0 - d.abs()).max(0.0);
+            (0..n)
+                .map(|i| {
+                    let v = if closed_form {
+                        closed(i, n)
+                    } else {
+                        coordinate(i, n)
+                    };
+                    let f = v as i32;
+                    let c = (f + 1).min(side - 1);
+                    let d = v - f as f32;
+                    let (w0, w1) = if closed_form {
+                        (near(d), near(d - 1.0))
+                    } else {
+                        (1.0 - d, d)
+                    };
+                    (f, c, w0, w1)
+                })
+                .collect()
+        };
         for grid in grids {
+            let y_table = axis_table(grid.h);
+            let x_table = axis_table(grid.w);
             for block_y in 0..grid.h / 2 {
                 for block_x in 0..grid.w / 2 {
                     for dy in 0..2 {
+                        let y = block_y * 2 + dy;
+                        let y_i32 = i32::try_from(y)?;
+                        let (hf, hc, h0, h1) = y_table[y as usize];
+                        let hf_row = hf * side;
+                        let hc_row = hc * side;
                         for dx in 0..2 {
-                            let y = block_y * 2 + dy;
                             let x = block_x * 2 + dx;
-                            result
-                                .coordinates
-                                .push([i32::try_from(y)?, i32::try_from(x)?]);
-                            let (h, w) = if closed_form {
-                                (closed(y, grid.h), closed(x, grid.w))
-                            } else {
-                                (coordinate(y, grid.h), coordinate(x, grid.w))
-                            };
-                            let hf = h as i32;
-                            let wf = w as i32;
-                            let hc = (hf + 1).min(side - 1);
-                            let wc = (wf + 1).min(side - 1);
-                            let dh = h - hf as f32;
-                            let dw = w - wf as f32;
-                            let indices = [
-                                hf * side + wf,
-                                hf * side + wc,
-                                hc * side + wf,
-                                hc * side + wc,
-                            ];
-                            let weights = if closed_form {
-                                let near = |d: f32| (1.0 - d.abs()).max(0.0);
-                                let (h0, h1, w0, w1) =
-                                    (near(dh), near(dh - 1.0), near(dw), near(dw - 1.0));
-                                [h0 * w0, h0 * w1, h1 * w0, h1 * w1]
-                            } else {
-                                [
-                                    (1.0 - dh) * (1.0 - dw),
-                                    (1.0 - dh) * dw,
-                                    dh * (1.0 - dw),
-                                    dh * dw,
-                                ]
-                            };
+                            result.coordinates.push([y_i32, i32::try_from(x)?]);
+                            let (wf, wc, w0, w1) = x_table[x as usize];
+                            let indices = [hf_row + wf, hf_row + wc, hc_row + wf, hc_row + wc];
+                            let weights = [h0 * w0, h0 * w1, h1 * w0, h1 * w1];
                             for k in 0..4 {
                                 result.bilinear_indices[k].push(indices[k]);
                                 result.bilinear_weights[k].push(weights[k]);
@@ -1403,20 +1422,34 @@ pub fn dinov3_rope_table_f32(
         .map(|i| 2.0f32 * ((i as f32 + 0.5f32) / patches_w as f32) - 1.0f32)
         .collect();
     let two_pi = 2.0f32 * std::f32::consts::PI;
+    let mut cos_h = Vec::with_capacity(coords_h.len() * quarter);
+    let mut sin_h = Vec::with_capacity(coords_h.len() * quarter);
     for &ch in &coords_h {
-        for &cw in &coords_w {
-            for &coord in &[ch, cw] {
-                for &freq in &inv_freq {
-                    let angle = two_pi * coord * freq;
-                    table.push(angle.cos());
-                }
-            }
-            for &coord in &[ch, cw] {
-                for &freq in &inv_freq {
-                    let angle = two_pi * coord * freq;
-                    table.push(angle.sin());
-                }
-            }
+        for &freq in &inv_freq {
+            let angle = two_pi * ch * freq;
+            cos_h.push(angle.cos());
+            sin_h.push(angle.sin());
+        }
+    }
+    let mut cos_w = Vec::with_capacity(coords_w.len() * quarter);
+    let mut sin_w = Vec::with_capacity(coords_w.len() * quarter);
+    for &cw in &coords_w {
+        for &freq in &inv_freq {
+            let angle = two_pi * cw * freq;
+            cos_w.push(angle.cos());
+            sin_w.push(angle.sin());
+        }
+    }
+    for hi in 0..coords_h.len() {
+        let h_cos = &cos_h[hi * quarter..(hi + 1) * quarter];
+        let h_sin = &sin_h[hi * quarter..(hi + 1) * quarter];
+        for wi in 0..coords_w.len() {
+            let w_cos = &cos_w[wi * quarter..(wi + 1) * quarter];
+            let w_sin = &sin_w[wi * quarter..(wi + 1) * quarter];
+            table.extend_from_slice(h_cos);
+            table.extend_from_slice(w_cos);
+            table.extend_from_slice(h_sin);
+            table.extend_from_slice(w_sin);
         }
     }
     Ok(table)
@@ -1725,13 +1758,27 @@ pub fn prepare_rgba_white(
         &input[(sy * width + sx) * 4..][..4]
     };
     let mut bounds = [w, h, 0, 0];
-    for y in 0..h {
-        for x in 0..w {
-            if source(x, y)[3] != 0 {
-                bounds[0] = bounds[0].min(x);
-                bounds[1] = bounds[1].min(y);
-                bounds[2] = bounds[2].max(x + 1);
-                bounds[3] = bounds[3].max(y + 1);
+    if orientation == 1 {
+        for y in 0..h {
+            let row = &input[y * width * 4..(y + 1) * width * 4];
+            for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
+                if p[3] != 0 {
+                    bounds[0] = bounds[0].min(x);
+                    bounds[1] = bounds[1].min(y);
+                    bounds[2] = bounds[2].max(x + 1);
+                    bounds[3] = bounds[3].max(y + 1);
+                }
+            }
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                if source(x, y)[3] != 0 {
+                    bounds[0] = bounds[0].min(x);
+                    bounds[1] = bounds[1].min(y);
+                    bounds[2] = bounds[2].max(x + 1);
+                    bounds[3] = bounds[3].max(y + 1);
+                }
             }
         }
     }
@@ -1756,18 +1803,39 @@ pub fn prepare_rgba_white(
     let mut out = vec![255; size];
     let dx = (side - crop_w) / 2;
     let dy = (side - crop_h) / 2;
-    for y in 0..crop_h {
-        for x in 0..crop_w {
-            let sx = left + x as isize;
-            let sy = top + y as isize;
-            if sx < 0 || sy < 0 || sx >= w as isize || sy >= h as isize {
-                continue;
+    let y_start = (-top).max(0) as usize;
+    let y_end = ((h as isize - top).max(0) as usize).min(crop_h);
+    let x_start = (-left).max(0) as usize;
+    let x_end = ((w as isize - left).max(0) as usize).min(crop_w);
+    if orientation == 1 {
+        for y in y_start..y_end {
+            let sy = (top + y as isize) as usize;
+            let dst_row_off = (y + dy) * side;
+            let src_row_off = sy * width;
+            for x in x_start..x_end {
+                let sx = (left + x as isize) as usize;
+                let p = &input[(src_row_off + sx) * 4..][..4];
+                let a = u32::from(p[3]);
+                let bg = 255 * (255 - a) + 127;
+                let dst = &mut out[(dst_row_off + x + dx) * 3..][..3];
+                dst[0] = ((u32::from(p[0]) * a + bg) / 255) as u8;
+                dst[1] = ((u32::from(p[1]) * a + bg) / 255) as u8;
+                dst[2] = ((u32::from(p[2]) * a + bg) / 255) as u8;
             }
-            let p = source(sx as usize, sy as usize);
-            let a = u32::from(p[3]);
-            for c in 0..3 {
-                out[((y + dy) * side + x + dx) * 3 + c] =
-                    ((u32::from(p[c]) * a + 255 * (255 - a) + 127) / 255) as u8;
+        }
+    } else {
+        for y in y_start..y_end {
+            let sy = (top + y as isize) as usize;
+            let dst_row_off = (y + dy) * side;
+            for x in x_start..x_end {
+                let sx = (left + x as isize) as usize;
+                let p = source(sx, sy);
+                let a = u32::from(p[3]);
+                let bg = 255 * (255 - a) + 127;
+                let dst = &mut out[(dst_row_off + x + dx) * 3..][..3];
+                dst[0] = ((u32::from(p[0]) * a + bg) / 255) as u8;
+                dst[1] = ((u32::from(p[1]) * a + bg) / 255) as u8;
+                dst[2] = ((u32::from(p[2]) * a + bg) / 255) as u8;
             }
         }
     }
@@ -1795,33 +1863,75 @@ pub fn resize_bilinear_chw_f32(
             && input.iter().all(|v| v.is_finite()),
         "bilinear F32 input extent/value"
     );
-    let count = oh
-        .checked_mul(ow)
-        .and_then(|n| n.checked_mul(channels))
+    let plane = oh.checked_mul(ow).context("bilinear F32 plane overflow")?;
+    let count = plane
+        .checked_mul(channels)
         .context("bilinear F32 output overflow")?;
-    let mut out = vec![0.0; count];
-    for y in 0..oh {
-        let sy = ((y as f32 + 0.5) * (height as f32 / oh as f32) - 0.5).max(0.0);
-        let iy = (sy as usize).min(height - 1);
-        let fy = sy - iy as f32;
-        let jy = (iy + 1).min(height - 1);
-        for x in 0..ow {
-            let sx = ((x as f32 + 0.5) * (width as f32 / ow as f32) - 0.5).max(0.0);
+    let scale_x = width as f32 / ow as f32;
+    let scale_y = height as f32 / oh as f32;
+    let x_table: Vec<(usize, usize, f32)> = (0..ow)
+        .map(|x| {
+            let sx = ((x as f32 + 0.5) * scale_x - 0.5).max(0.0);
             let ix = (sx as usize).min(width - 1);
             let fx = sx - ix as f32;
             let jx = (ix + 1).min(width - 1);
-            for c in 0..channels {
-                let at = |yy, xx| input[(yy * width + xx) * channels + c];
-                let a = at(iy, ix) * (1.0 - fx) + at(iy, jx) * fx;
-                let b = at(jy, ix) * (1.0 - fx) + at(jy, jx) * fx;
-                out[(c * oh + y) * ow + x] = a * (1.0 - fy) + b * fy;
+            (ix * channels, jx * channels, fx)
+        })
+        .collect();
+    let y_table: Vec<(usize, usize, f32)> = (0..oh)
+        .map(|y| {
+            let sy = ((y as f32 + 0.5) * scale_y - 0.5).max(0.0);
+            let iy = (sy as usize).min(height - 1);
+            let fy = sy - iy as f32;
+            let jy = (iy + 1).min(height - 1);
+            (iy * width * channels, jy * width * channels, fy)
+        })
+        .collect();
+    let mut out = vec![0.0f32; count];
+    let fill_channel = |c: usize, out_plane: &mut [f32]| {
+        for (y, dst_row) in out_plane.chunks_exact_mut(ow).enumerate() {
+            let (iy_off, jy_off, fy) = y_table[y];
+            let one_minus_fy = 1.0 - fy;
+            let row_i = &input[iy_off..iy_off + width * channels];
+            let row_j = &input[jy_off..jy_off + width * channels];
+            for (dst, &(ix_off, jx_off, fx)) in dst_row.iter_mut().zip(&x_table) {
+                let one_minus_fx = 1.0 - fx;
+                let a = row_i[ix_off + c] * one_minus_fx + row_i[jx_off + c] * fx;
+                let b = row_j[ix_off + c] * one_minus_fx + row_j[jx_off + c] * fx;
+                *dst = a * one_minus_fy + b * fy;
             }
         }
+    };
+    let workers = if oh * ow >= 65_536 && channels >= 2 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(channels)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (c, out_plane) in out.chunks_exact_mut(plane).enumerate() {
+            fill_channel(c, out_plane);
+        }
+    } else {
+        let ch_per = channels.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk_planes) in out.chunks_mut(ch_per * plane).enumerate() {
+                let start_c = chunk_idx * ch_per;
+                scope.spawn(move || {
+                    for (local_c, out_plane) in chunk_planes.chunks_exact_mut(plane).enumerate() {
+                        fill_channel(start_c + local_c, out_plane);
+                    }
+                });
+            }
+        });
     }
     Ok(out)
 }
 
-/// HWC F32 bicubic resize with coefficient -0.75 and half-pixel coordinates.
+/// HWC F32 bicubic resize with coefficient -0.75 and half-pixel coordinates (separable H+V, unit-stride over channels).
 pub fn resize_bicubic_hwc_f32(
     input: &[f32],
     shape: [usize; 3],
@@ -1842,6 +1952,10 @@ pub fn resize_bicubic_hwc_f32(
             && input.iter().all(|v| v.is_finite()),
         "bicubic F32 input extent/value"
     );
+    let horiz_count = height
+        .checked_mul(ow)
+        .and_then(|n| n.checked_mul(channels))
+        .context("bicubic F32 horizontal buffer overflow")?;
     let count = oh
         .checked_mul(ow)
         .and_then(|n| n.checked_mul(channels))
@@ -1856,30 +1970,115 @@ pub fn resize_bicubic_hwc_f32(
             0.0
         }
     };
-    let mut out = vec![0.0; count];
-    for y in 0..oh {
-        let sy = (y as f32 + 0.5) * (height as f32 / oh as f32) - 0.5;
-        let iy = sy.floor() as isize;
-        let wy: [f32; 4] = std::array::from_fn(|i| coefficient(sy - (iy + i as isize - 1) as f32));
-        for x in 0..ow {
+    let x_taps: Vec<([usize; 4], [f32; 4])> = (0..ow)
+        .map(|x| {
             let sx = (x as f32 + 0.5) * (width as f32 / ow as f32) - 0.5;
             let ix = sx.floor() as isize;
-            let wx: [f32; 4] =
-                std::array::from_fn(|i| coefficient(sx - (ix + i as isize - 1) as f32));
-            for c in 0..channels {
-                let mut value = 0.0;
-                for (j, &cy) in wy.iter().enumerate() {
-                    let yy = (iy + j as isize - 1).clamp(0, height as isize - 1) as usize;
-                    let mut row = 0.0;
-                    for (i, &cx) in wx.iter().enumerate() {
-                        let xx = (ix + i as isize - 1).clamp(0, width as isize - 1) as usize;
-                        row += input[(yy * width + xx) * channels + c] * cx;
-                    }
-                    value += row * cy;
+            let idx = std::array::from_fn(|i| {
+                (ix + i as isize - 1).clamp(0, width as isize - 1) as usize * channels
+            });
+            let w = std::array::from_fn(|i| coefficient(sx - (ix + i as isize - 1) as f32));
+            (idx, w)
+        })
+        .collect();
+    let y_taps: Vec<([usize; 4], [f32; 4])> = (0..oh)
+        .map(|y| {
+            let sy = (y as f32 + 0.5) * (height as f32 / oh as f32) - 0.5;
+            let iy = sy.floor() as isize;
+            let idx = std::array::from_fn(|i| {
+                (iy + i as isize - 1).clamp(0, height as isize - 1) as usize * ow * channels
+            });
+            let w = std::array::from_fn(|i| coefficient(sy - (iy + i as isize - 1) as f32));
+            (idx, w)
+        })
+        .collect();
+
+    let in_row_len = width * channels;
+    let out_row_len = ow * channels;
+    let mut horiz = vec![0.0f32; horiz_count];
+    let run_h = |src_rows: &[f32], dst_rows: &mut [f32]| {
+        for (src_row, dst_row) in src_rows
+            .chunks_exact(in_row_len)
+            .zip(dst_rows.chunks_exact_mut(out_row_len))
+        {
+            for (dst_px, &(xs, wx)) in dst_row.chunks_exact_mut(channels).zip(&x_taps) {
+                let s0 = &src_row[xs[0]..xs[0] + channels];
+                let s1 = &src_row[xs[1]..xs[1] + channels];
+                let s2 = &src_row[xs[2]..xs[2] + channels];
+                let s3 = &src_row[xs[3]..xs[3] + channels];
+                let (w0, w1, w2, w3) = (wx[0], wx[1], wx[2], wx[3]);
+                for c in 0..channels {
+                    let mut row = 0.0f32;
+                    row += s0[c] * w0;
+                    row += s1[c] * w1;
+                    row += s2[c] * w2;
+                    row += s3[c] * w3;
+                    dst_px[c] = row;
                 }
-                out[(y * ow + x) * channels + c] = value;
             }
         }
+    };
+    let h_workers = if horiz_count >= 262_144 && height >= 4 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(height)
+    } else {
+        1
+    };
+    if h_workers <= 1 {
+        run_h(input, &mut horiz);
+    } else {
+        let rows_per = height.div_ceil(h_workers);
+        std::thread::scope(|scope| {
+            for (s, d) in input
+                .chunks(rows_per * in_row_len)
+                .zip(horiz.chunks_mut(rows_per * out_row_len))
+            {
+                scope.spawn(move || run_h(s, d));
+            }
+        });
+    }
+
+    let mut out = vec![0.0f32; count];
+    let run_v = |start_y: usize, dst_rows: &mut [f32]| {
+        for (local_y, dst_row) in dst_rows.chunks_exact_mut(out_row_len).enumerate() {
+            let (ys, wy) = y_taps[start_y + local_y];
+            let r0 = &horiz[ys[0]..ys[0] + out_row_len];
+            let r1 = &horiz[ys[1]..ys[1] + out_row_len];
+            let r2 = &horiz[ys[2]..ys[2] + out_row_len];
+            let r3 = &horiz[ys[3]..ys[3] + out_row_len];
+            let (w0, w1, w2, w3) = (wy[0], wy[1], wy[2], wy[3]);
+            for i in 0..out_row_len {
+                let mut val = 0.0f32;
+                val += r0[i] * w0;
+                val += r1[i] * w1;
+                val += r2[i] * w2;
+                val += r3[i] * w3;
+                dst_row[i] = val;
+            }
+        }
+    };
+    let v_workers = if count >= 262_144 && oh >= 4 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(oh)
+    } else {
+        1
+    };
+    if v_workers <= 1 {
+        run_v(0, &mut out);
+    } else {
+        let rows_per = oh.div_ceil(v_workers);
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in out.chunks_mut(rows_per * out_row_len).enumerate() {
+                let start_y = chunk_idx * rows_per;
+                scope.spawn(move || run_v(start_y, dst_chunk));
+            }
+        });
     }
     Ok(out)
 }
@@ -1904,8 +2103,8 @@ pub fn rgba_foreground_crop(
     let [h, w] = if max_side > 1024 {
         let scale = 1024.0 / max_side as f64;
         [
-            (height as f64 * scale) as usize,
-            (width as f64 * scale) as usize,
+            ((height as f64 * scale) as usize).max(1),
+            ((width as f64 * scale) as usize).max(1),
         ]
     } else {
         [height, width]
@@ -2191,6 +2390,89 @@ mod resampling_tests {
         println!(
             "PASS PIXAL_PREPROCESSING single_media=2 rgb_resizes=4 multi_media=4 mismatched_bytes=0 mismatched_f32_bits=0"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_finiteness_separable_bicubic_and_extreme_aspect_crop_are_exact() -> Result<()> {
+        // Exhaustive boundary verification of integer is_bf16_finite against half::bf16::from_f32.
+        for bits in [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x0000_0001,
+            0x7F7F_0000,
+            0x7F7F_7FFE,
+            0x7F7F_7FFF,
+            0x7F7F_8000,
+            0x7F7F_8001,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0x7FC0_0000,
+            0xFF7F_7FFF,
+            0xFF7F_8000,
+            0xFF80_0000,
+            0xFFC0_0000,
+        ] {
+            let v = f32::from_bits(bits);
+            assert_eq!(
+                is_bf16_finite(v),
+                v.is_finite() && half::bf16::from_f32(v).is_finite(),
+                "is_bf16_finite mismatch at 0x{bits:08x}"
+            );
+        }
+
+        // Separable resize_bicubic_hwc_f32 matches direct 2D 4x4 formula bit-for-bit.
+        let (h, w, c, oh, ow) = (17usize, 19usize, 32usize, 24usize, 23usize);
+        let input: Vec<f32> = (0..h * w * c)
+            .map(|i| ((i.wrapping_mul(37) % 199) as f32 - 99.0) * 0.01)
+            .collect();
+        let fast = resize_bicubic_hwc_f32(&input, [h, w, c], [oh, ow])?;
+        let coeff = |v: f32| {
+            let x = v.abs();
+            if x <= 1.0 {
+                (1.25 * x - 2.25) * x * x + 1.0
+            } else if x < 2.0 {
+                ((-0.75 * x + 3.75) * x - 6.0) * x + 3.0
+            } else {
+                0.0
+            }
+        };
+        let mut expected = vec![0.0f32; oh * ow * c];
+        for y in 0..oh {
+            let sy = (y as f32 + 0.5) * (h as f32 / oh as f32) - 0.5;
+            let iy = sy.floor() as isize;
+            let wy: [f32; 4] = std::array::from_fn(|i| coeff(sy - (iy + i as isize - 1) as f32));
+            for x in 0..ow {
+                let sx = (x as f32 + 0.5) * (w as f32 / ow as f32) - 0.5;
+                let ix = sx.floor() as isize;
+                let wx: [f32; 4] =
+                    std::array::from_fn(|i| coeff(sx - (ix + i as isize - 1) as f32));
+                for ch in 0..c {
+                    let mut val = 0.0f32;
+                    for (j, &cy) in wy.iter().enumerate() {
+                        let yy = (iy + j as isize - 1).clamp(0, h as isize - 1) as usize;
+                        let mut row = 0.0f32;
+                        for (i, &cx) in wx.iter().enumerate() {
+                            let xx = (ix + i as isize - 1).clamp(0, w as isize - 1) as usize;
+                            row += input[(yy * w + xx) * c + ch] * cx;
+                        }
+                        val += row * cy;
+                    }
+                    expected[(y * ow + x) * c + ch] = val;
+                }
+            }
+        }
+        for (idx, (a, b)) in fast.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "bicubic bit mismatch at {idx}");
+        }
+
+        // Extreme 2048x1 aspect ratio must not truncate height to 0 in rgba_foreground_crop.
+        let mut strip = vec![0u8; 2048 * 4];
+        for x in 100..116 {
+            strip[x * 4..x * 4 + 4].copy_from_slice(&[200, 100, 50, 255]);
+        }
+        let (_, [out_h, out_w]) = rgba_foreground_crop(&strip, 2048, 1)?;
+        assert!(out_h > 0 && out_w > 0);
         Ok(())
     }
 }

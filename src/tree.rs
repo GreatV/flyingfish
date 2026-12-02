@@ -1,8 +1,5 @@
 use anyhow::{Result, ensure};
-use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, BinaryHeap, HashMap},
-};
+use std::{cmp::Ordering, collections::BinaryHeap};
 
 pub const MAX_ROWS: usize = 64;
 
@@ -25,6 +22,32 @@ pub fn f32_mass_bound(vocab: usize, max_abs_logp: f64) -> f64 {
     (2.0 * u * max_abs_logp + (n + 1.0 + 3.0 * n.ln()) * u).exp()
 }
 
+#[derive(Clone, Copy)]
+struct WorstTop {
+    score: f32,
+    token: u32,
+}
+
+impl PartialEq for WorstTop {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for WorstTop {}
+impl PartialOrd for WorstTop {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for WorstTop {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.token.cmp(&other.token))
+    }
+}
+
 impl Distribution {
     pub fn logits(logits: &[f32], branches: usize) -> Result<Self> {
         ensure!(
@@ -35,31 +58,50 @@ impl Distribution {
             branches > 0 && branches <= logits.len(),
             "invalid branch count"
         );
-        ensure!(
-            logits
-                .iter()
-                .all(|v| v.is_finite() || *v == f32::NEG_INFINITY),
-            "nonfinite draft logits"
-        );
-        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut max = f32::NEG_INFINITY;
+        for &v in logits {
+            ensure!(
+                v.is_finite() || v == f32::NEG_INFINITY,
+                "nonfinite draft logits"
+            );
+            if v > max {
+                max = v;
+            }
+        }
         ensure!(max.is_finite(), "draft distribution has no finite logits");
-        let total: f32 = logits.iter().map(|v| (*v - max).exp()).sum();
+        let max_f64 = f64::from(max);
+        let mut total = 0.0f64;
+        let mut heap: BinaryHeap<WorstTop> = BinaryHeap::with_capacity(branches);
+        for (token, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            total += (f64::from(v) - max_f64).exp();
+            let score = if v == 0.0 { 0.0 } else { v };
+            let entry = WorstTop {
+                score,
+                token: token as u32,
+            };
+            if heap.len() < branches {
+                heap.push(entry);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && score > worst.score
+            {
+                *worst = entry;
+            }
+        }
         ensure!(
             total.is_finite() && total > 0.0,
             "invalid draft normalization"
         );
         let logz = total.ln();
-        let mut choices: Vec<Choice> = logits
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .map(|(token, value)| Choice {
-                token: token as u32,
-                logp: f64::from((*value - max) - logz),
+        let choices: Vec<Choice> = heap
+            .into_iter()
+            .map(|entry| Choice {
+                token: entry.token,
+                logp: (f64::from(entry.score) - max_f64) - logz,
             })
             .collect();
-        choices.sort_by(|a, b| b.logp.total_cmp(&a.logp).then(a.token.cmp(&b.token)));
-        choices.truncate(branches);
         Self::top(choices, logits.len())
     }
 
@@ -224,15 +266,17 @@ impl Tree {
         );
         Self::extent(prefix, capacity, tokens.len())?;
         ensure!(parents[0] == -1, "tree root must have parent -1");
+        let mut nodes = Vec::with_capacity(tokens.len());
+        nodes.push(Node {
+            token: tokens[0],
+            parent: -1,
+            depth: 0,
+            position: prefix,
+            anc: 1,
+            logp: 0.0,
+        });
         let mut tree = Self {
-            nodes: vec![Node {
-                token: tokens[0],
-                parent: -1,
-                depth: 0,
-                position: prefix,
-                anc: 1,
-                logp: 0.0,
-            }],
+            nodes,
             prefix,
             capacity,
         };
@@ -326,33 +370,43 @@ impl Tree {
     {
         Self::extent(prefix, capacity, budget)?;
         ensure!((1..=7).contains(&depth), "DSpark tree depth must be 1..=7");
-        let mut nodes = vec![Candidate {
+        let mut nodes = Vec::with_capacity(budget.saturating_mul(2));
+        nodes.push(Candidate {
             token: anchor,
             parent: None,
             depth: 0,
             logp: 0.0,
-        }];
-        let mut active = vec![0usize];
-        let mut stats = WaveStats::default();
+        });
+        let mut active = Vec::with_capacity(budget.saturating_mul(2));
+        active.push(0usize);
+        let mut stats = WaveStats {
+            batch_sizes: Vec::with_capacity(usize::from(depth)),
+            ..WaveStats::default()
+        };
+        let mut eligible = [0usize; MAX_ROWS];
+        let mut req_slot = [0usize; MAX_ROWS];
+        let mut requests: Vec<(u8, u32)> = Vec::with_capacity(budget.saturating_sub(1));
         for level in 0..depth {
-            let eligible: Vec<usize> = active
-                .iter()
-                .take(budget - 1)
-                .copied()
-                .filter(|&i| nodes[i].depth == level)
-                .collect();
-            if eligible.is_empty() {
-                break;
+            let mut eligible_len = 0usize;
+            requests.clear();
+            for &i in active.iter().take(budget - 1) {
+                if nodes[i].depth == level {
+                    let key = (level, nodes[i].token);
+                    let slot = requests
+                        .iter()
+                        .position(|&existing| existing == key)
+                        .unwrap_or_else(|| {
+                            let s = requests.len();
+                            requests.push(key);
+                            s
+                        });
+                    eligible[eligible_len] = i;
+                    req_slot[eligible_len] = slot;
+                    eligible_len += 1;
+                }
             }
-            let mut index = HashMap::new();
-            let mut requests = Vec::new();
-            for &parent in &eligible {
-                let key = (level, nodes[parent].token);
-                index.entry(key).or_insert_with(|| {
-                    let slot = requests.len();
-                    requests.push(key);
-                    slot
-                });
+            if eligible_len == 0 {
+                break;
             }
             let distributions = batch(&requests)?;
             ensure!(
@@ -364,8 +418,11 @@ impl Tree {
             stats.waves += 1;
             stats.requests += requests.len();
             stats.batch_sizes.push(requests.len());
-            for parent in eligible {
-                let d = &distributions[index[&(level, nodes[parent].token)]];
+            for (&parent, &slot) in eligible[..eligible_len]
+                .iter()
+                .zip(&req_slot[..eligible_len])
+            {
+                let d = &distributions[slot];
                 for choice in d.choices() {
                     let logp = nodes[parent].logp + choice.logp;
                     ensure!(
@@ -385,24 +442,30 @@ impl Tree {
             active.truncate(budget);
         }
         let mut rows = vec![None; nodes.len()];
-        let mut tokens = Vec::with_capacity(active.len());
-        let mut parents = Vec::with_capacity(active.len());
-        let mut used = BTreeSet::new();
+        let mut tokens = [0u32; MAX_ROWS];
+        let mut parents = [0i32; MAX_ROWS];
+        let mut used = [(0u8, 0u32); MAX_ROWS];
+        let mut used_len = 0usize;
         for (row, &i) in active.iter().enumerate() {
             rows[i] = Some(row);
-            tokens.push(nodes[i].token);
-            parents.push(match nodes[i].parent {
+            tokens[row] = nodes[i].token;
+            parents[row] = match nodes[i].parent {
                 Some(parent) => rows[parent]
                     .ok_or_else(|| anyhow::anyhow!("tree wave selection lost an ancestor"))?
                     as i32,
                 None => -1,
-            });
+            };
             if row < budget - 1 && nodes[i].depth < depth {
-                used.insert((nodes[i].depth, nodes[i].token));
+                let key = (nodes[i].depth, nodes[i].token);
+                if !used[..used_len].contains(&key) {
+                    used[used_len] = key;
+                    used_len += 1;
+                }
             }
         }
-        stats.used_requests = used.len();
-        let mut tree = Self::edges(&tokens, &parents, prefix, capacity)?;
+        stats.used_requests = used_len;
+        let len = active.len();
+        let mut tree = Self::edges(&tokens[..len], &parents[..len], prefix, capacity)?;
         for (node, &i) in tree.nodes.iter_mut().zip(&active) {
             node.logp = nodes[i].logp;
         }
@@ -465,7 +528,7 @@ impl Tree {
 
     pub fn select(&self, predictions: &[u32], limit: usize, eos: &[u32]) -> Result<Commit> {
         ensure!(limit > 0, "tree output limit must be positive");
-        let walk = self.walk(predictions)?;
+        let mut walk = self.walk(predictions)?;
         let mut output: Vec<u32> = walk.rows[1..]
             .iter()
             .map(|&i| self.nodes[i].token)
@@ -478,7 +541,8 @@ impl Tree {
             .min()
             .map_or(output.len(), |i| i + 1);
         output.truncate(limit.min(end));
-        let rows = walk.rows[..output.len()].to_vec();
+        walk.rows.truncate(output.len());
+        let rows = walk.rows;
         let next = *output.last().expect("positive output limit");
         let logits_row = *rows.last().expect("root is committed");
         let position = self
@@ -1068,5 +1132,20 @@ mod tests {
             [0, 1, 2, 4, 3, 6, 5]
         );
         assert_eq!(wave.nodes(), serial.nodes());
+    }
+
+    #[test]
+    fn wide_finite_logits_normalize_in_f64_without_underflow_error() {
+        let d = Distribution::logits(&[1e38, -1e38, 1e38 - 1.0], 2).unwrap();
+        assert_eq!(d.choices()[0].token, 0);
+        assert_eq!(d.choices()[1].token, 2);
+        assert!(
+            d.choices()
+                .iter()
+                .all(|c| c.logp.is_finite() && c.logp <= 0.0)
+        );
+        let wide_two = Distribution::logits(&[1e38, -1e38], 2).unwrap();
+        assert_eq!(wide_two.choices().len(), 2);
+        assert!(wide_two.choices()[1].logp.is_finite());
     }
 }

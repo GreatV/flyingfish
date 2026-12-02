@@ -9,7 +9,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use futures_util::stream::unfold;
 use minijinja::{Environment, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -536,6 +536,10 @@ async fn chat_completions(
             ));
         }
     }
+    let max_tokens = match resolve_max_tokens(&body.params) {
+        Ok(v) => v,
+        Err(response) => return *response,
+    };
     let has_media = messages.iter().any(|message| {
         message["content"].as_array().is_some_and(|parts| {
             parts
@@ -561,7 +565,7 @@ async fn chat_completions(
                 admission = Some(reservation);
                 media
             }
-            Err(error) => return bad_request(&format!("media planning task failed: {error}")),
+            Err(error) => return error_response(format!("media planning task failed: {error}")),
         }
     } else {
         prepare_message_media(&state, &mut messages)
@@ -569,10 +573,6 @@ async fn chat_completions(
     let (images, videos) = match media {
         Ok(media) => media,
         Err(error) => return bad_request(&format!("media input: {error}")),
-    };
-    let max_tokens = match resolve_max_tokens(&body.params) {
-        Ok(v) => v,
-        Err(response) => return *response,
     };
     let rendered = match render_chat(
         &state.env,
@@ -603,15 +603,29 @@ async fn chat_completions(
             Ok(count) => count,
             Err(error) => return bad_request(&format!("media input: {error}")),
         };
+        let pre_options = crate::spec::Options {
+            count: max_tokens,
+            ..state.backend.options()
+        };
         if let Err(error) = crate::model::check_generation_capacity(
             expanded_tokens,
             max_tokens,
-            state.backend.options().capacity,
+            pre_options.capacity,
         ) {
             return bad_request(&format!("media input: {error}"));
         }
+        if pre_options.backend.draft_model.is_some() {
+            let probe_ids = vec![0u32; expanded_tokens];
+            if let Err(error) = super::check_request(
+                &probe_ids,
+                &pre_options,
+                state.backend.draft_config.as_ref(),
+            ) {
+                return bad_request(&format!("media input: {error}"));
+            }
+        }
         let processor = processor.clone();
-        let capacity = state.backend.options().capacity;
+        let capacity = pre_options.capacity;
         let reservation = admission.take().expect("media planning holds admission");
         let prepared = with_admission(reservation, move || -> Result<_> {
             let images = images
@@ -632,7 +646,9 @@ async fn chat_completions(
                 admission = Some(reservation);
                 prepared
             }
-            Err(error) => return bad_request(&format!("media preparation task failed: {error}")),
+            Err(error) => {
+                return error_response(format!("media preparation task failed: {error}"));
+            }
         };
         match prepared {
             Ok((expanded, prepared)) => {
@@ -707,8 +723,11 @@ fn prepare_message_media(
                     image_tokens = image_tokens
                         .checked_add(processor.image_tokens(&image, images.len())?)
                         .context("image token count overflow")?;
+                    let combined_tokens = image_tokens
+                        .checked_add(video_tokens)
+                        .context("media token count overflow")?;
                     anyhow::ensure!(
-                        image_tokens <= state.backend.options().capacity,
+                        combined_tokens <= state.backend.options().capacity,
                         "image tokens exceed request capacity before pixel preprocessing"
                     );
                     images.push(image);
@@ -774,8 +793,7 @@ fn prepare_message_media(
                     let processor = state
                         .image_processor
                         .as_ref()
-                        .context("this model does not support video input")?
-                        .clone();
+                        .context("this model does not support video input")?;
                     // max_slice_nums = 1: the model card's video call (README.md:214); the
                     // processor class default is 9 (video_processing_minicpmv4_6.py:92).
                     let options = super::image::VideoOptions {
@@ -783,14 +801,24 @@ fn prepare_message_media(
                         stack_frames,
                         max_slice_nums: Some(1),
                     };
-                    let url = url.to_owned();
                     let capacity = state.backend.options().capacity;
-                    let video = processor.plan_video(&url, options, capacity)?;
+                    let used_tokens = image_tokens
+                        .checked_add(video_tokens)
+                        .context("media token count overflow")?;
+                    let remaining = capacity.saturating_sub(used_tokens);
+                    anyhow::ensure!(
+                        remaining > 0,
+                        "video tokens exceed request capacity before pixel preprocessing"
+                    );
+                    let video = processor.plan_video(url, options, remaining)?;
                     video_tokens = video_tokens
                         .checked_add(processor.video_tokens(&video)?)
                         .context("video token count overflow")?;
+                    let combined_tokens = image_tokens
+                        .checked_add(video_tokens)
+                        .context("media token count overflow")?;
                     anyhow::ensure!(
-                        image_tokens + video_tokens <= state.backend.options().capacity,
+                        combined_tokens <= capacity,
                         "video tokens exceed request capacity before pixel preprocessing"
                     );
                     videos.push(video);
@@ -815,6 +843,111 @@ fn prepare_message_media(
     Ok((images, videos))
 }
 
+#[derive(Serialize)]
+struct ChatDelta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'a str>,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatChunkChoice<'a> {
+    index: usize,
+    delta: ChatDelta<'a>,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ChatChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [ChatChunkChoice<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct CompletionChunkChoice<'a> {
+    index: usize,
+    text: &'a str,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CompletionChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [CompletionChunkChoice<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    message: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ErrorPayload<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct Usage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatChoice<'a> {
+    index: usize,
+    message: ChatMessage<'a>,
+    finish_reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChatResponse<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [ChatChoice<'a>; 1],
+    usage: Usage,
+}
+
+#[derive(Serialize)]
+struct CompletionChoice<'a> {
+    index: usize,
+    text: &'a str,
+    finish_reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct CompletionResponse<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [CompletionChoice<'a>; 1],
+    usage: Usage,
+}
+
+struct StreamCtx {
+    model: String,
+    id: String,
+    created: u64,
+    is_chat: bool,
+}
+
 async fn respond(
     mut events: tokio_mpsc::Receiver<EngineEvent>,
     state: Arc<AppState>,
@@ -824,71 +957,62 @@ async fn respond(
     prompt_tokens: usize,
 ) -> Response {
     if stream {
-        let model = state.model_name.clone();
+        let ctx = Box::new(StreamCtx {
+            model: state.model_name.clone(),
+            id,
+            created: now_secs(),
+            is_chat,
+        });
         let detok = Box::new(state.shared.detok());
         let start = if is_chat {
-            StreamState::Role(events, detok)
+            StreamState::Role(ctx, events, detok)
         } else {
-            StreamState::Running(events, detok)
+            StreamState::Running(ctx, events, detok)
         };
-        let sse = unfold(start, move |stream_state| {
-            let model = model.clone();
-            let id = id.clone();
-            async move {
-                match stream_state {
-                    StreamState::Role(events, detok) => Some((
-                        sse_json(&json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": now_secs(),
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
-                        })),
-                        StreamState::Running(events, detok),
-                    )),
-                    StreamState::Running(mut events, mut detok) => match events.recv().await {
-                        Some(event) => {
-                            let (item, detok_failed) =
-                                match sse_event(&event, &model, &id, is_chat, &mut detok) {
-                                    Ok(item) => (item, false),
-                                    Err(message) => (sse_error(&message), true),
-                                };
-                            let next = if detok_failed || matches!(event, EngineEvent::Failed(_)) {
-                                StreamState::End
-                            } else {
-                                match event {
-                                    EngineEvent::Tokens { .. } => {
-                                        StreamState::Running(events, detok)
-                                    }
-                                    EngineEvent::Done { .. } | EngineEvent::Aborted { .. } => {
-                                        StreamState::Sentinel
-                                    }
-                                    EngineEvent::Failed(_) => StreamState::End,
-                                }
-                            };
-                            Some((Ok(item), next))
-                        }
-                        None => Some((Ok(sse_error(ENGINE_EOF)), StreamState::End)),
-                    },
-                    StreamState::Sentinel => {
-                        Some((Ok(Event::default().data("[DONE]")), StreamState::End))
-                    }
-                    StreamState::End => None,
+        let sse = unfold(start, |stream_state| async move {
+            match stream_state {
+                StreamState::Role(ctx, events, detok) => {
+                    let event = sse_chunk(&ctx, Some("assistant"), "", None);
+                    Some((event, StreamState::Running(ctx, events, detok)))
                 }
+                StreamState::Running(ctx, mut events, mut detok) => match events.recv().await {
+                    Some(event) => {
+                        let (item, detok_failed) = match sse_event(&event, &ctx, &mut detok) {
+                            Ok(item) => (item, false),
+                            Err(message) => (sse_error(&message), true),
+                        };
+                        let next = if detok_failed || matches!(event, EngineEvent::Failed(_)) {
+                            StreamState::End
+                        } else {
+                            match event {
+                                EngineEvent::Token(_) | EngineEvent::Tokens { .. } => {
+                                    StreamState::Running(ctx, events, detok)
+                                }
+                                EngineEvent::Done { .. } | EngineEvent::Aborted { .. } => {
+                                    StreamState::Sentinel
+                                }
+                                EngineEvent::Failed(_) => StreamState::End,
+                            }
+                        };
+                        Some((Ok(item), next))
+                    }
+                    None => Some((Ok(sse_error(ENGINE_EOF)), StreamState::End)),
+                },
+                StreamState::Sentinel => {
+                    Some((Ok(Event::default().data("[DONE]")), StreamState::End))
+                }
+                StreamState::End => None,
             }
         });
         return Sse::new(sse)
             .keep_alive(KeepAlive::default())
             .into_response();
     }
-    let mut detok = state.shared.detok();
+    let mut generated = Vec::new();
     let finish_reason = loop {
         match events.recv().await {
-            Some(EngineEvent::Tokens { ids, .. }) => {
-                if detok.push(&ids).is_err() {
-                    return error_response("detokenize failed".into());
-                }
-            }
+            Some(EngineEvent::Token(token)) => generated.push(token),
+            Some(EngineEvent::Tokens { ids, .. }) => generated.extend_from_slice(&ids),
             Some(EngineEvent::Done { length_reached, .. }) => {
                 break if length_reached { "length" } else { "stop" };
             }
@@ -897,111 +1021,158 @@ async fn respond(
             None => return error_response(ENGINE_EOF.into()),
         }
     };
-    if detok.finish().is_err() {
-        return error_response("detokenize failed".into());
-    }
-    let completion_tokens = detok.ids().len();
-    let text = detok.text().to_string();
-    let body = if is_chat {
-        json!({
-            "id": id,
-            "object": "chat.completion",
-            "created": now_secs(),
-            "model": state.model_name,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}],
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}
-        })
-    } else {
-        json!({
-            "id": id,
-            "object": "text_completion",
-            "created": now_secs(),
-            "model": state.model_name,
-            "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}
-        })
+    let text = match state.shared.decode_ids(&generated) {
+        Ok(text) => text,
+        Err(error) => return error_response(format!("detokenize failed: {error}")),
     };
-    Json(body).into_response()
+    let completion_tokens = generated.len();
+    let usage = Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+    };
+    let created = now_secs();
+    if is_chat {
+        Json(ChatResponse {
+            id: &id,
+            object: "chat.completion",
+            created,
+            model: &state.model_name,
+            choices: [ChatChoice {
+                index: 0,
+                message: ChatMessage {
+                    role: "assistant",
+                    content: &text,
+                },
+                finish_reason,
+            }],
+            usage,
+        })
+        .into_response()
+    } else {
+        Json(CompletionResponse {
+            id: &id,
+            object: "text_completion",
+            created,
+            model: &state.model_name,
+            choices: [CompletionChoice {
+                index: 0,
+                text: &text,
+                finish_reason,
+            }],
+            usage,
+        })
+        .into_response()
+    }
 }
 
 const ENGINE_EOF: &str = "engine stopped before completing the request";
 
 enum StreamState {
-    Role(tokio_mpsc::Receiver<EngineEvent>, Box<super::detok::Detok>),
-    Running(tokio_mpsc::Receiver<EngineEvent>, Box<super::detok::Detok>),
+    Role(
+        Box<StreamCtx>,
+        tokio_mpsc::Receiver<EngineEvent>,
+        Box<super::detok::Detok>,
+    ),
+    Running(
+        Box<StreamCtx>,
+        tokio_mpsc::Receiver<EngineEvent>,
+        Box<super::detok::Detok>,
+    ),
     Sentinel,
     End,
 }
 
 fn sse_event(
     event: &EngineEvent,
-    model: &str,
-    id: &str,
-    is_chat: bool,
+    ctx: &StreamCtx,
     detok: &mut super::detok::Detok,
 ) -> Result<Event, String> {
     match event {
+        EngineEvent::Token(token) => {
+            let text = detok
+                .push(std::slice::from_ref(token))
+                .map_err(|error| format!("detokenize failed: {error}"))?;
+            sse_chunk(ctx, None, &text, None).map_err(|error| error.to_string())
+        }
         EngineEvent::Tokens { ids, .. } => {
             let text = detok
                 .push(ids)
                 .map_err(|error| format!("detokenize failed: {error}"))?;
-            sse_json(&chunk_payload(model, id, is_chat, &text, None))
-                .map_err(|error| error.to_string())
+            sse_chunk(ctx, None, &text, None).map_err(|error| error.to_string())
         }
         EngineEvent::Done { length_reached, .. } => {
             let text = detok
                 .finish()
                 .map_err(|error| format!("detokenize failed: {error}"))?;
             let finish = if *length_reached { "length" } else { "stop" };
-            sse_json(&chunk_payload(model, id, is_chat, &text, Some(finish)))
-                .map_err(|error| error.to_string())
+            sse_chunk(ctx, None, &text, Some(finish)).map_err(|error| error.to_string())
         }
         EngineEvent::Aborted { .. } => {
-            sse_json(&chunk_payload(model, id, is_chat, "", Some("aborted")))
-                .map_err(|error| error.to_string())
+            let text = detok
+                .finish()
+                .map_err(|error| format!("detokenize failed: {error}"))?;
+            sse_chunk(ctx, None, &text, Some("aborted")).map_err(|error| error.to_string())
         }
-        EngineEvent::Failed(message) => sse_json(&json!({
-            "error": {"message": message, "type": "server_error"}
-        }))
+        EngineEvent::Failed(message) => sse_json(&ErrorPayload {
+            error: ErrorBody {
+                message,
+                kind: "server_error",
+            },
+        })
         .map_err(|error| error.to_string()),
     }
 }
 
 fn sse_error(message: &str) -> Event {
-    Event::default().data(
-        json!({
-            "error": {"message": message, "type": "server_error"}
-        })
-        .to_string(),
-    )
+    sse_json(&ErrorPayload {
+        error: ErrorBody {
+            message,
+            kind: "server_error",
+        },
+    })
+    .unwrap_or_else(|_| {
+        Event::default()
+            .data("{\"error\":{\"message\":\"serialization failed\",\"type\":\"server_error\"}}")
+    })
 }
 
-fn sse_json(payload: &serde_json::Value) -> Result<Event, axum::Error> {
-    Ok(Event::default().data(payload.to_string()))
+fn sse_json(payload: &impl Serialize) -> Result<Event, axum::Error> {
+    Event::default().json_data(payload)
 }
 
-fn chunk_payload(
-    model: &str,
-    id: &str,
-    is_chat: bool,
+fn sse_chunk(
+    ctx: &StreamCtx,
+    role: Option<&str>,
     text: &str,
     finish: Option<&str>,
-) -> serde_json::Value {
-    if is_chat {
-        json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": now_secs(),
-            "model": model,
-            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}]
+) -> Result<Event, axum::Error> {
+    if ctx.is_chat {
+        sse_json(&ChatChunk {
+            id: &ctx.id,
+            object: "chat.completion.chunk",
+            created: ctx.created,
+            model: &ctx.model,
+            choices: [ChatChunkChoice {
+                index: 0,
+                delta: ChatDelta {
+                    role,
+                    content: text,
+                },
+                finish_reason: finish,
+            }],
         })
     } else {
-        json!({
-            "id": id,
-            "object": "text_completion",
-            "created": now_secs(),
-            "model": model,
-            "choices": [{"index": 0, "text": text, "finish_reason": finish}]
+        sse_json(&CompletionChunk {
+            id: &ctx.id,
+            object: "text_completion",
+            created: ctx.created,
+            model: &ctx.model,
+            choices: [CompletionChunkChoice {
+                index: 0,
+                text,
+                finish_reason: finish,
+            }],
         })
     }
 }
@@ -1748,6 +1919,106 @@ mod tests {
                 case["name"]
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_abort_flushes_pending_detok_suffix_and_non_stream_matches() -> Result<()> {
+        let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect::<Vec<_>>();
+        alphabet.sort_unstable();
+        let vocab: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, ch)| (ch.to_string(), id as u32))
+            .chain([("[UNK]".into(), 256)])
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, Vec::new())
+            .unk_token("[UNK]".into())
+            .build()
+            .map_err(|e| anyhow::anyhow!("bpe: {e}"))?;
+        let mut tok = tokenizers::Tokenizer::new(model);
+        tok.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, false, false),
+        ));
+        tok.with_decoder(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::default(),
+        ));
+        let shared = Shared::new(tok);
+        let lead = shared.token_id("Ã")?;
+        let (st, _cmds) = state(shared, String::new(), String::new(), 64, Slot::Idle);
+        let (tx, rx) = tokio_mpsc::channel(4);
+        tx.send(EngineEvent::Token(lead)).await?;
+        tx.send(EngineEvent::Aborted { ids: vec![lead] }).await?;
+        let response = respond(rx, st.clone(), "abort-1".into(), true, true, 1).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+        let body = std::str::from_utf8(&bytes)?;
+        let chunks: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|&line| line != "[DONE]")
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        let created = chunks[0]["created"].as_u64().context("created")?;
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c["created"].as_u64() == Some(created))
+        );
+        assert_eq!(chunks[2]["choices"][0]["delta"]["content"], "\u{FFFD}");
+        assert_eq!(chunks[2]["choices"][0]["finish_reason"], "aborted");
+
+        // Non-streaming handles EngineEvent::Token and out-of-vocab error cleanly.
+        let (tx2, rx2) = tokio_mpsc::channel(4);
+        let a_id = st.shared.token_id("a")?;
+        tx2.send(EngineEvent::Token(a_id)).await?;
+        tx2.send(EngineEvent::Done {
+            ids: vec![a_id],
+            rounds: 1,
+            length_reached: false,
+        })
+        .await?;
+        let resp2 = respond(rx2, st.clone(), "ns-1".into(), false, false, 1).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let j2 = body_json(resp2).await;
+        assert_eq!(j2["choices"][0]["text"], "a");
+        assert_eq!(j2["usage"]["completion_tokens"], 1);
+
+        let (tx3, rx3) = tokio_mpsc::channel(4);
+        tx3.send(EngineEvent::Token(299_999)).await?;
+        tx3.send(EngineEvent::Done {
+            ids: vec![299_999],
+            rounds: 1,
+            length_reached: false,
+        })
+        .await?;
+        let resp3 = respond(rx3, st, "ns-err".into(), false, false, 1).await;
+        assert_eq!(resp3.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let j3 = body_json(resp3).await;
+        assert!(
+            j3["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("detokenize failed"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mismatched_max_tokens_with_media_rejects_before_slot_reservation() -> Result<()> {
+        let (state, commands) = test_state(64, Slot::Running);
+        let request = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]}],
+            "max_tokens": 1,
+            "max_completion_tokens": 2
+        }))?;
+        let response = chat_completions(State(state), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(commands.try_recv().is_err());
         Ok(())
     }
 }

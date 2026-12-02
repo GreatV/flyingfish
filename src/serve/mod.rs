@@ -23,6 +23,7 @@ pub struct EngineCommand {
 }
 
 pub enum EngineEvent {
+    Token(u32),
     Tokens {
         ids: Vec<u32>,
         accepted: usize,
@@ -251,7 +252,6 @@ fn engine_loop(
                 &commands,
                 mtp,
             )
-            .and_then(|()| if mtp { model.reset_mtp() } else { Ok(()) })
         }) {
             break;
         }
@@ -261,19 +261,25 @@ fn engine_loop(
 fn run_request(
     slot: &Mutex<Slot>,
     events: &tokio_mpsc::Sender<EngineEvent>,
-    generate: impl FnOnce() -> Result<()>,
+    generate: impl FnOnce() -> Result<EngineEvent>,
 ) -> bool {
     let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(generate));
-    let (healthy, failure) = match recovered {
-        Ok(Ok(())) => (true, None),
-        Ok(Err(error)) => (false, Some(format!("serve recovery failed: {error:#}"))),
+    let (healthy, terminal) = match recovered {
+        Ok(Ok(event)) => (true, event),
+        Ok(Err(error)) => {
+            let failure = format!("serve recovery failed: {error:#}");
+            eprintln!("{failure}");
+            (false, EngineEvent::Failed(failure))
+        }
         Err(panic) => {
             let detail = panic
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| panic.downcast_ref::<&str>().copied())
                 .unwrap_or("non-string panic payload");
-            (false, Some(format!("engine thread panicked: {detail}")))
+            let failure = format!("engine thread panicked: {detail}");
+            eprintln!("{failure}");
+            (false, EngineEvent::Failed(failure))
         }
     };
     *slot.lock().unwrap_or_else(|error| error.into_inner()) = if healthy {
@@ -281,10 +287,7 @@ fn run_request(
     } else {
         Slot::Unavailable
     };
-    if let Some(failure) = failure {
-        eprintln!("{failure}");
-        let _ = events.try_send(EngineEvent::Failed(failure));
-    }
+    let _ = events.blocking_send(terminal);
     healthy
 }
 
@@ -296,7 +299,7 @@ fn generate_once(
     events: tokio_mpsc::Sender<EngineEvent>,
     commands: &mpsc::Receiver<EngineCommand>,
     mtp: bool,
-) -> Result<()> {
+) -> Result<EngineEvent> {
     let mtp = mtp && request.images.is_none();
     let route = if request.images.is_some() {
         "plain_image"
@@ -319,15 +322,11 @@ fn generate_once(
         check_request(&request.ids, &run_options, None)
     };
     if let Err(error) = checked {
-        let _ = events.blocking_send(EngineEvent::Failed(error.to_string()));
-        return Ok(());
+        return Ok(EngineEvent::Failed(error.to_string()));
     }
     let input_dump = match trace_image_input(model_spec, &request) {
         Ok(path) => path,
-        Err(error) => {
-            let _ = events.blocking_send(EngineEvent::Failed(error.to_string()));
-            return Ok(());
-        }
+        Err(error) => return Ok(EngineEvent::Failed(error.to_string())),
     };
     let mut aborted = false;
     let mut on_event = |event| {
@@ -335,11 +334,13 @@ fn generate_once(
             aborted = true;
             return false;
         }
-        if let Err(mpsc::TryRecvError::Empty) = commands.try_recv() {
-            return true;
+        match commands.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) | Ok(_) => {
+                aborted = true;
+                false
+            }
         }
-        aborted = true;
-        false
     };
     let mut mtp_rounds = 0usize;
     let result = if mtp {
@@ -363,10 +364,7 @@ fn generate_once(
             None,
             &mut |step| {
                 on_event(match step {
-                    Step::First(token) => EngineEvent::Tokens {
-                        ids: vec![token],
-                        accepted: 0,
-                    },
+                    Step::First(token) => EngineEvent::Token(token),
                     Step::Round(round) => EngineEvent::Tokens {
                         ids: round.output.clone(),
                         accepted: round.accepted,
@@ -380,12 +378,7 @@ fn generate_once(
             &request.ids,
             request.images.as_ref(),
             &run_options,
-            &mut |token| {
-                on_event(EngineEvent::Tokens {
-                    ids: vec![token],
-                    accepted: 0,
-                })
-            },
+            &mut |token| on_event(EngineEvent::Token(token)),
         )
     };
     let result = result.and_then(|output| {
@@ -402,9 +395,12 @@ fn generate_once(
     });
     match result {
         Ok(output) if aborted => {
-            let reset = if mtp { Ok(()) } else { model.reset() };
-            let _ = events.blocking_send(EngineEvent::Aborted { ids: output.ids });
-            reset
+            if mtp {
+                model.reset_mtp()?;
+            } else {
+                model.reset()?;
+            }
+            Ok(EngineEvent::Aborted { ids: output.ids })
         }
         Ok(output) => {
             let eos_hit = !run_options.ignore_eos
@@ -413,17 +409,25 @@ fn generate_once(
                     .last()
                     .is_some_and(|token| model.config.eos_token_id.contains(token));
             let length_reached = output.ids.len() >= run_options.count && !eos_hit;
-            let _ = events.blocking_send(EngineEvent::Done {
+            if mtp {
+                model.reset_mtp()?;
+            }
+            Ok(EngineEvent::Done {
                 ids: output.ids,
                 rounds: if mtp { mtp_rounds } else { output.rounds.len() },
                 length_reached,
-            });
-            Ok(())
+            })
         }
         Err(error) => {
-            let reset = if mtp { Ok(()) } else { model.reset() };
-            let _ = events.blocking_send(EngineEvent::Failed(error.to_string()));
-            reset
+            let reset = if mtp {
+                model.reset_mtp()
+            } else {
+                model.reset()
+            };
+            if let Err(reset_error) = reset {
+                return Err(reset_error.context(format!("after generation error: {error:#}")));
+            }
+            Ok(EngineEvent::Failed(error.to_string()))
         }
     }
 }
@@ -579,6 +583,52 @@ mod tests {
             "disconnected client"
         )));
         assert_eq!(*slot.lock().unwrap(), Slot::Unavailable);
+    }
+
+    #[test]
+    fn engine_panic_delivers_failed_event_when_event_channel_is_full() {
+        let slot = Arc::new(Mutex::new(Slot::Running));
+        let (events, mut receiver) = tokio_mpsc::channel(1);
+        events.try_send(EngineEvent::Token(7)).expect("fill slot");
+        let worker_slot = slot.clone();
+        let worker = thread::spawn(move || {
+            assert!(!run_request(&worker_slot, &events, || {
+                panic!("full channel panic")
+            }));
+        });
+        assert!(matches!(
+            receiver.blocking_recv(),
+            Some(EngineEvent::Token(7))
+        ));
+        let terminal = receiver.blocking_recv();
+        assert!(
+            matches!(terminal, Some(EngineEvent::Failed(ref msg)) if msg.contains("full channel panic")),
+            "expected Failed event after draining full channel"
+        );
+        worker.join().expect("worker join");
+        assert_eq!(*slot.lock().unwrap(), Slot::Unavailable);
+    }
+
+    #[test]
+    fn slot_is_idle_before_done_event_is_observable() {
+        let slot = Arc::new(Mutex::new(Slot::Running));
+        let (events, mut receiver) = tokio_mpsc::channel(1);
+        let worker_slot = slot.clone();
+        let worker = thread::spawn(move || {
+            assert!(run_request(&worker_slot, &events, || Ok(
+                EngineEvent::Done {
+                    ids: vec![42],
+                    rounds: 1,
+                    length_reached: false,
+                }
+            )));
+        });
+        assert!(matches!(
+            receiver.blocking_recv(),
+            Some(EngineEvent::Done { .. })
+        ));
+        assert_eq!(*slot.lock().unwrap(), Slot::Idle);
+        worker.join().expect("worker join");
     }
 
     #[cfg(feature = "cuda")]

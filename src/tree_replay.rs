@@ -87,6 +87,10 @@ fn scalar(t: &mut Tensors, name: String, value: usize) -> Result<()> {
     )
 }
 
+fn bitwise_f32_eq(a: &[f32], b: &[f32]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 pub fn run(target: &Path, draft: &Path, plan: &Path, dump: &Path, options: &Options) -> Result<()> {
     let request: Request = serde_json::from_slice(&std::fs::read(plan)?)?;
     ensure!(
@@ -173,10 +177,10 @@ pub fn run(target: &Path, draft: &Path, plan: &Path, dump: &Path, options: &Opti
             "device tree metadata differs from request"
         );
         let hidden = model.tree_hidden()?;
-        let logits = (0..n)
-            .map(|i| model.verification_logits(i))
-            .collect::<Result<Vec<_>>>()?
-            .concat();
+        let mut logits = Vec::with_capacity(n * request.vocab_size);
+        for i in 0..n {
+            logits.extend_from_slice(&model.verification_logits(i)?);
+        }
         let actual = tree.select(&predictions, r.limit, &r.eos_ids)?;
         let actual_walk = tree.walk(&predictions)?;
         let selected = tree.select(&r.reference_predictions, r.limit, &r.eos_ids)?;
@@ -196,10 +200,7 @@ pub fn run(target: &Path, draft: &Path, plan: &Path, dump: &Path, options: &Opti
         let injected = model.tree_injected_hidden()?;
         let committed = model.kv_snapshot(r.prefix_len, selected.rows.len())?;
         ensure!(
-            kv_path
-                .iter()
-                .zip(&committed)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            bitwise_f32_eq(&kv_path, &committed),
             "tree KV gather/scatter changed bytes"
         );
         let h = model.config.hidden_size;
@@ -209,16 +210,13 @@ pub fn run(target: &Path, draft: &Path, plan: &Path, dump: &Path, options: &Opti
             .flat_map(|&i| hidden[i * 5 * h..(i + 1) * 5 * h].iter().copied())
             .collect::<Vec<_>>();
         ensure!(
-            injected
-                .iter()
-                .zip(&expected_hidden)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            bitwise_f32_eq(&injected, &expected_hidden),
             "GPU compact hidden differs from selected tree hidden"
         );
         let mut dt = Trace::default();
         let keep = selected.rows.len();
         model.draft_kv(&mut dt, r.prefix_len, keep)?;
-        let mut draft_kv = Vec::new();
+        let mut draft_kv = Vec::with_capacity(5 * 2 * 2 * keep * 128);
         for layer in 0..5 {
             for kind in ["k", "v"] {
                 let data = dt.values(&format!("kv_{kind}_{layer}"))?;
@@ -373,5 +371,14 @@ mod tests {
         })();
         std::fs::remove_dir_all(root)?;
         result
+    }
+
+    #[test]
+    fn bitwise_f32_eq_rejects_empty_length_mismatch_and_signed_zero() {
+        assert!(bitwise_f32_eq(&[1.0, -2.5], &[1.0, -2.5]));
+        assert!(!bitwise_f32_eq(&[], &[]));
+        assert!(!bitwise_f32_eq(&[1.0], &[1.0, 2.0]));
+        assert!(!bitwise_f32_eq(&[1.0, 2.0], &[1.0]));
+        assert!(!bitwise_f32_eq(&[0.0], &[-0.0]));
     }
 }

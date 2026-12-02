@@ -32,17 +32,34 @@ impl Radix2Fft {
 
     /// Input is `[size]` real samples; output is interleaved `[size,2]` complex values.
     pub fn run(&self, input: &[f32], output: &mut [f32]) -> Result<()> {
+        let mut scratch = vec![[0.0f64; 2]; self.size];
+        self.run_with_scratch(input, &mut scratch, output)
+    }
+
+    fn run_with_scratch(
+        &self,
+        input: &[f32],
+        spectrum: &mut [[f64; 2]],
+        output: &mut [f32],
+    ) -> Result<()> {
         ensure!(
             input.len() == self.size
+                && spectrum.len() == self.size
                 && output.len() == 2 * self.size
                 && input.iter().all(|value| value.is_finite()),
             "FFT input/output shape or finite-value mismatch"
         );
-        let mut spectrum = vec![[0.0f64; 2]; self.size];
-        for (index, &source) in self.reverse.iter().enumerate() {
-            spectrum[index] = [f64::from(input[source]), 0.0];
+        for (slot, &source) in spectrum.iter_mut().zip(&self.reverse) {
+            *slot = [f64::from(input[source]), 0.0];
         }
-        let mut span = 2;
+        // First stage (span=2): twiddle is [1, 0] and imaginary inputs are 0.
+        for pair in spectrum.as_chunks_mut::<2>().0 {
+            let ur = pair[0][0];
+            let xr = pair[1][0];
+            pair[0] = [ur + xr, 0.0];
+            pair[1] = [ur - xr, 0.0];
+        }
+        let mut span = 4;
         while span <= self.size {
             let half = span / 2;
             let stride = self.size / span;
@@ -90,6 +107,8 @@ pub struct LogMel {
     fft: Radix2Fft,
     window: Vec<f32>,
     filters: Vec<f32>,
+    /// Contiguous nonzero `[start, end)` frequency-bin span per mel band.
+    mel_spans: Vec<(usize, usize)>,
 }
 
 pub struct LogMelBatch {
@@ -101,23 +120,92 @@ pub struct LogMelBatch {
     pub mask: Vec<bool>,
 }
 
+fn validate_config(config: &LogMelConfig, check_win_length: bool) -> Result<()> {
+    let n_fft = config.n_fft as usize;
+    let win_length = config.win_length as usize;
+    ensure!(
+        config.sampling_rate > 0
+            && config.hop_length > 0
+            && config.mel_bins > 0
+            && (!check_win_length || (win_length > 1 && win_length <= n_fft))
+            && config.preemphasis.is_finite()
+            && config.log_guard.is_finite()
+            && config.log_guard > 0.0
+            && config.norm_eps.is_finite()
+            && config.norm_eps > 0.0,
+        "invalid log-mel geometry or constants"
+    );
+    Ok(())
+}
+
+fn compute_mel_spans(filters: &[f32], mel_bins: usize, bins: usize) -> Vec<(usize, usize)> {
+    (0..mel_bins)
+        .map(|mel| {
+            let row = &filters[mel * bins..(mel + 1) * bins];
+            match row.iter().position(|&w| w != 0.0) {
+                Some(first) => {
+                    let last = row.iter().rposition(|&w| w != 0.0).unwrap_or(first);
+                    (first, last + 1)
+                }
+                None => (0, 0),
+            }
+        })
+        .collect()
+}
+
+fn preemphasize(waveform: &[f32], preemphasis: f32, extra_zero_pad: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(waveform.len() + extra_zero_pad);
+    out.push(waveform[0]);
+    for index in 1..waveform.len() {
+        out.push(waveform[index] - preemphasis * waveform[index - 1]);
+    }
+    if extra_zero_pad > 0 {
+        out.resize(out.len() + extra_zero_pad, 0.0);
+    }
+    out
+}
+
+fn normalize_valid_unit_stride(
+    batch_features: &mut [f32],
+    valid: usize,
+    mel_bins: usize,
+    norm_eps: f32,
+) {
+    let active = &mut batch_features[..valid * mel_bins];
+    let mut mean = vec![0.0f32; mel_bins];
+    for row in active.chunks_exact(mel_bins) {
+        for (m, &x) in mean.iter_mut().zip(row) {
+            *m += x;
+        }
+    }
+    let valid_f = valid as f32;
+    for m in &mut mean {
+        *m /= valid_f;
+    }
+    let mut variance = vec![0.0f32; mel_bins];
+    for row in active.chunks_exact(mel_bins) {
+        for ((v, &x), &m) in variance.iter_mut().zip(row).zip(&mean) {
+            let delta = x - m;
+            *v = delta.mul_add(delta, *v);
+        }
+    }
+    let inv_dof = (valid - 1) as f32;
+    let denom: Vec<f32> = variance
+        .into_iter()
+        .map(|v| (v / inv_dof).sqrt() + norm_eps)
+        .collect();
+    for row in active.chunks_exact_mut(mel_bins) {
+        for ((x, &m), &d) in row.iter_mut().zip(&mean).zip(&denom) {
+            *x = (*x - m) / d;
+        }
+    }
+}
+
 impl LogMel {
     pub fn new(config: LogMelConfig) -> Result<Self> {
+        validate_config(&config, true)?;
         let n_fft = config.n_fft as usize;
         let win_length = config.win_length as usize;
-        ensure!(
-            config.sampling_rate > 0
-                && config.hop_length > 0
-                && config.mel_bins > 0
-                && win_length > 1
-                && win_length <= n_fft
-                && config.preemphasis.is_finite()
-                && config.log_guard.is_finite()
-                && config.log_guard > 0.0
-                && config.norm_eps.is_finite()
-                && config.norm_eps > 0.0,
-            "invalid log-mel geometry or constants"
-        );
         let fft = Radix2Fft::new(n_fft)?;
         let mut window = vec![0.0; n_fft];
         let first = (n_fft - win_length) / 2;
@@ -160,11 +248,17 @@ impl LogMel {
                 filters[band * bins + bin] = triangle * normalization;
             }
         }
+        ensure!(
+            filters.iter().all(|v| v.is_finite()),
+            "mel filterbank produced a non-finite weight"
+        );
+        let mel_spans = compute_mel_spans(&filters, mel_bins, bins);
         Ok(Self {
             config,
             fft,
             window,
             filters,
+            mel_spans,
         })
     }
 
@@ -176,16 +270,17 @@ impl LogMel {
         window: Vec<f32>,
         filters: Vec<f32>,
     ) -> Result<Self> {
+        validate_config(&config, false)?;
         let n_fft = config.n_fft as usize;
         let bins = n_fft / 2 + 1;
+        let mel_bins = config.mel_bins as usize;
         ensure!(
             window.len() >= 2 && window.len() <= n_fft && window.iter().all(|v| v.is_finite()),
             "published window length {}",
             window.len()
         );
         ensure!(
-            filters.len() == config.mel_bins as usize * bins
-                && filters.iter().all(|v| v.is_finite()),
+            filters.len() == mel_bins * bins && filters.iter().all(|v| v.is_finite()),
             "published filterbank length {}",
             filters.len()
         );
@@ -193,12 +288,103 @@ impl LogMel {
         let mut padded = vec![0.0; n_fft];
         let first = (n_fft - window.len()) / 2;
         padded[first..first + window.len()].copy_from_slice(&window);
+        let mel_spans = compute_mel_spans(&filters, mel_bins, bins);
         Ok(Self {
             config,
             fft,
             window: padded,
             filters,
+            mel_spans,
         })
+    }
+
+    fn compute_frames_into(
+        &self,
+        emphasized: &[f32],
+        valid: usize,
+        pad_left: usize,
+        out_valid: &mut [f32],
+    ) -> Result<()> {
+        let n_fft = self.config.n_fft as usize;
+        let hop = self.config.hop_length as usize;
+        let mel_bins = self.config.mel_bins as usize;
+        let bins = n_fft / 2 + 1;
+
+        let run_range = |start_time: usize, dst_slice: &mut [f32]| -> Result<()> {
+            let mut frame = vec![0.0f32; n_fft];
+            let mut fft_scratch = vec![[0.0f64; 2]; n_fft];
+            let mut spectrum = vec![0.0f32; n_fft * 2];
+            let mut power = vec![0.0f32; bins];
+            for (local_t, out_row) in dst_slice.chunks_exact_mut(mel_bins).enumerate() {
+                let time = start_time + local_t;
+                let base = time * hop;
+                if base >= pad_left && base - pad_left + n_fft <= emphasized.len() {
+                    let src = &emphasized[base - pad_left..base - pad_left + n_fft];
+                    for ((dst, &s), &w) in frame.iter_mut().zip(src).zip(&self.window) {
+                        *dst = s * w;
+                    }
+                } else {
+                    for (index, value) in frame.iter_mut().enumerate() {
+                        let sample = (base + index).checked_sub(pad_left);
+                        let s = sample
+                            .and_then(|pos| emphasized.get(pos).copied())
+                            .unwrap_or(0.0);
+                        *value = s * self.window[index];
+                    }
+                }
+                self.fft
+                    .run_with_scratch(&frame, &mut fft_scratch, &mut spectrum)?;
+                for (bin, p) in power.iter_mut().enumerate() {
+                    let re = spectrum[2 * bin];
+                    let im = spectrum[2 * bin + 1];
+                    let magnitude = (re * re + im * im).sqrt();
+                    *p = magnitude * magnitude;
+                }
+                for (mel, dst_val) in out_row.iter_mut().enumerate() {
+                    let (lo, hi) = self.mel_spans[mel];
+                    let mut value = 0.0f32;
+                    for (&weight, &p) in self.filters[mel * bins + lo..mel * bins + hi]
+                        .iter()
+                        .zip(&power[lo..hi])
+                    {
+                        value = weight.mul_add(p, value);
+                    }
+                    *dst_val = (value + self.config.log_guard).ln();
+                }
+            }
+            Ok(())
+        };
+
+        let workers = if valid >= 256 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(valid)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            return run_range(0, out_valid);
+        }
+        let frames_per = valid.div_ceil(workers);
+        let mut results: Vec<Option<Result<()>>> = (0..workers).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            for ((chunk_idx, dst_chunk), slot) in out_valid
+                .chunks_mut(frames_per * mel_bins)
+                .enumerate()
+                .zip(results.iter_mut())
+            {
+                let start_time = chunk_idx * frames_per;
+                scope.spawn(move || {
+                    *slot = Some(run_range(start_time, dst_chunk));
+                });
+            }
+        });
+        for slot in results.into_iter().flatten() {
+            slot?;
+        }
+        Ok(())
     }
 
     pub fn extract(
@@ -227,7 +413,7 @@ impl LogMel {
             .context("audio batch has no maximum length")?;
         let frames = longest / self.config.hop_length as usize + 1;
         let mel_bins = self.config.mel_bins as usize;
-        let bins = self.config.n_fft as usize / 2 + 1;
+        let pad_left = self.config.n_fft as usize / 2;
         let feature_count = waveforms
             .len()
             .checked_mul(frames)
@@ -235,72 +421,22 @@ impl LogMel {
             .context("log-mel output size overflow")?;
         let mut features = vec![0.0; feature_count];
         let mut mask = vec![false; waveforms.len() * frames];
-        let mut frame = vec![0.0; self.config.n_fft as usize];
-        let mut spectrum = vec![0.0; self.config.n_fft as usize * 2];
-        let mut power = vec![0.0; bins];
         for (batch, waveform) in waveforms.iter().enumerate() {
             let valid = waveform.len() / self.config.hop_length as usize;
-            for time in 0..=valid {
-                for (index, value) in frame.iter_mut().enumerate() {
-                    let center = time * self.config.hop_length as usize + index;
-                    let sample = center.checked_sub(self.config.n_fft as usize / 2);
-                    let emphasized = match sample {
-                        Some(position) if position < waveform.len() => {
-                            if position == 0 {
-                                waveform[0]
-                            } else {
-                                waveform[position]
-                                    - self.config.preemphasis * waveform[position - 1]
-                            }
-                        }
-                        _ => 0.0,
-                    };
-                    *value = emphasized * self.window[index];
-                }
-                self.fft.run(&frame, &mut spectrum)?;
-                for (bin, power) in power.iter_mut().enumerate() {
-                    let re = spectrum[2 * bin];
-                    let im = spectrum[2 * bin + 1];
-                    let magnitude = (re * re + im * im).sqrt();
-                    *power = magnitude * magnitude;
-                }
-                for mel in 0..mel_bins {
-                    let mut value = 0.0f32;
-                    for (&weight, &power) in self.filters[mel * bins..(mel + 1) * bins]
-                        .iter()
-                        .zip(power.iter())
-                    {
-                        value = weight.mul_add(power, value);
-                    }
-                    features[(batch * frames + time) * mel_bins + mel] =
-                        (value + self.config.log_guard).ln();
-                }
+            let emphasized = preemphasize(waveform, self.config.preemphasis, 0);
+            let batch_slice =
+                &mut features[batch * frames * mel_bins..(batch + 1) * frames * mel_bins];
+            self.compute_frames_into(
+                &emphasized,
+                valid,
+                pad_left,
+                &mut batch_slice[..valid * mel_bins],
+            )?;
+            if normalize {
+                normalize_valid_unit_stride(batch_slice, valid, mel_bins, self.config.norm_eps);
             }
-            for mel in 0..mel_bins {
-                if normalize {
-                    let mut mean = 0.0;
-                    for time in 0..valid {
-                        mean += features[(batch * frames + time) * mel_bins + mel];
-                    }
-                    mean /= valid as f32;
-                    let mut variance = 0.0;
-                    for time in 0..valid {
-                        let delta = features[(batch * frames + time) * mel_bins + mel] - mean;
-                        variance = delta.mul_add(delta, variance);
-                    }
-                    let std = (variance / (valid - 1) as f32).sqrt();
-                    for time in 0..valid {
-                        let index = (batch * frames + time) * mel_bins + mel;
-                        features[index] = (features[index] - mean) / (std + self.config.norm_eps);
-                    }
-                }
-                for time in valid..frames {
-                    features[(batch * frames + time) * mel_bins + mel] = 0.0;
-                }
-            }
-            for time in 0..valid {
-                mask[batch * frames + time] = true;
-            }
+            batch_slice[valid * mel_bins..].fill(0.0);
+            mask[batch * frames..batch * frames + valid].fill(true);
         }
         ensure!(
             features.iter().all(|value| value.is_finite()),
@@ -323,7 +459,10 @@ impl LogMel {
         ensure!(!waveforms.is_empty(), "empty audio batch");
         let n_fft = self.config.n_fft as usize;
         let hop = self.config.hop_length as usize;
-        ensure!(hop < n_fft / 2, "last-chunk pad is empty");
+        if last {
+            ensure!(hop < n_fft / 2, "last-chunk pad is empty");
+        }
+        let tail_pad = if last { n_fft / 2 - hop } else { 0 };
         let mut prepared = Vec::with_capacity(waveforms.len());
         for waveform in waveforms {
             ensure!(
@@ -331,16 +470,12 @@ impl LogMel {
                 "center-false waveform length {} is shorter than n_fft {n_fft}",
                 waveform.len()
             );
-            let mut samples = Vec::with_capacity(waveform.len() + n_fft / 2);
-            samples.push(waveform[0]);
-            for index in 1..waveform.len() {
-                samples.push(waveform[index] - self.config.preemphasis * waveform[index - 1]);
-            }
-            if last {
-                samples.resize(samples.len() + n_fft / 2 - hop, 0.0);
-            }
+            let samples = preemphasize(waveform, self.config.preemphasis, tail_pad);
             let valid = (samples.len() - n_fft) / hop + 1;
             ensure!(valid > 0, "center-false waveform produced no frames");
+            if normalize {
+                ensure!(valid >= 2, "normalized center-false audio needs two frames");
+            }
             prepared.push((samples, valid));
         }
         let frames = prepared
@@ -349,7 +484,6 @@ impl LogMel {
             .max()
             .context("audio batch has no maximum length")?;
         let mel_bins = self.config.mel_bins as usize;
-        let bins = n_fft / 2 + 1;
         let feature_count = waveforms
             .len()
             .checked_mul(frames)
@@ -357,64 +491,16 @@ impl LogMel {
             .context("log-mel output size overflow")?;
         let mut features = vec![0.0; feature_count];
         let mut mask = vec![false; waveforms.len() * frames];
-        let mut frame = vec![0.0; n_fft];
-        let mut spectrum = vec![0.0; n_fft * 2];
-        let mut power = vec![0.0; bins];
         for (batch, (samples, valid)) in prepared.iter().enumerate() {
-            for time in 0..*valid {
-                for (index, value) in frame.iter_mut().enumerate() {
-                    let sample = time * hop + index;
-                    let emphasized = samples.get(sample).copied().unwrap_or(0.0);
-                    *value = emphasized * self.window[index];
-                }
-                self.fft.run(&frame, &mut spectrum)?;
-                for (bin, power) in power.iter_mut().enumerate() {
-                    let re = spectrum[2 * bin];
-                    let im = spectrum[2 * bin + 1];
-                    let magnitude = (re * re + im * im).sqrt();
-                    *power = magnitude * magnitude;
-                }
-                for mel in 0..mel_bins {
-                    let mut value = 0.0f32;
-                    for (&weight, &power) in self.filters[mel * bins..(mel + 1) * bins]
-                        .iter()
-                        .zip(power.iter())
-                    {
-                        value = weight.mul_add(power, value);
-                    }
-                    features[(batch * frames + time) * mel_bins + mel] =
-                        (value + self.config.log_guard).ln();
-                }
+            let valid = *valid;
+            let batch_slice =
+                &mut features[batch * frames * mel_bins..(batch + 1) * frames * mel_bins];
+            self.compute_frames_into(samples, valid, 0, &mut batch_slice[..valid * mel_bins])?;
+            if normalize {
+                normalize_valid_unit_stride(batch_slice, valid, mel_bins, self.config.norm_eps);
             }
-            for mel in 0..mel_bins {
-                if normalize {
-                    ensure!(
-                        *valid >= 2,
-                        "normalized center-false audio needs two frames"
-                    );
-                    let mut mean = 0.0;
-                    for time in 0..*valid {
-                        mean += features[(batch * frames + time) * mel_bins + mel];
-                    }
-                    mean /= *valid as f32;
-                    let mut variance = 0.0;
-                    for time in 0..*valid {
-                        let delta = features[(batch * frames + time) * mel_bins + mel] - mean;
-                        variance = delta.mul_add(delta, variance);
-                    }
-                    let std = (variance / (*valid - 1) as f32).sqrt();
-                    for time in 0..*valid {
-                        let index = (batch * frames + time) * mel_bins + mel;
-                        features[index] = (features[index] - mean) / (std + self.config.norm_eps);
-                    }
-                }
-                for time in *valid..frames {
-                    features[(batch * frames + time) * mel_bins + mel] = 0.0;
-                }
-            }
-            for time in 0..*valid {
-                mask[batch * frames + time] = true;
-            }
+            batch_slice[valid * mel_bins..].fill(0.0);
+            mask[batch * frames..batch * frames + valid].fill(true);
         }
         ensure!(
             features.iter().all(|value| value.is_finite()),
@@ -530,6 +616,112 @@ mod tests {
                 .all(|value| *value == 0.0),
             "masked log-mel frame was not zeroed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn with_filterbank_validates_config_and_50pct_overlap_and_sparse_parallel_is_bit_exact()
+    -> Result<()> {
+        let base_cfg = LogMelConfig {
+            sampling_rate: 16000,
+            n_fft: 512,
+            win_length: 400,
+            hop_length: 160,
+            mel_bins: 128,
+            preemphasis: 0.97,
+            log_guard: 2.0f32.powi(-24),
+            norm_eps: 1e-5,
+        };
+        let win = vec![1.0f32; 400];
+        let fb = vec![0.01f32; 128 * 257];
+        assert!(
+            LogMel::with_filterbank(
+                LogMelConfig {
+                    hop_length: 0,
+                    ..base_cfg
+                },
+                win.clone(),
+                fb.clone()
+            )
+            .is_err()
+        );
+        assert!(
+            LogMel::with_filterbank(
+                LogMelConfig {
+                    log_guard: 0.0,
+                    ..base_cfg
+                },
+                win.clone(),
+                fb.clone()
+            )
+            .is_err()
+        );
+        assert!(
+            LogMel::with_filterbank(
+                LogMelConfig {
+                    norm_eps: 0.0,
+                    ..base_cfg
+                },
+                win,
+                fb
+            )
+            .is_err()
+        );
+
+        // 50%-overlap STFT (n_fft=512, hop=256) must succeed when last=false and error when last=true.
+        let half_overlap = LogMel::new(LogMelConfig {
+            hop_length: 256,
+            ..base_cfg
+        })?;
+        let wave50 = vec![0.25f32; 2048];
+        let ok50 = half_overlap.extract(&[&wave50], true, false, false)?;
+        assert_eq!(ok50.frames, 7);
+        assert!(
+            half_overlap
+                .extract(&[&wave50], false, false, true)
+                .is_err()
+        );
+
+        // Parallel (>256 frames) sparse-mel extraction must match direct dense serial definition bit-for-bit.
+        let mel = LogMel::new(base_cfg)?;
+        let long_wave: Vec<f32> = (0..48_000)
+            .map(|i| (((i * 53 + 17) % 251) as f32 - 125.0) / 128.0)
+            .collect();
+        let batch = mel.extract(&[&long_wave], true, true, false)?;
+        assert_eq!(batch.frames, 301);
+        // Spot-check frame 0 and frame 299 against direct dense filterbank + Radix2Fft::run.
+        let emph = preemphasize(&long_wave, base_cfg.preemphasis, 0);
+        let unnorm = mel.extract(&[&long_wave], false, true, false)?;
+        for check_t in [0usize, 150, 299] {
+            let mut f = vec![0.0f32; 512];
+            for (idx, dst) in f.iter_mut().enumerate() {
+                let s = (check_t * 160 + idx)
+                    .checked_sub(256)
+                    .and_then(|p| emph.get(p).copied())
+                    .unwrap_or(0.0);
+                *dst = s * mel.window[idx];
+            }
+            let mut spec = vec![0.0f32; 1024];
+            mel.fft.run(&f, &mut spec)?;
+            let mut pwr = vec![0.0f32; 257];
+            for (b, slot) in pwr.iter_mut().enumerate() {
+                let m = (spec[2 * b] * spec[2 * b] + spec[2 * b + 1] * spec[2 * b + 1]).sqrt();
+                *slot = m * m;
+            }
+            for m in 0..128 {
+                let mut acc = 0.0f32;
+                for (&w, &p) in mel.filters[m * 257..(m + 1) * 257].iter().zip(&pwr) {
+                    acc = w.mul_add(p, acc);
+                }
+                let want = (acc + base_cfg.log_guard).ln();
+                let got = unnorm.features[check_t * 128 + m];
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "bit mismatch t={check_t} m={m}"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -133,10 +133,13 @@ pub(crate) fn percentile(cell: &str, values: &[f64], q: f64) -> Result<f64> {
     let index = q * (sorted.len() - 1) as f64;
     let lo = sorted[index.floor() as usize];
     let hi = sorted[index.ceil() as usize];
-    let value = if lo == hi {
+    let frac = index - index.floor();
+    let value = if lo == hi || frac == 0.0 {
         lo
+    } else if frac == 1.0 {
+        hi
     } else {
-        lo + (hi - lo) * (index - index.floor())
+        lo * (1.0 - frac) + hi * frac
     };
     ensure!(
         value.is_finite(),
@@ -173,10 +176,13 @@ fn systematic_percentile(cell: &str, values: &[f64], q: f64) -> Result<f64> {
         .get(index.ceil() as usize)
         .copied()
         .unwrap_or(f64::INFINITY);
-    let value = if lo == hi {
+    let frac = index - index.floor();
+    let value = if lo == hi || frac == 0.0 {
         lo
+    } else if frac == 1.0 {
+        hi
     } else {
-        lo + (hi - lo) * (index - index.floor())
+        lo * (1.0 - frac) + hi * frac
     };
     ensure!(!value.is_nan(), "Runner FAIL {cell}: NaN percentile result");
     Ok(value)
@@ -187,6 +193,31 @@ fn logits_steps(value: &serde_json::Value) -> Result<usize> {
         .as_array()
         .context("logit limits must be arrays")?
         .len())
+}
+
+fn ln_factorial(n: usize) -> f64 {
+    if n <= 20 {
+        let mut fact = 1u64;
+        for i in 2..=n as u64 {
+            fact *= i;
+        }
+        return (fact as f64).ln();
+    }
+    let x = n as f64;
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    let series = inv
+        * (1.0 / 12.0
+            + inv2
+                * (-1.0 / 360.0
+                    + inv2 * (1.0 / 1260.0 + inv2 * (-1.0 / 1680.0 + inv2 * (1.0 / 1188.0)))));
+    (x + 0.5) * x.ln() - x + 0.5 * std::f64::consts::TAU.ln() + series
+}
+
+fn log_binomial_pmf(n: usize, k: usize, ln_p: f64, ln_q: f64) -> f64 {
+    ln_factorial(n) - ln_factorial(k) - ln_factorial(n - k)
+        + k as f64 * ln_p
+        + (n - k) as f64 * ln_q
 }
 
 fn outlier_p_value(steps: usize, count: usize, rate: f64) -> Result<f64> {
@@ -202,13 +233,37 @@ fn outlier_p_value(steps: usize, count: usize, rate: f64) -> Result<f64> {
         "invalid binomial expected rate"
     );
     let q = 1.0 - rate;
-    let mut probability = q.powi(steps as i32);
-    let mut cumulative = probability;
-    for k in 1..count {
-        probability *= (steps - k + 1) as f64 / k as f64 * rate / q;
-        cumulative += probability;
+    let ln_p = rate.ln();
+    let ln_q = (-rate).ln_1p();
+    if count as f64 >= (steps + 1) as f64 * rate {
+        let log_p0 = log_binomial_pmf(steps, count, ln_p, ln_q);
+        let ratio = rate / q;
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for k in (count + 1)..=steps {
+            term *= (steps - k + 1) as f64 / k as f64 * ratio;
+            sum += term;
+            if term <= sum * 1e-17 {
+                break;
+            }
+        }
+        Ok((log_p0 + sum.ln()).exp().clamp(0.0, 1.0))
+    } else {
+        let start = count - 1;
+        let log_p0 = log_binomial_pmf(steps, start, ln_p, ln_q);
+        let ratio = q / rate;
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for k in (0..start).rev() {
+            term *= (k + 1) as f64 / (steps - k) as f64 * ratio;
+            sum += term;
+            if term <= sum * 1e-17 {
+                break;
+            }
+        }
+        let lower = (log_p0 + sum.ln()).exp().clamp(0.0, 1.0);
+        Ok((1.0 - lower).clamp(0.0, 1.0))
     }
-    Ok((1.0 - cumulative).clamp(0.0, 1.0))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -382,27 +437,34 @@ impl Rules {
 
     pub fn systematic(&self, values: &[Metrics]) -> Result<bool> {
         ensure!(
-            values.len() == self.logits_mean.len(),
+            values.len() == self.logits_mean.len()
+                && values.len() == self.logits_max.len()
+                && values.len() == self.systematic.mean.len()
+                && values.len() == self.systematic.max.len(),
             "systematic logits check must cover every prompt step"
         );
         let mut passed = true;
         let binomial = self.systematic.gates.outlier_binomial;
-        for (kind, engine, limits) in [
+        type MetricCheck<'a> = (&'static str, fn(&Metrics) -> f64, &'a [f64], &'a [f64]);
+        let metrics_table: [MetricCheck<'_>; 2] = [
             (
                 "mean_abs",
-                values.iter().map(|m| m.mean_abs).collect::<Vec<_>>(),
-                self.logits_mean.clone(),
+                |m| m.mean_abs,
+                &self.logits_mean,
+                &self.systematic.mean,
             ),
             (
                 "max_abs",
-                values.iter().map(|m| m.max_abs).collect::<Vec<_>>(),
-                self.logits_max.clone(),
+                |m| m.max_abs,
+                &self.logits_max,
+                &self.systematic.max,
             ),
-        ] {
-            let count = engine
+        ];
+        for (kind, get, limits, _) in metrics_table {
+            let count = values
                 .iter()
-                .zip(&limits)
-                .filter(|(a, limit)| a > limit)
+                .zip(limits)
+                .filter(|(m, limit)| get(m) > **limit)
                 .count();
             let probability = outlier_p_value(values.len(), count, binomial.p)?;
             let pass = probability >= binomial.alpha;
@@ -416,23 +478,15 @@ impl Rules {
             );
         }
         let rule = &self.systematic;
-        for (kind, probe, engine) in [
-            (
-                "mean_abs",
-                &rule.mean,
-                values.iter().map(|m| m.mean_abs).collect::<Vec<_>>(),
-            ),
-            (
-                "max_abs",
-                &rule.max,
-                values.iter().map(|m| m.max_abs).collect::<Vec<_>>(),
-            ),
-        ] {
-            let ratios: Vec<_> = engine
-                .iter()
-                .zip(probe)
-                .map(|(a, p)| if *p > 0.0 { *a / *p } else { f64::INFINITY })
-                .collect();
+        let mut ratios = Vec::with_capacity(values.len());
+        for (kind, get, _, probe) in metrics_table {
+            ratios.clear();
+            ratios.extend(
+                values
+                    .iter()
+                    .zip(probe)
+                    .map(|(m, p)| if *p > 0.0 { get(m) / *p } else { f64::INFINITY }),
+            );
             let median = systematic_percentile(&format!("systematic.{kind}.median"), &ratios, 0.5)?;
             let p90 = systematic_percentile(&format!("systematic.{kind}.p90"), &ratios, 0.9)?;
             let pass = median <= rule.gates.ratio_median_max && p90 <= rule.gates.ratio_p90_max;
@@ -470,7 +524,11 @@ pub struct Metrics {
 /// Half a BF16 ulp at magnitude `x`: 2^(⌊log2 x⌋ − 8); 0 at `x <= 0`.
 pub fn bf16_half_ulp(x: f64) -> f64 {
     if x > 0.0 {
-        2f64.powi(x.log2().floor() as i32 - 8)
+        let biased_exp = (x.to_bits() >> 52) & 0x7ff;
+        if biased_exp > 8 && biased_exp < 0x7ff {
+            return f64::from_bits((biased_exp - 8) << 52);
+        }
+        f64::exp2((x.log2().floor() as i32 - 8) as f64)
     } else {
         0.0
     }
@@ -529,30 +587,40 @@ pub fn metrics<A: Scalar, B: Scalar>(
     candidate: &[A],
     reference: &[B],
 ) -> Result<Metrics> {
-    let (max_abs, rmse) = max_abs_rmse(cell, candidate, reference)?;
+    ensure_pair(cell, candidate, reference)?;
+    let mut max_abs = 0f64;
     let (mut sum_abs, mut square_error, mut square_ref, mut square_actual, mut dot) =
         (0f64, 0f64, 0f64, 0f64, 0f64);
     let mut peak_ref = 0f64;
     let mut exact = true;
     for (index, (&c, &r)) in candidate.iter().zip(reference).enumerate() {
+        ensure_finite(cell, "candidate", index, c)?;
+        ensure_finite(cell, "reference", index, r)?;
         let a = c.to_f64();
         let r = r.to_f64();
-        sum_abs += (a - r).abs();
+        let diff = a - r;
+        let abs_diff = diff.abs();
+        ensure!(
+            abs_diff.is_finite(),
+            "Runner FAIL {cell}: finite diff overflow at [{index}]"
+        );
+        max_abs = max_abs.max(abs_diff);
+        sum_abs += abs_diff;
         ensure!(
             sum_abs.is_finite(),
             "Runner FAIL {cell}: absolute-sum overflow at [{index}]"
         );
-        square_error += (a - r).powi(2);
+        square_error += diff * diff;
         ensure!(
             square_error.is_finite(),
             "Runner FAIL {cell}: squared-error overflow at [{index}]"
         );
-        square_ref += r.powi(2);
+        square_ref += r * r;
         ensure!(
             square_ref.is_finite(),
             "Runner FAIL {cell}: squared-reference overflow at [{index}]"
         );
-        square_actual += a.powi(2);
+        square_actual += a * a;
         ensure!(
             square_actual.is_finite(),
             "Runner FAIL {cell}: squared-candidate overflow at [{index}]"
@@ -565,6 +633,7 @@ pub fn metrics<A: Scalar, B: Scalar>(
         peak_ref = peak_ref.max(r.abs());
         exact &= a.to_bits() == r.to_bits();
     }
+    let rmse = (square_error / candidate.len() as f64).sqrt();
     let rel_rmse = if square_ref == 0.0 {
         if square_error == 0.0 {
             0.0
@@ -575,7 +644,7 @@ pub fn metrics<A: Scalar, B: Scalar>(
         (square_error / square_ref).sqrt()
     };
     let cosine = if square_actual == 0.0 || square_ref == 0.0 {
-        if exact { 1.0 } else { 0.0 }
+        if square_error == 0.0 { 1.0 } else { 0.0 }
     } else {
         let product = square_actual * square_ref;
         let norm = if product.is_finite() && product > 0.0 {
@@ -611,9 +680,9 @@ pub fn bf16_ulp_max(
     fn key(value: bf16) -> u32 {
         let bits = u32::from(value.to_bits());
         if bits & 0x8000 != 0 {
-            (!bits) & 0xffff
+            0x8000 - (bits & 0x7fff)
         } else {
-            bits | 0x8000
+            0x8000 + bits
         }
     }
 
@@ -822,15 +891,39 @@ fn hidden_compare(
         } else {
             format!("layer.{}", layer - 1)
         };
-        let mut actual = Vec::with_capacity(rows * width);
-        for part in 0..parts {
-            actual.extend(trace.values(&format!("prefill.{part}.{suffix}"))?);
-        }
-        ensure!(
-            actual.len() == rows * width || actual.len() == expected_rows * width,
-            "unexpected captured hidden length at layer {layer}"
-        );
-        let actual = &actual[actual.len() - expected_rows * width..];
+        let expected_len = expected_rows * width;
+        let full_len = rows * width;
+        let actual_buf = if parts == 1 {
+            let buf = trace.values(&format!("prefill.0.{suffix}"))?;
+            ensure!(
+                buf.len() == full_len || buf.len() == expected_len,
+                "unexpected captured hidden length at layer {layer}"
+            );
+            buf
+        } else {
+            let mut total_len = 0usize;
+            let mut tail = Vec::with_capacity(expected_len);
+            for part in 0..parts {
+                let chunk = trace.values(&format!("prefill.{part}.{suffix}"))?;
+                total_len += chunk.len();
+                if chunk.len() >= expected_len {
+                    tail.clear();
+                    tail.extend_from_slice(&chunk[chunk.len() - expected_len..]);
+                } else {
+                    let drop = (tail.len() + chunk.len()).saturating_sub(expected_len);
+                    if drop > 0 {
+                        tail.drain(..drop);
+                    }
+                    tail.extend_from_slice(&chunk);
+                }
+            }
+            ensure!(
+                total_len == full_len || total_len == expected_len,
+                "unexpected captured hidden length at layer {layer}"
+            );
+            tail
+        };
+        let actual = &actual_buf[actual_buf.len() - expected_len..];
         let m = metrics(&format!("hidden_states.{layer}"), actual, &expected)?;
         let pass = if layer == 0 {
             m.exact
@@ -854,6 +947,23 @@ fn logits_compare(
     token: u32,
     rules: &Rules,
 ) -> Result<(bool, bool, Metrics)> {
+    ensure!(
+        step < reference.greedy.len()
+            && step < reference.margins.len()
+            && step
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(vocab))
+                .is_some_and(|end| end <= reference.logits.len()),
+        "logit step {step} outside reference"
+    );
+    let max_limit = *rules
+        .logits_max
+        .get(step)
+        .with_context(|| format!("logit step {step} outside rules.logits_max"))?;
+    let mean_limit = *rules
+        .logits_mean
+        .get(step)
+        .with_context(|| format!("logit step {step} outside rules.logits_mean"))?;
     let m = metrics(
         &format!("logits.step.{step}"),
         actual,
@@ -864,11 +974,11 @@ fn logits_compare(
         "device argmax disagrees with logits at step {step}"
     );
     let exact = token == reference.greedy[step];
-    let near_tie = !exact && (reference.margins[step] as f64) < rules.logits_max[step];
+    let near_tie = !exact && (reference.margins[step] as f64) < max_limit;
     let pass = exact || near_tie;
     println!(
         "{}",
-        serde_json::json!({"step":step,"logits":m,"mean_abs_limit":rules.logits_mean[step],"max_abs_limit":rules.logits_max[step],"actual_token":token,"expected_token":reference.greedy[step],"reference_margin":reference.margins[step],"exact_match":exact,"near_tie_exception":near_tie,"pass":pass})
+        serde_json::json!({"step":step,"logits":m,"mean_abs_limit":mean_limit,"max_abs_limit":max_limit,"actual_token":token,"expected_token":reference.greedy[step],"reference_margin":reference.margins[step],"exact_match":exact,"near_tie_exception":near_tie,"pass":pass})
     );
     Ok((pass, near_tie, m))
 }
@@ -1049,15 +1159,27 @@ pub fn compare_saved(fixture: &Path, log: &Path, rules: &Rules) -> Result<()> {
             .get("reference_margin")
             .and_then(|v| v.as_f64())
             .context("saved margin missing")?;
+        ensure!(
+            margin.is_finite() && margin >= 0.0,
+            "invalid saved reference margin at step {step}"
+        );
+        let max_limit = *rules
+            .logits_max
+            .get(*step)
+            .with_context(|| format!("saved logit step {step} outside rules.logits_max"))?;
+        let mean_limit = *rules
+            .logits_mean
+            .get(*step)
+            .with_context(|| format!("saved logit step {step} outside rules.logits_mean"))?;
         let exact = a == e;
-        let near = !exact && margin < rules.logits_max[*step];
+        let near = !exact && margin < max_limit;
         let pass = exact || near;
         passed &= pass;
         exact_tokens += usize::from(exact);
         near_ties += usize::from(near);
         println!(
             "{}",
-            serde_json::json!({"saved_step":step,"metrics":m,"mean_limit":rules.logits_mean[*step],"max_limit":rules.logits_max[*step],"exact_token":exact,"near_tie":near,"pass":pass})
+            serde_json::json!({"saved_step":step,"metrics":m,"mean_limit":mean_limit,"max_limit":max_limit,"exact_token":exact,"near_tie":near,"pass":pass})
         );
         logit_metrics.push(m);
     }
@@ -1488,6 +1610,75 @@ mod tests {
         assert!(Reference::read_steps(&SafeTensors::deserialize(&data)?, 3, 2).is_err());
         let data = make([1, 2], [1.0, 3.0])?;
         assert!(Reference::read_steps(&SafeTensors::deserialize(&data)?, 3, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn outlier_p_value_handles_long_runs_without_underflow_and_edge_metrics_are_exact() -> Result<()>
+    {
+        // Long run where (1 - rate).powi(steps) underflows f64 to 0.0 must still reject 100% outliers.
+        assert!(outlier_p_value(200_000, 200_000, RATE)? < 1e-100);
+        assert!(outlier_p_value(200_000, 2_000, RATE)? < 1e-100);
+        assert!(outlier_p_value(200_000, 500, RATE)? > 0.99);
+        assert!((outlier_p_value(4, 2, 0.5)? - 11.0 / 16.0).abs() < 1e-14);
+        assert!((outlier_p_value(4, 3, 0.5)? - 5.0 / 16.0).abs() < 1e-14);
+
+        // Overflow-safe percentile across full f64 range.
+        assert_eq!(percentile("test.wide", &[-1e308, 1e308], 0.5)?, 0.0);
+
+        // Signed-zero vectors have rel_rmse == 0 and cosine == 1.0 (not 0.0), while exact tracks bits.
+        let m = metrics("test.signed_zero", &[-0.0f32, 0.0], &[0.0f32, -0.0])?;
+        assert_eq!(m.max_abs, 0.0);
+        assert_eq!(m.rel_rmse, 0.0);
+        assert_eq!(m.cosine, 1.0);
+        assert!(!m.exact);
+
+        // BF16 -0.0 and +0.0 are 0 ULP apart; +/- min_subnormal are 2 ULP apart.
+        let (ulp, max_abs, mismatches) = bf16_ulp_max(
+            "test.bf16.zero",
+            &[bf16::from_bits(0x8000)],
+            &[bf16::ZERO],
+            None,
+        )?;
+        assert_eq!((ulp, max_abs, mismatches), (0, 0.0, 1));
+        let (ulp_sub, _, _) = bf16_ulp_max(
+            "test.bf16.sub",
+            &[bf16::from_bits(0x8001)],
+            &[bf16::from_bits(0x0001)],
+            None,
+        )?;
+        assert_eq!(ulp_sub, 2);
+
+        // Fast exponent bf16_half_ulp matches 2^(floor(log2(x)) - 8) across normal and subnormal ranges.
+        for x in [
+            f64::from_bits(1),
+            2f64.powi(-1022),
+            2f64.powi(-1015),
+            2f64.powi(-1014),
+            2f64.powi(-30),
+            0.75,
+            1.0,
+            1.99999,
+            2.0,
+            1e300,
+        ] {
+            assert_eq!(
+                bf16_half_ulp(x),
+                f64::exp2((x.log2().floor() as i32 - 8) as f64)
+            );
+        }
+        assert_eq!(bf16_half_ulp(0.0), 0.0);
+        assert_eq!(bf16_half_ulp(-1.0), 0.0);
+
+        // logits_compare returns Err instead of panicking when step >= rules.logits_max.len().
+        let short_rules = rules(1, (0.1, 1.5), (0.1, 1.5), (1.5, 2.5));
+        let r = Reference {
+            input: vec![0],
+            greedy: vec![0, 0],
+            margins: vec![1.0, 1.0],
+            logits: vec![2.0, 1.0, 2.0, 1.0],
+        };
+        assert!(logits_compare(&[2.0, 1.0], &r, 1, 2, 0, &short_rules).is_err());
         Ok(())
     }
 }

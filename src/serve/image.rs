@@ -6,6 +6,7 @@ use crate::serve::detok::Shared;
 use crate::vision_input::{ImageGrid, MultimodalInput};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
 #[cfg(test)]
@@ -343,8 +344,11 @@ enum ImageConfig {
     MiniCpm(MiniCpmConfig),
 }
 
-struct Crop {
-    pixels: Vec<u8>,
+struct CropView<'a> {
+    pixels: &'a [u8],
+    stride_px: usize,
+    top: usize,
+    left: usize,
     width: usize,
     height: usize,
 }
@@ -564,8 +568,11 @@ impl Processor {
         );
         ensure!(options.max_num_frames > 0, "zero max_num_frames");
         ensure!(token_limit > 0, "zero video token capacity");
-        let bytes = load_encoded_video(url)?;
-        let (source, probed) = probe_video(&bytes)?;
+        let source = {
+            let bytes = load_encoded_video(url)?;
+            write_video_scratch(&bytes)?
+        };
+        let probed = probe_scratch_video(&source)?;
         self.plan_probed_video(source, probed, options, token_limit)
     }
 
@@ -655,15 +662,43 @@ impl Processor {
             ensure!(max > 0, "zero max_slice_nums");
             config.max_slice_nums = max;
         }
-        let mut packed = PackedVideo {
-            frames: Vec::with_capacity(frames.len()),
-        };
-        for frame in frames {
-            packed
-                .frames
-                .push(mini_cpm_prepare_rgb(&self.spec, frame, &config)?);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(frames.len());
+        if workers <= 1 {
+            let mut packed = PackedVideo {
+                frames: Vec::with_capacity(frames.len()),
+            };
+            for frame in frames {
+                packed
+                    .frames
+                    .push(mini_cpm_prepare_rgb(&self.spec, frame, &config)?);
+            }
+            return Ok(packed);
         }
-        Ok(packed)
+        let mut results: Vec<Option<Result<PackedImage>>> =
+            (0..frames.len()).map(|_| None).collect();
+        let chunk = frames.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (frame_chunk, out_chunk) in frames.chunks(chunk).zip(results.chunks_mut(chunk)) {
+                let spec = &self.spec;
+                let cfg = &config;
+                scope.spawn(move || {
+                    for (frame, slot) in frame_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = Some(mini_cpm_prepare_rgb(spec, frame, cfg));
+                    }
+                });
+            }
+        });
+        let mut packed_frames = Vec::with_capacity(frames.len());
+        for slot in results {
+            packed_frames.push(slot.context("missing packed video frame")??);
+        }
+        Ok(PackedVideo {
+            frames: packed_frames,
+        })
     }
 
     pub fn plan_url(&self, url: &str) -> Result<PlannedImage> {
@@ -823,26 +858,67 @@ fn qwen_prepare_rgb(image: &RgbImage, config: &QwenConfig) -> Result<PackedImage
     let resized = resize_bicubic(image, width, height);
     let gh = height / 16;
     let gw = width / 16;
-    let mut pixels = Vec::with_capacity(width * height * 3 * 2);
-    for group_y in 0..gh / 2 {
-        for group_x in 0..gw / 2 {
-            for merge_y in 0..2 {
-                for merge_x in 0..2 {
-                    for channel in 0..3 {
-                        for _temporal in 0..2 {
-                            for y in 0..16 {
-                                for x in 0..16 {
-                                    let row = (group_y * 2 + merge_y) * 16 + y;
-                                    let col = (group_x * 2 + merge_x) * 16 + x;
-                                    let value = resized[(row * width + col) * 3 + channel] as f32;
-                                    pixels.push((value - 127.5) / 127.5);
-                                }
+    let group_rows = gh / 2;
+    let group_cols = gw / 2;
+    let lut: [f32; 256] = std::array::from_fn(|v| (v as f32 - 127.5) / 127.5);
+    let patch_stride = 3 * 2 * 256;
+    let group_row_stride = group_cols * 4 * patch_stride;
+    let mut pixels = vec![0.0f32; width * height * 3 * 2];
+
+    let fill_group_rows = |start_gy: usize, dst: &mut [f32]| {
+        for (local_gy, row_out) in dst.chunks_exact_mut(group_row_stride).enumerate() {
+            let group_y = start_gy + local_gy;
+            for (group_x, gx_out) in row_out.chunks_exact_mut(4 * patch_stride).enumerate() {
+                for merge_y in 0..2 {
+                    for merge_x in 0..2 {
+                        let m_idx = merge_y * 2 + merge_x;
+                        let p_out = &mut gx_out[m_idx * patch_stride..(m_idx + 1) * patch_stride];
+                        let (c0, rest) = p_out.split_at_mut(512);
+                        let (c1, c2) = rest.split_at_mut(512);
+                        let (r0, r1) = c0.split_at_mut(256);
+                        let (g0, g1) = c1.split_at_mut(256);
+                        let (b0, b1) = c2.split_at_mut(256);
+                        let base_row = (group_y * 2 + merge_y) * 16;
+                        let base_col = (group_x * 2 + merge_x) * 16;
+                        for y in 0..16 {
+                            let src_off = ((base_row + y) * width + base_col) * 3;
+                            let src = &resized[src_off..src_off + 48];
+                            let dst_off = y * 16;
+                            for x in 0..16 {
+                                r0[dst_off + x] = lut[usize::from(src[x * 3])];
+                                g0[dst_off + x] = lut[usize::from(src[x * 3 + 1])];
+                                b0[dst_off + x] = lut[usize::from(src[x * 3 + 2])];
                             }
                         }
+                        r1.copy_from_slice(r0);
+                        g1.copy_from_slice(g0);
+                        b1.copy_from_slice(b0);
                     }
                 }
             }
         }
+    };
+
+    let workers = if width * height >= 65_536 && group_rows >= 4 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(group_rows)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        fill_group_rows(0, &mut pixels);
+    } else {
+        let rows_per = group_rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in pixels.chunks_mut(rows_per * group_row_stride).enumerate()
+            {
+                let start_gy = chunk_idx * rows_per;
+                scope.spawn(move || fill_group_rows(start_gy, dst_chunk));
+            }
+        });
     }
     Ok(PackedImage {
         grids: vec![ImageGrid {
@@ -875,12 +951,8 @@ fn mini_cpm_prepare_rgb(
         patch,
         rows == 0,
     );
-    let mut crops = vec![Crop {
-        pixels: resize_bicubic(image, source_w, source_h),
-        width: source_w,
-        height: source_h,
-    }];
-    if rows > 0 {
+    let source = resize_bicubic(image, source_w, source_h);
+    let refine = if rows > 0 {
         let (refine_h, refine_w) = get_refine_size(
             image.height,
             image.width,
@@ -889,19 +961,36 @@ fn mini_cpm_prepare_rgb(
             SCALE_RESOLUTION,
             patch,
         )?;
-        let refine = resize_bicubic(image, refine_w, refine_h);
+        Some((
+            resize_bicubic(image, refine_w, refine_h),
+            refine_h,
+            refine_w,
+        ))
+    } else {
+        None
+    };
+    let mut crops = Vec::with_capacity(1 + rows * cols);
+    crops.push(CropView {
+        pixels: &source,
+        stride_px: source_w,
+        top: 0,
+        left: 0,
+        width: source_w,
+        height: source_h,
+    });
+    if let Some((ref refine_pixels, refine_h, refine_w)) = refine {
         let patch_h = refine_h / rows;
         let patch_w = refine_w / cols;
         for row in 0..rows {
             for col in 0..cols {
-                crops.push(crop_rect(
-                    &refine,
-                    refine_w,
-                    row * patch_h,
-                    col * patch_w,
-                    patch_h,
-                    patch_w,
-                ));
+                crops.push(CropView {
+                    pixels: refine_pixels,
+                    stride_px: refine_w,
+                    top: row * patch_h,
+                    left: col * patch_w,
+                    width: patch_w,
+                    height: patch_h,
+                });
             }
         }
     }
@@ -920,28 +1009,8 @@ fn mini_cpm_prepare_rgb(
     })
 }
 
-fn crop_rect(
-    image: &[u8],
-    width: usize,
-    top: usize,
-    left: usize,
-    height: usize,
-    columns: usize,
-) -> Crop {
-    let mut pixels = Vec::with_capacity(height * columns * 3);
-    for row in 0..height {
-        let start = ((top + row) * width + left) * 3;
-        pixels.extend_from_slice(&image[start..start + columns * 3]);
-    }
-    Crop {
-        pixels,
-        width: columns,
-        height,
-    }
-}
-
 fn pack_mini_cpm(
-    crops: &[Crop],
+    crops: &[CropView<'_>],
     patch: usize,
     mean: &[f32; 3],
     std: &[f32; 3],
@@ -953,29 +1022,43 @@ fn pack_mini_cpm(
             .checked_add(row.checked_mul(col).context("crop patch count overflow")?)
             .context("patch count overflow")
     })?;
-    let mut pixels = Vec::with_capacity(
-        3usize
-            .saturating_mul(patch)
-            .saturating_mul(total_patches)
-            .saturating_mul(patch),
-    );
-    for channel in 0..3 {
-        for ky in 0..patch {
-            for crop in crops {
-                let cols = crop.width / patch;
-                let rows = crop.height / patch;
-                for patch_index in 0..rows * cols {
-                    let (py, px) = (patch_index / cols, patch_index % cols);
-                    for kx in 0..patch {
-                        let y = py * patch + ky;
-                        let x = px * patch + kx;
-                        let value = crop.pixels[(y * crop.width + x) * 3 + channel] as f32;
-                        let value = value * (1.0 / 255.0);
-                        pixels.push((value - mean[channel]) / std[channel]);
-                    }
+    let row_stride = total_patches
+        .checked_mul(patch)
+        .context("packed row stride overflow")?;
+    let channel_stride = row_stride
+        .checked_mul(patch)
+        .context("packed channel stride overflow")?;
+    let total_elems = channel_stride
+        .checked_mul(3)
+        .context("packed element count overflow")?;
+    let lut: [[f32; 256]; 3] = std::array::from_fn(|c| {
+        std::array::from_fn(|v| ((v as f32) * (1.0 / 255.0) - mean[c]) / std[c])
+    });
+    let mut pixels = vec![0.0f32; total_elems];
+    let (ch0, rest) = pixels.split_at_mut(channel_stride);
+    let (ch1, ch2) = rest.split_at_mut(channel_stride);
+    let mut patch_base = 0usize;
+    for crop in crops {
+        let cols = crop.width / patch;
+        let rows = crop.height / patch;
+        for py in 0..rows {
+            let row_patch_base = patch_base + py * cols;
+            for ky in 0..patch {
+                let y = crop.top + py * patch + ky;
+                let src_row_off = (y * crop.stride_px + crop.left) * 3;
+                let src_row = &crop.pixels[src_row_off..src_row_off + crop.width * 3];
+                let dst_base = ky * row_stride + row_patch_base * patch;
+                let d0 = &mut ch0[dst_base..dst_base + crop.width];
+                let d1 = &mut ch1[dst_base..dst_base + crop.width];
+                let d2 = &mut ch2[dst_base..dst_base + crop.width];
+                for (x, rgb) in src_row.as_chunks::<3>().0.iter().enumerate() {
+                    d0[x] = lut[0][usize::from(rgb[0])];
+                    d1[x] = lut[1][usize::from(rgb[1])];
+                    d2[x] = lut[2][usize::from(rgb[2])];
                 }
             }
         }
+        patch_base += rows * cols;
     }
     Ok(pixels)
 }
@@ -986,6 +1069,7 @@ fn mini_cpm_grids(
     patch: usize,
     max_slice_nums: usize,
 ) -> Result<(Vec<ImageGrid>, usize, usize)> {
+    checked_pixels(width, height)?;
     let sliced = get_sliced_grid(height, width, max_slice_nums, SCALE_RESOLUTION);
     let (source_h, source_w) = find_best_resize(
         height as f64,
@@ -1446,31 +1530,265 @@ fn cubic(x: f64) -> f64 {
     }
 }
 
-/// Normalised separable weights `(first input, weights)` of every output sample: `kernel` of radius `radius`, its
-/// support widened by the downscale factor, sampled at input centres `i + 0.5`.
-fn coefficients(
+struct WeightTable {
+    spans: Vec<(usize, usize, usize)>,
+    values: Vec<f64>,
+}
+
+struct FixedWeightTable {
+    spans: Vec<(usize, usize, usize)>,
+    values: Vec<i32>,
+}
+
+/// Normalised separable weights flattened into one buffer + `(first, offset, len)` spans.
+fn coefficients_flat(
     input: usize,
     output: usize,
     (kernel, radius): (fn(f64) -> f64, f64),
-) -> Vec<(usize, Vec<f64>)> {
+) -> WeightTable {
     let scale = input as f64 / output as f64;
     let filter_scale = scale.max(1.0);
     let support = radius * filter_scale;
-    (0..output)
-        .map(|out| {
-            let center = (out as f64 + 0.5) * scale;
-            let start = ((center - support + 0.5).floor() as isize).max(0) as usize;
-            let end = ((center + support + 0.5).floor() as usize).min(input);
-            let mut weights: Vec<_> = (start..end)
-                .map(|i| kernel((i as f64 + 0.5 - center) / filter_scale))
-                .collect();
-            let sum: f64 = weights.iter().sum();
-            for weight in &mut weights {
-                *weight /= sum;
+    let est_taps = ((2.0 * support).ceil() as usize + 2).min(input);
+    let mut spans = Vec::with_capacity(output);
+    let mut values = Vec::with_capacity(output.saturating_mul(est_taps));
+    for out in 0..output {
+        let center = (out as f64 + 0.5) * scale;
+        let start = ((center - support + 0.5).floor() as isize).max(0) as usize;
+        let end = ((center + support + 0.5).floor() as usize).min(input);
+        let offset = values.len();
+        for i in start..end {
+            values.push(kernel((i as f64 + 0.5 - center) / filter_scale));
+        }
+        let slice = &mut values[offset..];
+        let sum: f64 = slice.iter().sum();
+        for weight in slice.iter_mut() {
+            *weight /= sum;
+        }
+        spans.push((start, offset, end - start));
+    }
+    WeightTable { spans, values }
+}
+
+fn coefficients_fixed22(
+    input: usize,
+    output: usize,
+    filter: (fn(f64) -> f64, f64),
+) -> FixedWeightTable {
+    let table = coefficients_flat(input, output, filter);
+    let values = table
+        .values
+        .into_iter()
+        .map(|w| (w * 4194304.0).round() as i32)
+        .collect();
+    FixedWeightTable {
+        spans: table.spans,
+        values,
+    }
+}
+
+fn resize_workers(pixels: usize, rows: usize) -> usize {
+    if pixels >= 65_536 && rows >= 4 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(rows)
+    } else {
+        1
+    }
+}
+
+fn hpass_f64_rows<const C: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    (in_width, out_width): (usize, usize),
+    weights: &WeightTable,
+) {
+    let in_row_bytes = in_width * C;
+    let out_row_bytes = out_width * C;
+    for (src_row, dst_row) in src
+        .chunks_exact(in_row_bytes)
+        .zip(dst.chunks_exact_mut(out_row_bytes))
+    {
+        for (x, &(first, offset, len)) in weights.spans.iter().enumerate() {
+            let taps = &weights.values[offset..offset + len];
+            let mut acc = [0.0f64; C];
+            let mut p_off = first * C;
+            for &w in taps {
+                for (a, &px) in acc.iter_mut().zip(&src_row[p_off..p_off + C]) {
+                    *a += w * f64::from(px);
+                }
+                p_off += C;
             }
-            (start, weights)
-        })
-        .collect()
+            let out_off = x * C;
+            for (d, &a) in dst_row[out_off..out_off + C].iter_mut().zip(&acc) {
+                *d = a.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn hpass_fixed22_rows<const C: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    (in_width, out_width): (usize, usize),
+    weights: &FixedWeightTable,
+) {
+    let in_row_bytes = in_width * C;
+    let out_row_bytes = out_width * C;
+    for (src_row, dst_row) in src
+        .chunks_exact(in_row_bytes)
+        .zip(dst.chunks_exact_mut(out_row_bytes))
+    {
+        for (x, &(first, offset, len)) in weights.spans.iter().enumerate() {
+            let taps = &weights.values[offset..offset + len];
+            let mut acc = [1i64 << 21; C];
+            let mut p_off = first * C;
+            for &w in taps {
+                let w64 = i64::from(w);
+                for (a, &px) in acc.iter_mut().zip(&src_row[p_off..p_off + C]) {
+                    *a += w64 * i64::from(px);
+                }
+                p_off += C;
+            }
+            let out_off = x * C;
+            for (d, &a) in dst_row[out_off..out_off + C].iter_mut().zip(&acc) {
+                *d = (a >> 22).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+fn run_hpass_f64(
+    src: &[u8],
+    dst: &mut [u8],
+    (height, in_width, out_width, channels): (usize, usize, usize, usize),
+    weights: &WeightTable,
+) {
+    let run_slice = |s: &[u8], d: &mut [u8]| match channels {
+        1 => hpass_f64_rows::<1>(s, d, (in_width, out_width), weights),
+        2 => hpass_f64_rows::<2>(s, d, (in_width, out_width), weights),
+        3 => hpass_f64_rows::<3>(s, d, (in_width, out_width), weights),
+        4 => hpass_f64_rows::<4>(s, d, (in_width, out_width), weights),
+        _ => unreachable!(),
+    };
+    let workers = resize_workers(height * out_width, height);
+    if workers <= 1 {
+        run_slice(src, dst);
+        return;
+    }
+    let rows_per = height.div_ceil(workers);
+    let in_chunk = rows_per * in_width * channels;
+    let out_chunk = rows_per * out_width * channels;
+    std::thread::scope(|scope| {
+        for (s, d) in src.chunks(in_chunk).zip(dst.chunks_mut(out_chunk)) {
+            scope.spawn(move || run_slice(s, d));
+        }
+    });
+}
+
+fn run_hpass_fixed22(
+    src: &[u8],
+    dst: &mut [u8],
+    (height, in_width, out_width, channels): (usize, usize, usize, usize),
+    weights: &FixedWeightTable,
+) {
+    let run_slice = |s: &[u8], d: &mut [u8]| match channels {
+        1 => hpass_fixed22_rows::<1>(s, d, (in_width, out_width), weights),
+        2 => hpass_fixed22_rows::<2>(s, d, (in_width, out_width), weights),
+        3 => hpass_fixed22_rows::<3>(s, d, (in_width, out_width), weights),
+        4 => hpass_fixed22_rows::<4>(s, d, (in_width, out_width), weights),
+        _ => unreachable!(),
+    };
+    let workers = resize_workers(height * out_width, height);
+    if workers <= 1 {
+        run_slice(src, dst);
+        return;
+    }
+    let rows_per = height.div_ceil(workers);
+    let in_chunk = rows_per * in_width * channels;
+    let out_chunk = rows_per * out_width * channels;
+    std::thread::scope(|scope| {
+        for (s, d) in src.chunks(in_chunk).zip(dst.chunks_mut(out_chunk)) {
+            scope.spawn(move || run_slice(s, d));
+        }
+    });
+}
+
+/// Vertical pass with tap loop hoisted outside x into an L1-resident row accumulator
+/// (exact left-to-right fold order, unit-stride auto-vectorizable reads).
+fn run_vpass_f64(
+    src: &[u8],
+    dst: &mut [u8],
+    (out_height, row_bytes): (usize, usize),
+    weights: &WeightTable,
+) {
+    let run_slice = |start_y: usize, out_slice: &mut [u8]| {
+        let mut acc = vec![0.0f64; row_bytes];
+        for (local_y, out_row) in out_slice.chunks_exact_mut(row_bytes).enumerate() {
+            let (first, offset, len) = weights.spans[start_y + local_y];
+            acc.fill(0.0);
+            for (i, &w) in weights.values[offset..offset + len].iter().enumerate() {
+                let src_row = &src[(first + i) * row_bytes..(first + i + 1) * row_bytes];
+                for (a, &px) in acc.iter_mut().zip(src_row) {
+                    *a += w * f64::from(px);
+                }
+            }
+            for (d, &a) in out_row.iter_mut().zip(&acc) {
+                *d = a.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    };
+    let workers = resize_workers(out_height * row_bytes / 3, out_height);
+    if workers <= 1 {
+        run_slice(0, dst);
+        return;
+    }
+    let rows_per = out_height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (chunk_idx, out_chunk) in dst.chunks_mut(rows_per * row_bytes).enumerate() {
+            let start_y = chunk_idx * rows_per;
+            scope.spawn(move || run_slice(start_y, out_chunk));
+        }
+    });
+}
+
+fn run_vpass_fixed22(
+    src: &[u8],
+    dst: &mut [u8],
+    (out_height, row_bytes): (usize, usize),
+    weights: &FixedWeightTable,
+) {
+    let run_slice = |start_y: usize, out_slice: &mut [u8]| {
+        let mut acc = vec![0i64; row_bytes];
+        for (local_y, out_row) in out_slice.chunks_exact_mut(row_bytes).enumerate() {
+            let (first, offset, len) = weights.spans[start_y + local_y];
+            acc.fill(1i64 << 21);
+            for (i, &w) in weights.values[offset..offset + len].iter().enumerate() {
+                let w64 = i64::from(w);
+                let src_row = &src[(first + i) * row_bytes..(first + i + 1) * row_bytes];
+                for (a, &px) in acc.iter_mut().zip(src_row) {
+                    *a += w64 * i64::from(px);
+                }
+            }
+            for (d, &a) in out_row.iter_mut().zip(&acc) {
+                *d = (a >> 22).clamp(0, 255) as u8;
+            }
+        }
+    };
+    let workers = resize_workers(out_height * row_bytes / 3, out_height);
+    if workers <= 1 {
+        run_slice(0, dst);
+        return;
+    }
+    let rows_per = out_height.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (chunk_idx, out_chunk) in dst.chunks_mut(rows_per * row_bytes).enumerate() {
+            let start_y = chunk_idx * rows_per;
+            scope.spawn(move || run_slice(start_y, out_chunk));
+        }
+    });
 }
 
 // Tensor-resize parity bounds: resized u8 <= 2, FP32 <= 4/255 + 4*EPS, BF16 <= that + 1/256; else bit-exact.
@@ -1495,53 +1813,32 @@ fn lanczos(x: f64) -> f64 {
 }
 
 /// Separable resize with `filter` (kernel, radius): horizontal pass then vertical pass, each rounded to u8; an axis
-/// of unchanged size is copied.
+/// of unchanged size avoids extra copies.
 fn resize_separable(
     image: &RgbImage,
     width: usize,
     height: usize,
     filter: (fn(f64) -> f64, f64),
 ) -> Vec<u8> {
-    let horizontal = if width == image.width {
-        image.pixels.clone()
+    let horizontal: Cow<'_, [u8]> = if width == image.width {
+        Cow::Borrowed(&image.pixels)
     } else {
-        let weights = coefficients(image.width, width, filter);
+        let weights = coefficients_flat(image.width, width, filter);
         let mut buffer = vec![0; width * image.height * 3];
-        for y in 0..image.height {
-            for (x, (start, weights)) in weights.iter().enumerate() {
-                for channel in 0..3 {
-                    let value: f64 = weights
-                        .iter()
-                        .enumerate()
-                        .map(|(i, w)| {
-                            w * f64::from(image.pixels[(y * image.width + start + i) * 3 + channel])
-                        })
-                        .sum();
-                    buffer[(y * width + x) * 3 + channel] = value.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        buffer
+        run_hpass_f64(
+            &image.pixels,
+            &mut buffer,
+            (image.height, image.width, width, 3),
+            &weights,
+        );
+        Cow::Owned(buffer)
     };
     if height == image.height {
-        return horizontal;
+        return horizontal.into_owned();
     }
-    let weights = coefficients(image.height, height, filter);
+    let weights = coefficients_flat(image.height, height, filter);
     let mut result = vec![0; width * height * 3];
-    for (y, (start, weights)) in weights.iter().enumerate() {
-        for x in 0..width {
-            for channel in 0..3 {
-                let value: f64 = weights
-                    .iter()
-                    .enumerate()
-                    .map(|(i, w)| {
-                        w * f64::from(horizontal[((start + i) * width + x) * 3 + channel])
-                    })
-                    .sum();
-                result[(y * width + x) * 3 + channel] = value.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
+    run_vpass_f64(&horizontal, &mut result, (height, width * 3), &weights);
     result
 }
 
@@ -1573,76 +1870,56 @@ pub fn resize_lanczos(
     if [height, width] == output {
         return Ok(input.to_vec());
     }
-    let mut source = input.to_vec();
-    if channels == 4 {
-        for p in source.as_chunks_mut::<4>().0.iter_mut() {
+    let source: Cow<'_, [u8]> = if channels == 4 {
+        let mut premul = input.to_vec();
+        for p in premul.as_chunks_mut::<4>().0.iter_mut() {
             for c in 0..3 {
                 p[c] = ((u32::from(p[c]) * u32::from(p[3]) + 127) / 255) as u8;
             }
         }
-    }
-    let weights = |from: usize, to: usize| {
-        let mut weights = coefficients(from, to, (lanczos, 3.0));
-        if let ResizeRounding::Fixed22 = rounding {
-            for (_, values) in &mut weights {
-                for value in values {
-                    *value = (*value * 4194304.0).round();
-                }
-            }
-        }
-        weights
+        Cow::Owned(premul)
+    } else {
+        Cow::Borrowed(input)
     };
-    let sample = |weights: &[f64], pixels: &[u8], first: usize, stride: usize| -> u8 {
-        match rounding {
-            ResizeRounding::F64 => weights
-                .iter()
-                .enumerate()
-                .map(|(i, w)| w * f64::from(pixels[first + i * stride]))
-                .sum::<f64>()
-                .round()
-                .clamp(0.0, 255.0) as u8,
-            ResizeRounding::Fixed22 => {
-                (weights.iter().enumerate().fold(1i64 << 21, |sum, (i, w)| {
-                    sum + *w as i64 * i64::from(pixels[first + i * stride])
-                }) >> 22)
-                    .clamp(0, 255) as u8
-            }
-        }
-    };
-    let horizontal = if width == out_width {
+    let horizontal: Cow<'_, [u8]> = if width == out_width {
         source
     } else {
-        let weights = weights(width, out_width);
         let mut target = vec![0; count(height, out_width)?];
-        for y in 0..height {
-            for (x, (first, coefficients)) in weights.iter().enumerate() {
-                for c in 0..channels {
-                    target[(y * out_width + x) * channels + c] = sample(
-                        coefficients,
-                        &source,
-                        (y * width + first) * channels + c,
-                        channels,
-                    );
-                }
+        match rounding {
+            ResizeRounding::F64 => {
+                let weights = coefficients_flat(width, out_width, (lanczos, 3.0));
+                run_hpass_f64(
+                    &source,
+                    &mut target,
+                    (height, width, out_width, channels),
+                    &weights,
+                );
+            }
+            ResizeRounding::Fixed22 => {
+                let weights = coefficients_fixed22(width, out_width, (lanczos, 3.0));
+                run_hpass_fixed22(
+                    &source,
+                    &mut target,
+                    (height, width, out_width, channels),
+                    &weights,
+                );
             }
         }
-        target
+        Cow::Owned(target)
     };
     let mut target = if height == out_height {
-        horizontal
+        horizontal.into_owned()
     } else {
-        let weights = weights(height, out_height);
         let mut target = vec![0; count(out_height, out_width)?];
-        for (y, (first, coefficients)) in weights.iter().enumerate() {
-            for x in 0..out_width {
-                for c in 0..channels {
-                    target[(y * out_width + x) * channels + c] = sample(
-                        coefficients,
-                        &horizontal,
-                        (first * out_width + x) * channels + c,
-                        out_width * channels,
-                    );
-                }
+        let row_bytes = out_width * channels;
+        match rounding {
+            ResizeRounding::F64 => {
+                let weights = coefficients_flat(height, out_height, (lanczos, 3.0));
+                run_vpass_f64(&horizontal, &mut target, (out_height, row_bytes), &weights);
+            }
+            ResizeRounding::Fixed22 => {
+                let weights = coefficients_fixed22(height, out_height, (lanczos, 3.0));
+                run_vpass_fixed22(&horizontal, &mut target, (out_height, row_bytes), &weights);
             }
         }
         target
@@ -1664,6 +1941,23 @@ pub fn load_image(url: &str) -> Result<RgbImage> {
     decode_image(&bytes, Some(&mime))
 }
 
+const MAX_BASE64_LEN: usize = MAX_ENCODED_BYTES.div_ceil(3) * 4;
+
+fn decode_base64_bounded(data: &str, label: &str) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() <= MAX_BASE64_LEN,
+        "encoded {label} exceeds byte limit"
+    );
+    let mut bytes = Vec::with_capacity(data.len().div_ceil(8).saturating_mul(6));
+    base64::decode_config_buf(data, base64::STANDARD, &mut bytes)
+        .with_context(|| format!("{label} data URL is not valid base64"))?;
+    ensure!(
+        bytes.len() <= MAX_ENCODED_BYTES,
+        "encoded {label} exceeds byte limit"
+    );
+    Ok(bytes)
+}
+
 fn load_encoded(url: &str) -> Result<(Vec<u8>, String)> {
     let (bytes, mime) = if url.starts_with("data:") {
         let (header, data) = url.split_once(',').context("invalid image data URL")?;
@@ -1675,11 +1969,7 @@ fn load_encoded(url: &str) -> Result<(Vec<u8>, String)> {
             matches!(mime, "image/png" | "image/jpeg" | "image/jpg"),
             "only PNG and JPEG image URLs are supported"
         );
-        ensure!(
-            data.len() <= MAX_ENCODED_BYTES * 4 / 3 + 4,
-            "encoded image exceeds byte limit"
-        );
-        (base64::decode(data)?, mime.to_owned())
+        (decode_base64_bounded(data, "image")?, mime.to_owned())
     } else {
         bail!("image URL must be a base64 data URL");
     };
@@ -1697,15 +1987,10 @@ fn load_encoded_video(url: &str) -> Result<Vec<u8>> {
         .and_then(|h| h.strip_suffix(";base64"))
         .context("video data URL must use base64")?;
     ensure!(mime == "video/mp4", "only MP4 video URLs are supported");
-    ensure!(
-        data.len() <= MAX_ENCODED_BYTES * 4 / 3 + 4,
-        "encoded video exceeds byte limit"
-    );
-    base64::decode(data).context("video data URL is not valid base64")
+    decode_base64_bounded(data, "video")
 }
 
-/// Probes one MP4 container: frame geometry, rational rate and decoded frame count.
-fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
+fn write_video_scratch(bytes: &[u8]) -> Result<ScratchVideo> {
     #[cfg(test)]
     if bytes == b"flyingfish-admission-probe-trap" {
         VIDEO_PROBE_TRAP_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1716,7 +2001,10 @@ fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
         bytes.len() <= MAX_ENCODED_BYTES,
         "encoded video exceeds byte limit"
     );
-    let source = ScratchVideo::write(bytes, "mp4")?;
+    ScratchVideo::write(bytes, "mp4")
+}
+
+fn probe_scratch_video(source: &ScratchVideo) -> Result<ProbedVideo> {
     let path = source
         .path()
         .to_str()
@@ -1745,7 +2033,13 @@ fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
         MAX_ENCODED_BYTES,
     )
     .map_err(|error| redact_scratch(error, path))?;
-    let probed = parse_probe(&probe)?;
+    parse_probe(&probe)
+}
+
+/// Probes one MP4 container: frame geometry, rational rate and decoded frame count.
+fn probe_video(bytes: &[u8]) -> Result<(ScratchVideo, ProbedVideo)> {
+    let source = write_video_scratch(bytes)?;
+    let probed = probe_scratch_video(&source)?;
     Ok((source, probed))
 }
 
@@ -2054,7 +2348,7 @@ fn image_format(bytes: &[u8], mime: Option<&str>) -> Result<ImageFormat> {
         Ok(ImageFormat::Png)
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         ensure!(
-            mime.is_none_or(|m| m != "image/png"),
+            mime.is_none_or(|m| matches!(m, "image/jpeg" | "image/jpg")),
             "image MIME does not match JPEG data"
         );
         Ok(ImageFormat::Jpeg)
@@ -2064,7 +2358,7 @@ fn image_format(bytes: &[u8], mime: Option<&str>) -> Result<ImageFormat> {
 }
 
 fn image_dimensions(bytes: &[u8], mime: Option<&str>) -> Result<(usize, usize)> {
-    match image_format(bytes, mime)? {
+    let (width, height) = match image_format(bytes, mime)? {
         ImageFormat::Png => {
             let mut decoder = png::Decoder::new(Cursor::new(bytes));
             decoder.set_ignore_text_chunk(true);
@@ -2074,15 +2368,17 @@ fn image_dimensions(bytes: &[u8], mime: Option<&str>) -> Result<(usize, usize)> 
                 reader.info().animation_control.is_none(),
                 "animated PNG not supported"
             );
-            Ok((reader.info().width as usize, reader.info().height as usize))
+            (reader.info().width as usize, reader.info().height as usize)
         }
         ImageFormat::Jpeg => {
             let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
             decoder.read_info()?;
             let info = decoder.info().context("JPEG has no image info")?;
-            Ok((usize::from(info.width), usize::from(info.height)))
+            (usize::from(info.width), usize::from(info.height))
         }
-    }
+    };
+    checked_pixels(width, height)?;
+    Ok((width, height))
 }
 
 /// RGBA decode with alpha retained; an image without an alpha channel is
@@ -2098,15 +2394,32 @@ pub fn decode_image_rgba(bytes: &[u8], mime: Option<&str>) -> Result<(Vec<u8>, u
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     let mut reader = decoder.read_info()?;
+    ensure!(
+        reader.info().animation_control.is_none(),
+        "animated PNG not supported"
+    );
     let (width, height) = (reader.info().width as usize, reader.info().height as usize);
-    checked_pixels(width, height)?;
-    let mut bytes = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let count = checked_pixels(width, height)?;
+    let (out_color, out_depth) = reader.output_color_type();
+    ensure!(
+        out_depth == png::BitDepth::Eight && out_color == png::ColorType::Rgba,
+        "image-to-3D input has no alpha channel; background removal (RMBG-2.0) is not yet available"
+    );
+    let size = reader
+        .output_buffer_size()
+        .context("PNG output size overflow")?;
+    ensure!(size <= count * 4, "unsupported PNG pixel depth");
+    let mut bytes = vec![0u8; size];
     let info = reader.next_frame(&mut bytes)?;
     ensure!(
         info.bit_depth == png::BitDepth::Eight && info.color_type == png::ColorType::Rgba,
         "image-to-3D input has no alpha channel; background removal (RMBG-2.0) is not yet available"
     );
-    bytes.truncate(width * height * 4);
+    ensure!(
+        info.buffer_size() == count * 4,
+        "PNG RGBA output size mismatch"
+    );
+    bytes.truncate(count * 4);
     Ok((bytes, width, height))
 }
 
@@ -2196,16 +2509,39 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
         "PNG must decode to 8-bit channels"
     );
     let channels = output.color_type.samples();
-    let mut pixels = Vec::with_capacity(count * 3);
-    for pixel in buffer[..output.buffer_size()].chunks_exact(channels) {
-        match output.color_type {
-            png::ColorType::Rgb | png::ColorType::Rgba => pixels.extend_from_slice(&pixel[..3]),
-            png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => {
-                pixels.extend_from_slice(&[pixel[0]; 3])
-            }
-            png::ColorType::Indexed => bail!("PNG palette was not expanded"),
+    let expected_bytes = count * channels;
+    ensure!(
+        output.buffer_size() == expected_bytes,
+        "PNG output size mismatch"
+    );
+    let pixels = match output.color_type {
+        png::ColorType::Rgb => {
+            buffer.truncate(expected_bytes);
+            buffer
         }
-    }
+        png::ColorType::Rgba => {
+            for i in 0..count {
+                buffer.copy_within(i * 4..i * 4 + 3, i * 3);
+            }
+            buffer.truncate(count * 3);
+            buffer
+        }
+        png::ColorType::Grayscale => {
+            let mut pixels = Vec::with_capacity(count * 3);
+            for &v in &buffer[..expected_bytes] {
+                pixels.extend_from_slice(&[v; 3]);
+            }
+            pixels
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut pixels = Vec::with_capacity(count * 3);
+            for p in buffer[..expected_bytes].as_chunks::<2>().0 {
+                pixels.extend_from_slice(&[p[0]; 3]);
+            }
+            pixels
+        }
+        png::ColorType::Indexed => bail!("PNG palette was not expanded"),
+    };
     Ok(RgbImage {
         width,
         height,
@@ -3736,6 +4072,107 @@ mod tests {
         let axes = plan.axes();
         assert_eq!([axes[0][69], axes[1][69], axes[2][69]], [13, 13, 13]);
         assert_eq!([axes[0][134], axes[1][134], axes[2][134]], [23, 23, 23]);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_lanczos_and_header_guards_are_bit_exact_and_reject_bogus_headers() -> Result<()> {
+        // 0xN and oversized MiniCPM grids must error immediately.
+        assert!(mini_cpm_grids(0, 100, 14, 9).is_err());
+        assert!(mini_cpm_grids(16384, 16384, 14, 9).is_err());
+        // Bogus MIME on JPEG signature must be rejected.
+        assert!(image_format(&[0xff, 0xd8, 0xff, 0xe0], Some("image/webp")).is_err());
+        assert!(image_format(&[0xff, 0xd8, 0xff, 0xe0], Some("image/jpeg")).is_ok());
+
+        // Large RGB & RGBA Lanczos (crossing the 65,536-pixel parallel threshold) must match
+        // a direct serial reference byte-for-byte in both F64 and Fixed22 modes.
+        let (h, w, oh, ow) = (260usize, 300usize, 272usize, 256usize);
+        for channels in [3usize, 4] {
+            let mut input = vec![0u8; h * w * channels];
+            for (idx, b) in input.iter_mut().enumerate() {
+                *b = ((idx.wrapping_mul(97) ^ (idx >> 4).wrapping_mul(29)) & 0xff) as u8;
+            }
+            for rounding in [ResizeRounding::F64, ResizeRounding::Fixed22] {
+                let fast = resize_lanczos(&input, [h, w, channels], [oh, ow], rounding)?;
+                // Direct serial reference using the original two-pass definition.
+                let mut src = input.clone();
+                if channels == 4 {
+                    for p in src.as_chunks_mut::<4>().0.iter_mut() {
+                        for c in 0..3 {
+                            p[c] = ((u32::from(p[c]) * u32::from(p[3]) + 127) / 255) as u8;
+                        }
+                    }
+                }
+                let wt_h = coefficients_flat(w, ow, (lanczos, 3.0));
+                let wt_v = coefficients_flat(h, oh, (lanczos, 3.0));
+                let mut horiz = vec![0u8; h * ow * channels];
+                for y in 0..h {
+                    for (x, &(first, off, len)) in wt_h.spans.iter().enumerate() {
+                        let taps = &wt_h.values[off..off + len];
+                        for c in 0..channels {
+                            horiz[(y * ow + x) * channels + c] = match rounding {
+                                ResizeRounding::F64 => {
+                                    taps.iter()
+                                        .enumerate()
+                                        .map(|(i, &wt)| {
+                                            wt * f64::from(src[(y * w + first + i) * channels + c])
+                                        })
+                                        .sum::<f64>()
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8
+                                }
+                                ResizeRounding::Fixed22 => {
+                                    (taps.iter().enumerate().fold(1i64 << 21, |s, (i, &wt)| {
+                                        s + (wt * 4194304.0).round() as i64
+                                            * i64::from(src[(y * w + first + i) * channels + c])
+                                    }) >> 22)
+                                        .clamp(0, 255) as u8
+                                }
+                            };
+                        }
+                    }
+                }
+                let mut serial = vec![0u8; oh * ow * channels];
+                for (y, &(first, off, len)) in wt_v.spans.iter().enumerate() {
+                    let taps = &wt_v.values[off..off + len];
+                    for x in 0..ow {
+                        for c in 0..channels {
+                            serial[(y * ow + x) * channels + c] = match rounding {
+                                ResizeRounding::F64 => taps
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &wt)| {
+                                        wt * f64::from(horiz[((first + i) * ow + x) * channels + c])
+                                    })
+                                    .sum::<f64>()
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8,
+                                ResizeRounding::Fixed22 => {
+                                    (taps.iter().enumerate().fold(1i64 << 21, |s, (i, &wt)| {
+                                        s + (wt * 4194304.0).round() as i64
+                                            * i64::from(
+                                                horiz[((first + i) * ow + x) * channels + c],
+                                            )
+                                    }) >> 22)
+                                        .clamp(0, 255) as u8
+                                }
+                            };
+                        }
+                    }
+                }
+                if channels == 4 {
+                    for p in serial.as_chunks_mut::<4>().0.iter_mut() {
+                        if p[3] != 0 && p[3] != 255 {
+                            for c in 0..3 {
+                                p[c] = (u32::from(p[c]) * 255 / u32::from(p[3])).min(255) as u8;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(fast, serial, "Lanczos mismatch channels={channels}");
+            }
+        }
         Ok(())
     }
 }
