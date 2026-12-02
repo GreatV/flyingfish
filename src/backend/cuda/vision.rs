@@ -1576,7 +1576,7 @@ mod probe {
         let shifted = window_reference(&qf, &kf, &vf, rows, 1);
         let round = |x: f64| -> f64 {
             if fp16 {
-                f64::from(half::f16::from_f64(x).to_f64())
+                half::f16::from_f64(x).to_f64()
             } else {
                 bf16::from_f64(x).to_f64()
             }
