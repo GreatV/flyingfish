@@ -370,12 +370,15 @@ pub(crate) fn validate_nvfp4(
 
 #[cfg(feature = "cuda")]
 pub(crate) struct NvFp4Ops {
+    hopper: Option<HopperNvFp4>,
     dequant: CudaFunction,
     small: Vec<CudaFunction>,
+    ada_stripe: Option<CudaFunction>,
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
     plan: crate::linear_plan::NvFp4MMaxPlan,
+    triple: Option<[CudaFunction; 2]>,
 }
 
 #[cfg(feature = "cuda")]
@@ -398,6 +401,7 @@ impl NvFp4Ops {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mma_m64 = module.load_function("nvfp4_mma_bf16_m64")?;
         let mma_m128 = module.load_function("nvfp4_mma_bf16_m128")?;
+        let triple = Self::three_stage(ctx, [&mma_m64, &mma_m128])?;
         for (label, function) in [
             ("nvfp4_mma_bf16_m64", &mma_m64),
             ("nvfp4_mma_bf16_m128", &mma_m128),
@@ -410,6 +414,7 @@ impl NvFp4Ops {
             );
         }
         Ok(Self {
+            hopper: HopperNvFp4::bind(ctx)?,
             dequant: module.load_function("nvfp4_dequant_bf16")?,
             check_f16_io: device
                 .info
@@ -419,9 +424,43 @@ impl NvFp4Ops {
                 .transpose()?,
             small,
             mma_m64,
+            ada_stripe: Self::load_ada_stripe(ctx)?,
             mma_m128,
             plan,
+            triple,
         })
+    }
+
+    fn load_ada_stripe(ctx: &Arc<CudaContext>) -> Result<Option<CudaFunction>> {
+        use cudarc::driver::sys::CUfunction_attribute as F;
+        if super::cubin::capability(ctx)? != 89 {
+            return Ok(None);
+        }
+        let f =
+            super::cubin::module(ctx, "nvfp4_linear")?.load_function("nvfp4_gemv_ada_stripe")?;
+        ensure!(
+            f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
+                && f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
+            "Ada NVFP4 GEMV has invalid residency"
+        );
+        Ok(Some(f))
+    }
+
+    fn small_kernel<'a>(
+        stripe: Option<&'a CudaFunction>,
+        parent: &'a CudaFunction,
+        m: usize,
+        n: u32,
+        k: u32,
+    ) -> &'a CudaFunction {
+        if m == 1
+            && n.is_multiple_of(4)
+            && k.is_multiple_of(1024)
+            && let Some(f) = stripe
+        {
+            return f;
+        }
+        parent
     }
 
     pub(crate) fn direct_max_rows(&self) -> usize {
@@ -461,6 +500,43 @@ impl NvFp4Ops {
             self.small.len()
         );
         Ok(())
+    }
+
+    const THREE_BYTES: [u32; 2] = [41_472, 69_120];
+
+    fn three_stage(
+        ctx: &Arc<CudaContext>,
+        parents: [&CudaFunction; 2],
+    ) -> Result<Option<[CudaFunction; 2]>> {
+        use cudarc::driver::sys::CUfunction_attribute as F;
+        if super::cubin::capability(ctx)? != 80
+            || super::optin_shared_bytes(ctx)? < 2 * Self::THREE_BYTES[1] as usize
+        {
+            return Ok(None);
+        }
+        let module = super::cubin::module(ctx, "nvfp4_linear")?;
+        let bind = |index: usize, name: &str| -> Result<CudaFunction> {
+            let f = module.load_function(name)?;
+            let bytes = Self::THREE_BYTES[index];
+            ensure!(
+                f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0,
+                "{name} has local memory"
+            );
+            super::set_max_dynamic_shared_bytes(&f, bytes)?;
+            let active =
+                f.occupancy_max_active_blocks_per_multiprocessor(256, bytes as usize, None)?;
+            let parent =
+                parents[index].occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
+            ensure!(
+                active > 0 && active >= parent,
+                "{name} residency {active} below parent {parent}"
+            );
+            Ok(f)
+        };
+        Ok(Some([
+            bind(0, "nvfp4_mma_bf16_m64_three")?,
+            bind(1, "nvfp4_mma_bf16_m128_three")?,
+        ]))
     }
 
     pub fn materialize(
@@ -517,7 +593,13 @@ impl NvFp4Ops {
             self.require_rows(m)?;
             unsafe {
                 stream
-                    .launch_builder(&self.small[m - 1])
+                    .launch_builder(Self::small_kernel(
+                        self.ada_stripe.as_ref(),
+                        &self.small[m - 1],
+                        m,
+                        n,
+                        k,
+                    ))
                     .arg(&codes.ptr)
                     .arg(&scale.ptr)
                     .arg(&global_scale.ptr)
@@ -530,10 +612,27 @@ impl NvFp4Ops {
             return Ok(());
         }
         ensure!(m <= i32::MAX as usize, "NVFP4 MMA M={m} exceeds i32::MAX");
+        if let Some(hopper) = &self.hopper
+            && m <= self.direct_max_rows()
+            && m.is_multiple_of(64)
+            && n.is_multiple_of(128)
+            && k.is_multiple_of(64)
+        {
+            return hopper.run(stream, codes, scale, global_scale, x, y);
+        }
         let (kernel, bm) = if m <= 64 {
             (&self.mma_m64, 64u32)
         } else {
             (&self.mma_m128, 128u32)
+        };
+        let (kernel, shared_mem_bytes) = if let Some(triple) = &self.triple
+            && k.is_multiple_of(64)
+            && k >= 192
+        {
+            let i = usize::from(m > 64);
+            (&triple[i], Self::THREE_BYTES[i])
+        } else {
+            (kernel, 0)
         };
         let blocks = x.shape[0]
             .div_ceil(bm)
@@ -557,7 +656,7 @@ impl NvFp4Ops {
                 .launch(crate::backend::gpu::LaunchConfig {
                     grid_dim: (blocks, 1, 1),
                     block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
+                    shared_mem_bytes,
                 })?;
         }
         self.check_f16_io(stream, x, y.0)
@@ -622,17 +721,36 @@ fn sm90_fp8_tma_geometry(
 
 #[cfg(feature = "cuda")]
 fn encode_fp8_tma_2d(base: u64, cols: usize, rows: usize) -> Result<Fp8TensorMapArg> {
+    let (dims, strides, tile) = sm90_fp8_tma_geometry(base, cols, rows)?;
+    encode_tma_2d(
+        base,
+        cudarc::driver::sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        dims,
+        strides,
+        tile,
+        cudarc::driver::sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn encode_tma_2d(
+    base: u64,
+    element: cudarc::driver::sys::CUtensorMapDataType,
+    global_dim: [u64; 2],
+    global_strides: [u64; 1],
+    box_dim: [u32; 2],
+    swizzle: cudarc::driver::sys::CUtensorMapSwizzle,
+) -> Result<Fp8TensorMapArg> {
     use cudarc::driver::sys::{
-        CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
-        CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeTiled,
+        CUresult, CUtensorMap, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
+        CUtensorMapL2promotion, cuTensorMapEncodeTiled,
     };
-    let (global_dim, global_strides, box_dim) = sm90_fp8_tma_geometry(base, cols, rows)?;
     let element_strides = [1u32, 1];
     let mut map = CUtensorMap { opaque: [0; 16] };
     let status = unsafe {
         cuTensorMapEncodeTiled(
             &mut map,
-            CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            element,
             2,
             base as *mut std::ffi::c_void,
             global_dim.as_ptr(),
@@ -640,7 +758,7 @@ fn encode_fp8_tma_2d(base: u64, cols: usize, rows: usize) -> Result<Fp8TensorMap
             box_dim.as_ptr(),
             element_strides.as_ptr(),
             CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+            swizzle,
             CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
             CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
         )
@@ -650,6 +768,121 @@ fn encode_fp8_tma_2d(base: u64, cols: usize, rows: usize) -> Result<Fp8TensorMap
         "cuTensorMapEncodeTiled failed: {status:?}"
     );
     Ok(Fp8TensorMapArg(map))
+}
+
+#[cfg(feature = "cuda")]
+type HopperMaps = std::collections::BTreeMap<(u64, bool), ([u32; 2], Fp8TensorMapArg)>;
+
+#[cfg(feature = "cuda")]
+struct HopperNvFp4 {
+    kernel: CudaFunction,
+    maps: std::cell::RefCell<HopperMaps>,
+}
+
+#[cfg(feature = "cuda")]
+impl HopperNvFp4 {
+    const SHARED: u32 = 58_384;
+
+    fn bind(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+        use cudarc::driver::sys::CUfunction_attribute as F;
+        if super::cubin::capability(ctx)? != 90 {
+            return Ok(None);
+        }
+        let kernel = super::cubin::module(ctx, "nvfp4_sm90")?.load_function("nvfp4_sm90_bf16")?;
+        let shared =
+            usize::try_from(kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?)?
+                + Self::SHARED as usize;
+        ensure!(
+            shared <= super::optin_shared_bytes(ctx)?
+                && kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0,
+            "Hopper NVFP4 shared/local resource limit"
+        );
+        super::set_max_dynamic_shared_bytes(&kernel, Self::SHARED)?;
+        ensure!(
+            kernel.occupancy_max_active_blocks_per_multiprocessor(
+                128,
+                Self::SHARED as usize,
+                None
+            )? > 0,
+            "Hopper NVFP4 zero residency"
+        );
+        Ok(Some(Self {
+            kernel,
+            maps: Default::default(),
+        }))
+    }
+
+    fn map(&self, ptr: u64, cols: u32, rows: u32, packed: bool) -> Result<Fp8TensorMapArg> {
+        use cudarc::driver::sys::{CUtensorMapDataType as D, CUtensorMapSwizzle as S};
+        let (dtype, bytes, tile, swizzle) = if packed {
+            (
+                D::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                u64::from(cols),
+                [32, 128],
+                S::CU_TENSOR_MAP_SWIZZLE_NONE,
+            )
+        } else {
+            (
+                D::CU_TENSOR_MAP_DATA_TYPE_UINT16,
+                2 * u64::from(cols),
+                [64, 64],
+                S::CU_TENSOR_MAP_SWIZZLE_128B,
+            )
+        };
+        ensure!(
+            ptr != 0 && ptr.is_multiple_of(16) && bytes.is_multiple_of(16),
+            "unaligned Hopper NVFP4 tensor map"
+        );
+        let mut maps = self.maps.borrow_mut();
+        if let Some((shape, map)) = maps.get(&(ptr, packed))
+            && *shape == [cols, rows]
+        {
+            return Ok(*map);
+        }
+        let map = encode_tma_2d(
+            ptr,
+            dtype,
+            [cols.into(), rows.into()],
+            [bytes],
+            tile,
+            swizzle,
+        )?;
+        maps.insert((ptr, packed), ([cols, rows], map));
+        Ok(map)
+    }
+
+    fn run(
+        &self,
+        stream: &Arc<CudaStream>,
+        codes: Tensor<u8, 2>,
+        scale: Tensor<u8, 2>,
+        global: Tensor<f32, 1>,
+        x: Tensor<bf16, 2>,
+        y: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        let [m, k] = x.shape;
+        let n = codes.shape[0];
+        let tx = self.map(x.ptr, k, m, false)?;
+        let tw = self.map(codes.ptr, k / 2, n, true)?;
+        unsafe {
+            stream
+                .launch_builder(&self.kernel)
+                .arg(&tx)
+                .arg(&tw)
+                .arg(&scale.ptr)
+                .arg(&global.ptr)
+                .arg(&y.0.ptr)
+                .arg(&(m as i32))
+                .arg(&(n as i32))
+                .arg(&(k as i32))
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (n / 128, m / 64, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: Self::SHARED,
+                })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -2291,6 +2524,84 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    #[ignore = "GPU window required"]
+    fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let d = Device::new(0)?;
+        let stream = &d.stream;
+        let parent_kernel = super::super::cubin::module(&d.ctx, "nvfp4_linear")?
+            .load_function("nvfp4_gemv_bf16")?;
+        let stripe = NvFp4Ops::load_ada_stripe(&d.ctx)?.context("requires Ada")?;
+        let pick = |n, k| NvFp4Ops::small_kernel(Some(&stripe), &parent_kernel, 1, n, k);
+        for n in [3, 4, 5] {
+            for k in [1008, 1024] {
+                assert_eq!(std::ptr::eq(pick(n, k), &stripe), n == 4 && k == 1024);
+            }
+        }
+        for (n, k) in [
+            (17408, 5120),
+            (5120, 6144),
+            (5120, 17408),
+            (10240, 5120),
+            (6144, 5120),
+            (1024, 5120),
+            (12288, 5120),
+            (248320, 5120),
+        ] {
+            let pattern: Vec<u8> = (0..251).map(|i| (i * 73) as u8).collect();
+            let codes = stream.clone_htod(
+                &pattern
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(n * k / 2)
+                    .collect::<Vec<_>>(),
+            )?;
+            let scales =
+                stream.clone_htod(&(0x30u8..0x51).cycle().take(n * k / 16).collect::<Vec<_>>())?;
+            let gain = stream.clone_htod(&[0.015625f32])?;
+            let mut xs: Vec<_> = (0..k)
+                .map(|i| bf16::from_f32(((i * 17 % 127) as f32 - 63.) / 64.))
+                .collect();
+            let run = |f: &CudaFunction, xs: &[bf16]| -> Result<Vec<bf16>> {
+                let x = stream.clone_htod(xs)?;
+                let mut y = stream.alloc_zeros::<bf16>(n)?;
+                unsafe {
+                    stream
+                        .launch_builder(f)
+                        .arg(&codes)
+                        .arg(&scales)
+                        .arg(&gain)
+                        .arg(&x)
+                        .arg(&mut y)
+                        .arg(&(n as i32))
+                        .arg(&(k as i32))
+                        .launch(super::super::ops::grid(n / 4, 128))?;
+                }
+                Ok(stream.clone_dtoh(&y)?)
+            };
+            let parent = run(&parent_kernel, &xs)?;
+            let got = run(pick(n as u32, k as u32), &xs)?;
+            ensure!(
+                got.iter()
+                    .zip(&parent)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "Ada stripe mismatch at {n}x{k}"
+            );
+            xs.rotate_left(8);
+            ensure!(
+                run(&parent_kernel, &xs)? != parent,
+                "stripe control at {n}x{k}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn sm90_fp8_wgmma_tma_eligibility_and_layout() -> Result<()> {
         assert_eq!(std::mem::size_of::<Fp8TensorMapArg>(), 128);
         assert!(std::mem::align_of::<Fp8TensorMapArg>() >= 64);
@@ -2344,6 +2655,104 @@ mod tests {
         }
         if super::super::cubin::arches().contains(&89) {
             assert!(super::super::cubin::bytes("fp8_sm90", 89).is_none());
+        }
+        Ok(())
+    }
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU window required"]
+    fn nvfp4_hopper_identity_gpu() -> Result<()> {
+        use crate::backend::cuda::contracts::view;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let d = Device::new(0)?;
+        let stream = &d.stream;
+        let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
+        let hopper = HopperNvFp4::bind(&d.ctx)?;
+        for (m, n, k) in [
+            (64usize, 128usize, 64usize),
+            (64, 256, 128),
+            (128, 128, 192),
+            (64, 1024, 5120),
+        ] {
+            let scale: Vec<u8> = (0..n * k / 16)
+                .map(|i| 0x31 + ((i * 13 + i / (k / 16)) % 28) as u8)
+                .collect();
+            let codes: Vec<u8> = (0..n * k / 2)
+                .map(|i| (i * 73 + i / 17 + 31) as u8)
+                .collect();
+            let gain = 0.013183594f32;
+            let select = |r: usize| (r % 64 + 64 * (r % k.div_ceil(64))) % k;
+            let input: Vec<_> = (0..m * k)
+                .map(|i| bf16::from_f32(if i % k == select(i / k) { 1. } else { 0. }))
+                .collect();
+            let w = stream.clone_htod(&codes)?;
+            let s = stream.clone_htod(&scale)?;
+            let g = stream.clone_htod(&[gain])?;
+            let x = stream.clone_htod(&input)?;
+            let mut y = stream.alloc_zeros::<bf16>(m * n)?;
+            let parent = module.load_function(if m <= 64 {
+                "nvfp4_mma_bf16_m64"
+            } else {
+                "nvfp4_mma_bf16_m128"
+            })?;
+            let bm = if m <= 64 { 64 } else { 128 };
+            let config = crate::backend::gpu::LaunchConfig {
+                grid_dim: ((n.div_ceil(128) * m.div_ceil(bm)) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                stream
+                    .launch_builder(&parent)
+                    .arg(&w)
+                    .arg(&s)
+                    .arg(&g)
+                    .arg(&x)
+                    .arg(&mut y)
+                    .arg(&(m as i32))
+                    .arg(&(n as i32))
+                    .arg(&(k as i32))
+                    .launch(config)?;
+            }
+            let baseline = stream.clone_dtoh(&y)?;
+            if let Some(h) = &hopper {
+                let (m, n, k) = (m as u32, n as u32, k as u32);
+                let dest = stream.alloc_zeros::<bf16>(m as usize * n as usize)?;
+                h.run(
+                    stream,
+                    view(&w, stream, 0, [n, k / 2], [u64::from(k / 2), 1])?,
+                    view(&s, stream, 0, [n, k / 16], [u64::from(k / 16), 1])?,
+                    view(&g, stream, 0, [1], [1])?,
+                    view(&x, stream, 0, [m, k], [u64::from(k), 1])?,
+                    &mut TensorMut(view(&dest, stream, 0, [m, n], [u64::from(n), 1])?),
+                )?;
+                y = dest;
+            }
+            let got = stream.clone_dtoh(&y)?;
+            let mut control = 0;
+            for r in 0..m {
+                for o in 0..n {
+                    let col = select(r);
+                    let nib = (codes[(o * k + col) / 2] >> (4 * (col % 2))) & 15;
+                    let group = o * (k / 16) + col / 16;
+                    let expected = crate::fp8::nvfp4_effective_weight(nib, scale[group], gain);
+                    let wrong = crate::fp8::nvfp4_effective_weight(
+                        nib,
+                        scale[o * (k / 16) + (col / 16 + 1) % (k / 16)],
+                        gain,
+                    );
+                    control += usize::from(expected != wrong);
+                    let actual = got[r * n + o];
+                    ensure!(
+                        actual == expected && actual.to_bits() == baseline[r * n + o].to_bits(),
+                        "NVFP4 tile differs at ({r},{o}) K={k} group={group}"
+                    );
+                }
+            }
+            ensure!(control > 0, "group permutation control failed");
         }
         Ok(())
     }
@@ -5239,6 +5648,115 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU window required"]
+    fn nvfp4_three_stage_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let d = Device::new(0)?;
+        let stream = &d.stream;
+        let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
+        let m64 = module.load_function("nvfp4_mma_bf16_m64")?;
+        let m128 = module.load_function("nvfp4_mma_bf16_m128")?;
+        let triple = NvFp4Ops::three_stage(&d.ctx, [&m64, &m128])?;
+        for (m, n, k) in [
+            (17usize, 131usize, 64usize),
+            (63, 128, 128),
+            (64, 129, 192),
+            (65, 257, 256),
+            (127, 129, 80),
+            (128, 1024, 5120),
+        ] {
+            let scale: Vec<u8> = (0..n * k / 16)
+                .map(|i| 0x31 + ((i * 13 + i / (k / 16)) % 28) as u8)
+                .collect();
+            let codes: Vec<u8> = (0..n * k / 2)
+                .map(|i| (i * 73 + i / 17 + 31) as u8)
+                .collect();
+            let gain = 0.013183594f32;
+            let select = |r: usize| (r % 64 + 64 * (r % k.div_ceil(64))) % k;
+            let input: Vec<_> = (0..m * k)
+                .map(|i| bf16::from_f32(if i % k == select(i / k) { 1. } else { 0. }))
+                .collect();
+            let w = stream.clone_htod(&codes)?;
+            let s = stream.clone_htod(&scale)?;
+            let g = stream.clone_htod(&[gain])?;
+            let x = stream.clone_htod(&input)?;
+            let mut y = stream.alloc_zeros::<bf16>(m * n)?;
+            let parent = module.load_function(if m <= 64 {
+                "nvfp4_mma_bf16_m64"
+            } else {
+                "nvfp4_mma_bf16_m128"
+            })?;
+            let bm = if m <= 64 { 64 } else { 128 };
+            let config = crate::backend::gpu::LaunchConfig {
+                grid_dim: ((n.div_ceil(128) * m.div_ceil(bm)) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                stream
+                    .launch_builder(&parent)
+                    .arg(&w)
+                    .arg(&s)
+                    .arg(&g)
+                    .arg(&x)
+                    .arg(&mut y)
+                    .arg(&(m as i32))
+                    .arg(&(n as i32))
+                    .arg(&(k as i32))
+                    .launch(config)?;
+            }
+            let baseline = stream.clone_dtoh(&y)?;
+            if let Some(fns) = &triple {
+                let i = usize::from(m > 64);
+                let mut candidate = stream.alloc_zeros::<bf16>(m * n)?;
+                unsafe {
+                    stream
+                        .launch_builder(&fns[i])
+                        .arg(&w)
+                        .arg(&s)
+                        .arg(&g)
+                        .arg(&x)
+                        .arg(&mut candidate)
+                        .arg(&(m as i32))
+                        .arg(&(n as i32))
+                        .arg(&(k as i32))
+                        .launch(crate::backend::gpu::LaunchConfig {
+                            shared_mem_bytes: NvFp4Ops::THREE_BYTES[i],
+                            ..config
+                        })?;
+                }
+                y = candidate;
+            }
+            let got = stream.clone_dtoh(&y)?;
+            let mut control = 0;
+            for r in 0..m {
+                for o in 0..n {
+                    let col = select(r);
+                    let nib = (codes[(o * k + col) / 2] >> (4 * (col % 2))) & 15;
+                    let group = o * (k / 16) + col / 16;
+                    let expected = crate::fp8::nvfp4_effective_weight(nib, scale[group], gain);
+                    let wrong = crate::fp8::nvfp4_effective_weight(
+                        nib,
+                        scale[o * (k / 16) + (col / 16 + 1) % (k / 16)],
+                        gain,
+                    );
+                    control += usize::from(expected != wrong);
+                    let actual = got[r * n + o];
+                    ensure!(
+                        actual == expected && actual.to_bits() == baseline[r * n + o].to_bits(),
+                        "NVFP4 tile differs at ({r},{o}) K={k} group={group}"
+                    );
+                }
+            }
+            ensure!(control > 0, "group permutation control failed");
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "GPU window required"]
     #[cfg(feature = "cuda")]
