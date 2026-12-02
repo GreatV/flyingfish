@@ -87,6 +87,8 @@ pub enum GdnBlockMode {
 pub struct GdnBlockPlan {
     #[cfg(feature = "cuda")]
     spec: GdnSpec,
+    #[cfg(feature = "cuda")]
+    half_norm: Option<CudaFunction>,
     bindings: GdnBlockBindings,
     mode: GdnBlockMode,
     workspace: GdnWorkspace,
@@ -107,6 +109,46 @@ fn block_tensor<T: Copy, const R: usize>(
         "GDN block tensor layout mismatch"
     );
     Ok((tensor.ptr, tensor.span_bytes))
+}
+
+fn launch_half_gated_norm(
+    kernel: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    domain: RowDomain,
+    input: &GatedRmsInput,
+    output: &TensorMut<bf16, 3>,
+    eps: f32,
+) -> Result<()> {
+    let [rows, heads, _] = input.x.shape;
+    let shape = [rows, heads, DV];
+    domain.validate(rows)?;
+    block_tensor(&input.x, shape)?;
+    block_tensor(&input.gate, shape)?;
+    block_tensor(&input.weight, [DV])?;
+    block_tensor(&output.0, shape)?;
+    let mode = match input.mode {
+        super::ops::GatedRmsMode::SiluBf16 => 0i32,
+        super::ops::GatedRmsMode::SiluF32 => 1,
+        super::ops::GatedRmsMode::SigmoidF32 => 2,
+    };
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(&input.x.ptr)
+            .arg(&input.weight.ptr)
+            .arg(&input.gate.ptr)
+            .arg(&output.0.ptr)
+            .arg(&domain.meta.ptr)
+            .arg(&domain.row_base)
+            .arg(&mode)
+            .arg(&eps)
+            .launch(LaunchConfig {
+                grid_dim: (heads, domain.row_capacity, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    Ok(())
 }
 
 impl GdnBlockPlan {
@@ -177,8 +219,12 @@ impl GdnBlockPlan {
             } else {
                 "gdn_conv_bf16_products_commit"
             })?;
-        let prep = cubin::module(ctx, &format!("gdn/gdn_prep{suffix}"))?
-            .load_function("gdn_block_l2_gates")?;
+        let prep_module = cubin::module(ctx, &format!("gdn/gdn_prep{suffix}"))?;
+        let prep = prep_module.load_function("gdn_block_l2_gates")?;
+        #[cfg(feature = "cuda")]
+        let half_norm = (cubin::capability(ctx)? < 80)
+            .then(|| prep_module.load_function("gdn_half_gated_norm"))
+            .transpose()?;
         let core = cubin::module(ctx, &format!("gdn/gdn_recurrent{suffix}"))?.load_function(
             if preview {
                 "gdn_block_softmax_history_preview"
@@ -217,6 +263,8 @@ impl GdnBlockPlan {
         Ok(Self {
             #[cfg(feature = "cuda")]
             spec,
+            #[cfg(feature = "cuda")]
+            half_norm,
             bindings,
             mode,
             workspace,
@@ -225,6 +273,27 @@ impl GdnBlockPlan {
             configs,
             rows: rows as i32,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn rms_gated(
+        &self,
+        norm: &super::ops::NormOps,
+        stream: &Arc<CudaStream>,
+        domain: RowDomain,
+        input: GatedRmsInput,
+        y: &mut TensorMut<bf16, 3>,
+        eps: f32,
+    ) -> Result<()> {
+        if let Some(kernel) = &self.half_norm {
+            ensure!(
+                input.x.ptr == self.bindings.output.0.ptr
+                    && input.x.shape == self.bindings.output.0.shape,
+                "GDN gated norm must read the prepared block output"
+            );
+            return launch_half_gated_norm(kernel, stream, domain, &input, y, eps);
+        }
+        norm.rms_gated(stream, domain, input, y, eps)
     }
 
     #[cfg(feature = "cuda")]
@@ -1166,40 +1235,23 @@ impl GdnOps {
                 Self::run(plan, stream, meta, phase, scratch)?;
             }
             if let (Some(kernel), Some(input)) = (&plan.kernels.half_norm, gated) {
-                let output = &plan.bindings.core_out.0;
-                input.x.validate()?;
-                input.gate.validate()?;
-                input.weight.validate()?;
+                let output = &plan.bindings.core_out;
                 ensure!(
-                    input.x.ptr == output.ptr
-                        && input.x.shape == output.shape
-                        && input.x.stride == output.stride
-                        && input.gate.shape == output.shape
-                        && input.gate.stride == output.stride
-                        && input.weight.shape == [DV]
-                        && input.weight.stride == [1],
-                    "GDN FP16 gated norm layout mismatch"
+                    input.x.ptr == output.0.ptr && input.x.shape == output.0.shape,
+                    "GDN gated norm must read the prepared core output"
                 );
-                let mode = match input.mode {
-                    super::ops::GatedRmsMode::SiluBf16 => 0i32,
-                    super::ops::GatedRmsMode::SiluF32 => 1,
-                    super::ops::GatedRmsMode::SigmoidF32 => 2,
-                };
-                unsafe {
-                    stream
-                        .launch_builder(kernel)
-                        .arg(&output.ptr)
-                        .arg(&input.weight.ptr)
-                        .arg(&input.gate.ptr)
-                        .arg(&meta.ptr)
-                        .arg(&mode)
-                        .arg(&plan.spec.rms_eps)
-                        .launch(LaunchConfig {
-                            grid_dim: (plan.spec.hv, plan.max_rows, 1),
-                            block_dim: (32, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
-                }
+                launch_half_gated_norm(
+                    kernel,
+                    stream,
+                    RowDomain {
+                        meta,
+                        row_base: 0,
+                        row_capacity: plan.max_rows,
+                    },
+                    input,
+                    output,
+                    plan.spec.rms_eps,
+                )?;
                 return Ok(true);
             }
             return Ok(false);
@@ -2042,6 +2094,141 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires CUDA and compute_75 GDN modules"]
+    fn gdn_block_half_gated_norm_gpu() -> Result<()> {
+        use super::super::ops::{CommonOpsRef, GatedRmsMode};
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = crate::backend::cuda::Device::new(0)?;
+        let s = &device.stream;
+        let spec = GdnSpec {
+            hk: 16,
+            hv: 32,
+            ..GdnSpec::q38()
+        };
+        let rows = 3;
+        let width = (spec.hv * DV) as usize;
+        let mut buffers = GeometryBuffers::new(s, spec, rows, 2)?;
+        let x: Vec<_> = [0xbc00, 0x3c00, 0x4000]
+            .into_iter()
+            .flat_map(|bits| std::iter::repeat_n(bf16::from_bits(bits), width))
+            .collect();
+        buffers.out = s.clone_htod(&x)?;
+        let bindings = buffers.bindings(s, spec, rows, 0)?;
+        let (
+            GdnGateInput::PerHead(a),
+            GdnConvWeights::Fused(conv_weight),
+            GdnDecayWeights::Bf16 { a_log, dt_bias },
+        ) = (bindings.a, bindings.conv_weight, bindings.decay)
+        else {
+            anyhow::bail!("expected per-head Clover fixture");
+        };
+        let valid = s.clone_htod(&[1i32, 1, 0])?;
+        let workspace = GdnWorkspace::new(&spec, rows, false)?;
+        let scratch = s.alloc_zeros::<u8>(workspace.bytes as usize)?;
+        let mut plan = GdnBlockPlan::prepare(
+            &device.ctx,
+            spec,
+            GdnBlockBindings {
+                qkv: bindings.qkv,
+                a,
+                conv_weight,
+                decay: [a_log, dt_bias],
+                valid: geometry_view(&valid, s, [rows], [1], 0)?,
+                output: bindings.core_out,
+            },
+            GdnBlockMode::Commit {
+                state: bindings.s,
+                history: bindings.history,
+                b: bindings.b,
+            },
+            Scratch {
+                ptr: scratch.device_ptr(s).0,
+                bytes: workspace.bytes,
+            },
+        )?;
+        let native = cubin::capability(&device.ctx)? < 80;
+        assert_eq!(plan.half_norm.is_some(), native);
+        if !native {
+            plan.half_norm = Some(
+                gdn_half_module(&device.ctx, "gdn/gdn_prep_h32")?
+                    .load_function("gdn_half_gated_norm")?,
+            );
+        }
+        let metadata = geometry_meta(s, 0, 2)?;
+        let domain = RowDomain {
+            meta: SeqRef {
+                ptr: metadata.device_ptr(s).0,
+            },
+            row_base: 1,
+            row_capacity: 2,
+        };
+        let weights = std::array::from_fn::<_, 128, _>(|i| {
+            bf16::from_f32(if i.is_multiple_of(5) { 1.0 } else { 0.5 })
+        });
+        let w = s.clone_htod(&weights)?;
+        let gate_values: Vec<_> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if i / width == 1 && ((i % width) / 128) % 5 == 1 {
+                    bf16::from_bits(0x4000)
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let z = s.clone_htod(&gate_values)?;
+        let sentinel = bf16::from_bits(0x3555);
+        let y = s.clone_htod(&vec![sentinel; x.len()])?;
+        let shape = [rows, spec.hv, DV];
+        let stride = [width as u64, u64::from(DV), 1];
+        let input = || -> Result<_> {
+            Ok(GatedRmsInput {
+                x: plan.bindings.output.0,
+                weight: geometry_view(&w, s, [DV], [1], 0)?,
+                gate: geometry_view(&z, s, shape, stride, 0)?,
+                mode: GatedRmsMode::SiluF32,
+            })
+        };
+        let mut dst = TensorMut(geometry_view(&y, s, shape, stride, 0)?);
+        let common = CommonOpsRef::new(&device.ctx)?;
+        let expected = |i: usize| {
+            let gate = half::f16::from_bits(gate_values[width + i].to_bits()).to_f32();
+            half::f16::from_f32(
+                weights[i % 128].to_f32() / (1.0 + spec.rms_eps).sqrt()
+                    * (gate / (1.0 + (-gate).exp())),
+            )
+            .to_bits()
+        };
+        plan.rms_gated(&common.norm, s, domain, input()?, &mut dst, spec.rms_eps)?;
+        let result = s.clone_dtoh(&y)?;
+        for (i, value) in result.iter().enumerate() {
+            let bits = if i / width == 1 {
+                expected(i % width)
+            } else {
+                sentinel.to_bits()
+            };
+            assert_eq!(value.to_bits(), bits, "Clover FP16 norm index {i}");
+        }
+        assert_eq!(s.clone_dtoh(&buffers.out)?, x);
+        common
+            .norm
+            .rms_gated(s, domain, input()?, &mut dst, spec.rms_eps)?;
+        let wrong = s.clone_dtoh(&y)?;
+        assert!(
+            wrong[width..2 * width]
+                .iter()
+                .enumerate()
+                .all(|(i, v)| v.to_bits() != expected(i))
+        );
+        println!(
+            "PASS Clover FP16 SiluF32 4096 raw output words, immutable input, 8192 masked words, BF16 wrong on 4096/4096"
+        );
         Ok(())
     }
 

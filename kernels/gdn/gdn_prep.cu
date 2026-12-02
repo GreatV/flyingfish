@@ -132,12 +132,12 @@ extern "C" __global__ void gdn_block_l2_gates(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// One warp normalizes a contiguous 128-channel core output in place.
+// One warp normalizes 128 contiguous core channels.
 extern "C" __global__ void gdn_half_gated_norm(
-        __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* z,
-        const Q38SequenceMeta* meta, int mode, float eps) {
+        const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* z,
+        __nv_bfloat16* y, const Q38SequenceMeta* meta, unsigned row_base, int mode, float eps) {
     q38_meta_guard(meta);
-    const unsigned row = blockIdx.y, head = blockIdx.x, lane = threadIdx.x;
+    const unsigned row = row_base + blockIdx.y, head = blockIdx.x, lane = threadIdx.x;
     if (row >= unsigned(meta->valid_rows)) return;
     const size_t base = (size_t(row) * GDN_PREP_HEADS + head) * 128;
     float values[4], sum = 0.0f;
@@ -157,7 +157,7 @@ extern "C" __global__ void gdn_half_gated_norm(
         if (mode == 0) scaled = bround(scaled);
         scaled = __fmul_rn(scaled, gdn_weight(w[d]));
         if (mode == 0) scaled = bround(scaled);
-        x[base + d] = gdn_half_store(__fmul_rn(scaled, mode == 2 ? sigmoid(gate) : silu(gate)));
+        y[base + d] = gdn_half_store(__fmul_rn(scaled, mode == 2 ? sigmoid(gate) : silu(gate)));
     }
 }
 #endif

@@ -239,7 +239,8 @@ impl GdnBlockMixer {
                 .context("GDN causal tail is not prepared")?
         };
         plan.run(stream)?;
-        common.norm.rms_gated(
+        plan.rms_gated(
+            &common.norm,
             stream,
             *domain,
             GatedRmsInput {
