@@ -1135,6 +1135,60 @@ unsafe fn attention<
                         four!(qk_pair);
                     }};
                 }
+                #[cfg(any(ff_sm80, ff_sm120))]
+                let piped_d128 = D == 128 && !RESIDUAL && !REUSE_Q;
+                #[cfg(any(ff_sm80, ff_sm120))]
+                if piped_d128 {
+                    let mut a_cur = ld4::<0>(qb[0]);
+                    let mut b_cur = ld4::<0>(kb[0]);
+                    macro_rules! qk_pipe_pairs012 {
+                        ($inner:literal) => {{
+                            let b1 = ld4::<{ ($inner / 4) * 128 + 4096 }>(kb[$inner % 4]);
+                            scores[0] = mma::<F16>(a_cur, [b_cur[0], b_cur[1]], scores[0]);
+                            scores[1] = mma::<F16>(a_cur, [b_cur[2], b_cur[3]], scores[1]);
+                            let b2 = ld4::<{ ($inner / 4) * 128 + 8192 }>(kb[$inner % 4]);
+                            scores[2] = mma::<F16>(a_cur, [b1[0], b1[1]], scores[2]);
+                            scores[3] = mma::<F16>(a_cur, [b1[2], b1[3]], scores[3]);
+                            let b3 = ld4::<{ ($inner / 4) * 128 + 12288 }>(kb[$inner % 4]);
+                            scores[4] = mma::<F16>(a_cur, [b2[0], b2[1]], scores[4]);
+                            scores[5] = mma::<F16>(a_cur, [b2[2], b2[3]], scores[5]);
+                            b_cur = b3;
+                        }};
+                    }
+                    macro_rules! qk_step_pipe {
+                        ($inner:literal, $next:literal) => {{
+                            qk_pipe_pairs012!($inner);
+                            let a_next = ld4::<{ ($next / 4) * 128 }>(qb[$next % 4]);
+                            let b_next = ld4::<{ ($next / 4) * 128 }>(kb[$next % 4]);
+                            scores[6] = mma::<F16>(a_cur, [b_cur[0], b_cur[1]], scores[6]);
+                            scores[7] = mma::<F16>(a_cur, [b_cur[2], b_cur[3]], scores[7]);
+                            a_cur = a_next;
+                            b_cur = b_next;
+                        }};
+                        ($inner:literal) => {{
+                            qk_pipe_pairs012!($inner);
+                            scores[6] = mma::<F16>(a_cur, [b_cur[0], b_cur[1]], scores[6]);
+                            scores[7] = mma::<F16>(a_cur, [b_cur[2], b_cur[3]], scores[7]);
+                        }};
+                    }
+                    qk_step_pipe!(0, 1);
+                    qk_step_pipe!(1, 2);
+                    qk_step_pipe!(2, 3);
+                    qk_step_pipe!(3, 4);
+                    qk_step_pipe!(4, 5);
+                    qk_step_pipe!(5, 6);
+                    qk_step_pipe!(6, 7);
+                    qk_step_pipe!(7);
+                } else if D == 256 {
+                    sixteen!(qk_step);
+                } else if D == 64 {
+                    four!(qk_step);
+                } else if D == 96 {
+                    six!(qk_step);
+                } else {
+                    eight!(qk_step);
+                }
+                #[cfg(not(any(ff_sm80, ff_sm120)))]
                 if D == 256 {
                     sixteen!(qk_step);
                 } else if D == 64 {
@@ -1244,30 +1298,6 @@ unsafe fn attention<
                     }
                 }
                 let mut sum = [0.0f32; 2];
-                let mut packed = [[0u32; 4]; 4];
-                let mut residual = [[0u32; 4]; 4];
-                macro_rules! probabilities {
-                    ($n:expr) => {{
-                        let a = probability::<{ D }>(scores[$n][0], negative_peak[0], scale);
-                        let b = probability::<{ D }>(scores[$n][1], negative_peak[0], scale);
-                        let c = probability::<{ D }>(scores[$n][2], negative_peak[1], scale);
-                        let d = probability::<{ D }>(scores[$n][3], negative_peak[1], scale);
-                        sum[0] += a + b;
-                        sum[1] += c + d;
-                        packed[$n / 2][($n % 2) * 2] = pack::<F16>(a, b);
-                        packed[$n / 2][($n % 2) * 2 + 1] = pack::<F16>(c, d);
-                        if D <= 128 && RESIDUAL {
-                            residual[$n / 2][($n % 2) * 2] =
-                                pack_residual::<F16>(a, b, packed[$n / 2][($n % 2) * 2]);
-                            residual[$n / 2][($n % 2) * 2 + 1] =
-                                pack_residual::<F16>(c, d, packed[$n / 2][($n % 2) * 2 + 1]);
-                        }
-                    }};
-                }
-                eight!(probabilities);
-                denominator[0] = denominator[0] * alpha[0] + sum[0];
-                denominator[1] = denominator[1] * alpha[1] + sum[1];
-                peak = next;
                 macro_rules! rescale {
                     ($n:expr) => {{
                         output[$n][0] *= alpha[0];
@@ -1276,68 +1306,196 @@ unsafe fn attention<
                         output[$n][3] *= alpha[1];
                     }};
                 }
-                if D == 256 {
-                    thirty_two!(rescale);
-                } else if D == 64 {
-                    eight!(rescale);
-                } else if D == 96 {
-                    eight!(rescale);
-                    rescale!(8);
-                    rescale!(9);
-                    rescale!(10);
-                    rescale!(11);
-                } else {
-                    sixteen!(rescale);
-                }
-                macro_rules! pv_step {
-                    ($inner:expr) => {{
-                        let a = packed[$inner];
-                        macro_rules! pv_pair {
-                            ($pair:expr) => {{
-                                let b = if D == 256 {
-                                    ld4_trans::<{ ($pair / 4) * 128 + $inner * 8192 }>(
-                                        vb[$pair % 4],
-                                    )
-                                } else if D == 64 {
-                                    ld4_trans::<{ $inner * 2048 }>(vb[$pair % 4])
-                                } else if D == 96 {
-                                    ld4_trans::<{ ($pair / 2) * 4096 + $inner * 1024 }>(
-                                        vb[$pair % 2],
-                                    )
-                                } else {
-                                    ld4_trans::<{ ($pair / 4) * 128 + $inner * 4096 }>(
-                                        vb[$pair % 4],
-                                    )
-                                };
-                                output[$pair * 2] = mma::<F16>(a, [b[0], b[1]], output[$pair * 2]);
-                                output[$pair * 2 + 1] =
-                                    mma::<F16>(a, [b[2], b[3]], output[$pair * 2 + 1]);
+                macro_rules! standard_softmax_pv {
+                    () => {{
+                        let mut packed = [[0u32; 4]; 4];
+                        let mut residual = [[0u32; 4]; 4];
+                        macro_rules! probabilities {
+                            ($n:expr) => {{
+                                let a =
+                                    probability::<{ D }>(scores[$n][0], negative_peak[0], scale);
+                                let b =
+                                    probability::<{ D }>(scores[$n][1], negative_peak[0], scale);
+                                let c =
+                                    probability::<{ D }>(scores[$n][2], negative_peak[1], scale);
+                                let d =
+                                    probability::<{ D }>(scores[$n][3], negative_peak[1], scale);
+                                sum[0] += a + b;
+                                sum[1] += c + d;
+                                packed[$n / 2][($n % 2) * 2] = pack::<F16>(a, b);
+                                packed[$n / 2][($n % 2) * 2 + 1] = pack::<F16>(c, d);
                                 if D <= 128 && RESIDUAL {
-                                    output[$pair * 2] = mma::<F16>(
-                                        residual[$inner],
-                                        [b[0], b[1]],
-                                        output[$pair * 2],
-                                    );
-                                    output[$pair * 2 + 1] = mma::<F16>(
-                                        residual[$inner],
-                                        [b[2], b[3]],
-                                        output[$pair * 2 + 1],
+                                    residual[$n / 2][($n % 2) * 2] =
+                                        pack_residual::<F16>(a, b, packed[$n / 2][($n % 2) * 2]);
+                                    residual[$n / 2][($n % 2) * 2 + 1] = pack_residual::<F16>(
+                                        c,
+                                        d,
+                                        packed[$n / 2][($n % 2) * 2 + 1],
                                     );
                                 }
                             }};
                         }
+                        eight!(probabilities);
+                        denominator[0] = denominator[0] * alpha[0] + sum[0];
+                        denominator[1] = denominator[1] * alpha[1] + sum[1];
+                        peak = next;
                         if D == 256 {
-                            sixteen!(pv_pair);
+                            thirty_two!(rescale);
                         } else if D == 64 {
-                            four!(pv_pair);
+                            eight!(rescale);
                         } else if D == 96 {
-                            six!(pv_pair);
+                            eight!(rescale);
+                            rescale!(8);
+                            rescale!(9);
+                            rescale!(10);
+                            rescale!(11);
                         } else {
-                            eight!(pv_pair);
+                            sixteen!(rescale);
                         }
+                        macro_rules! pv_step {
+                            ($inner:expr) => {{
+                                let a = packed[$inner];
+                                macro_rules! pv_pair {
+                                    ($pair:expr) => {{
+                                        let b = if D == 256 {
+                                            ld4_trans::<{ ($pair / 4) * 128 + $inner * 8192 }>(
+                                                vb[$pair % 4],
+                                            )
+                                        } else if D == 64 {
+                                            ld4_trans::<{ $inner * 2048 }>(vb[$pair % 4])
+                                        } else if D == 96 {
+                                            ld4_trans::<{ ($pair / 2) * 4096 + $inner * 1024 }>(
+                                                vb[$pair % 2],
+                                            )
+                                        } else {
+                                            ld4_trans::<{ ($pair / 4) * 128 + $inner * 4096 }>(
+                                                vb[$pair % 4],
+                                            )
+                                        };
+                                        output[$pair * 2] =
+                                            mma::<F16>(a, [b[0], b[1]], output[$pair * 2]);
+                                        output[$pair * 2 + 1] =
+                                            mma::<F16>(a, [b[2], b[3]], output[$pair * 2 + 1]);
+                                        if D <= 128 && RESIDUAL {
+                                            output[$pair * 2] = mma::<F16>(
+                                                residual[$inner],
+                                                [b[0], b[1]],
+                                                output[$pair * 2],
+                                            );
+                                            output[$pair * 2 + 1] = mma::<F16>(
+                                                residual[$inner],
+                                                [b[2], b[3]],
+                                                output[$pair * 2 + 1],
+                                            );
+                                        }
+                                    }};
+                                }
+                                if D == 256 {
+                                    sixteen!(pv_pair);
+                                } else if D == 64 {
+                                    four!(pv_pair);
+                                } else if D == 96 {
+                                    six!(pv_pair);
+                                } else {
+                                    eight!(pv_pair);
+                                }
+                            }};
+                        }
+                        four!(pv_step);
                     }};
                 }
-                four!(pv_step);
+                #[cfg(any(ff_sm80, ff_sm120))]
+                if piped_d128 {
+                    peak = next;
+                    sixteen!(rescale);
+                    let mut b_cur = ld4_trans::<0>(vb[0]);
+                    macro_rules! pv_pack_and_pairs06 {
+                        ($inner:literal) => {{
+                            let a0 =
+                                probability::<{ D }>(scores[$inner * 2][0], negative_peak[0], scale);
+                            let b0 =
+                                probability::<{ D }>(scores[$inner * 2][1], negative_peak[0], scale);
+                            let c0 =
+                                probability::<{ D }>(scores[$inner * 2][2], negative_peak[1], scale);
+                            let d0 =
+                                probability::<{ D }>(scores[$inner * 2][3], negative_peak[1], scale);
+                            sum[0] += a0 + b0;
+                            sum[1] += c0 + d0;
+                            let p0 = pack::<F16>(a0, b0);
+                            let p1 = pack::<F16>(c0, d0);
+                            let a1 = probability::<{ D }>(
+                                scores[$inner * 2 + 1][0],
+                                negative_peak[0],
+                                scale,
+                            );
+                            let b1 = probability::<{ D }>(
+                                scores[$inner * 2 + 1][1],
+                                negative_peak[0],
+                                scale,
+                            );
+                            let c1 = probability::<{ D }>(
+                                scores[$inner * 2 + 1][2],
+                                negative_peak[1],
+                                scale,
+                            );
+                            let d1 = probability::<{ D }>(
+                                scores[$inner * 2 + 1][3],
+                                negative_peak[1],
+                                scale,
+                            );
+                            sum[0] += a1 + b1;
+                            sum[1] += c1 + d1;
+                            let a_cur = [p0, p1, pack::<F16>(a1, b1), pack::<F16>(c1, d1)];
+                            macro_rules! pv_pair_pipe {
+                                ($pair:literal, $npair:literal) => {{
+                                    let b_next = ld4_trans::<
+                                        { ($npair / 4) * 128 + $inner * 4096 },
+                                    >(vb[$npair % 4]);
+                                    output[$pair * 2] =
+                                        mma::<F16>(a_cur, [b_cur[0], b_cur[1]], output[$pair * 2]);
+                                    output[$pair * 2 + 1] = mma::<F16>(
+                                        a_cur,
+                                        [b_cur[2], b_cur[3]],
+                                        output[$pair * 2 + 1],
+                                    );
+                                    b_cur = b_next;
+                                }};
+                            }
+                            pv_pair_pipe!(0, 1);
+                            pv_pair_pipe!(1, 2);
+                            pv_pair_pipe!(2, 3);
+                            pv_pair_pipe!(3, 4);
+                            pv_pair_pipe!(4, 5);
+                            pv_pair_pipe!(5, 6);
+                            pv_pair_pipe!(6, 7);
+                            a_cur
+                        }};
+                    }
+                    macro_rules! pv_step_pipe {
+                        ($inner:literal, $next:literal) => {{
+                            let a_cur = pv_pack_and_pairs06!($inner);
+                            let b_next = ld4_trans::<{ $next * 4096 }>(vb[0]);
+                            output[14] = mma::<F16>(a_cur, [b_cur[0], b_cur[1]], output[14]);
+                            output[15] = mma::<F16>(a_cur, [b_cur[2], b_cur[3]], output[15]);
+                            b_cur = b_next;
+                        }};
+                        ($inner:literal) => {{
+                            let a_cur = pv_pack_and_pairs06!($inner);
+                            output[14] = mma::<F16>(a_cur, [b_cur[0], b_cur[1]], output[14]);
+                            output[15] = mma::<F16>(a_cur, [b_cur[2], b_cur[3]], output[15]);
+                        }};
+                    }
+                    pv_step_pipe!(0, 1);
+                    pv_step_pipe!(1, 2);
+                    pv_step_pipe!(2, 3);
+                    pv_step_pipe!(3);
+                    denominator[0] = denominator[0] * alpha[0] + sum[0];
+                    denominator[1] = denominator[1] * alpha[1] + sum[1];
+                } else {
+                    standard_softmax_pv!();
+                }
+                #[cfg(not(any(ff_sm80, ff_sm120)))]
+                standard_softmax_pv!();
                 wait();
             }};
         }
