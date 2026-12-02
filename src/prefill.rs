@@ -1971,8 +1971,9 @@ mod tests {
             );
         }
         // A DiT floor above every fill of its streamed layers, 300 ms against 25 ms of upload and
-        // 278 ms from disk at these rates, leaves the DiT one host layer, the first of a visit, and
-        // no conditioner layer on disk: the device and the host tier go to the exposed stage.
+        // 278 ms from disk at these rates, leaves the DiT layer 0 resident, so its first streamed
+        // fill follows compute and it keeps no host layer, and no conditioner layer on disk: the
+        // device and the host tier go to the exposed stage.
         for workers in [2usize, 8] {
             let floored = price_dense_stages(
                 stages(40, 0.3),
@@ -1982,7 +1983,10 @@ mod tests {
             )?;
             let tiers = shape(&floored);
             ensure!(
-                tiers[0].1 == 0 && tiers[1].0 == 1 && tiers[1].1 > 0,
+                tiers[0].1 == 0
+                    && tiers[1].0 == 0
+                    && tiers[1].1 > 0
+                    && floored.plans[1].slots[0].is_none(),
                 "workers {workers}: the DiT floor did not move the tiers to the conditioner: {tiers:?}"
             );
             ensure!(
