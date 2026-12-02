@@ -2347,7 +2347,7 @@ mod device {
                     ("convrot_product_n_fast_swizzled_s4", 32, 6, 12, 2),
                 ]);
             } else if sm >= 75 {
-                kernels.push(("convrot_product_n_fast_swizzled", 6, 12, 2));
+                kernels.push(("convrot_product_n_fast_swizzled", 128, 6, 12, 2));
                 absent.extend_from_slice(&[
                     "convrot_product_n_fast_swizzled_s3",
                     "convrot_product_n_fast_swizzled_s4",
