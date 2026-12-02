@@ -683,6 +683,10 @@ pub(crate) struct Fp8Ops {
     dequant: [CudaFunction; 2],
     #[cfg(feature = "cuda")]
     small: [Vec<CudaFunction>; 2],
+    /// The fp8_linear module instance every kernel of this operator was loaded from: the F16 store
+    /// fault is latched in it.
+    #[cfg(feature = "cuda")]
+    module: Arc<crate::backend::gpu::CudaModule>,
     #[cfg(feature = "cuda")]
     sm90_block: Option<[CudaFunction; 2]>,
     #[cfg(feature = "rocm")]
@@ -890,7 +894,7 @@ impl Fp8Ops {
     fn in_half(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
         let mut ops = Self::published(ctx, rows)?;
         if stored_half {
-            let module = super::cubin::module(ctx, "fp8_linear")?;
+            let module = Arc::clone(&ops.module);
             ops.fake_quant = module.load_function("e4m3_fake_quant_f16")?;
             ops.dequant[1] = module.load_function("fp8_dequant_f16_per_channel")?;
             ops.small[1] = (1..=rows)
@@ -945,6 +949,7 @@ impl Fp8Ops {
                     module.load_function("fp8_block_e8m0_32_mma")?,
                 ],
             ],
+            module,
         })
     }
     #[cfg(feature = "rocm")]
@@ -3830,8 +3835,9 @@ mod tests {
             defects += bad + stored_bad;
             controls += usize::from(control == 0);
         }
-        // A stored value outside the F16 range latches the module's store fault; each read clears it.
-        let module = super::super::cubin::module(&device.ctx, "fp8_linear")?;
+        // A stored value outside the F16 range latches the store fault of the module instance the F16
+        // kernels were loaded from; each read clears it.
+        let module = &stored.module;
         let read_fault = |clear: bool| -> Result<[u8; 4]> {
             let mut symbol = module.get_global("ff_fp16_store_fault", stream)?;
             let bytes = stream.clone_dtoh(&symbol)?;
