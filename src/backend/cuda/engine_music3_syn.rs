@@ -148,6 +148,11 @@ fn bf16_bias(
 
 impl Music3Syn {
     pub fn load(dir: &std::path::Path, d: &Device, max_length: usize) -> Result<Self> {
+        ensure!(
+            !d.info.arch.fp16_stored_half(),
+            "Music3Syn requires native BF16 support; device architecture {} uses FP16 stored half",
+            d.info.arch
+        );
         let spec = crate::music3::SynSpec::read(dir)?;
         let weights = Music3SynWeights::load(dir, &spec, d)?;
         let ops = super::ops::Ops::new(&d.ctx)?;

@@ -269,6 +269,11 @@ impl Runtime {
         );
         let capacity = prompt + frames;
         let device = Device::new(ordinal)?;
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "Music3 AR requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         let (free, total) = device.ctx.mem_get_info()?;
         let initial_free = free;
         ensure!(

@@ -3039,6 +3039,11 @@ impl Breeze {
     ) -> Result<Self> {
         ensure!(runtime.is_dir(), "runtime directory");
         let device = Device::new(ordinal)?;
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "Breeze requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         // Two streams enable event waits. Capture rejects a wait recorded outside it.
         unsafe {
             device.ctx.disable_event_tracking();
