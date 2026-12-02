@@ -364,7 +364,7 @@ pub(super) use crate::verify::percentile;
 #[cfg(feature = "cuda")]
 pub(super) fn uniform_attention_error(
     c: &Config,
-    actual: &[bf16],
+    actual: impl Iterator<Item = f32>,
     expected: &[f64],
     chunk: usize,
     keys: usize,
@@ -372,7 +372,6 @@ pub(super) fn uniform_attention_error(
 ) -> (f64, f64) {
     let accumulation = super::gamma(chunk + keys.div_ceil(chunk), 2f64.powi(-23)) * v_max;
     actual
-        .iter()
         .enumerate()
         .map(|(i, v)| {
             let width = c.num_attention_heads * c.head_dim;
@@ -380,7 +379,7 @@ pub(super) fn uniform_attention_error(
             let head = (i % width) / c.head_dim;
             let kv_head = head / (c.num_attention_heads / c.num_key_value_heads);
             let e = expected[row * c.kv_dim() + kv_head * c.head_dim + i % c.head_dim];
-            let error = (v.to_f32() as f64 - e).abs();
+            let error = (f64::from(v) - e).abs();
             (
                 error,
                 error / (accumulation + crate::verify::bf16_half_ulp(e.abs() + accumulation)),
@@ -497,8 +496,14 @@ fn measure(
                 actual.iter().all(|v| v.is_finite()),
                 "nonfinite calibration output"
             );
-            let (max_error, ratio) =
-                uniform_attention_error(c, &actual, &expected, chunk, l, v_max);
+            let (max_error, ratio) = uniform_attention_error(
+                c,
+                actual.iter().map(|v| v.to_f32()),
+                &expected,
+                chunk,
+                l,
+                v_max,
+            );
             ensure!(
                 ratio <= 1.0,
                 "calibration uniform-attention reference mismatch: max_error={max_error} error/bound={ratio}"
@@ -1645,8 +1650,25 @@ mod long_tests {
         let actual: Vec<_> = (0..c.num_attention_heads)
             .flat_map(|head| vec![bf16::from_f32(head as f32); c.head_dim])
             .collect();
-        let (max_error, _) = uniform_attention_error(&c, &actual, &expected, c.head_dim, 1, 1.0);
+        let (max_error, _) = uniform_attention_error(
+            &c,
+            actual.iter().map(|v| v.to_f32()),
+            &expected,
+            c.head_dim,
+            1,
+            1.0,
+        );
         assert_eq!(max_error, 14.0);
+        let fine = half::f16::from_bits(0x3c01).to_f32();
+        let (max_error, _) = uniform_attention_error(
+            &c,
+            std::iter::repeat_n(fine, c.hidden_size),
+            &vec![1.0; c.kv_dim()],
+            c.head_dim,
+            1,
+            1.0,
+        );
+        assert_eq!(max_error, 1.0 / 1024.0);
     }
 
     #[test]
@@ -2292,7 +2314,7 @@ mod long_tests {
             let expected = calibration_expected(c, &values, shape, length, tree);
             let (error, ratio) = uniform_attention_error(
                 c,
-                &eager,
+                eager.iter().map(|v| v.to_f32()),
                 &expected,
                 plan.chunk,
                 length + if rows == 1 { 0 } else { rows },
