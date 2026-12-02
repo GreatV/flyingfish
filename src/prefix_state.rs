@@ -68,8 +68,8 @@ fn hash_token_ids(prefix_ids: &[u32]) -> String {
     let mut h = Sha256::new();
     let mut buf = [0u8; 4096];
     for chunk in prefix_ids.chunks(buf.len() / 4) {
-        for (slot, &token) in buf.chunks_exact_mut(4).zip(chunk) {
-            slot.copy_from_slice(&token.to_le_bytes());
+        for (slot, &token) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *slot = token.to_le_bytes();
         }
         h.update(&buf[..chunk.len() * 4]);
     }

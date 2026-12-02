@@ -1022,8 +1022,10 @@ impl NativeTableLayout {
         let mut flat = Vec::new();
         let spans = self.read_rows_into(reader, rows, buffer, &mut flat)?;
         let out = flat
-            .chunks_exact(ENGRAM_NATIVE_ROW_BYTES)
-            .map(<[u8]>::to_vec)
+            .as_chunks::<ENGRAM_NATIVE_ROW_BYTES>()
+            .0
+            .iter()
+            .map(|row| row.to_vec())
             .collect();
         Ok((out, spans))
     }
