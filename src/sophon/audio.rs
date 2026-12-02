@@ -15,6 +15,18 @@ pub const PROJECTOR_BF16_F32_MAX_ABS: f32 = 0.013298988342285156;
 const LN_EPS: f32 = 1e-5;
 const RMS_EPS: f32 = 1e-6;
 
+/// Abramowitz & Stegun 7.1.26, |err| <= 1.5e-7.
+fn erf(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0
+        - ((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t + 0.2548296)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioActivation {
     GeluExact,
@@ -33,7 +45,7 @@ impl AudioActivation {
     fn apply(self, value: bf16) -> bf16 {
         let x = value.to_f32();
         let y = match self {
-            Self::GeluExact => 0.5 * x * (1.0 + (x * std::f32::consts::FRAC_1_SQRT_2).erf()),
+            Self::GeluExact => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
             Self::GeluPytorchTanh => {
                 let inner = x + 0.044715 * x * x * x;
                 let k = std::f32::consts::FRAC_2_SQRT_PI * std::f32::consts::FRAC_1_SQRT_2;

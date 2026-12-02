@@ -1,7 +1,7 @@
 //! DuplexJevVisionForConditionalGeneration config arm.
 //! Text RoPE is `rope_parameters`. `ModelSpec::qwen3_vl` is not used.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::model_spec::{equal, exact_keys};
