@@ -322,7 +322,7 @@ impl Detok {
             }
             if !self.pending_bytes.is_empty() {
                 if self.has_strip && self.context.is_empty() && !self.pending_byte_ids.is_empty() {
-                    self.deferred.extend(self.pending_byte_ids.drain(..));
+                    self.deferred.append(&mut self.pending_byte_ids);
                     self.pending_bytes.clear();
                 } else {
                     drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, true, true);

@@ -445,7 +445,8 @@ impl Rules {
         );
         let mut passed = true;
         let binomial = self.systematic.gates.outlier_binomial;
-        let metrics_table: [(&str, fn(&Metrics) -> f64, &[f64], &[f64]); 2] = [
+        type MetricCheck<'a> = (&'static str, fn(&Metrics) -> f64, &'a [f64], &'a [f64]);
+        let metrics_table: [MetricCheck<'_>; 2] = [
             (
                 "mean_abs",
                 |m| m.mean_abs,

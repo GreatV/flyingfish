@@ -930,12 +930,12 @@ mod x86 {
         let mut k = 0;
         while k < full64 {
             let mut xs = [_mm256_setzero_ps(); 8];
-            for j in 0..8 {
-                xs[j] = unsafe { _mm256_loadu_ps(src.as_ptr().add(k + j * 8)) };
+            for (j, slot) in xs.iter_mut().enumerate() {
+                *slot = unsafe { _mm256_loadu_ps(src.as_ptr().add(k + j * 8)) };
             }
             let t = unsafe { transpose8(xs) };
-            for j in 0..8 {
-                unsafe { _mm256_storeu_ps(dst.as_mut_ptr().add(k + j * 8), t[j]) };
+            for (j, &row) in t.iter().enumerate() {
+                unsafe { _mm256_storeu_ps(dst.as_mut_ptr().add(k + j * 8), row) };
             }
             k += 64;
         }
@@ -1000,8 +1000,8 @@ mod x86 {
     #[inline]
     unsafe fn load_x64<const PRE: bool>(x: *const f32, k: usize) -> [__m256; 8] {
         let mut xs = [_mm256_setzero_ps(); 8];
-        for j in 0..8 {
-            xs[j] = unsafe { _mm256_loadu_ps(x.add(k + j * 8)) };
+        for (j, slot) in xs.iter_mut().enumerate() {
+            *slot = unsafe { _mm256_loadu_ps(x.add(k + j * 8)) };
         }
         if PRE { xs } else { unsafe { transpose8(xs) } }
     }
@@ -1010,8 +1010,8 @@ mod x86 {
     #[inline]
     unsafe fn load_bf16_w64(weights: *const bf16, k: usize) -> [__m256; 8] {
         let mut ws = [_mm256_setzero_ps(); 8];
-        for j in 0..8 {
-            ws[j] = unsafe { widen8(weights.add(k + j * 8)) };
+        for (j, slot) in ws.iter_mut().enumerate() {
+            *slot = unsafe { widen8(weights.add(k + j * 8)) };
         }
         unsafe { transpose8(ws) }
     }
@@ -1072,8 +1072,8 @@ mod x86 {
         if rem_vecs > 0 {
             let mut xs = [_mm256_setzero_ps(); 8];
             let mut ws = [_mm256_setzero_ps(); 8];
-            for j in 0..rem_vecs {
-                xs[j] = unsafe { _mm256_loadu_ps(x.as_ptr().add(full64 + j * 8)) };
+            for (j, slot) in xs.iter_mut().enumerate().take(rem_vecs) {
+                *slot = unsafe { _mm256_loadu_ps(x.as_ptr().add(full64 + j * 8)) };
             }
             let mut j = 0;
             while j + 2 <= rem_vecs {
@@ -2572,7 +2572,6 @@ struct PoolShared {
     wake: Condvar,
     caller_parked: AtomicBool,
     error: Mutex<Option<String>>,
-    workers: usize,
     boundaries: ExpertBoundaries,
     // Low nine bits are the published participant count.
     generation: AtomicU64,
@@ -2599,7 +2598,6 @@ struct WorkerContext {
     wake: Arc<WorkerWake>,
     shape: Shape,
     isa: Isa,
-    max_rows: usize,
     max_assignments: usize,
     fp8_slot: Option<Fp8Slot>,
 }
@@ -2818,7 +2816,6 @@ impl ExpertPool {
             wake: Condvar::new(),
             caller_parked: AtomicBool::new(false),
             error: Mutex::new(None),
-            workers,
             boundaries,
             generation: AtomicU64::new(0),
             pending: AtomicBool::new(false),
@@ -2848,7 +2845,6 @@ impl ExpertPool {
                 wake: shared.worker_wakes[index].clone(),
                 shape,
                 isa,
-                max_rows,
                 max_assignments,
                 fp8_slot: fp8_slot.clone(),
             };
@@ -3289,7 +3285,6 @@ fn worker(index: usize, context: WorkerContext) {
         wake: worker_wake,
         shape,
         isa,
-        max_rows: _,
         max_assignments,
         fp8_slot,
     } = context;
@@ -5209,7 +5204,6 @@ mod tests {
             wake: shared.worker_wakes[3].clone(),
             shape: fixture.shape,
             isa: pool.isa,
-            max_rows: 2,
             max_assignments: 4,
             fp8_slot: None,
         };
@@ -5992,7 +5986,8 @@ mod tests {
                 .validate(&fixture.shape, fixture.arena.elements(), None)
                 .is_err()
         );
-        assert!(fp8_slice(&[0u8; 64], &(32..16), 16, "inverted").is_err());
+        let inverted = std::ops::Range { start: 32, end: 16 };
+        assert!(fp8_slice(&[0u8; 64], &inverted, 16, "inverted").is_err());
         let mut scratch = Scratch::new(&fixture.shape);
         let mut one_out = vec![bf16::ZERO; fixture.shape.hidden];
         let lease0 = fixture.arena.lease(&[0])?;
@@ -6111,7 +6106,9 @@ mod tests {
             *b = valid_codes[(i * 37 + 11) % valid_codes.len()];
         }
         for (i, chunk) in slot_bytes[fp8_slot.gate_scale.start as usize..]
-            .chunks_exact_mut(2)
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
             .enumerate()
         {
             let s = bf16::from_f32(0.125 + ((i % 7) as f32) * 0.0625);

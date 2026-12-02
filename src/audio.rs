@@ -53,7 +53,7 @@ impl Radix2Fft {
             *slot = [f64::from(input[source]), 0.0];
         }
         // First stage (span=2): twiddle is [1, 0] and imaginary inputs are 0.
-        for pair in spectrum.chunks_exact_mut(2) {
+        for pair in spectrum.as_chunks_mut::<2>().0 {
             let ur = pair[0][0];
             let xr = pair[1][0];
             pair[0] = [ur + xr, 0.0];
