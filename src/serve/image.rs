@@ -1549,7 +1549,7 @@ fn coefficients_flat(
     let scale = input as f64 / output as f64;
     let filter_scale = scale.max(1.0);
     let support = radius * filter_scale;
-    let est_taps = (2.0 * support).ceil() as usize + 2;
+    let est_taps = ((2.0 * support).ceil() as usize + 2).min(input);
     let mut spans = Vec::with_capacity(output);
     let mut values = Vec::with_capacity(output.saturating_mul(est_taps));
     for out in 0..output {

@@ -3125,7 +3125,10 @@ impl ExpertPool {
 
     /// Waits for the pending job and copies its output; on error the output is left unmodified.
     pub fn finish(&self, mut pending: PendingJob<'_>) -> Result<()> {
-        debug_assert!(std::ptr::eq(self, pending.pool));
+        ensure!(
+            std::ptr::eq(self, pending.pool),
+            "pending job belongs to a different expert pool"
+        );
         pending.armed = false;
         let out = pending.out.take().context("pending job has no output")?;
         self.complete(out)
@@ -3399,7 +3402,7 @@ fn worker(index: usize, context: WorkerContext) {
                 shared.failed.store(true, Ordering::Release);
             }
             let done = shared.finished.fetch_add(1, Ordering::AcqRel) + 1;
-            if done == shared.participants.load(Ordering::Acquire) {
+            if done == (seen & 511) as usize {
                 fence(Ordering::SeqCst);
                 if shared.caller_parked.load(Ordering::SeqCst) {
                     let _guard = shared
@@ -6267,5 +6270,87 @@ mod tests {
         unsafe {
             (arm.down_rows)(&x, &[16], &down, &mut out, Form::Lane8);
         }
+    }
+
+    #[test]
+    fn finish_rejects_pending_job_from_other_pool_and_leaves_both_pools_usable() -> Result<()> {
+        let shape = Shape::new(64, 64)?;
+        let arena = build_arena(&shape, 2);
+        let experts = [weights(&shape, 0)];
+        let hidden: Vec<bf16> = (0..shape.hidden).map(|k| pattern(k, 0.5)).collect();
+        let assignments = [Assignment {
+            row: 0,
+            choice: 0,
+            expert: 0,
+            weight: 1.0,
+        }];
+        let pool_a = ExpertPool::new(2, shape, 1, 1, None)?;
+        let pool_b = ExpertPool::new(2, shape, 1, 1, None)?;
+
+        let mut expected = vec![bf16::ZERO; shape.hidden];
+        pool_a.run(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut expected,
+        })?;
+
+        let mut out_a = vec![bf16::ZERO; shape.hidden];
+        let mut out_b = vec![bf16::ZERO; shape.hidden];
+        let pending_a = pool_a.submit(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut out_a,
+        })?;
+        let pending_b = pool_b.submit(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut out_b,
+        })?;
+
+        let err = pool_b
+            .finish(pending_a)
+            .expect_err("wrong pool must reject foreign pending job");
+        assert!(
+            err.to_string().contains("different expert pool"),
+            "unexpected error: {err:#}"
+        );
+        pool_b.finish(pending_b)?;
+        assert_eq!(out_b, expected);
+
+        let mut reuse_a = vec![bf16::ZERO; shape.hidden];
+        let mut reuse_b = vec![bf16::ZERO; shape.hidden];
+        pool_a.run(Job {
+            form: Form::Lane16,
+            arena: arena.clone(),
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut reuse_a,
+        })?;
+        pool_b.run(Job {
+            form: Form::Lane16,
+            arena,
+            hidden: &hidden,
+            rows: 1,
+            experts: &experts,
+            assignments: &assignments,
+            out: &mut reuse_b,
+        })?;
+        assert_eq!(reuse_a, expected);
+        assert_eq!(reuse_b, expected);
+        Ok(())
     }
 }
