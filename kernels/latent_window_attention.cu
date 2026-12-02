@@ -428,7 +428,11 @@ __device__ __forceinline__ void latent_window_attention_core(
 }
 
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+extern "C" __global__ __launch_bounds__(LWA_THREADS, 4) void latent_window_attention(
+#else
 extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_window_attention(
+#endif
     const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ k_codes,
     const uint8_t* __restrict__ k_scales, const int* __restrict__ slot_ids,
     const float* __restrict__ sink, const float* __restrict__ inv_rotary,
@@ -800,7 +804,11 @@ __device__ __forceinline__ void indexed_attention_core(
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+extern "C" __global__ __launch_bounds__(256, 4) void latent_indexed_attention(
+#else
 extern "C" __global__ __launch_bounds__(256) void latent_indexed_attention(
+#endif
     const __nv_bfloat16* q, const uint8_t* raw, const uint8_t* raw_scales,
     const uint8_t* packed, const uint8_t* packed_scales, const int32_t* selected,
     const uint32_t* committed, const float* sink, const float* inverse,
