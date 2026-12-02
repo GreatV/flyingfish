@@ -44,7 +44,7 @@ pub(super) fn stimulus(n: usize, seed: u32, fp16: bool) -> Vec<bf16> {
 }
 
 fn cache_schema(fp16: bool) -> u32 {
-    2 + u32::from(fp16)
+    4 + u32::from(fp16)
 }
 
 fn rounding_bound(input: usize, fp16: bool) -> f64 {
@@ -194,6 +194,16 @@ impl Environment {
         Ok(cache.choice)
     }
 
+    fn poison(&self, out: &mut CudaSlice<bf16>) -> Result<()> {
+        use cudarc::driver::{DevicePtrMut, result};
+        let bytes = out.len() * size_of::<bf16>();
+        let (ptr, _guard) = out.device_ptr_mut(&self.stream);
+        unsafe {
+            result::memset_d8_async(ptr, 0xff, bytes, self.stream.cu_stream())?;
+        }
+        Ok(())
+    }
+
     fn measure(
         &self,
         shape: LinearShape,
@@ -207,9 +217,20 @@ impl Environment {
         let reference_impl = algorithms
             .first()
             .context("no linear algorithm candidates")?;
+        self.poison(&mut out)?;
         launch(reference_impl, &mut out)?;
         let reference = s.clone_dtoh(&out)?;
         let bound = rounding_bound(shape.input, self.fp16);
+        let qualify = |implementation: &LinearImpl, out: &CudaSlice<bf16>| -> Result<f64> {
+            let actual = s.clone_dtoh(out)?;
+            let candidate = relative_error(&reference, &actual, self.fp16)
+                .with_context(|| format!("linear calibration {implementation:?} {shape:?}"))?;
+            ensure!(
+                candidate <= bound,
+                "{implementation:?} calibration rel_rmse={candidate} exceeds {bound} for {shape:?}"
+            );
+            Ok(candidate)
+        };
         let mut rel_rmse = 0.0f64;
         for implementation in algorithms
             .iter()
@@ -217,15 +238,9 @@ impl Environment {
             .cloned()
             .chain([LinearImpl::Skinny])
         {
+            self.poison(&mut out)?;
             launch(&implementation, &mut out)?;
-            let actual = s.clone_dtoh(&out)?;
-            let candidate = relative_error(&reference, &actual, self.fp16)
-                .with_context(|| format!("linear calibration {implementation:?} {shape:?}"))?;
-            ensure!(
-                candidate <= bound,
-                "{implementation:?} calibration rel_rmse={candidate} exceeds {bound} for {shape:?}"
-            );
-            rel_rmse = rel_rmse.max(candidate);
+            rel_rmse = rel_rmse.max(qualify(&implementation, &out)?);
         }
         let count = self.l2_bytes.max(1024 * 1024);
         let mut flush = s.alloc_zeros::<bf16>(count)?;
@@ -256,8 +271,9 @@ impl Environment {
             launched?;
             let graph = captured?.context("empty linear candidate Graph")?;
             graph.upload()?;
+            self.poison(&mut out)?;
             graph.launch()?;
-            s.synchronize()?;
+            rel_rmse = rel_rmse.max(qualify(&implementation, &out)?);
             let timer = Instant::now();
             let mut samples = Vec::new();
             while timer.elapsed() < Duration::from_millis(20) || samples.len() < 12 {
@@ -514,6 +530,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GPU window"]
+    fn partial_linear_writers_fail_before_timing_gpu() -> Result<()> {
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let d = Device::new(0)?;
+        let ops = Ops::new(&d.ctx)?;
+        let env = Environment::new(
+            &d,
+            &ops,
+            Path::new("."),
+            Rc::new(Closure::new(true, "output coverage".into())),
+        )?;
+        let shape = LinearShape {
+            rows: 8,
+            output: 2048,
+            input: 256,
+        };
+        let s = &d.stream;
+        let source = s.clone_htod(&vec![bf16::ONE; shape.rows * shape.output])?;
+        for graph_only in [false, true] {
+            let result = env.measure(shape, &[LinearImpl::Cublas], |implementation, out| {
+                let captured = s.capture_status()?
+                    != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+                let omit = if graph_only {
+                    captured
+                } else {
+                    *implementation == LinearImpl::Skinny
+                };
+                let n = if omit {
+                    out.len() - shape.output
+                } else {
+                    out.len()
+                };
+                s.memcpy_dtod(&source.slice(..n), &mut out.slice_mut(..n))?;
+                Ok(())
+            });
+            let cause = result.err().context("partial linear writer passed")?;
+            ensure!(
+                cause
+                    .root_cause()
+                    .to_string()
+                    .contains("nonfinite linear calibration output"),
+                "{cause:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cache_rejects_stale_identity_and_wrong_winner() {
         let valid = LinearShape {
             rows: 1,
@@ -559,7 +623,7 @@ mod tests {
             })
         });
         let mut cache = Cache {
-            schema: 2,
+            schema: cache_schema(false),
             choice: LinearChoice {
                 shape,
                 key: key.clone(),
