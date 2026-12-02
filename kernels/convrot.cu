@@ -688,16 +688,6 @@ extern "C" __global__ void __maxnreg__(124) convrot_product(
     convrot_product_tile<false>(codes, scales, qweight, wscale, y, rows, k, n, blockIdx.y, blockIdx.x);
 }
 
-#if __CUDA_ARCH__ == 1200
-extern "C" __global__ void __maxnreg__(124) convrot_product_m_fast(
-    const int8_t* codes, const float* scales, const int8_t* qweight, const float* wscale,
-    __nv_bfloat16* y, int rows, int k, int n) {
-    const unsigned m_tile = blockIdx.x + blockIdx.z * gridDim.x;
-    if (m_tile * CONVROT_BM >= static_cast<unsigned>(rows)) return;
-    convrot_product_tile<true, true>(codes, scales, qweight, wscale, y, rows, k, n, m_tile, blockIdx.y);
-}
-#endif
-
 extern "C" __global__ void __maxnreg__(124) convrot_product_n_fast_ldsm(
     const int8_t* codes, const float* scales, const int8_t* qweight, const float* wscale,
     __nv_bfloat16* y, int rows, int k, int n) {
@@ -1118,7 +1108,7 @@ extern "C" __global__ void __maxnreg__(124) convrot_product_n_fast_swizzled_s4(
     convrot_product_tile_pipelined<4>(codes, scales, qweight, wscale, y, rows, k, n);
 }
 
-#if __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1200
+#if __CUDA_ARCH__ >= 800
 extern "C" __global__ void __maxnreg__(124) convrot_product_m_fast_s2(
     const int8_t* codes, const float* scales, const int8_t* qweight, const float* wscale,
     __nv_bfloat16* y, int rows, int k, int n) {
