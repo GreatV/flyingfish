@@ -1649,11 +1649,16 @@ impl Decode {
 
     fn convert_peer_words(
         stream: &Arc<CudaStream>,
-        kernel: &crate::backend::gpu::CudaFunction,
+        handles: &(CudaFunction, CudaFunction, bool),
         ptr: u64,
         count: usize,
-        half: bool,
+        to_peer: bool,
     ) -> Result<()> {
+        let (kernel, half) = if to_peer {
+            (&handles.0, handles.2)
+        } else {
+            (&handles.1, !handles.2)
+        };
         let n = u64::try_from(count)?;
         unsafe {
             stream
@@ -1740,8 +1745,8 @@ impl Decode {
                 )
                 .context("cuMemcpyHtoDAsync decode peer recv h->1")?;
             }
-            if let Some((kernel, _, half)) = &peer.convert_peer {
-                Self::convert_peer_words(pstream, kernel, recv_base, rows * hidden, *half)?;
+            if let Some(handles) = &peer.convert_peer {
+                Self::convert_peer_words(pstream, handles, recv_base, rows * hidden, true)?;
             }
             // SAFETY: recv_base owns layout.send_bytes on GPU 1 and x/ids/weights offsets are 16-byte aligned and disjoint.
             let (p_x, p_ids, p_weights) = unsafe {
@@ -2129,14 +2134,8 @@ impl Decode {
                 )
                 .context("cuMemcpyHtoDAsync decode peer routed h->0")?;
             }
-            if let Some((_, kernel, _)) = &peer.convert_peer {
-                Self::convert_peer_words(
-                    stream,
-                    kernel,
-                    routed_in.ptr,
-                    rows * hidden,
-                    self.physical_half,
-                )?;
+            if let Some(handles) = &peer.convert_peer {
+                Self::convert_peer_words(stream, handles, routed_in.ptr, rows * hidden, false)?;
             }
             #[cfg(all(test, feature = "cuda"))]
             if let Some((word_idx, bits)) = peer.perturb_word {
