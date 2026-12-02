@@ -2008,6 +2008,15 @@ impl ModelSpec {
         }
     }
 
+    /// The GLM-5.3 draft layer's routed scaling, SwiGLU limit and RMS norm eps.
+    pub fn glm_mtp_constants(&self) -> Result<(f32, f32, f32)> {
+        let glm = self
+            .glm5_next
+            .as_ref()
+            .context("the spec holds no GLM-5.3 config")?;
+        Ok((glm.routed_scaling_factor, glm.swiglu_limit, self.rms_eps))
+    }
+
     pub fn routed_weight_boundary(&self) -> RoutedWeightBoundary {
         match self.architecture {
             Architecture::Flint | Architecture::Glm5Next | Architecture::Clover => {
@@ -4683,6 +4692,32 @@ mod diffusion_rope_tests {
             table[512 + 64].to_f32() == 1.0,
             "pairs beyond the rotary dim must not rotate"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod glm_mtp_tests {
+    use super::*;
+
+    #[test]
+    fn draft_layer_constants_follow_the_text_config() -> Result<()> {
+        let mut root: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/data/glm53-flash-config.json"))?;
+        let generation = serde_json::Value::Null;
+        let published = ModelSpec::glm5_next(&root, &generation)?.glm_mtp_constants()?;
+        assert_eq!(published, (2.5, 10.0, 1e-5));
+        for (key, value) in [
+            ("routed_scaling_factor", 3.5),
+            ("swiglu_limit", 7.0),
+            ("rms_norm_eps", 2e-5),
+        ] {
+            root["text_config"][key] = value.into();
+        }
+        let changed = ModelSpec::glm5_next(&root, &generation)?.glm_mtp_constants()?;
+        assert_eq!(changed.0, 3.5, "routed scaling");
+        assert_eq!(changed.1, 7.0, "SwiGLU limit");
+        assert_eq!(changed.2, 2e-5, "RMS norm eps");
         Ok(())
     }
 }

@@ -12,6 +12,7 @@ use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeW
 use crate::backend::cuda::ops::{CommonOpsRef, NormOps};
 use crate::backend::gpu::DevicePtr;
 use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
+use crate::model_spec::ModelSpec;
 use crate::op_contract::{DsaMeta, DsaSpec};
 use anyhow::{Context, Result};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream};
@@ -424,6 +425,7 @@ pub(crate) struct GlmMtpRuntime {
 
     pub(crate) last_route: Option<(Vec<i32>, Vec<f32>)>,
     pub(crate) last_staged_experts: usize,
+    pub(crate) rms_eps: f32,
 
     pub(crate) _standalone_dsa: Option<DsaState>,
 }
@@ -435,6 +437,7 @@ impl GlmMtpRuntime {
         _blas: &Blas,
         standalone_weights: bool,
         capacity: usize,
+        spec: &ModelSpec,
     ) -> Result<Self> {
         unsafe {
             device.ctx.disable_event_tracking();
@@ -496,16 +499,7 @@ impl GlmMtpRuntime {
             unsafe { std::slice::from_raw_parts(info.address as *const u8, info.len) }
         };
 
-        let config_str = std::fs::read_to_string(model_dir.join("config.json"))?;
-        let config_val: serde_json::Value = serde_json::from_str(&config_str)?;
-        let routed_scaling_factor = config_val
-            .get("routed_scaling_factor")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(2.5) as f32;
-        let swiglu_limit = config_val
-            .get("swiglu_limit")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(10.0) as f32;
+        let (routed_scaling_factor, swiglu_limit, rms_eps) = spec.glm_mtp_constants()?;
 
         let dsa_spec = DsaSpec::glm53();
         let dsa_plan = DsaPlan::new(&device.ctx, &device.info, dsa_spec, capacity as u32, 1)?;
@@ -901,6 +895,7 @@ impl GlmMtpRuntime {
             index_outputs: GlmDsaOutputs::new(1, stream)?,
             last_route: None,
             last_staged_experts: 0,
+            rms_eps,
             _standalone_dsa,
         })
     }
@@ -1112,7 +1107,7 @@ impl GlmMtpRuntime {
             &self.enorm_w,
             &mut self.enorm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
         run_rms_norm(
             &stream,
@@ -1121,7 +1116,7 @@ impl GlmMtpRuntime {
             &self.hnorm_w,
             &mut self.hnorm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
         run_concat_eh(
             &stream,
@@ -1140,6 +1135,8 @@ impl GlmMtpRuntime {
             &mut self.x_buf,
             (1, 4096, 8192),
         )?;
+        // Two copies below hold stage taps for the tests (read_stage_taps).
+        #[cfg(test)]
         stream.memcpy_dtod(&self.x_buf, &mut self.x_init_buf)?;
         run_rms_norm(
             &stream,
@@ -1148,8 +1145,9 @@ impl GlmMtpRuntime {
             &self.input_norm_w,
             &mut self.x_norm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
+        #[cfg(test)]
         stream.memcpy_dtod(&self.x_norm_buf, &mut self.x_norm1_buf)?;
         run_linear_bf16(
             &stream,
@@ -1166,7 +1164,7 @@ impl GlmMtpRuntime {
             &self.kv_a_norm_w,
             &mut self.kv_latent_buf,
             (1, 512),
-            1e-5,
+            self.rms_eps,
         )?;
 
         let cap = dsa_state.token_ids.len();
@@ -1253,7 +1251,7 @@ impl GlmMtpRuntime {
             &self.q_a_norm_w,
             &mut self.q_a_norm_buf,
             (1, 1536),
-            1e-5,
+            self.rms_eps,
         )?;
         run_linear_bf16(
             &stream,
@@ -1362,7 +1360,7 @@ impl GlmMtpRuntime {
             &self.post_norm_w,
             &mut self.x_norm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
 
         let (x_norm_ptr, _) = self.x_norm_buf.device_ptr(&stream);
@@ -1386,7 +1384,7 @@ impl GlmMtpRuntime {
             &self.head_norm_w,
             &mut self.head_norm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
 
         let target_head = match head_w {
