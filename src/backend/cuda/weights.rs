@@ -402,6 +402,7 @@ pub(crate) struct CohortStorage {
     disk: crate::experts::disk::DiskReader,
     backing: Option<crate::experts::arena::BlockLease>,
     claims: Vec<crate::experts::arena::WriteClaim>,
+    upload_unretired: bool,
     ready: crate::backend::gpu::CudaEvent,
     readers: crate::backend::gpu::CudaEvent,
     upload: Arc<CudaStream>,
@@ -411,6 +412,47 @@ pub(crate) struct CohortStorage {
 
 #[cfg(feature = "cuda")]
 impl CohortStorage {
+    pub(crate) fn upload_residents<'a>(
+        device: &Device,
+        storage: &ExpertStorage,
+        initial: &[Vec<u32>],
+        slot_bytes: u64,
+        mut read: impl FnMut(u32, u32) -> Result<crate::experts::disk::SlotLease<'a>>,
+    ) -> Result<()> {
+        let mut staging =
+            super::copy::pinned_zeros::<bf16>(&device.ctx, usize::try_from(slot_bytes / 2)?)?;
+        let mut pending = false;
+        let result = (|| -> Result<()> {
+            for (layer, experts) in initial.iter().enumerate() {
+                for &expert in experts {
+                    let guard = read(layer as u32, expert)?;
+                    if pending {
+                        device.upload.synchronize()?;
+                        pending = false;
+                    }
+                    guard.copy_logical(staging.as_mut_slice()?)?;
+                    drop(guard);
+                    let destination = storage.slot(layer as u32, expert)?.0;
+                    let source = staging.as_slice()?;
+                    pending = true;
+                    // The shared pin stays immutable until this transfer retires.
+                    unsafe { super::copy::htod_async(destination, source, &device.upload)? };
+                }
+            }
+            Ok(())
+        })();
+        if pending && let Err(error) = device.upload.synchronize() {
+            // An unretired DMA still owns this source.
+            std::mem::forget(staging);
+            let drain = format!("retire resident expert upload: {error}");
+            return Err(match result {
+                Err(cause) => cause.context(drain),
+                Ok(()) => anyhow::Error::from(error).context("retire resident expert upload"),
+            });
+        }
+        result
+    }
+
     pub(crate) fn load(
         device: &Device,
         directory: &Path,
@@ -444,26 +486,16 @@ impl CohortStorage {
             catalogue: &catalogue,
             reader: &disk,
         })?;
-        let mut staging =
-            super::copy::pinned_zeros::<bf16>(&device.ctx, catalogue.slot_bytes() as usize / 2)?;
-        for (layer, experts) in initial.iter().enumerate() {
-            for &expert in experts {
-                let slot =
-                    disk.read_expert(layer as u32, expert, &catalogue, catalogue.slot_bytes())?;
-                let guard = disk.values(slot)?;
-                guard.copy_logical(staging.as_mut_slice()?)?;
-                drop(guard);
-                // The pinned slot and destination remain live until upload synchronization.
-                unsafe {
-                    super::copy::htod_async(
-                        storage.slot(layer as u32, expert)?.0,
-                        staging.as_slice()?,
-                        &device.upload,
-                    )?;
-                }
-                device.upload.synchronize()?;
-            }
-        }
+        Self::upload_residents(
+            device,
+            &storage,
+            &initial,
+            catalogue.slot_bytes(),
+            |layer, expert| {
+                let slot = disk.read_expert(layer, expert, &catalogue, catalogue.slot_bytes())?;
+                disk.values(slot)
+            },
+        )?;
         let backing = storage
             .host()
             .map(|arena| arena.lease(&(0..capacity.host_blocks).collect::<Vec<_>>()))
@@ -487,6 +519,7 @@ impl CohortStorage {
             disk,
             backing,
             claims: Vec::with_capacity(capacity.prefill_staging_slots as usize),
+            upload_unretired: false,
             ready,
             readers: device.ctx.new_event(None)?,
             upload: device.upload.clone(),
@@ -578,7 +611,7 @@ impl CohortStorage {
         layer: u32,
         experts: &[u32],
     ) -> Result<[u64; 2]> {
-        use crate::experts::plan::Tier;
+        ensure!(!self.upload_unretired, "cohort upload could not be retired");
         ensure!(
             !experts.is_empty() && experts.len() <= self.staging as usize,
             "cohort wave outside staging capacity"
@@ -587,6 +620,29 @@ impl CohortStorage {
         self.claims.clear();
         self.readers.record(stream)?;
         self.upload.wait(&self.readers)?;
+        let result = self.submit_wave(layer, experts);
+        // The event covers every submitted prefix, including a wave that returned a read error.
+        if let Err(record) = self.ready.record(&self.upload) {
+            let mut failure =
+                anyhow::Error::from(record).context("record cohort upload completion");
+            if let Err(drain) = self.upload.synchronize() {
+                self.upload_unretired = true;
+                // The registered allocation has no proven completion, including at teardown.
+                std::mem::forget(self.storage.host.take());
+                failure = failure.context(format!("drain cohort upload: {drain}"));
+            }
+            return Err(match result {
+                Ok(_) => failure,
+                Err(error) => error.context(format!("{failure:#}")),
+            });
+        }
+        let bytes = result?;
+        stream.wait(&self.ready)?;
+        Ok(bytes)
+    }
+
+    fn submit_wave(&mut self, layer: u32, experts: &[u32]) -> Result<[u64; 2]> {
+        use crate::experts::plan::Tier;
         let mut bytes = [0u64; 2];
         for (slot, &expert) in experts.iter().enumerate() {
             let destination = self.storage.staging(slot as u32)?.0;
@@ -621,16 +677,15 @@ impl CohortStorage {
                     guard.copy_logical(claim.slice()?)?;
                     drop(guard);
                     // The writer claim remains owned until ready synchronizes the upload.
-                    unsafe {
-                        super::copy::htod_async(destination, claim.slice()?, &self.upload)?;
-                    }
+                    let submitted = unsafe {
+                        super::copy::htod_async(destination, claim.slice()?, &self.upload)
+                    };
                     self.claims.push(claim);
+                    submitted?;
                     bytes[1] += self.catalogue.slot_bytes();
                 }
             }
         }
-        self.ready.record(&self.upload)?;
-        stream.wait(&self.ready)?;
         Ok(bytes)
     }
 }
@@ -3591,8 +3646,6 @@ impl WeightCatalog {
         let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
         let order = classic_order(dir, spec)?;
         let mut layers = vec![0usize; spec.layers.len()];
-        let mut shard_alignments = BTreeMap::new();
-        let mut ranges = Vec::new();
         let fixed = Self::dense_fixed_bytes(&manifest)?;
         for entry in manifest.entries.values().filter(|e| e.load) {
             if entry.is_linear_projection()
@@ -3603,20 +3656,6 @@ impl WeightCatalog {
                 layers[layer] = layers[layer]
                     .checked_add(entry.bytes)
                     .context("dense layer size overflow")?;
-                let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
-                    align
-                } else {
-                    let align =
-                        crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
-                            .alignment;
-                    shard_alignments.insert(entry.shard.clone(), align);
-                    align
-                };
-                let offset = entry
-                    .data_start
-                    .checked_add(entry.data_offsets[0])
-                    .context("dense source offset overflow")?;
-                ranges.push((layer, offset, entry.bytes as u64, alignment));
             }
         }
         let (free, total) = d.ctx.mem_get_info()?;
@@ -3631,6 +3670,33 @@ impl WeightCatalog {
                 crate::checkpoint::LoadPolicy::TextOnly,
                 prefix_cache,
             );
+        }
+        let mut shard_alignments = BTreeMap::new();
+        let mut ranges = Vec::new();
+        for entry in manifest
+            .entries
+            .values()
+            .filter(|entry| entry.is_linear_projection())
+        {
+            let Some(layer) = entry.layer else { continue };
+            let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
+                align
+            } else {
+                #[cfg(test)]
+                if tests::DENY_DENSE_DIRECT.get() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                        .with_context(|| format!("open native shard {} direct=true", entry.shard));
+                }
+                let align = crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
+                    .alignment;
+                shard_alignments.insert(entry.shard.clone(), align);
+                align
+            };
+            let offset = entry
+                .data_start
+                .checked_add(entry.data_offsets[0])
+                .context("dense source offset overflow")?;
+            ranges.push((layer as usize, offset, entry.bytes as u64, alignment));
         }
         ensure!(
             !prefix_cache,
@@ -6270,6 +6336,82 @@ mod tests {
         assert_eq!(digest, format!("{:x}", expected.finalize()));
     }
 
+    #[cfg(feature = "cuda")]
+    thread_local! {
+        pub(super) static DENY_DENSE_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and a resident BF16 dense model"]
+    fn dense_resident_fit_needs_no_direct_shard_gpu() -> Result<()> {
+        use crate::prefill::DensePlacement;
+        let directory = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL")?);
+        let runtime = std::env::temp_dir();
+        let paths = (directory.as_path(), runtime.as_path());
+        let spec = crate::model_spec::ModelSpec::read(&directory)?;
+        let device = Device::new(0)?;
+        let mapped = MappedCheckpoint::open(&directory)?;
+        let manifest = mapped.manifest(&spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let expected_bytes = manifest.resident_bytes;
+        let reference = WeightCatalog::load_for_prefix_cache(&directory, &spec, &device)?;
+        let expected_hash = reference
+            .upload_content_sha256
+            .clone()
+            .context("resident reference digest")?;
+        assert_eq!(reference.upload_hashed_bytes, Some(expected_bytes));
+        drop(reference);
+        DENY_DENSE_DIRECT.set(true);
+        let result = (|| -> Result<()> {
+            let fit = WeightCatalog::load_dense(paths, &spec, &device, 0, 0, true, 0)?;
+            assert!(fit.dense.is_none());
+            assert_eq!(
+                (fit.bytes, fit.upload_hashed_bytes),
+                (expected_bytes, Some(expected_bytes))
+            );
+            assert_eq!(
+                fit.upload_content_sha256.as_deref(),
+                Some(expected_hash.as_str())
+            );
+            let norm = device.stream.clone_dtoh(fit.bf16("model.norm.weight")?)?;
+            let bytes: Vec<u8> = norm.iter().flat_map(|value| value.to_le_bytes()).collect();
+            assert_eq!(bytes, mapped.tensor("model.norm.weight")?.data());
+            drop(fit);
+            let (free, total) = device.ctx.mem_get_info()?;
+            let fixed = WeightCatalog::dense_fixed_bytes(&manifest)?;
+            let available = DensePlacement::device_budget(free, total, fixed, 0, 0)?;
+            let projection: usize = manifest
+                .entries
+                .values()
+                .filter(|e| e.layer.is_some() && e.is_linear_projection())
+                .map(|e| e.bytes)
+                .sum();
+            let transient = available
+                .checked_sub(projection / 2)
+                .context("resident gate budget")?;
+            let failure = WeightCatalog::load_dense(paths, &spec, &device, transient, 0, false, 0)
+                .err()
+                .context("forced streaming skipped the direct open")?;
+            assert_eq!(
+                failure
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(libc::EOPNOTSUPP)
+            );
+            let reason = failure.to_string();
+            assert!(
+                manifest.entries.values().any(|e| reason.contains(&e.shard)),
+                "{reason}"
+            );
+            println!(
+                "PASS dense_resident_direct resident_bytes={expected_bytes} prefix_digest=exact norm_bytes=exact forced_stream_errno=EOPNOTSUPP"
+            );
+            Ok(())
+        })();
+        DENY_DENSE_DIRECT.set(false);
+        result
+    }
+
     #[test]
     fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
         let per_layer = 200_000_000usize;
@@ -6335,6 +6477,93 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
+        use crate::experts::{plan::cohort_capacity, runtime::tests::staged};
+        unsafe extern "C" fn hold(data: *mut std::ffi::c_void) {
+            let release = unsafe { Box::from_raw(data.cast::<mpsc::Receiver<()>>()) };
+            let _ = release.recv();
+        }
+
+        let geometry = ExpertGeometry {
+            first_layer: 0,
+            layers: 2,
+            experts: 8,
+            hidden: 128,
+            intermediate: 32,
+            top_k: 2,
+        };
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * slot,
+            11 * slot,
+            2,
+            2,
+        )?;
+        let device = Device::new(0)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let gate = 2 * 32 * 128 * 2usize;
+        let down = 128 * 32 * 2usize;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len((8 * gate + 6 * down) as u64)?;
+        let stale = device.upload.record_event(None)?;
+        stale.synchronize()?;
+        let (release, wait) = mpsc::channel();
+        let wait = Box::into_raw(Box::new(wait));
+        // The callback owns the receiver; dropping the sender on any exit releases it.
+        if let Err(err) =
+            unsafe { super::super::launch_host_func(&device.upload, hold, wait.cast()) }
+        {
+            drop(unsafe { Box::from_raw(wait) });
+            return Err(err);
+        }
+        let failed = store
+            .stage(&device.stream, 0, &[4, 7])
+            .expect_err("truncated expert was accepted");
+        assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+        assert_eq!(store.claims.len(), 1);
+        assert!(stale.is_complete());
+        assert!(
+            !store.ready.is_complete(),
+            "failed wave still exposes the completed prior event"
+        );
+        release.send(())?;
+        store.ready.synchronize()?;
+        std::fs::write(&path, &archive)?;
+        let mut observed = vec![0u8; slot as usize];
+        for expert in [4usize, 7] {
+            if expert == 7 {
+                assert_eq!(store.stage(&device.stream, 0, &[7])?, [0, slot]);
+            }
+            let (address, _) = store.staged(0)?;
+            unsafe { super::super::copy::dtoh_async(&mut observed, address, &device.stream)? };
+            device.stream.synchronize()?;
+            assert_eq!(
+                &observed[..gate],
+                &archive[expert * gate..(expert + 1) * gate]
+            );
+            assert_eq!(
+                &observed[gate..],
+                &archive[8 * gate + expert * down..8 * gate + (expert + 1) * down]
+            );
+        }
+        println!(
+            "PASS partial_cohort_wave disk_reads=2 failed_expert=7 stale_event_detected=true generations=2 byte_mismatches=0"
+        );
         Ok(())
     }
 
