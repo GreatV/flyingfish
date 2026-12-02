@@ -248,8 +248,10 @@ fn reference(blas: &Blas, source: &SafeTensors<'_>, packet: &SafeTensors<'_>) ->
         );
         let x: Vec<_> = x
             .data()
-            .chunks_exact(2)
-            .map(|v| bf16::from_bits(u16::from_le_bytes([v[0], v[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&v| bf16::from_bits(u16::from_le_bytes(v)))
             .collect();
         with_projection(
             blas,
@@ -275,8 +277,10 @@ fn reference(blas: &Blas, source: &SafeTensors<'_>, packet: &SafeTensors<'_>) ->
                     );
                     let bounds: Vec<_> = bounds
                         .data()
-                        .chunks_exact(8)
-                        .map(|v| f64::from_le_bytes(v.try_into().unwrap()))
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&v| f64::from_le_bytes(v))
                         .collect();
                     ensure!(
                         bounds.iter().all(|v| v.is_finite() && *v >= 0.0),
@@ -295,8 +299,8 @@ fn reference(blas: &Blas, source: &SafeTensors<'_>, packet: &SafeTensors<'_>) ->
                         );
                         let mut max = 0.0f64;
                         let mut sq = 0.0;
-                        for (word, bytes) in got.iter().zip(target.data().chunks_exact(4)) {
-                            let wanted = f32::from_le_bytes(bytes.try_into()?);
+                        for (word, bytes) in got.iter().zip(target.data().as_chunks::<4>().0) {
+                            let wanted = f32::from_le_bytes(*bytes);
                             ensure!(wanted.is_finite(), "nonfinite reference output");
                             let delta = f64::from(number(*word)) - f64::from(wanted);
                             max = max.max(delta.abs());
