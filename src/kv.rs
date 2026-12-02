@@ -78,6 +78,11 @@ impl KvFormat {
         heads: usize,
         dim: usize,
     ) -> Result<usize> {
+        ensure!(heads > 0 && dim > 0, "empty KV block geometry");
+        ensure!(
+            self == Self::Bf16 || dim == 256,
+            "8-bit KV requires dimension 256"
+        );
         let end = start.checked_add(tokens).context("KV block overflow")?;
         ensure!(tokens > 0 && end <= prefix, "KV block outside prefix");
         if self == Self::Bf16 {
@@ -89,16 +94,30 @@ impl KvFormat {
         }
         ensure!(
             start.is_multiple_of(GROUP_TOKENS),
-            "compact KV block must start on128-token group"
+            "compact KV block must start on 128-token group"
         );
-        let live = (start..end)
-            .filter(|&p| p < SINK_TOKENS || p >= sealed_until(prefix))
-            .count();
-        let encoded = end.min(sealed_until(prefix)).saturating_sub(start);
-        let stats = encoded / GROUP_TOKENS * dim * 2 + encoded * 2;
-        heads
-            .checked_mul(encoded * dim * 2 + stats * 4 + live * dim * 4)
-            .context("compact prefix bytes overflow")
+        let sealed = sealed_until(prefix);
+        let non_live = end.min(sealed).saturating_sub(start.max(SINK_TOKENS));
+        let live = tokens - non_live;
+        let encoded = end.min(sealed).saturating_sub(start);
+        ensure!(
+            encoded.is_multiple_of(GROUP_TOKENS),
+            "compact KV encoded span must be a multiple of 128"
+        );
+        let mul = |a: usize, b: usize| a.checked_mul(b).context("compact prefix bytes overflow");
+        let k_stats = mul(mul(encoded / GROUP_TOKENS, dim)?, 2)?;
+        let v_stats = mul(encoded, 2)?;
+        let stats = k_stats
+            .checked_add(v_stats)
+            .context("compact prefix bytes overflow")?;
+        let code_bytes = mul(mul(encoded, dim)?, 2)?;
+        let stat_bytes = mul(stats, 4)?;
+        let live_bytes = mul(mul(live, dim)?, 4)?;
+        let per_head = code_bytes
+            .checked_add(stat_bytes)
+            .and_then(|n| n.checked_add(live_bytes))
+            .context("compact prefix bytes overflow")?;
+        mul(heads, per_head)
     }
 }
 
@@ -178,6 +197,45 @@ mod tests {
         assert_eq!([2047, 2048, 2049].map(sealed_until), [0, 0, 0]);
         assert_eq!(ring_slot(63, ring)?, 63);
         assert!(ring_slot(64, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn block_bytes_rejects_invalid_geometry_partial_groups_and_overflow() -> Result<()> {
+        assert!(KvFormat::Bf16.block_bytes(0, 16, 64, 0, 256).is_err());
+        assert!(KvFormat::Bf16.block_bytes(0, 16, 64, 4, 0).is_err());
+        assert!(KvFormat::Affine8.block_bytes(0, 128, 256, 4, 128).is_err());
+        assert!(KvFormat::Affine8.block_bytes(0, 129, 2500, 4, 256).is_err());
+        assert!(
+            KvFormat::Affine8
+                .block_bytes(0, 128, 2500, usize::MAX, 256)
+                .is_err()
+        );
+        for prefix in [128usize, 2048, 2176, 2304, 2560, 4096] {
+            let sealed = sealed_until(prefix);
+            for start in (0..prefix).step_by(GROUP_TOKENS) {
+                let max_len = (prefix - start).min(256);
+                let tokens = if start < sealed {
+                    max_len.min(sealed - start)
+                } else {
+                    max_len
+                };
+                if tokens == 0 {
+                    continue;
+                }
+                let got = KvFormat::Affine8.block_bytes(start, tokens, prefix, 4, 256)?;
+                let live_ref = (start..start + tokens)
+                    .filter(|&p| p < SINK_TOKENS || p >= sealed)
+                    .count();
+                let encoded = (start + tokens).min(sealed).saturating_sub(start);
+                let stats = encoded / GROUP_TOKENS * 256 * 2 + encoded * 2;
+                let expected = 4 * (encoded * 256 * 2 + stats * 4 + live_ref * 256 * 4);
+                assert_eq!(
+                    got, expected,
+                    "prefix={prefix} start={start} tokens={tokens}"
+                );
+            }
+        }
         Ok(())
     }
 }

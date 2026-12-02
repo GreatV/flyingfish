@@ -1,10 +1,10 @@
 //! Pure identity, coverage, and receipts for exact Qwen3.8 prefix snapshots; CPU-only.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::{
@@ -31,8 +31,49 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(value)?)
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+struct Sha256Writer(Sha256);
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sha256_canonical<T: Serialize>(value: &T) -> Result<String> {
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(encode_hex(&writer.0.finalize()))
+}
+
+fn sha256_pair(left: &str, right: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(left.as_bytes());
+    h.update(right.as_bytes());
+    encode_hex(&h.finalize())
+}
+
+fn hash_token_ids(prefix_ids: &[u32]) -> String {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 4096];
+    for chunk in prefix_ids.chunks(buf.len() / 4) {
+        for (slot, &token) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *slot = token.to_le_bytes();
+        }
+        h.update(&buf[..chunk.len() * 4]);
+    }
+    encode_hex(&h.finalize())
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,7 +157,7 @@ impl PrefixIdentity {
             model_id: model_id.into(),
             model_revision: model_revision.into(),
             tokenizer: tokenizer.into(),
-            model_spec_sha256: sha256(&canonical(spec)?),
+            model_spec_sha256: sha256_canonical(spec)?,
             hashed_weight_bytes: 0,
             attention_kv_dtype: "BF16".into(),
             gdn_dtype: "F32".into(),
@@ -200,6 +241,14 @@ impl PrefixIdentity {
         ensure!(!self.tokenizer.is_empty(), "prefix tokenizer is empty");
         ensure!(!self.rope.is_empty(), "prefix rope context is empty");
         ensure!(self.schema == SCHEMA, "prefix schema mismatch");
+        ensure!(
+            is_sha256_hex(&self.model_spec_sha256),
+            "prefix model spec SHA-256 is invalid"
+        );
+        ensure!(
+            self.layer_layout == "layer-major natural engine layout",
+            "prefix layer layout mismatch"
+        );
         ensure!(
             crate::kv::KvFormat::from_tag(&self.attention_kv_dtype).is_ok()
                 && self.gdn_dtype == "F32",
@@ -288,6 +337,46 @@ pub enum PrefixLastInputKind {
     DecodeToken,
 }
 
+impl PrefixBoundary {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.last_token < u32::MAX, "invalid last token");
+        ensure!(
+            is_sha256_hex(&self.token_ids_sha256),
+            "prefix token_ids SHA-256 is invalid"
+        );
+        ensure!(
+            is_sha256_hex(&self.rope_context_sha256),
+            "prefix rope context SHA-256 is invalid"
+        );
+        Ok(())
+    }
+}
+
+fn compute_state_root(
+    capacity: usize,
+    block_tokens: usize,
+    boundary: &PrefixBoundary,
+    attention_merkle_root: &str,
+    gdn_boundary_root: &str,
+) -> String {
+    let combined = merkle(&[
+        sha256(attention_merkle_root.as_bytes()),
+        sha256(gdn_boundary_root.as_bytes()),
+    ]);
+    let mut writer = Sha256Writer(Sha256::new());
+    let _ = write!(
+        writer,
+        "capacity={capacity};block={block_tokens};prefix={};last_token={};token_ids={};last_input={};rope={};pending={};root={combined}",
+        boundary.prefix_tokens,
+        boundary.last_token,
+        boundary.token_ids_sha256,
+        last_input_tag(boundary.last_input_kind),
+        boundary.rope_context_sha256,
+        boundary.pending_next_token,
+    );
+    encode_hex(&writer.0.finalize())
+}
+
 fn last_input_tag(kind: PrefixLastInputKind) -> &'static str {
     match kind {
         PrefixLastInputKind::PrefillChunk => "prefill_chunk",
@@ -344,6 +433,7 @@ pub struct PrefixGeometry {
     pub head_dim: usize,
     pub gdn_s_bytes: usize,
     pub gdn_history_bytes: usize,
+    identity: PrefixIdentity,
     expected: BTreeMap<PrefixDescriptor, PrefixRecordKey>,
 }
 
@@ -379,9 +469,14 @@ impl PrefixGeometry {
         ensure!(block_tokens > 0, "prefix block must be nonempty");
         let kv_format = crate::kv::KvFormat::from_tag(&identity.attention_kv_dtype)?;
         ensure!(
-            kv_format == crate::kv::KvFormat::Bf16 || block_tokens.is_multiple_of(128),
-            "compact KV prefix block must be a multiple of128"
+            kv_format == crate::kv::KvFormat::Bf16
+                || block_tokens.is_multiple_of(crate::kv::GROUP_TOKENS),
+            "compact KV prefix block must be a multiple of {}",
+            crate::kv::GROUP_TOKENS
         );
+        let kv_heads = spec.kv_heads as usize;
+        let head_dim = spec.head_dim as usize;
+        kv_format.layout(capacity, kv_heads, head_dim)?;
         let gdn = GdnSpec::from_model(spec)?;
         let s_bytes = gdn.state_bytes()?;
         let history_bytes = gdn.history_bytes()?;
@@ -417,8 +512,6 @@ impl PrefixGeometry {
             gdn_indices == (0..gdn_layers.len()).collect::<BTreeSet<_>>(),
             "non-contiguous GDN state mapping"
         );
-        let kv_heads = spec.kv_heads as usize;
-        let head_dim = spec.head_dim as usize;
         let mut expected = BTreeMap::new();
         for &layer in &attention {
             for block in 0..prefix_tokens.div_ceil(block_tokens) {
@@ -506,11 +599,16 @@ impl PrefixGeometry {
             head_dim,
             gdn_s_bytes: usize::try_from(s_bytes)?,
             gdn_history_bytes: usize::try_from(history_bytes)?,
+            identity: identity.clone(),
             expected,
         })
     }
 
     pub fn attention_block_bytes(&self, valid_tokens: usize) -> Result<usize> {
+        ensure!(
+            self.kv_format == crate::kv::KvFormat::Bf16,
+            "compact KV block bytes depend on block start; use attention_block_bytes_at"
+        );
         self.attention_block_bytes_at(0, valid_tokens)
     }
     pub fn attention_block_bytes_at(&self, start: usize, valid_tokens: usize) -> Result<usize> {
@@ -539,18 +637,6 @@ impl PrefixGeometry {
         }
     }
 
-    fn expected_keys(&self) -> Result<BTreeMap<String, usize>> {
-        self.expected
-            .iter()
-            .map(|(descriptor, key)| {
-                Ok((
-                    sha256(&canonical(key)?),
-                    self.descriptor_bytes(*descriptor)?,
-                ))
-            })
-            .collect()
-    }
-
     pub fn total_state_bytes(&self) -> Result<usize> {
         self.expected.keys().try_fold(0usize, |sum, descriptor| {
             sum.checked_add(self.descriptor_bytes(*descriptor)?)
@@ -560,6 +646,10 @@ impl PrefixGeometry {
 
     pub fn verify_manifest(&self, manifest: &PrefixManifest) -> Result<()> {
         ensure!(
+            manifest.identity == self.identity,
+            "prefix manifest identity mismatch"
+        );
+        ensure!(
             manifest.capacity == self.capacity
                 && manifest.block_tokens == self.block_tokens
                 && manifest.boundary.prefix_tokens == self.prefix_tokens
@@ -567,28 +657,51 @@ impl PrefixGeometry {
                 && manifest.gdn_layer_count == self.gdn_layers.len(),
             "prefix manifest geometry mismatch"
         );
-        let expected = self.expected_keys()?;
-        let got: BTreeSet<_> = manifest
-            .records
-            .iter()
-            .map(|r| r.key_sha256.clone())
-            .collect();
         ensure!(
-            got == expected.keys().cloned().collect::<BTreeSet<_>>(),
+            manifest.records.len() == self.expected.len(),
             "prefix manifest coverage mismatch"
         );
+        let mut expected = BTreeMap::new();
+        for (&descriptor, key) in &self.expected {
+            let key_sha = sha256_canonical(key)?;
+            let bytes = self.descriptor_bytes(descriptor)?;
+            expected.insert(key_sha, (descriptor, key, bytes));
+        }
+        let mut seen = BTreeSet::new();
+        let mut total = 0usize;
         for receipt in &manifest.records {
-            let expected_bytes = expected
+            ensure!(
+                seen.insert(receipt.key_sha256.as_str()),
+                "duplicate prefix receipt in manifest"
+            );
+            let &(descriptor, expected_key, expected_bytes) = expected
                 .get(&receipt.key_sha256)
                 .context("prefix manifest contains an unknown record")?;
             ensure!(
-                receipt.bytes == *expected_bytes,
+                receipt.key == *expected_key,
+                "prefix manifest record key mismatch for {}",
+                receipt.key_sha256
+            );
+            ensure!(
+                receipt.file == record_path(descriptor.kind, descriptor.layer, descriptor.block),
+                "prefix receipt path mismatch for {}",
+                receipt.key_sha256
+            );
+            ensure!(
+                receipt.bytes == expected_bytes,
                 "prefix receipt byte extent mismatch for {}",
                 receipt.key_sha256
             );
+            total = total
+                .checked_add(receipt.bytes)
+                .context("prefix state byte overflow")?;
         }
         ensure!(
-            manifest.total_state_bytes == self.total_state_bytes()?,
+            seen.len() == expected.len(),
+            "prefix manifest coverage mismatch"
+        );
+        ensure!(
+            manifest.total_state_bytes == total,
             "prefix manifest byte total mismatch"
         );
         Ok(())
@@ -615,11 +728,11 @@ pub struct PrefixBuilder {
 impl PrefixBuilder {
     pub fn new(geometry: PrefixGeometry, boundary: PrefixBoundary) -> Result<Self> {
         geometry.identity_check()?;
+        boundary.validate()?;
         ensure!(
             boundary.prefix_tokens == geometry.prefix_tokens,
             "boundary/geometry prefix mismatch"
         );
-        ensure!(boundary.last_token < u32::MAX, "invalid last token");
         Ok(Self {
             geometry,
             boundary,
@@ -647,8 +760,7 @@ impl PrefixBuilder {
             "prefix record byte count mismatch: got {}, expected {expected_bytes}",
             bytes.len()
         );
-        let key_json = canonical(&key)?;
-        let key_sha = sha256(&key_json);
+        let key_sha = sha256_canonical(&key)?;
         ensure!(
             self.records
                 .insert(
@@ -671,72 +783,40 @@ impl PrefixBuilder {
     }
 
     pub fn finish(self) -> Result<PrefixSnapshot> {
-        let expected = self.geometry.expected_keys()?;
-        let got: BTreeSet<_> = self.records.keys().cloned().collect();
         ensure!(
-            got == expected.keys().cloned().collect::<BTreeSet<_>>(),
+            self.records.len() == self.geometry.expected.len(),
             "prefix coverage mismatch: got {} records, expected {}",
-            got.len(),
-            expected.len()
+            self.records.len(),
+            self.geometry.expected.len()
         );
-        for (key_sha, receipt_bytes) in &self.records {
-            ensure!(
-                receipt_bytes.0.bytes == expected[key_sha]
-                    && receipt_bytes.1.len() == expected[key_sha],
-                "prefix record extent mismatch for {key_sha}"
-            );
-        }
         let mut records = Vec::with_capacity(self.records.len());
         let mut payloads = Vec::with_capacity(self.records.len());
         let mut attention_hashes = Vec::new();
         let mut gdn_hashes = Vec::new();
         let mut total = 0usize;
         for (_, (receipt, payload)) in self.records {
-            ensure!(
-                receipt.sha256 == sha256(&payload),
-                "prefix payload SHA mismatch"
-            );
-            total += payload.len();
-            let bundle = format!("{}{}", receipt.key_sha256, receipt.sha256);
+            total = total
+                .checked_add(payload.len())
+                .context("prefix state byte overflow")?;
+            let leaf = sha256_pair(&receipt.key_sha256, &receipt.sha256);
             match receipt.key.kind {
-                PrefixRecordKind::AttentionKvBlock => {
-                    attention_hashes.push(sha256(bundle.as_bytes()))
-                }
-                PrefixRecordKind::GdnS | PrefixRecordKind::GdnHistory => {
-                    gdn_hashes.push(sha256(bundle.as_bytes()))
-                }
+                PrefixRecordKind::AttentionKvBlock => attention_hashes.push(leaf),
+                PrefixRecordKind::GdnS | PrefixRecordKind::GdnHistory => gdn_hashes.push(leaf),
             }
             records.push(receipt);
             payloads.push(payload);
         }
         let attention_root = merkle(&attention_hashes);
         let gdn_root = merkle(&gdn_hashes);
-        let state_root = sha256(
-            format!(
-                "capacity={};block={};prefix={};token_ids={};last_input={};rope={};pending={};root={}",
-                self.geometry.capacity,
-                self.geometry.block_tokens,
-                self.boundary.prefix_tokens,
-                self.boundary.token_ids_sha256,
-                last_input_tag(self.boundary.last_input_kind),
-                self.boundary.rope_context_sha256,
-                self.boundary.pending_next_token,
-                merkle(&[
-                    sha256(attention_root.as_bytes()),
-                    sha256(gdn_root.as_bytes())
-                ])
-            )
-            .as_bytes(),
+        let state_root = compute_state_root(
+            self.geometry.capacity,
+            self.geometry.block_tokens,
+            &self.boundary,
+            &attention_root,
+            &gdn_root,
         );
         let manifest = PrefixManifest {
-            identity: self
-                .geometry
-                .expected
-                .values()
-                .next()
-                .context("empty prefix geometry")?
-                .identity
-                .clone(),
+            identity: self.geometry.identity,
             capacity: self.geometry.capacity,
             block_tokens: self.geometry.block_tokens,
             boundary: self.boundary,
@@ -764,7 +844,7 @@ fn merkle(leaves: &[String]) -> String {
         }
         level = level
             .chunks(2)
-            .map(|pair| sha256(format!("{}{}", pair[0], pair[1]).as_bytes()))
+            .map(|pair| sha256_pair(&pair[0], &pair[1]))
             .collect();
     }
     level[0].clone()
@@ -776,57 +856,146 @@ pub struct PrefixSnapshot {
     payloads: Vec<Vec<u8>>,
 }
 
-impl PrefixSnapshot {
-    fn validate_manifest_only(&self) -> Result<()> {
-        self.manifest.identity.validate()?;
-        self.manifest.identity.tensor_semantics.validated()?;
-        ensure!(!self.manifest.records.is_empty(), "empty prefix snapshot");
+fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
+    manifest.identity.validate()?;
+    manifest.identity.tensor_semantics.validated()?;
+    manifest.boundary.validate()?;
+    ensure!(!manifest.records.is_empty(), "empty prefix snapshot");
+    ensure!(
+        manifest.block_tokens > 0,
+        "prefix snapshot block must be nonempty"
+    );
+    ensure!(
+        manifest.attention_layer_count > 0 && manifest.gdn_layer_count > 0,
+        "prefix snapshot layer counts must be nonzero"
+    );
+    let kv_format = crate::kv::KvFormat::from_tag(&manifest.identity.attention_kv_dtype)?;
+    ensure!(
+        kv_format == crate::kv::KvFormat::Bf16
+            || manifest
+                .block_tokens
+                .is_multiple_of(crate::kv::GROUP_TOKENS),
+        "compact prefix block_tokens {} must be a multiple of {}",
+        manifest.block_tokens,
+        crate::kv::GROUP_TOKENS
+    );
+    ensure!(
+        manifest.boundary.prefix_tokens > 0 && manifest.boundary.prefix_tokens < manifest.capacity,
+        "prefix snapshot must leave a slot for the pending decode token"
+    );
+    let mut seen_keys = BTreeSet::new();
+    let mut seen_files = BTreeSet::new();
+    let mut attention_layer_blocks = std::collections::BTreeMap::<usize, usize>::new();
+    let mut gdn_s_layers = BTreeSet::new();
+    let mut gdn_history_layers = BTreeSet::new();
+    let mut total = 0usize;
+    for receipt in &manifest.records {
         ensure!(
-            self.manifest.block_tokens > 0,
-            "prefix snapshot block must be nonempty"
+            seen_keys.insert(receipt.key_sha256.as_str()),
+            "duplicate prefix receipt"
         );
         ensure!(
-            self.manifest.boundary.prefix_tokens > 0
-                && self.manifest.boundary.prefix_tokens < self.manifest.capacity,
-            "prefix snapshot must leave a slot for the pending decode token"
+            seen_files.insert(receipt.file.as_str()),
+            "duplicate prefix receipt file path"
         );
-        let mut seen = BTreeSet::new();
-        let mut total = 0usize;
-        for receipt in &self.manifest.records {
-            ensure!(
-                seen.insert(receipt.key_sha256.clone()),
-                "duplicate prefix receipt"
-            );
-            ensure!(
-                receipt.key.identity == self.manifest.identity,
-                "prefix record identity differs from manifest"
-            );
-            let block = if receipt.key.kind == PrefixRecordKind::AttentionKvBlock {
-                receipt.key.token_start / self.manifest.block_tokens
-            } else {
+        ensure!(
+            receipt.key.identity == manifest.identity,
+            "prefix record identity differs from manifest"
+        );
+        let block = match receipt.key.kind {
+            PrefixRecordKind::AttentionKvBlock => {
+                ensure!(
+                    receipt
+                        .key
+                        .token_start
+                        .is_multiple_of(manifest.block_tokens),
+                    "unaligned prefix attention block start"
+                );
+                let expected_end = manifest.boundary.prefix_tokens.min(
+                    receipt
+                        .key
+                        .token_start
+                        .saturating_add(manifest.block_tokens),
+                );
+                ensure!(
+                    receipt.key.token_start < manifest.boundary.prefix_tokens
+                        && receipt.key.token_end == expected_end,
+                    "prefix attention block token range out of bounds"
+                );
+                ensure!(
+                    receipt.key.valid_tokens == receipt.key.token_end - receipt.key.token_start
+                        && receipt.key.valid_tokens <= manifest.block_tokens,
+                    "prefix attention block valid token count mismatch"
+                );
+                *attention_layer_blocks.entry(receipt.key.layer).or_insert(0) += 1;
+                receipt.key.token_start / manifest.block_tokens
+            }
+            PrefixRecordKind::GdnS => {
+                ensure!(
+                    receipt.key.token_start == manifest.boundary.prefix_tokens
+                        && receipt.key.token_end == manifest.boundary.prefix_tokens
+                        && receipt.key.valid_tokens == 0,
+                    "prefix GDN S record token bounds mismatch"
+                );
+                gdn_s_layers.insert(receipt.key.layer);
                 0
-            };
-            ensure!(
-                receipt.file == record_path(receipt.key.kind, receipt.key.layer, block),
-                "prefix receipt path mismatch"
-            );
-            ensure!(
-                receipt.key_sha256 == sha256(&canonical(&receipt.key)?),
-                "prefix key SHA mismatch"
-            );
-            total = total
-                .checked_add(receipt.bytes)
-                .context("prefix receipt byte total overflow")?;
-        }
+            }
+            PrefixRecordKind::GdnHistory => {
+                ensure!(
+                    receipt.key.token_start == manifest.boundary.prefix_tokens
+                        && receipt.key.token_end == manifest.boundary.prefix_tokens
+                        && receipt.key.valid_tokens == 0,
+                    "prefix GDN history record token bounds mismatch"
+                );
+                gdn_history_layers.insert(receipt.key.layer);
+                0
+            }
+        };
         ensure!(
-            total == self.manifest.total_state_bytes,
-            "prefix total byte mismatch"
+            receipt.file == record_path(receipt.key.kind, receipt.key.layer, block),
+            "prefix receipt path mismatch"
         );
-        Ok(())
+        ensure!(
+            receipt.key_sha256 == sha256_canonical(&receipt.key)?,
+            "prefix key SHA mismatch"
+        );
+        total = total
+            .checked_add(receipt.bytes)
+            .context("prefix receipt byte total overflow")?;
     }
+    ensure!(
+        total == manifest.total_state_bytes,
+        "prefix total byte mismatch"
+    );
+    ensure!(
+        attention_layer_blocks.len() == manifest.attention_layer_count,
+        "prefix attention layer count mismatch"
+    );
+    let expected_blocks = manifest
+        .boundary
+        .prefix_tokens
+        .div_ceil(manifest.block_tokens);
+    for (&layer, &count) in &attention_layer_blocks {
+        ensure!(
+            count == expected_blocks,
+            "prefix attention layer {layer} has {count} blocks, expected {expected_blocks}"
+        );
+    }
+    ensure!(
+        gdn_s_layers.len() == manifest.gdn_layer_count && gdn_history_layers == gdn_s_layers,
+        "prefix GDN layer count mismatch"
+    );
+    ensure!(
+        attention_layer_blocks
+            .keys()
+            .all(|layer| !gdn_s_layers.contains(layer)),
+        "prefix attention and GDN layer indices overlap"
+    );
+    Ok(())
+}
 
-    pub fn validate(&self) -> Result<()> {
-        self.validate_manifest_only()?;
+impl PrefixSnapshot {
+    fn validate_payloads(&self) -> Result<()> {
         ensure!(
             self.manifest.records.len() == self.payloads.len(),
             "prefix receipt/payload count mismatch"
@@ -843,14 +1012,14 @@ impl PrefixSnapshot {
                 receipt.sha256 == sha256(payload),
                 "prefix payload SHA mismatch"
             );
-            let bundle = format!("{}{}", receipt.key_sha256, receipt.sha256);
+            let leaf = sha256_pair(&receipt.key_sha256, &receipt.sha256);
             match receipt.key.kind {
-                PrefixRecordKind::AttentionKvBlock => attention.push(sha256(bundle.as_bytes())),
-                PrefixRecordKind::GdnS | PrefixRecordKind::GdnHistory => {
-                    gdn.push(sha256(bundle.as_bytes()))
-                }
+                PrefixRecordKind::AttentionKvBlock => attention.push(leaf),
+                PrefixRecordKind::GdnS | PrefixRecordKind::GdnHistory => gdn.push(leaf),
             }
-            total += payload.len();
+            total = total
+                .checked_add(payload.len())
+                .context("prefix total byte overflow")?;
         }
         ensure!(
             total == self.manifest.total_state_bytes,
@@ -864,22 +1033,12 @@ impl PrefixSnapshot {
             self.manifest.gdn_boundary_root == merkle(&gdn),
             "GDN boundary root mismatch"
         );
-        let state_root = sha256(
-            format!(
-                "capacity={};block={};prefix={};token_ids={};last_input={};rope={};pending={};root={}",
-                self.manifest.capacity,
-                self.manifest.block_tokens,
-                self.manifest.boundary.prefix_tokens,
-                self.manifest.boundary.token_ids_sha256,
-                last_input_tag(self.manifest.boundary.last_input_kind),
-                self.manifest.boundary.rope_context_sha256,
-                self.manifest.boundary.pending_next_token,
-                merkle(&[
-                    sha256(self.manifest.attention_merkle_root.as_bytes()),
-                    sha256(self.manifest.gdn_boundary_root.as_bytes())
-                ])
-            )
-            .as_bytes(),
+        let state_root = compute_state_root(
+            self.manifest.capacity,
+            self.manifest.block_tokens,
+            &self.manifest.boundary,
+            &self.manifest.attention_merkle_root,
+            &self.manifest.gdn_boundary_root,
         );
         ensure!(
             self.manifest.state_root == state_root,
@@ -888,18 +1047,19 @@ impl PrefixSnapshot {
         Ok(())
     }
 
+    pub fn validate(&self) -> Result<()> {
+        validate_manifest(&self.manifest)?;
+        self.validate_payloads()
+    }
+
     pub fn verify_prefix(&self, prefix_ids: &[u32]) -> Result<()> {
         self.validate()?;
         ensure!(
             prefix_ids.len() == self.manifest.boundary.prefix_tokens,
             "prefix token count mismatch"
         );
-        let mut encoded = Vec::with_capacity(prefix_ids.len() * 4);
-        for token in prefix_ids {
-            encoded.extend_from_slice(&token.to_le_bytes());
-        }
         ensure!(
-            self.manifest.boundary.token_ids_sha256 == sha256(&encoded),
+            self.manifest.boundary.token_ids_sha256 == hash_token_ids(prefix_ids),
             "prefix token identity mismatch"
         );
         ensure!(
@@ -977,11 +1137,7 @@ impl PrefixSnapshot {
         let root = root.canonicalize().context("prefix package root missing")?;
         let manifest: PrefixManifest =
             serde_json::from_slice(&std::fs::read(root.join("MANIFEST.json"))?)?;
-        let manifest_only = Self {
-            manifest: manifest.clone(),
-            payloads: Vec::new(),
-        };
-        manifest_only.validate_manifest_only()?;
+        validate_manifest(&manifest)?;
         let mut payloads = Vec::with_capacity(manifest.records.len());
         for receipt in &manifest.records {
             let relative = Path::new(&receipt.file);
@@ -1015,7 +1171,7 @@ impl PrefixSnapshot {
             payloads.push(std::fs::read(&canonical)?);
         }
         let snapshot = Self { manifest, payloads };
-        snapshot.validate()?;
+        snapshot.validate_payloads()?;
         Ok(snapshot)
     }
 
@@ -1026,21 +1182,14 @@ impl PrefixSnapshot {
 
 pub fn token_ids_sha256(prefix_ids: &[u32]) -> Result<String> {
     ensure!(!prefix_ids.is_empty(), "prefix token ids are empty");
-    let mut bytes = Vec::with_capacity(prefix_ids.len() * 4);
-    for token in prefix_ids {
-        bytes.extend_from_slice(&token.to_le_bytes());
-    }
-    Ok(sha256(&bytes))
+    Ok(hash_token_ids(prefix_ids))
 }
 
 impl PrefixGeometry {
     fn identity_check(&self) -> Result<()> {
-        if let Some(key) = self.expected.values().next() {
-            key.identity.validate()?;
-            key.identity.tensor_semantics.validated()?;
-        } else {
-            bail!("prefix geometry has no records");
-        }
+        self.identity.validate()?;
+        self.identity.tensor_semantics.validated()?;
+        ensure!(!self.expected.is_empty(), "prefix geometry has no records");
         Ok(())
     }
 }
@@ -1518,5 +1667,176 @@ mod tests {
         let mut package = full_package();
         package.payloads[0][0] ^= 1;
         assert!(package.validate().is_err());
+    }
+
+    #[test]
+    fn verify_manifest_rejects_duplicates_tampered_keys_and_foreign_identity() -> Result<()> {
+        let spec = spec();
+        let package = full_package();
+        let g = geometry(&spec, 4, 2);
+        g.verify_manifest(&package.manifest)?;
+
+        let mut dup = package.manifest.clone();
+        dup.records[1] = dup.records[0].clone();
+        assert!(g.verify_manifest(&dup).is_err());
+
+        let mut tampered_key = package.manifest.clone();
+        tampered_key.records[0].key.layer = 99;
+        assert!(g.verify_manifest(&tampered_key).is_err());
+
+        let mut tampered_file = package.manifest.clone();
+        tampered_file.records[0].file = "attention/L99/B00000.bin".into();
+        assert!(g.verify_manifest(&tampered_file).is_err());
+
+        let mut foreign_manifest = package.manifest.clone();
+        foreign_manifest.identity.model_id.push_str("-other");
+        assert!(g.verify_manifest(&foreign_manifest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_attention_block_bytes_requires_start_offset_and_valid_dim() -> Result<()> {
+        let mut s = spec();
+        s.max_position = 4096;
+        let mut id = identity(&s);
+        id.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
+        let g = PrefixGeometry::new(&s, 4096, 2305, 256, &id)?;
+        assert!(g.attention_block_bytes(256).is_err());
+        assert_eq!(g.attention_block_bytes_at(0, 256)?, 811_008);
+
+        let mut bad_dim = s.clone();
+        bad_dim.head_dim = 128;
+        let bad_id = identity(&bad_dim);
+        let mut bad_affine = bad_id;
+        bad_affine.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
+        assert!(PrefixGeometry::new(&bad_dim, 4096, 2305, 256, &bad_affine).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_rejects_last_token_tamper_semicolon_injection_layout_and_duplicate_file()
+    -> Result<()> {
+        let package = full_package();
+
+        let mut bad_last = package.clone();
+        bad_last.manifest.boundary.last_token ^= 1;
+        assert!(bad_last.validate().is_err());
+
+        let mut bad_layout = package.clone();
+        bad_layout.manifest.identity.layer_layout = "custom".into();
+        assert!(bad_layout.validate().is_err());
+
+        let mut injected = package.clone();
+        injected.manifest.boundary.token_ids_sha256 = "dead;pending=77;beef".into();
+        assert!(injected.validate().is_err());
+
+        let mut bad_spec_sha = package.clone();
+        bad_spec_sha.manifest.identity.model_spec_sha256 = "not-a-sha".into();
+        assert!(bad_spec_sha.validate().is_err());
+
+        let mut bad_layer_count = package.clone();
+        bad_layer_count.manifest.attention_layer_count += 1;
+        assert!(bad_layer_count.validate().is_err());
+
+        let mut dup_file = package.clone();
+        let attn_idx = dup_file
+            .manifest
+            .records
+            .iter()
+            .position(|r| r.key.kind == PrefixRecordKind::AttentionKvBlock)
+            .context("missing attention record")?;
+        let mut clone_rec = dup_file.manifest.records[attn_idx].clone();
+        clone_rec.key.valid_tokens = 1;
+        clone_rec.key.token_end = clone_rec.key.token_start + 1;
+        clone_rec.key_sha256 = sha256_canonical(&clone_rec.key)?;
+        dup_file.manifest.total_state_bytes += clone_rec.bytes;
+        dup_file.manifest.records.push(clone_rec);
+        dup_file.payloads.push(dup_file.payloads[attn_idx].clone());
+        let dup_err = dup_file.validate().unwrap_err().to_string();
+        assert!(
+            dup_err.contains("duplicate prefix receipt file path"),
+            "{dup_err}"
+        );
+
+        let mut unaligned = package.clone();
+        if let Some(rec) = unaligned
+            .manifest
+            .records
+            .iter_mut()
+            .find(|r| r.key.kind == PrefixRecordKind::AttentionKvBlock)
+        {
+            rec.key.token_start = 1;
+            rec.key.token_end = 2;
+            rec.key.valid_tokens = 1;
+            rec.key_sha256 = sha256_canonical(&rec.key)?;
+        }
+        assert!(unaligned.validate().is_err());
+
+        let mut zero_attn = package.clone();
+        zero_attn.manifest.attention_layer_count = 0;
+        assert!(zero_attn.validate().is_err());
+
+        let mut zero_gdn = package.clone();
+        zero_gdn.manifest.gdn_layer_count = 0;
+        assert!(zero_gdn.validate().is_err());
+
+        let mut overlap = package.clone();
+        let attn_layer = overlap
+            .manifest
+            .records
+            .iter()
+            .find(|r| r.key.kind == PrefixRecordKind::AttentionKvBlock)
+            .unwrap()
+            .key
+            .layer;
+        let gdn_layer = overlap
+            .manifest
+            .records
+            .iter()
+            .find(|r| r.key.kind == PrefixRecordKind::GdnS)
+            .unwrap()
+            .key
+            .layer;
+        for rec in &mut overlap.manifest.records {
+            if matches!(
+                rec.key.kind,
+                PrefixRecordKind::GdnS | PrefixRecordKind::GdnHistory
+            ) && rec.key.layer == gdn_layer
+            {
+                rec.key.layer = attn_layer;
+                rec.file = record_path(rec.key.kind, attn_layer, 0);
+                rec.key_sha256 = sha256_canonical(&rec.key)?;
+            }
+        }
+        assert!(
+            overlap
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("overlap")
+        );
+
+        let mut bad_affine = package.clone();
+        bad_affine.manifest.identity.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
+        bad_affine.manifest.block_tokens = 12;
+        assert!(
+            bad_affine
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("multiple")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_token_ids_sha256_matches_contiguous_encoding() -> Result<()> {
+        let ids: Vec<u32> = (0..3000).map(|i| i * 17 + 3).collect();
+        let mut flat = Vec::with_capacity(ids.len() * 4);
+        for &t in &ids {
+            flat.extend_from_slice(&t.to_le_bytes());
+        }
+        assert_eq!(token_ids_sha256(&ids)?, sha256(&flat));
+        Ok(())
     }
 }

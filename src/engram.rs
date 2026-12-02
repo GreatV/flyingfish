@@ -16,6 +16,7 @@ pub const ENGRAM_NATIVE_ROW_BYTES: usize = ENGRAM_HEAD_DIM + ENGRAM_SCALES;
 
 const HASH_SCHEMA: u32 = 1;
 const DEAD_TOKEN: i64 = -1;
+const MAX_NGRAM: usize = 16;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct EngramHashSetup {
@@ -89,7 +90,7 @@ impl EngramHashSetup {
         let heads = number("engram_n_heads")? as usize;
         let base = u64::from(number("engram_vocab_size")?);
         ensure!(
-            ngram >= 2 && heads > 0 && base > 1,
+            (2..=MAX_NGRAM).contains(&ngram) && heads > 0 && base > 1,
             "invalid Engram hash dimensions"
         );
         ensure!(
@@ -216,7 +217,7 @@ impl EngramHashSetup {
             .context("empty engram prime row")?
             .len();
         ensure!(
-            ngram >= 2 && heads > 0,
+            (2..=MAX_NGRAM).contains(&ngram) && heads > 0,
             "engram hash ngram={ngram} heads={heads} is outside the model form"
         );
         ensure!(
@@ -257,6 +258,7 @@ impl EngramHashSetup {
                 }
             }
         }
+        self.layer_rows()?;
         let product_bound = i64::MAX / i64::from(self.compressed_vocab);
         for layer in &self.multipliers {
             ensure!(
@@ -265,19 +267,23 @@ impl EngramHashSetup {
             );
             for multiplier in layer {
                 ensure!(
-                    *multiplier != 0 && multiplier.unsigned_abs() <= product_bound as u64,
-                    "engram multiplier {multiplier} can overflow i64"
+                    *multiplier > 0 && *multiplier <= product_bound,
+                    "engram multiplier {multiplier} is outside 1..={product_bound}"
                 );
             }
         }
-        let width = (ngram - 1) * heads;
+        let width = (ngram - 1)
+            .checked_mul(heads)
+            .context("engram hash width overflows")?;
         for sample in &self.samples {
+            let expected_len = sample
+                .input_ids
+                .len()
+                .checked_mul(width)
+                .context("engram hash sample length overflows")?;
             ensure!(
                 sample.hashes.len() == layers
-                    && sample
-                        .hashes
-                        .iter()
-                        .all(|rows| rows.len() == sample.input_ids.len() * width)
+                    && sample.hashes.iter().all(|rows| rows.len() == expected_len)
                     && sample
                         .text_mask
                         .as_ref()
@@ -316,36 +322,49 @@ impl EngramHashSetup {
     }
 
     pub fn hash_width(&self) -> usize {
-        (self.ngram() - 1) * self.heads()
+        self.ngram().saturating_sub(1) * self.heads()
     }
 
-    fn offsets(&self) -> Vec<Vec<u64>> {
+    fn offsets(&self) -> Result<Vec<Vec<u64>>> {
         // One disjoint range per (n-gram size, head), in the definition's flattened order.
         self.primes
             .iter()
             .map(|sizes| {
-                let mut offsets = Vec::new();
+                let cap: usize = sizes.iter().map(Vec::len).sum();
+                let mut offsets = Vec::with_capacity(cap);
                 let mut sum = 0u64;
                 for primes in sizes {
-                    for prime in primes {
+                    for &prime in primes {
                         offsets.push(sum);
-                        sum += prime;
+                        sum = sum
+                            .checked_add(prime)
+                            .context("engram hash offset overflows")?;
                     }
                 }
-                offsets
+                Ok(offsets)
             })
             .collect()
     }
 
     pub fn validate_samples(&self, model: &Path) -> Result<()> {
-        let capacity = self
-            .samples
-            .iter()
-            .map(|sample| sample.start_position as usize + sample.input_ids.len())
-            .max()
-            .unwrap_or(0);
-        let mut hasher = NgramHistory::new_for_model(self.clone(), capacity, model)?;
+        self.validate_model(model)?;
+        if self.samples.is_empty() {
+            return Ok(());
+        }
+        let mut capacity = 0usize;
+        for sample in &self.samples {
+            let start = usize::try_from(sample.start_position)
+                .context("engram sample position exceeds usize")?;
+            let end = start
+                .checked_add(sample.input_ids.len())
+                .context("engram sample extent overflows")?;
+            capacity = capacity.max(end);
+        }
+        let mut hasher = NgramHistory::new(self.clone(), capacity)?;
         for (index, sample) in self.samples.iter().enumerate() {
+            if sample.start_position == 0 {
+                hasher.reset();
+            }
             let observed = hasher.prepare(
                 &sample.input_ids,
                 sample.start_position,
@@ -355,9 +374,33 @@ impl EngramHashSetup {
                 observed == sample.hashes,
                 "engram hash sample {index} differs"
             );
-            hasher.reset();
         }
         Ok(())
+    }
+}
+
+fn normalize_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_space = false;
+    for b in text.bytes() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(b.to_ascii_lowercase() as char);
+            in_space = false;
+        }
+    }
+    if out == " " {
+        return out;
+    }
+    let trimmed = out.trim_matches(' ');
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -375,9 +418,10 @@ fn compressed_token_map(model: &Path) -> Result<(Vec<u32>, u32)> {
                 {"type":"Replace", "pattern":{"String":"\u{e000}"}, "content":" "}
             ]
         }))?;
-    let mut keys = HashMap::new();
-    let mut map = Vec::with_capacity(tokenizer.get_vocab_size(true));
-    for id in 0..u32::try_from(tokenizer.get_vocab_size(true))? {
+    let vocab_size = tokenizer.get_vocab_size(true);
+    let mut keys = HashMap::with_capacity(vocab_size);
+    let mut map = Vec::with_capacity(vocab_size);
+    for id in 0..u32::try_from(vocab_size)? {
         let text = tokenizer
             .decode(&[id], false)
             .map_err(|e| anyhow::anyhow!("Engram token {id} decode: {e}"))?;
@@ -385,6 +429,13 @@ fn compressed_token_map(model: &Path) -> Result<(Vec<u32>, u32)> {
             tokenizer
                 .id_to_token(id)
                 .with_context(|| format!("Engram token {id} has no raw form"))?
+        } else if text.is_ascii() && !text.bytes().any(|b| b == 0x0b || b == 0x0c) {
+            let normalized = normalize_ascii(&text);
+            if normalized.is_empty() {
+                text
+            } else {
+                normalized
+            }
         } else {
             let mut normalized = NormalizedString::from(text.as_str());
             normalizer
@@ -474,52 +525,193 @@ impl EngramMultiplierStream {
     }
 }
 
+fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    ((u128::from(a) * u128::from(b)) % u128::from(m)) as u64
+}
+
+fn pow_mod(mut base: u64, mut exp: u64, m: u64) -> u64 {
+    let mut acc = 1u64;
+    base %= m;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = mul_mod(acc, base, m);
+        }
+        base = mul_mod(base, base, m);
+        exp >>= 1;
+    }
+    acc
+}
+
 fn is_prime(value: u64) -> bool {
     if value < 2 {
         return false;
     }
-    if value == 2 {
-        return true;
-    }
-    if value.is_multiple_of(2) {
-        return false;
-    }
-    let mut divisor = 3u64;
-    while divisor * divisor <= value {
-        if value.is_multiple_of(divisor) {
+    const SMALL: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    for p in SMALL {
+        if value == p {
+            return true;
+        }
+        if value.is_multiple_of(p) {
             return false;
         }
-        divisor += 2;
+    }
+    let d_minus_1 = value - 1;
+    let s = d_minus_1.trailing_zeros();
+    let d = d_minus_1 >> s;
+    const BASES: [u64; 7] = [2, 325, 9375, 28178, 450775, 9780504, 1_795_265_022];
+    for a in BASES {
+        if a.is_multiple_of(value) {
+            continue;
+        }
+        let mut x = pow_mod(a, d, value);
+        if x == 1 || x == d_minus_1 {
+            continue;
+        }
+        let mut composite = true;
+        for _ in 1..s {
+            x = mul_mod(x, x, value);
+            if x == d_minus_1 {
+                composite = false;
+                break;
+            }
+        }
+        if composite {
+            return false;
+        }
     }
     true
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BucketMod {
+    prime: u64,
+    recip: u64,
+    offset: u64,
+}
+
+impl BucketMod {
+    fn new(prime: u64, offset: u64) -> Result<Self> {
+        ensure!(prime >= 2, "engram bucket modulus {prime} must be >= 2");
+        offset
+            .checked_add(prime)
+            .context("engram hash offset overflows")?;
+        let recip = ((1u128 << 64) / u128::from(prime)) as u64;
+        Ok(Self {
+            prime,
+            recip,
+            offset,
+        })
+    }
+
+    #[inline]
+    fn hash(self, x: u64) -> u64 {
+        let q = ((u128::from(x) * u128::from(self.recip)) >> 64) as u64;
+        let r = x.wrapping_sub(q.wrapping_mul(self.prime));
+        let bucket = if r >= self.prime { r - self.prime } else { r };
+        self.offset + bucket
+    }
 }
 
 pub struct NgramHistory {
     compressed: Vec<i64>,
     initialized: Vec<bool>,
+    high_water: usize,
     setup: EngramHashSetup,
-    offsets: Vec<Vec<u64>>,
+    layers: usize,
+    ngram: usize,
+    heads: usize,
+    width: usize,
+    flat_multipliers: Vec<i64>,
+    buckets: Vec<BucketMod>,
 }
 
 impl NgramHistory {
     pub fn new(setup: EngramHashSetup, capacity: usize) -> Result<Self> {
         ensure!(capacity > 0, "engram history capacity is zero");
-        let offsets = setup.offsets();
+        let layers = setup.primes.len();
+        let ngram = setup.ngram();
+        let heads = setup.heads();
+        ensure!(
+            layers > 0
+                && setup.multipliers.len() == layers
+                && (2..=MAX_NGRAM).contains(&ngram)
+                && heads > 0,
+            "engram hash setup geometry is invalid"
+        );
+        let width = (ngram - 1)
+            .checked_mul(heads)
+            .context("engram hash width overflows")?;
+        for (mults, prime_sizes) in setup.multipliers.iter().zip(&setup.primes) {
+            ensure!(
+                mults.len() == ngram,
+                "engram multiplier n-gram count differs"
+            );
+            ensure!(
+                prime_sizes.len() + 1 == ngram,
+                "engram prime n-gram count differs"
+            );
+            for size in prime_sizes {
+                ensure!(size.len() == heads, "engram prime head count differs");
+            }
+        }
+        let mult_cap = layers
+            .checked_mul(ngram)
+            .context("engram multiplier table overflows")?;
+        let bucket_cap = layers
+            .checked_mul(width)
+            .context("engram bucket table overflows")?;
+        let offsets = setup.offsets()?;
+        let max_token = setup
+            .token_map
+            .iter()
+            .copied()
+            .chain([setup.pad_id])
+            .max()
+            .unwrap_or(0);
+        let mut flat_multipliers = Vec::with_capacity(mult_cap);
+        let mut buckets = Vec::with_capacity(bucket_cap);
+        for ((mults, prime_sizes), layer_offsets) in
+            setup.multipliers.iter().zip(&setup.primes).zip(&offsets)
+        {
+            for &m in mults {
+                ensure!(
+                    m > 0 && i64::from(max_token).checked_mul(m).is_some(),
+                    "engram multiplier {m} is invalid"
+                );
+                flat_multipliers.push(m);
+            }
+            ensure!(layer_offsets.len() == width, "engram offset extent differs");
+            let mut col = 0usize;
+            for size in prime_sizes {
+                for &prime in size {
+                    buckets.push(BucketMod::new(prime, layer_offsets[col])?);
+                    col += 1;
+                }
+            }
+        }
         Ok(Self {
             compressed: vec![0; capacity],
             initialized: vec![false; capacity],
+            high_water: 0,
             setup,
-            offsets,
+            layers,
+            ngram,
+            heads,
+            width,
+            flat_multipliers,
+            buckets,
         })
     }
+
     pub fn new_for_model(setup: EngramHashSetup, capacity: usize, model: &Path) -> Result<Self> {
         setup.validate_model(model)?;
         Self::new(setup, capacity)
     }
 
     pub fn reset(&mut self) {
-        self.compressed.fill(0);
-        self.initialized.fill(false);
+        self.compressed[..self.high_water].fill(0);
+        self.initialized[..self.high_water].fill(false);
+        self.high_water = 0;
     }
 
     pub fn prepare(
@@ -550,39 +742,37 @@ impl NgramHistory {
                 "engram token id {id} at position {} is outside the token map",
                 start + offset
             );
+        }
+        let prior_start = start.saturating_sub(self.ngram - 1);
+        for source_position in prior_start..start {
+            ensure!(
+                self.initialized[source_position],
+                "engram history position {source_position} is missing"
+            );
+        }
+        let out_len = input_ids
+            .len()
+            .checked_mul(self.width)
+            .context("engram output length overflows")?;
+
+        for (offset, &id) in input_ids.iter().enumerate() {
             let compressed = if text_mask.is_some_and(|mask| !mask[offset]) {
                 DEAD_TOKEN
             } else {
-                i64::from(self.setup.token_map[usize::try_from(*id)?])
+                i64::from(self.setup.token_map[id as usize])
             };
             self.compressed[start + offset] = compressed;
             self.initialized[start + offset] = true;
         }
+        self.high_water = self.high_water.max(end);
 
-        let layers = self.setup.primes.len();
-        let ngram = self.setup.ngram();
-        let heads = self.setup.heads();
-        let width = self.setup.hash_width();
-        let mut result = vec![Vec::with_capacity(input_ids.len() * width); layers];
+        let mut result = vec![Vec::with_capacity(out_len); self.layers];
         for position in start..end {
-            let mut tokens = [0u32; 16];
-            ensure!(
-                ngram <= tokens.len(),
-                "engram ngram {ngram} exceeds history bound"
-            );
+            let mut tokens = [0u32; MAX_NGRAM];
             let mut blocked = false;
-            for (shift, token) in tokens.iter_mut().enumerate().take(ngram) {
-                if shift > position {
+            for (shift, token) in tokens.iter_mut().enumerate().take(self.ngram) {
+                if shift > position || self.compressed[position - shift] == DEAD_TOKEN {
                     blocked = true;
-                } else {
-                    let source_position = position - shift;
-                    ensure!(
-                        self.initialized[source_position],
-                        "engram history position {source_position} is missing"
-                    );
-                    if self.compressed[source_position] == DEAD_TOKEN {
-                        blocked = true;
-                    }
                 }
                 *token = if blocked {
                     self.setup.pad_id
@@ -590,21 +780,16 @@ impl NgramHistory {
                     self.compressed[position - shift] as u32
                 };
             }
-            for (layer, result) in result.iter_mut().enumerate() {
-                let mut rolling = i64::from(tokens[0]) * self.setup.multipliers[layer][0];
-                for (ngram_size, token) in tokens.iter().enumerate().take(ngram).skip(1) {
-                    let product = i64::from(*token)
-                        .checked_mul(self.setup.multipliers[layer][ngram_size])
-                        .context("engram hash product overflows")?;
-                    rolling ^= product;
-                    let unsigned =
-                        u64::try_from(rolling).context("engram rolling hash is negative")?;
-                    for head in 0..heads {
-                        let bucket = unsigned % self.setup.primes[layer][ngram_size - 1][head];
-                        let hash = self.offsets[layer][(ngram_size - 1) * heads + head]
-                            .checked_add(bucket)
-                            .context("engram hash offset overflows")?;
-                        result.push(hash);
+            for (layer, layer_out) in result.iter_mut().enumerate() {
+                let mults = &self.flat_multipliers[layer * self.ngram..(layer + 1) * self.ngram];
+                let layer_buckets = &self.buckets[layer * self.width..(layer + 1) * self.width];
+                let mut rolling = i64::from(tokens[0]) * mults[0];
+                for ngram_size in 1..self.ngram {
+                    rolling ^= i64::from(tokens[ngram_size]) * mults[ngram_size];
+                    let unsigned = rolling as u64;
+                    let base = (ngram_size - 1) * self.heads;
+                    for bucket in &layer_buckets[base..base + self.heads] {
+                        layer_out.push(bucket.hash(unsigned));
                     }
                 }
             }
@@ -639,6 +824,10 @@ impl NativeTableLayout {
         head_dim: usize,
         scales: usize,
     ) -> Result<Self> {
+        ensure!(
+            head_dim == ENGRAM_HEAD_DIM && scales == ENGRAM_SCALES,
+            "engram native table requires head_dim={ENGRAM_HEAD_DIM} scales={ENGRAM_SCALES}, got {head_dim}/{scales}"
+        );
         let layer_id = *layer_ids
             .get(layer_index)
             .context("engram layer id is missing")?;
@@ -700,6 +889,7 @@ impl NativeTableLayout {
                 && scale.shape.len() == 2
                 && weight.shape[1] == head_dim
                 && scale.shape[1] == scales
+                && weight_rows > 0
                 && weight_rows == scale_rows,
             "engram table shapes differ: weight={:?} scale={:?}",
             weight.shape,
@@ -714,6 +904,15 @@ impl NativeTableLayout {
             "engram tensor dtype/shape differs: expected {dtype:?} {shape:?}, got {:?} {:?}",
             entry.dtype,
             entry.shape
+        );
+        let expected_bytes = shape
+            .iter()
+            .try_fold(1u64, |acc, &dim| acc.checked_mul(dim as u64))
+            .context("engram tensor shape byte extent overflows")?;
+        ensure!(
+            expected_bytes == entry.bytes as u64,
+            "engram tensor shape extent {expected_bytes} differs from {} bytes",
+            entry.bytes
         );
         let extent = entry.data_offsets[1]
             .checked_sub(entry.data_offsets[0])
@@ -752,53 +951,94 @@ impl NativeTableLayout {
 const DIRECT_SPAN_MAX: u64 = 64 << 10;
 
 impl NativeTableLayout {
-    /// Native records for `rows`: 256 weight bytes then 8 scale bytes, read in merged spans.
+    /// Reads native records (256 weight bytes then 8 scale bytes each) into a flat buffer.
+    fn read_rows_into(
+        &self,
+        reader: &SpanReader,
+        rows: &[u64],
+        buffer: &mut AlignedBytes,
+        output: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let total_bytes = rows
+            .len()
+            .checked_mul(ENGRAM_NATIVE_ROW_BYTES)
+            .context("engram read buffer extent overflows")?;
+        output.clear();
+        output.resize(total_bytes, 0);
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut weight_pairs = Vec::with_capacity(rows.len());
+        let mut scale_pairs = Vec::with_capacity(rows.len());
+        let weight_item = self.head_dim as u64;
+        let scale_item = self.scales as u64;
+        let weight_end = self
+            .weight
+            .offset
+            .checked_add(self.weight.bytes)
+            .context("engram weight source overflow")?;
+        let scale_end = self
+            .scale
+            .offset
+            .checked_add(self.scale.bytes)
+            .context("engram scale source overflow")?;
+        for &row in rows {
+            let (weight_offset, scale_offset) = self.native_offset(row)?;
+            ensure!(
+                weight_offset >= self.weight.offset
+                    && weight_offset
+                        .checked_add(weight_item)
+                        .is_some_and(|end| end <= weight_end),
+                "engram request outside native tensor"
+            );
+            ensure!(
+                scale_offset >= self.scale.offset
+                    && scale_offset
+                        .checked_add(scale_item)
+                        .is_some_and(|end| end <= scale_end),
+                "engram request outside native tensor"
+            );
+            weight_pairs.push((weight_offset, weight_item));
+            scale_pairs.push((scale_offset, scale_item));
+        }
+        let mut spans = 0;
+        for (pairs, destination) in [
+            (weight_pairs.as_slice(), 0usize),
+            (scale_pairs.as_slice(), ENGRAM_HEAD_DIM),
+        ] {
+            spans += reader.read_spans(pairs, DIRECT_SPAN_MAX, buffer, |index, bytes| {
+                let record_start = index * ENGRAM_NATIVE_ROW_BYTES;
+                let dst_start = record_start + destination;
+                let dst_end = dst_start
+                    .checked_add(bytes.len())
+                    .context("engram destination overflow")?;
+                ensure!(
+                    dst_end <= record_start + ENGRAM_NATIVE_ROW_BYTES,
+                    "engram record extent differs"
+                );
+                output[dst_start..dst_end].copy_from_slice(bytes);
+                Ok(())
+            })?;
+        }
+        Ok(spans)
+    }
+
+    #[cfg(test)]
     fn read_rows(
         &self,
         reader: &SpanReader,
         rows: &[u64],
         buffer: &mut AlignedBytes,
     ) -> Result<(Vec<Vec<u8>>, usize)> {
-        let layout = self;
-        let mut output: Vec<Vec<u8>> = rows
+        let mut flat = Vec::new();
+        let spans = self.read_rows_into(reader, rows, buffer, &mut flat)?;
+        let out = flat
+            .as_chunks::<ENGRAM_NATIVE_ROW_BYTES>()
+            .0
             .iter()
-            .map(|_| vec![0; ENGRAM_NATIVE_ROW_BYTES])
+            .map(|row| row.to_vec())
             .collect();
-        let mut weight = Vec::with_capacity(rows.len());
-        let mut scale = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            let (weight_offset, scale_offset) = layout.native_offset(*row)?;
-            weight.push((weight_offset, index));
-            scale.push((scale_offset, index));
-        }
-        let mut spans = 0;
-        for (source, requests, item, destination) in [
-            (&layout.weight, weight, layout.head_dim as u64, 0usize),
-            (&layout.scale, scale, layout.scales as u64, ENGRAM_HEAD_DIM),
-        ] {
-            let pairs: Vec<_> = requests.iter().map(|&(offset, _)| (offset, item)).collect();
-            let source_end = source
-                .offset
-                .checked_add(source.bytes)
-                .context("engram source overflow")?;
-            for &(offset, len) in &pairs {
-                ensure!(
-                    offset >= source.offset
-                        && offset.checked_add(len).is_some_and(|end| end <= source_end),
-                    "engram request outside native tensor"
-                );
-            }
-            spans += reader.read_spans(&pairs, DIRECT_SPAN_MAX, buffer, |index, bytes| {
-                let row = requests[index].1;
-                let end = destination
-                    .checked_add(bytes.len())
-                    .context("engram destination overflow")?;
-                ensure!(end <= output[row].len(), "engram record extent differs");
-                output[row][destination..end].copy_from_slice(bytes);
-                Ok(())
-            })?;
-        }
-        Ok((output, spans))
+        Ok((out, spans))
     }
 }
 
@@ -808,33 +1048,76 @@ struct CacheKey {
     row: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CacheOrder {
-    frequency: u64,
-    last_use: u64,
-    key: CacheKey,
+#[derive(Default)]
+struct FastCacheHasher(u64);
+
+impl std::hash::Hasher for FastCacheHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
 }
 
-struct CacheEntry {
-    native: Vec<u8>,
-    frequency: u64,
-    last_use: u64,
+type FastBuildHasher = std::hash::BuildHasherDefault<FastCacheHasher>;
+
+const LFU_NONE: u32 = u32::MAX;
+const LFU_MAX_CAPACITY: usize = (LFU_NONE as usize) - 2;
+
+struct LfuSlot {
+    key: CacheKey,
+    bucket: u32,
+    prev: u32,
+    next: u32,
+}
+
+struct FreqBucket {
+    freq: u64,
+    head: u32,
+    tail: u32,
+    prev: u32,
+    next: u32,
 }
 
 pub struct NativeLfu {
     capacity: usize,
-    clock: u64,
-    entries: HashMap<CacheKey, CacheEntry>,
-    order: BTreeSet<CacheOrder>,
+    entries: HashMap<CacheKey, u32, FastBuildHasher>,
+    slab: Vec<u8>,
+    slots: Vec<LfuSlot>,
+    buckets: Vec<FreqBucket>,
+    free_buckets: Vec<u32>,
+    min_bucket: u32,
 }
 
 impl NativeLfu {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            clock: 0,
-            entries: HashMap::new(),
-            order: BTreeSet::new(),
+            entries: HashMap::with_hasher(FastBuildHasher::default()),
+            slab: Vec::new(),
+            slots: Vec::new(),
+            buckets: Vec::new(),
+            free_buckets: Vec::new(),
+            min_bucket: LFU_NONE,
         }
     }
 
@@ -850,69 +1133,183 @@ impl NativeLfu {
         self.entries.len() * ENGRAM_NATIVE_ROW_BYTES
     }
 
-    fn touch(&mut self, key: CacheKey) -> bool {
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return false;
+    fn alloc_bucket(&mut self, freq: u64, prev: u32, next: u32) -> Result<u32> {
+        let bucket = FreqBucket {
+            freq,
+            head: LFU_NONE,
+            tail: LFU_NONE,
+            prev,
+            next,
         };
-        self.clock += 1;
-        self.order.remove(&CacheOrder {
-            frequency: entry.frequency,
-            last_use: entry.last_use,
-            key,
-        });
-        entry.frequency = entry.frequency.saturating_add(1);
-        entry.last_use = self.clock;
-        self.order.insert(CacheOrder {
-            frequency: entry.frequency,
-            last_use: entry.last_use,
-            key,
-        });
-        true
-    }
-
-    fn get(&mut self, key: CacheKey) -> Option<&[u8]> {
-        if !self.touch(key) {
-            return None;
+        let idx = if let Some(reused) = self.free_buckets.pop() {
+            self.buckets[reused as usize] = bucket;
+            reused
+        } else {
+            ensure!(
+                self.buckets.len() < LFU_NONE as usize,
+                "engram LFU bucket count reached u32 sentinel"
+            );
+            let idx = self.buckets.len() as u32;
+            self.buckets.push(bucket);
+            idx
+        };
+        if prev != LFU_NONE {
+            self.buckets[prev as usize].next = idx;
+        } else {
+            self.min_bucket = idx;
         }
-        self.entries.get(&key).map(|entry| entry.native.as_slice())
+        if next != LFU_NONE {
+            self.buckets[next as usize].prev = idx;
+        }
+        Ok(idx)
     }
 
-    fn insert(&mut self, key: CacheKey, native: Vec<u8>) -> Result<()> {
+    fn free_bucket(&mut self, idx: u32) {
+        let prev = self.buckets[idx as usize].prev;
+        let next = self.buckets[idx as usize].next;
+        if prev != LFU_NONE {
+            self.buckets[prev as usize].next = next;
+        } else {
+            self.min_bucket = next;
+        }
+        if next != LFU_NONE {
+            self.buckets[next as usize].prev = prev;
+        }
+        self.free_buckets.push(idx);
+    }
+
+    fn push_tail(&mut self, bucket: u32, slot: u32) {
+        let tail = self.buckets[bucket as usize].tail;
+        let s = &mut self.slots[slot as usize];
+        s.bucket = bucket;
+        s.prev = tail;
+        s.next = LFU_NONE;
+        if tail != LFU_NONE {
+            self.slots[tail as usize].next = slot;
+        } else {
+            self.buckets[bucket as usize].head = slot;
+        }
+        self.buckets[bucket as usize].tail = slot;
+    }
+
+    fn unlink_slot(&mut self, slot: u32) -> u32 {
+        let (bucket, prev, next) = {
+            let s = &self.slots[slot as usize];
+            (s.bucket, s.prev, s.next)
+        };
+        if prev != LFU_NONE {
+            self.slots[prev as usize].next = next;
+        } else {
+            self.buckets[bucket as usize].head = next;
+        }
+        if next != LFU_NONE {
+            self.slots[next as usize].prev = prev;
+        } else {
+            self.buckets[bucket as usize].tail = prev;
+        }
+        let s = &mut self.slots[slot as usize];
+        s.prev = LFU_NONE;
+        s.next = LFU_NONE;
+        bucket
+    }
+
+    fn touch_slot(&mut self, slot: u32) -> Result<()> {
+        let old_b = self.unlink_slot(slot);
+        let old_freq = self.buckets[old_b as usize].freq;
+        let new_freq = old_freq.saturating_add(1);
+        if new_freq == old_freq {
+            self.push_tail(old_b, slot);
+            return Ok(());
+        }
+        let next_b = self.buckets[old_b as usize].next;
+        let target_b = if next_b != LFU_NONE && self.buckets[next_b as usize].freq == new_freq {
+            next_b
+        } else {
+            self.alloc_bucket(new_freq, old_b, next_b)?
+        };
+        self.push_tail(target_b, slot);
+        if self.buckets[old_b as usize].head == LFU_NONE {
+            self.free_bucket(old_b);
+        }
+        Ok(())
+    }
+
+    fn evict_one(&mut self) -> u32 {
+        let b = self.min_bucket;
+        debug_assert_ne!(b, LFU_NONE);
+        let victim = self.buckets[b as usize].head;
+        debug_assert_ne!(victim, LFU_NONE);
+        self.unlink_slot(victim);
+        if self.buckets[b as usize].head == LFU_NONE {
+            self.free_bucket(b);
+        }
+        let key = self.slots[victim as usize].key;
+        self.entries.remove(&key);
+        victim
+    }
+
+    fn get(&mut self, key: CacheKey) -> Result<Option<&[u8]>> {
+        let Some(&slot) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+        self.touch_slot(slot)?;
+        let start = slot as usize * ENGRAM_NATIVE_ROW_BYTES;
+        Ok(Some(&self.slab[start..start + ENGRAM_NATIVE_ROW_BYTES]))
+    }
+
+    fn insert_slice(&mut self, key: CacheKey, native: &[u8]) -> Result<()> {
         ensure!(
             native.len() == ENGRAM_NATIVE_ROW_BYTES,
             "engram native row holds {} bytes",
             native.len()
         );
-        if self.entries.contains_key(&key) {
-            self.touch(key);
+        if let Some(&slot) = self.entries.get(&key) {
+            self.touch_slot(slot)?;
             return Ok(());
-        }
-        while self.entries.len() >= self.capacity && self.capacity > 0 {
-            let victim = *self
-                .order
-                .iter()
-                .next()
-                .expect("nonempty LFU has an order entry");
-            self.order.remove(&victim);
-            self.entries.remove(&victim.key);
         }
         if self.capacity == 0 {
             return Ok(());
         }
-        self.clock += 1;
-        let entry = CacheEntry {
-            native,
-            frequency: 1,
-            last_use: self.clock,
+        ensure!(
+            self.capacity <= LFU_MAX_CAPACITY,
+            "engram LFU capacity {} exceeds u32 sentinel bound {LFU_MAX_CAPACITY}",
+            self.capacity
+        );
+        let slot = if self.entries.len() >= self.capacity {
+            self.evict_one()
+        } else {
+            ensure!(
+                self.slots.len() < LFU_MAX_CAPACITY,
+                "engram LFU slot count reached u32 sentinel bound"
+            );
+            let slot = self.slots.len() as u32;
+            self.slots.push(LfuSlot {
+                key,
+                bucket: LFU_NONE,
+                prev: LFU_NONE,
+                next: LFU_NONE,
+            });
+            self.slab
+                .resize(self.slab.len() + ENGRAM_NATIVE_ROW_BYTES, 0);
+            slot
         };
-        let order = CacheOrder {
-            frequency: entry.frequency,
-            last_use: entry.last_use,
-            key,
-        };
-        self.order.insert(order);
-        self.entries.insert(key, entry);
+        self.slots[slot as usize].key = key;
+        let start = slot as usize * ENGRAM_NATIVE_ROW_BYTES;
+        self.slab[start..start + ENGRAM_NATIVE_ROW_BYTES].copy_from_slice(native);
+        let target_b =
+            if self.min_bucket != LFU_NONE && self.buckets[self.min_bucket as usize].freq == 1 {
+                self.min_bucket
+            } else {
+                self.alloc_bucket(1, LFU_NONE, self.min_bucket)?
+            };
+        self.push_tail(target_b, slot);
+        self.entries.insert(key, slot);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, key: CacheKey, native: Vec<u8>) -> Result<()> {
+        self.insert_slice(key, &native)
     }
 }
 
@@ -964,7 +1361,10 @@ impl EngramTicket {
             .iter()
             .position(|id| *id == layer_id)
             .with_context(|| format!("engram layer {layer_id} is not in the ticket"))?;
-        let width = self.hashes[layer].len() / self.rows;
+        let width = self.hashes[layer]
+            .len()
+            .checked_div(self.rows)
+            .context("engram ticket has no rows")?;
         Ok(EngramNativeRows {
             generation: self.generation,
             layer_id,
@@ -990,19 +1390,33 @@ impl EngramNativeRows<'_> {
             "engram hash column {hash_column} is outside {}",
             self.width
         );
-        let start = (row * self.width + hash_column) * ENGRAM_NATIVE_ROW_BYTES;
-        Ok(&self.records[start..start + ENGRAM_NATIVE_ROW_BYTES])
+        let start = row
+            .checked_mul(self.width)
+            .and_then(|offset| offset.checked_add(hash_column))
+            .and_then(|index| index.checked_mul(ENGRAM_NATIVE_ROW_BYTES))
+            .context("engram record offset overflows")?;
+        let end = start
+            .checked_add(ENGRAM_NATIVE_ROW_BYTES)
+            .context("engram record extent overflows")?;
+        self.records
+            .get(start..end)
+            .context("engram record slice out of bounds")
     }
 }
 
 pub struct EngramService {
-    setup: EngramHashSetup,
     history: NgramHistory,
     tables: Vec<NativeTableLayout>,
     direct: Vec<SpanReader>,
     buffers: Vec<AlignedBytes>,
     cache: NativeLfu,
     generation: Arc<AtomicU64>,
+    scratch_order: Vec<(u64, u32)>,
+    scratch_miss_rows: Vec<Vec<u64>>,
+    scratch_miss_targets: Vec<Vec<u32>>,
+    scratch_miss_spans: Vec<Vec<(u32, u32)>>,
+    scratch_read: Vec<u8>,
+    scratch_saved: Vec<(i64, bool)>,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -1051,9 +1465,14 @@ impl HistoryCheckpoint {
         Ok(())
     }
 
-    fn select(&self, history: &mut NgramHistory, accepted: usize) -> Result<()> {
+    fn select(&mut self, history: &mut NgramHistory, accepted: usize) -> Result<()> {
         ensure!(
-            self.valid && accepted <= self.rows,
+            self.valid
+                && accepted <= self.rows
+                && self
+                    .start
+                    .checked_add(self.rows)
+                    .is_some_and(|end| end <= history.compressed.len()),
             "engram checkpoint prefix"
         );
         for i in accepted..self.rows {
@@ -1062,6 +1481,8 @@ impl HistoryCheckpoint {
                 history.initialized[self.start + i],
             ) = self.values[i];
         }
+        history.high_water = history.high_water.max(self.start + self.rows);
+        self.rows = accepted;
         Ok(())
     }
 }
@@ -1085,16 +1506,17 @@ impl EngramService {
         checkpoint: &mut HistoryCheckpoint,
         accepted: usize,
     ) -> Result<()> {
+        let current = self.generation.load(Ordering::SeqCst);
         ensure!(
-            checkpoint.generation == self.generation.load(Ordering::SeqCst),
+            checkpoint.generation == current,
             "stale engram checkpoint generation"
         );
-        checkpoint.select(&mut self.history, accepted)?;
-        checkpoint.generation = self
-            .generation
-            .fetch_add(1, Ordering::SeqCst)
+        let next = current
             .checked_add(1)
             .context("engram request generation exhausted")?;
+        checkpoint.select(&mut self.history, accepted)?;
+        self.generation.store(next, Ordering::SeqCst);
+        checkpoint.generation = next;
         Ok(())
     }
 
@@ -1119,28 +1541,43 @@ impl EngramService {
         capacity_rows: usize,
         history_capacity: usize,
     ) -> Result<Self> {
+        Self::open_with_direct(
+            model_dir,
+            manifest,
+            setup,
+            capacity_rows,
+            history_capacity,
+            true,
+        )
+    }
+
+    fn open_with_direct(
+        model_dir: &Path,
+        manifest: &TensorManifest,
+        setup: EngramHashSetup,
+        capacity_rows: usize,
+        history_capacity: usize,
+        use_direct: bool,
+    ) -> Result<Self> {
         setup.validate_model(model_dir)?;
-        ensure!(capacity_rows > 0, "engram LFU capacity is zero");
+        ensure!(
+            capacity_rows > 0 && capacity_rows <= LFU_MAX_CAPACITY,
+            "engram LFU capacity {capacity_rows} outside 1..={LFU_MAX_CAPACITY}"
+        );
         let layer_ids = setup.layer_ids.clone();
         let layer_rows = setup.layer_rows()?;
-        let head_dim = setup
-            .heads()
-            .checked_mul(32)
-            .context("engram head extent overflows")?;
-        ensure!(
-            head_dim == ENGRAM_HEAD_DIM,
-            "published engram head dimension is required"
-        );
-        let mut tables = Vec::with_capacity(layer_ids.len());
-        let mut direct = Vec::with_capacity(layer_ids.len());
-        let mut buffers = Vec::with_capacity(layer_ids.len());
-        for layer_index in 0..layer_ids.len() {
+        let layer_count = layer_ids.len();
+        let mut tables = Vec::with_capacity(layer_count);
+        let mut direct = Vec::with_capacity(layer_count);
+        let mut buffers = Vec::with_capacity(layer_count);
+        let mut probe = Vec::with_capacity(ENGRAM_NATIVE_ROW_BYTES);
+        for layer_index in 0..layer_count {
             let table = NativeTableLayout::from_manifest(
                 manifest,
                 &layer_ids,
                 layer_index,
-                head_dim,
-                setup.heads(),
+                ENGRAM_HEAD_DIM,
+                ENGRAM_SCALES,
             )?;
             ensure!(
                 table.rows == u64::from(layer_rows[layer_index]),
@@ -1154,17 +1591,19 @@ impl EngramService {
                 "engram layer {} weight and scale shards differ",
                 layer_ids[layer_index]
             );
-            let reader = SpanReader::open(&model_dir.join(&table.weight.shard), true)?;
+            let reader = SpanReader::open(&model_dir.join(&table.weight.shard), use_direct)?;
             let alignment =
                 usize::try_from(reader.alignment).context("engram alignment exceeds usize")?;
-            let mut buffer = AlignedBytes::new(
-                usize::try_from(DIRECT_SPAN_MAX).context("engram span exceeds usize")?
-                    + 2 * alignment,
-                alignment,
-            )?;
-            let (probe, _) = table.read_rows(&reader, &[0], &mut buffer)?;
+            let span_bytes =
+                usize::try_from(DIRECT_SPAN_MAX).context("engram span exceeds usize")?;
+            let buffer_bytes = alignment
+                .checked_mul(2)
+                .and_then(|pad| span_bytes.checked_add(pad))
+                .context("engram direct buffer size overflow")?;
+            let mut buffer = AlignedBytes::new(buffer_bytes, alignment)?;
+            table.read_rows_into(&reader, &[0], &mut buffer, &mut probe)?;
             ensure!(
-                probe.len() == 1 && probe[0].len() == ENGRAM_NATIVE_ROW_BYTES,
+                probe.len() == ENGRAM_NATIVE_ROW_BYTES,
                 "engram row-0 probe differs"
             );
             tables.push(table);
@@ -1173,13 +1612,18 @@ impl EngramService {
         }
         let history = NgramHistory::new(setup, history_capacity)?;
         Ok(Self {
-            setup: history.setup.clone(),
             history,
             tables,
             direct,
             buffers,
             cache: NativeLfu::new(capacity_rows),
             generation: Arc::new(AtomicU64::new(0)),
+            scratch_order: Vec::new(),
+            scratch_miss_rows: vec![Vec::new(); layer_count],
+            scratch_miss_targets: vec![Vec::new(); layer_count],
+            scratch_miss_spans: vec![Vec::new(); layer_count],
+            scratch_read: Vec::new(),
+            scratch_saved: Vec::new(),
         })
     }
 
@@ -1195,58 +1639,147 @@ impl EngramService {
         text_mask: Option<&[bool]>,
     ) -> Result<(EngramTicket, PrepareReport)> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let hashes = self.history.prepare(input_ids, start_position, text_mask)?;
         let rows = input_ids.len();
-        let width = self.setup.hash_width();
-        let mut records = Vec::with_capacity(self.tables.len());
-        for layer in &hashes {
-            ensure!(layer.len() == rows * width, "engram hash extent differs");
-            records.push(vec![0; rows * width * ENGRAM_NATIVE_ROW_BYTES]);
+        let width = self.history.setup.hash_width();
+        let expected_hashes = rows
+            .checked_mul(width)
+            .context("engram lookup count overflows")?;
+        u32::try_from(expected_hashes).context("engram lookup count exceeds u32")?;
+        let record_bytes = expected_hashes
+            .checked_mul(ENGRAM_NATIVE_ROW_BYTES)
+            .context("engram record buffer overflows")?;
+        let start = usize::try_from(start_position).context("engram position exceeds usize")?;
+        let end = start
+            .checked_add(rows)
+            .context("engram request extent overflows")?;
+        let prev_high_water = self.history.high_water;
+        self.scratch_saved.clear();
+        if end <= self.history.compressed.len() {
+            self.scratch_saved.reserve(rows);
+            for pos in start..end {
+                self.scratch_saved
+                    .push((self.history.compressed[pos], self.history.initialized[pos]));
+            }
         }
-        let mut misses = vec![Vec::new(); self.tables.len()];
-        let mut requested_native = HashMap::new();
-        let mut requested = 0;
-        let mut hits = 0;
-        for (layer, row_hashes) in hashes.iter().enumerate() {
-            let distinct: BTreeSet<u64> = row_hashes.iter().copied().collect();
-            requested += distinct.len();
-            for row in distinct {
-                let key = CacheKey { layer, row };
-                if let Some(native) = self.cache.get(key) {
-                    requested_native.insert(key, native.to_vec());
-                    hits += 1;
+        let hashes = self.history.prepare(input_ids, start_position, text_mask)?;
+        let layer_count = self.tables.len();
+        let prepare_body = (|| -> Result<(Vec<Vec<u8>>, [usize; 4])> {
+            let mut records = Vec::with_capacity(layer_count);
+            for layer in &hashes {
+                ensure!(layer.len() == expected_hashes, "engram hash extent differs");
+                records.push(vec![0; record_bytes]);
+            }
+            for miss_rows in &mut self.scratch_miss_rows {
+                miss_rows.clear();
+            }
+            for miss_targets in &mut self.scratch_miss_targets {
+                miss_targets.clear();
+            }
+            for miss_spans in &mut self.scratch_miss_spans {
+                miss_spans.clear();
+            }
+            let mut requested = 0usize;
+            let mut hits = 0usize;
+            for (layer, row_hashes) in hashes.iter().enumerate() {
+                if rows == 1 {
+                    requested += row_hashes.len();
+                    for (col, &row) in row_hashes.iter().enumerate() {
+                        let key = CacheKey { layer, row };
+                        if let Some(native) = self.cache.get(key)? {
+                            copy_record(&mut records[layer], col, native)?;
+                            hits += 1;
+                        } else {
+                            let t_start = self.scratch_miss_targets[layer].len() as u32;
+                            self.scratch_miss_rows[layer].push(row);
+                            self.scratch_miss_targets[layer].push(col as u32);
+                            self.scratch_miss_spans[layer].push((t_start, t_start + 1));
+                        }
+                    }
                 } else {
-                    misses[layer].push(row);
+                    self.scratch_order.clear();
+                    self.scratch_order.extend(
+                        row_hashes
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &row)| (row, idx as u32)),
+                    );
+                    self.scratch_order.sort_unstable_by_key(|&(row, _)| row);
+                    let mut cursor = 0usize;
+                    while cursor < self.scratch_order.len() {
+                        let row = self.scratch_order[cursor].0;
+                        let mut next = cursor + 1;
+                        while next < self.scratch_order.len() && self.scratch_order[next].0 == row {
+                            next += 1;
+                        }
+                        requested += 1;
+                        let key = CacheKey { layer, row };
+                        if let Some(native) = self.cache.get(key)? {
+                            for &(_, logical_index) in &self.scratch_order[cursor..next] {
+                                copy_record(&mut records[layer], logical_index as usize, native)?;
+                            }
+                            hits += 1;
+                        } else {
+                            let t_start = self.scratch_miss_targets[layer].len() as u32;
+                            self.scratch_miss_rows[layer].push(row);
+                            for &(_, logical_index) in &self.scratch_order[cursor..next] {
+                                self.scratch_miss_targets[layer].push(logical_index);
+                            }
+                            let t_end = self.scratch_miss_targets[layer].len() as u32;
+                            self.scratch_miss_spans[layer].push((t_start, t_end));
+                        }
+                        cursor = next;
+                    }
                 }
             }
-        }
-        let miss_count: usize = misses.iter().map(Vec::len).sum();
-        let mut spans = 0;
-        for (layer, layer_misses) in misses.iter_mut().enumerate() {
-            if layer_misses.is_empty() {
-                continue;
+            let miss_count: usize = self.scratch_miss_rows.iter().map(Vec::len).sum();
+            let mut spans = 0usize;
+            for (layer, layer_records) in records.iter_mut().enumerate() {
+                if self.scratch_miss_rows[layer].is_empty() {
+                    continue;
+                }
+                let reads = self.tables[layer].read_rows_into(
+                    &self.direct[layer],
+                    &self.scratch_miss_rows[layer],
+                    &mut self.buffers[layer],
+                    &mut self.scratch_read,
+                )?;
+                spans += reads;
+                for (miss_index, &(t_start, t_end)) in
+                    self.scratch_miss_spans[layer].iter().enumerate()
+                {
+                    let rec_start = miss_index * ENGRAM_NATIVE_ROW_BYTES;
+                    let native = &self.scratch_read[rec_start..rec_start + ENGRAM_NATIVE_ROW_BYTES];
+                    for &logical_index in
+                        &self.scratch_miss_targets[layer][t_start as usize..t_end as usize]
+                    {
+                        copy_record(layer_records, logical_index as usize, native)?;
+                    }
+                }
             }
-            let layer_rows = std::mem::take(layer_misses);
-            let (native, reads) = self.tables[layer].read_rows(
-                &self.direct[layer],
-                &layer_rows,
-                &mut self.buffers[layer],
-            )?;
-            spans += reads;
-            for (row, bytes) in layer_rows.iter().zip(native) {
-                let key = CacheKey { layer, row: *row };
-                requested_native.insert(key, bytes.clone());
-                self.cache.insert(key, bytes)?;
+            for (layer, layer_records) in records.iter().enumerate() {
+                for (&row, &(t_start, _)) in self.scratch_miss_rows[layer]
+                    .iter()
+                    .zip(&self.scratch_miss_spans[layer])
+                {
+                    let first_target = self.scratch_miss_targets[layer][t_start as usize] as usize;
+                    let rec_start = first_target * ENGRAM_NATIVE_ROW_BYTES;
+                    let native = &layer_records[rec_start..rec_start + ENGRAM_NATIVE_ROW_BYTES];
+                    self.cache.insert_slice(CacheKey { layer, row }, native)?;
+                }
             }
-        }
-        for (layer, row_hashes) in hashes.iter().enumerate() {
-            for (logical_index, row) in row_hashes.iter().enumerate() {
-                let native = requested_native
-                    .get(&CacheKey { layer, row: *row })
-                    .context("engram requested native row missing")?;
-                copy_record(&mut records[layer], logical_index, native)?;
+            Ok((records, [requested, hits, miss_count, spans]))
+        })();
+        let (records, [requested, hits, miss_count, spans]) = match prepare_body {
+            Ok(values) => values,
+            Err(err) => {
+                for (offset, &(compressed, initialized)) in self.scratch_saved.iter().enumerate() {
+                    self.history.compressed[start + offset] = compressed;
+                    self.history.initialized[start + offset] = initialized;
+                }
+                self.history.high_water = prev_high_water;
+                return Err(err);
             }
-        }
+        };
         let mask = text_mask.map_or_else(|| vec![true; rows], <[bool]>::to_vec);
         let ticket = EngramTicket {
             generation,
@@ -1262,7 +1795,7 @@ impl EngramService {
             generation,
             start_position,
             rows,
-            requested_lookup_rows: rows * width * self.tables.len(),
+            requested_lookup_rows: expected_hashes * layer_count,
             unique_table_rows: requested,
             cache_hits: hits,
             misses: miss_count,
@@ -1461,11 +1994,17 @@ mod tests {
         let c = CacheKey { layer: 1, row: 3 };
         lfu.insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])?;
         lfu.insert(b, vec![2; ENGRAM_NATIVE_ROW_BYTES])?;
-        ensure!(lfu.get(a).is_some());
-        ensure!(lfu.get(a).is_some());
+        ensure!(lfu.get(a)?.is_some());
+        ensure!(lfu.get(a)?.is_some());
         lfu.insert(c, vec![3; ENGRAM_NATIVE_ROW_BYTES])?;
-        ensure!(lfu.get(a).is_some() && lfu.get(b).is_none());
+        ensure!(lfu.get(a)?.is_some() && lfu.get(b)?.is_none());
         ensure!(lfu.len() == 2 && lfu.native_bytes() == 528);
+        let mut oversize = NativeLfu::new(LFU_NONE as usize);
+        ensure!(
+            oversize
+                .insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1690,13 +2229,20 @@ mod tests {
     fn hash_offsets_give_each_size_and_head_a_disjoint_range() -> Result<()> {
         let setup = hash_setup();
         let history = NgramHistory::new(setup.clone(), 8)?;
+        let offsets = setup.offsets()?;
         let rows = setup.layer_rows()?;
         let heads = setup.heads();
-        for (layer, offsets) in history.offsets.iter().enumerate() {
-            assert_eq!(offsets.len(), (setup.ngram() - 1) * heads);
+        let width = setup.hash_width();
+        for (layer, layer_offsets) in offsets.iter().enumerate() {
+            assert_eq!(layer_offsets.len(), width);
             let mut expected = 0u64;
-            for (index, offset) in offsets.iter().enumerate() {
+            for (index, offset) in layer_offsets.iter().enumerate() {
                 assert_eq!(*offset, expected, "layer {layer} index {index}");
+                assert_eq!(
+                    history.buckets[layer * width + index].offset,
+                    expected,
+                    "flat bucket layer {layer} index {index}"
+                );
                 expected += setup.primes[layer][index / heads][index % heads];
             }
             assert_eq!(expected, u64::from(rows[layer]));
@@ -1956,7 +2502,7 @@ mod tests {
         lfu.insert(b, vec![2; ENGRAM_NATIVE_ROW_BYTES])?;
         lfu.insert(c, vec![3; ENGRAM_NATIVE_ROW_BYTES])?;
         ensure!(
-            lfu.get(a).is_none() && lfu.get(b).is_some() && lfu.get(c).is_some(),
+            lfu.get(a)?.is_none() && lfu.get(b)?.is_some() && lfu.get(c)?.is_some(),
             "the LFU did not evict the oldest entry of equal frequency"
         );
         Ok(())
@@ -1976,7 +2522,7 @@ mod tests {
                 if !lfu.entries.contains_key(&key) {
                     lfu.insert(key, vec![layer as u8 + 1; ENGRAM_NATIVE_ROW_BYTES])?;
                 }
-                copy_record(&mut records[layer], index, lfu.get(key).context("row")?)?;
+                copy_record(&mut records[layer], index, lfu.get(key)?.context("row")?)?;
             }
         }
         let before = records.clone();
@@ -2013,5 +2559,455 @@ mod tests {
         assert!(plan_spans(&[(0u64, 256u64)], 4096, 200, DIRECT_SPAN_MAX).is_err());
         assert!(plan_spans(&[(0u64, 256u64)], 1000, 1 << 16, DIRECT_SPAN_MAX).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn is_prime_handles_u64_extremes_and_carmichael_numbers() {
+        assert!(!is_prime(0));
+        assert!(!is_prime(1));
+        assert!(is_prime(2));
+        assert!(is_prime(3));
+        assert!(!is_prime(4));
+        assert!(is_prime(37));
+        assert!(!is_prime(14_089));
+        assert!(is_prime(1_000_000_007));
+        assert!(!is_prime(561));
+        assert!(!is_prime(1729));
+        assert!(!is_prime(341_550_071_728_321));
+        assert!(!is_prime(u64::MAX));
+        assert!(is_prime(18_446_744_073_709_551_557));
+        assert!(!is_prime(18_446_744_073_709_551_559));
+    }
+
+    #[test]
+    fn validate_rejects_negative_multiplier_oversized_ngram_and_row_overflow() -> Result<()> {
+        let mut neg = hash_setup();
+        neg.multipliers[0][1] = -3;
+        assert!(
+            neg.validate(&neg.config_sha256, &neg.tokenizer_sha256)
+                .is_err()
+        );
+
+        let mut big_ngram = hash_setup();
+        let primes_16 = primes_from(100, 32);
+        big_ngram.multipliers = vec![vec![1; MAX_NGRAM + 1], vec![3; MAX_NGRAM + 1]];
+        big_ngram.primes = vec![
+            (0..MAX_NGRAM).map(|i| vec![primes_16[i]]).collect(),
+            (0..MAX_NGRAM)
+                .map(|i| vec![primes_16[MAX_NGRAM + i]])
+                .collect(),
+        ];
+        assert!(
+            big_ngram
+                .validate(&big_ngram.config_sha256, &big_ngram.tokenizer_sha256)
+                .is_err()
+        );
+
+        let mut overflow = hash_setup();
+        overflow.primes[0][0][0] = 18_446_744_073_709_551_557;
+        assert!(overflow.offsets().is_err());
+        assert!(
+            overflow
+                .validate(&overflow.config_sha256, &overflow.tokenizer_sha256)
+                .is_err()
+        );
+
+        let mut empty = hash_setup();
+        empty.multipliers.clear();
+        assert_eq!(empty.hash_width(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ngram_history_prepare_is_atomic_on_bad_token_and_missing_prior() -> Result<()> {
+        let mut history = NgramHistory::new(hash_setup(), 8)?;
+        history.prepare(&[1, 2], 0, None)?;
+        let saved_c = history.compressed.clone();
+        let saved_i = history.initialized.clone();
+        assert!(history.prepare(&[3, 999, 4], 2, None).is_err());
+        assert_eq!(history.compressed, saved_c);
+        assert_eq!(history.initialized, saved_i);
+        assert!(history.prepare(&[3, 4], 5, None).is_err());
+        assert_eq!(history.compressed, saved_c);
+        assert_eq!(history.initialized, saved_i);
+        history.reset();
+        assert!(history.initialized.iter().all(|&v| !v));
+        assert!(history.compressed.iter().all(|&v| v == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_samples_handles_empty_and_continuation_samples() -> Result<()> {
+        let mut empty_setup = hash_setup();
+        let model = fingerprint_model_dir(&mut empty_setup);
+        empty_setup.validate_samples(&model)?;
+        let mut bad_empty = empty_setup.clone();
+        bad_empty.config_sha256 = "0".repeat(64);
+        assert!(bad_empty.validate_samples(&model).is_err());
+
+        let mut cont = empty_setup.clone();
+        let mut hasher = NgramHistory::new(cont.clone(), 8)?;
+        let first = hasher.prepare(&[1, 2, 3], 0, None)?;
+        let second = hasher.prepare(&[4, 5], 3, None)?;
+        cont.samples = vec![
+            EngramHashSample {
+                input_ids: vec![1, 2, 3],
+                start_position: 0,
+                text_mask: None,
+                hashes: first,
+            },
+            EngramHashSample {
+                input_ids: vec![4, 5],
+                start_position: 3,
+                text_mask: None,
+                hashes: second,
+            },
+        ];
+        cont.validate_samples(&model)?;
+        let _ = std::fs::remove_dir_all(&model);
+        Ok(())
+    }
+
+    #[test]
+    fn history_checkpoint_select_is_monotonic() -> Result<()> {
+        let mut history = NgramHistory::new(hash_setup(), 8)?;
+        history.prepare(&[1, 2], 0, None)?;
+        let mut cp = HistoryCheckpoint::new(4)?;
+        cp.save(&history, 2, 4)?;
+        history.prepare(&[3, 4, 5, 6], 2, None)?;
+        cp.select(&mut history, 2)?;
+        assert!(cp.select(&mut history, 3).is_err());
+        cp.select(&mut history, 1)?;
+        assert!(cp.select(&mut history, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_and_record_bounds_reject_corrupt_extents() -> Result<()> {
+        let mut manifest = TensorManifest {
+            entries: BTreeMap::new(),
+            resident_bytes: 0,
+        };
+        let mut weight = entry(Dtype::F8_E4M3, vec![4, ENGRAM_HEAD_DIM], 0);
+        weight.bytes = 128;
+        weight.data_offsets = [0, 128];
+        manifest
+            .entries
+            .insert("layers.1.engram.embed.weight".into(), weight);
+        manifest.entries.insert(
+            "layers.1.engram.embed.scale".into(),
+            entry(Dtype::F8_E8M0, vec![4, ENGRAM_SCALES], 2048),
+        );
+        assert!(
+            NativeTableLayout::from_manifest(&manifest, &[1], 0, ENGRAM_HEAD_DIM, ENGRAM_SCALES)
+                .is_err()
+        );
+        assert!(NativeTableLayout::from_manifest(&manifest, &[1], 0, 128, 4).is_err());
+
+        let short = EngramNativeRows {
+            generation: 0,
+            layer_id: 1,
+            start_position: 0,
+            rows: 2,
+            width: 2,
+            text_mask: &[true, true],
+            hashes: &[0, 1, 2, 3],
+            records: &[0u8; ENGRAM_NATIVE_ROW_BYTES],
+        };
+        assert!(short.record(0, 0).is_ok());
+        assert!(short.record(0, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn barrett_modulo_matches_exact_division_across_extremes() -> Result<()> {
+        let primes = [
+            2u64,
+            3,
+            11,
+            251,
+            65_537,
+            16_000_057,
+            (1u64 << 32) + 15,
+            (1u64 << 63) + 29,
+            18_446_744_073_709_551_557,
+        ];
+        for p in primes {
+            let offset = if p < u64::MAX - 1000 { 1000 } else { 0 };
+            let bm = BucketMod::new(p, offset)?;
+            let mut xs = vec![0u64, 1, 2, p - 1, p, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+            if let Some(p1) = p.checked_add(1) {
+                xs.push(p1);
+            }
+            if let Some(p2) = p.checked_mul(2) {
+                xs.push(p2.saturating_sub(1));
+                xs.push(p2);
+            }
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            for _ in 0..64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                xs.push(rng);
+            }
+            for x in xs {
+                assert_eq!(bm.hash(x), offset + (x % p), "p={p} x={x}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_lfu_matches_btreeset_reference_under_randomized_workload() -> Result<()> {
+        struct RefLfu {
+            cap: usize,
+            clock: u64,
+            entries: HashMap<CacheKey, (Vec<u8>, u64, u64)>,
+            order: BTreeSet<(u64, u64, CacheKey)>,
+        }
+        impl RefLfu {
+            fn new(cap: usize) -> Self {
+                Self {
+                    cap,
+                    clock: 0,
+                    entries: HashMap::new(),
+                    order: BTreeSet::new(),
+                }
+            }
+            fn touch(&mut self, key: CacheKey) -> bool {
+                let Some((_, freq, last)) = self.entries.get_mut(&key) else {
+                    return false;
+                };
+                self.clock += 1;
+                self.order.remove(&(*freq, *last, key));
+                *freq = freq.saturating_add(1);
+                *last = self.clock;
+                self.order.insert((*freq, *last, key));
+                true
+            }
+            fn get(&mut self, key: CacheKey) -> Option<&[u8]> {
+                if !self.touch(key) {
+                    return None;
+                }
+                self.entries.get(&key).map(|(v, _, _)| v.as_slice())
+            }
+            fn insert(&mut self, key: CacheKey, val: Vec<u8>) {
+                if self.entries.contains_key(&key) {
+                    self.touch(key);
+                    return;
+                }
+                if self.cap == 0 {
+                    return;
+                }
+                while self.entries.len() >= self.cap {
+                    let victim = *self.order.iter().next().expect("nonempty");
+                    self.order.remove(&victim);
+                    self.entries.remove(&victim.2);
+                }
+                self.clock += 1;
+                self.order.insert((1, self.clock, key));
+                self.entries.insert(key, (val, 1, self.clock));
+            }
+        }
+
+        for cap in [0usize, 1, 2, 7, 32] {
+            let mut fast = NativeLfu::new(cap);
+            let mut reference = RefLfu::new(cap);
+            let mut state = 0xdead_beef_cafe_0001u64 ^ (cap as u64);
+            for step in 0..2000u64 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = CacheKey {
+                    layer: (state as usize) & 1,
+                    row: (state >> 4) % 48,
+                };
+                if (state >> 16) & 3 != 0 {
+                    let a = fast.get(key)?.map(<[u8]>::to_vec);
+                    let b = reference.get(key).map(<[u8]>::to_vec);
+                    assert_eq!(a, b, "cap={cap} step={step} get mismatch");
+                } else {
+                    let payload = vec![((step ^ key.row) & 0xff) as u8; ENGRAM_NATIVE_ROW_BYTES];
+                    fast.insert_slice(key, &payload)?;
+                    reference.insert(key, payload);
+                }
+                assert_eq!(fast.len(), reference.entries.len(), "cap={cap} step={step}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_ascii_matches_tokenizers_normalizer() -> Result<()> {
+        use tokenizers::{NormalizedString, Normalizer};
+        let normalizer: tokenizers::normalizers::NormalizerWrapper =
+            serde_json::from_value(serde_json::json!({
+                "type": "Sequence", "normalizers": [
+                    {"type":"NFKC"}, {"type":"NFD"}, {"type":"StripAccents"}, {"type":"Lowercase"},
+                    {"type":"Replace", "pattern":{"Regex":"[ \\t\\r\\n]+"}, "content":" "},
+                    {"type":"Replace", "pattern":{"Regex":"^ $"}, "content":"\u{e000}"},
+                    {"type":"Strip", "strip_left":true, "strip_right":true},
+                    {"type":"Replace", "pattern":{"String":"\u{e000}"}, "content":" "}
+                ]
+            }))?;
+        let mut cases: Vec<String> = vec![
+            "".into(),
+            " ".into(),
+            "   \t\r\n  ".into(),
+            "  Hello \t WORLD\n ".into(),
+            "FooBar123!@#".into(),
+            "\tA  B\r\nC ".into(),
+        ];
+        for b in 0u8..128 {
+            if b != 0x0b && b != 0x0c {
+                cases.push((b as char).to_string());
+            }
+        }
+        for case in &cases {
+            let mut expected = NormalizedString::from(case.as_str());
+            normalizer
+                .normalize(&mut expected)
+                .map_err(|e| anyhow::anyhow!("normalize: {e}"))?;
+            assert_eq!(normalize_ascii(case), expected.get(), "case={case:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_prepare_single_row_rollback_and_ragged_setup() -> Result<()> {
+        let mut ragged_mult = hash_setup();
+        ragged_mult.multipliers[1].pop();
+        assert!(NgramHistory::new(ragged_mult, 4).is_err());
+        let mut ragged_ngram = hash_setup();
+        ragged_ngram.primes[1].pop();
+        assert!(NgramHistory::new(ragged_ngram, 4).is_err());
+        let mut ragged_heads = hash_setup();
+        ragged_heads.primes[1][0].pop();
+        assert!(NgramHistory::new(ragged_heads, 4).is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "flyingfish-engram-single-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let result = (|| -> Result<()> {
+            std::fs::write(root.join("config.json"), b"engram config")?;
+            std::fs::write(root.join("tokenizer.json"), b"engram tokenizer")?;
+            let mut setup = hash_setup();
+            (setup.config_sha256, setup.tokenizer_sha256) =
+                EngramHashSetup::model_fingerprints(&root)?;
+            let layer_rows = setup.layer_rows()?;
+            let ids = [1u32, 2, 3, 4];
+            let mut hasher = NgramHistory::new(setup.clone(), ids.len())?;
+            let selected = hasher.prepare(&ids, 0, None)?;
+            let selected: Vec<BTreeSet<u64>> = selected
+                .iter()
+                .map(|rows| rows.iter().copied().chain([0]).collect())
+                .collect();
+            let mut manifest = TensorManifest {
+                entries: BTreeMap::new(),
+                resident_bytes: 0,
+            };
+            let mut expected = BTreeMap::new();
+            for (layer_index, layer_id) in [1u32, 14].into_iter().enumerate() {
+                let name = format!("engram-{layer_id}.bin");
+                let path = root.join(&name);
+                let file = File::create(&path)?;
+                let alignment = SpanReader::open(&path, false)?.alignment;
+                let rows = u64::from(layer_rows[layer_index]);
+                let weight_base = alignment - 8;
+                let scale_base =
+                    (alignment + rows * ENGRAM_HEAD_DIM as u64).div_ceil(alignment) * alignment;
+                let file_len = scale_base + rows * ENGRAM_SCALES as u64 + alignment;
+                file.set_len(file_len)?;
+                for row in selected[layer_index].iter().copied() {
+                    let native = native_record(row, layer_index as u8);
+                    file.write_all_at(
+                        &native[..ENGRAM_HEAD_DIM],
+                        alignment + row * ENGRAM_HEAD_DIM as u64,
+                    )?;
+                    file.write_all_at(
+                        &native[ENGRAM_HEAD_DIM..],
+                        scale_base + row * ENGRAM_SCALES as u64,
+                    )?;
+                    expected.insert((layer_index, u32::try_from(row)?), native);
+                }
+                let mut weight = entry(
+                    Dtype::F8_E4M3,
+                    vec![rows as usize, ENGRAM_HEAD_DIM],
+                    weight_base,
+                );
+                weight.shard = name.clone();
+                let mut scale = entry(
+                    Dtype::F8_E8M0,
+                    vec![rows as usize, ENGRAM_SCALES],
+                    scale_base - 8,
+                );
+                scale.shard = name;
+                manifest
+                    .entries
+                    .insert(format!("layers.{layer_id}.engram.embed.weight"), weight);
+                manifest
+                    .entries
+                    .insert(format!("layers.{layer_id}.engram.embed.scale"), scale);
+            }
+            let capacity: usize = layer_rows.iter().map(|rows| *rows as usize).sum();
+            let mut service =
+                EngramService::open_with_direct(&root, &manifest, setup, capacity, 4, false)?;
+            let (single_cold, cold_report) = service.prepare(&ids[..1], 0, None)?;
+            ensure!(
+                cold_report.rows == 1 && cold_report.misses > 0 && cold_report.cache_hits == 0,
+                "single-row cold prepare did not record misses: {cold_report:?}"
+            );
+            for (layer_index, layer_id) in [(0usize, 1u32), (1, 14)] {
+                let rows = single_cold.take(layer_id)?;
+                for column in 0..rows.width {
+                    let hash = rows.hashes[column];
+                    ensure!(
+                        rows.record(0, column)? == expected[&(layer_index, hash as u32)].as_slice(),
+                        "single-row cold prepare mismatch on layer {layer_id}"
+                    );
+                }
+            }
+            let (single_warm, warm_report) = service.prepare(&ids[..1], 0, None)?;
+            ensure!(
+                warm_report.rows == 1
+                    && warm_report.misses == 0
+                    && warm_report.cache_hits == warm_report.unique_table_rows
+                    && warm_report.direct_row_reads == 0,
+                "single-row warm prepare did not hit cache: {warm_report:?}"
+            );
+            for (layer_index, layer_id) in [(0usize, 1u32), (1, 14)] {
+                let rows = single_warm.take(layer_id)?;
+                for column in 0..rows.width {
+                    let hash = rows.hashes[column];
+                    ensure!(
+                        rows.record(0, column)? == expected[&(layer_index, hash as u32)].as_slice(),
+                        "single-row warm prepare mismatch on layer {layer_id}"
+                    );
+                }
+            }
+            service.cache = NativeLfu::new(capacity);
+            let saved_compressed = service.history.compressed.clone();
+            let saved_initialized = service.history.initialized.clone();
+            let saved_high_water = service.history.high_water;
+            let saved_rows = service.tables[0].rows;
+            service.tables[0].rows = 0;
+            ensure!(
+                service.prepare(&ids[1..], 1, None).is_err(),
+                "forced table bounds failure must fail prepare"
+            );
+            service.tables[0].rows = saved_rows;
+            ensure!(
+                service.history.compressed == saved_compressed
+                    && service.history.initialized == saved_initialized
+                    && service.history.high_water == saved_high_water,
+                "failed prepare did not roll back history state"
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root)?;
+        result
     }
 }
