@@ -86,30 +86,24 @@ constexpr int DH  = 128;                // head_dim
 constexpr int TP  = 16;                 // lanes cooperating on one key position
 constexpr float SCALE = 0.08838834764831845f;   // 1/sqrt(128)
 
-__device__ __forceinline__ float2 decode_widen_pair(__nv_bfloat162 word) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+__device__ __forceinline__ float2 decode_widen_pair(__nv_bfloat162 word) {
   __half2 pair;
   __builtin_memcpy(&pair, &word, sizeof(pair));
   return __half22float2(pair);
-#else
-  return __bfloat1622float2(word);
-#endif
 }
 __device__ __forceinline__ float decode_widen(bf16 word) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
   return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
-#else
-  return __bfloat162float(word);
-#endif
 }
 __device__ __forceinline__ bf16 decode_round(float value) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
   if (!(fabsf(value) <= 65504.0f)) __trap();
   return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
-#else
-  return __float2bfloat16(value);
-#endif
 }
+#else
+#define decode_widen_pair __bfloat1622float2
+#define decode_widen __bfloat162float
+#define decode_round __float2bfloat16
+#endif
 
 // Eight physical 16-bit words occupy one 16-byte vector.
 __device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
@@ -935,6 +929,9 @@ extern "C" __global__ void flash_decode_mq_phase2(float* __restrict__ scratch,
 
 #undef FD_MQ_P1_EXPORTS
 #undef FD_GUARD_MQ
+#undef decode_widen_pair
+#undef decode_widen
+#undef decode_round
 
 #if defined(__HIP__) && defined(__GFX11__)
 namespace prefill {
