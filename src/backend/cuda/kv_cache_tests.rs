@@ -2076,6 +2076,35 @@ fn input() -> Result<(PathBuf, PathBuf, Value)> {
     Ok((root, out, manifest))
 }
 #[test]
+#[ignore = "requires CUDA for compact cache module accounting"]
+fn compact_kernels_load_once_per_store_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let spec = crate::model_spec::ModelSpec::qwen(
+        &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
+        &Value::Null,
+    )?;
+    let component = crate::mtp::component_spec(&spec)?;
+    let other = StateStore::new_with_format(&component, 64, KvFormat::Affine8, s)?;
+    cudarc::driver::profiler_start()?;
+    let result = StateStore::new_with_format(&spec, 64, KvFormat::Affine8, s);
+    cudarc::driver::profiler_stop()?;
+    let mut store = result?;
+    assert_eq!(store.kv.len(), 16);
+    store.set_sequence(s, 7, 1, 1)?;
+    let kv = &store.kv[0];
+    let first = kv.compact.as_ref().context("missing compact layer")?;
+    first.cursor_mode(first.view(&kv.k, &kv.v, s), store.seq_ref(s)?, 2, s)?;
+    assert_eq!(s.clone_dtoh(&first.cursor)?, [7, 0, 0, 0]);
+    for kv in store.kv.iter().skip(1).chain(&other.kv) {
+        let c = kv.compact.as_ref().context("missing other compact layer")?;
+        assert_eq!(s.clone_dtoh(&c.cursor)?, [0; 4]);
+        assert_ne!(first.k_code.device_ptr(s).0, c.k_code.device_ptr(s).0);
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_binding_rejects_wrong_geometry_and_alignment() -> Result<()> {
     assert_eq!(std::mem::size_of::<CacheView>(), 64);
     let view = CacheView {
