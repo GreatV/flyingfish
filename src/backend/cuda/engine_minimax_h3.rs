@@ -4284,6 +4284,7 @@ fn apply_int8(
         }
         ptrs.x
     };
+    c.kernels.prepare_fp16_store(c.s, launch.convrot.module())?;
     crate::convrot::launch_device(
         c.s,
         &launch.convrot,
@@ -4302,7 +4303,9 @@ fn apply_int8(
             fuse_silu,
             rotate: ptrs.rotate,
         },
-    )
+    )?;
+    c.kernels
+        .finish_fp16_store(c.s, launch.convrot.module(), "convrot_linear")
 }
 
 fn int8_linear(linear: &BlockLinear) -> Option<(Tensor<i8, 2>, Tensor<f32, 1>, u32)> {
@@ -4363,6 +4366,7 @@ fn apply_shared_qkv(
     let group = i32::try_from(q.2)?;
     let rows_i = i32::try_from(rows)?;
     let k_i = i32::try_from(kdim)?;
+    c.kernels.prepare_fp16_store(c.s, launch.convrot.module())?;
     crate::convrot::launch_rotate_quant(
         c.s,
         &launch.convrot,
@@ -4416,6 +4420,8 @@ fn apply_shared_qkv(
             },
         )?;
     }
+    c.kernels
+        .finish_fp16_store(c.s, launch.convrot.module(), "convrot_qkv")?;
     Ok(true)
 }
 
