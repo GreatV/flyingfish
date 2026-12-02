@@ -41,9 +41,6 @@ __device__ __forceinline__ void mma_1688(float (&d)[4], unsigned a0, unsigned a1
 }
 
 constexpr int WT_BYTES = NW * RT * LDS * 2;
-constexpr int XT_BYTES = NW * MA * LDS * 2;
-constexpr int MG_OFF = 2 * (WT_BYTES + XT_BYTES);
-
 __device__ __forceinline__ void stage8(void* dst, const void* src, int alive) {
   unsigned x = 0u, y = 0u, z = 0u, w = 0u;
   if (alive == 8 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
@@ -86,7 +83,7 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
     const __half* weights = W + (size_t)output * ldw;
     const __half* input = X + (size_t)row * in_features;
     float sum = 0.0f;
-    for (int k = 2 * tid; k + 1 < in_features; k += 2 * NT_) {
+    for (unsigned k = 2 * tid; k + 1 < unsigned(in_features); k += 2 * NT_) {
       const float2 wv = __half22float2(*reinterpret_cast<const __half2*>(weights + k));
       const float2 xv = __half22float2(*reinterpret_cast<const __half2*>(input + k));
       sum = fmaf(wv.x, xv.x, sum);
@@ -112,20 +109,21 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
     }
     return;
   }
-  if (gridDim.x != (out_features + RT - 1) / RT || gridDim.y != 1 || gridDim.z != 1) __trap();
+  if (gridDim.x != 1 + (out_features - 1) / RT || gridDim.y != 1 || gridDim.z != 1) __trap();
 
   const int row0 = blockIdx.x * RT;
-  const int nck = (in_features + SPAN - 1) / SPAN;
+  const int nck = 1 + (in_features - 1) / SPAN;
   const int kbeg = warp * nck * CK;
 
   extern __shared__ __align__(16) __half smm[];
   __half* wt = smm;
   __half* xt = smm + 2 * (WT_BYTES / 2);
-  float* mg = reinterpret_cast<float*>(smm + MG_OFF / 2);
+  const int x_rows = m <= 8 ? 8 : MA;
+  float* mg = reinterpret_cast<float*>(wt);
   __half* const wt0 = wt + warp * RT * LDS;
   __half* const wt1 = wt0 + WT_BYTES / 2;
-  __half* const xt0 = xt + warp * MA * LDS;
-  __half* const xt1 = xt0 + XT_BYTES / 2;
+  __half* const xt0 = xt + warp * x_rows * LDS;
+  __half* const xt1 = xt0 + NW * x_rows * LDS;
 
   auto stage_w = [&](int c, int buf) {
     __half* const wbuf = buf ? wt1 : wt0;
@@ -151,7 +149,7 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
     __half* const xbuf = buf ? xt1 : xt0;
     const int k0 = kbeg + c * CK;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < x_rows / 4; ++i) {
       const int idx = lane + i * 32;
       const int r = idx >> 3, seg = idx & 7;
       const int k = k0 + seg * 8;
@@ -187,11 +185,11 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
         unsigned wa[4];
         ldsm_x4(wa, wbuf + (lane & 15) * LDS + kk * 16 + (lane >> 4) * 8);
         unsigned xb[2];
-        ldsm_x2(xb, xbuf + (lane & 7) * LDS + kk * 16 + (lane >> 3) * 8);
+        ldsm_x2(xb, xbuf + (lane & 7) * LDS + kk * 16 + ((lane >> 3) & 1) * 8);
         mma_1688(acc0, wa[0], wa[1], xb[0]);
         mma_1688(acc0, wa[2], wa[3], xb[1]);
         if (nacts > 1) {
-          ldsm_x2(xb, xbuf + (8 + (lane & 7)) * LDS + kk * 16 + (lane >> 3) * 8);
+          ldsm_x2(xb, xbuf + (8 + (lane & 7)) * LDS + kk * 16 + ((lane >> 3) & 1) * 8);
           mma_1688(acc1, wa[0], wa[1], xb[0]);
           mma_1688(acc1, wa[2], wa[3], xb[1]);
         }
@@ -461,7 +459,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
 // Activation rows >= m are zero-filled at staging and never stored. W/X staging is
 // cp.async 16B copies, double-buffered.
 // Launch: grid = ceil(out / 16), block = 128,
-//   dynamic smem = 2 x 9216 (W) + 2 x 9216 (X) + 4096 (merge) = 40960 B.
+//   dynamic smem = 2 x 9216 B (W) + 2 x 4608 or 9216 B (X); merge aliases W.
 // W and X are 16B-aligned. Every Y element is written by exactly one block.
 // tiny: grid [out,m,1], 128 threads, four FP32 shared partials per CTA.
 // tiny uses fixed lane-strided BF16 pairs and fixed FP32 reductions for every m.
@@ -502,10 +500,8 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
 }
 
 // smem plan (byte counts): wt double buffer 2 x NW*RT*LDS*2; xt double buffer
-// 2 x NW*MA*LDS*2; merge area NW*RT*MA fp32.
+// 2 x NW*(8 or 16)*LDS*2; W holds the final NW*RT*MA FP32 partials.
 constexpr int WT_BYTES = NW * RT * LDS * 2;        // 9216 per buffer
-constexpr int XT_BYTES = NW * MA * LDS * 2;        // 9216 per buffer
-constexpr int MG_OFF = 2 * (WT_BYTES + XT_BYTES);  // 36864; + merge 4096 = 40960 total
 
 template<typename Output>
 __device__ __forceinline__ void skinny_project(
@@ -559,13 +555,14 @@ __device__ __forceinline__ void skinny_project(
   extern __shared__ __align__(16) bf16 smm[];
   bf16* wt = smm;                                   // [2][NW][RT][LDS]
   bf16* xt = smm + 2 * (WT_BYTES / 2);              // [2][NW][MA][LDS]
-  float* mg = reinterpret_cast<float*>(smm + MG_OFF / 2);   // [NW][RT][MA]
+  const int x_rows = m <= 8 ? 8 : MA;
+  float* mg = reinterpret_cast<float*>(wt);   // [NW][RT][MA]
 
   // Per-warp tile bases.
   bf16* const wt0 = wt + warp * RT * LDS;
   bf16* const wt1 = wt0 + WT_BYTES / 2;
-  bf16* const xt0 = xt + warp * MA * LDS;
-  bf16* const xt1 = xt0 + XT_BYTES / 2;
+  bf16* const xt0 = xt + warp * x_rows * LDS;
+  bf16* const xt1 = xt0 + NW * x_rows * LDS;
 
   // Per-warp cp.async staging of one (wt, xt) pair for chunk c: 16B per
   // cp.async, src-size 0 zero-fills dead rows (OOB W rows / acts >= m).
@@ -589,7 +586,7 @@ __device__ __forceinline__ void skinny_project(
                    :: "r"(dst), "l"(src), "r"(sz));
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < x_rows / 4; ++i) {
       const int idx = lane + i * 32;
       const int r = idx >> 3, seg = idx & 7;
       const bool live = r < m;
@@ -622,10 +619,10 @@ __device__ __forceinline__ void skinny_project(
       // lane -> row lane%16, col kk*16 + (lane/16)*8.
       ldsm_x4(wa, wbuf + (lane & 15) * LDS + kk * 16 + (lane >> 4) * 8);
       unsigned xb[2];
-      ldsm_x2(xb, xbuf + (lane & 7) * LDS + kk * 16 + (lane >> 3) * 8);
+      ldsm_x2(xb, xbuf + (lane & 7) * LDS + kk * 16 + ((lane >> 3) & 1) * 8);
       mma_16816(acc0, wa, xb);
       if (nacts > 1) {
-        ldsm_x2(xb, xbuf + (8 + (lane & 7)) * LDS + kk * 16 + (lane >> 3) * 8);
+        ldsm_x2(xb, xbuf + (8 + (lane & 7)) * LDS + kk * 16 + ((lane >> 3) & 1) * 8);
         mma_16816(acc1, wa, xb);
       }
     }

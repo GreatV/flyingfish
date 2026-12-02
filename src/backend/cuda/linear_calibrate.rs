@@ -123,8 +123,8 @@ pub(super) struct Environment {
 impl Environment {
     pub fn new(d: &Device, ops: &Ops, runtime: &Path, closure: Rc<Closure>) -> Result<Self> {
         ensure!(
-            d.info.shared_bytes >= 40960,
-            "skinny GEMM requires 40960 bytes shared memory"
+            d.info.shared_bytes >= super::linear::skinny_stage_bytes(16) as usize,
+            "skinny GEMM requires 36864 bytes shared memory"
         );
         Ok(Self {
             key: d.key.clone(),
