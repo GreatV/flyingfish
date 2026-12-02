@@ -1600,7 +1600,7 @@ mod tests {
         }
         let mut png_bytes = Vec::new();
         write_png(&mut png_bytes, 64, 64, &img)?;
-        let mut dec = png::Decoder::new(Cursor::new(png_bytes));
+        let dec = png::Decoder::new(Cursor::new(png_bytes));
         let mut reader = dec.read_info()?;
         let mut decoded = vec![0u8; reader.output_buffer_size().context("png buf")?];
         let info = reader.next_frame(&mut decoded)?;

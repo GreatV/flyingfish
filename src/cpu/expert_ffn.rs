@@ -6098,7 +6098,7 @@ mod tests {
             unreachable!()
         };
         let fp8_words = usize::try_from(fp8_layout.slot_bytes() / 2)?;
-        let fp8_arena = Arc::new(HostBlocks::new(1, fp8_words)?);
+        let fp8_arena = HostBlocks::new(1, fp8_words)?;
         let mut slot_words = vec![bf16::ZERO; fp8_words];
         let slot_bytes = unsafe {
             std::slice::from_raw_parts_mut(slot_words.as_mut_ptr().cast::<u8>(), fp8_words * 2)
