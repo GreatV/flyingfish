@@ -2287,6 +2287,19 @@ impl Blas {
         self.workspace.borrow().len()
     }
 
+    fn prepare_output_bias(&mut self, mode: super::linear::LinearBiasMode) -> Result<()> {
+        if mode == super::linear::LinearBiasMode::AfterOutputRound && self.bias_add.is_none() {
+            let symbol = match self.half_dtype {
+                sys::cudaDataType_t::CUDA_R_16F => "q38_bias_add_f16",
+                sys::cudaDataType_t::CUDA_R_16BF => "q38_bias_add",
+                dtype => anyhow::bail!("unsupported bias-add output type {dtype:?}"),
+            };
+            self.bias_add =
+                Some(cubin::module(self.stream.context(), "q38_common")?.load_function(symbol)?);
+        }
+        Ok(())
+    }
+
     /// Request-bound BF16 Lt plans are keyed by geometry, bias pointer and rounding mode.
     pub(crate) fn prepare_biased(
         &mut self,
@@ -2312,6 +2325,7 @@ impl Blas {
             output: output as usize,
             input: input as usize,
         };
+        self.prepare_output_bias(mode)?;
         let key = (shape, bias.ptr, mode);
         let mut plans = self.biased_plans.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(entry) = plans.entry(key) {
@@ -2329,12 +2343,6 @@ impl Blas {
             )?;
             plan.describe(shape.rows, shape.output, shape.input)?;
             entry.insert(plan);
-        }
-        if mode == super::linear::LinearBiasMode::AfterOutputRound && self.bias_add.is_none() {
-            self.bias_add = Some(
-                cubin::module(self.stream.context(), "q38_common")?
-                    .load_function("q38_bias_add")?,
-            );
         }
         Ok(())
     }
@@ -2414,6 +2422,7 @@ impl Blas {
             output: output as usize,
             input: input as usize,
         };
+        self.prepare_output_bias(mode)?;
         let key = (shape, bias.ptr, mode);
         let mut plans = self.biased_plans.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(entry) = plans.entry(key) {
@@ -2432,17 +2441,10 @@ impl Blas {
             plan.describe(shape.rows, shape.output, shape.input)?;
             entry.insert(plan);
         }
-        if mode == super::linear::LinearBiasMode::AfterOutputRound && self.bias_add.is_none() {
-            self.bias_add = Some(
-                cubin::module(self.stream.context(), "q38_common")?
-                    .load_function("q38_bias_add")?,
-            );
-        }
         Ok(())
     }
 
-    /// BF16 inputs/weights/bias and FP32 accumulation. The explicit mode selects
-    /// bias before the output conversion or a subsequent BF16 bias add.
+    /// FP32 accumulation with bias before or after rounding to the device's stored half.
     pub(crate) fn linear_biased(
         &self,
         weight: super::contracts::Tensor<bf16, 2>,
@@ -3904,6 +3906,172 @@ mod tests {
             }
             self.read_y(&y, &label, &expected)
         }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn stored_bias_rounding_gpu() -> Result<()> {
+        use super::super::linear::LinearBiasMode::{AfterOutputRound, BeforeOutputRound};
+        let device = Device::new(0)?;
+        let ops = Ops::new(&device.ctx)?;
+        device.finish_upload()?;
+        let s = &device.stream;
+        let native = cuda_lt_dtype(device.info.arch.published_bf16_lt());
+        let mut dtypes = vec![native, sys::cudaDataType_t::CUDA_R_16F];
+        dtypes.dedup();
+        for dtype in dtypes {
+            for reference in [false, true] {
+                let mut blas = Blas::new(
+                    &device,
+                    &ops,
+                    &std::env::temp_dir(),
+                    Rc::new(super::super::closure::Closure::new(
+                        true,
+                        "bias rounding".into(),
+                    )),
+                )?;
+                blas.half_dtype = dtype;
+                for (rows, width, input) in [(5, 72, 8), (1, 1024, 588)] {
+                    let mut w = vec![0.0; width * input];
+                    let mut x = vec![0.0; rows * input];
+                    let mut b = vec![1.0; width];
+                    for (col, row) in w.chunks_exact_mut(input).enumerate() {
+                        row[0] = 1.0;
+                        if col % 2 == 1 {
+                            row[1] = 1.0;
+                            b[col] = -1.0;
+                        }
+                    }
+                    for row in x.chunks_exact_mut(input) {
+                        row[0] = 1.0;
+                        row[1] = 1.0 / 2048.0;
+                    }
+                    let weights = s.clone_htod(&stored(&w, dtype))?;
+                    let pixels = s.clone_htod(&stored(&x, dtype))?;
+                    let bias = s.clone_htod(&stored(&b, dtype))?;
+                    let guard = bf16::from_bits(0x42f6);
+                    let output = s.clone_htod(&vec![guard; rows * width + 16])?;
+                    let w = mat2(weights.device_ptr(s).0, width, input)?;
+                    let x = mat2(pixels.device_ptr(s).0, rows, input)?;
+                    let b = vec1(bias.device_ptr(s).0, width)?;
+                    let mut y = mat2_mut(output.device_ptr(s).0, rows, width)?;
+                    for mode in [AfterOutputRound, BeforeOutputRound] {
+                        if reference {
+                            blas.prepare_biased_reference(
+                                rows as u32,
+                                width as u32,
+                                input as u32,
+                                b,
+                                mode,
+                            )?;
+                        } else {
+                            blas.prepare_biased(rows as u32, width as u32, input as u32, b, mode)?;
+                        }
+                        let odd = if mode == AfterOutputRound {
+                            0.0
+                        } else {
+                            1.0 / 2048.0
+                        };
+                        let expected = stored(&[2.0, odd], dtype);
+                        for graph in [false, true] {
+                            if graph {
+                                super::super::moe::testing::capture(s, || {
+                                    blas.linear_biased(w, b, x, &mut y, mode)
+                                })?
+                                .launch()?;
+                            } else {
+                                blas.linear_biased(w, b, x, &mut y, mode)?;
+                            }
+                            let got = s.clone_dtoh(&output)?;
+                            ensure!(
+                                got[..rows * width]
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(i, v)| v.to_bits() == expected[i % 2].to_bits())
+                                    && got[rows * width..]
+                                        .iter()
+                                        .all(|v| v.to_bits() == guard.to_bits()),
+                                "bias rounding {dtype:?} reference={reference} {mode:?} graph={graph} shape={rows}x{width}x{input}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA sm75 device and isolated failure controls"]
+    fn stored_bias_range_sm75_gpu() -> Result<()> {
+        use std::io::Write;
+        let ctx = cudarc::driver::CudaContext::new(0)?;
+        ensure!(
+            cubin::capability(&ctx)? == 75,
+            "sm75 required for checked FP16 bias stores"
+        );
+        let pairs = [
+            (65504.0, 1.0),
+            (32768.0, 32768.0),
+            (f32::INFINITY, -1.0),
+            (1.0, f32::NAN),
+        ];
+        let Ok(case) = std::env::var("FF_TEST_BIAS_RANGE_CASE") else {
+            for index in 0..pairs.len() * 2 {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "backend::cuda::blas::tests::stored_bias_range_sm75_gpu",
+                        "--exact",
+                        "--include-ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("FF_TEST_BIAS_RANGE_CASE", index.to_string())
+                    .output()?;
+                ensure!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .contains(&format!("BIAS_RANGE_REJECTED {index}")),
+                    "bias range case {index}: {:?} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        };
+        let index: usize = case.parse()?;
+        let &(product, bias) = pairs.get(index / 2).context("invalid bias control")?;
+        let s = ctx.new_stream()?;
+        let y = s.clone_htod(&[f16::from_f32(product)])?;
+        let b = s.clone_htod(&[f16::from_f32(bias)])?;
+        let add = cubin::module(&ctx, "q38_common")?.load_function("q38_bias_add_f16")?;
+        let launch = || -> Result<()> {
+            unsafe {
+                s.launch_builder(&add)
+                    .arg(&y)
+                    .arg(&b)
+                    .arg(&1u64)
+                    .arg(&1u32)
+                    .launch(super::super::ops::flat(1))?;
+            }
+            Ok(())
+        };
+        let _graph = if index % 2 == 1 {
+            let graph = super::super::moe::testing::capture(&s, launch)?;
+            graph.launch()?;
+            Some(graph)
+        } else {
+            launch()?;
+            None
+        };
+        let err = s.synchronize().expect_err("invalid FP16 sum succeeded");
+        ensure!(
+            err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_ASSERT,
+            "unexpected CUDA error {err:?}"
+        );
+        println!("BIAS_RANGE_REJECTED {index}");
+        std::io::stdout().flush()?;
+        std::process::exit(0);
     }
 
     /// 263 by 5376. max abs 0.5, rmse 0.1.
