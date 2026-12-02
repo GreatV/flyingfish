@@ -73,19 +73,26 @@ impl Distribution {
             vocab >= choices.len(),
             "draft top candidates exceed the vocabulary"
         );
-        let mass: f64 = choices.iter().map(|c| c.logp.exp()).sum();
-        let bound = f32_mass_bound(vocab, choices.iter().map(|c| -c.logp).fold(0.0, f64::max));
         ensure!(
-            mass <= bound,
-            "draft top candidates mass {mass} exceeds the f32 normalization bound {bound}"
+            choices.iter().all(|c| (c.token as usize) < vocab),
+            "draft top candidate token exceeds the vocabulary"
         );
+        choices.sort_by(|a, b| b.logp.total_cmp(&a.logp).then(a.token.cmp(&b.token)));
+        let mut mass = 0.0;
+        for choice in &choices {
+            mass += choice.logp.exp();
+            let bound = f32_mass_bound(vocab, -choice.logp);
+            ensure!(
+                mass <= bound,
+                "draft top candidate prefix mass {mass} exceeds the f32 normalization bound {bound}"
+            );
+        }
         for (i, c) in choices.iter().enumerate() {
             ensure!(
                 !choices[..i].iter().any(|v| v.token == c.token),
                 "duplicate draft top candidate"
             );
         }
-        choices.sort_by(|a, b| b.logp.total_cmp(&a.logp).then(a.token.cmp(&b.token)));
         Ok(Self { choices })
     }
 
@@ -690,6 +697,19 @@ mod tests {
         assert_eq!(d.choices()[0].token, 1);
         assert_eq!(d.choices()[0].logp, 0.3f64.ln());
         assert!(Distribution::top(vec![], 64).is_err());
+        let packet = |ids: [u32; 4], logs: [f64; 4]| {
+            ids.into_iter()
+                .zip(logs)
+                .map(|(token, logp)| Choice { token, logp })
+                .collect()
+        };
+        let tied = [0.25f64.ln(); 4];
+        let valid = Distribution::top(packet([63, 2, 1, 3], tied), 64).unwrap();
+        assert_eq!(valid.choices()[3].token, 63);
+        assert!(Distribution::top(packet([64, 2, 1, 3], tied), 64).is_err());
+        assert!(Distribution::top(packet([1, 2, 3, 4], [-1e8, 0.0, -1e8, 0.0]), 64).is_err());
+        let half = 0.5f64.ln();
+        assert!(Distribution::top(packet([1, 2, 3, 4], [-1e8, half, -1e8, half]), 64).is_ok());
         assert!(
             Distribution::top(
                 vec![
@@ -950,7 +970,7 @@ mod tests {
                         logp: 0.1f64.ln(),
                     },
                 ],
-                64,
+                255,
             )
         };
         let mut serial_requests = 0;
