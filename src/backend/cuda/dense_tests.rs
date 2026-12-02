@@ -2157,6 +2157,26 @@ fn tcmqa_d128_precision_gpu() -> Result<()> {
             })
             .collect::<Vec<_>>()
     };
+    let shape = MultiShape {
+        capacity,
+        rows,
+        causal: true,
+    };
+    for chunk in [0, (i32::MAX as usize) & !63] {
+        let plan = MultiPlan {
+            implementation: MultiImpl::Tcmqa,
+            launch: AttentionPlan {
+                chunk,
+                qpack: 8,
+                threads: 128,
+                merge_threads: 256,
+            },
+        };
+        ensure!(
+            Verification::with_plan(&d.ctx, s, &c, shape, plan).is_err(),
+            "invalid D128 chunk {chunk} accepted"
+        );
+    }
     let occupancy = verification::phase1_residency(&d.ctx)?;
     ensure!(
         occupancy[1..].iter().all(|&v| v > 0),

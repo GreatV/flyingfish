@@ -167,7 +167,8 @@ impl Verification {
             "MQ capacity exceeds kernel stride range"
         );
         ensure!(
-            [1, 2, 4, 8].contains(&plan.qpack) && plan.chunk > 0,
+            [1, 2, 4, 8].contains(&plan.qpack)
+                && (1..=i32::MAX as usize - capacity).contains(&plan.chunk),
             "invalid MQ chunk/qpack"
         );
         ensure!(
@@ -259,6 +260,17 @@ impl Verification {
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 implementation.phase1_smem_bytes() as i32,
             )?;
+        }
+        #[cfg(feature = "cuda")]
+        if native_half {
+            ensure!(
+                first.occupancy_max_active_blocks_per_multiprocessor(
+                    plan.threads,
+                    first_smem,
+                    None
+                )? > 0,
+                "D128 native FP16 phase 1 has zero resident blocks"
+            );
         }
         #[cfg(feature = "rocm")]
         ensure!(
