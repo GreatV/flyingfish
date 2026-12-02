@@ -298,18 +298,26 @@ mod tests {
             clock_khz: 1_560_000,
             memory_bytes_per_second: 448_064_000_000.0,
         };
-        for (arch, sms) in [(86, 48), (89, 128), (89, 80), (90, 128)] {
+        // (architecture, SMs, chunkwise): the mma.m16n8k16 stages trap below sm80.
+        for (arch, sms, chunkwise) in [
+            (86, 48, true),
+            (89, 128, true),
+            (89, 80, true),
+            (90, 128, true),
+            (75, 40, false),
+        ] {
             info.arch = crate::backend::setup::DeviceArchitecture::Cuda(arch);
             info.sms = sms;
             let policy = GdnPolicy::for_device(&info);
-            assert_eq!(policy, GdnPolicy::P2);
+            assert_eq!(policy.cw_p2, chunkwise, "sm{arch}");
             for rows in 1..=MIN_VERIFY_ROWS {
                 assert!(!policy.cw_p2_for_step(rows));
             }
             for rows in [5, 63, 64, 512, 1021, 2048, 2049, 4096, 16384] {
-                assert!(policy.cw_p2_for_step(rows));
+                assert_eq!(policy.cw_p2_for_step(rows), chunkwise, "sm{arch}");
             }
         }
+        info.arch = crate::backend::setup::DeviceArchitecture::Cuda(90);
         for (threads, shared, eligible) in [
             (256, cw_p2::SMEM_BYTES, true),
             (255, cw_p2::SMEM_BYTES, false),
