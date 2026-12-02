@@ -9,13 +9,10 @@
 #include "gpu_compat.cuh"
 #include <stdint.h>
 #include <type_traits>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "ff_sm75_f16.cuh"
-#endif
 
 __device__ __forceinline__ float sample_logit(__nv_bfloat16 word) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    return ff_f32_from_f16(word);
+    return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
 #else
     return __bfloat162float(word);
 #endif
@@ -23,7 +20,7 @@ __device__ __forceinline__ float sample_logit(__nv_bfloat16 word) {
 
 __device__ __forceinline__ float2 sample_logits(__nv_bfloat162 words) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    return ff_f32x2(words);
+    return make_float2(sample_logit(words.x), sample_logit(words.y));
 #else
     return __bfloat1622float2(words);
 #endif
