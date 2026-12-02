@@ -420,20 +420,31 @@ impl MoeJoinRouted {
 
 impl CombineOps {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
+        Self::for_decode(ctx, false)
+    }
+
+    pub(crate) fn for_decode(ctx: &Arc<CudaContext>, physical_half: bool) -> Result<Self> {
         let module = cubin::module(ctx, "moe_combine")?;
+        let decode = |name: &str| {
+            if physical_half {
+                module.load_function(&format!("{name}_fp16"))
+            } else {
+                module.load_function(name)
+            }
+        };
         Ok(Self {
             shared_scale: module.load_function("moe_shared_scale")?,
             combine: module.load_function("moe_combine")?,
             combine_ungated: module.load_function("moe_combine_ungated")?,
             combine_accum: module.load_function("moe_combine_accum")?,
             combine_bf16: module.load_function("moe_combine_bf16")?,
-            combine_routed: module.load_function("moe_combine_routed")?,
-            combine_routed_vector: module.load_function("moe_combine_routed_vector")?,
+            combine_routed: decode("moe_combine_routed")?,
+            combine_routed_vector: decode("moe_combine_routed_vector")?,
             join_routed: module.load_function("moe_join_routed")?,
-            combine_residual: module.load_function("moe_combine_residual")?,
-            combine_residual_scalar: module.load_function("moe_combine_residual_scalar")?,
-            join_routed_residual: module.load_function("moe_join_routed_residual")?,
-            join_routed_residual_scalar: module.load_function("moe_join_routed_residual_scalar")?,
+            combine_residual: decode("moe_combine_residual")?,
+            combine_residual_scalar: decode("moe_combine_residual_scalar")?,
+            join_routed_residual: decode("moe_join_routed_residual")?,
+            join_routed_residual_scalar: decode("moe_join_routed_residual_scalar")?,
         })
     }
 

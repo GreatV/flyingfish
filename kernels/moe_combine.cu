@@ -9,6 +9,7 @@
 // __trap() on top_k outside [1,32], done[a] != final_active[a] (a choice
 // must be contributed exactly once), or row out of range.
 #include "gpu_compat.cuh"
+#include "moe_word.cuh"
 
 #if defined(__HIP__)
 #define __hadd __hadd_rn
@@ -122,8 +123,21 @@ union Bf16x8 {
 };
 
 // scale[row] = BF16(sigmoid(BF16(dot(x_row, seg)))) with the thread stride,
+template<bool Half>
+__device__ __forceinline__ bf16 moe_add_word(bf16 a, bf16 b) {
+  if constexpr (Half) return MoeWord<Half>::store(MoeWord<Half>::read(a) + MoeWord<Half>::read(b));
+  return __hadd(a, b);
+}
+
+template<bool Half>
+__device__ __forceinline__ bf16 moe_mul_word(bf16 a, bf16 b) {
+  if constexpr (Half) return MoeWord<Half>::store(MoeWord<Half>::read(a) * MoeWord<Half>::read(b));
+  return __hmul(a, b);
+}
+
 // FP32 products and warp/shared reduction of moe_shared_scale; the value is
 // broadcast to every thread of the block through shared memory.
+template<bool Half = false>
 __device__ __forceinline__ bf16 moe_row_scale(const bf16* __restrict__ xr,
                                                const bf16* __restrict__ seg,
                                                long long hidden) {
@@ -132,7 +146,7 @@ __device__ __forceinline__ bf16 moe_row_scale(const bf16* __restrict__ xr,
   __shared__ float scale;
   float part = 0.0f;
   for (long long c = tid; c < hidden; c += blockDim.x)
-    part += __bfloat162float(xr[c]) * __bfloat162float(seg[c]);
+    part += MoeWord<Half>::read(xr[c]) * MoeWord<Half>::read(seg[c]);
   for (int off = 16; off > 0; off >>= 1)
     part += __shfl_down_sync(FF_WARP_MASK, part, off);
   if ((tid & 31) == 0) red[tid >> 5] = part;
@@ -143,17 +157,17 @@ __device__ __forceinline__ bf16 moe_row_scale(const bf16* __restrict__ xr,
       v += __shfl_down_sync(FF_WARP_MASK, v, off);
     if (tid == 0) {
       const float sig =
-          1.0f / (1.0f + expf(-__bfloat162float(__float2bfloat16(v))));
-      scale = __bfloat162float(__float2bfloat16(sig));
+          1.0f / (1.0f + expf(-MoeWord<Half>::read(MoeWord<Half>::store(v))));
+      scale = MoeWord<Half>::read(MoeWord<Half>::store(sig));
     }
   }
   __syncthreads();
-  return __float2bfloat16(scale);
+  return MoeWord<Half>::store(scale);
 }
 
 // The final-active contributions of one row in ascending expert id, summed
 // in FP32 into one accumulator per element of the lane group.
-template <int VEC>
+template <int VEC, bool Half = false>
 __device__ __forceinline__ void moe_routed_acc(
     const bf16* __restrict__ contributions, const int* __restrict__ order,
     int live, int a0, long long hidden, long long d0, float* acc) {
@@ -166,14 +180,15 @@ __device__ __forceinline__ void moe_routed_acc(
       Bf16x8 c;
       c.v = *reinterpret_cast<const float4*>(src);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) acc[j] += __bfloat162float(c.h[j]);
+      for (int j = 0; j < 8; ++j) acc[j] += MoeWord<Half>::read(c.h[j]);
     } else {
-      acc[0] += __bfloat162float(src[0]);
+      acc[0] += MoeWord<Half>::read(src[0]);
     }
   }
 }
 
-extern "C" __global__ void moe_combine_routed(
+template<bool Half>
+__device__ __forceinline__ void moe_combine_routed_body(
     const bf16* __restrict__ contributions, const int* __restrict__ ids,
     const unsigned* __restrict__ done, const unsigned* __restrict__ final_active,
     bf16* __restrict__ routed_out, int rows, int top_k, long long hidden) {
@@ -189,13 +204,28 @@ extern "C" __global__ void moe_combine_routed(
   for (long long d = tid; d < hidden; d += blockDim.x) {
     float acc = 0.0f;
     for (int k = 0; k < live; ++k)
-      acc += __bfloat162float(
+      acc += MoeWord<Half>::read(
           contributions[(long long)(a0 + order[k]) * hidden + d]);
-    rr[d] = __float2bfloat16(acc);
+    rr[d] = MoeWord<Half>::store(acc);
   }
 }
+extern "C" __global__ void moe_combine_routed(
+    const bf16* __restrict__ contributions, const int* __restrict__ ids,
+    const unsigned* __restrict__ done, const unsigned* __restrict__ final_active,
+    bf16* __restrict__ routed_out, int rows, int top_k, long long hidden) {
+  moe_combine_routed_body<false>(contributions, ids, done, final_active, routed_out, rows, top_k, hidden);
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void moe_combine_routed_fp16(
+    const bf16* __restrict__ contributions, const int* __restrict__ ids,
+    const unsigned* __restrict__ done, const unsigned* __restrict__ final_active,
+    bf16* __restrict__ routed_out, int rows, int top_k, long long hidden) {
+  moe_combine_routed_body<true>(contributions, ids, done, final_active, routed_out, rows, top_k, hidden);
+}
+#endif
 
-extern "C" __global__ void moe_combine_routed_vector(
+template<bool Half>
+__device__ __forceinline__ void moe_combine_routed_vector_body(
     const bf16* __restrict__ contributions, const int* __restrict__ ids,
     const unsigned* __restrict__ done, const unsigned* __restrict__ final_active,
     bf16* __restrict__ routed_out, int rows, int top_k, long long hidden) {
@@ -211,13 +241,27 @@ extern "C" __global__ void moe_combine_routed_vector(
   for (long long d0 = (long long)tid * 8; d0 < hidden;
        d0 += (long long)blockDim.x * 8) {
     float acc[8];
-    moe_routed_acc<8>(contributions, order, live, a0, hidden, d0, acc);
+    moe_routed_acc<8, Half>(contributions, order, live, a0, hidden, d0, acc);
     Bf16x8 out;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) out.h[j] = __float2bfloat16(acc[j]);
+    for (int j = 0; j < 8; ++j) out.h[j] = MoeWord<Half>::store(acc[j]);
     *reinterpret_cast<float4*>(rr + d0) = out.v;
   }
 }
+extern "C" __global__ void moe_combine_routed_vector(
+    const bf16* __restrict__ contributions, const int* __restrict__ ids,
+    const unsigned* __restrict__ done, const unsigned* __restrict__ final_active,
+    bf16* __restrict__ routed_out, int rows, int top_k, long long hidden) {
+  moe_combine_routed_vector_body<false>(contributions, ids, done, final_active, routed_out, rows, top_k, hidden);
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void moe_combine_routed_vector_fp16(
+    const bf16* __restrict__ contributions, const int* __restrict__ ids,
+    const unsigned* __restrict__ done, const unsigned* __restrict__ final_active,
+    bf16* __restrict__ routed_out, int rows, int top_k, long long hidden) {
+  moe_combine_routed_vector_body<true>(contributions, ids, done, final_active, routed_out, rows, top_k, hidden);
+}
+#endif
 
 extern "C" __global__ void moe_join_routed(
     const bf16* __restrict__ routed_in, const bf16* __restrict__ shared_out,
@@ -248,7 +292,7 @@ extern "C" __global__ void moe_join_routed(
 //   residual[row, d] = residual[row, d] + BF16(routed[row, d] + gated[d]).
 // grid = (rows, 1, 1), block = (256, 1, 1). seg == nullptr selects the
 // ungated shared expert.
-template <int VEC>
+template <int VEC, bool Half = false>
 __device__ __forceinline__ void moe_combine_residual_prefill_body(
     const bf16* __restrict__ contributions, const bf16* __restrict__ shared_out,
     const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
@@ -264,15 +308,15 @@ __device__ __forceinline__ void moe_combine_residual_prefill_body(
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bool gated = seg != nullptr;
-  bf16 scale_row = __float2bfloat16(0.0f);
+  bf16 scale_row = MoeWord<Half>::store(0.0f);
   if (gated)
-    scale_row = moe_row_scale(x + (long long)row * x_stride, seg, hidden);
+    scale_row = moe_row_scale<Half>(x + (long long)row * x_stride, seg, hidden);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
   bf16* __restrict__ res = residual + (long long)row * hidden;
   for (long long d0 = (long long)tid * 8; d0 < hidden;
        d0 += (long long)blockDim.x * 8) {
     float acc[8];
-    moe_routed_acc<8>(contributions, order, live, a0, hidden, d0, acc);
+    moe_routed_acc<8, Half>(contributions, order, live, a0, hidden, d0, acc);
     Bf16x8 s;
     s.v = *reinterpret_cast<const float4*>(sh + d0);
     Bf16x8 r;
@@ -280,13 +324,13 @@ __device__ __forceinline__ void moe_combine_residual_prefill_body(
     if (gated) {
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        r.h[j] = __hadd(r.h[j],
-                        __hadd(__float2bfloat16(acc[j]),
-                               __hmul(scale_row, s.h[j])));
+        r.h[j] = moe_add_word<Half>(r.h[j],
+                        moe_add_word<Half>(MoeWord<Half>::store(acc[j]),
+                               moe_mul_word<Half>(scale_row, s.h[j])));
     } else {
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        r.h[j] = __hadd(r.h[j], __hadd(__float2bfloat16(acc[j]), s.h[j]));
+        r.h[j] = moe_add_word<Half>(r.h[j], moe_add_word<Half>(MoeWord<Half>::store(acc[j]), s.h[j]));
     }
     *reinterpret_cast<float4*>(res + d0) = r.v;
   }
@@ -294,7 +338,7 @@ __device__ __forceinline__ void moe_combine_residual_prefill_body(
 
 // Decode form: y_out selects the FFN delta; otherwise the residual is updated
 // in place. grid = (rows * hidden_blocks, 1, 1), block = (256, 1, 1).
-template <int VEC>
+template <int VEC, bool Half = false>
 __device__ __forceinline__ void moe_combine_residual_decode_body(
     const bf16* __restrict__ contributions, const bf16* __restrict__ shared_out,
     const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
@@ -317,9 +361,9 @@ __device__ __forceinline__ void moe_combine_residual_decode_body(
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bool gated = seg != nullptr;
-  bf16 scale_row = __float2bfloat16(0.0f);
+  bf16 scale_row = MoeWord<Half>::store(0.0f);
   if (gated)
-    scale_row = moe_row_scale(x + (long long)row * x_stride, seg, hidden);
+    scale_row = moe_row_scale<Half>(x + (long long)row * x_stride, seg, hidden);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
   bf16* __restrict__ res = nullptr;
   if (y_out == nullptr) res = residual + (long long)row * hidden;
@@ -327,22 +371,22 @@ __device__ __forceinline__ void moe_combine_residual_decode_body(
     for (long long d0 = (long long)tid * 8; d0 < hidden;
          d0 += (long long)blockDim.x * 8) {
       float acc[8];
-      moe_routed_acc<8>(contributions, order, live, a0, hidden, d0, acc);
+      moe_routed_acc<8, Half>(contributions, order, live, a0, hidden, d0, acc);
       Bf16x8 s;
       s.v = *reinterpret_cast<const float4*>(sh + d0);
       Bf16x8 routed;
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        routed.h[j] = __float2bfloat16(acc[j]);
+        routed.h[j] = MoeWord<Half>::store(acc[j]);
       if (y_out != nullptr) {
         Bf16x8 out;
         if (gated) {
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            out.h[j] = __hadd(routed.h[j], __hmul(scale_row, s.h[j]));
+            out.h[j] = moe_add_word<Half>(routed.h[j], moe_mul_word<Half>(scale_row, s.h[j]));
         } else {
 #pragma unroll
-          for (int j = 0; j < 8; ++j) out.h[j] = __hadd(routed.h[j], s.h[j]);
+          for (int j = 0; j < 8; ++j) out.h[j] = moe_add_word<Half>(routed.h[j], s.h[j]);
         }
         *reinterpret_cast<float4*>(y_out + (long long)row * hidden + d0) =
             out.v;
@@ -352,13 +396,13 @@ __device__ __forceinline__ void moe_combine_residual_decode_body(
         if (gated) {
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            r.h[j] = __hadd(
+            r.h[j] = moe_add_word<Half>(
                 r.h[j],
-                __hadd(routed.h[j], __hmul(scale_row, s.h[j])));
+                moe_add_word<Half>(routed.h[j], moe_mul_word<Half>(scale_row, s.h[j])));
         } else {
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            r.h[j] = __hadd(r.h[j], __hadd(routed.h[j], s.h[j]));
+            r.h[j] = moe_add_word<Half>(r.h[j], moe_add_word<Half>(routed.h[j], s.h[j]));
         }
         *reinterpret_cast<float4*>(res + d0) = r.v;
       }
@@ -367,21 +411,21 @@ __device__ __forceinline__ void moe_combine_residual_decode_body(
     for (long long d = tid; d < hidden; d += blockDim.x) {
       if ((d / blockDim.x) % hidden_blocks != hidden_block) continue;
       float acc[1];
-      moe_routed_acc<1>(contributions, order, live, a0, hidden, d, acc);
-      const bf16 routed = __float2bfloat16(acc[0]);
-      const bf16 ff = gated ? __hadd(routed, __hmul(scale_row, sh[d]))
-                            : __hadd(routed, sh[d]);
+      moe_routed_acc<1, Half>(contributions, order, live, a0, hidden, d, acc);
+      const bf16 routed = MoeWord<Half>::store(acc[0]);
+      const bf16 ff = gated ? moe_add_word<Half>(routed, moe_mul_word<Half>(scale_row, sh[d]))
+                            : moe_add_word<Half>(routed, sh[d]);
       if (y_out != nullptr)
         y_out[(long long)row * hidden + d] = ff;
       else
-        res[d] = __hadd(res[d], ff);
+        res[d] = moe_add_word<Half>(res[d], ff);
     }
   }
 }
 
 // The prefill peer join: the routed sum comes from the peer GPU; the shared
 // expert and residual add are local.
-template <int VEC>
+template <int VEC, bool Half = false>
 __device__ __forceinline__ void moe_join_routed_residual_prefill_body(
     const bf16* __restrict__ routed_in, const bf16* __restrict__ shared_out,
     const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
@@ -391,9 +435,9 @@ __device__ __forceinline__ void moe_join_routed_residual_prefill_body(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const bool gated = seg != nullptr;
-  bf16 scale_row = __float2bfloat16(0.0f);
+  bf16 scale_row = MoeWord<Half>::store(0.0f);
   if (gated)
-    scale_row = moe_row_scale(x + (long long)row * x_stride, seg, hidden);
+    scale_row = moe_row_scale<Half>(x + (long long)row * x_stride, seg, hidden);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
   const bf16* __restrict__ rr = routed_in + (long long)row * hidden;
   bf16* __restrict__ res = residual + (long long)row * hidden;
@@ -408,17 +452,17 @@ __device__ __forceinline__ void moe_join_routed_residual_prefill_body(
     if (gated) {
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        o.h[j] = __hadd(o.h[j], __hadd(r.h[j], __hmul(scale_row, s.h[j])));
+        o.h[j] = moe_add_word<Half>(o.h[j], moe_add_word<Half>(r.h[j], moe_mul_word<Half>(scale_row, s.h[j])));
     } else {
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        o.h[j] = __hadd(o.h[j], __hadd(r.h[j], s.h[j]));
+        o.h[j] = moe_add_word<Half>(o.h[j], moe_add_word<Half>(r.h[j], s.h[j]));
     }
     *reinterpret_cast<float4*>(res + d0) = o.v;
   }
 }
 
-template <int VEC>
+template <int VEC, bool Half = false>
 __device__ __forceinline__ void moe_join_routed_residual_decode_body(
     const bf16* __restrict__ routed_in, const bf16* __restrict__ shared_out,
     const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
@@ -435,9 +479,9 @@ __device__ __forceinline__ void moe_join_routed_residual_decode_body(
   const int hidden_block = blockIdx.x % hidden_blocks;
   const int tid = threadIdx.x;
   const bool gated = seg != nullptr;
-  bf16 scale_row = __float2bfloat16(0.0f);
+  bf16 scale_row = MoeWord<Half>::store(0.0f);
   if (gated)
-    scale_row = moe_row_scale(x + (long long)row * x_stride, seg, hidden);
+    scale_row = moe_row_scale<Half>(x + (long long)row * x_stride, seg, hidden);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
   const bf16* __restrict__ rr = routed_in + (long long)row * hidden;
   bf16* __restrict__ res = nullptr;
@@ -454,10 +498,10 @@ __device__ __forceinline__ void moe_join_routed_residual_decode_body(
         if (gated) {
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            out.h[j] = __hadd(r.h[j], __hmul(scale_row, s.h[j]));
+            out.h[j] = moe_add_word<Half>(r.h[j], moe_mul_word<Half>(scale_row, s.h[j]));
         } else {
 #pragma unroll
-          for (int j = 0; j < 8; ++j) out.h[j] = __hadd(r.h[j], s.h[j]);
+          for (int j = 0; j < 8; ++j) out.h[j] = moe_add_word<Half>(r.h[j], s.h[j]);
         }
         *reinterpret_cast<float4*>(y_out + (long long)row * hidden + d0) =
             out.v;
@@ -467,13 +511,13 @@ __device__ __forceinline__ void moe_join_routed_residual_decode_body(
         if (gated) {
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            o.h[j] = __hadd(
+            o.h[j] = moe_add_word<Half>(
                 o.h[j],
-                __hadd(r.h[j], __hmul(scale_row, s.h[j])));
+                moe_add_word<Half>(r.h[j], moe_mul_word<Half>(scale_row, s.h[j])));
         } else {
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            o.h[j] = __hadd(o.h[j], __hadd(r.h[j], s.h[j]));
+            o.h[j] = moe_add_word<Half>(o.h[j], moe_add_word<Half>(r.h[j], s.h[j]));
         }
         *reinterpret_cast<float4*>(res + d0) = o.v;
       }
@@ -481,12 +525,12 @@ __device__ __forceinline__ void moe_join_routed_residual_decode_body(
   } else {
     for (long long d = tid; d < hidden; d += blockDim.x) {
       if ((d / blockDim.x) % hidden_blocks != hidden_block) continue;
-      const bf16 ff = gated ? __hadd(rr[d], __hmul(scale_row, sh[d]))
-                            : __hadd(rr[d], sh[d]);
+      const bf16 ff = gated ? moe_add_word<Half>(rr[d], moe_mul_word<Half>(scale_row, sh[d]))
+                            : moe_add_word<Half>(rr[d], sh[d]);
       if (y_out != nullptr)
         y_out[(long long)row * hidden + d] = ff;
       else
-        res[d] = __hadd(res[d], ff);
+        res[d] = moe_add_word<Half>(res[d], ff);
     }
   }
 }
@@ -531,6 +575,50 @@ extern "C" __global__ void moe_join_routed_residual_scalar(
       routed_in, shared_out, seg, x, x_stride, residual, y_out, rows, hidden,
       hidden_blocks);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void moe_combine_residual_fp16(
+    const bf16* __restrict__ contributions, const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
+    const int* __restrict__ ids, const unsigned* __restrict__ done,
+    const unsigned* __restrict__ final_active, bf16* __restrict__ residual,
+    int rows, int top_k, long long hidden) {
+  moe_combine_residual_prefill_body<8, true>(
+      contributions, shared_out, seg, x, x_stride, ids, done, final_active,
+      residual, rows, top_k, hidden);
+}
+
+extern "C" __global__ void moe_combine_residual_scalar_fp16(
+    const bf16* __restrict__ contributions, const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
+    const int* __restrict__ ids, const unsigned* __restrict__ done,
+    const unsigned* __restrict__ final_active, bf16* __restrict__ residual,
+    bf16* __restrict__ y_out, int rows, int top_k, long long hidden,
+    int hidden_blocks) {
+  moe_combine_residual_decode_body<1, true>(
+      contributions, shared_out, seg, x, x_stride, ids, done, final_active,
+      residual, y_out, rows, top_k, hidden, hidden_blocks);
+}
+
+extern "C" __global__ void moe_join_routed_residual_fp16(
+    const bf16* __restrict__ routed_in, const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
+    bf16* __restrict__ residual, int rows, long long hidden) {
+  moe_join_routed_residual_prefill_body<8, true>(
+      routed_in, shared_out, seg, x, x_stride, residual, rows, hidden);
+}
+
+extern "C" __global__ void moe_join_routed_residual_scalar_fp16(
+    const bf16* __restrict__ routed_in, const bf16* __restrict__ shared_out,
+    const bf16* __restrict__ seg, const bf16* __restrict__ x, long long x_stride,
+    bf16* __restrict__ residual, bf16* __restrict__ y_out, int rows,
+    long long hidden, int hidden_blocks) {
+  moe_join_routed_residual_decode_body<1, true>(
+      routed_in, shared_out, seg, x, x_stride, residual, y_out, rows, hidden,
+      hidden_blocks);
+}
+
+#endif
 
 // Combine with the accumulator precision as a parameter: fp32_accum 1
 // accumulates the per-choice BF16 contributions and one weight-1 shared row
