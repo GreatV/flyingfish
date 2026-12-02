@@ -594,7 +594,7 @@ __device__ __forceinline__ bf16 moe_ordered_half_add(bf16 a, bf16 b) {
   const float sum = __half2float(__ushort_as_half(__bfloat16_as_ushort(a)))
                   + __half2float(__ushort_as_half(__bfloat16_as_ushort(b)));
   if (!(fabsf(sum) <= 65504.0f))
-    __assertfail("ordered expert sum exceeds finite FP16 range", __FILE__, __LINE__, __func__, sizeof(char));
+    __assert_fail("ordered expert sum exceeds finite FP16 range", __FILE__, __LINE__, __func__);
   return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(sum)));
 }
 #else

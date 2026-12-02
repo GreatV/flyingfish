@@ -870,7 +870,7 @@ extern "C" __global__ __launch_bounds__(W4A8_THREADS) void moe_ffn_down_e4m3_blo
 struct MoeBlock128Word {
   __device__ static __forceinline__ bf16 encode(float value) {
     if (!(fabsf(value) <= 65504.0f))
-      __assertfail("block128 expert result exceeds finite FP16 range", __FILE__, __LINE__, __func__, sizeof(char));
+      __assert_fail("block128 expert result exceeds finite FP16 range", __FILE__, __LINE__, __func__);
     return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
   }
 };
