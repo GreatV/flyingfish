@@ -382,11 +382,16 @@ impl DraftConfig {
                 && ds.dspark_markov_rank == 256
                 && ds.dspark_experts == 128
                 && ds.dspark_experts_per_tok == 3
-                && ds.dspark_target_layer_ids.len() == 3
                 && ds.compress_ratios.get(ds.num_hidden_layers as usize..)
                     == Some([0, 0, 0].as_slice()),
             "unsupported in-checkpoint DSpark geometry"
         );
+        let target_layer_ids: Vec<_> = ds
+            .dspark_target_layer_ids
+            .iter()
+            .map(|&id| id as usize)
+            .collect();
+        check_capture_layers(&target_layer_ids, ds.num_hidden_layers as usize, 3)?;
         let mut resident_weight_bytes = 0u64;
         let mut round_weight_bytes = 0u64;
         for (name, entry) in &manifest.entries {
@@ -450,11 +455,7 @@ impl DraftConfig {
             rms_norm_eps: target.rms_eps,
             block_size: ds.dspark_block_size as usize,
             mask_token_id: ds.dspark_noise_token_id,
-            target_layer_ids: ds
-                .dspark_target_layer_ids
-                .iter()
-                .map(|&n| n as usize)
-                .collect(),
+            target_layer_ids,
             num_target_layers: ds.num_hidden_layers as usize,
             markov_rank: ds.dspark_markov_rank as usize,
             markov_head_type: "vanilla".into(),
@@ -729,7 +730,7 @@ impl DraftConfig {
             c.num_target_layers == target.num_hidden_layers,
             "invalid target hidden capture layers"
         );
-        check_capture_layers(&c.target_layer_ids, target.num_hidden_layers)?;
+        check_capture_layers(&c.target_layer_ids, target.num_hidden_layers, 5)?;
         ensure!(
             (c.mask_token_id as usize) < target.vocab_size
                 && c.rms_norm_eps.is_finite()
@@ -870,13 +871,13 @@ pub(crate) fn read_capture_layers(path: &Path, target: &Config) -> Result<Vec<us
             .context("DSpark target_layer_ids missing")?
             .clone(),
     )?;
-    check_capture_layers(&ids, target.num_hidden_layers)?;
+    check_capture_layers(&ids, target.num_hidden_layers, 5)?;
     Ok(ids)
 }
 
-fn check_capture_layers(ids: &[usize], target_layers: usize) -> Result<()> {
+fn check_capture_layers(ids: &[usize], target_layers: usize, expected: usize) -> Result<()> {
     ensure!(
-        ids.len() == 5 && ids.iter().all(|&i| i < target_layers),
+        ids.len() == expected && ids.iter().all(|&i| i < target_layers),
         "invalid target hidden capture layers"
     );
     for (index, &id) in ids.iter().enumerate() {
@@ -1335,6 +1336,13 @@ mod tests {
 
     #[test]
     fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<()> {
+        for ids in [[37, 38, 39], [39, 37, 38]] {
+            check_capture_layers(&ids, 40, 3)?;
+        }
+        for ids in [[37, 37, 39], [37, 38, 40]] {
+            ensure!(check_capture_layers(&ids, 40, 3).is_err());
+        }
+        ensure!(check_capture_layers(&[37, 38], 40, 3).is_err());
         let target: Config = serde_json::from_value(serde_json::json!({
             "model_type":"llama", "hidden_size":2048, "intermediate_size":6144,
             "num_hidden_layers":42, "num_attention_heads":16, "num_key_value_heads":2,
