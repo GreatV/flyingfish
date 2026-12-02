@@ -921,6 +921,20 @@ fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
     let sample = module("sample", "FF_MTP_SAMPLE_SM75_PTX")?;
     let finite = sample.load_function("finite_bf16")?;
     let argmax = sample.load_function("argmax")?;
+    let head = sample.load_function("lm_head_f32")?;
+    let head_input = s.clone_htod(&[bf16::from_bits(0x4000)])?;
+    let head_weight = s.clone_htod(&[bf16::ONE])?;
+    let mut head_logit = s.alloc_zeros::<f32>(1)?;
+    unsafe {
+        s.launch_builder(&head)
+            .arg(&head_input)
+            .arg(&head_weight)
+            .arg(&mut head_logit)
+            .arg(&1i32)
+            .arg(&1i32)
+            .launch(crate::backend::cuda::ops::grid(1, 256))?;
+    }
+    assert_eq!(s.clone_dtoh(&head_logit)?, [2.0]);
     let vocab = 248320usize;
     let mut words = vec![bf16::from_bits(0x3800); vocab];
     words[7] = bf16::from_bits(0x3c00);

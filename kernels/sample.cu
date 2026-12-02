@@ -9,6 +9,25 @@
 #include "gpu_compat.cuh"
 #include <stdint.h>
 #include <type_traits>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+#endif
+
+__device__ __forceinline__ float sample_logit(__nv_bfloat16 word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return ff_f32_from_f16(word);
+#else
+    return __bfloat162float(word);
+#endif
+}
+
+__device__ __forceinline__ float2 sample_logits(__nv_bfloat162 words) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return ff_f32x2(words);
+#else
+    return __bfloat1622float2(words);
+#endif
+}
 
 __device__ __forceinline__ float policy_sum(float value, float* shared) {
     for (int delta = 16; delta; delta >>= 1) {
@@ -163,7 +182,7 @@ extern "C" __global__ void argmax(const __nv_bfloat16* logits, uint32_t* token, 
             const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float2 f = __bfloat1622float2(h[j]);
+                const float2 f = sample_logits(h[j]);
                 const uint32_t base = (uint32_t)i * 8 + (uint32_t)j * 2;
                 if (f.x > best || (f.x == best && base < id))     { best = f.x; id = base; }
                 if (f.y > best || (f.y == best && base + 1 < id)) { best = f.y; id = base + 1; }
@@ -171,7 +190,7 @@ extern "C" __global__ void argmax(const __nv_bfloat16* logits, uint32_t* token, 
         }
     } else {
         for (int i = tid; i < vocab; i += nthr) {
-            const float v = __bfloat162float(logits[i]);
+            const float v = sample_logit(logits[i]);
             if (v > best || (v == best && (uint32_t)i < id)) { best = v; id = i; }
         }
     }
@@ -420,7 +439,7 @@ extern "C" __global__ void flint_decode_length(const int* position, int* length,
 extern "C" __global__ void finite_bf16(
     const __nv_bfloat16* values, uint32_t* nonfinite, uint64_t count) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count && !isfinite(__bfloat162float(values[i]))) {
+    if (i < count && !isfinite(sample_logit(values[i]))) {
         atomicOr(nonfinite, 1u);
     }
 }
