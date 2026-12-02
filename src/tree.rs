@@ -450,20 +450,17 @@ impl Tree {
             "tree prediction extent mismatch"
         );
         let mut rows = vec![0];
-        loop {
-            let row = *rows.last().expect("root path is nonempty");
-            let bonus = predictions[row];
-            let child = self
-                .nodes
-                .iter()
-                .enumerate()
-                .find(|(_, n)| n.parent == row as i32 && n.token == bonus);
-            if let Some((i, _)) = child {
+        let mut row = 0;
+        for (i, node) in self.nodes.iter().enumerate().skip(1) {
+            if node.parent == row as i32 && node.token == predictions[row] {
                 rows.push(i);
-            } else {
-                return Ok(Walk { rows, bonus });
+                row = i;
             }
         }
+        Ok(Walk {
+            rows,
+            bonus: predictions[row],
+        })
     }
 
     pub fn select(&self, predictions: &[u32], limit: usize, eos: &[u32]) -> Result<Commit> {
@@ -767,6 +764,54 @@ mod tests {
         );
         assert_eq!(t.select(&p, 1, &[]).unwrap().next, 20);
     }
+    #[test]
+    fn late_children_preserve_the_verified_path_and_bonus() -> Result<()> {
+        let tokens: Vec<_> = (10..74).collect();
+        let mut parents = vec![0; 64];
+        parents[0] = -1;
+        for (row, parent) in parents.iter_mut().enumerate().skip(58) {
+            *parent = row as i32 - 1;
+        }
+        let tree = Tree::edges(&tokens, &parents, 10, 74)?;
+        let mut predictions = vec![0; 64];
+        let empty = tree.walk(&predictions)?;
+        assert_eq!((empty.rows.as_slice(), empty.bonus), (&[0][..], 0));
+        predictions[0] = tokens[57];
+        predictions[57..63].copy_from_slice(&tokens[58..64]);
+        predictions[63] = 97;
+        let full_scan = |skip: usize| {
+            let mut rows = vec![0];
+            let mut probes = 0;
+            loop {
+                let row = *rows.last().unwrap();
+                let bonus = predictions[row];
+                let child = tree.nodes().iter().enumerate().skip(skip).find(|(_, n)| {
+                    probes += 1;
+                    n.parent == row as i32 && n.token == bonus
+                });
+                match child {
+                    Some((child, _)) => rows.push(child),
+                    None => return (Walk { rows, bonus }, probes),
+                }
+            }
+        };
+        let (reference, probes) = full_scan(0);
+        assert_eq!(probes, 491);
+        assert_eq!(reference.rows, [0, 57, 58, 59, 60, 61, 62, 63]);
+        assert_ne!(full_scan(58).0, reference);
+        assert_eq!(tree.walk(&predictions)?, reference);
+        let commit = tree.select(&predictions, 8, &[])?;
+        assert_eq!(commit.rows, reference.rows);
+        assert_eq!((commit.next, commit.logits_row), (97, 63));
+        assert_eq!(tree.nodes()[63].anc >> 63, 1);
+        assert_eq!(tree.select(&predictions, 1, &[])?.rows, [0]);
+        let eos = tree.select(&predictions, 8, &[tokens[59]])?;
+        assert_eq!(eos.rows, [0, 57, 58]);
+        let split = Tree::edges(&[7, 11, 19, 23, 29], &[-1, 0, 0, 1, 2], 10, 15)?;
+        assert_eq!(split.walk(&[19, 23, 29, 5, 31])?.rows, [0, 2, 4]);
+        Ok(())
+    }
+
     #[test]
     fn stale_cursor_cannot_publish_a_commit() {
         let t = tree();

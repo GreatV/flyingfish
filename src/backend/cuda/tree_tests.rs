@@ -449,6 +449,14 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
         }})
     );
     ensure!(diffs == 0, "wider-tree graph replay diverged from eager");
+    let mut predictions = vec![0; budget];
+    for (parent, child) in [(0, 2), (2, 7), (7, 12)] {
+        predictions[parent] = big_tokens[child];
+    }
+    let commit = big.select(&predictions, 8, &[])?;
+    state.load_commit(&commit)?;
+    assert_eq!(s.clone_dtoh(&state.path.slice(..4))?, [0, 2, 7, 12]);
+    assert_eq!(s.clone_dtoh(&state.logits_row)?, [12]);
     Ok(())
 }
 
