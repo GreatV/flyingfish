@@ -762,8 +762,8 @@ mod tests {
         Ok(Activation {
             alpha: s.clone_htod(&vec![-100f32; channels])?,
             beta: s.clone_htod(&vec![0f32; channels])?,
-            up: s.clone_htod(&vec![0f32; AUDIO_RESAMPLE_TAPS])?,
-            down: s.clone_htod(&vec![0f32; AUDIO_RESAMPLE_TAPS])?,
+            up: s.clone_htod(&[0f32; AUDIO_RESAMPLE_TAPS])?,
+            down: s.clone_htod(&[0f32; AUDIO_RESAMPLE_TAPS])?,
         })
     }
 
@@ -815,8 +815,8 @@ mod tests {
             conv_pre: center_conv(s, (spec.decoder_dim, spec.latent_dim, EDGE_KERNEL, 1), true)?,
             levels: vec![Level {
                 up: ConvTranspose {
-                    weight: s.clone_htod(&vec![0.05f32; 2 * 1 * 4])?,
-                    bias: s.clone_htod(&vec![0f32; 1])?,
+                    weight: s.clone_htod(&[0.05f32; 2 * 4])?,
+                    bias: s.clone_htod(&[0f32; 1])?,
                     input: 2,
                     out: 1,
                     kernel: 4,
