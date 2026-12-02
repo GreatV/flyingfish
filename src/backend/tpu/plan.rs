@@ -431,13 +431,13 @@ mod tests {
         let position =
             |j: usize| H3_IMAGE_LAYERS - 1 - (streamed - 1 - j) * H3_IMAGE_LAYERS / streamed;
         let expected: Vec<BlockPlacement> = (0..H3_IMAGE_LAYERS)
-            .map(|block| {
-                match (0..streamed).find(|&j| position(j) == block) {
+            .map(
+                |block| match (0..streamed).find(|&j| position(j) == block) {
                     Some(j) if j < pinned => BlockPlacement::PinnedHostStreamed,
                     Some(_) => BlockPlacement::DiskStreamed,
                     None => BlockPlacement::HbmResident,
-                }
-            })
+                },
+            )
             .collect();
         assert_eq!(plan.blocks, expected);
         assert_eq!(
@@ -473,7 +473,10 @@ mod tests {
         );
         assert_eq!(
             lead(&interleaved),
-            [2].into_iter().chain([3; 14]).chain([2]).collect::<Vec<_>>()
+            [2].into_iter()
+                .chain([3; 14])
+                .chain([2])
+                .collect::<Vec<_>>()
         );
         Ok(())
     }
@@ -522,7 +525,9 @@ mod tests {
             .collect();
         assert_eq!(
             streamed,
-            [3, 18, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 45, 46]
+            [
+                3, 18, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 45, 46
+            ]
         );
         let schedule = super::super::dit_block::plan_prefetch_schedule(&plan.blocks, 2)?;
         let leads: Vec<usize> = schedule
