@@ -242,11 +242,7 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
         "tensor count {tensor_count} exceeds the {}-byte file",
         buf.len()
     );
-    ensure!(
-        kv_count <= buf.len(),
-        "metadata count {kv_count} exceeds the {}-byte file",
-        buf.len()
-    );
+    ensure_capacity(r.remaining(), kv_count, 13, "metadata index")?;
 
     let mut alignment = DEFAULT_ALIGNMENT;
     let mut architecture = None;
@@ -319,6 +315,7 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
         let name = r
             .bounded_str(MAX_TENSOR_NAME_BYTES, "tensor name")?
             .to_owned();
+        ensure!(!name.is_empty(), "GGUF tensor name is empty");
         let n_dimensions = r.u32("tensor dimension count")?;
         ensure!(
             n_dimensions <= MAX_TENSOR_DIMS,
@@ -358,7 +355,8 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
         "truncated GGUF: tensor data starts at byte {data_start} of {}",
         buf.len()
     );
-    for t in &tensors {
+    let mut spans: Vec<(u64, u64, usize)> = Vec::with_capacity(tensors.len());
+    for (idx, t) in tensors.iter().enumerate() {
         let start = data_start
             .checked_add(t.offset)
             .context("GGUF tensor offset overflow")?;
@@ -370,6 +368,20 @@ fn parse(buf: &[u8]) -> Result<ParsedGguf> {
             "tensor {:?} range {start}..{end} is outside the {}-byte file",
             t.name,
             buf.len()
+        );
+        if t.nbytes > 0 {
+            spans.push((t.offset, t.offset + t.nbytes as u64, idx));
+        }
+    }
+    spans.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in spans.windows(2) {
+        let (prev_start, prev_end, prev_idx) = pair[0];
+        let (cur_start, cur_end, cur_idx) = pair[1];
+        ensure!(
+            prev_end <= cur_start,
+            "overlapping GGUF tensor data: {:?} ({prev_start}..{prev_end}) overlaps {:?} ({cur_start}..{cur_end})",
+            tensors[prev_idx].name,
+            tensors[cur_idx].name
         );
     }
 
@@ -885,6 +897,42 @@ mod tests {
         }
         dup.extend_from_slice(&[0u8; 64]);
         assert!(parse(&dup).is_err());
+
+        // Overlapping tensor data ranges must be rejected.
+        let mut overlap = Vec::new();
+        put_u32(&mut overlap, MAGIC);
+        put_u32(&mut overlap, 3);
+        put_u64(&mut overlap, 2);
+        put_u64(&mut overlap, 0);
+        for (name, off) in [("a", 0u64), ("b", 32u64)] {
+            put_str(&mut overlap, name);
+            put_u32(&mut overlap, 1);
+            put_u64(&mut overlap, 16); // 64 bytes each: 0..64 overlaps 32..96
+            put_u32(&mut overlap, 0);
+            put_u64(&mut overlap, off);
+        }
+        while overlap.len() % 32 != 0 {
+            overlap.push(0);
+        }
+        overlap.extend_from_slice(&[0u8; 128]);
+        assert!(parse(&overlap).is_err());
+
+        // Empty tensor name must be rejected.
+        let mut empty_name = Vec::new();
+        put_u32(&mut empty_name, MAGIC);
+        put_u32(&mut empty_name, 3);
+        put_u64(&mut empty_name, 1);
+        put_u64(&mut empty_name, 0);
+        put_str(&mut empty_name, "");
+        put_u32(&mut empty_name, 1);
+        put_u64(&mut empty_name, 4);
+        put_u32(&mut empty_name, 0);
+        put_u64(&mut empty_name, 0);
+        while empty_name.len() % 32 != 0 {
+            empty_name.push(0);
+        }
+        empty_name.extend_from_slice(&[0u8; 32]);
+        assert!(parse(&empty_name).is_err());
         Ok(())
     }
 }

@@ -878,6 +878,7 @@ impl NativeTableLayout {
                 && scale.shape.len() == 2
                 && weight.shape[1] == head_dim
                 && scale.shape[1] == scales
+                && weight_rows > 0
                 && weight_rows == scale_rows,
             "engram table shapes differ: weight={:?} scale={:?}",
             weight.shape,
@@ -1069,6 +1070,7 @@ impl std::hash::Hasher for FastCacheHasher {
 type FastBuildHasher = std::hash::BuildHasherDefault<FastCacheHasher>;
 
 const LFU_NONE: u32 = u32::MAX;
+const LFU_MAX_CAPACITY: usize = (LFU_NONE as usize) - 2;
 
 struct LfuSlot {
     key: CacheKey,
@@ -1120,7 +1122,7 @@ impl NativeLfu {
         self.entries.len() * ENGRAM_NATIVE_ROW_BYTES
     }
 
-    fn alloc_bucket(&mut self, freq: u64, prev: u32, next: u32) -> u32 {
+    fn alloc_bucket(&mut self, freq: u64, prev: u32, next: u32) -> Result<u32> {
         let bucket = FreqBucket {
             freq,
             head: LFU_NONE,
@@ -1132,8 +1134,11 @@ impl NativeLfu {
             self.buckets[reused as usize] = bucket;
             reused
         } else {
-            let idx =
-                u32::try_from(self.buckets.len()).expect("engram LFU bucket count exceeds u32");
+            ensure!(
+                self.buckets.len() < LFU_NONE as usize,
+                "engram LFU bucket count reached u32 sentinel"
+            );
+            let idx = self.buckets.len() as u32;
             self.buckets.push(bucket);
             idx
         };
@@ -1145,7 +1150,7 @@ impl NativeLfu {
         if next != LFU_NONE {
             self.buckets[next as usize].prev = idx;
         }
-        idx
+        Ok(idx)
     }
 
     fn free_bucket(&mut self, idx: u32) {
@@ -1197,24 +1202,25 @@ impl NativeLfu {
         bucket
     }
 
-    fn touch_slot(&mut self, slot: u32) {
+    fn touch_slot(&mut self, slot: u32) -> Result<()> {
         let old_b = self.unlink_slot(slot);
         let old_freq = self.buckets[old_b as usize].freq;
         let new_freq = old_freq.saturating_add(1);
         if new_freq == old_freq {
             self.push_tail(old_b, slot);
-            return;
+            return Ok(());
         }
         let next_b = self.buckets[old_b as usize].next;
         let target_b = if next_b != LFU_NONE && self.buckets[next_b as usize].freq == new_freq {
             next_b
         } else {
-            self.alloc_bucket(new_freq, old_b, next_b)
+            self.alloc_bucket(new_freq, old_b, next_b)?
         };
         self.push_tail(target_b, slot);
         if self.buckets[old_b as usize].head == LFU_NONE {
             self.free_bucket(old_b);
         }
+        Ok(())
     }
 
     fn evict_one(&mut self) -> u32 {
@@ -1231,11 +1237,13 @@ impl NativeLfu {
         victim
     }
 
-    fn get(&mut self, key: CacheKey) -> Option<&[u8]> {
-        let &slot = self.entries.get(&key)?;
-        self.touch_slot(slot);
+    fn get(&mut self, key: CacheKey) -> Result<Option<&[u8]>> {
+        let Some(&slot) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+        self.touch_slot(slot)?;
         let start = slot as usize * ENGRAM_NATIVE_ROW_BYTES;
-        Some(&self.slab[start..start + ENGRAM_NATIVE_ROW_BYTES])
+        Ok(Some(&self.slab[start..start + ENGRAM_NATIVE_ROW_BYTES]))
     }
 
     fn insert_slice(&mut self, key: CacheKey, native: &[u8]) -> Result<()> {
@@ -1245,17 +1253,25 @@ impl NativeLfu {
             native.len()
         );
         if let Some(&slot) = self.entries.get(&key) {
-            self.touch_slot(slot);
+            self.touch_slot(slot)?;
             return Ok(());
         }
         if self.capacity == 0 {
             return Ok(());
         }
+        ensure!(
+            self.capacity <= LFU_MAX_CAPACITY,
+            "engram LFU capacity {} exceeds u32 sentinel bound {LFU_MAX_CAPACITY}",
+            self.capacity
+        );
         let slot = if self.entries.len() >= self.capacity {
             self.evict_one()
         } else {
-            let slot =
-                u32::try_from(self.slots.len()).context("engram LFU slot count exceeds u32")?;
+            ensure!(
+                self.slots.len() < LFU_MAX_CAPACITY,
+                "engram LFU slot count reached u32 sentinel bound"
+            );
+            let slot = self.slots.len() as u32;
             self.slots.push(LfuSlot {
                 key,
                 bucket: LFU_NONE,
@@ -1273,7 +1289,7 @@ impl NativeLfu {
             if self.min_bucket != LFU_NONE && self.buckets[self.min_bucket as usize].freq == 1 {
                 self.min_bucket
             } else {
-                self.alloc_bucket(1, LFU_NONE, self.min_bucket)
+                self.alloc_bucket(1, LFU_NONE, self.min_bucket)?
             };
         self.push_tail(target_b, slot);
         self.entries.insert(key, slot);
@@ -1479,16 +1495,17 @@ impl EngramService {
         checkpoint: &mut HistoryCheckpoint,
         accepted: usize,
     ) -> Result<()> {
+        let current = self.generation.load(Ordering::SeqCst);
         ensure!(
-            checkpoint.generation == self.generation.load(Ordering::SeqCst),
+            checkpoint.generation == current,
             "stale engram checkpoint generation"
         );
-        checkpoint.select(&mut self.history, accepted)?;
-        checkpoint.generation = self
-            .generation
-            .fetch_add(1, Ordering::SeqCst)
+        let next = current
             .checked_add(1)
             .context("engram request generation exhausted")?;
+        checkpoint.select(&mut self.history, accepted)?;
+        self.generation.store(next, Ordering::SeqCst);
+        checkpoint.generation = next;
         Ok(())
     }
 
@@ -1514,7 +1531,10 @@ impl EngramService {
         history_capacity: usize,
     ) -> Result<Self> {
         setup.validate_model(model_dir)?;
-        ensure!(capacity_rows > 0, "engram LFU capacity is zero");
+        ensure!(
+            capacity_rows > 0 && capacity_rows <= LFU_MAX_CAPACITY,
+            "engram LFU capacity {capacity_rows} outside 1..={LFU_MAX_CAPACITY}"
+        );
         let layer_ids = setup.layer_ids.clone();
         let layer_rows = setup.layer_rows()?;
         let layer_count = layer_ids.len();
@@ -1545,11 +1565,13 @@ impl EngramService {
             let reader = SpanReader::open(&model_dir.join(&table.weight.shard), true)?;
             let alignment =
                 usize::try_from(reader.alignment).context("engram alignment exceeds usize")?;
-            let mut buffer = AlignedBytes::new(
-                usize::try_from(DIRECT_SPAN_MAX).context("engram span exceeds usize")?
-                    + 2 * alignment,
-                alignment,
-            )?;
+            let span_bytes =
+                usize::try_from(DIRECT_SPAN_MAX).context("engram span exceeds usize")?;
+            let buffer_bytes = alignment
+                .checked_mul(2)
+                .and_then(|pad| span_bytes.checked_add(pad))
+                .context("engram direct buffer size overflow")?;
+            let mut buffer = AlignedBytes::new(buffer_bytes, alignment)?;
             table.read_rows_into(&reader, &[0], &mut buffer, &mut probe)?;
             ensure!(
                 probe.len() == ENGRAM_NATIVE_ROW_BYTES,
@@ -1612,113 +1634,123 @@ impl EngramService {
         }
         let hashes = self.history.prepare(input_ids, start_position, text_mask)?;
         let layer_count = self.tables.len();
-        let mut records = Vec::with_capacity(layer_count);
-        for layer in &hashes {
-            ensure!(layer.len() == expected_hashes, "engram hash extent differs");
-            records.push(vec![0; record_bytes]);
-        }
-        for miss_rows in &mut self.scratch_miss_rows {
-            miss_rows.clear();
-        }
-        for miss_targets in &mut self.scratch_miss_targets {
-            miss_targets.clear();
-        }
-        for miss_spans in &mut self.scratch_miss_spans {
-            miss_spans.clear();
-        }
-        let mut requested = 0usize;
-        let mut hits = 0usize;
-        for (layer, row_hashes) in hashes.iter().enumerate() {
-            if rows == 1 {
-                requested += row_hashes.len();
-                for (col, &row) in row_hashes.iter().enumerate() {
-                    let key = CacheKey { layer, row };
-                    if let Some(native) = self.cache.get(key) {
-                        copy_record(&mut records[layer], col, native)?;
-                        hits += 1;
-                    } else {
-                        let t_start = self.scratch_miss_targets[layer].len() as u32;
-                        self.scratch_miss_rows[layer].push(row);
-                        self.scratch_miss_targets[layer].push(col as u32);
-                        self.scratch_miss_spans[layer].push((t_start, t_start + 1));
-                    }
-                }
-            } else {
-                self.scratch_order.clear();
-                self.scratch_order.extend(
-                    row_hashes
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &row)| (row, idx as u32)),
-                );
-                self.scratch_order.sort_unstable_by_key(|&(row, _)| row);
-                let mut cursor = 0usize;
-                while cursor < self.scratch_order.len() {
-                    let row = self.scratch_order[cursor].0;
-                    let mut next = cursor + 1;
-                    while next < self.scratch_order.len() && self.scratch_order[next].0 == row {
-                        next += 1;
-                    }
-                    requested += 1;
-                    let key = CacheKey { layer, row };
-                    if let Some(native) = self.cache.get(key) {
-                        for &(_, logical_index) in &self.scratch_order[cursor..next] {
-                            copy_record(&mut records[layer], logical_index as usize, native)?;
+        let prepare_body = (|| -> Result<(Vec<Vec<u8>>, [usize; 4])> {
+            let mut records = Vec::with_capacity(layer_count);
+            for layer in &hashes {
+                ensure!(layer.len() == expected_hashes, "engram hash extent differs");
+                records.push(vec![0; record_bytes]);
+            }
+            for miss_rows in &mut self.scratch_miss_rows {
+                miss_rows.clear();
+            }
+            for miss_targets in &mut self.scratch_miss_targets {
+                miss_targets.clear();
+            }
+            for miss_spans in &mut self.scratch_miss_spans {
+                miss_spans.clear();
+            }
+            let mut requested = 0usize;
+            let mut hits = 0usize;
+            for (layer, row_hashes) in hashes.iter().enumerate() {
+                if rows == 1 {
+                    requested += row_hashes.len();
+                    for (col, &row) in row_hashes.iter().enumerate() {
+                        let key = CacheKey { layer, row };
+                        if let Some(native) = self.cache.get(key)? {
+                            copy_record(&mut records[layer], col, native)?;
+                            hits += 1;
+                        } else {
+                            let t_start = self.scratch_miss_targets[layer].len() as u32;
+                            self.scratch_miss_rows[layer].push(row);
+                            self.scratch_miss_targets[layer].push(col as u32);
+                            self.scratch_miss_spans[layer].push((t_start, t_start + 1));
                         }
-                        hits += 1;
-                    } else {
-                        let t_start = self.scratch_miss_targets[layer].len() as u32;
-                        self.scratch_miss_rows[layer].push(row);
-                        for &(_, logical_index) in &self.scratch_order[cursor..next] {
-                            self.scratch_miss_targets[layer].push(logical_index);
-                        }
-                        let t_end = self.scratch_miss_targets[layer].len() as u32;
-                        self.scratch_miss_spans[layer].push((t_start, t_end));
                     }
-                    cursor = next;
+                } else {
+                    self.scratch_order.clear();
+                    self.scratch_order.extend(
+                        row_hashes
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &row)| (row, idx as u32)),
+                    );
+                    self.scratch_order.sort_unstable_by_key(|&(row, _)| row);
+                    let mut cursor = 0usize;
+                    while cursor < self.scratch_order.len() {
+                        let row = self.scratch_order[cursor].0;
+                        let mut next = cursor + 1;
+                        while next < self.scratch_order.len() && self.scratch_order[next].0 == row {
+                            next += 1;
+                        }
+                        requested += 1;
+                        let key = CacheKey { layer, row };
+                        if let Some(native) = self.cache.get(key)? {
+                            for &(_, logical_index) in &self.scratch_order[cursor..next] {
+                                copy_record(&mut records[layer], logical_index as usize, native)?;
+                            }
+                            hits += 1;
+                        } else {
+                            let t_start = self.scratch_miss_targets[layer].len() as u32;
+                            self.scratch_miss_rows[layer].push(row);
+                            for &(_, logical_index) in &self.scratch_order[cursor..next] {
+                                self.scratch_miss_targets[layer].push(logical_index);
+                            }
+                            let t_end = self.scratch_miss_targets[layer].len() as u32;
+                            self.scratch_miss_spans[layer].push((t_start, t_end));
+                        }
+                        cursor = next;
+                    }
                 }
             }
-        }
-        let miss_count: usize = self.scratch_miss_rows.iter().map(Vec::len).sum();
-        let mut spans = 0usize;
-        for (layer, layer_records) in records.iter_mut().enumerate() {
-            if self.scratch_miss_rows[layer].is_empty() {
-                continue;
-            }
-            let reads = match self.tables[layer].read_rows_into(
-                &self.direct[layer],
-                &self.scratch_miss_rows[layer],
-                &mut self.buffers[layer],
-                &mut self.scratch_read,
-            ) {
-                Ok(reads) => reads,
-                Err(err) => {
-                    for (offset, &(compressed, initialized)) in
-                        self.scratch_saved.iter().enumerate()
-                    {
-                        self.history.compressed[start + offset] = compressed;
-                        self.history.initialized[start + offset] = initialized;
-                    }
-                    self.history.high_water = prev_high_water;
-                    return Err(err);
+            let miss_count: usize = self.scratch_miss_rows.iter().map(Vec::len).sum();
+            let mut spans = 0usize;
+            for (layer, layer_records) in records.iter_mut().enumerate() {
+                if self.scratch_miss_rows[layer].is_empty() {
+                    continue;
                 }
-            };
-            spans += reads;
-            for (miss_index, (&row, &(t_start, t_end))) in self.scratch_miss_rows[layer]
-                .iter()
-                .zip(&self.scratch_miss_spans[layer])
-                .enumerate()
-            {
-                let rec_start = miss_index * ENGRAM_NATIVE_ROW_BYTES;
-                let native = &self.scratch_read[rec_start..rec_start + ENGRAM_NATIVE_ROW_BYTES];
-                for &logical_index in
-                    &self.scratch_miss_targets[layer][t_start as usize..t_end as usize]
+                let reads = self.tables[layer].read_rows_into(
+                    &self.direct[layer],
+                    &self.scratch_miss_rows[layer],
+                    &mut self.buffers[layer],
+                    &mut self.scratch_read,
+                )?;
+                spans += reads;
+                for (miss_index, &(t_start, t_end)) in
+                    self.scratch_miss_spans[layer].iter().enumerate()
                 {
-                    copy_record(layer_records, logical_index as usize, native)?;
+                    let rec_start = miss_index * ENGRAM_NATIVE_ROW_BYTES;
+                    let native = &self.scratch_read[rec_start..rec_start + ENGRAM_NATIVE_ROW_BYTES];
+                    for &logical_index in
+                        &self.scratch_miss_targets[layer][t_start as usize..t_end as usize]
+                    {
+                        copy_record(layer_records, logical_index as usize, native)?;
+                    }
                 }
-                self.cache.insert_slice(CacheKey { layer, row }, native)?;
             }
-        }
+            for (layer, layer_records) in records.iter().enumerate() {
+                for (&row, &(t_start, _)) in self.scratch_miss_rows[layer]
+                    .iter()
+                    .zip(&self.scratch_miss_spans[layer])
+                {
+                    let first_target = self.scratch_miss_targets[layer][t_start as usize] as usize;
+                    let rec_start = first_target * ENGRAM_NATIVE_ROW_BYTES;
+                    let native = &layer_records[rec_start..rec_start + ENGRAM_NATIVE_ROW_BYTES];
+                    self.cache.insert_slice(CacheKey { layer, row }, native)?;
+                }
+            }
+            Ok((records, [requested, hits, miss_count, spans]))
+        })();
+        let (records, [requested, hits, miss_count, spans]) = match prepare_body {
+            Ok(values) => values,
+            Err(err) => {
+                for (offset, &(compressed, initialized)) in self.scratch_saved.iter().enumerate() {
+                    self.history.compressed[start + offset] = compressed;
+                    self.history.initialized[start + offset] = initialized;
+                }
+                self.history.high_water = prev_high_water;
+                return Err(err);
+            }
+        };
         let mask = text_mask.map_or_else(|| vec![true; rows], <[bool]>::to_vec);
         let ticket = EngramTicket {
             generation,
@@ -1933,11 +1965,17 @@ mod tests {
         let c = CacheKey { layer: 1, row: 3 };
         lfu.insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])?;
         lfu.insert(b, vec![2; ENGRAM_NATIVE_ROW_BYTES])?;
-        ensure!(lfu.get(a).is_some());
-        ensure!(lfu.get(a).is_some());
+        ensure!(lfu.get(a)?.is_some());
+        ensure!(lfu.get(a)?.is_some());
         lfu.insert(c, vec![3; ENGRAM_NATIVE_ROW_BYTES])?;
-        ensure!(lfu.get(a).is_some() && lfu.get(b).is_none());
+        ensure!(lfu.get(a)?.is_some() && lfu.get(b)?.is_none());
         ensure!(lfu.len() == 2 && lfu.native_bytes() == 528);
+        let mut oversize = NativeLfu::new(LFU_NONE as usize);
+        ensure!(
+            oversize
+                .insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])
+                .is_err()
+        );
         Ok(())
     }
 
@@ -2435,7 +2473,7 @@ mod tests {
         lfu.insert(b, vec![2; ENGRAM_NATIVE_ROW_BYTES])?;
         lfu.insert(c, vec![3; ENGRAM_NATIVE_ROW_BYTES])?;
         ensure!(
-            lfu.get(a).is_none() && lfu.get(b).is_some() && lfu.get(c).is_some(),
+            lfu.get(a)?.is_none() && lfu.get(b)?.is_some() && lfu.get(c)?.is_some(),
             "the LFU did not evict the oldest entry of equal frequency"
         );
         Ok(())
@@ -2455,7 +2493,7 @@ mod tests {
                 if !lfu.entries.contains_key(&key) {
                     lfu.insert(key, vec![layer as u8 + 1; ENGRAM_NATIVE_ROW_BYTES])?;
                 }
-                copy_record(&mut records[layer], index, lfu.get(key).context("row")?)?;
+                copy_record(&mut records[layer], index, lfu.get(key)?.context("row")?)?;
             }
         }
         let before = records.clone();
@@ -2756,7 +2794,7 @@ mod tests {
                     row: (state >> 4) % 48,
                 };
                 if (state >> 16) & 3 != 0 {
-                    let a = fast.get(key).map(<[u8]>::to_vec);
+                    let a = fast.get(key)?.map(<[u8]>::to_vec);
                     let b = reference.get(key).map(<[u8]>::to_vec);
                     assert_eq!(a, b, "cap={cap} step={step} get mismatch");
                 } else {

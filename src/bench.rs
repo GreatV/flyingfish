@@ -44,27 +44,6 @@ fn validate_positive_ms(label: &str, ms: f64) -> Result<f64> {
     Ok(ms)
 }
 
-fn sorted_percentile(cell: &str, sorted: &[f64], q: f64) -> Result<f64> {
-    ensure!(!sorted.is_empty(), "Runner FAIL {cell}: empty percentile");
-    ensure!(
-        q.is_finite() && (0.0..=1.0).contains(&q),
-        "Runner FAIL {cell}: invalid percentile q={q}"
-    );
-    let index = q * (sorted.len() - 1) as f64;
-    let lo = sorted[index.floor() as usize];
-    let hi = sorted[index.ceil() as usize];
-    let value = if lo == hi {
-        lo
-    } else {
-        lo + (hi - lo) * (index - index.floor())
-    };
-    ensure!(
-        value.is_finite(),
-        "Runner FAIL {cell}: non-finite percentile result"
-    );
-    Ok(value)
-}
-
 fn prefill_attention_label() -> &'static str {
     if cfg!(feature = "rocm") {
         "HIP native BF16 d128 causal"
@@ -201,7 +180,12 @@ pub fn run(dir: &Path, ids: &[u32], s: &Settings) -> Result<()> {
         let last_token = model.token()?;
         let checked_values = model.check_samples(&sampled_logits)?;
         for (step, (begin, end)) in pairs.iter().enumerate() {
-            let ms = validate_positive_ms("CUDA sample", f64::from(begin.elapsed_ms(end)?))?;
+            let sample_label = if cfg!(feature = "rocm") {
+                "HIP sample"
+            } else {
+                "CUDA sample"
+            };
+            let ms = validate_positive_ms(sample_label, f64::from(begin.elapsed_ms(end)?))?;
             let kv_tokens = ids.len() + step + 1;
             let kv_read_bytes = model.kv_read_bytes(kv_tokens);
             let bytes = weight_read_bytes + kv_read_bytes;
@@ -225,10 +209,9 @@ pub fn run(dir: &Path, ids: &[u32], s: &Settings) -> Result<()> {
             serde_json::json!({"run":run,"prefill_wall_ms":prefill_ms[run],"prefill_gpu_ms":prefill_gpu_ms[run],"decode_run_wall_ms":run_wall_ms[run],"last_token":last_token,"finite_logits_checked":checked_values})
         );
     }
-    times.sort_by(f64::total_cmp);
-    let median = sorted_percentile("bench.decode.median", &times, 0.5)?;
-    let decode_p10 = sorted_percentile("bench.decode.p10", &times, 0.1)?;
-    let decode_p90 = sorted_percentile("bench.decode.p90", &times, 0.9)?;
+    let median = percentile("bench.decode.median", &times, 0.5)?;
+    let decode_p10 = percentile("bench.decode.p10", &times, 0.1)?;
+    let decode_p90 = percentile("bench.decode.p90", &times, 0.9)?;
     let decode_roofline_median = percentile("bench.decode_roofline.median", &roof, 0.5)?;
     let h = model.config.hidden_size as f64;
     let f = model.config.intermediate_size as f64;
@@ -370,21 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn positive_ms_sorted_percentile_labels_and_draft_rejection() -> Result<()> {
+    fn positive_ms_percentile_labels_and_draft_rejection() -> Result<()> {
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(validate_positive_ms("test", bad).is_err());
         }
         assert_eq!(validate_positive_ms("test", 0.25)?, 0.25);
 
-        let mut x = vec![3.0, 1.0, 2.0, 4.0];
-        x.sort_by(f64::total_cmp);
-        for q in [0.0, 0.1, 0.5, 0.9, 1.0] {
-            assert_eq!(
-                sorted_percentile("bench.test.sorted", &x, q)?,
-                percentile("bench.test.ref", &x, q)?
-            );
-        }
-        assert!(sorted_percentile("bench.test.empty", &[], 0.5).is_err());
+        let x = [3.0, 1.0, 2.0, 4.0];
+        assert_eq!(percentile("bench.test.p50", &x, 0.5)?, 2.5);
+        assert!(percentile("bench.test.empty", &[], 0.5).is_err());
 
         assert!(prefill_attention_label().contains("native BF16 d128 causal"));
         assert!(!prefill_attention_label().contains("FA2"));

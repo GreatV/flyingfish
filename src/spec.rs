@@ -296,7 +296,8 @@ fn truncate_round_at_eos(round: &mut Round, eos_ids: &[u32]) -> Option<(usize, u
     }
     round.output.truncate(index + 1);
     let new_committed = round.output.len();
-    let position = round.position - round.committed + new_committed;
+    let dropped = round.committed.checked_sub(new_committed)?;
+    let position = round.position.checked_sub(dropped)?;
     round.committed = new_committed;
     round.accepted = round.accepted.min(new_committed - 1);
     round.logits_rows.truncate(new_committed);
@@ -613,7 +614,7 @@ pub fn bench(
     }));
     println!(
         "{}",
-        serde_json::json!({"spec_benchmark":{"prompt_tokens":ids.len(),"output_tokens":options.count,"runs":runs,"warmup_runs":1,"decode_wall_ms_median":ms,"end_to_end_ms_median":total_ms,"end_to_end_tok_s":options.count as f64*1000.0/total_ms,"sglang_accept_len":sglang_accept_len,"decode_tok_s":(options.count-1) as f64*1000.0/ms,"mean_accept_including_bonus":all_rounds.iter().map(|r|r.accepted+1).sum::<usize>() as f64/rounds,"mean_emitted":all_rounds.iter().map(|r|r.committed).sum::<usize>() as f64/rounds,"draft_ms_per_round":all_rounds.iter().map(|r|r.draft_ms).sum::<f64>()/rounds,"verify_ms_per_round":all_rounds.iter().map(|r|r.verify_ms).sum::<f64>()/rounds,"inject_ms_per_round":all_rounds.iter().map(|r|r.inject_ms).sum::<f64>()/rounds,"timing":"wall time; token transfers and synchronization included; initial prefill excluded","draft_attention":"full block","verify":model.verification_impl(),"confidence_budget":"full_block","proposal_rows":all_rounds.first().map(|round|round.proposals.len()),"tree_build":tree_summary}})
+        serde_json::json!({"spec_benchmark":{"prompt_tokens":ids.len(),"output_tokens":options.count,"runs":runs,"warmup_runs":1,"decode_wall_ms_median":ms,"end_to_end_ms_median":total_ms,"end_to_end_tok_s":rate_tok_s(options.count, total_ms),"sglang_accept_len":sglang_accept_len,"decode_tok_s":rate_tok_s(options.count.saturating_sub(1), ms),"mean_accept_including_bonus":all_rounds.iter().map(|r|r.accepted+1).sum::<usize>() as f64/rounds,"mean_emitted":all_rounds.iter().map(|r|r.committed).sum::<usize>() as f64/rounds,"draft_ms_per_round":all_rounds.iter().map(|r|r.draft_ms).sum::<f64>()/rounds,"verify_ms_per_round":all_rounds.iter().map(|r|r.verify_ms).sum::<f64>()/rounds,"inject_ms_per_round":all_rounds.iter().map(|r|r.inject_ms).sum::<f64>()/rounds,"timing":"wall time; token transfers and synchronization included; initial prefill excluded","draft_attention":"full block","verify":model.verification_impl(),"confidence_budget":"full_block","proposal_rows":all_rounds.first().map(|round|round.proposals.len()),"tree_build":tree_summary}})
     );
     Ok(())
 }
@@ -963,14 +964,25 @@ fn inject_reference(m: &mut Model, path: &Path, rules: &crate::dspark::Rules) ->
             .all(|(i, &v)| v.is_finite() && v == (start + i) as f32),
         "replay requires contiguous integer injection positions"
     );
+    let trailing_width = hidden_shape[1..]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow::anyhow!("injection hidden width overflow"))?;
+    let total_hidden_elems = rows
+        .checked_mul(capture_width)
+        .ok_or_else(|| anyhow::anyhow!("injection hidden total extent overflow"))?;
+    ensure!(
+        trailing_width == capture_width && hidden.len() == total_hidden_elems,
+        "reference inject_hidden shape {:?} ({} values) does not match [{rows}, {capture_width}]",
+        hidden_shape,
+        hidden.len()
+    );
     let hidden_elems = commit
         .checked_mul(capture_width)
         .ok_or_else(|| anyhow::anyhow!("injection hidden slice extent overflow"))?;
-    ensure!(
-        hidden.len() >= hidden_elems,
-        "reference inject_hidden has {} values, expected at least {hidden_elems}",
-        hidden.len()
-    );
+    let total_kv_elems = rows
+        .checked_mul(kv_dim)
+        .ok_or_else(|| anyhow::anyhow!("injection KV total extent overflow"))?;
     let kv_elems = commit
         .checked_mul(kv_dim)
         .ok_or_else(|| anyhow::anyhow!("injection KV slice extent overflow"))?;
@@ -982,8 +994,9 @@ fn inject_reference(m: &mut Model, path: &Path, rules: &crate::dspark::Rules) ->
             let name = format!("kv_{kind}_{layer}");
             let expected = data.values(&name)?;
             ensure!(
-                expected.len() >= kv_elems,
-                "reference {name} is shorter than committed rows"
+                expected.len() == total_kv_elems,
+                "reference {name} has {} values, expected [{rows}, {kv_dim}] ({total_kv_elems})",
+                expected.len()
             );
             let (mean, max, rel, _) = errors_and_peak(
                 &format!("spec.kv.{name}"),

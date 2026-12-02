@@ -107,7 +107,9 @@ impl Tensors {
                 .ok_or_else(|| anyhow::anyhow!("dump filename missing"))?,
         );
         let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp-{}-{seq}", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp_os);
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -124,8 +126,10 @@ impl Tensors {
             std::fs::hard_link(&tmp, &path)?;
             Ok(())
         })();
-        std::fs::remove_file(tmp)?;
-        result
+        let cleanup = std::fs::remove_file(&tmp);
+        result?;
+        cleanup?;
+        Ok(())
     }
 }
 
@@ -193,6 +197,21 @@ pub fn narrow_f32_weight_bytes(name: &str, src: &[u8], dst: &mut [u8], fp16: boo
         src.len(),
         dst.len()
     );
+    for src_word in src.as_chunks::<4>().0 {
+        let value = f32::from_le_bytes(*src_word);
+        ensure!(value.is_finite(), "{name}: nonfinite value");
+        if fp16 {
+            ensure!(
+                half::f16::from_f32(value).is_finite(),
+                "FP16 overflow for {name}"
+            );
+        } else {
+            ensure!(
+                half::bf16::from_f32(value).is_finite(),
+                "BF16 overflow for {name}"
+            );
+        }
+    }
     for (src_word, dst_word) in src
         .as_chunks::<4>()
         .0
@@ -200,16 +219,12 @@ pub fn narrow_f32_weight_bytes(name: &str, src: &[u8], dst: &mut [u8], fp16: boo
         .zip(dst.as_chunks_mut::<2>().0)
     {
         let value = f32::from_le_bytes(*src_word);
-        ensure!(value.is_finite(), "{name}: nonfinite value");
-        if fp16 {
-            let narrowed = half::f16::from_f32(value);
-            ensure!(narrowed.is_finite(), "FP16 overflow for {name}");
-            *dst_word = narrowed.to_bits().to_le_bytes();
+        let bits = if fp16 {
+            half::f16::from_f32(value).to_bits()
         } else {
-            let narrowed = half::bf16::from_f32(value);
-            ensure!(narrowed.is_finite(), "BF16 overflow for {name}");
-            *dst_word = narrowed.to_bits().to_le_bytes();
-        }
+            half::bf16::from_f32(value).to_bits()
+        };
+        *dst_word = bits.to_le_bytes();
     }
     Ok(())
 }
@@ -538,5 +553,15 @@ mod tests {
         for (pair, cell) in valid_words.as_chunks::<2>().0.iter().zip(&valid_table) {
             assert_eq!(u16::from_le_bytes(*pair), cell.to_bits());
         }
+    }
+
+    #[test]
+    fn narrow_f32_weight_bytes_leaves_dst_untouched_on_overflow() {
+        let mut src = Vec::new();
+        src.extend_from_slice(&1.5f32.to_le_bytes());
+        src.extend_from_slice(&70_000.0f32.to_le_bytes());
+        let mut dst = [0xAAu8; 4];
+        assert!(narrow_f32_weight_bytes("w", &src, &mut dst, true).is_err());
+        assert_eq!(dst, [0xAAu8; 4]);
     }
 }

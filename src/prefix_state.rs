@@ -871,7 +871,7 @@ fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
     );
     let mut seen_keys = BTreeSet::new();
     let mut seen_files = BTreeSet::new();
-    let mut attention_layers = BTreeSet::new();
+    let mut attention_layer_blocks = std::collections::BTreeMap::<usize, usize>::new();
     let mut gdn_s_layers = BTreeSet::new();
     let mut gdn_history_layers = BTreeSet::new();
     let mut total = 0usize;
@@ -897,9 +897,15 @@ fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
                         .is_multiple_of(manifest.block_tokens),
                     "unaligned prefix attention block start"
                 );
+                let expected_end = manifest.boundary.prefix_tokens.min(
+                    receipt
+                        .key
+                        .token_start
+                        .saturating_add(manifest.block_tokens),
+                );
                 ensure!(
-                    receipt.key.token_start < receipt.key.token_end
-                        && receipt.key.token_end <= manifest.boundary.prefix_tokens,
+                    receipt.key.token_start < manifest.boundary.prefix_tokens
+                        && receipt.key.token_end == expected_end,
                     "prefix attention block token range out of bounds"
                 );
                 ensure!(
@@ -907,7 +913,7 @@ fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
                         && receipt.key.valid_tokens <= manifest.block_tokens,
                     "prefix attention block valid token count mismatch"
                 );
-                attention_layers.insert(receipt.key.layer);
+                *attention_layer_blocks.entry(receipt.key.layer).or_insert(0) += 1;
                 receipt.key.token_start / manifest.block_tokens
             }
             PrefixRecordKind::GdnS => {
@@ -948,9 +954,19 @@ fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
         "prefix total byte mismatch"
     );
     ensure!(
-        attention_layers.len() == manifest.attention_layer_count,
+        attention_layer_blocks.len() == manifest.attention_layer_count,
         "prefix attention layer count mismatch"
     );
+    let expected_blocks = manifest
+        .boundary
+        .prefix_tokens
+        .div_ceil(manifest.block_tokens);
+    for (&layer, &count) in &attention_layer_blocks {
+        ensure!(
+            count == expected_blocks,
+            "prefix attention layer {layer} has {count} blocks, expected {expected_blocks}"
+        );
+    }
     ensure!(
         gdn_s_layers.len() == manifest.gdn_layer_count && gdn_history_layers == gdn_s_layers,
         "prefix GDN layer count mismatch"
