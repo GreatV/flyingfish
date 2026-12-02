@@ -1524,10 +1524,10 @@ mod probe {
             }
         }
         let [q, k, v] = &planes;
-        let devs = planes
-            .iter()
-            .map(|p| Ok(s.clone_htod(&encode_runtime_half(fp16, p)?)?))
-            .collect::<Result<Vec<_>>>()?;
+        let mut devs = Vec::with_capacity(planes.len());
+        for p in &planes {
+            devs.push(s.clone_htod(&encode_runtime_half(fp16, p)?)?);
+        }
         let dev_o = s.alloc_zeros::<bf16>(rows * hq * d)?;
         let head_major = [rows as u64 * d as u64, d as u64, 1];
         let shape = [HQ, rows as u32, D];
