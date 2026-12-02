@@ -17,9 +17,11 @@ pub use super::hip::{
 pub(crate) const EVENT_DISABLE_TIMING: cudarc::driver::sys::CUevent_flags =
     cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING;
 #[cfg(feature = "cuda")]
+pub use crate::backend::cuda::skinny_fault::Graph as CudaGraph;
+#[cfg(feature = "cuda")]
 pub use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView,
-    CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
     ValidAsZeroBits,
 };
 

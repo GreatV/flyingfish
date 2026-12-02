@@ -2503,10 +2503,10 @@ impl ParakeetTdt {
         } else {
             self.blank_body(physical_rows)
         };
-        let captured = self
-            .encoder
-            .stream
-            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            self.encoder.stream.clone(),
+            cudarc::driver::sys::CUgraphInstantiate_flags(0),
+        );
         recorded.context("tdt step graph body")?;
         let graph = captured?.context("empty tdt step graph")?;
         graph.upload().context("tdt step graph upload")?;

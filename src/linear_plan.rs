@@ -35,9 +35,15 @@ impl NvFp4MMaxPlan {
             memory_bytes_per_second.is_finite() && memory_bytes_per_second > 0.0,
             "invalid device bandwidth for NVFP4 m_max: {memory_bytes_per_second}"
         );
-        let peak_tc_flops_per_second = device.peak_tensor_ops_per_second(false)?;
-        let rate = (peak_tc_flops_per_second / (sms as f64 * f64::from(clock_khz) * 1000.0)).round()
-            as u32;
+        let sm_clocks_per_second = sms as f64 * f64::from(clock_khz) * 1000.0;
+        let device_peak = device.peak_tensor_ops_per_second(false)?;
+        let peak_tc_flops_per_second = if sm == 90 {
+            // Hopper NVFP4 prefill uses warp-level MMA at 2,048 FLOPs per SM clock.
+            device_peak.min(2048.0 * sm_clocks_per_second)
+        } else {
+            device_peak
+        };
+        let rate = (peak_tc_flops_per_second / sm_clocks_per_second).round() as u32;
         let ridge_flops_per_byte = peak_tc_flops_per_second / memory_bytes_per_second;
         ensure!(
             ridge_flops_per_byte.is_finite() && ridge_flops_per_byte < 4096.0 / 7.0,
@@ -606,32 +612,88 @@ mod tests {
             clock_khz: 2_520_000,
             memory_bytes_per_second: 1_008_096_000_000.0,
         };
-        assert_eq!(NvFp4MMaxPlan::derive(&info)?.m_max, 385);
-        info.memory_bytes_per_second = 8.0e12;
-        for (sm, name) in [
-            (75, "Tesla T4"),
-            (86, "NVIDIA RTX A4000"),
-            (89, "NVIDIA L4"),
-            (90, "NVIDIA H100"),
-            (120, "NVIDIA RTX PRO 6000 Blackwell Server Edition"),
-            (120, "NVIDIA GeForce RTX 5090"),
+        let geforce = "NVIDIA GeForce RTX 4090";
+        for (sm, name, sms, clock, bandwidth, rate, m_max) in [
+            (89, geforce, 128, 2_520_000, 1_008_096_000_000.0, 512, 385),
+            (89, geforce, 128, 2_640_000, 1_008_096_000_000.0, 512, 385),
+            (
+                86,
+                "NVIDIA RTX A4000",
+                48,
+                1_560_000,
+                448_064_000_000.0,
+                1024,
+                385,
+            ),
+            (
+                89,
+                "NVIDIA L4",
+                58,
+                2_040_000,
+                300_000_000_000.0,
+                1024,
+                1755,
+            ),
+            (
+                120,
+                "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                188,
+                2_430_000,
+                1_792_000_000_000.0,
+                1024,
+                678,
+            ),
+            (75, "Tesla T4", 40, 1_590_000, 320_000_000_000.0, 1024, 439),
+            (
+                90,
+                "NVIDIA H100",
+                132,
+                1_830_000,
+                3_350_000_000_000.0,
+                2048,
+                254,
+            ),
         ] {
             info.name = name.into();
             info.arch = DeviceArchitecture::Cuda(sm);
+            info.sms = sms;
+            info.clock_khz = clock;
+            info.memory_bytes_per_second = bandwidth;
             let plan = NvFp4MMaxPlan::derive(&info)?;
-            assert_eq!(
-                plan.peak_tc_flops_per_second,
-                info.peak_tensor_ops_per_second(false)?
-            );
-            assert!(plan.m_max > MAX_SKINNY_ROWS);
+            assert_eq!(plan.m_max, m_max, "{name}");
+            assert_eq!(plan.tc_flops_per_sm_clock, rate, "{name}");
+            let peak = info.peak_tensor_ops_per_second(false)?;
+            let device_to_warp_ratio = if sm == 90 { 2.0 } else { 1.0 };
+            assert_eq!(plan.peak_tc_flops_per_second * device_to_warp_ratio, peak);
         }
-        info.arch = DeviceArchitecture::Cuda(70);
-        assert!(NvFp4MMaxPlan::derive(&info).is_err());
-        info.arch = DeviceArchitecture::Cuda(75);
-        info.memory_bytes_per_second = 0.0;
-        assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.memory_bytes_per_second = 8.0e12;
+        for (sm, name, rate) in [
+            (75, "", 512),
+            (80, "", 2048),
+            (86, "NVIDIA L4", 512),
+            (87, "", 512),
+            (89, "", 512),
+            (90, "", 2048),
+            (100, "", 4096),
+            (120, "NVIDIA GeForce RTX 5090", 512),
+        ] {
+            info.name = name.into();
+            info.arch = DeviceArchitecture::Cuda(sm);
+            assert_eq!(NvFp4MMaxPlan::derive(&info)?.tc_flops_per_sm_clock, rate);
+        }
+        for unsupported in [0, 70, 88, 91, 101, 121] {
+            info.arch = DeviceArchitecture::Cuda(unsupported);
+            assert!(NvFp4MMaxPlan::derive(&info).is_err(), "sm_{unsupported}");
+        }
+        info.arch = DeviceArchitecture::Cuda(100);
         info.memory_bytes_per_second = 1.0;
         assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.memory_bytes_per_second = 0.0;
+        assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.memory_bytes_per_second = 8.0e12;
+        info.clock_khz = 0;
+        assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.clock_khz = 1_830_000;
         info.sms = 0;
         assert!(NvFp4MMaxPlan::derive(&info).is_err());
         Ok(())

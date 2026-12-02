@@ -257,9 +257,10 @@ impl Tokenizer {
             )
             .context("tokenizer graph begin")?;
         let ran = forward(self, frames);
-        let captured = self
-            .stream
-            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            self.stream.clone(),
+            cudarc::driver::sys::CUgraphInstantiate_flags(0),
+        );
         let launches = ran.context("tokenizer graph body")?;
         ensure!(launches == warmed, "tokenizer graph launches");
         let graph = captured?.context("empty tokenizer graph")?;
