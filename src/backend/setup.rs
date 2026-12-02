@@ -146,6 +146,14 @@ pub(crate) const VAE_D64_SINGLE_PV: &str = "attention_prefill_d64_bidirectional_
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const VAE_D64_SINGLE_PV_Q128: &str =
     "attention_prefill_d64_bidirectional_windows_single_pv_q128";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D128_SINGLE_PV: &str = "attention_sm90_d128_bidir_single_pv";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D64_WINDOWS_SINGLE_PV: &str = "attention_sm90_d64_bidir_windows_single_pv";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D128_SMEM_BYTES: u32 = 229_504;
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D64_SMEM_BYTES: u32 = 147_712;
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) const DECODER_F32_NARROW_FP16: &str = "vision_downcast_f32_to_f16_checked";
@@ -465,6 +473,24 @@ impl DeviceArchitecture {
             Self::Cuda(sm) if *sm >= 75 => IMAGE_D128_SINGLE_PV,
             Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => IMAGE_D128_RESIDUAL,
         }
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn sm90_wgmma_d128_eligible(&self, optin_shared_bytes: usize) -> bool {
+        *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D128_SMEM_BYTES as usize
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn sm90_wgmma_d64_eligible(
+        &self,
+        video: bool,
+        longest_window: u32,
+        optin_shared_bytes: usize,
+    ) -> bool {
+        *self == Self::Cuda(90)
+            && video
+            && longest_window > 64
+            && optin_shared_bytes >= SM90_D64_SMEM_BYTES as usize
     }
 
     pub(crate) fn decoder_weight_narrow(&self, name: &str) -> DecoderNarrow {
@@ -945,6 +971,22 @@ mod long_tests {
         );
         assert_eq!(info70.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
         assert_eq!(hip.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
+
+        let arch90 = DeviceArchitecture::Cuda(90);
+        assert!(arch90.sm90_wgmma_d128_eligible(232_448));
+        assert!(!arch90.sm90_wgmma_d128_eligible(166_912));
+        assert!(!info89.arch.sm90_wgmma_d128_eligible(232_448));
+        assert!(!DeviceArchitecture::Cuda(120).sm90_wgmma_d128_eligible(232_448));
+        assert!(arch90.sm90_wgmma_d64_eligible(true, 1797, 232_448));
+        assert!(!arch90.sm90_wgmma_d64_eligible(false, 1797, 232_448));
+        assert!(!arch90.sm90_wgmma_d64_eligible(true, 64, 232_448));
+        assert!(!arch90.sm90_wgmma_d64_eligible(true, 1797, 101_376));
+        assert!(!info89.arch.sm90_wgmma_d64_eligible(true, 1797, 232_448));
+        assert_eq!(SM90_D128_SINGLE_PV, "attention_sm90_d128_bidir_single_pv");
+        assert_eq!(
+            SM90_D64_WINDOWS_SINGLE_PV,
+            "attention_sm90_d64_bidir_windows_single_pv"
+        );
 
         let narrow = "decoder.mid_block.resnets.0.conv1.weight";
         let raw = "decoder.transformer_blocks.0.norm1.weight";
