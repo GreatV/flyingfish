@@ -216,10 +216,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(trace.values("layer.0")?, vec![1.5, -2.5]);
+        let overflow_err = trace
+            .add(
+                "overflow".into(),
+                vec![1usize << (usize::BITS - 1), 2],
+                vec![],
+            )
+            .expect_err("shape product overflow must fail");
         assert!(
-            trace
-                .add("overflow".into(), vec![usize::MAX, 2], vec![])
-                .is_err()
+            overflow_err.to_string().contains("overflow"),
+            "unexpected error: {overflow_err:#}"
         );
         assert!(!trace.names().contains(&"overflow"));
         Ok(())

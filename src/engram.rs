@@ -330,7 +330,8 @@ impl EngramHashSetup {
         self.primes
             .iter()
             .map(|sizes| {
-                let mut offsets = Vec::with_capacity(self.hash_width());
+                let cap: usize = sizes.iter().map(Vec::len).sum();
+                let mut offsets = Vec::with_capacity(cap);
                 let mut sum = 0u64;
                 for primes in sizes {
                     for &prime in primes {
@@ -640,6 +641,25 @@ impl NgramHistory {
         let width = (ngram - 1)
             .checked_mul(heads)
             .context("engram hash width overflows")?;
+        for (mults, prime_sizes) in setup.multipliers.iter().zip(&setup.primes) {
+            ensure!(
+                mults.len() == ngram,
+                "engram multiplier n-gram count differs"
+            );
+            ensure!(
+                prime_sizes.len() + 1 == ngram,
+                "engram prime n-gram count differs"
+            );
+            for size in prime_sizes {
+                ensure!(size.len() == heads, "engram prime head count differs");
+            }
+        }
+        let mult_cap = layers
+            .checked_mul(ngram)
+            .context("engram multiplier table overflows")?;
+        let bucket_cap = layers
+            .checked_mul(width)
+            .context("engram bucket table overflows")?;
         let offsets = setup.offsets()?;
         let max_token = setup
             .token_map
@@ -648,15 +668,11 @@ impl NgramHistory {
             .chain([setup.pad_id])
             .max()
             .unwrap_or(0);
-        let mut flat_multipliers = Vec::with_capacity(layers * ngram);
-        let mut buckets = Vec::with_capacity(layers * width);
+        let mut flat_multipliers = Vec::with_capacity(mult_cap);
+        let mut buckets = Vec::with_capacity(bucket_cap);
         for ((mults, prime_sizes), layer_offsets) in
             setup.multipliers.iter().zip(&setup.primes).zip(&offsets)
         {
-            ensure!(
-                mults.len() == ngram,
-                "engram multiplier n-gram count differs"
-            );
             for &m in mults {
                 ensure!(
                     m > 0 && i64::from(max_token).checked_mul(m).is_some(),
@@ -664,14 +680,9 @@ impl NgramHistory {
                 );
                 flat_multipliers.push(m);
             }
-            ensure!(
-                prime_sizes.len() + 1 == ngram,
-                "engram prime n-gram count differs"
-            );
             ensure!(layer_offsets.len() == width, "engram offset extent differs");
             let mut col = 0usize;
             for size in prime_sizes {
-                ensure!(size.len() == heads, "engram prime head count differs");
                 for &prime in size {
                     buckets.push(BucketMod::new(prime, layer_offsets[col])?);
                     col += 1;
@@ -1530,6 +1541,24 @@ impl EngramService {
         capacity_rows: usize,
         history_capacity: usize,
     ) -> Result<Self> {
+        Self::open_with_direct(
+            model_dir,
+            manifest,
+            setup,
+            capacity_rows,
+            history_capacity,
+            true,
+        )
+    }
+
+    fn open_with_direct(
+        model_dir: &Path,
+        manifest: &TensorManifest,
+        setup: EngramHashSetup,
+        capacity_rows: usize,
+        history_capacity: usize,
+        use_direct: bool,
+    ) -> Result<Self> {
         setup.validate_model(model_dir)?;
         ensure!(
             capacity_rows > 0 && capacity_rows <= LFU_MAX_CAPACITY,
@@ -1562,7 +1591,7 @@ impl EngramService {
                 "engram layer {} weight and scale shards differ",
                 layer_ids[layer_index]
             );
-            let reader = SpanReader::open(&model_dir.join(&table.weight.shard), true)?;
+            let reader = SpanReader::open(&model_dir.join(&table.weight.shard), use_direct)?;
             let alignment =
                 usize::try_from(reader.alignment).context("engram alignment exceeds usize")?;
             let span_bytes =
@@ -2842,5 +2871,143 @@ mod tests {
             assert_eq!(normalize_ascii(case), expected.get(), "case={case:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn service_prepare_single_row_rollback_and_ragged_setup() -> Result<()> {
+        let mut ragged_mult = hash_setup();
+        ragged_mult.multipliers[1].pop();
+        assert!(NgramHistory::new(ragged_mult, 4).is_err());
+        let mut ragged_ngram = hash_setup();
+        ragged_ngram.primes[1].pop();
+        assert!(NgramHistory::new(ragged_ngram, 4).is_err());
+        let mut ragged_heads = hash_setup();
+        ragged_heads.primes[1][0].pop();
+        assert!(NgramHistory::new(ragged_heads, 4).is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "flyingfish-engram-single-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let result = (|| -> Result<()> {
+            std::fs::write(root.join("config.json"), b"engram config")?;
+            std::fs::write(root.join("tokenizer.json"), b"engram tokenizer")?;
+            let mut setup = hash_setup();
+            (setup.config_sha256, setup.tokenizer_sha256) =
+                EngramHashSetup::model_fingerprints(&root)?;
+            let layer_rows = setup.layer_rows()?;
+            let ids = [1u32, 2, 3, 4];
+            let mut hasher = NgramHistory::new(setup.clone(), ids.len())?;
+            let selected = hasher.prepare(&ids, 0, None)?;
+            let selected: Vec<BTreeSet<u64>> = selected
+                .iter()
+                .map(|rows| rows.iter().copied().chain([0]).collect())
+                .collect();
+            let mut manifest = TensorManifest {
+                entries: BTreeMap::new(),
+                resident_bytes: 0,
+            };
+            let mut expected = BTreeMap::new();
+            for (layer_index, layer_id) in [1u32, 14].into_iter().enumerate() {
+                let name = format!("engram-{layer_id}.bin");
+                let path = root.join(&name);
+                let file = File::create(&path)?;
+                let alignment = SpanReader::open(&path, false)?.alignment;
+                let rows = u64::from(layer_rows[layer_index]);
+                let weight_base = alignment - 8;
+                let scale_base =
+                    (alignment + rows * ENGRAM_HEAD_DIM as u64).div_ceil(alignment) * alignment;
+                let file_len = scale_base + rows * ENGRAM_SCALES as u64 + alignment;
+                file.set_len(file_len)?;
+                for row in selected[layer_index].iter().copied() {
+                    let native = native_record(row, layer_index as u8);
+                    file.write_all_at(
+                        &native[..ENGRAM_HEAD_DIM],
+                        alignment + row * ENGRAM_HEAD_DIM as u64,
+                    )?;
+                    file.write_all_at(
+                        &native[ENGRAM_HEAD_DIM..],
+                        scale_base + row * ENGRAM_SCALES as u64,
+                    )?;
+                    expected.insert((layer_index, u32::try_from(row)?), native);
+                }
+                let mut weight = entry(
+                    Dtype::F8_E4M3,
+                    vec![rows as usize, ENGRAM_HEAD_DIM],
+                    weight_base,
+                );
+                weight.shard = name.clone();
+                let mut scale = entry(
+                    Dtype::F8_E8M0,
+                    vec![rows as usize, ENGRAM_SCALES],
+                    scale_base - 8,
+                );
+                scale.shard = name;
+                manifest
+                    .entries
+                    .insert(format!("layers.{layer_id}.engram.embed.weight"), weight);
+                manifest
+                    .entries
+                    .insert(format!("layers.{layer_id}.engram.embed.scale"), scale);
+            }
+            let capacity: usize = layer_rows.iter().map(|rows| *rows as usize).sum();
+            let mut service =
+                EngramService::open_with_direct(&root, &manifest, setup, capacity, 4, false)?;
+            let (single_cold, cold_report) = service.prepare(&ids[..1], 0, None)?;
+            ensure!(
+                cold_report.rows == 1 && cold_report.misses > 0 && cold_report.cache_hits == 0,
+                "single-row cold prepare did not record misses: {cold_report:?}"
+            );
+            for (layer_index, layer_id) in [(0usize, 1u32), (1, 14)] {
+                let rows = single_cold.take(layer_id)?;
+                for column in 0..rows.width {
+                    let hash = rows.hashes[column];
+                    ensure!(
+                        rows.record(0, column)? == expected[&(layer_index, hash as u32)].as_slice(),
+                        "single-row cold prepare mismatch on layer {layer_id}"
+                    );
+                }
+            }
+            let (single_warm, warm_report) = service.prepare(&ids[..1], 0, None)?;
+            ensure!(
+                warm_report.rows == 1
+                    && warm_report.misses == 0
+                    && warm_report.cache_hits == warm_report.unique_table_rows
+                    && warm_report.direct_row_reads == 0,
+                "single-row warm prepare did not hit cache: {warm_report:?}"
+            );
+            for (layer_index, layer_id) in [(0usize, 1u32), (1, 14)] {
+                let rows = single_warm.take(layer_id)?;
+                for column in 0..rows.width {
+                    let hash = rows.hashes[column];
+                    ensure!(
+                        rows.record(0, column)? == expected[&(layer_index, hash as u32)].as_slice(),
+                        "single-row warm prepare mismatch on layer {layer_id}"
+                    );
+                }
+            }
+            service.cache = NativeLfu::new(capacity);
+            let saved_compressed = service.history.compressed.clone();
+            let saved_initialized = service.history.initialized.clone();
+            let saved_high_water = service.history.high_water;
+            let saved_rows = service.tables[0].rows;
+            service.tables[0].rows = 0;
+            ensure!(
+                service.prepare(&ids[1..], 1, None).is_err(),
+                "forced table bounds failure must fail prepare"
+            );
+            service.tables[0].rows = saved_rows;
+            ensure!(
+                service.history.compressed == saved_compressed
+                    && service.history.initialized == saved_initialized
+                    && service.history.high_water == saved_high_water,
+                "failed prepare did not roll back history state"
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root)?;
+        result
     }
 }

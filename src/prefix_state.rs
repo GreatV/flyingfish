@@ -866,6 +866,20 @@ fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
         "prefix snapshot block must be nonempty"
     );
     ensure!(
+        manifest.attention_layer_count > 0 && manifest.gdn_layer_count > 0,
+        "prefix snapshot layer counts must be nonzero"
+    );
+    let kv_format = crate::kv::KvFormat::from_tag(&manifest.identity.attention_kv_dtype)?;
+    ensure!(
+        kv_format == crate::kv::KvFormat::Bf16
+            || manifest
+                .block_tokens
+                .is_multiple_of(crate::kv::GROUP_TOKENS),
+        "compact prefix block_tokens {} must be a multiple of {}",
+        manifest.block_tokens,
+        crate::kv::GROUP_TOKENS
+    );
+    ensure!(
         manifest.boundary.prefix_tokens > 0 && manifest.boundary.prefix_tokens < manifest.capacity,
         "prefix snapshot must leave a slot for the pending decode token"
     );
@@ -970,6 +984,12 @@ fn validate_manifest(manifest: &PrefixManifest) -> Result<()> {
     ensure!(
         gdn_s_layers.len() == manifest.gdn_layer_count && gdn_history_layers == gdn_s_layers,
         "prefix GDN layer count mismatch"
+    );
+    ensure!(
+        attention_layer_blocks
+            .keys()
+            .all(|layer| !gdn_s_layers.contains(layer)),
+        "prefix attention and GDN layer indices overlap"
     );
     Ok(())
 }
@@ -1751,6 +1771,61 @@ mod tests {
             rec.key_sha256 = sha256_canonical(&rec.key)?;
         }
         assert!(unaligned.validate().is_err());
+
+        let mut zero_attn = package.clone();
+        zero_attn.manifest.attention_layer_count = 0;
+        assert!(zero_attn.validate().is_err());
+
+        let mut zero_gdn = package.clone();
+        zero_gdn.manifest.gdn_layer_count = 0;
+        assert!(zero_gdn.validate().is_err());
+
+        let mut overlap = package.clone();
+        let attn_layer = overlap
+            .manifest
+            .records
+            .iter()
+            .find(|r| r.key.kind == PrefixRecordKind::AttentionKvBlock)
+            .unwrap()
+            .key
+            .layer;
+        let gdn_layer = overlap
+            .manifest
+            .records
+            .iter()
+            .find(|r| r.key.kind == PrefixRecordKind::GdnS)
+            .unwrap()
+            .key
+            .layer;
+        for rec in &mut overlap.manifest.records {
+            if matches!(
+                rec.key.kind,
+                PrefixRecordKind::GdnS | PrefixRecordKind::GdnHistory
+            ) && rec.key.layer == gdn_layer
+            {
+                rec.key.layer = attn_layer;
+                rec.file = record_path(rec.key.kind, attn_layer, 0);
+                rec.key_sha256 = sha256_canonical(&rec.key)?;
+            }
+        }
+        assert!(
+            overlap
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("overlap")
+        );
+
+        let mut bad_affine = package.clone();
+        bad_affine.manifest.identity.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
+        bad_affine.manifest.block_tokens = 12;
+        assert!(
+            bad_affine
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("multiple")
+        );
         Ok(())
     }
 

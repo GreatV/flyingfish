@@ -1,5 +1,5 @@
 use crate::{backend::Settings, dspark::Round, model::Model, tokenizer, trace::Trace};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{path::Path, time::Instant};
 
 #[derive(Clone)]
@@ -289,20 +289,34 @@ pub enum Step<'a> {
     Round(&'a Round),
 }
 
-fn truncate_round_at_eos(round: &mut Round, eos_ids: &[u32]) -> Option<(usize, u32)> {
-    let index = round.output.iter().position(|v| eos_ids.contains(v))?;
-    if index + 1 >= round.output.len() {
-        return None;
+fn truncate_round_at_eos(round: &mut Round, eos_ids: &[u32]) -> Result<Option<(usize, u32)>> {
+    let Some(index) = round.output.iter().position(|v| eos_ids.contains(v)) else {
+        return Ok(None);
+    };
+    let new_committed = index + 1;
+    if new_committed >= round.output.len() {
+        return Ok(None);
     }
-    round.output.truncate(index + 1);
-    let new_committed = round.output.len();
-    let dropped = round.committed.checked_sub(new_committed)?;
-    let position = round.position.checked_sub(dropped)?;
+    ensure!(
+        round.committed == round.output.len(),
+        "round committed count {} differs from output length {}",
+        round.committed,
+        round.output.len()
+    );
+    let dropped = round.committed - new_committed;
+    let position = round
+        .position
+        .checked_sub(dropped)
+        .context("round position underflow on EOS truncation")?;
+    round.output.truncate(new_committed);
     round.committed = new_committed;
     round.accepted = round.accepted.min(new_committed - 1);
     round.logits_rows.truncate(new_committed);
     round.position = position;
-    Some((position, *round.output.last().expect("nonempty EOS prefix")))
+    Ok(Some((
+        position,
+        *round.output.last().expect("nonempty EOS prefix"),
+    )))
 }
 
 fn rate_tok_s(tokens: usize, ms: f64) -> Option<f64> {
@@ -371,7 +385,7 @@ pub fn produce_events(
             m.spec_round(options.count - output.len(), trace.as_deref_mut(), &prefix)?;
         if !options.ignore_eos
             && let Some((position, last)) =
-                truncate_round_at_eos(&mut round, &m.config.eos_token_id)
+                truncate_round_at_eos(&mut round, &m.config.eos_token_id)?
         {
             m.rewind(position, last)?;
         }
@@ -507,6 +521,79 @@ mod tests {
             .expect_err("overflow must fail")
             .to_string();
         assert!(error.contains("Tree64") && error.contains("overflows usize"));
+    }
+
+    #[test]
+    fn eos_truncation_keeps_accepted_and_logits_rows_consistent() -> Result<()> {
+        let mut round = Round {
+            proposals: vec![10, 11, 12],
+            predictions: vec![10, 2, 13, 14],
+            accepted: 3,
+            committed: 4,
+            output: vec![10, 2, 13, 14],
+            position: 104,
+            logits_rows: vec![0, 1, 2, 3],
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            inject_ms: 0.0,
+            tree: None,
+        };
+        let rewound = truncate_round_at_eos(&mut round, &[2])?;
+        assert_eq!(rewound, Some((102, 2)));
+        assert_eq!(round.output, vec![10, 2]);
+        assert_eq!(round.committed, 2);
+        assert_eq!(round.accepted, 1);
+        assert_eq!(round.logits_rows, vec![0, 1]);
+        assert_eq!(round.position, 102);
+        assert_eq!(truncate_round_at_eos(&mut round, &[2])?, None);
+
+        // Corrupted committed count or underflowing position must error without mutating round.
+        for (bad_committed, bad_position) in [(1usize, 104usize), (5, 104), (4, 1)] {
+            let mut bad = Round {
+                proposals: vec![10, 11, 12],
+                predictions: vec![10, 2, 13, 14],
+                accepted: 3,
+                committed: bad_committed,
+                output: vec![10, 2, 13, 14],
+                position: bad_position,
+                logits_rows: vec![0, 1, 2, 3],
+                draft_ms: 0.0,
+                verify_ms: 0.0,
+                inject_ms: 0.0,
+                tree: None,
+            };
+            assert!(truncate_round_at_eos(&mut bad, &[2]).is_err());
+            assert_eq!(bad.output, vec![10, 2, 13, 14]);
+            assert_eq!(bad.committed, bad_committed);
+            assert_eq!(bad.accepted, 3);
+            assert_eq!(bad.logits_rows, vec![0, 1, 2, 3]);
+            assert_eq!(bad.position, bad_position);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_f32_parsing_errors_and_rates_reject_edge_cases() -> Result<()> {
+        assert_eq!(parse_exact_f32_usize("pos", 16_777_216.0)?, 16_777_216);
+        for bad in [-1.0, 1.5, f32::NAN, f32::INFINITY, 16_777_218.0, 1e30] {
+            assert!(parse_exact_f32_usize("pos", bad).is_err());
+        }
+        assert_eq!(parse_f32_token("tok", 7.0, 10)?, 7);
+        assert!(parse_f32_token("tok", 10.0, 10).is_err());
+        assert!(parse_f32_token("tok", f32::NAN, 10).is_err());
+
+        assert_eq!(rate_tok_s(0, 0.0), None);
+        assert_eq!(rate_tok_s(10, 0.0), None);
+        assert_eq!(rate_tok_s(10, f64::NAN), None);
+        assert_eq!(rate_tok_s(10, 1000.0), Some(10.0));
+
+        let (mean, max, rel, peak) = errors_and_peak("zero_ref", &[0.0, 0.0], &[0.0, 0.0])?;
+        assert_eq!((mean, max, rel, peak), (0.0, 0.0, 0.0, (0, 0.0, 0.0)));
+        let (_, _, rel_inf, _) = errors_and_peak("zero_ref_nz", &[1.0, 0.0], &[0.0, 0.0])?;
+        assert!(rel_inf.is_infinite());
+        assert!(errors_and_peak("nan", &[f32::NAN], &[0.0]).is_err());
+        assert!(errors_and_peak("shape", &[0.0], &[0.0, 0.0]).is_err());
+        Ok(())
     }
 }
 
@@ -980,9 +1067,6 @@ fn inject_reference(m: &mut Model, path: &Path, rules: &crate::dspark::Rules) ->
     let hidden_elems = commit
         .checked_mul(capture_width)
         .ok_or_else(|| anyhow::anyhow!("injection hidden slice extent overflow"))?;
-    let total_kv_elems = rows
-        .checked_mul(kv_dim)
-        .ok_or_else(|| anyhow::anyhow!("injection KV total extent overflow"))?;
     let kv_elems = commit
         .checked_mul(kv_dim)
         .ok_or_else(|| anyhow::anyhow!("injection KV slice extent overflow"))?;
@@ -993,10 +1077,22 @@ fn inject_reference(m: &mut Model, path: &Path, rules: &crate::dspark::Rules) ->
         for kind in ["k", "v"] {
             let name = format!("kv_{kind}_{layer}");
             let expected = data.values(&name)?;
+            let kv_shape = data.shape(&name)?;
             ensure!(
-                expected.len() == total_kv_elems,
-                "reference {name} has {} values, expected [{rows}, {kv_dim}] ({total_kv_elems})",
-                expected.len()
+                !kv_shape.is_empty() && (kv_shape[0] == rows || kv_shape[0] == commit),
+                "reference {name} shape {:?} row extent does not match {rows} or {commit}",
+                kv_shape
+            );
+            let kv_trailing = kv_shape[1..]
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| anyhow::anyhow!("reference {name} shape overflow"))?;
+            ensure!(
+                kv_trailing == kv_dim && kv_shape[0].checked_mul(kv_dim) == Some(expected.len()),
+                "reference {name} shape {:?} ({} values) does not match [{}, {kv_dim}]",
+                kv_shape,
+                expected.len(),
+                kv_shape[0]
             );
             let (mean, max, rel, _) = errors_and_peak(
                 &format!("spec.kv.{name}"),
@@ -1135,58 +1231,4 @@ pub fn replay(
     );
     ensure!(pass, "SGLang draft replay failed");
     Ok(())
-}
-
-#[cfg(test)]
-mod p9_tests {
-    use super::*;
-
-    #[test]
-    fn eos_truncation_keeps_accepted_and_logits_rows_consistent() {
-        let mut round = Round {
-            proposals: vec![10, 11, 12],
-            predictions: vec![10, 2, 13, 14],
-            accepted: 3,
-            committed: 4,
-            output: vec![10, 2, 13, 14],
-            position: 104,
-            logits_rows: vec![0, 1, 2, 3],
-            draft_ms: 0.0,
-            verify_ms: 0.0,
-            inject_ms: 0.0,
-            tree: None,
-        };
-        let rewound = truncate_round_at_eos(&mut round, &[2]);
-        assert_eq!(rewound, Some((102, 2)));
-        assert_eq!(round.output, vec![10, 2]);
-        assert_eq!(round.committed, 2);
-        assert_eq!(round.accepted, 1);
-        assert_eq!(round.logits_rows, vec![0, 1]);
-        assert_eq!(round.position, 102);
-        assert_eq!(truncate_round_at_eos(&mut round, &[2]), None);
-    }
-
-    #[test]
-    fn exact_f32_parsing_errors_and_rates_reject_edge_cases() -> Result<()> {
-        assert_eq!(parse_exact_f32_usize("pos", 16_777_216.0)?, 16_777_216);
-        for bad in [-1.0, 1.5, f32::NAN, f32::INFINITY, 16_777_218.0, 1e30] {
-            assert!(parse_exact_f32_usize("pos", bad).is_err());
-        }
-        assert_eq!(parse_f32_token("tok", 7.0, 10)?, 7);
-        assert!(parse_f32_token("tok", 10.0, 10).is_err());
-        assert!(parse_f32_token("tok", f32::NAN, 10).is_err());
-
-        assert_eq!(rate_tok_s(0, 0.0), None);
-        assert_eq!(rate_tok_s(10, 0.0), None);
-        assert_eq!(rate_tok_s(10, f64::NAN), None);
-        assert_eq!(rate_tok_s(10, 1000.0), Some(10.0));
-
-        let (mean, max, rel, peak) = errors_and_peak("zero_ref", &[0.0, 0.0], &[0.0, 0.0])?;
-        assert_eq!((mean, max, rel, peak), (0.0, 0.0, 0.0, (0, 0.0, 0.0)));
-        let (_, _, rel_inf, _) = errors_and_peak("zero_ref_nz", &[1.0, 0.0], &[0.0, 0.0])?;
-        assert!(rel_inf.is_infinite());
-        assert!(errors_and_peak("nan", &[f32::NAN], &[0.0]).is_err());
-        assert!(errors_and_peak("shape", &[0.0], &[0.0, 0.0]).is_err());
-        Ok(())
-    }
 }
