@@ -1982,7 +1982,7 @@ mod tests {
             );
         }
         let check_history = |hist: &[f32], end: usize| -> Result<()> {
-            for (c, lanes) in hist.chunks_exact(3).enumerate() {
+            for (c, lanes) in hist.as_chunks::<3>().0.iter().enumerate() {
                 for (j, &value) in lanes.iter().enumerate() {
                     let expected = (end + j).checked_sub(3).map_or(0., |r| {
                         half::f16::from_bits(raw[r * cd + c].to_bits()).to_f32()
