@@ -294,7 +294,19 @@ impl Music3Syn {
             nearest_rows: kernel(&common, "nearest_rows_bf16")?,
             snake_rows: kernel(&common, "snake_rows_bf16")?,
             tanh_fn: kernel(&common, "tanh_bf16")?,
-            transpose: kernel(&common, "transpose_bf16")?,
+            transpose: kernel(
+                &common,
+                if streams == 64
+                    && matches!(
+                        d.info.arch,
+                        crate::backend::setup::DeviceArchitecture::Cuda(75 | 80 | 86 | 90 | 120)
+                    )
+                {
+                    "transpose_bf16_tile16"
+                } else {
+                    "transpose_bf16"
+                },
+            )?,
             pack_heads: kernel(&common, "pack_heads_bf16")?,
             im2col: kernel(&common, "conv_im2col_bf16")?,
             conv_transpose: kernel(&common, "conv_transpose_rows_bf16")?,
