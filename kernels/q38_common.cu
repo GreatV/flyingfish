@@ -3,6 +3,7 @@
 #include "gpu_compat.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "ff_sm75_f16.cuh"
+#include <type_traits>
 #endif
 #include <math.h>
 #if !defined(__HIP__)
@@ -28,6 +29,11 @@ __device__ __forceinline__ void copy_finite(const T* source, T* destination, uin
     for (uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
          i<count; i+=uint64_t(gridDim.x)*blockDim.x) {
         T value=source[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            if (!isfinite(ff_f32_from_f16(value))) { __trap(); return; }
+        } else
+#endif
         if (!isfinite(float(value))) { __trap(); return; }
         destination[i]=value;
     }

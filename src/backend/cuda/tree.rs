@@ -12,6 +12,8 @@ use cudarc::driver::sys;
 use half::bf16;
 use std::sync::Arc;
 
+const COMMIT_ROWS: usize = 8;
+
 struct Kernels {
     prepare_embed_norm: CudaFunction,
     rope_kv: CudaFunction,
@@ -23,11 +25,14 @@ struct Kernels {
 
 pub(crate) struct State {
     stream: Arc<CudaStream>,
+    upload: Arc<CudaStream>,
     kernels: Kernels,
     capacity: usize,
     budget: usize,
     vocab: usize,
     theta: f32,
+    #[cfg(feature = "cuda")]
+    rope_fault: Option<CudaSlice<u32>>,
     tree: Option<Tree>,
     keep: usize,
     tokens: CudaSlice<u32>,
@@ -60,6 +65,10 @@ impl State {
         self.outside_capture()?;
         self.tree = None;
         self.keep = 0;
+        #[cfg(feature = "cuda")]
+        if let Some(fault) = self.rope_fault.as_mut() {
+            self.stream.memset_zeros(fault)?;
+        }
         self.stream.memset_zeros(&mut self.tokens)?;
         self.stream.memset_zeros(&mut self.anc)?;
         for value in [
@@ -145,11 +154,18 @@ impl State {
             logits: module.load_function("tree_logits")?,
         };
         Ok(Self {
+            upload: device.upload.clone(),
             kernels,
             capacity,
             budget,
             vocab: config.vocab_size,
             theta: config.rope_theta,
+            #[cfg(feature = "cuda")]
+            rope_fault: if device.info.arch.fp16_stored_half() {
+                Some(stream.alloc_zeros(1)?)
+            } else {
+                None
+            },
             tree: None,
             keep: 0,
             tokens: stream.alloc_zeros(budget)?,
@@ -166,8 +182,8 @@ impl State {
             addresses: keys.iter().copied().zip(values.iter().copied()).collect(),
             k: stream.clone_htod(&keys)?,
             v: stream.clone_htod(&values)?,
-            compact: stream.alloc_zeros(42 * 512 * budget)?,
-            hidden: stream.alloc_zeros(budget * 10240)?,
+            compact: stream.alloc_zeros(42 * 512 * COMMIT_ROWS)?,
+            hidden: stream.alloc_zeros(COMMIT_ROWS * 10240)?,
             stream,
         })
     }
@@ -248,6 +264,10 @@ impl State {
         self.stream
             .memcpy_htod(&[tree.prefix() as i32], &mut self.expected)
             .context("tree prefix upload")?;
+        #[cfg(feature = "cuda")]
+        if let Some(fault) = self.rope_fault.as_mut() {
+            self.stream.memset_zeros(fault)?;
+        }
         self.stream
             .memcpy_htod(&[0i32], &mut self.count)
             .context("tree commit count reset")?;
@@ -264,7 +284,7 @@ impl State {
         let take = commit.rows.len();
         ensure!(
             take > 0
-                && take <= 8
+                && take <= COMMIT_ROWS
                 && take <= tree.nodes().len()
                 && commit.output.len() == take
                 && commit.rows[0] == 0
@@ -313,6 +333,31 @@ impl State {
         c: &Config,
     ) -> Result<()> {
         ensure!(self.tree.is_some(), "tree prepare requires loaded metadata");
+        ensure!(
+            c.hidden_size == 2048
+                && c.vocab_size == self.vocab
+                && c.rms_norm_eps.is_finite()
+                && c.rms_norm_eps >= 0.0,
+            "tree embedding geometry differs from setup"
+        );
+        let elements = self
+            .vocab
+            .checked_mul(c.hidden_size)
+            .context("tree embedding extent overflow")?;
+        ensure!(
+            table.len() >= elements
+                && Arc::ptr_eq(table.context(), self.stream.context())
+                && (Arc::ptr_eq(table.stream(), &self.stream)
+                    || Arc::ptr_eq(table.stream(), &self.upload)),
+            "tree embedding table extent/context/stream mismatch"
+        );
+        weight.validate()?;
+        ensure!(
+            weight.shape == [c.hidden_size as u32]
+                && weight.stride == [1]
+                && weight.ptr.is_multiple_of(16),
+            "tree embedding norm requires a dense aligned hidden vector"
+        );
         let EmbedOut { ids, x, y } = out;
         self.buffer(prefix, 1)?;
         self.buffer(ids, self.budget)?;
@@ -368,8 +413,8 @@ impl State {
         let budget = self.budget as i32;
         let capacity = self.capacity as i32;
         unsafe {
-            self.stream
-                .launch_builder(&self.kernels.rope_kv)
+            let mut launch = self.stream.launch_builder(&self.kernels.rope_kv);
+            launch
                 .arg(qkv)
                 .arg(&mut *k)
                 .arg(&mut *v)
@@ -381,9 +426,28 @@ impl State {
                 .arg(&16i32)
                 .arg(&2i32)
                 .arg(&128i32)
-                .arg(&self.theta)
+                .arg(&self.theta);
+            #[cfg(feature = "cuda")]
+            if let Some(fault) = self.rope_fault.as_ref() {
+                launch.arg(fault);
+            }
+            launch
                 .launch(flat(self.budget * 20 * 64))
                 .context("tree indexed RoPE and KV write")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn check_rope(&self) -> Result<()> {
+        if let Some(fault) = self.rope_fault.as_ref() {
+            let mut bits = [0u32];
+            self.stream.memcpy_dtoh(fault, &mut bits)?;
+            ensure!(
+                bits[0] == 0,
+                "tree RoPE Q/K or cached V exceeds finite FP16 (flags={})",
+                bits[0]
+            );
         }
         Ok(())
     }
@@ -405,7 +469,7 @@ impl State {
                 .arg(&self.prefix)
                 .arg(&capacity)
                 .arg(&42i32)
-                .launch(flat(42 * 512 * self.budget))
+                .launch(flat(42 * 512 * COMMIT_ROWS))
                 .context("tree target KV gather")?;
             self.stream
                 .launch_builder(&self.kernels.hidden_gather)
@@ -415,7 +479,7 @@ impl State {
                 .arg(&self.count)
                 .arg(&self.rows)
                 .arg(&10240i32)
-                .launch(flat(self.budget * 10240))
+                .launch(flat(COMMIT_ROWS * 10240))
                 .context("tree five-layer hidden gather")?;
         }
         Ok(())
@@ -435,7 +499,7 @@ impl State {
                 .arg(&self.prefix)
                 .arg(&capacity)
                 .arg(&42i32)
-                .launch(flat(42 * 512 * self.budget))
+                .launch(flat(42 * 512 * COMMIT_ROWS))
                 .context("tree target KV scatter")?;
         }
         Ok(())
