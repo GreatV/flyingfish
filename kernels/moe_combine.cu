@@ -589,6 +589,18 @@ extern "C" __global__ void moe_combine_accum(
     *reinterpret_cast<float4*>(yr + d0) = out.v;
   }
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+__device__ __forceinline__ bf16 moe_ordered_half_add(bf16 a, bf16 b) {
+  const float sum = __half2float(__ushort_as_half(__bfloat16_as_ushort(a)))
+                  + __half2float(__ushort_as_half(__bfloat16_as_ushort(b)));
+  if (!(fabsf(sum) <= 65504.0f))
+    __assert_fail("ordered expert sum exceeds finite FP16 range", __FILE__, __LINE__, __func__);
+  return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(sum)));
+}
+#else
+#define moe_ordered_half_add(a, b) __hadd((a), (b))
+#endif
+
 extern "C" __global__ void moe_combine_bf16(
     const bf16* __restrict__ contributions, const bf16* __restrict__ shared_out,
     const int* __restrict__ ids, const unsigned* __restrict__ done,
@@ -607,7 +619,7 @@ extern "C" __global__ void moe_combine_bf16(
   for (long long d = tid; d < hidden; d += blockDim.x) {
     bf16 acc = __float2bfloat16(0.0f);
     for (int k = 0; k < live; ++k)
-      acc = __hadd(acc, contributions[(long long)(a0 + order[k]) * hidden + d]);
-    yr[d] = __hadd(acc, sh[d]);
+      acc = moe_ordered_half_add(acc, contributions[(long long)(a0 + order[k]) * hidden + d]);
+    yr[d] = moe_ordered_half_add(acc, sh[d]);
   }
 }

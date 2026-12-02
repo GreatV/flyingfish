@@ -866,11 +866,41 @@ extern "C" __global__ __launch_bounds__(W4A8_THREADS) void moe_ffn_down_e4m3_blo
   if (int(threadIdx.x % 32) == 0) out[row] = __float2bfloat16_rn(acc);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+struct MoeBlock128Word {
+  __device__ static __forceinline__ bf16 encode(float value) {
+    if (!(fabsf(value) <= 65504.0f))
+      __assert_fail("block128 expert result exceeds finite FP16 range", __FILE__, __LINE__, __func__);
+    return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+  }
+};
+#else
+using MoeBlock128Word = Fp8BlockBf16Word;
+#endif
+
+struct MoeBlock128Output {
+  const float* route_weight;
+
+  __device__ __forceinline__ bf16 encode(float value) const {
+    const bf16 down = MoeBlock128Word::encode(value);
+    if (!route_weight) return down;
+    const float weight = *route_weight;
+    if (!isfinite(weight)) __trap();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    const float widened = __half2float(__ushort_as_half(__bfloat16_as_ushort(down)));
+#else
+    const float widened = __bfloat162float(down);
+#endif
+    return MoeBlock128Word::encode(widened * weight);
+  }
+};
+
 // slots[expert,6] = gate codes/scales, up codes/scales, down codes/scales.
 extern "C" __global__ void moe_ffn_dispatch_e4m3_f32_128(
     const uint8_t* x, const float* sx, const uint64_t* slots,
     const unsigned* valid, const int* ids, bf16* y,
-    int rows, int top_k, int experts, int n, int k, int projection) {
+    int rows, int top_k, int experts, int n, int k, int projection,
+    const float* route_weights, unsigned* done) {
   if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
       gridDim.y != rows || gridDim.z != top_k || rows < 1 || top_k < 1 ||
       top_k > 32 || experts < top_k || n < 1 || k < 1 ||
@@ -884,25 +914,9 @@ extern "C" __global__ void moe_ffn_dispatch_e4m3_f32_128(
   const uint64_t ws = slots[uint64_t(expert) * 6 + projection * 2 + 1];
   if (!wc || !ws || (wc & 15) || (ws & 3)) { __trap(); return; }
   const uint64_t row = projection == 2 ? assignment : blockIdx.y;
-  fp8_block_decode<float, 128>(reinterpret_cast<const uint8_t*>(wc),
+  fp8_block_decode<float, 128, false, MoeBlock128Output>(reinterpret_cast<const uint8_t*>(wc),
       reinterpret_cast<const float*>(ws), x + row * k,
       sx + row * ((uint64_t(k) + 127) / 128), y + assignment * n,
-      1, n, k, blockIdx.x);
-}
-
-// BF16(down_output) precedes FP32 route multiplication and BF16 contribution.
-extern "C" __global__ void moe_ffn_weight_f32(
-    const bf16* down, const float* weights, bf16* contributions,
-    unsigned* done, int assignments, int hidden) {
-  const uint64_t assignment = blockIdx.y;
-  const uint64_t col = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (blockDim.x != 256 || assignments < 1 || hidden < 1 ||
-      gridDim.y != assignments || gridDim.z != 1) { __trap(); return; }
-  if (col < uint64_t(hidden)) {
-    const float weight = weights[assignment];
-    if (!isfinite(weight)) { __trap(); return; }
-    contributions[assignment * hidden + col] = __float2bfloat16_rn(
-        __bfloat162float(down[assignment * hidden + col]) * weight);
-  }
-  if (col == 0) done[assignment] = 1;
+      1, n, k, blockIdx.x, {projection == 2 ? route_weights + assignment : nullptr});
+  if (projection == 2 && blockIdx.x == 0 && threadIdx.x == 0) done[assignment] = 1;
 }

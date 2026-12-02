@@ -947,21 +947,66 @@ mod native {
         rows: u32,
         route: route::RouteOps,
         fp8: super::super::super::linear::Fp8Ops,
-        shared: [super::super::super::linear::NativeProjection; 3],
+        shared_gate_up: [super::super::super::linear::Fp8BlockPlan; 2],
+        shared_down: super::super::super::linear::NativeProjection,
         common: super::super::super::ops::CommonOpsRef,
         combine: combine::CombineOps,
         dispatch: CudaFunction,
         quant: CudaFunction,
-        weight: CudaFunction,
         _buffers: NativeMoeBuffers,
         views: NativeMoeViews,
+    }
+
+    struct RouteReadback {
+        words: crate::backend::gpu::CudaSlice<u32>,
+        shape: [u32; 2],
+    }
+
+    impl RouteReadback {
+        fn new(stream: &Arc<CudaStream>, rows: u32, k: u32) -> Result<Self> {
+            let assignments = rows as usize * k as usize;
+            Ok(Self {
+                words: stream.alloc_zeros(assignments.next_multiple_of(4) + assignments)?,
+                shape: [rows, k],
+            })
+        }
+
+        fn planes(&self, stream: &Arc<CudaStream>) -> Result<(Tensor<i32, 2>, Tensor<f32, 2>)> {
+            use crate::backend::gpu::DevicePtr;
+            let [rows, k] = self.shape;
+            let n = u64::from(rows) * u64::from(k);
+            let stride = [u64::from(k), 1];
+            let (ptr, _guard) = self.words.device_ptr(stream);
+            // Both dense 32-bit planes are 16-byte aligned and share the owned allocation lifetime.
+            unsafe {
+                Ok((
+                    Tensor::new(ptr, self.shape, stride, n * 4)?,
+                    Tensor::new(ptr + n.next_multiple_of(4) * 4, self.shape, stride, n * 4)?,
+                ))
+            }
+        }
+
+        fn read(&self, stream: &Arc<CudaStream>) -> Result<(Vec<i32>, Vec<f32>)> {
+            let words = stream.clone_dtoh(&self.words)?;
+            let n = self.shape[0] as usize * self.shape[1] as usize;
+            Ok(Self::unpack(&words, n))
+        }
+
+        fn unpack(words: &[u32], n: usize) -> (Vec<i32>, Vec<f32>) {
+            (
+                words[..n].iter().map(|&w| w as i32).collect(),
+                words[n.next_multiple_of(4)..]
+                    .iter()
+                    .map(|&w| f32::from_bits(w))
+                    .collect(),
+            )
+        }
     }
 
     /// Allocation keepalive for the setup-bound `NativeMoeViews`.
     struct NativeMoeBuffers {
         _logits: crate::backend::gpu::CudaSlice<f32>,
-        _ids: crate::backend::gpu::CudaSlice<i32>,
-        _route_weights: crate::backend::gpu::CudaSlice<f32>,
+        route_ids_and_weights: RouteReadback,
         _codes: crate::backend::gpu::CudaSlice<u8>,
         _scales: crate::backend::gpu::CudaSlice<f32>,
         _gate: crate::backend::gpu::CudaSlice<bf16>,
@@ -969,7 +1014,6 @@ mod native {
         _activation: crate::backend::gpu::CudaSlice<bf16>,
         _down_codes: crate::backend::gpu::CudaSlice<u8>,
         _down_scales: crate::backend::gpu::CudaSlice<f32>,
-        _down: crate::backend::gpu::CudaSlice<bf16>,
         _contributions: crate::backend::gpu::CudaSlice<bf16>,
         _shared_gate: crate::backend::gpu::CudaSlice<bf16>,
         _shared_up: crate::backend::gpu::CudaSlice<bf16>,
@@ -999,7 +1043,6 @@ mod native {
         activation2: Tensor<bf16, 2>,
         down_codes_ptr: u64,
         down_scales_ptr: u64,
-        down_ptr: u64,
         done: Tensor<u32, 2>,
         contributions: Tensor<bf16, 3>,
         active: Tensor<u32, 2>,
@@ -1009,6 +1052,99 @@ mod native {
         shared_activation2: Tensor<bf16, 2>,
         shared_out: Tensor<bf16, 2>,
         shared_meta_ptr: u64,
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn route_plane_padding() {
+        let words = [
+            u32::MAX,
+            0,
+            7,
+            0xdeadc0de,
+            0x80000000,
+            0x3f800000,
+            0x7fc00017,
+        ];
+        let (ids, weights) = RouteReadback::unpack(&words, 3);
+        assert_eq!(ids, [-1, 0, 7]);
+        assert_eq!(
+            weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            words[4..]
+        );
+        for n in 1usize..=512 {
+            let split = n.next_multiple_of(4);
+            assert!(split >= n && split - n <= 3 && (split * 4).is_multiple_of(16));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a GPU window"]
+    fn packed_route_readback_gpu() -> Result<()> {
+        use crate::backend::cuda::{Device, moe::testing};
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        for (r, k) in [(1, 8), (16, 8), (1, 3), (16, 3)] {
+            let n = (r * k) as usize;
+            let mut buf = RouteReadback::new(s, r, k)?;
+            let mut seeded = vec![0xdeadc0de; buf.words.len()];
+            for a in 0..n {
+                seeded[a] = (-(a as i32) - 1) as u32;
+                seeded[n.next_multiple_of(4) + a] = 0x80000000 + a as u32;
+            }
+            s.memcpy_htod(&seeded, &mut buf.words)?;
+            let (signed, bits) = buf.read(s)?;
+            ensure!(
+                signed
+                    .iter()
+                    .enumerate()
+                    .all(|(a, &v)| v == -(a as i32) - 1)
+                    && bits
+                        .iter()
+                        .enumerate()
+                        .all(|(a, v)| v.to_bits() == 0x80000000 + a as u32)
+            );
+            let (ids, weights) = buf.planes(s)?;
+            let zeros = s.alloc_zeros::<f32>(r as usize * 32)?;
+            let bias_buf = s.alloc_zeros::<f32>(r as usize * 32)?;
+            let logits = testing::dense(&zeros, s, r, 32)?;
+            let bias = testing::dense(&bias_buf, s, r, 32)?;
+            let ops = route::RouteOps::new(&device.ctx, s, 32, r as usize)?;
+            let run = || {
+                ops.topk_noaux_f32::<_, false>(
+                    logits,
+                    Some(bias),
+                    &mut TensorMut(ids),
+                    &mut TensorMut(weights),
+                    crate::model_spec::RouterScore::Sigmoid,
+                    1.0,
+                )
+            };
+            run()?;
+            let graph = testing::capture(s, run)?;
+            let layers = if (r, k) == (1, 8) { 42 } else { 1 };
+            for captured in [false, true] {
+                for _ in 0..layers {
+                    if captured {
+                        graph.launch()?;
+                    } else {
+                        run()?;
+                    }
+                    let (got, values) = buf.read(s)?;
+                    ensure!(
+                        got.iter()
+                            .enumerate()
+                            .all(|(a, &id)| id == (a % k as usize) as i32)
+                            && values
+                                .iter()
+                                .all(|v| v.to_bits() == (1.0 / k as f32).to_bits())
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     impl NativeMoe {
@@ -1075,11 +1211,7 @@ mod native {
                 );
             }
             let fp8 = Fp8Ops::new(ctx)?;
-            let shared = weights
-                .shared
-                .map(|w| NativeProjection::new(&fp8, stream, w, rows));
-            let [gate, up, down] = shared;
-            let shared = [gate?, up?, down?];
+            let shared_down = NativeProjection::new(&fp8, stream, weights.shared[2], rows)?;
             let m = rows as usize;
             let assignments = m * g.top_k as usize;
             let h = g.hidden as usize;
@@ -1087,8 +1219,7 @@ mod native {
             let module = cubin::module(ctx, "moe_ffn")
                 .map_err(|e| e.context("NativeMoe::new: loading moe_ffn cubin"))?;
             let logits_buf = stream.alloc_zeros(m * g.experts as usize)?;
-            let ids_buf = stream.alloc_zeros(assignments)?;
-            let route_weights_buf = stream.alloc_zeros(assignments)?;
+            let route_buffer = RouteReadback::new(stream, rows, g.top_k)?;
             let codes_buf = stream.alloc_zeros(m * h)?;
             let scales_buf = stream.alloc_zeros(m * h / 128)?;
             let gate_buf = stream.alloc_zeros(assignments * i)?;
@@ -1096,7 +1227,6 @@ mod native {
             let activation_buf = stream.alloc_zeros(assignments * i)?;
             let down_codes_buf = stream.alloc_zeros(assignments * i)?;
             let down_scales_buf = stream.alloc_zeros(assignments * i / 128)?;
-            let down_buf = stream.alloc_zeros(assignments * h)?;
             let contributions_buf = stream.alloc_zeros(assignments * h)?;
             let shared_gate_buf = stream.alloc_zeros(m * i)?;
             let shared_up_buf = stream.alloc_zeros(m * i)?;
@@ -1127,9 +1257,7 @@ mod native {
                     [rows, g.experts],
                     [u64::from(g.experts), 1],
                 )?;
-                let ids_view = view(&ids_buf, stream, 0, [rows, g.top_k], ids_stride)?;
-                let route_weights_view =
-                    view(&route_weights_buf, stream, 0, [rows, g.top_k], ids_stride)?;
+                let (ids_view, route_weights_view) = route_buffer.planes(stream)?;
                 let gate_view = view(
                     &gate_buf,
                     stream,
@@ -1204,7 +1332,7 @@ mod native {
                     scales_buf.device_ptr(stream).0,
                     gate_buf.device_ptr(stream).0,
                     up_buf.device_ptr(stream).0,
-                    ids_buf.device_ptr(stream).0,
+                    ids_view.ptr,
                 );
                 NativeMoeViews {
                     ids_ptr,
@@ -1221,7 +1349,6 @@ mod native {
                     activation2: activation2_view,
                     down_codes_ptr: down_codes_buf.device_ptr(stream).0,
                     down_scales_ptr: down_scales_buf.device_ptr(stream).0,
-                    down_ptr: down_buf.device_ptr(stream).0,
                     done: done_view,
                     contributions: contributions_view,
                     active: active_view,
@@ -1233,6 +1360,45 @@ mod native {
                     shared_meta_ptr: shared_meta_buf.device_ptr(stream).0,
                 }
             };
+            let codes = super::super::super::contracts::view(
+                &codes_buf,
+                stream,
+                0,
+                [rows, g.hidden],
+                [u64::from(g.hidden), 1],
+            )?;
+            let groups = g.hidden / 128;
+            let scales = super::super::super::linear::Fp8ScaleRef::F32(
+                super::super::super::contracts::view(
+                    &scales_buf,
+                    stream,
+                    0,
+                    [rows, groups],
+                    [u64::from(groups), 1],
+                )?,
+            );
+            let shared_gate_up = [
+                fp8.bind_block(
+                    weights.shared[0],
+                    codes,
+                    scales,
+                    &TensorMut(views.shared_gate),
+                )?,
+                fp8.bind_block(
+                    weights.shared[1],
+                    codes,
+                    scales,
+                    &TensorMut(views.shared_up),
+                )?,
+            ];
+            #[cfg(feature = "cuda")]
+            let quant_kernel = if cubin::capability(ctx)? < 80 {
+                "fp8_quant_f32_128_fp16"
+            } else {
+                "fp8_quant_f32_128"
+            };
+            #[cfg(feature = "rocm")]
+            let quant_kernel = "fp8_quant_f32_128";
             let route = route::RouteOps::new(ctx, stream, g.experts, m)?;
             #[cfg(feature = "cuda")]
             let route = {
@@ -1244,7 +1410,8 @@ mod native {
                 rows,
                 route,
                 fp8,
-                shared,
+                shared_gate_up,
+                shared_down,
                 common: super::super::super::ops::CommonOpsRef::new_with_swiglu_rounding(
                     ctx,
                     crate::model_spec::SwigluRounding::ClampedTwice,
@@ -1254,14 +1421,10 @@ mod native {
                 dispatch: module
                     .load_function("moe_ffn_dispatch_e4m3_f32_128")
                     .map_err(|e| anyhow::anyhow!("moe_ffn: moe_ffn_dispatch_e4m3_f32_128: {e}"))?,
-                quant: cubin::module(ctx, "fp8_linear")?.load_function("fp8_quant_f32_128")?,
-                weight: module
-                    .load_function("moe_ffn_weight_f32")
-                    .map_err(|e| anyhow::anyhow!("moe_ffn: moe_ffn_weight_f32: {e}"))?,
+                quant: cubin::module(ctx, "fp8_linear")?.load_function(quant_kernel)?,
                 _buffers: NativeMoeBuffers {
                     _logits: logits_buf,
-                    _ids: ids_buf,
-                    _route_weights: route_weights_buf,
+                    route_ids_and_weights: route_buffer,
                     _codes: codes_buf,
                     _scales: scales_buf,
                     _gate: gate_buf,
@@ -1269,7 +1432,6 @@ mod native {
                     _activation: activation_buf,
                     _down_codes: down_codes_buf,
                     _down_scales: down_scales_buf,
-                    _down: down_buf,
                     _contributions: contributions_buf,
                     _shared_gate: shared_gate_buf,
                     _shared_up: shared_up_buf,
@@ -1290,25 +1452,19 @@ mod native {
         pub(crate) fn allocation_bytes(&self) -> usize {
             let b = &self._buffers;
             self.route.allocation_bytes()
-                + self
-                    .shared
-                    .iter()
-                    .map(super::super::super::linear::NativeProjection::allocation_bytes)
-                    .sum::<usize>()
+                + self.shared_down.allocation_bytes()
                 + (b._logits.len()
-                    + b._route_weights.len()
+                    + b.route_ids_and_weights.words.len()
                     + b._scales.len()
                     + b._down_scales.len())
                     * std::mem::size_of::<f32>()
-                + (b._ids.len() + b._routed_meta.len() + b._shared_meta.len())
-                    * std::mem::size_of::<i32>()
+                + (b._routed_meta.len() + b._shared_meta.len()) * std::mem::size_of::<i32>()
                 + (b._done.len() + b._active.len()) * std::mem::size_of::<u32>()
                 + b._codes.len()
                 + b._down_codes.len()
                 + (b._gate.len()
                     + b._up.len()
                     + b._activation.len()
-                    + b._down.len()
                     + b._contributions.len()
                     + b._shared_gate.len()
                     + b._shared_up.len()
@@ -1341,7 +1497,7 @@ mod native {
                     .arg(&self.weights.valid.ptr)
                     .arg(&self.views.ids_ptr)
                     .arg(&if projection == 2 {
-                        self.views.down_ptr
+                        self.views.contributions.ptr
                     } else if projection == 0 {
                         self.views.gate_ptr
                     } else {
@@ -1353,6 +1509,8 @@ mod native {
                     .arg(&n)
                     .arg(&k)
                     .arg(&projection)
+                    .arg(&self.views.route_weights.ptr)
+                    .arg(&self.views.done.ptr)
                     .launch(LaunchConfig {
                         grid_dim: (n.div_ceil(8), self.rows, g.top_k),
                         block_dim: (256, 1, 1),
@@ -1412,10 +1570,7 @@ mod native {
         }
 
         pub(crate) fn read_route(&self, stream: &Arc<CudaStream>) -> Result<(Vec<i32>, Vec<f32>)> {
-            Ok((
-                stream.clone_dtoh(&self._buffers._ids)?,
-                stream.clone_dtoh(&self._buffers._route_weights)?,
-            ))
+            self._buffers.route_ids_and_weights.read(stream)
         }
 
         #[cfg(all(test, feature = "cuda"))]
@@ -1464,7 +1619,6 @@ mod native {
             }
 
             let ids = self.views.ids;
-            let weights = self.views.route_weights;
             self.quantize(stream, x, self.views.codes_ptr, self.views.scales_ptr)?;
             self.project(stream, 0)?;
             self.project(stream, 1)?;
@@ -1489,25 +1643,13 @@ mod native {
                 self.views.down_scales_ptr,
             )?;
             self.project(stream, 2)?;
-            unsafe {
-                stream
-                    .launch_builder(&self.weight)
-                    .arg(&self.views.down_ptr)
-                    .arg(&weights.ptr)
-                    .arg(&self.views.contributions.ptr)
-                    .arg(&self.views.done.ptr)
-                    .arg(&(m * k))
-                    .arg(&h)
-                    .launch(LaunchConfig {
-                        grid_dim: (h.div_ceil(256), m * k, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+            for projection in &self.shared_gate_up {
+                projection.run(stream)?;
             }
             super::super::w8a8::MoeSharedW8A8::run_block(
                 stream,
                 super::super::w8a8::W8A8BlockCall {
-                    projections: &self.shared,
+                    down: &self.shared_down,
                     fp8: &self.fp8,
                     common: &self.common,
                     rows: RowDomain {
@@ -1517,7 +1659,6 @@ mod native {
                         row_base: 0,
                         row_capacity: m,
                     },
-                    x,
                     gate: self.views.shared_gate,
                     up: self.views.shared_up,
                     activation: self.views.shared_activation2,
@@ -1538,6 +1679,375 @@ mod native {
                     y: TensorMut(output.0),
                 },
             )
+        }
+    }
+    #[cfg(all(test, feature = "cuda"))]
+    mod tests {
+        use super::*;
+        use crate::backend::cuda::{
+            Device,
+            contracts::view,
+            linear::{Fp8ScaleRef, LinearWeightRef},
+            moe::testing,
+        };
+        use crate::backend::gpu::{CudaSlice, DevicePtr};
+        use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
+        use half::f16;
+
+        const H: usize = 4096;
+        const I: usize = 2048;
+        const E: usize = 288;
+        const K: usize = 8;
+
+        fn word(value: f32, half: bool) -> bf16 {
+            if half {
+                bf16::from_bits(f16::from_f32(value).to_bits())
+            } else {
+                bf16::from_f32(value)
+            }
+        }
+
+        fn widen(value: bf16, half: bool) -> f32 {
+            if half {
+                f16::from_bits(value.to_bits()).to_f32()
+            } else {
+                value.to_f32()
+            }
+        }
+
+        fn coefficient(group: usize, seed: usize) -> f32 {
+            let magnitude = if seed == 2 {
+                [0.61, 1.13, 1.79][group % 3]
+            } else {
+                [0.5, 1.0, 2.0][(group + seed) % 3]
+            };
+            if (group + seed).is_multiple_of(2) {
+                magnitude
+            } else {
+                -magnitude
+            }
+        }
+
+        struct Matrix {
+            codes: CudaSlice<u8>,
+            scales: CudaSlice<f32>,
+            weight: LinearWeightRef,
+        }
+
+        impl Matrix {
+            fn new(
+                s: &Arc<CudaStream>,
+                n: usize,
+                k: usize,
+                seed: usize,
+                extreme: Option<f32>,
+            ) -> Result<Self> {
+                let mut codes = vec![0; n * k];
+                let mut scales = vec![1.0f32; (n / 128) * (k / 128)];
+                for r in 0..n {
+                    let v = extreme.unwrap_or_else(|| coefficient(r / 128, seed));
+                    codes[r * k + r % k] = if v.is_sign_negative() { 0xb8 } else { 0x38 };
+                    scales[(r / 128) * (k / 128) + (r % k) / 128] = v.abs();
+                }
+                let codes = s.clone_htod(&codes)?;
+                let scales = s.clone_htod(&scales)?;
+                let weight = LinearWeightRef::Fp8 {
+                    codes: view(&codes, s, 0, [n as u32, k as u32], [k as u64, 1])?,
+                    scale: Fp8ScaleRef::F32(view(
+                        &scales,
+                        s,
+                        0,
+                        [(n / 128) as u32, (k / 128) as u32],
+                        [(k / 128) as u64, 1],
+                    )?),
+                    layout: Fp8ScaleLayout::Block(Fp8BlockScale::new(
+                        [128, 128],
+                        safetensors::Dtype::F32,
+                    )?),
+                };
+                Ok(Self {
+                    codes,
+                    scales,
+                    weight,
+                })
+            }
+            fn pointers(&self, s: &Arc<CudaStream>) -> [u64; 2] {
+                [self.codes.device_ptr(s).0, self.scales.device_ptr(s).0]
+            }
+        }
+
+        fn projected(v: f32, w: f32) -> f32 {
+            (448.0 * v.signum() * w.signum()) * ((v.abs() * (1.0 / 448.0)) * w.abs())
+        }
+
+        fn hidden(x: f32, coeff: [f32; 2], half: bool) -> [f32; 3] {
+            let round = |v| widen(word(v, half), half);
+            let g = round(projected(x, coeff[0]));
+            let u = round(projected(x, coeff[1]));
+            let bounded = g.min(7.0);
+            let sigmoid = if bounded >= 0.0 {
+                1.0 / (1.0 + (-bounded).exp())
+            } else {
+                let e = bounded.exp();
+                e / (1.0 + e)
+            };
+            let act = round(round(bounded * sigmoid) * u.clamp(-7.0, 7.0));
+            [g, u, act]
+        }
+
+        #[test]
+        fn routed_block128_physical_word_control() {
+            assert_eq!(widen(word(1.0, true), false), 1.0 / 128.0);
+            assert_eq!(widen(word(1.0, false), true), 1.875);
+            assert_eq!(word(65_504.0, true).to_bits(), 0x7bff);
+            assert!(!widen(word(65_536.0, true), true).is_finite());
+        }
+
+        #[test]
+        #[ignore = "requires a GPU window"]
+        fn routed_block128_storage_gpu() -> Result<()> {
+            ensure!(
+                std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+                "GPU window not acknowledged"
+            );
+            let device = Device::new(0)?;
+            let s = &device.stream;
+            let half = cubin::capability(&device.ctx)? < 80;
+            let child = std::env::var("FF_MOE_CHILD").ok();
+            let mode = child.as_deref().map(|m| m.trim_end_matches("-graph"));
+            let extreme = match mode {
+                None | Some("nan") => None,
+                Some("positive") => Some(65536.0),
+                Some("negative") => Some(-65536.0),
+                Some("max") => Some(65504.0),
+                Some("min") => Some(-65504.0),
+                Some(mode) => anyhow::bail!("unexpected quantization case {mode}"),
+            };
+            let w = [
+                Matrix::new(s, I, H, 0, extreme)?,
+                Matrix::new(s, I, H, 1, None)?,
+                Matrix::new(s, H, I, 2, None)?,
+            ];
+            let sh = [
+                Matrix::new(s, I, H, 3, None)?,
+                Matrix::new(s, I, H, 4, None)?,
+                Matrix::new(s, H, I, 5, None)?,
+            ];
+            let shared = sh.each_ref().map(|m| m.weight);
+            let mut table = vec![0u64; E * 6];
+            for (e, entry) in table.as_chunks_mut::<6>().0.iter_mut().enumerate() {
+                for (pair, m) in
+                    entry
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip([&w[e % 2], &w[1 - e % 2], &w[2]])
+                {
+                    pair.copy_from_slice(&m.pointers(s));
+                }
+            }
+            let slots = s.clone_htod(&table)?;
+            let valid = s.clone_htod(&[1u32; E])?;
+            let router = s.alloc_zeros::<bf16>(E * H)?;
+            let residual = cubin::module(&device.ctx, "norm")?.load_function("residual")?;
+            for m in [1usize, 8, 9, 16] {
+                let shape = [m as u32, H as u32];
+                let mut host_x = (0..m * H)
+                    .map(|j| {
+                        let v = if extreme.is_some() {
+                            1.0
+                        } else {
+                            coefficient(j / H + j % H / 128, 0)
+                        };
+                        word(v, half)
+                    })
+                    .collect::<Vec<_>>();
+                let route_x = s.clone_htod(&host_x)?;
+                if mode == Some("nan") {
+                    host_x[17] = bf16::from_bits(0x7e00);
+                }
+                let x = s.clone_htod(&host_x)?;
+                let output = s.alloc_zeros::<bf16>(m * H)?;
+                let delta = s.clone_htod(&vec![word(0.25, half); m * H])?;
+                let input = view(&x, s, 0, shape, [H as u64, 1])?;
+                let route_input = view(&route_x, s, 0, shape, [H as u64, 1])?;
+                let out = TensorMut(view(&output, s, 0, shape, [H as u64, 1])?);
+                let bias = s.clone_htod(
+                    &(0..m * E)
+                        .map(|j| (j % E) as f32 / 16.0)
+                        .collect::<Vec<_>>(),
+                )?;
+                let plan = NativeMoe::new(
+                    &device.ctx,
+                    s,
+                    NativeMoeGeometry {
+                        hidden: H as u32,
+                        intermediate: I as u32,
+                        experts: E as u32,
+                        top_k: K as u32,
+                        scaling: 3.0,
+                        limit: 7.0,
+                    },
+                    NativeMoeWeights {
+                        router: view(&router, s, 0, [E as u32, H as u32], [H as u64, 1])?,
+                        bias: view(&bias, s, 0, [m as u32, E as u32], [E as u64, 1])?,
+                        slots: view(&slots, s, 0, [E as u32, 6], [6, 1])?,
+                        valid: view(&valid, s, 0, [E as u32], [1])?,
+                        shared,
+                    },
+                    m as u32,
+                )?;
+                device.finish_upload()?;
+                let execute = || -> Result<()> {
+                    plan.enqueue_route(s, route_input)?;
+                    plan.run(s, input, &out)?;
+                    unsafe {
+                        s.launch_builder(&residual)
+                            .arg(&out.0.ptr)
+                            .arg(&delta)
+                            .arg(&((m * H) as i32))
+                            .launch(LaunchConfig {
+                                grid_dim: (m as u32, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                    Ok(())
+                };
+                for graph in [false, true] {
+                    if !graph && child.as_deref().is_some_and(|m| m.ends_with("-graph")) {
+                        continue;
+                    }
+                    let result = (|| -> Result<()> {
+                        if graph {
+                            testing::capture(s, execute)?.launch()?;
+                        } else {
+                            execute()?;
+                        }
+                        s.synchronize()?;
+                        Ok(())
+                    })();
+                    if matches!(mode, Some("positive" | "negative" | "nan")) {
+                        use cudarc::driver::{DriverError, sys::CUresult};
+                        let err = result.expect_err("invalid activation accepted");
+                        ensure!(
+                            err.downcast_ref::<DriverError>().is_some_and(|e| matches!(
+                                e.0,
+                                CUresult::CUDA_ERROR_ASSERT
+                                    | CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+                                    | CUresult::CUDA_ERROR_LAUNCH_FAILED
+                            )),
+                            "unexpected numerical error {err:?}"
+                        );
+                        std::process::exit(3);
+                    }
+                    result?;
+                    let b = &plan._buffers;
+                    let gates = s.clone_dtoh(&b._gate)?;
+                    if let Some(v) = extreme {
+                        let ups = s.clone_dtoh(&b._up)?;
+                        ensure!(
+                            gates.iter().chain(&ups).any(|a| *a == word(v, half)),
+                            "endpoint missing"
+                        );
+                        continue;
+                    }
+                    let ups = s.clone_dtoh(&b._up)?;
+                    let acts = s.clone_dtoh(&b._activation)?;
+                    let input_q = s.clone_dtoh(&b._codes)?;
+                    let input_s = s.clone_dtoh(&b._scales)?;
+                    let down_q = s.clone_dtoh(&b._down_codes)?;
+                    let down_s = s.clone_dtoh(&b._down_scales)?;
+                    let parts = s.clone_dtoh(&b._contributions)?;
+                    let shared_out = s.clone_dtoh(&b._shared_out)?;
+                    let actual = s.clone_dtoh(&output)?;
+                    let (ids, weights) = plan.read_route(s)?;
+                    assert!(s.clone_dtoh(&b._done)?.iter().all(|&d| d == 1));
+                    let mut rounded_witnesses = 0usize;
+                    for r in 0..m {
+                        for h in 0..H {
+                            let j = r * H + h;
+                            let x = widen(host_x[j], half);
+                            assert_eq!(input_q[j], if x < 0.0 { 0xfe } else { 0x7e });
+                            assert_eq!(
+                                input_s[j / 128].to_bits(),
+                                (x.abs() * (1.0f32 / 448.0)).to_bits()
+                            );
+                            let i = h % I;
+                            let g = i / 128;
+                            let source = widen(host_x[r * H + i], half);
+                            let mut sum = 0.0f32;
+                            for slot in (0..K).rev() {
+                                let a = r * K + slot;
+                                assert_eq!(ids[a], (E - 1 - slot) as i32);
+                                assert_eq!(weights[a], 0.375);
+                                let seed = ids[a] as usize % 2;
+                                let [gate, up, act] = hidden(
+                                    source,
+                                    [coefficient(g, seed), coefficient(g, 1 - seed)],
+                                    half,
+                                );
+                                let t = a * I + i;
+                                assert_eq!(
+                                    [gates[t], ups[t], acts[t]],
+                                    [word(gate, half), word(up, half), word(act, half)]
+                                );
+                                assert_eq!(
+                                    down_s[t / 128].to_bits(),
+                                    (act.abs() * (1.0f32 / 448.0)).to_bits()
+                                );
+                                assert_eq!(down_q[t], if act < 0.0 { 0xfe } else { 0x7e });
+                                let unrounded = projected(act, coefficient(h / 128, 2));
+                                let down = word(unrounded, half);
+                                let part = word(widen(down, half) * weights[a], half);
+                                rounded_witnesses +=
+                                    usize::from(part != word(unrounded * weights[a], half));
+                                assert_eq!(parts[a * H + h], part);
+                                sum = widen(word(sum + widen(part, half), half), half);
+                            }
+                            let act =
+                                hidden(source, [coefficient(g, 3), coefficient(g, 4)], half)[2];
+                            let want_shared = word(projected(act, coefficient(h / 128, 5)), half);
+                            assert_eq!(shared_out[j], want_shared);
+                            let joined = widen(word(sum + widen(want_shared, half), half), half);
+                            assert_eq!(actual[j], word(joined + 0.25, half));
+                        }
+                    }
+                    assert!(
+                        rounded_witnesses > 0,
+                        "unrounded route multiplication control"
+                    );
+                }
+                if child.is_some() {
+                    break;
+                }
+            }
+            if half && child.is_none() {
+                for (mode, want) in [
+                    ("max", 0),
+                    ("min", 0),
+                    ("positive", 3),
+                    ("negative", 3),
+                    ("nan", 3),
+                    ("positive-graph", 3),
+                    ("negative-graph", 3),
+                    ("nan-graph", 3),
+                ] {
+                    let status = std::process::Command::new(std::env::current_exe()?)
+                        .args([
+                            "routed_block128_storage_gpu",
+                            "--ignored",
+                            "--test-threads=1",
+                        ])
+                        .env("FF_MOE_CHILD", mode)
+                        .status()?;
+                    ensure!(
+                        status.code() == Some(want),
+                        "activation gate {mode}: {status}"
+                    );
+                }
+            }
+            Ok(())
         }
     }
 }

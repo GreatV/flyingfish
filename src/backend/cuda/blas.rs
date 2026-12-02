@@ -222,6 +222,7 @@ impl Plan {
         input: usize,
         workspace: usize,
         algo_index: u32,
+        half: sys::cudaDataType_t,
     ) -> Result<Self> {
         Self::build(
             handle,
@@ -229,7 +230,7 @@ impl Plan {
             workspace,
             None,
             PlanOperands {
-                ab: sys::cudaDataType_t::CUDA_R_16BF,
+                ab: half,
                 c: sys::cudaDataType_t::CUDA_R_32F,
                 device_alpha: false,
             },
@@ -424,6 +425,7 @@ impl Drop for Plan {
 /// workspace is preallocated so captured launches perform no allocation.
 pub(crate) struct RouteLogits {
     handle: sys::cublasLtHandle_t,
+    half_dtype: sys::cudaDataType_t,
     stream: Arc<CudaStream>,
     workspace: CudaSlice<u8>,
     workspace_ptr: u64,
@@ -436,6 +438,9 @@ type RouteLogitsPlans = RefCell<BTreeMap<(usize, usize, usize), Plan>>;
 
 impl RouteLogits {
     pub(crate) fn new(stream: &Arc<CudaStream>) -> Result<Self> {
+        let sm = super::cubin::capability(stream.context())?;
+        let half_dtype =
+            cuda_lt_dtype(crate::backend::setup::DeviceArchitecture::Cuda(sm).published_bf16_lt());
         let handle = lt::create_handle()?;
         let workspace = stream.alloc_zeros::<u8>(ROUTE_LOGITS_WORKSPACE_BYTES)?;
         let workspace_ptr = {
@@ -445,6 +450,7 @@ impl RouteLogits {
         };
         Ok(Self {
             handle,
+            half_dtype,
             stream: stream.clone(),
             workspace,
             workspace_ptr,
@@ -457,7 +463,15 @@ impl RouteLogits {
             return Ok(());
         }
         let workspace = self.workspace.len();
-        let plan = Plan::new_f32_out(self.handle, rows, experts, hidden, workspace, 0)?;
+        let plan = Plan::new_f32_out(
+            self.handle,
+            rows,
+            experts,
+            hidden,
+            workspace,
+            0,
+            self.half_dtype,
+        )?;
         self.plans
             .borrow_mut()
             .insert((rows, experts, hidden), plan);
@@ -527,6 +541,14 @@ fn cuda_lt_dtype(operand: crate::backend::setup::LtOperand) -> sys::cudaDataType
         LtOperand::F32 => sys::cudaDataType_t::CUDA_R_32F,
         LtOperand::F16 => sys::cudaDataType_t::CUDA_R_16F,
         LtOperand::Bf16 => sys::cudaDataType_t::CUDA_R_16BF,
+    }
+}
+
+fn cuda_bs_dtype(half: sys::cudaDataType_t) -> Result<bs::cudaDataType_t> {
+    match half {
+        sys::cudaDataType_t::CUDA_R_16F => Ok(bs::cudaDataType_t::CUDA_R_16F),
+        sys::cudaDataType_t::CUDA_R_16BF => Ok(bs::cudaDataType_t::CUDA_R_16BF),
+        other => anyhow::bail!("unsupported stored half dtype {other:?}"),
     }
 }
 
@@ -1091,20 +1113,52 @@ impl Blas {
         if rows == 1 {
             // This branch casts the dimensions to i32.
             checked_dims(rows, output, input)?;
-            let cfg = GemmConfig {
-                transa: bs::cublasOperation_t::CUBLAS_OP_T,
-                transb: bs::cublasOperation_t::CUBLAS_OP_N,
-                m: output as i32,
-                n: 1,
-                k: input as i32,
-                alpha: bf16::ONE,
-                lda: input as i32,
-                ldb: input as i32,
-                beta: bf16::ZERO,
-                ldc: output as i32,
-            };
-            unsafe {
-                self.decode.gemm(cfg, w, x, y)?;
+            if self.half_dtype == sys::cudaDataType_t::CUDA_R_16F {
+                let (a, _ra) = w.device_ptr(&self.stream);
+                let (b, _rb) = x.device_ptr(&self.stream);
+                let (c, _rc) = y.device_ptr_mut(&self.stream);
+                let alpha = 1f32;
+                let beta = 0f32;
+                unsafe {
+                    bs::cublasGemmEx(
+                        *self.decode.handle(),
+                        bs::cublasOperation_t::CUBLAS_OP_T,
+                        bs::cublasOperation_t::CUBLAS_OP_N,
+                        output as i32,
+                        1,
+                        input as i32,
+                        (&alpha as *const f32).cast(),
+                        a as *const core::ffi::c_void,
+                        bs::cudaDataType_t::CUDA_R_16F,
+                        input as i32,
+                        b as *const core::ffi::c_void,
+                        bs::cudaDataType_t::CUDA_R_16F,
+                        input as i32,
+                        (&beta as *const f32).cast(),
+                        c as *mut core::ffi::c_void,
+                        bs::cudaDataType_t::CUDA_R_16F,
+                        output as i32,
+                        bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    )
+                    .result()?;
+                }
+            } else {
+                let cfg = GemmConfig {
+                    transa: bs::cublasOperation_t::CUBLAS_OP_T,
+                    transb: bs::cublasOperation_t::CUBLAS_OP_N,
+                    m: output as i32,
+                    n: 1,
+                    k: input as i32,
+                    alpha: bf16::ONE,
+                    lda: input as i32,
+                    ldb: input as i32,
+                    beta: bf16::ZERO,
+                    ldc: output as i32,
+                };
+                unsafe {
+                    self.decode.gemm(cfg, w, x, y)?;
+                }
             }
         } else {
             let plans = self.plans.borrow();
@@ -1956,6 +2010,7 @@ impl Blas {
             }
             return Ok(());
         }
+        let half = cuda_bs_dtype(self.half_dtype)?;
         unsafe {
             bs::cublasGemmEx(
                 *self.decode.handle(),
@@ -1966,14 +2021,14 @@ impl Blas {
                 input as i32,
                 (&alpha as *const f32).cast(),
                 weight.ptr as *const core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 input as i32,
                 x.ptr as *const core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 x_pitch as i32,
                 (&beta as *const f32).cast(),
                 y.0.ptr as *mut core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 y_pitch as i32,
                 bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
@@ -2011,6 +2066,7 @@ impl Blas {
         );
         let alpha = 1f32;
         let beta = 0f32;
+        let half = cuda_bs_dtype(self.half_dtype)?;
         unsafe {
             bs::cublasGemmEx(
                 *self.decode.handle(),
@@ -2021,14 +2077,14 @@ impl Blas {
                 input as i32,
                 (&alpha as *const f32).cast(),
                 weight.ptr as *const core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 input as i32,
                 x.ptr as *const core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 x_pitch as i32,
                 (&beta as *const f32).cast(),
                 y.0.ptr as *mut core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 y_pitch as i32,
                 bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
@@ -2066,6 +2122,7 @@ impl Blas {
         );
         let alpha = 1f32;
         let beta = 0f32;
+        let half = cuda_bs_dtype(self.half_dtype)?;
         unsafe {
             bs::cublasGemmEx(
                 *self.decode.handle(),
@@ -2076,10 +2133,10 @@ impl Blas {
                 input as i32,
                 (&alpha as *const f32).cast(),
                 weight.ptr as *const core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 input as i32,
                 x.ptr as *const core::ffi::c_void,
-                bs::cudaDataType_t::CUDA_R_16BF,
+                half,
                 x_pitch as i32,
                 (&beta as *const f32).cast(),
                 y.0.ptr as *mut core::ffi::c_void,
@@ -3033,6 +3090,20 @@ mod tests {
         assert_eq!(biased_group_dtypes(fp16), (fp16, fp16));
         let bf16 = sys::cudaDataType_t::CUDA_R_16BF;
         assert_eq!(biased_group_dtypes(bf16), (bf16, bf16));
+    }
+
+    #[test]
+    fn cublas_half_dtype_follows_stored_half_operand() -> Result<()> {
+        assert_eq!(
+            cuda_bs_dtype(sys::cudaDataType_t::CUDA_R_16F)?,
+            bs::cudaDataType_t::CUDA_R_16F
+        );
+        assert_eq!(
+            cuda_bs_dtype(sys::cudaDataType_t::CUDA_R_16BF)?,
+            bs::cudaDataType_t::CUDA_R_16BF
+        );
+        assert!(cuda_bs_dtype(sys::cudaDataType_t::CUDA_R_32F).is_err());
+        Ok(())
     }
 
     #[test]

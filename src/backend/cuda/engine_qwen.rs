@@ -1165,7 +1165,11 @@ impl Runtime {
             + quant(i)
             + 4;
         let route_plan = (ROUTE_LOGITS_WORKSPACE_BYTES + route_handle_bytes + 64) as u64;
-        let plans = layers * (rows * route_plan + rows * (rows + 1) / 2 * row_buffers);
+        let route_padding: u64 = (1..=rows)
+            .map(|r| ((r * k).next_multiple_of(4) - r * k) * 4)
+            .sum();
+        let plans =
+            layers * (rows * route_plan + rows * (rows + 1) / 2 * row_buffers + route_padding);
         let tables = layers * (e * 6 * 8 + e * 4 + rows * e * 4);
         let native_inputs = manifest
             .entries
