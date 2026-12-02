@@ -443,7 +443,8 @@ fn spread_streamed<K: Copy + Ord>(key: &[K], streamed: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(streamed.len());
     for size in keys {
         let group: Vec<usize> = (0..key.len()).filter(|&i| key[i] == size).collect();
-        let (g, m) = (group.len(), streamed.iter().filter(|&&i| key[i] == size).count());
+        let g = group.len();
+        let m = streamed.iter().filter(|&&i| key[i] == size).count();
         out.extend((0..m).map(|j| group[g - 1 - (m - 1 - j) * g / m]));
     }
     out
