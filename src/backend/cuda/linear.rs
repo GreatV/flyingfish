@@ -3669,7 +3669,7 @@ mod tests {
     fn differing_words(got: &[bf16], want: &[u32]) -> usize {
         got.iter()
             .zip(want)
-            .filter(|(got, want)| u32::from(got.to_bits()) != *want)
+            .filter(|(got, want)| u32::from(got.to_bits()) != **want)
             .count()
     }
 
@@ -3734,7 +3734,14 @@ mod tests {
             let codes = stream.clone_htod(&codes)?;
             let scales = stream.clone_htod(&scales)?;
             let codes_view = || view(&codes, stream, [n as u32, k as u32], [k as u64, 1]);
-            let scale_view = || Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1]));
+            let scale_view = || -> Result<Fp8ScaleRef> {
+                Ok(Fp8ScaleRef::Bf16(view(
+                    &scales,
+                    stream,
+                    [n as u32, 1],
+                    [1, 1],
+                )?))
+            };
             let wants = [
                 (
                     &published,
@@ -3829,7 +3836,7 @@ mod tests {
             if clear {
                 stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
             }
-            Ok(bytes)
+            Ok(bytes.try_into()?)
         };
         let (n, k) = (512usize, 2048usize);
         let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
