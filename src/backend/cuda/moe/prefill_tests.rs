@@ -572,7 +572,8 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
         geometry.top_k as usize,
     );
     let e = k + 1;
-    let mut fx = reference::fixture(MoeDims::new(65, e, k, h, i), 47);
+    // The eighth and ninth router logits in fixture row 1 are -0.9453125 and -1.4375.
+    let mut fx = reference::fixture(MoeDims::new(65, e, k, h, i), 1);
     let layout = ExpertLayout::new(ExpertFormat::Fp8W8a16, &geometry)?;
     let slot = layout.fp8_slot().context("missing per-channel FP8 slot")?;
     let d = crate::backend::cuda::Device::new(0)?;
