@@ -73,6 +73,7 @@ pub mod profile;
 pub mod quantize;
 pub mod sample;
 pub mod selection;
+pub(crate) mod sophon_audio;
 #[cfg(feature = "cuda")]
 mod sparse;
 pub mod state;
