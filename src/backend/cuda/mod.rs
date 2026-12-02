@@ -75,6 +75,7 @@ pub mod sample;
 pub mod selection;
 #[cfg(feature = "cuda")]
 pub(crate) mod skinny_fault;
+pub(crate) mod sophon_audio;
 #[cfg(feature = "cuda")]
 mod sparse;
 pub mod state;

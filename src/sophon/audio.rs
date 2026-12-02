@@ -69,7 +69,7 @@ impl AudioActivation {
         }
     }
 
-    fn apply(self, value: bf16) -> bf16 {
+    pub(crate) fn apply(self, value: bf16) -> bf16 {
         let x = value.to_f32();
         let y = match self {
             Self::GeluExact => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
@@ -112,16 +112,34 @@ impl AudioEncoderLayer {
             dim > 0 && x.len().is_multiple_of(dim),
             "encoder input length"
         );
+        let seq = x.len() / dim;
+        self.forward_cu(x, &[0, seq])
+    }
+
+    /// QKV and the FFN run on the packed sequence. Only attention is split on `cu`.
+    pub fn forward_cu(&self, x: &[bf16], cu: &[usize]) -> Result<Vec<bf16>> {
+        let dim = self.norm1_w.len();
+        ensure!(
+            dim > 0 && x.len().is_multiple_of(dim),
+            "encoder input length"
+        );
         ensure!(
             self.heads > 0 && dim.is_multiple_of(self.heads),
             "encoder heads"
         );
         let seq = x.len() / dim;
+        ensure!(
+            cu.len() >= 2 && cu[0] == 0 && cu[cu.len() - 1] == seq,
+            "cu_seqlens"
+        );
+        for pair in cu.windows(2) {
+            ensure!(pair[1] > pair[0], "cu_seqlens");
+        }
         let normed = layer_norm(x, &self.norm1_w, &self.norm1_b, seq, dim)?;
         let q = linear(&normed, &self.q_w, Some(&self.q_b), seq, dim, dim)?;
         let k = linear(&normed, &self.k_w, Some(&self.k_b), seq, dim, dim)?;
         let v = linear(&normed, &self.v_w, Some(&self.v_b), seq, dim, dim)?;
-        let context = attention(&q, &k, &v, seq, self.heads, dim)?;
+        let context = attention_cu(&q, &k, &v, seq, self.heads, dim, cu)?;
         let attended = linear(&context, &self.o_w, Some(&self.o_b), seq, dim, dim)?;
         let hidden = add(x, &attended)?;
         let normed = layer_norm(&hidden, &self.norm2_w, &self.norm2_b, seq, dim)?;
@@ -285,7 +303,7 @@ fn usize_key(value: &Value, key: &str) -> Result<usize> {
     usize::try_from(number).with_context(|| format!("{key} overflows usize"))
 }
 
-fn layer_norm(
+pub(crate) fn layer_norm(
     x: &[bf16],
     weight: &[bf16],
     bias: &[bf16],
@@ -315,7 +333,7 @@ fn layer_norm(
     Ok(out)
 }
 
-fn rms_norm(x: &[bf16], weight: &[bf16], rows: usize, dim: usize) -> Result<Vec<bf16>> {
+pub(crate) fn rms_norm(x: &[bf16], weight: &[bf16], rows: usize, dim: usize) -> Result<Vec<bf16>> {
     ensure!(weight.len() == dim, "rms width");
     let mut out = vec![bf16::ZERO; rows * dim];
     for row in 0..rows {
@@ -330,7 +348,7 @@ fn rms_norm(x: &[bf16], weight: &[bf16], rows: usize, dim: usize) -> Result<Vec<
     Ok(out)
 }
 
-fn linear(
+pub(crate) fn linear(
     x: &[bf16],
     weight: &[bf16],
     bias: Option<&[bf16]>,
@@ -362,57 +380,65 @@ fn linear(
     Ok(out)
 }
 
-fn attention(
+fn attention_cu(
     q: &[bf16],
     k: &[bf16],
     v: &[bf16],
     seq: usize,
     heads: usize,
     dim: usize,
+    cu: &[usize],
 ) -> Result<Vec<bf16>> {
     let hd = dim / heads;
     let scale = bf16::from_f32((hd as f32).powf(-0.5)).to_f32();
     let mut out = vec![bf16::ZERO; seq * dim];
-    for head in 0..heads {
-        let mut scores = vec![0.0f32; seq * seq];
-        for i in 0..seq {
-            for j in 0..seq {
-                let mut dot = 0.0f32;
+    for pair in cu.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        let len = end - start;
+        for head in 0..heads {
+            let mut scores = vec![0.0f32; len * len];
+            for i in 0..len {
+                for j in 0..len {
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        let qi = q[((start + i) * heads + head) * hd + d].to_f32();
+                        let kj = k[((start + j) * heads + head) * hd + d].to_f32();
+                        dot += qi * kj;
+                    }
+                    scores[i * len + j] = dot * scale;
+                }
+            }
+            for i in 0..len {
+                let row = &scores[i * len..(i + 1) * len];
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                // Complete groups of 16 keys use exp_group. The tail uses f32::exp.
+                // Weights are BF16. The denominator sums the pre-round exponents.
+                let grouped = len / 16 * 16;
+                let mut denom = 0.0f32;
+                let mut weights = vec![bf16::ZERO; len];
+                for j in 0..len {
+                    let z = row[j] - max;
+                    let exponent = if j < grouped { exp_group(z) } else { z.exp() };
+                    weights[j] = bf16::from_f32(exponent);
+                    denom += exponent;
+                }
                 for d in 0..hd {
-                    let qi = q[(i * heads + head) * hd + d].to_f32();
-                    let kj = k[(j * heads + head) * hd + d].to_f32();
-                    dot += qi * kj;
+                    let mut acc = 0.0f32;
+                    for j in 0..len {
+                        let weight = weights[j].to_f32() / denom;
+                        let value = v[((start + j) * heads + head) * hd + d].to_f32();
+                        acc += weight * value;
+                    }
+                    out[((start + i) * heads + head) * hd + d] = bf16::from_f32(acc);
                 }
-                scores[i * seq + j] = dot * scale;
-            }
-        }
-        for i in 0..seq {
-            let row = &scores[i * seq..(i + 1) * seq];
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            // Complete groups of 16 keys use exp_group. The tail uses f32::exp.
-            // Weights are BF16. The denominator sums the pre-round exponents.
-            let grouped = seq / 16 * 16;
-            let mut denom = 0.0f32;
-            let mut weights = vec![bf16::ZERO; seq];
-            for j in 0..seq {
-                let z = row[j] - max;
-                let exponent = if j < grouped { exp_group(z) } else { z.exp() };
-                weights[j] = bf16::from_f32(exponent);
-                denom += exponent;
-            }
-            for d in 0..hd {
-                let mut acc = 0.0f32;
-                for j in 0..seq {
-                    acc += (weights[j].to_f32() / denom) * v[(j * heads + head) * hd + d].to_f32();
-                }
-                out[(i * heads + head) * hd + d] = bf16::from_f32(acc);
             }
         }
     }
     Ok(out)
 }
 
-fn add(a: &[bf16], b: &[bf16]) -> Result<Vec<bf16>> {
+pub(crate) fn add(a: &[bf16], b: &[bf16]) -> Result<Vec<bf16>> {
     ensure!(a.len() == b.len(), "residual length");
     Ok(a.iter()
         .zip(b)
@@ -420,11 +446,11 @@ fn add(a: &[bf16], b: &[bf16]) -> Result<Vec<bf16>> {
         .collect())
 }
 
-fn mul(a: bf16, b: bf16) -> bf16 {
+pub(crate) fn mul(a: bf16, b: bf16) -> bf16 {
     bf16::from_f32(a.to_f32() * b.to_f32())
 }
 
-fn silu(value: bf16) -> bf16 {
+pub(crate) fn silu(value: bf16) -> bf16 {
     let x = value.to_f32();
     bf16::from_f32(x / (1.0 + (-x).exp()))
 }
