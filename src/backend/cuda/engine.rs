@@ -6401,6 +6401,7 @@ impl Engine {
         paths.push(profile.path(&self.runtime, &key)?);
         self.closure.preflight(&paths)?;
         if write {
+            let mut scratch = None;
             let c = &self.config;
             if let Some(dense) = self
                 .catalog
@@ -6420,8 +6421,12 @@ impl Engine {
                 let values = super::linear_calibrate::stimulus(shape.rows * shape.input, 1, fp16);
                 let input = self.device.stream.clone_htod(&values)?;
                 if shape.output == c.vocab_size && shape.input == c.hidden_size {
-                    self.blas
-                        .calibrate_shape(&self.weights.head, &input.slice(..), shape)?;
+                    self.blas.calibrate_shape(
+                        &self.weights.head,
+                        &input.slice(..),
+                        shape,
+                        &mut scratch,
+                    )?;
                     continue;
                 }
                 if let Some(refs) = &refs {
@@ -6435,14 +6440,23 @@ impl Engine {
                     .find(|(_, o, i)| *o == shape.output && *i == shape.input);
                     if let Some((weight, _, _)) = found {
                         let weight = super::weights::SlotWeight::new(weight, &self.device.stream)?;
-                        self.blas
-                            .calibrate_shape(&weight, &input.slice(..), shape)?;
+                        self.blas.calibrate_shape(
+                            &weight,
+                            &input.slice(..),
+                            shape,
+                            &mut scratch,
+                        )?;
                     } else {
                         self.spec
                             .as_ref()
                             .context("draft shape without draft")?
                             .draft
-                            .calibrate_shape(&mut self.blas, &input.slice(..), shape)?;
+                            .calibrate_shape(
+                                &mut self.blas,
+                                &input.slice(..),
+                                shape,
+                                &mut scratch,
+                            )?;
                     }
                     continue;
                 }
@@ -6461,13 +6475,14 @@ impl Engine {
                 .find(|(_, o, i)| *o == shape.output && *i == shape.input)
                 .map(|(w, _, _)| w);
                 if let Some(weight) = weight {
-                    self.blas.calibrate_shape(weight, &input.slice(..), shape)?;
+                    self.blas
+                        .calibrate_shape(weight, &input.slice(..), shape, &mut scratch)?;
                 } else {
                     self.spec
                         .as_ref()
                         .context("draft shape without draft")?
                         .draft
-                        .calibrate_shape(&mut self.blas, &input.slice(..), shape)?;
+                        .calibrate_shape(&mut self.blas, &input.slice(..), shape, &mut scratch)?;
                 }
             }
         } else {

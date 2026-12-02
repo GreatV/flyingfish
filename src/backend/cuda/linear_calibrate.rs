@@ -120,6 +120,49 @@ pub(super) struct Environment {
     closure: Rc<Closure>,
 }
 
+pub(super) struct ColdL2 {
+    flush: CudaSlice<bf16>,
+    zeros: CudaSlice<bf16>,
+}
+
+impl ColdL2 {
+    fn prepare<'a>(
+        slot: &'a mut Option<Self>,
+        stream: &Arc<CudaStream>,
+        l2_bytes: usize,
+    ) -> Result<&'a mut Self> {
+        if let Some(buffers) = slot {
+            return Ok(buffers);
+        }
+        let count = l2_bytes.max(1024 * 1024);
+        ensure!(
+            i32::try_from(count).is_ok(),
+            "linear L2 eviction extent exceeds kernel limit"
+        );
+        let mut flush = stream.alloc_zeros::<bf16>(count)?;
+        let zeros = stream.alloc_zeros::<bf16>(count)?;
+        let tile = vec![bf16::ONE; 512 * 1024];
+        for offset in (0..count).step_by(tile.len()) {
+            let n = tile.len().min(count - offset);
+            stream.memcpy_htod(&tile[..n], &mut flush.slice_mut(offset..offset + n))?;
+        }
+        Ok(slot.insert(Self { flush, zeros }))
+    }
+
+    fn evict(&mut self, stream: &Arc<CudaStream>, residual: &CudaFunction) -> Result<()> {
+        let count = self.flush.len();
+        unsafe {
+            stream
+                .launch_builder(residual)
+                .arg(&mut self.flush)
+                .arg(&self.zeros)
+                .arg(&(count as i32))
+                .launch(grid(count.div_ceil(2048), 256))?;
+        }
+        Ok(())
+    }
+}
+
 impl Environment {
     pub fn new(d: &Device, ops: &Ops, runtime: &Path, closure: Rc<Closure>) -> Result<Self> {
         ensure!(
@@ -166,7 +209,7 @@ impl Environment {
     pub fn load(
         &self,
         shape: LinearShape,
-        algorithms: &[LinearImpl],
+        algorithms: (&[LinearImpl], &mut Option<ColdL2>),
         launch: impl Fn(&LinearImpl, &mut CudaSlice<bf16>) -> Result<()>,
     ) -> Result<LinearChoice> {
         ensure!(
@@ -207,7 +250,7 @@ impl Environment {
     fn measure(
         &self,
         shape: LinearShape,
-        algorithms: &[LinearImpl],
+        (algorithms, scratch): (&[LinearImpl], &mut Option<ColdL2>),
         launch: impl Fn(&LinearImpl, &mut CudaSlice<bf16>) -> Result<()>,
     ) -> Result<Cache> {
         self.closure.measurement()?;
@@ -242,14 +285,7 @@ impl Environment {
             launch(&implementation, &mut out)?;
             rel_rmse = rel_rmse.max(qualify(&implementation, &out)?);
         }
-        let count = self.l2_bytes.max(1024 * 1024);
-        let mut flush = s.alloc_zeros::<bf16>(count)?;
-        let zeros = s.alloc_zeros::<bf16>(count)?;
-        let tile = vec![bf16::ONE; 512 * 1024];
-        for offset in (0..count).step_by(tile.len()) {
-            let n = tile.len().min(count - offset);
-            s.memcpy_htod(&tile[..n], &mut flush.slice_mut(offset..offset + n))?;
-        }
+        let scratch = ColdL2::prepare(scratch, s, self.l2_bytes)?;
         let begin = self
             .ctx
             .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -280,13 +316,7 @@ impl Environment {
             let timer = Instant::now();
             let mut samples = Vec::new();
             while timer.elapsed() < Duration::from_millis(20) || samples.len() < 12 {
-                unsafe {
-                    s.launch_builder(&self.residual)
-                        .arg(&mut flush)
-                        .arg(&zeros)
-                        .arg(&(count as i32))
-                        .launch(grid(count.div_ceil(2048), 256))?;
-                }
+                scratch.evict(s, &self.residual)?;
                 begin.record(s)?;
                 graph.launch()?;
                 end.record(s)?;
@@ -555,8 +585,10 @@ mod tests {
         let s = &d.stream;
         let source = s.clone_htod(&vec![bf16::ONE; shape.rows * shape.output])?;
         d.finish_upload()?;
+        let mut scratch = None;
         for graph_only in [false, true] {
-            let result = env.measure(shape, &[LinearImpl::Cublas], |implementation, out| {
+            let trial = (&[LinearImpl::Cublas][..], &mut scratch);
+            let result = env.measure(shape, trial, |implementation, out| {
                 let captured = s.capture_status()?
                     != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
                 let omit = if graph_only {
@@ -708,5 +740,64 @@ mod tests {
                 .to_string()
                 .contains("measurements")
         );
+    }
+
+    #[test]
+    #[ignore = "GPU required for cold L2 scratch"]
+    fn calibration_scratch_gpu() -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let device = Device::new(0)?;
+        let ops = Ops::new(&device.ctx)?;
+        let stream = &device.stream;
+        let count = device.info.l2_bytes.max(1024 * 1024);
+        let mut group = None;
+        let mut previous = None;
+        for (label, samples) in [(c"linear.l2.first", 2), (c"linear.l2.reuse", 3)] {
+            let _range = super::super::profile::Range::new(true, label);
+            let buffers = ColdL2::prepare(&mut group, stream, device.info.l2_bytes)?;
+            let pointers = (
+                buffers.flush.device_ptr(stream).0,
+                buffers.zeros.device_ptr(stream).0,
+            );
+            ensure!(
+                pointers.0 != pointers.1
+                    && buffers.flush.len() == count
+                    && buffers.zeros.len() == count,
+                "invalid L2 scratch"
+            );
+            if let Some(old) = previous {
+                ensure!(
+                    old == pointers,
+                    "cold shapes did not reuse both allocations"
+                );
+            }
+            previous = Some(pointers);
+            for _ in 0..samples {
+                buffers.evict(stream, &ops.residual)?;
+            }
+            stream.synchronize()?;
+            for i in [0, 512 * 1024 - 1, 512 * 1024, count - 1] {
+                ensure!(
+                    stream.clone_dtoh(&buffers.flush.slice(i..i + 1))?[0].to_bits()
+                        == bf16::ONE.to_bits(),
+                    "eviction changed seeded value"
+                );
+                ensure!(
+                    stream.clone_dtoh(&buffers.zeros.slice(i..i + 1))?[0].to_bits() == 0,
+                    "eviction changed zero operand"
+                );
+            }
+        }
+        {
+            let _range = super::super::profile::Range::new(true, c"linear.l2.release");
+            drop(group);
+            stream.synchronize()?;
+        }
+        println!(
+            "PASS calibration_scratch elements={count} seed_bytes={} device_bytes={} evictions=5",
+            count * 2,
+            count * 4
+        );
+        Ok(())
     }
 }

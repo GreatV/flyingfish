@@ -310,9 +310,10 @@ impl Draft {
         blas: &mut Blas,
         input: &crate::backend::gpu::CudaView<'_, bf16>,
         shape: crate::backend::setup::LinearShape,
+        scratch: &mut Option<super::linear_calibrate::ColdL2>,
     ) -> Result<()> {
         match &self.runtime {
-            Runtime::Dense(d) => d.calibrate_shape(blas, input, shape),
+            Runtime::Dense(d) => d.calibrate_shape(blas, input, shape, scratch),
             Runtime::Staged(_) => anyhow::bail!("native DSpark uses derived projection plans"),
         }
     }
@@ -657,15 +658,16 @@ impl Dense {
         if !write {
             return blas.load_choices(&profile.linear);
         }
+        let mut scratch = None;
         for &shape in &profile.linear {
             let values: Vec<_> = (0..shape.rows * shape.input)
                 .map(|i| bf16::from_f32(((i % 257) as f32 - 128.0) / 128.0))
                 .collect();
             let input = self.stream.clone_htod(&values)?;
             if shape.output == self.config.vocab_size && shape.input == self.config.hidden_size {
-                blas.calibrate_shape(head, &input.slice(..), shape)?;
+                blas.calibrate_shape(head, &input.slice(..), shape, &mut scratch)?;
             } else {
-                self.calibrate_shape(blas, &input.slice(..), shape)?;
+                self.calibrate_shape(blas, &input.slice(..), shape, &mut scratch)?;
             }
         }
         Ok(())
@@ -676,8 +678,9 @@ impl Dense {
         blas: &mut Blas,
         input: &crate::backend::gpu::CudaView<'_, bf16>,
         shape: crate::backend::setup::LinearShape,
+        scratch: &mut Option<super::linear_calibrate::ColdL2>,
     ) -> Result<()> {
-        blas.calibrate_shape(&self.calibration_weight(shape)?, input, shape)
+        blas.calibrate_shape(&self.calibration_weight(shape)?, input, shape, scratch)
     }
     pub(super) fn calibration_weight(
         &self,

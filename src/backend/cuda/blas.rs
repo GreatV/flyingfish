@@ -644,7 +644,7 @@ impl Blas {
             )?;
             let w = stream.clone_htod(&super::random(output * input, 13))?;
             let x = stream.clone_htod(&super::random(8 * input, 17))?;
-            blas.calibrate_shape(&w, &x.slice(..), shape)?;
+            blas.calibrate_shape(&w, &x.slice(..), shape, &mut None)?;
             let candidates = blas.candidates(shape)?;
             let Some(other) = candidates
                 .iter()
@@ -967,29 +967,30 @@ impl Blas {
         self.cublas(w, x, y, shape, algo)
     }
 
-    pub fn calibrate_shape(
+    pub(super) fn calibrate_shape(
         &mut self,
         w: &impl DevicePtr<bf16>,
         x: &CudaView<'_, bf16>,
         shape: LinearShape,
+        scratch: &mut Option<linear_calibrate::ColdL2>,
     ) -> Result<()> {
         linear_calibrate::check_extent(shape, w.len(), x.len())?;
         self.prepare_skinny(shape)?;
         let candidates = self.candidates(shape)?;
         let (rows, output) = (shape.rows, shape.output);
         {
-            let choice = self
-                .calibration
-                .load(shape, &candidates, |implementation, out| {
-                    let mut y = out.slice_mut(..rows * output);
-                    match implementation {
-                        LinearImpl::Cublas | LinearImpl::CublasLt(_) => {
-                            let index = algorithm_index(&candidates, implementation)?;
-                            self.cublas(w, x, &mut y, shape, index)
+            let choice =
+                self.calibration
+                    .load(shape, (&candidates, scratch), |implementation, out| {
+                        let mut y = out.slice_mut(..rows * output);
+                        match implementation {
+                            LinearImpl::Cublas | LinearImpl::CublasLt(_) => {
+                                let index = algorithm_index(&candidates, implementation)?;
+                                self.cublas(w, x, &mut y, shape, index)
+                            }
+                            LinearImpl::Skinny => self.skinny(w, x, &mut y, shape),
                         }
-                        LinearImpl::Skinny => self.skinny(w, x, &mut y, shape),
-                    }
-                })?;
+                    })?;
             let index = algorithm_index(&candidates, &choice.implementation)?;
             self.choices.borrow_mut().insert(shape, (choice, index));
         }
@@ -3143,7 +3144,7 @@ mod tests {
             assert!(cold.skinny_plans.borrow().is_empty());
             let w = stream.clone_htod(&super::super::random(output * shape.input, 13))?;
             let x = stream.clone_htod(&super::super::random(shape.input, 17))?;
-            cold.calibrate_shape(&w, &x.slice(..), shape)?;
+            cold.calibrate_shape(&w, &x.slice(..), shape, &mut None)?;
             let mut y = stream.alloc_zeros::<bf16>(output)?;
             cold.skinny(&w, &x.slice(..), &mut y.slice_mut(..), shape)?;
             let expected = stream.clone_dtoh(&y)?;
@@ -3183,7 +3184,9 @@ mod tests {
                 )?;
                 assert!(loaded.skinny_plans.borrow().is_empty());
                 if cached_calibration {
-                    loaded.calibrate_shape(&w, &x.slice(..), shape)?;
+                    let mut scratch = None;
+                    loaded.calibrate_shape(&w, &x.slice(..), shape, &mut scratch)?;
+                    assert!(scratch.is_none());
                 } else {
                     loaded.load_choices(&std::collections::BTreeSet::from([shape]))?;
                 }
