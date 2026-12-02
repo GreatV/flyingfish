@@ -1,9 +1,19 @@
-//! Sophon-Realtime-32B header contract.
-//! Safetensors reads stop after the JSON header.
+//! Sophon-Realtime-32B header contract, DuplexJev config arm, and one-layer audio forward.
+//! Safetensors census reads stop after the JSON header.
 
+mod audio;
 mod census;
+mod dequant;
 mod published_config;
+mod thinker_config;
 mod tree_files;
+
+pub use audio::{
+    AudioActivation, AudioEncoderLayer, AudioProjector, AudioSpec, ENCODER_BF16_F32_MAX_ABS,
+    PROJECTOR_BF16_F32_MAX_ABS, read_audio_spec,
+};
+pub use dequant::channel_weight_bf16;
+pub use thinker_config::{ThinkerArm, read_thinker};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -1121,21 +1131,23 @@ fn file_set_eq(
 }
 
 fn check_thinker_configs(tree: &Loaded) -> Result<()> {
-    config_at(
+    let thinker = config_at(
         tree,
         "thinker/config.json",
         published_config::THINKER_CONFIG,
     )?;
+    read_thinker(&thinker)?;
     config_at(
         tree,
         "thinker/preprocessor_config.json",
         published_config::THINKER_PREPROCESSOR,
     )?;
-    config_at(
+    let audio = config_at(
         tree,
         "thinker/audio/config.json",
         published_config::AUDIO_CONFIG,
     )?;
+    read_audio_spec(&audio)?;
     config_at(
         tree,
         "thinker/audio/preprocessor_config.json",
