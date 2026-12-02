@@ -480,7 +480,7 @@ impl NvFp4Ops {
         disjoint(&codes, &dst.0)?;
         disjoint(&scale, &dst.0)?;
         super::contracts::no_overlap(&global_scale, &dst.0, "NVFP4 global scale", "output")?;
-        let pairs = u64::from(n) * u64::from(k / 2);
+        let vectors = u64::from(n) * u64::from(k / 8);
         unsafe {
             stream
                 .launch_builder(&self.dequant)
@@ -491,7 +491,7 @@ impl NvFp4Ops {
                 .arg(&(n as i32))
                 .arg(&(k as i32))
                 .launch(super::ops::grid(
-                    pairs.div_ceil(256).min(65535) as usize,
+                    vectors.div_ceil(256).min(65535) as usize,
                     256,
                 ))?;
         }
@@ -2345,6 +2345,184 @@ mod tests {
         if super::super::cubin::arches().contains(&89) {
             assert!(super::super::cubin::bytes("fp8_sm90", 89).is_none());
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a GPU window"]
+    fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
+        use crate::backend::cuda::contracts::view;
+        use cudarc::driver::{DriverError, sys::CUresult};
+        use std::process::Command;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let half = device.info.arch.fp16_stored_half();
+        let ops = NvFp4Ops::new(&device)?;
+        let fault = std::env::var("FF_NVFP4_DEQUANT_FAULT").ok();
+        let word = |value: f32| {
+            if half {
+                half::f16::from_f32(value).to_bits()
+            } else {
+                bf16::from_f32(value).to_bits()
+            }
+        };
+        let decode = |code: u8, scale: u8, global: f32| {
+            let mag = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
+            let value = if code > 8 { -mag } else { mag };
+            word(value * (crate::fp8::decode_e4m3(scale) * global))
+        };
+        let guard = bf16::from_bits(0x7fb1);
+        let mut control = 0;
+        let mut seen = [[false; 16]; 256];
+        for (n, k) in [
+            (1usize, 16usize),
+            (3, 48),
+            (127, 16),
+            (128, 16),
+            (129, 16),
+            (1, 5120),
+            (3, 6144),
+            (3, 17408),
+        ] {
+            let mut codes = vec![0u8; n * k / 2];
+            let mut scales = vec![0u8; n * k / 16];
+            let global = match fault.as_deref() {
+                Some("global") => f32::INFINITY,
+                Some("range") => 65_520.0,
+                _ => -0.875,
+            };
+            for (g, (chunk, scale)) in codes
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(&mut scales)
+                .enumerate()
+            {
+                let code = (g * 73 + 5) as u8;
+                *scale = if code & 127 == 127 { code - 1 } else { code };
+                for (j, b) in chunk.iter_mut().enumerate() {
+                    let lo = ((g * 7 + j * 2) & 15) as u8;
+                    let hi = (lo + 1) & 15;
+                    *b = lo | (hi << 4);
+                    seen[usize::from(*scale)][usize::from(lo)] = true;
+                    seen[usize::from(*scale)][usize::from(hi)] = true;
+                }
+            }
+            if fault.as_deref() == Some("range") {
+                scales[0] = 0x38;
+                codes[0] = 0x22;
+            }
+            if fault.as_deref() == Some("scale") {
+                scales[0] = 0x7f;
+            }
+            let w = s.clone_htod(&codes)?;
+            let scales_dev = s.clone_htod(&scales)?;
+            let scalar = s.clone_htod(&[global])?;
+            let wv = view(&w, s, 0, [n as u32, (k / 2) as u32], [(k / 2) as u64, 1])?;
+            let sv = view(
+                &scales_dev,
+                s,
+                0,
+                [n as u32, (k / 16) as u32],
+                [(k / 16) as u64, 1],
+            )?;
+            let gv = view(&scalar, s, 0, [1], [1])?;
+            for single_block in [false, true] {
+                let dst = s.clone_htod(&vec![guard; n * k + 16])?;
+                let mut y = TensorMut(view(&dst, s, 8, [n as u32, k as u32], [k as u64, 1])?);
+                let issue = if single_block {
+                    // The single CTA traverses the complete extent by grid stride.
+                    unsafe {
+                        s.launch_builder(&ops.dequant)
+                            .arg(&wv.ptr)
+                            .arg(&sv.ptr)
+                            .arg(&gv.ptr)
+                            .arg(&y.0.ptr)
+                            .arg(&(n as i32))
+                            .arg(&(k as i32))
+                            .launch(super::super::ops::grid(1, 256))
+                            .map(|_| ())
+                            .map_err(anyhow::Error::from)
+                    }
+                } else {
+                    ops.materialize(s, wv, sv, gv, &mut y)
+                };
+                let result = issue.and_then(|_| Ok(s.synchronize()?));
+                if let Some(arm) = &fault {
+                    let error = result.expect_err("invalid NVFP4 input was accepted");
+                    let code = error
+                        .downcast_ref::<DriverError>()
+                        .context("unexpected NVFP4 error type")?
+                        .0;
+                    ensure!(
+                        if arm == "global" {
+                            matches!(
+                                code,
+                                CUresult::CUDA_ERROR_LAUNCH_FAILED
+                                    | CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+                            )
+                        } else {
+                            code == CUresult::CUDA_ERROR_ASSERT
+                        },
+                        "unexpected CUDA result {code:?} for {arm}"
+                    );
+                    std::process::exit(42);
+                }
+                result?;
+                let actual = s.clone_dtoh(&dst)?;
+                assert!(
+                    actual[..8]
+                        .iter()
+                        .chain(&actual[8 + n * k..])
+                        .all(|v| v.to_bits() == guard.to_bits())
+                );
+                for (i, v) in actual[8..8 + n * k].iter().enumerate() {
+                    let shift = (i % 2) * 4;
+                    let packed = codes[i / 2];
+                    let target = decode((packed >> shift) & 15, scales[i / 16], global);
+                    assert_eq!(
+                        v.to_bits(),
+                        target,
+                        "n={n} k={k} i={i} single_cta={single_block}"
+                    );
+                    control += usize::from(
+                        target != decode((packed >> (4 - shift)) & 15, scales[i / 16], global),
+                    );
+                }
+            }
+        }
+        for (scale, values) in seen.iter().enumerate() {
+            if scale & 127 != 127 {
+                assert!(
+                    values.iter().all(|&v| v),
+                    "missing nibble for scale {scale}"
+                );
+            }
+        }
+        assert!(control > 0);
+        let path = concat!(module_path!(), "::nvfp4_materialize_vector_words_gpu");
+        let name = path.split_once("::").context("test crate module")?.1;
+        for arm in ["global", "range", "scale"] {
+            if !half && arm != "global" {
+                continue;
+            }
+            let status = Command::new(std::env::current_exe()?)
+                .args([name, "--exact", "--include-ignored", "--test-threads=1"])
+                .env("FF_NVFP4_DEQUANT_FAULT", arm)
+                .status()?;
+            ensure!(
+                status.code() == Some(42),
+                "invalid NVFP4 {arm} child returned {status}"
+            );
+        }
+        println!(
+            "NVFP4_VECTOR_WORDS_PASS shapes=8 finite_scale_codes=254 nibbles=16 swapped_differences={control} physical_fp16={half}"
+        );
         Ok(())
     }
 

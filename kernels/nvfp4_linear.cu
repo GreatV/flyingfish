@@ -57,7 +57,7 @@ __device__ __forceinline__ float nvfp4_e2m1_decode(uint8_t code) {
     return (code & 7u) == 0u ? 0.0f : e2m1_decode(code);
 }
 
-// launch: block 256; grid ceil(N*(K/2)/256), capped to a positive device-valid grid.
+// Eight consecutive output words share one group-16 scale.
 extern "C" __global__ void nvfp4_dequant_bf16(
         const uint8_t* __restrict__ w,
         const uint8_t* __restrict__ scales,
@@ -76,17 +76,20 @@ extern "C" __global__ void nvfp4_dequant_bf16(
         __trap();
         return;
     }
-    const uint64_t pairs = uint64_t(n) * uint64_t(k / 2);
-    for (uint64_t p = uint64_t(blockIdx.x) * 256 + threadIdx.x;
-         p < pairs;
-         p += uint64_t(gridDim.x) * 256) {
-        const float s = e4m3_decode(__ldg(scales + (p >> 3))) * global_scale;
-        const uint8_t b = __ldg(w + p);
-        const uint32_t lo =
-            __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode(b & 15u) * s));
-        const uint32_t hi =
-            __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode(b >> 4) * s));
-        *reinterpret_cast<uint32_t*>(out + 2 * p) = lo | (hi << 16);
+    const uint64_t vectors = uint64_t(n) * uint64_t(k / 8);
+    for (uint64_t v = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         v < vectors; v += uint64_t(gridDim.x) * blockDim.x) {
+        const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(w) + v);
+        const float scale = e4m3_decode(__ldg(scales + (v >> 1))) * global_scale;
+        uint32_t pairs[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t byte = packed >> (j * 8);
+            const uint32_t lo = __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode(byte & 15u) * scale));
+            const uint32_t hi = __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode((byte >> 4) & 15u) * scale));
+            pairs[j] = lo | (hi << 16);
+        }
+        reinterpret_cast<uint4*>(out)[v] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
     }
 }
 
