@@ -1242,6 +1242,155 @@ struct GatedRmsCell {
     alias_output: bool,
 }
 
+#[test]
+#[ignore = "GPU test"]
+fn terminal_head_rows_match_parent_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let kernels = BlockKernels::new(&device)?;
+    let (rows, dim, first) = (7usize, 5376usize, 2usize);
+    let real = |i: usize, seed: usize| ((i * seed + seed) % 251) as f32 / 89.0 - 1.0;
+    let word = |v: f32| {
+        if kernels.fp16_store {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let data = |n: usize, seed: usize| (0..n).map(|i| word(real(i, seed))).collect::<Vec<_>>();
+    let index = s.clone_htod(&[1u32, 0, 0, 1, 1, 0, 1])?;
+    let gate = s.clone_htod(&data(2 * dim, 37))?;
+    let weight = s.clone_htod(&data(dim, 13))?;
+    let shift = s.clone_htod(&data(2 * dim, 23))?;
+    let scale = s.clone_htod(&data(2 * dim, 43))?;
+    for wide in [false, true] {
+        if wide && !kernels.fp16_store {
+            continue;
+        }
+        for gated in [false, true] {
+            let xdata = data(rows * dim, 19);
+            let x0 = s.clone_htod(&xdata)?;
+            let x1 = s.clone_htod(&xdata)?;
+            let update = s.clone_htod(&data(rows * dim, 41))?;
+            let fw: Vec<_> = (0..rows * dim).map(|i| real(i, 19)).collect();
+            let fx0 = s.clone_htod(&fw)?;
+            let fx1 = s.clone_htod(&fw)?;
+            let fy = s.clone_htod(&(0..rows * dim).map(|i| real(i, 41)).collect::<Vec<_>>())?;
+            let expected = s.alloc_zeros::<bf16>(rows * dim)?;
+            let output = s.clone_htod(&vec![-99f32; (rows - first + 1) * dim])?;
+            let args = |xp| GatedAddRms {
+                x: xp,
+                y: if wide {
+                    pointer(&fy, s)
+                } else {
+                    pointer(&update, s)
+                },
+                gate: if gated { pointer(&gate, s) } else { 0 },
+                gate_index: pointer(&index, s),
+                gate_entries: 2,
+                gate_stride: dim,
+                weight: pointer(&weight, s),
+                output: pointer(&expected, s),
+                shift: pointer(&shift, s),
+                scale: pointer(&scale, s),
+                norm_index: pointer(&index, s),
+                norm_entries: 2,
+                norm_stride: dim,
+                rows,
+                dim,
+                eps: 1e-6,
+            };
+            let parent = args(if wide {
+                pointer(&fx0, s)
+            } else {
+                pointer(&x0, s)
+            });
+            if gated {
+                if wide {
+                    kernels.gated_add_rms_wide(s, &parent)?;
+                } else {
+                    kernels.gated_add_rms(s, &parent)?;
+                }
+            } else {
+                let n = NormRows {
+                    input: parent.x,
+                    weight: parent.weight,
+                    output: parent.output,
+                    rows,
+                    dim,
+                    eps: parent.eps,
+                    threads: HIDDEN_NORM_THREADS,
+                };
+                let m = ModulateRows {
+                    data: parent.output,
+                    shift: parent.shift,
+                    scale: parent.scale,
+                    index: parent.norm_index,
+                    rows,
+                    dim,
+                    stride: dim,
+                    entries: 2,
+                };
+                if wide {
+                    kernels.rms_wide_mod(s, n, m)?;
+                } else {
+                    kernels.rms_norm_modulate_f32(s, n, m)?;
+                }
+            }
+            let head = HeadRows {
+                ptr: pointer(&output, s),
+                first,
+                rows: rows - first,
+                dim,
+            };
+            kernels.terminal_norm(
+                s,
+                &args(if wide {
+                    pointer(&fx1, s)
+                } else {
+                    pointer(&x1, s)
+                }),
+                head,
+                wide,
+            )?;
+            let words = s.clone_dtoh(&expected)?;
+            let widen = |x: bf16| {
+                if kernels.fp16_store {
+                    half::f16::from_bits(x.to_bits()).to_f32()
+                } else {
+                    x.to_f32()
+                }
+            };
+            let got = s.clone_dtoh(&output)?;
+            let used = (rows - first) * dim;
+            ensure!(
+                got[..used]
+                    .iter()
+                    .zip(&words[first * dim..])
+                    .all(|(&a, &b)| a.to_bits() == widen(b).to_bits()),
+                "terminal head F32 words"
+            );
+            ensure!(
+                got[used..].iter().all(|&a| a == -99.0),
+                "terminal head guard"
+            );
+            ensure!(
+                got[..used]
+                    .iter()
+                    .zip(&words[(first - 1) * dim..])
+                    .any(|(&a, &b)| a.to_bits() != widen(b).to_bits()),
+                "wrong suffix escaped"
+            );
+            if wide {
+                ensure!(s.clone_dtoh(&fx0)? == s.clone_dtoh(&fx1)?, "wide residual");
+            } else {
+                ensure!(s.clone_dtoh(&x0)? == s.clone_dtoh(&x1)?, "half residual");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gated_bit_diffs(name: &str, dim: usize, expected: &[bf16], actual: &[bf16]) -> usize {
     let mut n = 0usize;
     let mut shown = 0usize;
@@ -1541,6 +1690,99 @@ fn f32_abs_diff(actual: &[bf16], expected: &[f32]) -> (usize, f32) {
         max = max.max(delta);
     }
     (n, max)
+}
+
+#[test]
+#[ignore = "GPU test"]
+fn conditioner_qk_matches_serial_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let kernels = BlockKernels::new(&device)?;
+    let word = |x| {
+        if kernels.fp16_store {
+            bf16::from_bits(half::f16::from_f32(x).to_bits())
+        } else {
+            bf16::from_f32(x)
+        }
+    };
+    for (rows, qh, kh, d) in [(7usize, 64usize, 8usize, 128usize), (3, 4, 2, 18)] {
+        let dims = [rows, qh, kh, d];
+        let eps = 1e-6f32;
+        let data = |count: usize, seed: usize| {
+            (0..count)
+                .map(|i| word(((i * seed + seed) % 251) as f32 / 91.0 - 1.0))
+                .collect::<Vec<_>>()
+        };
+        let q = s.clone_htod(&data(rows * qh * d, 13))?;
+        let k = s.clone_htod(&data(rows * kh * d, 19))?;
+        let v = s.clone_htod(&data(rows * kh * d, 31))?;
+        let qw = s.clone_htod(&data(d, 11))?;
+        let kw = s.clone_htod(&data(d, 43))?;
+        let table = s.clone_htod(&data(rows * d, 23))?;
+        let alloc = |n| s.alloc_zeros::<bf16>(n);
+        let qo = alloc(q.len())?;
+        let ko = alloc(k.len())?;
+        let vo = alloc(v.len())?;
+        let expected_q = alloc(q.len())?;
+        let norm_k = alloc(k.len())?;
+        let expected_k = alloc(k.len())?;
+        let expected_v = alloc(v.len())?;
+        for (x, w, y, heads) in [(&q, &qw, &expected_q, qh), (&k, &kw, &norm_k, kh)] {
+            kernels.rms_norm(
+                s,
+                NormRows {
+                    input: pointer(x, s),
+                    weight: pointer(w, s),
+                    output: pointer(y, s),
+                    rows: rows * heads,
+                    dim: d,
+                    threads: HEAD_NORM_THREADS,
+                    eps,
+                },
+            )?;
+        }
+        unsafe {
+            s.launch_builder(&kernels.rotary)
+                .arg(&pointer(&expected_q, s))
+                .arg(&pointer(&norm_k, s))
+                .arg(&pointer(&v, s))
+                .arg(&pointer(&expected_k, s))
+                .arg(&pointer(&expected_v, s))
+                .arg(&pointer(&table, s))
+                .arg(&0i32)
+                .arg(&(rows as i32))
+                .arg(&(qh as i32))
+                .arg(&(kh as i32))
+                .arg(&(d as i32))
+                .arg(&(d as i32))
+                .arg(&(rows as i32))
+                .launch(flat(rows * (qh + kh) * d))?;
+        }
+        kernels.conditioner_qk(
+            s,
+            [pointer(&q, s), pointer(&k, s), pointer(&v, s)],
+            [pointer(&qw, s), pointer(&kw, s), pointer(&table, s)],
+            [pointer(&qo, s), pointer(&ko, s), pointer(&vo, s)],
+            dims,
+            eps,
+        )?;
+        for (got, want) in [(&qo, &expected_q), (&ko, &expected_k), (&vo, &expected_v)] {
+            ensure!(
+                s.clone_dtoh(got)?
+                    .iter()
+                    .zip(s.clone_dtoh(want)?)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "Q/K/V word mismatch"
+            );
+        }
+        let got = s.clone_dtoh(&ko)?;
+        ensure!(
+            (0..rows * kh).any(|i| got[i * d..(i + 1) * d]
+                != got[(i % kh * rows + i / kh) * d..(i % kh * rows + i / kh + 1) * d]),
+            "row-major K control escaped"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -13413,5 +13655,153 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
         .all(|d| d == 0),
         "DEFECT HyperFlow FFN alias or ConvRot INT8 chunk parity mismatch"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "GPU test"]
+fn projection_placement_matches_serial_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = cubin::module(s.context(), "vision_ops")?;
+    let place = module.load_function("bias_place_half")?;
+    let bias_fn = module.load_function("vision_bias_f32")?;
+    let cast = module.load_function("vision_affine_cast_bf16")?;
+    let half = device.info.arch.fp16_stored_half();
+    #[cfg(feature = "cuda")]
+    if let Ok(arm) = std::env::var("FF_TEST_PLACEMENT_FAULT") {
+        use cudarc::driver::{DriverError, sys::CUresult};
+        let source = s.clone_htod(&[if half { 131072.0f32 } else { f32::INFINITY }])?;
+        let bias = s.clone_htod(&[0f32])?;
+        let dst = s.alloc_zeros::<bf16>(1)?;
+        let result = match arm.as_str() {
+            "parent" => cast_rows(
+                s,
+                &cast,
+                pointer(&source, s),
+                pointer(&dst, s),
+                1,
+                half,
+                &module,
+            ),
+            "fused" => place_projection(
+                s,
+                &place,
+                &source,
+                &bias,
+                &dst,
+                [1, 0, 0, 0],
+                (half, &module),
+            ),
+            _ => bail!("unknown projection fault arm"),
+        }
+        .and_then(|()| Ok(s.synchronize()?));
+        let err = result.expect_err("invalid projection value was accepted");
+        let code = err
+            .downcast_ref::<DriverError>()
+            .context("unexpected projection fault")?
+            .0;
+        ensure!(
+            matches!(
+                code,
+                CUresult::CUDA_ERROR_LAUNCH_FAILED | CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+            ),
+            "unexpected projection error {code:?}"
+        );
+        std::process::exit(42);
+    }
+    for width in [5376usize, 17] {
+        let (rows, cap) = (5, 10);
+        let values: Vec<_> = (0..rows * width)
+            .map(|i| match i % 83 {
+                0 => -0.0,
+                1 => f32::from_bits(0x3f80_8000),
+                2 => f32::from_bits(0x3f80_1000),
+                _ => (i % 251) as f32 / 29.0 - 4.0,
+            })
+            .collect();
+        let weights: Vec<_> = (0..width)
+            .map(|i| {
+                if i % 83 < 3 {
+                    -0.0
+                } else {
+                    (i % 31) as f32 / 7.0
+                }
+            })
+            .collect();
+        let source = s.clone_htod(&values)?;
+        let biased = s.alloc_zeros::<f32>(rows * width)?;
+        let bias = s.clone_htod(&weights)?;
+        projection_bias(s, &bias_fn, &bias, &source, pointer(&biased, s), rows)?;
+        for prefix in [0, 2, rows] {
+            let first = 1;
+            let second = 3 + prefix;
+            let guard = vec![bf16::from_f32(-33.0); cap * width];
+            let actual = s.clone_htod(&guard)?;
+            let expected = s.clone_htod(&guard)?;
+            for (start, dest, count) in [(0, first, prefix), (prefix, second, rows - prefix)] {
+                cast_rows(
+                    s,
+                    &cast,
+                    pointer(&biased, s) + 4 * (start * width) as u64,
+                    pointer(&expected, s) + 2 * (dest * width) as u64,
+                    count * width,
+                    half,
+                    &module,
+                )?;
+            }
+            place_projection(
+                s,
+                &place,
+                &source,
+                &bias,
+                &actual,
+                [rows, prefix, first, second],
+                (half, &module),
+            )?;
+            let want = s.clone_dtoh(&expected)?;
+            let got = s.clone_dtoh(&actual)?;
+            ensure!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "placement words or guards"
+            );
+            if prefix < rows {
+                place_projection(
+                    s,
+                    &place,
+                    &source,
+                    &bias,
+                    &actual,
+                    [rows, prefix, first, second + 1],
+                    (half, &module),
+                )?;
+                ensure!(
+                    s.clone_dtoh(&actual)? != want,
+                    "displaced second span escaped"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU test"]
+fn projection_placement_rejects_overflow_gpu() -> Result<()> {
+    let gate = concat!(module_path!(), "::projection_placement_matches_serial_gpu");
+    let name = gate.split_once("::").context("test module")?.1;
+    for arm in ["parent", "fused"] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([name, "--exact", "--include-ignored", "--test-threads=1"])
+            .env("FF_TEST_PLACEMENT_FAULT", arm)
+            .status()?;
+        ensure!(
+            status.code() == Some(42),
+            "invalid projection {arm} exit {status}"
+        );
+    }
     Ok(())
 }

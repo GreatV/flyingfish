@@ -3264,6 +3264,8 @@ pub(crate) struct BlockKernels {
     #[cfg(test)]
     norm_modulate: crate::backend::gpu::CudaFunction,
     norm_modulate_f32: crate::backend::gpu::CudaFunction,
+    conditioner_qk: CudaFunction,
+    #[cfg(test)]
     rotary: crate::backend::gpu::CudaFunction,
     rotary_q: crate::backend::gpu::CudaFunction,
     rotary_kv: crate::backend::gpu::CudaFunction,
@@ -3273,6 +3275,7 @@ pub(crate) struct BlockKernels {
     #[cfg(test)]
     serial_norm_modulate: std::cell::Cell<bool>,
     gated_add: crate::backend::gpu::CudaFunction,
+    terminal_norm: CudaFunction,
     gated_add_rms: crate::backend::gpu::CudaFunction,
     #[cfg(test)]
     gated_add_rms_raw: crate::backend::gpu::CudaFunction,
@@ -3280,7 +3283,6 @@ pub(crate) struct BlockKernels {
     norm_module: Arc<CudaModule>,
     modulate_module: Arc<CudaModule>,
     act_module: Arc<CudaModule>,
-    rope_module: Arc<CudaModule>,
     fp16_store: bool,
     wide: Option<WideKernels>,
     stored_launch: std::sync::OnceLock<StoredLaunch>,
@@ -3305,6 +3307,7 @@ impl BlockKernels {
         let modulate_module = cubin::module(ctx, "modulate")?;
         let norm_module = cubin::module(ctx, "norm")?;
         let act_module = cubin::module(ctx, "act")?;
+        #[cfg(test)]
         let rope_module = cubin::module(ctx, "rope")?;
         let plain = norm_module.load_function("rms_norm_bf16")?;
         let norm_f32 = norm_module.load_function("rms_norm")?;
@@ -3356,6 +3359,8 @@ impl BlockKernels {
             norm_modulate,
             norm_modulate_f32,
             residual: norm_module.load_function("residual")?,
+            conditioner_qk: norm_module.load_function("rmsnorm_rotary_gqa")?,
+            #[cfg(test)]
             rotary: rope_module.load_function("rotary_prefix_kv")?,
             rotary_q: norm_module.load_function("rmsnorm_rotary_q")?,
             rotary_kv: norm_module.load_function("rmsnorm_rotary_kv")?,
@@ -3365,13 +3370,13 @@ impl BlockKernels {
             #[cfg(test)]
             serial_norm_modulate: std::cell::Cell::new(false),
             gated_add: modulate_module.load_function("row_gated_add")?,
+            terminal_norm: norm_module.load_function("terminal_norm_to_f32")?,
             gated_add_rms,
             #[cfg(test)]
             gated_add_rms_raw: norm_module.load_function("gated_add_rms_norm_modulate_raw_var")?,
             norm_module,
             modulate_module,
             act_module,
-            rope_module,
             fp16_store: d.info.arch.fp16_stored_half(),
             wide,
             stored_launch: std::sync::OnceLock::new(),
@@ -4862,6 +4867,9 @@ fn block_forward_tail<const LORA: bool>(
             dim: h,
             eps: tail.eps,
         };
+        if let Some(out) = tail.terminal {
+            return kernels.terminal_norm(s, &add, out, wide.is_some());
+        }
         if wide.is_some() {
             kernels.gated_add_rms_wide(s, &add)
         } else {
@@ -4879,6 +4887,7 @@ fn block_forward_tail<const LORA: bool>(
                 stride,
                 entries,
                 eps: spec.norm_eps,
+                terminal: None,
                 arms_norm1: false,
             },
         )?;
@@ -5076,6 +5085,71 @@ struct NormTail {
     entries: u32,
     eps: f32,
     arms_norm1: bool,
+    terminal: Option<HeadRows>,
+}
+
+#[derive(Clone, Copy)]
+struct HeadRows {
+    ptr: u64,
+    first: usize,
+    rows: usize,
+    dim: usize,
+}
+
+impl HeadRows {
+    fn new(ptr: u64, capacity: usize, total: usize, first: usize, dim: usize) -> Result<Self> {
+        let rows = total.checked_sub(first).context("terminal suffix")?;
+        let count = rows.checked_mul(dim).context("terminal head elements")?;
+        ensure!(
+            count <= capacity && ptr.is_multiple_of(16),
+            "terminal F32 extent or alignment"
+        );
+        Ok(Self {
+            ptr,
+            first,
+            rows,
+            dim,
+        })
+    }
+    fn view(self, first: usize, rows: usize) -> Result<Tensor<f32, 2>> {
+        let start = first
+            .checked_sub(self.first)
+            .context("terminal head offset")?;
+        ensure!(
+            start.checked_add(rows).is_some_and(|end| end <= self.rows),
+            "terminal head extent"
+        );
+        f32_matrix(self.ptr + 4 * (start * self.dim) as u64, rows, self.dim)
+    }
+}
+
+fn projection_from_view(
+    s: &Arc<CudaStream>,
+    blas: &Blas,
+    bias: &CudaFunction,
+    [w, b]: [&CudaSlice<f32>; 2],
+    input: Tensor<f32, 2>,
+    (y, rows): (&CudaSlice<f32>, usize),
+) -> Result<()> {
+    let (n, k) = (b.len(), w.len() / b.len());
+    blas.linear_f32(
+        view(
+            w,
+            s,
+            0,
+            [u32::try_from(n)?, u32::try_from(k)?],
+            [k as u64, 1],
+        )?,
+        input,
+        &mut TensorMut(view(
+            y,
+            s,
+            0,
+            [u32::try_from(rows)?, u32::try_from(n)?],
+            [n as u64, 1],
+        )?),
+    )?;
+    projection_bias(s, bias, b, y, pointer(y, s), rows)
 }
 
 struct Scale2Sources {
@@ -5087,6 +5161,7 @@ struct Scale2Sources {
     final_eps: f32,
     table: u64,
     block_table_len: usize,
+    head_rows: HeadRows,
     norm_out_weight: u64,
     norm_out_table: u64,
     norm_table_len: usize,
@@ -5266,6 +5341,53 @@ impl BlockKernels {
         self.finish_fp16_store(s, &self.norm_module, "rms_norm_modulate")
     }
 
+    fn terminal_norm(
+        &self,
+        s: &Arc<CudaStream>,
+        g: &GatedAddRms,
+        out: HeadRows,
+        wide: bool,
+    ) -> Result<()> {
+        ensure!(
+            g.rows > 0
+                && out.first <= g.rows
+                && g.dim.is_multiple_of(8)
+                && g.dim > 0
+                && g.dim / 8 <= HIDDEN_NORM_THREADS as usize
+                && g.norm_entries > 0
+                && g.norm_stride >= g.dim
+                && (!wide || self.fp16_store),
+            "terminal norm shape"
+        );
+        self.prepare_fp16_store(s, &self.norm_module)?;
+        unsafe {
+            s.launch_builder(&self.terminal_norm)
+                .arg(&g.x)
+                .arg(&g.y)
+                .arg(&g.gate)
+                .arg(&g.gate_index)
+                .arg(&(g.gate_stride as u64))
+                .arg(&g.gate_entries)
+                .arg(&g.weight)
+                .arg(&out.ptr)
+                .arg(&g.shift)
+                .arg(&g.scale)
+                .arg(&g.norm_index)
+                .arg(&(g.norm_stride as u64))
+                .arg(&g.norm_entries)
+                .arg(&i32::try_from(g.dim)?)
+                .arg(&g.eps)
+                .arg(&i32::try_from(out.first)?)
+                .arg(&i32::from(wide))
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(g.rows)?, 1, 1),
+                    block_dim: (HIDDEN_NORM_THREADS, 1, 1),
+                    shared_mem_bytes: u32::try_from(g.dim * 2)?,
+                })?;
+        }
+        self.finish_fp16_store(s, &self.norm_module, "terminal norm")
+    }
+
     fn gated_add_rms(&self, s: &Arc<CudaStream>, g: &GatedAddRms) -> Result<()> {
         self.launch_gated_add_rms(s, &self.gated_add_rms, g)
     }
@@ -5340,6 +5462,44 @@ impl BlockKernels {
                 })?;
         }
         self.finish_fp16_store(s, &self.norm_module, "gated_residual")
+    }
+
+    fn conditioner_qk(
+        &self,
+        s: &Arc<CudaStream>,
+        [q, k, v]: [u64; 3],
+        [qw, kw, table]: [u64; 3],
+        [qo, ko, vo]: [u64; 3],
+        [rows, q_heads, kv_heads, dim]: [usize; 4],
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(
+            dim > 0 && dim.is_multiple_of(2) && q_heads > 0 && kv_heads > 0,
+            "conditioner Q/K shape"
+        );
+        self.prepare_fp16_store(s, &self.norm_module)?;
+        unsafe {
+            s.launch_builder(&self.conditioner_qk)
+                .arg(&q)
+                .arg(&k)
+                .arg(&v)
+                .arg(&qw)
+                .arg(&kw)
+                .arg(&table)
+                .arg(&qo)
+                .arg(&ko)
+                .arg(&vo)
+                .arg(&i32::try_from(q_heads)?)
+                .arg(&i32::try_from(kv_heads)?)
+                .arg(&i32::try_from(dim)?)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(q_heads + kv_heads)?, 1),
+                    block_dim: (HEAD_NORM_THREADS, 1, 1),
+                    shared_mem_bytes: u32::try_from(dim * 2)?,
+                })?;
+        }
+        self.finish_fp16_store(s, &self.norm_module, "conditioner Q/K")
     }
 
     fn rms_norm(&self, s: &Arc<CudaStream>, n: NormRows) -> Result<()> {
@@ -5631,6 +5791,7 @@ fn launch_extents(spec: &H3Spec, rows: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 /// `vision_affine_cast_bf16` of `count` F32 values at `source` to BF16 at `target`; `count == 0` (the conditioning
 /// rows of a layout with no keyframe anchors, the `t2va` workflow) launches nothing.
 fn cast_rows(
@@ -5659,10 +5820,9 @@ fn cast_rows(
 }
 
 /// `y [rows, n] = x [rows, k] * w^T + b` in F32 on rows starting at element `x_offset` of `x`.
-fn projection(
+fn projection_product(
     s: &Arc<CudaStream>,
     blas: &Blas,
-    bias: &CudaFunction,
     [w, b]: &[CudaSlice<f32>; 2],
     (x, x_offset): (&CudaSlice<f32>, usize),
     (y, rows): (&CudaSlice<f32>, usize),
@@ -5690,13 +5850,36 @@ fn projection(
             [u32::try_from(rows)?, u32::try_from(n)?],
             [n as u64, 1],
         )?),
-    )?;
+    )
+}
+
+fn projection(
+    s: &Arc<CudaStream>,
+    blas: &Blas,
+    bias: &CudaFunction,
+    weights: &[CudaSlice<f32>; 2],
+    (x, x_offset): (&CudaSlice<f32>, usize),
+    (y, rows): (&CudaSlice<f32>, usize),
+) -> Result<()> {
+    projection_product(s, blas, weights, (x, x_offset), (y, rows))?;
+    projection_bias(s, bias, &weights[1], y, pointer(y, s), rows)
+}
+
+fn projection_bias(
+    s: &Arc<CudaStream>,
+    bias: &CudaFunction,
+    b: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    dst: u64,
+    rows: usize,
+) -> Result<()> {
+    let n = b.len();
     let out = pointer(y, s);
     unsafe {
         s.launch_builder(bias)
             .arg(&out)
             .arg(&pointer(b, s))
-            .arg(&out)
+            .arg(&dst)
             .arg(&u32::try_from(rows)?)
             .arg(&u32::try_from(n)?)
             .launch(flat(rows * n))?;
@@ -5704,47 +5887,42 @@ fn projection(
     Ok(())
 }
 
-/// Rounds `count` F32 values to BF16 sequence rows starting at element `target` of the hidden state.
-fn round_into(
+fn place_projection(
     s: &Arc<CudaStream>,
     kernel: &CudaFunction,
-    hidden: &CudaSlice<bf16>,
-    source: u64,
-    target: usize,
-    count: usize,
+    source: &CudaSlice<f32>,
+    bias: &CudaSlice<f32>,
+    dst: &CudaSlice<bf16>,
+    [rows, prefix, first, second]: [usize; 4],
     store: (bool, &Arc<CudaModule>),
 ) -> Result<()> {
-    cast_rows(
-        s,
-        kernel,
-        source,
-        pointer(hidden, s) + 2 * target as u64,
-        count,
-        store.0,
-        store.1,
-    )
-}
-
-/// Widens `count` BF16 values starting at element `source` of `normed` into the F32 scratch.
-fn upcast_from(
-    s: &Arc<CudaStream>,
-    kernel: &CudaFunction,
-    normed: &CudaSlice<bf16>,
-    scratch: &CudaSlice<f32>,
-    source: usize,
-    count: usize,
-    store: (bool, &Arc<CudaModule>),
-) -> Result<()> {
-    let (fp16_store, module) = store;
-    prepare_fp16_store_at(fp16_store, s, module)?;
+    let width = bias.len();
+    ensure!(
+        width > 0 && prefix <= rows && rows > 0 && rows <= source.len() / width,
+        "projection source extent"
+    );
+    let capacity = dst.len() / width;
+    ensure!(
+        first.checked_add(prefix).is_some_and(|end| end <= second)
+            && second
+                .checked_add(rows - prefix)
+                .is_some_and(|end| end <= capacity),
+        "projection destination spans"
+    );
+    prepare_fp16_store_at(store.0, s, store.1)?;
     unsafe {
         s.launch_builder(kernel)
-            .arg(&(pointer(normed, s) + 2 * source as u64))
-            .arg(&pointer(scratch, s))
-            .arg(&u32::try_from(count)?)
-            .launch(flat(count))?;
+            .arg(&pointer(source, s))
+            .arg(&pointer(bias, s))
+            .arg(&pointer(dst, s))
+            .arg(&u32::try_from(width)?)
+            .arg(&u32::try_from(rows)?)
+            .arg(&u32::try_from(prefix)?)
+            .arg(&u32::try_from(first)?)
+            .arg(&u32::try_from(second)?)
+            .launch(flat(rows * width.div_ceil(2)))?;
     }
-    finish_fp16_store_at(fp16_store, s, module, "upcast")
+    finish_fp16_store_at(store.0, s, store.1, "input projection")
 }
 
 /// manifest's dense linears.
@@ -6801,6 +6979,7 @@ fn scale2_tail(
             stride: 6 * src.hidden,
             entries: src.pairs,
             eps: src.norm_eps,
+            terminal: None,
             arms_norm1: true,
         }))
     } else {
@@ -6816,6 +6995,7 @@ fn scale2_tail(
             stride: 2 * src.hidden,
             entries: src.timesteps,
             eps: src.final_eps,
+            terminal: Some(src.head_rows),
             arms_norm1: false,
         }))
     }
@@ -6865,9 +7045,8 @@ pub(crate) struct Dit {
     text_work: BlockWork,
     text_flash: Flash,
     scratch: CudaSlice<f32>,
-    upcast: crate::backend::gpu::CudaFunction,
     bias: crate::backend::gpu::CudaFunction,
-    round: crate::backend::gpu::CudaFunction,
+    input_placement: crate::backend::gpu::CudaFunction,
     vision_ops: Arc<CudaModule>,
     euler: crate::backend::gpu::CudaFunction,
     /// Velocity of the generated video rows, `[generated rows, 96]`.
@@ -8124,9 +8303,8 @@ impl Dit {
             text_work,
             text_flash,
             scratch,
-            upcast: vision.load_function("vision_upcast_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
-            round: vision.load_function("vision_affine_cast_bf16")?,
+            input_placement: vision.load_function("bias_place_half")?,
             vision_ops,
             euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
             video,
@@ -8376,53 +8554,48 @@ impl Dit {
                 );
             }
         }
-        projection(
-            c.s,
+        projection_product(
+            s,
             c.blas,
-            &self.bias,
             &self.proj_in,
             (inputs.video, 0),
             (&self.scratch, video_rows),
         )?;
-        let scratch = pointer(&self.scratch, s);
-        round_into(
+        place_projection(
             s,
-            &self.round,
+            &self.input_placement,
+            &self.scratch,
+            &self.proj_in[1],
             &self.x,
-            scratch,
-            r.text * h,
-            r.condition * h,
+            [video_rows, r.condition, r.text, r.video_start],
             (c.kernels.fp16_store, &self.vision_ops),
         )?;
-        round_into(
+        projection_product(
             s,
-            &self.round,
-            &self.x,
-            scratch + 4 * (r.condition * h) as u64,
-            r.video_start * h,
-            (video_rows - r.condition) * h,
-            (c.kernels.fp16_store, &self.vision_ops),
-        )?;
-        projection(
-            c.s,
             c.blas,
-            &self.bias,
             &self.audio_proj_in,
             (inputs.audio, 0),
             (&self.scratch, r.audio),
         )?;
-        round_into(
+        place_projection(
             s,
-            &self.round,
+            &self.input_placement,
+            &self.scratch,
+            &self.audio_proj_in[1],
             &self.x,
-            scratch,
-            r.audio_start * h,
-            r.audio * h,
+            [r.audio, 0, 0, r.audio_start],
             (c.kernels.fp16_store, &self.vision_ops),
         )?;
-
         let block_rows = 6 * h * pairs as usize;
+        let head_rows = HeadRows::new(
+            pointer(&self.work.attention_kv, s),
+            self.work.attention_kv.len() / 2,
+            r.rows,
+            r.audio_start,
+            h,
+        )?;
         let sources = Scale2Sources {
+            head_rows,
             hidden: h,
             block_rows,
             pairs,
@@ -8486,68 +8659,46 @@ impl Dit {
             }
         }
         if !fused_norm_out {
-            let normed = pointer(&self.work.normed, s);
             ensure!(
                 adaln.norm_out.len() == timesteps as usize * 2 * h,
                 "output-norm table extent"
             );
             let table = pointer(&adaln.norm_out, s);
-            c.kernels.rms_norm_modulate_f32(
-                s,
-                NormRows {
-                    input: pointer(&self.x, s),
-                    weight: pointer(&self.norm_out, s),
-                    output: normed,
-                    rows: r.rows,
-                    dim: h,
-                    threads: HIDDEN_NORM_THREADS,
-                    eps: spec.final_norm_eps,
-                },
-                ModulateRows {
-                    data: normed,
-                    shift: table,
-                    scale: table + 2 * h as u64,
-                    index: pointer(inputs.row_timesteps, s),
-                    rows: r.rows,
-                    dim: h,
-                    stride: 2 * h,
-                    entries: timesteps,
-                },
-            )?;
+            let norm = GatedAddRms {
+                x: pointer(&self.x, s),
+                y: 0,
+                gate: 0,
+                gate_index: 0,
+                gate_stride: 0,
+                gate_entries: 0,
+                weight: pointer(&self.norm_out, s),
+                output: head_rows.ptr,
+                shift: table,
+                scale: table + 2 * h as u64,
+                norm_index: pointer(inputs.row_timesteps, s),
+                norm_stride: 2 * h,
+                norm_entries: timesteps,
+                rows: r.rows,
+                dim: h,
+                eps: spec.final_norm_eps,
+            };
+            c.kernels.terminal_norm(s, &norm, head_rows, false)?;
         }
         let generated = r.rows - r.video_start;
-        upcast_from(
-            s,
-            &self.upcast,
-            &self.work.normed,
-            &self.scratch,
-            r.video_start * h,
-            generated * h,
-            (c.kernels.fp16_store, &self.vision_ops),
-        )?;
-        projection(
+        projection_from_view(
             c.s,
             c.blas,
             &self.bias,
-            &self.proj_out,
-            (&self.scratch, 0),
+            [&self.proj_out[0], &self.proj_out[1]],
+            head_rows.view(r.video_start, generated)?,
             (&self.video, generated),
         )?;
-        upcast_from(
-            s,
-            &self.upcast,
-            &self.work.normed,
-            &self.scratch,
-            r.audio_start * h,
-            r.audio * h,
-            (c.kernels.fp16_store, &self.vision_ops),
-        )?;
-        projection(
+        projection_from_view(
             c.s,
             c.blas,
             &self.bias,
-            &self.audio_proj_out,
-            (&self.scratch, 0),
+            [&self.audio_proj_out[0], &self.audio_proj_out[1]],
+            head_rows.view(r.audio_start, r.audio)?,
             (&self.audio, r.audio),
         )?;
         Ok(())
@@ -8614,9 +8765,8 @@ pub(crate) struct ImageDit {
     scratch: CudaSlice<f32>,
     /// Velocity of every image row, `[image rows, 96]`, references first.
     pub velocity: CudaSlice<f32>,
-    upcast: crate::backend::gpu::CudaFunction,
     bias: crate::backend::gpu::CudaFunction,
-    round: crate::backend::gpu::CudaFunction,
+    input_placement: crate::backend::gpu::CudaFunction,
     vision_ops: Arc<CudaModule>,
     euler: crate::backend::gpu::CudaFunction,
 }
@@ -9016,9 +9166,8 @@ impl ImageDit {
             text_flash,
             scratch,
             velocity,
-            upcast: vision.load_function("vision_upcast_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
-            round: vision.load_function("vision_affine_cast_bf16")?,
+            input_placement: vision.load_function("bias_place_half")?,
             vision_ops,
             euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
         })
@@ -9148,25 +9297,32 @@ impl ImageDit {
                 eps: spec.final_norm_eps,
             },
         )?;
-        projection(
-            c.s,
+        projection_product(
+            s,
             c.blas,
-            &self.bias,
             &self.proj_in,
             (inputs.image, 0),
             (&self.scratch, image_rows),
         )?;
-        round_into(
+        place_projection(
             s,
-            &self.round,
+            &self.input_placement,
+            &self.scratch,
+            &self.proj_in[1],
             &self.x,
-            pointer(&self.scratch, s),
-            text_rows * h,
-            image_rows * h,
+            [image_rows, 0, 0, text_rows],
             (c.kernels.fp16_store, &self.vision_ops),
         )?;
         let block_rows = 6 * h * pairs as usize;
+        let head_rows = HeadRows::new(
+            pointer(&self.scratch, s),
+            self.scratch.len(),
+            rows,
+            text_rows,
+            h,
+        )?;
         let sources = Scale2Sources {
+            head_rows,
             hidden: h,
             block_rows,
             pairs,
@@ -9217,44 +9373,31 @@ impl ImageDit {
             }
         }
         if !fused_norm_out {
-            let normed = pointer(&self.work.normed, s);
             ensure!(
                 adaln.norm_out.len() == timesteps as usize * 2 * h,
                 "output-norm table extent"
             );
             let table = pointer(&adaln.norm_out, s);
-            c.kernels.rms_norm_modulate_f32(
-                s,
-                NormRows {
-                    input: pointer(&self.x, s),
-                    weight: pointer(&self.norm_out, s),
-                    output: normed,
-                    rows,
-                    dim: h,
-                    threads: HIDDEN_NORM_THREADS,
-                    eps: spec.final_norm_eps,
-                },
-                ModulateRows {
-                    data: normed,
-                    shift: table,
-                    scale: table + 2 * h as u64,
-                    index: pointer(inputs.row_timesteps, s),
-                    rows,
-                    dim: h,
-                    stride: 2 * h,
-                    entries: timesteps,
-                },
-            )?;
+            let norm = GatedAddRms {
+                x: pointer(&self.x, s),
+                y: 0,
+                gate: 0,
+                gate_index: 0,
+                gate_stride: 0,
+                gate_entries: 0,
+                weight: pointer(&self.norm_out, s),
+                output: head_rows.ptr,
+                shift: table,
+                scale: table + 2 * h as u64,
+                norm_index: pointer(inputs.row_timesteps, s),
+                norm_stride: 2 * h,
+                norm_entries: timesteps,
+                rows,
+                dim: h,
+                eps: spec.final_norm_eps,
+            };
+            c.kernels.terminal_norm(s, &norm, head_rows, false)?;
         }
-        upcast_from(
-            s,
-            &self.upcast,
-            &self.work.normed,
-            &self.scratch,
-            text_rows * h,
-            image_rows * h,
-            (c.kernels.fp16_store, &self.vision_ops),
-        )?;
         projection(
             c.s,
             c.blas,
@@ -9341,34 +9484,35 @@ impl ImageDit {
                 eps: spec.final_norm_eps,
             },
         )?;
-        projection(
-            c.s,
+        projection_product(
+            s,
             c.blas,
-            &self.bias,
             &self.proj_in,
             (inputs.image, 0),
             (&self.scratch, image_rows),
         )?;
-        {
-            let count = image_rows
-                .checked_mul(h)
-                .context("image residual elements")?;
-            let bytes = count.checked_mul(4).context("image residual bytes")?;
-            let dst = packed
-                .checked_add(u64::try_from(
-                    text_rows
-                        .checked_mul(h)
-                        .and_then(|n| n.checked_mul(4))
-                        .context("packed image offset")?,
-                )?)
-                .context("packed image pointer")?;
-            let src = pointer(&self.scratch, s);
-            ensure!(self.scratch.len() == count, "image residual copy extent");
-            unsafe { crate::backend::cuda::copy::dtod_raw(dst, src, bytes, s) }?;
-        }
+        let wide = self.wide.as_ref().context("sm75 F32 residual")?;
+        ensure!(rows <= wide.x.len() / h, "wide input projection extent");
+        let dst = packed + 4 * (text_rows * h) as u64;
+        projection_bias(
+            s,
+            &self.bias,
+            &self.proj_in[1],
+            &self.scratch,
+            dst,
+            image_rows,
+        )?;
         arm(&mut self.work, packed)?;
         let block_rows = 6 * h * pairs as usize;
+        let head_rows = HeadRows::new(
+            pointer(&self.scratch, s),
+            self.scratch.len(),
+            rows,
+            text_rows,
+            h,
+        )?;
         let sources = Scale2Sources {
+            head_rows,
             hidden: h,
             block_rows,
             pairs,
@@ -9419,44 +9563,31 @@ impl ImageDit {
             }
         }
         if !fused_norm_out {
-            let normed = pointer(&self.work.normed, s);
             ensure!(
                 adaln.norm_out.len() == timesteps as usize * 2 * h,
                 "output-norm table extent"
             );
             let table = pointer(&adaln.norm_out, s);
-            c.kernels.rms_wide_mod(
-                s,
-                NormRows {
-                    input: packed,
-                    weight: pointer(&self.norm_out, s),
-                    output: normed,
-                    rows,
-                    dim: h,
-                    threads: HIDDEN_NORM_THREADS,
-                    eps: spec.final_norm_eps,
-                },
-                ModulateRows {
-                    data: normed,
-                    shift: table,
-                    scale: table + 2 * h as u64,
-                    index: pointer(inputs.row_timesteps, s),
-                    rows,
-                    dim: h,
-                    stride: 2 * h,
-                    entries: timesteps,
-                },
-            )?;
+            let norm = GatedAddRms {
+                x: packed,
+                y: 0,
+                gate: 0,
+                gate_index: 0,
+                gate_stride: 0,
+                gate_entries: 0,
+                weight: pointer(&self.norm_out, s),
+                output: head_rows.ptr,
+                shift: table,
+                scale: table + 2 * h as u64,
+                norm_index: pointer(inputs.row_timesteps, s),
+                norm_stride: 2 * h,
+                norm_entries: timesteps,
+                rows,
+                dim: h,
+                eps: spec.final_norm_eps,
+            };
+            c.kernels.terminal_norm(s, &norm, head_rows, true)?;
         }
-        upcast_from(
-            s,
-            &self.upcast,
-            &self.work.normed,
-            &self.scratch,
-            text_rows * h,
-            image_rows * h,
-            (c.kernels.fp16_store, &self.vision_ops),
-        )?;
         projection(
             c.s,
             c.blas,
@@ -10000,42 +10131,30 @@ impl Conditioner {
             linear(layer.q, &self.normed, h, &self.attention, qw)?;
             linear(layer.k, &self.normed, h, &self.keys, kvw)?;
             linear(layer.v, &self.normed, h, &self.v, kvw)?;
-            norm(
-                &self.attention,
-                &layer.q_norm,
-                &self.q,
-                (rows * self.q_heads, d, HEAD_NORM_THREADS),
+            kernels.conditioner_qk(
+                s,
+                [
+                    pointer(&self.attention, s),
+                    pointer(&self.keys, s),
+                    pointer(&self.v, s),
+                ],
+                [
+                    pointer(&layer.q_norm, s),
+                    pointer(&layer.k_norm, s),
+                    pointer(&self.rope, s),
+                ],
+                [
+                    pointer(&self.q, s),
+                    pointer(&self.k, s),
+                    pointer(&self.values, s),
+                ],
+                [rows, self.q_heads, self.kv_heads, d],
+                self.eps,
             )?;
-            norm(
-                &self.keys,
-                &layer.k_norm,
-                &self.k,
-                (rows * self.kv_heads, d, HEAD_NORM_THREADS),
-            )?;
-            // q rotates in place; k and v land head-major [kv_heads, rows, head_dim] in keys and values.
-            kernels.prepare_fp16_store(s, &kernels.rope_module)?;
-            unsafe {
-                s.launch_builder(&kernels.rotary)
-                    .arg(&pointer(&self.q, s))
-                    .arg(&pointer(&self.k, s))
-                    .arg(&pointer(&self.v, s))
-                    .arg(&pointer(&self.keys, s))
-                    .arg(&pointer(&self.values, s))
-                    .arg(&pointer(&self.rope, s))
-                    .arg(&0i32)
-                    .arg(&rows_i)
-                    .arg(&i32::try_from(self.q_heads)?)
-                    .arg(&i32::try_from(self.kv_heads)?)
-                    .arg(&i32::try_from(d)?)
-                    .arg(&i32::try_from(d)?)
-                    .arg(&rows_i)
-                    .launch(flat(rows * (self.q_heads + self.kv_heads) * d))?;
-            }
-            kernels.finish_fp16_store(s, &kernels.rope_module, "qk")?;
             self.flash.run(
                 &self.q,
                 qw,
-                &self.keys,
+                &self.k,
                 &self.values,
                 &mut self.attention,
                 Shape {

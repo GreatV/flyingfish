@@ -181,6 +181,41 @@ __device__ __forceinline__ bool vision_flat_launch() {
            gridDim.y == 1 && gridDim.z == 1;
 }
 
+__device__ __forceinline__ __nv_bfloat16 checked_vision_half(float value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(value);
+        if (!isfinite(value) || !isfinite(ff_f32_from_f16(rounded))) __trap();
+#else
+        const __nv_bfloat16 rounded = __float2bfloat16_rn(value);
+        if (!isfinite(value) || !isfinite(__bfloat162float(rounded))) __trap();
+#endif
+    return rounded;
+}
+
+struct __align__(4) VisionHalfPair { __nv_bfloat16 x, y; };
+
+extern "C" __global__ void bias_place_half(const float* src, const float* bias, __nv_bfloat16* dst,
+        uint32_t width, uint32_t rows, uint32_t prefix, uint32_t first, uint32_t second) {
+    const uint64_t pairs = (uint64_t(width) + 1) / 2;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < uint64_t(rows) * pairs;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        const uint32_t row = i / pairs, col = 2 * (i % pairs);
+        const float* x = src + uint64_t(row) * width + col;
+        auto* y = dst + (row < prefix ? uint64_t(first) + row : uint64_t(second) + row - prefix) * width + col;
+        const auto convert = [](float v, float b) {
+            return checked_vision_half(__fmul_rn(__fadd_rn(__fadd_rn(v, b), 0.f), 1.f));
+        };
+        if (col + 1 < width && ((uintptr_t(x) | uintptr_t(bias + col)) & 7) == 0 && (uintptr_t(y) & 3) == 0) {
+            const float2 v = *reinterpret_cast<const float2*>(x);
+            const float2 b = *reinterpret_cast<const float2*>(bias + col);
+            *reinterpret_cast<VisionHalfPair*>(y) = {convert(v.x, b.x), convert(v.y, b.y)};
+        } else {
+            y[0] = convert(x[0], bias[col]);
+            if (col + 1 < width) y[1] = convert(x[1], bias[col + 1]);
+        }
+    }
+}
+
 extern "C" __global__ void vision_affine_cast_bf16(
     const float* input, __nv_bfloat16* output, uint64_t count, float shift, float scale) {
     if (!vision_flat_launch() || !input || !output || !count ||
@@ -188,14 +223,7 @@ extern "C" __global__ void vision_affine_cast_bf16(
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256) {
         const float value = __fmul_rn(__fadd_rn(input[i], shift), scale);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(value);
-        if (!isfinite(value) || !isfinite(ff_f32_from_f16(rounded))) { __trap(); return; }
-#else
-        const __nv_bfloat16 rounded = __float2bfloat16_rn(value);
-        if (!isfinite(value) || !isfinite(__bfloat162float(rounded))) { __trap(); return; }
-#endif
-        output[i] = rounded;
+        output[i] = checked_vision_half(value);
     }
 }
 
