@@ -337,6 +337,7 @@ impl Detok {
                 if !self.deferred.is_empty() {
                     self.step_stream(&mut suffix)?;
                 }
+                self.flush_held_context(&mut suffix)?;
                 self.pending_bytes.push(byte);
                 if self.has_strip && self.full.is_empty() && suffix.is_empty() {
                     self.pending_byte_ids.push(id);
@@ -415,6 +416,47 @@ impl Detok {
             .map_err(|e| anyhow::anyhow!("tokenizer decode: {e}"))
     }
 
+    fn commit_context(&mut self, decoded: String, out: &mut String) -> Result<()> {
+        ensure!(
+            decoded.starts_with(&self.prefix),
+            "tokenizer changed the rolling streaming prefix"
+        );
+        out.push_str(&decoded[self.prefix.len()..]);
+        if self.has_strip {
+            let mut drop_n = self.prefix_index;
+            let mut next_prefix = None;
+            while drop_n > 0 {
+                let candidate = self.decode(&self.context[drop_n..])?;
+                if !candidate.is_empty() {
+                    next_prefix = Some(candidate);
+                    break;
+                }
+                drop_n -= 1;
+            }
+            if let Some(candidate) = next_prefix {
+                self.context.drain(..drop_n);
+                self.prefix = candidate;
+            } else {
+                self.prefix = decoded;
+            }
+        } else if self.prefix_index > 0 {
+            self.context.drain(..self.prefix_index);
+            self.prefix = self.decode(&self.context)?;
+        } else {
+            self.prefix = decoded;
+        }
+        self.prefix_index = self.context.len();
+        Ok(())
+    }
+
+    fn flush_held_context(&mut self, out: &mut String) -> Result<()> {
+        if self.context.len() <= self.prefix_index {
+            return Ok(());
+        }
+        let decoded = self.decode(&self.context)?;
+        self.commit_context(decoded, out)
+    }
+
     fn step_stream(&mut self, out: &mut String) -> Result<()> {
         if self.prefix.is_empty() && !self.context.is_empty() {
             let new_prefix = self.decode(&self.context)?;
@@ -428,34 +470,7 @@ impl Detok {
         let decoded = self.decode(&self.context)?;
         let hold_back = self.hold_back_fffd && decoded.ends_with('\u{FFFD}');
         if decoded.len() > self.prefix.len() && !hold_back {
-            ensure!(
-                decoded.starts_with(&self.prefix),
-                "tokenizer changed the rolling streaming prefix"
-            );
-            out.push_str(&decoded[self.prefix.len()..]);
-            if self.has_strip {
-                let mut drop_n = self.prefix_index;
-                let mut next_prefix = None;
-                while drop_n > 0 {
-                    let candidate = self.decode(&self.context[drop_n..])?;
-                    if !candidate.is_empty() {
-                        next_prefix = Some(candidate);
-                        break;
-                    }
-                    drop_n -= 1;
-                }
-                if let Some(candidate) = next_prefix {
-                    self.context.drain(..drop_n);
-                    self.prefix = candidate;
-                } else {
-                    self.prefix = decoded;
-                }
-            } else {
-                self.context.drain(..self.prefix_index);
-                self.prefix = self.decode(&self.context)?;
-            }
-            self.prefix_index = self.context.len();
-            return Ok(());
+            return self.commit_context(decoded, out);
         }
         if hold_back {
             self.compact_replacements(out)?;
@@ -809,6 +824,7 @@ mod tests {
                     (" ".into(), 259),
                     (" b".into(), 260),
                     (" a".into(), 261),
+                    ("\u{FFFD}".into(), 262),
                 ])
                 .collect();
             let model = tokenizers::models::wordlevel::WordLevel::builder()
@@ -841,9 +857,31 @@ mod tests {
             vec![257, 259, 259, 259, 260],
             vec![0x20, 0x20, 0xE4, 0xBD, 0xA0, 0xE5],
             vec![0x20, 0x20, 0xE4, 0xBD, 0xA0, 0xE5, 257],
+            vec![257, 262, 0x61],
+            vec![257, 262, 0x61, 260],
+            vec![259, 262, 0x20, 0x61],
+            vec![259, 0x20, 0x20, 260],
         ] {
             for grouped in [false, true] {
                 check_stream(&strip2, &ids, grouped)?;
+            }
+        }
+
+        // Literal U+FFFD ordinary token followed by ByteFallback run must preserve token order.
+        let plain_bf = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+        ])?;
+        assert!(plain_bf.byte_fallback);
+        assert!(!plain_bf.has_strip);
+        for ids in [
+            vec![257, 262, 0x61],
+            vec![257, 262, 0x61, 260],
+            vec![262, 0x61],
+            vec![257, 262, 0xE4, 0xBD, 0xA0, 0xE5, 260],
+        ] {
+            for grouped in [false, true] {
+                check_stream(&plain_bf, &ids, grouped)?;
             }
         }
 
