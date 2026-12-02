@@ -4920,7 +4920,8 @@ pub(crate) mod image_tests {
             let run = |name: &str, per_block: usize| -> Result<Vec<u16>> {
                 let function = module.load_function(name)?;
                 let mut out = s.alloc_zeros::<u16>(3 * elements)?;
-                let (q, mut rest) = out.split_at_mut(elements);
+                let mut whole = out.slice_mut(..);
+                let (q, mut rest) = whole.split_at_mut(elements);
                 let (k, v) = rest.split_at_mut(elements);
                 let (mut q, mut k, mut v) = (q, k, v);
                 unsafe {
