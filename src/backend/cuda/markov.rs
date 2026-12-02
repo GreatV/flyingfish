@@ -297,14 +297,20 @@ pub(super) fn validate_phase1_words(
         p > 0 && top.len() == live * 8 && lse.len() == live * 2,
         "Markov partial shape mismatch"
     );
-    for (row, (pairs, ml)) in top.chunks_exact(8).zip(lse.chunks_exact(2)).enumerate() {
+    for (row, (pairs, ml)) in top
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(lse.as_chunks::<2>().0)
+        .enumerate()
+    {
         let start = (row / p) * 256;
         let end = (start + 256).min(shape.vocab);
         ensure!(
             ml[0].is_finite() && ml[1].is_finite() && ml[1] > 0.0,
             "Markov unwritten or invalid LSE at row {row}"
         );
-        for (rank, pair) in pairs.chunks_exact(2).enumerate() {
+        for (rank, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
             let id = pair[1].to_bits();
             let valid = if rank < end - start {
                 pair[0].is_finite() && (start..end).contains(&(id as usize))
