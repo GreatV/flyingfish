@@ -255,6 +255,51 @@ fn flat(count: usize) -> LaunchConfig {
     super::ops::flat(count)
 }
 
+pub(crate) struct SpeechConvLaunch<'a> {
+    pub(crate) input: &'a CudaSlice<f32>,
+    pub(crate) weight: &'a CudaSlice<f32>,
+    pub(crate) bias: &'a CudaSlice<f32>,
+    pub(crate) output: &'a CudaSlice<f32>,
+    pub(crate) time: u32,
+    pub(crate) frequency: u32,
+    pub(crate) in_channels: u32,
+    pub(crate) out_channels: u32,
+    pub(crate) groups: u32,
+    pub(crate) valid_time: u32,
+    pub(crate) pads: [u32; 4],
+}
+
+pub(crate) fn launch_speech_conv2d(
+    stream: &Arc<CudaStream>,
+    kernel: &CudaFunction,
+    call: SpeechConvLaunch<'_>,
+) -> Result<()> {
+    let lanes = 1u32;
+    let [time_left, time_right, freq_left, freq_right] = call.pads;
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(call.input)
+            .arg(call.weight)
+            .arg(call.bias)
+            .arg(call.output)
+            .arg(&call.time)
+            .arg(&call.frequency)
+            .arg(&call.in_channels)
+            .arg(&call.out_channels)
+            .arg(&call.groups)
+            .arg(&call.valid_time)
+            .arg(&time_left)
+            .arg(&time_right)
+            .arg(&freq_left)
+            .arg(&freq_right)
+            .arg(&lanes)
+            .launch(flat(call.output.len()))?;
+    }
+    note_launch!();
+    Ok(())
+}
+
 fn duration_step(blank: bool, duration: u32) -> u32 {
     if blank && duration == 0 { 1 } else { duration }
 }
@@ -1076,27 +1121,23 @@ impl ParakeetEncoder {
             let output = self.stream.alloc_zeros(next_time * next_frequency * 256)?;
             let in_channels = if index == 0 { 1u32 } else { 256 };
             let groups = if index == 0 { 1u32 } else { 256 };
-            unsafe {
-                self.stream
-                    .launch_builder(&self.ops.conv2d)
-                    .arg(&hidden)
-                    .arg(&conv.weight)
-                    .arg(&conv.bias)
-                    .arg(&output)
-                    .arg(&u32::try_from(time)?)
-                    .arg(&u32::try_from(frequency)?)
-                    .arg(&in_channels)
-                    .arg(&256u32)
-                    .arg(&groups)
-                    .arg(&u32::try_from(next_valid)?)
-                    .arg(&pad_left)
-                    .arg(&pad_right)
-                    .arg(&pad_left)
-                    .arg(&pad_right)
-                    .arg(&1u32)
-                    .launch(flat(output.len()))?;
-            }
-            note_launch!();
+            launch_speech_conv2d(
+                &self.stream,
+                &self.ops.conv2d,
+                SpeechConvLaunch {
+                    input: &hidden,
+                    weight: &conv.weight,
+                    bias: &conv.bias,
+                    output: &output,
+                    time: u32::try_from(time)?,
+                    frequency: u32::try_from(frequency)?,
+                    in_channels,
+                    out_channels: 256,
+                    groups,
+                    valid_time: u32::try_from(next_valid)?,
+                    pads: [pad_left, pad_right, pad_left, pad_right],
+                },
+            )?;
             hidden = output;
             time = next_time;
             frequency = next_frequency;
@@ -1745,27 +1786,23 @@ impl ParakeetEncoder {
             let frequency_u = u32::try_from(frequency)?;
             let next_time_u = u32::try_from(next_time)?;
             let conv_input = prepended.as_ref().unwrap_or(&hidden);
-            unsafe {
-                self.stream
-                    .launch_builder(&self.ops.conv2d)
-                    .arg(conv_input)
-                    .arg(&conv.weight)
-                    .arg(&conv.bias)
-                    .arg(&output)
-                    .arg(&conv_time_u)
-                    .arg(&frequency_u)
-                    .arg(&in_channels)
-                    .arg(&256u32)
-                    .arg(&in_channels)
-                    .arg(&next_time_u)
-                    .arg(&pads[0])
-                    .arg(&pads[1])
-                    .arg(&pads[2])
-                    .arg(&pads[3])
-                    .arg(&1u32)
-                    .launch(flat(output.len()))?;
-            }
-            note_launch!();
+            launch_speech_conv2d(
+                &self.stream,
+                &self.ops.conv2d,
+                SpeechConvLaunch {
+                    input: conv_input,
+                    weight: &conv.weight,
+                    bias: &conv.bias,
+                    output: &output,
+                    time: conv_time_u,
+                    frequency: frequency_u,
+                    in_channels,
+                    out_channels: 256,
+                    groups: in_channels,
+                    valid_time: next_time_u,
+                    pads,
+                },
+            )?;
             hidden = output;
             time = next_time;
             frequency = next_frequency;
