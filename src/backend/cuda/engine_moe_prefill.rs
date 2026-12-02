@@ -1235,7 +1235,13 @@ impl Prefill {
                 peer.plan.cpu().len()
             );
             peer.contribute(
-                device,
+                (
+                    device,
+                    decode
+                        .peer
+                        .as_ref()
+                        .context("missing prefill peer binding")?,
+                ),
                 slots,
                 span,
                 &self.gpu.cpu_arithmetic,
@@ -1504,13 +1510,14 @@ impl Prefill {
 impl PeerPrefill {
     fn contribute(
         &mut self,
-        device: &Device,
+        devices: (&Device, &PeerDecode),
         slots: &mut Slots,
         span: &Span,
         cpu_arithmetic: &[bool],
         run: (u32, u32, BoundFfn),
         resident_slots: &mut Vec<u32>,
     ) -> Result<()> {
+        let (device, peer) = devices;
         let (layer, rows, ffn) = run;
         let BoundFfn::Moe {
             shared,
@@ -1590,6 +1597,9 @@ impl PeerPrefill {
                 stream.as_ref(),
             )
             .context("cuMemcpyPeerAsync prefill weights 0->1")?;
+        }
+        if let Some(handles) = &peer.convert_peer {
+            Decode::convert_peer_words(stream, handles, dst_x, rows as usize * hidden, true)?;
         }
         let tables = self.tables.bindings(stream, 0, geometry.experts)?;
         let active_ptr = self.active.device_ptr(stream).0;
@@ -1738,6 +1748,15 @@ impl PeerPrefill {
         self.join_event.record(stream)?;
         device.stream.wait(&self.join_event)?;
         device.ctx.bind_to_thread()?;
+        if let Some(handles) = &peer.convert_peer {
+            Decode::convert_peer_words(
+                &device.stream,
+                handles,
+                dst_routed.ptr,
+                rows as usize * hidden,
+                false,
+            )?;
+        }
         let ticket = slots.events.record(&device.stream)?;
         resident_slots.clear();
         for &expert in self.plan.resident() {
@@ -2845,6 +2864,62 @@ mod tests {
     use crate::cpu::expert_ffn::{
         Contribution, Fp8Contribution, Isa, Scratch, contribution, fp8_contribution,
     };
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+    fn prefill_peer_physical_words_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let stream = &device.stream;
+        let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
+        let function = module.load_function("moe_convert_peer_words")?;
+        let pattern = [0x3c00, 0xc200, 0x2100, 0x3c01, 0x8000, 0x7bf0, 0x3555, 1];
+        let convert = |word, to_half| {
+            if to_half {
+                half::f16::from_f32(bf16::from_bits(word).to_f32()).to_bits()
+            } else {
+                bf16::from_f32(half::f16::from_bits(word).to_f32()).to_bits()
+            }
+        };
+        let count = 3 * 257;
+        for peer_half in [true, false] {
+            let handles = (function.clone(), function.clone(), peer_half);
+            let mut expected = vec![0x5a5a; count + 16];
+            for (i, word) in expected[8..8 + count].iter_mut().enumerate() {
+                let half = pattern[(i * 3 + i / 257) % pattern.len()];
+                *word = if peer_half {
+                    convert(half, false)
+                } else {
+                    half
+                };
+            }
+            let data = stream.clone_htod(&expected)?;
+            let ptr = data.device_ptr(stream).0 + 16;
+            for (to_peer, half) in [(true, peer_half), (false, !peer_half)] {
+                let mut skipped = 0;
+                for word in &mut expected[8..8 + count] {
+                    let converted = convert(*word, half);
+                    skipped += usize::from(converted != *word);
+                    *word = converted;
+                }
+                ensure!(
+                    skipped > count / 2,
+                    "skipped peer conversion is indistinguishable"
+                );
+                Decode::convert_peer_words(stream, &handles, ptr, count, to_peer)?;
+                ensure!(
+                    stream.clone_dtoh(&data)? == expected,
+                    "peer_half={peer_half} to_peer={to_peer} word or guard mismatch"
+                );
+            }
+        }
+        eprintln!("PREFILL_PEER_WORDS_PASS orientations=2 conversions=4 live_words=771 guards=16");
+        Ok(())
+    }
 
     #[test]
     fn route_trace_names_include_the_wave() -> Result<()> {

@@ -65,6 +65,7 @@ extern "C" __global__ void fp8_quant_f32_128_fp16(QUANT_F32_128_PARAMS) {
     quant_f32_128<true>(x, codes, scales, m, k);
 }
 #endif
+#undef QUANT_F32_128_PARAMS
 
 template<int BLOCK> struct Fp8ProjectionWord : Fp8BlockBf16Word {};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
