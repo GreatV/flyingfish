@@ -4228,11 +4228,7 @@ impl Engine {
                 } else if self.moe.is_some() {
                     self.run_moe_graph(1)
                 } else if let Some(graph) = &self.graph {
-                    #[cfg(feature = "cuda")]
-                    let launched = graph.launch().map_err(Into::into);
-                    #[cfg(feature = "rocm")]
-                    let launched = graph.launch();
-                    launched
+                    graph.launch()
                 } else if self.dense_streaming() {
                     self.run_dense_graph()
                 } else {
