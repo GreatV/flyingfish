@@ -277,7 +277,7 @@ mod tests {
             let unit = encode(if overflow { 65504.0 } else { 1.0 });
             let h = s.clone_htod(&vec![unit; 4 * 20480])?;
             let mut projection = vec![encode(0.0); 4 * 25600];
-            for (row, kv) in projection.chunks_exact_mut(25600).enumerate() {
+            for (row, kv) in projection.as_chunks_mut::<25600>().0.iter_mut().enumerate() {
                 if row == 2 {
                     kv[..20480].fill(encode(1.0));
                 }
