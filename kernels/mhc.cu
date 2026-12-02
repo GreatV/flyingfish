@@ -41,9 +41,14 @@
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75 16-bit load is cvt.f32.f16. sm75 16-bit store is cvt.rn.f16.f32.
+// A non-finite value or a magnitude above 65504 traps. The store does not set ff_fp16_store_fault.
 #include "ff_sm75_f16.cuh"
+__device__ __forceinline__ __nv_bfloat16 ff_sm75_store(float v) {
+    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) __trap();
+    return ff_f16_from_f32<__nv_bfloat16>(v);
+}
 #define __bfloat162float(v) ff_f32_from_f16((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __float2bfloat16_rn(v) ff_sm75_store((v))
 #endif
 
 #define MHC_THREADS 256
