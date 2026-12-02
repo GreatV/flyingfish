@@ -913,7 +913,40 @@ fn fused_act_mode(rounding: crate::model_spec::SwigluRounding) -> Result<i32> {
     })
 }
 
+#[cfg(feature = "cuda")]
+struct FourRows {
+    bf16: CudaFunction,
+    fp32: CudaFunction,
+    sms: u64,
+}
+
+#[cfg(feature = "cuda")]
+impl FourRows {
+    fn bind(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let module = cubin::module(ctx, "moe_prefill_bf16_rows")?;
+        let bf16 = module.load_function("moe_lane16_bf16_rows4")?;
+        let fp32 = module.load_function("moe_lane16_f32_rows4")?;
+        for f in [&bf16, &fp32] {
+            ensure!(
+                f.get_attribute(ds::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
+                    && f.occupancy_max_active_blocks_per_multiprocessor(BLOCK_THREADS, 0, None)?
+                        > 0,
+                "BF16 four-row prefill requires a spill-free resident block"
+            );
+        }
+        Ok(Self {
+            bf16,
+            fp32,
+            sms: ctx
+                .attribute(ds::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
+                .try_into()?,
+        })
+    }
+}
+
 pub(crate) struct PrefillOps {
+    #[cfg(feature = "cuda")]
+    four_rows: Option<FourRows>,
     fp8: Option<(CudaFunction, CudaFunction)>,
     count_scan: CudaFunction,
     count_state: CudaSlice<u32>,
@@ -1017,6 +1050,14 @@ impl PrefillOps {
             scatter: module.load_function("moe_scatter")?,
             scatter_f32: module.load_function("moe_scatter_f32")?,
             scatter_route_f32: module.load_function("moe_scatter_route_f32")?,
+            #[cfg(feature = "cuda")]
+            four_rows: if matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
+                && matches!(cubin::capability(ctx)?, 80 | 86)
+            {
+                Some(FourRows::bind(ctx)?)
+            } else {
+                None
+            },
             lane16: module.load_function("moe_gemm_lane16")?,
             lane16_f32: module.load_function("moe_gemm_lane16_f32")?,
             silu: act.load_function("silu_mul")?,
@@ -1820,6 +1861,23 @@ impl PrefillOps {
             (false, true) => &self.lane16_f32,
             (false, false) => &self.lane16,
         };
+        #[cfg(feature = "cuda")]
+        let (kernel, rows) = match &self.four_rows {
+            Some(f)
+                if scale_offset.is_none()
+                    && rows > 1
+                    && u64::from(shape.0.div_ceil(LANE16_ROWS))
+                        * (problems - first) as u64
+                        * u64::from(rows.div_ceil(4))
+                        >= f.sms =>
+            {
+                (
+                    if output_fp32 { &f.fp32 } else { &f.bf16 },
+                    rows.div_ceil(4),
+                )
+            }
+            _ => (kernel, rows),
+        };
         let offset = scale_offset.unwrap_or(0);
         let (problem_count, first_problem, columns, inner) = (
             problems as i32,
@@ -2015,5 +2073,84 @@ unsafe fn htod_ptrs(
         .result()?;
     }
     done.record(stream)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "exclusive CUDA; routed lane16 projection words"]
+fn four_row_projection_gpu() -> Result<()> {
+    let device = crate::backend::cuda::Device::new(0)?;
+    let s = &device.stream;
+    let module = cubin::module(&device.ctx, "moe_prefill")?;
+    let four = FourRows::bind(&device.ctx)?;
+    for (columns, inner) in [(1024usize, 2048usize), (2048, 512)] {
+        let matrix: Vec<_> = (0..columns * inner)
+            .map(|i| bf16::from_f32(((i % 19) as f32 - 9.) / 8.))
+            .collect();
+        let weight = s.clone_htod(&matrix)?;
+        let x: Vec<_> = (0..17 * inner)
+            .map(|i| bf16::from_f32(((i % 37) as f32 - 18.) / 7.))
+            .collect();
+        let input = s.clone_htod(&x)?;
+        for fp32 in [false, true] {
+            let single = module.load_function(if fp32 {
+                "moe_gemm_lane16_f32"
+            } else {
+                "moe_gemm_lane16"
+            })?;
+            let packed = if fp32 { &four.fp32 } else { &four.bf16 };
+            let stride = columns * if fp32 { 4 } else { 2 };
+            for count in [1usize, 2, 3, 4, 5, 15, 16, 17] {
+                let counts = [count, 0, count.saturating_sub(2)];
+                let guard = vec![0xadu8; counts.len() * 18 * stride];
+                let mut outputs = Vec::new();
+                for (kernel, group) in [(&single, 1), (packed, 4)] {
+                    let y = s.clone_htod(&guard)?;
+                    let mut table = vec![weight.device_ptr(s).0; 3];
+                    table.extend([input.device_ptr(s).0; 3]);
+                    table.extend((0..3).map(|j| y.device_ptr(s).0 + (j * 18 * stride) as u64));
+                    table.extend(counts.map(|n| n as u64));
+                    let table = s.clone_htod(&table)?;
+                    unsafe {
+                        s.launch_builder(kernel)
+                            .arg(&table)
+                            .arg(&3i32)
+                            .arg(&0i32)
+                            .arg(&(columns as i32))
+                            .arg(&(inner as i32))
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (
+                                    columns.div_ceil(16) as u32,
+                                    count.div_ceil(group) as u32,
+                                    3,
+                                ),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                    outputs.push(s.clone_dtoh(&y)?);
+                }
+                ensure!(
+                    outputs[0] == outputs[1],
+                    "lane16 word mismatch count={count} inner={inner} fp32={fp32}"
+                );
+                ensure!(
+                    outputs[1][..stride] != guard[..stride],
+                    "lane16 wrote no live output"
+                );
+                for (j, n) in counts.into_iter().enumerate() {
+                    let dead = (j * 18 + n) * stride..(j + 1) * 18 * stride;
+                    ensure!(
+                        outputs[1][dead.clone()] == guard[dead],
+                        "lane16 overwrote an inactive row"
+                    );
+                }
+            }
+        }
+    }
+    println!(
+        "PASS BF16 four-row lane16 gate/up and down, both output formats and ragged row guards"
+    );
     Ok(())
 }
