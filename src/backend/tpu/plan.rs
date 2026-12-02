@@ -123,8 +123,9 @@ pub struct TpuPlacementPlan {
 }
 
 impl TpuPlacementPlan {
-    /// Derives the fastest placement that fits `topology` without exceeding usable HBM or host RAM. The `m` streamed
-    /// blocks of `n` sit end-aligned at `(j + 1) * n / m - 1`, host tier first, so resident blocks run between them.
+    /// Derives the fastest placement that fits `topology` without exceeding usable HBM or host RAM. Within each group of
+    /// `n` blocks of equal weight bytes, its `m` streamed blocks sit end-aligned at group member `(j + 1) * n / m - 1`,
+    /// host tier first, so resident blocks run between them and every tier keeps its byte total.
     pub fn derive(topology: &TpuTopology, footprint: &ModelFootprint) -> Result<Self> {
         Self::derive_with_mode(topology, footprint, true)
     }
@@ -223,23 +224,25 @@ impl TpuPlacementPlan {
             }
         }
 
-        let streamed: Vec<BlockPlacement> = blocks
-            .iter()
-            .copied()
-            .filter(|&placement| placement != BlockPlacement::HbmResident)
-            .collect();
-        if !streamed.is_empty() && streamed.len() < blocks.len() {
-            ensure!(
-                footprint
-                    .block_weight_bytes
-                    .iter()
-                    .all(|&bytes| bytes == max_block),
-                "interleaved placement needs equal block weight bytes"
-            );
-            let count = blocks.len();
-            blocks.fill(BlockPlacement::HbmResident);
+        let sizes: std::collections::BTreeSet<u64> =
+            footprint.block_weight_bytes.iter().copied().collect();
+        for size in sizes {
+            let members: Vec<usize> = (0..blocks.len())
+                .filter(|&i| footprint.block_weight_bytes[i] == size)
+                .collect();
+            let streamed: Vec<BlockPlacement> = members
+                .iter()
+                .map(|&i| blocks[i])
+                .filter(|&placement| placement != BlockPlacement::HbmResident)
+                .collect();
+            if streamed.is_empty() || streamed.len() == members.len() {
+                continue;
+            }
+            for &i in &members {
+                blocks[i] = BlockPlacement::HbmResident;
+            }
             for (j, placement) in streamed.iter().enumerate() {
-                blocks[(j + 1) * count / streamed.len() - 1] = *placement;
+                blocks[members[(j + 1) * members.len() / streamed.len() - 1]] = *placement;
             }
         }
 
@@ -284,6 +287,55 @@ mod tests {
     const V5E1_RECORDED_HOST_AVAIL: u64 = 42_181_884 * 1024;
     const V5E1_RECORDED_PINNED_H2D_BPS: f64 = 13.18 * (GIB as f64);
     const V6E1_HBM_LIMIT: u64 = 32 * GIB;
+    const V5E1_HYPERFLOW_BLOCK_BYTES: [u64; 47] = [
+        385_617_408,
+        320_230_912,
+        474_851_840,
+        385_617_408,
+        90_396_160,
+        385_617_408,
+        93_607_424,
+        88_561_152,
+        94_983_680,
+        131_683_840,
+        88_102_400,
+        91_772_416,
+        131_225_088,
+        130_307_584,
+        133_518_848,
+        207_377_920,
+        128_472_576,
+        133_977_600,
+        385_617_408,
+        322_983_424,
+        85_349_888,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        385_617_408,
+        424_589_824,
+    ];
 
     fn h3_image_footprint() -> ModelFootprint {
         // Persistent non-block HBM (~160 MiB: AdaLN tables, rotary, residual, norm_out/pdd)
@@ -417,6 +469,74 @@ mod tests {
         assert_eq!(
             lead(&interleaved),
             [1].into_iter().chain([3; 15]).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_size_streamed_blocks_interleave_within_equal_size_groups() -> Result<()> {
+        let topo = TpuTopology {
+            chip_kind: "TPU v5 lite".into(),
+            hbm_limit_bytes: V5E1_RECORDED_HBM_LIMIT,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: V5E1_RECORDED_HOST_AVAIL,
+            has_pinned_host: true,
+            h2d_bytes_per_s: Some(V5E1_RECORDED_PINNED_H2D_BPS),
+        };
+        // Recorded block bytes and compiled peak; 1200 MiB persistent bytes reproduce the recorded 31/16 split.
+        let footprint = ModelFootprint {
+            persistent_hbm_bytes: 1200 * MIB,
+            compiled_block_peak_bytes: 5_795_990_528,
+            compiled_block_weight_arg_bytes: 474_851_840,
+            block_weight_bytes: V5E1_HYPERFLOW_BLOCK_BYTES.to_vec(),
+        };
+        let plan = TpuPlacementPlan::derive(&topo, &footprint)?;
+        assert_eq!(plan.prefetch_depth, 2);
+        assert_eq!(plan.count(BlockPlacement::HbmResident), 31);
+        assert_eq!(plan.count(BlockPlacement::PinnedHostStreamed), 16);
+        let tier_bytes = |blocks: &[BlockPlacement], tier: BlockPlacement| -> u64 {
+            blocks
+                .iter()
+                .zip(V5E1_HYPERFLOW_BLOCK_BYTES)
+                .filter(|&(&placement, _)| placement == tier)
+                .map(|(_, bytes)| bytes)
+                .sum()
+        };
+        let prefix: u64 = V5E1_HYPERFLOW_BLOCK_BYTES[..31].iter().sum();
+        assert_eq!(plan.hbm_resident_bytes, prefix);
+        assert_eq!(
+            tier_bytes(&plan.blocks, BlockPlacement::HbmResident),
+            plan.hbm_resident_bytes
+        );
+        assert_eq!(
+            tier_bytes(&plan.blocks, BlockPlacement::PinnedHostStreamed),
+            plan.host_staged_bytes
+        );
+        let streamed: Vec<usize> = (0..plan.blocks.len())
+            .filter(|&i| plan.blocks[i] != BlockPlacement::HbmResident)
+            .collect();
+        assert_eq!(
+            streamed,
+            [0, 5, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 46]
+        );
+        let schedule = super::super::dit_block::plan_prefetch_schedule(&plan.blocks, 2)?;
+        let leads: Vec<usize> = schedule
+            .iter()
+            .filter_map(|step| step.prefetch_during.map(|target| target - step.block))
+            .collect();
+        assert_eq!(
+            leads,
+            [5, 16]
+                .into_iter()
+                .chain([2; 12])
+                .chain([1])
+                .collect::<Vec<_>>()
+        );
+        let mut crossed = plan.blocks.clone();
+        crossed.swap(0, 20);
+        assert_ne!(
+            tier_bytes(&crossed, BlockPlacement::HbmResident),
+            plan.hbm_resident_bytes
         );
         Ok(())
     }
