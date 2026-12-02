@@ -646,6 +646,13 @@ pub(crate) fn glm_attachment_bytes(
     ])
 }
 
+/// Rows of one batch of the GLM draft layer's prefill bootstrap: the prefill chunk, or fewer when
+/// its row buffers of `row_bytes` each must fit `spare` bytes; one row at least.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn glm_prefill_rows(chunk: usize, spare: usize, row_bytes: usize) -> usize {
+    chunk.max(1).min(spare / row_bytes.max(1)).max(1)
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub(crate) fn batch_bytes(spec: &ModelSpec) -> Result<usize> {
     checkpoint_bytes(spec, 5)?
@@ -768,6 +775,33 @@ mod tests {
             &serde_json::json!({"eos_token_id": [154820, 154827, 154829]}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn glm_prefill_rows_stay_inside_the_spare_bytes() {
+        let row = 60_422;
+        assert_eq!(glm_prefill_rows(2_048, usize::MAX, row), 2_048, "the chunk");
+        assert_eq!(
+            glm_prefill_rows(2_048, 100 * row, row),
+            100,
+            "inside the spare bytes"
+        );
+        assert_eq!(
+            glm_prefill_rows(2_048, 100 * row - 1, row),
+            99,
+            "inside the spare bytes"
+        );
+        assert_eq!(glm_prefill_rows(2_048, row, row), 1, "one row");
+        assert_eq!(glm_prefill_rows(2_048, 0, row), 1, "one row");
+        assert_eq!(glm_prefill_rows(0, usize::MAX, row), 1, "one row");
+        for spare in [0, 1, row - 1, row, row + 1, 7 * row, 7 * row + 3] {
+            let rows = glm_prefill_rows(5, spare, row);
+            assert!((1..=5).contains(&rows), "spare {spare}: {rows} rows");
+            assert!(
+                rows == 5 || rows * row <= spare.max(row),
+                "spare {spare}: {rows} rows of {row} B"
+            );
+        }
     }
 
     #[test]

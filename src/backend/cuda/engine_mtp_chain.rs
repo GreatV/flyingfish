@@ -534,11 +534,15 @@ impl Engine {
                 .checked_add(handle_bytes)
                 .context("GLM MTP handle reservation overflow")?;
             let (free, total) = self.device.ctx.mem_get_info()?;
+            let spare = free
+                .checked_sub(total / 16)
+                .and_then(|n| n.checked_sub(total_needed));
             ensure!(
-                free.checked_sub(total / 16)
-                    .is_some_and(|n| total_needed <= n),
+                spare.is_some(),
                 "GLM MTP attachment exceeds memory budget: required={total_needed} free={free}"
             );
+            let prefill_rows =
+                GlmMtpRuntime::prefill_rows_for(self.chunk, spare.unwrap_or_default());
             let dir = self
                 .qwen
                 .as_ref()
@@ -551,6 +555,7 @@ impl Engine {
                 false,
                 self.capacity,
                 &self.model_spec,
+                prefill_rows,
             )?;
             let spec = crate::mtp::component_spec(&self.model_spec)?;
             let state = StateStore::new(&spec, self.capacity, &self.device.stream)?;
@@ -790,18 +795,19 @@ impl Engine {
                         embedding: engine.weights.embedding(),
                         head: &engine.weights.head,
                     };
-                    for r in 0..chunk.len() {
-                        let pos = chunk_start + r;
-                        if pos + 1 < total_ids {
-                            glm_runtime.commit_kv_device(
-                                ids[pos + 1],
-                                &engine.work.n,
-                                r,
-                                shared,
-                                dsa_state,
-                                pos,
-                            )?;
-                        }
+                    let commits = total_ids.saturating_sub(chunk_start + 1).min(chunk.len());
+                    let mut done = 0;
+                    while done < commits {
+                        let rows = glm_runtime.prefill_rows().min(commits - done);
+                        let pos = chunk_start + done;
+                        glm_runtime.write_kv_rows(
+                            dsa_state,
+                            pos,
+                            &ids[pos + 1..pos + 1 + rows],
+                            &engine.work.n.slice(done * 4096..(done + rows) * 4096),
+                            shared,
+                        )?;
+                        done += rows;
                     }
                     Ok(())
                 })?;
