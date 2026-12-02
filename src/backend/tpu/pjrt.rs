@@ -1619,22 +1619,6 @@ impl PjrtApi {
         Ok(args.on_device_size_in_bytes)
     }
 
-    pub(crate) fn buffer_dimensions(&self, buffer: *mut c_void) -> Result<Vec<i64>> {
-        ensure!(!buffer.is_null(), "PJRT_Buffer_Dimensions buffer is null");
-        let mut args = PjrtBufferDimensionsArgs {
-            struct_size: offset_of!(PjrtBufferDimensionsArgs, num_dims) + size_of::<usize>(),
-            extension_start: ptr::null_mut(),
-            buffer,
-            dims: ptr::null(),
-            num_dims: 0,
-        };
-        unsafe { self.call_status(SLOT_BUFFER_DIMENSIONS, "PJRT_Buffer_Dimensions", &mut args)? };
-        // SAFETY: `args.dims` points to `args.num_dims` `i64` elements valid for `buffer`'s lifetime.
-        let slice =
-            unsafe { checked_raw_slice(args.dims, args.num_dims, "PJRT_Buffer_Dimensions")? };
-        Ok(slice.to_vec())
-    }
-
     fn buffer_rank(&self, buffer: *mut c_void) -> Result<usize> {
         ensure!(!buffer.is_null(), "PJRT_Buffer_Dimensions buffer is null");
         let mut args = PjrtBufferDimensionsArgs {
@@ -2207,9 +2191,9 @@ mod tests {
         unsafe extern "C" fn addr_mems_null(
             args: *mut PjrtDeviceAddressableMemoriesArgs,
         ) -> *mut c_void {
-            static NULL_MEM: [*mut c_void; 1] = [ptr::null_mut()];
+            static NULL_MEM: [usize; 1] = [0];
             unsafe {
-                (*args).memories = NULL_MEM.as_ptr();
+                (*args).memories = NULL_MEM.as_ptr().cast::<*mut c_void>();
                 (*args).num_memories = 1;
             }
             ptr::null_mut()

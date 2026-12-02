@@ -194,11 +194,7 @@ pub fn select_video_vae_qtiled_plan(
             max_fit.clamp(1, max_valid_q)
         });
     let per_head = (q_tile as u64).saturating_mul(row_bytes);
-    let max_hc = if per_head == 0 {
-        1
-    } else {
-        (budget / per_head) as usize
-    };
+    let max_hc = budget.checked_div(per_head).map_or(1, |v| v as usize);
     let head_chunk = if max_hc >= 1 {
         largest_divisor_le(heads, max_hc.min(4))?
     } else {

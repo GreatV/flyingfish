@@ -5429,7 +5429,7 @@ mod tests {
 
         // Polyphase 6-tap VPU FIR (exact indices emitted by push_activation1d_f32).
         let mut fir_up = vec![0.0f32; 2 * len];
-        for (t, out_pair) in fir_up.chunks_exact_mut(2).enumerate() {
+        for (t, out_pair) in fir_up.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let mut even = 0.0f32;
             let mut odd = 0.0f32;
             for m in 0..6usize {
