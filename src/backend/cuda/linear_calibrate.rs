@@ -551,6 +551,7 @@ mod tests {
         };
         let s = &d.stream;
         let source = s.clone_htod(&vec![bf16::ONE; shape.rows * shape.output])?;
+        d.finish_upload()?;
         for graph_only in [false, true] {
             let result = env.measure(shape, &[LinearImpl::Cublas], |implementation, out| {
                 let captured = s.capture_status()?
