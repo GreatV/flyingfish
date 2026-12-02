@@ -84,6 +84,7 @@ pub struct TpuDevice {
     inner: Rc<ClientInner>,
     device: *mut c_void,
     default_memory: *mut c_void,
+    valid_memories: Vec<*mut c_void>,
     pub attributes: DeviceAttributes,
 }
 
@@ -128,6 +129,7 @@ impl TpuDevice {
         let default_memory = api.device_default_memory(device)?;
         let default_memory_kind = api.memory_kind(default_memory)?;
         let addressable_memories = api.device_addressable_memories(device)?;
+        let valid_memories = collect_valid_memories(default_memory, &addressable_memories)?;
         let memory_stats = api.device_memory_stats(device)?;
 
         let attributes = DeviceAttributes {
@@ -152,6 +154,7 @@ impl TpuDevice {
             inner,
             device,
             default_memory,
+            valid_memories,
             attributes,
         })
     }
@@ -304,10 +307,7 @@ impl TpuDevice {
             "upload_bf16 length {} != dims product {elems}",
             data.len()
         );
-        let (device, memory) = match target_memory {
-            Some(info) => (ptr::null_mut(), info.handle),
-            None => (self.device, ptr::null_mut()),
-        };
+        let (device, memory) = self.resolve_target_memory(target_memory)?;
         let handle = unsafe {
             self.inner.api.buffer_from_host_buffer(
                 self.inner.client,
@@ -420,10 +420,7 @@ impl TpuDevice {
         target_memory: Option<&MemoryKindInfo>,
     ) -> Result<TpuBuffer> {
         let dims = [i64::try_from(data.len()).context("u8 buffer length overflows i64")?];
-        let (device, memory) = match target_memory {
-            Some(info) => (ptr::null_mut(), info.handle),
-            None => (self.device, ptr::null_mut()),
-        };
+        let (device, memory) = self.resolve_target_memory(target_memory)?;
         let handle = unsafe {
             self.inner.api.buffer_from_host_buffer(
                 self.inner.client,
@@ -466,10 +463,7 @@ impl TpuDevice {
             "upload_f32 length {} != dims product {elems}",
             data.len()
         );
-        let (device, memory) = match target_memory {
-            Some(info) => (ptr::null_mut(), info.handle),
-            None => (self.device, ptr::null_mut()),
-        };
+        let (device, memory) = self.resolve_target_memory(target_memory)?;
         let handle = unsafe {
             self.inner.api.buffer_from_host_buffer(
                 self.inner.client,
@@ -490,7 +484,15 @@ impl TpuDevice {
         })
     }
 
+    fn resolve_target_memory(
+        &self,
+        target_memory: Option<&MemoryKindInfo>,
+    ) -> Result<(*mut c_void, *mut c_void)> {
+        resolve_target_memory_handle(self.device, &self.valid_memories, target_memory)
+    }
+
     pub fn copy_buffer_to_default_hbm(&self, src: &TpuBuffer) -> Result<TpuBuffer> {
+        ensure_same_client(&self.inner, &src.inner, "copy_buffer_to_default_hbm")?;
         let handle = self
             .inner
             .api
@@ -503,6 +505,7 @@ impl TpuDevice {
     }
 
     pub fn copy_buffer_to_default_hbm_async(&self, src: &TpuBuffer) -> Result<TpuBuffer> {
+        ensure_same_client(&self.inner, &src.inner, "copy_buffer_to_default_hbm_async")?;
         let handle = self
             .inner
             .api
@@ -515,35 +518,24 @@ impl TpuDevice {
     }
 
     pub fn alloc_dma_mapped(&self, len: usize) -> Result<DmaMappedHostBuffer> {
-        ensure!(len > 0, "DMA-mapped buffer length must be positive");
-        let mut raw: *mut c_void = ptr::null_mut();
-        // SAFETY: 4096-byte page alignment is a power of two and multiple of sizeof(void*).
-        let rc = unsafe { libc::posix_memalign(&mut raw, 4096, len) };
-        if rc != 0 || raw.is_null() {
-            bail!("posix_memalign(4096, {len}) failed: errno={rc}");
-        }
-        // Touch pages and attempt mlock (non-fatal if RLIMIT_MEMLOCK denies it; status is reported).
-        unsafe { ptr::write_bytes(raw as *mut u8, 0, len) };
-        let mlock_rc = unsafe { libc::mlock(raw, len) };
-        let mlocked = mlock_rc == 0;
-        let mlock_errno = if mlocked {
-            0
-        } else {
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
-        };
-        if let Err(err) = unsafe { self.inner.api.dma_map(self.inner.client, raw, len) } {
-            if mlocked {
-                unsafe { libc::munlock(raw, len) };
-            }
-            unsafe { libc::free(raw) };
+        let region = alloc_host_dma_region(len)?;
+        // SAFETY: `region.ptr..region.ptr+region.mapped_len` is an exclusive, page-aligned, prefaulted mapping.
+        if let Err(err) = unsafe {
+            self.inner
+                .api
+                .dma_map(self.inner.client, region.ptr, region.mapped_len)
+        } {
+            // SAFETY: `dma_map` failed; no device DMA references `region.ptr`.
+            unsafe { unmap_host_dma_region(region.ptr, region.mapped_len, region.mlocked) };
             return Err(err);
         }
         Ok(DmaMappedHostBuffer {
             inner: Rc::clone(&self.inner),
-            ptr: raw,
+            ptr: region.ptr,
             len,
-            mlocked,
-            mlock_errno,
+            mapped_len: region.mapped_len,
+            mlocked: region.mlocked,
+            mlock_errno: region.mlock_errno,
         })
     }
 }
@@ -552,27 +544,200 @@ pub struct DmaMappedHostBuffer {
     inner: Rc<ClientInner>,
     ptr: *mut c_void,
     len: usize,
+    mapped_len: usize,
     pub mlocked: bool,
     pub mlock_errno: i32,
 }
 
 impl DmaMappedHostBuffer {
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` owns `self.mapped_len >= self.len` initialized bytes with `self.len <= isize::MAX`.
         unsafe { slice::from_raw_parts(self.ptr as *const u8, self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` exclusively owns `self.mapped_len >= self.len` initialized bytes with `self.len <= isize::MAX`.
         unsafe { slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
     }
 }
 
 impl Drop for DmaMappedHostBuffer {
     fn drop(&mut self) {
-        let _ = unsafe { self.inner.api.dma_unmap(self.inner.client, self.ptr) };
-        if self.mlocked {
-            unsafe { libc::munlock(self.ptr, self.len) };
+        // SAFETY: `self.ptr` was DMA-mapped on `self.inner.client` in `alloc_dma_mapped`.
+        let unmapped = unsafe { self.inner.api.dma_unmap(self.inner.client, self.ptr) }.is_ok();
+        // SAFETY: releases the mapping only when `dma_unmap` succeeded; retains it on failure.
+        let _ = unsafe {
+            release_host_dma_region_if_unmapped(self.ptr, self.mapped_len, self.mlocked, unmapped)
+        };
+    }
+}
+
+fn collect_valid_memories(
+    default_memory: *mut c_void,
+    addressable_memories: &[MemoryKindInfo],
+) -> Result<Vec<*mut c_void>> {
+    ensure!(
+        !default_memory.is_null(),
+        "TPU default memory handle is null"
+    );
+    let mut valid = Vec::with_capacity(addressable_memories.len() + 1);
+    valid.push(default_memory);
+    for info in addressable_memories {
+        ensure!(
+            !info.handle.is_null(),
+            "TPU addressable memory '{}' handle is null",
+            info.kind
+        );
+        if !valid.contains(&info.handle) {
+            valid.push(info.handle);
         }
-        unsafe { libc::free(self.ptr) };
+    }
+    Ok(valid)
+}
+
+fn resolve_target_memory_handle(
+    device: *mut c_void,
+    valid_memories: &[*mut c_void],
+    target_memory: Option<&MemoryKindInfo>,
+) -> Result<(*mut c_void, *mut c_void)> {
+    match target_memory {
+        Some(info) => {
+            ensure!(
+                !info.handle.is_null(),
+                "target TPU memory '{}' handle is null",
+                info.kind
+            );
+            ensure!(
+                valid_memories.contains(&info.handle),
+                "target TPU memory '{}' ({:p}) does not belong to this TPU device",
+                info.kind,
+                info.handle
+            );
+            Ok((ptr::null_mut(), info.handle))
+        }
+        None => {
+            ensure!(!device.is_null(), "TPU device handle is null");
+            Ok((device, ptr::null_mut()))
+        }
+    }
+}
+
+fn ensure_same_client<T>(expected: &Rc<T>, actual: &Rc<T>, op: &str) -> Result<()> {
+    ensure!(
+        Rc::ptr_eq(expected, actual),
+        "{op}: TPU buffer belongs to a different PJRT client"
+    );
+    Ok(())
+}
+
+struct HostDmaRegion {
+    ptr: *mut c_void,
+    mapped_len: usize,
+    mlocked: bool,
+    mlock_errno: i32,
+}
+
+fn os_page_size() -> Result<usize> {
+    // SAFETY: `_SC_PAGESIZE` is a valid `sysconf` query.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(raw)
+        .ok()
+        .filter(|&p| p.is_power_of_two())
+        .with_context(|| format!("sysconf(_SC_PAGESIZE) returned invalid page size {raw}"))
+}
+
+fn dma_mapped_size(len: usize, page_size: usize) -> Result<usize> {
+    ensure!(len > 0, "DMA-mapped buffer length must be positive");
+    ensure!(
+        page_size.is_power_of_two(),
+        "invalid OS page size {page_size}"
+    );
+    ensure!(
+        len <= isize::MAX as usize,
+        "DMA-mapped buffer length {len} exceeds isize::MAX"
+    );
+    len.checked_next_multiple_of(page_size)
+        .filter(|&n| n <= isize::MAX as usize)
+        .with_context(|| {
+            format!(
+                "DMA-mapped buffer length {len} overflows page-aligned limit (page_size={page_size})"
+            )
+        })
+}
+
+fn alloc_host_dma_region(len: usize) -> Result<HostDmaRegion> {
+    let page_size = os_page_size()?;
+    let mapped_len = dma_mapped_size(len, page_size)?;
+    // SAFETY: anonymous private `mmap` of `mapped_len > 0` page-aligned bytes.
+    let raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            mapped_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED || raw.is_null() {
+        let err = std::io::Error::last_os_error();
+        bail!("mmap({mapped_len}) failed: {err}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `raw` is a live page-aligned `mmap` region of `mapped_len` bytes.
+        let rc = unsafe { libc::madvise(raw, mapped_len, libc::MADV_DONTFORK) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `raw` is a live `mapped_len`-byte `mmap` region not yet DMA-mapped.
+            let _ = unsafe { libc::munmap(raw, mapped_len) };
+            bail!("madvise(MADV_DONTFORK, {mapped_len}) failed: {err}");
+        }
+    }
+    // Prefault 1 byte per OS page; `MAP_ANONYMOUS` pages are kernel zero-filled.
+    let base = raw.cast::<u8>();
+    for offset in (0..mapped_len).step_by(page_size) {
+        // SAFETY: `offset < mapped_len <= isize::MAX` inside the writable `mmap` region.
+        unsafe { ptr::write_volatile(base.add(offset), 0u8) };
+    }
+    // `mlock` is non-fatal when `RLIMIT_MEMLOCK` denies it; lock status is surfaced to callers.
+    // SAFETY: `raw..raw+mapped_len` is a live page-aligned `mmap` region.
+    let mlock_rc = unsafe { libc::mlock(raw, mapped_len) };
+    let mlocked = mlock_rc == 0;
+    let mlock_errno = if mlocked {
+        0
+    } else {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    };
+    Ok(HostDmaRegion {
+        ptr: raw,
+        mapped_len,
+        mlocked,
+        mlock_errno,
+    })
+}
+
+unsafe fn unmap_host_dma_region(ptr: *mut c_void, mapped_len: usize, mlocked: bool) {
+    if mlocked {
+        // SAFETY: caller guarantees `ptr..ptr+mapped_len` is a locked `mmap` region.
+        let _ = unsafe { libc::munlock(ptr, mapped_len) };
+    }
+    // SAFETY: caller guarantees `ptr..ptr+mapped_len` is a live `mmap` region.
+    let _ = unsafe { libc::munmap(ptr, mapped_len) };
+}
+
+unsafe fn release_host_dma_region_if_unmapped(
+    ptr: *mut c_void,
+    mapped_len: usize,
+    mlocked: bool,
+    dma_unmap_ok: bool,
+) -> bool {
+    if dma_unmap_ok {
+        // SAFETY: caller guarantees `ptr..ptr+mapped_len` is a live `mmap` region and `dma_unmap` succeeded.
+        unsafe { unmap_host_dma_region(ptr, mapped_len, mlocked) };
+        true
+    } else {
+        false
     }
 }
 
@@ -1075,6 +1240,159 @@ fn checked_elements(dims: &[i64]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_target_memory_and_client_identity_reject_null_and_foreign_handles() -> Result<()> {
+        let mut dev_slot = 1u8;
+        let mut default_mem_slot = 2u8;
+        let mut pinned_mem_slot = 3u8;
+        let mut foreign_mem_slot = 4u8;
+
+        let dev_ptr = ptr::from_mut(&mut dev_slot).cast::<c_void>();
+        let default_ptr = ptr::from_mut(&mut default_mem_slot).cast::<c_void>();
+        let pinned_ptr = ptr::from_mut(&mut pinned_mem_slot).cast::<c_void>();
+        let foreign_ptr = ptr::from_mut(&mut foreign_mem_slot).cast::<c_void>();
+
+        let mems = [
+            MemoryKindInfo {
+                kind: "device".into(),
+                handle: default_ptr,
+            },
+            MemoryKindInfo {
+                kind: "pinned_host".into(),
+                handle: pinned_ptr,
+            },
+        ];
+        let null_info = MemoryKindInfo {
+            kind: "pinned_host".into(),
+            handle: ptr::null_mut(),
+        };
+        let foreign_info = MemoryKindInfo {
+            kind: "pinned_host".into(),
+            handle: foreign_ptr,
+        };
+
+        assert!(collect_valid_memories(ptr::null_mut(), slice::from_ref(&mems[1])).is_err());
+        assert!(collect_valid_memories(default_ptr, slice::from_ref(&null_info)).is_err());
+
+        let valid = collect_valid_memories(default_ptr, &mems)?;
+        assert_eq!(valid, vec![default_ptr, pinned_ptr]);
+
+        assert_eq!(
+            resolve_target_memory_handle(dev_ptr, &valid, None)?,
+            (dev_ptr, ptr::null_mut())
+        );
+        assert!(resolve_target_memory_handle(ptr::null_mut(), &valid, None).is_err());
+        assert_eq!(
+            resolve_target_memory_handle(dev_ptr, &valid, Some(&mems[0]))?,
+            (ptr::null_mut(), default_ptr)
+        );
+        assert_eq!(
+            resolve_target_memory_handle(dev_ptr, &valid, Some(&mems[1]))?,
+            (ptr::null_mut(), pinned_ptr)
+        );
+
+        let null_err = resolve_target_memory_handle(dev_ptr, &[ptr::null_mut()], Some(&null_info))
+            .expect_err("null memory handle must be rejected")
+            .to_string();
+        assert!(null_err.contains("null"), "{null_err}");
+
+        let foreign_err = resolve_target_memory_handle(dev_ptr, &valid, Some(&foreign_info))
+            .expect_err("foreign memory handle must be rejected")
+            .to_string();
+        assert!(foreign_err.contains("pinned_host"), "{foreign_err}");
+
+        let client_a = Rc::new(0x1111usize);
+        let client_a_clone = Rc::clone(&client_a);
+        let client_b = Rc::new(0x1111usize);
+        ensure_same_client(&client_a, &client_a_clone, "copy_buffer_to_default_hbm")?;
+        let client_err = ensure_same_client(&client_a, &client_b, "copy_buffer_to_default_hbm")
+            .expect_err("cross-client buffer must be rejected")
+            .to_string();
+        assert!(
+            client_err.contains("copy_buffer_to_default_hbm")
+                && client_err.contains("different PJRT client"),
+            "{client_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dma_mapped_size_and_dedicated_mmap_lifecycle() -> Result<()> {
+        let max_isize = isize::MAX as usize;
+
+        assert!(dma_mapped_size(0, 4096).is_err());
+        assert!(dma_mapped_size(1, 0).is_err());
+        assert!(dma_mapped_size(1, 3000).is_err());
+        assert!(dma_mapped_size(max_isize + 1, 4096).is_err());
+        assert!(dma_mapped_size(usize::MAX, 4096).is_err());
+        assert!(dma_mapped_size(max_isize, 4096).is_err());
+        assert!(dma_mapped_size(max_isize - 4094, 4096).is_err());
+        assert!(dma_mapped_size(max_isize - 65534, 65536).is_err());
+        assert!(alloc_host_dma_region(0).is_err());
+        assert!(alloc_host_dma_region(max_isize + 1).is_err());
+
+        assert_eq!(dma_mapped_size(1, 4096)?, 4096);
+        assert_eq!(dma_mapped_size(4096, 4096)?, 4096);
+        assert_eq!(dma_mapped_size(4097, 4096)?, 8192);
+        assert_eq!(dma_mapped_size(max_isize - 4095, 4096)?, max_isize - 4095);
+        assert_eq!(dma_mapped_size(1, 65536)?, 65536);
+        assert_eq!(dma_mapped_size(65536, 65536)?, 65536);
+        assert_eq!(dma_mapped_size(65537, 65536)?, 131_072);
+        assert_eq!(
+            dma_mapped_size(max_isize - 65535, 65536)?,
+            max_isize - 65535
+        );
+
+        let page_size = os_page_size()?;
+        assert!(page_size.is_power_of_two());
+        let req_len = page_size + (page_size / 2).max(1);
+        let region = alloc_host_dma_region(req_len)?;
+        assert!(!region.ptr.is_null());
+        assert!((region.ptr as usize).is_multiple_of(page_size));
+        assert_eq!(region.mapped_len, page_size * 2);
+        if region.mlocked {
+            assert_eq!(region.mlock_errno, 0);
+        } else {
+            assert_ne!(region.mlock_errno, 0);
+        }
+
+        {
+            let bytes =
+                unsafe { slice::from_raw_parts_mut(region.ptr.cast::<u8>(), region.mapped_len) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            bytes[0] = 0x5a;
+            bytes[page_size] = 0xa5;
+            bytes[req_len - 1] = 0x3c;
+            assert_eq!(bytes[0], 0x5a);
+            assert_eq!(bytes[page_size], 0xa5);
+            assert_eq!(bytes[req_len - 1], 0x3c);
+        }
+
+        // Failed dma_unmap retains the mapping rather than unmapping memory device DMA may access.
+        let released_on_err = unsafe {
+            release_host_dma_region_if_unmapped(
+                region.ptr,
+                region.mapped_len,
+                region.mlocked,
+                false,
+            )
+        };
+        assert!(!released_on_err);
+        {
+            let retained =
+                unsafe { slice::from_raw_parts(region.ptr.cast::<u8>(), region.mapped_len) };
+            assert_eq!(retained[0], 0x5a);
+            assert_eq!(retained[page_size], 0xa5);
+            assert_eq!(retained[req_len - 1], 0x3c);
+        }
+
+        let released_on_ok = unsafe {
+            release_host_dma_region_if_unmapped(region.ptr, region.mapped_len, region.mlocked, true)
+        };
+        assert!(released_on_ok);
+        Ok(())
+    }
 
     fn stats_with_peak(peak: i64) -> CompiledMemoryStats {
         CompiledMemoryStats {
