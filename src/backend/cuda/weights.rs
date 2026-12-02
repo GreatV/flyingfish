@@ -402,6 +402,7 @@ pub(crate) struct CohortStorage {
     disk: crate::experts::disk::DiskReader,
     backing: Option<crate::experts::arena::BlockLease>,
     claims: Vec<crate::experts::arena::WriteClaim>,
+    upload_unretired: bool,
     ready: crate::backend::gpu::CudaEvent,
     readers: crate::backend::gpu::CudaEvent,
     upload: Arc<CudaStream>,
@@ -487,6 +488,7 @@ impl CohortStorage {
             disk,
             backing,
             claims: Vec::with_capacity(capacity.prefill_staging_slots as usize),
+            upload_unretired: false,
             ready,
             readers: device.ctx.new_event(None)?,
             upload: device.upload.clone(),
@@ -578,7 +580,7 @@ impl CohortStorage {
         layer: u32,
         experts: &[u32],
     ) -> Result<[u64; 2]> {
-        use crate::experts::plan::Tier;
+        ensure!(!self.upload_unretired, "cohort upload could not be retired");
         ensure!(
             !experts.is_empty() && experts.len() <= self.staging as usize,
             "cohort wave outside staging capacity"
@@ -587,6 +589,29 @@ impl CohortStorage {
         self.claims.clear();
         self.readers.record(stream)?;
         self.upload.wait(&self.readers)?;
+        let result = self.submit_wave(layer, experts);
+        // The event covers every submitted prefix, including a wave that returned a read error.
+        if let Err(record) = self.ready.record(&self.upload) {
+            let mut failure =
+                anyhow::Error::from(record).context("record cohort upload completion");
+            if let Err(drain) = self.upload.synchronize() {
+                self.upload_unretired = true;
+                // The registered allocation has no proven completion, including at teardown.
+                std::mem::forget(self.storage.host.take());
+                failure = failure.context(format!("drain cohort upload: {drain}"));
+            }
+            return Err(match result {
+                Ok(_) => failure,
+                Err(error) => error.context(format!("{failure:#}")),
+            });
+        }
+        let bytes = result?;
+        stream.wait(&self.ready)?;
+        Ok(bytes)
+    }
+
+    fn submit_wave(&mut self, layer: u32, experts: &[u32]) -> Result<[u64; 2]> {
+        use crate::experts::plan::Tier;
         let mut bytes = [0u64; 2];
         for (slot, &expert) in experts.iter().enumerate() {
             let destination = self.storage.staging(slot as u32)?.0;
@@ -621,16 +646,15 @@ impl CohortStorage {
                     guard.copy_logical(claim.slice()?)?;
                     drop(guard);
                     // The writer claim remains owned until ready synchronizes the upload.
-                    unsafe {
-                        super::copy::htod_async(destination, claim.slice()?, &self.upload)?;
-                    }
+                    let submitted = unsafe {
+                        super::copy::htod_async(destination, claim.slice()?, &self.upload)
+                    };
                     self.claims.push(claim);
+                    submitted?;
                     bytes[1] += self.catalogue.slot_bytes();
                 }
             }
         }
-        self.ready.record(&self.upload)?;
-        stream.wait(&self.ready)?;
         Ok(bytes)
     }
 }
@@ -6335,6 +6359,93 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
+        use crate::experts::{plan::cohort_capacity, runtime::tests::staged};
+        unsafe extern "C" fn hold(data: *mut std::ffi::c_void) {
+            let release = unsafe { Box::from_raw(data.cast::<mpsc::Receiver<()>>()) };
+            let _ = release.recv();
+        }
+
+        let geometry = ExpertGeometry {
+            first_layer: 0,
+            layers: 2,
+            experts: 8,
+            hidden: 128,
+            intermediate: 32,
+            top_k: 2,
+        };
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * slot,
+            11 * slot,
+            2,
+            2,
+        )?;
+        let device = Device::new(0)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let gate = 2 * 32 * 128 * 2usize;
+        let down = 128 * 32 * 2usize;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len((8 * gate + 6 * down) as u64)?;
+        let stale = device.upload.record_event(None)?;
+        stale.synchronize()?;
+        let (release, wait) = mpsc::channel();
+        let wait = Box::into_raw(Box::new(wait));
+        // The callback owns the receiver; dropping the sender on any exit releases it.
+        if let Err(err) =
+            unsafe { super::super::launch_host_func(&device.upload, hold, wait.cast()) }
+        {
+            drop(unsafe { Box::from_raw(wait) });
+            return Err(err);
+        }
+        let failed = store
+            .stage(&device.stream, 0, &[4, 7])
+            .expect_err("truncated expert was accepted");
+        assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+        assert_eq!(store.claims.len(), 1);
+        assert!(stale.is_complete());
+        assert!(
+            !store.ready.is_complete(),
+            "failed wave still exposes the completed prior event"
+        );
+        release.send(())?;
+        store.ready.synchronize()?;
+        std::fs::write(&path, &archive)?;
+        let mut observed = vec![0u8; slot as usize];
+        for expert in [4usize, 7] {
+            if expert == 7 {
+                assert_eq!(store.stage(&device.stream, 0, &[7])?, [0, slot]);
+            }
+            let (address, _) = store.staged(0)?;
+            unsafe { super::super::copy::dtoh_async(&mut observed, address, &device.stream)? };
+            device.stream.synchronize()?;
+            assert_eq!(
+                &observed[..gate],
+                &archive[expert * gate..(expert + 1) * gate]
+            );
+            assert_eq!(
+                &observed[gate..],
+                &archive[8 * gate + expert * down..8 * gate + (expert + 1) * down]
+            );
+        }
+        println!(
+            "PASS partial_cohort_wave disk_reads=2 failed_expert=7 stale_event_detected=true generations=2 byte_mismatches=0"
+        );
         Ok(())
     }
 

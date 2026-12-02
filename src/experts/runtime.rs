@@ -1789,7 +1789,7 @@ struct FrozenAdmit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
     use crate::experts::plan::{PlanInputs, Reserves, ServiceCell, ServiceTable, capacity};
@@ -1921,10 +1921,10 @@ mod tests {
             .collect()
     }
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -1948,7 +1948,7 @@ mod tests {
         Ok(TempDir(dir))
     }
 
-    fn staged(geometry: ExpertGeometry) -> Result<(TempDir, ExpertCatalogue)> {
+    pub(crate) fn staged(geometry: ExpertGeometry) -> Result<(TempDir, ExpertCatalogue)> {
         let dir = temp_dir("ranges")?;
         let manifest = manifest(geometry);
         let mut bytes = 0usize;
