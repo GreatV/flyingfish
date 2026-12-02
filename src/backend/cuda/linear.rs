@@ -3700,7 +3700,7 @@ mod tests {
             device.ctx.disable_event_tracking();
         }
         let stream = &device.stream;
-        let rows = crate::mtp::MAX_VERIFY_ROWS;
+        let rows = crate::linear_plan::MAX_SKINNY_ROWS;
         let published = Fp8Ops::in_half(&device.ctx, rows, false)?;
         let stored = Fp8Ops::in_half(&device.ctx, rows, true)?;
         let mut bits = 0x243f_6a88_85a3_08d3u64;
