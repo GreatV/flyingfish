@@ -645,7 +645,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
 
     let mut expected: [Vec<u16>; 5] = Default::default();
     let mut reference_disagreements = 0;
-    let route = |r: usize| bf16::from_f32(if r % 2 == 0 { 0.5 } else { 0.75 });
+    let route = |r: usize| bf16::from_f32(if r.is_multiple_of(2) { 0.5 } else { 0.75 });
     for (r, input) in fx.x.chunks_exact(h).take(65).enumerate() {
         expected[0].extend(input.iter().map(|x| bits(x.to_f32())));
         let mut activation = Vec::with_capacity(i);
