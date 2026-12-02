@@ -2339,7 +2339,15 @@ pub fn image_latents_with_device(
     }
 
     // 2. Build presentation, run vision tower when references are present, then run 50-layer conditioner.
-    let pres = image_presentation(model, &spec, &request.prompt, &request.references)?;
+    let encoder = model.join("text_encoder");
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+    let pres = image_presentation(
+        model,
+        &spec,
+        &request.prompt,
+        &request.references,
+        (&encoder, &tokenizer),
+    )?;
     let layout = image_layout(
         &spec,
         &pres.text_tags,

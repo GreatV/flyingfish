@@ -1544,6 +1544,8 @@ fn video(cli: &Cli) -> Result<()> {
             runtime_dir: cli.runtime_dir(),
             verbose: cli.verbose,
         };
+        let encoder = base.as_deref().unwrap_or(&cli.model).join("text_encoder");
+        let text_tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Request {
@@ -1618,9 +1620,11 @@ fn video(cli: &Cli) -> Result<()> {
         let once = |record: Request| -> Result<()> {
             let paths = validate_output(&record.output)?;
             let generated = match model_request(&record)? {
-                ModelRequest::MiniMax(request) => run_minimax_h3_i2va(&request, options.clone()),
+                ModelRequest::MiniMax(request) => {
+                    run_minimax_h3_i2va(&request, (&encoder, &text_tokenizer), options.clone())
+                }
                 ModelRequest::HyperFlow(request) => {
-                    run_hyperflow_h3_video(&request, options.clone())
+                    run_hyperflow_h3_video(&request, (&encoder, &text_tokenizer), options.clone())
                 }
             }?;
             write_video(paths, generated, record.seed, *json)
@@ -1651,8 +1655,8 @@ fn video(cli: &Cli) -> Result<()> {
                 return once(first);
             };
             let prepare = |request: &Request| match model_request(request)? {
-                ModelRequest::MiniMax(request) => request.prepare(),
-                ModelRequest::HyperFlow(request) => request.prepare(),
+                ModelRequest::MiniMax(request) => request.prepare((&encoder, &text_tokenizer)),
+                ModelRequest::HyperFlow(request) => request.prepare((&encoder, &text_tokenizer)),
             };
             let check_requests = [Ok(first), Ok(second)]
                 .into_iter()
