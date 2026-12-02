@@ -236,7 +236,13 @@ __device__ __forceinline__ float2 e4m3_decode_pair(uint16_t packed) {
 __device__ __forceinline__ float fp8_block_scale(float value) { return value; }
 __device__ __forceinline__ float fp8_block_scale(uint8_t value) { return e8m0_decode(value); }
 
-template <typename Scale, int BLOCK, bool Compensated = false>
+struct Fp8BlockBf16Word {
+    __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
+        return __float2bfloat16_rn(value);
+    }
+};
+
+template <typename Scale, int BLOCK, bool Compensated = false, typename Output = Fp8BlockBf16Word>
 __device__ __forceinline__ void fp8_block_decode(
         const uint8_t* w, const Scale* sw, const uint8_t* x, const Scale* sx,
         __nv_bfloat16* y, int m, int n, int k, uint64_t tile) {
@@ -275,5 +281,5 @@ __device__ __forceinline__ void fp8_block_decode(
             }
         }
     }
-    if (lane == 0) y[row * n + col] = __float2bfloat16_rn(total);
+    if (lane == 0) y[row * n + col] = Output::encode(total);
 }
