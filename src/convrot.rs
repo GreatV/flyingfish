@@ -563,8 +563,12 @@ mod plan {
         rows: usize,
         (k, n): (usize, usize),
     ) -> Option<u8> {
-        if !matches!(info.arch, crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80)
-            || info.warp != 32
+        let stages: &[u8] = match info.arch {
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80 => &[4, 3, 2],
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 75 => &[2],
+            _ => return None,
+        };
+        if info.warp != 32
             || info.sms == 0
             || rows < TENSOR_CORE_ROWS
             || k < 64
@@ -573,7 +577,7 @@ mod plan {
         {
             return None;
         }
-        [4u8, 3, 2].into_iter().find(|&stages| {
+        stages.iter().copied().find(|&stages| {
             info.optin_shared_bytes
                 >= ProductKernel::NFastSwizzled { stages }.shared_mem_bytes(&info.arch) as usize
         })
@@ -590,6 +594,7 @@ mod runtime {
     use anyhow::{Context, Result, ensure};
 
     pub struct ConvrotFns {
+        module: std::sync::Arc<crate::backend::gpu::CudaModule>,
         linear: crate::backend::gpu::CudaFunction,
         fwht_reg: [[crate::backend::gpu::CudaFunction; 3]; 2],
         fwht_smem: [crate::backend::gpu::CudaFunction; 2],
@@ -602,6 +607,12 @@ mod runtime {
         m_fast_one_barrier: Option<crate::backend::gpu::CudaFunction>,
         n_fast_swizzled: [Option<crate::backend::gpu::CudaFunction>; 3],
         optin: usize,
+    }
+
+    impl ConvrotFns {
+        pub(crate) fn module(&self) -> &std::sync::Arc<crate::backend::gpu::CudaModule> {
+            &self.module
+        }
     }
 
     pub struct ConvrotArgs {
@@ -702,8 +713,16 @@ mod runtime {
         let arch = &device.info.arch;
         let smem = product.shared_mem_bytes(arch) as usize;
         let symbol = product.symbol_name_for(arch);
+        let supported = arch_supported(arch)
+            || matches!(
+                (arch, product),
+                (
+                    crate::backend::setup::DeviceArchitecture::Cuda(sm),
+                    ProductKernel::NFastSwizzled { stages: 2 },
+                ) if *sm >= 75
+            );
         ensure!(
-            arch_supported(arch) && device.info.warp == 32,
+            supported && device.info.warp == 32,
             "ConvRot {symbol} requires supported warp32 arch (arch={} warp={})",
             device.info.arch,
             device.info.warp,
@@ -1019,14 +1038,18 @@ mod runtime {
             product_function(&module, &arch, ProductKernel::NFast)?,
             product_function(&module, &arch, ProductKernel::NFastLdsm)?,
         ];
+        #[cfg(feature = "cuda")]
+        let binary_version = {
+            let version = product[0].get_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_BINARY_VERSION,
+            )?;
+            ensure!(version > 0, "corrupt ConvRot binary version {version}");
+            version
+        };
         let (striped, sm120_binary) = {
             #[cfg(feature = "cuda")]
             {
-                let version = product[0].get_attribute(
-                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_BINARY_VERSION,
-            )?;
-                ensure!(version > 0, "corrupt ConvRot binary version {version}");
-                (version >= 80, version == 120)
+                (binary_version >= 80, binary_version == 120)
             }
             #[cfg(feature = "rocm")]
             {
@@ -1089,16 +1112,29 @@ mod runtime {
         let n_fast_swizzled = {
             #[cfg(feature = "cuda")]
             {
-                if matches!(
-                    arch,
-                    crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
-                ) && striped
-                {
-                    load_staged_products(&module, &arch, optin, |stages| {
-                        ProductKernel::NFastSwizzled { stages }
-                    })?
-                } else {
-                    [None, None, None]
+                match arch {
+                    crate::backend::setup::DeviceArchitecture::Cuda(sm)
+                        if sm >= 80 && binary_version >= 80 =>
+                    {
+                        load_staged_products(&module, &arch, optin, |stages| {
+                            ProductKernel::NFastSwizzled { stages }
+                        })?
+                    }
+                    crate::backend::setup::DeviceArchitecture::Cuda(sm)
+                        if sm >= 75 && binary_version >= 75 =>
+                    {
+                        [
+                            load_staged_slot(
+                                &module,
+                                &arch,
+                                optin,
+                                ProductKernel::NFastSwizzled { stages: 2 },
+                            )?,
+                            None,
+                            None,
+                        ]
+                    }
+                    _ => [None, None, None],
                 }
             }
             #[cfg(feature = "rocm")]
@@ -1119,6 +1155,7 @@ mod runtime {
             };
         Ok(ConvrotFns {
             linear: module.load_function("convrot_linear")?,
+            module,
             fwht_reg,
             fwht_smem,
             #[cfg(test)]

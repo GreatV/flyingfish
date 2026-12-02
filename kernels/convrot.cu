@@ -1,6 +1,16 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// sm75: cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32. mma.bf16 and mma.m16n8k32 trap.
+// sm75: 16-bit loads/stores use FP16 with ff_fp16_store_fault overflow checks; INT8 MMA uses 4x m8n8k16.
 #include "gpu_compat.cuh"
+#include "ff_sm75_f16.cuh"
+#define __bfloat162float(v) ff_f32_from_f16((v))
+#define __bfloat1622float2(v) ff_f32x2((v))
+#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
+#define __hadd(a, b) ff_hadd((a), (b))
+#define __hadd2(a, b) ff_hadd2((a), (b))
+#define __hsub(a, b) ff_hsub((a), (b))
+#define __hmul(a, b) ff_hmul((a), (b))
 
 // H4 = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]].
 __device__ int convrot_h4(int row, int col) {
@@ -118,28 +128,20 @@ __device__ __forceinline__ int convrot_segment_offset(int row, int column) {
     }
 }
 
-__device__ __forceinline__ void convrot_cp16(void* dst, const void* src, int sz) {
-    unsigned x = 0u, y = 0u, z = 0u, w = 0u;
-    if (sz == 16) {
+__device__ __forceinline__ uint4 convrot_ldg_cg_u128(unsigned long long addr, bool live) {
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (live) {
         asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
-                     : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
-                     : "l"(src));
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(addr));
     }
-    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(convrot_smem(dst)), "r"(x), "r"(y), "r"(z), "r"(w));
+    return v;
 }
 
-
-__device__ __forceinline__ void convrot_cp_commit() {
-    asm volatile("" ::: "memory");
+__device__ __forceinline__ void convrot_sts_u128(void* dst, uint4 v) {
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "r"(convrot_smem(dst)), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
-
-
-template <int PENDING>
-__device__ __forceinline__ void convrot_cp_wait() {
-    static_assert(PENDING == 0 || PENDING == 1, "convrot stages");
-    __syncthreads();
-}
-
 
 __device__ __forceinline__ unsigned convrot_lds(const int8_t* p) {
     unsigned v;
@@ -147,102 +149,71 @@ __device__ __forceinline__ unsigned convrot_lds(const int8_t* p) {
     return v;
 }
 
+// 4x mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 matches m16n8k32 fragments with zero shuffles.
 __device__ __forceinline__ void convrot_mma_s8(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
                                                unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("trap;" ::"r"(d0), "r"(d1), "r"(d2), "r"(d3), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0),
-                 "r"(b1));
-}
-
-
-// One 16-byte load per A row segment and two per B row. sz == 0 writes zeros for an OOB row.
-template <bool SWIZZLED>
-__device__ __forceinline__ void convrot_stage(int8_t* smem, const int8_t* __restrict__ codes,
-                                              const int8_t* __restrict__ qweight, int rows, int k, int n, int m0,
-                                              int n0, int k0, int stage) {
-    int8_t* a = smem + stage * CONVROT_STAGE<SWIZZLED>;
-    int8_t* b = a + CONVROT_BM * CONVROT_PRODUCT_STRIDE<SWIZZLED>;
-    const int t = static_cast<int>(threadIdx.x);
-    const int ar = t >> 2;
-    const int aseg = t & 3;
-    const int gr = m0 + ar;
-    const int8_t* asrc = codes;
-    int asz = 0;
-    if (gr < rows) {
-        asrc = codes + (static_cast<long long>(gr) * k + k0 + aseg * 16);
-        asz = 16;
-    }
-    convrot_cp16(a + convrot_segment_offset<SWIZZLED>(ar, aseg * 16), asrc, asz);
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int linear = t + i * 512;
-        const int bc = linear >> 2;
-        const int bseg = linear & 3;
-        const int gc = n0 + bc;
-        const int8_t* bsrc = qweight;
-        int bsz = 0;
-        if (gc < n) {
-            bsrc = qweight + (static_cast<long long>(gc) * k + k0 + bseg * 16);
-            bsz = 16;
-        }
-        convrot_cp16(b + convrot_segment_offset<SWIZZLED>(bc, bseg * 16), bsrc, bsz);
-    }
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
+                 : "+r"(d0), "+r"(d1)
+                 : "r"(a0), "r"(b0), "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
+                 : "+r"(d2), "+r"(d3)
+                 : "r"(a1), "r"(b0), "r"(a3), "r"(b1));
 }
 
 // Lane groupID = lane>>2, thread = lane&3. A u32 at (group, thread*4), (group+8, thread*4),
 // (group, thread*4+16), (group+8, thread*4+16). B u32 at column group, K thread*4 and +16.
-template <bool MATRIX_LOAD, bool SWIZZLED>
-__device__ __forceinline__ void convrot_mma_tile(const int8_t* stage, int (&acc)[2][8][4], int warp_m, int warp_n,
-                                                 int group, int t4, int lane) {
+template <bool MATRIX_LOAD, bool SWIZZLED, int KI>
+__device__ __forceinline__ void convrot_mma_kstep(const int8_t* stage, int (&acc)[2][8][4], int warp_m, int warp_n,
+                                                  int group, int t4, int lane) {
     const int8_t* a = stage;
     const int8_t* b = stage + CONVROT_BM * CONVROT_PRODUCT_STRIDE<SWIZZLED>;
     const int row_base = warp_m * 32;
     const int col_base = warp_n * 64;
+    const int kbase = KI * 32 + t4;
+    unsigned af[2][4];
 #pragma unroll
-    for (int ki = 0; ki < 2; ++ki) {
-        const int kbase = ki * 32 + t4;
-        unsigned af[2][4];
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            if constexpr (MATRIX_LOAD) {
-                const int r = row_base + mi * 16 + (lane & 15);
-                const int k_panel = ki * 32 + (lane >> 4) * 16;
-                convrot_ldsm_x4(af[mi], a + convrot_segment_offset<SWIZZLED>(r, k_panel));
-            } else {
-                const int r = row_base + mi * 16 + group;
-                af[mi][0] = convrot_lds(a + (r * CONVROT_STRIDE + kbase));
-                af[mi][1] = convrot_lds(a + ((r + 8) * CONVROT_STRIDE + kbase));
-                af[mi][2] = convrot_lds(a + (r * CONVROT_STRIDE + kbase + 16));
-                af[mi][3] = convrot_lds(a + ((r + 8) * CONVROT_STRIDE + kbase + 16));
-            }
-        }
-        unsigned bf[8][2];
+    for (int mi = 0; mi < 2; ++mi) {
         if constexpr (MATRIX_LOAD) {
-#pragma unroll
-            for (int ni = 0; ni < 8; ni += 2) {
-                const int c = col_base + ni * 8 + (lane & 7) + (lane >> 4) * 8;
-                const int k_panel = ki * 32 + ((lane >> 3) & 1) * 16;
-                unsigned pair[4];
-                convrot_ldsm_x4(pair, b + convrot_segment_offset<SWIZZLED>(c, k_panel));
-                bf[ni][0] = pair[0];
-                bf[ni][1] = pair[1];
-                bf[ni + 1][0] = pair[2];
-                bf[ni + 1][1] = pair[3];
-            }
+            const int r = row_base + mi * 16 + (lane & 15);
+            const int k_panel = KI * 32 + (lane >> 4) * 16;
+            convrot_ldsm_x4(af[mi], a + convrot_segment_offset<SWIZZLED>(r, k_panel));
         } else {
-#pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                const int c = col_base + ni * 8 + group;
-                bf[ni][0] = convrot_lds(b + (c * CONVROT_STRIDE + kbase));
-                bf[ni][1] = convrot_lds(b + (c * CONVROT_STRIDE + kbase + 16));
-            }
+            const int r = row_base + mi * 16 + group;
+            af[mi][0] = convrot_lds(a + (r * CONVROT_STRIDE + kbase));
+            af[mi][1] = convrot_lds(a + ((r + 8) * CONVROT_STRIDE + kbase));
+            af[mi][2] = convrot_lds(a + (r * CONVROT_STRIDE + kbase + 16));
+            af[mi][3] = convrot_lds(a + ((r + 8) * CONVROT_STRIDE + kbase + 16));
         }
+    }
+    unsigned bf[8][2];
+    if constexpr (MATRIX_LOAD) {
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int ni = 0; ni < 8; ni += 2) {
+            const int c = col_base + ni * 8 + (lane & 7) + (lane >> 4) * 8;
+            const int k_panel = KI * 32 + ((lane >> 3) & 1) * 16;
+            unsigned pair[4];
+            convrot_ldsm_x4(pair, b + convrot_segment_offset<SWIZZLED>(c, k_panel));
+            bf[ni][0] = pair[0];
+            bf[ni][1] = pair[1];
+            bf[ni + 1][0] = pair[2];
+            bf[ni + 1][1] = pair[3];
+        }
+    } else {
 #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                convrot_mma_s8(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3], af[mi][0],
-                               af[mi][1], af[mi][2], af[mi][3], bf[ni][0], bf[ni][1]);
-            }
+        for (int ni = 0; ni < 8; ++ni) {
+            const int c = col_base + ni * 8 + group;
+            bf[ni][0] = convrot_lds(b + (c * CONVROT_STRIDE + kbase));
+            bf[ni][1] = convrot_lds(b + (c * CONVROT_STRIDE + kbase + 16));
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            convrot_mma_s8(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3], af[mi][0],
+                           af[mi][1], af[mi][2], af[mi][3], bf[ni][0], bf[ni][1]);
         }
     }
 }
@@ -289,21 +260,66 @@ __device__ __forceinline__ void convrot_product_tile(
             for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0;
         }
     }
+    const int t = static_cast<int>(threadIdx.x);
+    const int row_off = t >> 2;
+    const int seg = (t & 3) * 16;
+    const int gr = m0 + row_off;
+    const int gc0 = n0 + row_off;
+    const int gc1 = gc0 + 128;
+    const bool a_live = gr < rows;
+    const bool b0_live = gc0 < n;
+    const bool b1_live = gc1 < n;
+    unsigned long long a_addr =
+        reinterpret_cast<unsigned long long>(codes) + static_cast<unsigned long long>(static_cast<long long>(gr) * k + seg);
+    unsigned long long b0_addr = reinterpret_cast<unsigned long long>(qweight) +
+                                 static_cast<unsigned long long>(static_cast<long long>(gc0) * k + seg);
+    const unsigned long long b1_delta = static_cast<unsigned long long>(static_cast<long long>(k) << 7);
+    const int st_off = convrot_segment_offset<SWIZZLED>(row_off, seg);
+    constexpr int B_BASE = CONVROT_BM * CONVROT_PRODUCT_STRIDE<SWIZZLED>;
+    constexpr int B1_OFF = B_BASE + 128 * CONVROT_PRODUCT_STRIDE<SWIZZLED>;
     const int tiles = k >> 6;
     int stage = 0;
-    convrot_stage<SWIZZLED>(smem, codes, qweight, rows, k, n, m0, n0, 0, 0);
-    convrot_cp_commit();
+    {
+        const uint4 va = convrot_ldg_cg_u128(a_addr, a_live);
+        const uint4 vb0 = convrot_ldg_cg_u128(b0_addr, b0_live);
+        const uint4 vb1 = convrot_ldg_cg_u128(b0_addr + b1_delta, b1_live);
+        convrot_sts_u128(smem + st_off, va);
+        convrot_sts_u128(smem + B_BASE + st_off, vb0);
+        convrot_sts_u128(smem + B1_OFF + st_off, vb1);
+    }
+    __syncthreads();
+#pragma unroll 1
     for (int kt = 0; kt < tiles; ++kt) {
-        if (kt + 1 < tiles) {
-            convrot_stage<SWIZZLED>(smem, codes, qweight, rows, k, n, m0, n0, (kt + 1) * CONVROT_BK, stage ^ 1);
-            convrot_cp_commit();
-            convrot_cp_wait<1>();
-        } else {
-            convrot_cp_wait<0>();
+        const bool has_next = kt + 1 < tiles;
+        const int8_t* cur_stage = smem + stage * CONVROT_STAGE<SWIZZLED>;
+        int8_t* nxt_stage = smem + (stage ^ 1) * CONVROT_STAGE<SWIZZLED>;
+        uint4 va, vb0, vb1;
+        if (has_next) {
+            a_addr += CONVROT_BK;
+            b0_addr += CONVROT_BK;
+            va = convrot_ldg_cg_u128(a_addr, a_live);
+            vb0 = convrot_ldg_cg_u128(b0_addr, b0_live);
+            if constexpr (!MATRIX_LOAD) {
+                vb1 = convrot_ldg_cg_u128(b0_addr + b1_delta, b1_live);
+            }
         }
-        __syncthreads();
-        convrot_mma_tile<MATRIX_LOAD, SWIZZLED>(smem + stage * CONVROT_STAGE<SWIZZLED>, acc, warp_m, warp_n, group, t4, lane);
-        __syncthreads();
+        convrot_mma_kstep<MATRIX_LOAD, SWIZZLED, 0>(cur_stage, acc, warp_m, warp_n, group, t4, lane);
+        if constexpr (MATRIX_LOAD) {
+            if (has_next) {
+                convrot_sts_u128(nxt_stage + st_off, va);
+                convrot_sts_u128(nxt_stage + B_BASE + st_off, vb0);
+                vb1 = convrot_ldg_cg_u128(b0_addr + b1_delta, b1_live);
+            }
+        }
+        convrot_mma_kstep<MATRIX_LOAD, SWIZZLED, 1>(cur_stage, acc, warp_m, warp_n, group, t4, lane);
+        if (has_next) {
+            if constexpr (!MATRIX_LOAD) {
+                convrot_sts_u128(nxt_stage + st_off, va);
+                convrot_sts_u128(nxt_stage + B_BASE + st_off, vb0);
+            }
+            convrot_sts_u128(nxt_stage + B1_OFF + st_off, vb1);
+            __syncthreads();
+        }
         stage ^= 1;
     }
     // 4 row scales and 16 column scales, one global load each.
@@ -345,6 +361,12 @@ extern "C" __global__ void __maxnreg__(124) convrot_product_n_fast_ldsm(
     const int8_t* codes, const float* scales, const int8_t* qweight, const float* wscale,
     __nv_bfloat16* y, int rows, int k, int n) {
     convrot_product_tile<true>(codes, scales, qweight, wscale, y, rows, k, n, blockIdx.y, blockIdx.x);
+}
+
+extern "C" __global__ void __maxnreg__(124) convrot_product_n_fast_swizzled(
+    const int8_t* codes, const float* scales, const int8_t* qweight, const float* wscale,
+    __nv_bfloat16* y, int rows, int k, int n) {
+    convrot_product_tile<true, true>(codes, scales, qweight, wscale, y, rows, k, n, blockIdx.y, blockIdx.x);
 }
 #else /* ff-sm80 */
 #include "gpu_compat.cuh"
@@ -1329,8 +1351,12 @@ __device__ __forceinline__ void convrot_fwht_load_row8(const __nv_bfloat16* __re
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const float u = __bfloat162float(up[j]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+                v[j] = __fmul_rn(u / (1.0f + expf(-u)), __bfloat162float(lower[j]));
+#else
                 const __nv_bfloat16 gated = __hmul(__float2bfloat16(u / (1.0f + expf(-u))), lower[j]);
                 v[j] = __bfloat162float(gated);
+#endif
             }
         } else {
             #pragma unroll

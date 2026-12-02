@@ -237,6 +237,8 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     let h100 = mock_device_info(90, 132, 50 << 20, 232_448);
     let g4 = mock_device_info(120, 188, 128 << 20, 101_376);
     let t4 = mock_device_info(75, 40, 40 << 20, 65_536);
+    let t4_low_smem = mock_device_info(75, 40, 40 << 20, 32_768);
+    let v100 = mock_device_info(70, 80, 6 << 20, 98_304);
     let gfx1100 = mock_hip_device_info("gfx1100", 48, 6 << 20, 65_536);
     let gfx1100_large_l2 = mock_hip_device_info("gfx1100", 48, 40 << 20, 65_536);
     let gfx1100_low_smem = mock_hip_device_info("gfx1100", 48, 40 << 20, 32_768);
@@ -346,7 +348,10 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         assert_eq!(n_fast_swizzle_stage(&low_smem, 37_717, dims), Some(2));
         assert_eq!(n_fast_swizzle_stage(&rtx4090, 17, dims), Some(4));
         assert_eq!(n_fast_swizzle_stage(&rtx4090_low_smem, 37_717, dims), None);
-        assert_eq!(n_fast_swizzle_stage(&t4, 37_717, dims), None);
+        assert_eq!(n_fast_swizzle_stage(&t4, 37_717, dims), Some(2));
+        assert_eq!(n_fast_swizzle_stage(&t4, 16, dims), None);
+        assert_eq!(n_fast_swizzle_stage(&t4_low_smem, 37_717, dims), None);
+        assert_eq!(n_fast_swizzle_stage(&v100, 37_717, dims), None);
         assert_eq!(n_fast_swizzle_stage(&gfx1100, 37_717, dims), None);
         assert_eq!(n_fast_swizzle_stage(&g4, 15, dims), None);
     }
@@ -510,6 +515,14 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     );
     assert_eq!(
         gate_up_products(&t4, 1, [1509, 37_717], gate_up, 2),
+        [NFastSwizzled { stages: 2 }; 2]
+    );
+    assert_eq!(
+        gate_up_products(&t4_low_smem, 1, [1509, 37_717], gate_up, 2),
+        [NFast; 2]
+    );
+    assert_eq!(
+        gate_up_products(&v100, 1, [1509, 37_717], gate_up, 2),
         [NFast; 2]
     );
     assert_eq!(
@@ -1956,17 +1969,17 @@ mod device {
 
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a reserved sm >= 80 GPU window; small fixture for compute-sanitizer"]
+    #[ignore = "requires a reserved sm >= 75 GPU window; small fixture for compute-sanitizer"]
     fn convrot_n_fast_swizzle_racecheck_small_gpu() -> Result<()> {
         let device = Device::new(0)?;
         if !matches!(
             device.info.arch,
-            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 75
         ) {
             return Ok(());
         }
         let max_stage = n_fast_swizzle_stage(&device.info, 37_717, (5376, 7168))
-            .context("expected swizzled N-fast stage on sm>=80")?;
+            .context("expected swizzled N-fast stage on sm>=75")?;
         check_pipelined_short_k(&device, max_stage, |stages, _| {
             ProductKernel::NFastSwizzled { stages }
         })
@@ -1997,17 +2010,17 @@ mod device {
 
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a reserved sm >= 80 GPU window"]
+    #[ignore = "requires a reserved sm >= 75 GPU window"]
     fn convrot_n_fast_swizzle_matches_stored_products() -> Result<()> {
         let device = Device::new(0)?;
         if !matches!(
             device.info.arch,
-            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 75
         ) {
             return Ok(());
         }
         let max_stage = n_fast_swizzle_stage(&device.info, 37_717, (5376, 7168))
-            .context("expected swizzled N-fast stage on sm>=80")?;
+            .context("expected swizzled N-fast stage on sm>=75")?;
         check_pipelined_short_k(&device, max_stage, |stages, _| {
             ProductKernel::NFastSwizzled { stages }
         })?;
@@ -2333,6 +2346,12 @@ mod device {
                     ("convrot_product_n_fast_swizzled_s3", 32, 6, 12, 2),
                     ("convrot_product_n_fast_swizzled_s4", 32, 6, 12, 2),
                 ]);
+            } else if sm >= 75 {
+                kernels.push(("convrot_product_n_fast_swizzled", 6, 12, 2));
+                absent.extend_from_slice(&[
+                    "convrot_product_n_fast_swizzled_s3",
+                    "convrot_product_n_fast_swizzled_s4",
+                ]);
             }
             for name in absent {
                 ensure!(
@@ -2364,14 +2383,35 @@ mod device {
                 let (reg, stack, local) = function_resources(&usage, name)
                     .with_context(|| format!("sm_{sm} {name} resources"))?;
                 if sm < 80 {
-                    let trap = count("BPT.TRAP");
-                    println!(
-                        "CONVROT_PRODUCT_SASS sm_{sm} {name} IMMA={imma} TRAP={trap} REG={reg} STACK={stack} LOCAL={local}"
-                    );
-                    ensure!(
-                        imma == 0 && trap >= 1 && reg <= 124 && stack == 0 && local == 0,
-                        "sm_{sm} {name} IMMA={imma} TRAP={trap} REG={reg} STACK={stack} LOCAL={local}"
-                    );
+                    if sm >= 75 {
+                        let imma8816 = count("IMMA.8816.S8.S8");
+                        let ldg = body.matches("LDG.E.CONSTANT").count();
+                        let f2f_f16 = body.matches("F2F.F16.F32").count();
+                        println!(
+                            "CONVROT_PRODUCT_SASS sm_{sm} {name} IMMA8816={imma8816} LDS={lds} LDSM={ldsm} BAR={barriers} LDG={ldg} F2F_F16={f2f_f16} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+                        );
+                        ensure!(
+                            imma8816 == 128
+                                && ldsm == want_ldsm
+                                && barriers == want_bars
+                                && ldg == 20
+                                && f2f_f16 >= 1
+                                && reg <= 124
+                                && stack == 0
+                                && local == 0
+                                && spills == 0,
+                            "sm_{sm} {name} IMMA8816={imma8816} LDS={lds} LDSM={ldsm} BAR={barriers} LDG={ldg} F2F_F16={f2f_f16} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+                        );
+                    } else {
+                        let trap = count("BPT.TRAP");
+                        println!(
+                            "CONVROT_PRODUCT_SASS sm_{sm} {name} IMMA={imma} TRAP={trap} REG={reg} STACK={stack} LOCAL={local}"
+                        );
+                        ensure!(
+                            imma == 0 && trap >= 1 && reg <= 124 && stack == 0 && local == 0,
+                            "sm_{sm} {name} IMMA={imma} TRAP={trap} REG={reg} STACK={stack} LOCAL={local}"
+                        );
+                    }
                     continue;
                 }
                 ensure!(
@@ -2479,8 +2519,16 @@ mod device {
                 let body = function_sass(&text, name)
                     .with_context(|| format!("sm_{sm} {name} missing from cuobjdump"))?;
                 let ops = sass_ops(body);
-                let ldg128 = ops.iter().filter(|op| **op == "LDG.E.128").count();
-                let stg64 = ops.iter().filter(|op| **op == "STG.E.64").count();
+                let is_global_vec =
+                    |op: &str, base: &str| op == base || op.strip_prefix(base) == Some(".SYS");
+                let ldg128 = ops
+                    .iter()
+                    .filter(|op| is_global_vec(op, "LDG.E.128"))
+                    .count();
+                let stg64 = ops
+                    .iter()
+                    .filter(|op| is_global_vec(op, "STG.E.64"))
+                    .count();
                 let shfl = ops.iter().filter(|op| op.starts_with("SHFL")).count();
                 let hmma = ops.iter().filter(|op| op.starts_with("HMMA")).count();
                 let (reg, stack, local) = function_resources(&usage, name)
@@ -2492,6 +2540,15 @@ mod device {
                     ldg128 >= 1 && stg64 >= 1 && shfl >= 1 && hmma == 0 && stack == 0 && local == 0,
                     "sm_{sm} {name} LDG.E.128={ldg128} STG.E.64={stg64} SHFL={shfl} HMMA={hmma} REG={reg} STACK={stack} LOCAL={local}"
                 );
+                if sm < 80 {
+                    // sm_75 ptxas lowers cvt.f32.f16 to HADD2.F32 Rd, Rs.H{0|1}, -RZ.H0_H0.
+                    let f16_load =
+                        body.matches("HADD2.F32").count() + body.matches("F2F.F32.F16").count();
+                    ensure!(
+                        f16_load >= 8,
+                        "sm_{sm} {name} missing FP16 load conversion HADD2.F32/F2F.F32.F16 ({f16_load})"
+                    );
+                }
             }
             for removed in [
                 "convrot_hadamard_table",
