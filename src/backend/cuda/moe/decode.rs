@@ -703,12 +703,12 @@ mod native {
         rows: u32,
         route: route::RouteOps,
         fp8: super::super::super::linear::Fp8Ops,
-        shared: [super::super::super::linear::NativeProjection; 3],
+        shared_gate_up: [super::super::super::linear::Fp8BlockPlan; 2],
+        shared_down: super::super::super::linear::NativeProjection,
         common: super::super::super::ops::CommonOpsRef,
         combine: combine::CombineOps,
         dispatch: CudaFunction,
         quant: CudaFunction,
-        weight: CudaFunction,
         _buffers: NativeMoeBuffers,
         views: NativeMoeViews,
     }
@@ -725,7 +725,6 @@ mod native {
         _activation: crate::backend::gpu::CudaSlice<bf16>,
         _down_codes: crate::backend::gpu::CudaSlice<u8>,
         _down_scales: crate::backend::gpu::CudaSlice<f32>,
-        _down: crate::backend::gpu::CudaSlice<bf16>,
         _contributions: crate::backend::gpu::CudaSlice<bf16>,
         _shared_gate: crate::backend::gpu::CudaSlice<bf16>,
         _shared_up: crate::backend::gpu::CudaSlice<bf16>,
@@ -755,7 +754,6 @@ mod native {
         activation2: Tensor<bf16, 2>,
         down_codes_ptr: u64,
         down_scales_ptr: u64,
-        down_ptr: u64,
         done: Tensor<u32, 2>,
         contributions: Tensor<bf16, 3>,
         active: Tensor<u32, 2>,
@@ -831,11 +829,7 @@ mod native {
                 );
             }
             let fp8 = Fp8Ops::new(ctx)?;
-            let shared = weights
-                .shared
-                .map(|w| NativeProjection::new(&fp8, stream, w, rows));
-            let [gate, up, down] = shared;
-            let shared = [gate?, up?, down?];
+            let shared_down = NativeProjection::new(&fp8, stream, weights.shared[2], rows)?;
             let m = rows as usize;
             let assignments = m * g.top_k as usize;
             let h = g.hidden as usize;
@@ -852,7 +846,6 @@ mod native {
             let activation_buf = stream.alloc_zeros(assignments * i)?;
             let down_codes_buf = stream.alloc_zeros(assignments * i)?;
             let down_scales_buf = stream.alloc_zeros(assignments * i / 128)?;
-            let down_buf = stream.alloc_zeros(assignments * h)?;
             let contributions_buf = stream.alloc_zeros(assignments * h)?;
             let shared_gate_buf = stream.alloc_zeros(m * i)?;
             let shared_up_buf = stream.alloc_zeros(m * i)?;
@@ -977,7 +970,6 @@ mod native {
                     activation2: activation2_view,
                     down_codes_ptr: down_codes_buf.device_ptr(stream).0,
                     down_scales_ptr: down_scales_buf.device_ptr(stream).0,
-                    down_ptr: down_buf.device_ptr(stream).0,
                     done: done_view,
                     contributions: contributions_view,
                     active: active_view,
@@ -989,6 +981,37 @@ mod native {
                     shared_meta_ptr: shared_meta_buf.device_ptr(stream).0,
                 }
             };
+            let codes = super::super::super::contracts::view(
+                &codes_buf,
+                stream,
+                0,
+                [rows, g.hidden],
+                [u64::from(g.hidden), 1],
+            )?;
+            let groups = g.hidden / 128;
+            let scales = super::super::super::linear::Fp8ScaleRef::F32(
+                super::super::super::contracts::view(
+                    &scales_buf,
+                    stream,
+                    0,
+                    [rows, groups],
+                    [u64::from(groups), 1],
+                )?,
+            );
+            let shared_gate_up = [
+                fp8.bind_block(
+                    weights.shared[0],
+                    codes,
+                    scales,
+                    &TensorMut(views.shared_gate),
+                )?,
+                fp8.bind_block(
+                    weights.shared[1],
+                    codes,
+                    scales,
+                    &TensorMut(views.shared_up),
+                )?,
+            ];
             #[cfg(feature = "cuda")]
             let quant_kernel = if cubin::capability(ctx)? < 80 {
                 "fp8_quant_f32_128_fp16"
@@ -1008,7 +1031,8 @@ mod native {
                 rows,
                 route,
                 fp8,
-                shared,
+                shared_gate_up,
+                shared_down,
                 common: super::super::super::ops::CommonOpsRef::new_with_swiglu_rounding(
                     ctx,
                     crate::model_spec::SwigluRounding::ClampedTwice,
@@ -1019,9 +1043,6 @@ mod native {
                     .load_function("moe_ffn_dispatch_e4m3_f32_128")
                     .map_err(|e| anyhow::anyhow!("moe_ffn: moe_ffn_dispatch_e4m3_f32_128: {e}"))?,
                 quant: cubin::module(ctx, "fp8_linear")?.load_function(quant_kernel)?,
-                weight: module
-                    .load_function("moe_ffn_weight_f32")
-                    .map_err(|e| anyhow::anyhow!("moe_ffn: moe_ffn_weight_f32: {e}"))?,
                 _buffers: NativeMoeBuffers {
                     _logits: logits_buf,
                     _ids: ids_buf,
@@ -1033,7 +1054,6 @@ mod native {
                     _activation: activation_buf,
                     _down_codes: down_codes_buf,
                     _down_scales: down_scales_buf,
-                    _down: down_buf,
                     _contributions: contributions_buf,
                     _shared_gate: shared_gate_buf,
                     _shared_up: shared_up_buf,
@@ -1054,11 +1074,7 @@ mod native {
         pub(crate) fn allocation_bytes(&self) -> usize {
             let b = &self._buffers;
             self.route.allocation_bytes()
-                + self
-                    .shared
-                    .iter()
-                    .map(super::super::super::linear::NativeProjection::allocation_bytes)
-                    .sum::<usize>()
+                + self.shared_down.allocation_bytes()
                 + (b._logits.len()
                     + b._route_weights.len()
                     + b._scales.len()
@@ -1072,7 +1088,6 @@ mod native {
                 + (b._gate.len()
                     + b._up.len()
                     + b._activation.len()
-                    + b._down.len()
                     + b._contributions.len()
                     + b._shared_gate.len()
                     + b._shared_up.len()
@@ -1105,7 +1120,7 @@ mod native {
                     .arg(&self.weights.valid.ptr)
                     .arg(&self.views.ids_ptr)
                     .arg(&if projection == 2 {
-                        self.views.down_ptr
+                        self.views.contributions.ptr
                     } else if projection == 0 {
                         self.views.gate_ptr
                     } else {
@@ -1117,6 +1132,8 @@ mod native {
                     .arg(&n)
                     .arg(&k)
                     .arg(&projection)
+                    .arg(&self.views.route_weights.ptr)
+                    .arg(&self.views.done.ptr)
                     .launch(LaunchConfig {
                         grid_dim: (n.div_ceil(8), self.rows, g.top_k),
                         block_dim: (256, 1, 1),
@@ -1228,7 +1245,6 @@ mod native {
             }
 
             let ids = self.views.ids;
-            let weights = self.views.route_weights;
             self.quantize(stream, x, self.views.codes_ptr, self.views.scales_ptr)?;
             self.project(stream, 0)?;
             self.project(stream, 1)?;
@@ -1253,25 +1269,13 @@ mod native {
                 self.views.down_scales_ptr,
             )?;
             self.project(stream, 2)?;
-            unsafe {
-                stream
-                    .launch_builder(&self.weight)
-                    .arg(&self.views.down_ptr)
-                    .arg(&weights.ptr)
-                    .arg(&self.views.contributions.ptr)
-                    .arg(&self.views.done.ptr)
-                    .arg(&(m * k))
-                    .arg(&h)
-                    .launch(LaunchConfig {
-                        grid_dim: (h.div_ceil(256), m * k, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+            for projection in &self.shared_gate_up {
+                projection.run(stream)?;
             }
             super::super::w8a8::MoeSharedW8A8::run_block(
                 stream,
                 super::super::w8a8::W8A8BlockCall {
-                    projections: &self.shared,
+                    down: &self.shared_down,
                     fp8: &self.fp8,
                     common: &self.common,
                     rows: RowDomain {
@@ -1281,7 +1285,6 @@ mod native {
                         row_base: 0,
                         row_capacity: m,
                     },
-                    x,
                     gate: self.views.shared_gate,
                     up: self.views.shared_up,
                     activation: self.views.shared_activation2,
@@ -1339,7 +1342,11 @@ mod native {
         }
 
         fn coefficient(group: usize, seed: usize) -> f32 {
-            let magnitude = [0.5, 1.0, 2.0][(group + seed) % 3];
+            let magnitude = if seed == 2 {
+                [0.61, 1.13, 1.79][group % 3]
+            } else {
+                [0.5, 1.0, 2.0][(group + seed) % 3]
+            };
             if (group + seed).is_multiple_of(2) {
                 magnitude
             } else {
@@ -1574,12 +1581,12 @@ mod native {
                     let input_s = s.clone_dtoh(&b._scales)?;
                     let down_q = s.clone_dtoh(&b._down_codes)?;
                     let down_s = s.clone_dtoh(&b._down_scales)?;
-                    let downs = s.clone_dtoh(&b._down)?;
                     let parts = s.clone_dtoh(&b._contributions)?;
                     let shared_out = s.clone_dtoh(&b._shared_out)?;
                     let actual = s.clone_dtoh(&output)?;
                     let (ids, weights) = plan.read_route(s)?;
                     assert!(s.clone_dtoh(&b._done)?.iter().all(|&d| d == 1));
+                    let mut rounded_witnesses = 0usize;
                     for r in 0..m {
                         for h in 0..H {
                             let j = r * H + h;
@@ -1613,9 +1620,11 @@ mod native {
                                     (act.abs() * (1.0f32 / 448.0)).to_bits()
                                 );
                                 assert_eq!(down_q[t], if act < 0.0 { 0xfe } else { 0x7e });
-                                let down = word(projected(act, coefficient(h / 128, 2)), half);
-                                assert_eq!(downs[a * H + h], down);
+                                let unrounded = projected(act, coefficient(h / 128, 2));
+                                let down = word(unrounded, half);
                                 let part = word(widen(down, half) * weights[a], half);
+                                rounded_witnesses +=
+                                    usize::from(part != word(unrounded * weights[a], half));
                                 assert_eq!(parts[a * H + h], part);
                                 sum = widen(word(sum + widen(part, half), half), half);
                             }
@@ -1627,6 +1636,10 @@ mod native {
                             assert_eq!(actual[j], word(joined + 0.25, half));
                         }
                     }
+                    assert!(
+                        rounded_witnesses > 0,
+                        "unrounded route multiplication control"
+                    );
                 }
                 if child.is_some() {
                     break;

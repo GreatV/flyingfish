@@ -2,7 +2,7 @@
 //! and native MoE executor.
 
 use crate::backend::cuda::Device;
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::contracts::{TensorMut, view};
 use crate::backend::cuda::hc;
 use crate::backend::cuda::linear::{Fp8Ops, LinearWeightRef, NativeProjection};
 use crate::backend::cuda::weights::Loader;
@@ -1198,16 +1198,19 @@ impl DenseFfn<'_> {
                 [width as u64, 1],
             )
         };
+        let gate_out = matrix(&gate_out, 0, self.intermediate)?;
+        let up_out = matrix(&up_out, 0, self.intermediate)?;
+        gate.run(self.fp8, self.stream, x, &TensorMut(gate_out))?;
+        up.run(self.fp8, self.stream, x, &TensorMut(up_out))?;
         crate::backend::cuda::moe::w8a8::MoeSharedW8A8::run_block(
             self.stream,
             crate::backend::cuda::moe::w8a8::W8A8BlockCall {
-                projections: &[gate, up, down],
+                down: &down,
                 fp8: self.fp8,
                 common: self.common,
                 rows,
-                x,
-                gate: matrix(&gate_out, 0, self.intermediate)?,
-                up: matrix(&up_out, 0, self.intermediate)?,
+                gate: gate_out,
+                up: up_out,
                 activation: matrix(&hidden, 0, self.intermediate)?,
                 out: matrix(output, output_offset, self.hidden)?,
             },
