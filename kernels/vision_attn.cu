@@ -973,7 +973,12 @@ __device__ __forceinline__ void vision_attn_body(
   }
 
 // Tile constants shared by the instantiation and the host-visible tile table.
-constexpr int TILE_M64_ROWS = 64, TILE_M64_KEYS = 64, TILE_M64_WARPS = 4, TILE_M64_MINB = 2;
+constexpr int TILE_M64_ROWS = 64, TILE_M64_KEYS = 64, TILE_M64_WARPS = 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+constexpr int TILE_M64_MINB = 3;
+#else
+constexpr int TILE_M64_MINB = 2;
+#endif
 
 // Row order is the tile order of the driver's selector.
 extern "C" const char* const kVisionTileNames[1] = {"m64"};
