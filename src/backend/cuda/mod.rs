@@ -74,6 +74,8 @@ pub mod quantize;
 pub mod sample;
 pub mod selection;
 #[cfg(feature = "cuda")]
+pub(crate) mod skinny_fault;
+#[cfg(feature = "cuda")]
 mod sparse;
 pub mod state;
 pub(crate) mod tree;

@@ -16,6 +16,8 @@ pub(crate) struct DecodeOps {
     down: CudaFunction,
     invariant: Option<(CudaFunction, CudaFunction)>,
     shared_w8a16_in_lane16: bool,
+    #[cfg(feature = "cuda")]
+    skinny_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
     gate_up_w8a16: CudaFunction,
     down_w8a16: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
@@ -332,6 +334,8 @@ impl DecodeOps {
             down: module.load_function("moe_ffn_down")?,
             invariant: None,
             shared_w8a16_in_lane16: false,
+            #[cfg(feature = "cuda")]
+            skinny_fault: None,
             gate_up_w8a16: module.load_function("moe_ffn_gate_up_w8a16")?,
             down_w8a16: module.load_function("moe_ffn_down_w8a16")?,
             swiglu_rounding,
@@ -349,6 +353,16 @@ impl DecodeOps {
         #[cfg(feature = "rocm")]
         ctx.require_wmma()?;
         let module = cubin::module(ctx, "moe_ffn")?;
+        let skinny_module = cubin::module(ctx, "gemm_skinny")?;
+        #[cfg(feature = "cuda")]
+        let skinny_fault = (cubin::capability(ctx)? == 75)
+            .then(|| {
+                crate::backend::cuda::skinny_fault::StoreFault::new(
+                    skinny_module.clone(),
+                    &ctx.default_stream(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             gate_up: module.load_function("moe_ffn_gate_up_lane16")?,
             down: module.load_function("moe_ffn_down_lane16")?,
@@ -356,8 +370,10 @@ impl DecodeOps {
             down_w8a16: module.load_function("moe_ffn_down_w8a16_lane16")?,
             swiglu_rounding,
             routed_weight,
+            #[cfg(feature = "cuda")]
+            skinny_fault,
             invariant: Some((
-                cubin::module(ctx, "gemm_skinny")?.load_function("gemm_skinny_bf16")?,
+                skinny_module.load_function("gemm_skinny_bf16")?,
                 cubin::module(ctx, "act")?.load_function("silu_mul_split")?,
             )),
             #[cfg(feature = "cuda")]
@@ -522,25 +538,35 @@ impl DecodeOps {
             let gemm = |weight: u64, x: u64, y: u64, columns: u32, inner: u32| -> Result<()> {
                 // SAFETY: validated dense regions cover every complete weight and activation tile.
                 #[cfg(feature = "cuda")]
-                unsafe {
-                    stream
-                        .launch_builder(skinny)
-                        .arg(&weight)
-                        .arg(&x)
-                        .arg(&y)
-                        .arg(&(columns as i32))
-                        .arg(&(inner as i32))
-                        .arg(&i64::from(inner))
-                        .arg(&(rows as i32))
-                        .arg(&0i32)
-                        .launch(crate::backend::cuda::blas::Blas::skinny_launch(
-                            crate::backend::setup::LinearShape {
-                                rows: rows as usize,
-                                output: columns as usize,
-                                input: inner as usize,
-                            },
-                            false,
-                        )?)?;
+                {
+                    let launch = || -> Result<()> {
+                        unsafe {
+                            stream
+                                .launch_builder(skinny)
+                                .arg(&weight)
+                                .arg(&x)
+                                .arg(&y)
+                                .arg(&(columns as i32))
+                                .arg(&(inner as i32))
+                                .arg(&i64::from(inner))
+                                .arg(&(rows as i32))
+                                .arg(&0i32)
+                                .launch(crate::backend::cuda::blas::Blas::skinny_launch(
+                                    crate::backend::setup::LinearShape {
+                                        rows: rows as usize,
+                                        output: columns as usize,
+                                        input: inner as usize,
+                                    },
+                                    false,
+                                )?)?;
+                        }
+                        Ok(())
+                    };
+                    if let Some(fault) = &self.skinny_fault {
+                        fault.run(stream, launch)?;
+                    } else {
+                        launch()?;
+                    }
                 }
                 #[cfg(feature = "rocm")]
                 unsafe {

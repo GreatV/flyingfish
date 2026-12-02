@@ -402,8 +402,13 @@ impl NvFp4Ops {
         );
         let memory_bytes_per_second =
             2.0 * (f64::from(memory_clock_khz) * 1000.0) * (f64::from(memory_bus_bits) / 8.0);
-        let plan =
-            crate::linear_plan::NvFp4MMaxPlan::derive(sm, sms, clock_khz, memory_bytes_per_second)?;
+        let plan = crate::linear_plan::NvFp4MMaxPlan::derive(
+            sm,
+            &ctx.name()?,
+            sms,
+            clock_khz,
+            memory_bytes_per_second,
+        )?;
         eprintln!("{}", serde_json::json!({"nvfp4_prefill_plan": &plan}));
         let module = super::cubin::module(ctx, "nvfp4_linear")?;
         let small = (1..=rows)
@@ -4962,6 +4967,7 @@ mod tests {
     fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
         use crate::backend::cuda::contracts::view;
         use crate::fp8::{nvfp4_effective_weight, nvfp4_linear_reference};
+        use std::io::Write;
 
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -4972,6 +4978,20 @@ mod tests {
         std::fs::create_dir_all(&root)?;
 
         let result = (|| -> Result<()> {
+            let mut paired_words = std::env::var_os("FF_NVFP4_GATE_BF16_OUT")
+                .map(std::fs::File::create_new)
+                .transpose()?;
+            let mut record_words = |values: &[bf16]| -> Result<()> {
+                if let Some(file) = paired_words.as_mut() {
+                    file.write_all(&(values.len() as u64).to_le_bytes())?;
+                    let bytes: Vec<u8> = values
+                        .iter()
+                        .flat_map(|v| v.to_bits().to_le_bytes())
+                        .collect();
+                    file.write_all(&bytes)?;
+                }
+                Ok(())
+            };
             let device = Device::new(0)?;
             let stream = &device.stream;
             let ops = Ops::new(&device.ctx)?;
@@ -4981,6 +5001,17 @@ mod tests {
                 &root,
                 Rc::new(Closure::new(false, "nvfp4 linear gate A".into())),
             )?;
+            let module = super::super::cubin::module(&device.ctx, "nvfp4_linear")?;
+            let m128 = module.load_function("nvfp4_mma_bf16_m128")?;
+            use cudarc::driver::sys::CUfunction_attribute as F;
+            println!(
+                "NVFP4_M128_DEVICE sm={} regs={} shared={} local={} blocks={}",
+                super::super::cubin::capability(&device.ctx)?,
+                m128.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?,
+                m128.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?,
+                m128.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?,
+                m128.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?
+            );
             blas.enable_nvfp4(&device.ctx)?;
             blas.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
             let m_max = blas.nvfp4_ops()?.plan.m_max;
@@ -5401,6 +5432,11 @@ mod tests {
                     (256, 6144),
                     (512, 17408),
                     (256, 5120),
+                    (127, 48),
+                    (129, 80),
+                    (129, 5120),
+                    (128, 6144),
+                    (127, 17408),
                 ] {
                     let s_codes: Vec<u8> = (0..n_s * (k_s / 2))
                         .map(|i| {
@@ -5445,7 +5481,13 @@ mod tests {
                             })
                         })
                         .collect();
-                    let max_m = 3543usize;
+                    let panel_boundary = (127..=129).contains(&n_s);
+                    let rows: &[usize] = if panel_boundary {
+                        &[64, 65, 127, 128, 129]
+                    } else {
+                        &[17, 32, 64, 256, 3543]
+                    };
+                    let max_m = *rows.last().unwrap();
                     let s_x_host: Vec<bf16> = (0..max_m * k_s)
                         .map(|i| {
                             let r = i / k_s;
@@ -5514,7 +5556,36 @@ mod tests {
                         &mut TensorMut(mat_v),
                     )?;
 
-                    for m_s in [17usize, 32, 64, 256, 3543] {
+                    let mut m64_reference = Vec::new();
+                    if panel_boundary {
+                        // Three 43-row calls cover the 129 rows with the M64 kernel.
+                        let block = 43;
+                        let reference = stream.alloc_zeros::<bf16>(block * n_s)?;
+                        for row in (0..max_m).step_by(block) {
+                            blas.nvfp4_ops()?.gemm(
+                                stream,
+                                codes_v,
+                                scales_v,
+                                ws2_v,
+                                view(
+                                    &s_x_dev,
+                                    stream,
+                                    row * k_s,
+                                    [block as u32, k_s as u32],
+                                    [k_s as u64, 1],
+                                )?,
+                                &mut TensorMut(view(
+                                    &reference,
+                                    stream,
+                                    0,
+                                    [block as u32, n_s as u32],
+                                    [n_s as u64, 1],
+                                )?),
+                            )?;
+                            m64_reference.extend(stream.clone_dtoh(&reference)?);
+                        }
+                    }
+                    for &m_s in rows {
                         blas.prepare_fixed(m_s as u32, n_s as u32, k_s as u32)?;
                         let x_v = view(
                             &s_x_dev,
@@ -5538,19 +5609,21 @@ mod tests {
                         )?;
                         let got_lt = stream.clone_dtoh(&lt_dev)?;
 
-                        let eager_dev = stream.clone_htod(&vec![canary; (m_s + 1) * n_s])?;
-                        let graph_dev = stream.clone_htod(&vec![canary; (m_s + 1) * n_s])?;
+                        let prefix = 8;
+                        let guarded = vec![canary; prefix + (m_s + 1) * n_s];
+                        let eager_dev = stream.clone_htod(&guarded)?;
+                        let graph_dev = stream.clone_htod(&guarded)?;
                         let eager_v = view(
                             &eager_dev,
                             stream,
-                            0,
+                            prefix,
                             [m_s as u32, n_s as u32],
                             [n_s as u64, 1],
                         )?;
                         let graph_v = view(
                             &graph_dev,
                             stream,
-                            0,
+                            prefix,
                             [m_s as u32, n_s as u32],
                             [n_s as u64, 1],
                         )?;
@@ -5584,6 +5657,8 @@ mod tests {
                         stream.synchronize()?;
                         let got_eager = stream.clone_dtoh(&eager_dev)?;
                         let got_graph = stream.clone_dtoh(&graph_dev)?;
+                        let (eager_guard, got_eager) = got_eager.split_at(prefix);
+                        let (graph_guard, got_graph) = got_graph.split_at(prefix);
                         let count = m_s * n_s;
                         ensure!(
                             got_eager[..count].iter().all(|v| v.is_finite())
@@ -5591,14 +5666,47 @@ mod tests {
                             "nonfinite NVFP4 MMA output set={set_name} [{n_s},{k_s}] m={m_s}"
                         );
                         ensure!(
-                            got_eager[count..]
+                            eager_guard
                                 .iter()
-                                .all(|v| v.to_bits() == canary.to_bits())
-                                && got_graph[count..]
-                                    .iter()
-                                    .all(|v| v.to_bits() == canary.to_bits()),
-                            "NVFP4 MMA overwrote tail canary set={set_name} [{n_s},{k_s}] m={m_s}"
+                                .chain(graph_guard)
+                                .chain(&got_eager[count..])
+                                .chain(&got_graph[count..])
+                                .all(|v| v.to_bits() == canary.to_bits()),
+                            "NVFP4 MMA overwrote a canary set={set_name} [{n_s},{k_s}] m={m_s}"
                         );
+                        if panel_boundary {
+                            let mismatches = crate::verify::bit_mismatches(
+                                "nvfp4.m64",
+                                &got_eager[..count],
+                                &m64_reference[..count],
+                            )?;
+                            mma_defects += usize::from(mismatches != 0);
+                            println!(
+                                "NVFP4_PANEL set={set_name} m={m_s} n={n_s} k={k_s} words={count} m64_diffs={mismatches} guard_changes=0"
+                            );
+                            record_words(&got_eager[..count])?;
+                        }
+                        if !is_rounding && (m_s, n_s, k_s) == (129, 129, 5120) {
+                            let swapped: Vec<_> =
+                                s_codes.iter().map(|b| b.rotate_left(4)).collect();
+                            let swapped = stream.clone_htod(&swapped)?;
+                            blas.nvfp4_ops()?.gemm(
+                                stream,
+                                view(&swapped, stream, 0, codes_v.shape, codes_v.stride)?,
+                                scales_v,
+                                ws2_v,
+                                x_v,
+                                &mut TensorMut(eager_v),
+                            )?;
+                            let mutant = stream.clone_dtoh(&eager_dev)?;
+                            let bits = crate::verify::bit_mismatches(
+                                "nvfp4.m128.swapped",
+                                &mutant[prefix..prefix + count],
+                                &got_eager[..count],
+                            )?;
+                            ensure!(bits > 0, "NVFP4 M128 nibble-swap control escaped");
+                            println!("PASS NVFP4_M128_NIBBLE_CONTROL changed={bits}/{count}");
+                        }
                         let graph_bits = crate::verify::bit_mismatches(
                             "nvfp4.graph",
                             &got_eager[..count],
@@ -6087,6 +6195,8 @@ mod tests {
                     )?),
                 )?;
                 let got_mat_at = stream.clone_dtoh(&y_bound_dev)?;
+                record_words(&got_below)?;
+                record_words(&got_mat_at)?;
                 let mut max_at = 0.0f32;
                 let mut sq_at = 0.0f64;
                 for (&a, &b) in got_mat_at.iter().zip(&ref_bound) {

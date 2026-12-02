@@ -31,6 +31,28 @@
 #include "q38_contract.cuh"
 #include <math.h>
 #include <stdint.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+#endif
+
+// Activations and sm_75 MMA operands use FP16 stored half; non-finite or |v| > 65504 traps.
+__device__ __forceinline__ float lwa_load_half(__nv_bfloat16 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return ff_f32_from_f16(v);
+#else
+  return __bfloat162float(v);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 lwa_store_half(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+  if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+  return rounded;
+#else
+  return __float2bfloat16_rn(v);
+#endif
+}
 
 #define LWA_THREADS 256
 // E4M3 codes per E8M0 scale along the head vector.
@@ -38,14 +60,25 @@
 // Key rows per softmax block of the definition's window attention kernel.
 #define LWA_PUB_BLOCK 64
 
+// Bit-exact E8M0FN decode without ldexpf on sm_80/86/90/120.
+__device__ __forceinline__ float lwa_e8m0_decode(uint8_t code) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+  const uint32_t bits = code == 0xffu ? 0x7fc00000u
+      : (code == 0u ? 0x00400000u : (uint32_t(code) << 23));
+  return __uint_as_float(bits);
+#else
+  return e8m0_decode(code);
+#endif
+}
+
 // Dequantized ring value of one code.
 __device__ __forceinline__ float lwa_value(uint8_t code, uint8_t scale) {
-  return e4m3_decode(code) * e8m0_decode(scale);
+  return e4m3_decode(code) * lwa_e8m0_decode(scale);
 }
 
 __device__ __forceinline__ uint32_t lwa_bf16_pair(float a, float b) {
-  return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
-         (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
+  return uint32_t(__bfloat16_as_ushort(lwa_store_half(a))) |
+         (uint32_t(__bfloat16_as_ushort(lwa_store_half(b))) << 16);
 }
 
 template <bool MMA>
@@ -86,7 +119,7 @@ __device__ __forceinline__ void latent_window_attention_core(
   const int per_lane = head_dim / 32;
 
   const __nv_bfloat16* q_row = q + (size_t)head * head_dim;
-  for (int d = tid; d < head_dim; d += nthr) s_q[d] = __bfloat162float(q_row[d]);
+  for (int d = tid; d < head_dim; d += nthr) s_q[d] = lwa_load_half(q_row[d]);
   // Every thread writes its own s_q elements and then reads all of them in the score loop.
   __syncthreads();
 
@@ -114,6 +147,39 @@ __device__ __forceinline__ void latent_window_attention_core(
   else {
     const int group = lane / 4;
     const int part = lane % 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890
+    for (int first = warp * 8; first < slots; first += nwarp * 8) {
+      const int key = first + group;
+      const int key_row = key < slots ? slot_ids[key] : 0;
+      const uint8_t* const k_base = k_codes + (size_t)key_row * head_dim;
+      const uint8_t* const sc_base = k_scales + (size_t)key_row * nblocks;
+      float accum[4] = {};
+      for (int inner = 0; inner < head_dim; inner += 16) {
+        const int d = inner + part * 2;
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(q_row + d);
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(q_row + d + 8);
+        uint32_t b0 = 0u, b1 = 0u;
+        if (key < slots) {
+          // d..d+9 always lie inside one 32-element E8M0 scale block (inner >> 5).
+          const float sc = lwa_e8m0_decode(__ldg(sc_base + (inner >> 5)));
+          const uint16_t p0 = *reinterpret_cast<const uint16_t*>(k_base + d);
+          const uint16_t p1 = *reinterpret_cast<const uint16_t*>(k_base + d + 8);
+          const float2 v0 = e4m3_decode_pair(p0);
+          const float2 v1 = e4m3_decode_pair(p1);
+          b0 = lwa_bf16_pair(v0.x * sc, v0.y * sc);
+          b1 = lwa_bf16_pair(v1.x * sc, v1.y * sc);
+        }
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
+                     : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+                     : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+      }
+      if (group == 0) {
+        if (first + part * 2 < slots) s_scores[first + part * 2] = accum[0] * scale;
+        if (first + part * 2 + 1 < slots) s_scores[first + part * 2 + 1] = accum[1] * scale;
+      }
+    }
+#else
     for (int first = warp * 8; first < slots; first += nwarp * 8) {
       const int key = first + group;
       const int key_row = key < slots ? slot_ids[key] : 0;
@@ -129,8 +195,12 @@ __device__ __forceinline__ void latent_window_attention_core(
             lwa_value(k_codes[key_row * head_dim + d + 8], k_scales[key_row * nblocks + (d + 8) / 32]),
             lwa_value(k_codes[key_row * head_dim + d + 9], k_scales[key_row * nblocks + (d + 9) / 32])) : 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        asm volatile("trap;" ::"f"(accum[0]), "f"(accum[1]), "f"(accum[2]), "f"(accum[3]), "r"(a0),
-                     "r"(a1), "r"(b0), "r"(b1));
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%4}, {%6}, {%0,%1,%2,%3};\n\t"
+                     "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%5,%5}, {%7}, {%0,%1,%2,%3};"
+                     : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+                     : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 #else
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                      "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
@@ -143,12 +213,17 @@ __device__ __forceinline__ void latent_window_attention_core(
         if (first + part * 2 + 1 < slots) s_scores[first + part * 2 + 1] = accum[1] * scale;
       }
     }
+#endif
   }
 #endif
   __syncthreads();
   float* softmax_probabilities = s_acc + head_dim;
   float* denominator_parts = softmax_probabilities + 64;
   __nv_bfloat16* probabilities = reinterpret_cast<__nv_bfloat16*>(denominator_parts + 32);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+  __shared__ float s_coop_w[LWA_PUB_BLOCK];
+  __shared__ float s_coop_meta[4];
+#endif
   const float sk = sink[head];
   // The definition's blocked softmax (inference/kernel.py sparse_attn_kernel): the visible
   // keys form blocks of LWA_PUB_BLOCK; each block rescales the FP32 accumulator and the
@@ -158,6 +233,109 @@ __device__ __forceinline__ void latent_window_attention_core(
   for (int d = tid; d < head_dim; d += nthr) s_acc[d] = 0.0f;
   float m_run = -INFINITY;
   float sum_exp = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+  for (int t = 0; t < slots; t += LWA_PUB_BLOCK) {
+    const int hi = t + LWA_PUB_BLOCK < slots ? t + LWA_PUB_BLOCK : slots;
+    const int cnt = hi - t;
+    if (tid < 32) {
+      const float s0 = tid < cnt ? s_scores[t + tid] : -INFINITY;
+      const float s1 = (tid + 32) < cnt ? s_scores[t + tid + 32] : -INFINITY;
+      float bmax = fmaxf(s0, s1);
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        bmax = fmaxf(bmax, __shfl_xor_sync(FF_WARP_MASK, bmax, off));
+      }
+      bmax = fmaxf(m_run, bmax);
+      const float p0 = tid < cnt ? expf(s0 - bmax) : 0.0f;
+      const float p1 = (tid + 32) < cnt ? expf(s1 - bmax) : 0.0f;
+      if constexpr (MMA) {
+        probabilities[tid] = __float2bfloat16_rn(p0);
+        probabilities[tid + 32] = __float2bfloat16_rn(p1);
+      } else {
+        s_coop_w[tid] = p_mode == 1 ? p0 : __bfloat162float(__float2bfloat16_rn(p0));
+        s_coop_w[tid + 32] = p_mode == 1 ? p1 : __bfloat162float(__float2bfloat16_rn(p1));
+      }
+      float bsum = p0 + p1;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        bsum += __shfl_xor_sync(FF_WARP_MASK, bsum, off);
+      }
+      if (tid == 0) {
+        s_coop_meta[0] = bmax;
+        s_coop_meta[1] = bsum;
+        s_coop_meta[2] = t > 0 ? expf(m_run - bmax) : 1.0f;
+      }
+    }
+    __syncthreads();
+    const float bmax = s_coop_meta[0];
+    const float bsum = s_coop_meta[1];
+    const float rescale = s_coop_meta[2];
+    if constexpr (MMA) {
+      const int group = lane / 4;
+      const int part = lane % 4;
+      for (int tile = 0; tile < head_dim; tile += nwarp * 8) {
+        const int first = tile + warp * 8;
+        const int column = first + group;
+        const int col_blk = column >> 5;
+        const float a_lo = s_acc[first + part * 2] * rescale;
+        const float a_hi = s_acc[first + part * 2 + 1] * rescale;
+        float accum[4] = {a_lo, a_hi, a_lo, a_hi};
+        for (int inner = 0; inner < 64; inner += 16) {
+          const int key = t + inner + part * 2;
+          const int row0 = key < hi ? slot_ids[key] : 0;
+          const int row1 = key + 1 < hi ? slot_ids[key + 1] : 0;
+          const int row8 = key + 8 < hi ? slot_ids[key + 8] : 0;
+          const int row9 = key + 9 < hi ? slot_ids[key + 9] : 0;
+          const uint32_t a0 = *reinterpret_cast<const uint32_t*>(probabilities + inner + part * 2);
+          const uint32_t a1 =
+              *reinterpret_cast<const uint32_t*>(probabilities + inner + part * 2 + 8);
+          const uint32_t b0 = lwa_bf16_pair(
+              key < hi
+                  ? lwa_value(__ldg(k_codes + (size_t)row0 * head_dim + column),
+                              __ldg(k_scales + (size_t)row0 * nblocks + col_blk))
+                  : 0.0f,
+              key + 1 < hi
+                  ? lwa_value(__ldg(k_codes + (size_t)row1 * head_dim + column),
+                              __ldg(k_scales + (size_t)row1 * nblocks + col_blk))
+                  : 0.0f);
+          const uint32_t b1 = lwa_bf16_pair(
+              key + 8 < hi
+                  ? lwa_value(__ldg(k_codes + (size_t)row8 * head_dim + column),
+                              __ldg(k_scales + (size_t)row8 * nblocks + col_blk))
+                  : 0.0f,
+              key + 9 < hi
+                  ? lwa_value(__ldg(k_codes + (size_t)row9 * head_dim + column),
+                              __ldg(k_scales + (size_t)row9 * nblocks + col_blk))
+                  : 0.0f);
+          asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
+                       : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+                       : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+        }
+        if (group == 0) {
+          s_acc[first + part * 2] = accum[0];
+          s_acc[first + part * 2 + 1] = accum[1];
+        }
+      }
+    } else {
+      if (t > 0) {
+        for (int d = tid; d < head_dim; d += nthr) s_acc[d] *= rescale;
+      }
+      for (int s = t; s < hi; ++s) {
+        const int row = slot_ids[s];
+        const uint8_t* k_row = k_codes + (size_t)row * head_dim;
+        const uint8_t* sc_row = k_scales + (size_t)row * nblocks;
+        const float w = s_coop_w[s - t];
+        for (int d = tid; d < head_dim; d += nthr) {
+          s_acc[d] = fmaf(w, lwa_value(__ldg(k_row + d), __ldg(sc_row + (d >> 5))), s_acc[d]);
+        }
+      }
+    }
+    __syncthreads();
+    sum_exp = fmaf(sum_exp, rescale, bsum);
+    m_run = bmax;
+  }
+#else
   for (int t = 0; t < slots; t += LWA_PUB_BLOCK) {
     const int hi = t + LWA_PUB_BLOCK < slots ? t + LWA_PUB_BLOCK : slots;
     float bmax = m_run;
@@ -174,7 +352,7 @@ __device__ __forceinline__ void latent_window_attention_core(
       __syncthreads();
     }
     if constexpr (MMA) {
-      if (tid < 64) probabilities[tid] = __float2bfloat16_rn(0.0f);
+      if (tid < 64) probabilities[tid] = lwa_store_half(0.0f);
       __syncthreads();
     }
     float bsum = 0.0f;
@@ -185,9 +363,9 @@ __device__ __forceinline__ void latent_window_attention_core(
       const float p = expf(s_scores[s] - bmax);
       bsum += p;
       if (MMA && tid == 0) softmax_probabilities[s - t] = p;
-      const float w = p_mode == 1 ? p : __bfloat162float(__float2bfloat16_rn(p));
+      const float w = p_mode == 1 ? p : lwa_load_half(lwa_store_half(p));
       if constexpr (MMA) {
-        if (tid == 0) probabilities[s - t] = __float2bfloat16_rn(w);
+        if (tid == 0) probabilities[s - t] = lwa_store_half(w);
       } else {
       for (int d = tid; d < head_dim; d += nthr)
         s_acc[d] = fmaf(w, lwa_value(k_row[d], sc_row[d / LWA_SCALE_BLOCK]), s_acc[d]);
@@ -218,8 +396,12 @@ __device__ __forceinline__ void latent_window_attention_core(
               key + 8 < hi ? lwa_value(k_codes[row8 * head_dim + column], k_scales[row8 * nblocks + column / 32]) : 0.0f,
               key + 9 < hi ? lwa_value(k_codes[row9 * head_dim + column], k_scales[row9 * nblocks + column / 32]) : 0.0f);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-          asm volatile("trap;" ::"f"(accum[0]), "f"(accum[1]), "f"(accum[2]), "f"(accum[3]),
-                       "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+          asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%4}, {%6}, {%0,%1,%2,%3};\n\t"
+                       "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%5,%5}, {%7}, {%0,%1,%2,%3};"
+                       : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+                       : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 #else
           asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                        "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
@@ -257,9 +439,10 @@ __device__ __forceinline__ void latent_window_attention_core(
     else sum_exp += bsum;
     m_run = bmax;
   }
+#endif
   const float denom = sum_exp + expf(sk - m_run);
   for (int d = tid; d < head_dim; d += nthr)
-    s_acc[d] = __bfloat162float(__float2bfloat16_rn(s_acc[d] / denom));
+    s_acc[d] = lwa_load_half(lwa_store_half(s_acc[d] / denom));
   __syncthreads();
   const int tail = head_dim - rope_tail;
   for (int i = tid; i < rope_tail / 2; i += nthr) {
@@ -271,11 +454,15 @@ __device__ __forceinline__ void latent_window_attention_core(
   }
   __syncthreads();
   __nv_bfloat16* out_row = out + (size_t)head * head_dim;
-  for (int d = tid; d < head_dim; d += nthr) out_row[d] = __float2bfloat16_rn(s_acc[d]);
+  for (int d = tid; d < head_dim; d += nthr) out_row[d] = lwa_store_half(s_acc[d]);
 }
 
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+extern "C" __global__ __launch_bounds__(LWA_THREADS, 4) void latent_window_attention(
+#else
 extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_window_attention(
+#endif
     const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ k_codes,
     const uint8_t* __restrict__ k_scales, const int* __restrict__ slot_ids,
     const float* __restrict__ sink, const float* __restrict__ inv_rotary,
@@ -320,7 +507,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_ring_write(
   const int group = warp % groups;
   const int slot = (position + row) % window;
   const float value =
-      __bfloat162float(kv[(size_t)row * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane]);
+      lwa_load_half(kv[(size_t)row * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane]);
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[(size_t)slot * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane] = code;
@@ -340,7 +527,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_act_quant(
   if ((long long)warp >= rows * groups) return;
   const int lane = int(threadIdx.x % 32);
   const size_t base = (size_t)warp * LWA_SCALE_BLOCK;
-  const float value = __bfloat162float(x[base + lane]);
+  const float value = lwa_load_half(x[base + lane]);
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[base + lane] = code;
@@ -417,16 +604,34 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_group_project(
     const unsigned char* a =
         act_row + (size_t)block * LWA_SCALE_BLOCK + sub * 8;
     const unsigned char* w = w_row + (size_t)block * LWA_SCALE_BLOCK + sub * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+    const uint2 av = __ldg(reinterpret_cast<const uint2*>(a));
+    const uint2 wv = __ldg(reinterpret_cast<const uint2*>(w));
+    const uint32_t aw[2] = {av.x, av.y};
+    const uint32_t ww[2] = {wv.x, wv.y};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float2 ap0 = e4m3_decode_pair(uint16_t(aw[j]));
+      const float2 wp0 = e4m3_decode_pair(uint16_t(ww[j]));
+      sum = fmaf(wp0.x, ap0.x, sum);
+      sum = fmaf(wp0.y, ap0.y, sum);
+      const float2 ap1 = e4m3_decode_pair(uint16_t(aw[j] >> 16));
+      const float2 wp1 = e4m3_decode_pair(uint16_t(ww[j] >> 16));
+      sum = fmaf(wp1.x, ap1.x, sum);
+      sum = fmaf(wp1.y, ap1.y, sum);
+    }
+#else
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       sum = fmaf(e4m3_decode(w[i]), e4m3_decode(a[i]), sum);
+#endif
     // Lanes with sub in {0, 1} hold the block's low 16-element sum, {2, 3} its
     // high one; sub 0 adds both to its partial in ascending order.
     sum += __shfl_xor_sync(FF_WARP_MASK, sum, 1, 4);
     const float upper = __shfl_xor_sync(FF_WARP_MASK, sum, 2, 4);
     if (sub == 0) {
       const float scale =
-          e8m0_decode(act_sc[block]) * e8m0_decode(w_sc[block]);
+          lwa_e8m0_decode(act_sc[block]) * lwa_e8m0_decode(w_sc[block]);
       acc = fmaf(sum, scale, acc);
       acc = fmaf(upper, scale, acc);
     }
@@ -436,7 +641,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_group_project(
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
     acc += __shfl_xor_sync(FF_WARP_MASK, acc, off);
-  if (lane == 0) out[(size_t)row * groups * rank + col] = __float2bfloat16_rn(acc);
+  if (lane == 0) out[(size_t)row * groups * rank + col] = lwa_store_half(acc);
 }
 
 // Raw and compressed rows are separate entries, including overlapping token ranges.
@@ -445,7 +650,7 @@ __device__ __forceinline__ float indexed_value(
     const uint8_t* packed, const uint8_t* packed_scales,
     int source, int row, int column, int width) {
   if (!source) return bround(e4m3_decode(raw[int64_t(row) * width + column])
-      * e8m0_decode(raw_scales[int64_t(row) * (width / 32) + column / 32]));
+      * lwa_e8m0_decode(raw_scales[int64_t(row) * (width / 32) + column / 32]));
   const uint8_t pair = packed[int64_t(row) * (width / 2) + column / 2];
   return bround(e2m1_decode((column & 1) ? pair >> 4 : pair & 15)
       * e4m3_decode(packed_scales[int64_t(row) * (width / 16) + column / 16]));
@@ -482,7 +687,7 @@ __device__ __forceinline__ void indexed_attention_core(
   float* scores = qv + width;
   float* acc = scores + count;
   for (int d = tid; d < width; d += 256) {
-    qv[d] = __bfloat162float(q[int64_t(head) * width + d]);
+    qv[d] = lwa_load_half(q[int64_t(head) * width + d]);
     acc[d] = 0.0f;
   }
   __syncthreads();
@@ -511,8 +716,67 @@ __device__ __forceinline__ void indexed_attention_core(
     }
   }
   __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+  __shared__ float s_idx_p[64];
+  __shared__ float s_idx_meta[4];
+#endif
   float maximum = -INFINITY, denominator = 0;
   for (int start = 0; start < count; start += 64) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+    if constexpr (!Trace) {
+      if (tid < 32) {
+        const float s0 = scores[start + tid];
+        const float s1 = scores[start + tid + 32];
+        float bm = fmaxf(s0, s1);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          bm = fmaxf(bm, __shfl_xor_sync(FF_WARP_MASK, bm, off));
+        }
+        const float next = fmaxf(maximum, bm);
+        const bool valid_blk = next != -INFINITY;
+        const float p0 = valid_blk ? expf(s0 - next) : 0.0f;
+        const float p1 = valid_blk ? expf(s1 - next) : 0.0f;
+        s_idx_p[tid] = bround(p0);
+        s_idx_p[tid + 32] = bround(p1);
+        float sum = p0 + p1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          sum += __shfl_xor_sync(FF_WARP_MASK, sum, off);
+        }
+        if (tid == 0) {
+          s_idx_meta[0] = next;
+          s_idx_meta[1] = sum;
+          s_idx_meta[2] = maximum == -INFINITY ? 0.0f : expf(maximum - next);
+        }
+      }
+      __syncthreads();
+      const float next = s_idx_meta[0];
+      if (next == -INFINITY) {
+        __syncthreads();
+        continue;
+      }
+      const float sum = s_idx_meta[1];
+      const float rescale = s_idx_meta[2];
+      denominator = fmaf(denominator, rescale, sum);
+      for (int d = tid; d < width; d += 256) acc[d] *= rescale;
+      for (int i = start; i < start + 64; ++i) {
+        const float stored = s_idx_p[i - start];
+        const bool source = i >= window;
+        const int id = source ? ids[i - window] : (i < visible ? (first + i) % window : -1);
+        if (id >= 0) {
+          for (int d = tid; d < width; d += 256) {
+            acc[d] = fmaf(
+                stored,
+                indexed_value(raw, raw_scales, packed, packed_scales, source, id, d, width),
+                acc[d]);
+          }
+        }
+      }
+      __syncthreads();
+      maximum = next;
+      continue;
+    }
+#endif
     float next = maximum;
     for (int i = start; i < start + 64; ++i) next = fmaxf(next, scores[i]);
     if (next == -INFINITY) continue;
@@ -566,11 +830,15 @@ __device__ __forceinline__ void indexed_attention_core(
   __syncthreads();
   for (int d = tid; d < width; d += 256) {
     if (!isfinite(acc[d])) __trap();
-    output[int64_t(head)*width+d] = __float2bfloat16_rn(acc[d]);
+    output[int64_t(head)*width+d] = lwa_store_half(acc[d]);
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+extern "C" __global__ __launch_bounds__(256, 4) void latent_indexed_attention(
+#else
 extern "C" __global__ __launch_bounds__(256) void latent_indexed_attention(
+#endif
     const __nv_bfloat16* q, const uint8_t* raw, const uint8_t* raw_scales,
     const uint8_t* packed, const uint8_t* packed_scales, const int32_t* selected,
     const uint32_t* committed, const float* sink, const float* inverse,

@@ -746,6 +746,7 @@ fn main() {
                         String::from_utf8_lossy(&result.stdout),
                         String::from_utf8_lossy(&result.stderr)
                     );
+                    index.push_str(&format!("#[cfg(test)] (\"gemm_skinny_fp16\", {sm}) => Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/\", {fp16_filename:?}))),\n"));
                 }
             }
         }

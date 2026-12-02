@@ -305,7 +305,7 @@ pub(super) fn capture_graph(
         } else {
             F(0)
         };
-        let captured = stream.end_capture(flags);
+        let captured = crate::backend::cuda::skinny_fault::end_capture(stream.clone(), flags);
         launched?;
         captured?.context("stream capture produced no graph")
     }
