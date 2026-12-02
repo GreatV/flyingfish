@@ -1839,7 +1839,7 @@ mod tests {
         }
         let mut conv = vec![word(0.); cd * 4];
         for c in 1..cd {
-            conv[c * 4 + 3] = word(1.);
+            conv[c * 4 + 3] = bf16::ONE;
         }
         buffers.qkv = stream.clone_htod(&raw)?;
         buffers.conv = stream.clone_htod(&conv)?;
@@ -1849,8 +1849,8 @@ mod tests {
         buffers.b = stream.clone_htod(&vec![word(-1.0); buffers.b.len()])?;
         buffers.decay = match buffers.decay {
             GeometryDecay::Bf16(a, b) => GeometryDecay::Bf16(
-                stream.clone_htod(&vec![word(-0.25); a.len()])?,
-                stream.clone_htod(&vec![word(0.125); b.len()])?,
+                stream.clone_htod(&vec![bf16::from_f32(-0.25); a.len()])?,
+                stream.clone_htod(&vec![bf16::from_f32(0.125); b.len()])?,
             ),
             GeometryDecay::F32(a, b) => GeometryDecay::F32(
                 stream.clone_htod(&vec![-0.25; a.len()])?,
@@ -1880,7 +1880,7 @@ mod tests {
         let meta = SeqRef {
             ptr: metadata.device_ptr(stream).0,
         };
-        let norm = stream.clone_htod(&[word(1.); 128])?;
+        let norm = stream.clone_htod(&[bf16::ONE; 128])?;
         let z = stream.clone_htod(&vec![word(1.); rows as usize * hv * 128])?;
         let gated = GatedRmsInput {
             x: plan.bindings.core_out.0,
@@ -2058,7 +2058,7 @@ mod tests {
         raw[13] = word(amplitude);
         raw[cd + 13] = word(17.0);
         raw[2 * cd + 13] = word(-1.0);
-        taps[13 * 4 + 3] = word(2.0);
+        taps[13 * 4 + 3] = bf16::from_f32(2.0).to_bits();
         let raw = s.clone_htod(&raw)?;
         let taps = s.clone_htod(&taps)?;
         let right = s.alloc_zeros::<u16>(3 * cd)?;

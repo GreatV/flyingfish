@@ -123,9 +123,9 @@ extern "C" __global__ void gdn_block_l2_gates(
     if (threadIdx.x < GDN_HEADS / GDN_KHEADS) {
         const int head = blockIdx.y * (GDN_HEADS / GDN_KHEADS) + threadIdx.x;
         const int index = blockIdx.z * GDN_HEADS + head;
-        const float x = __bfloat162float(a[index]) + __bfloat162float(dt[head]);
+        const float x = __bfloat162float(a[index]) + gdn_weight(dt[head]);
         const float softplus = x > 20.0f ? x : log1pf(expf(x));
-        g[index] = -expf(__bfloat162float(a_log[head])) * softplus;
+        g[index] = -expf(gdn_weight(a_log[head])) * softplus;
         if (!preview)
             beta[index] = __bfloat162float(__float2bfloat16_rn(sigmoid(__bfloat162float(b[index]))));
     }
@@ -155,7 +155,7 @@ extern "C" __global__ void gdn_half_gated_norm(
         const float gate = gdn_half_load(z[base + d]);
         float scaled = __fmul_rn(values[i], inv);
         if (mode == 0) scaled = bround(scaled);
-        scaled = __fmul_rn(scaled, gdn_half_load(w[d]));
+        scaled = __fmul_rn(scaled, gdn_weight(w[d]));
         if (mode == 0) scaled = bround(scaled);
         x[base + d] = gdn_half_store(__fmul_rn(scaled, mode == 2 ? sigmoid(gate) : silu(gate)));
     }
