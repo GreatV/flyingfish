@@ -1,9 +1,13 @@
 //! Host entry for one Sophon audio chunk on the shared GPU ops.
 //! Batch is 1. Mel is 128 by 100. The chunk has 13 positions.
 
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 use super::audio::AudioActivation;
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 use super::audio_stack::AudioStack;
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 use anyhow::{Result, bail, ensure};
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 use half::bf16;
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
@@ -11,6 +15,7 @@ fn audio_scale() -> f32 {
     bf16::from_f32((64f32).powf(-0.5)).to_f32()
 }
 
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) fn narrow_audio(name: &str, values: &[bf16]) -> Result<Vec<bf16>> {
     let mut out = Vec::with_capacity(values.len());
     for (index, value) in values.iter().copied().enumerate() {
@@ -26,6 +31,7 @@ pub(crate) fn narrow_audio(name: &str, values: &[bf16]) -> Result<Vec<bf16>> {
     Ok(out)
 }
 
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) fn decode_stored_half(values: &[bf16]) -> Result<Vec<bf16>> {
     let mut out = Vec::with_capacity(values.len());
     for (index, value) in values.iter().copied().enumerate() {
@@ -38,6 +44,7 @@ pub(crate) fn decode_stored_half(values: &[bf16]) -> Result<Vec<bf16>> {
     Ok(out)
 }
 
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) fn expect_stack(stack: &AudioStack) -> Result<()> {
     const CONV_HIDDEN: usize = 480;
     const D_MODEL: usize = 896;

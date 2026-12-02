@@ -17,6 +17,7 @@ pub use audio::{
 };
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use audio_cuda::forward_audio_chunk;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use audio_cuda::{decode_stored_half, expect_stack, narrow_audio};
 pub use audio_stack::{AUDIO_STACK_BF16_F32_MAX_ABS, AudioStack};
 pub use dequant::channel_weight_bf16;
