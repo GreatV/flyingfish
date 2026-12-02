@@ -74,10 +74,42 @@ fn has_strip(decoder: &DecoderWrapper) -> bool {
     }
 }
 
-fn has_byte_fallback(decoder: &DecoderWrapper) -> bool {
+fn replace_preserves_byte_tokens(replace: &tokenizers::normalizers::Replace) -> bool {
+    use tokenizers::Decoder;
+    let probes = (0u8..=255)
+        .map(|b| format!("<0x{b:02X}>"))
+        .chain((0u8..=255).map(|b| format!("<0x{b:02x}>")))
+        .collect::<Vec<_>>();
+    replace
+        .decode_chain(probes.clone())
+        .is_ok_and(|out| out == probes)
+}
+
+fn is_streaming_byte_fallback(decoder: &DecoderWrapper) -> bool {
     match decoder {
         DecoderWrapper::ByteFallback(_) => true,
-        DecoderWrapper::Sequence(sequence) => sequence.get_decoders().iter().any(has_byte_fallback),
+        DecoderWrapper::Sequence(sequence) => {
+            let mut saw_bf = false;
+            let mut saw_fuse = false;
+            let mut saw_strip = false;
+            for step in sequence.get_decoders() {
+                match step {
+                    DecoderWrapper::Replace(replace)
+                        if !saw_bf && replace_preserves_byte_tokens(replace) => {}
+                    DecoderWrapper::ByteFallback(_) if !saw_bf => saw_bf = true,
+                    DecoderWrapper::Fuse(_) if saw_bf && !saw_fuse && !saw_strip => {
+                        saw_fuse = true;
+                    }
+                    DecoderWrapper::Strip(strip)
+                        if saw_bf && saw_fuse && !saw_strip && strip.stop == 0 =>
+                    {
+                        saw_strip = true;
+                    }
+                    _ => return false,
+                }
+            }
+            saw_bf
+        }
         _ => false,
     }
 }
@@ -164,7 +196,9 @@ impl Shared {
         Self {
             byte_level: tokenizer.get_decoder().is_some_and(has_byte_level),
             pure_byte_level: tokenizer.get_decoder().is_some_and(is_pure_byte_level),
-            byte_fallback: tokenizer.get_decoder().is_some_and(has_byte_fallback),
+            byte_fallback: tokenizer
+                .get_decoder()
+                .is_some_and(is_streaming_byte_fallback),
             has_strip: tokenizer.get_decoder().is_some_and(has_strip),
             tokenizer: Arc::new(tokenizer),
         }
@@ -293,7 +327,7 @@ impl Detok {
                     self.step_stream(&mut suffix)?;
                 }
                 self.pending_bytes.push(byte);
-                if self.has_strip && self.context.is_empty() {
+                if self.has_strip && self.full.is_empty() && suffix.is_empty() {
                     self.pending_byte_ids.push(id);
                     match std::str::from_utf8(&self.pending_bytes) {
                         Ok(_) => {
@@ -307,7 +341,7 @@ impl Detok {
                             self.deferred.extend(self.pending_byte_ids.drain(..n));
                             self.pending_bytes.drain(..n);
                             self.step_stream(&mut suffix)?;
-                            if !self.context.is_empty() {
+                            if !(self.full.is_empty() && suffix.is_empty()) {
                                 self.pending_byte_ids.clear();
                                 drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, true);
                             }
@@ -321,7 +355,11 @@ impl Detok {
                 continue;
             }
             if !self.pending_bytes.is_empty() {
-                if self.has_strip && self.context.is_empty() && !self.pending_byte_ids.is_empty() {
+                if self.has_strip
+                    && self.full.is_empty()
+                    && suffix.is_empty()
+                    && !self.pending_byte_ids.is_empty()
+                {
                     self.deferred.append(&mut self.pending_byte_ids);
                     self.pending_bytes.clear();
                 } else {
@@ -342,13 +380,18 @@ impl Detok {
     pub fn finish(&mut self) -> Result<String> {
         let mut suffix = String::new();
         if !self.pending_bytes.is_empty() {
-            drain_utf8_bytes(
-                &mut self.pending_bytes,
-                &mut suffix,
-                true,
-                self.byte_fallback,
-            );
-            self.pending_byte_ids.clear();
+            if self.has_strip && self.full.is_empty() && !self.pending_byte_ids.is_empty() {
+                self.deferred.append(&mut self.pending_byte_ids);
+                self.pending_bytes.clear();
+            } else {
+                drain_utf8_bytes(
+                    &mut self.pending_bytes,
+                    &mut suffix,
+                    true,
+                    self.byte_fallback,
+                );
+                self.pending_byte_ids.clear();
+            }
         }
         if !self.deferred.is_empty() {
             self.context.extend_from_slice(&self.deferred);
@@ -732,6 +775,77 @@ mod tests {
         // decode_ids matches batch decode and rejects out-of-vocab IDs.
         assert_eq!(wl_shared.decode_ids(&[0, 1])?, "\u{FFFD}a");
         assert!(wl_shared.decode_ids(&[u32::MAX]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn byte_fallback_strip_and_downstream_decoders_match_batch() -> Result<()> {
+        let make_bf = |decoders: Vec<DecoderWrapper>| -> Result<Shared> {
+            let vocab = (0..256)
+                .map(|byte| (format!("<0x{byte:02X}>"), byte))
+                .chain([
+                    (String::new(), 256),
+                    ("a".into(), 257),
+                    ("[UNK]".into(), 258),
+                ])
+                .collect();
+            let model = tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab(vocab)
+                .unk_token("[UNK]".into())
+                .build()
+                .map_err(|e| anyhow::anyhow!("wl: {e}"))?;
+            let mut tok = Tokenizer::new(model);
+            tok.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(
+                decoders,
+            )));
+            Ok(Shared::new(tok))
+        };
+
+        // Leading Strip(' ', 2, 0) must strip multiple leading <0x20> tokens and after empty token.
+        let strip2 = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 2, 0).into(),
+        ])?;
+        assert!(strip2.byte_fallback);
+        assert!(strip2.has_strip);
+        for ids in [
+            vec![0x20, 0x20, 0x61, 0x20],
+            vec![256, 0x20, 0x20, 0x61],
+            vec![0x20, 0x20, 257, 0x20],
+        ] {
+            for grouped in [false, true] {
+                check_stream(&strip2, &ids, grouped)?;
+            }
+        }
+
+        // Trailing truncated byte on finish() must still pass through Strip when prefix is empty.
+        let strip_fffd = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new('\u{FFFD}', 1, 0).into(),
+        ])?;
+        check_stream(&strip_fffd, &[0xE5], false)?;
+
+        // Downstream Replace after ByteFallback must disable byte-fallback fast path.
+        let downstream_replace = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::normalizers::replace::Replace::new("a", "b")
+                .map_err(|e| anyhow::anyhow!("replace: {e}"))?
+                .into(),
+        ])?;
+        assert!(!downstream_replace.byte_fallback);
+        check_stream(&downstream_replace, &[0x61, 257], false)?;
+
+        // Strip with stop > 0 must disable byte-fallback fast path.
+        let trailing_strip = make_bf(vec![
+            tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+            tokenizers::decoders::fuse::Fuse::new().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 0, 1).into(),
+        ])?;
+        assert!(!trailing_strip.byte_fallback);
+        check_stream(&trailing_strip, &[0x61, 0x20], false)?;
         Ok(())
     }
 }

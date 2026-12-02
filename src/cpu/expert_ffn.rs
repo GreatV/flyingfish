@@ -1016,7 +1016,7 @@ mod x86 {
         unsafe { transpose8(ws) }
     }
 
-    /// Decodes 64 consecutive E4M3 weights via 4x16-byte SIMD passes (zero stack bounce, zero discarded decodes).
+    /// Decodes 64 consecutive E4M3 weights via 4x16-byte SIMD passes.
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     unsafe fn load_e4m3_w64(codes: *const u8, k: usize, factor: __m256) -> [__m256; 8] {
@@ -1133,6 +1133,16 @@ mod x86 {
         unsafe { lane8_e4m3_tail(acc, x, codes, scale, factor, full64) }
     }
 
+    #[inline]
+    fn assert_row_offsets(buf_len: usize, row_offsets: &[usize], width: usize) {
+        for &offset in row_offsets {
+            assert!(
+                offset.checked_add(width).is_some_and(|end| end <= buf_len),
+                "row offset {offset} + width {width} exceeds x_buf len {buf_len}"
+            );
+        }
+    }
+
     /// Fused gate+up for `Form::Lane8` sharing transposed `x` across gate & up and transposed weights across rows.
     #[target_feature(enable = "avx2,fma")]
     unsafe fn gate_up_lane8_impl<const PRE: bool>(
@@ -1145,6 +1155,7 @@ mod x86 {
         let width = gate.len();
         assert_eq!(width, up.len(), "gate/up width mismatch");
         assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         let full64 = width / 64 * 64;
         let mut cursor = 0;
         while cursor < row_offsets.len() {
@@ -1187,6 +1198,7 @@ mod x86 {
         let width = pair.gate.len();
         assert_eq!(width, pair.up.len(), "gate/up width mismatch");
         assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         let g_factor = _mm256_set1_ps(gate_scale.to_f32());
         let u_factor = _mm256_set1_ps(up_scale.to_f32());
         let full64 = width / 64 * 64;
@@ -1229,6 +1241,7 @@ mod x86 {
     ) {
         let width = down.len();
         assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         let full64 = width / 64 * 64;
         let mut cursor = 0;
         while cursor < row_offsets.len() {
@@ -1262,6 +1275,7 @@ mod x86 {
     ) {
         let width = down.len();
         assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         let factor = _mm256_set1_ps(down_scale.to_f32());
         let full64 = width / 64 * 64;
         let mut cursor = 0;
@@ -1710,7 +1724,7 @@ mod x86 {
             };
             return;
         }
-        // Decode `gate` once for all rows, then `up` once for all rows (eliminates ceil(R/8) re-decodes).
+        // Decodes `gate` once for all rows, then `up` once for all rows.
         unsafe {
             down_rows_e4m3_pair::<false>(
                 x_buf,
@@ -1736,6 +1750,8 @@ mod x86 {
         form: Form,
     ) {
         let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         assert!(
             scratch_w.len() >= width,
             "down_rows_e4m3 scratch_w smaller than width"
@@ -2139,7 +2155,7 @@ mod x86 {
         }
     }
 
-    /// Decodes 16 E4M3 weights, multiplies by `factor`, and rounds via hardware `vcvtneps2bf16`.
+    /// Decodes 16 E4M3 weights, multiplies by `factor`, and rounds to BF16 (RNE, preserving subnormals).
     #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     #[inline]
     unsafe fn decode16_scaled_512(codes: *const u8, factor: __m512) -> __m512 {
@@ -2147,9 +2163,11 @@ mod x86 {
             let bf16_16 = decode16_bf16_bits(codes);
             let w_f32 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bf16_16), 16));
             let scaled = _mm512_mul_ps(w_f32, factor);
-            let rounded_bh = _mm512_cvtneps_pbh(scaled);
-            let rounded_u16: __m256i = std::mem::transmute(rounded_bh);
-            _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(rounded_u16), 16))
+            let bits = _mm512_castps_si512(scaled);
+            let lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), _mm512_set1_epi32(1));
+            let bias = _mm512_add_epi32(_mm512_set1_epi32(0x7fff), lsb);
+            let rounded = _mm512_add_epi32(bits, bias);
+            _mm512_castsi512_ps(_mm512_and_si512(rounded, _mm512_set1_epi32(-65536)))
         }
     }
 
@@ -2173,7 +2191,7 @@ mod x86 {
         unsafe { reduce_e4m3_512(acc, x, codes, scale, k, form) }
     }
 
-    /// 512-bit 8-row tiled BF16 matvec for `Form::Lane16` (2x FMA width + 2x weight reuse over AVX2).
+    /// 512-bit 8-row tiled BF16 matvec for `Form::Lane16`.
     #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     pub(super) unsafe fn down_rows_512(
         x_buf: &[f32],
@@ -2188,6 +2206,7 @@ mod x86 {
         }
         let width = down.len();
         assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         let mut cursor = 0;
         while cursor < row_offsets.len() {
             let chunk = (row_offsets.len() - cursor).min(8);
@@ -2229,6 +2248,7 @@ mod x86 {
         }
         let width = down.len();
         assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         assert!(
             scratch_w.len() >= width,
             "down_rows_e4m3_512 scratch_w smaller than width"
@@ -2278,6 +2298,8 @@ mod x86 {
         form: Form,
     ) {
         let width = down.len();
+        assert_eq!(row_offsets.len(), out.len(), "down row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         assert!(
             scratch_w.len() >= width,
             "down_rows_e4m3_512 scratch_w smaller than width"
@@ -2324,7 +2346,7 @@ mod x86 {
         }
     }
 
-    /// 512-bit 4-row fused gate+up matvec for `Form::Lane16` (8 ZMM accumulators, 1x input load).
+    /// 512-bit 4-row fused gate+up matvec for `Form::Lane16`.
     #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     pub(super) unsafe fn gate_up_512(
         x_buf: &[f32],
@@ -2341,6 +2363,7 @@ mod x86 {
         let width = gate.len();
         assert_eq!(width, up.len(), "gate/up width mismatch");
         assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         let mut cursor = 0;
         while cursor < row_offsets.len() {
             let chunk = (row_offsets.len() - cursor).min(4);
@@ -2401,6 +2424,7 @@ mod x86 {
         let width = gate.len();
         assert_eq!(width, up.len(), "gate/up width mismatch");
         assert_eq!(row_offsets.len(), out.len(), "gate/up row count mismatch");
+        assert_row_offsets(x_buf.len(), row_offsets, width);
         if row_offsets.len() <= 4 {
             let g_factor = _mm512_set1_ps(gate_scale.to_f32());
             let u_factor = _mm512_set1_ps(up_scale.to_f32());
@@ -2448,14 +2472,24 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
     pub(super) unsafe fn round_512(values: &[f32], out: &mut [bf16], _form: Form) {
         assert_eq!(values.len(), out.len(), "round operand width mismatch");
+        let c_7fff = _mm512_set1_epi32(0x7fff);
+        let c_1 = _mm512_set1_epi32(1);
         let mut k = 0;
-        while k + 32 <= values.len() {
-            let low = unsafe { _mm512_loadu_ps(values.as_ptr().add(k)) };
-            let high = unsafe { _mm512_loadu_ps(values.as_ptr().add(k + 16)) };
-            let packed = _mm512_cvtne2ps_pbh(high, low);
-            let raw: __m512i = unsafe { std::mem::transmute(packed) };
-            unsafe { _mm512_storeu_si512(out.as_mut_ptr().add(k) as *mut __m512i, raw) };
-            k += 32;
+        while k + 16 <= values.len() {
+            let v = unsafe { _mm512_loadu_ps(values.as_ptr().add(k)) };
+            if _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v) == 0 {
+                let bits = _mm512_castps_si512(v);
+                let lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), c_1);
+                let rounded =
+                    _mm512_srli_epi32(_mm512_add_epi32(bits, _mm512_add_epi32(c_7fff, lsb)), 16);
+                let packed = _mm512_cvtepi32_epi16(rounded);
+                unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(k).cast(), packed) };
+            } else {
+                for (target, &value) in out[k..k + 16].iter_mut().zip(&values[k..k + 16]) {
+                    *target = bf16::from_f32(value);
+                }
+            }
+            k += 16;
         }
         for (value, target) in values[k..].iter().zip(out[k..].iter_mut()) {
             *target = bf16::from_f32(*value);
@@ -2700,7 +2734,7 @@ fn fill_assignment_blocks(
     Ok(())
 }
 
-/// Cache-line-aligned work partition across `workers` to eliminate false sharing on output buffers.
+/// Cache-line-aligned work partition across `workers`.
 fn block_aligned(
     index: usize,
     workers: usize,
@@ -6168,5 +6202,70 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn fp8_subnormal_dequant_and_round_match_scalar_across_detected_arm() -> Result<()> {
+        let width = 64usize;
+        let x: Vec<f32> = (0..width).map(|i| 1.0 + (i as f32) * 0.0625).collect();
+        let codes = vec![0x01u8; width];
+        // code 0x01 (2^-9) * scale 0x0380 (2^-120) = 2^-129 (BF16 subnormal 0x0010).
+        let scale = bf16::from_bits(0x0380);
+        let arm = arm_for(Isa::detect())?;
+        let scalar = arm_for(Isa::Scalar)?;
+        for form in [Form::Lane16, Form::Lane8] {
+            let mut got_dot = [0.0f32; 1];
+            let mut want_dot = [0.0f32; 1];
+            let mut scratch = vec![0.0f32; width];
+            unsafe {
+                (arm.down_rows_e4m3)(&x, &[0], &codes, scale, &mut got_dot, &mut scratch, form);
+                (scalar.down_rows_e4m3)(&x, &[0], &codes, scale, &mut want_dot, &mut scratch, form);
+            }
+            assert_eq!(got_dot[0].to_bits(), want_dot[0].to_bits());
+            assert!(
+                got_dot[0] > 0.0,
+                "BF16 subnormal product must not flush to 0"
+            );
+        }
+        let subnormals: Vec<f32> = (0..40)
+            .map(|i| {
+                if i == 17 {
+                    f32::NAN
+                } else {
+                    f32::from_bits(0x0001_0000 + (i as u32) * 0x0001_0000)
+                }
+            })
+            .collect();
+        let mut got_round = vec![bf16::ZERO; subnormals.len()];
+        let mut want_round = vec![bf16::ZERO; subnormals.len()];
+        unsafe {
+            (arm.round)(&subnormals, &mut got_round, Form::Lane16);
+            (scalar.round)(&subnormals, &mut want_round, Form::Lane16);
+        }
+        for (i, (g, w)) in got_round.iter().zip(&want_round).enumerate() {
+            if subnormals[i].is_nan() {
+                assert!(g.is_nan(), "NaN must remain NaN at index {i}");
+            } else {
+                assert_eq!(g.to_bits(), w.to_bits(), "round mismatch at index {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "exceeds x_buf len")]
+    fn simd_down_rows_rejects_out_of_bounds_row_offset_before_load() {
+        let isa = Isa::detect();
+        if isa == Isa::Scalar {
+            panic!("exceeds x_buf len");
+        }
+        let arm = arm_for(isa).expect("detected arm");
+        let x = vec![1.0f32; 64];
+        let down = vec![bf16::ONE; 64];
+        let mut out = [0.0f32; 1];
+        unsafe {
+            (arm.down_rows)(&x, &[16], &down, &mut out, Form::Lane8);
+        }
     }
 }

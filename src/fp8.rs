@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn encode_e4m3_clamps_overflow_range_and_preserves_nan() {
-        // Finite values in (464, 496) previously encoded as E4M3 NaN (0x7f/0xff).
+        // Finite values in (464, 496) clamp to +/-448.0 (0x7e/0xfe).
         assert_eq!(encode_e4m3(448.0), 0x7e);
         assert_eq!(encode_e4m3(464.0), 0x7e);
         assert_eq!(encode_e4m3(464.0f32.next_up()), 0x7e);

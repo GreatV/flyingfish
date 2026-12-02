@@ -331,7 +331,7 @@ fn write_png_color(
     let mut encoder = png::Encoder::new(&mut buffered, width, height);
     encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
-    // Selects fdeflate + single-pass Up filter (~10x faster on large RGB frames, lossless).
+    // Lossless fdeflate with single-pass Up filter.
     encoder.set_compression(png::Compression::Fastest);
     let mut writer = encoder.write_header()?;
     writer.write_image_data(data)?;
@@ -766,8 +766,7 @@ pub fn write_y4m(
         writer.write_all(&out)?;
         return Ok(());
     }
-    // Persistent worker pool capped at 8 threads with a bounded 2x ring streams
-    // frames in order without per-batch thread churn or core oversubscription.
+    // Persistent worker pool capped at 8 threads with a bounded 2x output ring.
     let convert_workers = (workers - 1).clamp(1, 8).min(frames);
     let slots = (convert_workers * 2).min(frames);
     let mut free = Vec::with_capacity(slots);
