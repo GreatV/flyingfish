@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::model_spec::{equal, exact_keys};
 
 /// Encoder BF16-vs-F32 max abs. Shape `[37, 896]`, seed 7.
-pub const ENCODER_BF16_F32_MAX_ABS: f32 = 0.016767501831054688;
+pub const ENCODER_BF16_F32_MAX_ABS: f32 = 0.016_767_502;
 /// Projector BF16-vs-F32 max abs. Shape `[1, 19, 5120]`, seed 7.
-pub const PROJECTOR_BF16_F32_MAX_ABS: f32 = 0.013298988342285156;
+pub const PROJECTOR_BF16_F32_MAX_ABS: f32 = 0.013_298_988;
 
 const LN_EPS: f32 = 1e-5;
 const RMS_EPS: f32 = 1e-6;
@@ -81,8 +81,14 @@ pub struct AudioEncoderLayer {
 impl AudioEncoderLayer {
     pub fn forward(&self, x: &[bf16]) -> Result<Vec<bf16>> {
         let dim = self.norm1_w.len();
-        ensure!(dim > 0 && x.len() % dim == 0, "encoder input length");
-        ensure!(self.heads > 0 && dim % self.heads == 0, "encoder heads");
+        ensure!(
+            dim > 0 && x.len().is_multiple_of(dim),
+            "encoder input length"
+        );
+        ensure!(
+            self.heads > 0 && dim.is_multiple_of(self.heads),
+            "encoder heads"
+        );
         let seq = x.len() / dim;
         let normed = layer_norm(x, &self.norm1_w, &self.norm1_b, seq, dim)?;
         let q = linear(&normed, &self.q_w, Some(&self.q_b), seq, dim, dim)?;
@@ -130,14 +136,20 @@ impl AudioProjector {
         );
         let din = channels * self.stack;
         ensure!(self.ln_pre.len() == din, "projector ln_pre");
-        ensure!(self.linear_1.len() % din == 0, "projector linear_1 length");
+        ensure!(
+            self.linear_1.len().is_multiple_of(din),
+            "projector linear_1 length"
+        );
         let hid = self.linear_1.len() / din;
         ensure!(
-            hid % 2 == 0 && self.ln_mid.len() == hid / 2,
+            hid.is_multiple_of(2) && self.ln_mid.len() == hid / 2,
             "projector ln_mid"
         );
         let mid = hid / 2;
-        ensure!(self.linear_2.len() % mid == 0, "projector linear_2 length");
+        ensure!(
+            self.linear_2.len().is_multiple_of(mid),
+            "projector linear_2 length"
+        );
         let text = self.linear_2.len() / mid;
         let out_time = time.div_ceil(self.stack);
         let mut stacked = vec![bf16::ZERO; batch * out_time * din];
@@ -480,16 +492,16 @@ mod tests {
             ln_mid: fill(spec_hidden / 2),
             linear_2: fill(text * (spec_hidden / 2)),
         };
-        let frames = fill(1 * 3 * channels);
+        let frames = fill(3 * channels);
         let got = proj.forward(&frames, 1, 3, channels, false).unwrap();
         let expect = [
             -0.58203125,
             -0.25,
-            0.0791015625,
-            0.408203125,
+            0.079_101_56,
+            0.408_203_13,
             0.4453125,
-            0.232421875,
-            0.0184326171875,
+            0.232_421_88,
+            0.018_432_617,
             -0.1953125,
         ];
         assert_eq!(got.len(), 8);
@@ -500,10 +512,10 @@ mod tests {
             -0.23828125,
             0.09765625,
             0.43359375,
-            0.427734375,
-            0.2255859375,
-            0.0224609375,
-            -0.1806640625,
+            0.427_734_38,
+            0.225_585_94,
+            0.022_460_938,
+            -0.180_664_06,
         ];
         assert_eq!(max_abs(&swapped, &bf(&swap_expect)), 0.0);
         assert!(max_abs(&got, &swapped) > PROJECTOR_BF16_F32_MAX_ABS);
@@ -585,7 +597,9 @@ mod tests {
         let elems: usize = view.shape().iter().product();
         assert_eq!(view.data().len(), elems * 2, "{name}");
         view.data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
             .collect()
     }
