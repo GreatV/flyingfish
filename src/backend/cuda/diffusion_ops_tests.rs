@@ -2216,7 +2216,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
         let route_weights = s.clone_htod(&f32map["topk_weights_f32"])?;
         let active = s.clone_htod(&vec![1u32; rows * top_k])?;
         let generation = s.clone_htod(&vec![0u64; rows * top_k])?;
-        let slot_generation = s.clone_htod(&vec![0u64; experts])?;
+        let mut slot_generation = s.clone_htod(&vec![0u64; experts])?;
         let mut contributions = s.alloc_zeros(rows * top_k * hidden)?;
         let mut done = s.alloc_zeros(rows * top_k)?;
         let shared_gate = s.clone_htod(&vec![bf16::ZERO; expert_inter * hidden])?;
@@ -2419,7 +2419,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 ids_host: &ids_host_snapshot,
                 weights: &route_weights,
                 generation: &generation,
-                slot_generation: &slot_generation,
+                slot_generation: &mut slot_generation,
                 shared_gate: &shared_gate,
                 shared_down: &shared_down,
                 contributions: &mut contributions,
@@ -3232,4 +3232,162 @@ fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
     }
     #[cfg(not(feature = "cuda"))]
     anyhow::bail!("CUDA feature required");
+}
+
+#[test]
+#[ignore = "requires coordinator-granted GPU window"]
+fn diffusion_resident_cohort_synthetic_gpu() -> Result<()> {
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window not acknowledged"
+    );
+    use crate::backend::cuda::contracts::Scratch;
+    use crate::backend::cuda::engine::{HOST_MARK, TieredCall, contribute_tiered};
+    use crate::backend::cuda::moe::PrefillOps;
+    let rows_cap = 2usize;
+    let top_k = 1usize;
+    let experts = 2usize;
+    let hidden = 8usize;
+    let inter = 8usize;
+    let gu_stride = 2 * inter * hidden;
+    let dn_stride = hidden * inter;
+    let slot_elems = gu_stride + dn_stride;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let ops = PrefillOps::new_with_boundaries(
+        &device.ctx,
+        s,
+        crate::model_spec::ExpertFormat::Bf16,
+        crate::model_spec::SwigluRounding::GeluTwice,
+        crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+    )?;
+    let scratch_bytes =
+        crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+            rows_cap,
+            rows_cap,
+            top_k,
+            experts,
+            hidden,
+            (inter, inter),
+            (
+                None,
+                crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+            ),
+        )?;
+    let cohort_scratch = s.alloc_zeros::<u8>(scratch_bytes as usize)?;
+    let mut slot_bytes = Vec::with_capacity(experts * slot_elems);
+    for fill in [1.0f32, 0.0f32] {
+        slot_bytes.extend(std::iter::repeat_n(bf16::from_f32(fill), slot_elems));
+    }
+    let gpu_slots = s.clone_htod(&slot_bytes)?;
+    let host_arena = vec![slot_bytes[slot_elems..].to_vec()];
+    let x_experts = s.clone_htod(&vec![bf16::from_f32(1.0); rows_cap * hidden])?;
+    let mut ids = s.clone_htod(&vec![0i32; rows_cap * top_k])?;
+    let weights = s.clone_htod(&vec![1.0f32; rows_cap * top_k])?;
+    let mut generation = s.clone_htod(&vec![0u64; rows_cap * top_k])?;
+    let mut slot_generation = s.clone_htod(&vec![0u64; experts])?;
+    let mut contributions = s.alloc_zeros::<bf16>(rows_cap * top_k * hidden)?;
+    let mut done = s.alloc_zeros::<u32>(rows_cap * top_k)?;
+    let shared_gate = s.clone_htod(&vec![bf16::ZERO; inter * hidden])?;
+    let shared_down = s.clone_htod(&vec![bf16::ZERO; hidden * inter])?;
+    let mut staging_gu = s.alloc_zeros::<bf16>(gu_stride)?;
+    let mut staging_dn = s.alloc_zeros::<bf16>(dn_stride)?;
+    let mut wave_slots_gu = s.clone_htod(&vec![0u64; experts])?;
+    let mut wave_slots_dn = s.clone_htod(&vec![0u64; experts])?;
+    let mut wave_valid = s.clone_htod(&vec![0u32; experts])?;
+    let mut wave_active = s.alloc_zeros::<u32>(rows_cap * top_k)?;
+    let mut run = |rows: usize,
+                   tiers: &[u32],
+                   ids_host: &[i32],
+                   ids_dev: &[i32],
+                   gens: &[u64]|
+     -> Result<(Vec<bf16>, Vec<u32>)> {
+        ensure!(
+            ids_dev.len() == rows * top_k && gens.len() == rows * top_k,
+            "synthetic cohort shape"
+        );
+        s.memcpy_htod(ids_dev, &mut ids.slice_mut(..ids_dev.len()))?;
+        s.memcpy_htod(gens, &mut generation.slice_mut(..gens.len()))?;
+        s.memset_zeros(&mut contributions)?;
+        s.memset_zeros(&mut done)?;
+        let scratch = Scratch {
+            ptr: cohort_scratch.device_ptr(s).0,
+            bytes: scratch_bytes,
+        };
+        contribute_tiered(TieredCall {
+            ops: &ops,
+            stream: s,
+            scratch,
+            gpu_slots: &gpu_slots,
+            tiers,
+            host_arena: &host_arena,
+            disk_sources: &[],
+            staging_gu: &mut staging_gu,
+            staging_dn: &mut staging_dn,
+            staging_slots: 1,
+            wave_slots_gu: &mut wave_slots_gu,
+            wave_slots_dn: &mut wave_slots_dn,
+            wave_valid: &mut wave_valid,
+            wave_active: &mut wave_active,
+            x_experts: &x_experts,
+            ids: &ids,
+            ids_host,
+            weights: &weights,
+            generation: &generation,
+            slot_generation: &mut slot_generation,
+            shared_gate: &shared_gate,
+            shared_down: &shared_down,
+            contributions: &mut contributions,
+            done: &mut done,
+            rows,
+            experts,
+            top_k,
+            hidden,
+            expert_inter: inter,
+        })?;
+        let contrib = s.clone_dtoh(&contributions.slice(..rows * top_k * hidden))?;
+        let done_host = s.clone_dtoh(&done.slice(..rows * top_k))?;
+        Ok((contrib, done_host))
+    };
+    let (resident, resident_done) = run(1, &[0u32, 1], &[], &[0], &[0])?;
+    ensure!(resident_done == [1], "resident done {resident_done:?}");
+    ensure!(
+        resident.iter().any(|value| value.to_bits() != 0),
+        "resident contribution is zero"
+    );
+    let (ignored_host, ignored_done) = run(1, &[0u32, 1], &[1], &[0], &[0])?;
+    ensure!(ignored_done == [1], "ignored-host done {ignored_done:?}");
+    ensure!(
+        resident
+            .iter()
+            .zip(&ignored_host)
+            .all(|(left, right)| left.to_bits() == right.to_bits()),
+        "resident cohort read ids_host"
+    );
+    let (staged, staged_done) = run(1, &[0u32, HOST_MARK], &[1], &[1], &[0])?;
+    ensure!(staged_done == [1], "staged done {staged_done:?}");
+    ensure!(
+        resident
+            .iter()
+            .zip(&staged)
+            .any(|(left, right)| left.to_bits() != right.to_bits()),
+        "staged host expert matched the resident expert"
+    );
+    let (kept, kept_done) = run(1, &[0u32, HOST_MARK], &[1], &[1], &[7])?;
+    ensure!(kept_done == [1], "generation 7 done {kept_done:?}");
+    ensure!(
+        staged
+            .iter()
+            .zip(&kept)
+            .all(|(left, right)| left.to_bits() == right.to_bits()),
+        "assignment generation 7 changed the staged contribution"
+    );
+    let err = run(2, &[0u32, HOST_MARK], &[1, 1], &[1, 1], &[7, 9])
+        .err()
+        .context("disagreeing staged generations were accepted")?;
+    ensure!(
+        format!("{err:#}").contains("assignment generations disagree"),
+        "unexpected staged generation error: {err:#}"
+    );
+    Ok(())
 }

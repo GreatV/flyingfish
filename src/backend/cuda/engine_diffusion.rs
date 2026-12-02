@@ -1659,7 +1659,7 @@ pub(crate) struct TieredCall<'a> {
     pub ids_host: &'a [i32],
     pub weights: &'a CudaSlice<f32>,
     pub generation: &'a CudaSlice<u64>,
-    pub slot_generation: &'a CudaSlice<u64>,
+    pub slot_generation: &'a mut CudaSlice<u64>,
     pub shared_gate: &'a CudaSlice<bf16>,
     pub shared_down: &'a CudaSlice<bf16>,
     pub contributions: &'a mut CudaSlice<bf16>,
@@ -1669,6 +1669,27 @@ pub(crate) struct TieredCall<'a> {
     pub top_k: usize,
     pub hidden: usize,
     pub expert_inter: usize,
+}
+
+pub(crate) fn layer_needs_route_ids(tiers: &[u32]) -> bool {
+    tiers.iter().any(|tier| *tier >= HOST_MARK)
+}
+
+fn staged_expert_ids(tiers: &[u32], ids_host: &[i32]) -> Result<Vec<usize>> {
+    let mut routed = vec![false; tiers.len()];
+    for &id in ids_host {
+        let id = usize::try_from(id).context("tiered route id negative")?;
+        if id < routed.len() {
+            routed[id] = true;
+        }
+    }
+    let mut staged = Vec::new();
+    for (expert, tier) in tiers.iter().enumerate() {
+        if *tier >= HOST_MARK && routed[expert] {
+            staged.push(expert);
+        }
+    }
+    Ok(staged)
 }
 
 pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
@@ -1704,9 +1725,15 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
         expert_inter,
     } = call;
     ensure!(
-        tiers.len() == experts && ids_host.len() == rows * top_k,
+        tiers.len() == experts,
         "tiered extents mismatch rows={rows} experts={experts}"
     );
+    if layer_needs_route_ids(tiers) {
+        ensure!(
+            ids_host.len() == rows * top_k,
+            "tiered extents mismatch rows={rows} experts={experts}"
+        );
+    }
     let gu_stride = 2 * expert_inter * hidden;
     let dn_stride = hidden * expert_inter;
     let slot_elems = gu_stride + dn_stride;
@@ -1718,33 +1745,68 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
     let (stg_gu, _) = staging_gu.device_ptr(stream);
     let (stg_dn, _) = staging_dn.device_ptr(stream);
     let mut resident: Vec<usize> = Vec::new();
-    let mut staged: Vec<usize> = Vec::new();
-    let mut routed = vec![false; tiers.len()];
-    for &id in ids_host {
-        let id = usize::try_from(id).context("tiered route id negative")?;
-        if id < routed.len() {
-            routed[id] = true;
-        }
-    }
     for (expert, tier) in tiers.iter().enumerate() {
         if *tier < HOST_MARK {
             resident.push(expert);
-        } else if routed[expert] {
-            staged.push(expert);
         }
     }
+    let staged = if layer_needs_route_ids(tiers) {
+        staged_expert_ids(tiers, ids_host)?
+    } else {
+        Vec::new()
+    };
     let mut run_cohort = |gu_table: &[u64],
                           dn_table: &[u64],
                           valid_table: &[u32],
-                          active_table: &[u32]|
+                          active_table: &[u32],
+                          from_slots: bool|
      -> Result<()> {
-        if active_table.iter().all(|value| *value == 0) {
+        if from_slots {
+            if valid_table.iter().all(|value| *value == 0) {
+                return Ok(());
+            }
+        } else if active_table.iter().all(|value| *value == 0) {
             return Ok(());
         }
         stream.memcpy_htod(gu_table, wave_slots_gu)?;
         stream.memcpy_htod(dn_table, wave_slots_dn)?;
         stream.memcpy_htod(valid_table, wave_valid)?;
-        stream.memcpy_htod(active_table, wave_active)?;
+        if from_slots {
+            // mask_from_slots requires generation 1 on every valid expert.
+            let generation_host: Vec<u64> = valid_table
+                .iter()
+                .map(|valid| u64::from(*valid == 1))
+                .collect();
+            stream.memcpy_htod(&generation_host, slot_generation)?;
+        } else {
+            stream.memcpy_htod(active_table, wave_active)?;
+            let assignment = stream.clone_dtoh(&generation.slice(..rows * top_k))?;
+            ensure!(
+                assignment.len() == rows * top_k,
+                "staged assignment generation length {} != {}",
+                assignment.len(),
+                rows * top_k
+            );
+            let mut generation_host = vec![0u64; experts];
+            let mut seen = vec![false; experts];
+            for (index, active) in active_table.iter().enumerate() {
+                if *active != 1 {
+                    continue;
+                }
+                let id = usize::try_from(ids_host[index]).context("tiered route id negative")?;
+                ensure!(id < experts, "tiered route id {id} outside {experts}");
+                if seen[id] {
+                    ensure!(
+                        generation_host[id] == assignment[index],
+                        "staged expert {id} assignment generations disagree"
+                    );
+                } else {
+                    seen[id] = true;
+                    generation_host[id] = assignment[index];
+                }
+            }
+            stream.memcpy_htod(&generation_host, slot_generation)?;
+        }
         let weights_view = unsafe {
             crate::backend::cuda::contracts::Tensor::<f32, 2>::new(
                 weights.device_ptr(stream).0,
@@ -1784,7 +1846,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             [hidden as u64, 1],
         )?;
         let input = MoePrefillContribute {
-            mask_from_slots: false,
+            mask_from_slots: from_slots,
             expert_inter: expert_inter as u32,
             wave: None,
             wait_copy: None,
@@ -1801,13 +1863,17 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             ids: id_view,
             weights: weights_view,
             active: active_view,
-            assignment_gen: Some(view(
-                generation,
-                stream,
-                0,
-                [rows as u32, top_k as u32],
-                [top_k as u64, 1],
-            )?),
+            assignment_gen: if from_slots {
+                None
+            } else {
+                Some(view(
+                    generation,
+                    stream,
+                    0,
+                    [rows as u32, top_k as u32],
+                    [top_k as u64, 1],
+                )?)
+            },
             slots_gate_up: view(wave_slots_gu, stream, 0, [experts as u32], [1])?,
             slots_down: view(wave_slots_dn, stream, 0, [experts as u32], [1])?,
             slot_valid: view(wave_valid, stream, 0, [experts as u32], [1])?,
@@ -1846,13 +1912,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             dn_table[expert] = gpu_base + (slot * slot_elems * 2 + gu_stride * 2) as u64;
             valid_table[expert] = 1;
         }
-        for (index, &id) in ids_host.iter().enumerate() {
-            let id = usize::try_from(id).context("tiered route id negative")?;
-            if valid_table.get(id).is_some_and(|valid| *valid == 1) {
-                active_table[index] = 1;
-            }
-        }
-        run_cohort(&gu_table, &dn_table, &valid_table, &active_table)?;
+        run_cohort(&gu_table, &dn_table, &valid_table, &active_table, true)?;
     }
     for wave in staged.chunks(staging_slots.max(1)) {
         gu_table.iter_mut().for_each(|value| *value = 0);
@@ -1896,7 +1956,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
                 active_table[index] = 1;
             }
         }
-        run_cohort(&gu_table, &dn_table, &valid_table, &active_table)?;
+        run_cohort(&gu_table, &dn_table, &valid_table, &active_table, false)?;
     }
     Ok(())
 }
@@ -2549,15 +2609,20 @@ impl Engine {
             rows,
             hidden,
         )?;
-        // Routed experts through the shared cohort path over the three
-        // tiers: resident experts contribute once over the slot table;
-        // host-tier experts stream from the cgroup-bounded arena and disk
-        // experts from the checkpoint mappings, both through the staging
-        // slots in fixed waves (each cohort's count D2H synchronizes).
+        // Resident experts contribute once over the slot table. mask_from_slots
+        // reads slot_valid on device. route_ids is copied to the host only when
+        // this layer has a host or disk tier. Host and disk experts stream
+        // through the staging slots in fixed waves. Each cohort's count D2H
+        // synchronizes.
         s.memset_zeros(&mut r.route_done.slice_mut(..rows * top_k))?;
         s.memset_zeros(&mut r.routed.slice_mut(..rows * hidden))?;
         {
-            let ids_host = s.clone_dtoh(&r.route_ids.slice(..rows * top_k))?;
+            let needs_ids = layer_needs_route_ids(&r.expert_tier[i * experts..(i + 1) * experts]);
+            let ids_host = if needs_ids {
+                s.clone_dtoh(&r.route_ids.slice(..rows * top_k))?
+            } else {
+                Vec::new()
+            };
             let scratch = Scratch {
                 ptr: r.cohort_scratch.device_ptr(s).0,
                 bytes: r.cohort_scratch.len() as u64,
@@ -2583,7 +2648,7 @@ impl Engine {
                 ids_host: &ids_host,
                 weights: &r.route_weights,
                 generation: &r.route_gen,
-                slot_generation: &r.slot_generation,
+                slot_generation: &mut r.slot_generation,
                 shared_gate: &r.shared_dummy_gate,
                 shared_down: &r.shared_dummy_down,
                 contributions: &mut r.contributions,
@@ -3442,5 +3507,25 @@ fn clover_canvas_logits_readback_gpu() -> Result<()> {
     println!(
         "CLOVER_SERVING_LOGITS PASS raw_row_bits_exact=true copy_bits_exact=true stale_work_ignored=true masked_fp32_ignored=true state_only_and_queue_preserved=true raw_nan_rejected=true reset_invalid=true"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn diffusion_resident_cohort_skips_route_ids() -> Result<()> {
+    ensure!(!layer_needs_route_ids(&[0, 3, 7]));
+    ensure!(layer_needs_route_ids(&[0, HOST_MARK]));
+    ensure!(layer_needs_route_ids(&[DISK_MARK]));
+    let tiers = [0u32, HOST_MARK, DISK_MARK | 1, HOST_MARK | 4];
+    let selected = staged_expert_ids(&tiers, &[2, 1, 9])?;
+    ensure!(selected == [1_usize, 2]);
+    let host_only = staged_expert_ids(&tiers, &[3])?;
+    ensure!(host_only == [3_usize]);
+    let resident_only = staged_expert_ids(&tiers, &[0])?;
+    ensure!(resident_only.is_empty());
+    let err = staged_expert_ids(&tiers, &[-1])
+        .err()
+        .context("negative id accepted")?;
+    ensure!(format!("{err:#}").contains("tiered route id negative"));
     Ok(())
 }
