@@ -235,8 +235,8 @@ extern "C" __global__ void speech_relative_attention_f32(
             }
         }
         for (int offset = 16; offset > 0; offset /= 2) {
-            content += __shfl_down_sync(0xffffffffu, content, offset);
-            position += __shfl_down_sync(0xffffffffu, position, offset);
+            content += __shfl_down_sync(FF_WARP_MASK, content, offset);
+            position += __shfl_down_sync(FF_WARP_MASK, position, offset);
         }
         if ((d & 31) == 0) {
             reduction[d / 32] = content;
