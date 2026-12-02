@@ -18,10 +18,19 @@
 #include "gpu_compat.cuh"
 #else
 #include <cuda_bf16.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#include "ff_sm75_f16.cuh"
+__device__ __forceinline__ __nv_bfloat16 vision_rope_store_f16_checked(float v) {
+    const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+    return rounded;
+}
+#endif
 #endif
 #include <stdint.h>
 
 // Q remains token-major; K/V become head-major. Tables hold BF16 [row, axis, pair, cos/sin].
+// On sm_75, Q/K/V hold FP16 stored half while tables remain BF16; non-finite or |v| > 65504 traps.
 extern "C" __global__ void vision_axial_rope_prepare_bf16(
     const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
     const __nv_bfloat16* table, __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
@@ -36,13 +45,22 @@ extern "C" __global__ void vision_axial_rope_prepare_bf16(
         const uint32_t channel = i % dim, axis = channel / (2 * quarter), part = channel % (2 * quarter);
         const uint64_t other = i - channel + axis * 2 * quarter + (part + quarter) % (2 * quarter);
         const uint64_t angle = row * dim + (axis * quarter + part % quarter) * 2;
-        const __nv_bfloat16 cosine = table[angle], sine = table[angle + 1];
         const float sign = part < quarter ? -1.0f : 1.0f;
+        const uint64_t target = (head * rows + row) * dim + channel;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        const float cosine = __bfloat162float(table[angle]);
+        const float sine = __bfloat162float(table[angle + 1]);
+        const float q_rot = ff_f32_from_f16(q[i]) * cosine + (sign * ff_f32_from_f16(q[other])) * sine;
+        const float k_rot = ff_f32_from_f16(k[i]) * cosine + (sign * ff_f32_from_f16(k[other])) * sine;
+        q_out[i] = vision_rope_store_f16_checked(q_rot);
+        k_out[target] = vision_rope_store_f16_checked(k_rot);
+#else
+        const __nv_bfloat16 cosine = table[angle], sine = table[angle + 1];
         q_out[i] = __hadd(__hmul(q[i], cosine),
             __hmul(__float2bfloat16_rn(sign * __bfloat162float(q[other])), sine));
-        const uint64_t target = (head * rows + row) * dim + channel;
         k_out[target] = __hadd(__hmul(k[i], cosine),
             __hmul(__float2bfloat16_rn(sign * __bfloat162float(k[other])), sine));
+#endif
         v_out[target] = v[i];
     }
 }
@@ -63,11 +81,22 @@ static_assert(HALF == 2 * NFREQ, "two axes of NFREQ frequencies fill half the he
 
 __device__ __forceinline__ float2 load_bf16x2(const bf16* p) {
   const __nv_bfloat162 t = *reinterpret_cast<const __nv_bfloat162*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return ff_f32x2(t);
+#else
   return make_float2(__low2float(t), __high2float(t));
+#endif
 }
 __device__ __forceinline__ void store_bf16x2(bf16* p, float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  __nv_bfloat162 t;
+  t.x = vision_rope_store_f16_checked(lo);
+  t.y = vision_rope_store_f16_checked(hi);
+  *reinterpret_cast<__nv_bfloat162*>(p) = t;
+#else
   const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
   *reinterpret_cast<__nv_bfloat162*>(p) = t;
+#endif
 }
 
 // Device-side geometry: a block's grid must describe exactly its rows.
