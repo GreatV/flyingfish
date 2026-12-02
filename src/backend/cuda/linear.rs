@@ -3836,7 +3836,9 @@ mod tests {
             if clear {
                 stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
             }
-            Ok(<[u8; 4]>::try_from(bytes)?)
+            bytes.try_into().map_err(|bytes: Vec<u8>| {
+                anyhow::anyhow!("the fault symbol holds {} bytes, not 4", bytes.len())
+            })
         };
         let (n, k) = (512usize, 2048usize);
         let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
