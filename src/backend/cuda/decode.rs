@@ -1043,7 +1043,7 @@ mod tests {
             _ => 1i32,
         }])?;
         let len = stream.clone_htod(&[if shape == Shape::Packed { 1i32 } else { 2 }])?;
-        let sinks = stream.clone_htod(&[words.encode(1.), words.encode(-0.5)])?;
+        let sinks = stream.clone_htod(&[bf16::ONE, bf16::from_f32(-0.5)])?;
         let mut lse = stream.alloc_zeros::<f32>(heads * rows)?;
         let parts = logical.len();
         let mut scratch = stream.alloc_zeros::<f32>(rows * heads * parts * (width + 2))?;

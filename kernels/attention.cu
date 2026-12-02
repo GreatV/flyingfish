@@ -385,7 +385,7 @@ __device__ __forceinline__ void fd_phase2_body(const float* __restrict__ p_m,
     __syncthreads();
   }
   float sink = -3.0e38f;
-  if constexpr (SINK) sink = decode_widen(sinks[qh]);
+  if constexpr (SINK) sink = __bfloat162float(sinks[qh]);
   float M = red[0];
   if constexpr (SINK) M = fmaxf(M, sink);
 
@@ -568,7 +568,7 @@ extern "C" __global__ void attention_sink_rescale(
        i += (long long)gridDim.x * blockDim.x) {
     const int row = (int)(i / (heads * 128));
     const int head = (int)(i / 128) % heads;
-    const float logit = decode_widen(sinks[head]);
+    const float logit = __bfloat162float(sinks[head]);
     const float denominator = 1.0f + __expf(logit - lse[(long long)head * rows + row]);
     output[i] = decode_round(decode_widen(output[i]) / denominator);
   }
