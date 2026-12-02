@@ -74,8 +74,16 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(a[2]), "r"(a[3]), "r"(b[1]));
 }
 
+__device__ __forceinline__ __nv_bfloat16 store_f16_checked(float v) {
+  const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+  if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+  return rounded;
+}
+
 __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
-  const __nv_bfloat162 t = ff_f16x2(lo, hi);
+  __nv_bfloat162 t;
+  t.x = store_f16_checked(lo);
+  t.y = store_f16_checked(hi);
   return *reinterpret_cast<const unsigned*>(&t);
 }
 // sz == 0 writes 16 zero bytes and does not load.
