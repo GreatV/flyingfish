@@ -745,7 +745,7 @@ fn planted_noise(
     weights: &[bf16],
     active: &[u32],
     rows: &[usize],
-) -> reference::CombineNoise {
+) -> Result<reference::CombineNoise> {
     let k = fx.dims.top_k;
     let mut noise = reference::CombineNoise {
         ascending_vs_descending: 0.0,
@@ -765,14 +765,14 @@ fn planted_noise(
         } else {
             weights
         };
-        let row = reference::row_noise(fx, row, ids, weights, &keep);
+        let row = reference::row_noise(fx, row, ids, weights, &keep)?;
         noise.ascending_vs_descending = noise
             .ascending_vs_descending
             .max(row.ascending_vs_descending);
         noise.ascending_vs_fp32 = noise.ascending_vs_fp32.max(row.ascending_vs_fp32);
         noise.max_abs = noise.max_abs.max(row.max_abs);
     }
-    noise
+    Ok(noise)
 }
 
 #[test]
@@ -780,7 +780,7 @@ fn eviction_noise_cell_is_pinned() {
     let fx = reference::fixture(MoeDims::minicpm47(6), 0);
     let (fx2, ids, weights) = eviction_fixture(&fx, 6);
     let active = all_active(6, fx.dims.top_k);
-    let noise = planted_noise(&fx2, &ids, &weights, &active, &[0, 1, 2, 3, 4]);
+    let noise = planted_noise(&fx2, &ids, &weights, &active, &[0, 1, 2, 3, 4]).unwrap();
     assert_eq!(
         noise
             .ascending_vs_descending
@@ -1111,7 +1111,7 @@ impl GpuCase<'_> {
             gens,
             slots,
         } = arm;
-        let tol = planted_noise(self.fx, ids, weights, active, check).tolerance();
+        let tol = planted_noise(self.fx, ids, weights, active, check)?.tolerance()?;
         let s = self.s;
         let (top_k, hidden) = (self.fx.dims.top_k, self.fx.dims.hidden);
         let case_bufs = self.bufs(rows, ids, active, weights, gens)?;
@@ -1689,7 +1689,7 @@ fn moe_prefill_gpu() -> Result<()> {
             &got_m[..mh],
             &want_m,
         )?;
-        let tol_m = reference::tolerance(&mixed, &[0]);
+        let tol_m = reference::tolerance(&mixed, &[0])?;
         if diff_m > f64::from(tol_m) {
             defects.push(format!(
                 "mixed prefill expert_inter={mi} shared_inter={msi} max_diff={diff_m:e} tol={tol_m:e}"
@@ -1771,8 +1771,8 @@ fn moe_prefill_gpu() -> Result<()> {
         let (ids, weights) = planted_uniform(rows, experts, top_k);
         let active = all_active(rows, top_k);
         let gens = vec![1u64; rows * top_k];
-        let tol =
-            planted_noise(&fx, &ids, &weights, &active, &(0..rows).collect::<Vec<_>>()).tolerance();
+        let tol = planted_noise(&fx, &ids, &weights, &active, &(0..rows).collect::<Vec<_>>())?
+            .tolerance()?;
         let mut swapped_gu = main_gu.clone();
         let mut swapped_dn = main_dn.clone();
         swapped_gu.swap(3, 17);
@@ -1828,7 +1828,7 @@ fn moe_prefill_gpu() -> Result<()> {
         let (fx2, ids, weights) = eviction_fixture(&fx, rows);
         let check: Vec<usize> = (0..rows).collect();
         let active = all_active(rows, top_k);
-        let tol_evict = planted_noise(&fx2, &ids, &weights, &active, &check).tolerance();
+        let tol_evict = planted_noise(&fx2, &ids, &weights, &active, &check)?.tolerance()?;
         let gens = vec![1u64; rows * top_k];
         let ev_case = GpuCase {
             s: case.s,
@@ -1922,8 +1922,8 @@ fn moe_prefill_gpu() -> Result<()> {
         let (ids, weights) = planted_uniform(rows, experts, top_k);
         let active = all_active(rows, top_k);
         let gens = vec![1u64; rows * top_k];
-        let tol =
-            planted_noise(&fx, &ids, &weights, &active, &(0..rows).collect::<Vec<_>>()).tolerance();
+        let tol = planted_noise(&fx, &ids, &weights, &active, &(0..rows).collect::<Vec<_>>())?
+            .tolerance()?;
         let combine_ops = CombineOps::new(&d.ctx)?;
         let ctx = GateCtx {
             s,
