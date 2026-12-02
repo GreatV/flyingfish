@@ -8,8 +8,8 @@ use super::{
         DitBlockStack, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
         compile_h3_dit_block_tiled, compute_all_adaln_tables, log_unaligned_scratch_once,
         plan_prefetch_schedule, prefetch_dit_block_mmap, prefetch_mmap_slice, read_bf16_ckpt,
-        read_f32_ckpt, read_f32_narrow_bf16_ckpt, select_dit_attention_plan,
-        stage_bf16_tensor_from_mmap, stage_dit_block_from_mmap, validate_bf16_view_parallel,
+        read_f32_ckpt, select_dit_attention_plan, stage_bf16_tensor_from_mmap,
+        stage_dit_block_from_mmap, validate_bf16_view_parallel,
     },
     hlo::{
         DitNormOutSpec, DitRefinerBlockHloSpec, Qwen3VlLayerHloSpec, VaeBlockHloSpec,
@@ -1821,12 +1821,12 @@ impl TpuImageDit {
             let vel_buf = vel_outs
                 .pop()
                 .context("pdd_proj_out returned zero outputs")?;
-            vel_ev
-                .wait()
-                .with_context(|| format!("pdd_proj_out execute step {step}"))?;
             norm_ev
                 .wait()
                 .with_context(|| format!("norm_out execute step {step}"))?;
+            vel_ev
+                .wait()
+                .with_context(|| format!("pdd_proj_out execute step {step}"))?;
             let vel = vel_buf.download_f32()?;
             drop(vel_buf);
             ensure!(
@@ -2082,8 +2082,9 @@ impl TpuImageVae {
         let patch_w = single.patch_width();
         let topology = TpuTopology::detect(dev, None)?;
         let usable_hbm = topology.usable_hbm_bytes();
-        let tile_batch =
-            select_image_vae_tile_batch(&vae_spec, tile_count, tokens, patch_w, usable_hbm)?;
+        let tile_batch = select_image_vae_tile_batch(
+            &vae_spec, tile_count, tokens, patches, patch_w, usable_hbm,
+        )?;
 
         let ckpt = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?;
         let _manifest = ckpt.minimax_h3_image_vae_manifest(&vae_spec)?;
@@ -2132,9 +2133,14 @@ impl TpuImageVae {
             .max(block_peak.saturating_sub(block_bytes))
             .max(post_peak);
         let total_weights = image_vae_total_weight_bytes(&vae_spec, tokens, patch_w);
+        let live_act =
+            image_vae_live_act_hbm_bytes(&vae_spec, tile_batch, tokens, patches, patch_w);
         ensure!(
-            total_weights.saturating_add(max_exec_ws) <= usable_hbm,
-            "image VAE weights ({total_weights} B) + compiled workspace ({max_exec_ws} B) exceed usable HBM ({usable_hbm} B) for tile_batch={tile_batch}"
+            total_weights
+                .saturating_add(max_exec_ws)
+                .saturating_add(live_act)
+                <= usable_hbm,
+            "image VAE weights ({total_weights} B) + compiled workspace ({max_exec_ws} B) + live activations ({live_act} B) exceed usable HBM ({usable_hbm} B) for tile_batch={tile_batch}"
         );
 
         let mut origins = Vec::with_capacity(tile_count);
@@ -2247,12 +2253,35 @@ impl TpuImageVae {
         let mut exec_ms = t_rot.elapsed().as_secs_f64() * 1e3;
         let mut cpu_stitch_ms = 0.0f64;
 
-        let stream_bytes = self.tile_batch * self.tokens * self.vae_spec.dim * 4;
-        let post_bytes = self.tile_batch * self.patches * self.patch_w * 2;
-        let tile_pixels = self.vae_spec.out_channels * self.tiles.height * self.tiles.width;
-        let mut raw_tiles = vec![bf16::ZERO; self.tile_count * tile_pixels];
-        let mut z_batch = vec![bf16::ZERO; self.tile_batch * self.patches * c_lat];
-        let mut pending_events: Vec<TpuEvent> = Vec::with_capacity(self.weights.blocks.len() + 2);
+        let stream_bytes = self
+            .tile_batch
+            .checked_mul(self.tokens)
+            .and_then(|v| v.checked_mul(self.vae_spec.dim))
+            .and_then(|v| v.checked_mul(4))
+            .context("image VAE stream buffer bytes overflow")?;
+        let post_bytes = self
+            .tile_batch
+            .checked_mul(self.patches)
+            .and_then(|v| v.checked_mul(self.patch_w))
+            .and_then(|v| v.checked_mul(2))
+            .context("image VAE post buffer bytes overflow")?;
+        let tile_pixels = self
+            .vae_spec
+            .out_channels
+            .checked_mul(self.tiles.height)
+            .and_then(|v| v.checked_mul(self.tiles.width))
+            .context("image VAE tile pixel count overflow")?;
+        let raw_tile_elems = self
+            .tile_count
+            .checked_mul(tile_pixels)
+            .context("image VAE raw tile buffer overflow")?;
+        let z_batch_elems = self
+            .tile_batch
+            .checked_mul(self.patches)
+            .and_then(|v| v.checked_mul(c_lat))
+            .context("image VAE latent batch buffer overflow")?;
+        let mut raw_tiles = vec![bf16::ZERO; raw_tile_elems];
+        let mut z_batch = vec![bf16::ZERO; z_batch_elems];
 
         for chunk_start in (0..self.tile_count).step_by(self.tile_batch) {
             let t_e = Instant::now();
@@ -2293,11 +2322,15 @@ impl TpuImageVae {
                 ],
                 &[stream_bytes],
             )?;
-            pending_events.push(pre_ev);
-            drop(z_buf);
+            let mut pending = Some(super::video_vae::PendingExec::new(
+                pre_ev,
+                z_buf,
+                "image VAE pre",
+                None,
+            ));
             let mut x = pre_outs.pop().context("vae_pre returned zero outputs")?;
 
-            for layer in &self.weights.blocks {
+            for (layer_idx, layer) in self.weights.blocks.iter().enumerate() {
                 let (mut blk_outs, blk_ev) = self.block_exec.execute_async(
                     &[
                         &x,
@@ -2321,8 +2354,17 @@ impl TpuImageVae {
                     ],
                     &[stream_bytes],
                 )?;
-                pending_events.push(blk_ev);
-                x = blk_outs.pop().context("vae_block returned zero outputs")?;
+                if let Some(prev) = pending.take() {
+                    prev.wait()?;
+                }
+                let next_x = blk_outs.pop().context("vae_block returned zero outputs")?;
+                pending = Some(super::video_vae::PendingExec::new(
+                    blk_ev,
+                    x,
+                    "image VAE",
+                    Some(layer_idx),
+                ));
+                x = next_x;
             }
 
             let (mut post_outs, post_ev) = self.post_exec.execute_async(
@@ -2335,12 +2377,13 @@ impl TpuImageVae {
                 ],
                 &[post_bytes],
             )?;
-            pending_events.push(post_ev);
-            drop(x);
-            let out_buf = post_outs.pop().context("vae_post returned zero outputs")?;
-            for ev in pending_events.drain(..).rev() {
-                ev.wait().context("image VAE chunk execute")?;
+            let post_pending =
+                super::video_vae::PendingExec::new(post_ev, x, "image VAE post", None);
+            if let Some(prev) = pending.take() {
+                prev.wait()?;
             }
+            post_pending.wait()?;
+            let out_buf = post_outs.pop().context("vae_post returned zero outputs")?;
             let out_bf16 = out_buf.download_bf16()?;
             drop(out_buf);
             ensure!(
@@ -2609,6 +2652,7 @@ pub fn image_latents_with_device(
         &request.references,
         (&encoder, &tokenizer),
     )?;
+    drop((encoder, tokenizer));
     let layout = image_layout(
         &spec,
         &pres.text_tags,
@@ -3261,7 +3305,17 @@ fn derive_image_dit_plan(
             persistent_hbm_bytes: persistent_with_refiner_slot,
             ..footprint
         };
-        return TpuPlacementPlan::derive(topology, &re_footprint);
+        let mut re_plan = TpuPlacementPlan::derive(topology, &re_footprint)?;
+        if re_plan.prefetch_depth > 0 {
+            // Streaming reuses `prefetch_depth` staging slots for refiner layers instead of holding a third slot.
+            re_plan.exec_workspace_bytes = re_plan
+                .exec_workspace_bytes
+                .saturating_sub(active_block_bytes);
+            re_plan.hbm_weight_budget_bytes = re_plan
+                .hbm_weight_budget_bytes
+                .saturating_add(active_block_bytes);
+        }
+        return Ok(re_plan);
     }
     Ok(plan)
 }
@@ -3306,47 +3360,6 @@ struct VaeDecoderHbmWeights {
     proj_out_b: TpuBuffer,
 }
 
-struct Bf16AsyncUploadBatch {
-    // Declared before `host_bufs` so struct field drop awaits PJRT events before freeing host slices.
-    done_events: Vec<TpuEvent>,
-    host_bufs: Vec<Vec<bf16>>,
-}
-
-impl Bf16AsyncUploadBatch {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            done_events: Vec::with_capacity(cap),
-            host_bufs: Vec::with_capacity(cap),
-        }
-    }
-
-    fn upload(&mut self, dev: &TpuDevice, vals: Vec<bf16>, tpu_dims: &[i64]) -> Result<TpuBuffer> {
-        let idx = self.host_bufs.len();
-        self.host_bufs.push(vals);
-        let stored = &self.host_bufs[idx];
-        let bytes = super::video_vae::bf16_as_le_bytes(stored);
-        // SAFETY: `stored` heap buffer stays live in `self.host_bufs` until `self.done_events` completes or drops.
-        let (buf, ev) = unsafe {
-            dev.upload_bf16_bytes_async(
-                bytes,
-                tpu_dims,
-                HostSemantics::ImmutableUntilTransferCompletes,
-                None,
-            )?
-        };
-        self.done_events.push(ev);
-        Ok(buf)
-    }
-
-    fn wait_host_release(mut self) -> Result<()> {
-        for ev in self.done_events.drain(..) {
-            ev.wait().context("await image VAE weight host release")?;
-        }
-        self.host_bufs.clear();
-        Ok(())
-    }
-}
-
 impl VaeDecoderHbmWeights {
     fn load(
         dev: &TpuDevice,
@@ -3358,21 +3371,30 @@ impl VaeDecoderHbmWeights {
         let c = spec.latent_channels;
         let d = spec.dim;
         let f = spec.ffn;
-        let mut bf16_batch =
-            Bf16AsyncUploadBatch::with_capacity(spec.layers.saturating_mul(12).saturating_add(7));
-        let mut queue_bf16 =
-            |name: &str, file_shape: &[usize], tpu_dims: &[i64]| -> Result<TpuBuffer> {
-                ensure!(
-                    !decoder_weight_is_raw_f32(name),
-                    "expected BF16-narrowed VAE weight, got raw F32 {name}"
-                );
-                let v = if ckpt.tensor(name)?.dtype() == Dtype::F32 {
-                    super::video_vae::read_f32_cast_bf16(ckpt, name, file_shape)?
-                } else {
-                    read_f32_narrow_bf16_ckpt(ckpt, name, file_shape)?
-                };
-                bf16_batch.upload(dev, v, tpu_dims)
-            };
+        let bf16_cap = spec
+            .layers
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(7))
+            .context("image VAE BF16 tensor count overflow")?;
+        // Declared in order `host_bf16`, `bf16_bufs`, `done_events` so drop awaits DMA before freeing buffers.
+        let mut host_bf16: Vec<Vec<bf16>> = Vec::with_capacity(bf16_cap);
+        let mut bf16_bufs: Vec<TpuBuffer> = Vec::with_capacity(bf16_cap);
+        let mut done_events: Vec<TpuEvent> = Vec::with_capacity(bf16_cap);
+        let mut queue_bf16 = |name: &str, file_shape: &[usize], tpu_dims: &[i64]| -> Result<()> {
+            ensure!(
+                !decoder_weight_is_raw_f32(name),
+                "expected BF16-narrowed VAE weight, got raw F32 {name}"
+            );
+            let vals = super::video_vae::read_f32_cast_bf16(ckpt, name, file_shape)?;
+            let idx = host_bf16.len();
+            host_bf16.push(vals);
+            let bytes = super::video_vae::bf16_as_le_bytes(&host_bf16[idx]);
+            // SAFETY: `done_events` is declared after `bf16_bufs` and `host_bf16`, and awaited explicitly (and on drop).
+            let (buf, ev) = unsafe { dev.upload_bf16_bytes_async(bytes, tpu_dims, sem, None)? };
+            bf16_bufs.push(buf);
+            done_events.push(ev);
+            Ok(())
+        };
         let read_f32 = |name: &str, shape: &[usize]| -> Result<Vec<f32>> {
             ensure!(
                 decoder_weight_is_raw_f32(name),
@@ -3381,114 +3403,121 @@ impl VaeDecoderHbmWeights {
             read_f32_ckpt(ckpt, name, shape)
         };
 
-        let post_quant_w = queue_bf16(
+        queue_bf16(
             "post_quant_conv.weight",
             &[c, c, 1, 1],
             &[c as i64, c as i64],
         )?;
-        let post_quant_b = queue_bf16("post_quant_conv.bias", &[c], &[c as i64])?;
-        let proj_in_w = queue_bf16("decoder.proj_in.weight", &[d, c], &[d as i64, c as i64])?;
-        let proj_in_b = queue_bf16("decoder.proj_in.bias", &[d], &[d as i64])?;
-        let register_tokens = queue_bf16(
+        queue_bf16("post_quant_conv.bias", &[c], &[c as i64])?;
+        queue_bf16("decoder.proj_in.weight", &[d, c], &[d as i64, c as i64])?;
+        queue_bf16("decoder.proj_in.bias", &[d], &[d as i64])?;
+        queue_bf16(
             "decoder.register_tokens",
             &[1, spec.registers, d],
             &[spec.registers as i64, d as i64],
         )?;
 
-        let mut staged_blocks = Vec::with_capacity(spec.layers);
+        let mut f32_blocks = Vec::with_capacity(spec.layers);
         for layer in 0..spec.layers {
             let p = format!("decoder.transformer_blocks.{layer}");
-            let bf16_bufs = [
-                queue_bf16(
-                    &format!("{p}.attn.to_q.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                queue_bf16(&format!("{p}.attn.to_q.bias"), &[d], &[d as i64])?,
-                queue_bf16(
-                    &format!("{p}.attn.to_k.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                queue_bf16(&format!("{p}.attn.to_k.bias"), &[d], &[d as i64])?,
-                queue_bf16(
-                    &format!("{p}.attn.to_v.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                queue_bf16(&format!("{p}.attn.to_v.bias"), &[d], &[d as i64])?,
-                queue_bf16(
-                    &format!("{p}.attn.to_out.0.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                queue_bf16(&format!("{p}.attn.to_out.0.bias"), &[d], &[d as i64])?,
-                queue_bf16(
-                    &format!("{p}.ff.net.0.proj.weight"),
-                    &[2 * f, d],
-                    &[(2 * f) as i64, d as i64],
-                )?,
-                queue_bf16(
-                    &format!("{p}.ff.net.0.proj.bias"),
-                    &[2 * f],
-                    &[(2 * f) as i64],
-                )?,
-                queue_bf16(
-                    &format!("{p}.ff.net.2.weight"),
-                    &[d, f],
-                    &[d as i64, f as i64],
-                )?,
-                queue_bf16(&format!("{p}.ff.net.2.bias"), &[d], &[d as i64])?,
-            ];
-            let f32_vecs = [
+            queue_bf16(
+                &format!("{p}.attn.to_q.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_q.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.attn.to_k.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_k.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.attn.to_v.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_v.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.attn.to_out.0.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_out.0.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.ff.net.0.proj.weight"),
+                &[2 * f, d],
+                &[(2 * f) as i64, d as i64],
+            )?;
+            queue_bf16(
+                &format!("{p}.ff.net.0.proj.bias"),
+                &[2 * f],
+                &[(2 * f) as i64],
+            )?;
+            queue_bf16(
+                &format!("{p}.ff.net.2.weight"),
+                &[d, f],
+                &[d as i64, f as i64],
+            )?;
+            queue_bf16(&format!("{p}.ff.net.2.bias"), &[d], &[d as i64])?;
+            f32_blocks.push([
                 read_f32(&format!("{p}.norm1.weight"), &[d])?,
                 read_f32(&format!("{p}.scale1"), &[d])?,
                 read_f32(&format!("{p}.norm2.weight"), &[d])?,
                 read_f32(&format!("{p}.scale2"), &[d])?,
-            ];
-            staged_blocks.push((f32_vecs, bf16_bufs));
+            ]);
         }
-        let proj_out_w = queue_bf16(
+        queue_bf16(
             "decoder.proj_out.weight",
             &[patch_width, d],
             &[patch_width as i64, d as i64],
         )?;
-        let proj_out_b = queue_bf16(
+        queue_bf16(
             "decoder.proj_out.bias",
             &[patch_width],
             &[patch_width as i64],
         )?;
+        drop(queue_bf16);
         let norm_out_w_host = read_f32("decoder.norm_out.weight", &[d])?;
         let norm_out_b_host = read_f32("decoder.norm_out.bias", &[d])?;
 
-        bf16_batch.wait_host_release()?;
+        for ev in done_events.drain(..) {
+            ev.wait().context("await image VAE weight host release")?;
+        }
+        drop(host_bf16);
+
+        let mut bufs = bf16_bufs.into_iter();
+        let mut next_buf = || bufs.next().context("missing staged image VAE BF16 buffer");
+        let post_quant_w = next_buf()?;
+        let post_quant_b = next_buf()?;
+        let proj_in_w = next_buf()?;
+        let proj_in_b = next_buf()?;
+        let register_tokens = next_buf()?;
 
         let d_dims = [d as i64];
         let mut blocks = Vec::with_capacity(spec.layers);
-        for (
-            [norm1_h, scale1_h, norm2_h, scale2_h],
-            [wq, bq, wk, bk, wv, bv, wout, bout, wff0, bff0, wff2, bff2],
-        ) in staged_blocks
-        {
+        for [norm1_h, scale1_h, norm2_h, scale2_h] in f32_blocks {
             blocks.push(VaeBlockHbmWeights {
                 norm1: dev.upload_f32(&norm1_h, &d_dims, sem)?,
-                wq,
-                bq,
-                wk,
-                bk,
-                wv,
-                bv,
-                wout,
-                bout,
+                wq: next_buf()?,
+                bq: next_buf()?,
+                wk: next_buf()?,
+                bk: next_buf()?,
+                wv: next_buf()?,
+                bv: next_buf()?,
+                wout: next_buf()?,
+                bout: next_buf()?,
                 scale1: dev.upload_f32(&scale1_h, &d_dims, sem)?,
                 norm2: dev.upload_f32(&norm2_h, &d_dims, sem)?,
-                wff0,
-                bff0,
-                wff2,
-                bff2,
+                wff0: next_buf()?,
+                bff0: next_buf()?,
+                wff2: next_buf()?,
+                bff2: next_buf()?,
                 scale2: dev.upload_f32(&scale2_h, &d_dims, sem)?,
             });
         }
+        let proj_out_w = next_buf()?;
+        let proj_out_b = next_buf()?;
         let norm_out_w = dev.upload_f32(&norm_out_w_host, &d_dims, sem)?;
         let norm_out_b = dev.upload_f32(&norm_out_b_host, &d_dims, sem)?;
 
@@ -3568,11 +3597,38 @@ fn image_vae_block_workspace_bytes(spec: &ImageVaeSpec, batch: usize, tokens: us
     base.saturating_add(attn).saturating_add(128 * 1024 * 1024)
 }
 
+/// Peak live activation buffers in HBM under depth-1 pipelining across `pre_exec`, `block_exec`, and `post_exec`.
+fn image_vae_live_act_hbm_bytes(
+    spec: &ImageVaeSpec,
+    tile_batch: usize,
+    tokens: usize,
+    patches: usize,
+    patch_w: usize,
+) -> u64 {
+    let b = tile_batch as u64;
+    let stream_bytes = b
+        .saturating_mul(tokens as u64)
+        .saturating_mul(spec.dim as u64)
+        .saturating_mul(4);
+    let post_bytes = b
+        .saturating_mul(patches as u64)
+        .saturating_mul(patch_w as u64)
+        .saturating_mul(2);
+    let z_bytes = b
+        .saturating_mul(patches as u64)
+        .saturating_mul(spec.latent_channels as u64)
+        .saturating_mul(2);
+    stream_bytes
+        .saturating_mul(2)
+        .saturating_add(stream_bytes.max(post_bytes).max(z_bytes))
+}
+
 /// Derives Image VAE tile batch size in `1..=tile_count` minimizing decode iterations under sensed `usable_hbm`.
 fn select_image_vae_tile_batch(
     spec: &ImageVaeSpec,
     tile_count: usize,
     tokens: usize,
+    patches: usize,
     patch_w: usize,
     usable_hbm: u64,
 ) -> Result<usize> {
@@ -3582,7 +3638,8 @@ fn select_image_vae_tile_batch(
     let mut best_iters = usize::MAX;
     for b in (1..=tile_count).rev() {
         let ws = image_vae_block_workspace_bytes(spec, b, tokens);
-        if total_weights.saturating_add(ws) <= usable_hbm {
+        let live_act = image_vae_live_act_hbm_bytes(spec, b, tokens, patches, patch_w);
+        if total_weights.saturating_add(ws).saturating_add(live_act) <= usable_hbm {
             let iters = tile_count.div_ceil(b);
             if iters < best_iters || (iters == best_iters && b < best_b) {
                 best_b = b;
@@ -3592,8 +3649,9 @@ fn select_image_vae_tile_batch(
     }
     if best_b == 0 {
         let min_ws = image_vae_block_workspace_bytes(spec, 1, tokens);
+        let min_live = image_vae_live_act_hbm_bytes(spec, 1, tokens, patches, patch_w);
         bail!(
-            "image VAE weights ({total_weights} B) + 1-tile workspace ({min_ws} B) exceed usable HBM ({usable_hbm} B)"
+            "image VAE weights ({total_weights} B) + 1-tile workspace ({min_ws} B) + live activations ({min_live} B) exceed usable HBM ({usable_hbm} B)"
         );
     }
     Ok(best_b)
@@ -3718,48 +3776,48 @@ pub(super) fn validate_stitch_axis(
 ) -> Result<()> {
     ensure!(
         !starts.is_empty() && tile_len > 0 && canvas_len > 0,
-        "stitch_tiles_bf16 invalid {axis} extent: tiles={} tile_len={tile_len} canvas_len={canvas_len}",
+        "stitch_tiles invalid {axis} extent: tiles={} tile_len={tile_len} canvas_len={canvas_len}",
         starts.len()
     );
     ensure!(
         overlaps.len() == starts.len() - 1,
-        "stitch_tiles_bf16 {axis} overlap count {} != {}",
+        "stitch_tiles {axis} overlap count {} != {}",
         overlaps.len(),
         starts.len() - 1
     );
     ensure!(
         starts[0] == 0,
-        "stitch_tiles_bf16 {axis} starts[0]={} must be 0",
+        "stitch_tiles {axis} starts[0]={} must be 0",
         starts[0]
     );
     for (i, &overlap) in overlaps.iter().enumerate() {
         ensure!(
             overlap < tile_len,
-            "stitch_tiles_bf16 {axis} overlap[{i}]={overlap} >= tile_len={tile_len}"
+            "stitch_tiles {axis} overlap[{i}]={overlap} >= tile_len={tile_len}"
         );
         let step = tile_len - overlap;
         let expected_next = starts[i]
             .checked_add(step)
-            .with_context(|| format!("stitch_tiles_bf16 {axis} start[{i}] overflow"))?;
+            .with_context(|| format!("stitch_tiles {axis} start[{i}] overflow"))?;
         ensure!(
             starts[i + 1] == expected_next,
-            "stitch_tiles_bf16 {axis} start[{}]={} != expected {expected_next}",
+            "stitch_tiles {axis} start[{}]={} != expected {expected_next}",
             i + 1,
             starts[i + 1]
         );
         ensure!(
             starts[i + 1] < canvas_len,
-            "stitch_tiles_bf16 {axis} start[{}]={} >= canvas_len={canvas_len}",
+            "stitch_tiles {axis} start[{}]={} >= canvas_len={canvas_len}",
             i + 1,
             starts[i + 1]
         );
     }
     let last_end = starts[starts.len() - 1]
         .checked_add(tile_len)
-        .with_context(|| format!("stitch_tiles_bf16 {axis} end overflow"))?;
+        .with_context(|| format!("stitch_tiles {axis} end overflow"))?;
     ensure!(
         last_end >= canvas_len,
-        "stitch_tiles_bf16 {axis} tiles end at {last_end} < canvas_len={canvas_len}"
+        "stitch_tiles {axis} tiles end at {last_end} < canvas_len={canvas_len}"
     );
     Ok(())
 }
@@ -4186,36 +4244,50 @@ mod tests {
     fn select_image_vae_tile_batch_scales_with_hbm_and_rejects_overflow() -> Result<()> {
         let spec = test_vae_spec();
         let patch_w = spec.single_frame().patch_width();
-        let tokens = 16 * 16 + spec.registers + 1;
+        let patches = 16 * 16;
+        let tokens = patches + spec.registers + 1;
         let gib = 1024 * 1024 * 1024u64;
         let total_weights = image_vae_total_weight_bytes(&spec, tokens, patch_w);
 
         // 1024x1024 (25 tiles) fits in a single pass on v5e1 (15 GiB) and v6e1 (30 GiB) without a 16-tile cap.
         assert_eq!(
-            select_image_vae_tile_batch(&spec, 25, tokens, patch_w, 15 * gib)?,
+            select_image_vae_tile_batch(&spec, 25, tokens, patches, patch_w, 15 * gib)?,
             25
         );
         assert_eq!(
-            select_image_vae_tile_batch(&spec, 25, tokens, patch_w, 30 * gib)?,
+            select_image_vae_tile_batch(&spec, 25, tokens, patches, patch_w, 30 * gib)?,
             25
         );
 
-        // Tight 1 GiB HBM where hardcoded 16-tile batch overflows (~1.11 GiB) scales down cleanly to 8 tiles (2 passes).
-        let ws16 = image_vae_block_workspace_bytes(&spec, 16, tokens);
-        assert!(total_weights + ws16 > gib);
-        let tight_b = select_image_vae_tile_batch(&spec, 16, tokens, patch_w, gib)?;
-        assert_eq!(tight_b, 8);
-        assert!(total_weights + image_vae_block_workspace_bytes(&spec, tight_b, tokens) <= gib);
+        // Tight 1 GiB HBM accounts for depth-1 live activations and scales down to 6 tiles (3 passes).
+        let ws8 = image_vae_block_workspace_bytes(&spec, 8, tokens);
+        let live8 = image_vae_live_act_hbm_bytes(&spec, 8, tokens, patches, patch_w);
+        assert!(total_weights + ws8 <= gib);
+        assert!(total_weights + ws8 + live8 > gib);
+        let tight_b = select_image_vae_tile_batch(&spec, 16, tokens, patches, patch_w, gib)?;
+        assert_eq!(tight_b, 6);
+        assert!(
+            total_weights
+                + image_vae_block_workspace_bytes(&spec, tight_b, tokens)
+                + image_vae_live_act_hbm_bytes(&spec, tight_b, tokens, patches, patch_w)
+                <= gib
+        );
 
-        // Usable HBM below 1-tile requirement errors explicitly.
-        let min_need = total_weights + image_vae_block_workspace_bytes(&spec, 1, tokens);
-        let err = select_image_vae_tile_batch(&spec, 16, tokens, patch_w, min_need - 1)
-            .expect_err("HBM below 1-tile footprint must error");
+        // Usable HBM below 1-tile weights + workspace + live activations errors explicitly.
+        let min_ws = image_vae_block_workspace_bytes(&spec, 1, tokens);
+        let min_live = image_vae_live_act_hbm_bytes(&spec, 1, tokens, patches, patch_w);
+        let min_need = total_weights + min_ws + min_live;
+        assert_eq!(
+            select_image_vae_tile_batch(&spec, 16, tokens, patches, patch_w, min_need)?,
+            1
+        );
+        let err = select_image_vae_tile_batch(&spec, 16, tokens, patches, patch_w, min_need - 1)
+            .expect_err("HBM below 1-tile footprint including live activations must error");
         assert!(
             err.to_string().contains("exceed usable HBM"),
             "unexpected error: {err:#}"
         );
-        assert!(select_image_vae_tile_batch(&spec, 0, tokens, patch_w, 15 * gib).is_err());
+        assert!(select_image_vae_tile_batch(&spec, 0, tokens, patches, patch_w, 15 * gib).is_err());
         Ok(())
     }
 
@@ -4726,6 +4798,7 @@ mod tests {
         )?;
         assert!(spilled.prefetch_depth >= 1);
         assert!(spilled.count(BlockPlacement::HbmResident) < 50);
+        assert_eq!(spilled.exec_workspace_bytes, base_ws);
         assert!(spilled.hbm_peak_accounted_bytes() <= spilled.usable_hbm_bytes);
 
         // Ample 64 GiB HBM keeps all 50 blocks resident with prefetch_depth==0 and accounts for refiner slot.

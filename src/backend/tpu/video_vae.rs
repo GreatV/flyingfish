@@ -239,30 +239,41 @@ impl VideoVaeFixedWeights {
     }
 }
 
-enum ExecStage {
-    Pre,
-    Block(usize),
-}
-
-struct PendingExec {
+pub(super) struct PendingExec {
     // Field order: dropped before `held_input` so PJRT finishes reading the input buffer first.
     event: TpuEvent,
     held_input: TpuBuffer,
-    stage: ExecStage,
+    label: &'static str,
+    layer: Option<usize>,
 }
 
 impl PendingExec {
-    fn wait(self) -> Result<()> {
+    pub(super) fn new(
+        event: TpuEvent,
+        held_input: TpuBuffer,
+        label: &'static str,
+        layer: Option<usize>,
+    ) -> Self {
+        Self {
+            event,
+            held_input,
+            label,
+            layer,
+        }
+    }
+
+    pub(super) fn wait(self) -> Result<()> {
         let Self {
             event,
             held_input,
-            stage,
+            label,
+            layer,
         } = self;
-        let res = match stage {
-            ExecStage::Pre => event.wait().context("video VAE pre execute"),
-            ExecStage::Block(layer) => event
+        let res = match layer {
+            Some(l) => event
                 .wait()
-                .with_context(|| format!("video VAE block {layer} execute")),
+                .with_context(|| format!("{label} block {l} execute")),
+            None => event.wait().with_context(|| format!("{label} execute")),
         };
         drop(held_input);
         res
@@ -942,11 +953,7 @@ impl TpuVideoVae {
                 let x0 = pre_outs
                     .pop()
                     .context("video vae_pre returned zero outputs")?;
-                let pre_pending = PendingExec {
-                    event: pre_ev,
-                    held_input: z_buf,
-                    stage: ExecStage::Pre,
-                };
+                let pre_pending = PendingExec::new(pre_ev, z_buf, "video VAE pre", None);
 
                 let (x, mut pending) =
                     self.run_blocks(dev, x0, Some(pre_pending), rotary_hbm, stream_bytes)?;
@@ -1127,11 +1134,7 @@ impl TpuVideoVae {
                 let next_x = outs
                     .pop()
                     .context("video vae_block returned zero outputs")?;
-                pending = Some(PendingExec {
-                    event: ev,
-                    held_input: x,
-                    stage: ExecStage::Block(layer),
-                });
+                pending = Some(PendingExec::new(ev, x, "video VAE", Some(layer)));
                 x = next_x;
             }
         }
