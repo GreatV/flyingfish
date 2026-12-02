@@ -372,7 +372,7 @@ impl AudioCuda {
         }
         self.project_out()?;
         let AudioCuda { stream, work, .. } = self;
-        stream.clone_dtoh(&work.proj_out)
+        Ok(stream.clone_dtoh(&work.proj_out)?)
     }
 
     fn stage_mel(&mut self, mel: &[bf16]) -> Result<()> {
@@ -385,7 +385,7 @@ impl AudioCuda {
         };
         let values = narrowed.as_deref().unwrap_or(mel);
         let AudioCuda { stream, work, .. } = self;
-        stream.memcpy_htod(values, &mut work.mel)
+        Ok(stream.memcpy_htod(values, &mut work.mel)?)
     }
 
     fn conv_stage(&self, index: usize, geom: ConvGeom) -> Result<()> {
@@ -681,8 +681,9 @@ impl AudioCuda {
                 .slice(..n),
         )?;
         let back = as_bf16(&out_host);
-        self.stream
-            .memcpy_htod(&back, &mut self.work.attn.slice_mut(q_from..q_to))
+        Ok(self
+            .stream
+            .memcpy_htod(&back, &mut self.work.attn.slice_mut(q_from..q_to))?)
     }
 
     fn project_out(&mut self) -> Result<()> {
@@ -1473,17 +1474,17 @@ fn upload_bf16(
 ) -> Result<CudaSlice<bf16>> {
     if narrow {
         let host = narrow_audio(name, values)?;
-        stream.clone_htod(&host)
+        Ok(stream.clone_htod(&host)?)
     } else {
         require_finite(name, values)?;
-        stream.clone_htod(values)
+        Ok(stream.clone_htod(values)?)
     }
 }
 
 fn upload_f32(stream: &Arc<CudaStream>, name: &str, values: &[bf16]) -> Result<CudaSlice<f32>> {
     require_finite(name, values)?;
     let host: Vec<f32> = values.iter().copied().map(bf16::to_f32).collect();
-    stream.clone_htod(&host)
+    Ok(stream.clone_htod(&host)?)
 }
 
 fn require_finite(name: &str, values: &[bf16]) -> Result<()> {
