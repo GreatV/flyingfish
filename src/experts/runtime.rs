@@ -2647,6 +2647,123 @@ mod tests {
         Ok(())
     }
 
+    fn cohort_fixture_geometry() -> ExpertGeometry {
+        ExpertGeometry {
+            layers: 40,
+            experts: 48,
+            top_k: 8,
+            ..geometry()
+        }
+    }
+
+    #[test]
+    fn disk_backed_cohort_reserves_every_writable_host_slot() -> Result<()> {
+        let geometry = cohort_fixture_geometry();
+        let (dir, catalogue) = staged(geometry)?;
+        let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
+        let size = catalogue.slot_bytes();
+        for (device, ram, resident, backing, writable, width) in [
+            (39, 80, 0, 35, 39, 39),
+            (40, 80, 0, 34, 40, 40),
+            (41, 80, 40, 73, 1, 1),
+            (40, 47, 0, 1, 40, 40),
+            (40, 46, 0, 1, 39, 39),
+            (40, 7, 0, 0, 1, 1),
+            (40, 1926, 0, 1920, 0, 40),
+        ] {
+            let (plan, admission) = crate::experts::plan::cohort_capacity(
+                geometry,
+                catalogue.layout().clone(),
+                5,
+                device * size,
+                ram * size,
+                2,
+                48,
+            )?;
+            assert_eq!(
+                (
+                    plan.slots_total(),
+                    plan.host_blocks,
+                    plan.spare_blocks,
+                    plan.prefill_staging_slots
+                ),
+                (resident, backing, writable, width)
+            );
+            assert_eq!(admission.hard_cap(size)?, writable);
+            assert_eq!(
+                u64::from(resident + backing) * size + plan.disk_bytes,
+                1920 * size
+            );
+            assert!(u64::from(6 + backing + writable) <= ram);
+            let arena = HostBlocks::new(backing + writable, usize::try_from(size / 2)?)?;
+            let initial: Vec<Vec<u32>> = plan
+                .slots_per_layer
+                .iter()
+                .map(|&n| (0..n).collect())
+                .collect();
+            let (policy, loaded) = Residency::load(LoadInputs {
+                geometry,
+                capacity: plan,
+                admission,
+                max_rows: 5,
+                initial: &initial,
+                host: Some(&arena),
+                catalogue: &catalogue,
+                reader: &reader,
+            })?;
+            assert_eq!(loaded.host_bytes, u64::from(backing) * size);
+            if writable > 0 {
+                let id = backing + width - 1;
+                let mut last = arena.claim(id)?;
+                let slot = reader.read_expert(0, 47, &catalogue, size)?;
+                reader.values(slot)?.copy_logical(last.slice()?)?;
+                assert!(arena.claim(id).is_err());
+                assert_eq!(policy.ledger().tier(0, 47)?, Tier::Disk);
+            } else {
+                assert_eq!(policy.ledger().tier(0, 47)?, Tier::Host);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn zero_resident_cohort_uploads_the_last_disk_slot_gpu() -> Result<()> {
+        use crate::backend::cuda::{Device, copy, weights::CohortStorage};
+        let geometry = cohort_fixture_geometry();
+        let (dir, catalogue) = staged(geometry)?;
+        let size = catalogue.slot_bytes();
+        let (plan, admission) = crate::experts::plan::cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            5,
+            40 * size,
+            80 * size,
+            2,
+            48,
+        )?;
+        let device = Device::new(0)?;
+        let mut store = CohortStorage::load(&device, dir.path(), catalogue, &plan, admission)?;
+        let wave: Vec<u32> = (0..40).collect();
+        assert_eq!(store.stage(&device.stream, 0, &wave)?, [size, 39 * size]);
+        let archive = std::fs::read(dir.path().join("shard-0.safetensors"))?;
+        let mut observed = vec![0u8; size as usize];
+        for expert in wave {
+            let (address, _) = store.staged(expert)?;
+            unsafe { copy::dtoh_async(&mut observed, address, &device.stream)? };
+            device.stream.synchronize()?;
+            let e = expert as usize;
+            assert_eq!(&observed[..128], &archive[e * 128..(e + 1) * 128]);
+            assert_eq!(
+                &observed[128..],
+                &archive[48 * 128 + e * 64..48 * 128 + (e + 1) * 64]
+            );
+        }
+        println!("PASS zero_resident_cohort host=1 disk=39 final_slot=39 byte_mismatches=0");
+        Ok(())
+    }
+
     #[test]
     fn zero_cap_all_resident_loads_without_a_host_tier() -> Result<()> {
         let geometry = geometry();
