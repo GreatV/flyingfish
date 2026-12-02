@@ -31,6 +31,50 @@ fn dense<T: Copy, const R: usize>(view: Tensor<T, R>) -> Result<()> {
     Ok(())
 }
 
+fn live_spans(inputs: CompressionInputs, buffers: CompressionBuffers) -> [(u64, u64); 7] {
+    [
+        (inputs.values.ptr, inputs.values.span_bytes),
+        (inputs.scores.ptr, inputs.scores.span_bytes),
+        (buffers.tail_values.ptr, buffers.tail_values.span_bytes),
+        (buffers.tail_scores.ptr, buffers.tail_scores.span_bytes),
+        (buffers.cursor.ptr, buffers.cursor.span_bytes),
+        (buffers.pooled.ptr, buffers.pooled.span_bytes),
+        (inputs.sequence.ptr, 32),
+    ]
+}
+
+fn validate_prefixes(
+    inputs: CompressionInputs,
+    buffers: CompressionBuffers,
+    prefixes: [Tensor<f32, 3>; 2],
+) -> Result<()> {
+    let [rows, channels] = inputs.values.shape;
+    let live = live_spans(inputs, buffers);
+    for p in prefixes {
+        dense(p)?;
+        ensure!(
+            p.shape[0] >= rows && p.shape[1..] == [2, channels],
+            "compression prefix extent"
+        );
+        for (ptr, bytes) in live {
+            ensure!(
+                spans_disjoint(p.ptr, p.span_bytes, ptr, bytes)?,
+                "compression prefix aliases live state"
+            );
+        }
+    }
+    ensure!(
+        spans_disjoint(
+            prefixes[0].ptr,
+            prefixes[0].span_bytes,
+            prefixes[1].ptr,
+            prefixes[1].span_bytes
+        )?,
+        "compression prefix outputs overlap"
+    );
+    Ok(())
+}
+
 fn geometry(inputs: CompressionInputs, buffers: CompressionBuffers) -> Result<(u32, u32, u32)> {
     inputs.sequence.validate()?;
     dense(inputs.values)?;
@@ -60,15 +104,7 @@ fn geometry(inputs: CompressionInputs, buffers: CompressionBuffers) -> Result<(u
         buffers.pooled.shape == [rows.div_ceil(2), channels],
         "compression output shape mismatch"
     );
-    let spans = [
-        (inputs.values.ptr, inputs.values.span_bytes),
-        (inputs.scores.ptr, inputs.scores.span_bytes),
-        (buffers.tail_values.ptr, buffers.tail_values.span_bytes),
-        (buffers.tail_scores.ptr, buffers.tail_scores.span_bytes),
-        (buffers.cursor.ptr, buffers.cursor.span_bytes),
-        (buffers.pooled.ptr, buffers.pooled.span_bytes),
-        (inputs.sequence.ptr, 32),
-    ];
+    let spans = live_spans(inputs, buffers);
     for (index, &(ptr, bytes)) in spans.iter().enumerate() {
         for &(other, other_bytes) in &spans[index + 1..] {
             ensure!(
@@ -125,39 +161,7 @@ impl LatentCompressPlan {
         ctx: &Arc<CudaContext>,
         prefixes: [Tensor<f32, 3>; 2],
     ) -> Result<()> {
-        for p in prefixes {
-            dense(p)?;
-            ensure!(
-                p.shape[0] >= self.rows as u32 && p.shape[1..] == [2, self.channels as u32],
-                "compression prefix extent"
-            );
-            for (ptr, bytes) in [
-                (self.inputs.values.ptr, self.inputs.values.span_bytes),
-                (self.inputs.scores.ptr, self.inputs.scores.span_bytes),
-                (
-                    self.buffers.tail_values.ptr,
-                    self.buffers.tail_values.span_bytes,
-                ),
-                (
-                    self.buffers.tail_scores.ptr,
-                    self.buffers.tail_scores.span_bytes,
-                ),
-            ] {
-                ensure!(
-                    spans_disjoint(p.ptr, p.span_bytes, ptr, bytes)?,
-                    "compression prefix aliases live state"
-                );
-            }
-        }
-        ensure!(
-            spans_disjoint(
-                prefixes[0].ptr,
-                prefixes[0].span_bytes,
-                prefixes[1].ptr,
-                prefixes[1].span_bytes
-            )?,
-            "compression prefix outputs overlap"
-        );
+        validate_prefixes(self.inputs, self.buffers, prefixes)?;
         self.prefixes = Some((
             cubin::module(ctx, "latent_compress")?.load_function("latent_prefix_tails")?,
             prefixes,
@@ -295,6 +299,46 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compression_prefix_live_span_boundaries() -> Result<()> {
+        let inputs = CompressionInputs {
+            values: tensor(0x10000, [3, 512])?,
+            scores: tensor(0x20000, [3, 512])?,
+            sequence: SeqRef { ptr: 0x80000 },
+        };
+        let buffers = CompressionBuffers {
+            tail_values: tensor(0x30000, [2, 512])?,
+            tail_scores: tensor(0x40000, [2, 512])?,
+            cursor: tensor(0x50000, [1])?,
+            pooled: tensor(0x60000, [2, 512])?,
+        };
+        geometry(inputs, buffers)?;
+        let shape = [4, 2, 512];
+        let baseline = [tensor(0xa0000, shape)?, tensor(0xb0000, shape)?];
+        let span = baseline[0].span_bytes;
+        validate_prefixes(inputs, buffers, baseline)?;
+        for i in 0..2 {
+            for (ptr, bytes) in [
+                (buffers.cursor.ptr, 4),
+                (buffers.pooled.ptr, buffers.pooled.span_bytes),
+                (inputs.sequence.ptr, 32),
+            ] {
+                let mut planes = baseline;
+                planes[i] = tensor((ptr + bytes - 1) & !15, shape)?;
+                assert!(validate_prefixes(inputs, buffers, planes).is_err());
+                planes[i] = tensor(ptr - span, shape)?;
+                planes[i].span_bytes += 4;
+                assert!(validate_prefixes(inputs, buffers, planes).is_err());
+                for adjacent in [(ptr + bytes).next_multiple_of(16), ptr - span] {
+                    let mut planes = baseline;
+                    planes[i] = tensor(adjacent, shape)?;
+                    validate_prefixes(inputs, buffers, planes)?;
+                }
+            }
         }
         Ok(())
     }
@@ -552,6 +596,22 @@ mod tests {
         bound: f64,
     }
 
+    fn validate_pool_owners(owners: &mut [(usize, usize)]) -> Result<()> {
+        owners.sort_unstable();
+        ensure!(
+            owners == [(2, 2), (8, 2), (14, 2), (20, 1)],
+            "compressor owner/ratio coverage"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compressor_coverage_rejects_repeated_ratio_two_owner() -> Result<()> {
+        validate_pool_owners(&mut [(20, 1), (14, 2), (2, 2), (8, 2)])?;
+        assert!(validate_pool_owners(&mut [(20, 1), (2, 2), (2, 2), (2, 2)]).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires GPU lease and D1_OP_REFERENCE isolated publisher operands"]
     fn compressor_publisher_operands_gpu() -> Result<()> {
@@ -567,16 +627,27 @@ mod tests {
             record.reference_only && !record.candidate_seen && record.compressions.len() == 4,
             "compressor reference scope"
         );
-        let ctx = CudaContext::new(0)?;
-        let (mut defects, mut cases, mut controls) = (0, 0, 0);
-        for cell in record.compressions.iter().filter(|v| v.ratio == 2) {
+        validate_pool_owners(
+            &mut record
+                .compressions
+                .iter()
+                .map(|c| (c.owner, c.ratio))
+                .collect::<Vec<_>>(),
+        )?;
+        for cell in &record.compressions {
             ensure!(
                 cell.rows == 129
-                    && cell.pooled.len() == 64 * 512
+                    && cell.values.len() == 129 * 512
+                    && cell.scores.len() == if cell.ratio == 2 { 129 * 512 } else { 0 }
+                    && cell.pooled.len() == (129 / cell.ratio) * 512
                     && cell.bound.is_finite()
                     && cell.bound >= 0.0,
                 "compressor reference dimensions/bound"
             );
+        }
+        let ctx = CudaContext::new(0)?;
+        let (mut defects, mut cases, mut controls) = (0, 0, 0);
+        for cell in record.compressions.iter().filter(|v| v.ratio == 2) {
             let baseline = trace_operands(&ctx, &cell.values, &cell.scores, 1, [false, false])?;
             for initial in [1, 5, 17, 129] {
                 for graph in [false, true] {

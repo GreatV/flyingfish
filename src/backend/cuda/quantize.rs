@@ -1085,6 +1085,38 @@ mod tests {
         );
         Ok(())
     }
+    fn validate_codec_owners(kv: &mut [usize], indexes: &mut [(usize, usize)]) -> Result<()> {
+        kv.sort_unstable();
+        ensure!(kv == [2, 8, 14, 20], "compressed KV owner coverage");
+        let mut required: Vec<_> = [2, 8, 14, 20, 24, 28, 32, 36]
+            .into_iter()
+            .flat_map(|owner| [0, 1, 2, 63, 64, 126, 127, 128].map(|pos| (owner, pos)))
+            .chain([(20, 16512), (20, 33025)])
+            .collect();
+        required.sort_unstable();
+        indexes.sort_unstable();
+        ensure!(
+            indexes == required.as_slice(),
+            "compressed index owner/position coverage"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codec_coverage_rejects_missing_and_duplicated_positions() -> Result<()> {
+        let mut owners = [20, 14, 8, 2];
+        let mut positions = vec![(20, 33025), (20, 16512)];
+        for pos in [128, 127, 126, 64, 63, 2, 1, 0] {
+            positions.extend([36, 32, 28, 24, 20, 14, 8, 2].map(|owner| (owner, pos)));
+        }
+        validate_codec_owners(&mut owners, &mut positions)?;
+        assert!(validate_codec_owners(&mut owners, &mut []).is_err());
+        assert!(validate_codec_owners(&mut owners, &mut positions[..65]).is_err());
+        positions[1] = positions[0];
+        assert!(validate_codec_owners(&mut owners, &mut positions).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires GPU lease and D1_OP_REFERENCE recorded compressor/indexer quantization operands"]
     fn compressed_state_codec_publisher_gpu() -> Result<()> {
@@ -1105,17 +1137,48 @@ mod tests {
             "codec record provenance"
         );
         let mut records: Vec<Codec> = serde_json::from_value(root["codecs"].clone())?;
-        ensure!(records.len() == 4, "compressed KV owner coverage");
-        for index in root["indexes"].as_array().context("index records")? {
+        let indexes = root["indexes"].as_array().context("index records")?;
+        let mut positions = indexes
+            .iter()
+            .map(|index| -> Result<_> {
+                Ok((
+                    usize::try_from(index["owner"].as_u64().context("codec index owner")?)?,
+                    usize::try_from(index["position"].as_u64().context("codec index position")?)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        validate_codec_owners(
+            &mut records.iter().map(|c| c.owner).collect::<Vec<_>>(),
+            &mut positions,
+        )?;
+        for cell in &records {
+            ensure!(
+                cell.width == 512
+                    && cell.block == 16
+                    && cell.rows == if cell.owner == 20 { 129 } else { 64 },
+                "compressed KV geometry for owner {}",
+                cell.owner
+            );
+        }
+        for index in indexes {
             let owner = index["owner"].as_u64().context("owner")? as usize;
             for (input, codes, scales) in [
                 ("query_input", "query", "query_scales"),
                 ("key_input", "keys", "key_scales"),
             ] {
+                let rows = if input == "query_input" {
+                    32
+                } else {
+                    usize::try_from(index["capacity"].as_u64().context("index key capacity")?)?
+                };
                 let input: Vec<u16> = serde_json::from_value(index[input].clone())?;
+                ensure!(
+                    rows > 0 && rows.checked_mul(128) == Some(input.len()),
+                    "codec index input extent"
+                );
                 records.push(Codec {
                     owner,
-                    rows: input.len() / 128,
+                    rows,
                     width: 128,
                     block: 32,
                     input,
@@ -1123,6 +1186,19 @@ mod tests {
                     scales: serde_json::from_value(index[scales].clone())?,
                 });
             }
+        }
+        for record in &records {
+            let n = record
+                .rows
+                .checked_mul(record.width)
+                .context("codec extent overflow")?;
+            ensure!(
+                record.input.len() == n
+                    && record.codes.len() == n / 2
+                    && record.scales.len() == n / record.block as usize,
+                "codec operand extent for owner {}",
+                record.owner
+            );
         }
         let ctx = CudaContext::new(0)?;
         let (mut cases, mut defects, mut controls) = (0, 0, 0);
@@ -1185,7 +1261,7 @@ mod tests {
             if defects == 0 { "PASS" } else { "DEFECT" }
         );
         ensure!(
-            defects == 0 && controls == 4,
+            defects == 0 && cases == 272 && controls == 4,
             "recorded compressed-state codec DEFECT"
         );
         Ok(())
