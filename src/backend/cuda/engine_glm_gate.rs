@@ -2,9 +2,10 @@
 //! and native MoE executor.
 
 use crate::backend::cuda::Device;
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::contracts::{TensorMut, view};
 use crate::backend::cuda::hc;
 use crate::backend::cuda::linear::{Fp8Ops, LinearWeightRef, NativeProjection};
+use crate::backend::cuda::mhc::MhcOps;
 use crate::backend::cuda::weights::Loader;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{CudaStream, DevicePtr};
@@ -224,17 +225,70 @@ fn recorded_pre_collapse(
     Ok((rounded, exact, operand_abs_sum))
 }
 
+impl CollapseExtent {
+    fn replay(
+        self,
+        ops: &MhcOps,
+        s: &Arc<CudaStream>,
+        stream: &CudaSlice<bf16>,
+        pre: &[f64],
+    ) -> Result<Vec<bf16>> {
+        let rows = u32::try_from(self.rows)?;
+        let copies = u32::try_from(self.copies)?;
+        let hidden = u32::try_from(self.hidden)?;
+        let pre: Vec<f32> = pre.iter().map(|&a| a as f32).collect();
+        let coefficients = s.clone_htod(&pre)?;
+        let output = s.alloc_zeros::<bf16>(self.rows * self.hidden)?;
+        ops.collapse(
+            s,
+            view(
+                stream,
+                s,
+                0,
+                [rows, copies, hidden],
+                [u64::from(copies) * u64::from(hidden), u64::from(hidden), 1],
+            )?,
+            view(&coefficients, s, 0, [rows, copies], [u64::from(copies), 1])?,
+            &mut crate::backend::cuda::contracts::TensorMut(view(
+                &output,
+                s,
+                0,
+                [rows, hidden],
+                [u64::from(hidden), 1],
+            )?),
+            false,
+        )?;
+        Ok(s.clone_dtoh(&output)?)
+    }
+}
+
+fn collapse_word_differences(actual: &[bf16], expected: &[bf16]) -> Result<usize> {
+    ensure!(
+        actual.len() == expected.len(),
+        "live collapse output extent mismatch"
+    );
+    ensure!(
+        actual.iter().chain(expected).all(|v| v.is_finite()),
+        "nonfinite live collapse"
+    );
+    Ok(actual
+        .iter()
+        .zip(expected)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count())
+}
+
 fn recorded_pre_boundary(
     thresholds: &FrozenThresholds,
     layer: usize,
     boundary: &str,
-    operands: (&[bf16], &[f64], &[bf16]),
+    operands: (&[bf16], &[f64], &[bf16], &[bf16]),
     extent: CollapseExtent,
 ) -> Result<(BoundaryCheck, usize, usize, Vec<String>)> {
-    let (stream, pre, expected) = operands;
-    let (candidate, exact, operand_abs_sum) = recorded_pre_collapse(stream, pre, extent)?;
+    let (stream, pre, candidate, expected) = operands;
+    let (_, exact, operand_abs_sum) = recorded_pre_collapse(stream, pre, extent)?;
     ensure!(
-        candidate.len() == expected.len(),
+        candidate.len() == expected.len() && candidate.len() == exact.len(),
         "{boundary} recorded-pre extent mismatch: replay={} record={}",
         candidate.len(),
         expected.len()
@@ -1087,6 +1141,83 @@ fn load_layer_weights(
     Ok(weights)
 }
 
+struct LayerRoutingTables {
+    slots: CudaSlice<u64>,
+    valid: CudaSlice<u32>,
+    bias: CudaSlice<f32>,
+    experts: u32,
+}
+
+impl LayerRoutingTables {
+    fn upload(
+        stream: &Arc<CudaStream>,
+        slots: &[[u64; 6]],
+        bias: &CudaSlice<u8>,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let experts = u32::try_from(slots.len())?;
+        ensure!(
+            experts > 0 && max_rows > 0 && bias.len() == size_of::<f32>() * slots.len(),
+            "invalid GLM routing table geometry"
+        );
+        let bias_bytes = stream.clone_dtoh(bias)?;
+        let row: Vec<_> = bias_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v))
+            .collect();
+        Ok(Self {
+            slots: stream.clone_htod(slots.as_flattened())?,
+            valid: stream.clone_htod(&vec![1u32; slots.len()])?,
+            bias: stream.clone_htod(&row.repeat(max_rows))?,
+            experts,
+        })
+    }
+
+    fn bias_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        rows: u32,
+    ) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
+        view(
+            &self.bias,
+            stream,
+            0,
+            [rows, self.experts],
+            [u64::from(self.experts), 1],
+        )
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA lease"]
+fn glm_routing_table_tail_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let slots: Vec<[u64; 6]> = (0..288u64)
+        .map(|expert| std::array::from_fn(|j| expert * 6 + j as u64 + 1))
+        .collect();
+    let bias: Vec<f32> = (0..288).map(|id| (id as f32 - 143.0) / 256.0).collect();
+    let bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let source = s.clone_htod(&bytes)?;
+    let tables = LayerRoutingTables::upload(s, &slots, &source, 16)?;
+    assert_eq!(s.clone_dtoh(&tables.slots)?, slots.as_flattened());
+    assert_eq!(s.clone_dtoh(&tables.valid)?, vec![1u32; 288]);
+    for rows in [16, 16, 16, 16, 16, 5] {
+        let bound = tables.bias_rows(s, rows)?;
+        assert_eq!(bound.shape, [rows, 288]);
+        assert_eq!(bound.span_bytes, u64::from(rows) * 288 * 4);
+        assert_eq!(bound.ptr, tables.bias.device_ptr(s).0);
+        assert_eq!(
+            s.clone_dtoh(&tables.bias.slice(..rows as usize * 288))?,
+            bias.repeat(rows as usize)
+        );
+    }
+    assert!(tables.bias_rows(s, 17).is_err());
+    Ok(())
+}
+
 fn pointer_set(stream: &Arc<CudaStream>, tensor: &CudaSlice<u8>) -> u64 {
     tensor.device_ptr(stream).0
 }
@@ -1198,16 +1329,19 @@ impl DenseFfn<'_> {
                 [width as u64, 1],
             )
         };
+        let gate_out = matrix(&gate_out, 0, self.intermediate)?;
+        let up_out = matrix(&up_out, 0, self.intermediate)?;
+        gate.run(self.fp8, self.stream, x, &TensorMut(gate_out))?;
+        up.run(self.fp8, self.stream, x, &TensorMut(up_out))?;
         crate::backend::cuda::moe::w8a8::MoeSharedW8A8::run_block(
             self.stream,
             crate::backend::cuda::moe::w8a8::W8A8BlockCall {
-                projections: &[gate, up, down],
+                down: &down,
                 fp8: self.fp8,
                 common: self.common,
                 rows,
-                x,
-                gate: matrix(&gate_out, 0, self.intermediate)?,
-                up: matrix(&up_out, 0, self.intermediate)?,
+                gate: gate_out,
+                up: up_out,
                 activation: matrix(&hidden, 0, self.intermediate)?,
                 out: matrix(output, output_offset, self.hidden)?,
             },
@@ -1217,6 +1351,32 @@ impl DenseFfn<'_> {
 
 fn fixture_path(dir: &std::path::Path, layer: usize) -> PathBuf {
     dir.join(format!("layer{layer}-activations.safetensors"))
+}
+
+#[test]
+#[ignore = "requires a CUDA lease"]
+fn native_collapse_scores_device_words_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    ensure!(!device.info.arch.fp16_stored_half(), "requires native BF16");
+    let extent = CollapseExtent {
+        rows: 85,
+        copies: 4,
+        hidden: 4096,
+    };
+    let stream: Vec<_> = (0..extent.rows * extent.copies * extent.hidden)
+        .map(|i| bf16::from_f32(((i % 251) as f32 - 125.0) / 16.0))
+        .collect();
+    let pre: Vec<_> = (0..extent.rows * extent.copies)
+        .map(|i| ((i % 17) as f64 - 8.0) / 16.0)
+        .collect();
+    let (expected, _, _) = recorded_pre_collapse(&stream, &pre, extent)?;
+    let stored = device.stream.clone_htod(&stream)?;
+    let mut actual = extent.replay(&MhcOps::new(&device.ctx)?, &device.stream, &stored, &pre)?;
+    assert_eq!(collapse_word_differences(&actual, &expected)?, 0);
+    let last = actual.last_mut().context("empty native collapse")?;
+    *last = bf16::from_bits(last.to_bits() ^ 1);
+    assert_eq!(collapse_word_differences(&actual, &expected)?, 1);
+    Ok(())
 }
 
 #[test]
@@ -1231,7 +1391,7 @@ fn recorded_pre_boundary_rejects_negative_beyond_band() -> Result<()> {
         &thresholds,
         0,
         "attn_hc.2",
-        (&stream, &pre, &expected),
+        (&stream, &pre, &stream, &expected),
         CollapseExtent {
             rows: 1,
             copies: 1,
@@ -1257,7 +1417,7 @@ fn recorded_pre_boundary_exempts_cancellation_interval() -> Result<()> {
         &thresholds,
         0,
         "ffn_hc.2",
-        (&stream, &pre, &expected),
+        (&stream, &pre, &[bf16::ZERO], &expected),
         CollapseExtent {
             rows: 1,
             copies: 4,
@@ -1431,6 +1591,11 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
     let layer_count = spec.layers.len();
     let device = Device::new(0)?;
     let s = &device.stream;
+    ensure!(
+        !device.info.arch.fp16_stored_half(),
+        "GLM BF16 fixtures require native BF16 operands"
+    );
+    let collapse = MhcOps::new(&device.ctx)?;
     let rows = 85usize;
     let hidden = spec.hidden as usize;
     let mult = glm.hc_mult as usize;
@@ -1448,6 +1613,8 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
     let fp8 = Fp8Ops::new(&device.ctx)?;
     let mapped = crate::checkpoint::MappedCheckpoint::open(&model_dir)?;
     let mut boundary_reports = Vec::new();
+    let mut live_words = 0usize;
+    let mut native_boundaries = 0usize;
     for (layer, data) in fixture_bytes.iter().enumerate() {
         let st = fixture_tensors(data)?;
         let tensor_name = |name: &str| format!("layer{layer}.{name}");
@@ -1524,6 +1691,57 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             }
             Ok(results)
         };
+        let extent = CollapseExtent {
+            rows,
+            copies: mult,
+            hidden,
+        };
+        let mut score_collapse = |runtime: &HcRuntime,
+                                  prefix: &str,
+                                  stream: &[bf16],
+                                  output: &CudaSlice<bf16>|
+         -> Result<BoundaryCheck> {
+            let name = format!("{prefix}.2");
+            let pre = fixture_f32(&st, &tensor_name(&format!("{prefix}.pre")))?;
+            let expected = fixture_bf16(&st, &tensor_name(&name))?;
+            let live: Vec<f64> = s
+                .clone_dtoh(&runtime.mix_pre)?
+                .into_iter()
+                .map(f64::from)
+                .collect();
+            ensure!(
+                live.len() == pre.len() && live.iter().chain(&pre).all(|v| v.is_finite()),
+                "invalid {prefix} pre-mix operands"
+            );
+            let pre_max = live
+                .iter()
+                .zip(&pre)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+            let (oracle, _, _) = recorded_pre_collapse(stream, &live, extent)?;
+            let actual = s.clone_dtoh(output)?;
+            let wrong = collapse_word_differences(&actual, &oracle)?;
+            let isolated = extent.replay(&collapse, s, &runtime.stream, &pre)?;
+            let (mut result, exempt, defects, proofs) = recorded_pre_boundary(
+                &thresholds,
+                layer,
+                &name,
+                (stream, &pre, &isolated, &expected),
+                extent,
+            )?;
+            result.defect |= wrong != 0;
+            live_words += actual.len();
+            native_boundaries += 1;
+            println!(
+                "GLM_NATIVE_COLLAPSE layer={layer} boundary={name} words={} live_mismatches={wrong} pre_words={} pre_max_abs={pre_max:e} isolated_exempt={exempt} isolated_defects={defects}",
+                actual.len(),
+                pre.len()
+            );
+            for proof in proofs {
+                println!("GLM_RECORDED_PRE_PROOF layer={layer} boundary={name} {proof}");
+            }
+            Ok(result)
+        };
         let mut branch = s.alloc_zeros(rows * hidden)?;
         hc.hc_pre(
             s,
@@ -1548,30 +1766,8 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                 .into_iter()
                 .map(|(name, result)| (layer, name, result)),
         );
-        let expected_collapsed = fixture_bf16(&st, &tensor_name("attn_hc.2"))?;
-        let (isolated_result, exempt, defects, proofs) = recorded_pre_boundary(
-            &thresholds,
-            layer,
-            "attn_hc.2",
-            (
-                &input,
-                &fixture_f32(&st, &tensor_name("attn_hc.pre"))?,
-                &expected_collapsed,
-            ),
-            CollapseExtent {
-                rows,
-                copies: mult,
-                hidden,
-            },
-        )?;
-        boundary_reports.push((layer, "attn_hc.2".to_owned(), isolated_result));
-        println!(
-            "GLM_RECORDED_PRE_RULE_B layer={layer} boundary=attn_hc.2 beyond={} exempt={exempt} defect={defects}",
-            proofs.len()
-        );
-        for proof in proofs {
-            println!("GLM_RECORDED_PRE_PROOF layer={layer} boundary=attn_hc.2 {proof}");
-        }
+        let result = score_collapse(&hc, "attn_hc", &input, &branch)?;
+        boundary_reports.push((layer, "attn_hc.2".to_owned(), result));
         let attention = fixture_bf16(&st, &tensor_name("self_attn.0"))?;
         s.memcpy_htod(&attention, &mut branch)?;
         let recorded_post: Vec<f32> = fixture_f32(&st, &tensor_name("attn_hc.0"))?
@@ -1612,30 +1808,8 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                 .into_iter()
                 .map(|(name, result)| (layer, name, result)),
         );
-        let expected_ffn_collapsed = fixture_bf16(&st, &tensor_name("ffn_hc.2"))?;
-        let (isolated_result, exempt, defects, proofs) = recorded_pre_boundary(
-            &thresholds,
-            layer,
-            "ffn_hc.2",
-            (
-                &attention_stream,
-                &fixture_f32(&st, &tensor_name("ffn_hc.pre"))?,
-                &expected_ffn_collapsed,
-            ),
-            CollapseExtent {
-                rows,
-                copies: mult,
-                hidden,
-            },
-        )?;
-        boundary_reports.push((layer, "ffn_hc.2".to_owned(), isolated_result));
-        println!(
-            "GLM_RECORDED_PRE_RULE_B layer={layer} boundary=ffn_hc.2 beyond={} exempt={exempt} defect={defects}",
-            proofs.len()
-        );
-        for proof in proofs {
-            println!("GLM_RECORDED_PRE_PROOF layer={layer} boundary=ffn_hc.2 {proof}");
-        }
+        let result = score_collapse(&hc, "ffn_hc", &attention_stream, &ffn_input)?;
+        boundary_reports.push((layer, "ffn_hc.2".to_owned(), result));
         let meta = s.clone_htod(&[0, rows as i32, rows as i32, rows as i32, 1, 0, 0, 0])?;
         let domain = RowDomain {
             meta: SeqRef {
@@ -1714,6 +1888,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             &st,
             &tensor_name("post_attention_layernorm.0"),
         )?)?;
+        let chunk_sizes = [16usize, 16, 16, 16, 16, 5];
         let mut moe_offset = 0usize;
         match &ffn {
             GlmGateFfnWeights::Dense(projections) => {
@@ -1729,7 +1904,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                         .fp8_layout()
                         .context("GLM native FP8 layout missing")?,
                 };
-                for chunk_rows in [16usize, 16, 16, 16, 16, 5] {
+                for chunk_rows in chunk_sizes {
                     let x = view(
                         &post_norm_reference,
                         s,
@@ -1753,34 +1928,39 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             } => {
                 let moe = spec.moe.as_ref().context("GLM MoE geometry missing")?;
                 let expert_count = moe.experts as usize;
+                ensure!(
+                    experts.len() == expert_count,
+                    "GLM expert slot count mismatch"
+                );
+                let pointers: Vec<[u64; 6]> = experts
+                    .iter()
+                    .map(|expert| {
+                        std::array::from_fn(|j| {
+                            pointer_set(
+                                s,
+                                if j % 2 == 0 {
+                                    &expert.codes[j / 2]
+                                } else {
+                                    &expert.scales[j / 2]
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+                let tables = LayerRoutingTables::upload(
+                    s,
+                    &pointers,
+                    bias,
+                    *chunk_sizes
+                        .iter()
+                        .max()
+                        .context("empty GLM routing chunks")?,
+                )?;
                 let run_moe_chunk = |chunk_rows: usize,
                                      x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
                                      output_offset: usize,
                                      output: &mut CudaSlice<bf16>|
                  -> Result<()> {
-                    let mut slots = vec![0u64; expert_count * 6];
-                    let valid = s.clone_htod(&vec![1u32; expert_count])?;
-                    for (id, expert) in experts.iter().enumerate() {
-                        for projection in 0..3 {
-                            slots[id * 6 + projection * 2] =
-                                pointer_set(s, &expert.codes[projection]);
-                            slots[id * 6 + projection * 2 + 1] =
-                                pointer_set(s, &expert.scales[projection]);
-                        }
-                    }
-                    let slots_gpu = s.clone_htod(&slots)?;
-                    let bias_bytes = s.clone_dtoh(bias)?;
-                    let bias_values: Vec<f32> = bias_bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|value| f32::from_le_bytes(*value))
-                        .collect();
-                    let mut bias_tiled = Vec::<f32>::with_capacity(chunk_rows * expert_count);
-                    for _ in 0..chunk_rows {
-                        bias_tiled.extend_from_slice(&bias_values);
-                    }
-                    let bias_gpu: CudaSlice<f32> = s.clone_htod(&bias_tiled)?;
                     let intermediate = moe.shared_intermediate as usize;
                     let shared_codes = [
                         view(
@@ -1856,14 +2036,9 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                                     [expert_count as u32, hidden as u32],
                                     [hidden as u64, 1],
                                 )?,
-                                bias: crate::backend::cuda::contracts::Tensor::new(
-                                    bias_gpu.device_ptr(s).0,
-                                    [chunk_rows as u32, expert_count as u32],
-                                    [expert_count as u64, 1],
-                                    (chunk_rows * expert_count * std::mem::size_of::<f32>()) as u64,
-                                )?,
-                                slots: view(&slots_gpu, s, 0, [expert_count as u32, 6], [6, 1])?,
-                                valid: view(&valid, s, 0, [expert_count as u32], [1])?,
+                                bias: tables.bias_rows(s, chunk_rows as u32)?,
+                                slots: view(&tables.slots, s, 0, [expert_count as u32, 6], [6, 1])?,
+                                valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
                                 shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
                                     codes: shared_codes[index],
                                     scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
@@ -1892,7 +2067,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                         )?),
                     )
                 };
-                for chunk_rows in [16usize, 16, 16, 16, 16, 5] {
+                for chunk_rows in chunk_sizes {
                     let x = view(
                         &post_norm_reference,
                         s,
@@ -1939,6 +2114,11 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
         drop(hc);
         s.synchronize()?;
     }
+    ensure!(
+        native_boundaries == layer_count * 2 && live_words == native_boundaries * rows * hidden,
+        "incomplete GLM native collapse coverage"
+    );
+    println!("GLM_NATIVE_COLLAPSE_CENSUS boundaries={native_boundaries} words={live_words}");
     let required = [
         "output",
         "attn_hc.0",
