@@ -386,8 +386,8 @@ impl AudioCuda {
         };
         let values = narrowed.as_deref().unwrap_or(mel);
         let AudioCuda { stream, work, .. } = self;
-        let out = stream.memcpy_htod(values, &mut work.mel)?;
-        Ok(out)
+        stream.memcpy_htod(values, &mut work.mel)?;
+        Ok(())
     }
 
     fn conv_stage(&self, index: usize, geom: ConvGeom) -> Result<()> {
