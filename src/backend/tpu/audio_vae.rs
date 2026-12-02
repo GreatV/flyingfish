@@ -88,7 +88,7 @@ impl LevelHbmWeights {
         let mut args = [cur; 51];
         args[1] = &self.up_w;
         args[2] = &self.up_b;
-        for (rb, slot) in self.resblocks.iter().zip(args[3..].chunks_exact_mut(16)) {
+        for (rb, slot) in self.resblocks.iter().zip(args[3..].as_chunks_mut::<16>().0) {
             for (dst, src) in slot[..12].iter_mut().zip(&rb.conv_w_b) {
                 *dst = src;
             }

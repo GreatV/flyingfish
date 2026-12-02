@@ -2402,7 +2402,14 @@ impl TpuImageVae {
             VAE_PIXEL_MEAN[2] as f32,
         );
         let mut hwc = vec![0.0f32; pixels * c_out];
-        for (((dst, &r), &g), &b) in hwc.chunks_exact_mut(3).zip(p0).zip(p1).zip(p2) {
+        for (((dst, &r), &g), &b) in hwc
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(p0)
+            .zip(p1)
+            .zip(p2)
+        {
             let v0 = r.to_f32() * s0 + m0;
             let v1 = g.to_f32() * s1 + m1;
             let v2 = b.to_f32() * s2 + m2;
