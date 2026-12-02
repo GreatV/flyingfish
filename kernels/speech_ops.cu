@@ -30,20 +30,23 @@ extern "C" __global__ void lstm_step_f32(
 }
 
 // Native weights[out,in/groups,3,3], NHWC input/output, stride 2.
-// Output length is (n + left_pad + right_pad - 3) / 2 + 1. Source index is output * 2 - left_pad + tap.
+// Output time is (time + time_left + time_right - 3) / 2 + 1.
+// Output frequency is (frequency + freq_left + freq_right - 3) / 2 + 1.
+// Source time is output * 2 - time_left + tap. Source frequency is output * 2 - freq_left + tap.
 // lanes batches speaker lanes over the same [time, frequency] extent: input/output
 // hold `lanes` planes; weights and bias are shared.
 extern "C" __global__ void speech_conv2d_f32(
     const float* input, const float* weight, const float* bias, float* output,
     uint32_t time, uint32_t frequency, uint32_t in_channels, uint32_t out_channels,
-    uint32_t groups, uint32_t valid_time, uint32_t left_pad, uint32_t right_pad, uint32_t lanes) {
+    uint32_t groups, uint32_t valid_time, uint32_t time_left, uint32_t time_right,
+    uint32_t freq_left, uint32_t freq_right, uint32_t lanes) {
     if (blockDim.x != 256 || !input || !weight || !bias || !output || !time || !frequency ||
         !in_channels || !out_channels || !groups || in_channels % groups || out_channels % groups ||
         !lanes || lanes > 4) {
         __trap(); return;
     }
-    const int time_span = int(time) + int(left_pad) + int(right_pad) - 3;
-    const int frequency_span = int(frequency) + int(left_pad) + int(right_pad) - 3;
+    const int time_span = int(time) + int(time_left) + int(time_right) - 3;
+    const int frequency_span = int(frequency) + int(freq_left) + int(freq_right) - 3;
     if (time_span < 0 || frequency_span < 0) { __trap(); return; }
     const uint32_t out_time = uint32_t(time_span) / 2 + 1;
     const uint32_t out_frequency = uint32_t(frequency_span) / 2 + 1;
@@ -65,8 +68,8 @@ extern "C" __global__ void speech_conv2d_f32(
         for (uint32_t ic = 0; ic < group_width; ++ic) {
             for (uint32_t ky = 0; ky < 3; ++ky) {
                 for (uint32_t kx = 0; kx < 3; ++kx) {
-                    const int it = int(ot) * 2 - int(left_pad) + int(ky);
-                    const int iff = int(of) * 2 - int(left_pad) + int(kx);
+                    const int it = int(ot) * 2 - int(time_left) + int(ky);
+                    const int iff = int(of) * 2 - int(freq_left) + int(kx);
                     if (it >= 0 && it < int(time) && iff >= 0 && iff < int(frequency)) {
                         const uint64_t source = (uint64_t(it) * frequency + uint32_t(iff)) * in_channels + first + ic;
                         const uint64_t tap = ((uint64_t(channel) * group_width + ic) * 3 + ky) * 3 + kx;
