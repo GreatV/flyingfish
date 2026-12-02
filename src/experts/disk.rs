@@ -679,6 +679,8 @@ struct FillJob {
     slot: *const AlignedSlot,
     plan: *const SlotPlan,
     parts: Vec<(u64, NativeRange)>,
+    #[cfg(test)]
+    tracked: bool,
     #[cfg(all(test, feature = "cuda"))]
     census: bool,
 }
@@ -778,14 +780,18 @@ fn reader_loop(
                     *records.borrow_mut() = fill.census.then(Vec::new);
                 });
                 #[cfg(test)]
-                flight::enter();
+                if fill.tracked {
+                    flight::enter();
+                }
                 let result = fill_job(&shards, &fill);
                 #[cfg(all(test, feature = "cuda"))]
                 let reads = READ_CENSUS
                     .with(|records| records.borrow_mut().take())
                     .unwrap_or_default();
                 #[cfg(test)]
-                flight::leave();
+                if fill.tracked {
+                    flight::leave();
+                }
                 if done
                     .send(Done {
                         id: fill.id,
@@ -817,6 +823,8 @@ fn fill_job(shards: &BTreeMap<String, SpanReader>, fill: &FillJob) -> Result<()>
 #[cfg(test)]
 mod flight {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    thread_local! { pub(super) static TRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
     static MAX_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -1613,7 +1621,7 @@ impl DiskReader {
             );
         }
         #[cfg(test)]
-        if flight::serial() {
+        if flight::TRACK.get() && flight::serial() {
             for &(expert, slot) in assigned {
                 flight::enter();
                 let result = self.read_into(layer, expert, catalogue, slot, 1);
@@ -1632,6 +1640,8 @@ impl DiskReader {
                 slot: &self.ring[slot] as *const AlignedSlot,
                 plan,
                 parts: owned_parts(catalogue, layer, expert)?,
+                #[cfg(test)]
+                tracked: flight::TRACK.get(),
                 #[cfg(all(test, feature = "cuda"))]
                 census: READ_CENSUS.with(|records| records.borrow().is_some()),
             });
@@ -1857,6 +1867,35 @@ impl DiskReader {
             "disk ring slot {slot} has no copy with event {event}"
         );
         self.ring[index].state.set(RingState::Free);
+        Ok(())
+    }
+
+    pub(crate) fn fill_host_layer(
+        &self,
+        layer: u32,
+        experts: &[u32],
+        catalogue: &ExpertCatalogue,
+        mut consume: impl FnMut(u32, SlotLease<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let width = self.pool.txs.len();
+        if width <= 1 {
+            for &expert in experts {
+                let slot = self.read_expert(layer, expert, catalogue, catalogue.slot_bytes())?;
+                consume(expert, self.values(slot)?)?;
+            }
+            return Ok(());
+        }
+        for batch in experts.chunks(width) {
+            let slots = self.read_experts(layer, batch, catalogue)?;
+            for (i, (&expert, &slot)) in batch.iter().zip(&slots).enumerate() {
+                if let Err(error) = self.values(slot).and_then(|lease| consume(expert, lease)) {
+                    for &pending in &slots[i + 1..] {
+                        self.discard(pending)?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2549,12 +2588,14 @@ mod tests {
             fn drop(&mut self) {
                 #[cfg(feature = "cuda")]
                 super::READ_CENSUS.with(|records| *records.borrow_mut() = None);
+                super::flight::TRACK.set(false);
                 super::flight::force_serial(false);
                 super::flight::hold(0);
                 super::flight::reset();
             }
         }
         let _reset = ResetFlight;
+        super::flight::TRACK.set(true);
         let (dir, catalogue) = staged("shard-0.safetensors", "shard-0.safetensors")?;
         let file = pattern(1536, 0);
         let catalogue = std::sync::Arc::new(catalogue);
@@ -2605,9 +2646,136 @@ mod tests {
         super::flight::force_serial(false);
         super::flight::hold(0);
         super::flight::reset();
+        let (two_shards, bf16_catalogue) = staged("gate.safetensors", "down.safetensors")?;
+        check_cold_host_fill(&two_shards, &bf16_catalogue)?;
+        let fp8_dir = temp_dir("host-fill-fp8")?;
+        let geometry = ExpertGeometry {
+            hidden: 16,
+            intermediate: 8,
+            ..geometry()
+        };
+        let manifest = fp8_manifest(geometry);
+        let length = manifest
+            .entries
+            .values()
+            .map(|e| e.data_offsets[1])
+            .max()
+            .context("empty FP8 host fill")?;
+        std::fs::write(
+            fp8_dir.path().join("fp8-0.safetensors"),
+            pattern(length as usize, 53),
+        )?;
+        let fp8 = ExpertCatalogue::from_manifest(
+            &manifest,
+            geometry,
+            crate::model_spec::ExpertFormat::Fp8W8a16,
+        )?;
+        check_cold_host_fill(&fp8_dir, &fp8)?;
+        println!(
+            "PASS cold_host_fill formats=BF16,FP8 block_ids=5 peak_workers=2 serial_control=1 failed_batch_reclaimed=true byte_mismatches=0"
+        );
         println!(
             "PASS layer_reads_outstanding misses=2 in_flight={together} depth1_in_flight={serial} depth1_rejected=true"
         );
+        Ok(())
+    }
+
+    fn check_cold_host_fill(dir: &TempDir, catalogue: &ExpertCatalogue) -> Result<()> {
+        use crate::experts::{
+            arena::HostBlocks,
+            plan::{Tier, cohort_capacity},
+            runtime::{LoadInputs, Residency},
+        };
+        let geometry = catalogue.geometry();
+        let size = catalogue.slot_bytes();
+        let (plan, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            1,
+            3 * size,
+            12 * size,
+            2,
+            2,
+        )?;
+        assert_eq!((plan.host_blocks, plan.spare_blocks), (5, 1));
+        let initial = vec![vec![0]; 2];
+        let arena = HostBlocks::new(6, (size / 2) as usize)?;
+        let reader = DiskReader::open(catalogue, dir.path(), 2)?;
+        let load = || {
+            Residency::load(LoadInputs {
+                geometry,
+                capacity: plan.clone(),
+                admission,
+                max_rows: 1,
+                initial: &initial,
+                host: Some(&arena),
+                catalogue,
+                reader: &reader,
+            })
+        };
+        let busy = arena.claim(0)?;
+        assert!(load().is_err());
+        assert!(
+            reader
+                .ring
+                .iter()
+                .all(|slot| slot.state.get() == RingState::Free)
+        );
+        drop(busy);
+        let shard = dir
+            .path()
+            .join(&owned_parts(catalogue, 0, 1)?[0].1.shard[..]);
+        let saved = std::fs::read(&shard)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard)?
+            .set_len(0)?;
+        let failure = load()
+            .err()
+            .context("short host read unexpectedly succeeded")?;
+        assert!(format!("{failure:#}").contains("expert 1"), "{failure:#}");
+        assert!(
+            reader
+                .ring
+                .iter()
+                .all(|slot| slot.state.get() == RingState::Free)
+        );
+        std::fs::write(shard, saved)?;
+        for serial in [false, true] {
+            super::flight::reset();
+            super::flight::force_serial(serial);
+            super::flight::hold(if serial { 0 } else { 2 });
+            let (policy, report) = load()?;
+            let peak = super::flight::max_in_flight();
+            assert_eq!(peak, if serial { 1 } else { 2 });
+            assert_eq!(report.host_bytes, 5 * size);
+            for (id, (layer, expert)) in [(0, 1), (1, 1), (0, 2), (1, 2), (0, 3)]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(policy.ledger().tier(layer, expert)?, Tier::Host);
+                assert_eq!(policy.host_block(layer, expert)?, id as u32);
+                let slot = reader.read_expert(layer, expert, catalogue, size)?;
+                let mut expected = vec![bf16::ZERO; (size / 2) as usize];
+                reader.values(slot)?.copy_logical(&mut expected)?;
+                let block = arena.lease(&[id as u32])?;
+                assert!(
+                    block
+                        .read(id as u32)?
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+            assert!(
+                reader
+                    .ring
+                    .iter()
+                    .all(|slot| slot.state.get() == RingState::Free)
+            );
+        }
+        super::flight::force_serial(false);
+        super::flight::hold(0);
         Ok(())
     }
 

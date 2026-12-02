@@ -390,22 +390,26 @@ impl Residency {
             peer_complete,
             capacity.host_blocks,
         );
-        let mut host_bytes = 0u64;
-        for (index, &(layer, expert)) in order.iter().enumerate() {
-            let block = u32::try_from(index).context("host block id exceeds u32")?;
+        if !order.is_empty() {
             let arena = host.context("host arena missing for the host fill")?;
-            let slot = reader.read_expert(layer, expert, catalogue, catalogue.slot_bytes())?;
-            let guard = reader.values(slot)?;
-            let mut claim = arena.claim(block)?;
-            guard.copy_logical(claim.slice()?)?;
-            drop(claim);
-            drop(guard);
-            ledger.place_host(layer, expert)?;
-            host_block[layer as usize][expert as usize] = block;
-            host_bytes = host_bytes
-                .checked_add(slot_bytes)
-                .context("host load bytes overflow")?;
+            let mut by_layer = vec![Vec::new(); layers];
+            for (index, &(layer, expert)) in order.iter().enumerate() {
+                let block = u32::try_from(index).context("host block id exceeds u32")?;
+                host_block[layer as usize][expert as usize] = block;
+                ledger.place_host(layer, expert)?;
+                by_layer[layer as usize].push(expert);
+            }
+            for (layer, experts) in by_layer.iter().enumerate() {
+                reader.fill_host_layer(layer as u32, experts, catalogue, |expert, lease| {
+                    let block = host_block[layer][expert as usize];
+                    let mut claim = arena.claim(block)?;
+                    lease.copy_logical(claim.slice()?)
+                })?;
+            }
         }
+        let host_bytes = u64::try_from(order.len())?
+            .checked_mul(slot_bytes)
+            .context("host load bytes overflow")?;
         let free_blocks: VecDeque<FreeBlock> = (order.len() as u32..host_blocks)
             .map(|id| FreeBlock { id, wait: None })
             .collect();
