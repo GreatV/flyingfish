@@ -17,6 +17,8 @@ pub(crate) struct DecodeOps {
     invariant: Option<(CudaFunction, CudaFunction)>,
     #[cfg(feature = "cuda")]
     skinny_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
+    #[cfg(feature = "cuda")]
+    shared_act_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
     gate_up_w8a16: CudaFunction,
     down_w8a16: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
@@ -69,10 +71,77 @@ pub(super) struct DecodeDims {
     shared_inter: u32,
 }
 
+fn validate_decode_spans(
+    input: &MoeDecode<'_>,
+    scratch: &Scratch,
+    expert_inter: u32,
+    mode: LaunchMode,
+) -> Result<()> {
+    fn live<T: Copy, const N: usize>(t: Tensor<T, N>) -> (u64, u64) {
+        (
+            t.ptr,
+            t.shape.iter().map(|&n| u64::from(n)).product::<u64>() * size_of::<T>() as u64,
+        )
+    }
+    let routed = mode != LaunchMode::Shared;
+    let shared = mode != LaunchMode::Routed;
+    let rows = u64::from(input.x.shape[0]);
+    let rb = rows * u64::from(input.ids.shape[1]) * u64::from(expert_inter) * 2;
+    let sb = rows * u64::from(input.shared_gate.shape[0]) * 2;
+    let skip = if routed { 0 } else { rb };
+    let bytes = if shared {
+        rb + sb
+            + if input.shared_expert_gate.is_some() {
+                rows * 2
+            } else {
+                0
+            }
+    } else {
+        rb
+    };
+    let outputs = [
+        (true, "scratch", (scratch.ptr + skip, bytes - skip)),
+        (routed, "contributions", live(input.contributions)),
+        (routed, "done", live(input.done.read())),
+        (shared, "shared_out", live(input.shared_out.read())),
+    ];
+    let inputs = [
+        (true, "x", live(input.x)),
+        (routed, "ids", live(input.ids)),
+        (routed, "active", live(input.active)),
+        (routed, "weights", live(input.weights)),
+        (routed, "slots_gate_up", live(input.slots_gate_up)),
+        (routed, "slots_down", live(input.slots_down)),
+        (routed, "slot_valid", live(input.slot_valid)),
+        (routed, "slot_generation", live(input.slot_generation)),
+        (routed, "assignment_gen", live(input.assignment_gen)),
+        (shared, "shared_gate", live(input.shared_gate)),
+        (shared, "shared_up", live(input.shared_up)),
+        (shared, "shared_down", live(input.shared_down)),
+        (
+            shared && input.shared_expert_gate.is_some(),
+            "shared_expert_gate",
+            input.shared_expert_gate.map(live).unwrap_or((0, 0)),
+        ),
+    ];
+    for (index, &(active, name, (ptr, len))) in outputs.iter().enumerate() {
+        if active {
+            for &(used, other, (p, n)) in outputs[..index].iter().chain(&inputs) {
+                ensure!(
+                    !used || spans_disjoint(ptr, len, p, n)?,
+                    "decode {name} overlaps {other}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate(
     input: &MoeDecode<'_>,
     scratch: &Scratch,
     expert_inter: u32,
+    mode: LaunchMode,
 ) -> Result<DecodeDims> {
     input.x.validate()?;
     let (rows, hidden) = (input.x.shape[0], input.x.shape[1]);
@@ -191,52 +260,6 @@ pub(super) fn validate(
         );
     }
     ensure!(
-        spans_disjoint(
-            input.x.ptr,
-            input.x.span_bytes,
-            shared_out.ptr,
-            shared_out.span_bytes
-        )? && spans_disjoint(
-            input.x.ptr,
-            input.x.span_bytes,
-            input.contributions.ptr,
-            input.contributions.span_bytes
-        )? && spans_disjoint(
-            shared_out.ptr,
-            shared_out.span_bytes,
-            input.contributions.ptr,
-            input.contributions.span_bytes
-        )? && spans_disjoint(
-            done.ptr,
-            done.span_bytes,
-            input.contributions.ptr,
-            input.contributions.span_bytes
-        )?,
-        "decode contributions/shared_out overlap x/shared_out/done (contributions ptr {:#x} bytes {}, x ptr {:#x}, shared_out ptr {:#x}, done ptr {:#x})",
-        input.contributions.ptr,
-        input.contributions.span_bytes,
-        input.x.ptr,
-        shared_out.ptr,
-        done.ptr
-    );
-    for (name, ptr, bytes) in [
-        ("x", input.x.ptr, input.x.span_bytes),
-        (
-            "contributions",
-            input.contributions.ptr,
-            input.contributions.span_bytes,
-        ),
-        ("shared_out", shared_out.ptr, shared_out.span_bytes),
-        ("done", done.ptr, done.span_bytes),
-    ] {
-        ensure!(
-            spans_disjoint(scratch.ptr, scratch.bytes, ptr, bytes)?,
-            "decode scratch overlaps {name} (scratch ptr {:#x} bytes {}, {name} ptr {ptr:#x} bytes {bytes})",
-            scratch.ptr,
-            scratch.bytes
-        );
-    }
-    ensure!(
         (1..=32).contains(&top_k),
         "decode top_k {top_k} outside [1,32] (ids shape {:?})",
         input.ids.shape
@@ -246,7 +269,7 @@ pub(super) fn validate(
         "decode hidden {hidden} must be a multiple of 8"
     );
     ensure!(
-        expert_inter.is_multiple_of(8),
+        expert_inter > 0 && expert_inter.is_multiple_of(8),
         "decode expert inter {expert_inter} must be a multiple of 8"
     );
     ensure!(
@@ -256,6 +279,12 @@ pub(super) fn validate(
     ensure!(
         u64::from(hidden) * 2 <= 48 * 1024,
         "decode x row of {hidden} exceeds the gate_up kernel shared bytes"
+    );
+    ensure!(
+        i32::try_from(experts).is_ok()
+            && i32::try_from(expert_inter).is_ok()
+            && i32::try_from(u64::from(rows) * u64::from(shared_inter)).is_ok(),
+        "decode dimensions exceed signed kernel arguments: experts={experts} inter={expert_inter} shared_inter={shared_inter} rows={rows}"
     );
     scratch
         .validate(decode_scratch_bytes_mixed(
@@ -269,6 +298,7 @@ pub(super) fn validate(
                 "decode scratch rows={rows} top_k={top_k} expert_inter={expert_inter} shared_inter={shared_inter}"
             )
         })?;
+    validate_decode_spans(input, scratch, expert_inter, mode)?;
     Ok(DecodeDims {
         rows,
         experts,
@@ -284,12 +314,13 @@ pub(super) fn validate_w8a16(
     slot: &crate::experts::catalogue::Fp8Slot,
     scratch: &Scratch,
     expert_inter: u32,
+    mode: LaunchMode,
 ) -> Result<DecodeDims> {
     use crate::{
         experts::catalogue::{ExpertGeometry, ExpertLayout},
         model_spec::ExpertFormat,
     };
-    let dims = validate(input, scratch, expert_inter)?;
+    let dims = validate(input, scratch, expert_inter, mode)?;
     let geometry = ExpertGeometry {
         first_layer: 0,
         layers: 1,
@@ -306,10 +337,28 @@ pub(super) fn validate_w8a16(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LaunchMode {
+pub(super) enum LaunchMode {
     All,
     Routed,
     Shared,
+}
+
+pub(crate) fn validate_invariant_widths(
+    hidden: u32,
+    inter: u32,
+    shared: Option<u32>,
+) -> Result<()> {
+    ensure!(
+        hidden > 0 && inter > 0 && hidden.is_multiple_of(256) && inter.is_multiple_of(256),
+        "invariant decode requires positive 256-aligned hidden={hidden} expert_inter={inter}"
+    );
+    if let Some(shared) = shared {
+        ensure!(
+            shared > 0 && shared.is_multiple_of(256) && shared <= hidden / 2,
+            "invariant shared projections require positive 256-aligned shared_inter={shared} and two planes within hidden={hidden}"
+        );
+    }
+    Ok(())
 }
 
 impl DecodeOps {
@@ -334,6 +383,8 @@ impl DecodeOps {
             invariant: None,
             #[cfg(feature = "cuda")]
             skinny_fault: None,
+            #[cfg(feature = "cuda")]
+            shared_act_fault: None,
             gate_up_w8a16: module.load_function("moe_ffn_gate_up_w8a16")?,
             down_w8a16: module.load_function("moe_ffn_down_w8a16")?,
             swiglu_rounding,
@@ -350,17 +401,43 @@ impl DecodeOps {
     ) -> Result<Self> {
         #[cfg(feature = "rocm")]
         ctx.require_wmma()?;
+        Self::invariant_with_modules(
+            ctx,
+            swiglu_rounding,
+            routed_weight,
+            cubin::module(ctx, "gemm_skinny")?,
+            cubin::module(ctx, "act")?,
+            #[cfg(feature = "cuda")]
+            {
+                cubin::capability(ctx)? == 75
+            },
+        )
+    }
+
+    fn invariant_with_modules(
+        ctx: &Arc<CudaContext>,
+        swiglu_rounding: crate::model_spec::SwigluRounding,
+        routed_weight: crate::model_spec::RoutedWeightBoundary,
+        skinny_module: Arc<crate::backend::gpu::CudaModule>,
+        act_module: Arc<crate::backend::gpu::CudaModule>,
+        #[cfg(feature = "cuda")] checked_half: bool,
+    ) -> Result<Self> {
         let module = cubin::module(ctx, "moe_ffn")?;
-        let skinny_module = cubin::module(ctx, "gemm_skinny")?;
         #[cfg(feature = "cuda")]
-        let skinny_fault = (cubin::capability(ctx)? == 75)
-            .then(|| {
-                crate::backend::cuda::skinny_fault::StoreFault::new(
-                    skinny_module.clone(),
-                    &ctx.default_stream(),
-                )
-            })
-            .transpose()?;
+        let (skinny_fault, shared_act_fault) = if checked_half {
+            use crate::backend::cuda::skinny_fault::StoreFault;
+            let binding = ctx.default_stream();
+            (
+                Some(StoreFault::new(skinny_module.clone(), &binding)?),
+                Some(StoreFault::for_operation(
+                    act_module.clone(),
+                    &binding,
+                    "invariant shared SwiGLU",
+                )?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             gate_up: module.load_function("moe_ffn_gate_up_lane16")?,
             down: module.load_function("moe_ffn_down_lane16")?,
@@ -370,9 +447,11 @@ impl DecodeOps {
             routed_weight,
             #[cfg(feature = "cuda")]
             skinny_fault,
+            #[cfg(feature = "cuda")]
+            shared_act_fault,
             invariant: Some((
                 skinny_module.load_function("gemm_skinny_bf16")?,
-                cubin::module(ctx, "act")?.load_function("silu_mul_split")?,
+                act_module.load_function("silu_mul_split")?,
             )),
             #[cfg(test)]
             combine: CombineOps::new(ctx)?,
@@ -387,7 +466,7 @@ impl DecodeOps {
         scratch: &Scratch,
         expert_inter: u32,
     ) -> Result<()> {
-        let dims = validate(input, scratch, expert_inter)?;
+        let dims = validate(input, scratch, expert_inter, LaunchMode::All)?;
         self.launch(
             stream,
             input,
@@ -405,7 +484,7 @@ impl DecodeOps {
         scratch: &Scratch,
         expert_inter: u32,
     ) -> Result<()> {
-        let dims = validate(input, scratch, expert_inter)?;
+        let dims = validate(input, scratch, expert_inter, LaunchMode::Routed)?;
         self.launch(
             stream,
             input,
@@ -423,7 +502,7 @@ impl DecodeOps {
         scratch: &Scratch,
         expert_inter: u32,
     ) -> Result<()> {
-        let dims = validate(input, scratch, expert_inter)?;
+        let dims = validate(input, scratch, expert_inter, LaunchMode::Shared)?;
         self.launch(
             stream,
             input,
@@ -455,14 +534,13 @@ impl DecodeOps {
             self.invariant.is_some() || rows <= 8,
             "legacy decode row bound=8, requested={rows}"
         );
-        ensure!(
-            self.invariant.is_none()
-                || (u64::from(hidden) >= 2 * u64::from(inter)
-                    && hidden.is_multiple_of(256)
-                    && inter.is_multiple_of(256)
-                    && shared_inter.is_multiple_of(256)),
-            "invariant shared expert requires hidden>=2*expert_inter and 256-aligned widths: hidden={hidden} inter={inter} shared_inter={shared_inter}"
-        );
+        if self.invariant.is_some() {
+            validate_invariant_widths(
+                hidden,
+                inter,
+                (mode != LaunchMode::Routed).then_some(shared_inter),
+            )?;
+        }
         let invariant = u32::from(self.invariant.is_some());
         let gate_inter = if invariant == 1 {
             inter
@@ -600,17 +678,27 @@ impl DecodeOps {
             gemm(input.shared_up.ptr, input.x.ptr, up, shared_inter, hidden)?;
             let elems = (rows * shared_inter) as usize;
             let cfg = crate::backend::cuda::ops::silu_mul_split_grid(elems, shared, up, hs_ptr)?;
-            // SAFETY: shared_out holds two rows*inter regions; hs_ptr is disjoint scratch.
-            unsafe {
-                stream
-                    .launch_builder(silu)
-                    .arg(&shared)
-                    .arg(&up)
-                    .arg(&hs_ptr)
-                    .arg(&(elems as i32))
-                    .arg(&(self.swiglu_rounding as i32))
-                    .launch(cfg)?;
+            let activate = || -> Result<()> {
+                // The shared output holds both input planes and the activation writes disjoint scratch.
+                unsafe {
+                    stream
+                        .launch_builder(silu)
+                        .arg(&shared)
+                        .arg(&up)
+                        .arg(&hs_ptr)
+                        .arg(&(elems as i32))
+                        .arg(&(self.swiglu_rounding as i32))
+                        .launch(cfg)?;
+                }
+                Ok(())
+            };
+            #[cfg(feature = "cuda")]
+            match &self.shared_act_fault {
+                Some(fault) => fault.run(stream, activate)?,
+                None => activate()?,
             }
+            #[cfg(feature = "rocm")]
+            activate()?;
             gemm(input.shared_down.ptr, hs_ptr, shared, hidden, shared_inter)?;
         }
         Ok(())
@@ -672,7 +760,7 @@ impl DecodeOps {
         scratch: &Scratch,
         expert_inter: u32,
     ) -> Result<()> {
-        let dims = validate_w8a16(input, slot, scratch, expert_inter)?;
+        let dims = validate_w8a16(input, slot, scratch, expert_inter, LaunchMode::All)?;
         self.launch(
             stream,
             input,
@@ -691,7 +779,7 @@ impl DecodeOps {
         scratch: &Scratch,
         expert_inter: u32,
     ) -> Result<()> {
-        let dims = validate_w8a16(input, slot, scratch, expert_inter)?;
+        let dims = validate_w8a16(input, slot, scratch, expert_inter, LaunchMode::Routed)?;
         self.launch(
             stream,
             input,
@@ -701,6 +789,136 @@ impl DecodeOps {
             LaunchMode::Routed,
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_activation_half_boundary() {
+    let product = 65.25f32 * 1004.0;
+    assert_eq!(product, 65511.0);
+    assert_eq!(half::f16::from_f32(product).to_f32(), 65504.0);
+}
+
+#[cfg(all(test, feature = "cuda"))]
+fn shared_activation_gate(half: bool) -> Result<()> {
+    use super::testing;
+    use crate::backend::{cuda::Device, gpu::DevicePtr};
+    use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
+    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let sm = cubin::capability(&device.ctx)?;
+    let (h, i) = (512u32, 256u32);
+    ensure!(
+        half || sm >= 80,
+        "native BF16 control requires sm80 or newer"
+    );
+    let ops = if half && sm != 75 {
+        let file =
+            std::env::var_os("FF_MOE_SM75_ACT_PTX").context("missing compute_75 activation PTX")?;
+        let act =
+            device
+                .ctx
+                .load_module(cudarc::nvrtc::Ptx::from_file(std::path::PathBuf::from(
+                    file,
+                )))?;
+        DecodeOps::invariant_with_modules(
+            &device.ctx,
+            SwigluRounding::Once,
+            RoutedWeightBoundary::AfterDownBf16,
+            cubin::module(&device.ctx, "gemm_skinny_fp16")?,
+            act,
+            true,
+        )?
+    } else {
+        DecodeOps::new_invariant_with_boundaries(
+            &device.ctx,
+            SwigluRounding::Once,
+            RoutedWeightBoundary::AfterDownBf16,
+        )?
+    };
+    ensure!(ops.shared_act_fault.is_some() == half);
+    let word = |v| {
+        if half {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let mut host = vec![bf16::ZERO; (h * i) as usize];
+    host[0] = word(65.25);
+    let gate = s.clone_htod(&host)?;
+    host[0] = word(1004.0);
+    let up = s.clone_htod(&host)?;
+    let down = s.alloc_zeros::<bf16>((h * i) as usize)?;
+    let mut x = s.alloc_zeros::<bf16>(h as usize)?;
+    let ids = s.alloc_zeros::<i32>(1)?;
+    let active = s.alloc_zeros::<u32>(1)?;
+    let routed = s.alloc_zeros::<bf16>(1)?;
+    let slots = s.alloc_zeros::<u64>(1)?;
+    let shared = s.alloc_zeros::<bf16>(h as usize)?;
+    let contrib = s.alloc_zeros::<bf16>(h as usize)?;
+    let done = s.alloc_zeros::<u32>(1)?;
+    let temp = s.alloc_zeros::<u8>(decode_scratch_bytes(1, 1, i as usize) as usize)?;
+    let scratch = Scratch {
+        ptr: temp.device_ptr(s).0,
+        bytes: temp.len() as u64,
+    };
+    let mut shared_out = testing::dense_mut(&shared, s, 1, h)?;
+    let mut done = testing::dense_mut(&done, s, 1, 1)?;
+    let input = MoeDecode {
+        x: testing::dense(&x, s, 1, h)?,
+        ids: testing::dense(&ids, s, 1, 1)?,
+        active: testing::dense(&active, s, 1, 1)?,
+        weights: testing::dense(&routed, s, 1, 1)?,
+        slots_gate_up: testing::view(&slots, s, [1], [1])?,
+        slots_down: testing::view(&slots, s, [1], [1])?,
+        slot_valid: testing::view(&active, s, [1], [1])?,
+        slot_generation: testing::view(&slots, s, [1], [1])?,
+        assignment_gen: testing::dense(&slots, s, 1, 1)?,
+        shared_gate: testing::dense(&gate, s, i, h)?,
+        shared_up: testing::dense(&up, s, i, h)?,
+        shared_down: testing::dense(&down, s, h, i)?,
+        shared_expert_gate: None,
+        contributions: testing::view(&contrib, s, [1, 1, h], [h.into(), h.into(), 1])?,
+        shared_out: &mut shared_out,
+        done: &mut done,
+    };
+    let run = || ops.contribute_shared(s, &input, &scratch, i);
+    run()?;
+    let graph = testing::capture(s, run)?;
+    for replay in [false, true] {
+        for signal in [1.0, 0.0] {
+            s.memcpy_htod(&[word(signal)], &mut x.slice_mut(..1))?;
+            let result = if replay { graph.launch() } else { run() };
+            if half && signal == 1.0 {
+                let err = result.expect_err("hidden shared SwiGLU overflow accepted");
+                ensure!(
+                    format!("{err:#}").contains("invariant shared SwiGLU"),
+                    "{err:#}"
+                );
+            } else {
+                result?;
+                ensure!(s.clone_dtoh(&shared)?.iter().all(|v| v.to_bits() == 0));
+            }
+        }
+    }
+    println!("SHARED_ACT_FAULT_PASS sm={sm} physical_half={half} eager=1 replay=1 recovery=1");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires native BF16 hardware"]
+fn shared_activation_native_gpu() -> Result<()> {
+    shared_activation_gate(false)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires a GPU window; newer GPUs use compute_75 activation PTX"]
+fn shared_activation_fault_gpu() -> Result<()> {
+    shared_activation_gate(true)
 }
 
 mod native {
