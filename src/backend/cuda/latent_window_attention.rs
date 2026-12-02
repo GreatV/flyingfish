@@ -103,6 +103,11 @@ impl IndexedAttentionPlan {
             (inputs.committed.ptr, inputs.committed.span_bytes),
             (inputs.sequence.ptr, 32),
             (inputs.window.q.ptr, inputs.window.q.span_bytes),
+            (inputs.window.sink.ptr, inputs.window.sink.span_bytes),
+            (
+                inputs.window.inv_rotary.ptr,
+                inputs.window.inv_rotary.span_bytes,
+            ),
             (inputs.window.k_codes.ptr, inputs.window.k_codes.span_bytes),
             (
                 inputs.window.k_scales.ptr,
@@ -342,6 +347,7 @@ fn validate_ring_write(
     );
     no_overlap(kv, codes, "ring kv", "ring codes")?;
     no_overlap(kv, scales, "ring kv", "ring scales")?;
+    no_overlap(codes, scales, "ring codes", "ring scales")?;
     Ok(())
 }
 
@@ -582,6 +588,7 @@ impl LatentWindowAttention {
         );
         no_overlap(&x, &codes.0, "quant input", "quant codes")?;
         no_overlap(&x, &scales.0, "quant input", "quant scales")?;
+        no_overlap(&codes.0, &scales.0, "quant codes", "quant scales")?;
         let warps = rows as usize * nblocks as usize;
         unsafe {
             stream
@@ -1013,7 +1020,12 @@ mod tests {
     fn lwa_ring_write_validation_names_every_failed_extent() {
         let kv = fake::<bf16, 2>([3, HEAD_DIM as u32], 0x1000);
         let codes = fake::<u8, 2>([WINDOW as u32, HEAD_DIM as u32], 0x2000);
-        let scales = fake::<u8, 2>([WINDOW as u32, (HEAD_DIM / 32) as u32], 0x3000);
+        let scales = fake::<u8, 2>(
+            [WINDOW as u32, (HEAD_DIM / 32) as u32],
+            codes.ptr + codes.span_bytes,
+        );
+        let overlapping = fake::<u8, 2>(scales.shape, scales.ptr - 16);
+        assert!(validate_ring_write(&kv, 131, &codes, &overlapping).is_err());
         validate_ring_write(&kv, 131, &codes, &scales).expect("valid latent ring write extents");
         let check = |error: Result<()>, expected: &str| {
             let error = error
@@ -1703,6 +1715,32 @@ mod indexed_tests {
                 },
                 ratio: 2,
             };
+            let out = view(&output, &s, 0, [1, 512], [512, 1])?;
+            for overlapping in [false, true] {
+                let ptr = out.ptr + out.span_bytes - if overlapping { 16 } else { 0 };
+                let mut altered = inputs;
+                altered.window.sink = unsafe { Tensor::new(ptr, [1], [1], 4)? };
+                assert_eq!(
+                    IndexedAttentionPlan::new(&ops.indexed, altered, out, 0).is_err(),
+                    overlapping
+                );
+                altered = inputs;
+                altered.window.inv_rotary = unsafe { Tensor::new(ptr, [8], [1], 32)? };
+                assert_eq!(
+                    IndexedAttentionPlan::new(&ops.indexed, altered, out, 0).is_err(),
+                    overlapping
+                );
+            }
+            let storage = s.alloc_zeros::<u8>(528)?;
+            for (offset, overlap) in [(496, true), (512, false)] {
+                let mut codes = TensorMut(view(&storage, &s, 0, [1, 512], [512, 1])?);
+                let mut scales = TensorMut(view(&storage, &s, offset, [1, 16], [16, 1])?);
+                assert_eq!(
+                    ops.act_quant(&s, inputs.window.q, &mut codes, &mut scales)
+                        .is_err(),
+                    overlap
+                );
+            }
             for row in [1usize, 0, 1] {
                 let plan = IndexedAttentionPlan::new(
                     &ops.indexed,
