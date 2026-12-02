@@ -75,6 +75,7 @@ pub mod sample;
 pub mod selection;
 #[cfg(feature = "cuda")]
 pub(crate) mod skinny_fault;
+pub(crate) mod sophon_audio;
 #[cfg(feature = "cuda")]
 mod sparse;
 pub mod state;
@@ -729,13 +730,16 @@ fn verify_peer_transport(
 }
 
 #[cfg(any(feature = "cuda", test))]
-pub(crate) fn random(n: usize, mut state: u32) -> Vec<half::bf16> {
-    (0..n)
-        .map(|_| {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            half::bf16::from_f32((state >> 8) as f32 / 16777216.0 - 0.5)
-        })
-        .collect()
+pub(crate) fn random(n: usize, state: u32) -> Vec<half::bf16> {
+    random_values(n, state).map(half::bf16::from_f32).collect()
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn random_values(n: usize, mut state: u32) -> impl Iterator<Item = f32> {
+    (0..n).map(move |_| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as f32 / 16777216.0 - 0.5
+    })
 }
 
 /// γ_n = n·u / (1 − n·u).

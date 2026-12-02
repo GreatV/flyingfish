@@ -391,10 +391,10 @@ pub fn emit_bf16_flash_attention(spec: &FlashAttentionHloSpec) -> Result<String>
     %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
     %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>"
     )?;
-    push_qk_tiled_attention(&mut out, *spec, &scale_hex)?;
+    let attn_res = push_qk_tiled_attention(&mut out, *spec, &scale_hex)?;
     writeln!(
         out,
-        "    %attn_t = stablehlo.transpose %attn_while#1, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+        "    %attn_t = stablehlo.transpose {attn_res}, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %out = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
     func.return %out : tensor<{r}x{h}x{hd}xbf16>
   }}
@@ -407,6 +407,41 @@ pub fn emit_bf16_flash_attention(spec: &FlashAttentionHloSpec) -> Result<String>
 /// RMSNorm1 -> AdaLN modulate -> Q/K/V -> QK-RMSNorm -> 3D RoPE -> head-chunked bidirectional SDPA
 /// -> to_out -> AdaLN gated residual -> RMSNorm2 -> AdaLN modulate -> SwiGLU FFN -> AdaLN gated residual.
 pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
+    emit_h3_dit_block_with_adaln(spec, None)
+}
+
+/// Emits one MiniMax-H3 DiT main block whose AdaLN modulation is broadcast across contiguous
+/// modality row segments `segment_rows` (no `%row_pairs` input or `stablehlo.gather`).
+pub fn emit_h3_dit_block_segmented(
+    spec: &DitBlockHloSpec,
+    segment_rows: &[usize],
+) -> Result<String> {
+    ensure!(
+        !segment_rows.is_empty() && segment_rows.iter().all(|&n| n > 0),
+        "segmented DiT block requires positive segment row counts: {segment_rows:?}"
+    );
+    let total = segment_rows
+        .iter()
+        .try_fold(0usize, |acc, &n| acc.checked_add(n))
+        .ok_or_else(|| anyhow::anyhow!("segment_rows sum overflow"))?;
+    ensure!(
+        total == spec.rows,
+        "segment_rows sum {total} != spec.rows {}",
+        spec.rows
+    );
+    ensure!(
+        segment_rows.len() == spec.adaln_pairs,
+        "segment_rows len {} != adaln_pairs {}",
+        segment_rows.len(),
+        spec.adaln_pairs
+    );
+    emit_h3_dit_block_with_adaln(spec, Some(segment_rows))
+}
+
+fn emit_h3_dit_block_with_adaln(
+    spec: &DitBlockHloSpec,
+    segment_rows: Option<&[usize]>,
+) -> Result<String> {
     let r = spec.rows;
     let d = spec.hidden;
     let h = spec.heads;
@@ -470,15 +505,24 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
     let ffn2 = 2 * f;
     let scale = 1.0f32 / (hd as f32).sqrt();
     let scale_hex = f32_hex(scale);
+    let mod_name = if segment_rows.is_some() {
+        "@ff_h3_dit_block_segmented"
+    } else {
+        "@ff_h3_dit_block"
+    };
+    let row_pairs_arg = if segment_rows.is_some() {
+        String::new()
+    } else {
+        format!("\n    %row_pairs: tensor<{r}xi32>,")
+    };
 
     let mut out = String::with_capacity(24_576);
     writeln!(
         out,
-        "module @ff_h3_dit_block {{
+        "module {mod_name} {{
   func.func public @main(
     %x: tensor<{r}x{d}xbf16>,
-    %adaln: tensor<{p}x6x{d}xbf16>,
-    %row_pairs: tensor<{r}xi32>,
+    %adaln: tensor<{p}x6x{d}xbf16>,{row_pairs_arg}
     %rotary: tensor<{r}x{rot}xbf16>,
     %norm1_w: tensor<{d}xbf16>,
     %wq: tensor<{width}x{d}xbf16>,
@@ -540,6 +584,16 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
         )?;
     }
 
+    // 0. Expand AdaLN table once across all 6 modulation slots.
+    if let Some(segs) = segment_rows {
+        push_adaln_segments(&mut out, segs, spec)?;
+    } else {
+        writeln!(
+            out,
+            "    %adaln_rows = \"stablehlo.gather\"(%adaln, %row_pairs) {{dimension_numbers = #stablehlo.gather<offset_dims = [1, 2], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 6, {d}>}} : (tensor<{p}x6x{d}xbf16>, tensor<{r}xi32>) -> tensor<{r}x6x{d}xbf16>"
+        )?;
+    }
+
     // 1. Pre-attention RMSNorm + AdaLN modulate
     push_rms_norm_bf16(
         &mut out,
@@ -548,8 +602,8 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
         spec.hidden,
         spec.norm_eps,
     )?;
-    push_adaln_gather(&mut out, "shift_msa", 0, spec)?;
-    push_adaln_gather(&mut out, "scale_msa", 1, spec)?;
+    push_adaln_slot(&mut out, "shift_msa", 0, spec)?;
+    push_adaln_slot(&mut out, "scale_msa", 1, spec)?;
     writeln!(
         out,
         "    %msa_scale = stablehlo.add %bf16_one, %scale_msa : tensor<{r}x{d}xbf16>"
@@ -639,7 +693,7 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
 
     // 5. Head-chunked bidirectional SDPA (Q+K online-softmax when k_tile > 0, Q-tiled when q_tile > 0).
     let chunk_ty = format!("tensor<{chunks}x{hc}x{r}x{hd}xbf16>");
-    if spec.k_tile > 0 {
+    let attn_res = if spec.k_tile > 0 {
         push_qk_tiled_attention(
             &mut out,
             FlashAttentionHloSpec {
@@ -654,7 +708,7 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
                 mask_last_key_tile: spec.mask_last_key_tile,
             },
             &scale_hex,
-        )?;
+        )?
     } else {
         push_bidirectional_chunked_attention(
             &mut out,
@@ -663,11 +717,11 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
             #[cfg(test)]
             spec.mask_last_key_tile,
             &scale_hex,
-        )?;
-    }
+        )?
+    };
     writeln!(
         out,
-        "    %attn_t = stablehlo.transpose %attn_while#1, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+        "    %attn_t = stablehlo.transpose {attn_res}, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{width}xbf16>"
     )?;
 
@@ -680,7 +734,7 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
         (r, width, d),
         out_lora,
     )?;
-    push_adaln_gather(&mut out, "gate_msa", 2, spec)?;
+    push_adaln_slot(&mut out, "gate_msa", 2, spec)?;
     writeln!(
         out,
         "    %gated_attn = stablehlo.multiply %gate_msa, %aout : tensor<{r}x{d}xbf16>"
@@ -698,8 +752,8 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
         spec.hidden,
         spec.norm_eps,
     )?;
-    push_adaln_gather(&mut out, "shift_mlp", 3, spec)?;
-    push_adaln_gather(&mut out, "scale_mlp", 4, spec)?;
+    push_adaln_slot(&mut out, "shift_mlp", 3, spec)?;
+    push_adaln_slot(&mut out, "scale_mlp", 4, spec)?;
     writeln!(
         out,
         "    %mlp_scale = stablehlo.add %bf16_one, %scale_mlp : tensor<{r}x{d}xbf16>"
@@ -743,7 +797,7 @@ pub fn emit_h3_dit_block(spec: &DitBlockHloSpec) -> Result<String> {
     }
 
     // 9. FFN AdaLN gated residual
-    push_adaln_gather(&mut out, "gate_mlp", 5, spec)?;
+    push_adaln_slot(&mut out, "gate_mlp", 5, spec)?;
     writeln!(
         out,
         "    %gated_ff = stablehlo.multiply %gate_mlp, %ff_out : tensor<{r}x{d}xbf16>"
@@ -776,16 +830,19 @@ fn push_bf16_linear(
             writeln!(
                 out,
                 "{indent}%{name}_base_f32 = stablehlo.dot_general {input}, {weight}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{out_dim}x{in_dim}xbf16>) -> tensor<{rows}x{out_dim}xf32>
-{indent}%{name}_la_f32 = stablehlo.dot_general {input}, {wa}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{rank}x{in_dim}xbf16>) -> tensor<{rows}x{rank}xf32>
-{indent}%{name}_la = stablehlo.convert %{name}_la_f32 : (tensor<{rows}x{rank}xf32>) -> tensor<{rows}x{rank}xbf16>
-{indent}%{name}_lb_f32 = stablehlo.dot_general %{name}_la, {wb}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{out_dim}x{rank}xbf16>) -> tensor<{rows}x{out_dim}xf32>
-{indent}%{name}_ls = stablehlo.broadcast_in_dim {scale_s}, dims = [] : (tensor<f32>) -> tensor<{rows}x{out_dim}xf32>
-{indent}%{name}_ld = stablehlo.multiply %{name}_lb_f32, %{name}_ls : tensor<{rows}x{out_dim}xf32>
-{indent}%{name}_add_f32 = stablehlo.add %{name}_base_f32, %{name}_ld : tensor<{rows}x{out_dim}xf32>
 {indent}%{name}_zf = stablehlo.constant dense<0.000000e+00> : tensor<f32>
 {indent}%{name}_is_z = stablehlo.compare EQ, {scale_s}, %{name}_zf, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
-{indent}%{name}_is_z_b = stablehlo.broadcast_in_dim %{name}_is_z, dims = [] : (tensor<i1>) -> tensor<{rows}x{out_dim}xi1>
-{indent}%{name}_f32 = \"stablehlo.select\"(%{name}_is_z_b, %{name}_base_f32, %{name}_add_f32) : (tensor<{rows}x{out_dim}xi1>, tensor<{rows}x{out_dim}xf32>, tensor<{rows}x{out_dim}xf32>) -> tensor<{rows}x{out_dim}xf32>
+{indent}%{name}_f32 = \"stablehlo.if\"(%{name}_is_z) ({{
+{indent}  stablehlo.return %{name}_base_f32 : tensor<{rows}x{out_dim}xf32>
+{indent}}}, {{
+{indent}  %{name}_la_f32 = stablehlo.dot_general {input}, {wa}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{rank}x{in_dim}xbf16>) -> tensor<{rows}x{rank}xf32>
+{indent}  %{name}_la = stablehlo.convert %{name}_la_f32 : (tensor<{rows}x{rank}xf32>) -> tensor<{rows}x{rank}xbf16>
+{indent}  %{name}_lb_f32 = stablehlo.dot_general %{name}_la, {wb}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{out_dim}x{rank}xbf16>) -> tensor<{rows}x{out_dim}xf32>
+{indent}  %{name}_ls = stablehlo.broadcast_in_dim {scale_s}, dims = [] : (tensor<f32>) -> tensor<{rows}x{out_dim}xf32>
+{indent}  %{name}_ld = stablehlo.multiply %{name}_lb_f32, %{name}_ls : tensor<{rows}x{out_dim}xf32>
+{indent}  %{name}_add_f32 = stablehlo.add %{name}_base_f32, %{name}_ld : tensor<{rows}x{out_dim}xf32>
+{indent}  stablehlo.return %{name}_add_f32 : tensor<{rows}x{out_dim}xf32>
+{indent}}}) : (tensor<i1>) -> tensor<{rows}x{out_dim}xf32>
 {indent}%{name} = stablehlo.convert %{name}_f32 : (tensor<{rows}x{out_dim}xf32>) -> tensor<{rows}x{out_dim}xbf16>"
             )?;
         }
@@ -949,7 +1006,7 @@ fn push_qk_tiled_attention(
     out: &mut String,
     spec: FlashAttentionHloSpec,
     scale_hex: &str,
-) -> Result<()> {
+) -> Result<&'static str> {
     let r = spec.rows;
     let h = spec.heads;
     let hd = spec.head_dim;
@@ -987,45 +1044,6 @@ fn push_qk_tiled_attention(
     let stat_ty = format!("tensor<{hc}x{qt}xf32>");
     let o_ty = format!("tensor<{hc}x{qt}x{hd}xf32>");
 
-    writeln!(
-        out,
-        "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>"
-    )?;
-    if q_pad > 0 {
-        writeln!(
-            out,
-            "    %qt_unpad = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
-    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{hc}x{q_pad}x{hd}xbf16>
-    %qt = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{q_pad}x{hd}xbf16>) -> {q_chunk_ty}"
-        )?;
-    } else {
-        writeln!(
-            out,
-            "    %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {q_chunk_ty}"
-        )?;
-    }
-    writeln!(
-        out,
-        "    %k_4d = stablehlo.reshape %k_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
-    %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>"
-    )?;
-    if k_pad > 0 {
-        writeln!(
-            out,
-            "    %kt_unpad = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
-    %vt_unpad = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
-    %kv_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{hc}x{k_pad}x{hd}xbf16>
-    %kt = \"stablehlo.concatenate\"(%kt_unpad, %kv_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{k_pad}x{hd}xbf16>) -> {kv_chunk_4d_ty}
-    %vt = \"stablehlo.concatenate\"(%vt_unpad, %kv_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{k_pad}x{hd}xbf16>) -> {kv_chunk_4d_ty}"
-        )?;
-    } else {
-        writeln!(
-            out,
-            "    %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {kv_chunk_4d_ty}
-    %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {kv_chunk_4d_ty}"
-        )?;
-    }
-
     let mask_setup = if need_mask {
         format!(
             "                %kiota = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{kt}xi32>
@@ -1056,39 +1074,10 @@ fn push_qk_tiled_attention(
     } else {
         format!("                %kp_f32 = stablehlo.exponential %kshifted_raw : {score_ty}")
     };
-    let slice_line = if q_pad > 0 {
-        format!(
-            "        %wacc_chunk = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: {hc}, {r}, {hd}>, strides = array<i64: 1, 1, 1>}} : ({q_acc_ty}) -> tensor<{hc}x{r}x{hd}xbf16>
-        %wpv_4d = stablehlo.reshape %wacc_chunk : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>"
-        )
-    } else {
-        format!(
-            "        %wpv_4d = stablehlo.reshape %q_while#1 : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>"
-        )
-    };
     let k_tup =
         format!("tensor<i32>, {stat_ty}, {stat_ty}, {o_ty}, {q_tile_ty}, {kv_pad_ty}, {kv_pad_ty}");
-
-    writeln!(
-        out,
-        "    %i_init = stablehlo.constant dense<0> : tensor<i32>
-    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
-    %attn_while:5 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt) ({{
-      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_4d_ty}, %wvt: {kv_chunk_4d_ty}):
-        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
-        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
-        stablehlo.return %wcond : tensor<i1>
-    }}, {{
-      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_4d_ty}, %wvt: {kv_chunk_4d_ty}):
-        %wc0 = stablehlo.constant dense<0> : tensor<i32>
-        %wc1 = stablehlo.constant dense<1> : tensor<i32>
-        %wqc_4d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_qpad}, {hd}>}} : ({q_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_qpad}x{hd}xbf16>
-        %wqc_pad = stablehlo.reshape %wqc_4d : (tensor<1x{hc}x{r_qpad}x{hd}xbf16>) -> {q_acc_ty}
-        %wkc_4d = \"stablehlo.dynamic_slice\"(%wkt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_kpad}, {hd}>}} : ({kv_chunk_4d_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_kpad}x{hd}xbf16>
-        %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{hc}x{r_kpad}x{hd}xbf16>) -> {kv_pad_ty}
-        %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_kpad}, {hd}>}} : ({kv_chunk_4d_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_kpad}x{hd}xbf16>
-        %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{hc}x{r_kpad}x{hd}xbf16>) -> {kv_pad_ty}
-        %wzero_f = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    let q_loop_body = format!(
+        "        %wzero_f = stablehlo.constant dense<0.000000e+00> : tensor<f32>
         %wzero_bf16 = stablehlo.convert %wzero_f : (tensor<f32>) -> tensor<bf16>
         %qacc_init = stablehlo.broadcast_in_dim %wzero_bf16, dims = [] : (tensor<bf16>) -> {q_acc_ty}
         %q_while:5 = \"stablehlo.while\"(%wc0, %qacc_init, %wqc_pad, %wkc, %wvc) ({{
@@ -1164,14 +1153,125 @@ fn push_qk_tiled_attention(
             %qacc_next = \"stablehlo.dynamic_update_slice\"(%qacc, %io_bf16, %ic0, %iqoff, %ic0) : ({q_acc_ty}, {q_tile_ty}, tensor<i32>, tensor<i32>, tensor<i32>) -> {q_acc_ty}
             %qi_next = stablehlo.add %qi, %ic1 : tensor<i32>
             stablehlo.return %qi_next, %qacc_next, %qqc, %qkc, %qvc : tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty}
-        }}) : (tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty}) -> (tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty})
+        }}) : (tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty}) -> (tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty})"
+    );
+    let slice_line = if q_pad > 0 {
+        format!(
+            "        %wacc_chunk = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: {hc}, {r}, {hd}>, strides = array<i64: 1, 1, 1>}} : ({q_acc_ty}) -> tensor<{hc}x{r}x{hd}xbf16>
+        %wpv_4d = stablehlo.reshape %wacc_chunk : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>"
+        )
+    } else {
+        format!(
+            "        %wpv_4d = stablehlo.reshape %q_while#1 : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>"
+        )
+    };
+
+    if chunks == 1 {
+        let single_ty = format!("tensor<{hc}x{r}x{hd}xbf16>");
+        if q_pad > 0 {
+            writeln!(
+                out,
+                "    %qt_unpad = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {single_ty}
+    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{hc}x{q_pad}x{hd}xbf16>
+    %wqc_pad = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 1 : i64}} : ({single_ty}, tensor<{hc}x{q_pad}x{hd}xbf16>) -> {q_acc_ty}"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "    %wqc_pad = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {q_acc_ty}"
+            )?;
+        }
+        if k_pad > 0 {
+            writeln!(
+                out,
+                "    %kt_unpad = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {single_ty}
+    %vt_unpad = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {single_ty}
+    %kv_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{hc}x{k_pad}x{hd}xbf16>
+    %wkc = \"stablehlo.concatenate\"(%kt_unpad, %kv_pad_zeros) {{dimension = 1 : i64}} : ({single_ty}, tensor<{hc}x{k_pad}x{hd}xbf16>) -> {kv_pad_ty}
+    %wvc = \"stablehlo.concatenate\"(%vt_unpad, %kv_pad_zeros) {{dimension = 1 : i64}} : ({single_ty}, tensor<{hc}x{k_pad}x{hd}xbf16>) -> {kv_pad_ty}"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "    %wkc = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {kv_pad_ty}
+    %wvc = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {kv_pad_ty}"
+            )?;
+        }
+        writeln!(
+            out,
+            "    %wc0 = stablehlo.constant dense<0> : tensor<i32>
+{q_loop_body}
+{slice_line}"
+        )?;
+        return Ok("%wpv_4d");
+    }
+
+    writeln!(
+        out,
+        "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>"
+    )?;
+    if q_pad > 0 {
+        writeln!(
+            out,
+            "    %qt_unpad = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{hc}x{q_pad}x{hd}xbf16>
+    %qt = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{q_pad}x{hd}xbf16>) -> {q_chunk_ty}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {q_chunk_ty}"
+        )?;
+    }
+    writeln!(
+        out,
+        "    %k_4d = stablehlo.reshape %k_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>"
+    )?;
+    if k_pad > 0 {
+        writeln!(
+            out,
+            "    %kt_unpad = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %vt_unpad = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %kv_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{hc}x{k_pad}x{hd}xbf16>
+    %kt = \"stablehlo.concatenate\"(%kt_unpad, %kv_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{k_pad}x{hd}xbf16>) -> {kv_chunk_4d_ty}
+    %vt = \"stablehlo.concatenate\"(%vt_unpad, %kv_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{k_pad}x{hd}xbf16>) -> {kv_chunk_4d_ty}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {kv_chunk_4d_ty}
+    %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {kv_chunk_4d_ty}"
+        )?;
+    }
+
+    writeln!(
+        out,
+        "    %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
+    %attn_while:5 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt) ({{
+      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_4d_ty}, %wvt: {kv_chunk_4d_ty}):
+        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
+        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        stablehlo.return %wcond : tensor<i1>
+    }}, {{
+      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_4d_ty}, %wvt: {kv_chunk_4d_ty}):
+        %wc0 = stablehlo.constant dense<0> : tensor<i32>
+        %wc1 = stablehlo.constant dense<1> : tensor<i32>
+        %wqc_4d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_qpad}, {hd}>}} : ({q_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_qpad}x{hd}xbf16>
+        %wqc_pad = stablehlo.reshape %wqc_4d : (tensor<1x{hc}x{r_qpad}x{hd}xbf16>) -> {q_acc_ty}
+        %wkc_4d = \"stablehlo.dynamic_slice\"(%wkt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_kpad}, {hd}>}} : ({kv_chunk_4d_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_kpad}x{hd}xbf16>
+        %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{hc}x{r_kpad}x{hd}xbf16>) -> {kv_pad_ty}
+        %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_kpad}, {hd}>}} : ({kv_chunk_4d_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_kpad}x{hd}xbf16>
+        %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{hc}x{r_kpad}x{hd}xbf16>) -> {kv_pad_ty}
+{q_loop_body}
 {slice_line}
         %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %wpv_4d, %wi, %wc0, %wc0, %wc0) : ({chunk_ty}, tensor<1x{hc}x{r}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {chunk_ty}
         %wi_next = stablehlo.add %wi, %wc1 : tensor<i32>
         stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt : tensor<i32>, {chunk_ty}, {q_chunk_ty}, {kv_chunk_4d_ty}, {kv_chunk_4d_ty}
     }}) : (tensor<i32>, {chunk_ty}, {q_chunk_ty}, {kv_chunk_4d_ty}, {kv_chunk_4d_ty}) -> (tensor<i32>, {chunk_ty}, {q_chunk_ty}, {kv_chunk_4d_ty}, {kv_chunk_4d_ty})"
     )?;
-    Ok(())
+    Ok("%attn_while#1")
 }
 
 fn push_bidirectional_chunked_attention(
@@ -1180,10 +1280,47 @@ fn push_bidirectional_chunked_attention(
     qt_size: usize,
     #[cfg(test)] mask_last_key_tile: bool,
     scale_hex: &str,
-) -> Result<()> {
+) -> Result<&'static str> {
     let chunks = h / hc;
     let chunk_ty = format!("tensor<{chunks}x{hc}x{r}x{hd}xbf16>");
     if qt_size == 0 {
+        let direct_body = format!(
+            "        %wqk = stablehlo.dot_general %wqc, %wkc, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{hc}x{r}x{hd}xbf16>, tensor<{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
+        %wscale = stablehlo.broadcast_in_dim %wscale_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscores = stablehlo.multiply %wqk, %wscale : tensor<{hc}x{r}x{r}xf32>
+        %wneg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
+        %wmax = \"stablehlo.reduce\"(%wscores, %wneg_inf) ({{
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+            %m = stablehlo.maximum %a, %b : tensor<f32>
+            stablehlo.return %m : tensor<f32>
+        }}) {{dimensions = array<i64: 2>}} : (tensor<{hc}x{r}x{r}xf32>, tensor<f32>) -> tensor<{hc}x{r}xf32>
+        %wmax_b = stablehlo.broadcast_in_dim %wmax, dims = [0, 1] : (tensor<{hc}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wshifted = stablehlo.subtract %wscores, %wmax_b : tensor<{hc}x{r}x{r}xf32>
+        %wexp = stablehlo.exponential %wshifted : tensor<{hc}x{r}x{r}xf32>
+        %wzero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wsum = \"stablehlo.reduce\"(%wexp, %wzero) ({{
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+            %s = stablehlo.add %a, %b : tensor<f32>
+            stablehlo.return %s : tensor<f32>
+        }}) {{dimensions = array<i64: 2>}} : (tensor<{hc}x{r}x{r}xf32>, tensor<f32>) -> tensor<{hc}x{r}xf32>
+        %wsum_b = stablehlo.broadcast_in_dim %wsum, dims = [0, 1] : (tensor<{hc}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wprobs_f32 = stablehlo.divide %wexp, %wsum_b : tensor<{hc}x{r}x{r}xf32>
+        %wprobs = stablehlo.convert %wprobs_f32 : (tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xbf16>
+        %wpv_f32 = stablehlo.dot_general %wprobs, %wvc, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{hc}x{r}x{r}xbf16>, tensor<{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xf32>
+        %wpv_bf16 = stablehlo.convert %wpv_f32 : (tensor<{hc}x{r}x{hd}xf32>) -> tensor<{hc}x{r}x{hd}xbf16>
+        %wpv_4d = stablehlo.reshape %wpv_bf16 : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>"
+        );
+        if chunks == 1 {
+            writeln!(
+                out,
+                "    %wqc = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xbf16>
+    %wkc = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xbf16>
+    %wvc = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xbf16>
+{direct_body}"
+            )?;
+            return Ok("%wpv_4d");
+        }
         writeln!(
             out,
             "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
@@ -1209,37 +1346,13 @@ fn push_bidirectional_chunked_attention(
         %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xbf16>
         %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r}, {hd}>}} : ({chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r}x{hd}xbf16>
         %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xbf16>
-        %wqk = stablehlo.dot_general %wqc, %wkc, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{hc}x{r}x{hd}xbf16>, tensor<{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{r}xf32>
-        %wscale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
-        %wscale = stablehlo.broadcast_in_dim %wscale_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
-        %wscores = stablehlo.multiply %wqk, %wscale : tensor<{hc}x{r}x{r}xf32>
-        %wneg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
-        %wmax = \"stablehlo.reduce\"(%wscores, %wneg_inf) ({{
-          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-            %m = stablehlo.maximum %a, %b : tensor<f32>
-            stablehlo.return %m : tensor<f32>
-        }}) {{dimensions = array<i64: 2>}} : (tensor<{hc}x{r}x{r}xf32>, tensor<f32>) -> tensor<{hc}x{r}xf32>
-        %wmax_b = stablehlo.broadcast_in_dim %wmax, dims = [0, 1] : (tensor<{hc}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
-        %wshifted = stablehlo.subtract %wscores, %wmax_b : tensor<{hc}x{r}x{r}xf32>
-        %wexp = stablehlo.exponential %wshifted : tensor<{hc}x{r}x{r}xf32>
-        %wzero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-        %wsum = \"stablehlo.reduce\"(%wexp, %wzero) ({{
-          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-            %s = stablehlo.add %a, %b : tensor<f32>
-            stablehlo.return %s : tensor<f32>
-        }}) {{dimensions = array<i64: 2>}} : (tensor<{hc}x{r}x{r}xf32>, tensor<f32>) -> tensor<{hc}x{r}xf32>
-        %wsum_b = stablehlo.broadcast_in_dim %wsum, dims = [0, 1] : (tensor<{hc}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
-        %wprobs_f32 = stablehlo.divide %wexp, %wsum_b : tensor<{hc}x{r}x{r}xf32>
-        %wprobs = stablehlo.convert %wprobs_f32 : (tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xbf16>
-        %wpv_f32 = stablehlo.dot_general %wprobs, %wvc, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{hc}x{r}x{r}xbf16>, tensor<{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xf32>
-        %wpv_bf16 = stablehlo.convert %wpv_f32 : (tensor<{hc}x{r}x{hd}xf32>) -> tensor<{hc}x{r}x{hd}xbf16>
-        %wpv_4d = stablehlo.reshape %wpv_bf16 : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>
+{direct_body}
         %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %wpv_4d, %wi, %wc0, %wc0, %wc0) : ({chunk_ty}, tensor<1x{hc}x{r}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {chunk_ty}
         %wi_next = stablehlo.add %wi, %wc1 : tensor<i32>
         stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt : tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}
     }}) : (tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty}) -> (tensor<i32>, {chunk_ty}, {chunk_ty}, {chunk_ty}, {chunk_ty})"
         )?;
-        return Ok(());
+        return Ok("%attn_while#1");
     }
     let q_tiles = r.div_ceil(qt_size);
     let r_pad = q_tiles * qt_size;
@@ -1251,24 +1364,6 @@ fn push_bidirectional_chunked_attention(
     let score_ty = format!("tensor<{hc}x{qt_size}x{r}xf32>");
     let prob_ty = format!("tensor<{hc}x{qt_size}x{r}xbf16>");
     let row_stat_ty = format!("tensor<{hc}x{qt_size}xf32>");
-
-    writeln!(
-        out,
-        "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>"
-    )?;
-    if pad_rows > 0 {
-        writeln!(
-            out,
-            "    %qt_unpad = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
-    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{hc}x{pad_rows}x{hd}xbf16>
-    %qt = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{pad_rows}x{hd}xbf16>) -> {q_chunk_ty}"
-        )?;
-    } else {
-        writeln!(
-            out,
-            "    %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {q_chunk_ty}"
-        )?;
-    }
 
     #[cfg(not(test))]
     let (mask_block, score_var) = (String::new(), "%iscores_raw");
@@ -1300,31 +1395,8 @@ fn push_bidirectional_chunked_attention(
             "        %wpv_4d = stablehlo.reshape %q_while#1 : ({kv_chunk_ty}) -> tensor<1x{hc}x{r}x{hd}xbf16>"
         )
     };
-
-    writeln!(
-        out,
-        "    %k_4d = stablehlo.reshape %k_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
-    %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
-    %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
-    %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
-    %i_init = stablehlo.constant dense<0> : tensor<i32>
-    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
-    %attn_while:5 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt) ({{
-      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {chunk_ty}, %wvt: {chunk_ty}):
-        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
-        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
-        stablehlo.return %wcond : tensor<i1>
-    }}, {{
-      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {chunk_ty}, %wvt: {chunk_ty}):
-        %wc0 = stablehlo.constant dense<0> : tensor<i32>
-        %wc1 = stablehlo.constant dense<1> : tensor<i32>
-        %wqc_4d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_pad}, {hd}>}} : ({q_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_pad}x{hd}xbf16>
-        %wqc_pad = stablehlo.reshape %wqc_4d : (tensor<1x{hc}x{r_pad}x{hd}xbf16>) -> {q_tile_acc_ty}
-        %wkc_4d = \"stablehlo.dynamic_slice\"(%wkt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r}, {hd}>}} : ({chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r}x{hd}xbf16>
-        %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> {kv_chunk_ty}
-        %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r}, {hd}>}} : ({chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r}x{hd}xbf16>
-        %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> {kv_chunk_ty}
-        %wzero_f = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    let qtiled_body = format!(
+        "        %wzero_f = stablehlo.constant dense<0.000000e+00> : tensor<f32>
         %wzero_bf16 = stablehlo.convert %wzero_f : (tensor<f32>) -> tensor<bf16>
         %qacc_init = stablehlo.broadcast_in_dim %wzero_bf16, dims = [] : (tensor<bf16>) -> {q_tile_acc_ty}
         %q_while:5 = \"stablehlo.while\"(%wc0, %qacc_init, %wqc_pad, %wkc, %wvc) ({{
@@ -1366,41 +1438,140 @@ fn push_bidirectional_chunked_attention(
             %qacc_next = \"stablehlo.dynamic_update_slice\"(%qacc, %ipv_bf16, %ic0, %iqoff, %ic0) : ({q_tile_acc_ty}, {q_tile_ty}, tensor<i32>, tensor<i32>, tensor<i32>) -> {q_tile_acc_ty}
             %qi_next = stablehlo.add %qi, %ic1 : tensor<i32>
             stablehlo.return %qi_next, %qacc_next, %qqc, %qkc, %qvc : tensor<i32>, {q_tile_acc_ty}, {q_tile_acc_ty}, {kv_chunk_ty}, {kv_chunk_ty}
-        }}) : (tensor<i32>, {q_tile_acc_ty}, {q_tile_acc_ty}, {kv_chunk_ty}, {kv_chunk_ty}) -> (tensor<i32>, {q_tile_acc_ty}, {q_tile_acc_ty}, {kv_chunk_ty}, {kv_chunk_ty})
+        }}) : (tensor<i32>, {q_tile_acc_ty}, {q_tile_acc_ty}, {kv_chunk_ty}, {kv_chunk_ty}) -> (tensor<i32>, {q_tile_acc_ty}, {q_tile_acc_ty}, {kv_chunk_ty}, {kv_chunk_ty})"
+    );
+
+    if chunks == 1 {
+        if pad_rows > 0 {
+            writeln!(
+                out,
+                "    %qt_unpad = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {kv_chunk_ty}
+    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{hc}x{pad_rows}x{hd}xbf16>
+    %wqc_pad = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 1 : i64}} : ({kv_chunk_ty}, tensor<{hc}x{pad_rows}x{hd}xbf16>) -> {q_tile_acc_ty}"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "    %wqc_pad = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {q_tile_acc_ty}"
+            )?;
+        }
+        writeln!(
+            out,
+            "    %wkc = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {kv_chunk_ty}
+    %wvc = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{hc}x{hd}xbf16>) -> {kv_chunk_ty}
+    %wc0 = stablehlo.constant dense<0> : tensor<i32>
+{qtiled_body}
+{slice_line}"
+        )?;
+        return Ok("%wpv_4d");
+    }
+
+    writeln!(
+        out,
+        "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>"
+    )?;
+    if pad_rows > 0 {
+        writeln!(
+            out,
+            "    %qt_unpad = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{hc}x{pad_rows}x{hd}xbf16>
+    %qt = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 2 : i64}} : ({chunk_ty}, tensor<{chunks}x{hc}x{pad_rows}x{hd}xbf16>) -> {q_chunk_ty}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {q_chunk_ty}"
+        )?;
+    }
+
+    writeln!(
+        out,
+        "    %k_4d = stablehlo.reshape %k_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
+    %attn_while:5 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt) ({{
+      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {chunk_ty}, %wvt: {chunk_ty}):
+        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
+        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        stablehlo.return %wcond : tensor<i1>
+    }}, {{
+      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {chunk_ty}, %wvt: {chunk_ty}):
+        %wc0 = stablehlo.constant dense<0> : tensor<i32>
+        %wc1 = stablehlo.constant dense<1> : tensor<i32>
+        %wqc_4d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r_pad}, {hd}>}} : ({q_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r_pad}x{hd}xbf16>
+        %wqc_pad = stablehlo.reshape %wqc_4d : (tensor<1x{hc}x{r_pad}x{hd}xbf16>) -> {q_tile_acc_ty}
+        %wkc_4d = \"stablehlo.dynamic_slice\"(%wkt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r}, {hd}>}} : ({chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r}x{hd}xbf16>
+        %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> {kv_chunk_ty}
+        %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r}, {hd}>}} : ({chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r}x{hd}xbf16>
+        %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> {kv_chunk_ty}
+{qtiled_body}
 {slice_line}
         %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %wpv_4d, %wi, %wc0, %wc0, %wc0) : ({chunk_ty}, tensor<1x{hc}x{r}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {chunk_ty}
         %wi_next = stablehlo.add %wi, %wc1 : tensor<i32>
         stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt : tensor<i32>, {chunk_ty}, {q_chunk_ty}, {chunk_ty}, {chunk_ty}
     }}) : (tensor<i32>, {chunk_ty}, {q_chunk_ty}, {chunk_ty}, {chunk_ty}) -> (tensor<i32>, {chunk_ty}, {q_chunk_ty}, {chunk_ty}, {chunk_ty})"
     )?;
-    Ok(())
+    Ok("%attn_while#1")
 }
 
-fn f32_hex(v: f32) -> String {
+pub(super) fn f32_hex(v: f32) -> String {
     format!("0x{:08X}", v.to_bits())
 }
 
-fn push_adaln_gather(
+fn push_adaln_segments(
+    out: &mut String,
+    segment_rows: &[usize],
+    spec: &DitBlockHloSpec,
+) -> Result<()> {
+    let pairs = spec.adaln_pairs;
+    let hidden = spec.hidden;
+    let mut parts = Vec::with_capacity(segment_rows.len());
+    let mut types = Vec::with_capacity(segment_rows.len());
+    for (idx, &seg_len) in segment_rows.iter().enumerate() {
+        let next = idx + 1;
+        writeln!(
+            out,
+            "    %adaln_seg_{idx}_3d = \"stablehlo.slice\"(%adaln) {{start_indices = array<i64: {idx}, 0, 0>, limit_indices = array<i64: {next}, 6, {hidden}>, strides = array<i64: 1, 1, 1>}} : (tensor<{pairs}x6x{hidden}xbf16>) -> tensor<1x6x{hidden}xbf16>
+    %adaln_seg_{idx}_2d = stablehlo.reshape %adaln_seg_{idx}_3d : (tensor<1x6x{hidden}xbf16>) -> tensor<6x{hidden}xbf16>
+    %adaln_seg_{idx} = stablehlo.broadcast_in_dim %adaln_seg_{idx}_2d, dims = [1, 2] : (tensor<6x{hidden}xbf16>) -> tensor<{seg_len}x6x{hidden}xbf16>"
+        )?;
+        parts.push(format!("%adaln_seg_{idx}"));
+        types.push(format!("tensor<{seg_len}x6x{hidden}xbf16>"));
+    }
+    if segment_rows.len() == 1 {
+        writeln!(
+            out,
+            "    %adaln_rows = stablehlo.reshape %adaln_seg_0 : (tensor<{}x6x{hidden}xbf16>) -> tensor<{}x6x{hidden}xbf16>",
+            spec.rows, spec.rows
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %adaln_rows = \"stablehlo.concatenate\"({}) {{dimension = 0 : i64}} : ({}) -> tensor<{}x6x{hidden}xbf16>",
+            parts.join(", "),
+            types.join(", "),
+            spec.rows
+        )?;
+    }
+    Ok(())
+}
+
+fn push_adaln_slot(
     out: &mut String,
     name: &str,
     slot: usize,
     spec: &DitBlockHloSpec,
 ) -> Result<()> {
-    let pairs = spec.adaln_pairs;
     let rows = spec.rows;
     let hidden = spec.hidden;
     let next_slot = slot + 1;
     writeln!(
         out,
-        "    %{name}_3d = \"stablehlo.slice\"(%adaln) {{start_indices = array<i64: 0, {slot}, 0>, limit_indices = array<i64: {pairs}, {next_slot}, {hidden}>, strides = array<i64: 1, 1, 1>}} : (tensor<{pairs}x6x{hidden}xbf16>) -> tensor<{pairs}x1x{hidden}xbf16>"
-    )?;
-    writeln!(
-        out,
-        "    %{name}_tbl = stablehlo.reshape %{name}_3d : (tensor<{pairs}x1x{hidden}xbf16>) -> tensor<{pairs}x{hidden}xbf16>"
-    )?;
-    writeln!(
-        out,
-        "    %{name} = \"stablehlo.gather\"(%{name}_tbl, %row_pairs) {{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, {hidden}>}} : (tensor<{pairs}x{hidden}xbf16>, tensor<{rows}xi32>) -> tensor<{rows}x{hidden}xbf16>"
+        "    %{name}_3d = \"stablehlo.slice\"(%adaln_rows) {{start_indices = array<i64: 0, {slot}, 0>, limit_indices = array<i64: {rows}, {next_slot}, {hidden}>, strides = array<i64: 1, 1, 1>}} : (tensor<{rows}x6x{hidden}xbf16>) -> tensor<{rows}x1x{hidden}xbf16>
+    %{name} = stablehlo.reshape %{name}_3d : (tensor<{rows}x1x{hidden}xbf16>) -> tensor<{rows}x{hidden}xbf16>"
     )?;
     Ok(())
 }
@@ -2112,8 +2283,25 @@ pub fn emit_h3_video_norm_out_heads(spec: &VideoNormOutHeadsHloSpec) -> Result<S
     Ok(out)
 }
 
-/// Emits BF16 `norm_out` (RMSNorm + per-row-timestep AdaLN shift/scale) and slices image rows `[text_rows..rows]`.
+/// Emits BF16 `norm_out` (RMSNorm + per-row-timestep AdaLN shift/scale) on image rows `[text_rows..rows]`.
 pub fn emit_h3_dit_norm_out(spec: &DitNormOutSpec) -> Result<String> {
+    emit_h3_dit_norm_out_inner(spec, None)
+}
+
+/// Emits fused image-row `norm_out` (BF16) -> F32 `HIGHEST` `pdd_proj_out`, removing the
+/// intermediate `[img_rows, hidden]` BF16 HBM round-trip between the two executables.
+pub fn emit_h3_dit_norm_out_pdd_proj_out(
+    spec: &DitNormOutSpec,
+    patch_dim: usize,
+) -> Result<String> {
+    ensure!(patch_dim > 0, "pdd_proj_out patch_dim must be positive");
+    emit_h3_dit_norm_out_inner(spec, Some(patch_dim))
+}
+
+fn emit_h3_dit_norm_out_inner(
+    spec: &DitNormOutSpec,
+    pdd_patch_dim: Option<usize>,
+) -> Result<String> {
     let r = spec.rows;
     let t = spec.text_rows;
     let d = spec.hidden;
@@ -2128,44 +2316,72 @@ pub fn emit_h3_dit_norm_out(spec: &DitNormOutSpec) -> Result<String> {
         spec.final_norm_eps
     );
     let img = r - t;
+    let (mod_name, extra_args, ret_ty) = match pdd_patch_dim {
+        Some(pd) => (
+            "@ff_h3_dit_norm_out_pdd_proj_out",
+            format!(",\n    %w_out: tensor<{pd}x{d}xf32>,\n    %b_out: tensor<{pd}xf32>"),
+            format!("tensor<{img}x{pd}xf32>"),
+        ),
+        None => (
+            "@ff_h3_dit_norm_out",
+            String::new(),
+            format!("tensor<{img}x{d}xbf16>"),
+        ),
+    };
     let mut out = String::with_capacity(4096);
     writeln!(
         out,
-        "module @ff_h3_dit_norm_out {{
+        "module {mod_name} {{
   func.func public @main(
     %x: tensor<{r}x{d}xbf16>,
     %norm_w: tensor<{d}xbf16>,
     %norm_adaln: tensor<{ts}x2x{d}xbf16>,
-    %row_timesteps: tensor<{r}xi32>
-  ) -> tensor<{img}x{d}xbf16> {{
+    %row_timesteps: tensor<{r}xi32>{extra_args}
+  ) -> {ret_ty} {{
     %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
     %f32_one = stablehlo.constant dense<1.000000e+00> : tensor<f32>
     %bf16_one_s = stablehlo.convert %f32_one : (tensor<f32>) -> tensor<bf16>
-    %bf16_one = stablehlo.broadcast_in_dim %bf16_one_s, dims = [] : (tensor<bf16>) -> tensor<{r}x{d}xbf16>"
+    %bf16_one = stablehlo.broadcast_in_dim %bf16_one_s, dims = [] : (tensor<bf16>) -> tensor<{img}x{d}xbf16>
+    %x_img = \"stablehlo.slice\"(%x) {{start_indices = array<i64: {t}, 0>, limit_indices = array<i64: {r}, {d}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{d}xbf16>) -> tensor<{img}x{d}xbf16>
+    %ts_img = \"stablehlo.slice\"(%row_timesteps) {{start_indices = array<i64: {t}>, limit_indices = array<i64: {r}>, strides = array<i64: 1>}} : (tensor<{r}xi32>) -> tensor<{img}xi32>"
     )?;
     push_rms_norm_bf16(
         &mut out,
-        ("n", "%x", "%norm_w"),
-        &[r],
+        ("n", "%x_img", "%norm_w"),
+        &[img],
         d,
         spec.final_norm_eps,
     )?;
     writeln!(
         out,
-        "    %shift_3d = \"stablehlo.slice\"(%norm_adaln) {{start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: {ts}, 1, {d}>, strides = array<i64: 1, 1, 1>}} : (tensor<{ts}x2x{d}xbf16>) -> tensor<{ts}x1x{d}xbf16>
-    %shift_tbl = stablehlo.reshape %shift_3d : (tensor<{ts}x1x{d}xbf16>) -> tensor<{ts}x{d}xbf16>
-    %shift = \"stablehlo.gather\"(%shift_tbl, %row_timesteps) {{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, {d}>}} : (tensor<{ts}x{d}xbf16>, tensor<{r}xi32>) -> tensor<{r}x{d}xbf16>
-    %scale_3d = \"stablehlo.slice\"(%norm_adaln) {{start_indices = array<i64: 0, 1, 0>, limit_indices = array<i64: {ts}, 2, {d}>, strides = array<i64: 1, 1, 1>}} : (tensor<{ts}x2x{d}xbf16>) -> tensor<{ts}x1x{d}xbf16>
-    %scale_tbl = stablehlo.reshape %scale_3d : (tensor<{ts}x1x{d}xbf16>) -> tensor<{ts}x{d}xbf16>
-    %scale = \"stablehlo.gather\"(%scale_tbl, %row_timesteps) {{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, {d}>}} : (tensor<{ts}x{d}xbf16>, tensor<{r}xi32>) -> tensor<{r}x{d}xbf16>
-    %scale1 = stablehlo.add %bf16_one, %scale : tensor<{r}x{d}xbf16>
-    %mod_mul = stablehlo.multiply %n, %scale1 : tensor<{r}x{d}xbf16>
-    %mod = stablehlo.add %mod_mul, %shift : tensor<{r}x{d}xbf16>
-    %img_bf16 = \"stablehlo.slice\"(%mod) {{start_indices = array<i64: {t}, 0>, limit_indices = array<i64: {r}, {d}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{d}xbf16>) -> tensor<{img}x{d}xbf16>
-    func.return %img_bf16 : tensor<{img}x{d}xbf16>
+        "    %adaln_img = \"stablehlo.gather\"(%norm_adaln, %ts_img) {{dimension_numbers = #stablehlo.gather<offset_dims = [1, 2], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 2, {d}>}} : (tensor<{ts}x2x{d}xbf16>, tensor<{img}xi32>) -> tensor<{img}x2x{d}xbf16>
+    %shift_3d = \"stablehlo.slice\"(%adaln_img) {{start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: {img}, 1, {d}>, strides = array<i64: 1, 1, 1>}} : (tensor<{img}x2x{d}xbf16>) -> tensor<{img}x1x{d}xbf16>
+    %shift = stablehlo.reshape %shift_3d : (tensor<{img}x1x{d}xbf16>) -> tensor<{img}x{d}xbf16>
+    %scale_3d = \"stablehlo.slice\"(%adaln_img) {{start_indices = array<i64: 0, 1, 0>, limit_indices = array<i64: {img}, 2, {d}>, strides = array<i64: 1, 1, 1>}} : (tensor<{img}x2x{d}xbf16>) -> tensor<{img}x1x{d}xbf16>
+    %scale = stablehlo.reshape %scale_3d : (tensor<{img}x1x{d}xbf16>) -> tensor<{img}x{d}xbf16>
+    %scale1 = stablehlo.add %bf16_one, %scale : tensor<{img}x{d}xbf16>
+    %mod_mul = stablehlo.multiply %n, %scale1 : tensor<{img}x{d}xbf16>
+    %img_bf16 = stablehlo.add %mod_mul, %shift : tensor<{img}x{d}xbf16>"
+    )?;
+    if let Some(pd) = pdd_patch_dim {
+        writeln!(
+            out,
+            "    %img_f32 = stablehlo.convert %img_bf16 : (tensor<{img}x{d}xbf16>) -> tensor<{img}x{d}xf32>
+    %vel_dot = stablehlo.dot_general %img_f32, %w_out, contracting_dims = [1] x [1], precision = [HIGHEST, HIGHEST] : (tensor<{img}x{d}xf32>, tensor<{pd}x{d}xf32>) -> tensor<{img}x{pd}xf32>
+    %b_b = stablehlo.broadcast_in_dim %b_out, dims = [1] : (tensor<{pd}xf32>) -> tensor<{img}x{pd}xf32>
+    %vel = stablehlo.add %vel_dot, %b_b : tensor<{img}x{pd}xf32>
+    func.return %vel : tensor<{img}x{pd}xf32>
   }}
 }}"
-    )?;
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    func.return %img_bf16 : tensor<{img}x{d}xbf16>
+  }}
+}}"
+        )?;
+    }
     Ok(out)
 }
 
@@ -2345,9 +2561,9 @@ pub fn emit_h3_image_vae_block(spec: &VaeBlockHloSpec) -> Result<String> {
     %probs_f32 = stablehlo.divide %exp, %esum_b : tensor<{b}x{h}x{tok}x{tok}xf32>
     %probs = stablehlo.convert %probs_f32 : (tensor<{b}x{h}x{tok}x{tok}xf32>) -> tensor<{b}x{h}x{tok}x{tok}xbf16>
     %pv_f32 = stablehlo.dot_general %probs, %vt, batching_dims = [0, 1] x [0, 1], contracting_dims = [3] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{b}x{h}x{tok}x{tok}xbf16>, tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xf32>
-    %pv_t = stablehlo.transpose %pv_f32, dims = [0, 2, 1, 3] : (tensor<{b}x{h}x{tok}x{hd}xf32>) -> tensor<{b}x{tok}x{h}x{hd}xf32>
-    %pv_bf16 = stablehlo.convert %pv_t : (tensor<{b}x{tok}x{h}x{hd}xf32>) -> tensor<{b}x{tok}x{h}x{hd}xbf16>
-    %attn_flat = stablehlo.reshape %pv_bf16 : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{tok}x{d}xbf16>"
+    %pv_bf16 = stablehlo.convert %pv_f32 : (tensor<{b}x{h}x{tok}x{hd}xf32>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
+    %pv_t = stablehlo.transpose %pv_bf16, dims = [0, 2, 1, 3] : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{tok}x{h}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %pv_t : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{tok}x{d}xbf16>"
     )?;
     push_batched_biased_bf16_linear(
         &mut out,
@@ -2567,50 +2783,33 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
     )?;
     push_full_rope_3d(&mut out, "q_rot", "%qn", ("%cos_q", "%sin_q"), (r, h, hd))?;
     push_full_rope_3d(&mut out, "k_rot", "%kn", ("%cos_k", "%sin_k"), (r, kvh, hd))?;
-    writeln!(
-        out,
-        "    %k_rep = stablehlo.broadcast_in_dim %k_rot, dims = [0, 1, 3] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
-    %k_full = stablehlo.reshape %k_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
-    %v_rep = stablehlo.broadcast_in_dim %v_3d, dims = [0, 1, 3] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
-    %v_full = stablehlo.reshape %v_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>"
-    )?;
+    #[cfg(not(test))]
+    let is_causal = true;
+    #[cfg(test)]
+    let is_causal = spec.causal;
     if chunks == 1 {
         writeln!(
             out,
-            "    %qt = stablehlo.transpose %q_rot, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
-    %kt = stablehlo.transpose %k_full, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
-    %vt = stablehlo.transpose %v_full, dims = [1, 0, 2] : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xbf16>
-    %qk = stablehlo.dot_general %qt, %kt, batching_dims = [0] x [0], contracting_dims = [2] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{h}x{r}x{hd}xbf16>, tensor<{h}x{r}x{hd}xbf16>) -> tensor<{h}x{r}x{r}xf32>
+            "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
+    %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{kvh}x{group}x{r}x{hd}xbf16>
+    %kt = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{kvh}x{r}x{hd}xbf16>
+    %vt = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{kvh}x{r}x{hd}xbf16>
+    %qk = stablehlo.dot_general %qt, %kt, batching_dims = [0] x [0], contracting_dims = [3] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{kvh}x{group}x{r}x{hd}xbf16>, tensor<{kvh}x{r}x{hd}xbf16>) -> tensor<{kvh}x{group}x{r}x{r}xf32>
     %scale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
-    %scale = stablehlo.broadcast_in_dim %scale_s, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
-    %scores_raw = stablehlo.multiply %qk, %scale : tensor<{h}x{r}x{r}xf32>
+    %scale = stablehlo.broadcast_in_dim %scale_s, dims = [] : (tensor<f32>) -> tensor<{kvh}x{group}x{r}x{r}xf32>
+    %scores_raw = stablehlo.multiply %qk, %scale : tensor<{kvh}x{group}x{r}x{r}xf32>
     %neg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>"
         )?;
-        #[cfg(not(test))]
-        let score_var = {
+        let score_var = if is_causal {
             writeln!(
                 out,
                 "    %idx = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
     %q_pos = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
     %k_pos = stablehlo.broadcast_in_dim %idx, dims = [1] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
     %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
-    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [1, 2] : (tensor<{r}x{r}xi1>) -> tensor<{h}x{r}x{r}xi1>
-    %neg_inf_t = stablehlo.broadcast_in_dim %neg_inf, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
-    %scores = \"stablehlo.select\"(%causal_mask, %scores_raw, %neg_inf_t) : (tensor<{h}x{r}x{r}xi1>, tensor<{h}x{r}x{r}xf32>, tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>"
-            )?;
-            "%scores"
-        };
-        #[cfg(test)]
-        let score_var = if spec.causal {
-            writeln!(
-                out,
-                "    %idx = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
-    %q_pos = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
-    %k_pos = stablehlo.broadcast_in_dim %idx, dims = [1] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
-    %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
-    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [1, 2] : (tensor<{r}x{r}xi1>) -> tensor<{h}x{r}x{r}xi1>
-    %neg_inf_t = stablehlo.broadcast_in_dim %neg_inf, dims = [] : (tensor<f32>) -> tensor<{h}x{r}x{r}xf32>
-    %scores = \"stablehlo.select\"(%causal_mask, %scores_raw, %neg_inf_t) : (tensor<{h}x{r}x{r}xi1>, tensor<{h}x{r}x{r}xf32>, tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>"
+    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [2, 3] : (tensor<{r}x{r}xi1>) -> tensor<{kvh}x{group}x{r}x{r}xi1>
+    %neg_inf_t = stablehlo.broadcast_in_dim %neg_inf, dims = [] : (tensor<f32>) -> tensor<{kvh}x{group}x{r}x{r}xf32>
+    %scores = \"stablehlo.select\"(%causal_mask, %scores_raw, %neg_inf_t) : (tensor<{kvh}x{group}x{r}x{r}xi1>, tensor<{kvh}x{group}x{r}x{r}xf32>, tensor<{kvh}x{group}x{r}x{r}xf32>) -> tensor<{kvh}x{group}x{r}x{r}xf32>"
             )?;
             "%scores"
         } else {
@@ -2622,34 +2821,115 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
       ^bb0(%a: tensor<f32>, %b: tensor<f32>):
         %m = stablehlo.maximum %a, %b : tensor<f32>
         stablehlo.return %m : tensor<f32>
-    }}) {{dimensions = array<i64: 2>}} : (tensor<{h}x{r}x{r}xf32>, tensor<f32>) -> tensor<{h}x{r}xf32>
-    %max_b = stablehlo.broadcast_in_dim %max, dims = [0, 1] : (tensor<{h}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>
-    %shifted = stablehlo.subtract {score_var}, %max_b : tensor<{h}x{r}x{r}xf32>
-    %exp = stablehlo.exponential %shifted : tensor<{h}x{r}x{r}xf32>
+    }}) {{dimensions = array<i64: 3>}} : (tensor<{kvh}x{group}x{r}x{r}xf32>, tensor<f32>) -> tensor<{kvh}x{group}x{r}xf32>
+    %max_b = stablehlo.broadcast_in_dim %max, dims = [0, 1, 2] : (tensor<{kvh}x{group}x{r}xf32>) -> tensor<{kvh}x{group}x{r}x{r}xf32>
+    %shifted = stablehlo.subtract {score_var}, %max_b : tensor<{kvh}x{group}x{r}x{r}xf32>
+    %exp = stablehlo.exponential %shifted : tensor<{kvh}x{group}x{r}x{r}xf32>
     %sum = \"stablehlo.reduce\"(%exp, %f32_zero) ({{
       ^bb0(%a: tensor<f32>, %b: tensor<f32>):
         %s = stablehlo.add %a, %b : tensor<f32>
         stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 2>}} : (tensor<{h}x{r}x{r}xf32>, tensor<f32>) -> tensor<{h}x{r}xf32>
-    %sum_b = stablehlo.broadcast_in_dim %sum, dims = [0, 1] : (tensor<{h}x{r}xf32>) -> tensor<{h}x{r}x{r}xf32>
-    %probs_f32 = stablehlo.divide %exp, %sum_b : tensor<{h}x{r}x{r}xf32>
-    %probs = stablehlo.convert %probs_f32 : (tensor<{h}x{r}x{r}xf32>) -> tensor<{h}x{r}x{r}xbf16>
-    %pv_f32 = stablehlo.dot_general %probs, %vt, batching_dims = [0] x [0], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{h}x{r}x{r}xbf16>, tensor<{h}x{r}x{hd}xbf16>) -> tensor<{h}x{r}x{hd}xf32>
-    %pv_bf16 = stablehlo.convert %pv_f32 : (tensor<{h}x{r}x{hd}xf32>) -> tensor<{h}x{r}x{hd}xbf16>
-    %attn_t = stablehlo.transpose %pv_bf16, dims = [1, 0, 2] : (tensor<{h}x{r}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
-    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+    }}) {{dimensions = array<i64: 3>}} : (tensor<{kvh}x{group}x{r}x{r}xf32>, tensor<f32>) -> tensor<{kvh}x{group}x{r}xf32>
+    %sum_b = stablehlo.broadcast_in_dim %sum, dims = [0, 1, 2] : (tensor<{kvh}x{group}x{r}xf32>) -> tensor<{kvh}x{group}x{r}x{r}xf32>
+    %probs_f32 = stablehlo.divide %exp, %sum_b : tensor<{kvh}x{group}x{r}x{r}xf32>
+    %probs = stablehlo.convert %probs_f32 : (tensor<{kvh}x{group}x{r}x{r}xf32>) -> tensor<{kvh}x{group}x{r}x{r}xbf16>
+    %pv_f32 = stablehlo.dot_general %probs, %vt, batching_dims = [0] x [0], contracting_dims = [3] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{kvh}x{group}x{r}x{r}xbf16>, tensor<{kvh}x{r}x{hd}xbf16>) -> tensor<{kvh}x{group}x{r}x{hd}xf32>
+    %pv_bf16 = stablehlo.convert %pv_f32 : (tensor<{kvh}x{group}x{r}x{hd}xf32>) -> tensor<{kvh}x{group}x{r}x{hd}xbf16>
+    %attn_t = stablehlo.transpose %pv_bf16, dims = [2, 0, 1, 3] : (tensor<{kvh}x{group}x{r}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
         )?;
-    } else {
-        #[cfg(not(test))]
-        let (mask_line, extra_zero_t) = (
-            format!(
-                "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
-        %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({mask_ty}, tensor<{hc}x{r}x{r}xf32>, tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>"
-            ),
-            String::new(),
-        );
-        #[cfg(test)]
-        let (mask_line, extra_zero_t) = if spec.causal {
+    } else if hc.is_multiple_of(group) {
+        let kvc = hc / group;
+        let q_chunk_ty = format!("tensor<{chunks}x{kvc}x{group}x{r}x{hd}xbf16>");
+        let kv_chunk_ty = format!("tensor<{chunks}x{kvc}x{r}x{hd}xbf16>");
+        let gqa_mask_ty = format!("tensor<{kvc}x{group}x{r}x{r}xi1>");
+        let score_ty = format!("tensor<{kvc}x{group}x{r}x{r}xf32>");
+        let stat_ty = format!("tensor<{kvc}x{group}x{r}xf32>");
+        let (mask_line, extra_zero_t) = if is_causal {
+            (
+                format!(
+                    "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> {score_ty}
+        %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({gqa_mask_ty}, {score_ty}, {score_ty}) -> {score_ty}"
+                ),
+                String::new(),
+            )
+        } else {
+            (
+                format!("        %wscores = stablehlo.add %wscores_raw, %wzero_t : {score_ty}"),
+                format!(
+                    "        %wzero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wzero_t = stablehlo.broadcast_in_dim %wzero_s, dims = [] : (tensor<f32>) -> {score_ty}\n"
+                ),
+            )
+        };
+        writeln!(
+            out,
+            "    %q_5d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{kvc}x{group}x{hd}xbf16>
+    %qt = stablehlo.transpose %q_5d, dims = [1, 2, 3, 0, 4] : (tensor<{r}x{chunks}x{kvc}x{group}x{hd}xbf16>) -> {q_chunk_ty}
+    %k_4d = stablehlo.reshape %k_rot : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{chunks}x{kvc}x{hd}xbf16>
+    %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{kvc}x{hd}xbf16>) -> {kv_chunk_ty}
+    %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{chunks}x{kvc}x{hd}xbf16>
+    %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{kvc}x{hd}xbf16>) -> {kv_chunk_ty}
+    %idx = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
+    %q_pos = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %k_pos = stablehlo.broadcast_in_dim %idx, dims = [1] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
+    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [2, 3] : (tensor<{r}x{r}xi1>) -> {gqa_mask_ty}
+    %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>
+    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {q_chunk_ty}
+    %attn_while:6 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt, %causal_mask) ({{
+      ^bb0(%wi: tensor<i32>, %wacc: {q_chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_ty}, %wvt: {kv_chunk_ty}, %wmask: {gqa_mask_ty}):
+        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
+        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        stablehlo.return %wcond : tensor<i1>
+    }}, {{
+      ^bb0(%wi: tensor<i32>, %wacc: {q_chunk_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_ty}, %wvt: {kv_chunk_ty}, %wmask: {gqa_mask_ty}):
+        %wc0 = stablehlo.constant dense<0> : tensor<i32>
+        %wc1 = stablehlo.constant dense<1> : tensor<i32>
+        %wqc_5d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {kvc}, {group}, {r}, {hd}>}} : ({q_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{kvc}x{group}x{r}x{hd}xbf16>
+        %wqc = stablehlo.reshape %wqc_5d : (tensor<1x{kvc}x{group}x{r}x{hd}xbf16>) -> tensor<{kvc}x{group}x{r}x{hd}xbf16>
+        %wkc_4d = \"stablehlo.dynamic_slice\"(%wkt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {kvc}, {r}, {hd}>}} : ({kv_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{kvc}x{r}x{hd}xbf16>
+        %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{kvc}x{r}x{hd}xbf16>) -> tensor<{kvc}x{r}x{hd}xbf16>
+        %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {kvc}, {r}, {hd}>}} : ({kv_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{kvc}x{r}x{hd}xbf16>
+        %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{kvc}x{r}x{hd}xbf16>) -> tensor<{kvc}x{r}x{hd}xbf16>
+        %wqk = stablehlo.dot_general %wqc, %wkc, batching_dims = [0] x [0], contracting_dims = [3] x [2], precision = [DEFAULT, DEFAULT] : (tensor<{kvc}x{group}x{r}x{hd}xbf16>, tensor<{kvc}x{r}x{hd}xbf16>) -> {score_ty}
+        %wscale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
+        %wscale = stablehlo.broadcast_in_dim %wscale_s, dims = [] : (tensor<f32>) -> {score_ty}
+        %wscores_raw = stablehlo.multiply %wqk, %wscale : {score_ty}
+        %wneg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
+{extra_zero_t}{mask_line}
+        %wmax = \"stablehlo.reduce\"(%wscores, %wneg_inf) ({{
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+            %m = stablehlo.maximum %a, %b : tensor<f32>
+            stablehlo.return %m : tensor<f32>
+        }}) {{dimensions = array<i64: 3>}} : ({score_ty}, tensor<f32>) -> {stat_ty}
+        %wmax_b = stablehlo.broadcast_in_dim %wmax, dims = [0, 1, 2] : ({stat_ty}) -> {score_ty}
+        %wshifted = stablehlo.subtract %wscores, %wmax_b : {score_ty}
+        %wexp = stablehlo.exponential %wshifted : {score_ty}
+        %wzero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wsum = \"stablehlo.reduce\"(%wexp, %wzero) ({{
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+            %s = stablehlo.add %a, %b : tensor<f32>
+            stablehlo.return %s : tensor<f32>
+        }}) {{dimensions = array<i64: 3>}} : ({score_ty}, tensor<f32>) -> {stat_ty}
+        %wsum_b = stablehlo.broadcast_in_dim %wsum, dims = [0, 1, 2] : ({stat_ty}) -> {score_ty}
+        %wprobs_f32 = stablehlo.divide %wexp, %wsum_b : {score_ty}
+        %wprobs = stablehlo.convert %wprobs_f32 : ({score_ty}) -> tensor<{kvc}x{group}x{r}x{r}xbf16>
+        %wpv_f32 = stablehlo.dot_general %wprobs, %wvc, batching_dims = [0] x [0], contracting_dims = [3] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{kvc}x{group}x{r}x{r}xbf16>, tensor<{kvc}x{r}x{hd}xbf16>) -> tensor<{kvc}x{group}x{r}x{hd}xf32>
+        %wpv_bf16 = stablehlo.convert %wpv_f32 : (tensor<{kvc}x{group}x{r}x{hd}xf32>) -> tensor<{kvc}x{group}x{r}x{hd}xbf16>
+        %wpv_5d = stablehlo.reshape %wpv_bf16 : (tensor<{kvc}x{group}x{r}x{hd}xbf16>) -> tensor<1x{kvc}x{group}x{r}x{hd}xbf16>
+        %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %wpv_5d, %wi, %wc0, %wc0, %wc0, %wc0) : ({q_chunk_ty}, tensor<1x{kvc}x{group}x{r}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {q_chunk_ty}
+        %wi_next = stablehlo.add %wi, %wc1 : tensor<i32>
+        stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt, %wmask : tensor<i32>, {q_chunk_ty}, {q_chunk_ty}, {kv_chunk_ty}, {kv_chunk_ty}, {gqa_mask_ty}
+    }}) : (tensor<i32>, {q_chunk_ty}, {q_chunk_ty}, {kv_chunk_ty}, {kv_chunk_ty}, {gqa_mask_ty}) -> (tensor<i32>, {q_chunk_ty}, {q_chunk_ty}, {kv_chunk_ty}, {kv_chunk_ty}, {gqa_mask_ty})
+    %attn_t = stablehlo.transpose %attn_while#1, dims = [3, 0, 1, 2, 4] : ({q_chunk_ty}) -> tensor<{r}x{chunks}x{kvc}x{group}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{kvc}x{group}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+        )?;
+    } else if group.is_multiple_of(hc) {
+        let sub = group / hc;
+        let kv_ty = format!("tensor<{kvh}x{r}x{hd}xbf16>");
+        let (mask_line, extra_zero_t) = if is_causal {
             (
                 format!(
                     "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
@@ -2659,9 +2939,7 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
             )
         } else {
             (
-                format!(
-                    "        %wscores = stablehlo.add %wscores_raw, %wzero_t : tensor<{hc}x{r}x{r}xf32>"
-                ),
+                format!("        %wscores = stablehlo.add %wscores_raw, %wzero_t : tensor<{hc}x{r}x{r}xf32>"),
                 format!(
                     "        %wzero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
         %wzero_t = stablehlo.broadcast_in_dim %wzero_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>\n"
@@ -2671,6 +2949,92 @@ pub fn emit_qwen3_vl_text_layer(spec: &Qwen3VlLayerHloSpec) -> Result<String> {
         writeln!(
             out,
             "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
+    %kt = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{kvh}x{hd}xbf16>) -> {kv_ty}
+    %vt = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{kvh}x{hd}xbf16>) -> {kv_ty}
+    %idx = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{r}xi32>
+    %q_pos = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %k_pos = stablehlo.broadcast_in_dim %idx, dims = [1] : (tensor<{r}xi32>) -> tensor<{r}x{r}xi32>
+    %mask_2d = stablehlo.compare GE, %q_pos, %k_pos, SIGNED : (tensor<{r}x{r}xi32>, tensor<{r}x{r}xi32>) -> tensor<{r}x{r}xi1>
+    %causal_mask = stablehlo.broadcast_in_dim %mask_2d, dims = [1, 2] : (tensor<{r}x{r}xi1>) -> {mask_ty}
+    %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>
+    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {chunk_ty}
+    %attn_while:6 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt, %causal_mask) ({{
+      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {chunk_ty}, %wkt: {kv_ty}, %wvt: {kv_ty}, %wmask: {mask_ty}):
+        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
+        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        stablehlo.return %wcond : tensor<i1>
+    }}, {{
+      ^bb0(%wi: tensor<i32>, %wacc: {chunk_ty}, %wqt: {chunk_ty}, %wkt: {kv_ty}, %wvt: {kv_ty}, %wmask: {mask_ty}):
+        %wc0 = stablehlo.constant dense<0> : tensor<i32>
+        %wc1 = stablehlo.constant dense<1> : tensor<i32>
+        %wsub = stablehlo.constant dense<{sub}> : tensor<i32>
+        %wkv_i = stablehlo.divide %wi, %wsub : tensor<i32>
+        %wqc_4d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {hc}, {r}, {hd}>}} : ({chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{hc}x{r}x{hd}xbf16>
+        %wqc = stablehlo.reshape %wqc_4d : (tensor<1x{hc}x{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xbf16>
+        %wkc_3d = \"stablehlo.dynamic_slice\"(%wkt, %wkv_i, %wc0, %wc0) {{slice_sizes = array<i64: 1, {r}, {hd}>}} : ({kv_ty}, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{r}x{hd}xbf16>
+        %wkc = stablehlo.reshape %wkc_3d : (tensor<1x{r}x{hd}xbf16>) -> tensor<{r}x{hd}xbf16>
+        %wvc_3d = \"stablehlo.dynamic_slice\"(%wvt, %wkv_i, %wc0, %wc0) {{slice_sizes = array<i64: 1, {r}, {hd}>}} : ({kv_ty}, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{r}x{hd}xbf16>
+        %wvc = stablehlo.reshape %wvc_3d : (tensor<1x{r}x{hd}xbf16>) -> tensor<{r}x{hd}xbf16>
+        %wqk = stablehlo.dot_general %wqc, %wkc, batching_dims = [] x [], contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{hc}x{r}x{hd}xbf16>, tensor<{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
+        %wscale = stablehlo.broadcast_in_dim %wscale_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscores_raw = stablehlo.multiply %wqk, %wscale : tensor<{hc}x{r}x{r}xf32>
+        %wneg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
+{extra_zero_t}{mask_line}
+        %wmax = \"stablehlo.reduce\"(%wscores, %wneg_inf) ({{
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+            %m = stablehlo.maximum %a, %b : tensor<f32>
+            stablehlo.return %m : tensor<f32>
+        }}) {{dimensions = array<i64: 2>}} : (tensor<{hc}x{r}x{r}xf32>, tensor<f32>) -> tensor<{hc}x{r}xf32>
+        %wmax_b = stablehlo.broadcast_in_dim %wmax, dims = [0, 1] : (tensor<{hc}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wshifted = stablehlo.subtract %wscores, %wmax_b : tensor<{hc}x{r}x{r}xf32>
+        %wexp = stablehlo.exponential %wshifted : tensor<{hc}x{r}x{r}xf32>
+        %wzero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wsum = \"stablehlo.reduce\"(%wexp, %wzero) ({{
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+            %s = stablehlo.add %a, %b : tensor<f32>
+            stablehlo.return %s : tensor<f32>
+        }}) {{dimensions = array<i64: 2>}} : (tensor<{hc}x{r}x{r}xf32>, tensor<f32>) -> tensor<{hc}x{r}xf32>
+        %wsum_b = stablehlo.broadcast_in_dim %wsum, dims = [0, 1] : (tensor<{hc}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wprobs_f32 = stablehlo.divide %wexp, %wsum_b : tensor<{hc}x{r}x{r}xf32>
+        %wprobs = stablehlo.convert %wprobs_f32 : (tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xbf16>
+        %wpv_f32 = stablehlo.dot_general %wprobs, %wvc, batching_dims = [] x [], contracting_dims = [2] x [0], precision = [DEFAULT, DEFAULT] : (tensor<{hc}x{r}x{r}xbf16>, tensor<{r}x{hd}xbf16>) -> tensor<{hc}x{r}x{hd}xf32>
+        %wpv_bf16 = stablehlo.convert %wpv_f32 : (tensor<{hc}x{r}x{hd}xf32>) -> tensor<{hc}x{r}x{hd}xbf16>
+        %wpv_4d = stablehlo.reshape %wpv_bf16 : (tensor<{hc}x{r}x{hd}xbf16>) -> tensor<1x{hc}x{r}x{hd}xbf16>
+        %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %wpv_4d, %wi, %wc0, %wc0, %wc0) : ({chunk_ty}, tensor<1x{hc}x{r}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {chunk_ty}
+        %wi_next = stablehlo.add %wi, %wc1 : tensor<i32>
+        stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt, %wmask : tensor<i32>, {chunk_ty}, {chunk_ty}, {kv_ty}, {kv_ty}, {mask_ty}
+    }}) : (tensor<i32>, {chunk_ty}, {chunk_ty}, {kv_ty}, {kv_ty}, {mask_ty}) -> (tensor<i32>, {chunk_ty}, {chunk_ty}, {kv_ty}, {kv_ty}, {mask_ty})
+    %attn_t = stablehlo.transpose %attn_while#1, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+        )?;
+    } else {
+        let (mask_line, extra_zero_t) = if is_causal {
+            (
+                format!(
+                    "        %wneg_inf_t = stablehlo.broadcast_in_dim %wneg_inf, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>
+        %wscores = \"stablehlo.select\"(%wmask, %wscores_raw, %wneg_inf_t) : ({mask_ty}, tensor<{hc}x{r}x{r}xf32>, tensor<{hc}x{r}x{r}xf32>) -> tensor<{hc}x{r}x{r}xf32>"
+                ),
+                String::new(),
+            )
+        } else {
+            (
+                format!("        %wscores = stablehlo.add %wscores_raw, %wzero_t : tensor<{hc}x{r}x{r}xf32>"),
+                format!(
+                    "        %wzero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wzero_t = stablehlo.broadcast_in_dim %wzero_s, dims = [] : (tensor<f32>) -> tensor<{hc}x{r}x{r}xf32>\n"
+                ),
+            )
+        };
+        writeln!(
+            out,
+            "    %k_rep = stablehlo.broadcast_in_dim %k_rot, dims = [0, 1, 3] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
+    %k_full = stablehlo.reshape %k_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %v_rep = stablehlo.broadcast_in_dim %v_3d, dims = [0, 1, 3] : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{kvh}x{group}x{hd}xbf16>
+    %v_full = stablehlo.reshape %v_rep : (tensor<{r}x{kvh}x{group}x{hd}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %qt = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
     %k_4d = stablehlo.reshape %k_full : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> {chunk_ty}
@@ -2790,7 +3154,7 @@ fn push_full_rope_3d(
     Ok(())
 }
 
-fn push_vae_rms_norm_f32_to_bf16(
+pub(super) fn push_vae_rms_norm_f32_to_bf16(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -2823,7 +3187,7 @@ fn push_vae_rms_norm_f32_to_bf16(
     Ok(())
 }
 
-fn push_batched_biased_bf16_linear(
+pub(super) fn push_batched_biased_bf16_linear(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -2841,7 +3205,7 @@ fn push_batched_biased_bf16_linear(
     Ok(())
 }
 
-fn push_vae_qk_rms_norm_4d(
+pub(super) fn push_vae_qk_rms_norm_4d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -2872,7 +3236,7 @@ fn push_vae_qk_rms_norm_4d(
     Ok(())
 }
 
-fn push_rope_4d(
+pub(super) fn push_rope_4d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -3655,7 +4019,7 @@ pub fn emit_qwen3_vl_vision_block(spec: &Qwen3VlVisionBlockHloSpec) -> Result<St
     )?;
     push_full_rope_3d_f32(&mut out, "q_rot", "%q_3d", ("%cos_b", "%sin_b"), (r, h, hd))?;
     push_full_rope_3d_f32(&mut out, "k_rot", "%k_3d", ("%cos_b", "%sin_b"), (r, h, hd))?;
-    push_bidirectional_chunked_attention(
+    let attn_res = push_bidirectional_chunked_attention(
         &mut out,
         (r, h, hd, hc),
         spec.q_tile,
@@ -3665,7 +4029,7 @@ pub fn emit_qwen3_vl_vision_block(spec: &Qwen3VlVisionBlockHloSpec) -> Result<St
     )?;
     writeln!(
         out,
-        "    %attn_t = stablehlo.transpose %attn_while#1, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
+        "    %attn_t = stablehlo.transpose {attn_res}, dims = [2, 0, 1, 3] : ({chunk_ty}) -> tensor<{r}x{chunks}x{hc}x{hd}xbf16>
     %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{hc}x{hd}xbf16>) -> tensor<{r}x{d}xbf16>"
     )?;
     push_bf16_biased_linear_2d(
@@ -3803,7 +4167,7 @@ pub fn emit_qwen3_vl_vision_merger(spec: &Qwen3VlVisionMergerHloSpec) -> Result<
     Ok(out)
 }
 
-fn push_f32_conv2d(
+pub(super) fn push_f32_conv2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -3839,7 +4203,7 @@ fn push_f32_conv2d(
     Ok(())
 }
 
-fn push_reflect_pad_2d(
+pub(super) fn push_reflect_pad_2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -3982,7 +4346,7 @@ fn push_f32_group_norm(
     Ok(())
 }
 
-fn push_bf16_layer_norm_2d(
+pub(super) fn push_bf16_layer_norm_2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4028,7 +4392,7 @@ fn push_bf16_layer_norm_2d(
     Ok(())
 }
 
-fn push_bf16_biased_linear_2d(
+pub(super) fn push_bf16_biased_linear_2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4046,7 +4410,7 @@ fn push_bf16_biased_linear_2d(
     Ok(())
 }
 
-fn push_full_rope_3d_f32(
+pub(super) fn push_full_rope_3d_f32(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4071,7 +4435,7 @@ fn push_full_rope_3d_f32(
     Ok(())
 }
 
-fn push_f32_gelu_tanh(
+pub(super) fn push_f32_gelu_tanh(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4889,6 +5253,221 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn rank2_hlo_fusions_eliminate_gqa_replication_extra_gathers_and_one_iter_whiles() -> Result<()>
+    {
+        // 1. Native grouped GQA across chunks==1, hc%group==0, and group%hc==0: zero k_rep/v_rep.
+        for &(rows, hc) in &[(7usize, 64usize), (256, 8), (256, 4)] {
+            let qwen = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+                rows,
+                hidden: 5120,
+                heads: 64,
+                kv_heads: 8,
+                head_dim: 128,
+                intermediate: 25600,
+                head_chunk: hc,
+                rms_norm_eps: 1e-6,
+                causal: true,
+            })?;
+            assert_dot_precisions(&qwen, 0, 9);
+            assert!(
+                !qwen.contains("%k_rep") && !qwen.contains("%v_rep"),
+                "native GQA must not expand K/V for rows={rows} hc={hc}"
+            );
+        }
+
+        // 2. Single-gather AdaLN (1 gather vs 6) + scalar stablehlo.if LoRA (0 [R,N] i1 selects).
+        let dit_lora = emit_h3_dit_block(&DitBlockHloSpec {
+            rows: 519,
+            hidden: 5376,
+            heads: 56,
+            head_dim: 128,
+            ffn: 14336,
+            rotary_dim: 96,
+            head_chunk: 56,
+            q_tile: 0,
+            k_tile: 0,
+            ffn_chunk: 0,
+            repeat_ffn_input: false,
+            lora_rank: 128,
+            mask_last_key_tile: false,
+            adaln_pairs: 2,
+            norm_eps: 1e-5,
+            qk_norm_eps: 1e-5,
+        })?;
+        assert_dot_precisions(&dit_lora, 0, 20);
+        assert_eq!(dit_lora.matches("\"stablehlo.gather\"").count(), 1);
+        assert_eq!(dit_lora.matches("\"stablehlo.if\"").count(), 6);
+        assert!(!dit_lora.contains("\"stablehlo.select\""));
+        // chunks==1 omits outer while and dynamic_slice/dynamic_update_slice.
+        assert!(!dit_lora.contains("\"stablehlo.while\""));
+        assert!(!dit_lora.contains("\"stablehlo.dynamic_slice\""));
+
+        // 3. Contiguous segment-broadcast AdaLN: zero gathers, zero %row_pairs input.
+        let dit_seg = emit_h3_dit_block_segmented(
+            &DitBlockHloSpec {
+                rows: 519,
+                hidden: 5376,
+                heads: 56,
+                head_dim: 128,
+                ffn: 14336,
+                rotary_dim: 96,
+                head_chunk: 56,
+                q_tile: 256,
+                k_tile: 256,
+                ffn_chunk: 0,
+                repeat_ffn_input: false,
+                lora_rank: 0,
+                mask_last_key_tile: false,
+                adaln_pairs: 2,
+                norm_eps: 1e-5,
+                qk_norm_eps: 1e-5,
+            },
+            &[7, 512],
+        )?;
+        assert_eq!(dit_seg.matches("\"stablehlo.gather\"").count(), 0);
+        assert!(!dit_seg.contains("%row_pairs"));
+        // chunks==1 with Q+K tiling has only %q_while and %k_while (no outer %attn_while).
+        assert!(!dit_seg.contains("%attn_while"));
+        assert!(dit_seg.contains("%q_while:5"));
+        assert!(dit_seg.contains("%k_while:7"));
+        assert!(
+            emit_h3_dit_block_segmented(
+                &DitBlockHloSpec {
+                    rows: 519,
+                    hidden: 5376,
+                    heads: 56,
+                    head_dim: 128,
+                    ffn: 14336,
+                    rotary_dim: 96,
+                    head_chunk: 56,
+                    q_tile: 0,
+                    k_tile: 0,
+                    ffn_chunk: 0,
+                    repeat_ffn_input: false,
+                    lora_rank: 0,
+                    mask_last_key_tile: false,
+                    adaln_pairs: 2,
+                    norm_eps: 1e-5,
+                    qk_norm_eps: 1e-5,
+                },
+                &[7, 500],
+            )
+            .is_err()
+        );
+
+        // 4. Pre-sliced norm_out (RMSNorm & 1 gather on img=512 rows, not total=519) + fused pdd_proj_out.
+        let norm_spec = DitNormOutSpec {
+            rows: 519,
+            text_rows: 7,
+            hidden: 5376,
+            timesteps: 6,
+            final_norm_eps: 1e-5,
+        };
+        let norm_out = emit_h3_dit_norm_out(&norm_spec)?;
+        assert_eq!(norm_out.matches("\"stablehlo.gather\"").count(), 1);
+        assert!(norm_out.contains("%n_f32 = stablehlo.convert %x_img : (tensor<512x5376xbf16>)"));
+        assert!(!norm_out.contains("tensor<519x5376xf32>"));
+
+        let fused_out = emit_h3_dit_norm_out_pdd_proj_out(&norm_spec, 96)?;
+        assert_dot_precisions(&fused_out, 1, 0);
+        assert_eq!(fused_out.matches("\"stablehlo.gather\"").count(), 1);
+        assert!(fused_out.contains("-> tensor<512x96xf32>"));
+
+        // 5. Image VAE converts PV to BF16 before transposing; Q-tiled VAE with groups==1 omits outer while.
+        let img_vae = emit_h3_image_vae_block(&VaeBlockHloSpec {
+            batch: 4,
+            tokens: 261,
+            dim: 1024,
+            heads: 16,
+            head_dim: 64,
+            ffn: 4096,
+            rotary_dim: 32,
+            norm_eps: 1e-5,
+        })?;
+        assert!(img_vae.contains("%pv_t = stablehlo.transpose %pv_bf16, dims = [0, 2, 1, 3]"));
+        let vae_g1 = emit_h3_vae_block_qtiled(
+            &VaeBlockHloSpec {
+                batch: 2,
+                tokens: 512,
+                dim: 512,
+                heads: 8,
+                head_dim: 64,
+                ffn: 2048,
+                rotary_dim: 32,
+                norm_eps: 1e-5,
+            },
+            8,
+            128,
+        )?;
+        assert!(!vae_g1.contains("%attn_while"));
+        assert!(vae_g1.contains("%q_while:2"));
+        Ok(())
+    }
+
+    #[test]
+    fn activation1d_polyphase_fir_matches_conv_transpose_and_conv1d_reference() {
+        let len = 17usize;
+        let x: Vec<f32> = (0..len)
+            .map(|i| ((i * 7 + 3) as f32 * 0.13).sin())
+            .collect();
+        let up_f: [f32; 12] = std::array::from_fn(|k| ((k * 5 + 1) as f32 * 0.19).cos() * 0.25);
+        let dn_f: [f32; 12] = std::array::from_fn(|k| ((k * 3 + 2) as f32 * 0.17).sin() * 0.25);
+
+        // Replicate pad (5, 5).
+        let mut upad = vec![x[0]; 5];
+        upad.extend_from_slice(&x);
+        upad.extend(std::iter::repeat_n(*x.last().unwrap(), 5));
+
+        // Reference: 2 * ConvTranspose1d(stride=2, kernel=12, pad=0, reverse=true) cropped [15..15+2*len].
+        let raw_len = (upad.len() - 1) * 2 + 12;
+        let mut conv_t = vec![0.0f32; raw_len];
+        for (j, &u) in upad.iter().enumerate() {
+            for (k, &fk) in up_f.iter().enumerate() {
+                conv_t[2 * j + k] += u * fk;
+            }
+        }
+        let ref_up: Vec<f32> = conv_t[15..15 + 2 * len].iter().map(|&v| v * 2.0).collect();
+
+        // Polyphase 6-tap VPU FIR (exact indices emitted by push_activation1d_f32).
+        let mut fir_up = vec![0.0f32; 2 * len];
+        for (t, out_pair) in fir_up.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let mut even = 0.0f32;
+            let mut odd = 0.0f32;
+            for m in 0..6usize {
+                even += upad[t + 2 + m] * (2.0 * up_f[11 - 2 * m]);
+                odd += upad[t + 3 + m] * (2.0 * up_f[10 - 2 * m]);
+            }
+            out_pair[0] = even;
+            out_pair[1] = odd;
+        }
+        let max_up_err = ref_up
+            .iter()
+            .zip(&fir_up)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_up_err <= 1e-6, "upsample FIR mismatch: {max_up_err}");
+
+        // Downsample: replicate pad (5, 6), Conv1d(stride=2, k=12) vs 12-tap strided-2 VPU FIR.
+        let mut dpad = vec![fir_up[0]; 5];
+        dpad.extend_from_slice(&fir_up);
+        dpad.extend(std::iter::repeat_n(*fir_up.last().unwrap(), 6));
+        let mut ref_dn = vec![0.0f32; len];
+        let mut fir_dn = vec![0.0f32; len];
+        for (t, (ref_slot, fir_slot)) in ref_dn.iter_mut().zip(&mut fir_dn).enumerate() {
+            let mut s = 0.0f32;
+            for (k, &fk) in dn_f.iter().enumerate() {
+                s += dpad[2 * t + k] * fk;
+            }
+            *ref_slot = s;
+            *fir_slot = dn_f
+                .iter()
+                .enumerate()
+                .fold(0.0f32, |acc, (k, &fk)| acc + dpad[k + 2 * t] * fk);
+        }
+        assert_eq!(ref_dn, fir_dn);
+    }
 }
 
 /// Dimensions of a 1D F32 convolution (`[B, C_in, L]` x `[C_out, C_in / G, K]` -> `[B, C_out, L_out]`).
@@ -5388,48 +5967,57 @@ pub fn push_activation1d_f32(
     if !alias_free {
         return push_snake_beta_f32(out, prefix, input, (alpha, beta), (b, c, len));
     }
-    let bc = b * c;
     let pad_up_len =
         push_replicate_pad1d_f32(out, &format!("{prefix}_upad"), input, (b, c, len), (5, 5))?;
-    writeln!(
-        out,
-        "    %{prefix}_ux = stablehlo.reshape %{prefix}_upad : (tensor<{b}x{c}x{pad_up_len}xf32>) -> tensor<{bc}x1x{pad_up_len}xf32>
-    %{prefix}_uf = stablehlo.reshape {up_filt} : (tensor<12xf32>) -> tensor<1x1x12xf32>"
-    )?;
-    let up_raw_len = push_conv_transpose1d_f32(
-        out,
-        &format!("{prefix}_uconv"),
-        &format!("%{prefix}_ux"),
-        &format!("%{prefix}_uf"),
-        None,
-        &ConvTranspose1dHloSpec {
-            batch: bc,
-            in_ch: 1,
-            out_ch: 1,
-            in_len: pad_up_len,
-            kernel: 12,
-            stride: 2,
-            pad: 0,
-            groups: 1,
-            has_bias: false,
-            reverse_kernel: true,
-        },
-    )?;
     let two_len = 2 * len;
-    let crop_end = 15 + two_len;
-    ensure!(
-        crop_end + 15 == up_raw_len,
-        "activation1d upsample length mismatch: raw={up_raw_len} expected={}",
-        crop_end + 15
-    );
     let two_hex = f32_hex(2.0_f32);
+    // 12-tap polyphase F32 VPU FIR equivalent to `2 * ConvTranspose1d(s=2, k=12, rev=true)[15..15+2L]`:
+    // even[t] = sum_{m=0..6} u[t + 2 + m] * (2 * f[11 - 2*m]),
+    // odd[t]  = sum_{m=0..6} u[t + 3 + m] * (2 * f[10 - 2*m]).
     writeln!(
         out,
         "    %{prefix}_two_s = stablehlo.constant dense<{two_hex}> : tensor<f32>
-    %{prefix}_two = stablehlo.broadcast_in_dim %{prefix}_two_s, dims = [] : (tensor<f32>) -> tensor<{bc}x1x{up_raw_len}xf32>
-    %{prefix}_uscaled = stablehlo.multiply %{prefix}_uconv, %{prefix}_two : tensor<{bc}x1x{up_raw_len}xf32>
-    %{prefix}_ucrop = \"stablehlo.slice\"(%{prefix}_uscaled) {{start_indices = array<i64: 0, 0, 15>, limit_indices = array<i64: {bc}, 1, {crop_end}>, strides = array<i64: 1, 1, 1>}} : (tensor<{bc}x1x{up_raw_len}xf32>) -> tensor<{bc}x1x{two_len}xf32>
-    %{prefix}_up = stablehlo.reshape %{prefix}_ucrop : (tensor<{bc}x1x{two_len}xf32>) -> tensor<{b}x{c}x{two_len}xf32>"
+    %{prefix}_two_f = stablehlo.broadcast_in_dim %{prefix}_two_s, dims = [] : (tensor<f32>) -> tensor<12xf32>
+    %{prefix}_uf2 = stablehlo.multiply {up_filt}, %{prefix}_two_f : tensor<12xf32>"
+    )?;
+    for phase in 0..2usize {
+        let pname = if phase == 0 { "even" } else { "odd" };
+        let base_off = 2 + phase;
+        let mut acc = String::new();
+        for m in 0..6usize {
+            let u_start = base_off + m;
+            let u_end = u_start + len;
+            let tap = 11 - phase - 2 * m;
+            let tap_end = tap + 1;
+            let term = format!("%{prefix}_{pname}_t{m}");
+            writeln!(
+                out,
+                "    %{prefix}_{pname}_u{m} = \"stablehlo.slice\"(%{prefix}_upad) {{start_indices = array<i64: 0, 0, {u_start}>, limit_indices = array<i64: {b}, {c}, {u_end}>, strides = array<i64: 1, 1, 1>}} : (tensor<{b}x{c}x{pad_up_len}xf32>) -> tensor<{b}x{c}x{len}xf32>
+    %{prefix}_{pname}_c{m}_1 = \"stablehlo.slice\"(%{prefix}_uf2) {{start_indices = array<i64: {tap}>, limit_indices = array<i64: {tap_end}>, strides = array<i64: 1>}} : (tensor<12xf32>) -> tensor<1xf32>
+    %{prefix}_{pname}_c{m}_s = stablehlo.reshape %{prefix}_{pname}_c{m}_1 : (tensor<1xf32>) -> tensor<f32>
+    %{prefix}_{pname}_c{m} = stablehlo.broadcast_in_dim %{prefix}_{pname}_c{m}_s, dims = [] : (tensor<f32>) -> tensor<{b}x{c}x{len}xf32>
+    {term} = stablehlo.multiply %{prefix}_{pname}_u{m}, %{prefix}_{pname}_c{m} : tensor<{b}x{c}x{len}xf32>"
+            )?;
+            if m == 0 {
+                acc = term;
+            } else {
+                let next_acc = format!("%{prefix}_{pname}_a{m}");
+                writeln!(
+                    out,
+                    "    {next_acc} = stablehlo.add {acc}, {term} : tensor<{b}x{c}x{len}xf32>"
+                )?;
+                acc = next_acc;
+            }
+        }
+        writeln!(
+            out,
+            "    %{prefix}_{pname} = stablehlo.reshape {acc} : (tensor<{b}x{c}x{len}xf32>) -> tensor<{b}x{c}x{len}x1xf32>"
+        )?;
+    }
+    writeln!(
+        out,
+        "    %{prefix}_up_pair = \"stablehlo.concatenate\"(%{prefix}_even, %{prefix}_odd) {{dimension = 3 : i64}} : (tensor<{b}x{c}x{len}x1xf32>, tensor<{b}x{c}x{len}x1xf32>) -> tensor<{b}x{c}x{len}x2xf32>
+    %{prefix}_up = stablehlo.reshape %{prefix}_up_pair : (tensor<{b}x{c}x{len}x2xf32>) -> tensor<{b}x{c}x{two_len}xf32>"
     )?;
     push_snake_beta_f32(
         out,
@@ -5445,39 +6033,35 @@ pub fn push_activation1d_f32(
         (b, c, two_len),
         (5, 6),
     )?;
-    writeln!(
-        out,
-        "    %{prefix}_dx = stablehlo.reshape %{prefix}_dpad : (tensor<{b}x{c}x{pad_dn_len}xf32>) -> tensor<{bc}x1x{pad_dn_len}xf32>
-    %{prefix}_df = stablehlo.reshape {dn_filt} : (tensor<12xf32>) -> tensor<1x1x12xf32>"
-    )?;
-    let dn_len = push_conv1d_f32(
-        out,
-        &format!("{prefix}_dconv"),
-        &format!("%{prefix}_dx"),
-        &format!("%{prefix}_df"),
-        None,
-        &Conv1dHloSpec {
-            batch: bc,
-            in_ch: 1,
-            out_ch: 1,
-            in_len: pad_dn_len,
-            kernel: 12,
-            stride: 2,
-            pad_left: 0,
-            pad_right: 0,
-            dilation: 1,
-            groups: 1,
-            has_bias: false,
-        },
-    )?;
-    ensure!(
-        dn_len == len,
-        "activation1d downsample len {dn_len} != {len}"
-    );
-    writeln!(
-        out,
-        "    %{prefix} = stablehlo.reshape %{prefix}_dconv : (tensor<{bc}x1x{len}xf32>) -> tensor<{b}x{c}x{len}xf32>"
-    )?;
+    // 12-tap stride-2 F32 VPU FIR equivalent to `Conv1d(s=2, k=12)` on `dpad[B, C, 2L+11]`.
+    let mut dn_acc = String::new();
+    for k in 0..12usize {
+        let d_end = k + two_len;
+        let k_end = k + 1;
+        let term = format!("%{prefix}_dn_t{k}");
+        writeln!(
+            out,
+            "    %{prefix}_dn_x{k} = \"stablehlo.slice\"(%{prefix}_dpad) {{start_indices = array<i64: 0, 0, {k}>, limit_indices = array<i64: {b}, {c}, {d_end}>, strides = array<i64: 1, 1, 2>}} : (tensor<{b}x{c}x{pad_dn_len}xf32>) -> tensor<{b}x{c}x{len}xf32>
+    %{prefix}_dn_c{k}_1 = \"stablehlo.slice\"({dn_filt}) {{start_indices = array<i64: {k}>, limit_indices = array<i64: {k_end}>, strides = array<i64: 1>}} : (tensor<12xf32>) -> tensor<1xf32>
+    %{prefix}_dn_c{k}_s = stablehlo.reshape %{prefix}_dn_c{k}_1 : (tensor<1xf32>) -> tensor<f32>
+    %{prefix}_dn_c{k} = stablehlo.broadcast_in_dim %{prefix}_dn_c{k}_s, dims = [] : (tensor<f32>) -> tensor<{b}x{c}x{len}xf32>
+    {term} = stablehlo.multiply %{prefix}_dn_x{k}, %{prefix}_dn_c{k} : tensor<{b}x{c}x{len}xf32>"
+        )?;
+        if k == 0 {
+            dn_acc = term;
+        } else {
+            let next_acc = if k == 11 {
+                format!("%{prefix}")
+            } else {
+                format!("%{prefix}_dn_a{k}")
+            };
+            writeln!(
+                out,
+                "    {next_acc} = stablehlo.add {dn_acc}, {term} : tensor<{b}x{c}x{len}xf32>"
+            )?;
+            dn_acc = next_acc;
+        }
+    }
     Ok(())
 }
 
@@ -5930,7 +6514,6 @@ pub fn emit_h3_vae_block_qtiled(
     %bf16_zero = stablehlo.constant dense<0.000000e+00> : tensor<bf16>
     %c0 = stablehlo.constant dense<0> : tensor<i32>
     %c1 = stablehlo.constant dense<1> : tensor<i32>
-    %c_groups = stablehlo.constant dense<{groups}> : tensor<i32>
     %c_qtiles = stablehlo.constant dense<{q_tiles}> : tensor<i32>
     %c_qtile = stablehlo.constant dense<{q_tile}> : tensor<i32>
     %scale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
@@ -5961,37 +6544,10 @@ pub fn emit_h3_vae_block_qtiled(
         out,
         "    %qt = stablehlo.transpose %q_rot, dims = [0, 2, 1, 3] : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
     %kt = stablehlo.transpose %k_rot, dims = [0, 2, 1, 3] : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
-    %vt = stablehlo.transpose %v_4d, dims = [0, 2, 1, 3] : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
-    %qt_g = stablehlo.reshape %qt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
-    %kt_g = stablehlo.reshape %kt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
-    %vt_g = stablehlo.reshape %vt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>"
+    %vt = stablehlo.transpose %v_4d, dims = [0, 2, 1, 3] : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>"
     )?;
-    let q_src = if pad_rows > 0 {
-        writeln!(
-            out,
-            "    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{groups}x{head_chunk}x{pad_rows}x{hd}xbf16>
-    %qt_pad = \"stablehlo.concatenate\"(%qt_g, %q_pad_zeros) {{dimension = 3 : i64}} : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<{b}x{groups}x{head_chunk}x{pad_rows}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok_pad}x{hd}xbf16>"
-        )?;
-        "%qt_pad"
-    } else {
-        "%qt_g"
-    };
-    writeln!(
-        out,
-        "    %acc_init = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
-    %attn_while:2 = \"stablehlo.while\"(%c0, %acc_init) ({{
-    ^bb0(%gi: tensor<i32>, %wacc: tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>):
-      %cond = stablehlo.compare LT, %gi, %c_groups : (tensor<i32>, tensor<i32>) -> tensor<i1>
-      stablehlo.return %cond : tensor<i1>
-    }}, {{
-    ^bb0(%gi: tensor<i32>, %wacc: tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>):
-      %q_g5 = \"stablehlo.dynamic_slice\"({q_src}, %c0, %gi, %c0, %c0, %c0) {{slice_sizes = array<i64: {b}, 1, {head_chunk}, {tok_pad}, {hd}>}} : (tensor<{b}x{groups}x{head_chunk}x{tok_pad}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x1x{head_chunk}x{tok_pad}x{hd}xbf16>
-      %k_g5 = \"stablehlo.dynamic_slice\"(%kt_g, %c0, %gi, %c0, %c0, %c0) {{slice_sizes = array<i64: {b}, 1, {head_chunk}, {tok}, {hd}>}} : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>
-      %v_g5 = \"stablehlo.dynamic_slice\"(%vt_g, %c0, %gi, %c0, %c0, %c0) {{slice_sizes = array<i64: {b}, 1, {head_chunk}, {tok}, {hd}>}} : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>
-      %q_grp = stablehlo.reshape %q_g5 : (tensor<{b}x1x{head_chunk}x{tok_pad}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>
-      %k_grp = stablehlo.reshape %k_g5 : (tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>
-      %v_grp = stablehlo.reshape %v_g5 : (tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>
-      %qacc_init = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>
+    let vae_q_loop = format!(
+        "      %qacc_init = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>
       %q_while:2 = \"stablehlo.while\"(%c0, %qacc_init) ({{
       ^bb0(%qi: tensor<i32>, %qacc: tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>):
         %qcond = stablehlo.compare LT, %qi, %c_qtiles : (tensor<i32>, tensor<i32>) -> tensor<i1>
@@ -6025,19 +6581,87 @@ pub fn emit_h3_vae_block_qtiled(
         %qi_next = stablehlo.add %qi, %c1 : tensor<i32>
         stablehlo.return %qi_next, %qacc_next : tensor<i32>, tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>
       }}) : (tensor<i32>, tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>) -> (tensor<i32>, tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>)"
-    )?;
-    let trimmed = if pad_rows > 0 {
+    );
+    if groups == 1 {
+        if pad_rows > 0 {
+            writeln!(
+                out,
+                "    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{h}x{pad_rows}x{hd}xbf16>
+    %q_grp = \"stablehlo.concatenate\"(%qt, %q_pad_zeros) {{dimension = 2 : i64}} : (tensor<{b}x{h}x{tok}x{hd}xbf16>, tensor<{b}x{h}x{pad_rows}x{hd}xbf16>) -> tensor<{b}x{h}x{tok_pad}x{hd}xbf16>"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "    %q_grp = stablehlo.reshape %qt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{h}x{tok_pad}x{hd}xbf16>"
+            )?;
+        }
         writeln!(
             out,
-            "      %q_valid = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: {b}, {head_chunk}, {tok}, {hd}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>"
+            "    %k_grp = stablehlo.reshape %kt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
+    %v_grp = stablehlo.reshape %vt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
+{vae_q_loop}"
         )?;
-        "%q_valid"
+        let attn_h_var = if pad_rows > 0 {
+            writeln!(
+                out,
+                "    %q_valid = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: {b}, {h}, {tok}, {hd}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{h}x{tok_pad}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>"
+            )?;
+            "%q_valid"
+        } else {
+            "%q_while#1"
+        };
+        writeln!(
+            out,
+            "    %attn_t = stablehlo.transpose {attn_h_var}, dims = [0, 2, 1, 3] : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{tok}x{h}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{tok}x{d}xbf16>"
+        )?;
     } else {
-        "%q_while#1"
-    };
-    writeln!(
-        out,
-        "      %g_out = stablehlo.reshape {trimmed} : (tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>
+        writeln!(
+            out,
+            "    %qt_g = stablehlo.reshape %qt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
+    %kt_g = stablehlo.reshape %kt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
+    %vt_g = stablehlo.reshape %vt : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>"
+        )?;
+        let q_src = if pad_rows > 0 {
+            writeln!(
+                out,
+                "    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{groups}x{head_chunk}x{pad_rows}x{hd}xbf16>
+    %qt_pad = \"stablehlo.concatenate\"(%qt_g, %q_pad_zeros) {{dimension = 3 : i64}} : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<{b}x{groups}x{head_chunk}x{pad_rows}x{hd}xbf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok_pad}x{hd}xbf16>"
+            )?;
+            "%qt_pad"
+        } else {
+            "%qt_g"
+        };
+        writeln!(
+            out,
+            "    %c_groups = stablehlo.constant dense<{groups}> : tensor<i32>
+    %acc_init = stablehlo.broadcast_in_dim %bf16_zero, dims = [] : (tensor<bf16>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
+    %attn_while:2 = \"stablehlo.while\"(%c0, %acc_init) ({{
+    ^bb0(%gi: tensor<i32>, %wacc: tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>):
+      %cond = stablehlo.compare LT, %gi, %c_groups : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    }}, {{
+    ^bb0(%gi: tensor<i32>, %wacc: tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>):
+      %q_g5 = \"stablehlo.dynamic_slice\"({q_src}, %c0, %gi, %c0, %c0, %c0) {{slice_sizes = array<i64: {b}, 1, {head_chunk}, {tok_pad}, {hd}>}} : (tensor<{b}x{groups}x{head_chunk}x{tok_pad}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x1x{head_chunk}x{tok_pad}x{hd}xbf16>
+      %k_g5 = \"stablehlo.dynamic_slice\"(%kt_g, %c0, %gi, %c0, %c0, %c0) {{slice_sizes = array<i64: {b}, 1, {head_chunk}, {tok}, {hd}>}} : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>
+      %v_g5 = \"stablehlo.dynamic_slice\"(%vt_g, %c0, %gi, %c0, %c0, %c0) {{slice_sizes = array<i64: {b}, 1, {head_chunk}, {tok}, {hd}>}} : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>
+      %q_grp = stablehlo.reshape %q_g5 : (tensor<{b}x1x{head_chunk}x{tok_pad}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>
+      %k_grp = stablehlo.reshape %k_g5 : (tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>
+      %v_grp = stablehlo.reshape %v_g5 : (tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>
+{vae_q_loop}"
+        )?;
+        let trimmed = if pad_rows > 0 {
+            writeln!(
+                out,
+                "      %q_valid = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: {b}, {head_chunk}, {tok}, {hd}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{head_chunk}x{tok_pad}x{hd}xbf16>) -> tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>"
+            )?;
+            "%q_valid"
+        } else {
+            "%q_while#1"
+        };
+        writeln!(
+            out,
+            "      %g_out = stablehlo.reshape {trimmed} : (tensor<{b}x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>
       %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %g_out, %c0, %gi, %c0, %c0, %c0) : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>, tensor<{b}x1x{head_chunk}x{tok}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
       %gi_next = stablehlo.add %gi, %c1 : tensor<i32>
       stablehlo.return %gi_next, %wacc_next : tensor<i32>, tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>
@@ -6045,7 +6669,8 @@ pub fn emit_h3_vae_block_qtiled(
     %attn_h = stablehlo.reshape %attn_while#1 : (tensor<{b}x{groups}x{head_chunk}x{tok}x{hd}xbf16>) -> tensor<{b}x{h}x{tok}x{hd}xbf16>
     %attn_t = stablehlo.transpose %attn_h, dims = [0, 2, 1, 3] : (tensor<{b}x{h}x{tok}x{hd}xbf16>) -> tensor<{b}x{tok}x{h}x{hd}xbf16>
     %attn_flat = stablehlo.reshape %attn_t : (tensor<{b}x{tok}x{h}x{hd}xbf16>) -> tensor<{b}x{tok}x{d}xbf16>"
-    )?;
+        )?;
+    }
     push_batched_biased_bf16_linear(
         &mut out,
         "aout",
@@ -6192,11 +6817,13 @@ mod track_b_ops_tests {
         assert!(sin_mlir.contains("stablehlo.sine %x : tensor<2x16x59xf32>"));
 
         let act = emit_activation1d_f32(2, 16, 31, true)?;
-        assert_all_convs_f32_highest(&act, 2);
+        assert_all_convs_f32_highest(&act, 0);
         assert!(act.contains("stablehlo.sine"));
+        assert!(act.contains("strides = array<i64: 1, 1, 2>"));
         let act_off = emit_activation1d_f32(2, 16, 31, false)?;
         assert_all_convs_f32_highest(&act_off, 0);
         assert!(act_off.contains("stablehlo.sine"));
+        assert!(!act_off.contains("strides = array<i64: 1, 1, 2>"));
 
         let pre = emit_h3_audio_vae_pre(2, 32, 2048, 1024, 16)?;
         assert_all_convs_f32_highest(&pre, 2);
@@ -6213,8 +6840,8 @@ mod track_b_ops_tests {
             resblock_dilations: [1, 3, 5],
             alias_free: true,
         })?;
-        // 1 upsample + 3 resblocks * (6 convs + 6 * 2 resample convs) = 55 convs.
-        assert_all_convs_f32_highest(&lvl, 55);
+        // 1 upsample + 3 resblocks * 6 convs = 19 convs (Activation1d resampling lowered to 12-tap VPU FIR).
+        assert_all_convs_f32_highest(&lvl, 19);
         assert!(lvl.contains("-> tensor<2x512x80xf32>"));
 
         let lvl_no_af = emit_h3_audio_vae_level(&AudioVaeLevelHloSpec {
@@ -6228,11 +6855,11 @@ mod track_b_ops_tests {
             resblock_dilations: [1, 3, 5],
             alias_free: false,
         })?;
-        // 1 upsample + 3 * 6 convs = 19 convs when alias-free resampling is bypassed.
         assert_all_convs_f32_highest(&lvl_no_af, 19);
 
         let post = emit_h3_audio_vae_post(2, 8, 12800)?;
-        assert_all_convs_f32_highest(&post, 3);
+        // 1 conv_post (Activation1d resampling lowered to 12-tap VPU FIR).
+        assert_all_convs_f32_highest(&post, 1);
         assert!(post.contains("stablehlo.maximum"));
         assert!(post.contains("stablehlo.minimum"));
         assert!(post.contains("-> tensor<2x12800xf32>"));
@@ -6298,6 +6925,1097 @@ mod track_b_ops_tests {
         assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[8], 0, 1e-5).is_err());
         assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[8], 64, 0.0).is_err());
         assert!(push_rms_norm_bf16(&mut bad, ("b", "%x", "%w"), &[8], 64, f32::NAN).is_err());
+        Ok(())
+    }
+}
+
+/// Geometry of a Q+K-tiled Qwen3-VL text layer with fused QKV, fused gate+up, and native GQA.
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen3VlTiledLayerHloSpec {
+    pub rows: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub intermediate: usize,
+    pub kv_head_chunk: usize,
+    pub q_tile: usize,
+    pub k_tile: usize,
+    pub rms_norm_eps: f32,
+    pub causal: bool,
+}
+
+/// Geometry of a Q+K-tiled DiT token refiner block with fused QKV and optional online LoRA.
+#[derive(Clone, Copy, Debug)]
+pub struct DitRefinerTiledHloSpec {
+    pub rows: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub ffn: usize,
+    pub head_chunk: usize,
+    pub q_tile: usize,
+    pub k_tile: usize,
+    pub lora_rank: usize,
+    pub norm_eps: f32,
+    pub qk_norm_eps: f32,
+}
+
+#[derive(Clone, Copy)]
+struct TiledSdpaSpec {
+    rows: usize,
+    kv_heads: usize,
+    group: usize,
+    head_dim: usize,
+    kv_chunk: usize,
+    q_tile: usize,
+    k_tile: usize,
+    causal: bool,
+}
+
+fn push_fused_qkv_bf16(
+    out: &mut String,
+    input: &str,
+    (rows, hidden, width): (usize, usize, usize),
+    lora: Option<usize>,
+) -> Result<()> {
+    let qkv_width = 3 * width;
+    let width2 = 2 * width;
+    match lora {
+        None => {
+            writeln!(
+                out,
+                "    %qkv_f32 = stablehlo.dot_general {input}, %wqkv, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{hidden}xbf16>, tensor<{qkv_width}x{hidden}xbf16>) -> tensor<{rows}x{qkv_width}xf32>
+    %qkv = stablehlo.convert %qkv_f32 : (tensor<{rows}x{qkv_width}xf32>) -> tensor<{rows}x{qkv_width}xbf16>
+    %q_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {rows}, {width}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>
+    %k_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {width}>, limit_indices = array<i64: {rows}, {width2}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>
+    %v_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {width2}>, limit_indices = array<i64: {rows}, {qkv_width}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>"
+            )?;
+        }
+        Some(rank) => {
+            let rank2 = 2 * rank;
+            let rank3 = 3 * rank;
+            writeln!(
+                out,
+                "    %qkv_base_f32 = stablehlo.dot_general {input}, %wqkv, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{hidden}xbf16>, tensor<{qkv_width}x{hidden}xbf16>) -> tensor<{rows}x{qkv_width}xf32>
+    %qkv_zf = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %qkv_is_z = stablehlo.compare EQ, %lora_scale_s, %qkv_zf, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
+    %qkv_f32 = \"stablehlo.if\"(%qkv_is_z) ({{
+      stablehlo.return %qkv_base_f32 : tensor<{rows}x{qkv_width}xf32>
+    }}, {{
+      %qkv_la_f32 = stablehlo.dot_general {input}, %wqkv_a, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{hidden}xbf16>, tensor<{rank3}x{hidden}xbf16>) -> tensor<{rows}x{rank3}xf32>
+      %qkv_la = stablehlo.convert %qkv_la_f32 : (tensor<{rows}x{rank3}xf32>) -> tensor<{rows}x{rank3}xbf16>
+      %q_la = \"stablehlo.slice\"(%qkv_la) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {rows}, {rank}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{rank3}xbf16>) -> tensor<{rows}x{rank}xbf16>
+      %k_la = \"stablehlo.slice\"(%qkv_la) {{start_indices = array<i64: 0, {rank}>, limit_indices = array<i64: {rows}, {rank2}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{rank3}xbf16>) -> tensor<{rows}x{rank}xbf16>
+      %v_la = \"stablehlo.slice\"(%qkv_la) {{start_indices = array<i64: 0, {rank2}>, limit_indices = array<i64: {rows}, {rank3}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{rank3}xbf16>) -> tensor<{rows}x{rank}xbf16>
+      %q_lb_f32 = stablehlo.dot_general %q_la, %wq_b, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{width}x{rank}xbf16>) -> tensor<{rows}x{width}xf32>
+      %k_lb_f32 = stablehlo.dot_general %k_la, %wk_b, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{width}x{rank}xbf16>) -> tensor<{rows}x{width}xf32>
+      %v_lb_f32 = stablehlo.dot_general %v_la, %wv_b, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{width}x{rank}xbf16>) -> tensor<{rows}x{width}xf32>
+      %qkv_lb_f32 = \"stablehlo.concatenate\"(%q_lb_f32, %k_lb_f32, %v_lb_f32) {{dimension = 1 : i64}} : (tensor<{rows}x{width}xf32>, tensor<{rows}x{width}xf32>, tensor<{rows}x{width}xf32>) -> tensor<{rows}x{qkv_width}xf32>
+      %qkv_ls = stablehlo.broadcast_in_dim %lora_scale_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{qkv_width}xf32>
+      %qkv_ld = stablehlo.multiply %qkv_lb_f32, %qkv_ls : tensor<{rows}x{qkv_width}xf32>
+      %qkv_add_f32 = stablehlo.add %qkv_base_f32, %qkv_ld : tensor<{rows}x{qkv_width}xf32>
+      stablehlo.return %qkv_add_f32 : tensor<{rows}x{qkv_width}xf32>
+    }}) : (tensor<i1>) -> tensor<{rows}x{qkv_width}xf32>
+    %qkv = stablehlo.convert %qkv_f32 : (tensor<{rows}x{qkv_width}xf32>) -> tensor<{rows}x{qkv_width}xbf16>
+    %q_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {rows}, {width}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>
+    %k_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {width}>, limit_indices = array<i64: {rows}, {width2}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>
+    %v_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {width2}>, limit_indices = array<i64: {rows}, {qkv_width}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>"
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends Q+K-tiled online-softmax SDPA supporting native GQA (`group >= 1`) and upper-triangle
+/// causal K-tile skipping (`causal == true`), omitting the outer head loop when `kv_chunk == kv_heads`.
+/// Expects `%q_rot: [R, kv_heads*group, hd]`, `%k_rot: [R, kv_heads, hd]`, `%v_3d: [R, kv_heads, hd]`,
+/// `%bf16_zero_s: bf16`, and defines `%attn_flat: tensor<R x (kv_heads*group*hd) x bf16>`.
+fn push_tiled_online_sdpa(out: &mut String, spec: TiledSdpaSpec, scale_hex: &str) -> Result<()> {
+    let r = spec.rows;
+    let kvh = spec.kv_heads;
+    let g = spec.group;
+    let h = kvh * g;
+    let hd = spec.head_dim;
+    let q_width = h * hd;
+    let kvc = spec.kv_chunk;
+    let chunks = kvh / kvc;
+    let qt = spec.q_tile;
+    let kt = spec.k_tile;
+    let q_tiles = r.div_ceil(qt);
+    let r_qpad = q_tiles * qt;
+    let q_pad = r_qpad - r;
+    let k_tiles = r.div_ceil(kt);
+    let r_kpad = k_tiles * kt;
+    let k_pad = r_kpad - r;
+    let need_mask = spec.causal || k_pad > 0;
+
+    let q_acc_ty = format!("tensor<{kvc}x{g}x{r_qpad}x{hd}xbf16>");
+    let q_unpad_ty = format!("tensor<{kvc}x{g}x{r}x{hd}xbf16>");
+    let kv_pad_ty = format!("tensor<{kvc}x{r_kpad}x{hd}xbf16>");
+    let kv_unpad_ty = format!("tensor<{kvc}x{r}x{hd}xbf16>");
+    let q_tile_ty = format!("tensor<{kvc}x{g}x{qt}x{hd}xbf16>");
+    let kv_tile_ty = format!("tensor<{kvc}x{kt}x{hd}xbf16>");
+    let score_ty = format!("tensor<{kvc}x{g}x{qt}x{kt}xf32>");
+    let prob_ty = format!("tensor<{kvc}x{g}x{qt}x{kt}xbf16>");
+    let stat_ty = format!("tensor<{kvc}x{g}x{qt}xf32>");
+    let o_ty = format!("tensor<{kvc}x{g}x{qt}x{hd}xf32>");
+
+    let k_lim_expr = if spec.causal {
+        let ceil_add = qt + kt - 1;
+        format!(
+            "            %iq_k_add = stablehlo.constant dense<{ceil_add}> : tensor<i32>
+            %ik_step_q = stablehlo.constant dense<{kt}> : tensor<i32>
+            %ik_total = stablehlo.constant dense<{k_tiles}> : tensor<i32>
+            %iq_max_k = stablehlo.add %iqoff, %iq_k_add : tensor<i32>
+            %ik_causal_lim = stablehlo.divide %iq_max_k, %ik_step_q : tensor<i32>
+            %ik_lim = stablehlo.minimum %ik_causal_lim, %ik_total : tensor<i32>"
+        )
+    } else {
+        format!("            %ik_lim = stablehlo.constant dense<{k_tiles}> : tensor<i32>")
+    };
+
+    let mask_setup = if spec.causal {
+        format!(
+            "                %kiota = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{kt}xi32>
+                %koff_b = stablehlo.broadcast_in_dim %koff, dims = [] : (tensor<i32>) -> tensor<{kt}xi32>
+                %kpos = stablehlo.add %kiota, %koff_b : tensor<{kt}xi32>
+                %kvlim_s = stablehlo.constant dense<{r}> : tensor<i32>
+                %kvlim = stablehlo.broadcast_in_dim %kvlim_s, dims = [] : (tensor<i32>) -> tensor<{kt}xi32>
+                %k_in_bounds = stablehlo.compare LT, %kpos, %kvlim, SIGNED : (tensor<{kt}xi32>, tensor<{kt}xi32>) -> tensor<{kt}xi1>
+                %qiota = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{qt}xi32>
+                %kqoff_b = stablehlo.broadcast_in_dim %kqoff, dims = [] : (tensor<i32>) -> tensor<{qt}xi32>
+                %qpos = stablehlo.add %qiota, %kqoff_b : tensor<{qt}xi32>
+                %qpos_2d = stablehlo.broadcast_in_dim %qpos, dims = [0] : (tensor<{qt}xi32>) -> tensor<{qt}x{kt}xi32>
+                %kpos_2d = stablehlo.broadcast_in_dim %kpos, dims = [1] : (tensor<{kt}xi32>) -> tensor<{qt}x{kt}xi32>
+                %k_causal_2d = stablehlo.compare GE, %qpos_2d, %kpos_2d, SIGNED : (tensor<{qt}x{kt}xi32>, tensor<{qt}x{kt}xi32>) -> tensor<{qt}x{kt}xi1>
+                %k_inb_2d = stablehlo.broadcast_in_dim %k_in_bounds, dims = [1] : (tensor<{kt}xi1>) -> tensor<{qt}x{kt}xi1>
+                %kvalid_2d = stablehlo.and %k_causal_2d, %k_inb_2d : tensor<{qt}x{kt}xi1>
+                %kvalid = stablehlo.broadcast_in_dim %kvalid_2d, dims = [2, 3] : (tensor<{qt}x{kt}xi1>) -> tensor<{kvc}x{g}x{qt}x{kt}xi1>
+                %kneg_inf_t = stablehlo.broadcast_in_dim %kneg_inf, dims = [] : (tensor<f32>) -> {score_ty}
+                %kscores_m = \"stablehlo.select\"(%kvalid, %kscores_raw, %kneg_inf_t) : (tensor<{kvc}x{g}x{qt}x{kt}xi1>, {score_ty}, {score_ty}) -> {score_ty}\n"
+        )
+    } else if k_pad > 0 {
+        format!(
+            "                %kiota = \"stablehlo.iota\"() {{iota_dimension = 0 : i64}} : () -> tensor<{kt}xi32>
+                %koff_b = stablehlo.broadcast_in_dim %koff, dims = [] : (tensor<i32>) -> tensor<{kt}xi32>
+                %kpos = stablehlo.add %kiota, %koff_b : tensor<{kt}xi32>
+                %kvlim_s = stablehlo.constant dense<{r}> : tensor<i32>
+                %kvlim = stablehlo.broadcast_in_dim %kvlim_s, dims = [] : (tensor<i32>) -> tensor<{kt}xi32>
+                %kvalid_1d = stablehlo.compare LT, %kpos, %kvlim, SIGNED : (tensor<{kt}xi32>, tensor<{kt}xi32>) -> tensor<{kt}xi1>
+                %kvalid = stablehlo.broadcast_in_dim %kvalid_1d, dims = [3] : (tensor<{kt}xi1>) -> tensor<{kvc}x{g}x{qt}x{kt}xi1>
+                %kneg_inf_t = stablehlo.broadcast_in_dim %kneg_inf, dims = [] : (tensor<f32>) -> {score_ty}
+                %kscores_m = \"stablehlo.select\"(%kvalid, %kscores_raw, %kneg_inf_t) : (tensor<{kvc}x{g}x{qt}x{kt}xi1>, {score_ty}, {score_ty}) -> {score_ty}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let score_for_max = if need_mask {
+        "%kscores_m"
+    } else {
+        "%kscores_raw"
+    };
+    let exp_block = if need_mask {
+        format!(
+            "                %kzero_sc = stablehlo.broadcast_in_dim %kzero, dims = [] : (tensor<f32>) -> {score_ty}
+                %kshifted = \"stablehlo.select\"(%kvalid, %kshifted_raw, %kzero_sc) : (tensor<{kvc}x{g}x{qt}x{kt}xi1>, {score_ty}, {score_ty}) -> {score_ty}
+                %kp_exp = stablehlo.exponential %kshifted : {score_ty}
+                %kp_f32 = \"stablehlo.select\"(%kvalid, %kp_exp, %kzero_sc) : (tensor<{kvc}x{g}x{qt}x{kt}xi1>, {score_ty}, {score_ty}) -> {score_ty}"
+        )
+    } else {
+        format!("                %kp_f32 = stablehlo.exponential %kshifted_raw : {score_ty}")
+    };
+
+    let k_tup = format!(
+        "tensor<i32>, tensor<i32>, tensor<i32>, {stat_ty}, {stat_ty}, {o_ty}, {q_tile_ty}, {kv_pad_ty}, {kv_pad_ty}"
+    );
+    let q_loop = format!(
+        "        %wzero_f = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+        %wzero_bf16 = stablehlo.convert %wzero_f : (tensor<f32>) -> tensor<bf16>
+        %qacc_init = stablehlo.broadcast_in_dim %wzero_bf16, dims = [] : (tensor<bf16>) -> {q_acc_ty}
+        %q_while:5 = \"stablehlo.while\"(%wc0, %qacc_init, %wqc_pad, %wkc, %wvc) ({{
+          ^bb0(%qi: tensor<i32>, %qacc: {q_acc_ty}, %qqc: {q_acc_ty}, %qkc: {kv_pad_ty}, %qvc: {kv_pad_ty}):
+            %qlim = stablehlo.constant dense<{q_tiles}> : tensor<i32>
+            %qcond = stablehlo.compare LT, %qi, %qlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+            stablehlo.return %qcond : tensor<i1>
+        }}, {{
+          ^bb0(%qi: tensor<i32>, %qacc: {q_acc_ty}, %qqc: {q_acc_ty}, %qkc: {kv_pad_ty}, %qvc: {kv_pad_ty}):
+            %ic0 = stablehlo.constant dense<0> : tensor<i32>
+            %ic1 = stablehlo.constant dense<1> : tensor<i32>
+            %iqstep = stablehlo.constant dense<{qt}> : tensor<i32>
+            %iqoff = stablehlo.multiply %qi, %iqstep : tensor<i32>
+            %iqtile = \"stablehlo.dynamic_slice\"(%qqc, %ic0, %ic0, %iqoff, %ic0) {{slice_sizes = array<i64: {kvc}, {g}, {qt}, {hd}>}} : ({q_acc_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {q_tile_ty}
+{k_lim_expr}
+            %ineg_inf_s = stablehlo.constant dense<0xFF800000> : tensor<f32>
+            %izero_s = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+            %m_init = stablehlo.broadcast_in_dim %ineg_inf_s, dims = [] : (tensor<f32>) -> {stat_ty}
+            %l_init = stablehlo.broadcast_in_dim %izero_s, dims = [] : (tensor<f32>) -> {stat_ty}
+            %o_init = stablehlo.broadcast_in_dim %izero_s, dims = [] : (tensor<f32>) -> {o_ty}
+            %k_while:9 = \"stablehlo.while\"(%ic0, %ik_lim, %iqoff, %m_init, %l_init, %o_init, %iqtile, %qkc, %qvc) ({{
+              ^bb0(%ki: tensor<i32>, %klim: tensor<i32>, %kqoff: tensor<i32>, %km: {stat_ty}, %kl: {stat_ty}, %ko: {o_ty}, %kq: {q_tile_ty}, %kkc: {kv_pad_ty}, %kvc: {kv_pad_ty}):
+                %kcond = stablehlo.compare LT, %ki, %klim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+                stablehlo.return %kcond : tensor<i1>
+            }}, {{
+              ^bb0(%ki: tensor<i32>, %klim: tensor<i32>, %kqoff: tensor<i32>, %km: {stat_ty}, %kl: {stat_ty}, %ko: {o_ty}, %kq: {q_tile_ty}, %kkc: {kv_pad_ty}, %kvc: {kv_pad_ty}):
+                %kc0 = stablehlo.constant dense<0> : tensor<i32>
+                %kc1 = stablehlo.constant dense<1> : tensor<i32>
+                %kstep = stablehlo.constant dense<{kt}> : tensor<i32>
+                %koff = stablehlo.multiply %ki, %kstep : tensor<i32>
+                %ktile = \"stablehlo.dynamic_slice\"(%kkc, %kc0, %koff, %kc0) {{slice_sizes = array<i64: {kvc}, {kt}, {hd}>}} : ({kv_pad_ty}, tensor<i32>, tensor<i32>, tensor<i32>) -> {kv_tile_ty}
+                %vtile = \"stablehlo.dynamic_slice\"(%kvc, %kc0, %koff, %kc0) {{slice_sizes = array<i64: {kvc}, {kt}, {hd}>}} : ({kv_pad_ty}, tensor<i32>, tensor<i32>, tensor<i32>) -> {kv_tile_ty}
+                %kqk = stablehlo.dot_general %kq, %ktile, batching_dims = [0] x [0], contracting_dims = [3] x [2], precision = [DEFAULT, DEFAULT] : ({q_tile_ty}, {kv_tile_ty}) -> {score_ty}
+                %kscale_s = stablehlo.constant dense<{scale_hex}> : tensor<f32>
+                %kscale = stablehlo.broadcast_in_dim %kscale_s, dims = [] : (tensor<f32>) -> {score_ty}
+                %kscores_raw = stablehlo.multiply %kqk, %kscale : {score_ty}
+                %kneg_inf = stablehlo.constant dense<0xFF800000> : tensor<f32>
+                %kzero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+{mask_setup}                %km_tile = \"stablehlo.reduce\"({score_for_max}, %kneg_inf) ({{
+                  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                    %m = stablehlo.maximum %a, %b : tensor<f32>
+                    stablehlo.return %m : tensor<f32>
+                }}) {{dimensions = array<i64: 3>}} : ({score_ty}, tensor<f32>) -> {stat_ty}
+                %km_new = stablehlo.maximum %km, %km_tile : {stat_ty}
+                %kfirst_s = stablehlo.compare EQ, %ki, %kc0, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+                %kfirst = stablehlo.broadcast_in_dim %kfirst_s, dims = [] : (tensor<i1>) -> tensor<{kvc}x{g}x{qt}xi1>
+                %kzero_st = stablehlo.broadcast_in_dim %kzero, dims = [] : (tensor<f32>) -> {stat_ty}
+                %km_diff_raw = stablehlo.subtract %km, %km_new : {stat_ty}
+                %km_diff = \"stablehlo.select\"(%kfirst, %kzero_st, %km_diff_raw) : (tensor<{kvc}x{g}x{qt}xi1>, {stat_ty}, {stat_ty}) -> {stat_ty}
+                %kalpha_exp = stablehlo.exponential %km_diff : {stat_ty}
+                %kalpha = \"stablehlo.select\"(%kfirst, %kzero_st, %kalpha_exp) : (tensor<{kvc}x{g}x{qt}xi1>, {stat_ty}, {stat_ty}) -> {stat_ty}
+                %km_new_b = stablehlo.broadcast_in_dim %km_new, dims = [0, 1, 2] : ({stat_ty}) -> {score_ty}
+                %kshifted_raw = stablehlo.subtract %kscores_raw, %km_new_b : {score_ty}
+{exp_block}
+                %kp_sum = \"stablehlo.reduce\"(%kp_f32, %kzero) ({{
+                  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                    %s = stablehlo.add %a, %b : tensor<f32>
+                    stablehlo.return %s : tensor<f32>
+                }}) {{dimensions = array<i64: 3>}} : ({score_ty}, tensor<f32>) -> {stat_ty}
+                %kl_scaled = stablehlo.multiply %kalpha, %kl : {stat_ty}
+                %kl_new = stablehlo.add %kl_scaled, %kp_sum : {stat_ty}
+                %kp_bf16 = stablehlo.convert %kp_f32 : ({score_ty}) -> {prob_ty}
+                %kpv = stablehlo.dot_general %kp_bf16, %vtile, batching_dims = [0] x [0], contracting_dims = [3] x [1], precision = [DEFAULT, DEFAULT] : ({prob_ty}, {kv_tile_ty}) -> {o_ty}
+                %kalpha_o = stablehlo.broadcast_in_dim %kalpha, dims = [0, 1, 2] : ({stat_ty}) -> {o_ty}
+                %ko_scaled = stablehlo.multiply %kalpha_o, %ko : {o_ty}
+                %ko_new = stablehlo.add %ko_scaled, %kpv : {o_ty}
+                %ki_next = stablehlo.add %ki, %kc1 : tensor<i32>
+                stablehlo.return %ki_next, %klim, %kqoff, %km_new, %kl_new, %ko_new, %kq, %kkc, %kvc : {k_tup}
+            }}) : ({k_tup}) -> ({k_tup})
+            %il_b = stablehlo.broadcast_in_dim %k_while#4, dims = [0, 1, 2] : ({stat_ty}) -> {o_ty}
+            %io_f32 = stablehlo.divide %k_while#5, %il_b : {o_ty}
+            %io_bf16 = stablehlo.convert %io_f32 : ({o_ty}) -> {q_tile_ty}
+            %qacc_next = \"stablehlo.dynamic_update_slice\"(%qacc, %io_bf16, %ic0, %ic0, %iqoff, %ic0) : ({q_acc_ty}, {q_tile_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {q_acc_ty}
+            %qi_next = stablehlo.add %qi, %ic1 : tensor<i32>
+            stablehlo.return %qi_next, %qacc_next, %qqc, %qkc, %qvc : tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty}
+        }}) : (tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty}) -> (tensor<i32>, {q_acc_ty}, {q_acc_ty}, {kv_pad_ty}, {kv_pad_ty})"
+    );
+
+    if chunks == 1 {
+        writeln!(
+            out,
+            "    %q_4d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{kvc}x{g}x{hd}xbf16>"
+        )?;
+        if q_pad > 0 {
+            writeln!(
+                out,
+                "    %qt_unpad = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{kvc}x{g}x{hd}xbf16>) -> {q_unpad_ty}
+    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{kvc}x{g}x{q_pad}x{hd}xbf16>
+    %wqc_pad = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 2 : i64}} : ({q_unpad_ty}, tensor<{kvc}x{g}x{q_pad}x{hd}xbf16>) -> {q_acc_ty}"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "    %wqc_pad = stablehlo.transpose %q_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{kvc}x{g}x{hd}xbf16>) -> {q_acc_ty}"
+            )?;
+        }
+        if k_pad > 0 {
+            writeln!(
+                out,
+                "    %kt_unpad = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{kvc}x{hd}xbf16>) -> {kv_unpad_ty}
+    %vt_unpad = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{kvc}x{hd}xbf16>) -> {kv_unpad_ty}
+    %kv_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{kvc}x{k_pad}x{hd}xbf16>
+    %wkc = \"stablehlo.concatenate\"(%kt_unpad, %kv_pad_zeros) {{dimension = 1 : i64}} : ({kv_unpad_ty}, tensor<{kvc}x{k_pad}x{hd}xbf16>) -> {kv_pad_ty}
+    %wvc = \"stablehlo.concatenate\"(%vt_unpad, %kv_pad_zeros) {{dimension = 1 : i64}} : ({kv_unpad_ty}, tensor<{kvc}x{k_pad}x{hd}xbf16>) -> {kv_pad_ty}"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "    %wkc = stablehlo.transpose %k_rot, dims = [1, 0, 2] : (tensor<{r}x{kvc}x{hd}xbf16>) -> {kv_pad_ty}
+    %wvc = stablehlo.transpose %v_3d, dims = [1, 0, 2] : (tensor<{r}x{kvc}x{hd}xbf16>) -> {kv_pad_ty}"
+            )?;
+        }
+        writeln!(
+            out,
+            "    %wc0 = stablehlo.constant dense<0> : tensor<i32>
+{q_loop}"
+        )?;
+        let out_var = if q_pad > 0 {
+            writeln!(
+                out,
+                "    %wacc_chunk = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: {kvc}, {g}, {r}, {hd}>, strides = array<i64: 1, 1, 1, 1>}} : ({q_acc_ty}) -> {q_unpad_ty}"
+            )?;
+            "%wacc_chunk"
+        } else {
+            "%q_while#1"
+        };
+        writeln!(
+            out,
+            "    %attn_t = stablehlo.transpose {out_var}, dims = [2, 0, 1, 3] : ({q_unpad_ty}) -> tensor<{r}x{kvc}x{g}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{kvc}x{g}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+        )?;
+        return Ok(());
+    }
+
+    let q_chunk_ty = format!("tensor<{chunks}x{kvc}x{g}x{r_qpad}x{hd}xbf16>");
+    let q_out_ty = format!("tensor<{chunks}x{kvc}x{g}x{r}x{hd}xbf16>");
+    let kv_chunk_ty = format!("tensor<{chunks}x{kvc}x{r_kpad}x{hd}xbf16>");
+    let kv_chunk_unpad_ty = format!("tensor<{chunks}x{kvc}x{r}x{hd}xbf16>");
+    writeln!(
+        out,
+        "    %q_5d = stablehlo.reshape %q_rot : (tensor<{r}x{h}x{hd}xbf16>) -> tensor<{r}x{chunks}x{kvc}x{g}x{hd}xbf16>"
+    )?;
+    if q_pad > 0 {
+        writeln!(
+            out,
+            "    %qt_unpad = stablehlo.transpose %q_5d, dims = [1, 2, 3, 0, 4] : (tensor<{r}x{chunks}x{kvc}x{g}x{hd}xbf16>) -> {q_out_ty}
+    %q_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{kvc}x{g}x{q_pad}x{hd}xbf16>
+    %qt = \"stablehlo.concatenate\"(%qt_unpad, %q_pad_zeros) {{dimension = 3 : i64}} : ({q_out_ty}, tensor<{chunks}x{kvc}x{g}x{q_pad}x{hd}xbf16>) -> {q_chunk_ty}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %qt = stablehlo.transpose %q_5d, dims = [1, 2, 3, 0, 4] : (tensor<{r}x{chunks}x{kvc}x{g}x{hd}xbf16>) -> {q_chunk_ty}"
+        )?;
+    }
+    writeln!(
+        out,
+        "    %k_4d = stablehlo.reshape %k_rot : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{chunks}x{kvc}x{hd}xbf16>
+    %v_4d = stablehlo.reshape %v_3d : (tensor<{r}x{kvh}x{hd}xbf16>) -> tensor<{r}x{chunks}x{kvc}x{hd}xbf16>"
+    )?;
+    if k_pad > 0 {
+        writeln!(
+            out,
+            "    %kt_unpad = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{kvc}x{hd}xbf16>) -> {kv_chunk_unpad_ty}
+    %vt_unpad = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{kvc}x{hd}xbf16>) -> {kv_chunk_unpad_ty}
+    %kv_pad_zeros = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> tensor<{chunks}x{kvc}x{k_pad}x{hd}xbf16>
+    %kt = \"stablehlo.concatenate\"(%kt_unpad, %kv_pad_zeros) {{dimension = 2 : i64}} : ({kv_chunk_unpad_ty}, tensor<{chunks}x{kvc}x{k_pad}x{hd}xbf16>) -> {kv_chunk_ty}
+    %vt = \"stablehlo.concatenate\"(%vt_unpad, %kv_pad_zeros) {{dimension = 2 : i64}} : ({kv_chunk_unpad_ty}, tensor<{chunks}x{kvc}x{k_pad}x{hd}xbf16>) -> {kv_chunk_ty}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "    %kt = stablehlo.transpose %k_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{kvc}x{hd}xbf16>) -> {kv_chunk_ty}
+    %vt = stablehlo.transpose %v_4d, dims = [1, 2, 0, 3] : (tensor<{r}x{chunks}x{kvc}x{hd}xbf16>) -> {kv_chunk_ty}"
+        )?;
+    }
+    let slice_line = if q_pad > 0 {
+        format!(
+            "        %wacc_chunk = \"stablehlo.slice\"(%q_while#1) {{start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: {kvc}, {g}, {r}, {hd}>, strides = array<i64: 1, 1, 1, 1>}} : ({q_acc_ty}) -> {q_unpad_ty}
+        %wpv_5d = stablehlo.reshape %wacc_chunk : ({q_unpad_ty}) -> tensor<1x{kvc}x{g}x{r}x{hd}xbf16>"
+        )
+    } else {
+        format!(
+            "        %wpv_5d = stablehlo.reshape %q_while#1 : ({q_unpad_ty}) -> tensor<1x{kvc}x{g}x{r}x{hd}xbf16>"
+        )
+    };
+    writeln!(
+        out,
+        "    %i_init = stablehlo.constant dense<0> : tensor<i32>
+    %acc_init = stablehlo.broadcast_in_dim %bf16_zero_s, dims = [] : (tensor<bf16>) -> {q_out_ty}
+    %attn_while:5 = \"stablehlo.while\"(%i_init, %acc_init, %qt, %kt, %vt) ({{
+      ^bb0(%wi: tensor<i32>, %wacc: {q_out_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_ty}, %wvt: {kv_chunk_ty}):
+        %wlim = stablehlo.constant dense<{chunks}> : tensor<i32>
+        %wcond = stablehlo.compare LT, %wi, %wlim, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        stablehlo.return %wcond : tensor<i1>
+    }}, {{
+      ^bb0(%wi: tensor<i32>, %wacc: {q_out_ty}, %wqt: {q_chunk_ty}, %wkt: {kv_chunk_ty}, %wvt: {kv_chunk_ty}):
+        %wc0 = stablehlo.constant dense<0> : tensor<i32>
+        %wc1 = stablehlo.constant dense<1> : tensor<i32>
+        %wqc_5d = \"stablehlo.dynamic_slice\"(%wqt, %wi, %wc0, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {kvc}, {g}, {r_qpad}, {hd}>}} : ({q_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{kvc}x{g}x{r_qpad}x{hd}xbf16>
+        %wqc_pad = stablehlo.reshape %wqc_5d : (tensor<1x{kvc}x{g}x{r_qpad}x{hd}xbf16>) -> {q_acc_ty}
+        %wkc_4d = \"stablehlo.dynamic_slice\"(%wkt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {kvc}, {r_kpad}, {hd}>}} : ({kv_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{kvc}x{r_kpad}x{hd}xbf16>
+        %wkc = stablehlo.reshape %wkc_4d : (tensor<1x{kvc}x{r_kpad}x{hd}xbf16>) -> {kv_pad_ty}
+        %wvc_4d = \"stablehlo.dynamic_slice\"(%wvt, %wi, %wc0, %wc0, %wc0) {{slice_sizes = array<i64: 1, {kvc}, {r_kpad}, {hd}>}} : ({kv_chunk_ty}, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x{kvc}x{r_kpad}x{hd}xbf16>
+        %wvc = stablehlo.reshape %wvc_4d : (tensor<1x{kvc}x{r_kpad}x{hd}xbf16>) -> {kv_pad_ty}
+{q_loop}
+{slice_line}
+        %wacc_next = \"stablehlo.dynamic_update_slice\"(%wacc, %wpv_5d, %wi, %wc0, %wc0, %wc0, %wc0) : ({q_out_ty}, tensor<1x{kvc}x{g}x{r}x{hd}xbf16>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> {q_out_ty}
+        %wi_next = stablehlo.add %wi, %wc1 : tensor<i32>
+        stablehlo.return %wi_next, %wacc_next, %wqt, %wkt, %wvt : tensor<i32>, {q_out_ty}, {q_chunk_ty}, {kv_chunk_ty}, {kv_chunk_ty}
+    }}) : (tensor<i32>, {q_out_ty}, {q_chunk_ty}, {kv_chunk_ty}, {kv_chunk_ty}) -> (tensor<i32>, {q_out_ty}, {q_chunk_ty}, {kv_chunk_ty}, {kv_chunk_ty})
+    %attn_t = stablehlo.transpose %attn_while#1, dims = [3, 0, 1, 2, 4] : ({q_out_ty}) -> tensor<{r}x{chunks}x{kvc}x{g}x{hd}xbf16>
+    %attn_flat = stablehlo.reshape %attn_t : (tensor<{r}x{chunks}x{kvc}x{g}x{hd}xbf16>) -> tensor<{r}x{q_width}xbf16>"
+    )?;
+    Ok(())
+}
+
+/// Emits one Qwen3-VL text transformer layer with fused QKV (`%wqkv`), fused gate+up (`%wgate_up`),
+/// native grouped GQA, and Q+K-tiled online-softmax attention with upper-triangle causal K-tile skip.
+pub fn emit_qwen3_vl_text_layer_tiled(spec: &Qwen3VlTiledLayerHloSpec) -> Result<String> {
+    let r = spec.rows;
+    let d = spec.hidden;
+    let h = spec.heads;
+    let kvh = spec.kv_heads;
+    let hd = spec.head_dim;
+    let inter = spec.intermediate;
+    let kvc = spec.kv_head_chunk;
+    ensure!(
+        r > 0 && d > 0 && h > 0 && kvh > 0 && hd > 0 && inter > 0,
+        "tiled qwen3_vl layer dims must be positive: {spec:?}"
+    );
+    ensure!(
+        h.is_multiple_of(kvh) && kvc > 0 && kvh.is_multiple_of(kvc) && hd.is_multiple_of(2),
+        "tiled qwen3_vl head geometry invalid: {spec:?}"
+    );
+    ensure!(
+        spec.q_tile > 0 && spec.q_tile < r && spec.k_tile > 0 && spec.k_tile < r,
+        "tiled qwen3_vl requires 0 < q_tile, k_tile < rows: {spec:?}"
+    );
+    ensure!(
+        spec.rms_norm_eps.is_finite() && spec.rms_norm_eps > 0.0,
+        "tiled qwen3_vl rms_norm_eps invalid: {}",
+        spec.rms_norm_eps
+    );
+    let q_width = h * hd;
+    let kv_width = kvh * hd;
+    let qkv_width = q_width + 2 * kv_width;
+    let qk_end = q_width + kv_width;
+    let inter2 = 2 * inter;
+    let group = h / kvh;
+    let half = hd / 2;
+    let scale_hex = f32_hex(1.0f32 / (hd as f32).sqrt());
+
+    let mut out = String::with_capacity(20_480);
+    writeln!(
+        out,
+        "module @ff_qwen3_vl_text_layer_tiled {{
+  func.func public @main(
+    %x: tensor<{r}x{d}xbf16>,
+    %rope: tensor<{r}x{hd}xbf16>,
+    %norm1_w: tensor<{d}xbf16>,
+    %wqkv: tensor<{qkv_width}x{d}xbf16>,
+    %qn_w: tensor<{hd}xbf16>,
+    %kn_w: tensor<{hd}xbf16>,
+    %wo: tensor<{d}x{q_width}xbf16>,
+    %norm2_w: tensor<{d}xbf16>,
+    %wgate_up: tensor<{inter2}x{d}xbf16>,
+    %wdown: tensor<{d}x{inter}xbf16>
+  ) -> tensor<{r}x{d}xbf16> {{
+    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("h1", "%x", "%norm1_w"),
+        &[r],
+        d,
+        spec.rms_norm_eps,
+    )?;
+    writeln!(
+        out,
+        "    %qkv_f32 = stablehlo.dot_general %h1, %wqkv, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{d}xbf16>, tensor<{qkv_width}x{d}xbf16>) -> tensor<{r}x{qkv_width}xf32>
+    %qkv = stablehlo.convert %qkv_f32 : (tensor<{r}x{qkv_width}xf32>) -> tensor<{r}x{qkv_width}xbf16>
+    %q_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {r}, {q_width}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{qkv_width}xbf16>) -> tensor<{r}x{q_width}xbf16>
+    %k_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {q_width}>, limit_indices = array<i64: {r}, {qk_end}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{qkv_width}xbf16>) -> tensor<{r}x{kv_width}xbf16>
+    %v_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {qk_end}>, limit_indices = array<i64: {r}, {qkv_width}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{qkv_width}xbf16>) -> tensor<{r}x{kv_width}xbf16>
+    %q_3d = stablehlo.reshape %q_2d : (tensor<{r}x{q_width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %k_3d = stablehlo.reshape %k_2d : (tensor<{r}x{kv_width}xbf16>) -> tensor<{r}x{kvh}x{hd}xbf16>
+    %v_3d = stablehlo.reshape %v_2d : (tensor<{r}x{kv_width}xbf16>) -> tensor<{r}x{kvh}x{hd}xbf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("qn", "%q_3d", "%qn_w"),
+        &[r, h],
+        hd,
+        spec.rms_norm_eps,
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("kn", "%k_3d", "%kn_w"),
+        &[r, kvh],
+        hd,
+        spec.rms_norm_eps,
+    )?;
+    writeln!(
+        out,
+        "    %cos_2d = \"stablehlo.slice\"(%rope) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {r}, {half}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{hd}xbf16>) -> tensor<{r}x{half}xbf16>
+    %sin_2d = \"stablehlo.slice\"(%rope) {{start_indices = array<i64: 0, {half}>, limit_indices = array<i64: {r}, {hd}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{hd}xbf16>) -> tensor<{r}x{half}xbf16>
+    %cos_q = stablehlo.broadcast_in_dim %cos_2d, dims = [0, 2] : (tensor<{r}x{half}xbf16>) -> tensor<{r}x{h}x{half}xbf16>
+    %sin_q = stablehlo.broadcast_in_dim %sin_2d, dims = [0, 2] : (tensor<{r}x{half}xbf16>) -> tensor<{r}x{h}x{half}xbf16>
+    %cos_k = stablehlo.broadcast_in_dim %cos_2d, dims = [0, 2] : (tensor<{r}x{half}xbf16>) -> tensor<{r}x{kvh}x{half}xbf16>
+    %sin_k = stablehlo.broadcast_in_dim %sin_2d, dims = [0, 2] : (tensor<{r}x{half}xbf16>) -> tensor<{r}x{kvh}x{half}xbf16>"
+    )?;
+    push_full_rope_3d(&mut out, "q_rot", "%qn", ("%cos_q", "%sin_q"), (r, h, hd))?;
+    push_full_rope_3d(&mut out, "k_rot", "%kn", ("%cos_k", "%sin_k"), (r, kvh, hd))?;
+    push_tiled_online_sdpa(
+        &mut out,
+        TiledSdpaSpec {
+            rows: r,
+            kv_heads: kvh,
+            group,
+            head_dim: hd,
+            kv_chunk: kvc,
+            q_tile: spec.q_tile,
+            k_tile: spec.k_tile,
+            causal: spec.causal,
+        },
+        &scale_hex,
+    )?;
+    writeln!(
+        out,
+        "    %aout_f32 = stablehlo.dot_general %attn_flat, %wo, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{q_width}xbf16>, tensor<{d}x{q_width}xbf16>) -> tensor<{r}x{d}xf32>
+    %aout = stablehlo.convert %aout_f32 : (tensor<{r}x{d}xf32>) -> tensor<{r}x{d}xbf16>
+    %x_mid = stablehlo.add %x, %aout : tensor<{r}x{d}xbf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("h2", "%x_mid", "%norm2_w"),
+        &[r],
+        d,
+        spec.rms_norm_eps,
+    )?;
+    writeln!(
+        out,
+        "    %gu_f32 = stablehlo.dot_general %h2, %wgate_up, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{d}xbf16>, tensor<{inter2}x{d}xbf16>) -> tensor<{r}x{inter2}xf32>
+    %gu = stablehlo.convert %gu_f32 : (tensor<{r}x{inter2}xf32>) -> tensor<{r}x{inter2}xbf16>
+    %gate = \"stablehlo.slice\"(%gu) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {r}, {inter}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{inter2}xbf16>) -> tensor<{r}x{inter}xbf16>
+    %up = \"stablehlo.slice\"(%gu) {{start_indices = array<i64: 0, {inter}>, limit_indices = array<i64: {r}, {inter2}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{inter2}xbf16>) -> tensor<{r}x{inter}xbf16>
+    %g_f32 = stablehlo.convert %gate : (tensor<{r}x{inter}xbf16>) -> tensor<{r}x{inter}xf32>
+    %g_sig = stablehlo.logistic %g_f32 : tensor<{r}x{inter}xf32>
+    %g_silu_f32 = stablehlo.multiply %g_f32, %g_sig : tensor<{r}x{inter}xf32>
+    %g_silu = stablehlo.convert %g_silu_f32 : (tensor<{r}x{inter}xf32>) -> tensor<{r}x{inter}xbf16>
+    %mlp_act = stablehlo.multiply %g_silu, %up : tensor<{r}x{inter}xbf16>
+    %down_f32 = stablehlo.dot_general %mlp_act, %wdown, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{r}x{inter}xbf16>, tensor<{d}x{inter}xbf16>) -> tensor<{r}x{d}xf32>
+    %down = stablehlo.convert %down_f32 : (tensor<{r}x{d}xf32>) -> tensor<{r}x{d}xbf16>
+    %out = stablehlo.add %x_mid, %down : tensor<{r}x{d}xbf16>
+    func.return %out : tensor<{r}x{d}xbf16>
+  }}
+}}"
+    )?;
+    Ok(out)
+}
+
+/// Emits one MiniMax-H3 token refiner block with fused QKV, optional fused QKV-LoRA-A,
+/// and Q+K-tiled online-softmax bidirectional attention (eliminating O(R^2) score materialization).
+pub fn emit_h3_dit_refiner_block_tiled(spec: &DitRefinerTiledHloSpec) -> Result<String> {
+    let (r, d, h, hd, f, hc, lr) = (
+        spec.rows,
+        spec.hidden,
+        spec.heads,
+        spec.head_dim,
+        spec.ffn,
+        spec.head_chunk,
+        spec.lora_rank,
+    );
+    ensure!(
+        r > 0 && d > 0 && h > 0 && hd > 0 && f > 0 && hc > 0 && h.is_multiple_of(hc),
+        "tiled refiner block dims invalid: {spec:?}"
+    );
+    ensure!(
+        spec.q_tile > 0 && spec.q_tile < r && spec.k_tile > 0 && spec.k_tile < r,
+        "tiled refiner requires 0 < q_tile, k_tile < rows: {spec:?}"
+    );
+    ensure!(
+        spec.norm_eps.is_finite()
+            && spec.norm_eps > 0.0
+            && spec.qk_norm_eps.is_finite()
+            && spec.qk_norm_eps > 0.0,
+        "tiled refiner RMSNorm eps invalid"
+    );
+    let width = h * hd;
+    let qkv_width = 3 * width;
+    let ffn2 = 2 * f;
+    let scale_hex = f32_hex(1.0f32 / (hd as f32).sqrt());
+    let lora_args = if lr > 0 {
+        let lr3 = 3 * lr;
+        format!(
+            ",
+    %lora_scale: tensor<1xf32>,
+    %wqkv_a: tensor<{lr3}x{d}xbf16>,
+    %wq_b: tensor<{width}x{lr}xbf16>,
+    %wk_b: tensor<{width}x{lr}xbf16>,
+    %wv_b: tensor<{width}x{lr}xbf16>,
+    %wout_a: tensor<{lr}x{width}xbf16>,
+    %wout_b: tensor<{d}x{lr}xbf16>,
+    %wff0_a: tensor<{lr}x{d}xbf16>,
+    %wff0_b: tensor<{ffn2}x{lr}xbf16>,
+    %wff2_a: tensor<{lr}x{f}xbf16>,
+    %wff2_b: tensor<{d}x{lr}xbf16>"
+        )
+    } else {
+        String::new()
+    };
+
+    let mut out = String::with_capacity(20_480);
+    writeln!(
+        out,
+        "module @ff_h3_dit_refiner_block_tiled {{
+  func.func public @main(
+    %x: tensor<{r}x{d}xbf16>,
+    %norm1_w: tensor<{d}xbf16>,
+    %wqkv: tensor<{qkv_width}x{d}xbf16>,
+    %norm_q_w: tensor<{hd}xbf16>,
+    %norm_k_w: tensor<{hd}xbf16>,
+    %wout: tensor<{d}x{width}xbf16>,
+    %norm2_w: tensor<{d}xbf16>,
+    %wff0: tensor<{ffn2}x{d}xbf16>,
+    %wff2: tensor<{d}x{f}xbf16>{lora_args}
+  ) -> tensor<{r}x{d}xbf16> {{
+    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>"
+    )?;
+    if lr > 0 {
+        writeln!(
+            out,
+            "    %lora_scale_s = stablehlo.reshape %lora_scale : (tensor<1xf32>) -> tensor<f32>"
+        )?;
+    }
+    push_rms_norm_bf16(&mut out, ("h1", "%x", "%norm1_w"), &[r], d, spec.norm_eps)?;
+    push_fused_qkv_bf16(&mut out, "%h1", (r, d, width), (lr > 0).then_some(lr))?;
+    writeln!(
+        out,
+        "    %q_3d = stablehlo.reshape %q_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %k_3d = stablehlo.reshape %k_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %v_3d = stablehlo.reshape %v_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("q_rot", "%q_3d", "%norm_q_w"),
+        &[r, h],
+        hd,
+        spec.qk_norm_eps,
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("k_rot", "%k_3d", "%norm_k_w"),
+        &[r, h],
+        hd,
+        spec.qk_norm_eps,
+    )?;
+    push_tiled_online_sdpa(
+        &mut out,
+        TiledSdpaSpec {
+            rows: r,
+            kv_heads: h,
+            group: 1,
+            head_dim: hd,
+            kv_chunk: hc,
+            q_tile: spec.q_tile,
+            k_tile: spec.k_tile,
+            causal: false,
+        },
+        &scale_hex,
+    )?;
+    let out_lora = (lr > 0).then_some(("%wout_a", "%wout_b", "%lora_scale_s", lr));
+    push_bf16_linear(
+        &mut out,
+        "    ",
+        ("aout", "%attn_flat", "%wout"),
+        (r, width, d),
+        out_lora,
+    )?;
+    writeln!(
+        out,
+        "    %x_mid = stablehlo.add %x, %aout : tensor<{r}x{d}xbf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("h2", "%x_mid", "%norm2_w"),
+        &[r],
+        d,
+        spec.norm_eps,
+    )?;
+    let ff0_lora = (lr > 0).then_some(("%wff0_a", "%wff0_b", "%lora_scale_s", lr));
+    let ff2_lora = (lr > 0).then_some(("%wff2_a", "%wff2_b", "%lora_scale_s", lr));
+    push_bf16_linear(
+        &mut out,
+        "    ",
+        ("up", "%h2", "%wff0"),
+        (r, d, ffn2),
+        ff0_lora,
+    )?;
+    push_swiglu_act(&mut out, "    ", ("ff_act", "%up"), (r, f))?;
+    push_bf16_linear(
+        &mut out,
+        "    ",
+        ("ff_out", "%ff_act", "%wff2"),
+        (r, f, d),
+        ff2_lora,
+    )?;
+    writeln!(
+        out,
+        "    %out = stablehlo.add %x_mid, %ff_out : tensor<{r}x{d}xbf16>
+    func.return %out : tensor<{r}x{d}xbf16>
+  }}
+}}"
+    )?;
+    Ok(out)
+}
+
+/// Emits one MiniMax-H3 DiT main block with fused QKV (`%wqkv [3*width, hidden]`), fused QKV LoRA-A
+/// (`%wqkv_a [3*rank, hidden]`, widening LoRA-A `N=128 -> 384` for v6e 256x256 MXU), single-gather AdaLN,
+/// and Q+K-tiled online-softmax attention (`k_tile > 0`).
+pub fn emit_h3_dit_block_fused_qkv(spec: &DitBlockHloSpec) -> Result<String> {
+    let (r, d, h, hd, f, rot, hc, p, lr) = (
+        spec.rows,
+        spec.hidden,
+        spec.heads,
+        spec.head_dim,
+        spec.ffn,
+        spec.rotary_dim,
+        spec.head_chunk,
+        spec.adaln_pairs,
+        spec.lora_rank,
+    );
+    ensure!(
+        r > 0 && d > 0 && h > 0 && hd > 0 && f > 0 && p > 0,
+        "fused-QKV DiT block dims must be positive: {spec:?}"
+    );
+    ensure!(
+        rot > 0 && rot <= hd && rot.is_multiple_of(2) && hc > 0 && h.is_multiple_of(hc),
+        "fused-QKV DiT block head/rotary geometry invalid: {spec:?}"
+    );
+    ensure!(
+        spec.q_tile > 0 && spec.q_tile < r && spec.k_tile > 0 && spec.k_tile < r,
+        "fused-QKV DiT block requires 0 < q_tile, k_tile < rows: {spec:?}"
+    );
+    ensure!(
+        spec.ffn_chunk == 0 || spec.ffn_chunk < r,
+        "fused-QKV DiT block ffn_chunk {} must be 0 or < rows {r}",
+        spec.ffn_chunk
+    );
+    ensure!(
+        spec.norm_eps.is_finite()
+            && spec.norm_eps > 0.0
+            && spec.qk_norm_eps.is_finite()
+            && spec.qk_norm_eps > 0.0,
+        "fused-QKV DiT block RMSNorm eps invalid"
+    );
+
+    let width = h * hd;
+    let qkv_width = 3 * width;
+    let half_rot = rot / 2;
+    let ffn2 = 2 * f;
+    let scale_hex = f32_hex(1.0f32 / (hd as f32).sqrt());
+    let lora_args = if lr > 0 {
+        let lr3 = 3 * lr;
+        format!(
+            ",
+    %lora_scale: tensor<1xf32>,
+    %wqkv_a: tensor<{lr3}x{d}xbf16>,
+    %wq_b: tensor<{width}x{lr}xbf16>,
+    %wk_b: tensor<{width}x{lr}xbf16>,
+    %wv_b: tensor<{width}x{lr}xbf16>,
+    %wout_a: tensor<{lr}x{width}xbf16>,
+    %wout_b: tensor<{d}x{lr}xbf16>,
+    %wff0_a: tensor<{lr}x{d}xbf16>,
+    %wff0_b: tensor<{ffn2}x{lr}xbf16>,
+    %wff2_a: tensor<{lr}x{f}xbf16>,
+    %wff2_b: tensor<{d}x{lr}xbf16>"
+        )
+    } else {
+        String::new()
+    };
+
+    let mut out = String::with_capacity(24_576);
+    writeln!(
+        out,
+        "module @ff_h3_dit_block_fused_qkv {{
+  func.func public @main(
+    %x: tensor<{r}x{d}xbf16>,
+    %adaln: tensor<{p}x6x{d}xbf16>,
+    %row_pairs: tensor<{r}xi32>,
+    %rotary: tensor<{r}x{rot}xbf16>,
+    %norm1_w: tensor<{d}xbf16>,
+    %wqkv: tensor<{qkv_width}x{d}xbf16>,
+    %norm_q_w: tensor<{hd}xbf16>,
+    %norm_k_w: tensor<{hd}xbf16>,
+    %wout: tensor<{d}x{width}xbf16>,
+    %norm2_w: tensor<{d}xbf16>,
+    %wff0: tensor<{ffn2}x{d}xbf16>,
+    %wff2: tensor<{d}x{f}xbf16>{lora_args}
+  ) -> tensor<{r}x{d}xbf16> {{
+    %f32_zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %f32_one = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+    %bf16_zero_s = stablehlo.convert %f32_zero : (tensor<f32>) -> tensor<bf16>
+    %bf16_one_s = stablehlo.convert %f32_one : (tensor<f32>) -> tensor<bf16>
+    %bf16_one = stablehlo.broadcast_in_dim %bf16_one_s, dims = [] : (tensor<bf16>) -> tensor<{r}x{d}xbf16>"
+    )?;
+    if lr > 0 {
+        writeln!(
+            out,
+            "    %lora_scale_s = stablehlo.reshape %lora_scale : (tensor<1xf32>) -> tensor<f32>"
+        )?;
+    }
+    writeln!(
+        out,
+        "    %adaln_rows = \"stablehlo.gather\"(%adaln, %row_pairs) {{dimension_numbers = #stablehlo.gather<offset_dims = [1, 2], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 6, {d}>}} : (tensor<{p}x6x{d}xbf16>, tensor<{r}xi32>) -> tensor<{r}x6x{d}xbf16>"
+    )?;
+    push_rms_norm_bf16(&mut out, ("n1", "%x", "%norm1_w"), &[r], d, spec.norm_eps)?;
+    push_adaln_slot(&mut out, "shift_msa", 0, spec)?;
+    push_adaln_slot(&mut out, "scale_msa", 1, spec)?;
+    writeln!(
+        out,
+        "    %msa_scale = stablehlo.add %bf16_one, %scale_msa : tensor<{r}x{d}xbf16>
+    %msa_mul = stablehlo.multiply %n1, %msa_scale : tensor<{r}x{d}xbf16>
+    %h1 = stablehlo.add %msa_mul, %shift_msa : tensor<{r}x{d}xbf16>"
+    )?;
+    push_fused_qkv_bf16(&mut out, "%h1", (r, d, width), (lr > 0).then_some(lr))?;
+    writeln!(
+        out,
+        "    %q_3d = stablehlo.reshape %q_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %k_3d = stablehlo.reshape %k_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>
+    %v_3d = stablehlo.reshape %v_2d : (tensor<{r}x{width}xbf16>) -> tensor<{r}x{h}x{hd}xbf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("qn", "%q_3d", "%norm_q_w"),
+        &[r, h],
+        hd,
+        spec.qk_norm_eps,
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("kn", "%k_3d", "%norm_k_w"),
+        &[r, h],
+        hd,
+        spec.qk_norm_eps,
+    )?;
+    writeln!(
+        out,
+        "    %cos_2d = \"stablehlo.slice\"(%rotary) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {r}, {half_rot}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{rot}xbf16>) -> tensor<{r}x{half_rot}xbf16>
+    %sin_2d = \"stablehlo.slice\"(%rotary) {{start_indices = array<i64: 0, {half_rot}>, limit_indices = array<i64: {r}, {rot}>, strides = array<i64: 1, 1>}} : (tensor<{r}x{rot}xbf16>) -> tensor<{r}x{half_rot}xbf16>
+    %cos_b = stablehlo.broadcast_in_dim %cos_2d, dims = [0, 2] : (tensor<{r}x{half_rot}xbf16>) -> tensor<{r}x{h}x{half_rot}xbf16>
+    %sin_b = stablehlo.broadcast_in_dim %sin_2d, dims = [0, 2] : (tensor<{r}x{half_rot}xbf16>) -> tensor<{r}x{h}x{half_rot}xbf16>"
+    )?;
+    push_rope_3d(&mut out, "q_rot", "%qn", spec)?;
+    push_rope_3d(&mut out, "k_rot", "%kn", spec)?;
+    push_tiled_online_sdpa(
+        &mut out,
+        TiledSdpaSpec {
+            rows: r,
+            kv_heads: h,
+            group: 1,
+            head_dim: hd,
+            kv_chunk: hc,
+            q_tile: spec.q_tile,
+            k_tile: spec.k_tile,
+            causal: false,
+        },
+        &scale_hex,
+    )?;
+    let out_lora = (lr > 0).then_some(("%wout_a", "%wout_b", "%lora_scale_s", lr));
+    push_bf16_linear(
+        &mut out,
+        "    ",
+        ("aout", "%attn_flat", "%wout"),
+        (r, width, d),
+        out_lora,
+    )?;
+    push_adaln_slot(&mut out, "gate_msa", 2, spec)?;
+    writeln!(
+        out,
+        "    %gated_attn = stablehlo.multiply %gate_msa, %aout : tensor<{r}x{d}xbf16>
+    %x_mid = stablehlo.add %x, %gated_attn : tensor<{r}x{d}xbf16>"
+    )?;
+    push_rms_norm_bf16(
+        &mut out,
+        ("n2", "%x_mid", "%norm2_w"),
+        &[r],
+        d,
+        spec.norm_eps,
+    )?;
+    push_adaln_slot(&mut out, "shift_mlp", 3, spec)?;
+    push_adaln_slot(&mut out, "scale_mlp", 4, spec)?;
+    writeln!(
+        out,
+        "    %mlp_scale = stablehlo.add %bf16_one, %scale_mlp : tensor<{r}x{d}xbf16>
+    %mlp_mul = stablehlo.multiply %n2, %mlp_scale : tensor<{r}x{d}xbf16>
+    %h2 = stablehlo.add %mlp_mul, %shift_mlp : tensor<{r}x{d}xbf16>"
+    )?;
+    if spec.ffn_chunk > 0 {
+        push_chunked_swiglu_ffn(
+            &mut out,
+            (r, d, f, spec.ffn_chunk),
+            lr,
+            #[cfg(test)]
+            spec.repeat_ffn_input,
+        )?;
+    } else {
+        let ff0_lora = (lr > 0).then_some(("%wff0_a", "%wff0_b", "%lora_scale_s", lr));
+        let ff2_lora = (lr > 0).then_some(("%wff2_a", "%wff2_b", "%lora_scale_s", lr));
+        push_bf16_linear(
+            &mut out,
+            "    ",
+            ("up", "%h2", "%wff0"),
+            (r, d, ffn2),
+            ff0_lora,
+        )?;
+        push_swiglu_act(&mut out, "    ", ("ff_act", "%up"), (r, f))?;
+        push_bf16_linear(
+            &mut out,
+            "    ",
+            ("ff_out", "%ff_act", "%wff2"),
+            (r, f, d),
+            ff2_lora,
+        )?;
+    }
+    push_adaln_slot(&mut out, "gate_mlp", 5, spec)?;
+    writeln!(
+        out,
+        "    %gated_ff = stablehlo.multiply %gate_mlp, %ff_out : tensor<{r}x{d}xbf16>
+    %out = stablehlo.add %x_mid, %gated_ff : tensor<{r}x{d}xbf16>
+    func.return %out : tensor<{r}x{d}xbf16>
+  }}
+}}"
+    )?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod v6e_tiled_tests {
+    use super::*;
+
+    fn count_dot_precisions(mlir: &str) -> (usize, usize) {
+        let mut f32_highest = 0usize;
+        let mut bf16_default = 0usize;
+        for line in mlir.lines() {
+            if !line.contains("stablehlo.dot_general") {
+                continue;
+            }
+            if line.contains("precision = [HIGHEST, HIGHEST]") {
+                f32_highest += 1;
+            } else if line.contains("precision = [DEFAULT, DEFAULT]") {
+                bf16_default += 1;
+            }
+        }
+        (f32_highest, bf16_default)
+    }
+
+    #[test]
+    fn emits_tiled_causal_gqa_qwen3_vl_and_refiner_and_fused_qkv_dit() -> Result<()> {
+        // 1. Qwen3-VL causal Q+K-tiled native GQA with fused QKV & gate+up (6 BF16 dots vs 9).
+        let qwen_causal = emit_qwen3_vl_text_layer_tiled(&Qwen3VlTiledLayerHloSpec {
+            rows: 2044,
+            hidden: 5120,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 25600,
+            kv_head_chunk: 2,
+            q_tile: 256,
+            k_tile: 256,
+            rms_norm_eps: 1e-6,
+            causal: true,
+        })?;
+        assert_eq!(count_dot_precisions(&qwen_causal), (0, 6));
+        assert!(qwen_causal.contains("%wqkv: tensor<10240x5120xbf16>"));
+        assert!(qwen_causal.contains("%wgate_up: tensor<51200x5120xbf16>"));
+        assert!(qwen_causal.contains("tensor<2x8x256x256xf32>"));
+        assert!(qwen_causal.contains("%ik_causal_lim = stablehlo.divide"));
+        assert!(!qwen_causal.contains("%k_rep") && !qwen_causal.contains("%v_rep"));
+        assert!(qwen_causal.contains("limit_indices = array<i64: 2, 8, 2044, 128>"));
+
+        // kv_head_chunk == kv_heads omits outer head loop; non-causal omits %ik_causal_lim.
+        let qwen_single = emit_qwen3_vl_text_layer_tiled(&Qwen3VlTiledLayerHloSpec {
+            rows: 512,
+            hidden: 5120,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            intermediate: 25600,
+            kv_head_chunk: 8,
+            q_tile: 256,
+            k_tile: 256,
+            rms_norm_eps: 1e-6,
+            causal: false,
+        })?;
+        assert!(!qwen_single.contains("%attn_while"));
+        assert!(!qwen_single.contains("%ik_causal_lim"));
+
+        // 2. DiT token refiner Q+K-tiled with fused QKV and online LoRA (16 BF16 dots vs 20).
+        let ref_tiled = emit_h3_dit_refiner_block_tiled(&DitRefinerTiledHloSpec {
+            rows: 2044,
+            hidden: 5376,
+            heads: 56,
+            head_dim: 128,
+            ffn: 14336,
+            head_chunk: 2,
+            q_tile: 256,
+            k_tile: 512,
+            lora_rank: 128,
+            norm_eps: 1e-5,
+            qk_norm_eps: 1e-5,
+        })?;
+        assert_eq!(count_dot_precisions(&ref_tiled), (0, 16));
+        assert!(ref_tiled.contains("%wqkv: tensor<21504x5376xbf16>"));
+        assert!(ref_tiled.contains("%wqkv_a: tensor<384x5376xbf16>"));
+        assert!(ref_tiled.contains("tensor<2x1x256x512xf32>"));
+
+        // 3. Fused-QKV H3 Video DiT block targeting v6e (q_tile=1024, k_tile=2048, hc=1).
+        let dit_v6 = emit_h3_dit_block_fused_qkv(&DitBlockHloSpec {
+            rows: 40_045,
+            hidden: 5376,
+            heads: 56,
+            head_dim: 128,
+            ffn: 14336,
+            rotary_dim: 96,
+            head_chunk: 1,
+            q_tile: 1024,
+            k_tile: 2048,
+            ffn_chunk: 8192,
+            repeat_ffn_input: false,
+            lora_rank: 128,
+            mask_last_key_tile: false,
+            adaln_pairs: 25,
+            norm_eps: 1e-5,
+            qk_norm_eps: 1e-5,
+        })?;
+        assert_eq!(count_dot_precisions(&dit_v6), (0, 16));
+        assert_eq!(dit_v6.matches("\"stablehlo.gather\"").count(), 1);
+        assert!(dit_v6.contains("%wqkv: tensor<21504x5376xbf16>"));
+        assert!(dit_v6.contains("%wqkv_a: tensor<384x5376xbf16>"));
+        assert!(dit_v6.contains("tensor<1x1x1024x2048xf32>"));
+        assert!(dit_v6.contains("limit_indices = array<i64: 1, 1, 40045, 128>"));
+
+        // Invalid specs error explicitly.
+        assert!(
+            emit_qwen3_vl_text_layer_tiled(&Qwen3VlTiledLayerHloSpec {
+                rows: 256,
+                hidden: 5120,
+                heads: 64,
+                kv_heads: 8,
+                head_dim: 128,
+                intermediate: 25600,
+                kv_head_chunk: 3,
+                q_tile: 128,
+                k_tile: 128,
+                rms_norm_eps: 1e-6,
+                causal: true,
+            })
+            .is_err()
+        );
+        assert!(
+            emit_h3_dit_block_fused_qkv(&DitBlockHloSpec {
+                rows: 40_045,
+                hidden: 5376,
+                heads: 56,
+                head_dim: 128,
+                ffn: 14336,
+                rotary_dim: 96,
+                head_chunk: 1,
+                q_tile: 1024,
+                k_tile: 0,
+                ffn_chunk: 8192,
+                repeat_ffn_input: false,
+                lora_rank: 0,
+                mask_last_key_tile: false,
+                adaln_pairs: 25,
+                norm_eps: 1e-5,
+                qk_norm_eps: 1e-5,
+            })
+            .is_err()
+        );
         Ok(())
     }
 }

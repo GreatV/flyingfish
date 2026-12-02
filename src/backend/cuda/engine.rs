@@ -4719,6 +4719,10 @@ impl Engine {
             );
             return Ok(());
         }
+        ensure!(
+            !self.device.info.arch.fp16_stored_half(),
+            "Turing target-chain verification requires matching physical FP16 QKV projection and RoPE KV cache writes"
+        );
         if spec.verification.is_some() {
             return Ok(());
         }
@@ -4767,6 +4771,10 @@ impl Engine {
     }
 
     fn ensure_tree_attention(&mut self) -> Result<()> {
+        ensure!(
+            !self.device.info.arch.fp16_stored_half(),
+            "Turing target-tree verification requires matching physical FP16 QKV projection and tree RoPE KV cache writes"
+        );
         if self
             .spec
             .as_ref()
@@ -4867,6 +4875,11 @@ impl Engine {
             self.run_step(step, trace)?;
         }
         let spec = self.spec.as_ref().context("draft State is not enabled")?;
+        #[cfg(feature = "cuda")]
+        spec.tree
+            .as_ref()
+            .context("tree state missing")?
+            .check_rope()?;
         let values = self
             .device
             .stream
@@ -6402,8 +6415,9 @@ impl Engine {
                 .filter(|catalog| catalog.classic_layers() > 0)
                 .map(|catalog| catalog.classic_layer(0))
                 .transpose()?;
+            let fp16 = self.device.info.arch.fp16_stored_half();
             for &shape in &profile.linear {
-                let values = super::random(shape.rows * shape.input, 1);
+                let values = super::linear_calibrate::stimulus(shape.rows * shape.input, 1, fp16);
                 let input = self.device.stream.clone_htod(&values)?;
                 if shape.output == c.vocab_size && shape.input == c.hidden_size {
                     self.blas

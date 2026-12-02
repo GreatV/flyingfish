@@ -680,6 +680,55 @@ fn invariant_decode(
             expert_inter: i as u32,
             inter: i as u32,
         };
+        if !once && slot.is_none() {
+            let weights = s.alloc_zeros::<bf16>(1280 * h)?;
+            let bytes = decode_scratch_bytes_mixed(max_rows, k, i, 1280);
+            let temporary = s.alloc_zeros::<u8>(bytes as usize)?;
+            for width in [512, 1024, 1280] {
+                let wide = Gate {
+                    shared_gate: testing::dense(&weights, s, width, h as u32)?,
+                    shared_up: testing::dense(&weights, s, width, h as u32)?,
+                    shared_down: testing::dense(&weights, s, h as u32, width)?,
+                    scratch: Scratch {
+                        ptr: temporary.device_ptr(s).0,
+                        bytes,
+                    },
+                    ..gate
+                };
+                for rows in [1, max_rows as u32] {
+                    if width == 1280 {
+                        let mut io = decode_io(s, rows, k as u32, h as u32)?;
+                        let marker = bf16::from_bits(0x7fc1);
+                        let protected =
+                            s.clone_htod(&vec![marker; (rows * 2 * width) as usize + 8])?;
+                        let mut logical = testing::dense_mut(&protected, s, rows, h as u32)?;
+                        logical.0.span_bytes = u64::from(rows) * h as u64 * 2;
+                        let input = wide.input(
+                            rows,
+                            &routing,
+                            io.contributions,
+                            &mut logical,
+                            &mut io.done,
+                        )?;
+                        ensure!(
+                            ops.contribute_shared(s, &input, &wide.scratch, i as u32)
+                                .is_err()
+                        );
+                        ensure!(ops.contribute(s, &input, &wide.scratch, i as u32).is_err());
+                        ops.contribute_routed(s, &input, &wide.scratch, i as u32)?;
+                        ensure!(
+                            s.clone_dtoh(&protected)?
+                                .iter()
+                                .all(|v| v.to_bits() == marker.to_bits())
+                        );
+                    } else {
+                        let eager = wide.stages(rows, &routing, None, false)?;
+                        let replay = wide.stages(rows, &routing, None, true)?;
+                        ensure!(eager == replay && eager[1].iter().all(|x| x.to_bits() == 0));
+                    }
+                }
+            }
+        }
         let mut alias_io = decode_io(s, 1, k as u32, h as u32)?;
         let mut alias_shared = TensorMut(gate.x.prefix_rows(1)?);
         let alias = gate.input(
@@ -690,7 +739,13 @@ fn invariant_decode(
             &mut alias_io.done,
         )?;
         ensure!(
-            super::decode::validate(&alias, &gate.scratch, gate.inter).is_err(),
+            super::decode::validate(
+                &alias,
+                &gate.scratch,
+                gate.inter,
+                super::decode::LaunchMode::All
+            )
+            .is_err(),
             "shared output may not alias the source activation"
         );
         println!(
@@ -1011,6 +1066,54 @@ fn decode_io(s: &Arc<CudaStream>, rows: u32, top_k: u32, hidden: u32) -> Result<
         _done_dev: done_dev,
         y_dev,
     })
+}
+
+#[test]
+fn decode_live_span_boundaries() -> Result<()> {
+    use super::decode::{LaunchMode, validate};
+    fn dense<T: Copy, const N: usize>(p: u64, shape: [u32; N]) -> Result<Tensor<T, N>> {
+        let (stride, count) = crate::backend::cuda::contracts::dense_layout(shape)?;
+        unsafe { Tensor::new(p, shape, stride, count * size_of::<T>() as u64) }
+    }
+    let scratch = Scratch {
+        ptr: 0x8000000,
+        bytes: decode_scratch_bytes(1, 8, 512),
+    };
+    let mut output = TensorMut(dense(0x6000000, [1, 2048])?);
+    let mut done = TensorMut(dense(0x7000000, [1, 8])?);
+    let mut input = MoeDecode {
+        x: dense(0x10000, [1, 2048])?,
+        ids: dense(0x20000, [1, 8])?,
+        active: dense(0x30000, [1, 8])?,
+        weights: dense(0x40000, [1, 8])?,
+        slots_gate_up: dense(0x50000, [32])?,
+        slots_down: dense(0x50000, [32])?,
+        slot_valid: dense(0x60000, [32])?,
+        slot_generation: dense(0x70000, [32])?,
+        assignment_gen: dense(0x80000, [1, 8])?,
+        shared_gate: dense(0x1000000, [512, 2048])?,
+        shared_up: dense(0x1000000, [512, 2048])?,
+        shared_down: dense(0x2000000, [2048, 512])?,
+        shared_expert_gate: Some(dense(0x3000000, [2048])?),
+        contributions: dense(0x4000000, [1, 8, 2048])?,
+        shared_out: &mut output,
+        done: &mut done,
+    };
+    validate(&input, &scratch, 512, LaunchMode::All)?;
+    input.ids.ptr = input.done.0.ptr + 16;
+    ensure!(validate(&input, &scratch, 512, LaunchMode::All).is_err());
+    validate(&input, &scratch, 512, LaunchMode::Shared)?;
+    input.ids.ptr = input.done.0.ptr + 32;
+    validate(&input, &scratch, 512, LaunchMode::All)?;
+    input.slot_generation.ptr = scratch.ptr;
+    ensure!(validate(&input, &scratch, 512, LaunchMode::Routed).is_err());
+    validate(&input, &scratch, 512, LaunchMode::Shared)?;
+    input.slot_generation.ptr = 0x70000;
+    input.shared_expert_gate.as_mut().unwrap().ptr = input.contributions.ptr;
+    ensure!(validate(&input, &scratch, 512, LaunchMode::All).is_err());
+    validate(&input, &scratch, 512, LaunchMode::Routed)?;
+    ensure!(validate(&input, &scratch, 0, LaunchMode::Routed).is_err());
+    Ok(())
 }
 
 /// Per-arm routed bindings: ids/active/weights/assignment_gen views (rows
@@ -2223,4 +2326,17 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
     }
     println!("MOE_DECODE_W8A16_GPU k1_bitwise=1 rows=1,2,3,4 control=1 PASS");
     Ok(())
+}
+
+#[test]
+fn invariant_shared_projection_capacity() {
+    use super::decode::validate_invariant_widths;
+    for width in [512, 1024] {
+        assert!(validate_invariant_widths(2048, 512, Some(width)).is_ok());
+    }
+    assert!(validate_invariant_widths(2048, 512, Some(1280)).is_err());
+    assert!(validate_invariant_widths(2048, 1280, None).is_ok());
+    assert!(validate_invariant_widths(0, 512, None).is_err());
+    assert!(validate_invariant_widths(2048, 0, None).is_err());
+    assert!(validate_invariant_widths(2048, 512, Some(0)).is_err());
 }

@@ -274,6 +274,19 @@ pub(crate) fn fake_quant_reference(x: &[bf16]) -> anyhow::Result<(bf16, Vec<u8>,
 
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn linear_reference(weight: &[bf16], x: &[bf16], k: usize) -> anyhow::Result<Vec<bf16>> {
+    Ok(linear_reference_f32(weight, x, k)?
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect())
+}
+
+/// The kernels' accumulators in their order of summing, before the stored half's rounding.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn linear_reference_f32(
+    weight: &[bf16],
+    x: &[bf16],
+    k: usize,
+) -> anyhow::Result<Vec<f32>> {
     anyhow::ensure!(
         k > 0 && weight.len().is_multiple_of(k) && x.len().is_multiple_of(k),
         "invalid linear reference extents"
@@ -311,7 +324,7 @@ pub(crate) fn linear_reference(weight: &[bf16], x: &[bf16], k: usize) -> anyhow:
                     lanes[lane] += prior[lane + shift];
                 }
             }
-            output.push(bf16::from_f32(lanes[0]));
+            output.push(lanes[0]);
         }
     }
     Ok(output)

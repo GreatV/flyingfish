@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | `q_in`, `k_in` | `[16, rows, 72]` | real rows only, pre-RoPE |
 //! | `q_rot`, `k_rot` | `[16, rows, 72]` | scratch; rotated Q, rotated K real rows |
-//! | `k_pad` | `[16, krows, 72]` | scratch; image-padded K, the attention tile source |
+//! | `k_pad` | `[16, krows, 72]` | attention K, shared with `k_rot` when every image is tile-aligned |
 //! | `v` | `[16, krows, 72]` | image-padded V (no RoPE); caller-owned |
 //! | `o` | `[rows, 16, 72]` | token-major — the following projection's `[rows, 1152]` |
 //!
@@ -231,8 +231,7 @@ pub(crate) struct VisionAttnPlan {
     grid_w: CudaSlice<i32>,
     rows: u32,
     nblocks: u32,
-    /// (src offset in the k_rot region, dst offset in the k_pad region, bytes)
-    copies: Vec<(u64, u64, u64)>,
+    copies: Vec<super::copy::Rect>,
     off_q_rot: u64,
     off_k_rot: u64,
     off_k_pad: u64,
@@ -265,8 +264,7 @@ fn align(n: u64) -> Result<u64> {
         & !(WS_ALIGN - 1))
 }
 
-/// Scratch layout of the attention stage: `(q_rot, k_rot, k_pad, bytes)`; the two rotation
-/// buffers exist only when the spec applies RoPE.
+/// Attention offsets are (rotated Q, rotated K, padded K, end) in bytes.
 fn attn_layout(rows: u32, krows: u32, rope: bool) -> Result<(u64, u64, u64, u64)> {
     let row_bytes = u64::from(HQ) * u64::from(D) * 2;
     let rot_bytes = if rope {
@@ -276,9 +274,13 @@ fn attn_layout(rows: u32, krows: u32, rope: bool) -> Result<(u64, u64, u64, u64)
     };
     let off_q_rot = 0u64;
     let off_k_rot = rot_bytes;
-    let off_k_pad = off_k_rot
-        .checked_add(rot_bytes)
-        .context("workspace addition overflow")?;
+    let off_k_pad = if rows == krows {
+        off_k_rot
+    } else {
+        off_k_rot
+            .checked_add(rot_bytes)
+            .context("workspace addition overflow")?
+    };
     let bytes = off_k_pad
         .checked_add(u64::from(krows) * row_bytes)
         .context("workspace addition overflow")?;
@@ -305,6 +307,26 @@ fn dense<T: Copy, const R: usize>(view: &Tensor<T, R>, name: &str) -> Result<()>
     let (stride, _) = dense_layout(view.shape)?;
     ensure!(view.stride == stride, "{name} must be contiguous");
     Ok(())
+}
+
+impl PatchPacking {
+    fn rotated_key_copies(&self, rope: bool) -> Vec<super::copy::Rect> {
+        if !rope || self.real_rows() == self.padded_rows() {
+            return Vec::new();
+        }
+        self.cu_seqlens()
+            .windows(2)
+            .zip(self.k_bases())
+            .map(|(rows, &base)| super::copy::Rect {
+                rows: HQ as usize,
+                width: (rows[1] - rows[0]) as usize * D as usize,
+                src_col: rows[0] as usize * D as usize,
+                dst_col: base as usize * D as usize,
+                src_pitch: self.real_rows() as usize * D as usize,
+                dst_pitch: self.padded_rows() as usize * D as usize,
+            })
+            .collect()
+    }
 }
 
 impl VisionAttnPlan {
@@ -376,19 +398,7 @@ impl VisionAttnOps {
 
         let (off_q_rot, off_k_rot, off_k_pad, scratch_bytes) = attn_layout(rows, krows, spec.rope)?;
 
-        // Per-image copies of rotated K real rows to their padded offsets, fixed by the plan.
-        let mut copies = Vec::new();
-        if spec.rope {
-            copies.reserve(grids.len() * HQ as usize);
-            for h in 0..u64::from(HQ) {
-                for (b, g) in grids.iter().enumerate() {
-                    let n = u64::from(g.h) * u64::from(g.w);
-                    let src = (h * u64::from(rows) + cu[b] as u64) * u64::from(D) * 2;
-                    let dst = (h * u64::from(krows) + kb[b] as u64) * u64::from(D) * 2;
-                    copies.push((src, dst, n * u64::from(D) * 2));
-                }
-            }
-        }
+        let copies = packing.rotated_key_copies(spec.rope);
 
         let stream = &device.stream;
         let cu_dev = stream.clone_htod(cu)?;
@@ -481,12 +491,10 @@ impl VisionAttnOps {
             }
         }
         let q_source = if plan.rope_enabled { q_rot } else { b.q_in.ptr };
-        let k_source = if plan.rope_enabled { k_rot } else { k_pad };
 
-        for &(src, dst, bytes) in &plan.copies {
-            unsafe {
-                super::copy::dtod_raw(k_pad + dst, k_source + src, bytes as usize, stream)?;
-            }
+        for &rect in &plan.copies {
+            // Both planes are disjoint parts of the validated scratch span.
+            unsafe { super::copy::columns_raw(stream, k_rot, k_pad, rect, size_of::<bf16>())? };
         }
 
         unsafe {
@@ -681,11 +689,190 @@ mod tests {
     }
 
     #[test]
+    fn rotated_key_plane_matches_packing() -> Result<()> {
+        let aligned = PatchPacking::build(&[PatchGrid { h: 64, w: 96 }])?;
+        assert!(aligned.rotated_key_copies(true).is_empty());
+        assert_eq!(
+            attn_layout(6144, 6144, true)?,
+            (0, 14_155_776, 14_155_776, 28_311_552)
+        );
+        let mixed = PatchPacking::build(&[PatchGrid { h: 4, w: 6 }, PatchGrid { h: 8, w: 8 }])?;
+        let copies = mixed.rotated_key_copies(true);
+        assert_eq!(copies.len(), 2);
+        let pitch = 128 * D as usize;
+        let mut words = vec![None; HQ as usize * pitch];
+        for rect in copies {
+            for h in 0..rect.rows {
+                for j in 0..rect.width {
+                    let src = h * rect.src_pitch + rect.src_col + j;
+                    let dst = h * rect.dst_pitch + rect.dst_col + j;
+                    assert!(words[dst].replace(src).is_none());
+                }
+            }
+        }
+        for (dst, word) in words.into_iter().enumerate() {
+            let head = dst / pitch;
+            let col = dst % pitch;
+            let row = col / D as usize;
+            let src = match row {
+                0..24 => Some(row),
+                64..128 => Some(row - 40),
+                _ => None,
+            };
+            assert_eq!(
+                word,
+                src.map(|r| (head * 88 + r) * D as usize + col % D as usize)
+            );
+        }
+        assert!(mixed.rotated_key_copies(false).is_empty());
+        assert_eq!(attn_layout(88, 128, false)?, (0, 0, 0, 128 * 16 * 72 * 2));
+        Ok(())
+    }
+
+    #[test]
     fn packing_rejects_empty_or_unaligned_grids() {
         assert!(PatchPacking::build(&[]).is_err());
         assert!(PatchPacking::build(&[PatchGrid { h: 0, w: 4 }]).is_err());
         assert!(PatchPacking::build(&[PatchGrid { h: 3, w: 4 }]).is_err());
         assert!(PatchPacking::build(&[PatchGrid { h: 4, w: 5 }]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA lease"]
+    fn vision_key_plane_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        use crate::backend::cuda::contracts::view;
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        for second in [PatchGrid { h: 8, w: 16 }, PatchGrid { h: 4, w: 6 }] {
+            let packing = PatchPacking::build(&[PatchGrid { h: 8, w: 8 }, second])?;
+            let r = packing.real_rows();
+            let p = packing.padded_rows();
+            let n = (HQ * r * D) as usize;
+            let np = (HQ * p * D) as usize;
+            let values = |len: usize, mul: usize| {
+                (0..len)
+                    .map(|i| {
+                        let value = ((i * mul % 251) as f32 - 125.0) / 128.0;
+                        if device.info.arch.fp16_stored_half() {
+                            bf16::from_bits(half::f16::from_f32(value).to_bits())
+                        } else {
+                            bf16::from_f32(value)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let q = s.clone_htod(&values(n, 13))?;
+            let k = s.clone_htod(&values(n, 19))?;
+            let v = s.clone_htod(&values(np, 23))?;
+            let o = s.alloc_zeros::<bf16>(n)?;
+            let bind = |input_q: &CudaSlice<bf16>| -> Result<_> {
+                Ok(VisionAttnBindings {
+                    q_in: view(
+                        input_q,
+                        s,
+                        0,
+                        [HQ, r, D],
+                        [u64::from(r * D), u64::from(D), 1],
+                    )?,
+                    k_in: view(&k, s, 0, [HQ, r, D], [u64::from(r * D), u64::from(D), 1])?,
+                    v: view(&v, s, 0, [HQ, p, D], [u64::from(p * D), u64::from(D), 1])?,
+                    o: TensorMut(view(
+                        &o,
+                        s,
+                        0,
+                        [r, HQ, D],
+                        [u64::from(HQ * D), u64::from(D), 1],
+                    )?),
+                })
+            };
+            let plan = VisionAttnOps::prepare(&device, &VisionSpec::q38(), &packing, bind(&q)?)?;
+            let guard = bf16::from_bits(0x5aa5);
+            let words = plan.scratch_bytes as usize / 2;
+            let scratch = s.clone_htod(&vec![guard; words + 128])?;
+            let (ptr, _hold) = scratch.device_ptr(s);
+            VisionAttnOps::run(
+                &plan,
+                s,
+                Scratch {
+                    ptr,
+                    bytes: plan.scratch_bytes,
+                },
+            )?;
+            let actual = s.clone_dtoh(&o)?;
+            let contents = s.clone_dtoh(&scratch)?;
+            ensure!(
+                contents[words..]
+                    .iter()
+                    .all(|x| x.to_bits() == guard.to_bits()),
+                "attention scratch overrun"
+            );
+            let mut rq = s.alloc_zeros::<bf16>(n)?;
+            let mut rk = s.alloc_zeros::<bf16>(n)?;
+            unsafe {
+                s.launch_builder(&plan.rope)
+                    .arg(&q)
+                    .arg(&k)
+                    .arg(&mut rq)
+                    .arg(&mut rk)
+                    .arg(&plan.cu)
+                    .arg(&plan.grid_h)
+                    .arg(&plan.grid_w)
+                    .arg(&(packing.images() as i32))
+                    .arg(&(r as i32))
+                    .launch(plan.rope_cfg)?;
+            }
+            let rotated = s.clone_dtoh(&rk)?;
+            let mut padded = vec![guard; np];
+            for h in 0..HQ as usize {
+                for (image, w) in packing.cu_seqlens().windows(2).enumerate() {
+                    let first = (h * r as usize + w[0] as usize) * D as usize;
+                    let dst = (h * p as usize + packing.k_bases()[image] as usize) * D as usize;
+                    let width = (w[1] - w[0]) as usize * D as usize;
+                    padded[dst..dst + width].copy_from_slice(&rotated[first..first + width]);
+                }
+            }
+            let offset = plan.off_k_pad as usize / 2;
+            ensure!(
+                contents[offset..offset + np]
+                    .iter()
+                    .zip(&padded)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "padded K or guard words differ"
+            );
+            let independent = VisionAttnOps::prepare(
+                &device,
+                &VisionSpec {
+                    rope: false,
+                    ..VisionSpec::q38()
+                },
+                &packing,
+                bind(&rq)?,
+            )?;
+            let reference_k = s.clone_htod(&padded)?;
+            let (ptr, _hold) = reference_k.device_ptr(s);
+            VisionAttnOps::run(
+                &independent,
+                s,
+                Scratch {
+                    ptr,
+                    bytes: (np * 2) as u64,
+                },
+            )?;
+            ensure!(
+                s.clone_dtoh(&o)?
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "padded attention output differs"
+            );
+            assert_eq!(plan.copies.len(), if r == p { 0 } else { packing.images() });
+            assert!(independent.copies.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

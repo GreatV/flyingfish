@@ -245,7 +245,7 @@ struct Fp8BlockBf16Word {
 template <typename Scale, int BLOCK, bool Compensated = false, typename Output = Fp8BlockBf16Word>
 __device__ __forceinline__ void fp8_block_decode(
         const uint8_t* w, const Scale* sw, const uint8_t* x, const Scale* sx,
-        __nv_bfloat16* y, int m, int n, int k, uint64_t tile) {
+        __nv_bfloat16* y, int m, int n, int k, uint64_t tile, Output output = {}) {
     const uint64_t tiles = (uint64_t(n) + 7) / 8;
     const uint64_t row = tile / tiles;
     const uint64_t col = (tile % tiles) * 8 + threadIdx.x / 32;
@@ -281,5 +281,5 @@ __device__ __forceinline__ void fp8_block_decode(
             }
         }
     }
-    if (lane == 0) y[row * n + col] = Output::encode(total);
+    if (lane == 0) y[row * n + col] = output.encode(total);
 }

@@ -776,6 +776,174 @@ fn minimax_h3_conditioner_inputs_equal_the_reference() -> Result<()> {
 }
 
 /// `FF_MODEL`, `FF_H3_S0` (Stage 0 runs) and `FF_H3_N9` (the recorded freeze) for the producer gates.
+/// A word-level `tokenizer.json` with the Qwen3-VL vision specials, written under `root/text_encoder`.
+fn fixture_text_encoder(root: &Path) -> Result<PathBuf> {
+    let vocab = [
+        "[UNK]",
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|vision_end|>",
+        "<",
+        "Picture",
+        "1",
+        "2",
+        ">:",
+        "a",
+        "red",
+        "cube",
+        "on",
+        "the",
+        "white",
+        "table",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, token)| (token.to_owned(), id as u32))
+    .collect();
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab(vocab)
+        .unk_token("[UNK]".into())
+        .build()
+        .map_err(|error| anyhow::anyhow!("fixture model: {error}"))?;
+    let mut tokenizer = tokenizers::Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+    let encoder = root.join("text_encoder");
+    fs::create_dir_all(&encoder)?;
+    tokenizer
+        .save(encoder.join("tokenizer.json"), false)
+        .map_err(|error| anyhow::anyhow!("fixture save: {error}"))?;
+    Ok(encoder)
+}
+
+fn fixture_root(label: &str) -> Result<PathBuf> {
+    let root = env::temp_dir().join(format!("flyingfish-h3-{label}-{}", std::process::id()));
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
+    fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
+#[test]
+fn minimax_h3_shared_tokenizer_presentations_equal_fresh_loads() -> Result<()> {
+    let root = fixture_root("shared-tokenizer")?;
+    let result = (|| -> Result<()> {
+        let encoder = fixture_text_encoder(&root)?;
+        let shared = flyingfish::serve::detok::Shared::load(&encoder)?;
+        let cases: [(&str, &[usize]); 4] = [
+            ("a red cube", &[]),
+            ("the white table", &[3]),
+            ("a red cube", &[2, 5]),
+            ("a cube on the table", &[]),
+        ];
+        let mut outputs = Vec::new();
+        for (prompt, image_tokens) in cases {
+            let reused = flyingfish::minimax_h3::presentation(&shared, prompt, image_tokens)?;
+            let fresh = flyingfish::minimax_h3::presentation(
+                &flyingfish::serve::detok::Shared::load(&encoder)?,
+                prompt,
+                image_tokens,
+            )?;
+            println!(
+                "H3_SHARED_TOKENIZER prompt={prompt:?} images={image_tokens:?} tokens={} equal={}",
+                reused.0.len(),
+                reused == fresh
+            );
+            ensure!(
+                reused == fresh,
+                "prompt {prompt:?}: shared tokenizer ids/tags differ from a fresh load"
+            );
+            ensure!(
+                !reused.0.contains(&0),
+                "prompt {prompt:?}: fixture produced [UNK]"
+            );
+            outputs.push(reused);
+        }
+        ensure!(
+            outputs[0] != outputs[1] && outputs[0] != outputs[2] && outputs[0] != outputs[3],
+            "fixture requests must differ"
+        );
+        Ok(())
+    })();
+    fs::remove_dir_all(&root)?;
+    result
+}
+
+#[test]
+fn minimax_h3_request_builders_reject_a_tokenizer_from_another_encoder() -> Result<()> {
+    let root = fixture_root("tokenizer-directory")?;
+    let result = (|| -> Result<()> {
+        let model = root.join("model");
+        for (component, config) in [
+            (
+                "transformer",
+                include_str!("data/minimax-h3-transformer-config.json"),
+            ),
+            ("vae", include_str!("data/minimax-h3-vae-config.json")),
+        ] {
+            fs::create_dir_all(model.join(component))?;
+            fs::write(model.join(component).join("config.json"), config)?;
+        }
+        let other = fixture_text_encoder(&root.join("other"))?;
+        let shared = flyingfish::serve::detok::Shared::load(&other)?;
+        let own = model.join("text_encoder");
+        let keyframe = flyingfish::serve::image::RgbImage {
+            width: 16,
+            height: 9,
+            pixels: (0..16 * 9 * 3).map(|i| (i % 251) as u8).collect(),
+        };
+        let image_spec = ImageSpec::parse(&serde_json::from_str(include_str!(
+            "data/minimax-h3-image-transformer-config.json"
+        ))?)?;
+        let mut messages = Vec::new();
+        for directory in [&other, &own] {
+            let video = flyingfish::minimax_h3::prepare_i2va(
+                &model,
+                "a red cube",
+                &keyframe,
+                (124, 42),
+                (8, (6.0, 3.0)),
+                (directory, &shared),
+            )
+            .err()
+            .map(|error| format!("{error:#}"));
+            let image = flyingfish::minimax_h3::image_presentation(
+                &model,
+                &image_spec,
+                "a red cube",
+                &[],
+                (directory, &shared),
+            )
+            .err()
+            .map(|error| format!("{error:#}"));
+            messages.push((video, image));
+        }
+        let rejected = |message: &Option<String>| {
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("tokenizer loaded from"))
+        };
+        println!(
+            "H3_TOKENIZER_DIRECTORY other_video={} other_image={} own_video={} own_image={}",
+            rejected(&messages[0].0),
+            rejected(&messages[0].1),
+            rejected(&messages[1].0),
+            rejected(&messages[1].1)
+        );
+        ensure!(
+            rejected(&messages[0].0) && rejected(&messages[0].1),
+            "a tokenizer from another encoder directory was accepted: {messages:?}"
+        );
+        ensure!(
+            !rejected(&messages[1].0) && !rejected(&messages[1].1),
+            "the request's own encoder directory was rejected: {messages:?}"
+        );
+        Ok(())
+    })();
+    fs::remove_dir_all(&root)?;
+    result
+}
+
 fn producer_env() -> Result<(PathBuf, PathBuf, PathBuf)> {
     let var = |key: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
@@ -909,6 +1077,8 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
     );
     let processor = flyingfish::serve::image::Processor::load(&model.join("text_encoder"), None)?
         .context("text encoder image processor")?;
+    let encoder = model.join("text_encoder");
+    let tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
     let (mut detected_all, mut within_all) = (true, true);
     for cell in ["A", "B"] {
         let run = s0.join(format!("{cell}-bf16"));
@@ -959,6 +1129,7 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
             &source,
             (124, 42),
             (8, (6.0, 3.0)),
+            (&encoder, &tokenizer),
         )?;
         ensure!(
             request.height == height && request.width == width,

@@ -801,15 +801,11 @@ impl Engine {
             .moe
             .as_mut()
             .context("invariant target arithmetic requires MoE")?;
-        ensure!(
-            executor.geometry.hidden.is_multiple_of(256)
-                && executor.geometry.intermediate.is_multiple_of(256)
-                && u64::from(executor.geometry.hidden)
-                    >= 2 * u64::from(executor.geometry.intermediate),
-            "invariant shared geometry hidden={} inter={}",
+        crate::backend::cuda::moe::decode::validate_invariant_widths(
             executor.geometry.hidden,
-            executor.geometry.intermediate
-        );
+            executor.geometry.intermediate,
+            Some(executor.shared_intermediate),
+        )?;
         self.blas
             .bind_invariant(&self.device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
         executor.contribute = DecodeOps::new_invariant_with_boundaries(

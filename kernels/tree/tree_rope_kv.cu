@@ -5,6 +5,24 @@
 // 0 <= *prefix <= capacity - budget, and positions[row] >= 0 for every valid row.
 #include "../gpu_compat.cuh"
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#define FF_TREE_FP16
+namespace tree_meta {
+__device__ __forceinline__ float load_half(__nv_bfloat16 word) {
+    return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
+}
+
+__device__ __forceinline__ __nv_bfloat16 store_half(float value, unsigned* fault) {
+    if (!isfinite(value) || fabsf(value) > 65504.0f) atomicOr(fault, 1u);
+    return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+}
+}
+#define __float2bfloat16(v) tree_meta::store_half((v), fault)
+#define __hmul(a, b) tree_meta::store_half(tree_meta::load_half(a) * tree_meta::load_half(b), fault)
+#define __hadd(a, b) tree_meta::store_half(tree_meta::load_half(a) + tree_meta::load_half(b), fault)
+#define __hsub(a, b) tree_meta::store_half(tree_meta::load_half(a) - tree_meta::load_half(b), fault)
+#endif
+
 namespace tree_meta {
 using bf16 = __nv_bfloat16;
 __device__ __forceinline__ void rows(int n) {
@@ -23,7 +41,11 @@ extern "C" __global__ void tree_rope_kv(__nv_bfloat16* __restrict__ qkv,
                                         const int* __restrict__ positions,
                                         const int* __restrict__ valid_rows,
                                         const int* __restrict__ prefix, int budget, int capacity,
-                                        int q_heads, int kv_heads, int dim, float theta) {
+                                        int q_heads, int kv_heads, int dim, float theta
+#ifdef FF_TREE_FP16
+                                        , unsigned* fault
+#endif
+                                        ) {
     using bf16 = __nv_bfloat16;
     const int n = *valid_rows, start = *prefix;
     tree_meta::rows(n);
@@ -52,6 +74,10 @@ extern "C" __global__ void tree_rope_kv(__nv_bfloat16* __restrict__ qkv,
         return;
     }
     if (head >= 18) {
+#ifdef FF_TREE_FP16
+        if (!isfinite(tree_meta::load_half(qkv[off])) || !isfinite(tree_meta::load_half(qkv[off + 64])))
+            atomicOr(fault, 2u);
+#endif
         const size_t dst = ((size_t)(head - 18) * capacity + start + row) * 128 + d;
         v[dst] = qkv[off];
         v[dst + 64] = qkv[off + 64];

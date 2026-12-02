@@ -75,10 +75,10 @@ void gdn_step_fused(const __nv_bfloat16* conv, const __nv_bfloat16* a,
             qn[tid] = (qv * sums[0][0]) * (1.0f / sqrtf(128.0f));
             kn[tid] = kv * sums[1][0];
         }
-        const float t = __fadd_rn(__bfloat162float(a[(size_t)row * as0 + head]), __bfloat162float(dt[head]));
+        const float t = __fadd_rn(__bfloat162float(a[(size_t)row * as0 + head]), gdn_weight(dt[head]));
         const float soft = t > 20.0f ? t : log1pf(expf(t));
         const float beta = bround(sigmoid(__bfloat162float(b[(size_t)row * bs0 + head])));
-        const float g = -expf(__bfloat162float(a_log[head])) * soft;
+        const float g = -expf(gdn_weight(a_log[head])) * soft;
         const float alpha = __expf(g);
         #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -137,7 +137,7 @@ void gdn_step_fused(const __nv_bfloat16* conv, const __nv_bfloat16* a,
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int d = lane * 4 + j;
-                    float scaled = bround(__fmul_rn(bround(__fmul_rn(values[j], inv)), __bfloat162float(norm[d])));
+                    float scaled = bround(__fmul_rn(bround(__fmul_rn(values[j], inv)), gdn_weight(norm[d])));
                     values[j] = __fmul_rn(scaled, silu(__bfloat162float(z[((size_t)row * GDN_HEADS + head) * 128 + d])));
                 }
             }

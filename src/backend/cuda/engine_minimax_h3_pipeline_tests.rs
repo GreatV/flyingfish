@@ -819,12 +819,15 @@ fn conv_decoder_gate<const SERIAL: bool>(
         ],
         _ => anyhow::bail!("Runner FAIL unknown conv case {case}"),
     };
+    let encoder = model.join("text_encoder");
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
     let request = prepare_video(
         &model,
         &spec,
         "A small animal walks beside a wooden bridge in warm daylight.",
         &anchors,
         ((124, 42), (6, (12.0, 3.0))),
+        (&encoder, &tokenizer),
     )?;
     let (geometry, _) = request.layout(&spec)?;
     let vae = VaeSpec::read(&model)?;
@@ -993,6 +996,8 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
     let runtime =
         std::env::temp_dir().join(format!("ff-hyperflow-composition-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
+    let encoder = model.join("text_encoder");
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
     let result = (|| -> Result<bool> {
         let mut cases = Vec::new();
         for (case, anchors) in [
@@ -1017,6 +1022,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 "A small animal walks beside a wooden bridge in warm daylight.",
                 &anchors,
                 ((124, 42), (6, (12.0, 3.0))),
+                (&encoder, &tokenizer),
             )?;
             let (geometry, layout) = request.layout(&spec)?;
             let common = format!("common/a/{case}");
@@ -1870,12 +1876,15 @@ fn hyperflow_conditioner_effect_gpu() -> Result<()> {
         ],
         _ => unreachable!(),
     };
+    let encoder = model.join("text_encoder");
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
     let request = prepare_video(
         &model,
         &spec,
         "A small animal walks beside a wooden bridge in warm daylight.",
         &anchors,
         ((124, 42), (6, (12.0, 3.0))),
+        (&encoder, &tokenizer),
     )?;
     let (_, layout) = request.layout(&spec)?;
     let common = format!("common/a/{case}");

@@ -2,7 +2,6 @@ use super::Device;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::model_spec::BlockGeneration;
 use anyhow::{Result, ensure};
-use half::bf16;
 use std::sync::Arc;
 
 #[cfg(all(test, feature = "cuda"))]
@@ -26,7 +25,6 @@ pub struct BlockSampler {
     pub state: CudaSlice<u32>,
     pub picks: CudaSlice<i32>,
     pub probabilities: CudaSlice<f32>,
-    probabilities_bf16: CudaSlice<bf16>,
 }
 
 impl BlockSampler {
@@ -35,7 +33,7 @@ impl BlockSampler {
             (1..=32).contains(&rows) && vocab > 0 && stops > 0,
             "block sampler workspace geometry mismatch"
         );
-        Ok(u64::from(rows) * u64::from(vocab) * 6
+        Ok(u64::from(rows) * u64::from(vocab) * 4
             + u64::from(vocab) * 4
             + u64::from(rows) * 9
             + 56
@@ -75,7 +73,6 @@ impl BlockSampler {
             state: s.alloc_zeros(4)?,
             picks: s.alloc_zeros(rows)?,
             probabilities: s.alloc_zeros(rows * vocab)?,
-            probabilities_bf16: s.alloc_zeros(rows * vocab)?,
             policy,
         };
         sampler.begin_block()?;
@@ -154,7 +151,7 @@ impl BlockSampler {
                 .launch_builder(&self.softmax)
                 .arg(&*logits)
                 .arg(&mut self.probabilities)
-                .arg(&mut self.probabilities_bf16)
+                .arg(&0u64)
                 .arg(&(self.policy.rows as i32))
                 .arg(&i64::from(self.policy.vocab))
                 .launch(config)?;

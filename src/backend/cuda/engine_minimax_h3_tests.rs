@@ -10802,12 +10802,15 @@ fn video_gate_request(
             })
             .collect(),
     };
+    let encoder = base.join("text_encoder");
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
     prepare_video(
         base,
         spec,
         text,
         &[(KeyframeAnchor::First, &image)],
         ((124, seed), schedule),
+        (&encoder, &tokenizer),
     )
 }
 

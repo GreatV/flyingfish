@@ -6,6 +6,7 @@
 // history[] is read-only here and written by gdn_conv_hist_update. Taps x[r-3..r] are
 // read directly, one load per tap; conv weights are per-thread registers.
 #include "../q38_contract.cuh"
+#include "gdn_half.cuh"
 #include "../gpu_compat.cuh"
 #include <stdint.h>
 
@@ -32,7 +33,7 @@ __device__ void gdn_block_conv(
     }
     float taps[4];
     #pragma unroll
-    for (int tap = 0; tap < 4; ++tap) taps[tap] = __bfloat162float(weight[channel * 4 + tap]);
+    for (int tap = 0; tap < 4; ++tap) taps[tap] = gdn_weight(weight[channel * 4 + tap]);
     if constexpr (Commit) {
         if (!aligned16(next_history)) { __trap(); return; }
         float h0 = history[channel * 3], h1 = history[channel * 3 + 1], h2 = history[channel * 3 + 2];
@@ -70,7 +71,7 @@ __device__ void gdn_block_conv(
                 if (source < rows && valid[source])
                     result = __fadd_rn(result, __fmul_rn(
                         __bfloat162float(raw[(size_t)source * GDN_CONV_DIM + channel]),
-                        __bfloat162float(right[channel * 3 + distance - 1])));
+                        gdn_weight(right[channel * 3 + distance - 1])));
             }
             result = silu(result);
         }
@@ -133,7 +134,7 @@ __device__ __forceinline__ void gdn_conv_impl(
         }
     }
     #pragma unroll
-    for (int j = 0; j < 4; ++j) wgt[j] = __bfloat162float(conv_w[weight_channel * 4 + j]);
+    for (int j = 0; j < 4; ++j) wgt[j] = gdn_weight(conv_w[weight_channel * 4 + j]);
 
     const int rows_here = min(RowTile, valid_rows - row_base);
     __shared__ float sums[2][4];

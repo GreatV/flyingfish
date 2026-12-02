@@ -54,6 +54,7 @@ pub struct W8A8Inputs<'a> {
     pub x: Tensor<bf16, 1>,
     /// The shared expert's weights.
     pub weights: &'a W8A8SharedWeights,
+    pub(crate) routed: Option<&'a super::w4a8::RoutedActivation<'a>>,
     /// The SwiGLU clamp limit.
     pub swiglu_limit: f32,
     #[cfg(test)]
@@ -170,18 +171,25 @@ fn validate(
         out.shape,
         out.stride
     );
-    no_overlap(&input.x, out, "x", "out")?;
-    no_overlap(&weights.gate_codes, out, "gate_codes", "out")?;
-    no_overlap(&weights.up_codes, out, "up_codes", "out")?;
-    no_overlap(&weights.down_codes, out, "down_codes", "out")?;
-    no_overlap(scratch, out, "scratch", "out")?;
     scratch.validate()?;
     ensure!(
-        scratch.span_bytes >= scratch_bytes(hidden, intermediate),
-        "w8a8 shared expert scratch holds {} bytes, the call needs {}",
-        scratch.span_bytes,
-        scratch_bytes(hidden, intermediate)
+        scratch.stride == [1] && u64::from(scratch.shape[0]) >= scratch_bytes(hidden, intermediate),
+        "w8a8 shared expert scratch must be contiguous and large enough"
     );
+    no_overlap(&input.x, out, "x", "out")?;
+    no_overlap(&input.x, scratch, "x", "scratch")?;
+    no_overlap(scratch, out, "scratch", "out")?;
+    for (weights, name) in [
+        (&weights.gate_codes, "gate_codes"),
+        (&weights.gate_scales, "gate_scales"),
+        (&weights.up_codes, "up_codes"),
+        (&weights.up_scales, "up_scales"),
+        (&weights.down_codes, "down_codes"),
+        (&weights.down_scales, "down_scales"),
+    ] {
+        no_overlap(weights, out, name, "out")?;
+        no_overlap(weights, scratch, name, "scratch")?;
+    }
     let shared_gate_up = u64::from(hidden) + u64::from(hidden / W8A8_SCALE_BLOCK);
     let shared_down = u64::from(intermediate) + u64::from(intermediate / W8A8_SCALE_BLOCK);
     ensure!(
@@ -202,11 +210,10 @@ pub struct MoeSharedW8A8 {
 }
 
 pub(crate) struct W8A8BlockCall<'a> {
-    pub projections: &'a [super::super::linear::NativeProjection; 3],
+    pub down: &'a super::super::linear::NativeProjection,
     pub fp8: &'a super::super::linear::Fp8Ops,
     pub common: &'a super::super::ops::CommonOpsRef,
     pub rows: super::super::contracts::RowDomain,
-    pub x: Tensor<bf16, 2>,
     pub gate: Tensor<bf16, 2>,
     pub up: Tensor<bf16, 2>,
     pub activation: Tensor<bf16, 2>,
@@ -216,18 +223,15 @@ pub(crate) struct W8A8BlockCall<'a> {
 impl MoeSharedW8A8 {
     pub(crate) fn run_block(stream: &Arc<CudaStream>, call: W8A8BlockCall<'_>) -> Result<()> {
         let W8A8BlockCall {
-            projections,
+            down,
             fp8,
             common,
             rows,
-            x,
             gate,
             up,
             activation,
             out,
         } = call;
-        projections[0].run(fp8, stream, x, &TensorMut(gate))?;
-        projections[1].run(fp8, stream, x, &TensorMut(up))?;
         let tensor3 = |tensor: Tensor<bf16, 2>| -> Result<Tensor<bf16, 3>> {
             tensor.validate()?;
             let [m, n] = tensor.shape;
@@ -251,7 +255,7 @@ impl MoeSharedW8A8 {
             tensor3(up)?,
             &mut TensorMut(tensor3(activation)?),
         )?;
-        projections[2].run(fp8, stream, activation, &TensorMut(out))
+        down.run(fp8, stream, activation, &TensorMut(out))
     }
 
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
@@ -273,7 +277,7 @@ impl MoeSharedW8A8 {
     ///
     /// `scratch` holds the activation codes and scales, the BF16 hidden state
     /// and the down-input codes and scales; `scratch_bytes` sizes it.
-    pub fn run<const ACCURATE: bool>(
+    pub(crate) fn run<const ACCURATE: bool>(
         &self,
         stream: &Arc<CudaStream>,
         input: W8A8Inputs<'_>,
@@ -285,8 +289,10 @@ impl MoeSharedW8A8 {
         let intermediate = dims.intermediate;
         let (hidden_i32, intermediate_i32) = (hidden as i32, intermediate as i32);
         let (offsets, _) = scratch_layout(hidden, intermediate);
-        let codes = scratch.ptr + offsets[0];
-        let scales = scratch.ptr + offsets[1];
+        let (codes, scales) = match input.routed {
+            Some(activation) => activation.bind(stream, &input.x, scratch, &out.0)?,
+            None => (scratch.ptr + offsets[0], scratch.ptr + offsets[1]),
+        };
         let state = scratch.ptr + offsets[2];
         let down_codes = scratch.ptr + offsets[3];
         let down_scales = scratch.ptr + offsets[4];
@@ -305,22 +311,27 @@ impl MoeSharedW8A8 {
             no_overlap(&capture, scratch, "capture", "scratch")?;
             no_overlap(&capture, &input.x, "capture", "x")?;
             no_overlap(&capture, &out.0, "capture", "out")?;
+            if let Some(routed) = input.routed {
+                no_overlap(&capture, routed.storage, "capture", "routed activation")?;
+            }
             capture.ptr
         } else {
             projected
         };
         unsafe {
-            stream
-                .launch_builder(&self.act_quant)
-                .arg(&input.x.ptr)
-                .arg(&codes)
-                .arg(&scales)
-                .arg(&(hidden as i32))
-                .launch(LaunchConfig {
-                    grid_dim: (groups.div_ceil(W8A8_ROWS), 1, 1),
-                    block_dim: (W8A8_THREADS, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            if input.routed.is_none() {
+                stream
+                    .launch_builder(&self.act_quant)
+                    .arg(&input.x.ptr)
+                    .arg(&codes)
+                    .arg(&scales)
+                    .arg(&(hidden as i32))
+                    .launch(LaunchConfig {
+                        grid_dim: (groups.div_ceil(W8A8_ROWS), 1, 1),
+                        block_dim: (W8A8_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
             let mut gate = stream.launch_builder(&self.gate_up[usize::from(ACCURATE)]);
             gate.arg(&codes)
                 .arg(&scales)
@@ -767,11 +778,29 @@ mod tests {
         let scratch = fake_mut::<u8, 1>([scratch_bytes(hidden, intermediate) as u32], 0x3_2000);
         let input = W8A8Inputs {
             x,
+            routed: None,
             weights: &weights,
             swiglu_limit: LIMIT,
             projection_capture: None,
         };
         validate(input, &scratch.0, &out.0).expect("valid w8a8 extents");
+        for ptr in [scratch.0.ptr + 16, out.0.ptr + 16] {
+            let aliased = W8A8SharedWeights {
+                up_scales: fake(weights.up_scales.shape, ptr),
+                ..weights
+            };
+            assert!(
+                validate(
+                    W8A8Inputs {
+                        weights: &aliased,
+                        ..input
+                    },
+                    &scratch.0,
+                    &out.0
+                )
+                .is_err()
+            );
+        }
         let check = |error: Result<W8A8Dims>, expected: &str| {
             let error = error
                 .expect_err("w8a8 validation accepted a bad extent")
@@ -945,6 +974,7 @@ mod tests {
             };
             let input = W8A8Inputs {
                 x,
+                routed: None,
                 weights: &weights,
                 swiglu_limit: LIMIT,
                 projection_capture: None,
@@ -996,5 +1026,139 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn routed_shared_outputs<const ACCURATE: bool>(d: &Device, rows: u32) -> Result<()> {
+        use super::super::w4a8::{self, MoeExpertW4A8, W4A8Dispatch};
+        use crate::backend::cuda::contracts::view;
+        use crate::backend::gpu::DevicePtr;
+        let s = &d.stream;
+        let (h, i) = (HIDDEN as u32, INTERMEDIATE as u32);
+        let n = HIDDEN * INTERMEDIATE;
+        let values: Vec<_> = (0..rows)
+            .flat_map(|r| std::iter::repeat_n(bf16::from_f32((r + 1) as f32 / 2.0), HIDDEN))
+            .collect();
+        let x = s.clone_htod(&values)?;
+        let ids = s.alloc_zeros::<i32>(rows as usize)?;
+        let route = s.clone_htod(&vec![1f32; rows as usize])?;
+        let valid = s.clone_htod(&[1u32])?;
+        let four = s.clone_htod(&vec![0x22u8; n / 2])?;
+        let four_scales = s.clone_htod(&vec![117u8; n / 32])?;
+        let slots = s.clone_htod(&[four.device_ptr(s).0, four_scales.device_ptr(s).0].repeat(3))?;
+        let eight = s.clone_htod(&vec![0x38u8; n])?;
+        let eight_scales = s.clone_htod(&vec![117u8; n / (32 * 32)])?;
+        let weights = W8A8SharedWeights {
+            gate_codes: testing::dense(&eight, s, i, h)?,
+            gate_scales: testing::dense(&eight_scales, s, i / 32, h / 32)?,
+            up_codes: testing::dense(&eight, s, i, h)?,
+            up_scales: testing::dense(&eight_scales, s, i / 32, h / 32)?,
+            down_codes: testing::dense(&eight, s, h, i)?,
+            down_scales: testing::dense(&eight_scales, s, h / 32, i / 32)?,
+        };
+        let routed = MoeExpertW4A8::new(&d.ctx)?;
+        let shared = MoeSharedW8A8::new(&d.ctx)?;
+        let mut arms = Vec::new();
+        for reuse in [false, true] {
+            let route_len = u32::try_from(w4a8::scratch_bytes(h, i))?;
+            let shared_len = u32::try_from(scratch_bytes(h, i))?;
+            let route_bytes = (route_len as usize).max(6 * INTERMEDIATE);
+            let route_storage = s.clone_htod(&vec![0xA5; route_bytes])?;
+            let shared_storage = s.clone_htod(&vec![0x5A; shared_len as usize])?;
+            let route_tmp = view(&route_storage, s, 0, [route_len], [1])?;
+            let shared_tmp = view(&shared_storage, s, 0, [shared_len], [1])?;
+            let contributions = s.alloc_zeros::<bf16>(rows as usize * HIDDEN)?;
+            let delta = s.alloc_zeros::<bf16>(rows as usize * HIDDEN)?;
+            let mut out = testing::mut_view(
+                &contributions,
+                s,
+                [rows, 1, h],
+                [u64::from(h), u64::from(h), 1],
+            )?;
+            let activation = routed.run_dispatch::<ACCURATE>(
+                s,
+                W4A8Dispatch {
+                    x: testing::dense(&x, s, rows, h)?,
+                    ids: testing::dense(&ids, s, rows, 1)?,
+                    route_weights: testing::dense(&route, s, rows, 1)?,
+                    slots: testing::dense(&slots, s, 1, 6)?,
+                    slot_valid: view(&valid, s, 0, [1], [1])?,
+                    intermediate: i,
+                    swiglu_limit: LIMIT,
+                    contributions: &mut out,
+                    projection_capture: None,
+                },
+                &route_tmp,
+            )?;
+            assert_eq!(activation.is_some(), rows == 1);
+            for row in 0..rows {
+                let offset = row as usize * HIDDEN;
+                let input = W8A8Inputs {
+                    x: view(&x, s, offset, [h], [1])?,
+                    routed: if reuse { activation.as_ref() } else { None },
+                    weights: &weights,
+                    swiglu_limit: LIMIT,
+                    projection_capture: None,
+                };
+                let mut output = TensorMut(view(&delta, s, offset, [h], [1])?);
+                if let Some(act) = activation.as_ref() {
+                    assert!(
+                        act.bind(&d.upload, &input.x, &shared_tmp, &output.0)
+                            .is_err()
+                    );
+                    if ACCURATE && reuse {
+                        // SAFETY: route_storage holds at least three BF16 projection rows.
+                        let capture = unsafe {
+                            Tensor::new(route_tmp.ptr, [3, i], [u64::from(i), 1], 6 * u64::from(i))?
+                        };
+                        let aliased = W8A8Inputs {
+                            projection_capture: Some(capture),
+                            ..input
+                        };
+                        assert!(
+                            shared
+                                .run::<ACCURATE>(s, aliased, &shared_tmp, &mut output)
+                                .is_err()
+                        );
+                    }
+                    let wrong = W8A8Inputs {
+                        x: view(&contributions, s, 0, [h], [1])?,
+                        routed: Some(act),
+                        ..input
+                    };
+                    assert!(
+                        shared
+                            .run::<ACCURATE>(s, wrong, &shared_tmp, &mut output)
+                            .is_err()
+                    );
+                }
+                shared.run::<ACCURATE>(s, input, &shared_tmp, &mut output)?;
+            }
+            let a = s.clone_dtoh(&contributions)?;
+            let b = s.clone_dtoh(&delta)?;
+            let positive = |v: &bf16| v.is_finite() && v.to_f32() > 0.0;
+            assert!(a.iter().chain(&b).all(positive));
+            if rows > 1 {
+                assert_ne!(b[0].to_bits(), b[HIDDEN].to_bits());
+            }
+            arms.push((a, b));
+        }
+        assert_eq!(arms[0], arms[1]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires admitted GPU"]
+    fn single_row_shared_activation_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        routed_shared_outputs::<false>(&device, 1)?;
+        routed_shared_outputs::<true>(&device, 1)
+    }
+
+    #[test]
+    #[ignore = "requires admitted GPU"]
+    fn batched_shared_activation_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        routed_shared_outputs::<false>(&device, 2)?;
+        routed_shared_outputs::<true>(&device, 2)
     }
 }

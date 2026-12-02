@@ -420,18 +420,12 @@ unsafe fn copy_kv<const D: usize, const L: usize, const MASK: bool>(
 }
 
 /// # Safety
-/// Launch uses 128 threads, 98304 shared bytes, disjoint BF16 Q/K/V/output and F32 LSE buffers covering the declared extents.
+/// Launch uses 128 threads and disjoint Q/K/V/output and F32 LSE buffers. Turing uses FP16 and 65536 shared bytes. BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256(p: Attention) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = p;
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<256, 32, 0, 256, false, true, false>(
+        attention::<256, 32, 0, 256, SM75_F16, true, false>(
             p,
             p.start + p.rows,
             0,
@@ -1441,8 +1435,9 @@ unsafe fn attention<
         let warp = tid >> 5;
         let qstart = tile * 64;
         let diagonal = p.start + qstart;
+        let shared_kv = SM75_F16 && D == 256;
         let sk = sm + (128 * D) as u32;
-        let sv = sm + (256 * D) as u32;
+        let sv = if shared_kv { sk } else { sm + (256 * D) as u32 };
         let stop = if MODE == 5 {
             block_bounds(p, (qstart + 63).min(p.rows - 1), prefix, blocks, origin)[1].min(end)
         } else if MODE == 1 {
@@ -1568,14 +1563,21 @@ unsafe fn attention<
         let mut key = first;
         macro_rules! tile_step {
             ($masked:expr) => {{
-                copy_kv::<D, L, $masked>(
-                    [sv + copy_shared[0], sv + copy_shared[1]],
-                    vp,
-                    key + copy_row,
-                    end,
-                    copy_col,
-                );
-                commit();
+                macro_rules! stage_value {
+                    () => {{
+                        copy_kv::<D, L, $masked>(
+                            [sv + copy_shared[0], sv + copy_shared[1]],
+                            vp,
+                            key + copy_row,
+                            end,
+                            copy_col,
+                        );
+                        commit();
+                    }};
+                }
+                if !shared_kv {
+                    stage_value!();
+                }
                 let mut scores = [[0.0f32; 4]; 8];
                 macro_rules! qk_step {
                     ($inner:expr) => {{
@@ -1671,20 +1673,34 @@ unsafe fn attention<
                 wait();
                 let next_key = key + 64;
                 kp = kp.wrapping_add(64 * L);
-                if next_key < stop {
-                    let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
-                    if next_key + 64 <= end {
-                        copy_kv::<D, L, false>(
-                            destinations,
-                            kp,
-                            next_key + copy_row,
-                            end,
-                            copy_col,
-                        );
-                    } else {
-                        copy_kv::<D, L, true>(destinations, kp, next_key + copy_row, end, copy_col);
-                    }
-                    commit();
+                macro_rules! stage_next_key {
+                    () => {{
+                        let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
+                        if next_key + 64 <= end {
+                            copy_kv::<D, L, false>(
+                                destinations,
+                                kp,
+                                next_key + copy_row,
+                                end,
+                                copy_col,
+                            );
+                        } else {
+                            copy_kv::<D, L, true>(
+                                destinations,
+                                kp,
+                                next_key + copy_row,
+                                end,
+                                copy_col,
+                            );
+                        }
+                        commit();
+                    }};
+                }
+                if shared_kv {
+                    stage_value!();
+                    wait();
+                } else if next_key < stop {
+                    stage_next_key!();
                 }
                 let mut next = peak;
                 let upper = |row: u32| {
@@ -1967,6 +1983,10 @@ unsafe fn attention<
                 #[cfg(not(any(ff_sm80, ff_sm120)))]
                 standard_softmax_pv!();
                 wait();
+                if shared_kv && next_key < stop {
+                    stage_next_key!();
+                    wait();
+                }
             }};
         }
         while key + 64 <= interior {
@@ -2010,6 +2030,20 @@ unsafe fn attention<
         macro_rules! stage_output {
             ($group:expr) => {{
                 let base = sm + warp * (32 * D) as u32 + $group * 1024 + (lane ^ $group) * 16;
+                if shared_kv {
+                    for slab in 0..4 {
+                        for element in 0..4 {
+                            let half = element / 2;
+                            let row = if half == 0 { r0 } else { r1 };
+                            let value = output[$group * 4 + slab][element] * norm[half];
+                            if qstart + row < p.rows
+                                && (!value.is_finite() || value.abs() > 65504.0)
+                            {
+                                asm!("trap;", options(noreturn));
+                            }
+                        }
+                    }
+                }
                 store_shared4(
                     base,
                     [

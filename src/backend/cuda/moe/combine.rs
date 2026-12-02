@@ -106,6 +106,14 @@ pub struct MoeCombineAccum {
     pub accumulator: Accumulator,
 }
 
+fn routed_index_extent(rows: u32, top_k: u32) -> Result<()> {
+    ensure!(
+        i32::try_from(rows).is_ok() && u64::from(rows) * u64::from(top_k) <= i32::MAX as u64 + 1,
+        "MoE routing index exceeds signed 32-bit range"
+    );
+    Ok(())
+}
+
 impl MoeCombineAccum {
     fn validate(&self) -> Result<(u32, u32, u32)> {
         let (rows, top_k) = (self.contributions.shape[0], self.contributions.shape[1]);
@@ -135,6 +143,7 @@ impl MoeCombineAccum {
         );
         no_overlap(&self.contributions, &self.y.0, "contributions", "y")?;
         no_overlap(&self.shared_out, &self.y.0, "shared_out", "y")?;
+        routed_index_extent(rows, top_k)?;
         Ok((rows, top_k, hidden))
     }
 }
@@ -211,6 +220,7 @@ impl MoeCombine {
                     gate.shape == [hidden] && gate.stride == [1],
                     "moe combine shared gate must be dense [hidden]"
                 );
+                no_overlap(&self.y.0, &scale.0, "y", "scale")?;
             }
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => {
@@ -221,6 +231,12 @@ impl MoeCombine {
             (1..=32).contains(&top_k),
             "moe combine top_k {top_k} outside [1,32]"
         );
+        no_overlap(&self.y.0, &self.ids, "y", "ids")?;
+        no_overlap(&self.y.0, &self.final_active, "y", "final active")?;
+        no_overlap(&self.y.0, &self.done, "y", "done")?;
+        no_overlap(&self.y.0, &self.contributions, "y", "contributions")?;
+        no_overlap(&self.y.0, &self.shared_out, "y", "shared_out")?;
+        routed_index_extent(rows, top_k)?;
         Ok((rows, top_k, hidden))
     }
 }
@@ -291,9 +307,16 @@ impl MoeCombineResidual {
             "moe combine_residual top_k {top_k} outside [1,32]"
         );
         let output = output.read();
+        if let Some(gate) = &self.shared_expert_gate {
+            no_overlap(gate, &output, "gate", "output")?;
+        }
+        no_overlap(&output, &self.ids, "output", "ids")?;
+        no_overlap(&output, &self.done, "output", "done")?;
+        no_overlap(&output, &self.final_active, "output", "final active")?;
         no_overlap(&output, &self.contributions, "output", "contributions")?;
         no_overlap(&output, &self.shared_out, "output", "shared_out")?;
         no_overlap(&output, &self.x, "output", "x")?;
+        routed_index_extent(rows, top_k)?;
         Ok((rows, top_k, hidden))
     }
 }
@@ -341,9 +364,13 @@ impl MoeJoinRoutedResidual {
             );
         }
         let output = output.read();
+        if let Some(gate) = &self.shared_expert_gate {
+            no_overlap(gate, &output, "gate", "output")?;
+        }
         no_overlap(&output, &self.routed_in, "output", "routed_in")?;
         no_overlap(&output, &self.shared_out, "output", "shared_out")?;
         no_overlap(&output, &self.x, "output", "x")?;
+        i32::try_from(rows)?;
         Ok((rows, hidden))
     }
 }
@@ -388,6 +415,12 @@ impl MoeCombineRouted {
             (1..=32).contains(&top_k),
             "moe combine_routed top_k {top_k} outside [1,32]"
         );
+        let out = &self.routed_out.0;
+        no_overlap(&self.ids, out, "ids", "routed output")?;
+        no_overlap(&self.final_active, out, "final active", "routed output")?;
+        no_overlap(&self.done, out, "done", "routed output")?;
+        no_overlap(&self.contributions, out, "contributions", "routed output")?;
+        routed_index_extent(rows, top_k)?;
         Ok((rows, top_k, hidden))
     }
 }
@@ -414,7 +447,11 @@ impl MoeJoinRouted {
                 scale.shape == [rows, 1] && scale.stride == [1, 1],
                 "moe join_routed scale must be a dense [rows, 1] buffer"
             );
+            no_overlap(scale, &self.y.0, "scale", "join output")?;
         }
+        no_overlap(&self.routed_in, &self.y.0, "routed input", "join output")?;
+        no_overlap(&self.shared_out, &self.y.0, "shared output", "join output")?;
+        i32::try_from(rows)?;
         Ok((rows, hidden))
     }
 }
@@ -470,6 +507,10 @@ impl CombineOps {
                 && scale.read().stride == [1, 1],
             "moe combine shared_scale layout mismatch (rows {rows}, hidden {hidden})"
         );
+        i32::try_from(rows)?;
+        i64::try_from(x.stride[0])?;
+        no_overlap(&x, &scale.0, "x", "scale")?;
+        no_overlap(&shared_expert_gate, &scale.0, "gate", "scale")?;
         // SAFETY: the validated row, gate and scale views cover every launched row and hidden value.
         unsafe {
             stream
@@ -639,8 +680,10 @@ impl CombineOps {
         let (rows, top_k, hidden) = input.validate()?;
         let max_blocks = hidden.div_ceil(256);
         ensure!(
-            hidden_blocks > 0 && hidden_blocks <= max_blocks,
-            "moe combine_residual hidden blocks {hidden_blocks} outside [1,{max_blocks}]"
+            hidden_blocks > 0
+                && hidden_blocks <= max_blocks
+                && u64::from(rows) * u64::from(hidden_blocks) <= i32::MAX as u64,
+            "moe combine_residual grid requires 1..={max_blocks} hidden blocks and rows * hidden blocks <= i32::MAX (rows={rows}, hidden_blocks={hidden_blocks})"
         );
         // The 16-byte group path needs hidden % 8 == 0, one hidden block and
         // the in-place residual output; every other form uses the scalar entry.
@@ -714,8 +757,10 @@ impl CombineOps {
         let (rows, hidden) = input.validate()?;
         let max_blocks = hidden.div_ceil(256);
         ensure!(
-            hidden_blocks > 0 && hidden_blocks <= max_blocks,
-            "moe join_routed_residual hidden blocks {hidden_blocks} outside [1,{max_blocks}]"
+            hidden_blocks > 0
+                && hidden_blocks <= max_blocks
+                && u64::from(rows) * u64::from(hidden_blocks) <= i32::MAX as u64,
+            "moe join_routed_residual grid requires 1..={max_blocks} hidden blocks and rows * hidden blocks <= i32::MAX (rows={rows}, hidden_blocks={hidden_blocks})"
         );
         // The 16-byte group path needs hidden % 8 == 0, one hidden block and
         // the in-place residual output; every other form uses the scalar entry.
@@ -936,6 +981,57 @@ mod tests {
         sparse.shared_out = fake::<bf16, 2>(0xa000, [4, 16], [32, 1], 4 * 32 * 2).unwrap();
         let error = sparse.validate().unwrap_err().to_string();
         assert!(error.contains("shared_out must be dense"), "{error}");
+    }
+
+    #[test]
+    fn routed_output_spans_and_signed_index_bounds() -> Result<()> {
+        let inputs = residual_input(4, 2, 16)?;
+        let mut routed = MoeCombineRouted {
+            ids: inputs.ids,
+            done: inputs.done,
+            final_active: inputs.final_active,
+            contributions: inputs.contributions,
+            routed_out: inputs.residual.unwrap(),
+        };
+        routed.validate()?;
+        routed.routed_out.0.ptr = routed.ids.ptr + 16;
+        assert!(routed.validate().is_err());
+        let mut join = MoeJoinRouted {
+            routed_in: inputs.shared_out,
+            shared_out: inputs.shared_out,
+            scale: None,
+            y: TensorMut(inputs.x),
+        };
+        join.validate()?;
+        join.scale = Some(fake(join.y.0.ptr + 16, [4, 1], [1, 1], 8)?);
+        assert!(join.validate().is_err());
+        let scale = fake(0xa000, [4, 1], [1, 1], 8)?;
+        let mut combine = MoeCombine {
+            ids: inputs.ids,
+            final_active: inputs.final_active,
+            done: inputs.done,
+            contributions: inputs.contributions,
+            shared_out: inputs.shared_out,
+            x: inputs.x,
+            shared_expert_gate: inputs.shared_expert_gate,
+            scale: Some(TensorMut(scale)),
+            y: TensorMut(fake(0x8000, [4, 16], [16, 1], 128)?),
+        };
+        combine.validate()?;
+        for ptr in [
+            inputs.ids.ptr,
+            inputs.final_active.ptr,
+            inputs.done.ptr,
+            inputs.contributions.ptr,
+            inputs.shared_out.ptr,
+            scale.ptr,
+        ] {
+            combine.y.0.ptr = ptr - 16;
+            assert!(combine.validate().is_err());
+        }
+        routed_index_extent(1 << 26, 32)?;
+        assert!(routed_index_extent((1 << 26) + 1, 32).is_err());
+        Ok(())
     }
 
     fn ascending_order(ids: &[i32]) -> Vec<usize> {

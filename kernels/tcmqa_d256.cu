@@ -1,6 +1,6 @@
 // HD256 full attention.
-// Shape: (q_heads, kv_heads) = (24, 4), (16, 2) or (8, 2), head_dim=256, scale=1/16.
-// Tile: MT=64 pair rows, KT=32 KV positions, 4 warps / 128 threads, dynamic smem SMEM_NARROW.
+// Shape: (q_heads, kv_heads) = (24, 4), (16, 2), (16, 4) or (8, 2), head_dim=256, scale=1/16.
+// Each warp covers 16 pair rows. Turing uses two warps, other targets use four. KT=32 KV positions.
 // Array extents and unrolled loop bounds are written in DH/HQ/HKV through
 // NSLICE = DH/8 and KSLICE = DH/16; no dimension is a literal.
 // Partials (fixed-Pmax SoA):
@@ -25,6 +25,22 @@
 #ifndef ATTENTION_KV_HEADS
 #define ATTENTION_KV_HEADS 4
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include <cuda_fp16.h>
+__device__ __forceinline__ float d256_load(__nv_bfloat16 x) {
+  return __half2float(__ushort_as_half(__bfloat16_as_ushort(x)));
+}
+__device__ __forceinline__ __nv_bfloat16 d256_store(float x) {
+  if (!(fabsf(x) <= 65504.0f)) __trap();
+  return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(x)));
+}
+#define __bfloat162float(x) d256_load(x)
+#define __float2bfloat16(x) d256_store(x)
+#define __float2bfloat16_rn(x) d256_store(x)
+#define __hadd(a,b) d256_store(d256_load(a) + d256_load(b))
+#define __hsub(a,b) d256_store(d256_load(a) - d256_load(b))
+#define __hmul(a,b) d256_store(d256_load(a) * d256_load(b))
+#endif
 #include "kv_cache.cuh"
 
 namespace tcmqa_d256 {
@@ -35,9 +51,13 @@ constexpr int HQ      = ATTENTION_Q_HEADS;
 constexpr int HKV     = ATTENTION_KV_HEADS;
 constexpr int GQA     = HQ / HKV;
 constexpr int DH      = 256;     // head_dim
-constexpr int MT      = 64;      // pair rows per block (narrow tile)
-constexpr int KT      = 32;      // KV positions per smem tile
-constexpr int NW      = 4;       // warps per block
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+constexpr int NW = 2;
+#else
+constexpr int NW = 4;
+#endif
+constexpr int MT = 16 * NW;
+constexpr int KT = 32;
 constexpr int NT      = NW * 32;
 constexpr int M_CAP   = 64;      // max query rows per segment
 constexpr int PAD     = 8;       // smem row padding vs ldmatrix banks
@@ -62,7 +82,7 @@ constexpr int SMEM_NARROW = (MT * DH + KT * DH + MT * KT) * 2 +
 static_assert(SMEM_NARROW == 62720, "wave32 shared memory budget");
 #else
 constexpr int SMEM_NARROW = (MT + 2 * KT) * LDS * 2 + M_CAP * 8;
-static_assert(SMEM_NARROW == 68096, "narrow-tile shared memory budget");
+static_assert(SMEM_NARROW == (NW == 2 ? 51200 : 68096), "phase one shared memory budget");
 #endif
 
 // Partial RoPE: only the first ROTARY dims rotate, in (j, j+ROTARY/2) pairs.
@@ -92,8 +112,14 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned (&r)[2], const void* p) {
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a[0]), "r"(a[1]),
-               "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #else
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -104,8 +130,12 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
 }
 // Pack two fp32 into one bf16x2 register (round-to-nearest).
 __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  return unsigned(__bfloat16_as_ushort(d256_store(lo))) | (unsigned(__bfloat16_as_ushort(d256_store(hi))) << 16);
+#else
   const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const unsigned*>(&t);
+#endif
 }
 // cp.async 16B copy; sz == 0 zero-fills the destination (out-of-extent rows).
 __device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
