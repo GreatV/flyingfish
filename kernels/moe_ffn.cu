@@ -316,7 +316,7 @@ __device__ __forceinline__ void moe_down(
         ? MoeWord<FP8>::store(routed_weight_fp32
                                ? acc * wk
                                : MoeWord<FP8>::read(MoeWord<FP8>::store(acc)) * wk)
-        : MoeWord<FP8>::store(acc);
+        : MoeWord<FP8>::store(MoeWord<FP8>::read(MoeWord<FP8>::store(acc)));
   }
 }
 
