@@ -297,6 +297,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
       const unsigned a3 = decode_e4m3x2(p3, scale1);
 #pragma unroll
       for (int n = 0; n < 4; ++n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890
+        if (n * 8 >= tile_acts) break;
+#endif
         unsigned b0, b1;
         const unsigned address = (unsigned)__cvta_generic_to_shared(
             &input_tile[stage][n * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
@@ -316,6 +319,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
       if (tile_acts > 32) {
 #pragma unroll
         for (int n = 4; n < 8; ++n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890
+          if (n * 8 >= tile_acts) break;
+#endif
           unsigned b0, b1;
           const unsigned address = (unsigned)__cvta_generic_to_shared(
               &input_tile[stage][n * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
