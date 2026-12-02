@@ -3701,7 +3701,7 @@ impl Engine {
         if !tiered {
             ensure!(
                 resident_experts > 0,
-                "DeepSeek-V4.1 routed-expert residency admits zero of the {} bytes/expert; the tiered expert service is not bound (dense fixed bytes {fixed})",
+                "DeepSeek-V4.1 routed-expert residency admits zero of the {} bytes/expert; the tiered expert service is not bound (dense resident bytes {dense_bytes})",
                 slot_bytes
             );
         }
