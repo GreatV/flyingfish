@@ -1539,6 +1539,7 @@ mod tests {
                     plan,
                 ));
             }
+            device.finish_upload()?;
             let run = || -> Result<()> {
                 for (views, values, positions, out, _, _, _, plan) in &phases {
                     let bytes = values.len() * 4;
