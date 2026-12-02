@@ -181,7 +181,7 @@ impl CompactKv {
                     .arg(&k)
                     .arg(&v)
                     .arg(&meta.ptr)
-                    .launch(super::ops::flat(4 * self.layout.ring * 256))
+                    .launch(super::ops::flat(4 * rows.min(self.layout.ring) * 256))
                     .context("compact KV live-tail launch")?;
             }
         }

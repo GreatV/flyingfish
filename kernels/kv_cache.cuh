@@ -96,19 +96,21 @@ extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* ful
 
 extern "C" __global__ void kv_cache_tail(KvCacheView b, const __nv_bfloat16* full_k,
                                            const __nv_bfloat16* full_v,const int4* meta) {
-  const int end=meta[0].z,start=kv_sealed(end);
-  const int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i>=4*b.ring*256) return;
-  const int d=i%256,slot=(i/256)%b.ring,h=i/(256*b.ring);
-  int pos=slot;
-  if(slot>=KV_SINK_TOKENS) {
-    const int last=end-1;
-    if(last<KV_SINK_TOKENS) return;
-    pos=last-(kv_slot(last,b.ring)-slot+b.ring-KV_SINK_TOKENS)%(b.ring-KV_SINK_TOKENS);
-    if(pos<max(start,KV_SINK_TOKENS)) return;
-  } else if(pos>=end) return;
-  b.k_ring[i]=full_k[((size_t)h*b.capacity+pos)*256+d];
-  b.v_ring[i]=full_v[((size_t)h*b.capacity+pos)*256+d];
+  const int prefix = meta[0].x, end = meta[0].z;
+  if (prefix < 0 || end < prefix || end > b.capacity) FF_TRAP();
+  const int sink = max(0, min(end, KV_SINK_TOKENS) - prefix);
+  const int first = max(prefix, max(KV_SINK_TOKENS, kv_sealed(end)));
+  const int rows = sink + max(0, end - first);
+  const size_t elements = (size_t)4 * rows * 256;
+  if (elements > (size_t)gridDim.x * blockDim.x) FF_TRAP();
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= elements) return;
+  const int d = i % 256, row = (i / 256) % rows, h = i / (256 * rows);
+  const int pos = row < sink ? prefix + row : first + (row - sink);
+  const size_t src = ((size_t)h * b.capacity + pos) * 256 + d;
+  const size_t dst = ((size_t)h * b.ring + kv_slot(pos, b.ring)) * 256 + d;
+  b.k_ring[dst] = full_k[src];
+  b.v_ring[dst] = full_v[src];
 }
 
 extern "C" __global__ void kv_cache_cursor(KvCacheView b,const int4* meta,int mode) {

@@ -1944,7 +1944,7 @@ fn kv_cache_five_row_wrap_gpu() -> Result<()> {
             })
             .collect::<Vec<_>>()
     };
-    let k_src = s.clone_htod(&values(3))?;
+    let mut k_src = s.clone_htod(&values(3))?;
     let v_src = s.clone_htod(&values(19))?;
     let mut state = StateStore::new_with_format(&spec, cap, KvFormat::Affine8, s)?;
     state.set_sequence(s, 0, prefix as u32, prefix as u32)?;
@@ -1959,6 +1959,56 @@ fn kv_cache_five_row_wrap_gpu() -> Result<()> {
         s,
     )?;
     let before = CommittedKv::capture(kv, prefix, s)?;
+    let mut split = StateStore::new_with_format(&spec, cap, KvFormat::Affine8, s)?;
+    let mut transfer = unsafe { device.ctx.alloc_pinned_with_flags::<u8>(1 << 20, 0)? };
+    let append = |store: &mut StateStore,
+                  begin: usize,
+                  end: usize,
+                  k: &CudaSlice<bf16>,
+                  v: &CudaSlice<bf16>|
+     -> Result<()> {
+        let count = end - begin;
+        store.set_sequence(s, begin as u32, count as u32, count as u32)?;
+        let kv = &store.kv[0];
+        let c = kv.compact.as_ref().context("split compact cache missing")?;
+        c.finish(
+            c.view(&kv.k, &kv.v, s),
+            store.seq_ref(s)?,
+            Some((k, v, count)),
+            true,
+            s,
+        )
+    };
+    append(&mut split, 0, prefix, &v_src, &k_src)?;
+    split.reset(s)?;
+    let mut begin = 0;
+    for end in [63, 64, 127, 255, 2176, 2245] {
+        append(&mut split, begin, end, &k_src, &v_src)?;
+        begin = end;
+    }
+    let mut restored = StateStore::new_with_format(&spec, cap, KvFormat::Affine8, s)?;
+    for start in (0..begin).step_by(256) {
+        let span = start..begin.min(start + 256);
+        let payload =
+            split.kv[0].compact_prefix_block(span.clone(), begin, s, &mut transfer, None)?;
+        restored.kv[0].compact_prefix_block(span, begin, s, &mut transfer, Some(&payload))?;
+    }
+    restored.set_sequence(s, begin as u32, 1, 1)?;
+    let kv = &restored.kv[0];
+    let c = kv
+        .compact
+        .as_ref()
+        .context("restored compact cache missing")?;
+    c.cursor_mode(c.view(&kv.k, &kv.v, s), restored.seq_ref(s)?, 2, s)?;
+    let sink = s.clone_dtoh(&k_src.slice(..1))?;
+    s.memcpy_htod(&[bf16::from_f32(47.0)], &mut k_src.slice_mut(..1))?;
+    append(&mut restored, begin, prefix, &k_src, &v_src)?;
+    s.memcpy_htod(&sink, &mut k_src.slice_mut(..1))?;
+    assert_eq!(before.differences(&restored.kv[0], s)?, 0);
+    state = restored;
+    let kv = &state.kv[0];
+    let c = kv.compact.as_ref().context("compact wrap cache missing")?;
+    let cache = c.view(&kv.k, &kv.v, s);
     let k_full = s.alloc_zeros::<bf16>(4 * cap * 256)?;
     let v_full = s.alloc_zeros::<bf16>(4 * cap * 256)?;
     state.set_sequence(s, prefix as u32, rows as u32, rows as u32)?;
