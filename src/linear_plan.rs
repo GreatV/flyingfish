@@ -7,21 +7,6 @@ use std::collections::BTreeMap;
 /// Activation tile width of gemm_skinny_bf16.
 pub const MAX_SKINNY_ROWS: usize = 16;
 
-/// Dense BF16-input FP32-accumulate m16n8k16 Tensor Core FLOPs per SM clock.
-#[cfg(any(feature = "cuda", test))]
-pub(crate) fn tc_flops_per_sm_clock(sm: u32, name: &str) -> Result<u32> {
-    match sm {
-        80 | 86 | 87 | 89 | 100 | 120 => {
-            crate::backend::setup::cuda_dense_fp32_accumulate_ops(sm, name)
-        }
-        // The prefill kernel issues warp-level MMA on Hopper.
-        90 => Ok(2048),
-        other => anyhow::bail!(
-            "NVFP4 fused prefill unsupported compute capability sm_{other}: no BF16 Tensor Core rate defined"
-        ),
-    }
-}
-
 #[cfg(any(feature = "cuda", test))]
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct NvFp4MMaxPlan {
@@ -37,23 +22,28 @@ pub(crate) struct NvFp4MMaxPlan {
 
 #[cfg(any(feature = "cuda", test))]
 impl NvFp4MMaxPlan {
-    pub(crate) fn derive(
-        sm: u32,
-        name: &str,
-        sms: usize,
-        clock_khz: i32,
-        memory_bytes_per_second: f64,
-    ) -> Result<Self> {
-        let rate = tc_flops_per_sm_clock(sm, name)?;
+    pub(crate) fn derive(device: &crate::backend::setup::DeviceInfo) -> Result<Self> {
+        use crate::backend::setup::DeviceArchitecture;
+        let DeviceArchitecture::Cuda(sm @ (75 | 80 | 86 | 87 | 89 | 90 | 100 | 120)) = device.arch
+        else {
+            anyhow::bail!("unsupported NVFP4 projection architecture {}", device.arch);
+        };
+        let sms = device.sms;
+        let clock_khz = device.clock_khz;
+        let memory_bytes_per_second = device.memory_bytes_per_second;
         ensure!(
-            sms > 0
-                && clock_khz > 0
-                && memory_bytes_per_second.is_finite()
-                && memory_bytes_per_second > 0.0,
-            "invalid device topology for NVFP4 m_max: sms={sms} clock_khz={clock_khz} bw={memory_bytes_per_second}"
+            memory_bytes_per_second.is_finite() && memory_bytes_per_second > 0.0,
+            "invalid device bandwidth for NVFP4 m_max: {memory_bytes_per_second}"
         );
-        let peak_tc_flops_per_second =
-            (sms as f64) * f64::from(rate) * (f64::from(clock_khz) * 1000.0);
+        let sm_clocks_per_second = sms as f64 * f64::from(clock_khz) * 1000.0;
+        let device_peak = device.peak_tensor_ops_per_second(false)?;
+        let peak_tc_flops_per_second = if sm == 90 {
+            // Hopper NVFP4 prefill uses warp-level MMA at 2,048 FLOPs per SM clock.
+            device_peak.min(2048.0 * sm_clocks_per_second)
+        } else {
+            device_peak
+        };
+        let rate = (peak_tc_flops_per_second / sm_clocks_per_second).round() as u32;
         let ridge_flops_per_byte = peak_tc_flops_per_second / memory_bytes_per_second;
         ensure!(
             ridge_flops_per_byte.is_finite() && ridge_flops_per_byte < 4096.0 / 7.0,
@@ -606,22 +596,22 @@ mod tests {
     }
 
     #[test]
-    fn nvfp4_m_max_derivation_and_closed_capability_table() -> Result<()> {
-        for (sm, want) in [
-            (80, 2048),
-            (86, 512),
-            (87, 512),
-            (89, 512),
-            (90, 2048),
-            (100, 4096),
-            (120, 512),
-        ] {
-            assert_eq!(tc_flops_per_sm_clock(sm, "")?, want);
-        }
-        for unknown in [0, 70, 75, 88, 91, 101, 121] {
-            let err = tc_flops_per_sm_clock(unknown, "").unwrap_err().to_string();
-            assert!(err.contains(&format!("sm_{unknown}")), "{err}");
-        }
+    fn nvfp4_m_max_uses_the_detected_device_peak() -> Result<()> {
+        use crate::backend::setup::{DeviceArchitecture, DeviceInfo};
+        let mut info = DeviceInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            arch: DeviceArchitecture::Cuda(89),
+            sms: 128,
+            l2_bytes: 0,
+            warp: 32,
+            max_threads: 1024,
+            shared_bytes: 49_152,
+            sm_shared_bytes: 65_536,
+            cooperative: true,
+            optin_shared_bytes: 65_536,
+            clock_khz: 2_520_000,
+            memory_bytes_per_second: 1_008_096_000_000.0,
+        };
         let geforce = "NVIDIA GeForce RTX 4090";
         for (sm, name, sms, clock, bandwidth, rate, m_max) in [
             (89, geforce, 128, 2_520_000, 1_008_096_000_000.0, 512, 385),
@@ -653,18 +643,59 @@ mod tests {
                 1024,
                 678,
             ),
+            (75, "Tesla T4", 40, 1_590_000, 320_000_000_000.0, 1024, 439),
+            (
+                90,
+                "NVIDIA H100",
+                132,
+                1_830_000,
+                3_350_000_000_000.0,
+                2048,
+                254,
+            ),
         ] {
-            let plan = NvFp4MMaxPlan::derive(sm, name, sms, clock, bandwidth)?;
+            info.name = name.into();
+            info.arch = DeviceArchitecture::Cuda(sm);
+            info.sms = sms;
+            info.clock_khz = clock;
+            info.memory_bytes_per_second = bandwidth;
+            let plan = NvFp4MMaxPlan::derive(&info)?;
             assert_eq!(plan.m_max, m_max, "{name}");
             assert_eq!(plan.tc_flops_per_sm_clock, rate, "{name}");
+            let peak = info.peak_tensor_ops_per_second(false)?;
+            let device_to_warp_ratio = if sm == 90 { 2.0 } else { 1.0 };
+            assert_eq!(plan.peak_tc_flops_per_second * device_to_warp_ratio, peak);
         }
-        assert!(tc_flops_per_sm_clock(75, "Tesla T4").is_err());
-        assert_eq!(tc_flops_per_sm_clock(86, "NVIDIA L4")?, 512);
-        assert!(NvFp4MMaxPlan::derive(88, geforce, 128, 2_520_000, 1.0e12).is_err());
-        assert!(NvFp4MMaxPlan::derive(89, geforce, 0, 2_520_000, 1.0e12).is_err());
-        assert!(NvFp4MMaxPlan::derive(89, geforce, 128, 0, 1.0e12).is_err());
-        assert!(NvFp4MMaxPlan::derive(89, geforce, 128, 2_520_000, 0.0).is_err());
-        assert!(NvFp4MMaxPlan::derive(100, "", 256, 3_000_000, 1.0e12).is_err());
+        info.memory_bytes_per_second = 8.0e12;
+        for (sm, name, rate) in [
+            (75, "", 512),
+            (80, "", 2048),
+            (86, "NVIDIA L4", 512),
+            (87, "", 512),
+            (89, "", 512),
+            (90, "", 2048),
+            (100, "", 4096),
+            (120, "NVIDIA GeForce RTX 5090", 512),
+        ] {
+            info.name = name.into();
+            info.arch = DeviceArchitecture::Cuda(sm);
+            assert_eq!(NvFp4MMaxPlan::derive(&info)?.tc_flops_per_sm_clock, rate);
+        }
+        for unsupported in [0, 70, 88, 91, 101, 121] {
+            info.arch = DeviceArchitecture::Cuda(unsupported);
+            assert!(NvFp4MMaxPlan::derive(&info).is_err(), "sm_{unsupported}");
+        }
+        info.arch = DeviceArchitecture::Cuda(100);
+        info.memory_bytes_per_second = 1.0;
+        assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.memory_bytes_per_second = 0.0;
+        assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.memory_bytes_per_second = 8.0e12;
+        info.clock_khz = 0;
+        assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        info.clock_khz = 1_830_000;
+        info.sms = 0;
+        assert!(NvFp4MMaxPlan::derive(&info).is_err());
         Ok(())
     }
 }

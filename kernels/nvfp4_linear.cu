@@ -1,5 +1,5 @@
 // Row-major packed NVFP4 E2M1 codes (U8 [N, K/2]), E4M3 group-16 scales ([N, K/16]), F32 global scale.
-// M1..16 uses SIMT warp reduction; M>=17 uses m16n8k16 BF16 Tensor Core MMA with register dequantization.
+// M1..16 uses SIMT reductions. Prefill uses BF16 K16 or sm75 FP16 K8 pairs with F32 accumulation.
 #include "gpu_compat.cuh"
 #if !defined(__HIP__)
 #include <cuda_fp8.h>
@@ -8,6 +8,50 @@
 #include "q38_contract.cuh"
 
 #if !defined(__HIP__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ void nvfp4_check_f16_pair(uint32_t pair) {
+    if ((pair & 0x7c00u) == 0x7c00u || (pair & 0x7c000000u) == 0x7c000000u)
+        __assert_fail("NVFP4 projection has a nonfinite FP16 input", __FILE__, __LINE__, __func__);
+}
+
+__device__ __forceinline__ __nv_bfloat16 nvfp4_store_word(float value) {
+    return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+}
+
+__device__ __forceinline__ float nvfp4_widen_weight(__nv_bfloat16 word) {
+    return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
+}
+
+__device__ __forceinline__ float nvfp4_read_word(__nv_bfloat16 word) {
+    const uint16_t bits = __bfloat16_as_ushort(word);
+    nvfp4_check_f16_pair(bits);
+    return __half2float(__ushort_as_half(bits));
+}
+
+__device__ __forceinline__ __nv_bfloat16 nvfp4_round_word(float value) {
+    const uint16_t bits = __half_as_ushort(__float2half_rn(value));
+    if ((bits & 0x7c00u) == 0x7c00u)
+        __assert_fail("NVFP4 projection produced a nonfinite FP16 word", __FILE__, __LINE__, __func__);
+    return __ushort_as_bfloat16(bits);
+}
+
+extern "C" __global__ void nvfp4_check_f16_io(const uint16_t* x, uint64_t inputs,
+                                                const uint16_t* y, uint64_t outputs) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < inputs || i < outputs; i += uint64_t(gridDim.x) * blockDim.x) {
+        if (i < inputs) nvfp4_check_f16_pair(x[i]);
+        if (i < outputs && (y[i] & 0x7c00u) == 0x7c00u)
+            __assert_fail("NVFP4 projection produced a nonfinite FP16 output",
+                         __FILE__, __LINE__, __func__);
+    }
+}
+#else
+#define nvfp4_widen_weight __bfloat162float
+#define nvfp4_store_word __float2bfloat16_rn
+#define nvfp4_round_word __float2bfloat16_rn
+#define nvfp4_read_word __bfloat162float
+#endif
+
 // ModelOpt NVFP4 lookup table maps both 0x0 and 0x8 to +0.0f.
 __device__ __forceinline__ float nvfp4_e2m1_decode(uint8_t code) {
     return (code & 7u) == 0u ? 0.0f : e2m1_decode(code);
@@ -39,9 +83,9 @@ extern "C" __global__ void nvfp4_dequant_bf16(
         const float s = e4m3_decode(__ldg(scales + (p >> 3))) * global_scale;
         const uint8_t b = __ldg(w + p);
         const uint32_t lo =
-            __bfloat16_as_ushort(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+            __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode(b & 15u) * s));
         const uint32_t hi =
-            __bfloat16_as_ushort(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+            __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode(b >> 4) * s));
         *reinterpret_cast<uint32_t*>(out + 2 * p) = lo | (hi << 16);
     }
 }
@@ -93,13 +137,13 @@ extern "C" __global__ void nvfp4_gemv_bf16(
                 for (int byte = 0; byte < 4; ++byte) {
                     const uint8_t b = uint8_t(words[word] >> (8 * byte));
                     const float w_lo =
-                        __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+                        nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
                     const float w_hi =
-                        __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+                        nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
                     const float x_lo =
-                        __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte])));
+                        nvfp4_read_word(__ushort_as_bfloat16(uint16_t(xw[byte])));
                     const float x_hi =
-                        __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
+                        nvfp4_read_word(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
                     accum[byte] = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, accum[byte]));
                 }
             }
@@ -112,18 +156,18 @@ extern "C" __global__ void nvfp4_gemv_bf16(
             const float s = e4m3_decode(__ldg(row_scales + (pair >> 3))) * global_scale;
             const uint8_t b = __ldg(row_codes + pair);
             const float w_lo =
-                __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
             const float w_hi =
-                __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
-            const float x_lo = __bfloat162float(x[2 * pair]);
-            const float x_hi = __bfloat162float(x[2 * pair + 1]);
+                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
+            const float x_lo = nvfp4_read_word(x[2 * pair]);
+            const float x_hi = nvfp4_read_word(x[2 * pair + 1]);
             acc = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, acc));
         }
     }
     #pragma unroll
     for (int shift = 16; shift > 0; shift >>= 1)
         acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
-    if (lane == 0) y[row] = __float2bfloat16_rn(acc);
+    if (lane == 0) y[row] = nvfp4_round_word(acc);
 }
 
 template <int M>
@@ -174,9 +218,9 @@ __device__ __forceinline__ void nvfp4_skinny(
                 for (int byte = 0; byte < 4; ++byte) {
                     const uint8_t b = uint8_t(words >> (8 * byte));
                     const uint32_t lo =
-                        __bfloat16_as_ushort(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+                        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
                     const uint32_t hi =
-                        __bfloat16_as_ushort(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+                        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
                     ew[byte] = lo | (hi << 16);
                 }
                 #pragma unroll
@@ -187,13 +231,13 @@ __device__ __forceinline__ void nvfp4_skinny(
                     #pragma unroll
                     for (int byte = 0; byte < 4; ++byte) {
                         const float w_lo =
-                            __bfloat162float(__ushort_as_bfloat16(uint16_t(ew[byte])));
+                            nvfp4_widen_weight(__ushort_as_bfloat16(uint16_t(ew[byte])));
                         const float w_hi =
-                            __bfloat162float(__ushort_as_bfloat16(uint16_t(ew[byte] >> 16)));
+                            nvfp4_widen_weight(__ushort_as_bfloat16(uint16_t(ew[byte] >> 16)));
                         const float x_lo =
-                            __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte])));
+                            nvfp4_read_word(__ushort_as_bfloat16(uint16_t(xw[byte])));
                         const float x_hi =
-                            __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
+                            nvfp4_read_word(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
                         sums[m][byte] = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, sums[m][byte]));
                     }
                 }
@@ -206,14 +250,14 @@ __device__ __forceinline__ void nvfp4_skinny(
             const float s = e4m3_decode(__ldg(row_scales + (pair >> 3))) * global_scale;
             const uint8_t b = __ldg(row_codes + pair);
             const float w_lo =
-                __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
             const float w_hi =
-                __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
             #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const __nv_bfloat16* const row_x = x + uint64_t(m) * uint64_t(k) + 2 * pair;
-                const float x_lo = __bfloat162float(row_x[0]);
-                const float x_hi = __bfloat162float(row_x[1]);
+                const float x_lo = nvfp4_read_word(row_x[0]);
+                const float x_hi = nvfp4_read_word(row_x[1]);
                 sums[m][0] = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, sums[m][0]));
             }
         }
@@ -224,7 +268,7 @@ __device__ __forceinline__ void nvfp4_skinny(
         #pragma unroll
         for (int shift = 16; shift > 0; shift >>= 1)
             value += __shfl_down_sync(FF_WARP_MASK, value, shift);
-        if (lane == 0) y[uint64_t(m) * uint64_t(n) + row] = __float2bfloat16_rn(value);
+        if (lane == 0) y[uint64_t(m) * uint64_t(n) + row] = nvfp4_round_word(value);
     }
 }
 
@@ -253,9 +297,9 @@ NVFP4_SKINNY_ENTRY(16)
 
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
     const uint32_t lo =
-        __bfloat16_as_ushort(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
     const uint32_t hi =
-        __bfloat16_as_ushort(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
     return lo | (hi << 16);
 }
 
@@ -369,10 +413,15 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                 #pragma unroll
                 for (int ns = 0; ns < N_SUB; ++ns) {
                     float* d = accum[ns][ms];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-                    asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]),
-                                 "r"(a[ns][0]), "r"(a[ns][1]), "r"(a[ns][2]), "r"(a[ns][3]),
-                                 "r"(b0), "r"(b1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5}, {%8}, {%0,%1,%2,%3};\n\t"
+                        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%6,%7}, {%9}, {%0,%1,%2,%3};"
+                        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                        : "r"(a[ns][0]), "r"(a[ns][1]), "r"(a[ns][2]), "r"(a[ns][3]),
+                          "r"(b0), "r"(b1));
 #else
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -510,7 +559,8 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
             __syncthreads();
         }
     } else {
-        for (int k0 = 0; k0 < k; k0 += BK) {
+        for (int panel = 0; panel <= (k - 1) / BK; ++panel) {
+            const int k0 = panel * BK;
             for (int idx = tid; idx < BM * BK; idx += 256) {
                 const int xr = idx >> 6;
                 const int xc = idx & 63;
@@ -554,13 +604,13 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
         for (int ms = 0; ms < 8; ++ms) {
             const int base_m = warp_m * 64 + ms * 8 + tig * 2;
             smem.epilogue[base_m + 0][base_n + 0] =
-                __bfloat16_as_ushort(__float2bfloat16_rn(accum[ns][ms][0]));
+                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][0]));
             smem.epilogue[base_m + 1][base_n + 0] =
-                __bfloat16_as_ushort(__float2bfloat16_rn(accum[ns][ms][1]));
+                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][1]));
             smem.epilogue[base_m + 0][base_n + 8] =
-                __bfloat16_as_ushort(__float2bfloat16_rn(accum[ns][ms][2]));
+                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][2]));
             smem.epilogue[base_m + 1][base_n + 8] =
-                __bfloat16_as_ushort(__float2bfloat16_rn(accum[ns][ms][3]));
+                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][3]));
         }
     }
     __syncthreads();
@@ -581,8 +631,15 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
     }
 }
 
-// launch: block 256, grid ceil(M/64)*ceil(N/128); 3 CTAs/SM (24 warps/SM).
-extern "C" __global__ __launch_bounds__(256, 3) void nvfp4_mma_bf16_m64(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#define NVFP4_M64_CTAS 2
+#define NVFP4_M128_CTAS 1
+#else
+#define NVFP4_M64_CTAS 3
+#define NVFP4_M128_CTAS 2
+#endif
+// Launch has 256 threads and ceil(M/64)*ceil(N/128) CTAs.
+extern "C" __global__ __launch_bounds__(256, NVFP4_M64_CTAS) void nvfp4_mma_bf16_m64(
         const uint8_t* w,
         const uint8_t* scales,
         const float* ws2,
@@ -594,8 +651,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void nvfp4_mma_bf16_m64(
     nvfp4_mma_bf16_impl<64, 1, 8>(w, scales, ws2, x, y, m, n, k);
 }
 
-// launch: block 256, grid ceil(M/128)*ceil(N/128); 2 CTAs/SM (16 warps/SM).
-extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_bf16_m128(
+// Launch has 256 threads and ceil(M/128)*ceil(N/128) CTAs.
+extern "C" __global__ __launch_bounds__(256, NVFP4_M128_CTAS) void nvfp4_mma_bf16_m128(
         const uint8_t* w,
         const uint8_t* scales,
         const float* ws2,
