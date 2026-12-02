@@ -677,6 +677,27 @@ fn load_sm90_fp8_block(ctx: &Arc<CudaContext>) -> Result<Option<[CudaFunction; 2
     Ok(Some([f0, f1]))
 }
 
+#[cfg(feature = "cuda")]
+const SM120_FP8_BM: u32 = 64;
+#[cfg(feature = "cuda")]
+const SM120_FP8_BN: u32 = 128;
+#[cfg(feature = "cuda")]
+const SM120_FP8_THREADS: u32 = 256;
+
+#[cfg(feature = "cuda")]
+fn sm120_fp8_eligible(m: u32, k: u32, weight_ptr: u64, act_ptr: u64) -> bool {
+    m > 8
+        && k > 0
+        && k.is_multiple_of(16)
+        && weight_ptr.is_multiple_of(16)
+        && act_ptr.is_multiple_of(16)
+}
+
+#[cfg(feature = "cuda")]
+fn sm120_fp8_grid_blocks(m: u32, n: u32) -> u64 {
+    u64::from(m.div_ceil(SM120_FP8_BM)) * u64::from(n.div_ceil(SM120_FP8_BN))
+}
+
 pub(crate) struct Fp8Ops {
     quant_block_f32: CudaFunction,
     #[cfg(feature = "cuda")]
@@ -685,6 +706,8 @@ pub(crate) struct Fp8Ops {
     small: [Vec<CudaFunction>; 2],
     #[cfg(feature = "cuda")]
     sm90_block: Option<[CudaFunction; 2]>,
+    #[cfg(feature = "cuda")]
+    sm120_block: Option<[CudaFunction; 2]>,
     #[cfg(feature = "rocm")]
     channel: [CudaFunction; 2],
     #[cfg(feature = "rocm")]
@@ -786,6 +809,26 @@ impl Fp8Ops {
         disjoint(&codes, &output.0)?;
         weight_scale.disjoint(&output.0)?;
         scale.disjoint(&output.0)?;
+        #[cfg(feature = "cuda")]
+        if let Some(sm120_kernels) = &self.sm120_block
+            && sm120_fp8_eligible(m, k, weight.ptr, codes.ptr)
+        {
+            let blocks = sm120_fp8_grid_blocks(m, n);
+            ensure!(blocks <= i32::MAX as u64, "native FP8 grid extent overflow");
+            return Ok(Fp8BlockPlan {
+                kernel: sm120_kernels[family].clone(),
+                grid: super::ops::grid(blocks as usize, SM120_FP8_THREADS),
+                pointers: [
+                    weight.ptr,
+                    weight_scale.ptr(),
+                    codes.ptr,
+                    scale.ptr(),
+                    output.0.ptr,
+                ],
+                shape: [m as i32, n as i32, k as i32],
+                sm90_tmaps: None,
+            });
+        }
         let tiled = m > 8;
         #[cfg(feature = "cuda")]
         if let Some(sm90) = self.sm90_block.as_ref()
@@ -900,6 +943,15 @@ impl Fp8Ops {
                 .collect::<std::result::Result<Vec<_>, _>>()
         };
         let sm90_block = load_sm90_fp8_block(ctx)?;
+        let sm120_block = if super::cubin::capability(ctx)? == 120 {
+            let sm120 = super::cubin::module(ctx, "fp8_sm120")?;
+            Some([
+                sm120.load_function("fp8_sm120_block_f32_128_mma")?,
+                sm120.load_function("fp8_sm120_block_e8m0_32_mxfp8")?,
+            ])
+        } else {
+            None
+        };
         Ok(Self {
             fake_quant: module.load_function("e4m3_fake_quant_bf16")?,
             quant_block_f32: module.load_function("fp8_quant_f32_128")?,
@@ -909,6 +961,7 @@ impl Fp8Ops {
             ],
             small: [load("")?, load("_per_channel")?],
             sm90_block,
+            sm120_block,
             accurate_block: module.load_function("fp8_block_e8m0_32_exact")?,
             native_block: [
                 [
@@ -2263,6 +2316,35 @@ mod tests {
         );
         assert!(bf16_f32_shape(x, w, view(0x2000000, [16, 511])?).is_err());
         Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm120_fp8_mxfp8_eligibility_and_cubin() {
+        assert!(sm120_fp8_eligible(9, 16, 0x1000, 0x2000));
+        assert!(sm120_fp8_eligible(1024, 4096, 0x1000, 0x2000));
+        assert!(!sm120_fp8_eligible(8, 128, 0x1000, 0x2000));
+        assert!(!sm120_fp8_eligible(16, 0, 0x1000, 0x2000));
+        assert!(!sm120_fp8_eligible(16, 261, 0x1000, 0x2000));
+        assert!(!sm120_fp8_eligible(16, 69, 0x1000, 0x2000));
+        assert!(!sm120_fp8_eligible(16, 128, 0x1008, 0x2000));
+        assert!(!sm120_fp8_eligible(16, 128, 0x1000, 0x2004));
+        assert_eq!(sm120_fp8_grid_blocks(9, 129), 2);
+        assert_eq!(sm120_fp8_grid_blocks(64, 128), 1);
+        assert_eq!(sm120_fp8_grid_blocks(65, 129), 4);
+        assert_eq!(sm120_fp8_grid_blocks(1024, 4096), 512);
+        for &sm in super::super::cubin::arches() {
+            let cubin = super::super::cubin::bytes("fp8_sm120", sm);
+            if sm == 120 {
+                let bytes = cubin.expect("sm_120 build must embed fp8_sm120 cubin");
+                assert!(bytes.starts_with(b"\x7fELF"), "fp8_sm120 must be ELF cubin");
+            } else {
+                assert!(
+                    cubin.is_none(),
+                    "fp8_sm120 must not be embedded for sm_{sm}"
+                );
+            }
+        }
     }
 
     #[test]
