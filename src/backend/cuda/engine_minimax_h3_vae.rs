@@ -1764,7 +1764,9 @@ impl VideoDecoder {
             "VAE decoder tensor inventory mismatch"
         );
         ensure!(
-            spec.head_dim <= 64 && spec.head_dim % 2 == 0 && spec.rope_dims % 2 == 0,
+            spec.head_dim <= 64
+                && spec.head_dim.is_multiple_of(2)
+                && spec.rope_dims.is_multiple_of(2),
             "rms_rotary_pack_qkv_lanes_bf16 takes an even head_dim of at most 64 and even rotary dims, not {} and {}",
             spec.head_dim,
             spec.rope_dims
@@ -4918,7 +4920,7 @@ pub(crate) mod image_tests {
             let run = |name: &str, per_block: usize| -> Result<Vec<u16>> {
                 let function = module.load_function(name)?;
                 let mut out = s.alloc_zeros::<u16>(3 * elements)?;
-                let (q, rest) = out.split_at_mut(elements);
+                let (q, mut rest) = out.split_at_mut(elements);
                 let (k, v) = rest.split_at_mut(elements);
                 let (mut q, mut k, mut v) = (q, k, v);
                 unsafe {
