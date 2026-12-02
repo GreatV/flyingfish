@@ -660,6 +660,49 @@ mod plan {
                 >= ProductKernel::NFastSwizzled { stages }.shared_mem_bytes(&info.arch) as usize
         })
     }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(super) const SM90_CONVROT_SYMBOL: &str = "convrot_product_sm90_wgmma";
+    #[cfg(any(test, feature = "cuda"))]
+    pub(super) const SM90_CONVROT_SMEM_BYTES: u32 = 196_736;
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(super) fn sm90_convrot_eligible(
+        arch: &crate::backend::setup::DeviceArchitecture,
+        optin_shared_bytes: usize,
+    ) -> bool {
+        *arch == crate::backend::setup::DeviceArchitecture::Cuda(90)
+            && optin_shared_bytes >= SM90_CONVROT_SMEM_BYTES as usize
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(super) fn sm90_tma_2d_geometry(
+        base: u64,
+        cols: usize,
+        rows: usize,
+        box_rows: u32,
+    ) -> Result<([u64; 2], [u64; 1], [u32; 2])> {
+        ensure!(
+            base != 0 && base.is_multiple_of(16),
+            "sm90 ConvRot TMA base 0x{base:x} is not 16-byte aligned"
+        );
+        ensure!(
+            cols > 0
+                && cols <= u32::MAX as usize
+                && cols.is_multiple_of(16)
+                && (cols as u64) < (1u64 << 40),
+            "sm90 ConvRot TMA cols {cols} violates 16B alignment or bounds"
+        );
+        ensure!(
+            rows > 0 && rows <= u32::MAX as usize,
+            "sm90 ConvRot TMA rows {rows} out of range"
+        );
+        ensure!(
+            matches!(box_rows, 128 | 256),
+            "sm90 ConvRot TMA box_rows {box_rows} must be 128 or 256"
+        );
+        Ok(([cols as u64, rows as u64], [cols as u64], [128, box_rows]))
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -669,8 +712,59 @@ mod runtime {
         m_fast_stage, n_fast_swizzle_stage, product_extents_fit, qkv_product_eligible,
         select_rotate_plan,
     };
+    #[cfg(feature = "cuda")]
+    use super::plan::{
+        SM90_CONVROT_SMEM_BYTES, SM90_CONVROT_SYMBOL, sm90_convrot_eligible, sm90_tma_2d_geometry,
+    };
     use super::{TENSOR_CORE_ROWS, power_of_four};
     use anyhow::{Context, Result, ensure};
+
+    #[cfg(feature = "cuda")]
+    #[repr(C, align(128))]
+    #[derive(Clone, Copy)]
+    pub(super) struct TensorMapArg(cudarc::driver::sys::CUtensorMap);
+
+    #[cfg(feature = "cuda")]
+    unsafe impl crate::backend::gpu::DeviceRepr for TensorMapArg {}
+
+    #[cfg(feature = "cuda")]
+    fn encode_tma_2d_u8(
+        base: u64,
+        cols: usize,
+        rows: usize,
+        box_rows: u32,
+    ) -> Result<TensorMapArg> {
+        use cudarc::driver::sys::{
+            CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill,
+            CUtensorMapInterleave, CUtensorMapL2promotion, CUtensorMapSwizzle,
+            cuTensorMapEncodeTiled,
+        };
+        let (global_dim, global_strides, box_dim) =
+            sm90_tma_2d_geometry(base, cols, rows, box_rows)?;
+        let element_strides = [1u32, 1];
+        let mut map = CUtensorMap { opaque: [0; 16] };
+        let status = unsafe {
+            cuTensorMapEncodeTiled(
+                &mut map,
+                CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                2,
+                base as *mut std::ffi::c_void,
+                global_dim.as_ptr(),
+                global_strides.as_ptr(),
+                box_dim.as_ptr(),
+                element_strides.as_ptr(),
+                CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+                CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+                CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        };
+        ensure!(
+            status == CUresult::CUDA_SUCCESS,
+            "cuTensorMapEncodeTiled failed: {status:?}"
+        );
+        Ok(TensorMapArg(map))
+    }
 
     pub struct ConvrotFns {
         module: std::sync::Arc<crate::backend::gpu::CudaModule>,
@@ -685,6 +779,8 @@ mod runtime {
         m_fast: [Option<crate::backend::gpu::CudaFunction>; 3],
         m_fast_one_barrier: Option<crate::backend::gpu::CudaFunction>,
         n_fast_swizzled: [Option<crate::backend::gpu::CudaFunction>; 3],
+        #[cfg(feature = "cuda")]
+        sm90_wgmma: Option<crate::backend::gpu::CudaFunction>,
         optin: usize,
     }
 
@@ -1277,6 +1373,37 @@ mod runtime {
             } else {
                 None
             };
+        #[cfg(feature = "cuda")]
+        let sm90_wgmma = if sm90_convrot_eligible(&arch, optin) {
+            let sm90_mod = crate::backend::cuda::cubin::module(ctx, "convrot_sm90")?;
+            let f = sm90_mod.load_function(SM90_CONVROT_SYMBOL)?;
+            let (regs, local, static_smem) = function_attributes(&f)?;
+            ensure!(
+                local == 0 && (1..=255).contains(&regs),
+                "ConvRot {SM90_CONVROT_SYMBOL} regs={regs} local={local}"
+            );
+            let total_smem = static_smem
+                .checked_add(SM90_CONVROT_SMEM_BYTES as usize)
+                .context("ConvRot sm90 shared memory extent overflow")?;
+            ensure!(
+                optin >= total_smem,
+                "ConvRot {SM90_CONVROT_SYMBOL} optin {optin} < {total_smem}"
+            );
+            crate::backend::cuda::set_max_dynamic_shared_bytes(&f, SM90_CONVROT_SMEM_BYTES)?;
+            let active = active_blocks(&f, 384, SM90_CONVROT_SMEM_BYTES as usize)?;
+            ensure!(
+                active >= 1,
+                "ConvRot {SM90_CONVROT_SYMBOL} active_ctas={active}"
+            );
+            if crate::backend::diagnostics_enabled() {
+                eprintln!(
+                    "CONVROT_SM90_RESOURCE kernel={SM90_CONVROT_SYMBOL} regs={regs} local={local} static_smem={static_smem} dynamic_smem={SM90_CONVROT_SMEM_BYTES} active_ctas={active}"
+                );
+            }
+            Some(f)
+        } else {
+            None
+        };
         Ok(ConvrotFns {
             linear: module.load_function("convrot_linear")?,
             module,
@@ -1289,6 +1416,8 @@ mod runtime {
             m_fast,
             n_fast_swizzled,
             m_fast_one_barrier,
+            #[cfg(feature = "cuda")]
+            sm90_wgmma,
             product,
             optin,
         })
@@ -1370,6 +1499,48 @@ mod runtime {
         let grid = args
             .product
             .grid(&fns.arch, args.rows as u32, args.n as u32);
+        #[cfg(feature = "cuda")]
+        if let Some(sm90) = fns.sm90_wgmma.as_ref() {
+            let m_fast = match args.product {
+                ProductKernel::NFast
+                | ProductKernel::NFastLdsm
+                | ProductKernel::NFastSwizzled { .. } => 0i32,
+                ProductKernel::MFastLdsm { .. } => 1i32,
+                ProductKernel::MFastStriped { tiles, stripes, .. } => {
+                    let m = (args.rows as u32).div_ceil(args.product.tile_dims(&fns.arch).0);
+                    ensure!(
+                        fns.striped && tiles > 0 && tiles <= m && stripes == m.div_ceil(tiles),
+                        "ConvRot striped product arch={} m_tiles={m} tiles={tiles} stripes={stripes}",
+                        fns.arch
+                    );
+                    1i32
+                }
+            };
+            let rows_u = usize::try_from(args.rows)?;
+            let k_u = usize::try_from(args.k)?;
+            let n_u = usize::try_from(args.n)?;
+            let tmap_a = encode_tma_2d_u8(args.codes, k_u, rows_u, 128)?;
+            let tmap_b = encode_tma_2d_u8(args.qweight, k_u, n_u, 256)?;
+            unsafe {
+                stream
+                    .launch_builder(sm90)
+                    .arg(&tmap_a)
+                    .arg(&tmap_b)
+                    .arg(&args.scales)
+                    .arg(&args.wscale)
+                    .arg(&args.y)
+                    .arg(&args.rows)
+                    .arg(&args.k)
+                    .arg(&args.n)
+                    .arg(&m_fast)
+                    .launch(LaunchConfig {
+                        grid_dim: grid,
+                        block_dim: (384, 1, 1),
+                        shared_mem_bytes: SM90_CONVROT_SMEM_BYTES,
+                    })?;
+            }
+            return Ok(());
+        }
         let product = match args.product {
             ProductKernel::NFast => &fns.product[0],
             ProductKernel::MFastLdsm { stages } => {
