@@ -93,6 +93,10 @@ pub struct TrellisSsFlow {
     identity: CudaSlice<u32>,
     outer: CudaSlice<f32>,
     velocity_out: CudaSlice<f32>,
+    time_freq: CudaSlice<f32>,
+    time_row0: CudaSlice<f32>,
+    time_row1: CudaSlice<f32>,
+    time_row2: CudaSlice<f32>,
     capture: Vec<CudaSlice<bf16>>,
 }
 
@@ -331,10 +335,10 @@ impl TrellisSsFlow {
         );
         let feed_forward = spec.feed_forward_width();
         // Live set in bytes: F32 seven rows-wide arrays, the staged input,
-        // two context-wide, the time buffers and the velocity output; BF16
-        // fourteen rows-wide arrays including the QKV and feed-forward tails,
-        // five context-wide arrays, the conditioning context and the two
-        // modulation vectors; the u32 identity row.
+        // two context-wide, the time buffers, three time rows, 128 frequencies,
+        // and the velocity output; BF16 fourteen rows-wide arrays including the
+        // QKV and feed-forward tails, five context-wide arrays, the conditioning
+        // context and the two modulation vectors; the u32 identity row.
         let live = 4
             * (rows * h * 7
                 + rows * spec.in_channels
@@ -345,7 +349,8 @@ impl TrellisSsFlow {
             + 2 * (rows * (h * 14 + feed_forward)
                 + context_rows * (h * 5 + spec.cond_channels)
                 + 12 * h)
-            + 4 * rows;
+            + 4 * rows
+            + 4 * (3 * h + 128);
         let state_channels = if spec.in_channels > 32 {
             spec.in_channels - 32
         } else {
@@ -438,6 +443,16 @@ impl TrellisSsFlow {
             },
             outer: device.stream.alloc_zeros(rows * h)?,
             velocity_out: device.stream.alloc_zeros(rows * spec.out_channels)?,
+            time_freq: {
+                let half = 128usize;
+                let freqs: Vec<f32> = (0..half)
+                    .map(|i| (-10000f64.ln() as f32 * i as f32 / half as f32).exp())
+                    .collect();
+                device.stream.clone_htod(&freqs)?
+            },
+            time_row0: device.stream.alloc_zeros(h)?,
+            time_row1: device.stream.alloc_zeros(h)?,
+            time_row2: device.stream.alloc_zeros(h)?,
             capture: (0..3)
                 .map(|_| alloc(rows * h))
                 .collect::<Result<Vec<_>>>()?,
@@ -457,32 +472,26 @@ impl TrellisSsFlow {
         let d = &self.device;
         let h = self.width;
         let half = 128usize;
-        let freqs: Vec<f32> = (0..half)
-            .map(|i| (-10000f64.ln() as f32 * i as f32 / half as f32).exp())
-            .collect();
-        let freqs = d.stream.clone_htod(&freqs)?;
         let times = [t];
         let times = d.stream.clone_htod(&times)?;
         unsafe {
             d.stream
                 .launch_builder(&self.kernels.sinusoid)
                 .arg(&times)
-                .arg(&freqs)
+                .arg(&self.time_freq)
                 .arg(&self.time_embed)
                 .arg(&1u32)
                 .arg(&(half as u32))
                 .arg(&0i32)
                 .launch(flat(half * 2))?;
         }
-        let first = d.stream.alloc_zeros::<f32>(h)?;
-        let second = d.stream.alloc_zeros::<f32>(h)?;
         run_linear_f32(
             d,
             blas,
             &self.kernels,
             self.time[0],
             1,
-            [ptr(&self.time_embed, d), ptr(&first, d)],
+            [ptr(&self.time_embed, d), ptr(&self.time_row0, d)],
             true,
         )?;
         run_linear_f32(
@@ -491,16 +500,15 @@ impl TrellisSsFlow {
             &self.kernels,
             self.time[1],
             1,
-            [ptr(&first, d), ptr(&second, d)],
+            [ptr(&self.time_row0, d), ptr(&self.time_row1, d)],
             false,
         )?;
-        let zero = d.stream.alloc_zeros::<f32>(h)?;
         unsafe {
             d.stream
                 .launch_builder(&self.kernels.silu)
-                .arg(&second)
-                .arg(&zero)
-                .arg(&second)
+                .arg(&self.time_row1)
+                .arg(&self.time_row2)
+                .arg(&self.time_row1)
                 .arg(&(h as u32))
                 .arg(&(h as u32))
                 .launch(flat(h))?;
@@ -511,7 +519,7 @@ impl TrellisSsFlow {
             &self.kernels,
             self.time[2],
             1,
-            [ptr(&second, d), ptr(&self.time_out, d)],
+            [ptr(&self.time_row1, d), ptr(&self.time_out, d)],
             false,
         )?;
         self.kernels
