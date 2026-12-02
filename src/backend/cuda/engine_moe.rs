@@ -2325,23 +2325,37 @@ impl Decode {
             vec![rows, k],
             weights.iter().map(|v| v.to_f32()).collect(),
         )?;
-        let (contrib_stream, contrib_slice, done_slice) = if let Some(peer) = self
+        let (contrib_stream, contrib_slice, done_slice, contrib_half) = if let Some(peer) = self
             .peer
             .as_ref()
             .filter(|peer| layer >= peer.gpu0_layers as usize)
         {
-            (&peer.device.stream, &peer.contributions, &peer.done)
+            (
+                &peer.device.stream,
+                &peer.contributions,
+                &peer.done,
+                peer.convert_peer
+                    .as_ref()
+                    .map_or(self.physical_half, |conversion| conversion.2),
+            )
         } else {
-            (stream, &self.contributions, &self.done)
+            (stream, &self.contributions, &self.done, self.physical_half)
         };
-        for (name, data_stream, data, shape) in [
+        for (name, data_stream, data, physical_half, shape) in [
             (
                 "contributions",
                 contrib_stream,
                 contrib_slice,
+                contrib_half,
                 vec![rows, k, hidden],
             ),
-            ("shared", stream, &self.shared, vec![rows, hidden]),
+            (
+                "shared",
+                stream,
+                &self.shared,
+                self.physical_half,
+                vec![rows, hidden],
+            ),
         ] {
             let len = shape.iter().product::<usize>();
             trace.add(
@@ -2350,7 +2364,13 @@ impl Decode {
                 data_stream
                     .clone_dtoh(&data.slice(..len))?
                     .into_iter()
-                    .map(bf16::to_f32)
+                    .map(|word| {
+                        if physical_half {
+                            half::f16::from_bits(word.to_bits()).to_f32()
+                        } else {
+                            word.to_f32()
+                        }
+                    })
                     .collect(),
             )?;
         }

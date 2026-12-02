@@ -122,7 +122,6 @@ union Bf16x8 {
   bf16 h[8];
 };
 
-// scale[row] = BF16(sigmoid(BF16(dot(x_row, seg)))) with the thread stride,
 template<bool Half>
 __device__ __forceinline__ bf16 moe_add_word(bf16 a, bf16 b) {
   if constexpr (Half) return MoeWord<Half>::store(MoeWord<Half>::read(a) + MoeWord<Half>::read(b));
@@ -169,7 +168,7 @@ __device__ __forceinline__ bf16 moe_row_scale(const bf16* __restrict__ xr,
 extern "C" __global__ void moe_shared_scale_fp16(const bf16* x, const bf16* seg,
                                                 bf16* scale, int rows, long long hidden,
                                                 long long x_stride) {
-  if (blockDim.x != 256 || blockIdx.x >= (unsigned)rows) __trap();
+  if (rows < 0 || blockDim.x != 256 || blockIdx.x >= (unsigned)rows) { __trap(); return; }
   const bf16 word = moe_row_scale<true>(x + (long long)blockIdx.x * x_stride, seg, hidden);
   if (threadIdx.x == 0) scale[blockIdx.x] = word;
 }

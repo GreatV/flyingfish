@@ -7,6 +7,7 @@
 #include "q38_contract.cuh"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
+#include <mma.h>
 #include "ff_sm75_f16.cuh"
 #define MOE_SM75 1
 #else
@@ -14,6 +15,53 @@
 #endif
 
 using bf16 = __nv_bfloat16;
+
+#if MOE_SM75
+// Each warp computes a 16x16 output tile. Gate and up occupy adjacent row panels.
+extern "C" __global__ void moe_shared_projection_fp16(
+    const bf16* first, const bf16* second, const bf16* input, bf16* output,
+    int rows, int columns, int inner) {
+  using namespace nvcuda;
+  if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+      rows <= 0 || columns <= 0 || inner <= 0 || gridDim.z != (second ? 2u : 1u)) {
+    __trap(); return;
+  }
+  const bf16* weights = blockIdx.z ? second : first;
+  __shared__ __align__(32) __half x[32][16], w[32][16];
+  __shared__ __align__(32) float sums[32][32];
+  const int tid = threadIdx.x, warp = tid / 32;
+  const size_t row0 = (size_t)blockIdx.y * 32, col0 = (size_t)blockIdx.x * 32;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+  wmma::fill_fragment(acc, 0.0f);
+  for (size_t k0 = 0; k0 < (size_t)inner; k0 += 16) {
+    for (int i = tid; i < 32 * 16; i += 128) {
+      const int r = i / 16, k = i % 16;
+      const size_t col = k0 + k;
+      x[r][k] = row0 + r < (size_t)rows && col < (size_t)inner
+          ? __ushort_as_half(__bfloat16_as_ushort(input[(row0 + r) * inner + col]))
+          : __float2half_rn(0.0f);
+      const float value = col0 + r < (size_t)columns && col < (size_t)inner
+          ? __bfloat162float(weights[(col0 + r) * inner + col]) : 0.0f;
+      ff_fp16_store_check(value);
+      w[r][k] = __float2half_rn(value);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+    wmma::load_matrix_sync(a, &x[16 * (warp / 2)][0], 16);
+    wmma::load_matrix_sync(b, &w[16 * (warp % 2)][0], 16);
+    wmma::mma_sync(acc, a, b, acc);
+    __syncthreads();
+  }
+  wmma::store_matrix_sync(&sums[16 * (warp / 2)][16 * (warp % 2)], acc, 32, wmma::mem_row_major);
+  __syncthreads();
+  for (int i = tid; i < 32 * 32; i += 128) {
+    const size_t r = row0 + i / 32, c = col0 + i % 32;
+    if (r < (size_t)rows && c < (size_t)columns)
+      output[(r * gridDim.z + blockIdx.z) * columns + c] = ff_f16_from_f32<bf16>(sums[i / 32][i % 32]);
+  }
+}
+#endif
 
 // Sixteen K-strided FMA accumulators and the CPU expert's pairwise tree.
 template <bool FP8, class Out>

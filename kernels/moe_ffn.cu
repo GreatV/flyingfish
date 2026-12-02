@@ -61,6 +61,8 @@ __device__ __forceinline__ float moe_silu(float v) { return v / (1.0f + expf(-v)
 
 #if !defined(__HIP__)
 extern "C" __global__ void moe_convert_peer_words(bf16* words, uint64_t count, int to_half) {
+  if ((unsigned)to_half > 1u || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.y != 1 || gridDim.z != 1) { __trap(); return; }
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x) {
     if (to_half) {
       const float value = __bfloat162float(words[i]);

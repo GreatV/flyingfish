@@ -80,6 +80,26 @@ pub fn module(ctx: &Arc<CudaContext>, name: &str) -> Result<Arc<CudaModule>> {
     ctx.load_binary(bytes)
 }
 
+#[cfg(feature = "cuda")]
+fn fp16_store_symbol<'a>(
+    s: &'a Arc<CudaStream>,
+    module: &'a Arc<CudaModule>,
+) -> Result<cudarc::driver::CudaViewMut<'a, u8>> {
+    s.context().bind_to_thread()?;
+    ensure!(
+        s.capture_status()?
+            == cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
+        "synchronous FP16 store validation requires an uncaptured stream"
+    );
+    let symbol = module.get_global("ff_fp16_store_fault", s)?;
+    ensure!(
+        symbol.len() == 4,
+        "ff_fp16_store_fault is {} bytes",
+        symbol.len()
+    );
+    Ok(symbol)
+}
+
 // Only FP16-store targets (CUDA below sm80) define ff_fp16_store_fault in kernels.
 pub(super) fn prepare_fp16_store_at(
     fp16_store: bool,
@@ -96,13 +116,8 @@ pub(super) fn prepare_fp16_store_at(
     }
     #[cfg(feature = "cuda")]
     {
-        let mut symbol = module.get_global("ff_fp16_store_fault", s)?;
-        ensure!(
-            symbol.len() == 4,
-            "ff_fp16_store_fault is {} bytes",
-            symbol.len()
-        );
-        s.memcpy_htod(&[0u8; 4], &mut symbol)?;
+        let mut symbol = fp16_store_symbol(s, module)?;
+        s.memset_zeros(&mut symbol)?;
         Ok(())
     }
 }
@@ -123,14 +138,9 @@ pub(super) fn finish_fp16_store_at(
     }
     #[cfg(feature = "cuda")]
     {
-        let mut symbol = module.get_global("ff_fp16_store_fault", s)?;
-        ensure!(
-            symbol.len() == 4,
-            "ff_fp16_store_fault is {} bytes",
-            symbol.len()
-        );
+        let mut symbol = fp16_store_symbol(s, module)?;
         let bytes = s.clone_dtoh(&symbol)?;
-        s.memcpy_htod(&[0u8; 4], &mut symbol)?;
+        s.memset_zeros(&mut symbol)?;
         ensure!(
             bytes == [0u8; 4],
             "FP16 store of {tensor} is non-finite or above 65504"

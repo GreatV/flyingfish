@@ -683,43 +683,50 @@ pub(in crate::backend::cuda) struct Slots {
 
 #[cfg(feature = "cuda")]
 fn validate_fp16_expert_weights(
-    directory: &Path,
+    reader: &DiskReader,
+    catalogue: &ExpertCatalogue,
     layers: std::ops::Range<u32>,
-    geometry: ExpertGeometry,
+    layout: &crate::experts::catalogue::Fp8Slot,
 ) -> Result<()> {
-    if layers.is_empty() {
-        return Ok(());
-    }
-    let checkpoint =
-        crate::checkpoint::MappedCheckpoint::open_component_shards(directory, "model", |name| {
-            name.contains(".mlp.experts.")
-        })?;
-    let tensors = checkpoint.component_tensors()?;
-    let first = format!(
-        ".layers.{}.mlp.experts.0.gate_proj.weight",
-        geometry.first_layer
-    );
-    let prefix = tensors
-        .keys()
-        .find_map(|name| name.strip_suffix(&first))
-        .context("per-channel expert checkpoint namespace missing")?;
+    let geometry = catalogue.geometry();
     for layer in layers {
+        let checkpoint_layer = geometry
+            .first_layer
+            .checked_add(layer)
+            .context("expert layer overflows")?;
         for expert in 0..geometry.experts {
-            for (role, cols) in [
-                ("gate_proj", geometry.hidden),
-                ("up_proj", geometry.hidden),
-                ("down_proj", geometry.intermediate),
+            let index = reader.read_expert(layer, expert, catalogue, catalogue.slot_bytes())?;
+            let guard = reader.values(index)?;
+            let words = guard.values();
+            // The guarded logical slot contains all native E4M3 codes and BF16 scales.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    words.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(words),
+                )
+            };
+            let part = |r: &std::ops::Range<u64>| -> Result<&[u8]> {
+                bytes
+                    .get(usize::try_from(r.start)?..usize::try_from(r.end)?)
+                    .context("expert projection range outside native slot")
+            };
+            for (role, codes, scales, cols) in [
+                (
+                    "gate_proj",
+                    &layout.gate,
+                    &layout.gate_scale,
+                    geometry.hidden,
+                ),
+                ("up_proj", &layout.up, &layout.up_scale, geometry.hidden),
+                (
+                    "down_proj",
+                    &layout.down,
+                    &layout.down_scale,
+                    geometry.intermediate,
+                ),
             ] {
-                let layer = geometry.first_layer + layer;
-                let name = format!("{prefix}.layers.{layer}.mlp.experts.{expert}.{role}.weight");
-                let codes = tensors
-                    .get(&name)
-                    .with_context(|| format!("missing {name}"))?;
-                let scale_name = format!("{name}_scale");
-                let scales = tensors
-                    .get(&scale_name)
-                    .with_context(|| format!("missing {scale_name}"))?;
-                crate::fp8::validate_fp16_rows(&name, codes.data, scales.data, cols as usize)?;
+                let name = format!("layers.{checkpoint_layer}.mlp.experts.{expert}.{role}.weight");
+                crate::fp8::validate_fp16_rows(&name, part(codes)?, part(scales)?, cols as usize)?;
             }
         }
     }
@@ -1131,31 +1138,19 @@ impl Slots {
         );
         ensure!(input.disk_depth > 0, "disk ring depth is zero");
         let phase_started = std::time::Instant::now();
-        let has_peer = input.capacity.gpu0_layers < geometry.layers;
-        #[cfg(feature = "cuda")]
-        if matches!(
-            input.catalogue.layout(),
-            crate::experts::catalogue::ExpertLayout::Fp8W8a16(_)
-        ) {
-            let split = input.capacity.gpu0_layers;
-            let first = if device.info.arch.fp16_stored_half() {
-                0
-            } else {
-                split
-            };
-            let end = if has_peer && peer_device.is_some_and(|d| d.info.arch.fp16_stored_half()) {
-                geometry.layers
-            } else {
-                split
-            };
-            validate_fp16_expert_weights(input.directory, first..end, geometry)?;
-        }
-        let peer_streams = if has_peer {
-            let peer = peer_device.context("multi-GPU expert capacity requires peer device")?;
-            Some((&peer.stream, &peer.upload))
+        let split = input.capacity.gpu0_layers;
+        ensure!(
+            split <= geometry.layers,
+            "primary expert layer split {split} exceeds {}",
+            geometry.layers
+        );
+        let has_peer = split < geometry.layers;
+        let peer = if has_peer {
+            Some(peer_device.context("multi-GPU expert capacity requires peer device")?)
         } else {
             None
         };
+        let peer_streams = peer.map(|device| (&device.stream, &device.upload));
         let mut storage = super::super::super::weights::ExpertStorage::new(
             &device.stream,
             &device.upload,
@@ -1177,6 +1172,21 @@ impl Slots {
             &input.catalogue,
         )?;
         let reader_open_ms = phase_started.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(feature = "cuda")]
+        if let crate::experts::catalogue::ExpertLayout::Fp8W8a16(layout) = input.catalogue.layout()
+        {
+            let first = if device.info.arch.fp16_stored_half() {
+                0
+            } else {
+                split
+            };
+            let end = if peer.is_some_and(|d| d.info.arch.fp16_stored_half()) {
+                geometry.layers
+            } else {
+                split
+            };
+            validate_fp16_expert_weights(&disk.disk, &input.catalogue, first..end, layout)?;
+        }
         let (policy, host_load) = Residency::load(crate::experts::runtime::LoadInputs {
             geometry,
             capacity: input.capacity.clone(),

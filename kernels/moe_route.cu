@@ -509,7 +509,7 @@ __device__ void moe_route_decode(
       score_mode < 0 || score_mode > 1 ||
       (reinterpret_cast<uintptr_t>(x) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(router) & 15) != 0 ||
-      (reinterpret_cast<uintptr_t>(logits) & 15) != 0)
+      (reinterpret_cast<uintptr_t>(logits) & (Half ? 1 : 15)) != 0)
     __trap();
 
   extern __shared__ uint4 tile[];

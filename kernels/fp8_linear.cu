@@ -11,7 +11,6 @@
 
 #define QUANT_F32_128_PARAMS const __nv_bfloat16* x, uint8_t* codes, float* scales, int m, int k
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "ff_sm75_f16.cuh"
 template<bool PhysicalHalf>
 __device__ __forceinline__ void quant_f32_128(QUANT_F32_128_PARAMS) {
 #else
@@ -29,7 +28,7 @@ extern "C" __global__ void fp8_quant_f32_128(QUANT_F32_128_PARAMS) {
     for (int i = 0; i < 4; ++i) {
         const uint64_t col = first + lane + 32 * i;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        if constexpr (PhysicalHalf) values[i] = col < uint64_t(k) ? ff_f32_from_f16(x[row * k + col]) : 0.0f;
+        if constexpr (PhysicalHalf) values[i] = col < uint64_t(k) ? __half2float(__ushort_as_half(__bfloat16_as_ushort(x[row * k + col]))) : 0.0f;
         else
 #endif
         values[i] = col < uint64_t(k) ? __bfloat162float(x[row * k + col]) : 0.0f;
@@ -65,13 +64,14 @@ extern "C" __global__ void fp8_quant_f32_128_fp16(QUANT_F32_128_PARAMS) {
     quant_f32_128<true>(x, codes, scales, m, k);
 }
 #endif
+#undef QUANT_F32_128_PARAMS
 
 template<int BLOCK> struct Fp8ProjectionWord : Fp8BlockBf16Word {};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 template<> struct Fp8ProjectionWord<128> {
     __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
         if (!(fabsf(value) <= 65504.0f)) { __trap(); return __float2bfloat16_rn(0.0f); }
-        return ff_f16_from_f32<__nv_bfloat16>(value);
+        return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
     }
 };
 #endif

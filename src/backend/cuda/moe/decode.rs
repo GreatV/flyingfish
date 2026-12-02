@@ -18,6 +18,8 @@ pub(crate) struct DecodeOps {
     shared_w8a16_in_lane16: bool,
     #[cfg(feature = "cuda")]
     skinny_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
+    #[cfg(feature = "cuda")]
+    shared_act_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
     gate_up_w8a16: CudaFunction,
     down_w8a16: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
@@ -336,6 +338,8 @@ impl DecodeOps {
             shared_w8a16_in_lane16: false,
             #[cfg(feature = "cuda")]
             skinny_fault: None,
+            #[cfg(feature = "cuda")]
+            shared_act_fault: None,
             gate_up_w8a16: module.load_function("moe_ffn_gate_up_w8a16")?,
             down_w8a16: module.load_function("moe_ffn_down_w8a16")?,
             swiglu_rounding,
@@ -354,15 +358,22 @@ impl DecodeOps {
         ctx.require_wmma()?;
         let module = cubin::module(ctx, "moe_ffn")?;
         let skinny_module = cubin::module(ctx, "gemm_skinny")?;
+        let act_module = cubin::module(ctx, "act")?;
         #[cfg(feature = "cuda")]
-        let skinny_fault = (cubin::capability(ctx)? == 75)
-            .then(|| {
-                crate::backend::cuda::skinny_fault::StoreFault::new(
-                    skinny_module.clone(),
-                    &ctx.default_stream(),
-                )
-            })
-            .transpose()?;
+        let (skinny_fault, shared_act_fault) = if cubin::capability(ctx)? == 75 {
+            use crate::backend::cuda::skinny_fault::StoreFault;
+            let binding = ctx.default_stream();
+            (
+                Some(StoreFault::new(skinny_module.clone(), &binding)?),
+                Some(StoreFault::for_operation(
+                    act_module.clone(),
+                    &binding,
+                    "invariant shared SwiGLU",
+                )?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             gate_up: module.load_function("moe_ffn_gate_up_lane16")?,
             down: module.load_function("moe_ffn_down_lane16")?,
@@ -372,9 +383,11 @@ impl DecodeOps {
             routed_weight,
             #[cfg(feature = "cuda")]
             skinny_fault,
+            #[cfg(feature = "cuda")]
+            shared_act_fault,
             invariant: Some((
                 skinny_module.load_function("gemm_skinny_bf16")?,
-                cubin::module(ctx, "act")?.load_function("silu_mul_split")?,
+                act_module.load_function("silu_mul_split")?,
             )),
             #[cfg(feature = "cuda")]
             shared_w8a16_in_lane16: cubin::capability(ctx)? == 75,
@@ -597,17 +610,27 @@ impl DecodeOps {
             gemm(input.shared_up.ptr, input.x.ptr, up, shared_inter, hidden)?;
             let elems = (rows * shared_inter) as usize;
             let cfg = crate::backend::cuda::ops::silu_mul_split_grid(elems, shared, up, hs_ptr)?;
-            // SAFETY: shared_out holds two rows*inter regions; hs_ptr is disjoint scratch.
-            unsafe {
-                stream
-                    .launch_builder(silu)
-                    .arg(&shared)
-                    .arg(&up)
-                    .arg(&hs_ptr)
-                    .arg(&(elems as i32))
-                    .arg(&(self.swiglu_rounding as i32))
-                    .launch(cfg)?;
+            let activate = || -> Result<()> {
+                // The shared output holds both input planes and the activation writes disjoint scratch.
+                unsafe {
+                    stream
+                        .launch_builder(silu)
+                        .arg(&shared)
+                        .arg(&up)
+                        .arg(&hs_ptr)
+                        .arg(&(elems as i32))
+                        .arg(&(self.swiglu_rounding as i32))
+                        .launch(cfg)?;
+                }
+                Ok(())
+            };
+            #[cfg(feature = "cuda")]
+            match &self.shared_act_fault {
+                Some(fault) => fault.run(stream, activate)?,
+                None => activate()?,
             }
+            #[cfg(feature = "rocm")]
+            activate()?;
             gemm(input.shared_down.ptr, hs_ptr, shared, hidden, shared_inter)?;
         }
         Ok(())
@@ -785,6 +808,11 @@ mod native {
             rows: u32,
         ) -> Result<Self> {
             use super::super::super::linear::{Fp8Ops, NativeProjection};
+            #[cfg(feature = "cuda")]
+            ensure!(
+                cubin::capability(ctx)? >= 80,
+                "native block-scaled MoE requires BF16 tensor cores"
+            );
             let g = &geometry;
             ensure!(
                 rows > 0
