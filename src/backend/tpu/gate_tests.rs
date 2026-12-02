@@ -408,17 +408,20 @@ fn check_live_plan(
         BlockPlacement::PageableHostStreamed
     };
     let host_count = pinned + pageable;
+    let streamed = spec.layers - resident;
+    let interleaved = (0..spec.layers).all(|block| {
+        let slot = (0..streamed)
+            .find(|j| spec.layers - 1 - (streamed - 1 - j) * spec.layers / streamed == block);
+        plan.blocks[block]
+            == match slot {
+                Some(j) if j < host_count => host_tier,
+                Some(_) => BlockPlacement::DiskStreamed,
+                None => BlockPlacement::HbmResident,
+            }
+    });
     ensure!(
-        plan.blocks[..resident]
-            .iter()
-            .all(|&p| p == BlockPlacement::HbmResident)
-            && plan.blocks[resident..resident + host_count]
-                .iter()
-                .all(|&p| p == host_tier)
-            && plan.blocks[resident + host_count..]
-                .iter()
-                .all(|&p| p == BlockPlacement::DiskStreamed),
-        "live plan block tiers are not monotonic"
+        interleaved,
+        "live plan streamed blocks are not end-aligned with the host tier first"
     );
     if resident < spec.layers {
         ensure!(
