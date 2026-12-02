@@ -327,12 +327,13 @@ mod tests {
                 (buffers.pooled.ptr, buffers.pooled.span_bytes),
                 (inputs.sequence.ptr, 32),
             ] {
-                for in_range in [ptr + bytes - 4, ptr + 4 - span] {
-                    let mut planes = baseline;
-                    planes[i] = tensor(in_range, shape)?;
-                    assert!(validate_prefixes(inputs, buffers, planes).is_err());
-                }
-                for adjacent in [ptr + bytes, ptr - span] {
+                let mut planes = baseline;
+                planes[i] = tensor((ptr + bytes - 1) & !15, shape)?;
+                assert!(validate_prefixes(inputs, buffers, planes).is_err());
+                planes[i] = tensor(ptr - span, shape)?;
+                planes[i].span_bytes += 4;
+                assert!(validate_prefixes(inputs, buffers, planes).is_err());
+                for adjacent in [(ptr + bytes).next_multiple_of(16), ptr - span] {
                     let mut planes = baseline;
                     planes[i] = tensor(adjacent, shape)?;
                     validate_prefixes(inputs, buffers, planes)?;
