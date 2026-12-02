@@ -5990,14 +5990,13 @@ mod tests {
         assert!(fp8_slice(&[0u8; 64], &inverted, 16, "inverted").is_err());
         let mut scratch = Scratch::new(&fixture.shape);
         let mut one_out = vec![bf16::ZERO; fixture.shape.hidden];
-        let lease0 = fixture.arena.lease(&[0])?;
-        let arena_slice = lease0.read(0)?;
+        let flat = arena_flat(&fixture.arena);
         assert!(
             contribution(
                 Isa::Scalar,
                 Contribution {
                     shape: &fixture.shape,
-                    arena: arena_slice,
+                    arena: &flat,
                     weights: &fixture.experts[0],
                     hidden: &fixture.hidden[..fixture.shape.hidden],
                     routing: 1.0,
@@ -6058,7 +6057,7 @@ mod tests {
             Isa::Scalar,
             Contribution {
                 shape: &fixture.shape,
-                arena: arena_slice,
+                arena: &flat,
                 weights: &fixture.experts[single_choice[0].expert as usize],
                 hidden: &fixture.hidden
                     [single_choice[0].row as usize * h..(single_choice[0].row as usize + 1) * h],

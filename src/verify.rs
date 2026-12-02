@@ -528,7 +528,7 @@ pub fn bf16_half_ulp(x: f64) -> f64 {
         if biased_exp > 8 && biased_exp < 0x7ff {
             return f64::from_bits((biased_exp - 8) << 52);
         }
-        2f64.powi(x.log2().floor() as i32 - 8)
+        f64::exp2((x.log2().floor() as i32 - 8) as f64)
     } else {
         0.0
     }
@@ -1651,7 +1651,7 @@ mod tests {
 
         // Fast exponent bf16_half_ulp matches 2^(floor(log2(x)) - 8) across normal and subnormal ranges.
         for x in [
-            2f64.powi(-1074),
+            f64::from_bits(1),
             2f64.powi(-1022),
             2f64.powi(-1015),
             2f64.powi(-1014),
@@ -1662,7 +1662,10 @@ mod tests {
             2.0,
             1e300,
         ] {
-            assert_eq!(bf16_half_ulp(x), 2f64.powi(x.log2().floor() as i32 - 8));
+            assert_eq!(
+                bf16_half_ulp(x),
+                f64::exp2((x.log2().floor() as i32 - 8) as f64)
+            );
         }
         assert_eq!(bf16_half_ulp(0.0), 0.0);
         assert_eq!(bf16_half_ulp(-1.0), 0.0);

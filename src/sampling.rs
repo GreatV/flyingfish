@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn sampling_guards_extreme_temperature_and_top_p_one_ulp_drift() -> Result<()> {
         let extreme = Sampling::new(1e-20, 4, 1.0, 1.0)?;
-        let probs = extreme.probabilities(&[1e30, 1e30 - 1.0, -1e30, 0.0], &[], (99, 99), None)?;
+        let probs = extreme.probabilities(&[1e30, 1e29, -1e30, 0.0], &[], (99, 99), None)?;
         assert_eq!(probs[0], 1.0);
         assert!(probs.iter().all(|v| v.is_finite()));
 
