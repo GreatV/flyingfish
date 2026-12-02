@@ -828,6 +828,12 @@ impl Attention {
         stream: &Arc<CudaStream>,
         input: GqaDecodeInput<'_, L>,
     ) -> Result<()> {
+        ensure!(
+            input
+                .sinks
+                .is_none_or(|sinks| sinks.len() >= self.q_heads as usize),
+            "decode attention sink table does not cover the query heads"
+        );
         let GqaDecodeInput {
             q,
             q_offset,
