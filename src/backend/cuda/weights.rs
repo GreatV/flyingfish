@@ -3591,8 +3591,6 @@ impl WeightCatalog {
         let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
         let order = classic_order(dir, spec)?;
         let mut layers = vec![0usize; spec.layers.len()];
-        let mut shard_alignments = BTreeMap::new();
-        let mut ranges = Vec::new();
         let fixed = Self::dense_fixed_bytes(&manifest)?;
         for entry in manifest.entries.values().filter(|e| e.load) {
             if entry.is_linear_projection()
@@ -3603,20 +3601,6 @@ impl WeightCatalog {
                 layers[layer] = layers[layer]
                     .checked_add(entry.bytes)
                     .context("dense layer size overflow")?;
-                let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
-                    align
-                } else {
-                    let align =
-                        crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
-                            .alignment;
-                    shard_alignments.insert(entry.shard.clone(), align);
-                    align
-                };
-                let offset = entry
-                    .data_start
-                    .checked_add(entry.data_offsets[0])
-                    .context("dense source offset overflow")?;
-                ranges.push((layer, offset, entry.bytes as u64, alignment));
             }
         }
         let (free, total) = d.ctx.mem_get_info()?;
@@ -3631,6 +3615,33 @@ impl WeightCatalog {
                 crate::checkpoint::LoadPolicy::TextOnly,
                 prefix_cache,
             );
+        }
+        let mut shard_alignments = BTreeMap::new();
+        let mut ranges = Vec::new();
+        for entry in manifest
+            .entries
+            .values()
+            .filter(|entry| entry.is_linear_projection())
+        {
+            let Some(layer) = entry.layer else { continue };
+            let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
+                align
+            } else {
+                #[cfg(test)]
+                if tests::DENY_DENSE_DIRECT.get() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                        .with_context(|| format!("open native shard {} direct=true", entry.shard));
+                }
+                let align = crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
+                    .alignment;
+                shard_alignments.insert(entry.shard.clone(), align);
+                align
+            };
+            let offset = entry
+                .data_start
+                .checked_add(entry.data_offsets[0])
+                .context("dense source offset overflow")?;
+            ranges.push((layer as usize, offset, entry.bytes as u64, alignment));
         }
         ensure!(
             !prefix_cache,
@@ -6268,6 +6279,82 @@ mod tests {
         expected.update([0]);
         assert_eq!(count, 5);
         assert_eq!(digest, format!("{:x}", expected.finalize()));
+    }
+
+    #[cfg(feature = "cuda")]
+    thread_local! {
+        pub(super) static DENY_DENSE_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and a resident BF16 dense model"]
+    fn dense_resident_fit_needs_no_direct_shard_gpu() -> Result<()> {
+        use crate::prefill::DensePlacement;
+        let directory = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL")?);
+        let runtime = std::env::temp_dir();
+        let paths = (directory.as_path(), runtime.as_path());
+        let spec = crate::model_spec::ModelSpec::read(&directory)?;
+        let device = Device::new(0)?;
+        let mapped = MappedCheckpoint::open(&directory)?;
+        let manifest = mapped.manifest(&spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let expected_bytes = manifest.resident_bytes;
+        let reference = WeightCatalog::load_for_prefix_cache(&directory, &spec, &device)?;
+        let expected_hash = reference
+            .upload_content_sha256
+            .clone()
+            .context("resident reference digest")?;
+        assert_eq!(reference.upload_hashed_bytes, Some(expected_bytes));
+        drop(reference);
+        DENY_DENSE_DIRECT.set(true);
+        let result = (|| -> Result<()> {
+            let fit = WeightCatalog::load_dense(paths, &spec, &device, 0, 0, true, 0)?;
+            assert!(fit.dense.is_none());
+            assert_eq!(
+                (fit.bytes, fit.upload_hashed_bytes),
+                (expected_bytes, Some(expected_bytes))
+            );
+            assert_eq!(
+                fit.upload_content_sha256.as_deref(),
+                Some(expected_hash.as_str())
+            );
+            let norm = device.stream.clone_dtoh(fit.bf16("model.norm.weight")?)?;
+            let bytes: Vec<u8> = norm.iter().flat_map(|value| value.to_le_bytes()).collect();
+            assert_eq!(bytes, mapped.tensor("model.norm.weight")?.data());
+            drop(fit);
+            let (free, total) = device.ctx.mem_get_info()?;
+            let fixed = WeightCatalog::dense_fixed_bytes(&manifest)?;
+            let available = DensePlacement::device_budget(free, total, fixed, 0, 0)?;
+            let projection: usize = manifest
+                .entries
+                .values()
+                .filter(|e| e.layer.is_some() && e.is_linear_projection())
+                .map(|e| e.bytes)
+                .sum();
+            let transient = available
+                .checked_sub(projection / 2)
+                .context("resident gate budget")?;
+            let failure = WeightCatalog::load_dense(paths, &spec, &device, transient, 0, false, 0)
+                .err()
+                .context("forced streaming skipped the direct open")?;
+            assert_eq!(
+                failure
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(libc::EOPNOTSUPP)
+            );
+            let reason = failure.to_string();
+            assert!(
+                manifest.entries.values().any(|e| reason.contains(&e.shard)),
+                "{reason}"
+            );
+            println!(
+                "PASS dense_resident_direct resident_bytes={expected_bytes} prefix_digest=exact norm_bytes=exact forced_stream_errno=EOPNOTSUPP"
+            );
+            Ok(())
+        })();
+        DENY_DENSE_DIRECT.set(false);
+        result
     }
 
     #[test]
