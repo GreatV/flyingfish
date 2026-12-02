@@ -7,7 +7,7 @@ fn conditioner_resident_blocks_follow_placement() -> Result<()> {
     let name = |i| format!("model.language_model.layers.{i}");
     let expected = |count: usize| {
         let m = 50 - count;
-        let streamed: Vec<usize> = (0..m).map(|j| (j + 1) * 50 / m - 1).collect();
+        let streamed: Vec<usize> = (0..m).map(|j| 49 - (m - 1 - j) * 50 / m).collect();
         (0..50)
             .filter(|i| !streamed.contains(i))
             .map(|i| (i, name(i)))
@@ -21,9 +21,9 @@ fn conditioner_resident_blocks_follow_placement() -> Result<()> {
     assert_eq!(resident_block_names(50, None, name), expected(50));
     let mut mixed =
         crate::prefill::DensePlacement::new(&layers, None, 3 * layer_bytes, layer_bytes)?;
-    assert_eq!(resident_block_names(50, Some(&mixed), name), [(48, name(48))]);
-    mixed.slots.swap(48, 31);
-    mixed.host.swap(48, 31);
+    assert_eq!(resident_block_names(50, Some(&mixed), name), [(0, name(0))]);
+    mixed.slots.swap(0, 31);
+    mixed.host.swap(0, 31);
     assert_eq!(
         resident_block_names(50, Some(&mixed), name),
         [(31, name(31))]

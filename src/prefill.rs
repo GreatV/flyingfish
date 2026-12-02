@@ -434,8 +434,8 @@ pub(crate) fn supply_reserve(
 
 /// The layers of `streamed` re-chosen so each key's count is spread evenly over that key's layers:
 /// the `j`-th of `m` streamed layers of a key held by `g` layers (ascending) is the
-/// `((j + 1) g / m - 1)`-th of them, so the last of that key is streamed and the first streamed one
-/// follows `g / m - 1` resident ones.
+/// `(g - 1 - (m - 1 - j) g / m)`-th of them, so the last of that key is streamed and the first
+/// streamed one follows `ceil(g / m) - 1` resident ones, at least one when `m < g`.
 fn spread_streamed<K: Copy + Ord>(key: &[K], streamed: &[usize]) -> Vec<usize> {
     let mut keys: Vec<K> = streamed.iter().map(|&index| key[index]).collect();
     keys.sort_unstable();
@@ -443,8 +443,8 @@ fn spread_streamed<K: Copy + Ord>(key: &[K], streamed: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(streamed.len());
     for size in keys {
         let group: Vec<usize> = (0..key.len()).filter(|&i| key[i] == size).collect();
-        let m = streamed.iter().filter(|&&i| key[i] == size).count();
-        out.extend((0..m).map(|j| group[(j + 1) * group.len() / m - 1]));
+        let (g, m) = (group.len(), streamed.iter().filter(|&&i| key[i] == size).count());
+        out.extend((0..m).map(|j| group[g - 1 - (m - 1 - j) * g / m]));
     }
     out
 }
@@ -1315,6 +1315,52 @@ mod tests {
         assert!(
             (suffix - 2.253_827_794_041_356).abs() < 1e-9,
             "tail waits {suffix}"
+        );
+        Ok(())
+    }
+
+    /// 31 of 50 equal host layers streamed (more than half) with 0.1 s of compute a layer, above the
+    /// 0.0626 s upload: the spread keeps layer 0 resident and every upload hides behind compute;
+    /// the rule that streams layer 0 waits one upload a visit.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn spread_keeps_layer_zero_resident_when_most_layers_stream() -> anyhow::Result<()> {
+        use super::{DensePlacement, DenseStage, spread_streamed};
+        let bytes = 770_703_360usize;
+        let layers = [bytes; 50];
+        let stage = DenseStage {
+            device: &layers,
+            source: &layers,
+            visits: 6,
+            load_scratch: 0,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: 0.1,
+        };
+        let placed = |streamed: &[usize]| {
+            let mut plan = DensePlacement::new(&layers, None, 52 * bytes, 0)?;
+            plan.slots = vec![None; 50];
+            plan.host = vec![false; 50];
+            for (k, &i) in streamed.iter().enumerate() {
+                plan.slots[i] = Some(k % 2);
+                plan.host[i] = true;
+            }
+            anyhow::Ok(plan)
+        };
+        let spread = spread_streamed(&layers, &(19..50).collect::<Vec<_>>());
+        assert_eq!((spread[0], spread[30]), (1, 49));
+        let layer_zero: Vec<usize> = (0..31).map(|j| (j + 1) * 50 / 31 - 1).collect();
+        assert_eq!(layer_zero[0], 0);
+        let rates = (12_320_461_881.227_264, 1.0);
+        let kept = stage.price(&placed(&spread)?, rates, 0.1);
+        let streamed_zero = stage.price(&placed(&layer_zero)?, rates, 0.1);
+        let upload = bytes as f64 / rates.0;
+        assert!(kept < 1e-9, "spread waits {kept}");
+        assert!(
+            (streamed_zero - 6.0 * upload).abs() < 1e-9,
+            "layer 0 streamed waits {streamed_zero}"
         );
         Ok(())
     }
