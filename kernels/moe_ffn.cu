@@ -34,7 +34,7 @@ constexpr int DN_NT = LANES * DN_ROWS;
     __trap();                                                                      \
 } while (0)
 
-template<bool WeightHalf, bool ActHalf>
+template<bool WeightHalf, bool ActHalf = WeightHalf>
 __device__ __forceinline__ float moe_dot8(uint4 w, uint4 a) {
   const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w);
   const __nv_bfloat162* ap = reinterpret_cast<const __nv_bfloat162*>(&a);
@@ -89,16 +89,12 @@ __device__ __forceinline__ uint4 moe_dequant8(uint2 codes, float scale) {
 }
 
 template <bool FP8>
-__device__ __forceinline__ float moe_weight_dot8(const bf16* base, const unsigned char* codes,
-                                                float scale, int v, uint4 a) {
-  uint4 w;
-  if (FP8 && codes) {
-    w = moe_dequant8(reinterpret_cast<const uint2*>(codes)[v], scale);
-    if constexpr (MoeWord<FP8>::physical_fp16) return moe_dot8<true, true>(w, a);
-  } else {
-    w = reinterpret_cast<const uint4*>(base)[v];
+__device__ __forceinline__ uint4 moe_load8(const bf16* base, const unsigned char* codes,
+                                         float scale, int v) {
+  if constexpr (FP8) {
+    if (codes) return moe_dequant8(reinterpret_cast<const uint2*>(codes)[v], scale);
   }
-  return moe_dot8<false, FP8>(w, a);
+  return reinterpret_cast<const uint4*>(base)[v];
 }
 
 // Sixteen scalar FMA lanes, paired in ascending 1/2/4/8 order.
@@ -214,8 +210,15 @@ __device__ __forceinline__ void moe_gate_up(
     } else {
 #pragma unroll 4
       for (int v = lane; v < nvec; v += LANES) {
-        accg += moe_weight_dot8<FP8>(gv, gc, gs, v, xq[v]);
-        accu += moe_weight_dot8<FP8>(uv, uc, us, v, xq[v]);
+        if constexpr (MoeWord<FP8>::physical_fp16) {
+          if (!codes) {
+            accg += moe_dot8<false, true>(reinterpret_cast<const uint4*>(gv)[v], xq[v]);
+            accu += moe_dot8<false, true>(reinterpret_cast<const uint4*>(uv)[v], xq[v]);
+            continue;
+          }
+        }
+        accg += moe_dot8<FP8>(moe_load8<FP8>(gv, gc, gs, v), xq[v]);
+        accu += moe_dot8<FP8>(moe_load8<FP8>(uv, uc, us, v), xq[v]);
       }
     }
   }
@@ -314,8 +317,15 @@ __device__ __forceinline__ void moe_down(
                        moe_load1<FP8>(wv, wc, scale, col), acc);
     } else {
 #pragma unroll 4
-      for (int v = lane; v < ivec; v += LANES)
-        acc += moe_weight_dot8<FP8>(wv, wc, scale, v, hv[v]);
+      for (int v = lane; v < ivec; v += LANES) {
+        if constexpr (MoeWord<FP8>::physical_fp16) {
+          if (!codes) {
+            acc += moe_dot8<false, true>(reinterpret_cast<const uint4*>(wv)[v], hv[v]);
+            continue;
+          }
+        }
+        acc += moe_dot8<FP8>(moe_load8<FP8>(wv, wc, scale, v), hv[v]);
+      }
     }
   }
   acc = INVARIANT ? moe_pairwise16(acc, tid) : moe_group_sum(acc);
