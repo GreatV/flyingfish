@@ -46,9 +46,11 @@ pub(in crate::backend::cuda::engine) fn record_stream(
     let capture = stream.begin_capture()?;
     let launched = launch();
     #[cfg(feature = "cuda")]
-    let captured = stream
-        .end_capture(sys::CUgraphInstantiate_flags(0))
-        .context("cuStreamEndCapture");
+    let captured = crate::backend::cuda::skinny_fault::end_capture(
+        stream.clone(),
+        sys::CUgraphInstantiate_flags(0),
+    )
+    .context("cuStreamEndCapture");
     #[cfg(feature = "rocm")]
     let captured = capture.finish().map(Some);
     launched?;

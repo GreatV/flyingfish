@@ -1,6 +1,6 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// sm75: cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32. mma.bf16 traps.
-// Vision attention: MHA 16 x 72, non-causal, per-image blocks, BF16.
+// sm75: cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32; operands use FP16 mma.m16n8k8.
+// Vision attention: MHA 16 x 72, non-causal, per-image blocks, FP16 stored half on sm75.
 // Model definition geometry: 16 Q heads = 16 KV heads, head_dim 72, scaling head_dim**-0.5,
 // non-causal, no mask, no dropout, no softcap, no Q/K norm. Sequences are per image, taken
 // from cu_seqlens; a key outside its own image block carries no weight.
@@ -17,6 +17,7 @@
 #else
 #include <cuda_bf16.h>
 #include <math_constants.h>
+#include "ff_sm75_f16.cuh"
 #endif
 #include <stdint.h>
 
@@ -55,17 +56,34 @@ __device__ __forceinline__ void ldsm_x1(unsigned& r, const void* p) {
                : "=r"(r) : "r"(smem_u32(p)));
 }
 __device__ __forceinline__ void mma_1688(float (&d)[4], const unsigned (&a)[2], unsigned b) {
-  asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a[0]), "r"(a[1]), "r"(b));
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(b));
 }
 
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
-  asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]), "r"(a[0]), "r"(a[1]), "r"(a[2]),
-               "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(a[2]), "r"(a[3]), "r"(b[1]));
+}
+
+__device__ __forceinline__ __nv_bfloat16 store_f16_checked(float v) {
+  const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+  if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+  return rounded;
 }
 
 __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
-  const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
+  __nv_bfloat162 t;
+  t.x = store_f16_checked(lo);
+  t.y = store_f16_checked(hi);
   return *reinterpret_cast<const unsigned*>(&t);
 }
 // sz == 0 writes 16 zero bytes and does not load.
@@ -509,6 +527,16 @@ __device__ __forceinline__ void ldsm_x1(unsigned& r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                : "=r"(r) : "r"(smem_u32(p)));
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+#endif
 __device__ __forceinline__ void mma_1688(float (&d)[4], const unsigned (&a)[2], unsigned b) {
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
@@ -722,6 +750,20 @@ __device__ __forceinline__ void vision_attn_body(
   }
   __syncthreads();
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+  // Q fragments: 4 k16 steps (m16n8k16) + 1 k8 tail (m16n8k8) = 18 registers.
+  constexpr int KS16 = D / 16;
+  static_assert(KS16 == 4 && D - KS16 * 16 == 8, "D=72 splits as 4*16 + 8");
+  unsigned qa16[KS16][4];
+  unsigned qa_tail[2];
+#pragma unroll
+  for (int kk = 0; kk < KS16; ++kk) {
+    const int rq = warp * 16 + (lane & 15);
+    const int cq = kk * 16 + (lane >> 4) * 8;
+    ldsm_x4(qa16[kk], qsm + rq * LDS + cq);
+  }
+  ldsm_x2(qa_tail, qsm + (warp * 16 + (lane & 15)) * LDS + KS16 * 16);
+#else
   // Q fragments, held for the whole kernel: 9 k8 steps x 2 registers.
   unsigned qa[KS][2];
 #pragma unroll
@@ -729,6 +771,7 @@ __device__ __forceinline__ void vision_attn_body(
     const int rq = warp * 16 + (lane & 15);
     ldsm_x2(qa[kk], qsm + rq * LDS + kk * 8);
   }
+#endif
 
   // Per-lane rows: the m16n8 C fragment holds row lane>>2 in elements 0,1 and row
   // (lane>>2) + 8 in elements 2,3; each half carries its own row max and row sum.
@@ -772,12 +815,35 @@ __device__ __forceinline__ void vision_attn_body(
     stage(v, t, vtm);
     cp_commit();                                   // V(t) flies during S + softmax
 
-    // S = Q @ K^T: SN key n8 tiles x KS k8 steps.
+    // S = Q @ K^T: SN key n8 tiles.
     float sf[SN][4];
 #pragma unroll
     for (int n8 = 0; n8 < SN; ++n8)
 #pragma unroll
       for (int j = 0; j < 4; ++j) sf[n8][j] = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+#pragma unroll
+    for (int kk = 0; kk < KS16; ++kk) {
+#pragma unroll
+      for (int nb = 0; nb < SN / 2; ++nb) {
+        unsigned kb4[4];
+        const int rk = nb * 16 + (lane >> 4) * 8 + (lane & 7);
+        const int ck = kk * 16 + ((lane >> 3) & 1) * 8;
+        ldsm_x4(kb4, ksm + rk * LDS + ck);
+        const unsigned b_lo[2] = {kb4[0], kb4[1]};
+        const unsigned b_hi[2] = {kb4[2], kb4[3]};
+        mma_16816(sf[nb * 2], qa16[kk], b_lo);
+        mma_16816(sf[nb * 2 + 1], qa16[kk], b_hi);
+      }
+    }
+#pragma unroll
+    for (int nb = 0; nb < SN / 2; ++nb) {
+      unsigned kb2[2];
+      ldsm_x2(kb2, ksm + (nb * 16 + (lane & 15)) * LDS + KS16 * 16);
+      mma_1688(sf[nb * 2], qa_tail, kb2[0]);
+      mma_1688(sf[nb * 2 + 1], qa_tail, kb2[1]);
+    }
+#else
 #pragma unroll
     for (int kk = 0; kk < KS; ++kk) {
 #pragma unroll
@@ -788,6 +854,7 @@ __device__ __forceinline__ void vision_attn_body(
         mma_1688(sf[n8], qa[kk], kb8);
       }
     }
+#endif
 
 #pragma unroll
     for (int n8 = 0; n8 < SN; ++n8)
@@ -806,7 +873,11 @@ __device__ __forceinline__ void vision_attn_body(
     }
 
     // Online softmax, one row half per reduction.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+    unsigned pa[VN][4];
+#else
     float pn[SN][4];
+#endif
     float rmax[2] = {-3.0e38f, -3.0e38f};
 #pragma unroll
     for (int n8 = 0; n8 < SN; ++n8) {
@@ -828,8 +899,12 @@ __device__ __forceinline__ void vision_attn_body(
       for (int n8 = 0; n8 < SN; ++n8) {
         const float p0 = __expf(sf[n8][half * 2 + 0] - m_new);
         const float p1 = __expf(sf[n8][half * 2 + 1] - m_new);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+        pa[n8 >> 1][((n8 & 1) << 1) | half] = pack_bf16x2(p0, p1);
+#else
         pn[n8][half * 2 + 0] = p0;
         pn[n8][half * 2 + 1] = p1;
+#endif
         rsum += p0 + p1;
       }
       rsum += __shfl_xor_sync(0xffffffffu, rsum, 1);
@@ -847,6 +922,24 @@ __device__ __forceinline__ void vision_attn_body(
     if (t + 1 < ntiles) { stage(k, t + 1, ksm); cp_commit(); }
 
     // O += P @ V: VN k16 steps x NS dim slices; P is rounded to bf16.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+#pragma unroll
+    for (int s = 0; s < VN; ++s) {
+      const int rv = s * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+#pragma unroll
+      for (int db = 0; db < NS / 2; ++db) {
+        unsigned vb4[4];
+        ldsm_x4_t(vb4, vtm + rv * LDS + db * 16 + (lane >> 4) * 8);
+        const unsigned vb_lo[2] = {vb4[0], vb4[1]};
+        const unsigned vb_hi[2] = {vb4[2], vb4[3]};
+        mma_16816(acc[db * 2], pa[s], vb_lo);
+        mma_16816(acc[db * 2 + 1], pa[s], vb_hi);
+      }
+      unsigned vb_tail[2];
+      ldsm_x2_t(vb_tail, vtm + rv * LDS + (NS - 1) * 8);
+      mma_16816(acc[NS - 1], pa[s], vb_tail);
+    }
+#else
     for (int s = 0; s < VN; ++s) {
       unsigned pa[4];
       pa[0] = pack_bf16x2(pn[s * 2 + 0][0], pn[s * 2 + 0][1]);
@@ -862,6 +955,7 @@ __device__ __forceinline__ void vision_attn_body(
         mma_16816(acc[nd], pa, vb);
       }
     }
+#endif
   }
 
   // Write out: one bf16 row per (row, head), token-major.
@@ -897,7 +991,12 @@ __device__ __forceinline__ void vision_attn_body(
   }
 
 // Tile constants shared by the instantiation and the host-visible tile table.
-constexpr int TILE_M64_ROWS = 64, TILE_M64_KEYS = 64, TILE_M64_WARPS = 4, TILE_M64_MINB = 2;
+constexpr int TILE_M64_ROWS = 64, TILE_M64_KEYS = 64, TILE_M64_WARPS = 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+constexpr int TILE_M64_MINB = 3;
+#else
+constexpr int TILE_M64_MINB = 2;
+#endif
 
 // Row order is the tile order of the driver's selector.
 extern "C" const char* const kVisionTileNames[1] = {"m64"};

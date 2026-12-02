@@ -3968,7 +3968,10 @@ fn placement_graph(
     let capture = stream.begin_capture()?;
     let launched = launch();
     #[cfg(feature = "cuda")]
-    let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+    let captured = crate::backend::cuda::skinny_fault::end_capture(
+        stream.clone(),
+        sys::CUgraphInstantiate_flags(0),
+    );
     #[cfg(feature = "rocm")]
     let captured = capture.finish().map(Some);
     launched?;

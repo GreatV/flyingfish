@@ -5132,7 +5132,10 @@ impl Engine {
                     } else {
                         self.run_layer_program(segment - 1, step, &mut None)
                     };
-                    let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+                    let captured = crate::backend::cuda::skinny_fault::end_capture(
+                        stream.clone(),
+                        sys::CUgraphInstantiate_flags(0),
+                    );
                     launched?;
                     let graph = captured?.context("empty dense graph segment")?;
                     graph.upload()?;
@@ -8273,8 +8276,10 @@ mod tests {
                         [rows, capacity, hidden],
                     );
                     if graph {
-                        let captured =
-                            s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                        let captured = crate::backend::cuda::skinny_fault::end_capture(
+                            s.clone(),
+                            cudarc::driver::sys::CUgraphInstantiate_flags(0),
+                        );
                         launched?;
                         captured?
                             .context("empty native projection graph")?

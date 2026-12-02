@@ -4228,11 +4228,7 @@ impl Engine {
                 } else if self.moe.is_some() {
                     self.run_moe_graph(1)
                 } else if let Some(graph) = &self.graph {
-                    #[cfg(feature = "cuda")]
-                    let launched = graph.launch().map_err(Into::into);
-                    #[cfg(feature = "rocm")]
-                    let launched = graph.launch();
-                    launched
+                    graph.launch()
                 } else if self.dense_streaming() {
                     self.run_dense_graph()
                 } else {
@@ -4474,7 +4470,10 @@ impl Engine {
             let launches = self.run_decode_step(None);
             // End capture even when a host-side launch check fails.
             #[cfg(feature = "cuda")]
-            let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+            let captured = crate::backend::cuda::skinny_fault::end_capture(
+                s.clone(),
+                sys::CUgraphInstantiate_flags(0),
+            );
             #[cfg(feature = "rocm")]
             let captured = capture.finish().map(Some);
             launches?;
@@ -4903,7 +4902,10 @@ impl Engine {
         let capture = s.begin_capture()?;
         let launched = self.run_step(step, None);
         #[cfg(feature = "cuda")]
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            s.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         #[cfg(feature = "rocm")]
         let captured = capture.finish().map(Some);
         launched?;
@@ -4945,7 +4947,10 @@ impl Engine {
         let capture = s.begin_capture()?;
         let launched = self.tree_gather_scatter();
         #[cfg(feature = "cuda")]
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            s.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         #[cfg(feature = "rocm")]
         let captured = capture.finish().map(Some);
         launched?;
@@ -4994,7 +4999,10 @@ impl Engine {
         let capture = s.begin_capture()?;
         let launched = self.tree_inject(start);
         #[cfg(feature = "cuda")]
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            s.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         #[cfg(feature = "rocm")]
         let captured = capture.finish().map(Some);
         launched?;
@@ -5394,7 +5402,10 @@ impl Engine {
         let capture = s.begin_capture()?;
         let launched = self.run_spec_device(phase, start);
         #[cfg(feature = "cuda")]
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            s.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         #[cfg(feature = "rocm")]
         let captured = capture.finish().map(Some);
         launched?;
@@ -5476,7 +5487,10 @@ impl Engine {
         let capture = s.begin_capture()?;
         let launched = self.run_tree_draft_device(start);
         #[cfg(feature = "cuda")]
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            s.clone(),
+            sys::CUgraphInstantiate_flags(0),
+        );
         #[cfg(feature = "rocm")]
         let captured = capture.finish().map(Some);
         launched?;

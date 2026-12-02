@@ -1841,7 +1841,10 @@ mod tests {
                     cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                 )?;
                 let launch = flow.compute(&blas, blocks);
-                let graph = stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                let graph = crate::backend::cuda::skinny_fault::end_capture(
+                    stream.clone(),
+                    cudarc::driver::sys::CUgraphInstantiate_flags(0),
+                );
                 launch?;
                 let graph = graph.context("empty SS graph")?;
                 graph.as_ref().context("SS graph missing")?.launch()?;
