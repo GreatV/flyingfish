@@ -5631,6 +5631,7 @@ fn launch_extents(spec: &H3Spec, rows: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 /// `vision_affine_cast_bf16` of `count` F32 values at `source` to BF16 at `target`; `count == 0` (the conditioning
 /// rows of a layout with no keyframe anchors, the `t2va` workflow) launches nothing.
 fn cast_rows(
@@ -5659,10 +5660,9 @@ fn cast_rows(
 }
 
 /// `y [rows, n] = x [rows, k] * w^T + b` in F32 on rows starting at element `x_offset` of `x`.
-fn projection(
+fn projection_product(
     s: &Arc<CudaStream>,
     blas: &Blas,
-    bias: &CudaFunction,
     [w, b]: &[CudaSlice<f32>; 2],
     (x, x_offset): (&CudaSlice<f32>, usize),
     (y, rows): (&CudaSlice<f32>, usize),
@@ -5690,13 +5690,36 @@ fn projection(
             [u32::try_from(rows)?, u32::try_from(n)?],
             [n as u64, 1],
         )?),
-    )?;
+    )
+}
+
+fn projection(
+    s: &Arc<CudaStream>,
+    blas: &Blas,
+    bias: &CudaFunction,
+    weights: &[CudaSlice<f32>; 2],
+    (x, x_offset): (&CudaSlice<f32>, usize),
+    (y, rows): (&CudaSlice<f32>, usize),
+) -> Result<()> {
+    projection_product(s, blas, weights, (x, x_offset), (y, rows))?;
+    projection_bias(s, bias, &weights[1], y, pointer(y, s), rows)
+}
+
+fn projection_bias(
+    s: &Arc<CudaStream>,
+    bias: &CudaFunction,
+    b: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    dst: u64,
+    rows: usize,
+) -> Result<()> {
+    let n = b.len();
     let out = pointer(y, s);
     unsafe {
         s.launch_builder(bias)
             .arg(&out)
             .arg(&pointer(b, s))
-            .arg(&out)
+            .arg(&dst)
             .arg(&u32::try_from(rows)?)
             .arg(&u32::try_from(n)?)
             .launch(flat(rows * n))?;
@@ -5704,25 +5727,42 @@ fn projection(
     Ok(())
 }
 
-/// Rounds `count` F32 values to BF16 sequence rows starting at element `target` of the hidden state.
-fn round_into(
+fn place_projection(
     s: &Arc<CudaStream>,
     kernel: &CudaFunction,
-    hidden: &CudaSlice<bf16>,
-    source: u64,
-    target: usize,
-    count: usize,
+    source: &CudaSlice<f32>,
+    bias: &CudaSlice<f32>,
+    dst: &CudaSlice<bf16>,
+    [rows, prefix, first, second]: [usize; 4],
     store: (bool, &Arc<CudaModule>),
 ) -> Result<()> {
-    cast_rows(
-        s,
-        kernel,
-        source,
-        pointer(hidden, s) + 2 * target as u64,
-        count,
-        store.0,
-        store.1,
-    )
+    let width = bias.len();
+    ensure!(
+        width > 0 && prefix <= rows && rows > 0 && rows <= source.len() / width,
+        "projection source extent"
+    );
+    let capacity = dst.len() / width;
+    ensure!(
+        first.checked_add(prefix).is_some_and(|end| end <= second)
+            && second
+                .checked_add(rows - prefix)
+                .is_some_and(|end| end <= capacity),
+        "projection destination spans"
+    );
+    prepare_fp16_store_at(store.0, s, store.1)?;
+    unsafe {
+        s.launch_builder(kernel)
+            .arg(&pointer(source, s))
+            .arg(&pointer(bias, s))
+            .arg(&pointer(dst, s))
+            .arg(&u32::try_from(width)?)
+            .arg(&u32::try_from(rows)?)
+            .arg(&u32::try_from(prefix)?)
+            .arg(&u32::try_from(first)?)
+            .arg(&u32::try_from(second)?)
+            .launch(flat(rows * width.div_ceil(2)))?;
+    }
+    finish_fp16_store_at(store.0, s, store.1, "input projection")
 }
 
 /// Widens `count` BF16 values starting at element `source` of `normed` into the F32 scratch.
@@ -6867,7 +6907,7 @@ pub(crate) struct Dit {
     scratch: CudaSlice<f32>,
     upcast: crate::backend::gpu::CudaFunction,
     bias: crate::backend::gpu::CudaFunction,
-    round: crate::backend::gpu::CudaFunction,
+    input_placement: crate::backend::gpu::CudaFunction,
     vision_ops: Arc<CudaModule>,
     euler: crate::backend::gpu::CudaFunction,
     /// Velocity of the generated video rows, `[generated rows, 96]`.
@@ -8126,7 +8166,7 @@ impl Dit {
             scratch,
             upcast: vision.load_function("vision_upcast_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
-            round: vision.load_function("vision_affine_cast_bf16")?,
+            input_placement: vision.load_function("bias_place_half")?,
             vision_ops,
             euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
             video,
@@ -8376,51 +8416,38 @@ impl Dit {
                 );
             }
         }
-        projection(
-            c.s,
+        projection_product(
+            s,
             c.blas,
-            &self.bias,
             &self.proj_in,
             (inputs.video, 0),
             (&self.scratch, video_rows),
         )?;
-        let scratch = pointer(&self.scratch, s);
-        round_into(
+        place_projection(
             s,
-            &self.round,
+            &self.input_placement,
+            &self.scratch,
+            &self.proj_in[1],
             &self.x,
-            scratch,
-            r.text * h,
-            r.condition * h,
+            [video_rows, r.condition, r.text, r.video_start],
             (c.kernels.fp16_store, &self.vision_ops),
         )?;
-        round_into(
+        projection_product(
             s,
-            &self.round,
-            &self.x,
-            scratch + 4 * (r.condition * h) as u64,
-            r.video_start * h,
-            (video_rows - r.condition) * h,
-            (c.kernels.fp16_store, &self.vision_ops),
-        )?;
-        projection(
-            c.s,
             c.blas,
-            &self.bias,
             &self.audio_proj_in,
             (inputs.audio, 0),
             (&self.scratch, r.audio),
         )?;
-        round_into(
+        place_projection(
             s,
-            &self.round,
+            &self.input_placement,
+            &self.scratch,
+            &self.audio_proj_in[1],
             &self.x,
-            scratch,
-            r.audio_start * h,
-            r.audio * h,
+            [r.audio, 0, 0, r.audio_start],
             (c.kernels.fp16_store, &self.vision_ops),
         )?;
-
         let block_rows = 6 * h * pairs as usize;
         let sources = Scale2Sources {
             hidden: h,
@@ -8616,7 +8643,7 @@ pub(crate) struct ImageDit {
     pub velocity: CudaSlice<f32>,
     upcast: crate::backend::gpu::CudaFunction,
     bias: crate::backend::gpu::CudaFunction,
-    round: crate::backend::gpu::CudaFunction,
+    input_placement: crate::backend::gpu::CudaFunction,
     vision_ops: Arc<CudaModule>,
     euler: crate::backend::gpu::CudaFunction,
 }
@@ -9018,7 +9045,7 @@ impl ImageDit {
             velocity,
             upcast: vision.load_function("vision_upcast_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
-            round: vision.load_function("vision_affine_cast_bf16")?,
+            input_placement: vision.load_function("bias_place_half")?,
             vision_ops,
             euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
         })
@@ -9148,21 +9175,20 @@ impl ImageDit {
                 eps: spec.final_norm_eps,
             },
         )?;
-        projection(
-            c.s,
+        projection_product(
+            s,
             c.blas,
-            &self.bias,
             &self.proj_in,
             (inputs.image, 0),
             (&self.scratch, image_rows),
         )?;
-        round_into(
+        place_projection(
             s,
-            &self.round,
+            &self.input_placement,
+            &self.scratch,
+            &self.proj_in[1],
             &self.x,
-            pointer(&self.scratch, s),
-            text_rows * h,
-            image_rows * h,
+            [image_rows, 0, 0, text_rows],
             (c.kernels.fp16_store, &self.vision_ops),
         )?;
         let block_rows = 6 * h * pairs as usize;
@@ -9341,31 +9367,24 @@ impl ImageDit {
                 eps: spec.final_norm_eps,
             },
         )?;
-        projection(
-            c.s,
+        projection_product(
+            s,
             c.blas,
-            &self.bias,
             &self.proj_in,
             (inputs.image, 0),
             (&self.scratch, image_rows),
         )?;
-        {
-            let count = image_rows
-                .checked_mul(h)
-                .context("image residual elements")?;
-            let bytes = count.checked_mul(4).context("image residual bytes")?;
-            let dst = packed
-                .checked_add(u64::try_from(
-                    text_rows
-                        .checked_mul(h)
-                        .and_then(|n| n.checked_mul(4))
-                        .context("packed image offset")?,
-                )?)
-                .context("packed image pointer")?;
-            let src = pointer(&self.scratch, s);
-            ensure!(self.scratch.len() == count, "image residual copy extent");
-            unsafe { crate::backend::cuda::copy::dtod_raw(dst, src, bytes, s) }?;
-        }
+        let wide = self.wide.as_ref().context("sm75 F32 residual")?;
+        ensure!(rows <= wide.x.len() / h, "wide input projection extent");
+        let dst = packed + 4 * (text_rows * h) as u64;
+        projection_bias(
+            s,
+            &self.bias,
+            &self.proj_in[1],
+            &self.scratch,
+            dst,
+            image_rows,
+        )?;
         arm(&mut self.work, packed)?;
         let block_rows = 6 * h * pairs as usize;
         let sources = Scale2Sources {

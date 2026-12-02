@@ -13415,3 +13415,151 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "GPU test"]
+fn projection_placement_matches_serial_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = cubin::module(s.context(), "vision_ops")?;
+    let place = module.load_function("bias_place_half")?;
+    let bias_fn = module.load_function("vision_bias_f32")?;
+    let cast = module.load_function("vision_affine_cast_bf16")?;
+    let half = device.info.arch.fp16_stored_half();
+    #[cfg(feature = "cuda")]
+    if let Ok(arm) = std::env::var("FF_TEST_PLACEMENT_FAULT") {
+        use cudarc::driver::{DriverError, sys::CUresult};
+        let source = s.clone_htod(&[if half { 131072.0f32 } else { f32::INFINITY }])?;
+        let bias = s.clone_htod(&[0f32])?;
+        let dst = s.alloc_zeros::<bf16>(1)?;
+        let result = match arm.as_str() {
+            "parent" => cast_rows(
+                s,
+                &cast,
+                pointer(&source, s),
+                pointer(&dst, s),
+                1,
+                half,
+                &module,
+            ),
+            "fused" => place_projection(
+                s,
+                &place,
+                &source,
+                &bias,
+                &dst,
+                [1, 0, 0, 0],
+                (half, &module),
+            ),
+            _ => bail!("unknown projection fault arm"),
+        }
+        .and_then(|()| Ok(s.synchronize()?));
+        let err = result.expect_err("invalid projection value was accepted");
+        let code = err
+            .downcast_ref::<DriverError>()
+            .context("unexpected projection fault")?
+            .0;
+        ensure!(
+            matches!(
+                code,
+                CUresult::CUDA_ERROR_LAUNCH_FAILED | CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+            ),
+            "unexpected projection error {code:?}"
+        );
+        std::process::exit(42);
+    }
+    for width in [5376usize, 17] {
+        let (rows, cap) = (5, 10);
+        let values: Vec<_> = (0..rows * width)
+            .map(|i| match i % 83 {
+                0 => -0.0,
+                1 => f32::from_bits(0x3f80_8000),
+                2 => f32::from_bits(0x3f80_1000),
+                _ => (i % 251) as f32 / 29.0 - 4.0,
+            })
+            .collect();
+        let weights: Vec<_> = (0..width)
+            .map(|i| {
+                if i % 83 < 3 {
+                    -0.0
+                } else {
+                    (i % 31) as f32 / 7.0
+                }
+            })
+            .collect();
+        let source = s.clone_htod(&values)?;
+        let biased = s.alloc_zeros::<f32>(rows * width)?;
+        let bias = s.clone_htod(&weights)?;
+        projection_bias(s, &bias_fn, &bias, &source, pointer(&biased, s), rows)?;
+        for prefix in [0, 2, rows] {
+            let first = 1;
+            let second = 3 + prefix;
+            let guard = vec![bf16::from_f32(-33.0); cap * width];
+            let actual = s.clone_htod(&guard)?;
+            let expected = s.clone_htod(&guard)?;
+            for (start, dest, count) in [(0, first, prefix), (prefix, second, rows - prefix)] {
+                cast_rows(
+                    s,
+                    &cast,
+                    pointer(&biased, s) + 4 * (start * width) as u64,
+                    pointer(&expected, s) + 2 * (dest * width) as u64,
+                    count * width,
+                    half,
+                    &module,
+                )?;
+            }
+            place_projection(
+                s,
+                &place,
+                &source,
+                &bias,
+                &actual,
+                [rows, prefix, first, second],
+                (half, &module),
+            )?;
+            let want = s.clone_dtoh(&expected)?;
+            let got = s.clone_dtoh(&actual)?;
+            ensure!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "placement words or guards"
+            );
+            if prefix < rows {
+                place_projection(
+                    s,
+                    &place,
+                    &source,
+                    &bias,
+                    &actual,
+                    [rows, prefix, first, second + 1],
+                    (half, &module),
+                )?;
+                ensure!(
+                    s.clone_dtoh(&actual)? != want,
+                    "displaced second span escaped"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU test"]
+fn projection_placement_rejects_overflow_gpu() -> Result<()> {
+    let gate = concat!(module_path!(), "::projection_placement_matches_serial_gpu");
+    let name = gate.split_once("::").context("test module")?.1;
+    for arm in ["parent", "fused"] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([name, "--exact", "--include-ignored", "--test-threads=1"])
+            .env("FF_TEST_PLACEMENT_FAULT", arm)
+            .status()?;
+        ensure!(
+            status.code() == Some(42),
+            "invalid projection {arm} exit {status}"
+        );
+    }
+    Ok(())
+}
