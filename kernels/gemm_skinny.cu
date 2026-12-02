@@ -3,6 +3,7 @@
 // cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32.
 // A segment with fewer than 8 live elements is scalar u16 loads.
 // W and X elements are FP16. Accumulators are F32.
+#include "ff_sm75_f16.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -105,7 +106,7 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
 #pragma unroll
       for (int w = 0; w < NW; ++w) total += partials[w];
       if constexpr (std::is_same_v<Output, __half>)
-        Y[(size_t)row * out_features + output] = __float2half_rn(total);
+        Y[(size_t)row * out_features + output] = ff_f16_from_f32<__half>(total);
       else
         Y[(size_t)row * out_features + output] = total;
     }
@@ -218,7 +219,7 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
 #pragma unroll
         for (int w = 0; w < NW; ++w) s += mg[(w * RT + r) * MA + a];
         if constexpr (std::is_same_v<Output, __half>)
-          Y[(size_t)(m0 + a) * out_features + row] = __float2half_rn(s);
+          Y[(size_t)(m0 + a) * out_features + row] = ff_f16_from_f32<__half>(s);
         else
           Y[(size_t)(m0 + a) * out_features + row] = s;
       }

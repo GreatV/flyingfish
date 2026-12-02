@@ -2870,7 +2870,10 @@ mod tests {
                     blas: &mut blas,
                 },
             );
-            let captured = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+            let captured = crate::backend::cuda::skinny_fault::end_capture(
+                s.clone(),
+                cudarc::driver::sys::CUgraphInstantiate_flags(0),
+            );
             launched?;
             let graph = captured?.context("empty draft graph")?;
             for _ in 0..2 {

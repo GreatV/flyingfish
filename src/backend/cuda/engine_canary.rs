@@ -1333,9 +1333,10 @@ impl Canary {
             )
             .context("graph begin")?;
         let ran = self.row_body(cache);
-        let captured = self
-            .stream
-            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+        let captured = crate::backend::cuda::skinny_fault::end_capture(
+            self.stream.clone(),
+            cudarc::driver::sys::CUgraphInstantiate_flags(0),
+        );
         ran.context("graph body")?;
         let graph = captured?.context("empty graph")?;
         graph.upload().context("graph upload")?;
