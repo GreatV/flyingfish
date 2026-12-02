@@ -2008,51 +2008,49 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                             )?
                         },
                     ];
-                    let ffn = unsafe {
-                        NativeMoe::new(
-                            &device.ctx,
-                            s,
-                            NativeMoeGeometry {
-                                hidden: spec.hidden,
-                                intermediate: moe.expert_intermediate,
-                                experts: moe.experts,
-                                top_k: moe.experts_per_tok,
-                                scaling: spec
-                                    .glm5_next
-                                    .as_ref()
-                                    .context("GLM configuration missing")?
-                                    .routed_scaling_factor,
-                                limit: spec
-                                    .glm5_next
-                                    .as_ref()
-                                    .context("GLM configuration missing")?
-                                    .swiglu_limit,
-                            },
-                            NativeMoeWeights {
-                                router: view(
-                                    router,
-                                    s,
-                                    0,
-                                    [expert_count as u32, hidden as u32],
-                                    [hidden as u64, 1],
-                                )?,
-                                bias: tables.bias_rows(s, chunk_rows as u32)?,
-                                slots: view(&tables.slots, s, 0, [expert_count as u32, 6], [6, 1])?,
-                                valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
-                                shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
-                                    codes: shared_codes[index],
-                                    scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
-                                        shared_scales[index],
-                                    ),
-                                    layout: spec
-                                        .linear_format
-                                        .fp8_layout()
-                                        .expect("checked native FP8 layout"),
-                                }),
-                            },
-                            chunk_rows as u32,
-                        )?
-                    };
+                    let ffn = NativeMoe::new(
+                        &device.ctx,
+                        s,
+                        NativeMoeGeometry {
+                            hidden: spec.hidden,
+                            intermediate: moe.expert_intermediate,
+                            experts: moe.experts,
+                            top_k: moe.experts_per_tok,
+                            scaling: spec
+                                .glm5_next
+                                .as_ref()
+                                .context("GLM configuration missing")?
+                                .routed_scaling_factor,
+                            limit: spec
+                                .glm5_next
+                                .as_ref()
+                                .context("GLM configuration missing")?
+                                .swiglu_limit,
+                        },
+                        NativeMoeWeights {
+                            router: view(
+                                router,
+                                s,
+                                0,
+                                [expert_count as u32, hidden as u32],
+                                [hidden as u64, 1],
+                            )?,
+                            bias: tables.bias_rows(s, chunk_rows as u32)?,
+                            slots: view(&tables.slots, s, 0, [expert_count as u32, 6], [6, 1])?,
+                            valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
+                            shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
+                                codes: shared_codes[index],
+                                scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
+                                    shared_scales[index],
+                                ),
+                                layout: spec
+                                    .linear_format
+                                    .fp8_layout()
+                                    .expect("checked native FP8 layout"),
+                            }),
+                        },
+                        chunk_rows as u32,
+                    )?;
                     ffn.enqueue_route(s, x)?;
                     ffn.read_route(s)?;
                     ffn.run(
