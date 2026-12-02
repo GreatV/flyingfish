@@ -46,6 +46,7 @@ __device__ __forceinline__ float kv_source(KvCacheView b, bool is_k, int h,
   return x;
 }
 
+#if defined(__HIP__)
 __device__ __forceinline__ void kv_pack_token(KvCacheView b, bool is_k, int h,
                                              int pos, const __nv_bfloat16* full) {
   float lo=3.402823466e38F,hi=-3.402823466e38F;
@@ -66,6 +67,42 @@ __device__ __forceinline__ void kv_pack_token(KvCacheView b, bool is_k, int h,
     codes[i*256+d]=code;
   }
 }
+#else
+__device__ __forceinline__ void kv_pack_v_rows(KvCacheView b, int h, int start,
+                                               const __nv_bfloat16* full_v) {
+  const int lane = threadIdx.x % 32;
+  for (int r = threadIdx.x / 32; r < KV_GROUP_TOKENS; r += blockDim.x / 32) {
+    const int pos = start + r;
+    const size_t row = (size_t)h * b.capacity + pos;
+    float values[8], lo = 3.402823466e38F, hi = -3.402823466e38F;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float x = kv_source(b, false, h, pos, lane + 32 * i, full_v);
+      values[i] = x;
+      lo = fminf(lo, x);
+      hi = fmaxf(hi, x);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, offset));
+      hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, offset));
+    }
+    const float span = __fsub_rn(hi, lo);
+    const float scale = span == 0 ? 1.0f : __fdiv_rn(span, 255.0f);
+    if (!isfinite(scale) || scale <= 0) FF_TRAP();
+    if (lane == 0) {
+      b.v_stats[2 * row] = lo;
+      b.v_stats[2 * row + 1] = scale;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float q = __fdiv_rn(__fsub_rn(values[i], lo), scale);
+      b.v_code[row * 256 + lane + 32 * i] =
+          (unsigned char)__float2uint_rn(fminf(255.0f, fmaxf(0.0f, q)));
+    }
+  }
+}
+#endif
 
 extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* full_k,
                                            const __nv_bfloat16* full_v,
@@ -91,7 +128,11 @@ extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* ful
       b.k_code[((size_t)h*b.capacity+start+r)*256+d]=(unsigned char)__float2uint_rn(fminf(255.0f,fmaxf(0.0f,__fdiv_rn(__fsub_rn(x,lo),scale))));
     }
   }
+#if defined(__HIP__)
   if(d<KV_GROUP_TOKENS) kv_pack_token(b,false,h,start+d,full_v);
+#else
+  kv_pack_v_rows(b, h, start, full_v);
+#endif
 }
 
 extern "C" __global__ void kv_cache_tail(KvCacheView b, const __nv_bfloat16* full_k,

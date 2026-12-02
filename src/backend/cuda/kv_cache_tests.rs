@@ -1805,6 +1805,97 @@ fn affine_codes(values: &[bf16]) -> (Vec<u8>, [f32; 2]) {
     (codes, [lo, scale])
 }
 
+#[test]
+#[ignore = "requires CUDA for full and ring affine KV sealing"]
+fn affine_v_seal_matches_row_codes_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let cap = 2304usize;
+    let end = 2176usize;
+    let model = crate::model_spec::ModelSpec::qwen(
+        &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
+        &Value::Null,
+    )?;
+    let model = crate::mtp::component_spec(&model)?;
+    let physical = |v: bf16| {
+        if device.info.arch.fp16_stored_half() {
+            bf16::from_bits(half::f16::from_f32(v.to_f32()).to_bits())
+        } else {
+            v
+        }
+    };
+    let value = |h: usize, p: usize, d: usize| {
+        bf16::from_f32(match (p % 7, d % 64) {
+            (0, _) => -0.0,
+            (1, _) => 1.25,
+            (_, 0) => 0.0,
+            (_, 1) => 255.0,
+            (_, 2) => 0.5,
+            (_, 3) => 1.5,
+            _ => ((h * 41 + p * 23 + d * 37) % 251) as f32,
+        })
+    };
+    let source = |shift: usize| {
+        (0..4 * cap * 256)
+            .map(|i| {
+                physical(value(
+                    i / (cap * 256),
+                    i / 256 % cap,
+                    (i % 256 + shift) % 256,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let k = s.clone_htod(&source(17))?;
+    let v = s.clone_htod(&source(0))?;
+    let mut full = StateStore::new_with_format(&model, cap, KvFormat::Affine8, s)?;
+    full.set_sequence(s, 0, end as u32, end as u32)?;
+    let kv = &full.kv[0];
+    let c = kv.compact.as_ref().context("missing compact KV")?;
+    c.finish(
+        c.view(&kv.k, &kv.v, s),
+        full.seq_ref(s)?,
+        Some((&k, &v, end)),
+        true,
+        s,
+    )?;
+    let reference = CommittedKv::capture(kv, end, s)?;
+    let mut ring = StateStore::new_with_format(&model, cap, KvFormat::Affine8, s)?;
+    let kv = &mut ring.kv[0];
+    let pitch = reference.layout.ring;
+    for (src, dst) in [(&k, &mut kv.k), (&v, &mut kv.v)] {
+        for h in 0..4 {
+            s.memcpy_dtod(
+                &src.slice(h * cap * 256..(h * cap + end) * 256),
+                &mut dst.slice_mut(h * pitch * 256..(h * pitch + end) * 256),
+            )?;
+        }
+    }
+    ring.set_sequence(s, end as u32, 1, 1)?;
+    ring.compact_commit(s, true)?;
+    assert_eq!(reference.differences(&ring.kv[0], s)?, 0);
+    let mut rotated_differences = 0;
+    for h in 0..4 {
+        for p in 0..crate::kv::GROUP_TOKENS {
+            let values: Vec<_> = (0..256).map(|d| value(h, p, d)).collect();
+            let (codes, stats) = affine_codes(&values);
+            let row = h * cap + p;
+            let at = row * 256;
+            assert_eq!(&reference.codes[1][at..at + 256], codes.as_slice());
+            assert_eq!(reference.stats[1][2 * row].to_bits(), stats[0].to_bits());
+            assert_eq!(
+                reference.stats[1][2 * row + 1].to_bits(),
+                stats[1].to_bits()
+            );
+            rotated_differences += (0..256)
+                .filter(|&d| codes[d] != reference.codes[1][at + (d ^ 1)])
+                .count();
+        }
+    }
+    assert!(rotated_differences > 0);
+    Ok(())
+}
+
 impl CommittedKv {
     fn capture(kv: &super::engine::Kv, prefix: usize, s: &Arc<CudaStream>) -> Result<Self> {
         let c = kv.compact.as_ref().context("compact snapshot missing")?;
