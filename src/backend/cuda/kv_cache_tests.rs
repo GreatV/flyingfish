@@ -1790,6 +1790,141 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "GPU window required"]
+fn kv_cache_k_seal_exact_gpu() -> Result<()> {
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let fault = std::env::var_os("FF_TEST_K_SEAL_NAN").is_some();
+    if !fault {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "backend::cuda::kv_cache_tests::kv_cache_k_seal_exact_gpu",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("FF_TEST_K_SEAL_NAN", "1")
+            .output()?;
+        ensure!(
+            child.status.success()
+                && String::from_utf8_lossy(&child.stdout).contains("K_SEAL_NONFINITE_TRAP"),
+            "K seal nonfinite control failed: {:?}",
+            child.status
+        );
+    }
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let pack = cubin::module(&d.ctx, "tcmqa_d256")?.load_function("kv_cache_pack")?;
+    use cudarc::driver::sys::CUfunction_attribute as F;
+    ensure!(
+        pack.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
+            && pack.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)? >= 2,
+        "K seal resource gate"
+    );
+    let cap = 2304usize;
+    let ring = cap.min(crate::kv::RING_TOKENS);
+    let layout = KvFormat::Affine8.layout(cap, 4, 256)?;
+    let val = |h: usize, r: usize, c: usize| match c {
+        0 => -0f32,
+        1 => 1.0,
+        2 => -1.5,
+        _ => (((h * 13 + r * 61 + c * 43) % 251) as f32 - 125.) * 0.5,
+    };
+    for full in [true, false] {
+        let pitch = if full { cap } else { ring };
+        let mut src = vec![0u16; 4 * pitch * 256];
+        for h in 0..4 {
+            for r in 0..128 {
+                for c in 0..256 {
+                    let v = if fault && (h, r, c) == (1, 57, 43) {
+                        f32::NAN
+                    } else {
+                        val(h, r, c)
+                    };
+                    src[(h * pitch + r) * 256 + c] = if d.info.arch.fp16_stored_half() {
+                        half::f16::from_f32(v).to_bits()
+                    } else {
+                        bf16::from_f32(v).to_bits()
+                    };
+                }
+            }
+        }
+        let input = s.clone_htod(&src)?;
+        let zeros = s.alloc_zeros::<u16>(src.len())?;
+        for end in [2175, 2176, 2177] {
+            let kc = s.alloc_zeros::<u8>(layout.codes)?;
+            let vc = s.alloc_zeros::<u8>(layout.codes)?;
+            let ks = s.alloc_zeros::<f32>(layout.k_stats)?;
+            let vs = s.alloc_zeros::<f32>(layout.v_stats)?;
+            let cur = s.alloc_zeros::<i32>(4)?;
+            let meta = s.clone_htod(&[end, 1, end, 0])?;
+            let xp = input.device_ptr(s).0;
+            let zp = zeros.device_ptr(s).0;
+            let b = CacheView {
+                k_code: kc.device_ptr(s).0,
+                v_code: vc.device_ptr(s).0,
+                k_stats: ks.device_ptr(s).0,
+                v_stats: vs.device_ptr(s).0,
+                k_ring: xp,
+                v_ring: zp,
+                cursor: cur.device_ptr(s).0,
+                capacity: cap as i32,
+                ring: ring as i32,
+            };
+            unsafe {
+                s.launch_builder(&pack)
+                    .arg(&b)
+                    .arg(&(if full { xp } else { 0 }))
+                    .arg(&(if full { zp } else { 0 }))
+                    .arg(&meta)
+                    .arg(&1i32)
+                    .launch(LaunchConfig {
+                        grid_dim: (1, 4, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            let sync = s.synchronize();
+            if fault && end == 2176 {
+                let err = sync.expect_err("nonfinite K was accepted");
+                assert!(
+                    format!("{err:?}").contains("LAUNCH_FAILED")
+                        || format!("{err:?}").contains("ILLEGAL_INSTRUCTION")
+                );
+                println!("K_SEAL_NONFINITE_TRAP");
+                std::process::exit(0);
+            }
+            sync?;
+            let codes = s.clone_dtoh(&kc)?;
+            let stats = s.clone_dtoh(&ks)?;
+            if end == 2175 {
+                assert!(codes.iter().all(|&v| v == 0) && stats.iter().all(|&v| v == 0.));
+                continue;
+            }
+            let mut moved = 0;
+            for h in 0..4 {
+                for c in 0..256 {
+                    let v: Vec<_> = (0..128).map(|r| bf16::from_f32(val(h, r, c))).collect();
+                    let (expected, params) = affine_codes(&v);
+                    let at = 2 * (h * cap.div_ceil(128) * 256 + c);
+                    assert_eq!(stats[at].to_bits(), params[0].to_bits());
+                    assert_eq!(stats[at + 1].to_bits(), params[1].to_bits());
+                    for (r, code) in expected.into_iter().enumerate() {
+                        let row = (h * cap + r) * 256;
+                        assert_eq!(codes[row + c], code);
+                        moved += usize::from(codes[row + (c ^ 1)] != code);
+                    }
+                }
+            }
+            ensure!(moved > 0, "K channel displacement control");
+        }
+    }
+    Ok(())
+}
+
 fn affine_codes(values: &[bf16]) -> (Vec<u8>, [f32; 2]) {
     let lo = values.iter().map(|v| v.to_f32()).fold(f32::MAX, f32::min);
     let hi = values.iter().map(|v| v.to_f32()).fold(f32::MIN, f32::max);

@@ -35,6 +35,16 @@ __device__ __forceinline__ __nv_bfloat16 kv_load(KvCacheView b, bool is_k,
   return __float2bfloat16_rn(x);
 }
 
+#if ATTENTION_KV_HEADS == 4 && !defined(__HIP__)
+__device__ __forceinline__ float kv_k_value(unsigned short word) {
+#if __CUDA_ARCH__ < 800
+  return __half2float(__ushort_as_half(word));
+#else
+  return __bfloat162float(__ushort_as_bfloat16(word));
+#endif
+}
+#endif
+
 #if ATTENTION_KV_HEADS == 4
 __device__ __forceinline__ float kv_source(KvCacheView b, bool is_k, int h,
                                           int pos, int d, const __nv_bfloat16* full) {
@@ -78,16 +88,42 @@ extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* ful
   const int h=blockIdx.y,d=threadIdx.x;
   {
     float lo=3.402823466e38F,hi=-3.402823466e38F;
+#if !defined(__HIP__)
+    uint32_t pairs[KV_GROUP_TOKENS/2];
+    const auto* source = full_k ? full_k : b.k_ring;
+    const int pitch = full_k ? b.capacity : b.ring;
+    #pragma unroll
+    for (int i=0; i<KV_GROUP_TOKENS/2; ++i) {
+      uint32_t pair = 0;
+      #pragma unroll
+      for (int j=0; j<2; ++j) {
+        const int pos = start + 2*i + j;
+        const int slot = full_k ? pos : kv_slot(pos,b.ring);
+        const unsigned short word = __bfloat16_as_ushort(source[((size_t)h*pitch+slot)*256+d]);
+        const float x = kv_k_value(word);
+        if (!isfinite(x)) FF_TRAP();
+        lo=fminf(lo,x); hi=fmaxf(hi,x);
+        pair |= uint32_t(word) << (16*j);
+      }
+      pairs[i]=pair;
+    }
+#else
     for(int r=0;r<KV_GROUP_TOKENS;++r) {
       const float x=kv_source(b,true,h,start+r,d,full_k);
       lo=fminf(lo,x);hi=fmaxf(hi,x);
     }
+#endif
     const float span=__fsub_rn(hi,lo),scale=span==0 ? 1.0f : __fdiv_rn(span,255.0f);
     if(!isfinite(scale) || scale<=0) FF_TRAP();
     const size_t i=((size_t)h*((b.capacity+(KV_GROUP_TOKENS-1))/KV_GROUP_TOKENS)+start/KV_GROUP_TOKENS)*256+d;
     b.k_stats[2*i]=lo;b.k_stats[2*i+1]=scale;
+    #pragma unroll
     for(int r=0;r<KV_GROUP_TOKENS;++r) {
+#if !defined(__HIP__)
+      const float x=kv_k_value(static_cast<unsigned short>(pairs[r/2] >> (16*(r&1))));
+#else
       const float x=kv_source(b,true,h,start+r,d,full_k);
+#endif
       b.k_code[((size_t)h*b.capacity+start+r)*256+d]=(unsigned char)__float2uint_rn(fminf(255.0f,fmaxf(0.0f,__fdiv_rn(__fsub_rn(x,lo),scale))));
     }
   }

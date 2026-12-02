@@ -858,6 +858,18 @@ impl StateStore {
                 || format == crate::kv::KvFormat::Bf16,
             "EmbeddingGemma-2 uses BF16 attention scratch"
         );
+        #[cfg(feature = "cuda")]
+        if format == crate::kv::KvFormat::Affine8 {
+            use cudarc::driver::sys::CUfunction_attribute as F;
+            let pack = super::cubin::module(stream.context(), "tcmqa_d256")?
+                .load_function("kv_cache_pack")?;
+            let local = pack.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+            let active = pack.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
+            ensure!(
+                local == 0 && active >= 2,
+                "Affine8 K sealing requires zero local memory and two resident blocks: local={local} active={active}"
+            );
+        }
         let embedding = spec.architecture == crate::model_spec::Architecture::EmbeddingGemma2;
         let mut kv = Vec::new();
         let mut kv_rings = Vec::new();
