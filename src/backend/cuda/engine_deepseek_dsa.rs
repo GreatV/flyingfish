@@ -338,6 +338,20 @@ struct Ticket {
     owners: LatentOwners,
 }
 impl Ticket {
+    fn select(
+        &self,
+        s: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        produce: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<()> {
+        if let Some(produce) = produce {
+            self.run(s, kernel, 2)?;
+            produce()?;
+            self.run(s, kernel, 1)
+        } else {
+            self.run(s, kernel, 0)
+        }
+    }
     fn run(&self, s: &Arc<CudaStream>, function: &CudaFunction, publish: i32) -> Result<()> {
         unsafe {
             s.launch_builder(function)
@@ -559,12 +573,13 @@ impl Runtime {
         if let Some(compressor) = &plan.compressor {
             compressor.run(self, mixer, s, blas, rope)?;
         }
-        plan.ticket.run(s, &self.ticket, 2)?;
-        if let Some(indexer) = &plan.indexer {
-            indexer.run(self, s, blas, rope)?;
-            plan.ticket.run(s, &self.ticket, 1)?;
-        }
-        plan.ticket.run(s, &self.ticket, 0)
+        plan.ticket.select(
+            s,
+            &self.ticket,
+            plan.indexer
+                .as_ref()
+                .map(|indexer| || indexer.run(self, s, blas, rope)),
+        )
     }
     pub(super) fn attention(
         &self,
@@ -1081,6 +1096,146 @@ mod tests {
         )
     }
 
+    #[test]
+    #[ignore = "requires a CUDA or HIP device"]
+    fn dsa_selection_schedule_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let spec = spec()?;
+        let owners = crate::backend::cuda::state::latent_owners(&spec)?;
+        let candidate = spec
+            .deepseek_v41
+            .as_ref()
+            .unwrap()
+            .candidate_source_layer_id as usize;
+        let mut state = LatentCompressedState::new(&spec, 136, 1, s)?;
+        let meta = s.clone_htod(&[2i32, 1, 3, 136, 1, 0, 0, 0])?;
+        let seq = SeqRef {
+            ptr: meta.device_ptr(s).0,
+        };
+        s.memcpy_htod(&[7u32], &mut state.generation)?;
+        for kv in &mut state.kv {
+            s.memcpy_htod(
+                &[kv.owner as u32, 7, 3, 3 / kv.ratio as u32],
+                &mut kv.ticket,
+            )?;
+        }
+        let function = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?
+            .load_function("latent_selection_ticket")?;
+        let mut phases = Vec::new();
+        let mut count = 0usize;
+        for (layer, item) in owners.into_iter().enumerate() {
+            let Some(owner) = item else { continue };
+            let kv = state.kv.iter().find(|v| v.owner == owner.kv).unwrap();
+            let index = state.index.iter().find(|v| v.owner == owner.index).unwrap();
+            let source = layer == owner.index;
+            let internal = (source && layer >= candidate).then(|| Ticket {
+                sequence: seq,
+                generation: state.generation.device_ptr(s).0,
+                kv: kv.ticket.device_ptr(s).0,
+                index: state.candidate_ticket.device_ptr(s).0,
+                owners: LatentOwners {
+                    index: candidate,
+                    ..owner
+                },
+            });
+            count += 1 + usize::from(source) + usize::from(internal.is_some());
+            phases.push((
+                Ticket {
+                    sequence: seq,
+                    generation: state.generation.device_ptr(s).0,
+                    kv: kv.ticket.device_ptr(s).0,
+                    index: index.ticket.device_ptr(s).0,
+                    owners: owner,
+                },
+                source,
+                internal,
+                layer == candidate,
+            ));
+        }
+        assert_eq!(count, 51);
+        let run = || -> Result<()> {
+            for (ticket, source, internal, publish) in &phases {
+                ticket.select(
+                    s,
+                    &function,
+                    source.then(|| {
+                        || -> Result<()> {
+                            if let Some(candidate) = internal {
+                                candidate.run(s, &function, i32::from(*publish))?;
+                            }
+                            Ok(())
+                        }
+                    }),
+                )?;
+            }
+            Ok(())
+        };
+        run()?;
+        for index in &state.index {
+            let kv = phases
+                .iter()
+                .find(|p| p.0.owners.index == index.owner)
+                .unwrap()
+                .0
+                .owners
+                .kv;
+            assert_eq!(
+                s.clone_dtoh(&index.ticket)?,
+                [index.owner as u32, kv as u32, 7, 2, 3]
+            );
+        }
+        let graph = crate::backend::cuda::moe::testing::capture(s, run)?;
+        for index in &mut state.index {
+            s.memset_zeros(&mut index.ticket)?;
+        }
+        graph.launch()?;
+        for index in &state.index {
+            let words = s.clone_dtoh(&index.ticket)?;
+            assert_eq!(words[0], index.owner as u32);
+            assert_eq!(&words[2..], &[7, 2, 3]);
+        }
+        println!("PASS DSA selection schedule eager={count} graph={count}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "device validation runs in separate processes"]
+    fn dsa_selection_stale_tickets_gpu() -> Result<()> {
+        for kind in [
+            "wrong-kv-owner",
+            "wrong-index-owner",
+            "stale-prefix",
+            "stale-generation",
+        ] {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "backend::cuda::engine::deepseek::dsa::tests::deepseek_dsa_publication_gpu",
+                    "--exact",
+                    "--include-ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("D1_DSA_CONTROL", kind)
+                .env("FF_DS41_GPU_WINDOW", "granted")
+                .output()?;
+            let output = format!(
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            ensure!(
+                !child.status.success()
+                    && output.contains("DSA_CONTROL_ARMED")
+                    && (output.contains("CUDA_ERROR_LAUNCH_FAILED")
+                        || output.contains("CUDA_ERROR_ILLEGAL_INSTRUCTION")),
+                "DSA stale ticket control {kind} escaped: {output}"
+            );
+        }
+        Ok(())
+    }
+
     struct PublicationFixture<'a> {
         record: &'a Record,
         owner: usize,
@@ -1392,6 +1547,14 @@ mod tests {
                     index: 8,
                     ratio: 2,
                 },
+                "stale-prefix" => {
+                    s.memcpy_htod(&[2, 2, 1, 1, 3], &mut index.ticket)?;
+                    LatentOwners {
+                        kv: 2,
+                        index: 2,
+                        ratio: 2,
+                    }
+                }
                 "stale-generation" => {
                     s.memcpy_htod(&[2], &mut state.generation)?;
                     LatentOwners {
@@ -1456,6 +1619,7 @@ mod tests {
             "wrong-index-owner",
             "stale-cursor",
             "stale-generation",
+            "stale-prefix",
         ] {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -1480,7 +1644,7 @@ mod tests {
                 "DSA control failed validity or escaped: {kind}"
             );
         }
-        println!("DSA_PUBLICATION_RESULT cases={cases} defects={defects} controls=4");
+        println!("DSA_PUBLICATION_RESULT cases={cases} defects={defects} controls=5");
         ensure!(defects == 0, "DSA publication DEFECT");
         Ok(())
     }
