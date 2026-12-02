@@ -1647,7 +1647,25 @@ mod indexed_tests {
     fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
         ensure!(std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"));
         #[cfg(feature = "cuda")]
-        let contexts = [CudaContext::new(0)?, CudaContext::new_non_primary(0, 0)?];
+        let contexts = {
+            let primary = CudaContext::new(0)?;
+            let device = cudarc::driver::result::device::get(0)?;
+            let mut raw = std::ptr::null_mut();
+            let secondary = unsafe {
+                cudarc::driver::sys::cuCtxCreate_v4(&mut raw, std::ptr::null_mut(), 0, device)
+                    .result()?;
+                match CudaContext::from_raw_context(0, device, raw) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        if cudarc::driver::result::ctx::get_current()? == Some(raw) {
+                            cudarc::driver::sys::cuCtxDestroy_v2(raw).result()?;
+                        }
+                        return Err(error.into());
+                    }
+                }
+            };
+            [primary, secondary]
+        };
         #[cfg(feature = "rocm")]
         let contexts = [CudaContext::new(0)?];
         for ctx in contexts {

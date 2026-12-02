@@ -7501,7 +7501,7 @@ mod tests {
                         IndexedAttentionPlan, IndexedInputs,
                     };
                     let plan = IndexedAttentionPlan::new(
-                        &engine.device.ctx,
+                        &mixer.ops.indexed,
                         IndexedInputs {
                             window: LwaInputs {
                                 q: view(
