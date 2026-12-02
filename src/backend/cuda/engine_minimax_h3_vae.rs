@@ -4914,33 +4914,34 @@ pub(crate) mod image_tests {
                 })
                 .collect();
             let table: Vec<f32> = (0..tokens * rotary)
-                .map(|i| ((i * 37 % 1009) as f32 / 1009.0 * 6.2832).sin())
+                .map(|i| ((i * 37 % 1009) as f32 / 1009.0 * std::f32::consts::TAU).sin())
                 .collect();
             let (qkv_d, table_d) = (s.clone_htod(&qkv)?, s.clone_htod(&table)?);
             let run = |name: &str, per_block: usize| -> Result<Vec<u16>> {
                 let function = module.load_function(name)?;
                 let mut out = s.alloc_zeros::<u16>(3 * elements)?;
-                let mut whole = out.slice_mut(..);
-                let (q, mut rest) = whole.split_at_mut(elements);
-                let (k, v) = rest.split_at_mut(elements);
-                let (mut q, mut k, mut v) = (q, k, v);
-                unsafe {
-                    s.launch_builder(&function)
-                        .arg(&qkv_d)
-                        .arg(&table_d)
-                        .arg(&mut q)
-                        .arg(&mut k)
-                        .arg(&mut v)
-                        .arg(&(rows as u32))
-                        .arg(&(tokens as u32))
-                        .arg(&(heads as u32))
-                        .arg(&(dim as u32))
-                        .arg(&(rotary as u32))
-                        .arg(&1e-5f32)
-                        .launch(ops::grid((rows * heads).div_ceil(per_block), 256))?;
+                {
+                    let mut whole = out.slice_mut(..);
+                    let (mut q, mut rest) = whole.split_at_mut(elements);
+                    let (mut k, mut v) = rest.split_at_mut(elements);
+                    unsafe {
+                        s.launch_builder(&function)
+                            .arg(&qkv_d)
+                            .arg(&table_d)
+                            .arg(&mut q)
+                            .arg(&mut k)
+                            .arg(&mut v)
+                            .arg(&(rows as u32))
+                            .arg(&(tokens as u32))
+                            .arg(&(heads as u32))
+                            .arg(&(dim as u32))
+                            .arg(&(rotary as u32))
+                            .arg(&1e-5f32)
+                            .launch(ops::grid((rows * heads).div_ceil(per_block), 256))?;
+                    }
                 }
-                drop((q, k, v));
-                Ok(s.clone_dtoh(&out)?)
+                let values = s.clone_dtoh(&out)?;
+                Ok(values)
             };
             let old = run("rms_rotary_pack_qkv_bf16", 8)?;
             let new = run("rms_rotary_pack_qkv_lanes_bf16", 32)?;
