@@ -8,7 +8,7 @@ use super::flash::{Flash, Query, Score, Shape};
 use super::linear::LinearBiasMode;
 use super::ops::{self, CommonOpsRef, GeluMode, RmsMode, RmsOptions};
 use crate::backend::gpu::{
-    CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
 use crate::sophon::AudioStack;
 use anyhow::{Context, Result, bail, ensure};
