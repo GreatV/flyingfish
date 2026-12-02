@@ -165,7 +165,23 @@ impl VerifyCostSchedule {
             capacity.gpu0_layers,
             geometry.layers
         );
+        let expected = crate::experts::catalogue::ExpertLayout::new(
+            target
+                .expert_format
+                .context("verify target has no expert format")?,
+            &geometry,
+        )?;
+        ensure!(
+            capacity.layout == expected,
+            "verify capacity expert layout differs from target"
+        );
         if capacity.gpu0_layers < geometry.layers {
+            ensure!(
+                capacity.slots_per_layer[capacity.gpu0_layers as usize..]
+                    .iter()
+                    .all(|&slots| slots == geometry.experts),
+                "verify peer expert layer is partially resident"
+            );
             ensure!(
                 peer_mem_bps.is_finite() && peer_mem_bps > 0.0,
                 "invalid peer memory bandwidth={peer_mem_bps}"
@@ -1229,6 +1245,22 @@ mod tests {
             (8 << 20, 8.2e9, 8.2e9),
             (68 << 20, 10.6e9, 10.6e9),
         ];
+        let peer_cost = |cap: &Capacity| {
+            VerifyCostSchedule::derive(
+                &draft,
+                (&fp8_model, fp8_non_expert),
+                (cap, a4000_admission, &a4000_service, 2),
+                (rates_a4000, [4_194_304, 4_194_304]),
+                &peer_transfers,
+                &skewed_freq,
+            )
+        };
+        let mut wrong = peer_capacity.clone();
+        wrong.layout = bf16_layout.clone();
+        ensure!(peer_cost(&wrong).is_err());
+        let mut partial = peer_capacity.clone();
+        partial.slots_per_layer[21] -= 1;
+        ensure!(peer_cost(&partial).is_err());
         let fp8_peer = VerifyCostSchedule::derive(
             &draft,
             (&fp8_model, fp8_non_expert),
