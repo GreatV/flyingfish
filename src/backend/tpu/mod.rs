@@ -191,6 +191,7 @@ impl TpuDevice {
     }
 
     pub fn compile_mlir(&self, mlir: &str) -> Result<TpuExecutable> {
+        ensure_no_preexisting_aliasing(mlir)?;
         let handle =
             self.inner
                 .api
@@ -355,10 +356,7 @@ impl TpuDevice {
             "upload_bf16_bytes_async byte len {} != expected {expected_bytes}",
             bytes.len()
         );
-        let (device, memory) = match target_memory {
-            Some(info) => (ptr::null_mut(), info.handle),
-            None => (self.device, ptr::null_mut()),
-        };
+        let (device, memory) = self.resolve_target_memory(target_memory)?;
         let (handle, done_event) = unsafe {
             self.inner.api.buffer_from_host_buffer_async(
                 self.inner.client,
@@ -443,6 +441,36 @@ impl TpuDevice {
             inner: Rc::clone(&self.inner),
             handle,
             byte_len: data.len(),
+        })
+    }
+
+    pub fn upload_pred(
+        &self,
+        data: &[u8],
+        dims: &[i64],
+        semantics: HostSemantics,
+        target_memory: Option<&MemoryKindInfo>,
+    ) -> Result<TpuBuffer> {
+        let elems = checked_elements(dims)?;
+        validate_pred_bytes(data, elems)?;
+        let (device, memory) = self.resolve_target_memory(target_memory)?;
+        let handle = unsafe {
+            self.inner.api.buffer_from_host_buffer(
+                self.inner.client,
+                HostBufferSpec {
+                    data: data.as_ptr() as *const c_void,
+                    buffer_type: BufferType::Pred,
+                    dims,
+                    semantics,
+                    device,
+                    memory,
+                },
+            )?
+        };
+        Ok(TpuBuffer {
+            inner: Rc::clone(&self.inner),
+            handle,
+            byte_len: elems * BufferType::Pred.byte_width(),
         })
     }
 
@@ -1007,18 +1035,46 @@ impl Drop for TpuExecutable {
     }
 }
 
+fn validate_pred_bytes(data: &[u8], elems: usize) -> Result<()> {
+    ensure!(
+        data.len() == elems,
+        "upload_pred length {} != dims product {elems}",
+        data.len()
+    );
+    if let Some((idx, &val)) = data.iter().enumerate().find(|&(_, &b)| b > 1) {
+        anyhow::bail!("upload_pred element {idx} has value {val}; expected 0 or 1");
+    }
+    Ok(())
+}
+
+fn ensure_no_preexisting_aliasing(mlir: &str) -> Result<()> {
+    for attr in [
+        "tf.aliasing_output",
+        "mhlo.aliasing_output",
+        "jax.buffer_donor",
+    ] {
+        ensure!(
+            !mlir.contains(attr),
+            "MLIR module carries pre-existing aliasing attribute `{attr}`; pass donated_pairs to compile_mlir_donating"
+        );
+    }
+    Ok(())
+}
+
 /// Attaches `{tf.aliasing_output = out_idx : i32}` to every `(in_idx, out_idx)` argument of
 /// `func.func public @main(...)`, verifying unique indices and identical input/output tensor types.
 pub fn annotate_mlir_input_aliasing(
     mlir: &str,
     donated_pairs: &[(usize, usize)],
 ) -> Result<String> {
+    ensure_no_preexisting_aliasing(mlir)?;
     if donated_pairs.is_empty() {
         return Ok(mlir.to_owned());
     }
     let mut in_to_out = BTreeMap::new();
     let mut seen_outputs = BTreeSet::new();
     for &(in_idx, out_idx) in donated_pairs {
+        let _ = i32::try_from(out_idx).context("aliased output index overflows i32")?;
         ensure!(
             in_to_out.insert(in_idx, out_idx).is_none(),
             "duplicate donated input index {in_idx}"
@@ -1092,9 +1148,10 @@ pub fn annotate_mlir_input_aliasing(
     let mut cursor = 0usize;
     for (idx, (s, e)) in param_spans.into_iter().enumerate() {
         if let Some(&out_idx) = in_to_out.get(&idx) {
+            let out_i32 = i32::try_from(out_idx).context("aliased output index overflows i32")?;
             let trimmed_end = s + params_str[s..e].trim_end().len();
             out.push_str(&params_str[cursor..trimmed_end]);
-            let _ = write!(out, " {{tf.aliasing_output = {out_idx} : i32}}");
+            let _ = write!(out, " {{tf.aliasing_output = {out_i32} : i32}}");
             cursor = trimmed_end;
         }
     }
@@ -1187,19 +1244,66 @@ fn resolve_non_donatable_indices(
     Ok(non_donatable)
 }
 
-/// Deterministic SHA-256 disk-cache key scoping a compiled PJRT executable to device identity and MLIR.
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_attr_value(hasher: &mut Sha256, val: &AttrValue) {
+    match val {
+        AttrValue::String(s) => {
+            hasher.update([0u8]);
+            hash_len_prefixed(hasher, s.as_bytes());
+        }
+        AttrValue::Int64(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        AttrValue::Int64List(vs) => {
+            hasher.update([2u8]);
+            hasher.update((vs.len() as u64).to_le_bytes());
+            for v in vs {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        AttrValue::Float(v) => {
+            hasher.update([3u8]);
+            hasher.update(v.to_bits().to_le_bytes());
+        }
+        AttrValue::Bool(v) => {
+            hasher.update([4u8, u8::from(*v)]);
+        }
+    }
+}
+
+/// Deterministic SHA-256 disk-cache key scoping a compiled PJRT executable to device identity, env flags, and MLIR.
 pub fn executable_cache_key(attrs: &DeviceAttributes, mlir: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"ff-pjrt-cache-v1\0");
-    hasher.update(attrs.platform_name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(attrs.platform_version.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(attrs.chip_kind.as_bytes());
-    hasher.update(b"\0");
+    hasher.update(b"ff-pjrt-cache-v2\0");
+    hasher.update(attrs.pjrt_major.to_le_bytes());
+    hasher.update(attrs.pjrt_minor.to_le_bytes());
+    hasher.update((attrs.total_devices as u64).to_le_bytes());
+    hasher.update((attrs.addressable_devices as u64).to_le_bytes());
     hasher.update(attrs.device_id.to_le_bytes());
-    hasher.update(b"\0");
-    hasher.update(mlir.as_bytes());
+    hash_len_prefixed(&mut hasher, attrs.platform_name.as_bytes());
+    hash_len_prefixed(&mut hasher, attrs.platform_version.as_bytes());
+    hash_len_prefixed(&mut hasher, attrs.chip_kind.as_bytes());
+    hasher.update((attrs.device_attributes.len() as u64).to_le_bytes());
+    for (k, v) in &attrs.device_attributes {
+        hash_len_prefixed(&mut hasher, k.as_bytes());
+        hash_attr_value(&mut hasher, v);
+    }
+    for env_key in ["XLA_FLAGS", "LIBTPU_INIT_ARGS"] {
+        hash_len_prefixed(&mut hasher, env_key.as_bytes());
+        match std::env::var_os(env_key) {
+            Some(val) => {
+                hasher.update([1u8]);
+                hash_len_prefixed(&mut hasher, val.as_encoded_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+    }
+    hash_len_prefixed(&mut hasher, mlir.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -1476,6 +1580,20 @@ module @ff_block {
         assert!(annotate_mlir_input_aliasing(mlir, &[(2, 0)]).is_err());
         assert!(annotate_mlir_input_aliasing(mlir, &[(0, 1)]).is_err());
         assert!(annotate_mlir_input_aliasing(&annotated, &[(0, 0)]).is_err());
+        assert!(annotate_mlir_input_aliasing(&annotated, &[]).is_err());
+        let pre_aliased_other = mlir.replace(
+            "%x: tensor<4096x5376xbf16>,",
+            "%x: tensor<4096x5376xbf16> {mhlo.aliasing_output = 0 : i32},",
+        );
+        assert!(annotate_mlir_input_aliasing(&pre_aliased_other, &[(1, 0)]).is_err());
+        let donor_mlir = mlir.replace(
+            "%x: tensor<4096x5376xbf16>,",
+            "%x: tensor<4096x5376xbf16> {jax.buffer_donor = true},",
+        );
+        assert!(ensure_no_preexisting_aliasing(&donor_mlir).is_err());
+        validate_pred_bytes(&[0, 1, 0, 1], 4)?;
+        assert!(validate_pred_bytes(&[0, 2, 0, 1], 4).is_err());
+        assert!(validate_pred_bytes(&[0, 1], 4).is_err());
         Ok(())
     }
 
@@ -1549,8 +1667,34 @@ module @ff_block {
         diff_ver.platform_version = "PJRT C API\nlibtpu version 0.0.2".into();
         assert_ne!(k0, executable_cache_key(&diff_ver, mlir_a));
 
-        let mut diff_dev = base_attrs;
+        let mut diff_dev = base_attrs.clone();
         diff_dev.device_id = 1;
         assert_ne!(k0, executable_cache_key(&diff_dev, mlir_a));
+
+        let mut diff_minor = base_attrs.clone();
+        diff_minor.pjrt_minor = 59;
+        assert_ne!(k0, executable_cache_key(&diff_minor, mlir_a));
+
+        let mut diff_total = base_attrs.clone();
+        diff_total.total_devices = 4;
+        assert_ne!(k0, executable_cache_key(&diff_total, mlir_a));
+
+        let mut diff_attr = base_attrs.clone();
+        diff_attr
+            .device_attributes
+            .insert("core_count".into(), AttrValue::Int64(2));
+        assert_ne!(k0, executable_cache_key(&diff_attr, mlir_a));
+
+        // Length-prefixed framing prevents field-boundary collisions.
+        let mut frame_a = base_attrs.clone();
+        frame_a.platform_name = "a\0b".into();
+        frame_a.platform_version = "c".into();
+        let mut frame_b = base_attrs;
+        frame_b.platform_name = "a".into();
+        frame_b.platform_version = "b\0c".into();
+        assert_ne!(
+            executable_cache_key(&frame_a, mlir_a),
+            executable_cache_key(&frame_b, mlir_a)
+        );
     }
 }

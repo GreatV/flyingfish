@@ -1,8 +1,11 @@
 //! Fused & resolution-bucketed StableHLO emitters for TPU v5e/v6e VAE, vision, and audio paths.
 
 use super::hlo::{
-    Conv1dHloSpec, Conv2dHloSpec, ConvTranspose1dHloSpec, VaeBlockHloSpec, push_clamp_f32,
-    push_conv_transpose1d_f32, push_conv1d_f32, push_replicate_pad1d_f32, push_snake_beta_f32,
+    Conv1dHloSpec, Conv2dHloSpec, ConvTranspose1dHloSpec, VaeBlockHloSpec, f32_hex,
+    push_batched_biased_bf16_linear, push_bf16_biased_linear_2d, push_bf16_layer_norm_2d,
+    push_clamp_f32, push_conv_transpose1d_f32, push_conv1d_f32, push_f32_conv2d,
+    push_f32_gelu_tanh, push_full_rope_3d_f32, push_reflect_pad_2d, push_replicate_pad1d_f32,
+    push_rope_4d, push_snake_beta_f32, push_vae_qk_rms_norm_4d, push_vae_rms_norm_f32_to_bf16,
 };
 use anyhow::{Result, ensure};
 use std::fmt::Write as _;
@@ -10,10 +13,6 @@ use std::fmt::Write as _;
 const VISION_ROW_BUCKETS: [usize; 5] = [512, 1024, 2048, 4096, 5120];
 const VAE_ENC_BATCH_BUCKETS: [usize; 4] = [1, 2, 4, 8];
 const BIGVGAN_FIR_TAPS: usize = 12;
-
-fn f32_hex(v: f32) -> String {
-    format!("0x{:08X}", v.to_bits())
-}
 
 /// Geometry for a single fused single-frame F32 H3 VAE encoder tile module.
 #[derive(Clone, Debug)]
@@ -173,125 +172,6 @@ fn validate_vae_enc_full_tile(spec: &VaeEncFullTileHloSpec) -> Result<(usize, us
     }
     ensure!(h >= 2 && w >= 2, "encoder output dims ({h},{w}) too small");
     Ok((h, w))
-}
-
-fn push_f32_conv2d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (weight, bias): (&str, &str),
-    spec: &Conv2dHloSpec,
-) -> Result<()> {
-    let [oh, ow] = spec.out_hw()?;
-    let (b, ic, oc, ih, iw, kh, kw) = (
-        spec.batch,
-        spec.in_ch,
-        spec.out_ch,
-        spec.in_h,
-        spec.in_w,
-        spec.kh,
-        spec.kw,
-    );
-    writeln!(
-        out,
-        "    %{prefix}_raw = stablehlo.convolution({input}, {weight}) dim_numbers = [b, f, 0, 1]x[o, i, 0, 1]->[b, f, 0, 1], window = {{stride = [{sh}, {sw}], pad = [[{pt}, {pb}], [{pl}, {pr}]], lhs_dilate = [{ldh}, {ldw}], rhs_dilate = [{rdh}, {rdw}]}} {{batch_group_count = 1 : i64, feature_group_count = 1 : i64, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}} : (tensor<{b}x{ic}x{ih}x{iw}xf32>, tensor<{oc}x{ic}x{kh}x{kw}xf32>) -> tensor<{b}x{oc}x{oh}x{ow}xf32>
-    %{prefix}_bb = stablehlo.broadcast_in_dim {bias}, dims = [1] : (tensor<{oc}xf32>) -> tensor<{b}x{oc}x{oh}x{ow}xf32>
-    %{prefix} = stablehlo.add %{prefix}_raw, %{prefix}_bb : tensor<{b}x{oc}x{oh}x{ow}xf32>",
-        sh = spec.stride[0],
-        sw = spec.stride[1],
-        pt = spec.pad_h[0],
-        pb = spec.pad_h[1],
-        pl = spec.pad_w[0],
-        pr = spec.pad_w[1],
-        ldh = spec.lhs_dilate[0],
-        ldw = spec.lhs_dilate[1],
-        rdh = spec.rhs_dilate[0],
-        rdw = spec.rhs_dilate[1],
-    )?;
-    Ok(())
-}
-
-fn push_reflect_pad_2d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (b, c, h, w): (usize, usize, usize, usize),
-    (pad_h, pad_w): ([usize; 2], [usize; 2]),
-) -> Result<()> {
-    ensure!(
-        h >= 2 && w >= 2 && pad_h[0] <= 1 && pad_h[1] <= 1 && pad_w[0] <= 1 && pad_w[1] <= 1,
-        "reflect_pad_2d requires h,w >= 2 and pad <= 1"
-    );
-    let hp = h + pad_h[0] + pad_h[1];
-    let wp = w + pad_w[0] + pad_w[1];
-    let h_out = if pad_h[0] == 0 && pad_h[1] == 0 {
-        input.to_owned()
-    } else {
-        let mut parts = Vec::new();
-        let mut types = Vec::new();
-        if pad_h[0] == 1 {
-            writeln!(
-                out,
-                "    %{prefix}_top = \"stablehlo.slice\"({input}) {{start_indices = array<i64: 0, 0, 1, 0>, limit_indices = array<i64: {b}, {c}, 2, {w}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{c}x{h}x{w}xf32>) -> tensor<{b}x{c}x1x{w}xf32>"
-            )?;
-            parts.push(format!("%{prefix}_top"));
-            types.push(format!("tensor<{b}x{c}x1x{w}xf32>"));
-        }
-        parts.push(input.to_owned());
-        types.push(format!("tensor<{b}x{c}x{h}x{w}xf32>"));
-        if pad_h[1] == 1 {
-            let (s, e) = (h - 2, h - 1);
-            writeln!(
-                out,
-                "    %{prefix}_bot = \"stablehlo.slice\"({input}) {{start_indices = array<i64: 0, 0, {s}, 0>, limit_indices = array<i64: {b}, {c}, {e}, {w}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{c}x{h}x{w}xf32>) -> tensor<{b}x{c}x1x{w}xf32>"
-            )?;
-            parts.push(format!("%{prefix}_bot"));
-            types.push(format!("tensor<{b}x{c}x1x{w}xf32>"));
-        }
-        let h_name = if pad_w[0] == 0 && pad_w[1] == 0 {
-            format!("%{prefix}")
-        } else {
-            format!("%{prefix}_h")
-        };
-        writeln!(
-            out,
-            "    {h_name} = \"stablehlo.concatenate\"({}) {{dimension = 2 : i64}} : ({}) -> tensor<{b}x{c}x{hp}x{w}xf32>",
-            parts.join(", "),
-            types.join(", ")
-        )?;
-        h_name
-    };
-    if pad_w[0] > 0 || pad_w[1] > 0 {
-        let mut parts = Vec::new();
-        let mut types = Vec::new();
-        if pad_w[0] == 1 {
-            writeln!(
-                out,
-                "    %{prefix}_left = \"stablehlo.slice\"({h_out}) {{start_indices = array<i64: 0, 0, 0, 1>, limit_indices = array<i64: {b}, {c}, {hp}, 2>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{c}x{hp}x{w}xf32>) -> tensor<{b}x{c}x{hp}x1xf32>"
-            )?;
-            parts.push(format!("%{prefix}_left"));
-            types.push(format!("tensor<{b}x{c}x{hp}x1xf32>"));
-        }
-        parts.push(h_out);
-        types.push(format!("tensor<{b}x{c}x{hp}x{w}xf32>"));
-        if pad_w[1] == 1 {
-            let (s, e) = (w - 2, w - 1);
-            let src = parts.last().expect("h_out present");
-            writeln!(
-                out,
-                "    %{prefix}_right = \"stablehlo.slice\"({src}) {{start_indices = array<i64: 0, 0, 0, {s}>, limit_indices = array<i64: {b}, {c}, {hp}, {e}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{b}x{c}x{hp}x{w}xf32>) -> tensor<{b}x{c}x{hp}x1xf32>"
-            )?;
-            parts.push(format!("%{prefix}_right"));
-            types.push(format!("tensor<{b}x{c}x{hp}x1xf32>"));
-        }
-        writeln!(
-            out,
-            "    %{prefix} = \"stablehlo.concatenate\"({}) {{dimension = 3 : i64}} : ({}) -> tensor<{b}x{c}x{hp}x{wp}xf32>",
-            parts.join(", "),
-            types.join(", ")
-        )?;
-    }
-    Ok(())
 }
 
 fn push_f32_group_norm_silu(
@@ -591,129 +471,6 @@ pub fn emit_h3_vae_enc_full_tile(spec: &VaeEncFullTileHloSpec) -> Result<String>
         "    func.return %out : tensor<{b}x{c_mom}x{out_h}x{out_w}xf32>\n  }}\n}}"
     )?;
     Ok(out)
-}
-
-fn push_bf16_layer_norm_2d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (weight, bias): (&str, &str),
-    (rows, dim, eps): (usize, usize, f32),
-) -> Result<()> {
-    let inv_d = f32_hex(1.0f32 / dim as f32);
-    let eps_hex = f32_hex(eps);
-    writeln!(
-        out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{rows}x{dim}xbf16>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_f32, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-        %s = stablehlo.add %a, %b : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 1>}} : (tensor<{rows}x{dim}xf32>, tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>
-    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{rows}xf32>
-    %{prefix}_mean_b = stablehlo.broadcast_in_dim %{prefix}_mean, dims = [0] : (tensor<{rows}xf32>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_diff = stablehlo.subtract %{prefix}_f32, %{prefix}_mean_b : tensor<{rows}x{dim}xf32>
-    %{prefix}_sq = stablehlo.multiply %{prefix}_diff, %{prefix}_diff : tensor<{rows}x{dim}xf32>
-    %{prefix}_vsum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-        %s = stablehlo.add %a, %b : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 1>}} : (tensor<{rows}x{dim}xf32>, tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_var = stablehlo.multiply %{prefix}_vsum, %{prefix}_inv : tensor<{rows}xf32>
-    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>
-    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{rows}xf32>
-    %{prefix}_veps = stablehlo.add %{prefix}_var, %{prefix}_eps : tensor<{rows}xf32>
-    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_veps : tensor<{rows}xf32>
-    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0] : (tensor<{rows}xf32>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_norm = stablehlo.multiply %{prefix}_diff, %{prefix}_rstd_b : tensor<{rows}x{dim}xf32>
-    %{prefix}_wf32 = stablehlo.convert {weight} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>
-    %{prefix}_bf32 = stablehlo.convert {bias} : (tensor<{dim}xbf16>) -> tensor<{dim}xf32>
-    %{prefix}_wb = stablehlo.broadcast_in_dim %{prefix}_wf32, dims = [1] : (tensor<{dim}xf32>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_bb = stablehlo.broadcast_in_dim %{prefix}_bf32, dims = [1] : (tensor<{dim}xf32>) -> tensor<{rows}x{dim}xf32>
-    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{rows}x{dim}xf32>
-    %{prefix}_aff = stablehlo.add %{prefix}_scaled, %{prefix}_bb : tensor<{rows}x{dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_aff : (tensor<{rows}x{dim}xf32>) -> tensor<{rows}x{dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_bf16_biased_linear_2d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (weight, bias): (&str, &str),
-    (rows, in_dim, out_dim): (usize, usize, usize),
-) -> Result<()> {
-    writeln!(
-        out,
-        "    %{prefix}_dot = stablehlo.dot_general {input}, {weight}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{out_dim}x{in_dim}xbf16>) -> tensor<{rows}x{out_dim}xf32>
-    %{prefix}_bf32 = stablehlo.convert {bias} : (tensor<{out_dim}xbf16>) -> tensor<{out_dim}xf32>
-    %{prefix}_bb = stablehlo.broadcast_in_dim %{prefix}_bf32, dims = [1] : (tensor<{out_dim}xf32>) -> tensor<{rows}x{out_dim}xf32>
-    %{prefix}_sum = stablehlo.add %{prefix}_dot, %{prefix}_bb : tensor<{rows}x{out_dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_sum : (tensor<{rows}x{out_dim}xf32>) -> tensor<{rows}x{out_dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_full_rope_3d_f32(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (cos_name, sin_name): (&str, &str),
-    (rows, heads, head_dim): (usize, usize, usize),
-) -> Result<()> {
-    let half = head_dim / 2;
-    writeln!(
-        out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{rows}x{heads}x{head_dim}xbf16>) -> tensor<{rows}x{heads}x{head_dim}xf32>
-    %{prefix}_x1 = \"stablehlo.slice\"(%{prefix}_f32) {{start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: {rows}, {heads}, {half}>, strides = array<i64: 1, 1, 1>}} : (tensor<{rows}x{heads}x{head_dim}xf32>) -> tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_x2 = \"stablehlo.slice\"(%{prefix}_f32) {{start_indices = array<i64: 0, 0, {half}>, limit_indices = array<i64: {rows}, {heads}, {head_dim}>, strides = array<i64: 1, 1, 1>}} : (tensor<{rows}x{heads}x{head_dim}xf32>) -> tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_t1 = stablehlo.multiply %{prefix}_x1, {cos_name} : tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_t2 = stablehlo.multiply %{prefix}_x2, {sin_name} : tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_lo = stablehlo.subtract %{prefix}_t1, %{prefix}_t2 : tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_t3 = stablehlo.multiply %{prefix}_x2, {cos_name} : tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_t4 = stablehlo.multiply %{prefix}_x1, {sin_name} : tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_hi = stablehlo.add %{prefix}_t3, %{prefix}_t4 : tensor<{rows}x{heads}x{half}xf32>
-    %{prefix}_cat = \"stablehlo.concatenate\"(%{prefix}_lo, %{prefix}_hi) {{dimension = 2 : i64}} : (tensor<{rows}x{heads}x{half}xf32>, tensor<{rows}x{heads}x{half}xf32>) -> tensor<{rows}x{heads}x{head_dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_cat : (tensor<{rows}x{heads}x{head_dim}xf32>) -> tensor<{rows}x{heads}x{head_dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_f32_gelu_tanh(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (rows, dim): (usize, usize),
-) -> Result<()> {
-    let half_hex = f32_hex(0.5f32);
-    let one_hex = f32_hex(1.0f32);
-    let k_hex = f32_hex((2.0f64 / std::f64::consts::PI).sqrt() as f32);
-    let c_hex = f32_hex(0.044715f32);
-    let ty = format!("tensor<{rows}x{dim}xf32>");
-    writeln!(
-        out,
-        "    %{prefix}_c_s = stablehlo.constant dense<{c_hex}> : tensor<f32>
-    %{prefix}_c = stablehlo.broadcast_in_dim %{prefix}_c_s, dims = [] : (tensor<f32>) -> {ty}
-    %{prefix}_k_s = stablehlo.constant dense<{k_hex}> : tensor<f32>
-    %{prefix}_k = stablehlo.broadcast_in_dim %{prefix}_k_s, dims = [] : (tensor<f32>) -> {ty}
-    %{prefix}_half_s = stablehlo.constant dense<{half_hex}> : tensor<f32>
-    %{prefix}_half = stablehlo.broadcast_in_dim %{prefix}_half_s, dims = [] : (tensor<f32>) -> {ty}
-    %{prefix}_one_s = stablehlo.constant dense<{one_hex}> : tensor<f32>
-    %{prefix}_one = stablehlo.broadcast_in_dim %{prefix}_one_s, dims = [] : (tensor<f32>) -> {ty}
-    %{prefix}_x2 = stablehlo.multiply {input}, {input} : {ty}
-    %{prefix}_x3 = stablehlo.multiply %{prefix}_x2, {input} : {ty}
-    %{prefix}_cx3 = stablehlo.multiply %{prefix}_c, %{prefix}_x3 : {ty}
-    %{prefix}_inner = stablehlo.add {input}, %{prefix}_cx3 : {ty}
-    %{prefix}_arg = stablehlo.multiply %{prefix}_k, %{prefix}_inner : {ty}
-    %{prefix}_th = stablehlo.tanh %{prefix}_arg : {ty}
-    %{prefix}_1pt = stablehlo.add %{prefix}_one, %{prefix}_th : {ty}
-    %{prefix}_hx = stablehlo.multiply %{prefix}_half, {input} : {ty}
-    %{prefix} = stablehlo.multiply %{prefix}_hx, %{prefix}_1pt : {ty}"
-    )?;
-    Ok(())
 }
 
 fn push_masked_qk_online_softmax_body(
@@ -1201,11 +958,17 @@ pub fn audio_vae_receptive_field_latent(
         !decoder_rates.is_empty() && decoder_rates.iter().all(|&r| r > 0),
         "decoder_rates must be non-empty positive"
     );
-    let max_rk = *resblock_kernels.iter().max().expect("3 elements");
     ensure!(
-        max_rk > 0 && !max_rk.is_multiple_of(2),
-        "resblock kernel {max_rk} must be odd"
+        resblock_kernels
+            .iter()
+            .all(|&k| k > 0 && !k.is_multiple_of(2)),
+        "resblock kernels {resblock_kernels:?} must all be positive odd"
     );
+    ensure!(
+        resblock_dilations.iter().all(|&d| d > 0),
+        "resblock dilations {resblock_dilations:?} must all be positive"
+    );
+    let max_rk = *resblock_kernels.iter().max().expect("3 elements");
     let dil_sum: usize = resblock_dilations.iter().copied().sum();
     let half_k = (max_rk - 1) / 2;
     // Per AMPBlock1 branch: 3 dilated convs + 3 undilated convs + 6 Activation1d FIRs (half-width 6 each).
@@ -1602,122 +1365,6 @@ pub fn emit_h3_audio_vae_fused(spec: &AudioVaeFusedHloSpec) -> Result<String> {
 }}"
     )?;
     Ok(out)
-}
-
-fn push_vae_rms_norm_f32_to_bf16(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    weight_f32: &str,
-    (batch, tokens, dim, eps): (usize, usize, usize, f32),
-) -> Result<()> {
-    let inv_d = f32_hex(1.0f32 / dim as f32);
-    let eps_hex = f32_hex(eps);
-    writeln!(
-        out,
-        "    %{prefix}_sq = stablehlo.multiply {input}, {input} : tensor<{batch}x{tokens}x{dim}xf32>
-    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %c: tensor<f32>):
-        %s = stablehlo.add %a, %c : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 2>}} : (tensor<{batch}x{tokens}x{dim}xf32>, tensor<f32>) -> tensor<{batch}x{tokens}xf32>
-    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>
-    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{batch}x{tokens}xf32>
-    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{batch}x{tokens}xf32>
-    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>
-    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{batch}x{tokens}xf32>
-    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{batch}x{tokens}xf32>
-    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{batch}x{tokens}xf32>
-    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0, 1] : (tensor<{batch}x{tokens}xf32>) -> tensor<{batch}x{tokens}x{dim}xf32>
-    %{prefix}_norm = stablehlo.multiply {input}, %{prefix}_rstd_b : tensor<{batch}x{tokens}x{dim}xf32>
-    %{prefix}_wb = stablehlo.broadcast_in_dim {weight_f32}, dims = [2] : (tensor<{dim}xf32>) -> tensor<{batch}x{tokens}x{dim}xf32>
-    %{prefix}_scaled = stablehlo.multiply %{prefix}_norm, %{prefix}_wb : tensor<{batch}x{tokens}x{dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_scaled : (tensor<{batch}x{tokens}x{dim}xf32>) -> tensor<{batch}x{tokens}x{dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_batched_biased_bf16_linear(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (weight, bias): (&str, &str),
-    (batch, tokens, in_dim, out_dim): (usize, usize, usize, usize),
-) -> Result<()> {
-    writeln!(
-        out,
-        "    %{prefix}_dot = stablehlo.dot_general {input}, {weight}, contracting_dims = [2] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{batch}x{tokens}x{in_dim}xbf16>, tensor<{out_dim}x{in_dim}xbf16>) -> tensor<{batch}x{tokens}x{out_dim}xf32>
-    %{prefix}_bf32 = stablehlo.convert {bias} : (tensor<{out_dim}xbf16>) -> tensor<{out_dim}xf32>
-    %{prefix}_bb = stablehlo.broadcast_in_dim %{prefix}_bf32, dims = [2] : (tensor<{out_dim}xf32>) -> tensor<{batch}x{tokens}x{out_dim}xf32>
-    %{prefix}_sum = stablehlo.add %{prefix}_dot, %{prefix}_bb : tensor<{batch}x{tokens}x{out_dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_sum : (tensor<{batch}x{tokens}x{out_dim}xf32>) -> tensor<{batch}x{tokens}x{out_dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_vae_qk_rms_norm_4d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (batch, tokens, heads, head_dim, eps): (usize, usize, usize, usize, f32),
-) -> Result<()> {
-    let inv_d = f32_hex(1.0f32 / head_dim as f32);
-    let eps_hex = f32_hex(eps);
-    writeln!(
-        out,
-        "    %{prefix}_f32 = stablehlo.convert {input} : (tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>) -> tensor<{batch}x{tokens}x{heads}x{head_dim}xf32>
-    %{prefix}_sq = stablehlo.multiply %{prefix}_f32, %{prefix}_f32 : tensor<{batch}x{tokens}x{heads}x{head_dim}xf32>
-    %{prefix}_sum = \"stablehlo.reduce\"(%{prefix}_sq, %f32_zero) ({{
-      ^bb0(%a: tensor<f32>, %c: tensor<f32>):
-        %s = stablehlo.add %a, %c : tensor<f32>
-        stablehlo.return %s : tensor<f32>
-    }}) {{dimensions = array<i64: 3>}} : (tensor<{batch}x{tokens}x{heads}x{head_dim}xf32>, tensor<f32>) -> tensor<{batch}x{tokens}x{heads}xf32>
-    %{prefix}_inv_s = stablehlo.constant dense<{inv_d}> : tensor<f32>
-    %{prefix}_inv = stablehlo.broadcast_in_dim %{prefix}_inv_s, dims = [] : (tensor<f32>) -> tensor<{batch}x{tokens}x{heads}xf32>
-    %{prefix}_mean = stablehlo.multiply %{prefix}_sum, %{prefix}_inv : tensor<{batch}x{tokens}x{heads}xf32>
-    %{prefix}_eps_s = stablehlo.constant dense<{eps_hex}> : tensor<f32>
-    %{prefix}_eps = stablehlo.broadcast_in_dim %{prefix}_eps_s, dims = [] : (tensor<f32>) -> tensor<{batch}x{tokens}x{heads}xf32>
-    %{prefix}_var = stablehlo.add %{prefix}_mean, %{prefix}_eps : tensor<{batch}x{tokens}x{heads}xf32>
-    %{prefix}_rstd = stablehlo.rsqrt %{prefix}_var : tensor<{batch}x{tokens}x{heads}xf32>
-    %{prefix}_rstd_b = stablehlo.broadcast_in_dim %{prefix}_rstd, dims = [0, 1, 2] : (tensor<{batch}x{tokens}x{heads}xf32>) -> tensor<{batch}x{tokens}x{heads}x{head_dim}xf32>
-    %{prefix}_norm = stablehlo.multiply %{prefix}_f32, %{prefix}_rstd_b : tensor<{batch}x{tokens}x{heads}x{head_dim}xf32>
-    %{prefix} = stablehlo.convert %{prefix}_norm : (tensor<{batch}x{tokens}x{heads}x{head_dim}xf32>) -> tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>"
-    )?;
-    Ok(())
-}
-
-fn push_rope_4d(
-    out: &mut String,
-    prefix: &str,
-    input: &str,
-    (batch, tokens, heads, head_dim): (usize, usize, usize, usize),
-    (rotary_dim, pass): (usize, usize),
-) -> Result<()> {
-    let half = rotary_dim / 2;
-    writeln!(
-        out,
-        "    %{prefix}_x1 = \"stablehlo.slice\"({input}) {{start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: {batch}, {tokens}, {heads}, {half}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>) -> tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_x2 = \"stablehlo.slice\"({input}) {{start_indices = array<i64: 0, 0, 0, {half}>, limit_indices = array<i64: {batch}, {tokens}, {heads}, {rotary_dim}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>) -> tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_t1 = stablehlo.multiply %{prefix}_x1, %cos_b : tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_t2 = stablehlo.multiply %{prefix}_x2, %sin_b : tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_lo = stablehlo.subtract %{prefix}_t1, %{prefix}_t2 : tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_t3 = stablehlo.multiply %{prefix}_x2, %cos_b : tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_t4 = stablehlo.multiply %{prefix}_x1, %sin_b : tensor<{batch}x{tokens}x{heads}x{half}xbf16>
-    %{prefix}_hi = stablehlo.add %{prefix}_t3, %{prefix}_t4 : tensor<{batch}x{tokens}x{heads}x{half}xbf16>"
-    )?;
-    if pass > 0 {
-        writeln!(
-            out,
-            "    %{prefix}_xp = \"stablehlo.slice\"({input}) {{start_indices = array<i64: 0, 0, 0, {rotary_dim}>, limit_indices = array<i64: {batch}, {tokens}, {heads}, {head_dim}>, strides = array<i64: 1, 1, 1, 1>}} : (tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>) -> tensor<{batch}x{tokens}x{heads}x{pass}xbf16>
-    %{prefix} = \"stablehlo.concatenate\"(%{prefix}_lo, %{prefix}_hi, %{prefix}_xp) {{dimension = 3 : i64}} : (tensor<{batch}x{tokens}x{heads}x{half}xbf16>, tensor<{batch}x{tokens}x{heads}x{half}xbf16>, tensor<{batch}x{tokens}x{heads}x{pass}xbf16>) -> tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>"
-        )?;
-    } else {
-        writeln!(
-            out,
-            "    %{prefix} = \"stablehlo.concatenate\"(%{prefix}_lo, %{prefix}_hi) {{dimension = 3 : i64}} : (tensor<{batch}x{tokens}x{heads}x{half}xbf16>, tensor<{batch}x{tokens}x{heads}x{half}xbf16>) -> tensor<{batch}x{tokens}x{heads}x{head_dim}xbf16>"
-        )?;
-    }
-    Ok(())
 }
 
 fn push_vae_qtile_inner_loop(

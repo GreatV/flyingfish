@@ -516,6 +516,7 @@ struct PjrtBufferCopyToMemoryArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum BufferType {
+    Pred = 1,
     S32 = 4,
     U8 = 6,
     F32 = 11,
@@ -525,7 +526,7 @@ pub enum BufferType {
 impl BufferType {
     pub const fn byte_width(self) -> usize {
         match self {
-            Self::U8 => 1,
+            Self::Pred | Self::U8 => 1,
             Self::Bf16 => 2,
             Self::S32 | Self::F32 => 4,
         }
@@ -1281,12 +1282,12 @@ impl PjrtApi {
             serialized_executable: ptr::null_mut(),
             serialized_executable_deleter: None,
         };
-        unsafe {
+        let serialize_res = unsafe {
             self.call_status(
                 SLOT_EXECUTABLE_SERIALIZE,
                 "PJRT_Executable_Serialize",
                 &mut ser_args,
-            )?
+            )
         };
         struct SerializedGuard {
             handle: *mut c_void,
@@ -1305,16 +1306,18 @@ impl PjrtApi {
             handle: ser_args.serialized_executable,
             deleter: ser_args.serialized_executable_deleter,
         };
+        serialize_res?;
         ensure!(
-            !ser_args.serialized_bytes.is_null() && ser_args.serialized_bytes_size > 0,
+            ser_args.serialized_bytes_size > 0,
             "PJRT_Executable_Serialize returned empty serialized payload"
         );
         // SAFETY: `serialized_bytes` is valid for `serialized_bytes_size` bytes until `_ser_guard` drops.
         let bytes = unsafe {
-            slice::from_raw_parts(
+            checked_raw_slice(
                 ser_args.serialized_bytes.cast::<u8>(),
                 ser_args.serialized_bytes_size,
-            )
+                "PJRT_Executable_Serialize",
+            )?
         };
         Ok(bytes.to_vec())
     }
@@ -1955,7 +1958,7 @@ fn deserialize_and_load_args(
     serialized: &[u8],
 ) -> PjrtExecutableDeserializeAndLoadArgs {
     PjrtExecutableDeserializeAndLoadArgs {
-        struct_size: offset_of!(PjrtExecutableDeserializeAndLoadArgs, loaded_executable)
+        struct_size: offset_of!(PjrtExecutableDeserializeAndLoadArgs, load_options)
             + size_of::<*mut c_void>(),
         extension_start: ptr::null_mut(),
         client,
@@ -2582,8 +2585,10 @@ mod tests {
                 &deser_args,
                 offset_of!(PjrtExecutableDeserializeAndLoadArgs, struct_size)
             ),
-            48
+            72
         );
+        assert_eq!(BufferType::Pred as i32, 1);
+        assert_eq!(BufferType::Pred.byte_width(), 1);
         assert_eq!(
             read_usize_at(
                 &deser_args,

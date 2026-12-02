@@ -420,7 +420,10 @@ pub fn emit_h3_dit_block_segmented(
         !segment_rows.is_empty() && segment_rows.iter().all(|&n| n > 0),
         "segmented DiT block requires positive segment row counts: {segment_rows:?}"
     );
-    let total: usize = segment_rows.iter().copied().sum();
+    let total = segment_rows
+        .iter()
+        .try_fold(0usize, |acc, &n| acc.checked_add(n))
+        .ok_or_else(|| anyhow::anyhow!("segment_rows sum overflow"))?;
     ensure!(
         total == spec.rows,
         "segment_rows sum {total} != spec.rows {}",
@@ -1514,7 +1517,7 @@ fn push_bidirectional_chunked_attention(
     Ok("%attn_while#1")
 }
 
-fn f32_hex(v: f32) -> String {
+pub(super) fn f32_hex(v: f32) -> String {
     format!("0x{:08X}", v.to_bits())
 }
 
@@ -3151,7 +3154,7 @@ fn push_full_rope_3d(
     Ok(())
 }
 
-fn push_vae_rms_norm_f32_to_bf16(
+pub(super) fn push_vae_rms_norm_f32_to_bf16(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -3184,7 +3187,7 @@ fn push_vae_rms_norm_f32_to_bf16(
     Ok(())
 }
 
-fn push_batched_biased_bf16_linear(
+pub(super) fn push_batched_biased_bf16_linear(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -3202,7 +3205,7 @@ fn push_batched_biased_bf16_linear(
     Ok(())
 }
 
-fn push_vae_qk_rms_norm_4d(
+pub(super) fn push_vae_qk_rms_norm_4d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -3233,7 +3236,7 @@ fn push_vae_qk_rms_norm_4d(
     Ok(())
 }
 
-fn push_rope_4d(
+pub(super) fn push_rope_4d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4164,7 +4167,7 @@ pub fn emit_qwen3_vl_vision_merger(spec: &Qwen3VlVisionMergerHloSpec) -> Result<
     Ok(out)
 }
 
-fn push_f32_conv2d(
+pub(super) fn push_f32_conv2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4200,7 +4203,7 @@ fn push_f32_conv2d(
     Ok(())
 }
 
-fn push_reflect_pad_2d(
+pub(super) fn push_reflect_pad_2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4343,7 +4346,7 @@ fn push_f32_group_norm(
     Ok(())
 }
 
-fn push_bf16_layer_norm_2d(
+pub(super) fn push_bf16_layer_norm_2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4389,7 +4392,7 @@ fn push_bf16_layer_norm_2d(
     Ok(())
 }
 
-fn push_bf16_biased_linear_2d(
+pub(super) fn push_bf16_biased_linear_2d(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4407,7 +4410,7 @@ fn push_bf16_biased_linear_2d(
     Ok(())
 }
 
-fn push_full_rope_3d_f32(
+pub(super) fn push_full_rope_3d_f32(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -4432,7 +4435,7 @@ fn push_full_rope_3d_f32(
     Ok(())
 }
 
-fn push_f32_gelu_tanh(
+pub(super) fn push_f32_gelu_tanh(
     out: &mut String,
     prefix: &str,
     input: &str,
@@ -7748,18 +7751,9 @@ pub fn emit_h3_dit_block_fused_qkv(spec: &DitBlockHloSpec) -> Result<String> {
         out,
         "    %adaln_rows = \"stablehlo.gather\"(%adaln, %row_pairs) {{dimension_numbers = #stablehlo.gather<offset_dims = [1, 2], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 6, {d}>}} : (tensor<{p}x6x{d}xbf16>, tensor<{r}xi32>) -> tensor<{r}x6x{d}xbf16>"
     )?;
-    let emit_slot = |out: &mut String, name: &str, slot: usize| -> Result<()> {
-        let next = slot + 1;
-        writeln!(
-            out,
-            "    %{name}_3d = \"stablehlo.slice\"(%adaln_rows) {{start_indices = array<i64: 0, {slot}, 0>, limit_indices = array<i64: {r}, {next}, {d}>, strides = array<i64: 1, 1, 1>}} : (tensor<{r}x6x{d}xbf16>) -> tensor<{r}x1x{d}xbf16>
-    %{name} = stablehlo.reshape %{name}_3d : (tensor<{r}x1x{d}xbf16>) -> tensor<{r}x{d}xbf16>"
-        )?;
-        Ok(())
-    };
     push_rms_norm_bf16(&mut out, ("n1", "%x", "%norm1_w"), &[r], d, spec.norm_eps)?;
-    emit_slot(&mut out, "shift_msa", 0)?;
-    emit_slot(&mut out, "scale_msa", 1)?;
+    push_adaln_slot(&mut out, "shift_msa", 0, spec)?;
+    push_adaln_slot(&mut out, "scale_msa", 1, spec)?;
     writeln!(
         out,
         "    %msa_scale = stablehlo.add %bf16_one, %scale_msa : tensor<{r}x{d}xbf16>
@@ -7818,7 +7812,7 @@ pub fn emit_h3_dit_block_fused_qkv(spec: &DitBlockHloSpec) -> Result<String> {
         (r, width, d),
         out_lora,
     )?;
-    emit_slot(&mut out, "gate_msa", 2)?;
+    push_adaln_slot(&mut out, "gate_msa", 2, spec)?;
     writeln!(
         out,
         "    %gated_attn = stablehlo.multiply %gate_msa, %aout : tensor<{r}x{d}xbf16>
@@ -7831,8 +7825,8 @@ pub fn emit_h3_dit_block_fused_qkv(spec: &DitBlockHloSpec) -> Result<String> {
         d,
         spec.norm_eps,
     )?;
-    emit_slot(&mut out, "shift_mlp", 3)?;
-    emit_slot(&mut out, "scale_mlp", 4)?;
+    push_adaln_slot(&mut out, "shift_mlp", 3, spec)?;
+    push_adaln_slot(&mut out, "scale_mlp", 4, spec)?;
     writeln!(
         out,
         "    %mlp_scale = stablehlo.add %bf16_one, %scale_mlp : tensor<{r}x{d}xbf16>
@@ -7866,7 +7860,7 @@ pub fn emit_h3_dit_block_fused_qkv(spec: &DitBlockHloSpec) -> Result<String> {
             ff2_lora,
         )?;
     }
-    emit_slot(&mut out, "gate_mlp", 5)?;
+    push_adaln_slot(&mut out, "gate_mlp", 5, spec)?;
     writeln!(
         out,
         "    %gated_ff = stablehlo.multiply %gate_mlp, %ff_out : tensor<{r}x{d}xbf16>

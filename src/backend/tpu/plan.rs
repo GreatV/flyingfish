@@ -74,9 +74,7 @@ pub struct VideoDitAttentionPlan {
     pub score_tile_bytes: u64,
 }
 
-/// Derives `(head_chunk, q_tile, k_tile)` for video DiT attention from sensed chip VMEM and MXU geometry.
-/// Uses `profile.vmem_bytes / 4` (`4 MiB` on v5e, `8 MiB` on v6e) for the F32 score tile so Q/K/V/O
-/// and online-softmax temporaries stay resident in VMEM while maximizing `q_tile` (`1024`) to cut K/V HBM rereads 4x.
+/// Derives `(head_chunk, q_tile, k_tile)` for video DiT attention within `profile.vmem_bytes / 4` (`4 MiB` on v5e, `8 MiB` on v6e).
 pub fn select_video_dit_attention_plan(
     profile: &TpuChipProfile,
     rows: usize,
@@ -167,9 +165,7 @@ pub struct VideoVaeAttentionPlan {
     pub vmem_score_budget_bytes: u64,
 }
 
-/// Derives `(head_chunk, q_tile)` for Q-tiled 3D Video VAE attention from sensed chip VMEM.
-/// Unlocks `q_tile = 256` on v6e (`32 MiB` VMEM -> `28 MiB` budget, `2x` 256x256 MXU utilization)
-/// and steps down to `64`/`32` when large batches would exceed v5e's `14 MiB` budget.
+/// Derives `(head_chunk, q_tile)` for Q-tiled 3D Video VAE attention within `profile.vmem_score_budget_bytes` (`14 MiB` on v5e, `28 MiB` on v6e).
 pub fn select_video_vae_qtiled_plan(
     profile: &TpuChipProfile,
     batch: usize,
@@ -223,9 +219,7 @@ pub struct VideoVaeTileBatchSpec {
     pub qtiled: bool,
 }
 
-/// Derives 3D Video VAE tile batch size minimizing tile iterations while fitting sensed HBM and VMEM.
-/// Unlike an all-resident check that collapses to `batch = 1` whenever caller HBM reserve forces
-/// pinned-host block streaming, this accounts for double-buffered streaming slots when weights spill.
+/// Derives 3D Video VAE tile batch size within sensed HBM (including double-buffered streaming weight slots) and VMEM.
 pub fn select_video_vae_tile_batch_streaming(
     profile: &TpuChipProfile,
     spec: &VideoVaeTileBatchSpec,
@@ -240,7 +234,9 @@ pub fn select_video_vae_tile_batch_streaming(
         1
     };
     let vmem_cap = if spec.qtiled && spec.tokens > 256 {
-        let denom = (spec.tokens as u64) * 4 * (min_q_for_batch as u64);
+        let denom = (spec.tokens as u64)
+            .saturating_mul(4)
+            .saturating_mul(min_q_for_batch as u64);
         ((profile.vmem_score_budget_bytes / denom.max(1)) as usize).max(1)
     } else {
         spec.tile_count
@@ -257,13 +253,21 @@ pub fn select_video_vae_tile_batch_streaming(
         let t = spec.tokens as u64;
         let d = spec.dim as u64;
         let f = spec.ffn as u64;
-        let base = b64 * t * (d * 4 + 3 * d * 2 + 3 * f * 2);
+        let per_tok = d
+            .saturating_mul(4)
+            .saturating_add(d.saturating_mul(6))
+            .saturating_add(f.saturating_mul(6));
+        let base = b64.saturating_mul(t).saturating_mul(per_tok);
         let attn = if spec.qtiled {
             profile.vmem_score_budget_bytes.saturating_mul(2)
         } else {
-            b64 * (spec.heads as u64) * t * t * 6
+            b64.saturating_mul(spec.heads as u64)
+                .saturating_mul(t)
+                .saturating_mul(t)
+                .saturating_mul(6)
         };
-        base + attn + 128 * MIB
+        base.saturating_add(attn)
+            .saturating_add(128u64.saturating_mul(MIB))
     };
 
     let mut best_b = 1usize;
@@ -910,6 +914,24 @@ mod tests {
             b_stream >= 2,
             "expected non-1 streaming tile_batch, got {b_stream}"
         );
+
+        // Huge non-qtiled token counts saturate instead of wrapping u64 workspace estimates.
+        let b_huge = select_video_vae_tile_batch_streaming(
+            &v6e,
+            &VideoVaeTileBatchSpec {
+                tile_count: 8,
+                usable_hbm_bytes: 5 * GIB,
+                total_weight_bytes: 64 * MIB,
+                single_block_bytes: 16 * MIB,
+                fixed_weight_bytes: 16 * MIB,
+                tokens: 1 << 30,
+                dim: 2048,
+                heads: 32,
+                ffn: 8192,
+                qtiled: false,
+            },
+        )?;
+        assert_eq!(b_huge, 1);
         Ok(())
     }
 }
