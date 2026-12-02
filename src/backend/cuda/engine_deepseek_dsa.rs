@@ -648,7 +648,7 @@ impl Binding<'_> {
         let mut attention = Vec::new();
         for row in 0..rows {
             attention.push(IndexedAttentionPlan::new(
-                &self.device.ctx,
+                &self.mixer.ops.indexed,
                 IndexedInputs {
                     window: LwaInputs {
                         q: view(
