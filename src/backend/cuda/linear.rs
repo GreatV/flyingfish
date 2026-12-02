@@ -550,12 +550,141 @@ impl NvFp4Ops {
         Ok(())
     }
 }
+#[cfg(feature = "cuda")]
+const SM90_FP8_SMEM_BYTES: u32 = 131_200;
+#[cfg(feature = "cuda")]
+const SM90_FP8_SYMBOLS: [&str; 2] = [
+    "fp8_sm90_block_f32_128_wgmma",
+    "fp8_sm90_block_e8m0_32_wgmma",
+];
+
+#[cfg(feature = "cuda")]
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+struct Fp8TensorMapArg(cudarc::driver::sys::CUtensorMap);
+
+#[cfg(feature = "cuda")]
+unsafe impl crate::backend::gpu::DeviceRepr for Fp8TensorMapArg {}
+
+#[cfg(feature = "cuda")]
+fn sm90_fp8_wgmma_eligible(
+    sm: u32,
+    optin_shared_bytes: usize,
+    m: u32,
+    k: u32,
+    weight_ptr: u64,
+    codes_ptr: u64,
+) -> bool {
+    sm == 90
+        && optin_shared_bytes >= SM90_FP8_SMEM_BYTES as usize
+        && m > 8
+        && k.is_multiple_of(16)
+        && weight_ptr.is_multiple_of(16)
+        && codes_ptr.is_multiple_of(16)
+}
+
+#[cfg(feature = "cuda")]
+fn sm90_fp8_tma_geometry(
+    base: u64,
+    cols: usize,
+    rows: usize,
+) -> Result<([u64; 2], [u64; 1], [u32; 2])> {
+    ensure!(
+        base != 0 && base.is_multiple_of(16),
+        "sm90 FP8 TMA base 0x{base:x} is not 16-byte aligned"
+    );
+    ensure!(
+        cols > 0
+            && cols <= u32::MAX as usize
+            && cols.is_multiple_of(16)
+            && (cols as u64) < (1u64 << 40),
+        "sm90 FP8 TMA cols {cols} violates 16B alignment or bounds"
+    );
+    ensure!(
+        rows > 0 && rows <= u32::MAX as usize,
+        "sm90 FP8 TMA rows {rows} out of range"
+    );
+    Ok(([cols as u64, rows as u64], [cols as u64], [128, 128]))
+}
+
+#[cfg(feature = "cuda")]
+fn encode_fp8_tma_2d(base: u64, cols: usize, rows: usize) -> Result<Fp8TensorMapArg> {
+    use cudarc::driver::sys::{
+        CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
+        CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeTiled,
+    };
+    let (global_dim, global_strides, box_dim) = sm90_fp8_tma_geometry(base, cols, rows)?;
+    let element_strides = [1u32, 1];
+    let mut map = CUtensorMap { opaque: [0; 16] };
+    let status = unsafe {
+        cuTensorMapEncodeTiled(
+            &mut map,
+            CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            2,
+            base as *mut std::ffi::c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    };
+    ensure!(
+        status == CUresult::CUDA_SUCCESS,
+        "cuTensorMapEncodeTiled failed: {status:?}"
+    );
+    Ok(Fp8TensorMapArg(map))
+}
+
+#[cfg(feature = "cuda")]
+fn load_sm90_fp8_block(ctx: &Arc<CudaContext>) -> Result<Option<[CudaFunction; 2]>> {
+    use cudarc::driver::sys::CUfunction_attribute as F;
+    let sm = super::cubin::capability(ctx)?;
+    let optin = super::optin_shared_bytes(ctx)?;
+    if sm != 90 || optin < SM90_FP8_SMEM_BYTES as usize {
+        return Ok(None);
+    }
+    let module = super::cubin::module(ctx, "fp8_sm90")?;
+    let mut fns = Vec::with_capacity(2);
+    for name in SM90_FP8_SYMBOLS {
+        let function = module
+            .load_function(name)
+            .with_context(|| format!("load {name}"))?;
+        let regs = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
+        let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+        let static_smem = function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
+        ensure!(
+            local == 0 && (1..=255).contains(&regs),
+            "{name} resource limit: regs={regs} local={local}"
+        );
+        ensure!(
+            usize::try_from(SM90_FP8_SMEM_BYTES as i32 + static_smem)? <= optin,
+            "{name} shared memory exceeds opt-in limit {optin}"
+        );
+        super::set_max_dynamic_shared_bytes(&function, SM90_FP8_SMEM_BYTES)?;
+        let active = function.occupancy_max_active_blocks_per_multiprocessor(
+            384,
+            SM90_FP8_SMEM_BYTES as usize,
+            None,
+        )?;
+        ensure!(active > 0, "{name} has zero active blocks per SM");
+        fns.push(function);
+    }
+    let [f0, f1]: [CudaFunction; 2] = fns.try_into().ok().context("sm90 FP8 count")?;
+    Ok(Some([f0, f1]))
+}
+
 pub(crate) struct Fp8Ops {
     quant_block_f32: CudaFunction,
     #[cfg(feature = "cuda")]
     dequant: [CudaFunction; 2],
     #[cfg(feature = "cuda")]
     small: [Vec<CudaFunction>; 2],
+    #[cfg(feature = "cuda")]
+    sm90_block: Option<[CudaFunction; 2]>,
     #[cfg(feature = "rocm")]
     channel: [CudaFunction; 2],
     #[cfg(feature = "rocm")]
@@ -573,10 +702,29 @@ pub(crate) struct Fp8BlockPlan {
     grid: crate::backend::gpu::LaunchConfig,
     pointers: [u64; 5],
     shape: [i32; 3],
+    #[cfg(feature = "cuda")]
+    sm90_tmaps: Option<[Fp8TensorMapArg; 2]>,
 }
 
 impl Fp8BlockPlan {
     pub(crate) fn run(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some([tmap_x, tmap_w]) = &self.sm90_tmaps {
+            unsafe {
+                stream
+                    .launch_builder(&self.kernel)
+                    .arg(tmap_x)
+                    .arg(tmap_w)
+                    .arg(&self.pointers[1])
+                    .arg(&self.pointers[3])
+                    .arg(&self.pointers[4])
+                    .arg(&self.shape[0])
+                    .arg(&self.shape[1])
+                    .arg(&self.shape[2])
+                    .launch(self.grid)?;
+            }
+            return Ok(());
+        }
         unsafe {
             stream
                 .launch_builder(&self.kernel)
@@ -639,6 +787,37 @@ impl Fp8Ops {
         weight_scale.disjoint(&output.0)?;
         scale.disjoint(&output.0)?;
         let tiled = m > 8;
+        #[cfg(feature = "cuda")]
+        if let Some(sm90) = self.sm90_block.as_ref()
+            && sm90_fp8_wgmma_eligible(
+                90,
+                SM90_FP8_SMEM_BYTES as usize,
+                m,
+                k,
+                weight.ptr,
+                codes.ptr,
+            )
+        {
+            let tmap_x = encode_fp8_tma_2d(codes.ptr, k as usize, m as usize)?;
+            let tmap_w = encode_fp8_tma_2d(weight.ptr, k as usize, n as usize)?;
+            return Ok(Fp8BlockPlan {
+                kernel: sm90[family].clone(),
+                grid: crate::backend::gpu::LaunchConfig {
+                    grid_dim: (n.div_ceil(128), m.div_ceil(128), 1),
+                    block_dim: (384, 1, 1),
+                    shared_mem_bytes: SM90_FP8_SMEM_BYTES,
+                },
+                pointers: [
+                    weight.ptr,
+                    weight_scale.ptr(),
+                    codes.ptr,
+                    scale.ptr(),
+                    output.0.ptr,
+                ],
+                shape: [m as i32, n as i32, k as i32],
+                sm90_tmaps: Some([tmap_x, tmap_w]),
+            });
+        }
         let blocks = if tiled {
             u64::from(m.div_ceil(16)) * u64::from(n.div_ceil(32))
         } else {
@@ -656,6 +835,8 @@ impl Fp8Ops {
                 output.0.ptr,
             ],
             shape: [m as i32, n as i32, k as i32],
+            #[cfg(feature = "cuda")]
+            sm90_tmaps: None,
         })
     }
 
@@ -680,6 +861,10 @@ impl Fp8Ops {
         ensure!(blocks <= i32::MAX as u64, "accurate FP8 grid overflow");
         plan.kernel = self.accurate_block.clone();
         plan.grid = super::ops::grid(blocks as usize, 256);
+        #[cfg(feature = "cuda")]
+        {
+            plan.sm90_tmaps = None;
+        }
         Ok(plan)
     }
     #[cfg(feature = "cuda")]
@@ -714,6 +899,7 @@ impl Fp8Ops {
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
         };
+        let sm90_block = load_sm90_fp8_block(ctx)?;
         Ok(Self {
             fake_quant: module.load_function("e4m3_fake_quant_bf16")?,
             quant_block_f32: module.load_function("fp8_quant_f32_128")?,
@@ -722,6 +908,7 @@ impl Fp8Ops {
                 module.load_function("fp8_dequant_bf16_per_channel")?,
             ],
             small: [load("")?, load("_per_channel")?],
+            sm90_block,
             accurate_block: module.load_function("fp8_block_e8m0_32_exact")?,
             native_block: [
                 [
@@ -1993,6 +2180,65 @@ mod tests {
     use crate::op_contract::ExecutionPhase;
     #[cfg(feature = "cuda")]
     use std::{path::PathBuf, rc::Rc};
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_fp8_wgmma_tma_eligibility_and_layout() -> Result<()> {
+        assert_eq!(std::mem::size_of::<Fp8TensorMapArg>(), 128);
+        assert!(std::mem::align_of::<Fp8TensorMapArg>() >= 64);
+        assert!(sm90_fp8_wgmma_eligible(
+            90, 232_448, 17, 4096, 0x1000, 0x2000
+        ));
+        assert!(sm90_fp8_wgmma_eligible(90, 131_200, 9, 32, 0x1000, 0x2000));
+        assert!(!sm90_fp8_wgmma_eligible(
+            89, 232_448, 17, 4096, 0x1000, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            120, 232_448, 17, 4096, 0x1000, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            90, 101_376, 17, 4096, 0x1000, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            90, 232_448, 8, 4096, 0x1000, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            90, 232_448, 17, 261, 0x1000, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            90, 232_448, 17, 69, 0x1000, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            90, 232_448, 17, 4096, 0x1008, 0x2000
+        ));
+        assert!(!sm90_fp8_wgmma_eligible(
+            90, 232_448, 17, 4096, 0x1000, 0x2008
+        ));
+
+        assert_eq!(
+            sm90_fp8_tma_geometry(0x1000, 4096, 1536)?,
+            ([4096, 1536], [4096], [128, 128])
+        );
+        assert_eq!(
+            sm90_fp8_tma_geometry(0x2000, 32, 64)?,
+            ([32, 64], [32], [128, 128])
+        );
+        assert!(sm90_fp8_tma_geometry(0, 4096, 1536).is_err());
+        assert!(sm90_fp8_tma_geometry(0x1008, 4096, 1536).is_err());
+        assert!(sm90_fp8_tma_geometry(0x1000, 261, 259).is_err());
+        assert!(sm90_fp8_tma_geometry(0x1000, 0, 64).is_err());
+        assert!(sm90_fp8_tma_geometry(0x1000, 64, 0).is_err());
+
+        if super::super::cubin::arches().contains(&90) {
+            let bytes = super::super::cubin::bytes("fp8_sm90", 90)
+                .context("fp8_sm90 sm_90 cubin missing")?;
+            assert_eq!(&bytes[..4], b"\x7fELF");
+        }
+        if super::super::cubin::arches().contains(&89) {
+            assert!(super::super::cubin::bytes("fp8_sm90", 89).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn bf16_f32_projection_bounds() -> Result<()> {
