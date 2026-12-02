@@ -1591,10 +1591,13 @@ mod native {
             ];
             let shared = sh.each_ref().map(|m| m.weight);
             let mut table = vec![0u64; E * 6];
-            for (e, entry) in table.chunks_exact_mut(6).enumerate() {
-                for (pair, m) in entry
-                    .chunks_exact_mut(2)
-                    .zip([&w[e % 2], &w[1 - e % 2], &w[2]])
+            for (e, entry) in table.as_chunks_mut::<6>().0.iter_mut().enumerate() {
+                for (pair, m) in
+                    entry
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip([&w[e % 2], &w[1 - e % 2], &w[2]])
                 {
                     pair.copy_from_slice(&m.pointers(s));
                 }
