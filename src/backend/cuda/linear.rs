@@ -715,17 +715,15 @@ pub(crate) struct Fp8Ops {
     quant_block_f32: CudaFunction,
     #[cfg(feature = "cuda")]
     dequant: [CudaFunction; 2],
+    /// The per-channel GEMV of one row in four parts, in the device's stored half.
     #[cfg(feature = "cuda")]
-    split: [CudaFunction; 2],
+    split: CudaFunction,
     /// The four parts of every split row, then the count of the parts of each row that arrived: the
     /// last clears it.
     #[cfg(feature = "cuda")]
     parts: (CudaSlice<f32>, CudaSlice<u32>),
     #[cfg(feature = "cuda")]
     sms: usize,
-    /// The per-channel kernels read F16, the device's stored half below sm80.
-    #[cfg(feature = "cuda")]
-    stored_half: bool,
     #[cfg(all(test, feature = "cuda"))]
     split_forced: bool,
     #[cfg(feature = "cuda")]
@@ -962,12 +960,11 @@ impl Fp8Ops {
     #[cfg(feature = "cuda")]
     fn in_half(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
         let mut ops = Self::published(ctx, rows)?;
-        ops.stored_half = stored_half;
         if stored_half {
             let module = Arc::clone(&ops.module);
             ops.fake_quant = module.load_function("e4m3_fake_quant_f16")?;
             ops.dequant[1] = module.load_function("fp8_dequant_f16_per_channel")?;
-            ops.split[1] = module.load_function("fp8_gemv_f16_per_channel_split4")?;
+            ops.split = module.load_function("fp8_gemv_f16_per_channel_split4")?;
             ops.small[1] = (1..=rows)
                 .map(|row| {
                     module.load_function(&if row == 1 {
@@ -1043,13 +1040,9 @@ impl Fp8Ops {
                     module.load_function("fp8_block_e8m0_32_mma")?,
                 ],
             ],
-            split: [
-                module.load_function("fp8_gemv_bf16_per_channel_split4")?,
-                module.load_function("fp8_gemv_bf16_per_channel_split4")?,
-            ],
+            split: module.load_function("fp8_gemv_bf16_per_channel_split4")?,
             parts,
             sms,
-            stored_half: false,
             #[cfg(all(test, feature = "cuda"))]
             split_forced: false,
             module,
@@ -1252,26 +1245,27 @@ impl Fp8Ops {
         disjoint(&scale, &y.0)?;
         let (n, k) = (codes.shape[0] as usize, codes.shape[1] as usize);
         if matches!(layout, Fp8ScaleLayout::PerChannel) && x.shape[0] == 1 {
-            let half = usize::from(self.stored_half);
             let blocks = n.div_ceil(2) as u32;
             if crate::fp8::gemv_splits(n, k, self.sms) == 4 || self.split_forced() {
+                ensure!(
+                    k.is_multiple_of(4),
+                    "per-channel FP8 split needs K={k} divisible by 4"
+                );
                 ensure!(
                     4 * n <= self.parts.0.len() && n <= self.parts.1.len(),
                     "the per-channel GEMV of {n} rows splits past its workspace"
                 );
-                let (partial, counts) = (
-                    &self.parts.0.device_ptr(stream).0,
-                    &self.parts.1.device_ptr(stream).0,
-                );
+                let (partial, _partial_guard) = self.parts.0.device_ptr(stream);
+                let (counts, _counts_guard) = self.parts.1.device_ptr(stream);
                 unsafe {
                     stream
-                        .launch_builder(&self.split[half])
+                        .launch_builder(&self.split)
                         .arg(&codes.ptr)
                         .arg(&scale.ptr)
                         .arg(&x.ptr)
                         .arg(&y.0.ptr)
-                        .arg(partial)
-                        .arg(counts)
+                        .arg(&partial)
+                        .arg(&counts)
                         .arg(&(n as i32))
                         .arg(&(k as i32))
                         .launch(crate::backend::gpu::LaunchConfig {
@@ -4398,9 +4392,34 @@ mod tests {
             println!("FP8_STORED_HALF op=fault form={form} scale={scale} latched={set}");
             defects += usize::from(set != latched);
         }
+        // A forced four-way split refuses a row whose columns are not a multiple of four.
+        let (n, k) = (2usize, 6usize);
+        let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
+        let scales = stream.clone_htod(&vec![bf16::from_f32(1.0); n])?;
+        let inputs = stream.clone_htod(&vec![bf16::from_f32(0.5); k])?;
+        let mut forced = Fp8Ops::in_half(&device.ctx, rows, true)?;
+        forced.split_forced = true;
+        let y = stream.alloc_zeros::<bf16>(n)?;
+        let refused = forced
+            .small_gemm(
+                stream,
+                view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?,
+                Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?),
+                Fp8ScaleLayout::PerChannel,
+                view(&inputs, stream, [1, k as u32], [k as u64, 1])?,
+                &mut TensorMut(view(&y, stream, [1, n as u32], [n as u64, 1])?),
+            )
+            .err()
+            .map(|error| error.to_string());
+        println!("FP8_STORED_HALF op=split_refused n={n} k={k} refused={refused:?}");
+        defects += usize::from(
+            !refused
+                .as_deref()
+                .is_some_and(|message| message.contains("divisible by 4")),
+        );
         let failed = defects > 0 || controls > 0;
         println!(
-            "{} fp8_stored_half shapes=4 gemv_shapes=2 rows={rows} forms=dequant,gemv,split4,skinny,fake_quant,fault defects={defects} controls_failed={controls}",
+            "{} fp8_stored_half shapes=4 gemv_shapes=2 rows={rows} forms=dequant,gemv,split4,skinny,fake_quant,fault,split_refused defects={defects} controls_failed={controls}",
             if failed { "DEFECT" } else { "PASS" }
         );
         ensure!(

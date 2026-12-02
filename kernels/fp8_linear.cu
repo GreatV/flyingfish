@@ -569,7 +569,8 @@ __device__ __forceinline__ void gemv_table_tiles(
 // SPLIT 1 (grid ceil(N/2)) sums the whole row into `y`. SPLIT 4 (grid ceil(N/2) by 4) sums the columns
 // [y * K / 4, (y + 1) * K / 4) into `partial`, four floats a row; the last of a row's four parts to
 // arrive takes ((p0 + p1) + (p2 + p3)) into `y` and clears the row's count in `counts`, zero before the
-// call. K is a multiple of 4; a span of whole tiles of 512 columns takes the vectorized path.
+// call. SPLIT 4 traps on a K that is not a multiple of 4; a span of whole tiles of 512 columns takes the
+// vectorized path.
 template <int SPLIT, typename Half>
 __device__ __forceinline__ void fp8_gemv_channel(
         const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
@@ -578,9 +579,8 @@ __device__ __forceinline__ void fp8_gemv_channel(
     bool bad = n <= 0 || k <= 0 || blockDim.x != 64 || blockDim.y != 1 || blockDim.z != 1 ||
         gridDim.z != 1 || gridDim.y != (SPLIT == 1 ? 1u : 4u) ||
         uint64_t(gridDim.x) != ((uint64_t(n)+1)/2) ||
-        !aligned16(w) || !aligned16(scales) || !aligned16(x);
-    if constexpr (SPLIT == 1) bad = bad || !aligned16(y);
-    else bad = bad || !aligned16(partial) || !aligned16(counts);
+        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y);
+    if constexpr (SPLIT != 1) bad = bad || ((k & 3) != 0) || !aligned16(partial) || !aligned16(counts);
     if (bad) {
         __trap(); return;
     }
@@ -602,15 +602,15 @@ __device__ __forceinline__ void fp8_gemv_channel(
         if constexpr (SPLIT == 1) {
             y[row] = Fp8Half<Half>::store(acc);
         } else {
-            __stcg(partial + int(blockIdx.y) * n + row, acc);
+            __stcg(partial + uint64_t(blockIdx.y) * uint64_t(n) + row, acc);
             __threadfence();
             const unsigned int arrived = atomicAdd(counts + row, 1u);
             __threadfence();
             if (arrived == 3u) {
                 const float p0 = __ldcg(partial + row);
-                const float p1 = __ldcg(partial + n + row);
-                const float p2 = __ldcg(partial + 2 * n + row);
-                const float p3 = __ldcg(partial + 3 * n + row);
+                const float p1 = __ldcg(partial + uint64_t(n) + row);
+                const float p2 = __ldcg(partial + 2 * uint64_t(n) + row);
+                const float p3 = __ldcg(partial + 3 * uint64_t(n) + row);
                 y[row] = Fp8Half<Half>::store((p0 + p1) + (p2 + p3));
                 counts[row] = 0u;
             }
