@@ -3127,7 +3127,8 @@ impl ExpertPool {
                 .park
                 .lock()
                 .map_err(|_| anyhow::anyhow!("expert pool park mutex poisoned"))?;
-            self.shared.caller_parked.store(true, Ordering::SeqCst);
+            self.shared.caller_parked.store(true, Ordering::Release);
+            fence(Ordering::SeqCst);
             while self.shared.finished.load(Ordering::Acquire) < participants
                 && !self.shared.shutdown.load(Ordering::Acquire)
             {
@@ -3328,7 +3329,8 @@ fn worker(index: usize, context: WorkerContext) {
                     .park
                     .lock()
                     .map_err(|_| anyhow::anyhow!("expert worker park mutex poisoned"))?;
-                worker_wake.parked.store(true, Ordering::SeqCst);
+                worker_wake.parked.store(true, Ordering::Release);
+                fence(Ordering::SeqCst);
                 while shared.generation.load(Ordering::Acquire) == seen
                     && !shared.shutdown.load(Ordering::Acquire)
                     && !shared.prewake.load(Ordering::Acquire)
@@ -3582,14 +3584,18 @@ fn phases<const FP8: bool>(
                 local.act_lane8.resize(need, 0.0);
             }
             for (r, item) in group_items.iter().enumerate() {
-                let act_base = item.item as usize * intermediate;
                 #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    x86::pretranspose_lane8_row(
-                        &activated_all[act_base..act_base + intermediate],
-                        &mut local.act_lane8[r * intermediate..(r + 1) * intermediate],
-                    );
+                {
+                    let act_base = item.item as usize * intermediate;
+                    unsafe {
+                        x86::pretranspose_lane8_row(
+                            &activated_all[act_base..act_base + intermediate],
+                            &mut local.act_lane8[r * intermediate..(r + 1) * intermediate],
+                        );
+                    }
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = item;
                 local.row_offsets.push(r * intermediate);
             }
             &local.act_lane8

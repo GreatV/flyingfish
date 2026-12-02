@@ -295,25 +295,39 @@ impl Detok {
                 self.pending_bytes.push(byte);
                 if self.has_strip && self.context.is_empty() {
                     self.pending_byte_ids.push(id);
-                    if std::str::from_utf8(&self.pending_bytes).is_ok() {
-                        self.deferred.extend_from_slice(&self.pending_byte_ids);
-                        self.pending_byte_ids.clear();
-                        self.pending_bytes.clear();
-                        self.step_stream(&mut suffix)?;
-                    } else if let Err(err) = std::str::from_utf8(&self.pending_bytes)
-                        && err.error_len().is_some()
-                    {
-                        drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, true);
-                        self.pending_byte_ids.clear();
+                    match std::str::from_utf8(&self.pending_bytes) {
+                        Ok(_) => {
+                            self.deferred.extend_from_slice(&self.pending_byte_ids);
+                            self.pending_byte_ids.clear();
+                            self.pending_bytes.clear();
+                            self.step_stream(&mut suffix)?;
+                        }
+                        Err(err) if err.error_len().is_some() => {
+                            let n = err.valid_up_to() + err.error_len().unwrap_or(0);
+                            self.deferred.extend(self.pending_byte_ids.drain(..n));
+                            self.pending_bytes.drain(..n);
+                            self.step_stream(&mut suffix)?;
+                            if !self.context.is_empty() {
+                                self.pending_byte_ids.clear();
+                                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, true);
+                            }
+                        }
+                        Err(_) => {}
                     }
                 } else {
+                    self.pending_byte_ids.clear();
                     drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, true);
                 }
                 continue;
             }
             if !self.pending_bytes.is_empty() {
-                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, true, true);
-                self.pending_byte_ids.clear();
+                if self.has_strip && self.context.is_empty() && !self.pending_byte_ids.is_empty() {
+                    self.deferred.extend(self.pending_byte_ids.drain(..));
+                    self.pending_bytes.clear();
+                } else {
+                    drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, true, true);
+                    self.pending_byte_ids.clear();
+                }
             }
             self.deferred.push(id);
         }
