@@ -27,6 +27,32 @@ fn erf(x: f32) -> f32 {
     sign * y
 }
 
+/// Degree-3 correction of the base-2 exponential bit conversion.
+fn exp_group(x: f32) -> f32 {
+    let c0 = f32::from_bits(0x38e0_77a1);
+    let c1 = f32::from_bits(0x3e9b_69f0);
+    let c2 = f32::from_bits(0xbe65_b8f5);
+    let c3 = f32::from_bits(0xbda2_35d5);
+    let log2_e = f32::from_bits(0x3fb8_aa3b);
+    let ln_min = f32::from_bits(0xc2ae_ac50);
+    let ln_max = f32::from_bits(0x42b1_7218);
+    if !(x >= ln_min) {
+        return 0.0;
+    }
+    if x > ln_max {
+        return f32::INFINITY;
+    }
+    let mut src = x * log2_e;
+    let frac = src - src.floor();
+    let mut poly = frac.mul_add(c3, c2);
+    poly = frac.mul_add(poly, c1);
+    poly = frac.mul_add(poly, c0);
+    src -= poly;
+    let scale = f32::from_bits(0x4b00_0000);
+    let tmp = scale.mul_add(src, scale * 127.0);
+    f32::from_bits(tmp as i32 as u32)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioActivation {
     GeluExact,
@@ -322,13 +348,14 @@ fn linear(
     let mut out = vec![bf16::ZERO; rows * out_dim];
     for row in 0..rows {
         for col in 0..out_dim {
-            let mut acc = bias.map_or(0.0, |bias| bias[col].to_f32());
+            // Products accumulate in f64. The stored value is one BF16 rounding.
+            let mut acc = bias.map_or(0.0f64, |bias| f64::from(bias[col].to_f32()));
             let w = &weight[col * in_dim..(col + 1) * in_dim];
             let src = &x[row * in_dim..(row + 1) * in_dim];
             for (a, b) in src.iter().zip(w) {
-                acc += a.to_f32() * b.to_f32();
+                acc += f64::from(a.to_f32()) * f64::from(b.to_f32());
             }
-            out[row * out_dim + col] = bf16::from_f32(acc);
+            out[row * out_dim + col] = bf16::from_f32(acc as f32);
         }
     }
     Ok(out)
@@ -361,16 +388,21 @@ fn attention(
         for i in 0..seq {
             let row = &scores[i * seq..(i + 1) * seq];
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            // Complete groups of 16 keys use exp_group. The tail uses f32::exp.
+            // Weights are BF16. The denominator sums the pre-round exponents.
+            let grouped = seq / 16 * 16;
             let mut denom = 0.0f32;
-            let mut prob = vec![0.0f32; seq];
+            let mut weights = vec![bf16::ZERO; seq];
             for j in 0..seq {
-                prob[j] = (row[j] - max).exp();
-                denom += prob[j];
+                let z = row[j] - max;
+                let exponent = if j < grouped { exp_group(z) } else { z.exp() };
+                weights[j] = bf16::from_f32(exponent);
+                denom += exponent;
             }
             for d in 0..hd {
                 let mut acc = 0.0f32;
                 for j in 0..seq {
-                    acc += (prob[j] / denom) * v[(j * heads + head) * hd + d].to_f32();
+                    acc += (weights[j].to_f32() / denom) * v[(j * heads + head) * hd + d].to_f32();
                 }
                 out[(i * heads + head) * hd + d] = bf16::from_f32(acc);
             }
