@@ -411,6 +411,47 @@ pub(crate) struct CohortStorage {
 
 #[cfg(feature = "cuda")]
 impl CohortStorage {
+    pub(crate) fn upload_residents<'a>(
+        device: &Device,
+        storage: &ExpertStorage,
+        initial: &[Vec<u32>],
+        slot_bytes: u64,
+        mut read: impl FnMut(u32, u32) -> Result<crate::experts::disk::SlotLease<'a>>,
+    ) -> Result<()> {
+        let mut staging =
+            super::copy::pinned_zeros::<bf16>(&device.ctx, usize::try_from(slot_bytes / 2)?)?;
+        let mut pending = false;
+        let result = (|| -> Result<()> {
+            for (layer, experts) in initial.iter().enumerate() {
+                for &expert in experts {
+                    let guard = read(layer as u32, expert)?;
+                    if pending {
+                        device.upload.synchronize()?;
+                        pending = false;
+                    }
+                    guard.copy_logical(staging.as_mut_slice()?)?;
+                    drop(guard);
+                    let destination = storage.slot(layer as u32, expert)?.0;
+                    let source = staging.as_slice()?;
+                    pending = true;
+                    // The shared pin stays immutable until this transfer retires.
+                    unsafe { super::copy::htod_async(destination, source, &device.upload)? };
+                }
+            }
+            Ok(())
+        })();
+        if pending && let Err(error) = device.upload.synchronize() {
+            // An unretired DMA still owns this source.
+            std::mem::forget(staging);
+            let drain = format!("retire resident expert upload: {error}");
+            return Err(match result {
+                Err(cause) => cause.context(drain),
+                Ok(()) => anyhow::Error::from(error).context("retire resident expert upload"),
+            });
+        }
+        result
+    }
+
     pub(crate) fn load(
         device: &Device,
         directory: &Path,
@@ -444,26 +485,16 @@ impl CohortStorage {
             catalogue: &catalogue,
             reader: &disk,
         })?;
-        let mut staging =
-            super::copy::pinned_zeros::<bf16>(&device.ctx, catalogue.slot_bytes() as usize / 2)?;
-        for (layer, experts) in initial.iter().enumerate() {
-            for &expert in experts {
-                let slot =
-                    disk.read_expert(layer as u32, expert, &catalogue, catalogue.slot_bytes())?;
-                let guard = disk.values(slot)?;
-                guard.copy_logical(staging.as_mut_slice()?)?;
-                drop(guard);
-                // The pinned slot and destination remain live until upload synchronization.
-                unsafe {
-                    super::copy::htod_async(
-                        storage.slot(layer as u32, expert)?.0,
-                        staging.as_slice()?,
-                        &device.upload,
-                    )?;
-                }
-                device.upload.synchronize()?;
-            }
-        }
+        Self::upload_residents(
+            device,
+            &storage,
+            &initial,
+            catalogue.slot_bytes(),
+            |layer, expert| {
+                let slot = disk.read_expert(layer, expert, &catalogue, catalogue.slot_bytes())?;
+                disk.values(slot)
+            },
+        )?;
         let backing = storage
             .host()
             .map(|arena| arena.lease(&(0..capacity.host_blocks).collect::<Vec<_>>()))

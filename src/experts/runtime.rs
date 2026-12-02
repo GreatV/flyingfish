@@ -3202,6 +3202,136 @@ mod tests {
         Ok((residency, dir))
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn cold_resident_read_precedes_pin_reuse_gpu() -> Result<()> {
+        use crate::backend::cuda::{
+            Device, copy,
+            weights::{CohortStorage, ExpertStorage},
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        type Hold = (mpsc::Receiver<()>, Arc<AtomicBool>);
+        unsafe extern "C" fn hold(ptr: *mut std::ffi::c_void) {
+            let hold = unsafe { Box::from_raw(ptr.cast::<Hold>()) };
+            if hold
+                .0
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_err()
+            {
+                hold.1.store(true, Ordering::Release);
+            }
+        }
+        let geometry = geometry();
+        let (dir, catalogue) = staged(geometry)?;
+        let disk = DiskReader::open(&catalogue, dir.path(), 2)?;
+        let size = catalogue.slot_bytes();
+        let (capacity, _) = crate::experts::plan::cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * size,
+            11 * size,
+            2,
+            2,
+        )?;
+        let device = Device::new(0)?;
+        let storage =
+            ExpertStorage::new(&device.stream, &device.upload, None, geometry, &capacity)?;
+        let path = dir.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let initial: Vec<Vec<u32>> = capacity
+            .slots_per_layer
+            .iter()
+            .map(|&n| (0..n).collect())
+            .collect();
+        for fail in [false, true] {
+            let expired = Arc::new(AtomicBool::new(false));
+            let (release, wait) = mpsc::channel();
+            let mut hold_data = Some((wait, expired.clone()));
+            let mut marker = None;
+            let result = CohortStorage::upload_residents(
+                &device,
+                &storage,
+                &initial,
+                size,
+                |layer, expert| {
+                    if (layer, expert) == (0, 0) {
+                        let data = Box::into_raw(Box::new(
+                            hold_data.take().context("duplicate initial read")?,
+                        ));
+                        if let Err(error) = unsafe {
+                            crate::backend::cuda::launch_host_func(
+                                &device.upload,
+                                hold,
+                                data.cast(),
+                            )
+                        } {
+                            drop(unsafe { Box::from_raw(data) });
+                            return Err(error);
+                        }
+                    }
+                    if (layer, expert) == (0, 1) && fail {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)?
+                            .set_len(0)?;
+                    }
+                    let slot = disk.read_expert(layer, expert, &catalogue, size);
+                    if (layer, expert) == (0, 1) {
+                        marker = Some(device.upload.record_event(None)?);
+                        release.send(())?;
+                    }
+                    disk.values(slot?)
+                },
+            );
+            assert!(
+                !expired.load(Ordering::Acquire),
+                "pin retired before the second disk read"
+            );
+            assert!(marker.context("second disk read missing")?.is_complete());
+            if fail {
+                let error = result.expect_err("truncated expert admitted");
+                assert!(format!("{error:#}").contains("expert 1"), "{error:#}");
+            } else {
+                result?;
+            }
+            let mut bytes = vec![0u8; size as usize];
+            for (layer, experts) in initial.iter().enumerate() {
+                for &expert in experts {
+                    if fail && (layer, expert) != (0, 0) {
+                        continue;
+                    }
+                    unsafe {
+                        copy::dtoh_async(
+                            &mut bytes,
+                            storage.slot(layer as u32, expert)?.0,
+                            &device.stream,
+                        )?
+                    };
+                    device.stream.synchronize()?;
+                    let start = 1536 * layer;
+                    let e = expert as usize;
+                    assert_eq!(
+                        &bytes[..128],
+                        &archive[start + 128 * e..start + 128 * (e + 1)]
+                    );
+                    assert_eq!(
+                        &bytes[128..],
+                        &archive[start + 1024 + 64 * e..start + 1024 + 64 * (e + 1)]
+                    );
+                }
+            }
+        }
+        println!(
+            "PASS cold_resident_overlap read_before_pin_retire=true generations=6 last_exact=true failed_prefix_retired=true"
+        );
+        Ok(())
+    }
+
     #[test]
     fn appended_prefill_refreezes_the_rank_of_both_segments() -> Result<()> {
         let (mut split, _split_dir) = open_streamed()?;
