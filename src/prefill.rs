@@ -1309,7 +1309,7 @@ mod tests {
         }
         let suffix = stage.price(&tail, rates, 0.0156);
         assert!(
-            (spread - 9.284_742_551_689_540e-4).abs() < 1e-9,
+            (spread - 9.284_742_551_689_54e-4).abs() < 1e-9,
             "spread waits {spread}"
         );
         assert!(
@@ -1362,7 +1362,7 @@ mod tests {
         };
         let wait = stage.price(&plan, (12_320_461_881.227_264, 1.0), 0.0156);
         assert!(
-            (wait - 9.284_742_551_689_540e-4).abs() < 1e-9,
+            (wait - 9.284_742_551_689_54e-4).abs() < 1e-9,
             "one-shot waits {wait}"
         );
         Ok(())

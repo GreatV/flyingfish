@@ -5,7 +5,14 @@ fn conditioner_resident_blocks_follow_placement() -> Result<()> {
     let layer_bytes = 975_175_680;
     let layers = [layer_bytes; 50];
     let name = |i| format!("model.language_model.layers.{i}");
-    let expected = |count| (0..count).map(|i| (i, name(i))).collect::<Vec<_>>();
+    let expected = |count: usize| {
+        let m = 50 - count;
+        let streamed: Vec<usize> = (0..m).map(|j| (j + 1) * 50 / m - 1).collect();
+        (0..50)
+            .filter(|i| !streamed.contains(i))
+            .map(|i| (i, name(i)))
+            .collect::<Vec<_>>()
+    };
     for kept in [0, 19, 21] {
         let plan = crate::prefill::DensePlacement::new(&layers, None, (kept + 2) * layer_bytes, 0)?;
         assert_eq!(resident_block_names(50, Some(&plan), name), expected(kept));
@@ -14,8 +21,9 @@ fn conditioner_resident_blocks_follow_placement() -> Result<()> {
     assert_eq!(resident_block_names(50, None, name), expected(50));
     let mut mixed =
         crate::prefill::DensePlacement::new(&layers, None, 3 * layer_bytes, layer_bytes)?;
-    mixed.slots.swap(0, 31);
-    mixed.host.swap(0, 31);
+    assert_eq!(resident_block_names(50, Some(&mixed), name), [(48, name(48))]);
+    mixed.slots.swap(48, 31);
+    mixed.host.swap(48, 31);
     assert_eq!(
         resident_block_names(50, Some(&mixed), name),
         [(31, name(31))]
