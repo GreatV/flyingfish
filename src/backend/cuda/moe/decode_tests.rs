@@ -711,7 +711,7 @@ fn invariant_decode(
                             &mut io.done,
                         )?;
                         ensure!(
-                            ops.contribute_shared(s, &input, &wide.scratch, i as u32)
+                            ops.contribute_shared(s, &input, &wide.scratch, i as u32, false)
                                 .is_err()
                         );
                         ensure!(ops.contribute(s, &input, &wide.scratch, i as u32).is_err());

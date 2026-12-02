@@ -867,7 +867,7 @@ fn shared_activation_gate(half: bool) -> Result<()> {
         shared_out: &mut shared_out,
         done: &mut done,
     };
-    let run = || ops.contribute_shared(s, &input, &scratch, i);
+    let run = || ops.contribute_shared(s, &input, &scratch, i, false);
     run()?;
     let graph = testing::capture(s, run)?;
     for replay in [false, true] {
