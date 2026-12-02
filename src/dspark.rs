@@ -116,6 +116,10 @@ pub struct VerifyCostSchedule {
     pub min_survival: [f32; MAX_MOE_VERIFY_ROWS],
 }
 
+fn next_occupancy(previous: f64, probability: f64) -> f64 {
+    previous + (1.0 - previous) * probability
+}
+
 impl VerifyCostSchedule {
     pub const UNCONSTRAINED: Self = Self {
         max_rows: MAX_MOE_VERIFY_ROWS,
@@ -165,7 +169,23 @@ impl VerifyCostSchedule {
             capacity.gpu0_layers,
             geometry.layers
         );
+        let expected = crate::experts::catalogue::ExpertLayout::new(
+            target
+                .expert_format
+                .context("verify target has no expert format")?,
+            &geometry,
+        )?;
+        ensure!(
+            capacity.layout == expected,
+            "verify capacity expert layout differs from target"
+        );
         if capacity.gpu0_layers < geometry.layers {
+            ensure!(
+                capacity.slots_per_layer[capacity.gpu0_layers as usize..]
+                    .iter()
+                    .all(|&slots| slots == geometry.experts),
+                "verify peer expert layer is partially resident"
+            );
             ensure!(
                 peer_mem_bps.is_finite() && peer_mem_bps > 0.0,
                 "invalid peer memory bandwidth={peer_mem_bps}"
@@ -186,14 +206,15 @@ impl VerifyCostSchedule {
             for &expert in &resident[layer] {
                 flags[expert as usize] = true;
             }
-            let total: f64 = frequency[layer].iter().sum();
-            let row = if total > 0.0 {
+            let scale = frequency[layer].iter().copied().fold(0.0, f64::max);
+            let row = if scale > 0.0 {
+                let total: f64 = frequency[layer].iter().map(|&count| count / scale).sum();
                 frequency[layer]
                     .iter()
-                    .map(|&count| (count * top_k / total).min(1.0))
+                    .map(|&count| (((count / scale) * top_k / total).min(1.0), 0.0))
                     .collect::<Vec<_>>()
             } else {
-                vec![uniform_p; experts]
+                vec![(uniform_p, 0.0); experts]
             };
             probs.push(row);
             is_resident.push(flags);
@@ -219,13 +240,13 @@ impl VerifyCostSchedule {
         for layer in 0..gpu0_layers {
             for expert in 0..experts {
                 if !is_resident[layer][expert] {
-                    let p = probs[layer][expert];
-                    non_resident_probs.push(p);
+                    let p = probs[layer][expert].0;
+                    non_resident_probs.push((p, layer, expert));
                     m1_total += p;
                 }
             }
         }
-        non_resident_probs.sort_by(|a, b| b.total_cmp(a));
+        non_resident_probs.sort_by(|a, b| b.0.total_cmp(&a.0));
         let queue_wait = if hard_cap > 0 {
             (m1_total / f64::from(hard_cap)).max(1.0)
         } else {
@@ -234,8 +255,8 @@ impl VerifyCostSchedule {
         let per_miss_deferral =
             (t_cpu1 - t_gpu1).max(0.0) + if backed { 0.0 } else { queue_wait * t_d2h };
         let mut v_est = vec![0.0; max_verify_rows + 1];
+        let mut delta_c_cap = 0.0;
         for (k, v_slot) in v_est.iter_mut().enumerate().skip(1) {
-            let k_i32 = k as i32;
             let k_f64 = k as f64;
             let mut c_moe_gpu0 = 0.0;
             let mut m_total = 0.0;
@@ -243,9 +264,10 @@ impl VerifyCostSchedule {
                 let mut u_l = 0.0;
                 let mut m_l = 0.0;
                 let mut m_l_1 = 0.0;
-                for expert in 0..experts {
-                    let p = probs[layer][expert];
-                    let active = 1.0 - (1.0 - p).powi(k_i32);
+                for (expert, (p, occupied)) in probs[layer].iter_mut().enumerate() {
+                    let p = *p;
+                    let active = next_occupancy(*occupied, p);
+                    *occupied = active;
                     u_l += active;
                     if !is_resident[layer][expert] {
                         m_l += active;
@@ -277,10 +299,13 @@ impl VerifyCostSchedule {
                     peer_layout.send_bytes as u64,
                     peer_layout.recv_bytes as u64,
                 )?;
-                for probs_layer in &probs[gpu0_layers..] {
+                for probs_layer in &mut probs[gpu0_layers..] {
                     let u_l: f64 = probs_layer
-                        .iter()
-                        .map(|&p| 1.0 - (1.0 - p).powi(k_i32))
+                        .iter_mut()
+                        .map(|(p, occupied)| {
+                            *occupied = next_occupancy(*occupied, *p);
+                            *occupied
+                        })
                         .sum();
                     let peer_bytes = moe_dram_bytes(u_l, k_f64 * top_k, proj_bytes, peer_l2_bytes);
                     c_peer += peer_bytes / peer_mem_bps + bounce;
@@ -288,21 +313,17 @@ impl VerifyCostSchedule {
             }
             let overlap = if k == 1 { 0.0 } else { d_est };
             let c_swap = (m_total.min(f64::from(hard_cap)) * t_swap_one - overlap).max(0.0);
-            let mut delta_c_cap = 0.0;
-            if k >= 2 && hard_cap > 0 && !non_resident_probs.is_empty() {
+            if k >= 2 && hard_cap > 0 {
                 let cap_1 = f64::from(hard_cap);
-                for j in 2..=k {
-                    let j_i32 = j as i32;
-                    let cap_j = (j as f64) * cap_1;
-                    let mut cum = 0.0;
-                    for &p in &non_resident_probs {
-                        let next = cum + (1.0 - (1.0 - p).powi(j_i32));
-                        let truncated = (next.min(cap_j) - cum.max(cap_1)).max(0.0);
-                        delta_c_cap += truncated * p * per_miss_deferral;
-                        cum = next;
-                        if cum >= cap_j {
-                            break;
-                        }
+                let cap_k = k_f64 * cap_1;
+                let mut cum = 0.0;
+                for &(p, layer, expert) in &non_resident_probs {
+                    let next = cum + probs[layer][expert].1;
+                    let truncated = (next.min(cap_k) - cum.max(cap_1)).max(0.0);
+                    delta_c_cap += truncated * p * per_miss_deferral;
+                    cum = next;
+                    if cum >= cap_k {
+                        break;
                     }
                 }
             }
@@ -382,11 +403,16 @@ impl DraftConfig {
                 && ds.dspark_markov_rank == 256
                 && ds.dspark_experts == 128
                 && ds.dspark_experts_per_tok == 3
-                && ds.dspark_target_layer_ids.len() == 3
                 && ds.compress_ratios.get(ds.num_hidden_layers as usize..)
                     == Some([0, 0, 0].as_slice()),
             "unsupported in-checkpoint DSpark geometry"
         );
+        let target_layer_ids: Vec<_> = ds
+            .dspark_target_layer_ids
+            .iter()
+            .map(|&id| id as usize)
+            .collect();
+        check_capture_layers(&target_layer_ids, ds.num_hidden_layers as usize, 3)?;
         let mut resident_weight_bytes = 0u64;
         let mut round_weight_bytes = 0u64;
         for (name, entry) in &manifest.entries {
@@ -450,11 +476,7 @@ impl DraftConfig {
             rms_norm_eps: target.rms_eps,
             block_size: ds.dspark_block_size as usize,
             mask_token_id: ds.dspark_noise_token_id,
-            target_layer_ids: ds
-                .dspark_target_layer_ids
-                .iter()
-                .map(|&n| n as usize)
-                .collect(),
+            target_layer_ids,
             num_target_layers: ds.num_hidden_layers as usize,
             markov_rank: ds.dspark_markov_rank as usize,
             markov_head_type: "vanilla".into(),
@@ -729,7 +751,7 @@ impl DraftConfig {
             c.num_target_layers == target.num_hidden_layers,
             "invalid target hidden capture layers"
         );
-        check_capture_layers(&c.target_layer_ids, target.num_hidden_layers)?;
+        check_capture_layers(&c.target_layer_ids, target.num_hidden_layers, 5)?;
         ensure!(
             (c.mask_token_id as usize) < target.vocab_size
                 && c.rms_norm_eps.is_finite()
@@ -870,13 +892,13 @@ pub(crate) fn read_capture_layers(path: &Path, target: &Config) -> Result<Vec<us
             .context("DSpark target_layer_ids missing")?
             .clone(),
     )?;
-    check_capture_layers(&ids, target.num_hidden_layers)?;
+    check_capture_layers(&ids, target.num_hidden_layers, 5)?;
     Ok(ids)
 }
 
-fn check_capture_layers(ids: &[usize], target_layers: usize) -> Result<()> {
+fn check_capture_layers(ids: &[usize], target_layers: usize, expected: usize) -> Result<()> {
     ensure!(
-        ids.len() == 5 && ids.iter().all(|&i| i < target_layers),
+        ids.len() == expected && ids.iter().all(|&i| i < target_layers),
         "invalid target hidden capture layers"
     );
     for (index, &id) in ids.iter().enumerate() {
@@ -910,7 +932,7 @@ pub fn select_verify_rows(
                 .min_survival
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            && confidences.iter().all(|v| v.is_finite()),
+            && confidences.iter().all(|v| (0.0..=1.0).contains(v)),
         "invalid DSpark verify row selection min_rows={min_rows} max_rows={} confidences={} step_tau={}",
         schedule.max_rows,
         confidences.len(),
@@ -1005,7 +1027,28 @@ mod tests {
             select_verify_rows(&[0.95; 15], MIN_MOE_VERIFY_ROWS, &unconstrained).unwrap(),
             MAX_MOE_VERIFY_ROWS
         );
-        assert!(select_verify_rows(&[f32::NAN; 15], 2, &unconstrained).is_err());
+        for value in [
+            2.0,
+            -f32::EPSILON,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut confidences = [0.9; 15];
+            confidences[0] = value;
+            assert!(select_verify_rows(&confidences, 2, &unconstrained).is_err());
+            confidences[0] = 0.0;
+            confidences[14] = value;
+            assert!(select_verify_rows(&confidences, 2, &unconstrained).is_err());
+        }
+        assert_eq!(
+            select_verify_rows(&[0.0; 15], 2, &unconstrained).unwrap(),
+            2
+        );
+        assert_eq!(
+            select_verify_rows(&[1.0; 15], 2, &unconstrained).unwrap(),
+            MAX_MOE_VERIFY_ROWS
+        );
         assert!(select_verify_rows(&[0.9; 15], 1, &unconstrained).is_err());
         assert!(select_verify_rows(&[0.9; 6], 2, &unconstrained).is_err());
     }
@@ -1195,6 +1238,17 @@ mod tests {
             (8, 4, 0.0044630),
             (8, 8, 0.0089250),
         ])?;
+        let uniform_cost = |count| {
+            VerifyCostSchedule::derive(
+                &draft,
+                (&fp8_model, fp8_non_expert),
+                (&full_capacity, fp8_4090_admission, &fp8_4090_service, 2),
+                (rates_4090, l2_4090),
+                &[],
+                &vec![vec![count; 256]; 40],
+            )
+        };
+        ensure!(uniform_cost(f64::MAX)? == uniform_cost(1.0)?);
         let rates_a4000 = [448.1e9, 448.1e9, 13.09e9, 13.09e9];
         let a4000_admission = Admission {
             budget_bytes_per_token: admission_budget(
@@ -1229,6 +1283,22 @@ mod tests {
             (8 << 20, 8.2e9, 8.2e9),
             (68 << 20, 10.6e9, 10.6e9),
         ];
+        let peer_cost = |cap: &Capacity| {
+            VerifyCostSchedule::derive(
+                &draft,
+                (&fp8_model, fp8_non_expert),
+                (cap, a4000_admission, &a4000_service, 2),
+                (rates_a4000, [4_194_304, 4_194_304]),
+                &peer_transfers,
+                &skewed_freq,
+            )
+        };
+        let mut wrong = peer_capacity.clone();
+        wrong.layout = bf16_layout.clone();
+        ensure!(peer_cost(&wrong).is_err());
+        let mut partial = peer_capacity.clone();
+        partial.slots_per_layer[21] -= 1;
+        ensure!(peer_cost(&partial).is_err());
         let fp8_peer = VerifyCostSchedule::derive(
             &draft,
             (&fp8_model, fp8_non_expert),
@@ -1334,7 +1404,36 @@ mod tests {
     }
 
     #[test]
+    fn distinct_expert_probability_preserves_rare_observations() {
+        for p in [0.0, 2f64.powi(-60), 0.125, 0.5, 1.0] {
+            let mut cumulative = 0.0;
+            for k in 1..=8 {
+                cumulative = next_occupancy(cumulative, p);
+                let enumerated: f64 = (1u32..1 << k)
+                    .map(|mask| {
+                        let hits = mask.count_ones() as i32;
+                        p.powi(hits) * (1.0 - p).powi(k - hits)
+                    })
+                    .sum();
+                assert!((cumulative - enumerated).abs() <= 32.0 * f64::EPSILON * enumerated);
+            }
+        }
+        let p = 2f64.powi(-60);
+        assert_eq!(
+            (0..8).fold(0.0, |u, _| next_occupancy(u, p)),
+            2f64.powi(-57)
+        );
+    }
+
+    #[test]
     fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<()> {
+        for ids in [[37, 38, 39], [39, 37, 38]] {
+            check_capture_layers(&ids, 40, 3)?;
+        }
+        for ids in [[37, 37, 39], [37, 38, 40]] {
+            ensure!(check_capture_layers(&ids, 40, 3).is_err());
+        }
+        ensure!(check_capture_layers(&[37, 38], 40, 3).is_err());
         let target: Config = serde_json::from_value(serde_json::json!({
             "model_type":"llama", "hidden_size":2048, "intermediate_size":6144,
             "num_hidden_layers":42, "num_attention_heads":16, "num_key_value_heads":2,
