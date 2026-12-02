@@ -364,7 +364,9 @@ fn check(cache: &Cache, key: &CacheKey, shape: LinearShape, fp16: bool) -> Resul
         "linear cache candidate list mismatch"
     );
     ensure!(
-        cache.rel_rmse.is_finite()
+        cache.wall_ms.is_finite()
+            && cache.wall_ms > 0.0
+            && cache.rel_rmse.is_finite()
             && cache.rel_rmse <= rounding_bound(shape.input, fp16)
             && cache.rel_rmse >= 0.0
             && cache.trials.iter().all(|t| t.samples >= 12
@@ -373,7 +375,8 @@ fn check(cache: &Cache, key: &CacheKey, shape: LinearShape, fp16: bool) -> Resul
                 && t.p90_us.is_finite()
                 && t.p90_us >= t.median_us
                 && t.p10_us.is_finite()
-                && t.p10_us > 0.0),
+                && t.p10_us > 0.0
+                && t.p10_us <= t.median_us),
         "invalid linear calibration measurements"
     );
     let best = best(&cache.trials)?;
@@ -599,6 +602,18 @@ mod tests {
         cache.rel_rmse = 0.0;
         check(&cache, &key, shape, true).unwrap();
         cache.schema = cache_schema(false);
+        let elapsed = cache.wall_ms;
+        for invalid in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+            cache.wall_ms = invalid;
+            assert!(check(&cache, &key, shape, false).is_err());
+        }
+        cache.wall_ms = elapsed;
+        let old = cache.trials[0].p10_us;
+        cache.trials[0].p10_us = cache.trials[0].median_us + 1.0;
+        assert!(check(&cache, &key, shape, false).is_err());
+        cache.trials[0].p10_us = cache.trials[0].median_us;
+        check(&cache, &key, shape, false).unwrap();
+        cache.trials[0].p10_us = old;
         let mut stale = key.clone();
         stale.cublaslt_version += 1;
         assert!(check(&cache, &stale, shape, false).is_err());
