@@ -154,7 +154,7 @@ pub(crate) fn check_nvfp4_f16_range(
     if global.abs() * 448.0 * 6.0 <= 65504.0 {
         return Ok(());
     }
-    for (group, (&scale, bytes)) in scales.iter().zip(packed.chunks_exact(8)).enumerate() {
+    for (group, (&scale, bytes)) in scales.iter().zip(packed.as_chunks::<8>().0).enumerate() {
         anyhow::ensure!(
             scale & 0x7f != 0x7f,
             "nonfinite {stem}.weight_scale group {group}"
