@@ -147,7 +147,7 @@ fn append_byte_level_token(token: &str, pending: &mut Vec<u8>) {
     }
 }
 
-fn drain_utf8_bytes(pending: &mut Vec<u8>, out: &mut String, flush_all: bool, per_byte_fffd: bool) {
+fn drain_utf8_bytes(pending: &mut Vec<u8>, out: &mut String, flush_all: bool) {
     let mut consumed = 0usize;
     while consumed < pending.len() {
         match std::str::from_utf8(&pending[consumed..]) {
@@ -165,22 +165,10 @@ fn drain_utf8_bytes(pending: &mut Vec<u8>, out: &mut String, flush_all: bool, pe
                     consumed += valid_len;
                 }
                 if let Some(bad_len) = err.error_len() {
-                    if per_byte_fffd {
-                        for _ in 0..bad_len {
-                            out.push('\u{FFFD}');
-                        }
-                    } else {
-                        out.push('\u{FFFD}');
-                    }
+                    out.push('\u{FFFD}');
                     consumed += bad_len;
                 } else if flush_all {
-                    if per_byte_fffd {
-                        for _ in consumed..pending.len() {
-                            out.push('\u{FFFD}');
-                        }
-                    } else {
-                        out.push('\u{FFFD}');
-                    }
+                    out.push('\u{FFFD}');
                     consumed = pending.len();
                     break;
                 } else {
@@ -192,6 +180,15 @@ fn drain_utf8_bytes(pending: &mut Vec<u8>, out: &mut String, flush_all: bool, pe
     if consumed > 0 {
         pending.drain(..consumed);
     }
+}
+
+fn flush_byte_fallback_run(pending: &mut Vec<u8>, pending_ids: &mut Vec<u32>, out: &mut String) {
+    match std::str::from_utf8(pending) {
+        Ok(valid) => out.push_str(valid),
+        Err(_) => out.extend(std::iter::repeat_n('\u{FFFD}', pending.len())),
+    }
+    pending.clear();
+    pending_ids.clear();
 }
 
 impl Shared {
@@ -294,7 +291,7 @@ impl Detok {
                 && !token.is_empty()
             {
                 append_byte_level_token(&token, &mut self.pending_bytes);
-                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, false);
+                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false);
             }
             self.full.push_str(&suffix);
             return Ok(suffix);
@@ -321,7 +318,7 @@ impl Detok {
                 }
                 append_byte_level_token(&token, &mut self.pending_bytes);
             }
-            drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, false);
+            drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false);
             self.full.push_str(&suffix);
             return Ok(suffix);
         }
@@ -343,28 +340,8 @@ impl Detok {
                 self.pending_bytes.push(byte);
                 if self.has_strip && self.full.is_empty() && suffix.is_empty() {
                     self.pending_byte_ids.push(id);
-                    match std::str::from_utf8(&self.pending_bytes) {
-                        Ok(_) => {
-                            self.deferred.extend_from_slice(&self.pending_byte_ids);
-                            self.pending_byte_ids.clear();
-                            self.pending_bytes.clear();
-                            self.step_stream(&mut suffix)?;
-                        }
-                        Err(err) if err.error_len().is_some() => {
-                            let n = err.valid_up_to() + err.error_len().unwrap_or(0);
-                            self.deferred.extend(self.pending_byte_ids.drain(..n));
-                            self.pending_bytes.drain(..n);
-                            self.step_stream(&mut suffix)?;
-                            if !(self.full.is_empty() && suffix.is_empty()) {
-                                self.pending_byte_ids.clear();
-                                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, true);
-                            }
-                        }
-                        Err(_) => {}
-                    }
                 } else {
                     self.pending_byte_ids.clear();
-                    drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, false, true);
                 }
                 continue;
             }
@@ -377,8 +354,11 @@ impl Detok {
                     self.deferred.append(&mut self.pending_byte_ids);
                     self.pending_bytes.clear();
                 } else {
-                    drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, true, true);
-                    self.pending_byte_ids.clear();
+                    flush_byte_fallback_run(
+                        &mut self.pending_bytes,
+                        &mut self.pending_byte_ids,
+                        &mut suffix,
+                    );
                 }
             }
             self.deferred.push(id);
@@ -394,17 +374,17 @@ impl Detok {
     pub fn finish(&mut self) -> Result<String> {
         let mut suffix = String::new();
         if !self.pending_bytes.is_empty() {
-            if self.has_strip && self.full.is_empty() && !self.pending_byte_ids.is_empty() {
+            if self.pure_byte_level {
+                drain_utf8_bytes(&mut self.pending_bytes, &mut suffix, true);
+            } else if self.has_strip && self.full.is_empty() && !self.pending_byte_ids.is_empty() {
                 self.deferred.append(&mut self.pending_byte_ids);
                 self.pending_bytes.clear();
             } else {
-                drain_utf8_bytes(
+                flush_byte_fallback_run(
                     &mut self.pending_bytes,
+                    &mut self.pending_byte_ids,
                     &mut suffix,
-                    true,
-                    self.byte_fallback,
                 );
-                self.pending_byte_ids.clear();
             }
         }
         if !self.deferred.is_empty() {
@@ -716,38 +696,44 @@ mod tests {
     }
 
     #[test]
-    fn byte_fallback_streams_cjk_and_emoji_incrementally_and_handles_truncated_tail() -> Result<()>
-    {
+    fn byte_fallback_matches_atomic_run_semantics_for_valid_and_invalid_runs() -> Result<()> {
         let shared = streaming_fixture(true)?;
-        // "你好🌍" = [E4 BD A0, E5 A5 BD, F0 9F 8C 8D]
-        let mut detok = shared.detok();
+        // Consecutive valid UTF-8 byte run "你好🌍" = [E4 BD A0, E5 A5 BD, F0 9F 8C 8D].
         let bytes = [
             0xE4u32, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD, 0xF0, 0x9F, 0x8C, 0x8D,
         ];
-        let mut out = Vec::new();
-        for &b in &bytes {
-            out.push(detok.push(&[b])?);
+        check_stream(&shared, &bytes, false)?;
+        check_stream(&shared, &bytes, true)?;
+
+        // Valid runs separated by ordinary tokens flush at each non-byte token boundary.
+        let mut sep = shared.detok();
+        assert_eq!(sep.push(&[0xE4, 0xBD, 0xA0])?, "");
+        assert_eq!(sep.push(&[256])?, "你a");
+        assert_eq!(sep.push(&[0xE5, 0xA5, 0xBD])?, "");
+        assert_eq!(sep.push(&[257])?, "好b");
+        assert_eq!(sep.push(&[0xF0, 0x9F, 0x8C, 0x8D])?, "");
+        assert_eq!(sep.finish()?, "🌍");
+        assert_eq!(sep.text(), "你a好b🌍");
+
+        // Invalid/truncated byte inside a consecutive run replaces every byte in that run with U+FFFD.
+        for ids in [
+            vec![0xE4u32, 0xBD, 0xA0, 0xE5],
+            vec![0xE4, 0xBD, 0xA0, 0xE5, 256],
+            vec![0xE4, 0xBD, 0xA0, 0xFF, 256],
+            vec![256, 0xE4, 0xBD, 0xA0, 0xE5, 257],
+        ] {
+            for grouped in [false, true] {
+                check_stream(&shared, &ids, grouped)?;
+            }
         }
-        assert_eq!(out[..3], ["", "", "你"]);
-        assert_eq!(out[3..6], ["", "", "好"]);
-        assert_eq!(out[6..10], ["", "", "", "🌍"]);
-        assert_eq!(detok.finish()?, "");
-        assert_eq!(detok.text(), "你好🌍");
-
-        // Truncated CJK lead byte after committed valid char must flush U+FFFD without prefix error.
-        let mut trunc = shared.detok();
-        assert_eq!(trunc.push(&[0xE4, 0xBD, 0xA0])?, "你");
-        assert_eq!(trunc.push(&[0xE5])?, "");
-        assert_eq!(trunc.finish()?, "\u{FFFD}");
-        assert_eq!(trunc.text(), "你\u{FFFD}");
-
-        // Invalid byte followed by ordinary token after valid CJK must not crash.
-        let mut mixed = shared.detok();
-        assert_eq!(mixed.push(&[0xE4, 0xBD, 0xA0])?, "你");
-        assert_eq!(mixed.push(&[0xFF])?, "\u{FFFD}");
-        assert_eq!(mixed.push(&[256])?, "a");
-        assert_eq!(mixed.finish()?, "");
-        assert_eq!(mixed.text(), "你\u{FFFD}a");
+        assert_eq!(
+            shared.decode_ids(&[0xE4, 0xBD, 0xA0, 0xE5])?,
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(
+            shared.decode_ids(&[0xE4, 0xBD, 0xA0, 0xE5, 256])?,
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}a"
+        );
         Ok(())
     }
 
@@ -853,6 +839,8 @@ mod tests {
             vec![257, 259, 260],
             vec![0x20, 0x20, 0x20, 261],
             vec![257, 259, 259, 259, 260],
+            vec![0x20, 0x20, 0xE4, 0xBD, 0xA0, 0xE5],
+            vec![0x20, 0x20, 0xE4, 0xBD, 0xA0, 0xE5, 257],
         ] {
             for grouped in [false, true] {
                 check_stream(&strip2, &ids, grouped)?;
