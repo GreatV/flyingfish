@@ -36,8 +36,9 @@ fn exp_group(x: f32) -> f32 {
     let log2_e = f32::from_bits(0x3fb8_aa3b);
     let ln_min = f32::from_bits(0xc2ae_ac50);
     let ln_max = f32::from_bits(0x42b1_7218);
-    if !(x >= ln_min) {
-        return 0.0;
+    match x.partial_cmp(&ln_min) {
+        Some(std::cmp::Ordering::Less) | None => return 0.0,
+        Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) => {}
     }
     if x > ln_max {
         return f32::INFINITY;
