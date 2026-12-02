@@ -220,8 +220,13 @@ impl TpuDevice {
     pub fn deserialize_and_load(
         &self,
         serialized: &[u8],
-        aliased_inputs: Vec<i64>,
+        mut aliased_inputs: Vec<i64>,
     ) -> Result<TpuExecutable> {
+        for &idx in &aliased_inputs {
+            ensure!(idx >= 0, "negative aliased input index {idx}");
+        }
+        aliased_inputs.sort_unstable();
+        aliased_inputs.dedup();
         let handle = self
             .inner
             .api
@@ -913,6 +918,9 @@ impl TpuExecutable {
         inputs: &[&TpuBuffer],
         output_byte_lens: &[usize],
     ) -> Result<(Vec<TpuBuffer>, TpuEvent)> {
+        for b in inputs {
+            ensure_same_client(&self.inner, &b.inner, "execute_async")?;
+        }
         let handles: Vec<*mut c_void> = inputs.iter().map(|b| b.handle).collect();
         self.execute_handles_async(&handles, &self.aliased_inputs, output_byte_lens)
     }
@@ -937,10 +945,12 @@ impl TpuExecutable {
         for input in &inputs {
             match input {
                 ExecInput::Borrowed(b) => {
+                    ensure_same_client(&self.inner, &b.inner, "execute_async_donating")?;
                     handles.push(b.handle);
                     donated_mask.push(false);
                 }
                 ExecInput::Donated(b) => {
+                    ensure_same_client(&self.inner, &b.inner, "execute_async_donating")?;
                     handles.push(b.handle);
                     donated_mask.push(true);
                 }
