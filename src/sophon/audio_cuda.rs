@@ -1,18 +1,94 @@
 //! Host entry for one Sophon audio chunk on the shared GPU ops.
 //! Batch is 1. Mel is 128 by 100. The chunk has 13 positions.
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
 use super::audio::AudioActivation;
-#[cfg(any(feature = "cuda", feature = "rocm"))]
 use super::audio_stack::AudioStack;
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-use anyhow::{Result, ensure};
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+use anyhow::{Result, bail, ensure};
 use half::bf16;
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 fn audio_scale() -> f32 {
     bf16::from_f32((64f32).powf(-0.5)).to_f32()
+}
+
+pub(crate) fn narrow_audio(name: &str, values: &[bf16]) -> Result<Vec<bf16>> {
+    let mut out = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().copied().enumerate() {
+        let x = value.to_f32();
+        if !x.is_finite() {
+            bail!("non-finite {name} index {index}");
+        }
+        if x.abs() > 65504.0 {
+            bail!("{name} index {index} exceeds fp16 finite range");
+        }
+        out.push(bf16::from_bits(half::f16::from_f32(x).to_bits()));
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_stored_half(values: &[bf16]) -> Result<Vec<bf16>> {
+    let mut out = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().copied().enumerate() {
+        let x = half::f16::from_bits(value.to_bits()).to_f32();
+        if !x.is_finite() {
+            bail!("non-finite audio output index {index}");
+        }
+        out.push(bf16::from_f32(x));
+    }
+    Ok(out)
+}
+
+pub(crate) fn expect_stack(stack: &AudioStack) -> Result<()> {
+    const CONV_HIDDEN: usize = 480;
+    const D_MODEL: usize = 896;
+    const FFN: usize = 3584;
+    ensure!(
+        stack.mel_bins == 128
+            && stack.conv_hidden == CONV_HIDDEN
+            && stack.d_model == D_MODEL
+            && stack.n_window == 50
+            && stack.max_positions == 13
+            && stack.layers.len() == 18
+            && stack.conv1_w.len() == CONV_HIDDEN * 9
+            && stack.conv1_b.len() == CONV_HIDDEN
+            && stack.conv2_w.len() == CONV_HIDDEN * CONV_HIDDEN * 9
+            && stack.conv2_b.len() == CONV_HIDDEN
+            && stack.conv3_w.len() == CONV_HIDDEN * CONV_HIDDEN * 9
+            && stack.conv3_b.len() == CONV_HIDDEN
+            && stack.conv_out_w.len() == D_MODEL * 7680
+            && stack.ln_post_w.len() == D_MODEL
+            && stack.ln_post_b.len() == D_MODEL
+            && stack.projector.stack == 2
+            && stack.projector.ln_pre.len() == 1792
+            && stack.projector.linear_1.len() == 4096 * 1792
+            && stack.projector.ln_mid.len() == 2048
+            && stack.projector.linear_2.len() == 5120 * 2048,
+        "audio stack shape"
+    );
+    ensure!(
+        stack.layers.iter().all(|layer| {
+            layer.activation == AudioActivation::GeluExact
+                && layer.heads == 14
+                && layer.norm1_w.len() == D_MODEL
+                && layer.norm1_b.len() == D_MODEL
+                && layer.q_w.len() == D_MODEL * D_MODEL
+                && layer.q_b.len() == D_MODEL
+                && layer.k_w.len() == D_MODEL * D_MODEL
+                && layer.k_b.len() == D_MODEL
+                && layer.v_w.len() == D_MODEL * D_MODEL
+                && layer.v_b.len() == D_MODEL
+                && layer.o_w.len() == D_MODEL * D_MODEL
+                && layer.o_b.len() == D_MODEL
+                && layer.norm2_w.len() == D_MODEL
+                && layer.norm2_b.len() == D_MODEL
+                && layer.fc1_w.len() == FFN * D_MODEL
+                && layer.fc1_b.len() == FFN
+                && layer.fc2_w.len() == D_MODEL * FFN
+                && layer.fc2_b.len() == D_MODEL
+        }),
+        "audio layer shape"
+    );
+    Ok(())
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -46,6 +122,8 @@ pub fn forward_audio_chunk(
 
 #[cfg(test)]
 mod tests {
+    use super::super::audio::{AudioActivation, AudioEncoderLayer, AudioProjector};
+    use super::super::audio_stack::AudioStack;
     use super::audio_scale;
     use crate::sophon::{
         AUDIO_STACK_BF16_F32_MAX_ABS, ENCODER_BF16_F32_MAX_ABS, PROJECTOR_BF16_F32_MAX_ABS,
@@ -60,78 +138,272 @@ mod tests {
     }
 
     #[test]
-    fn stride2_matches_speech_conv2d_f32() {
-        let kernel = |n: usize| (n + 1 + 1 - 3) / 2 + 1;
-        let host = |n: usize| n.div_ceil(2);
-        for n in [128, 100, 64, 50, 32, 25, 16, 13] {
-            assert_eq!(kernel(n), host(n), "{n}");
+    fn narrow_audio_rejects_non_finite_and_fp16_overflow() {
+        let stored =
+            super::narrow_audio("mel", &[bf16::from_f32(1.0), bf16::from_f32(-0.5)]).unwrap();
+        assert_eq!(stored[0].to_bits(), half::f16::from_f32(1.0).to_bits());
+        assert_ne!(stored[0].to_bits(), bf16::from_f32(1.0).to_bits());
+        let decoded = super::decode_stored_half(&stored).unwrap();
+        assert_eq!(decoded[0].to_bits(), bf16::from_f32(1.0).to_bits());
+        assert_eq!(decoded[1].to_bits(), bf16::from_f32(-0.5).to_bits());
+        assert!(super::narrow_audio("mel", &[bf16::from_f32(32768.0)]).is_ok());
+        assert!(super::narrow_audio("mel", &[bf16::from_f32(100_000.0)]).is_err());
+        assert!(super::narrow_audio("mel", &[bf16::NAN]).is_err());
+        assert!(super::narrow_audio("mel", &[bf16::INFINITY]).is_err());
+        let inf_bits = bf16::from_bits(0x7c00);
+        assert!(super::decode_stored_half(&[inf_bits]).is_err());
+    }
+
+    #[test]
+    fn expect_stack_rejects_short_conv_bias_and_layer_weights() {
+        fn zeros(n: usize) -> Vec<bf16> {
+            vec![bf16::ZERO; n]
         }
-    }
-
-    #[test]
-    fn nchw_nhwc_transpose_index_is_not_square() {
-        let channels = 16i64;
-        let length = 13i64;
-        let c = 2i64;
-        let t = 3i64;
-        let input = c * length + t;
-        let output = t * channels + c;
-        assert_eq!(input, 29);
-        assert_eq!(output, 50);
-        assert_ne!(input, output);
-    }
-
-    #[test]
-    fn permute_time_matches_transpose_bf16() {
-        let channels = 2usize;
-        let freq = 16usize;
-        let time = 13usize;
-        let width = channels * freq;
-        let channel = 1usize;
-        let bin = 4usize;
-        let step = 7usize;
-        let src = (channel * freq + bin) * time + step;
-        let dst = step * width + channel * freq + bin;
-        let row = channel * freq + bin;
-        let transposed = step * width + row;
-        assert_eq!(dst, transposed);
-        assert_eq!(src, row * time + step);
-        assert_ne!(src, dst);
-    }
-
-    #[test]
-    fn pack_heads_index_is_head_major() {
-        let tokens = 3usize;
-        let heads = 2usize;
-        let hd = 2usize;
-        let t = 1usize;
-        let h = 1usize;
-        let d = 1usize;
-        let input = t * (heads * hd) + h * hd + d;
-        let output = h * tokens * hd + t * hd + d;
-        assert_eq!(input, 7);
-        assert_eq!(output, 9);
-        assert_ne!(input, output);
-    }
-
-    #[test]
-    fn projector_stack_gathers_even_and_odd_frames() {
-        let frame = 896usize;
-        let pitch = 1792usize;
-        let rows = 7usize;
-        for row in 0..rows {
-            assert_eq!(row * pitch, (2 * row) * frame);
+        fn layer() -> AudioEncoderLayer {
+            let dim = 896;
+            let ffn = 3584;
+            AudioEncoderLayer {
+                activation: AudioActivation::GeluExact,
+                heads: 14,
+                norm1_w: zeros(dim),
+                norm1_b: zeros(dim),
+                q_w: zeros(dim * dim),
+                q_b: zeros(dim),
+                k_w: zeros(dim * dim),
+                k_b: zeros(dim),
+                v_w: zeros(dim * dim),
+                v_b: zeros(dim),
+                o_w: zeros(dim * dim),
+                o_b: zeros(dim),
+                norm2_w: zeros(dim),
+                norm2_b: zeros(dim),
+                fc1_w: zeros(ffn * dim),
+                fc1_b: zeros(ffn),
+                fc2_w: zeros(dim * ffn),
+                fc2_b: zeros(dim),
+            }
         }
-        for row in 0..(rows - 1) {
-            assert_eq!(row * pitch + frame, (2 * row + 1) * frame);
+        let mut stack = AudioStack {
+            mel_bins: 128,
+            conv_hidden: 480,
+            d_model: 896,
+            n_window: 50,
+            n_window_infer: 800,
+            max_positions: 13,
+            conv1_w: zeros(480 * 9),
+            conv1_b: zeros(480),
+            conv2_w: zeros(480 * 480 * 9),
+            conv2_b: zeros(480),
+            conv3_w: zeros(480 * 480 * 9),
+            conv3_b: zeros(480),
+            conv_out_w: zeros(896 * 7680),
+            layers: (0..18).map(|_| layer()).collect(),
+            ln_post_w: zeros(896),
+            ln_post_b: zeros(896),
+            projector: AudioProjector {
+                stack: 2,
+                ln_pre: zeros(1792),
+                linear_1: zeros(4096 * 1792),
+                ln_mid: zeros(2048),
+                linear_2: zeros(5120 * 2048),
+            },
+        };
+        assert!(super::expect_stack(&stack).is_ok());
+        fn check(
+            stack: &mut AudioStack,
+            edit: impl FnOnce(&mut AudioStack),
+            undo: impl FnOnce(&mut AudioStack),
+        ) {
+            edit(stack);
+            assert!(super::expect_stack(stack).is_err());
+            undo(stack);
+            assert!(super::expect_stack(stack).is_ok());
         }
-        let frames = 13usize;
-        let even_end = (rows - 1) * pitch + frame;
-        let odd_end = (rows - 2) * pitch + frame + frame;
-        assert_eq!(even_end, frames * frame);
-        assert!(odd_end < frames * frame);
-        assert_eq!(6 * pitch / frame, 12);
-        assert_eq!(5 * pitch / frame + 1, 11);
+        check(
+            &mut stack,
+            |s| {
+                s.conv1_b.pop();
+            },
+            |s| {
+                s.conv1_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.conv2_b.pop();
+            },
+            |s| {
+                s.conv2_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.conv3_b.pop();
+            },
+            |s| {
+                s.conv3_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].q_w.pop();
+            },
+            |s| {
+                s.layers[0].q_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].k_w.pop();
+            },
+            |s| {
+                s.layers[0].k_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].v_w.pop();
+            },
+            |s| {
+                s.layers[0].v_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].o_w.pop();
+            },
+            |s| {
+                s.layers[0].o_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].norm1_w.pop();
+            },
+            |s| {
+                s.layers[0].norm1_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].norm1_b.pop();
+            },
+            |s| {
+                s.layers[0].norm1_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].norm2_w.pop();
+            },
+            |s| {
+                s.layers[0].norm2_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].norm2_b.pop();
+            },
+            |s| {
+                s.layers[0].norm2_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].q_b.pop();
+            },
+            |s| {
+                s.layers[0].q_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].k_b.pop();
+            },
+            |s| {
+                s.layers[0].k_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].v_b.pop();
+            },
+            |s| {
+                s.layers[0].v_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].o_b.pop();
+            },
+            |s| {
+                s.layers[0].o_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].fc1_w.pop();
+            },
+            |s| {
+                s.layers[0].fc1_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].fc1_b.pop();
+            },
+            |s| {
+                s.layers[0].fc1_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].fc2_w.pop();
+            },
+            |s| {
+                s.layers[0].fc2_w.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[0].fc2_b.pop();
+            },
+            |s| {
+                s.layers[0].fc2_b.push(bf16::ZERO);
+            },
+        );
+        check(
+            &mut stack,
+            |s| {
+                s.layers[1].heads = 13;
+            },
+            |s| {
+                s.layers[1].heads = 14;
+            },
+        );
+        check(
+            &mut stack,
+            |s| s.layers[1].activation = AudioActivation::GeluPytorchTanh,
+            |s| s.layers[1].activation = AudioActivation::GeluExact,
+        );
     }
 
     #[test]

@@ -7,8 +7,10 @@ use super::cubin;
 use super::flash::{Flash, Query, Score, Shape};
 use super::linear::LinearBiasMode;
 use super::ops::{self, CommonOpsRef, GeluMode, RmsMode, RmsOptions};
-use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
-use crate::sophon::{AudioActivation, AudioStack};
+use crate::backend::gpu::{
+    CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+};
+use crate::sophon::AudioStack;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -105,7 +107,25 @@ struct Kernels {
     pack: CudaFunction,
     upcast: CudaFunction,
     downcast: CudaFunction,
+    downcast_f16: CudaFunction,
+    gelu_f16: CudaFunction,
+    layer_norm_f16: CudaFunction,
+    rms: CudaFunction,
+    silu: CudaFunction,
     residual: CudaFunction,
+    fp16: bool,
+    norm_module: Arc<CudaModule>,
+    act_module: Arc<CudaModule>,
+}
+
+struct LnAffine {
+    w: CudaSlice<f32>,
+    b: CudaSlice<f32>,
+}
+
+struct LayerF32 {
+    norm1: LnAffine,
+    norm2: LnAffine,
 }
 
 struct LayerW {
@@ -187,8 +207,10 @@ pub(crate) struct AudioCuda {
     conv3_b: CudaSlice<f32>,
     conv_out_w: CudaSlice<bf16>,
     layers: Vec<LayerW>,
+    layer_f32: Vec<LayerF32>,
     ln_post_w: CudaSlice<bf16>,
     ln_post_b: CudaSlice<bf16>,
+    ln_post_f32: Option<LnAffine>,
     proj: ProjW,
     sinusoid: CudaSlice<bf16>,
     zeros: CudaSlice<bf16>,
@@ -203,11 +225,11 @@ impl AudioCuda {
         sinusoid: &[bf16],
         scale: f32,
     ) -> Result<Self> {
-        expect_stack(stack)?;
+        crate::sophon::expect_stack(stack)?;
         ensure!(sinusoid.len() == HIDDEN, "sinusoid length");
         let fp16 = device.info.arch.fp16_stored_half();
         let stream = device.stream.clone();
-        let kernels = load_kernels(&device.ctx)?;
+        let kernels = load_kernels(&device.ctx, fp16)?;
         let common = CommonOpsRef::new(&device.ctx)?;
         let blas = new_blas(device, &stream)?;
         let narrow = fp16;
@@ -224,6 +246,12 @@ impl AudioCuda {
             narrow,
         )?;
         let layers = upload_layers(&stream, stack, narrow)?;
+        let (layer_f32, ln_post_f32) = if fp16 {
+            let (rows, post) = upload_ln_f32(&stream, stack)?;
+            (rows, Some(post))
+        } else {
+            (Vec::new(), None)
+        };
         let ln_post_w = upload_bf16(
             &stream,
             "audio_tower.ln_post.weight",
@@ -323,8 +351,10 @@ impl AudioCuda {
             conv3_b,
             conv_out_w,
             layers,
+            layer_f32,
             ln_post_w,
             ln_post_b,
+            ln_post_f32,
             proj,
             sinusoid,
             zeros,
@@ -336,6 +366,7 @@ impl AudioCuda {
     }
 
     pub(crate) fn forward(&mut self, mel: &[bf16], split_last: bool) -> Result<Vec<bf16>> {
+        self.prepare_fp16_faults()?;
         self.stage_mel(mel)?;
         self.conv_stage(
             0,
@@ -371,15 +402,23 @@ impl AudioCuda {
             self.layer(index, split_last)?;
         }
         self.project_out()?;
-        let AudioCuda { stream, work, .. } = self;
-        let out = stream.clone_dtoh(&work.proj_out)?;
-        Ok(out)
+        self.finish_fp16_faults()?;
+        let host = {
+            let AudioCuda { stream, work, .. } = self;
+            stream.clone_dtoh(&work.proj_out)?
+        };
+        if self.fp16 {
+            crate::sophon::decode_stored_half(&host)
+        } else {
+            require_finite("audio output", &host)?;
+            Ok(host)
+        }
     }
 
     fn stage_mel(&mut self, mel: &[bf16]) -> Result<()> {
         ensure!(mel.len() == MEL_BINS * CHUNK, "audio chunk length");
         let narrowed = if self.fp16 {
-            Some(narrow_audio("mel", mel)?)
+            Some(crate::sophon::narrow_audio("mel", mel)?)
         } else {
             require_finite("mel", mel)?;
             None
@@ -413,7 +452,17 @@ impl AudioCuda {
             _ => bail!("audio conv index {index}"),
         };
         let count = conv_f32(stream, &self.kernels, &self.work, geom, weight, bias, src)?;
-        gelu_exact(&self.common, stream, &self.work, count)
+        if self.fp16 {
+            launch_gelu_f16(
+                &self.kernels.gelu_f16,
+                stream,
+                pointer(&self.work.scratch, stream),
+                pointer(&self.work.nchw, stream),
+                count,
+            )
+        } else {
+            gelu_exact(&self.common, stream, &self.work, count)
+        }
     }
 
     fn permute(&self) -> Result<()> {
@@ -465,6 +514,26 @@ impl AudioCuda {
     }
 
     fn norm(&self, index: usize, first: bool) -> Result<()> {
+        if self.fp16 {
+            let affine = self
+                .layer_f32
+                .get(index)
+                .context("fp16 layer-norm affine")?;
+            let pair = if first { &affine.norm1 } else { &affine.norm2 };
+            return launch_layer_norm_f16(
+                &self.kernels.layer_norm_f16,
+                &self.stream,
+                LnF16 {
+                    x: &self.work.hidden,
+                    weight: &pair.w,
+                    bias: &pair.b,
+                    y: &self.work.normed,
+                    rows: ROWS_ENC,
+                    cols: DIM,
+                    eps: LN_EPS,
+                },
+            );
+        }
         let layer = &self.layers[index];
         let (weight, bias) = if first {
             (&layer.norm1_w, &layer.norm1_b)
@@ -565,13 +634,23 @@ impl AudioCuda {
             },
             &self.work.ffn,
         )?;
-        gelu_rows(
-            &self.common,
-            stream,
-            &self.work.ffn,
-            &self.work.ffn_act,
-            FFN_N,
-        )?;
+        if self.fp16 {
+            launch_gelu_f16(
+                &self.kernels.gelu_f16,
+                stream,
+                pointer(&self.work.ffn, stream),
+                pointer(&self.work.ffn_act, stream),
+                FFN_N,
+            )?;
+        } else {
+            gelu_rows(
+                &self.common,
+                stream,
+                &self.work.ffn,
+                &self.work.ffn_act,
+                FFN_N,
+            )?;
+        }
         project(
             &self.blas,
             stream,
@@ -645,47 +724,45 @@ impl AudioCuda {
     fn attend_f16(&mut self, start: usize, len: usize) -> Result<()> {
         let q_from = start * D_MODEL;
         let n = len * D_MODEL;
-        let q_to = q_from + n;
-        let q_f = as_f16(&self.stream.clone_dtoh(&self.work.q.slice(q_from..q_to))?);
-        let k_f = as_f16(&self.stream.clone_dtoh(&self.work.packed_k.slice(..n))?);
-        let v_f = as_f16(&self.stream.clone_dtoh(&self.work.packed_v.slice(..n))?);
+        let bytes = n.checked_mul(2).context("fp16 attention bytes")?;
+        let q_src = ptr_at(&self.work.q, &self.stream, q_from)?;
+        let k_src = pointer(&self.work.packed_k, &self.stream);
+        let v_src = pointer(&self.work.packed_v, &self.stream);
+        let (q_dst, k_dst, v_dst) = {
+            let bufs = self.f16.as_ref().context("fp16 attention buffers")?;
+            (
+                pointer(&bufs.q, &self.stream),
+                pointer(&bufs.k, &self.stream),
+                pointer(&bufs.v, &self.stream),
+            )
+        };
+        unsafe {
+            copy::dtod_raw(q_dst, q_src, bytes, &self.stream)?;
+            copy::dtod_raw(k_dst, k_src, bytes, &self.stream)?;
+            copy::dtod_raw(v_dst, v_src, bytes, &self.stream)?;
+        }
         {
-            let AudioCuda {
-                stream,
-                f16,
-                flash_f16,
-                ..
-            } = self;
+            let AudioCuda { f16, flash_f16, .. } = self;
             let bufs = f16.as_mut().context("fp16 attention buffers")?;
-            stream.memcpy_htod(&q_f, &mut bufs.q.slice_mut(..n))?;
-            stream.memcpy_htod(&k_f, &mut bufs.k.slice_mut(..n))?;
-            stream.memcpy_htod(&v_f, &mut bufs.v.slice_mut(..n))?;
             let flash = flash_f16.as_mut().context("fp16 audio attention")?;
-            let q = &bufs.q;
-            let k = &bufs.k;
-            let v = &bufs.v;
-            let out = &mut bufs.out;
             flash.run_f16(
-                &q.slice(..n),
+                &bufs.q.slice(..n),
                 D_MODEL,
-                &k.slice(..n),
-                &v.slice(..n),
-                &mut out.slice_mut(..n),
+                &bufs.k.slice(..n),
+                &bufs.v.slice(..n),
+                &mut bufs.out.slice_mut(..n),
                 (len, len, len),
             )?;
         }
-        let out_host = self.stream.clone_dtoh(
-            &self
-                .f16
-                .as_ref()
-                .context("fp16 attention buffers")?
-                .out
-                .slice(..n),
-        )?;
-        let back = as_bf16(&out_host);
-        Ok(self
-            .stream
-            .memcpy_htod(&back, &mut self.work.attn.slice_mut(q_from..q_to))?)
+        let out_src = pointer(
+            &self.f16.as_ref().context("fp16 attention buffers")?.out,
+            &self.stream,
+        );
+        let attn_dst = ptr_at(&self.work.attn, &self.stream, q_from)?;
+        unsafe {
+            copy::dtod_raw(attn_dst, out_src, bytes, &self.stream)?;
+        }
+        Ok(())
     }
 
     fn project_out(&mut self) -> Result<()> {
@@ -700,6 +777,25 @@ impl AudioCuda {
     }
 
     fn ln_post(&self) -> Result<()> {
+        if self.fp16 {
+            let pair = self
+                .ln_post_f32
+                .as_ref()
+                .context("fp16 layer-norm affine")?;
+            return launch_layer_norm_f16(
+                &self.kernels.layer_norm_f16,
+                &self.stream,
+                LnF16 {
+                    x: &self.work.hidden,
+                    weight: &pair.w,
+                    bias: &pair.b,
+                    y: &self.work.normed,
+                    rows: ROWS_ENC,
+                    cols: DIM,
+                    eps: LN_EPS,
+                },
+            );
+        }
         layer_norm(
             &self.common,
             &self.stream,
@@ -747,6 +843,16 @@ impl AudioCuda {
     }
 
     fn rms_pre(&self) -> Result<()> {
+        if self.fp16 {
+            return launch_rms_f16(
+                &self.kernels.rms,
+                &self.stream,
+                &self.proj.ln_pre,
+                &self.work.stack,
+                &self.work.pre,
+                DIN_U,
+            );
+        }
         rms(
             &self.common,
             &self.stream,
@@ -808,6 +914,28 @@ impl AudioCuda {
 
     fn swiglu_mid(&self) -> Result<()> {
         let stream = &self.stream;
+        if self.fp16 {
+            let rows = proj_valid_rows()?;
+            let count = rows * MID;
+            let gate = pointer(&self.work.gate, stream);
+            let up = pointer(&self.work.value, stream);
+            let y = pointer(&self.work.mid, stream);
+            let cfg = ops::silu_mul_split_grid(count, gate, up, y)?;
+            let n = i32::try_from(count)?;
+            // mode 0 stores SiLU, then the product, each rounded to fp16.
+            let mode = 0i32;
+            unsafe {
+                stream
+                    .launch_builder(&self.kernels.silu)
+                    .arg(&gate)
+                    .arg(&up)
+                    .arg(&y)
+                    .arg(&n)
+                    .arg(&mode)
+                    .launch(cfg)?;
+            }
+            return Ok(());
+        }
         let rows = domain(&self.meta, stream)?;
         let x = plane(&self.work.gate, stream, ROWS_PROJ, MID_U)?;
         let up = plane(&self.work.value, stream, ROWS_PROJ, MID_U)?;
@@ -816,6 +944,16 @@ impl AudioCuda {
     }
 
     fn rms_mid(&self) -> Result<()> {
+        if self.fp16 {
+            return launch_rms_f16(
+                &self.kernels.rms,
+                &self.stream,
+                &self.proj.ln_mid,
+                &self.work.mid,
+                &self.work.value,
+                MID_U,
+            );
+        }
         rms(
             &self.common,
             &self.stream,
@@ -843,6 +981,22 @@ impl AudioCuda {
             },
             &self.work.proj_out,
         )
+    }
+
+    fn prepare_fp16_faults(&self) -> Result<()> {
+        if !self.fp16 {
+            return Ok(());
+        }
+        clear_fp16_fault(&self.stream, &self.kernels.norm_module)?;
+        clear_fp16_fault(&self.stream, &self.kernels.act_module)
+    }
+
+    fn finish_fp16_faults(&self) -> Result<()> {
+        if !self.fp16 {
+            return Ok(());
+        }
+        read_fp16_fault(&self.stream, &self.kernels.norm_module, "audio norm")?;
+        read_fp16_fault(&self.stream, &self.kernels.act_module, "audio act")
     }
 
     fn bind(&mut self) -> Result<()> {
@@ -997,13 +1151,12 @@ fn conv_f32(
         out_spatial,
         i64::from(geom.out_channels),
     )?;
-    launch_downcast(
-        stream,
-        &kernels.downcast,
-        nchw,
-        scratch,
-        u32::try_from(out_count)?,
-    )?;
+    let downcast = if kernels.fp16 {
+        &kernels.downcast_f16
+    } else {
+        &kernels.downcast
+    };
+    launch_downcast(stream, downcast, nchw, scratch, u32::try_from(out_count)?)?;
     Ok(out_count)
 }
 
@@ -1311,11 +1464,15 @@ fn launch_pack(
     Ok(())
 }
 
-fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>) -> Result<Kernels> {
+fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>, fp16: bool) -> Result<Kernels> {
     let speech = cubin::module(ctx, "speech_ops")?;
     let common = cubin::module(ctx, "q38_common")?;
     let vision = cubin::module(ctx, "vision_ops")?;
     let norm = cubin::module(ctx, "norm")?;
+    let act = cubin::module(ctx, "act")?;
+    let residual = norm.load_function("residual")?;
+    let rms = norm.load_function("rms_norm")?;
+    let silu = act.load_function("silu_mul_split")?;
     Ok(Kernels {
         conv: speech.load_function("speech_conv2d_f32")?,
         transpose_f32: common.load_function("transpose_f32")?,
@@ -1323,7 +1480,15 @@ fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>) -> Result<Kernels> 
         pack: common.load_function("pack_heads_bf16")?,
         upcast: vision.load_function("vision_upcast_f32")?,
         downcast: vision.load_function("vision_downcast_f32_to_bf16_checked")?,
-        residual: norm.load_function("residual")?,
+        downcast_f16: vision.load_function("vision_downcast_f32_to_f16_checked")?,
+        gelu_f16: common.load_function("q38_gelu_f16")?,
+        layer_norm_f16: common.load_function("q38_layer_norm_f16")?,
+        rms,
+        silu,
+        residual,
+        fp16,
+        norm_module: norm,
+        act_module: act,
     })
 }
 
@@ -1475,12 +1640,55 @@ fn upload_bf16(
     narrow: bool,
 ) -> Result<CudaSlice<bf16>> {
     if narrow {
-        let host = narrow_audio(name, values)?;
-        Ok(stream.clone_htod(&host)?)
+        let host = crate::sophon::narrow_audio(name, values)?;
+        let out = stream.clone_htod(&host)?;
+        Ok(out)
     } else {
         require_finite(name, values)?;
-        Ok(stream.clone_htod(values)?)
+        let out = stream.clone_htod(values)?;
+        Ok(out)
     }
+}
+
+fn upload_ln_f32(
+    stream: &Arc<CudaStream>,
+    stack: &AudioStack,
+) -> Result<(Vec<LayerF32>, LnAffine)> {
+    let mut rows = Vec::with_capacity(LAYERS);
+    for (index, layer) in stack.layers.iter().enumerate() {
+        let prefix = format!("audio_tower.layers.{index}");
+        rows.push(LayerF32 {
+            norm1: LnAffine {
+                w: upload_f32(
+                    stream,
+                    &format!("{prefix}.self_attn_layer_norm.weight"),
+                    &layer.norm1_w,
+                )?,
+                b: upload_f32(
+                    stream,
+                    &format!("{prefix}.self_attn_layer_norm.bias"),
+                    &layer.norm1_b,
+                )?,
+            },
+            norm2: LnAffine {
+                w: upload_f32(
+                    stream,
+                    &format!("{prefix}.final_layer_norm.weight"),
+                    &layer.norm2_w,
+                )?,
+                b: upload_f32(
+                    stream,
+                    &format!("{prefix}.final_layer_norm.bias"),
+                    &layer.norm2_b,
+                )?,
+            },
+        });
+    }
+    let post = LnAffine {
+        w: upload_f32(stream, "audio_tower.ln_post.weight", &stack.ln_post_w)?,
+        b: upload_f32(stream, "audio_tower.ln_post.bias", &stack.ln_post_b)?,
+    };
+    Ok((rows, post))
 }
 
 fn upload_f32(stream: &Arc<CudaStream>, name: &str, values: &[bf16]) -> Result<CudaSlice<f32>> {
@@ -1497,67 +1705,160 @@ fn require_finite(name: &str, values: &[bf16]) -> Result<()> {
     Ok(())
 }
 
-fn narrow_audio(name: &str, values: &[bf16]) -> Result<Vec<bf16>> {
-    let mut out = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().copied().enumerate() {
-        let x = value.to_f32();
-        if !x.is_finite() {
-            bail!("non-finite {name} index {index}");
-        }
-        if x.abs() > 65504.0 {
-            bail!("{name} index {index} exceeds fp16 finite range");
-        }
-        out.push(bf16::from_bits(half::f16::from_f32(x).to_bits()));
+struct LnF16<'a> {
+    x: &'a CudaSlice<bf16>,
+    weight: &'a CudaSlice<f32>,
+    bias: &'a CudaSlice<f32>,
+    y: &'a CudaSlice<bf16>,
+    rows: u32,
+    cols: u32,
+    eps: f32,
+}
+
+fn proj_valid_rows() -> Result<usize> {
+    let rows = META[1];
+    ensure!(rows > 0 && rows <= META[3], "projector valid rows");
+    usize::try_from(rows).context("projector valid rows")
+}
+
+fn launch_gelu_f16(
+    kernel: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    src: u64,
+    dst: u64,
+    count: usize,
+) -> Result<()> {
+    let rows = u32::try_from(count)?;
+    let one = 1u32;
+    let stride = 1u64;
+    let mode = GeluMode::Exact as i32;
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(&src)
+            .arg(&dst)
+            .arg(&rows)
+            .arg(&one)
+            .arg(&one)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&mode)
+            .launch(ops::grid(count.div_ceil(256).min(65535), 256))?;
     }
-    Ok(out)
-}
-
-#[cfg(feature = "cuda")]
-fn as_f16(values: &[bf16]) -> Vec<half::f16> {
-    values
-        .iter()
-        .map(|value| half::f16::from_bits(value.to_bits()))
-        .collect()
-}
-
-#[cfg(feature = "cuda")]
-fn as_bf16(values: &[half::f16]) -> Vec<bf16> {
-    values
-        .iter()
-        .map(|value| bf16::from_bits(value.to_bits()))
-        .collect()
-}
-
-fn expect_stack(stack: &AudioStack) -> Result<()> {
-    ensure!(
-        stack.mel_bins == MEL_BINS
-            && stack.conv_hidden == CONV_HIDDEN
-            && stack.d_model == D_MODEL
-            && stack.n_window == 50
-            && stack.max_positions == TIME
-            && stack.layers.len() == LAYERS
-            && stack.conv1_w.len() == CONV_HIDDEN * 9
-            && stack.conv2_w.len() == CONV_HIDDEN * CONV_HIDDEN * 9
-            && stack.conv3_w.len() == CONV_HIDDEN * CONV_HIDDEN * 9
-            && stack.conv_out_w.len() == D_MODEL * FLAT_IN
-            && stack.ln_post_w.len() == D_MODEL
-            && stack.ln_post_b.len() == D_MODEL
-            && stack.projector.stack == STACK
-            && stack.projector.ln_pre.len() == DIN
-            && stack.projector.linear_1.len() == PROJ_HID * DIN
-            && stack.projector.ln_mid.len() == MID
-            && stack.projector.linear_2.len() == TEXT * MID,
-        "audio stack shape"
-    );
-    ensure!(
-        stack.layers.iter().all(|layer| {
-            layer.activation == AudioActivation::GeluExact
-                && layer.heads == HEADS
-                && layer.q_w.len() == D_MODEL * D_MODEL
-                && layer.fc1_w.len() == FFN * D_MODEL
-                && layer.fc2_w.len() == D_MODEL * FFN
-        }),
-        "audio layer shape"
-    );
     Ok(())
+}
+
+fn launch_layer_norm_f16(
+    kernel: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    spec: LnF16<'_>,
+) -> Result<()> {
+    let x = pointer(spec.x, stream);
+    let weight = pointer(spec.weight, stream);
+    let bias = pointer(spec.bias, stream);
+    let y = pointer(spec.y, stream);
+    let heads = 1u32;
+    let stride0 = u64::from(spec.cols);
+    let stride1 = u64::from(spec.cols);
+    let stride2 = 1u64;
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(&x)
+            .arg(&weight)
+            .arg(&bias)
+            .arg(&y)
+            .arg(&spec.rows)
+            .arg(&heads)
+            .arg(&spec.cols)
+            .arg(&stride0)
+            .arg(&stride1)
+            .arg(&stride2)
+            .arg(&stride0)
+            .arg(&stride1)
+            .arg(&stride2)
+            .arg(&spec.eps)
+            .launch(ops::grid(usize::try_from(spec.rows)?, 256))?;
+    }
+    Ok(())
+}
+
+fn launch_rms_f16(
+    kernel: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    weight: &CudaSlice<bf16>,
+    x: &CudaSlice<bf16>,
+    y: &CudaSlice<bf16>,
+    cols: u32,
+) -> Result<()> {
+    // META[1] is valid_rows. rms_norm runs one block per given row.
+    let rows = META[1];
+    ensure!(rows > 0 && rows <= META[3], "projector valid rows");
+    let x = pointer(x, stream);
+    let weight = pointer(weight, stream);
+    let y = pointer(y, stream);
+    let dim = i32::try_from(cols)?;
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(&x)
+            .arg(&weight)
+            .arg(&y)
+            .arg(&rows)
+            .arg(&dim)
+            .arg(&RMS_EPS)
+            .launch(LaunchConfig {
+                grid_dim: (u32::try_from(rows)?, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    Ok(())
+}
+
+fn clear_fp16_fault(stream: &Arc<CudaStream>, module: &Arc<CudaModule>) -> Result<()> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (stream, module);
+        bail!("FP16 store check requires CUDA");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let mut symbol = module.get_global("ff_fp16_store_fault", stream)?;
+        ensure!(
+            symbol.len() == 4,
+            "ff_fp16_store_fault is {} bytes",
+            symbol.len()
+        );
+        stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
+        Ok(())
+    }
+}
+
+fn read_fp16_fault(stream: &Arc<CudaStream>, module: &Arc<CudaModule>, tensor: &str) -> Result<()> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (stream, module, tensor);
+        bail!("FP16 store check requires CUDA");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let mut symbol = module.get_global("ff_fp16_store_fault", stream)?;
+        ensure!(
+            symbol.len() == 4,
+            "ff_fp16_store_fault is {} bytes",
+            symbol.len()
+        );
+        let bytes = stream.clone_dtoh(&symbol)?;
+        stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
+        ensure!(
+            bytes == [0u8; 4],
+            "FP16 store of {tensor} is non-finite or above 65504"
+        );
+        Ok(())
+    }
 }

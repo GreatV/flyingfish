@@ -240,6 +240,7 @@ const ROCM_KERNELS: &[&str] = &[
     "tree/tree_rope_kv",
     "flow",
     "modulate",
+    "speech_ops",
 ];
 
 fn wave32_rdna_arch(arch: &str) -> bool {

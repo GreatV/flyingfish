@@ -17,6 +17,7 @@ pub use audio::{
 };
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use audio_cuda::forward_audio_chunk;
+pub(crate) use audio_cuda::{decode_stored_half, expect_stack, narrow_audio};
 pub use audio_stack::{AUDIO_STACK_BF16_F32_MAX_ABS, AudioStack};
 pub use dequant::channel_weight_bf16;
 pub use thinker_config::{ThinkerArm, read_thinker};
@@ -113,6 +114,7 @@ pub struct SafetensorsHeader {
     pub header_len: u64,
     pub data_end: u64,
     pub file_len: u64,
+    pub spans: BTreeMap<String, (u64, u64)>,
 }
 
 pub fn read_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
@@ -242,6 +244,7 @@ fn parse_header(header_len: u64, bytes: &[u8], file_len: u64) -> Result<Safetens
     decoder.end().context("safetensors json")?;
     let mut tensors = Census::new();
     let mut spans = Vec::new();
+    let mut span_map = BTreeMap::new();
     for (name, entry) in entries {
         let dtype = parse_dtype(&entry.dtype, &name)?;
         let shape = parse_shape(&entry.shape, &name)?;
@@ -256,6 +259,10 @@ fn parse_header(header_len: u64, bytes: &[u8], file_len: u64) -> Result<Safetens
         );
         ensure!(
             tensors.insert(name.clone(), header).is_none(),
+            "duplicate tensor {name}"
+        );
+        ensure!(
+            span_map.insert(name.clone(), (start, end)).is_none(),
             "duplicate tensor {name}"
         );
         spans.push((start, end, name.clone()));
@@ -276,6 +283,7 @@ fn parse_header(header_len: u64, bytes: &[u8], file_len: u64) -> Result<Safetens
         header_len,
         data_end: cursor,
         file_len,
+        spans: span_map,
     })
 }
 
@@ -604,29 +612,33 @@ pub(crate) struct MappedSafetensors {
     _file: File,
     map: Mmap,
     data_start: usize,
-    spans: BTreeMap<String, (u64, u64)>,
     header: SafetensorsHeader,
 }
 
 impl MappedSafetensors {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let header = read_safetensors_header(path)?;
         let file = File::open(path).context("open safetensors")?;
         let map = unsafe { MmapOptions::new().map(&file)? };
         let map_len = u64::try_from(map.len()).context("mmap length")?;
-        ensure!(map_len == header.file_len, "mmap length {map_len}");
-        let spans = tensor_spans(path)?;
-        ensure!(spans.len() == header.tensors.len(), "span count");
-        let data_start = usize::try_from(
-            8u64.checked_add(header.header_len)
-                .context("safetensors data start")?,
-        )
-        .context("safetensors data start")?;
+        ensure!(map_len >= 8, "safetensors length");
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&map[..8]);
+        let header_len = u64::from_le_bytes(prefix);
+        ensure!(
+            header_len <= HEADER_CAP,
+            "safetensors header length {header_len}"
+        );
+        let header_bytes = usize::try_from(header_len).context("safetensors header length")?;
+        let data_start = 8usize
+            .checked_add(header_bytes)
+            .context("safetensors data start")?;
+        ensure!(map.len() >= data_start, "safetensors header");
+        let header = parse_header(header_len, &map[8..data_start], map_len)?;
+        ensure!(header.spans.len() == header.tensors.len(), "span count");
         Ok(Self {
             _file: file,
             map,
             data_start,
-            spans,
             header,
         })
     }
@@ -638,6 +650,7 @@ impl MappedSafetensors {
             .get(name)
             .with_context(|| format!("missing {name}"))?;
         let (start, end) = self
+            .header
             .spans
             .get(name)
             .with_context(|| format!("missing {name}"))?;
@@ -677,36 +690,6 @@ pub(crate) fn copied_bf16(tensor: &CopiedTensor) -> Result<Vec<bf16>> {
         .iter()
         .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
         .collect())
-}
-
-fn tensor_spans(path: &Path) -> Result<BTreeMap<String, (u64, u64)>> {
-    let mut file = File::open(path).context("open safetensors")?;
-    let mut prefix = [0u8; 8];
-    file.read_exact(&mut prefix).context("safetensors length")?;
-    let header_len = u64::from_le_bytes(prefix);
-    let header_bytes = usize::try_from(header_len).context("safetensors header length")?;
-    let mut bytes = vec![0u8; header_bytes];
-    file.read_exact(&mut bytes).context("safetensors header")?;
-    let document: Value = serde_json::from_slice(&bytes).context("safetensors json")?;
-    let object = document.as_object().context("safetensors header object")?;
-    let mut spans = BTreeMap::new();
-    for (name, value) in object {
-        if name == "__metadata__" {
-            continue;
-        }
-        let entry = value.as_object().with_context(|| format!("{name} entry"))?;
-        let (start, end) = parse_offsets(
-            entry
-                .get("data_offsets")
-                .with_context(|| format!("{name} data_offsets"))?,
-            name,
-        )?;
-        ensure!(
-            spans.insert(name.clone(), (start, end)).is_none(),
-            "duplicate tensor {name}"
-        );
-    }
-    Ok(spans)
 }
 
 pub fn reject_flash_encoder_names<I, S>(names: I) -> Result<()>
