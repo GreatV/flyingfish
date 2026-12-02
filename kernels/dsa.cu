@@ -1,6 +1,28 @@
 #include "q38_contract.cuh"
 #include "dsa_topk.cuh"
 #include <climits>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+#endif
+
+// Activations use FP16 stored half on sm_75; resident weights (ape, kv_b) stay raw BF16.
+__device__ __forceinline__ float dsa_load_half(__nv_bfloat16 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return ff_f32_from_f16(v);
+#else
+    return __bfloat162float(v);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 dsa_store_half(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+    return rounded;
+#else
+    return __float2bfloat16_rn(v);
+#endif
+}
 
 #define DSA_INDEX_HEADS 32
 #define DSA_INDEX_DIM 128
@@ -89,7 +111,7 @@ void dsa_append(const __nv_bfloat16* input_latent, const __nv_bfloat16* input_pa
     }
     for (int d = threadIdx.x; d < DSA_PACKED_WIDTH; d += blockDim.x) {
         const __nv_bfloat16 value = d == 2 * DSA_INDEX_DIM
-            ? __float2bfloat16_rn(1.0f)
+            ? dsa_store_half(1.0f)
             : input_packed[(size_t)row * DSA_PACKED_WIDTH + d];
         packed[(size_t)physical * DSA_PACKED_WIDTH + d] = value;
     }
@@ -114,19 +136,19 @@ void dsa_pool(const __nv_bfloat16* packed, __nv_bfloat16* pool_keys,
         bool inside = logical < meta->key_count;
         int physical = inside ? (int)(logical % meta->capacity) : 0;
         bool valid = inside && token_ids[physical] == logical &&
-                     __bfloat162float(packed[(size_t)physical * DSA_PACKED_WIDTH +
-                                             2 * DSA_INDEX_DIM]) != 0.0f;
+                     dsa_load_half(packed[(size_t)physical * DSA_PACKED_WIDTH +
+                                          2 * DSA_INDEX_DIM]) != 0.0f;
         complete = complete && valid;
         size_t at = (size_t)physical * DSA_PACKED_WIDTH;
-        logits[j] = valid ? __bfloat162float(packed[at + DSA_INDEX_DIM + channel]) +
+        logits[j] = valid ? dsa_load_half(packed[at + DSA_INDEX_DIM + channel]) +
                                 __bfloat162float(ape[j * DSA_INDEX_DIM + channel])
                           : -INFINITY;
-        keys[j] = __bfloat162float(packed[at + channel]);
+        keys[j] = dsa_load_half(packed[at + channel]);
     }
     int output = pool % pool_capacity;
     if (threadIdx.x == 0) pool_ids[output] = complete ? pool : -1;
     if (!complete) {
-        pool_keys[(size_t)output * DSA_INDEX_DIM + channel] = __float2bfloat16_rn(0.0f);
+        pool_keys[(size_t)output * DSA_INDEX_DIM + channel] = dsa_store_half(0.0f);
         return;
     }
     float largest = fmaxf(fmaxf(logits[0], logits[1]), fmaxf(logits[2], logits[3]));
@@ -140,7 +162,7 @@ void dsa_pool(const __nv_bfloat16* packed, __nv_bfloat16* pool_keys,
         float probability = bround(logits[j] / sum);
         value += bround(probability * keys[j]);
     }
-    pool_keys[(size_t)output * DSA_INDEX_DIM + channel] = __float2bfloat16_rn(value);
+    pool_keys[(size_t)output * DSA_INDEX_DIM + channel] = dsa_store_half(value);
 }
 
 extern "C" __global__ __launch_bounds__(1024, 1)
@@ -162,18 +184,18 @@ void dsa_index_score_topk(const __nv_bfloat16* q, const __nv_bfloat16* weights,
     __shared__ float rejected;
     __shared__ bool query_valid;
     for (int i = tid; i < DSA_INDEX_HEADS * DSA_INDEX_DIM; i += blockDim.x) {
-        sq[i] = __bfloat162float(q[(size_t)row * DSA_INDEX_HEADS * DSA_INDEX_DIM + i]);
+        sq[i] = dsa_load_half(q[(size_t)row * DSA_INDEX_HEADS * DSA_INDEX_DIM + i]);
     }
     if (tid < DSA_INDEX_HEADS) {
-        sw[tid] = __bfloat162float(weights[(size_t)row * DSA_INDEX_HEADS + tid]) *
+        sw[tid] = dsa_load_half(weights[(size_t)row * DSA_INDEX_HEADS + tid]) *
                   0.1767766922712326f;
     }
     if (tid == 0) {
         int physical = position % meta->capacity;
         query_valid = position >= live_begin && position < meta->key_count &&
                       token_ids[physical] == position &&
-                      __bfloat162float(packed[(size_t)physical * DSA_PACKED_WIDTH +
-                                              2 * DSA_INDEX_DIM]) != 0.0f;
+                      dsa_load_half(packed[(size_t)physical * DSA_PACKED_WIDTH +
+                                           2 * DSA_INDEX_DIM]) != 0.0f;
         heap.size = 0;
         rejected = -INFINITY;
     }
@@ -190,7 +212,7 @@ void dsa_index_score_topk(const __nv_bfloat16* q, const __nv_bfloat16* weights,
             bool candidate = end <= position && end >= live_begin &&
                              pool_ids[physical_pool] == pool;
             if (tid < DSA_INDEX_DIM) {
-                sk[tid] = candidate ? __bfloat162float(
+                sk[tid] = candidate ? dsa_load_half(
                               pool_keys[(size_t)physical_pool * DSA_INDEX_DIM + tid])
                                     : 0.0f;
             }
@@ -247,15 +269,15 @@ void dsa_expand_indices(const int* selected, const __nv_bfloat16* packed,
         int physical = position % meta->capacity;
         query_valid = position >= live_begin && position < meta->key_count &&
                       token_ids[physical] == position &&
-                      __bfloat162float(packed[(size_t)physical * DSA_PACKED_WIDTH +
-                                              2 * DSA_INDEX_DIM]) != 0.0f;
+                      dsa_load_half(packed[(size_t)physical * DSA_PACKED_WIDTH +
+                                           2 * DSA_INDEX_DIM]) != 0.0f;
         int visible = live_begin - meta->first_key;
         if (query_valid) {
             for (int logical = live_begin; logical <= position; ++logical) {
                 int slot = logical % meta->capacity;
                 visible += token_ids[slot] == logical &&
-                           __bfloat162float(packed[(size_t)slot * DSA_PACKED_WIDTH +
-                                                   2 * DSA_INDEX_DIM]) != 0.0f;
+                           dsa_load_half(packed[(size_t)slot * DSA_PACKED_WIDTH +
+                                                2 * DSA_INDEX_DIM]) != 0.0f;
             }
         }
         tail_count = query_valid ? visible % DSA_POOL : 0;
@@ -284,8 +306,8 @@ void dsa_expand_indices(const int* selected, const __nv_bfloat16* packed,
                 int physical = logical % meta->capacity;
                 bool valid = logical >= live_begin && logical <= position &&
                              token_ids[physical] == logical &&
-                             __bfloat162float(packed[(size_t)physical * DSA_PACKED_WIDTH +
-                                                     2 * DSA_INDEX_DIM]) != 0.0f;
+                             dsa_load_half(packed[(size_t)physical * DSA_PACKED_WIDTH +
+                                                  2 * DSA_INDEX_DIM]) != 0.0f;
                 if (!valid) logical = -1;
             }
         }
@@ -305,7 +327,7 @@ void dsa_sparse_attention(const __nv_bfloat16* q, const __nv_bfloat16* latent,
     int live_begin = dsa_live_begin(meta);
     __shared__ float sq[DSA_HEAD_DIM], sl[DSA_LATENT_DIM], sr[8], sp[4];
     for (int d = tid; d < DSA_HEAD_DIM; d += blockDim.x) {
-        sq[d] = __bfloat162float(q[((size_t)row * DSA_Q_HEADS + head) * DSA_HEAD_DIM + d]);
+        sq[d] = dsa_load_half(q[((size_t)row * DSA_Q_HEADS + head) * DSA_HEAD_DIM + d]);
     }
     if (tid == 0) {
         sp[0] = sinks ? sinks[head] : -INFINITY;
@@ -320,7 +342,7 @@ void dsa_sparse_attention(const __nv_bfloat16* q, const __nv_bfloat16* latent,
         valid = valid && token_ids[physical] == logical;
         if (!valid) continue;
         for (int d = tid; d < DSA_LATENT_DIM; d += blockDim.x) {
-            sl[d] = __bfloat162float(latent[(size_t)physical * DSA_LATENT_DIM + d]);
+            sl[d] = dsa_load_half(latent[(size_t)physical * DSA_LATENT_DIM + d]);
         }
         __syncthreads();
         float key = 0.0f;
@@ -360,7 +382,7 @@ void dsa_sparse_attention(const __nv_bfloat16* q, const __nv_bfloat16* latent,
     }
     float value = sp[1] > 0.0f ? accumulator / sp[1] : 0.0f;
     out[((size_t)row * DSA_Q_HEADS + head) * DSA_HEAD_DIM + tid] =
-        __float2bfloat16_rn(value);
+        dsa_store_half(value);
 }
 
 extern "C" __global__ __launch_bounds__(512, 1)
@@ -374,7 +396,7 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
     int lane = tid & 31, warp = tid >> 5;
     __shared__ float query[512], score[64], reduction[16], stats[4];
     __shared__ int physical[64];
-    query[tid] = __bfloat162float(q[((size_t)row * 64 + head) * 512 + tid]);
+    query[tid] = dsa_load_half(q[((size_t)row * 64 + head) * 512 + tid]);
     if (tid == 0) { stats[0] = -1e30f; stats[1] = 0.0f; }
     __syncthreads();
     float accumulator = 0.0f;
@@ -388,7 +410,7 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
         __syncthreads();
         for (int slot = 0; slot < 64; ++slot) {
             int at = physical[slot];
-            float dot = at >= 0 ? query[tid] * __bfloat162float(latent[(size_t)at * 512 + tid]) : 0.0f;
+            float dot = at >= 0 ? query[tid] * dsa_load_half(latent[(size_t)at * 512 + tid]) : 0.0f;
             for (int delta = 16; delta > 0; delta >>= 1) dot += __shfl_down_sync(FF_WARP_MASK, dot, delta);
             if (lane == 0) reduction[warp] = dot;
             __syncthreads();
@@ -415,13 +437,13 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
         accumulator *= stats[2];
         for (int slot = 0; slot < 64; ++slot) {
             int at = physical[slot];
-            if (at >= 0) accumulator = fmaf(score[slot], __bfloat162float(latent[(size_t)at * 512 + tid]), accumulator);
+            if (at >= 0) accumulator = fmaf(score[slot], dsa_load_half(latent[(size_t)at * 512 + tid]), accumulator);
         }
         __syncthreads();
     }
     if (tid == 0) stats[3] = stats[1] + (sinks ? expf(sinks[head] - stats[0]) : 0.0f);
     __syncthreads();
-    out[((size_t)row * 64 + head) * 512 + tid] = __float2bfloat16_rn(stats[3] > 0.0f ? accumulator / stats[3] : 0.0f);
+    out[((size_t)row * 64 + head) * 512 + tid] = dsa_store_half(stats[3] > 0.0f ? accumulator / stats[3] : 0.0f);
 }
 
 extern "C" __global__ __launch_bounds__(256, 1)
