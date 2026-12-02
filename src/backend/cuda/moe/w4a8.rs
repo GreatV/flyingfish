@@ -102,6 +102,31 @@ struct W4A8Dims {
     intermediate: u32,
 }
 
+pub(crate) struct RoutedActivation<'a> {
+    storage: &'a Tensor<u8, 1>,
+    source: u64,
+    width: u32,
+    codes: u64,
+    scales: u64,
+}
+
+impl RoutedActivation<'_> {
+    pub(super) fn bind(
+        &self,
+        x: &Tensor<bf16, 1>,
+        scratch: &Tensor<u8, 1>,
+        out: &Tensor<bf16, 1>,
+    ) -> Result<(u64, u64)> {
+        ensure!(
+            x.ptr == self.source && x.shape == [self.width] && x.stride == [1],
+            "routed activation belongs to another input row"
+        );
+        no_overlap(self.storage, scratch, "routed activation", "shared scratch")?;
+        no_overlap(self.storage, out, "routed activation", "shared output")?;
+        Ok((self.codes, self.scales))
+    }
+}
+
 fn align16(bytes: u64) -> u64 {
     bytes.div_ceil(16) * 16
 }
@@ -354,12 +379,12 @@ impl MoeExpertW4A8 {
     /// gate_up, the down-input quantization and the down launch, each reading
     /// its expert id, routed weight and weight addresses from device memory.
     /// Stream order serializes the shared scratch reuse.
-    pub fn run_dispatch<const ACCURATE: bool>(
+    pub(crate) fn run_dispatch<'a, const ACCURATE: bool>(
         &self,
         stream: &Arc<CudaStream>,
         input: W4A8Dispatch<'_>,
-        scratch: &Tensor<u8, 1>,
-    ) -> Result<()> {
+        scratch: &'a Tensor<u8, 1>,
+    ) -> Result<Option<RoutedActivation<'a>>> {
         let dims = validate_dispatch(&input, scratch)?;
         let (rows, top_k, experts) = (dims.rows, dims.top_k, dims.experts);
         let (hidden, intermediate) = (dims.hidden, dims.intermediate);
@@ -453,7 +478,13 @@ impl MoeExpertW4A8 {
                 }
             }
         }
-        Ok(())
+        Ok((rows == 1).then_some(RoutedActivation {
+            storage: scratch,
+            source: input.x.ptr,
+            width: hidden,
+            codes,
+            scales,
+        }))
     }
 }
 
@@ -520,13 +551,39 @@ fn validate_dispatch(
         contributions.shape,
         contributions.stride
     );
+    scratch.validate()?;
+    ensure!(
+        scratch.stride == [1]
+            && u64::from(scratch.shape[0]) >= scratch_bytes(hidden, input.intermediate),
+        "w4a8 dispatch requires contiguous scratch of sufficient length"
+    );
+    i32::try_from(experts)?;
     no_overlap(&input.x, &contributions, "x", "contributions")?;
+    no_overlap(&input.x, scratch, "x", "scratch")?;
+    no_overlap(&input.ids, &contributions, "ids", "contributions")?;
+    no_overlap(&input.ids, scratch, "ids", "scratch")?;
+    no_overlap(
+        &input.route_weights,
+        &contributions,
+        "route_weights",
+        "contributions",
+    )?;
+    no_overlap(&input.route_weights, scratch, "route_weights", "scratch")?;
+    no_overlap(&input.slots, &contributions, "slots", "contributions")?;
+    no_overlap(&input.slots, scratch, "slots", "scratch")?;
+    no_overlap(
+        &input.slot_valid,
+        &contributions,
+        "slot_valid",
+        "contributions",
+    )?;
+    no_overlap(&input.slot_valid, scratch, "slot_valid", "scratch")?;
+    no_overlap(scratch, &contributions, "scratch", "contributions")?;
     ensure!(
         input.swiglu_limit.is_finite() && input.swiglu_limit > 0.0,
         "w4a8 dispatch swiglu limit {} must be positive and finite",
         input.swiglu_limit
     );
-    scratch.validate()?;
     let intermediate = input.intermediate;
     #[cfg(test)]
     if let Some(capture) = input.projection_capture {
@@ -553,12 +610,6 @@ fn validate_dispatch(
     ensure!(
         intermediate >= W4A8_SCALE_BLOCK && intermediate.is_multiple_of(W4A8_SCALE_BLOCK),
         "w4a8 dispatch intermediate {intermediate} must be a positive multiple of {W4A8_SCALE_BLOCK}"
-    );
-    ensure!(
-        scratch.span_bytes >= scratch_bytes(hidden, intermediate),
-        "w4a8 dispatch scratch holds {} bytes, the call needs {}",
-        scratch.span_bytes,
-        scratch_bytes(hidden, intermediate)
     );
     let shared_gate_up = u64::from(hidden) + u64::from(hidden / W4A8_SCALE_BLOCK);
     let shared_down = u64::from(intermediate) + u64::from(intermediate / W4A8_SCALE_BLOCK);
@@ -942,6 +993,37 @@ mod tests {
             differing * 10 >= 256 * 9,
             "w4a8 fixture packs too many equal nibbles ({differing} of 256)"
         );
+    }
+
+    #[test]
+    fn routed_dispatch_checks_both_write_spans() -> Result<()> {
+        let hidden = 5120;
+        let intermediate = 2304;
+        let len = u32::try_from(scratch_bytes(hidden, intermediate))?;
+        let tmp = fake::<u8, 1>([len], 0x100000);
+        let mut output = fake_mut::<bf16, 3>([1, 6, hidden], 0x200000);
+        let mut call = W4A8Dispatch {
+            x: fake([1, hidden], 0x300000),
+            ids: fake([1, 6], 0x400000),
+            route_weights: fake([1, 6], 0x400000),
+            slots: fake([384, 6], 0x500000),
+            slot_valid: fake([384], 0x600000),
+            intermediate,
+            swiglu_limit: LIMIT,
+            contributions: &mut output,
+            projection_capture: None,
+        };
+        validate_dispatch(&call, &tmp)?;
+        call.route_weights.ptr = tmp.ptr + 16;
+        assert!(validate_dispatch(&call, &tmp).is_err());
+        call.route_weights.ptr = call.contributions.0.ptr + 16;
+        assert!(validate_dispatch(&call, &tmp).is_err());
+        call.route_weights.ptr = tmp.ptr + tmp.span_bytes;
+        validate_dispatch(&call, &tmp)?;
+        let mut short = tmp;
+        short.shape[0] = 1;
+        assert!(validate_dispatch(&call, &short).is_err());
+        Ok(())
     }
 
     #[test]

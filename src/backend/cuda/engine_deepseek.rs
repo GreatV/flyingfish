@@ -2744,7 +2744,7 @@ impl DeepseekFfn {
             [u32::try_from(shared_scratch_bytes)?],
             [1],
         )?);
-        {
+        let routed_activation = {
             let mut contributions = TensorMut(view(
                 &self.contributions,
                 s,
@@ -2789,8 +2789,8 @@ impl DeepseekFfn {
                     .transpose()?,
             };
             self.experts
-                .run_dispatch::<ACCURATE>(s, dispatch, &routed_scratch.0)?;
-        }
+                .run_dispatch::<ACCURATE>(s, dispatch, &routed_scratch.0)?
+        };
         if let Some(slots) = tier.as_mut()
             && slots.has_pool()
         {
@@ -2850,6 +2850,7 @@ impl DeepseekFfn {
                 x: view(x, s, row * g.hidden, [hidden], [1])?,
                 weights: &shared_weights,
                 swiglu_limit: g.limit,
+                routed: routed_activation.as_ref(),
                 #[cfg(test)]
                 projection_capture: self
                     .projected_shared

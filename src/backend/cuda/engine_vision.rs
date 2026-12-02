@@ -14099,7 +14099,10 @@ mod tests {
                 cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
             )?;
             let result = run();
-            let captured = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+            let captured = crate::backend::cuda::skinny_fault::end_capture(
+                s.clone(),
+                cudarc::driver::sys::CUgraphInstantiate_flags(0),
+            );
             result?;
             captured?.context("empty Pixal operation graph")?.launch()?;
         } else {

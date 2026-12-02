@@ -9,6 +9,7 @@ use std::{
 pub(crate) struct StoreFault {
     _module: Arc<CudaModule>,
     address: u64,
+    operation: &'static str,
     binding_stream: Arc<CudaStream>,
     serial: Mutex<()>,
 }
@@ -23,17 +24,26 @@ static CAPTURES: Mutex<Vec<CapturedFault>> = Mutex::new(Vec::new());
 
 impl StoreFault {
     pub(crate) fn new(module: Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<Arc<Self>> {
+        Self::for_operation(module, stream, "skinny GEMM")
+    }
+
+    pub(crate) fn for_operation(
+        module: Arc<CudaModule>,
+        stream: &Arc<CudaStream>,
+        operation: &'static str,
+    ) -> Result<Arc<Self>> {
         stream.context().bind_to_thread()?;
         let flag = module.get_global("ff_fp16_store_fault", stream)?;
         ensure!(
             flag.len() == 4,
-            "skinny FP16 fault word is {} bytes",
+            "{operation} FP16 fault word is {} bytes",
             flag.len()
         );
         let address = flag.device_ptr(stream).0;
         Ok(Arc::new(Self {
             _module: module,
             address,
+            operation,
             binding_stream: stream.clone(),
             serial: Mutex::new(()),
         }))
@@ -56,7 +66,8 @@ impl StoreFault {
         stream.synchronize()?;
         ensure!(
             flag == [0],
-            "skinny GEMM FP16 output is non-finite or above 65504"
+            "{} FP16 output is non-finite or above 65504",
+            self.operation
         );
         Ok(())
     }
