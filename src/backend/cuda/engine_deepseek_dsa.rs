@@ -37,8 +37,7 @@ pub(super) fn scratch_bytes(
             + 4
             + candidate_blocks
             + 128
-            + capacity * 8
-            + 16384 * 8
+            + capacity.max(16384) * 8
             + capacity.div_ceil(candidate_block_size) * 8
             + (candidate_blocks - 1) * 8
             + index_topk * 8
@@ -210,10 +209,8 @@ struct Scratch {
     key_scales: CudaSlice<u8>,
     query_codes: CudaSlice<u8>,
     query_scales: CudaSlice<u8>,
-    full_scores: CudaSlice<f32>,
-    full_ids: CudaSlice<i32>,
-    restricted_scores: CudaSlice<f32>,
-    restricted_ids: CudaSlice<i32>,
+    scores: CudaSlice<f32>,
+    positions: CudaSlice<i32>,
     block_scores: CudaSlice<f32>,
     block_ids: CudaSlice<i32>,
     block_selected_scores: CudaSlice<f32>,
@@ -223,6 +220,12 @@ struct Scratch {
     margins: CudaSlice<f32>,
 }
 impl Scratch {
+    fn score_views(&self, s: &Arc<CudaStream>, rows: u32, columns: u32) -> Result<DsaTopKInput> {
+        Ok(DsaTopKInput {
+            scores: dense(&self.scores, s, [rows, columns])?,
+            ids: dense(&self.positions, s, [rows, columns])?,
+        })
+    }
     fn new(
         s: &Arc<CudaStream>,
         rows: usize,
@@ -232,6 +235,9 @@ impl Scratch {
         let index_topk = shape.index_topk as usize;
         let candidate_blocks = shape.candidate_topk_blocks as usize;
         let candidate_block_size = shape.candidate_block_size as usize;
+        let score_words = rows
+            .checked_mul(capacity.max(16384))
+            .context("DSA score workspace extent overflow")?;
         Ok(Self {
             group_meta: s.alloc_zeros(8)?,
             group_angles: s.alloc_zeros(rows * 64)?,
@@ -247,10 +253,8 @@ impl Scratch {
             key_scales: s.alloc_zeros(rows * 4)?,
             query_codes: s.alloc_zeros(rows * 2048)?,
             query_scales: s.alloc_zeros(rows * 128)?,
-            full_scores: s.alloc_zeros(rows * capacity)?,
-            full_ids: s.alloc_zeros(rows * capacity)?,
-            restricted_scores: s.alloc_zeros(rows * 16384)?,
-            restricted_ids: s.alloc_zeros(rows * 16384)?,
+            scores: s.alloc_zeros(score_words)?,
+            positions: s.alloc_zeros(score_words)?,
             block_scores: s.alloc_zeros(rows * capacity.div_ceil(candidate_block_size))?,
             block_ids: s.alloc_zeros(rows * capacity.div_ceil(candidate_block_size))?,
             block_selected_scores: s.alloc_zeros(rows * (candidate_blocks - 1))?,
@@ -908,11 +912,7 @@ impl Binding<'_> {
             1,
         )?;
         let score = |restricted: bool| -> Result<IndexScoreViews> {
-            let (scores, ids, cols) = if restricted {
-                (&a.restricted_scores, &a.restricted_ids, 16384)
-            } else {
-                (&a.full_scores, &a.full_ids, capacity)
-            };
+            let phase = a.score_views(s, rows, if restricted { 16384 } else { capacity })?;
             Ok(IndexScoreViews {
                 query: dense(&a.query_codes, s, [rows, 32, 64])?,
                 query_scales: dense(&a.query_scales, s, [rows, 32, 4])?,
@@ -920,8 +920,8 @@ impl Binding<'_> {
                 key_scales: dense(&kv.index_scales, s, [capacity, 4])?,
                 weights: dense(&a.head_weights, s, [rows, 32])?,
                 committed: dense(&kv.count, s, [1])?,
-                scores: dense(scores, s, [rows, cols])?,
-                positions: dense(ids, s, [rows, cols])?,
+                scores: phase.scores,
+                positions: phase.ids,
                 sequence: seq,
                 candidates: if restricted {
                     Some(dense(&state.candidates, s, [rows, 2048])?)
@@ -944,7 +944,7 @@ impl Binding<'_> {
             Some(IndexCandidatesPlan::new(
                 ctx,
                 IndexCandidatesViews {
-                    scores: dense(&a.full_scores, s, [rows, capacity])?,
+                    scores: a.score_views(s, rows, capacity)?.scores,
                     block_scores: dense(
                         &a.block_scores,
                         s,
@@ -1482,6 +1482,109 @@ mod tests {
         }
         println!("DSA_PUBLICATION_RESULT cases={cases} defects={defects} controls=4");
         ensure!(defects == 0, "DSA publication DEFECT");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires a CUDA or HIP device"]
+    fn dsa_score_phase_strides_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        for columns in [16383u32, 16384, 16385] {
+            let a = Scratch::new(
+                s,
+                2,
+                columns as usize,
+                &crate::model_spec::DeepseekSelectionShape::IMPLEMENTED,
+            )?;
+            assert_eq!(a.scores.len(), 2 * columns.max(16384) as usize);
+            assert_eq!(a.positions.len(), a.scores.len());
+            let full = a.score_views(s, 2, columns)?;
+            let restricted = a.score_views(s, 2, 16384)?;
+            assert_eq!(full.scores.ptr, restricted.scores.ptr);
+            assert_eq!(full.ids.ptr, restricted.ids.ptr);
+            let mut phases = Vec::new();
+            for (phase, views) in [full, restricted].into_iter().enumerate() {
+                let cols = views.scores.shape[1] as usize;
+                let scores: Vec<_> = (0..2 * cols)
+                    .map(|i| {
+                        if i < cols {
+                            -(i as f32)
+                        } else {
+                            (i - cols) as f32 * 3.
+                        }
+                    })
+                    .collect();
+                let ids: Vec<_> = (0..2 * cols)
+                    .map(|i| (phase * 100_000 + i) as i32)
+                    .collect();
+                let values = s.clone_htod(&scores)?;
+                let positions = s.clone_htod(&ids)?;
+                let selected = s.alloc_zeros::<f32>(8)?;
+                let selected_ids = s.alloc_zeros::<i32>(8)?;
+                let margins = s.alloc_zeros::<f32>(2)?;
+                let out = DsaTopKOutput {
+                    scores: TensorMut(dense(&selected, s, [2, 4])?),
+                    ids: TensorMut(dense(&selected_ids, s, [2, 4])?),
+                    margins: TensorMut(dense(&margins, s, [2])?),
+                };
+                let plan = DsaSelectionPlan::new(&device.ctx, 2, cols as u32, 4)?;
+                phases.push((
+                    views,
+                    values,
+                    positions,
+                    out,
+                    selected,
+                    selected_ids,
+                    margins,
+                    plan,
+                ));
+            }
+            let run = || -> Result<()> {
+                for (views, values, positions, out, _, _, _, plan) in &phases {
+                    let bytes = values.len() * 4;
+                    unsafe {
+                        crate::backend::cuda::copy::dtod_raw(
+                            views.scores.ptr,
+                            values.device_ptr(s).0,
+                            bytes,
+                            s,
+                        )?;
+                        crate::backend::cuda::copy::dtod_raw(
+                            views.ids.ptr,
+                            positions.device_ptr(s).0,
+                            bytes,
+                            s,
+                        )?;
+                    }
+                    plan.select_scores(views, out, s)?;
+                }
+                Ok(())
+            };
+            let graph = crate::backend::cuda::moe::testing::capture(s, run)?;
+            for replay in [false, true] {
+                if replay {
+                    graph.launch()?;
+                } else {
+                    run()?;
+                }
+                for (phase, (views, _, _, _, values, ids, margins, _)) in phases.iter().enumerate()
+                {
+                    let cols = views.scores.shape[1] as usize;
+                    let base = phase * 100_000;
+                    let want: Vec<_> = (0..4)
+                        .chain((2 * cols - 4..2 * cols).rev())
+                        .map(|i| (base + i) as i32)
+                        .collect();
+                    assert_eq!(s.clone_dtoh(ids)?, want);
+                    let want_scores: Vec<_> = (0..4)
+                        .map(|j| -(j as f32))
+                        .chain((0..4).map(|j| 3. * (cols - 1 - j) as f32))
+                        .collect();
+                    assert_eq!(s.clone_dtoh(values)?, want_scores);
+                    assert_eq!(s.clone_dtoh(margins)?, [1., 3.]);
+                }
+            }
+        }
         Ok(())
     }
 }
