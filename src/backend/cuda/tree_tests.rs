@@ -533,7 +533,7 @@ fn tree_compact_commit_matches_source_rows() -> Result<()> {
                 state.scatter(&mut kv)?;
             }
             let packed = s.clone_dtoh(&state.hidden)?;
-            for (row, data) in packed.chunks_exact(10240).enumerate() {
+            for (row, data) in packed.as_chunks::<10240>().0.iter().enumerate() {
                 if row < take {
                     ensure!(
                         data == &input[path[row] * 10240..(path[row] + 1) * 10240],
