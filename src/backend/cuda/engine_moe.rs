@@ -11,7 +11,7 @@ use crate::backend::cuda::{
         route::RouteOps,
     },
 };
-use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr};
+use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr, PushKernelArg};
 use crate::backend::setup::host_memory;
 use crate::cpu::expert_ffn::{Assignment, ExpertPool, ExpertWeights, Job, Shape};
 use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSendLayout};
@@ -950,6 +950,11 @@ impl PeerBounce {
 }
 
 pub(super) struct PeerDecode {
+    convert_peer: Option<(
+        crate::backend::gpu::CudaFunction,
+        crate::backend::gpu::CudaFunction,
+        bool,
+    )>,
     pub gpu0_layers: u32,
     pub send_ptr: u64,
     pub send_cap_bytes: usize,
@@ -974,6 +979,7 @@ pub(super) struct PeerDecode {
 }
 
 pub(super) struct Decode {
+    physical_half: bool,
     form: crate::cpu::expert_ffn::Form,
     geometry: ExpertGeometry,
     combine_blocks: u32,
@@ -1129,6 +1135,8 @@ impl Decode {
         let stream = &device.stream;
         let context = &device.ctx;
         let layout = crate::experts::catalogue::ExpertLayout::new(format, &geometry)?;
+        let w8a16 = matches!(layout, crate::experts::catalogue::ExpertLayout::Fp8W8a16(_));
+        let physical_half = w8a16 && device.info.arch.fp16_stored_half();
         let scratch_bytes = usize::try_from(decode_scratch_bytes_mixed(
             max_rows,
             geometry.top_k as usize,
@@ -1158,13 +1166,26 @@ impl Decode {
             let untimed = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
             #[cfg(feature = "rocm")]
             let untimed = Some(2);
+            let peer_half = w8a16 && bind.device.info.arch.fp16_stored_half();
+            let convert_peer = if peer_half != physical_half {
+                Some((
+                    super::super::cubin::module(pctx, "moe_ffn")?
+                        .load_function("moe_convert_peer_words")?,
+                    super::super::cubin::module(context, "moe_ffn")?
+                        .load_function("moe_convert_peer_words")?,
+                    peer_half,
+                ))
+            } else {
+                None
+            };
             let pd = PeerDecode {
+                convert_peer,
                 gpu0_layers: bind.gpu0_layers,
                 send_ptr: bind.send_ptr,
                 send_cap_bytes: bind.send_cap_bytes,
                 device: bind.device.clone(),
                 contribute: DecodeOps::new_with_boundaries(pctx, swiglu_rounding, routed_weight)?,
-                combine: CombineOps::new(pctx)?,
+                combine: CombineOps::for_decode(pctx, peer_half)?,
                 mask: super::super::cubin::module(pctx, "moe_route")?
                     .load_function("moe_route_mask")?,
                 recv: pstream.alloc_zeros(max_send.send_bytes)?,
@@ -1188,6 +1209,7 @@ impl Decode {
             None
         };
         let decode = Self {
+            physical_half,
             form: crate::cpu::expert_ffn::Form::Lane8,
             geometry,
             combine_blocks: if residual_output {
@@ -1200,7 +1222,13 @@ impl Decode {
             fp8_slot: layout.fp8_slot().cloned(),
             max_rows,
             phase: DecodePhase::default(),
-            route: RouteOps::new(context, stream, geometry.experts, max_rows)?,
+            route: RouteOps::for_decode(
+                context,
+                stream,
+                geometry.experts,
+                max_rows,
+                physical_half,
+            )?,
             contribute: DecodeOps::new_with_boundaries(context, swiglu_rounding, routed_weight)?,
             prefill: PrefillOps::new_with_boundaries(
                 context,
@@ -1209,7 +1237,7 @@ impl Decode {
                 swiglu_rounding,
                 routed_weight,
             )?,
-            combine: CombineOps::new(context)?,
+            combine: CombineOps::for_decode(context, physical_half)?,
             peer,
             ids: stream.alloc_zeros(choices)?,
             weights: stream.alloc_zeros(choices)?,
@@ -1618,6 +1646,28 @@ impl Decode {
         Ok(())
     }
 
+    fn convert_peer_words(
+        stream: &Arc<CudaStream>,
+        kernel: &crate::backend::gpu::CudaFunction,
+        ptr: u64,
+        count: usize,
+        half: bool,
+    ) -> Result<()> {
+        let n = u64::try_from(count)?;
+        unsafe {
+            stream
+                .launch_builder(kernel)
+                .arg(&ptr)
+                .arg(&n)
+                .arg(&i32::from(half))
+                .launch(crate::backend::cuda::ops::grid(
+                    count.div_ceil(256).min(65535),
+                    256,
+                ))?;
+        }
+        Ok(())
+    }
+
     fn contribute_device(
         &mut self,
         device: &Device,
@@ -1688,6 +1738,9 @@ impl Decode {
                     pstream.as_ref(),
                 )
                 .context("cuMemcpyHtoDAsync decode peer recv h->1")?;
+            }
+            if let Some((kernel, _, half)) = &peer.convert_peer {
+                Self::convert_peer_words(pstream, kernel, recv_base, rows * hidden, *half)?;
             }
             // SAFETY: recv_base owns layout.send_bytes on GPU 1 and x/ids/weights offsets are 16-byte aligned and disjoint.
             let (p_x, p_ids, p_weights) = unsafe {
@@ -1887,7 +1940,13 @@ impl Decode {
             let scratch = qwen::scratch(&self.scratch, stream);
             return self
                 .contribute
-                .contribute_shared(stream, &gpu0_input, &scratch, self.geometry.intermediate)
+                .contribute_shared(
+                    stream,
+                    &gpu0_input,
+                    &scratch,
+                    self.geometry.intermediate,
+                    self.fp8_slot.is_some(),
+                )
                 .context("decode gpu0 contribute_shared");
         }
         {
@@ -2069,6 +2128,15 @@ impl Decode {
                 )
                 .context("cuMemcpyHtoDAsync decode peer routed h->0")?;
             }
+            if let Some((_, kernel, _)) = &peer.convert_peer {
+                Self::convert_peer_words(
+                    stream,
+                    kernel,
+                    routed_in.ptr,
+                    rows * hidden,
+                    self.physical_half,
+                )?;
+            }
             #[cfg(all(test, feature = "cuda"))]
             if let Some((word_idx, bits)) = peer.perturb_word {
                 ensure!(
@@ -2153,8 +2221,20 @@ impl Decode {
                 "MoE CPU row={row} outside rows={}",
                 self.phase.rows
             );
-            self.cpu_x[compacted * hidden..(compacted + 1) * hidden]
-                .copy_from_slice(&source[row as usize * hidden..(row as usize + 1) * hidden]);
+            let src = &source[row as usize * hidden..(row as usize + 1) * hidden];
+            let dst = &mut self.cpu_x[compacted * hidden..(compacted + 1) * hidden];
+            if self.physical_half {
+                for (dst, src) in dst.iter_mut().zip(src) {
+                    let value = half::f16::from_bits(src.to_bits()).to_f32();
+                    ensure!(
+                        value.is_finite(),
+                        "nonfinite FP16 activation in CPU expert row {row}"
+                    );
+                    *dst = bf16::from_f32(value);
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
         let cpu_hidden = &self.cpu_x[..dispatch.miss_rows.len() * hidden];
         let output = &mut self.cpu_out.as_mut_slice()?
@@ -2198,6 +2278,24 @@ impl Decode {
                     output,
                     contribute,
                 )?;
+        }
+        if self.physical_half {
+            for choice in dispatch
+                .assignments
+                .iter()
+                .map(|a| a.choice)
+                .chain(dispatch.disk.iter().map(|a| a.choice))
+            {
+                let i = choice as usize * hidden;
+                for word in &mut output[i..i + hidden] {
+                    let value = word.to_f32();
+                    ensure!(
+                        value.abs() <= 65_504.0,
+                        "CPU expert contribution {choice} exceeds finite FP16 range"
+                    );
+                    *word = bf16::from_bits(half::f16::from_f32(value).to_bits());
+                }
+            }
         }
         device.ctx.check_err()?;
         Ok(())

@@ -871,6 +871,15 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a GPU window"]
+    fn w8a8_rejects_nonfinite_activations() -> Result<()> {
+        testing::check_expert_quant_nonfinite("w8a8_rejects_nonfinite_activations", |ctx| {
+            Ok(MoeSharedW8A8::new(ctx)?.act_quant)
+        })
+    }
+
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
     fn w8a8_shared_expert_matches_oracle() -> Result<()> {

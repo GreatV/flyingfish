@@ -249,6 +249,16 @@ impl RouteOps {
         experts: u32,
         max_rows: usize,
     ) -> Result<Self> {
+        Self::for_decode(ctx, stream, experts, max_rows, false)
+    }
+
+    pub(crate) fn for_decode(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        experts: u32,
+        max_rows: usize,
+        physical_half: bool,
+    ) -> Result<Self> {
         #[cfg(feature = "cuda")]
         use cudarc::driver::sys::CUdevice_attribute as A;
         ensure!(
@@ -260,7 +270,11 @@ impl RouteOps {
             "invalid route capacity={max_rows}"
         );
         let module = cubin::module(ctx, "moe_route")?;
-        let decode = module.load_function("moe_route_decode_bf16")?;
+        let decode = module.load_function(if physical_half {
+            "moe_route_decode_fp16"
+        } else {
+            "moe_route_decode_bf16"
+        })?;
         let grid_y = crate::backend::cuda::max_grid_dim(ctx)?[1];
         #[cfg(feature = "cuda")]
         let (sms, max_threads, shared_limit) = (

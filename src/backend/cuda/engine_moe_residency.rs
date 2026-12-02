@@ -681,6 +681,51 @@ pub(in crate::backend::cuda) struct Slots {
     pub(in crate::backend::cuda::engine) pool_control: PoolControl,
 }
 
+#[cfg(feature = "cuda")]
+fn validate_fp16_expert_weights(
+    directory: &Path,
+    layers: std::ops::Range<u32>,
+    geometry: ExpertGeometry,
+) -> Result<()> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let checkpoint =
+        crate::checkpoint::MappedCheckpoint::open_component_shards(directory, "model", |name| {
+            name.contains(".mlp.experts.")
+        })?;
+    let tensors = checkpoint.component_tensors()?;
+    let first = format!(
+        ".layers.{}.mlp.experts.0.gate_proj.weight",
+        geometry.first_layer
+    );
+    let prefix = tensors
+        .keys()
+        .find_map(|name| name.strip_suffix(&first))
+        .context("per-channel expert checkpoint namespace missing")?;
+    for layer in layers {
+        for expert in 0..geometry.experts {
+            for (role, cols) in [
+                ("gate_proj", geometry.hidden),
+                ("up_proj", geometry.hidden),
+                ("down_proj", geometry.intermediate),
+            ] {
+                let layer = geometry.first_layer + layer;
+                let name = format!("{prefix}.layers.{layer}.mlp.experts.{expert}.{role}.weight");
+                let codes = tensors
+                    .get(&name)
+                    .with_context(|| format!("missing {name}"))?;
+                let scale_name = format!("{name}_scale");
+                let scales = tensors
+                    .get(&scale_name)
+                    .with_context(|| format!("missing {scale_name}"))?;
+                crate::fp8::validate_fp16_rows(&name, codes.data, scales.data, cols as usize)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_publish(
     experts: u32,
     incoming: u32,
@@ -1087,6 +1132,24 @@ impl Slots {
         ensure!(input.disk_depth > 0, "disk ring depth is zero");
         let phase_started = std::time::Instant::now();
         let has_peer = input.capacity.gpu0_layers < geometry.layers;
+        #[cfg(feature = "cuda")]
+        if matches!(
+            input.catalogue.layout(),
+            crate::experts::catalogue::ExpertLayout::Fp8W8a16(_)
+        ) {
+            let split = input.capacity.gpu0_layers;
+            let first = if device.info.arch.fp16_stored_half() {
+                0
+            } else {
+                split
+            };
+            let end = if has_peer && peer_device.is_some_and(|d| d.info.arch.fp16_stored_half()) {
+                geometry.layers
+            } else {
+                split
+            };
+            validate_fp16_expert_weights(input.directory, first..end, geometry)?;
+        }
         let peer_streams = if has_peer {
             let peer = peer_device.context("multi-GPU expert capacity requires peer device")?;
             Some((&peer.stream, &peer.upload))

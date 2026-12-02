@@ -29,6 +29,7 @@
 // selected (id, probability) slots; launch grid = rows, block = experts
 // rounded up to a warp multiple (<= 1024).
 #include "gpu_compat.cuh"
+#include "moe_word.cuh"
 #include <math.h>
 #include <stdint.h>
 
@@ -389,13 +390,14 @@ __device__ __forceinline__ void moe_route_select_noaux(
   }
 }
 
+template<bool Half = false>
 __device__ __forceinline__ float moe_route_dot8(uint4 a, uint4 b, float acc) {
     const __nv_bfloat162* ha = reinterpret_cast<const __nv_bfloat162*>(&a);
     const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&b);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float2 fa = __bfloat1622float2(ha[j]);
-      const float2 fb = __bfloat1622float2(hb[j]);
+      const float2 fa = MoeWord<Half>::pair(ha[j]);
+      const float2 fb = MoeWord<Half>::pair(hb[j]);
       acc = fmaf(fa.x, fb.x, acc);
       acc = fmaf(fa.y, fb.y, acc);
     }
@@ -492,7 +494,7 @@ extern "C" __global__ void moe_route_topk_sigmoid(
 
 // Each expert has one ascending FP32 FMA chain and one BF16 logit store.
 // The last producer CTA for a row performs selection and resets its counter.
-template<bool reverse_ties>
+template<bool reverse_ties, bool Half = false>
 __device__ void moe_route_decode(
     const bf16* __restrict__ x, const bf16* __restrict__ router,
     bf16* __restrict__ logits, int* __restrict__ ids,
@@ -535,13 +537,13 @@ __device__ void moe_route_decode(
     __syncthreads();
     if (owner)
       for (int w = 0; w < n; ++w)
-        acc = moe_route_dot8(sx[w], sw[tid * (MOE_ROUTE_WORDS + 1) + w], acc);
+        acc = moe_route_dot8<Half>(sx[w], sw[tid * (MOE_ROUTE_WORDS + 1) + w], acc);
     __syncthreads();
   }
   volatile unsigned short* published = reinterpret_cast<volatile unsigned short*>(logits);
   if (owner) {
     published[(size_t)row * experts + e0 + tid] =
-        __bfloat16_as_ushort(__float2bfloat16(acc));
+        __bfloat16_as_ushort(MoeWord<Half>::store(acc));
     __threadfence();
   }
   __syncthreads();
@@ -550,7 +552,7 @@ __device__ void moe_route_decode(
   if (!last) return;
   float logit = -INFINITY;
   if (tid < experts)
-    logit = __bfloat162float(__ushort_as_bfloat16(published[(size_t)row * experts + tid]));
+    logit = MoeWord<Half>::read(__ushort_as_bfloat16(published[(size_t)row * experts + tid]));
   if (score_mode == 0)
     moe_route_select<reverse_ties>(logit, ids, weights, experts, top_k, row);
   else
@@ -566,6 +568,17 @@ extern "C" __global__ void moe_route_decode_bf16(
   moe_route_decode<false>(x, router, logits, ids, weights, completed, rows,
                          experts, hidden, top_k, owners, score_mode);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void moe_route_decode_fp16(
+    const bf16* x, const bf16* router, bf16* logits, int* ids, bf16* weights,
+    unsigned int* completed, int rows, int experts, int hidden, int top_k,
+    int owners, int score_mode) {
+  moe_route_decode<false, true>(x, router, logits, ids, weights, completed, rows,
+                         experts, hidden, top_k, owners, score_mode);
+}
+
+#endif
 
 // Gate control: exact score ties select the higher global expert id.
 extern "C" __global__ void moe_route_decode_reverse_ties(

@@ -406,6 +406,7 @@ impl DecodeOps {
         input: &MoeDecode<'_>,
         scratch: &Scratch,
         expert_inter: u32,
+        w8a16: bool,
     ) -> Result<()> {
         let dims = validate(input, scratch, expert_inter)?;
         self.launch(
@@ -413,7 +414,11 @@ impl DecodeOps {
             input,
             scratch,
             dims,
-            (&self.gate_up, &self.down),
+            if w8a16 {
+                (&self.gate_up_w8a16, &self.down_w8a16)
+            } else {
+                (&self.gate_up, &self.down)
+            },
             LaunchMode::Shared,
         )
     }

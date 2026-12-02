@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #endif
 #include "q38_contract.cuh"
+#include "moe_word.cuh"
 
 using bf16 = __nv_bfloat16;
 
@@ -33,14 +34,15 @@ constexpr int DN_NT = LANES * DN_ROWS;
     __trap();                                                                      \
 } while (0)
 
+template<bool FP8>
 __device__ __forceinline__ float moe_dot8(uint4 w, uint4 a) {
   const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w);
   const __nv_bfloat162* ap = reinterpret_cast<const __nv_bfloat162*>(&a);
   float s = 0.0f;
 #pragma unroll
   for (int q = 0; q < 4; ++q) {
-    const float2 wf = __bfloat1622float2(wp[q]);
-    const float2 af = __bfloat1622float2(ap[q]);
+    const float2 wf = MoeWord<FP8>::pair(wp[q]);
+    const float2 af = MoeWord<FP8>::pair(ap[q]);
     s = fmaf(wf.x, af.x, s);
     s = fmaf(wf.y, af.y, s);
   }
@@ -57,6 +59,23 @@ __device__ __forceinline__ float moe_group_sum(float v) {
 
 __device__ __forceinline__ float moe_silu(float v) { return v / (1.0f + expf(-v)); }
 
+#if !defined(__HIP__)
+extern "C" __global__ void moe_convert_peer_words(bf16* words, uint64_t count, int to_half) {
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x) {
+    if (to_half) {
+      const float value = __bfloat162float(words[i]);
+      if (!(fabsf(value) <= 65504.0f))
+        __assertfail("peer expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__, sizeof(char));
+      words[i] = __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+    } else {
+      const float value = __half2float(__ushort_as_half(__bfloat16_as_ushort(words[i])));
+      if (!isfinite(value)) __trap();
+      words[i] = __float2bfloat16_rn(value);
+    }
+  }
+}
+#endif
+
 // Native FP8 slots contain gate/up/down E4M3 codes followed by BF16 channel scales.
 __device__ __forceinline__ uint4 moe_dequant8(uint2 codes, float scale) {
   uint4 w;
@@ -65,7 +84,7 @@ __device__ __forceinline__ uint4 moe_dequant8(uint2 codes, float scale) {
 #pragma unroll
   for (int b = 0; b < 8; ++b)
     out[b] = __bfloat16_as_ushort(
-        __float2bfloat16(e4m3_decode(in[b]) * scale));
+        MoeWord<true>::store(e4m3_decode(in[b]) * scale));
   return w;
 }
 
@@ -90,9 +109,9 @@ template<bool FP8>
 __device__ __forceinline__ float moe_load1(const bf16* weight,
     const unsigned char* codes, float scale, int col) {
   if constexpr (FP8) {
-    if (codes) return __bfloat162float(__float2bfloat16_rn(e4m3_decode(codes[col]) * scale));
+    if (codes) return MoeWord<true>::read(MoeWord<true>::store(e4m3_decode(codes[col]) * scale));
   }
-  return __bfloat162float(weight[col]);
+  return MoeWord<FP8>::read(weight[col]);
 }
 
 template <bool FP8, bool INVARIANT = false, class Word>
@@ -181,31 +200,31 @@ __device__ __forceinline__ void moe_gate_up(
     const bf16* uv = up_base + (size_t)j * hidden;
     if constexpr (INVARIANT) {
       for (int col = lane; col < hidden; col += 16) {
-        const float a = __bfloat162float(xs[col]);
+        const float a = MoeWord<FP8>::read(xs[col]);
         accg = __fmaf_rn(a, moe_load1<FP8>(gv, gc, gs, col), accg);
         accu = __fmaf_rn(a, moe_load1<FP8>(uv, uc, us, col), accu);
       }
     } else {
 #pragma unroll 4
       for (int v = lane; v < nvec; v += LANES) {
-        accg += moe_dot8(moe_load8<FP8>(gv, gc, gs, v), xq[v]);
-        accu += moe_dot8(moe_load8<FP8>(uv, uc, us, v), xq[v]);
+        accg += moe_dot8<FP8>(moe_load8<FP8>(gv, gc, gs, v), xq[v]);
+        accu += moe_dot8<FP8>(moe_load8<FP8>(uv, uc, us, v), xq[v]);
       }
     }
   }
   accg = INVARIANT ? moe_pairwise16(accg, tid) : moe_group_sum(accg);
   accu = INVARIANT ? moe_pairwise16(accu, tid) : moe_group_sum(accu);
   if (lane == 0 && j < out_inter && live_seg) {
-    const float g = __bfloat162float(__float2bfloat16(accg));
-    const float u = __bfloat162float(__float2bfloat16(accu));
+    const float g = MoeWord<FP8>::read(MoeWord<FP8>::store(accg));
+    const float u = MoeWord<FP8>::read(MoeWord<FP8>::store(accu));
     const float activation = INVARIANT && !rounding_once
         ? __fmul_rn(g, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g))))
         : moe_silu(g);
     bf16* out = seg == top_k ? h_shared + (size_t)r * shared_inter
                              : h + ((size_t)r * top_k + seg) * inter;
     out[j] = rounding_once
-        ? __float2bfloat16(activation * u)
-        : __float2bfloat16(__bfloat162float(__float2bfloat16(activation)) * u);
+        ? MoeWord<FP8>::store(activation * u)
+        : MoeWord<FP8>::store(MoeWord<FP8>::read(MoeWord<FP8>::store(activation)) * u);
   }
 }
 
@@ -281,12 +300,12 @@ __device__ __forceinline__ void moe_down(
     const uint4* hv = reinterpret_cast<const uint4*>(hrow);
     if constexpr (INVARIANT) {
       for (int col = lane; col < row_inter; col += 16)
-        acc = __fmaf_rn(__bfloat162float(hrow[col]),
+        acc = __fmaf_rn(MoeWord<FP8>::read(hrow[col]),
                        moe_load1<FP8>(wv, wc, scale, col), acc);
     } else {
 #pragma unroll 4
       for (int v = lane; v < ivec; v += LANES)
-        acc += moe_dot8(moe_load8<FP8>(wv, wc, scale, v), hv[v]);
+        acc += moe_dot8<FP8>(moe_load8<FP8>(wv, wc, scale, v), hv[v]);
     }
   }
   acc = INVARIANT ? moe_pairwise16(acc, tid) : moe_group_sum(acc);
@@ -294,10 +313,10 @@ __device__ __forceinline__ void moe_down(
     bf16* out = routed ? contributions + ((size_t)r * top_k + seg) * (size_t)hidden
                        : shared_out + (size_t)r * (size_t)hidden;
     out[d] = routed
-        ? __float2bfloat16(routed_weight_fp32
+        ? MoeWord<FP8>::store(routed_weight_fp32
                                ? acc * wk
-                               : __bfloat162float(__float2bfloat16(acc)) * wk)
-        : __float2bfloat16(__bfloat162float(__float2bfloat16(acc)));
+                               : MoeWord<FP8>::read(MoeWord<FP8>::store(acc)) * wk)
+        : MoeWord<FP8>::store(acc);
   }
 }
 
@@ -454,6 +473,7 @@ __device__ __forceinline__ void moe_act_quant(
   const int lane = int(threadIdx.x % 32);
   const size_t base = (size_t)group * W4A8_SCALE_BLOCK;
   const float value = __bfloat162float(x[base + lane]);
+  if (!isfinite(value)) __trap();
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[base + lane] = code;
