@@ -650,8 +650,9 @@ impl NgramHistory {
             .unwrap_or(0);
         let mut flat_multipliers = Vec::with_capacity(layers * ngram);
         let mut buckets = Vec::with_capacity(layers * width);
-        for layer in 0..layers {
-            let mults = &setup.multipliers[layer];
+        for ((mults, prime_sizes), layer_offsets) in
+            setup.multipliers.iter().zip(&setup.primes).zip(&offsets)
+        {
             ensure!(
                 mults.len() == ngram,
                 "engram multiplier n-gram count differs"
@@ -663,12 +664,10 @@ impl NgramHistory {
                 );
                 flat_multipliers.push(m);
             }
-            let prime_sizes = &setup.primes[layer];
             ensure!(
                 prime_sizes.len() + 1 == ngram,
                 "engram prime n-gram count differs"
             );
-            let layer_offsets = &offsets[layer];
             ensure!(layer_offsets.len() == width, "engram offset extent differs");
             let mut col = 0usize;
             for size in prime_sizes {
@@ -2503,7 +2502,8 @@ mod tests {
         assert!(is_prime(3));
         assert!(!is_prime(4));
         assert!(is_prime(37));
-        assert!(is_prime(14_089));
+        assert!(!is_prime(14_089));
+        assert!(is_prime(1_000_000_007));
         assert!(!is_prime(561));
         assert!(!is_prime(1729));
         assert!(!is_prime(341_550_071_728_321));

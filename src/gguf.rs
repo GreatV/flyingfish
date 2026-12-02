@@ -401,8 +401,8 @@ fn scalar_meta_width(value_type: u32) -> Option<usize> {
     match value_type {
         0 | 1 => Some(1),
         2 | 3 => Some(2),
-        4 | 5 | 6 => Some(4),
-        10 | 11 | 12 => Some(8),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
         _ => None,
     }
 }

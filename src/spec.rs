@@ -881,7 +881,9 @@ fn parse_f32_token(label: &str, value: f32, vocab_size: usize) -> Result<u32> {
     u32::try_from(id).map_err(|_| anyhow::anyhow!("{label} token {id} exceeds u32"))
 }
 
-fn errors_and_peak(cell: &str, a: &[f32], b: &[f32]) -> Result<(f64, f64, f64, (usize, f32, f32))> {
+type PeakError = (usize, f32, f32);
+
+fn errors_and_peak(cell: &str, a: &[f32], b: &[f32]) -> Result<(f64, f64, f64, PeakError)> {
     ensure!(
         !a.is_empty() && a.len() == b.len(),
         "Runner FAIL {cell}: shape mismatch ({} vs {})",
