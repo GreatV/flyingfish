@@ -524,7 +524,8 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
             __syncthreads();
         }
     } else {
-        for (int k0 = 0; k0 < k; k0 += BK) {
+        for (int panel = 0; panel <= (k - 1) / BK; ++panel) {
+            const int k0 = panel * BK;
             for (int idx = tid; idx < BM * BK; idx += 256) {
                 const int xr = idx >> 6;
                 const int xc = idx & 63;
