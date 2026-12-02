@@ -2,7 +2,9 @@ use crate::backend::gpu::{CudaFunction, LaunchConfig, PushKernelArg};
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr};
 use crate::backend::setup::{CONDITIONER_D128, IMAGE_D128_RESIDUAL, VAE_D64_WINDOWS};
 #[cfg(feature = "cuda")]
-use crate::backend::setup::{DeviceArchitecture, IMAGE_D128_SINGLE_PV, VAE_D64_SINGLE_PV};
+use crate::backend::setup::{
+    DeviceArchitecture, IMAGE_D128_SINGLE_PV, VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128,
+};
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use half::bf16;
@@ -131,6 +133,7 @@ struct Windows {
     rows: usize,
     count: u32,
     tiles: u32,
+    shared: u32,
 }
 
 struct Split {
@@ -918,10 +921,13 @@ impl Flash {
             self.geometry[2] == 16,
             "grouped F16 windows require logical D16"
         );
+        let tile = u32::try_from(self.tile)?;
         self.bind_windows(
             offsets,
             48,
             "attention_prefill_d16_bidirectional_f16_windows",
+            tile,
+            self.shared,
         )
     }
 
@@ -934,17 +940,24 @@ impl Flash {
             "grouped BF16 windows require an unmasked fixed score"
         );
         #[cfg(feature = "cuda")]
-        let symbol = DeviceArchitecture::Cuda(
-            super::cubin::capability(self.stream.context())
-                .context("D64 window compute capability")?,
-        )
-        .vae_d64_window_symbol(video);
-        #[cfg(feature = "rocm")]
-        let symbol = {
-            let _ = video;
-            VAE_D64_WINDOWS
+        let (symbol, tile, shared) = {
+            let ctx = self.stream.context();
+            let longest = offsets
+                .windows(2)
+                .map(|v| v[1].saturating_sub(v[0]))
+                .max()
+                .unwrap_or(0);
+            DeviceArchitecture::Cuda(
+                super::cubin::capability(ctx).context("D64 window compute capability")?,
+            )
+            .vae_d64_window_plan(video, longest, super::optin_shared_bytes(ctx)?)
         };
-        self.bind_windows(offsets, i32::MAX as u32, symbol)
+        #[cfg(feature = "rocm")]
+        let (symbol, tile, shared) = {
+            let _ = video;
+            (VAE_D64_WINDOWS, u32::try_from(self.tile)?, self.shared)
+        };
+        self.bind_windows(offsets, i32::MAX as u32, symbol, tile, shared)
     }
 
     fn window_geometry(
@@ -980,8 +993,14 @@ impl Flash {
         Ok((rows, count, longest.div_ceil(tile)))
     }
 
-    fn bind_windows(&mut self, offsets: &[u32], max_rows: u32, name: &str) -> Result<()> {
-        let tile = u32::try_from(Self::tile(self.geometry[2])?)?;
+    fn bind_windows(
+        &mut self,
+        offsets: &[u32],
+        max_rows: u32,
+        name: &str,
+        tile: u32,
+        shared: u32,
+    ) -> Result<()> {
         let (rows, count, tiles) =
             Self::window_geometry(offsets, max_rows, self.geometry[0], self.lse.len(), tile)?;
         let ctx = self.stream.context();
@@ -1002,15 +1021,18 @@ impl Flash {
                 .with_context(|| format!("load {symbol}"))
         };
         let function = load(name)?;
-        let active = check_native_function(ctx, &function, name, self.shared, false)?;
+        let set_dynamic = shared > self.shared;
+        let active = check_native_function(ctx, &function, name, shared, set_dynamic)?;
         #[cfg(feature = "cuda")]
-        if name == VAE_D64_SINGLE_PV {
+        if name == VAE_D64_SINGLE_PV || name == VAE_D64_SINGLE_PV_Q128 {
             let residual = load(VAE_D64_WINDOWS)?;
             let previous =
                 check_native_function(ctx, &residual, VAE_D64_WINDOWS, self.shared, false)?;
             ensure!(
-                active >= previous,
-                "{name} active blocks per SM {active} below {VAE_D64_WINDOWS} {previous}"
+                active * i64::from(tile) >= previous * 64,
+                "{name} resident Q rows/SM {} below {VAE_D64_WINDOWS} {}",
+                active * i64::from(tile),
+                previous * 64
             );
         }
         #[cfg(feature = "rocm")]
@@ -1026,6 +1048,7 @@ impl Flash {
             rows,
             count,
             tiles,
+            shared,
         });
         Ok(())
     }
@@ -1473,7 +1496,7 @@ impl Flash {
                     launch.launch(LaunchConfig {
                         grid_dim: (windows.tiles, shape.q_heads as u32, windows.count),
                         block_dim: (128, 1, 1),
-                        shared_mem_bytes: self.shared,
+                        shared_mem_bytes: windows.shared,
                     })?;
                     return Ok(());
                 }

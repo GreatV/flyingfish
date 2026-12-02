@@ -143,6 +143,9 @@ pub(crate) const CONDITIONER_D128: &str = "attention_prefill_d128";
 pub(crate) const VAE_D64_WINDOWS: &str = "attention_prefill_d64_bidirectional_windows";
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const VAE_D64_SINGLE_PV: &str = "attention_prefill_d64_bidirectional_windows_single_pv";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const VAE_D64_SINGLE_PV_Q128: &str =
+    "attention_prefill_d64_bidirectional_windows_single_pv_q128";
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) const DECODER_F32_NARROW_FP16: &str = "vision_downcast_f32_to_f16_checked";
@@ -433,6 +436,25 @@ impl DeviceArchitecture {
         match self {
             Self::Cuda(sm) if video && *sm >= 75 => VAE_D64_SINGLE_PV,
             _ => VAE_D64_WINDOWS,
+        }
+    }
+
+    /// Returns `(symbol, q_tile_rows, dynamic_shared_bytes)` for grouped BF16 D64 windows.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn vae_d64_window_plan(
+        &self,
+        video: bool,
+        longest_window: u32,
+        optin_shared_bytes: usize,
+    ) -> (&'static str, u32, u32) {
+        if matches!(self, Self::Cuda(80 | 120))
+            && video
+            && longest_window > 64
+            && optin_shared_bytes >= 33_792
+        {
+            (VAE_D64_SINGLE_PV_Q128, 128, 32_768)
+        } else {
+            (self.vae_d64_window_symbol(video), 64, 24_576)
         }
     }
 
@@ -887,6 +909,40 @@ mod long_tests {
             assert_eq!(arch.vae_d64_window_symbol(true), VAE_D64_SINGLE_PV);
             assert_eq!(arch.vae_d64_window_symbol(false), VAE_D64_WINDOWS);
         }
+        for sm in [80, 120] {
+            let arch = DeviceArchitecture::Cuda(sm);
+            assert_eq!(
+                arch.vae_d64_window_plan(true, 1797, 101_376),
+                (VAE_D64_SINGLE_PV_Q128, 128, 32_768)
+            );
+            assert_eq!(
+                arch.vae_d64_window_plan(true, 64, 101_376),
+                (VAE_D64_SINGLE_PV, 64, 24_576)
+            );
+            assert_eq!(
+                arch.vae_d64_window_plan(true, 1797, 32_768),
+                (VAE_D64_SINGLE_PV, 64, 24_576)
+            );
+            assert_eq!(
+                arch.vae_d64_window_plan(false, 1797, 101_376),
+                (VAE_D64_WINDOWS, 64, 24_576)
+            );
+        }
+        for sm in [75, 86, 89, 90] {
+            let arch = DeviceArchitecture::Cuda(sm);
+            assert_eq!(
+                arch.vae_d64_window_plan(true, 1797, 101_376),
+                (VAE_D64_SINGLE_PV, 64, 24_576)
+            );
+        }
+        assert_eq!(
+            info70.arch.vae_d64_window_plan(true, 1797, 65_536),
+            (VAE_D64_WINDOWS, 64, 24_576)
+        );
+        assert_eq!(
+            hip.arch.vae_d64_window_plan(true, 1797, 65_536),
+            (VAE_D64_WINDOWS, 64, 24_576)
+        );
         assert_eq!(info70.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
         assert_eq!(hip.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
 
