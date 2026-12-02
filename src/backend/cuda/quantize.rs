@@ -141,14 +141,28 @@ pub struct Fp8LookupPlan {
 
 impl Fp8LookupPlan {
     pub fn new(ctx: &Arc<CudaContext>, views: Fp8LookupViews) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let vector = matches!(cubin::capability(ctx)?, 75 | 80 | 86 | 90 | 120);
+        #[cfg(feature = "rocm")]
+        let vector = ctx.architecture() == "gfx1100";
+        Self::bind(ctx, views, vector)
+    }
+
+    fn bind(ctx: &Arc<CudaContext>, views: Fp8LookupViews, vector: bool) -> Result<Self> {
         let (rows, lookups, width, blocks) = lookup_geometry(views)?;
+        let bases = views.records.ptr | views.codes.ptr | views.scales.ptr;
+        let (symbol, threads) = if vector && width == 256 && bases.is_multiple_of(32) {
+            ("fp8_lookup_prepare_vec8", 32)
+        } else {
+            ("fp8_lookup_prepare", 256)
+        };
         Ok(Self {
-            kernel: cubin::module(ctx, "quantize")?.load_function("fp8_lookup_prepare")?,
+            kernel: cubin::module(ctx, "quantize")?.load_function(symbol)?,
             views,
             shape: [rows, lookups, width],
             grid: LaunchConfig {
                 grid_dim: (blocks, 1, 1),
-                block_dim: (256, 1, 1),
+                block_dim: (threads, 1, 1),
                 shared_mem_bytes: 0,
             },
         })
@@ -557,7 +571,12 @@ mod tests {
         Ok(())
     }
 
-    fn lookup_cell(ctx: &Arc<CudaContext>, c: &LookupCell, graph: bool) -> Result<bool> {
+    fn lookup_cell(
+        ctx: &Arc<CudaContext>,
+        c: &LookupCell,
+        graph: bool,
+        offset: usize,
+    ) -> Result<bool> {
         ensure!(
             c.records.len() == c.rows * 6336
                 && c.decoded.len() == c.rows * 12288
@@ -567,11 +586,12 @@ mod tests {
         );
         let stream = ctx.new_stream()?;
         let capacity = c.rows + 1;
-        let mut host = c.records.clone();
-        host.resize(capacity * 6336, 0);
+        let mut host = vec![0x7f; offset];
+        host.extend_from_slice(&c.records);
+        host.resize(offset + capacity * 6336, 0x7f);
         let mut records = stream.clone_htod(&host)?;
-        let mut codes = stream.clone_htod(&vec![0xa5u8; capacity * 6144 + 16])?;
-        let mut scales = stream.clone_htod(&vec![0xa5u8; capacity * 192 + 16])?;
+        let mut codes = stream.clone_htod(&vec![0xa5u8; offset + capacity * 6144 + 16])?;
+        let mut scales = stream.clone_htod(&vec![0xa5u8; offset + capacity * 192 + 16])?;
         let decoded = stream.clone_htod(&vec![bf16::from_bits(0x42f6); capacity * 6144 + 8])?;
         let mut metadata =
             stream.clone_htod(&[0, c.rows as i32, c.rows as i32, capacity as i32, 1, 0, 0, 0])?;
@@ -580,15 +600,21 @@ mod tests {
             records: view(
                 &records,
                 &stream,
-                0,
+                offset,
                 [capacity as u32, 24, 264],
                 [6336, 264, 1],
             )?,
-            codes: view(&codes, &stream, 0, [capacity as u32, 6144], [6144, 1])?,
-            scales: view(&scales, &stream, 0, [capacity as u32, 192], [192, 1])?,
+            codes: view(&codes, &stream, offset, [capacity as u32, 6144], [6144, 1])?,
+            scales: view(&scales, &stream, offset, [capacity as u32, 192], [192, 1])?,
             sequence: SeqRef { ptr: sequence },
         };
-        let plan = Fp8LookupPlan::new(ctx, views)?;
+        let plan = if offset == 0 {
+            Fp8LookupPlan::new(ctx, views)?
+        } else {
+            let plan = Fp8LookupPlan::bind(ctx, views, true)?;
+            assert_eq!(plan.grid.block_dim.0, if offset == 32 { 32 } else { 256 });
+            plan
+        };
         let decode = cubin::module(ctx, "quantize")?.load_function("fp8_lookup_decode")?;
         let decode_ptr = decoded.device_ptr(&stream).0;
         unsafe {
@@ -600,7 +626,7 @@ mod tests {
                 .arg(&plan.shape[0])
                 .arg(&plan.shape[1])
                 .arg(&plan.shape[2])
-                .launch(plan.grid)?;
+                .launch(super::super::ops::flat(capacity * 6144))?;
         }
         let got = stream.clone_dtoh(&decoded)?;
         for (value, pair) in got.iter().zip(c.decoded.as_chunks::<2>().0) {
@@ -637,37 +663,37 @@ mod tests {
                 &[0, live as i32, live as i32, capacity as i32, 1, 0, 0, 0],
                 &mut metadata,
             )?;
-            stream.memcpy_htod(&vec![0xa5u8; capacity * 6144 + 16], &mut codes)?;
-            stream.memcpy_htod(&vec![0xa5u8; capacity * 192 + 16], &mut scales)?;
+            stream.memcpy_htod(&vec![0xa5u8; offset + capacity * 6144 + 16], &mut codes)?;
+            stream.memcpy_htod(&vec![0xa5u8; offset + capacity * 192 + 16], &mut scales)?;
             execute()?;
             let got = stream.clone_dtoh(&codes)?;
             let scale = stream.clone_dtoh(&scales)?;
             ensure!(
-                got[..live * 6144] == c.codes[..live * 6144]
-                    && scale[..live * 192] == c.scales[..live * 192],
+                got[offset..offset + live * 6144] == c.codes[..live * 6144]
+                    && scale[offset..offset + live * 192] == c.scales[..live * 192],
                 "native lookup prepared-bit DEFECT"
             );
             ensure!(
-                got[live * 6144..]
+                got[..offset]
                     .iter()
-                    .chain(&scale[live * 192..])
+                    .chain(&got[offset + live * 6144..])
+                    .chain(&scale[..offset])
+                    .chain(&scale[offset + live * 192..])
                     .all(|&b| b == 0xa5),
                 "native lookup active-row guard DEFECT"
             );
         }
         let control = c.rows == 1 && !graph;
         if control {
-            host[256 + 7] += 1;
+            host.swap(offset + 256 + 6, offset + 256 + 7);
             stream.memcpy_htod(&host, &mut records)?;
             execute()?;
             let scale = stream.clone_dtoh(&scales)?;
+            let mut expected = c.scales.clone();
+            expected.swap(6, 7);
             ensure!(
-                scale[7] != c.scales[7],
-                "native lookup wrong-scale control escaped"
-            );
-            ensure!(
-                scale[..7] == c.scales[..7] && scale[8..192] == c.scales[8..192],
-                "native lookup wrong-scale control changed another group"
+                expected != c.scales && scale[offset..offset + 192] == expected,
+                "native lookup swapped-scale control escaped"
             );
         }
         Ok(control)
@@ -687,12 +713,48 @@ mod tests {
         let mut controls = 0;
         for c in &fixture.cells {
             for graph in [false, true] {
-                controls += usize::from(lookup_cell(&ctx, c, graph)?);
+                for offset in [0, 16, 32] {
+                    controls += usize::from(lookup_cell(&ctx, c, graph, offset)?);
+                }
             }
         }
-        ensure!(controls == 2, "lookup control coverage");
+        let s = ctx.new_stream()?;
+        let cell = &fixture.cells[0];
+        for width in [32u32, 224] {
+            let k = width as usize;
+            let mut record = cell.records[..k].to_vec();
+            record.extend_from_slice(&cell.records[256..256 + k / 32]);
+            let records = s.clone_htod(&record)?;
+            let codes = s.alloc_zeros::<u8>(k)?;
+            let scales = s.alloc_zeros::<u8>(k / 32)?;
+            let meta = s.clone_htod(&[0i32, 1, 1, 1, 1, 0, 0, 0])?;
+            let bytes = record.len() as u32;
+            let views = Fp8LookupViews {
+                records: view(
+                    &records,
+                    &s,
+                    0,
+                    [1, 1, bytes],
+                    [u64::from(bytes), u64::from(bytes), 1],
+                )?,
+                codes: view(&codes, &s, 0, [1, width], [u64::from(width), 1])?,
+                scales: view(&scales, &s, 0, [1, width / 32], [u64::from(width / 32), 1])?,
+                sequence: SeqRef {
+                    ptr: meta.device_ptr(&s).0,
+                },
+            };
+            let plan = Fp8LookupPlan::bind(&ctx, views, true)?;
+            assert_eq!(plan.grid.block_dim.0, 256);
+            plan.run(&s)?;
+            ensure!(
+                s.clone_dtoh(&codes)? == cell.codes[..k]
+                    && s.clone_dtoh(&scales)? == cell.scales[..k / 32],
+                "generic lookup width {width} disagrees with reference"
+            );
+        }
+        ensure!(controls == 6, "lookup control coverage");
         println!(
-            "PASS FP8_LOOKUP_PREPARE cases=16 decode_bits=0 prepared_bits=0 live_graph_replay=true guards=true wrong_scale_controls={controls}"
+            "PASS FP8_LOOKUP_PREPARE cases=48 generic_widths=2 decode_bits=0 prepared_bits=0 live_graph_replay=true guards=true swapped_scale_controls={controls}"
         );
         Ok(())
     }

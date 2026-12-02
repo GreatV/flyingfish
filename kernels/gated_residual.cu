@@ -1,12 +1,25 @@
 #include "q38_contract.cuh"
 
-// One block normalizes one stream; projection stores [copies * width keys, width value].
-extern "C" __global__ void normalized_gate_residual(
-    const __nv_bfloat16* input, const __nv_bfloat16* projection,
-    const __nv_bfloat16* q_weight, const __nv_bfloat16* k_weight,
-    const uint8_t* mask, const Q38SequenceMeta* sequence,
-    __nv_bfloat16* output, float* gates,
-    int rows, int copies, int width, float epsilon, float clamp_value, float dot_scale) {
+#define GATE_PARAMS const __nv_bfloat16* input, const __nv_bfloat16* projection, \
+    const __nv_bfloat16* q_weight, const __nv_bfloat16* k_weight, \
+    const uint8_t* mask, const Q38SequenceMeta* sequence, __nv_bfloat16* output, float* gates, \
+    int rows, int copies, int width, float epsilon, float clamp_value, float dot_scale
+
+// Projection stores [copies * width keys, width value]. Normalization weights store published BF16.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+template<bool PhysicalHalf>
+__device__ __forceinline__ float gate_input(__nv_bfloat16 value) {
+    if constexpr (PhysicalHalf) return ff_f32_from_f16(value);
+    return __bfloat162float(value);
+}
+#define GATE_INPUT(value) gate_input<PhysicalHalf>(value)
+template<bool PhysicalHalf>
+__device__ __forceinline__ void gate_residual(GATE_PARAMS) {
+#else
+#define GATE_INPUT(value) __bfloat162float(value)
+extern "C" __global__ void normalized_gate_residual(GATE_PARAMS) {
+#endif
     q38_meta_guard(sequence);
     if (sequence->valid_rows > rows) __trap();
     const int row = blockIdx.x / copies, copy = blockIdx.x % copies;
@@ -21,8 +34,8 @@ extern "C" __global__ void normalized_gate_residual(
     }
     float h2 = 0.0f, k2 = 0.0f, dot = 0.0f;
     for (int d = threadIdx.x; d < width; d += blockDim.x) {
-        const float h = __bfloat162float(input[base + d]);
-        const float k = __bfloat162float(projection[kv + int64_t(copy) * width + d]);
+        const float h = GATE_INPUT(input[base + d]);
+        const float k = GATE_INPUT(projection[kv + int64_t(copy) * width + d]);
         const int64_t w = int64_t(copy) * width + d;
         const float weight = __fmul_rn(__bfloat162float(q_weight[w]), __bfloat162float(k_weight[w]));
         h2 = __fadd_rn(h2, __fmul_rn(h, h));
@@ -59,10 +72,29 @@ extern "C" __global__ void normalized_gate_residual(
     }
     __syncthreads();
     for (int d = threadIdx.x; d < width; d += blockDim.x) {
-        const float h = __bfloat162float(input[base + d]);
-        const float value = __bfloat162float(projection[kv + int64_t(copies) * width + d]);
+        const float h = GATE_INPUT(input[base + d]);
+        const float value = GATE_INPUT(projection[kv + int64_t(copies) * width + d]);
         const float result = __fadd_rn(h, __fmul_rn(gate, value));
         if (!isfinite(result)) __trap();
-        output[base + d] = __float2bfloat16_rn(result);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        if constexpr (PhysicalHalf) {
+            if (fabsf(result) > 65504.0f) { __trap(); return; }
+            output[base + d] = ff_f16_from_f32<__nv_bfloat16>(result);
+        } else
+#endif
+        {
+            output[base + d] = __float2bfloat16_rn(result);
+        }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#define GATE_ARGS input, projection, q_weight, k_weight, mask, sequence, output, gates, \
+    rows, copies, width, epsilon, clamp_value, dot_scale
+extern "C" __global__ void normalized_gate_residual(GATE_PARAMS) {
+    gate_residual<false>(GATE_ARGS);
+}
+extern "C" __global__ void normalized_gate_residual_fp16(GATE_PARAMS) {
+    gate_residual<true>(GATE_ARGS);
+}
+#endif
