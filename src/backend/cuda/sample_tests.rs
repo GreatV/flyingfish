@@ -3,6 +3,102 @@ use crate::backend::cuda::moe::reference::CloverMoeFixture;
 use anyhow::Context;
 use serde_json::Value;
 
+#[test]
+fn clover_sampler_f32_workspace() -> Result<()> {
+    let rows = 32;
+    let vocab = 248_320;
+    let stops = 3;
+    let fixed = 4 * u64::from(vocab) + 9 * u64::from(rows) + 56 + 4 * stops as u64;
+    let bytes = BlockSampler::work_bytes(rows, vocab, stops)?;
+    assert_eq!(bytes - fixed, 31_784_960);
+    assert_eq!(
+        6 * u64::from(rows) * u64::from(vocab) - (bytes - fixed),
+        15_892_480
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA lease"]
+fn clover_sampler_f32_parity_gpu() -> Result<()> {
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let root = serde_json::from_str(include_str!("../../../tests/fixtures/clover_config.json"))?;
+    let generation = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/clover_generation_config.json"
+    ))?;
+    let policy = BlockGeneration::clover(&root, &generation)?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let mut candidate = BlockSampler::prepare(&device, policy.clone())?;
+    let mut dual = BlockSampler::prepare(&device, policy.clone())?;
+    let m = policy.rows as usize;
+    let v = policy.vocab as usize;
+    let mut secondary = s.alloc_zeros::<half::bf16>(m * v)?;
+    let config = LaunchConfig {
+        grid_dim: (policy.rows, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    for pass in 0..2 {
+        let mut input = vec![-40.0f32; m * v];
+        for (row, logits) in input.chunks_exact_mut(v).enumerate() {
+            let first = 11 + row;
+            logits[first] = 2.0;
+            if pass == 0 && row % 2 == 1 {
+                logits[first + 1] = 2.0;
+            }
+        }
+        let mut logits = s.clone_htod(&input)?;
+        candidate.step(&mut logits)?;
+        unsafe {
+            s.launch_builder(&dual.argmax)
+                .arg(&logits)
+                .arg(&mut dual.picks)
+                .arg(&(m as i32))
+                .arg(&(v as i64))
+                .arg(&256i32)
+                .launch(config)?;
+            s.launch_builder(&dual.softmax)
+                .arg(&logits)
+                .arg(&mut dual.probabilities)
+                .arg(&mut secondary)
+                .arg(&(m as i32))
+                .arg(&(v as i64))
+                .launch(config)?;
+        }
+        dual.fill()?;
+        let a = s.clone_dtoh(&candidate.probabilities)?;
+        let b = s.clone_dtoh(&dual.probabilities)?;
+        ensure!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "F32 probabilities differ"
+        );
+        let picks = s.clone_dtoh(&candidate.picks)?;
+        assert_eq!(picks, s.clone_dtoh(&dual.picks)?);
+        if pass == 0 {
+            assert_eq!(picks[1], 12);
+            assert_eq!(a[v + 12].to_bits(), a[v + 13].to_bits());
+        }
+        assert_eq!(
+            s.clone_dtoh(&candidate.pending)?,
+            s.clone_dtoh(&dual.pending)?
+        );
+        assert_eq!(s.clone_dtoh(&candidate.block)?, s.clone_dtoh(&dual.block)?);
+        assert_eq!(s.clone_dtoh(&candidate.state)?, s.clone_dtoh(&dual.state)?);
+    }
+    candidate.commit(policy.rows)?;
+    dual.commit(policy.rows)?;
+    assert_eq!(
+        s.clone_dtoh(&candidate.counts)?,
+        s.clone_dtoh(&dual.counts)?
+    );
+    assert_eq!(s.clone_dtoh(&candidate.state)?, s.clone_dtoh(&dual.state)?);
+    Ok(())
+}
+
 pub(crate) fn integer_values(fixture: &CloverMoeFixture, name: &str) -> Result<Vec<i32>> {
     Ok(fixture.values(name)?.iter().map(|&v| v as i32).collect())
 }

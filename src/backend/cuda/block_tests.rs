@@ -8,6 +8,132 @@ use crate::model_spec::{ExpertFormat, RoutedWeightBoundary, SwigluRounding};
 use anyhow::Context;
 use std::collections::BTreeMap;
 
+fn clover_test_rope() -> Result<crate::model_spec::RopeSpec> {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/clover_config.json"))?;
+    Ok(crate::model_spec::RopeSpec {
+        theta: config["rope_parameters"]["rope_theta"]
+            .as_f64()
+            .context("Clover theta")? as f32,
+        pairs: 32,
+        pair_stride: 32,
+        denominator: 64,
+    })
+}
+
+#[test]
+fn clover_rotary_storage_words() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    let rope = clover_test_rope()?;
+    let published = rope.table(64, 96)?;
+    assert_eq!(published[0].to_bits(), 0x3f80);
+    assert_eq!(half::f16::from_bits(published[0].to_bits()).to_f32(), 1.875);
+    for sm in [75, 80, 86, 89, 90, 120] {
+        let physical = rotary_table(&DeviceArchitecture::Cuda(sm), &rope, 96)?;
+        assert_eq!(physical.len(), published.len());
+        for (actual, reference) in physical.iter().zip(&published) {
+            let bits = if sm == 75 {
+                half::f16::from_f32(reference.to_f32()).to_bits()
+            } else {
+                reference.to_bits()
+            };
+            assert_eq!(actual.to_bits(), bits, "sm_{sm}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA lease"]
+fn clover_rotary_physical_half_gpu() -> Result<()> {
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let ops = Ops::new(&device.ctx)?;
+    let rope = clover_test_rope()?;
+    let published = rope.table(64, 96)?;
+    let table = s.clone_htod(&rotary_table(&device.info.arch, &rope, 96)?)?;
+    let encode = |v: f32| {
+        if device.info.arch.fp16_stored_half() {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let sentinel = encode(-11.0);
+    for (start, rows) in [(0u32, 1u32), (64, 32)] {
+        let input = |nheads: u32| {
+            (0..rows * nheads * 256)
+                .map(|i| {
+                    let dim = i % 256;
+                    let value = match dim {
+                        0..32 => 1.0,
+                        32..64 => 0.0,
+                        _ => (i % 31) as f32 - 15.0,
+                    };
+                    encode(value)
+                })
+                .collect::<Vec<_>>()
+        };
+        let q_host = input(16);
+        let k_host = input(2);
+        let v_host: Vec<_> = (0..k_host.len())
+            .map(|i| encode((i % 61) as f32 - 30.0))
+            .collect();
+        let q = s.clone_htod(&q_host)?;
+        let key = s.clone_htod(&k_host)?;
+        let value = s.clone_htod(&v_host)?;
+        let blank = vec![sentinel; 2 * 96 * 256];
+        let k = s.clone_htod(&blank)?;
+        let v = s.clone_htod(&blank)?;
+        ops.rotary_prefix_kv(
+            s,
+            RotaryPrefixKv {
+                q: TensorMut(heads(&q, s, rows, 16, 256)?),
+                key: heads(&key, s, rows, 2, 256)?,
+                value: heads(&value, s, rows, 2, 256)?,
+                k: TensorMut(heads(&k, s, 2, 96, 256)?),
+                v: TensorMut(heads(&v, s, 2, 96, 256)?),
+                table: dense(&table, s, 96, 64)?,
+                start,
+            },
+        )?;
+        let mut want_q = q_host;
+        let mut want_k = blank.clone();
+        let mut want_v = blank;
+        for row in 0..rows as usize {
+            let pos = start as usize + row;
+            for head in 0..16 {
+                let qrow = (row * 16 + head) * 256;
+                for d in 0..64 {
+                    let coefficient = encode(published[pos * 64 + d].to_f32());
+                    want_q[qrow + d] = coefficient;
+                }
+                if head < 2 {
+                    let src = (row * 2 + head) * 256;
+                    let dst = (head * 96 + pos) * 256;
+                    want_k[dst..dst + 64].copy_from_slice(&want_q[qrow..qrow + 64]);
+                    want_k[dst + 64..dst + 256].copy_from_slice(&k_host[src + 64..src + 256]);
+                    want_v[dst..dst + 256].copy_from_slice(&v_host[src..src + 256]);
+                }
+            }
+        }
+        for (actual, want) in [(&q, want_q), (&k, want_k), (&v, want_v)] {
+            let got = s.clone_dtoh(actual)?;
+            ensure!(
+                got.iter()
+                    .zip(want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "Clover rotary words at prefix {start}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "GPU window; frozen Clover generation references and published checkpoint"]
 fn clover_generation_gpu() -> Result<()> {
@@ -604,18 +730,7 @@ fn full_layer(layer: usize) -> Result<()> {
     ));
     let blas = Blas::new(&device, &ops, &runtime, closure)?;
     let weights = LayerWeights::load(&device, &fixture, layer)?;
-    let config: serde_json::Value =
-        serde_json::from_str(include_str!("../../../tests/fixtures/clover_config.json"))?;
-    let theta = config["rope_parameters"]["rope_theta"].as_f64().unwrap() as f32;
-    let table = s.clone_htod(
-        &crate::model_spec::RopeSpec {
-            theta,
-            pairs: 32,
-            pair_stride: 32,
-            denominator: 64,
-        }
-        .table(64, 96)?,
-    )?;
+    let table = s.clone_htod(&rotary_table(&device.info.arch, &clover_test_rope()?, 96)?)?;
     let cases: Vec<_> = fixture.table["layer_cases"]
         .as_array()
         .unwrap()
