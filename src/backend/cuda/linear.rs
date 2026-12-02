@@ -3759,7 +3759,7 @@ mod tests {
                 ),
             ];
             for (ops, want) in wants {
-                let mut out = stream.alloc_zeros::<bf16>(n * k)?;
+                let out = stream.alloc_zeros::<bf16>(n * k)?;
                 ops.materialize(
                     stream,
                     codes_view()?,
@@ -3781,7 +3781,7 @@ mod tests {
                     .map(|sum| (u32::from(bf16::from_f32(*sum).to_bits()), f16_bits(*sum)))
                     .unzip();
                 let project = |ops: &Fp8Ops, x: &CudaSlice<bf16>| -> Result<Vec<bf16>> {
-                    let mut y = stream.alloc_zeros::<bf16>(m * n)?;
+                    let y = stream.alloc_zeros::<bf16>(m * n)?;
                     ops.small_gemm(
                         stream,
                         codes_view()?,
@@ -3811,7 +3811,7 @@ mod tests {
                 want_f16.extend(fake.iter().map(|value| f16_bits(value.to_f32())));
             }
             let quantize = |ops: &Fp8Ops, values: &[bf16]| -> Result<Vec<bf16>> {
-                let mut x = stream.clone_htod(values)?;
+                let x = stream.clone_htod(values)?;
                 ops.fake_quant(
                     stream,
                     &mut TensorMut(view(&x, stream, [rows as u32, k as u32], [k as u64, 1])?),
@@ -3858,7 +3858,7 @@ mod tests {
             let codes = view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?;
             let scales = Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?);
             if count == 0 {
-                let mut out = stream.alloc_zeros::<bf16>(n * k)?;
+                let out = stream.alloc_zeros::<bf16>(n * k)?;
                 stored.materialize(
                     stream,
                     codes,
@@ -3867,7 +3867,7 @@ mod tests {
                     &mut TensorMut(view(&out, stream, [n as u32, k as u32], [k as u64, 1])?),
                 )?;
             } else {
-                let mut y = stream.alloc_zeros::<bf16>(count * n)?;
+                let y = stream.alloc_zeros::<bf16>(count * n)?;
                 stored.small_gemm(
                     stream,
                     codes,
