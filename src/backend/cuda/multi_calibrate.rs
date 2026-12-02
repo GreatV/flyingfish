@@ -90,12 +90,13 @@ struct Budget {
     warp: usize,
 }
 
-fn budget(d: &Device, c: &Config) -> Result<Budget> {
+fn budget(d: &Device, c: &Config, shape: MultiShape, tree: bool) -> Result<Budget> {
+    let native_half = !shape.causal && !tree && d.info.arch.fp16_stored_half();
     Ok(Budget {
         kv_bytes_per_token: c.kv_dim() * std::mem::size_of::<bf16>() * 2,
         l2_bytes: d.info.l2_bytes,
         sms: d.info.sms,
-        phase1_resident: phase1_residency(&d.ctx)?,
+        phase1_resident: phase1_residency(&d.ctx, native_half)?,
         kv_heads: c.num_key_value_heads,
         warp: d.info.warp,
     })
@@ -403,7 +404,7 @@ fn load_mask(
     let path = cache_path(dir, &key, bucket, shape, tree);
     let (cache, hit) = if closure.access(&path)? {
         let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)?;
-        check(&cache, &key, shape, tree, budget(d, c)?)?;
+        check(&cache, &key, shape, tree, budget(d, c, shape, tree)?)?;
         (cache, true)
     } else {
         eprintln!(
@@ -411,7 +412,7 @@ fn load_mask(
             serde_json::json!({"attention_calibration_cache":{"schema":3,"lengths":LENGTHS,"bucket":bucket,"capacity":shape.capacity,"path":path,"cached":false,"action":"measure requested bucket"}})
         );
         let cache = measure(d, ops, c, key, shape, tree, closure)?;
-        check(&cache, &cache.key, shape, tree, budget(d, c)?)?;
+        check(&cache, &cache.key, shape, tree, budget(d, c, shape, tree)?)?;
         super::closure::write_cache(&path, &cache)?;
         (cache, false)
     };
@@ -521,7 +522,7 @@ fn measure(
             }
         }
         let mut best = (f64::INFINITY, f64::INFINITY);
-        for plan in candidates(shape, tree, budget(d, c)?)? {
+        for plan in candidates(shape, tree, budget(d, c, shape, tree)?)? {
             let mut op = Verification::with_plan(
                 &d.ctx,
                 s,

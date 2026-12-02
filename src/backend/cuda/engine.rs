@@ -4720,6 +4720,10 @@ impl Engine {
             );
             return Ok(());
         }
+        ensure!(
+            !self.device.info.arch.fp16_stored_half(),
+            "Turing target-chain verification requires matching physical FP16 QKV projection and RoPE KV cache writes"
+        );
         if spec.verification.is_some() {
             return Ok(());
         }
@@ -4768,6 +4772,10 @@ impl Engine {
     }
 
     fn ensure_tree_attention(&mut self) -> Result<()> {
+        ensure!(
+            !self.device.info.arch.fp16_stored_half(),
+            "Turing target-tree verification requires matching physical FP16 QKV projection and tree RoPE KV cache writes"
+        );
         if self
             .spec
             .as_ref()

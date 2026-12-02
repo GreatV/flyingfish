@@ -2177,11 +2177,17 @@ fn tcmqa_d128_precision_gpu() -> Result<()> {
             "invalid D128 chunk {chunk} accepted"
         );
     }
-    let occupancy = verification::phase1_residency(&d.ctx)?;
-    ensure!(
-        occupancy[1..].iter().all(|&v| v > 0),
-        "D128 phase 1 has zero resident CTAs"
-    );
+    for &native_half in if d.info.arch.fp16_stored_half() {
+        &[false, true][..]
+    } else {
+        &[false][..]
+    } {
+        let occupancy = verification::phase1_residency(&d.ctx, native_half)?;
+        ensure!(
+            occupancy[1..].iter().all(|&v| v > 0),
+            "D128 phase 1 has zero resident CTAs, native_half={native_half}"
+        );
+    }
     let mut defects = 0;
     for start in [0usize, 31, 63, 65] {
         let mut q = vec![bf16::ZERO; rows * 2560];

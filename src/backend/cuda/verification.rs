@@ -78,8 +78,15 @@ pub struct Query<'a> {
 /// kernel with its real block size and dynamic shared memory. Indexed like
 /// `MultiImpl`: V1, Tcmqa, TcmqaW, TcmqaWs.
 #[cfg(feature = "cuda")]
-pub fn phase1_residency(ctx: &Arc<CudaContext>) -> Result<[usize; 4]> {
-    let module = cubin::module(ctx, "tcmqa")?;
+pub fn phase1_residency(ctx: &Arc<CudaContext>, native_half: bool) -> Result<[usize; 4]> {
+    let module = cubin::module(
+        ctx,
+        if native_half {
+            "tcmqa_native_half"
+        } else {
+            "tcmqa"
+        },
+    )?;
     let mut residency = [0usize; 4];
     for (implementation, threads, symbol) in [
         (MultiImpl::Tcmqa, 128u32, "tcmqa_phase1"),
