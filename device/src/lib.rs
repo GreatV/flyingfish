@@ -1408,7 +1408,9 @@ unsafe fn attention<
                             let half = element / 2;
                             let row = if half == 0 { r0 } else { r1 };
                             let value = output[$group * 4 + slab][element] * norm[half];
-                            if qstart + row < p.rows && !(value.abs() <= 65504.0) {
+                            if qstart + row < p.rows
+                                && (!value.is_finite() || value.abs() > 65504.0)
+                            {
                                 asm!("trap;", options(noreturn));
                             }
                         }
