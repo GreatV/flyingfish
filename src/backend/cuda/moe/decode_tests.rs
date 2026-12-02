@@ -71,7 +71,7 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
         (slot.up_scale.start, I, 1.0),
         (slot.down_scale.start, H, 0.5),
     ] {
-        for word in bytes[offset as usize..][..n * 2].chunks_exact_mut(2) {
+        for word in bytes[offset as usize..][..n * 2].as_chunks_mut::<2>().0 {
             word.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
         }
     }
