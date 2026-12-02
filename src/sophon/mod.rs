@@ -1,19 +1,26 @@
-//! Sophon-Realtime-32B header contract, DuplexJev config arm, and one-layer audio forward.
-//! Safetensors census reads stop after the JSON header.
+//! Sophon-Realtime-32B header contract, DuplexJev config arm, one-layer audio forward, audio stack, and one thinker layer.
+//! Safetensors census reads stop after the JSON header. Tensor copies read one span.
 
 mod audio;
+mod audio_cuda;
+mod audio_stack;
 mod census;
 mod dequant;
 mod published_config;
 mod thinker_config;
+mod thinker_layer;
 mod tree_files;
 
 pub use audio::{
     AudioActivation, AudioEncoderLayer, AudioProjector, AudioSpec, ENCODER_BF16_F32_MAX_ABS,
     PROJECTOR_BF16_F32_MAX_ABS, read_audio_spec,
 };
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use audio_cuda::forward_audio_chunk;
+pub use audio_stack::{AUDIO_STACK_BF16_F32_MAX_ABS, AudioStack};
 pub use dequant::channel_weight_bf16;
 pub use thinker_config::{ThinkerArm, read_thinker};
+pub use thinker_layer::{THINKER_LAYER0_BF16_F32_MAX_ABS, ThinkerLayer};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -21,6 +28,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use half::bf16;
+use memmap2::{Mmap, MmapOptions};
 use serde::Deserializer;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
@@ -583,6 +592,142 @@ fn check_blanken(found: &Census) -> Result<()> {
         bail!("BlankEN contains {name}");
     }
     expect_census("BlankEN", found, &census::blanken_census()?)
+}
+
+pub(crate) struct CopiedTensor {
+    pub dtype: HeaderDtype,
+    pub shape: Vec<u64>,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) struct MappedSafetensors {
+    _file: File,
+    map: Mmap,
+    data_start: usize,
+    spans: BTreeMap<String, (u64, u64)>,
+    header: SafetensorsHeader,
+}
+
+impl MappedSafetensors {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let header = read_safetensors_header(path)?;
+        let file = File::open(path).context("open safetensors")?;
+        let map = unsafe { MmapOptions::new().map(&file)? };
+        let map_len = u64::try_from(map.len()).context("mmap length")?;
+        ensure!(map_len == header.file_len, "mmap length {map_len}");
+        let spans = tensor_spans(path)?;
+        ensure!(spans.len() == header.tensors.len(), "span count");
+        let data_start = usize::try_from(
+            8u64.checked_add(header.header_len)
+                .context("safetensors data start")?,
+        )
+        .context("safetensors data start")?;
+        Ok(Self {
+            _file: file,
+            map,
+            data_start,
+            spans,
+            header,
+        })
+    }
+
+    pub(crate) fn copy(&self, name: &str) -> Result<CopiedTensor> {
+        let meta = self
+            .header
+            .tensors
+            .get(name)
+            .with_context(|| format!("missing {name}"))?;
+        let (start, end) = self
+            .spans
+            .get(name)
+            .with_context(|| format!("missing {name}"))?;
+        let from = self
+            .data_start
+            .checked_add(usize::try_from(*start).context("tensor offset")?)
+            .context("tensor offset")?;
+        let to = self
+            .data_start
+            .checked_add(usize::try_from(*end).context("tensor offset")?)
+            .context("tensor offset")?;
+        ensure!(to <= self.map.len() && to >= from, "span {name}");
+        Ok(CopiedTensor {
+            dtype: meta.dtype,
+            shape: meta.shape.clone(),
+            bytes: self.map[from..to].to_vec(),
+        })
+    }
+}
+
+pub(crate) fn copied_bf16(tensor: &CopiedTensor) -> Result<Vec<bf16>> {
+    ensure!(tensor.dtype == HeaderDtype::Bf16, "bf16 dtype");
+    let elements = tensor
+        .shape
+        .iter()
+        .try_fold(1u64, |n, dim| n.checked_mul(*dim))
+        .context("bf16 shape")?;
+    let bytes = elements.checked_mul(2).context("bf16 bytes")?;
+    ensure!(
+        u64::try_from(tensor.bytes.len()).context("bf16 length")? == bytes,
+        "bf16 length"
+    );
+    Ok(tensor
+        .bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect())
+}
+
+fn tensor_spans(path: &Path) -> Result<BTreeMap<String, (u64, u64)>> {
+    let mut file = File::open(path).context("open safetensors")?;
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix).context("safetensors length")?;
+    let header_len = u64::from_le_bytes(prefix);
+    let header_bytes = usize::try_from(header_len).context("safetensors header length")?;
+    let mut bytes = vec![0u8; header_bytes];
+    file.read_exact(&mut bytes).context("safetensors header")?;
+    let document: Value = serde_json::from_slice(&bytes).context("safetensors json")?;
+    let object = document.as_object().context("safetensors header object")?;
+    let mut spans = BTreeMap::new();
+    for (name, value) in object {
+        if name == "__metadata__" {
+            continue;
+        }
+        let entry = value.as_object().with_context(|| format!("{name} entry"))?;
+        let (start, end) = parse_offsets(
+            entry
+                .get("data_offsets")
+                .with_context(|| format!("{name} data_offsets"))?,
+            name,
+        )?;
+        ensure!(
+            spans.insert(name.clone(), (start, end)).is_none(),
+            "duplicate tensor {name}"
+        );
+    }
+    Ok(spans)
+}
+
+pub fn reject_flash_encoder_names<I, S>(names: I) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let census = census::flash_tokenizer_census()?;
+    let encoders: BTreeSet<&str> = census
+        .keys()
+        .filter(|name| name.starts_with("encoder."))
+        .map(String::as_str)
+        .collect();
+    ensure!(encoders.len() == 225, "encoder contract {}", encoders.len());
+    for name in names {
+        let name = name.as_ref();
+        if encoders.contains(name) {
+            bail!("flash encoder key {name}");
+        }
+    }
+    Ok(())
 }
 
 fn prefixed_count(census: &Census, prefix: &str) -> usize {
@@ -1471,7 +1616,7 @@ mod tests {
         TOKENIZER_PAYLOAD, VISUAL_PAYLOAD,
     };
     use serde_json::{Value, json};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::PathBuf;
 
     struct TempDir {
@@ -1890,6 +2035,65 @@ mod tests {
         let duplicate_field =
             r#"{"w":{"dtype":"F32","dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
         assert_err(parse_bytes(duplicate_field, 4), "w duplicate key dtype");
+    }
+
+    #[test]
+    fn copy_safetensors_reads_one_span() {
+        let dir = TempDir::new();
+        let header = json!({
+            "a": tensor("F32", &[1], 0, 4),
+            "b": tensor("BF16", &[2], 4, 8)
+        });
+        let path = write_header(&dir, "one.safetensors", &header, 8);
+        let read = super::read_safetensors_header(&path).unwrap();
+        let data_start = 8 + read.header_len;
+        let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(data_start + 4)).unwrap();
+        file.write_all(&[0x11, 0x22, 0x33, 0x44]).unwrap();
+        let mapped = super::MappedSafetensors::open(&path).unwrap();
+        let copied = mapped.copy("b").unwrap();
+        assert_eq!(copied.dtype, HeaderDtype::Bf16);
+        assert_eq!(copied.shape, vec![2]);
+        assert_eq!(copied.bytes, vec![0x11, 0x22, 0x33, 0x44]);
+        let other = mapped.copy("a").unwrap();
+        assert_eq!(other.bytes, vec![0, 0, 0, 0]);
+        assert!(mapped.copy("missing").is_err());
+    }
+
+    #[test]
+    fn flash_encoder_names_reject_only_the_225_encoder_keys() {
+        let census = super::census::flash_tokenizer_census().unwrap();
+        let encoders: Vec<_> = census
+            .keys()
+            .filter(|name| name.starts_with("encoder."))
+            .cloned()
+            .collect();
+        assert_eq!(encoders.len(), 225);
+        for name in &encoders {
+            let err = super::reject_flash_encoder_names([name.as_str()]).unwrap_err();
+            assert!(err.to_string().contains(name), "{name} {err}");
+        }
+        let decoder = census
+            .keys()
+            .find(|name| name.starts_with("decoder."))
+            .unwrap();
+        super::reject_flash_encoder_names([decoder.as_str()]).unwrap();
+        super::reject_flash_encoder_names(std::iter::empty::<&str>()).unwrap();
+        super::reject_flash_encoder_names(["encoder.not_a_real_key"]).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FF_SOPHON_ROOT"]
+    fn sophon_flash_encoder_header_is_rejected() {
+        let root = std::env::var_os("FF_SOPHON_ROOT").unwrap_or_else(|| panic!("FF_SOPHON_ROOT"));
+        let path = std::path::Path::new(&root)
+            .join("Sophon-Realtime-32B-Flash/talker/speech_tokenizer/model.safetensors");
+        let header = super::read_safetensors_header(&path).unwrap();
+        let err = super::reject_flash_encoder_names(header.tensors.keys()).unwrap_err();
+        assert!(
+            err.to_string().contains("flash encoder key encoder."),
+            "{err}"
+        );
     }
 
     #[test]
