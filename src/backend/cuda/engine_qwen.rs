@@ -3529,6 +3529,13 @@ impl Engine {
         std::fs::create_dir_all(&runtime)?;
         let device = Device::new(ordinal)?;
         #[cfg(feature = "cuda")]
+        ensure!(
+            model_spec.linear_format != crate::model_spec::LinearFormat::NvFp4
+                || !device.info.arch.fp16_stored_half(),
+            "whole-model NVFP4 Qwen execution requires FP16 recurrent activations and weight placement on {}",
+            device.info.arch
+        );
+        #[cfg(feature = "cuda")]
         Runtime::workspace(
             &model_spec,
             1,
@@ -3596,7 +3603,7 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             if model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4 {
-                blas.enable_nvfp4(&device.ctx)?;
+                blas.enable_nvfp4(&device)?;
             }
             Ok((ops, blas))
         };

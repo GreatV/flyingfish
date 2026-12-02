@@ -374,36 +374,17 @@ pub(crate) struct NvFp4Ops {
     small: Vec<CudaFunction>,
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
+    check_f16_io: Option<CudaFunction>,
     plan: crate::linear_plan::NvFp4MMaxPlan,
 }
 
 #[cfg(feature = "cuda")]
 impl NvFp4Ops {
-    pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
-        Self::for_rows(ctx, crate::linear_plan::MAX_SKINNY_ROWS)
-    }
-
-    pub(super) fn for_rows(ctx: &Arc<CudaContext>, rows: usize) -> Result<Self> {
-        use cudarc::driver::sys::{CUdevice_attribute as A, CUfunction_attribute as F};
-        ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows),
-            "NVFP4 skinny row bound={rows} exceeds {}",
-            crate::linear_plan::MAX_SKINNY_ROWS
-        );
-        let sm = super::cubin::capability(ctx)?;
-        let sms = usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)
-            .context("invalid CUDA SM count")?;
-        let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
-        let memory_clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
-        let memory_bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
-        ensure!(
-            memory_clock_khz > 0 && memory_bus_bits > 0,
-            "invalid CUDA memory clock={memory_clock_khz} kHz bus={memory_bus_bits} bits"
-        );
-        let memory_bytes_per_second =
-            2.0 * (f64::from(memory_clock_khz) * 1000.0) * (f64::from(memory_bus_bits) / 8.0);
-        let plan =
-            crate::linear_plan::NvFp4MMaxPlan::derive(sm, sms, clock_khz, memory_bytes_per_second)?;
+    pub fn new(device: &super::Device) -> Result<Self> {
+        use cudarc::driver::sys::CUfunction_attribute as F;
+        let ctx = &device.ctx;
+        let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+        let plan = crate::linear_plan::NvFp4MMaxPlan::derive(&device.info)?;
         eprintln!("{}", serde_json::json!({"nvfp4_prefill_plan": &plan}));
         let module = super::cubin::module(ctx, "nvfp4_linear")?;
         let small = (1..=rows)
@@ -430,6 +411,12 @@ impl NvFp4Ops {
         }
         Ok(Self {
             dequant: module.load_function("nvfp4_dequant_bf16")?,
+            check_f16_io: device
+                .info
+                .arch
+                .fp16_stored_half()
+                .then(|| module.load_function("nvfp4_check_f16_io"))
+                .transpose()?,
             small,
             mma_m64,
             mma_m128,
@@ -439,6 +426,32 @@ impl NvFp4Ops {
 
     pub(crate) fn direct_max_rows(&self) -> usize {
         self.plan.m_max - 1
+    }
+
+    fn check_f16_io(
+        &self,
+        stream: &Arc<CudaStream>,
+        input: Tensor<bf16, 2>,
+        output: Tensor<bf16, 2>,
+    ) -> Result<()> {
+        if let Some(check) = &self.check_f16_io {
+            let inputs = u64::from(input.shape[0]) * u64::from(input.shape[1]);
+            let outputs = u64::from(output.shape[0]) * u64::from(output.shape[1]);
+            // The projection views cover contiguous physical FP16 words on sm75.
+            unsafe {
+                stream
+                    .launch_builder(check)
+                    .arg(&input.ptr)
+                    .arg(&inputs)
+                    .arg(&output.ptr)
+                    .arg(&outputs)
+                    .launch(super::ops::grid(
+                        inputs.max(outputs).div_ceil(256).min(65535) as usize,
+                        256,
+                    ))?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn require_rows(&self, rows: usize) -> Result<()> {
@@ -547,7 +560,7 @@ impl NvFp4Ops {
                     shared_mem_bytes: 0,
                 })?;
         }
-        Ok(())
+        self.check_f16_io(stream, x, y.0)
     }
 }
 #[cfg(feature = "cuda")]
@@ -2113,7 +2126,15 @@ impl LayerLinearPlan {
         } else {
             p.resident
         };
-        blas.linear_typed_bound(phase, weight, x, y, p.invariant_rows)
+        blas.linear_typed_bound(phase, weight, x, y, p.invariant_rows)?;
+        #[cfg(feature = "cuda")]
+        if matches!(
+            (p.resident, weight),
+            (LinearWeightRef::NvFp4 { .. }, LinearWeightRef::Bf16(_))
+        ) {
+            blas.nvfp4_ops()?.check_f16_io(blas.stream(), x, y.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -4780,8 +4801,11 @@ mod tests {
                 &root,
                 Rc::new(Closure::new(false, "nvfp4 linear gate A".into())),
             )?;
-            blas.enable_nvfp4(&device.ctx)?;
+            blas.enable_nvfp4(&device)?;
             blas.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+            if device.info.arch.fp16_stored_half() {
+                return super::nvfp4_f16_tests::projection(&blas);
+            }
             let m_max = blas.nvfp4_ops()?.plan.m_max;
             ensure!(
                 m_max > crate::linear_plan::MAX_SKINNY_ROWS
@@ -5975,3 +5999,7 @@ mod tests {
         result
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[path = "nvfp4_f16_tests.rs"]
+mod nvfp4_f16_tests;
