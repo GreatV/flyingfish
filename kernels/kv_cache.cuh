@@ -119,7 +119,11 @@ __device__ __forceinline__ void kv_pack_v_rows(KvCacheView b, int h, int start,
 }
 #endif
 
-extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* full_k,
+extern "C" __global__
+#if !defined(__HIP__)
+__launch_bounds__(256, 2)
+#endif
+void kv_cache_pack(KvCacheView b, const __nv_bfloat16* full_k,
                                            const __nv_bfloat16* full_v,
                                            const int4* meta, int force) {
   if (!full_k && b.cursor[2] && !force) return;
@@ -131,7 +135,9 @@ extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* ful
   {
     float lo=3.402823466e38F,hi=-3.402823466e38F;
 #if !defined(__HIP__)
-    uint32_t pairs[KV_GROUP_TOKENS/2];
+    constexpr int shared_pairs = 16;
+    __shared__ uint32_t first_pairs[shared_pairs][256];
+    uint32_t pairs[KV_GROUP_TOKENS/2 - shared_pairs];
     const auto* source = full_k ? full_k : b.k_ring;
     const int pitch = full_k ? b.capacity : b.ring;
     #pragma unroll
@@ -147,7 +153,8 @@ extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* ful
         lo=fminf(lo,x); hi=fmaxf(hi,x);
         pair |= uint32_t(word) << (16*j);
       }
-      pairs[i]=pair;
+      if (i < shared_pairs) first_pairs[i][d] = pair;
+      else pairs[i - shared_pairs] = pair;
     }
 #else
     for(int r=0;r<KV_GROUP_TOKENS;++r) {
@@ -162,7 +169,8 @@ extern "C" __global__ void kv_cache_pack(KvCacheView b, const __nv_bfloat16* ful
     #pragma unroll
     for(int r=0;r<KV_GROUP_TOKENS;++r) {
 #if !defined(__HIP__)
-      const float x=kv_k_value(static_cast<unsigned short>(pairs[r/2] >> (16*(r&1))));
+      const uint32_t pair = r/2 < shared_pairs ? first_pairs[r/2][d] : pairs[r/2 - shared_pairs];
+      const float x=kv_k_value(static_cast<unsigned short>(pair >> (16*(r&1))));
 #else
       const float x=kv_source(b,true,h,start+r,d,full_k);
 #endif
