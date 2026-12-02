@@ -1869,12 +1869,12 @@ fn read_fp16_fault(stream: &Arc<CudaStream>, module: &Arc<CudaModule>, tensor: &
 mod conv_abi_tests {
     use std::sync::Arc;
 
-    use super::{launch_conv, pointer, stride2_u32, ConvGeom};
-    use crate::backend::cuda::engine_parakeet::{launch_speech_conv2d, SpeechConvLaunch};
-    use crate::backend::cuda::{cubin, Device};
+    use super::{ConvGeom, launch_conv, pointer, stride2_u32};
+    use crate::backend::cuda::engine_parakeet::{SpeechConvLaunch, launch_speech_conv2d};
+    use crate::backend::cuda::{Device, cubin};
     use crate::backend::gpu::{CudaFunction, CudaStream};
     use crate::parakeet::conv_out;
-    use anyhow::{ensure, Result};
+    use anyhow::{Result, ensure};
 
     #[derive(Clone, Copy)]
     struct Plane<'a> {
@@ -1889,8 +1889,7 @@ mod conv_abi_tests {
     fn host_conv(spec: Plane<'_>) -> Vec<f32> {
         let [time_left, time_right, freq_left, freq_right] = spec.pads;
         let out_time = (spec.time + time_left as usize + time_right as usize - 3) / 2 + 1;
-        let out_frequency =
-            (spec.frequency + freq_left as usize + freq_right as usize - 3) / 2 + 1;
+        let out_frequency = (spec.frequency + freq_left as usize + freq_right as usize - 3) / 2 + 1;
         let mut output = vec![0f32; out_time * out_frequency];
         for ot in 0..out_time {
             for of in 0..out_frequency {
@@ -1923,10 +1922,7 @@ mod conv_abi_tests {
         let out_time = conv_out(spec.time, spec.pads[0], spec.pads[1])?;
         let out_frequency = conv_out(spec.frequency, spec.pads[2], spec.pads[3])?;
         let expect = host_conv(spec);
-        ensure!(
-            expect.len() == out_time * out_frequency,
-            "host conv length"
-        );
+        ensure!(expect.len() == out_time * out_frequency, "host conv length");
         let input = stream.clone_htod(spec.input)?;
         let weight = stream.clone_htod(spec.weight)?;
         let bias = stream.clone_htod(std::slice::from_ref(&spec.bias))?;
@@ -1960,7 +1956,8 @@ mod conv_abi_tests {
     fn speech_conv2d_fifteen_arg_matches_host() -> Result<()> {
         let device = Device::new(0)?;
         let stream = &device.stream;
-        let kernel = cubin::module(&device.ctx, "speech_ops")?.load_function("speech_conv2d_f32")?;
+        let kernel =
+            cubin::module(&device.ctx, "speech_ops")?.load_function("speech_conv2d_f32")?;
         let values: Vec<f32> = (1..=20u8).map(f32::from).collect();
         let weight = [1f32; 9];
         let bias = 0.5f32;
@@ -2007,7 +2004,10 @@ mod conv_abi_tests {
             bias,
             pads,
         });
-        ensure!(expect.len() == out_time * out_frequency, "sophon host length");
+        ensure!(
+            expect.len() == out_time * out_frequency,
+            "sophon host length"
+        );
         let src = stream.clone_htod(&values)?;
         let weight_d = stream.clone_htod(&weight[..])?;
         let bias_d = stream.clone_htod(std::slice::from_ref(&bias))?;
@@ -2030,7 +2030,9 @@ mod conv_abi_tests {
         let got = stream.clone_dtoh(&dst)?;
         ensure!(got == expect, "sophon conv pads");
         ensure!(
-            got.iter().chain(direct.iter()).all(|value| value.is_finite()),
+            got.iter()
+                .chain(direct.iter())
+                .all(|value| value.is_finite()),
             "speech conv output is non-finite"
         );
         Ok(())
