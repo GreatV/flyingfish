@@ -2016,16 +2016,12 @@ impl GlmMtpRuntime {
                 dst_pitch: 2 * hidden_dim,
                 dst_col: 0,
             };
+            let other_half = Rect {
+                dst_col: hidden_dim,
+                ..halves
+            };
             columns(&stream, &kv.enorm, &mut kv.eh, halves)?;
-            columns(
-                &stream,
-                &kv.hnorm,
-                &mut kv.eh,
-                Rect {
-                    dst_col: hidden_dim,
-                    ..halves
-                },
-            )?;
+            columns(&stream, &kv.hnorm, &mut kv.eh, other_half)?;
             run_linear_bf16(
                 &stream,
                 shared.blas,
@@ -2104,16 +2100,12 @@ impl GlmMtpRuntime {
                 dst_pitch: packed_width,
                 dst_col: 0,
             };
+            let index_g = Rect {
+                dst_col: index_dim,
+                ..index
+            };
             columns(&stream, &kv.index_k, &mut kv.packed, index)?;
-            columns(
-                &stream,
-                &kv.index_g,
-                &mut kv.packed,
-                Rect {
-                    dst_col: index_dim,
-                    ..index
-                },
-            )?;
+            columns(&stream, &kv.index_g, &mut kv.packed, index_g)?;
         }
         let kv = &self.kv_rows;
         let plan = kv.plan.for_rows(rows as u32)?;
