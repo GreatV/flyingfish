@@ -804,7 +804,21 @@ mod tests {
             )?;
             execute()?;
             let actual = stream.clone_dtoh(&candidates)?;
+            let input_ids = stream.clone_dtoh(&block_ids)?;
+            let input_scores = stream.clone_dtoh(&block_scores)?;
+            let chosen_ids = stream.clone_dtoh(&selected_ids)?;
+            let chosen_scores = stream.clone_dtoh(&selected_scores)?;
+            let gaps = stream.clone_dtoh(&margins)?;
             for row in 0..rows {
+                let input = row * blocks..(row + 1) * blocks;
+                let chosen = row * 2047..(row + 1) * 2047;
+                check_bounded_selection(
+                    &input_ids[input.clone()],
+                    &input_scores[input],
+                    &chosen_ids[chosen.clone()],
+                    &chosen_scores[chosen],
+                    gaps[row],
+                )?;
                 let visible = if row < live {
                     (prefix + row + 1) / ratio
                 } else {
@@ -1033,6 +1047,42 @@ mod tests {
         Ok((defects, exempt))
     }
 
+    fn check_bounded_selection(
+        ids: &[i32],
+        scores: &[f32],
+        selected: &[i32],
+        values: &[f32],
+        margin: f32,
+    ) -> Result<()> {
+        let mut ranked: Vec<_> = ids
+            .iter()
+            .copied()
+            .zip(scores.iter().copied())
+            .filter(|&(id, score)| id >= 0 && score != f32::NEG_INFINITY)
+            .collect();
+        ensure!(
+            ranked.iter().all(|&(_, score)| score.is_finite()),
+            "nonfinite selection input"
+        );
+        ranked.sort_unstable_by(|(a, x), (b, y)| y.partial_cmp(x).unwrap().then(a.cmp(b)));
+        for (i, (&id, &score)) in selected.iter().zip(values).enumerate() {
+            let expected = ranked.get(i).copied().unwrap_or((-1, f32::NEG_INFINITY));
+            ensure!(
+                expected.0 == id && expected.1.to_bits() == score.to_bits(),
+                "bounded selection differs at slot {i}"
+            );
+        }
+        let keep = selected.len();
+        let expected = ranked
+            .get(keep)
+            .map_or(f32::INFINITY, |r| ranked[keep - 1].1 - r.1);
+        ensure!(
+            margin == expected,
+            "bounded selection margin {margin} differs from {expected}"
+        );
+        Ok(())
+    }
+
     fn select_recorded_scores(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
@@ -1070,6 +1120,13 @@ mod tests {
         } else {
             execute()?;
         }
+        check_bounded_selection(
+            &stream.clone_dtoh(&ids.slice(..columns))?,
+            &stream.clone_dtoh(&scores.slice(..columns))?,
+            &stream.clone_dtoh(&selected_ids)?,
+            &stream.clone_dtoh(&selected_scores)?,
+            stream.clone_dtoh(&margins)?[0],
+        )?;
         let host = stream.clone_dtoh(&ordered)?;
         let valid: Vec<_> = host.iter().copied().filter(|&i| i >= 0).collect();
         ensure!(
