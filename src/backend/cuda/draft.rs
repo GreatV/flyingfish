@@ -1218,7 +1218,7 @@ impl Dense {
             "{}",
             serde_json::json!({"backend_setup":{"role":"draft","rows":block_rows,"causal":false,"attention":plan,"selection":selection,"calibration":measured}})
         );
-        self.attention = Some(Attention::Cached(Verification::with_plan(
+        self.attention = Some(Attention::Cached(Verification::with_storage(
             &d.ctx,
             &d.stream,
             c,
@@ -1228,6 +1228,7 @@ impl Dense {
                 causal: false,
             },
             plan,
+            d.info.arch.fp16_stored_half(),
         )?));
         Ok(())
     }

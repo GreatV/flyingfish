@@ -7,14 +7,14 @@ use super::{
 };
 use crate::{
     backend::setup::{
-        ATTENTION_LENGTHS, AttentionPlan, CacheKey, MultiImpl, MultiPlan, MultiShape, Selection,
-        attention_bucket, attention_chunks, attention_lengths,
+        ATTENTION_LENGTHS, AttentionPlan, CacheKey, DeviceArchitecture, MultiImpl, MultiPlan,
+        MultiShape, Selection, attention_bucket, attention_chunks, attention_lengths,
     },
     config::Config,
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{PushKernelArg, sys};
-use half::bf16;
+use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -90,12 +90,39 @@ struct Budget {
     warp: usize,
 }
 
-fn budget(d: &Device, c: &Config) -> Result<Budget> {
+fn native_draft_half(arch: &DeviceArchitecture, causal: bool, tree: bool) -> bool {
+    !causal && !tree && arch.fp16_stored_half()
+}
+
+fn fixture_words(mut values: Vec<bf16>, native_half: bool) -> Result<Vec<bf16>> {
+    if native_half {
+        for word in &mut values {
+            let value = word.to_f32();
+            ensure!(
+                value.is_finite() && value.abs() <= f16::MAX.to_f32(),
+                "multi attention calibration input {value} outside finite FP16 range"
+            );
+            *word = bf16::from_bits(f16::from_f32(value).to_bits());
+        }
+    }
+    Ok(values)
+}
+
+fn fixture_value(word: bf16, native_half: bool) -> f32 {
+    if native_half {
+        f16::from_bits(word.to_bits()).to_f32()
+    } else {
+        word.to_f32()
+    }
+}
+
+fn budget(d: &Device, c: &Config, shape: MultiShape, tree: bool) -> Result<Budget> {
+    let native_half = native_draft_half(&d.info.arch, shape.causal, tree);
     Ok(Budget {
         kv_bytes_per_token: c.kv_dim() * std::mem::size_of::<bf16>() * 2,
         l2_bytes: d.info.l2_bytes,
         sms: d.info.sms,
-        phase1_resident: phase1_residency(&d.ctx)?,
+        phase1_resident: phase1_residency(&d.ctx, native_half)?,
         kv_heads: c.num_key_value_heads,
         warp: d.info.warp,
     })
@@ -403,7 +430,7 @@ fn load_mask(
     let path = cache_path(dir, &key, bucket, shape, tree);
     let (cache, hit) = if closure.access(&path)? {
         let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)?;
-        check(&cache, &key, shape, tree, budget(d, c)?)?;
+        check(&cache, &key, shape, tree, budget(d, c, shape, tree)?)?;
         (cache, true)
     } else {
         eprintln!(
@@ -411,7 +438,7 @@ fn load_mask(
             serde_json::json!({"attention_calibration_cache":{"schema":3,"lengths":LENGTHS,"bucket":bucket,"capacity":shape.capacity,"path":path,"cached":false,"action":"measure requested bucket"}})
         );
         let cache = measure(d, ops, c, key, shape, tree, closure)?;
-        check(&cache, &cache.key, shape, tree, budget(d, c)?)?;
+        check(&cache, &cache.key, shape, tree, budget(d, c, shape, tree)?)?;
         super::closure::write_cache(&path, &cache)?;
         (cache, false)
     };
@@ -430,20 +457,25 @@ fn measure(
     closure.measurement()?;
     let rows = shape.rows;
     let causal = shape.causal;
+    let native_half = native_draft_half(&d.info.arch, causal, tree);
+    let decode = |word| fixture_value(word, native_half);
     let selected = attention_bucket(shape.capacity)?;
     let start = Instant::now();
     let trial_ms = if causal { 10 } else { 30 };
     let s = &d.stream;
     let evaluation_lengths = attention_lengths(shape.capacity, rows)?;
     let capacity = shape.capacity;
-    let q_values = random(rows * c.qkv_dim(), 4);
+    let q_values = fixture_words(random(rows * c.qkv_dim(), 4), native_half)?;
     let zero_q = vec![bf16::ZERO; q_values.len()];
     let mut q = s.clone_htod(&q_values)?;
-    let k = s.clone_htod(&random(capacity * c.kv_dim(), 1))?;
-    let v_values = random(capacity * c.kv_dim(), 2);
+    let k = s.clone_htod(&fixture_words(
+        random(capacity * c.kv_dim(), 1),
+        native_half,
+    )?)?;
+    let v_values = fixture_words(random(capacity * c.kv_dim(), 2), native_half)?;
     let v_max = v_values
         .iter()
-        .map(|v| v.to_f32().abs() as f64)
+        .map(|&v| f64::from(decode(v).abs()))
         .fold(0f64, f64::max);
     let v = s.clone_htod(&v_values)?;
     let mut out = s.alloc_zeros::<bf16>(rows * c.hidden_size)?;
@@ -481,13 +513,14 @@ fn measure(
             let mut sum = vec![0f64; c.head_dim];
             for pos in 0..l {
                 for (dim, a) in sum.iter_mut().enumerate() {
-                    *a += v_values[(head * capacity + pos) * c.head_dim + dim].to_f32() as f64;
+                    *a += f64::from(decode(v_values[(head * capacity + pos) * c.head_dim + dim]));
                 }
             }
             if !causal && !tree {
                 for pos in l..l + rows {
                     for (dim, a) in sum.iter_mut().enumerate() {
-                        *a += v_values[(head * capacity + pos) * c.head_dim + dim].to_f32() as f64;
+                        *a +=
+                            f64::from(decode(v_values[(head * capacity + pos) * c.head_dim + dim]));
                     }
                 }
             }
@@ -497,8 +530,9 @@ fn measure(
                         let mut value = prefix_sum;
                         for col in 0..rows {
                             if masks[row] & (1u64 << col) != 0 {
-                                value += v_values[(head * capacity + l + col) * c.head_dim + dim]
-                                    .to_f32() as f64;
+                                value += f64::from(decode(
+                                    v_values[(head * capacity + l + col) * c.head_dim + dim],
+                                ));
                             }
                         }
                         expected[(row * c.num_key_value_heads + head) * c.head_dim + dim] =
@@ -508,8 +542,9 @@ fn measure(
                 }
                 for (dim, a) in sum.iter_mut().enumerate() {
                     if causal {
-                        *a += v_values[(head * capacity + l + row) * c.head_dim + dim].to_f32()
-                            as f64;
+                        *a += f64::from(decode(
+                            v_values[(head * capacity + l + row) * c.head_dim + dim],
+                        ));
                     }
                     expected[(row * c.num_key_value_heads + head) * c.head_dim + dim] = *a
                         / if causal {
@@ -521,18 +556,8 @@ fn measure(
             }
         }
         let mut best = (f64::INFINITY, f64::INFINITY);
-        for plan in candidates(shape, tree, budget(d, c)?)? {
-            let mut op = Verification::with_plan(
-                &d.ctx,
-                s,
-                c,
-                MultiShape {
-                    capacity,
-                    rows,
-                    causal,
-                },
-                plan,
-            )?;
+        for plan in candidates(shape, tree, budget(d, c, shape, tree)?)? {
+            let mut op = Verification::with_storage(&d.ctx, s, c, shape, plan, native_half)?;
             let shape = || Shape {
                 rows,
                 start: 0,
@@ -560,12 +585,12 @@ fn measure(
             s.synchronize()?;
             let actual = s.clone_dtoh(&out)?;
             ensure!(
-                actual.iter().all(|x| x.is_finite()),
+                actual.iter().copied().map(decode).all(f32::is_finite),
                 "nonfinite multi attention calibration output"
             );
             let (max_error, ratio) = calibrate::uniform_attention_error(
                 c,
-                &actual,
+                actual.iter().copied().map(decode),
                 &expected,
                 plan.launch.chunk,
                 l + rows,
@@ -672,6 +697,30 @@ fn execute(
 #[cfg(test)]
 mod long_tests {
     use super::*;
+
+    #[test]
+    fn native_draft_calibration_words_match_the_selected_storage() -> Result<()> {
+        let turing = DeviceArchitecture::Cuda(75);
+        assert!(native_draft_half(&turing, false, false));
+        assert!(!native_draft_half(&turing, true, false));
+        assert!(!native_draft_half(&turing, false, true));
+        assert!(!native_draft_half(
+            &DeviceArchitecture::Cuda(89),
+            false,
+            false
+        ));
+        let source = vec![bf16::ONE, bf16::from_f32(2.0_f32.powi(-25))];
+        assert_eq!(fixture_words(source.clone(), false)?, source);
+        let words = fixture_words(source, true)?;
+        assert_eq!([words[0].to_bits(), words[1].to_bits()], [0x3c00, 0]);
+        let fine = bf16::from_bits(0x3c01);
+        assert_eq!(fixture_value(fine, true), 1.0 + 1.0 / 1024.0);
+        assert_eq!(fixture_value(fine, false), fine.to_f32());
+        for value in [65_536.0, f32::NAN] {
+            assert!(fixture_words(vec![bf16::from_f32(value)], true).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {

@@ -78,8 +78,15 @@ pub struct Query<'a> {
 /// kernel with its real block size and dynamic shared memory. Indexed like
 /// `MultiImpl`: V1, Tcmqa, TcmqaW, TcmqaWs.
 #[cfg(feature = "cuda")]
-pub fn phase1_residency(ctx: &Arc<CudaContext>) -> Result<[usize; 4]> {
-    let module = cubin::module(ctx, "tcmqa")?;
+pub fn phase1_residency(ctx: &Arc<CudaContext>, native_half: bool) -> Result<[usize; 4]> {
+    let module = cubin::module(
+        ctx,
+        if native_half {
+            "tcmqa_native_half"
+        } else {
+            "tcmqa"
+        },
+    )?;
     let mut residency = [0usize; 4];
     for (implementation, threads, symbol) in [
         (MultiImpl::Tcmqa, 128u32, "tcmqa_phase1"),
@@ -89,6 +96,7 @@ pub fn phase1_residency(ctx: &Arc<CudaContext>) -> Result<[usize; 4]> {
         let first = module.load_function(symbol)?;
         let smem = implementation.phase1_smem_bytes();
         if smem > 48 * 1024 {
+            check_optin_smem(ctx, smem)?;
             first.set_attribute(
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 smem as i32,
@@ -100,6 +108,18 @@ pub fn phase1_residency(ctx: &Arc<CudaContext>) -> Result<[usize; 4]> {
     Ok(residency)
 }
 
+#[cfg(feature = "cuda")]
+fn check_optin_smem(ctx: &CudaContext, bytes: usize) -> Result<()> {
+    use cudarc::driver::sys::CUdevice_attribute as A;
+    let limit =
+        usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?)?;
+    ensure!(
+        bytes <= limit,
+        "D128 TCMQA phase 1 needs {bytes} bytes of shared memory, device limit {limit}"
+    );
+    Ok(())
+}
+
 impl Verification {
     pub fn with_plan(
         ctx: &Arc<CudaContext>,
@@ -107,6 +127,17 @@ impl Verification {
         c: &Config,
         shape: MultiShape,
         selected: MultiPlan,
+    ) -> Result<Self> {
+        Self::with_storage(ctx, stream, c, shape, selected, false)
+    }
+
+    pub(in crate::backend) fn with_storage(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        c: &Config,
+        shape: MultiShape,
+        selected: MultiPlan,
+        native_half: bool,
     ) -> Result<Self> {
         let MultiShape {
             capacity,
@@ -143,7 +174,8 @@ impl Verification {
             "MQ capacity exceeds kernel stride range"
         );
         ensure!(
-            [1, 2, 4, 8].contains(&plan.qpack) && plan.chunk > 0,
+            [1, 2, 4, 8].contains(&plan.qpack)
+                && (1..=i32::MAX as usize - capacity).contains(&plan.chunk),
             "invalid MQ chunk/qpack"
         );
         ensure!(
@@ -193,6 +225,8 @@ impl Verification {
             ctx,
             if implementation == MultiImpl::V1 {
                 "attention"
+            } else if native_half {
+                "tcmqa_native_half"
             } else {
                 "tcmqa"
             },
@@ -228,10 +262,22 @@ impl Verification {
         let first = module.load_function(&symbol)?;
         #[cfg(feature = "cuda")]
         if matches!(phase1, MultiImpl::TcmqaW | MultiImpl::TcmqaWs) {
+            check_optin_smem(ctx, implementation.phase1_smem_bytes())?;
             first.set_attribute(
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 implementation.phase1_smem_bytes() as i32,
             )?;
+        }
+        #[cfg(feature = "cuda")]
+        if native_half {
+            ensure!(
+                first.occupancy_max_active_blocks_per_multiprocessor(
+                    plan.threads,
+                    first_smem,
+                    None
+                )? > 0,
+                "D128 native FP16 phase 1 has zero resident blocks"
+            );
         }
         #[cfg(feature = "rocm")]
         ensure!(
