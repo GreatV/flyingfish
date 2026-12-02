@@ -98,7 +98,8 @@ impl CompactKv {
                 {
                     use cudarc::driver::sys::CUfunction_attribute as F;
                     let local = pack.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-                    let active = pack.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
+                    let active =
+                        pack.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
                     ensure!(
                         local == 0 && active >= 2,
                         "Affine8 K sealing requires zero local memory and two resident blocks: local={local} active={active}"
