@@ -3625,10 +3625,6 @@ impl WeightCatalog {
                     | "post_attention_layernorm.weight"
                     | "self_attn.q_norm.weight"
                     | "self_attn.k_norm.weight"
-                    | "linear_attn.conv1d.weight"
-                    | "linear_attn.A_log"
-                    | "linear_attn.dt_bias"
-                    | "linear_attn.norm.weight"
             )
         } else {
             matches!(
@@ -4364,13 +4360,17 @@ mod tests {
             "post_attention_layernorm.weight",
             "self_attn.q_norm.weight",
             "self_attn.k_norm.weight",
+        ] {
+            assert!(WeightCatalog::qwen_backbone_half(Some(3), role));
+            assert!(!WeightCatalog::qwen_backbone_half(None, role));
+        }
+        for role in [
             "linear_attn.conv1d.weight",
             "linear_attn.A_log",
             "linear_attn.dt_bias",
             "linear_attn.norm.weight",
         ] {
-            assert!(WeightCatalog::qwen_backbone_half(Some(3), role));
-            assert!(!WeightCatalog::qwen_backbone_half(None, role));
+            assert!(!WeightCatalog::qwen_backbone_half(Some(3), role));
         }
         assert!(!WeightCatalog::qwen_backbone_half(
             None,
