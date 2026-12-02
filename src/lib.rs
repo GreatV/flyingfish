@@ -30,6 +30,7 @@ pub mod experts;
 pub mod fp8;
 pub mod gdn_plan;
 pub mod gguf;
+pub mod haru;
 pub mod kv;
 pub mod linear_plan;
 pub mod magi2;
