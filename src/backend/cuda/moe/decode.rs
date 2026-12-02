@@ -1653,7 +1653,7 @@ mod native {
                     },
                     m as u32,
                 )?;
-                s.synchronize()?;
+                device.finish_upload()?;
                 let execute = || -> Result<()> {
                     plan.enqueue_route(s, route_input)?;
                     plan.run(s, input, &out)?;
