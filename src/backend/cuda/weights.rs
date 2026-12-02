@@ -899,6 +899,7 @@ pub(crate) struct Loader<'a> {
     compute: Arc<CudaStream>,
     byte_staging: Option<PinnedHostSlice<u8>>,
     verify_upload: bool,
+    fp16_names: BTreeSet<String>,
     upload_hashers: BTreeMap<String, UploadHashWorker>,
     timings: UploadTimings,
     pub(crate) bytes: usize,
@@ -912,6 +913,37 @@ enum UploadHashMessage {
 struct UploadHashWorker {
     sender: mpsc::SyncSender<UploadHashMessage>,
     handle: Option<std::thread::JoinHandle<(usize, String)>>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn stage_dense_bf16(
+    name: &str,
+    source: &[u8],
+    target: Option<&mut [u8]>,
+    fp16: bool,
+) -> Result<()> {
+    let (words, tail) = source.as_chunks::<2>();
+    ensure!(tail.is_empty(), "unaligned BF16 chunk in {name}");
+    if let Some(target) = target {
+        ensure!(target.len() == source.len(), "dense host extent for {name}");
+        target.copy_from_slice(source);
+        if fp16 {
+            crate::tensors::bf16_weight_to_fp16(name, target, false)?;
+            return Ok(());
+        }
+    }
+    let maximum = if fp16 {
+        half::f16::MAX.to_f32()
+    } else {
+        f32::MAX
+    };
+    ensure!(
+        words
+            .iter()
+            .all(|v| bf16::from_bits(u16::from_le_bytes(*v)).to_f32().abs() <= maximum),
+        "tensor {name} contains nonfinite or out-of-range dense weights"
+    );
+    Ok(())
 }
 
 impl UploadHashWorker {
@@ -973,6 +1005,22 @@ impl UploadHashWorker {
 }
 
 impl Loader<'_> {
+    fn select_fp16(&mut self, manifest: &TensorManifest, select: impl Fn(&TensorEntry) -> bool) {
+        self.fp16_names.extend(
+            manifest
+                .entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.load
+                        && entry.dtype == Dtype::BF16
+                        && !entry.native_byte_storage()
+                        && entry.quant.is_none()
+                        && select(entry)
+                })
+                .map(|(name, _)| name.clone()),
+        );
+    }
+
     /// Marks one manifest tensor consumed without uploading it.
     pub(super) fn defer(&mut self, name: &str) -> Result<()> {
         ensure!(
@@ -1013,6 +1061,7 @@ impl Loader<'_> {
             if let Some(hasher) = self.upload_hashers.get(file) {
                 hasher.begin(name)?;
             }
+            let physical_fp16 = self.fp16_names.contains(name);
             for mapped_chunk in t.data().chunks(UPLOAD_CHUNK_BYTES) {
                 let phase = Instant::now();
                 let chunk = if self.verify_upload {
@@ -1045,11 +1094,17 @@ impl Loader<'_> {
                         "nonfinite BF16 tensor {name}"
                     );
                 }
+                if physical_fp16 {
+                    crate::tensors::bf16_weight_to_fp16(
+                        name,
+                        bf16_bytes_mut(&mut buf[..len]),
+                        false,
+                    )?;
+                }
                 self.timings.finite_check_ms += elapsed_ms(phase);
                 let phase = Instant::now();
                 let mut view = dst.slice_mut(offset..offset + len);
-                self.stream
-                    .memcpy_htod(&self.staging.as_slice()?[..len], &mut view)?;
+                self.stream.memcpy_htod(&buf[..len], &mut view)?;
                 self.staging_ready.record(&self.stream)?;
                 self.timings.h2d_ms += elapsed_ms(phase);
                 let phase = Instant::now();
@@ -1058,11 +1113,10 @@ impl Loader<'_> {
                     self.timings.dtoh_ms += elapsed_ms(phase);
                     let phase = Instant::now();
                     ensure!(
-                        received.iter().zip(chunk.as_chunks::<2>().0).all(
-                            |(received, expected)| {
-                                received.to_bits() == u16::from_le_bytes(*expected)
-                            }
-                        ),
+                        received
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .eq(buf[..len].iter().map(|v| v.to_bits())),
                         "upload byte mismatch for {name}"
                     );
                     self.timings.compare_ms += elapsed_ms(phase);
@@ -1167,6 +1221,7 @@ pub(super) fn checkpoint_mapped<T>(
             None
         },
         verify_upload: manifest.is_some(),
+        fp16_names: BTreeSet::new(),
         upload_hashers: upload_shards
             .into_iter()
             .map(|shard| (shard.clone(), UploadHashWorker::new()))
@@ -1201,6 +1256,13 @@ pub(super) fn checkpoint_mapped<T>(
     drop(l);
     d.finish_upload()?;
     Ok((value, upload_digest))
+}
+
+fn bf16_bytes_mut(values: &mut [bf16]) -> &mut [u8] {
+    // SAFETY: bf16 is a transparent 16-bit word and every bit pattern is valid.
+    unsafe {
+        std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), std::mem::size_of_val(values))
+    }
 }
 
 fn decode_bf16(bytes: &[u8], values: &mut [bf16]) {
@@ -2981,18 +3043,17 @@ impl DenseStreaming {
             } else {
                 mapped_chunk
             };
-            ensure!(len % 2 == 0, "unaligned BF16 chunk in {name}");
-            ensure!(
-                chunk
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|c| bf16::from_bits(u16::from_le_bytes(*c)).is_finite()),
-                "nonfinite BF16 tensor {name}"
-            );
-            if let Some(host) = binding.host.as_mut() {
-                host.as_mut_slice()?[cursor..cursor + len].copy_from_slice(chunk);
-            }
+            let destination = binding
+                .host
+                .as_mut()
+                .map(|host| host.as_mut_slice())
+                .transpose()?;
+            stage_dense_bf16(
+                name,
+                chunk,
+                destination.map(|buf| &mut buf[cursor..cursor + len]),
+                self.fp16_weights,
+            )?;
             cursor += len;
         }
         Ok(())
@@ -3556,6 +3617,54 @@ impl WeightCatalog {
         anyhow::bail!("dense disk staging extent did not converge")
     }
 
+    fn qwen_backbone_half(layer: Option<u32>, role: &str) -> bool {
+        if layer.is_some() {
+            matches!(
+                role,
+                "input_layernorm.weight"
+                    | "post_attention_layernorm.weight"
+                    | "self_attn.q_norm.weight"
+                    | "self_attn.k_norm.weight"
+            )
+        } else {
+            matches!(
+                role,
+                "model.embed_tokens.weight"
+                    | "model.norm.weight"
+                    | "lm_head.weight"
+                    | "model.language_model.embed_tokens.weight"
+                    | "model.language_model.norm.weight"
+                    | "language_model.embed_tokens.weight"
+                    | "language_model.norm.weight"
+                    | "lm.embed_tokens.weight"
+                    | "lm.norm.weight"
+            )
+        }
+    }
+
+    fn select_dense_half(
+        loader: &mut Loader<'_>,
+        manifest: &TensorManifest,
+        spec: &crate::model_spec::ModelSpec,
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) {
+        if arch.fp16_stored_half()
+            && spec.moe.is_none()
+            && spec.linear_format == crate::model_spec::LinearFormat::Bf16
+        {
+            use crate::model_spec::Architecture;
+            let qwen = matches!(
+                spec.architecture,
+                Architecture::Qwen3 | Architecture::Qwen35Text
+            );
+            loader.select_fp16(manifest, |e| {
+                e.scope == crate::checkpoint::TensorScope::Text
+                    && ((e.layer.is_some() && e.is_linear_projection())
+                        || (qwen && Self::qwen_backbone_half(e.layer, &e.role)))
+            });
+        }
+    }
+
     #[cfg(feature = "cuda")]
     pub(crate) fn dense_fixed_bytes(manifest: &crate::checkpoint::TensorManifest) -> Result<usize> {
         manifest
@@ -3678,6 +3787,7 @@ impl WeightCatalog {
                 let mut tensors = BTreeMap::new();
                 let mut processed = BTreeSet::new();
                 let mut iter = manifest.entries.iter().peekable();
+                Self::select_dense_half(loader, &manifest, spec, &d.info.arch);
                 while let Some((name, entry)) = iter.next() {
                     if !entry.load {
                         continue;
@@ -4054,6 +4164,7 @@ impl WeightCatalog {
                 let mut tensors = BTreeMap::new();
                 let mut processed = BTreeSet::new();
                 let mut iter = manifest.entries.iter().peekable();
+                Self::select_dense_half(loader, &manifest, spec, &d.info.arch);
                 while let Some((name, entry)) = iter.next() {
                     if !entry.load {
                         continue;
@@ -4232,6 +4343,161 @@ mod tests {
     use super::*;
     use half::bf16;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn qwen_dense_backbone_half_roles() {
+        for role in [
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+            "lm.embed_tokens.weight",
+            "lm.norm.weight",
+        ] {
+            assert!(WeightCatalog::qwen_backbone_half(None, role));
+            assert!(!WeightCatalog::qwen_backbone_half(Some(3), role));
+        }
+        for role in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.k_norm.weight",
+        ] {
+            assert!(WeightCatalog::qwen_backbone_half(Some(3), role));
+            assert!(!WeightCatalog::qwen_backbone_half(None, role));
+        }
+        for role in [
+            "linear_attn.conv1d.weight",
+            "linear_attn.A_log",
+            "linear_attn.dt_bias",
+            "linear_attn.norm.weight",
+        ] {
+            assert!(!WeightCatalog::qwen_backbone_half(Some(3), role));
+        }
+        assert!(!WeightCatalog::qwen_backbone_half(
+            None,
+            "codec.embed_tokens.weight"
+        ));
+        assert!(!WeightCatalog::qwen_backbone_half(
+            Some(0),
+            "self_attn.A_log"
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn qwen_dense_global_half_upload_gpu() -> Result<()> {
+        use crate::backend::gpu::DevicePtr;
+        use crate::backend::setup::DeviceArchitecture;
+        let device = Device::new(0)?;
+        let mut root = std::env::temp_dir();
+        root.push(format!("ff-qwen-dense-global-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let config =
+                serde_json::from_str(include_str!("../../../tests/data/music3-qwen3-config.json"))?;
+            let spec = crate::model_spec::ModelSpec::qwen3(&config)?;
+            for (case, tied, bad) in [(0, true, false), (1, false, false), (2, true, true)] {
+                let dir = root.join(case.to_string());
+                std::fs::create_dir(&dir)?;
+                let mut tensors = crate::tensors::Tensors::default();
+                let mut entries = BTreeMap::new();
+                for (name, values) in [
+                    (
+                        "model.embed_tokens.weight",
+                        vec![1.0, -1.0, 65280.0, -65280.0],
+                    ),
+                    (
+                        "model.norm.weight",
+                        vec![if bad { -65536.0 } else { 1.0 }, 2.0],
+                    ),
+                    ("lm_head.weight", vec![2.0, -2.0, 3.0, -3.0]),
+                ] {
+                    if tied && name == "lm_head.weight" {
+                        continue;
+                    }
+                    let shape = if values.len() == 4 {
+                        vec![2, 2]
+                    } else {
+                        vec![2]
+                    };
+                    let words: Vec<_> = values.into_iter().map(bf16::from_f32).collect();
+                    tensors.bf16(name.to_owned(), shape.clone(), &words)?;
+                    entries.insert(
+                        name.to_owned(),
+                        TensorEntry {
+                            dtype: Dtype::BF16,
+                            shape,
+                            bytes: words.len() * 2,
+                            shard: "model.safetensors".into(),
+                            load: true,
+                            data_start: 0,
+                            data_offsets: [0, 0],
+                            scope: crate::checkpoint::TensorScope::Text,
+                            layer: None,
+                            role: name.into(),
+                            scale_name: None,
+                            quant: None,
+                            swap_halves: false,
+                        },
+                    );
+                }
+                tensors.save_new(&dir.join("model.safetensors"), Default::default())?;
+                let mapped = MappedCheckpoint::open(&dir)?;
+                let manifest = TensorManifest {
+                    resident_bytes: entries.values().map(|e| e.bytes).sum(),
+                    entries,
+                };
+                for arch in [DeviceArchitecture::Cuda(75), device.info.arch.clone()] {
+                    let loaded = checkpoint_mapped(&mapped, &device, None, false, |loader| {
+                        WeightCatalog::select_dense_half(loader, &manifest, &spec, &arch);
+                        manifest
+                            .entries
+                            .iter()
+                            .map(|(name, entry)| {
+                                Ok((name.clone(), StoredTensor::load(loader, name, entry)?))
+                            })
+                            .collect::<Result<BTreeMap<_, _>>>()
+                    });
+                    if bad && arch.fp16_stored_half() {
+                        let error = loaded.err().context("overflowing norm accepted")?;
+                        ensure!(
+                            format!("{error:#}").contains("model.norm.weight"),
+                            "{error:#}"
+                        );
+                        continue;
+                    }
+                    let mut catalog = WeightCatalog {
+                        dense: None,
+                        classic: None,
+                        linear_format: spec.linear_format,
+                        tensors: loaded?.0,
+                        manifest: manifest.clone(),
+                        bytes: manifest.resident_bytes,
+                        upload_content_sha256: None,
+                        upload_hashed_bytes: None,
+                        load_wall_ms: 0.0,
+                    };
+                    let globals = catalog.take_globals()?;
+                    let embedding = globals.embedding();
+                    assert_eq!(
+                        embedding.device_ptr(&device.stream).0
+                            == globals.head.device_ptr(&device.stream).0,
+                        tied
+                    );
+                    let words = device.stream.clone_dtoh(embedding)?;
+                    let bits = words.into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+                    if arch.fp16_stored_half() {
+                        assert_eq!(bits, [0x3c00, 0xbc00, 0x7bf8, 0xfbf8]);
+                    } else {
+                        assert_eq!(bits, [0x3f80, 0xbf80, 0x477f, 0xc77f]);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
+    }
 
     /// The supply's published reads that no upload retired and that wait in no slot.
     fn released_entries(dense: &DenseStreaming) -> u64 {
@@ -4767,6 +5033,44 @@ mod tests {
     }
 
     #[test]
+    fn dense_physical_half_tiers_validate_source() -> Result<()> {
+        let name = "model.layers.0.self_attn.q_proj.weight";
+        let raw = [0x3cddu16, 0x3f80, 0x8000, 0x8001, 0x477f];
+        let bytes: Vec<_> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for sm in [75, 80, 86, 89, 90, 120] {
+            let fp16 = crate::backend::setup::DeviceArchitecture::Cuda(sm).fp16_stored_half();
+            let mut pinned = vec![0xcd; bytes.len() + 4];
+            stage_dense_bf16(name, &bytes, Some(&mut pinned[2..2 + bytes.len()]), fp16)?;
+            stage_dense_bf16(name, &bytes, None, fp16)?;
+            let words: Vec<_> = pinned[2..2 + bytes.len()]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|w| u16::from_le_bytes(*w))
+                .collect();
+            if fp16 {
+                assert_eq!(words, [0x26e8, 0x3c00, 0x8000, 0, 0x7bf8]);
+            } else {
+                assert_eq!(words, raw);
+            }
+            assert_eq!(pinned[..2], [0xcd; 2]);
+            assert_eq!(pinned[bytes.len() + 2..], [0xcd; 2]);
+            for bits in [0x4780u16, 0xc780, 0x7f80, 0xff80, 0x7fc1] {
+                let mut dst = [0; 2];
+                for target in [None, Some(&mut dst[..])] {
+                    let result = stage_dense_bf16(name, &bits.to_le_bytes(), target, fp16);
+                    if fp16 || bits & 0x7f80 == 0x7f80 {
+                        assert!(result.unwrap_err().to_string().contains(name));
+                    } else {
+                        result?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires GPU and a dense streaming window"]
     fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> {
         #[cfg(feature = "cuda")]
@@ -4817,7 +5121,7 @@ mod tests {
             for entry in entries.values_mut() {
                 entry.data_start = 8 + header.len() as u64;
             }
-            let expected: Vec<Vec<u8>> = (0..4)
+            let raw_expected: Vec<Vec<u8>> = (0..4)
                 .map(|layer| {
                     (0..per_layer / 2)
                         .flat_map(|i| {
@@ -4829,7 +5133,7 @@ mod tests {
             let mut file = std::fs::File::create(root.join("model.safetensors"))?;
             file.write_all(&(header.len() as u64).to_le_bytes())?;
             file.write_all(&header)?;
-            for bytes in &expected {
+            for bytes in &raw_expected {
                 file.write_all(bytes)?;
             }
             file.sync_all()?;
@@ -4850,6 +5154,43 @@ mod tests {
                 resident_bytes: per_layer * 4,
             };
             let mapped = MappedCheckpoint::open(&root)?;
+            let fp16 = device.info.arch.fp16_stored_half();
+            let expected: Vec<Vec<u8>> = raw_expected
+                .iter()
+                .map(|data| {
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .flat_map(|word| {
+                            let raw = u16::from_le_bytes(*word);
+                            if fp16 {
+                                half::f16::from_f32(bf16::from_bits(raw).to_f32())
+                                    .to_bits()
+                                    .to_le_bytes()
+                            } else {
+                                *word
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let (resident, _) =
+                checkpoint_mapped(&mapped, &device, Some(&manifest), false, |loader| {
+                    if fp16 {
+                        loader.select_fp16(&manifest, TensorEntry::is_linear_projection);
+                    }
+                    (0..4)
+                        .map(|layer| {
+                            let specs = manifest
+                                .entries
+                                .iter()
+                                .filter(|(_, e)| e.layer == Some(layer))
+                                .map(|(name, e)| (name.clone(), e.shape.clone()))
+                                .collect::<Vec<_>>();
+                            loader.load(&specs)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
             let populate = |dense: &mut DenseStreaming| -> Result<()> {
                 let mut offsets = [0usize; 4];
                 checkpoint_mapped(&mapped, &device, Some(&manifest), false, |loader| {
@@ -4933,40 +5274,78 @@ mod tests {
             };
             let input = stream.clone_htod(
                 &(0..18 * k)
-                    .map(|i| bf16::from_f32(((i * 37 % 997) as f32 - 498.0) / 512.0))
+                    .map(|i| {
+                        let x = bf16::from_f32(((i * 37 % 997) as f32 - 498.0) / 512.0);
+                        if fp16 {
+                            bf16::from_bits(half::f16::from_f32(x.to_f32()).to_bits())
+                        } else {
+                            x
+                        }
+                    })
                     .collect::<Vec<_>>(),
             )?;
             let mut products = (0..4)
                 .map(|_| stream.alloc_zeros::<bf16>(18 * n))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             #[cfg(feature = "cuda")]
-            let product = |weights: &CudaSlice<u8>, output: &mut CudaSlice<bf16>| -> Result<()> {
-                let weight = unsafe { weights.transmute::<bf16>(per_layer / 2) }
-                    .context("dense test matrix extent")?;
-                let weight = weight.slice(shapes[0].iter().product::<usize>()..);
+            fn cuda_product<T: Copy + crate::backend::gpu::DeviceRepr>(
+                blas: &CudaBlas,
+                weights: &CudaSlice<u8>,
+                input: &CudaSlice<bf16>,
+                output: &mut CudaSlice<bf16>,
+                shape: [usize; 3],
+                scalars: [T; 2],
+            ) -> Result<()>
+            where
+                CudaBlas: Gemm<T>,
+            {
+                let [offset, n, k] = shape;
+                let [alpha, beta] = scalars;
+                let w = unsafe { weights.transmute::<T>(weights.len() / 2) }
+                    .context("dense matrix extent")?;
+                let x =
+                    unsafe { input.transmute::<T>(input.len()) }.context("dense input extent")?;
+                let mut y =
+                    unsafe { output.transmute_mut::<T>(18 * n) }.context("dense product extent")?;
                 for (start, rows) in [(0, 1), (1, 17)] {
-                    let config = GemmConfig {
+                    let cfg = GemmConfig {
                         transa: bs::cublasOperation_t::CUBLAS_OP_T,
                         transb: bs::cublasOperation_t::CUBLAS_OP_N,
                         m: n as i32,
                         n: rows as i32,
                         k: k as i32,
-                        alpha: bf16::ONE,
+                        alpha,
                         lda: k as i32,
                         ldb: k as i32,
-                        beta: bf16::ZERO,
+                        beta,
                         ldc: n as i32,
                     };
                     unsafe {
                         blas.gemm(
-                            config,
-                            &weight,
-                            &input.slice(start * k..(start + rows) * k),
-                            &mut output.slice_mut(start * n..(start + rows) * n),
+                            cfg,
+                            &w.slice(offset..offset + n * k),
+                            &x.slice(start * k..(start + rows) * k),
+                            &mut y.slice_mut(start * n..(start + rows) * n),
                         )?;
                     }
                 }
                 Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            let product = |w: &CudaSlice<u8>, out: &mut CudaSlice<bf16>| {
+                let shape = [shapes[0].iter().product(), n, k];
+                if fp16 {
+                    cuda_product(
+                        &blas,
+                        w,
+                        &input,
+                        out,
+                        shape,
+                        [half::f16::ONE, half::f16::ZERO],
+                    )
+                } else {
+                    cuda_product(&blas, w, &input, out, shape, [bf16::ONE, bf16::ZERO])
+                }
             };
             #[cfg(feature = "rocm")]
             let product = |weight_base: u64, output: &mut CudaSlice<bf16>| -> Result<()> {
@@ -5005,19 +5384,29 @@ mod tests {
             };
             let mut resident_products = Vec::new();
             for (layer, (values, output)) in expected.iter().zip(&mut outputs).enumerate() {
-                let resident = stream.clone_htod(values)?;
-                stream.memcpy_dtod(&resident, output)?;
+                unsafe {
+                    super::super::copy::dtod_raw(
+                        output.device_ptr(stream).0,
+                        resident[layer].device_ptr(stream).0,
+                        per_layer,
+                        stream,
+                    )?;
+                }
                 ensure!(
                     stream.clone_dtoh(output)? == *values,
                     "resident native byte baseline differs"
                 );
                 #[cfg(feature = "cuda")]
-                product(&resident, &mut products[layer])?;
+                product(output, &mut products[layer])?;
                 #[cfg(feature = "rocm")]
-                product(resident.device_ptr(stream).0, &mut products[layer])?;
+                product(output.device_ptr(stream).0, &mut products[layer])?;
                 let values = stream.clone_dtoh(&products[layer])?;
                 ensure!(
-                    values.iter().all(|v| v.is_finite()),
+                    values.iter().all(|v| if fp16 {
+                        half::f16::from_bits(v.to_bits()).is_finite()
+                    } else {
+                        v.is_finite()
+                    }),
                     "nonfinite resident product"
                 );
                 resident_products.push(values);
@@ -5212,7 +5601,7 @@ mod tests {
                 let (base, slot) = supply.demand(layer)?;
                 let bytes = unsafe { std::slice::from_raw_parts(base, per_layer) };
                 ensure!(
-                    bytes == expected[layer],
+                    bytes == raw_expected[layer],
                     "repeated disk key read different bytes"
                 );
                 supply.retire(layer, slot, &dense.upload)?;
@@ -5282,14 +5671,14 @@ mod tests {
                 let (next, _) = supply.demand(1)?;
                 let overwritten = unsafe { std::slice::from_raw_parts(next, window) };
                 ensure!(
-                    overwritten == &expected[1][..window],
+                    overwritten == &raw_expected[1][..window],
                     "reused supply slot did not hold the next layer"
                 );
                 drop(supply);
                 device.upload.synchronize()?;
                 let actual = stream.clone_dtoh(&uploaded)?;
                 ensure!(
-                    actual == expected[0][..window].to_vec(),
+                    actual == raw_expected[0][..window].to_vec(),
                     "retired supply slot was rewritten before its upload completed"
                 );
             }
