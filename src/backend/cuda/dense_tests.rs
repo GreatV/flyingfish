@@ -2142,6 +2142,7 @@ fn tcmqa_d128_precision_gpu() -> Result<()> {
         "GPU window required"
     );
     let d = Device::new(0)?;
+    d.finish_upload()?;
     let s = &d.stream;
     let c = config()?;
     let capacity = 129;
