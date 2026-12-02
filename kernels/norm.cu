@@ -1130,6 +1130,7 @@ extern "C" __global__ __launch_bounds__(768, 2) void gated_add_rms_f32(
                         shift + (size_t)pn * norm_stride, scale + (size_t)pn * norm_stride,
                         dim, eps);
 }
+#include "terminal_norm.cuh"
 #else /* ff-sm80 */
 // RMSNorm, fused residual-add + RMSNorm, and residual add. BF16 in / BF16 out with
 // FP32 internal math; 16-byte vector I/O (8 bf16 per load/store), warp-shuffle block
@@ -1976,6 +1977,8 @@ __device__ __forceinline__ void qk_rope_norm_head(
 }
 
 }  // namespace
+
+#include "terminal_norm.cuh"
 
 extern "C" __global__ __launch_bounds__(kQkRopeThreads, 6) void rmsnorm_rotary_q(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* q,

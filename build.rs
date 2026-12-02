@@ -328,6 +328,7 @@ fn rocm_architectures() -> Vec<String> {
 
 fn build_rocm(out: &std::path::Path) {
     println!("cargo:rerun-if-changed=kernels/gpu_compat.cuh");
+    println!("cargo:rerun-if-changed=kernels/terminal_norm.cuh");
     println!("cargo:rerun-if-changed=kernels/q38_contract.cuh");
     println!("cargo:rerun-if-changed=kernels/gdn/gdn_recurrent.cuh");
     println!("cargo:rerun-if-changed=kernels/rotary.cuh");

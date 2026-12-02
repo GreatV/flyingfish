@@ -1242,6 +1242,155 @@ struct GatedRmsCell {
     alias_output: bool,
 }
 
+#[test]
+#[ignore = "GPU test"]
+fn terminal_head_rows_match_parent_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let kernels = BlockKernels::new(&device)?;
+    let (rows, dim, first) = (7usize, 5376usize, 2usize);
+    let real = |i: usize, seed: usize| ((i * seed + seed) % 251) as f32 / 89.0 - 1.0;
+    let word = |v: f32| {
+        if kernels.fp16_store {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let data = |n: usize, seed: usize| (0..n).map(|i| word(real(i, seed))).collect::<Vec<_>>();
+    let index = s.clone_htod(&[1u32, 0, 0, 1, 1, 0, 1])?;
+    let gate = s.clone_htod(&data(2 * dim, 37))?;
+    let weight = s.clone_htod(&data(dim, 13))?;
+    let shift = s.clone_htod(&data(2 * dim, 23))?;
+    let scale = s.clone_htod(&data(2 * dim, 43))?;
+    for wide in [false, true] {
+        if wide && !kernels.fp16_store {
+            continue;
+        }
+        for gated in [false, true] {
+            let xdata = data(rows * dim, 19);
+            let x0 = s.clone_htod(&xdata)?;
+            let x1 = s.clone_htod(&xdata)?;
+            let update = s.clone_htod(&data(rows * dim, 41))?;
+            let fw: Vec<_> = (0..rows * dim).map(|i| real(i, 19)).collect();
+            let fx0 = s.clone_htod(&fw)?;
+            let fx1 = s.clone_htod(&fw)?;
+            let fy = s.clone_htod(&(0..rows * dim).map(|i| real(i, 41)).collect::<Vec<_>>())?;
+            let expected = s.alloc_zeros::<bf16>(rows * dim)?;
+            let output = s.clone_htod(&vec![-99f32; (rows - first + 1) * dim])?;
+            let args = |xp| GatedAddRms {
+                x: xp,
+                y: if wide {
+                    pointer(&fy, s)
+                } else {
+                    pointer(&update, s)
+                },
+                gate: if gated { pointer(&gate, s) } else { 0 },
+                gate_index: pointer(&index, s),
+                gate_entries: 2,
+                gate_stride: dim,
+                weight: pointer(&weight, s),
+                output: pointer(&expected, s),
+                shift: pointer(&shift, s),
+                scale: pointer(&scale, s),
+                norm_index: pointer(&index, s),
+                norm_entries: 2,
+                norm_stride: dim,
+                rows,
+                dim,
+                eps: 1e-6,
+            };
+            let parent = args(if wide {
+                pointer(&fx0, s)
+            } else {
+                pointer(&x0, s)
+            });
+            if gated {
+                if wide {
+                    kernels.gated_add_rms_wide(s, &parent)?;
+                } else {
+                    kernels.gated_add_rms(s, &parent)?;
+                }
+            } else {
+                let n = NormRows {
+                    input: parent.x,
+                    weight: parent.weight,
+                    output: parent.output,
+                    rows,
+                    dim,
+                    eps: parent.eps,
+                    threads: HIDDEN_NORM_THREADS,
+                };
+                let m = ModulateRows {
+                    data: parent.output,
+                    shift: parent.shift,
+                    scale: parent.scale,
+                    index: parent.norm_index,
+                    rows,
+                    dim,
+                    stride: dim,
+                    entries: 2,
+                };
+                if wide {
+                    kernels.rms_wide_mod(s, n, m)?;
+                } else {
+                    kernels.rms_norm_modulate_f32(s, n, m)?;
+                }
+            }
+            let head = HeadRows {
+                ptr: pointer(&output, s),
+                first,
+                rows: rows - first,
+                dim,
+            };
+            kernels.terminal_norm(
+                s,
+                &args(if wide {
+                    pointer(&fx1, s)
+                } else {
+                    pointer(&x1, s)
+                }),
+                head,
+                wide,
+            )?;
+            let words = s.clone_dtoh(&expected)?;
+            let widen = |x: bf16| {
+                if kernels.fp16_store {
+                    half::f16::from_bits(x.to_bits()).to_f32()
+                } else {
+                    x.to_f32()
+                }
+            };
+            let got = s.clone_dtoh(&output)?;
+            let used = (rows - first) * dim;
+            ensure!(
+                got[..used]
+                    .iter()
+                    .zip(&words[first * dim..])
+                    .all(|(&a, &b)| a.to_bits() == widen(b).to_bits()),
+                "terminal head F32 words"
+            );
+            ensure!(
+                got[used..].iter().all(|&a| a == -99.0),
+                "terminal head guard"
+            );
+            ensure!(
+                got[..used]
+                    .iter()
+                    .zip(&words[(first - 1) * dim..])
+                    .any(|(&a, &b)| a.to_bits() != widen(b).to_bits()),
+                "wrong suffix escaped"
+            );
+            if wide {
+                ensure!(s.clone_dtoh(&fx0)? == s.clone_dtoh(&fx1)?, "wide residual");
+            } else {
+                ensure!(s.clone_dtoh(&x0)? == s.clone_dtoh(&x1)?, "half residual");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gated_bit_diffs(name: &str, dim: usize, expected: &[bf16], actual: &[bf16]) -> usize {
     let mut n = 0usize;
     let mut shown = 0usize;
