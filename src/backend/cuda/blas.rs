@@ -552,6 +552,11 @@ fn cuda_bs_dtype(half: sys::cudaDataType_t) -> Result<bs::cudaDataType_t> {
     }
 }
 
+struct SkinnyLaunch {
+    buckets: [LaunchConfig; 2],
+    tiny: bool,
+}
+
 pub struct Blas {
     choices: RefCell<BTreeMap<LinearShape, (LinearChoice, u32)>>,
     coverage: Option<(usize, std::collections::BTreeSet<(usize, usize)>)>,
@@ -561,7 +566,7 @@ pub struct Blas {
     skinny: CudaFunction,
     skinny_fault: Option<Arc<super::skinny_fault::StoreFault>>,
     skinny_device: (usize, usize),
-    skinny_plans: RefCell<BTreeMap<(usize, usize), (LaunchConfig, bool)>>,
+    skinny_plans: RefCell<BTreeMap<(usize, usize), SkinnyLaunch>>,
     invariant_rows: usize,
     plans: LinearPlans,
     #[cfg(test)]
@@ -1013,11 +1018,12 @@ impl Blas {
             (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&shape.rows),
             "skinny rows exceed the bound: {shape:?}"
         );
-        let &(mut launch, tiny) = self
-            .skinny_plans
-            .borrow()
+        let plans = self.skinny_plans.borrow();
+        let plan = plans
             .get(&(shape.output, shape.input))
             .context("skinny launch missing; bind before run/capture")?;
+        let tiny = plan.tiny;
+        let mut launch = plan.buckets[usize::from(shape.rows > 8)];
         if tiny {
             launch.grid_dim.1 = shape.rows as u32;
         }
@@ -1056,7 +1062,11 @@ impl Blas {
             let tiny = shape.output <= 16 * 4
                 && shape.output.div_ceil(16) < self.skinny_device.0
                 && bytes <= self.skinny_device.1;
-            entry.insert((Self::skinny_launch(shape, tiny)?, tiny));
+            let bucket = |rows| Self::skinny_launch(LinearShape { rows, ..shape }, tiny);
+            entry.insert(SkinnyLaunch {
+                buckets: [bucket(1)?, bucket(16)?],
+                tiny,
+            });
         }
         Ok(())
     }
@@ -1081,7 +1091,7 @@ impl Blas {
             shared_mem_bytes: if tiny {
                 4 * size_of::<f32>() as u32
             } else {
-                40960
+                super::linear::skinny_stage_bytes(shape.rows)
             },
         })
     }
@@ -3064,6 +3074,102 @@ mod tests {
     use half::f16;
 
     #[test]
+    #[ignore = "GPU window required"]
+    fn skinny_staging_row_buckets_gpu() -> Result<()> {
+        use super::super::contracts::view;
+        use super::super::linear::Bf16F32Plan;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let d = Device::new(0)?;
+        let ops = Ops::new(&d.ctx)?;
+        let b = Blas::new(
+            &d,
+            &ops,
+            &std::env::temp_dir(),
+            Rc::new(super::super::closure::Closure::new(
+                false,
+                "skinny staging".into(),
+            )),
+        )?;
+        let stream = &d.stream;
+        let narrow = |v: f32| {
+            if d.info.arch.fp16_stored_half() {
+                bf16::from_bits(f16::from_f32(v).to_bits())
+            } else {
+                bf16::from_f32(v)
+            }
+        };
+        let (n, k) = (67usize, 512usize);
+        let w = stream.clone_htod(
+            &(0..n * k)
+                .map(|i| narrow(((i * 17 + i / k) % 11) as f32 - 5.))
+                .collect::<Vec<_>>(),
+        )?;
+        let x = stream.clone_htod(
+            &(0..16 * k)
+                .map(|i| narrow(((i * 19 + i / k) % 7) as f32 - 3.))
+                .collect::<Vec<_>>(),
+        )?;
+        for m in [8, 9, 1, 16, 8] {
+            let shape = LinearShape {
+                rows: m,
+                output: n,
+                input: k,
+            };
+            b.prepare_skinny(shape)?;
+            let mut y = stream.alloc_zeros::<bf16>(m * n)?;
+            let wide = stream.alloc_zeros::<f32>(m * n)?;
+            let xf = view(&x, stream, 0, [m as u32, k as u32], [k as u64, 1])?;
+            let wf = view(&w, stream, 0, [n as u32, k as u32], [k as u64, 1])?;
+            let yf = view(&wide, stream, 0, [m as u32, n as u32], [n as u64, 1])?;
+            let wide_plan = Bf16F32Plan::new(&d.ctx, xf, wf, yf)?;
+            d.finish_upload()?;
+            for graph in [false, true] {
+                if graph {
+                    stream.synchronize()?;
+                    stream.begin_capture(
+                        cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                    )?;
+                }
+                b.skinny(&w, &x.slice(..m * k), &mut y.slice_mut(..), shape)?;
+                wide_plan.run(stream)?;
+                if graph {
+                    crate::backend::cuda::skinny_fault::end_capture(
+                        stream.clone(),
+                        cudarc::driver::sys::CUgraphInstantiate_flags(0),
+                    )?
+                    .context("empty skinny graph")?
+                    .launch()?;
+                }
+                let small = stream.clone_dtoh(&y)?;
+                let large = stream.clone_dtoh(&wide)?;
+                for r in 0..m {
+                    for o in 0..n {
+                        let expected = (0..k)
+                            .map(|c| {
+                                ((((o * k + c) * 17 + o) % 11) as i32 - 5)
+                                    * ((((r * k + c) * 19 + r) % 7) as i32 - 3)
+                            })
+                            .sum::<i32>() as f32;
+                        ensure!(
+                            large[r * n + o].to_bits() == expected.to_bits()
+                                && small[r * n + o].to_bits() == narrow(expected).to_bits(),
+                            "skinny m={m} r={r} o={o}"
+                        );
+                    }
+                }
+                ensure!(
+                    m == 1 || small[..n] != small[n..2 * n],
+                    "row displacement control"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lt_operand_maps_to_cublas_data_type() {
         use crate::backend::setup::{LtOperand, lt_compute_operand};
         assert_eq!(
@@ -3290,7 +3396,16 @@ mod tests {
                     launch.grid_dim.0 as usize,
                     if tiny { output } else { output.div_ceil(16) }
                 );
-                assert_eq!(launch.shared_mem_bytes, if tiny { 16 } else { 40960 });
+                assert_eq!(
+                    launch.shared_mem_bytes,
+                    if tiny {
+                        16
+                    } else if rows <= 8 {
+                        27_648
+                    } else {
+                        36_864
+                    }
+                );
             }
         }
         for (rows, output, input, tiny) in [
@@ -3443,7 +3558,11 @@ mod tests {
         let (grid_x, grid_y, smem) = if row.tiny != 0 {
             (row.out as u32, row.m as u32, 16)
         } else {
-            ((row.out as u32).div_ceil(16), 1, 40960)
+            (
+                (row.out as u32).div_ceil(16),
+                1,
+                super::super::linear::skinny_stage_bytes(row.m as usize),
+            )
         };
         unsafe {
             stream

@@ -159,6 +159,16 @@ fn bf16_f32_shape(
     Ok([rows as i32, columns as i32, width as i32])
 }
 
+pub(super) const fn skinny_stage_bytes(rows: usize) -> u32 {
+    if cfg!(feature = "rocm") {
+        0
+    } else if rows <= 8 {
+        27_648
+    } else {
+        36_864
+    }
+}
+
 impl Bf16F32Plan {
     pub fn new(
         ctx: &Arc<CudaContext>,
@@ -206,7 +216,7 @@ impl Bf16F32Plan {
                 .launch(crate::backend::gpu::LaunchConfig {
                     grid_dim: ((columns as u32).div_ceil(16), 1, 1),
                     block_dim: (128, 1, 1),
-                    shared_mem_bytes: if cfg!(feature = "cuda") { 40960 } else { 0 },
+                    shared_mem_bytes: skinny_stage_bytes(rows as usize),
                 })?;
         }
         Ok(())
