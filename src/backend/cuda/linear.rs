@@ -3836,7 +3836,7 @@ mod tests {
             if clear {
                 stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
             }
-            Ok(bytes.try_into()?)
+            Ok(<[u8; 4]>::try_from(bytes)?)
         };
         let (n, k) = (512usize, 2048usize);
         let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
