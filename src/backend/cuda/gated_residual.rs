@@ -67,7 +67,7 @@ fn geometry(v: GatedResidualViews) -> Result<([i32; 3], u32)> {
     Ok(([rows as i32, copies as i32, width as i32], blocks as u32))
 }
 
-/// Weighted per-stream normalization, signed-square-root gate and BF16 residual.
+/// Per-stream normalization with published BF16 norm weights and an F32 gate.
 pub struct GatedResidualPlan {
     kernel: CudaFunction,
     views: GatedResidualViews,
@@ -85,14 +85,34 @@ impl GatedResidualPlan {
         epsilon: f32,
         clamp: f32,
     ) -> Result<Self> {
+        Self::with_activation_dtype(ctx, views, epsilon, clamp, safetensors::Dtype::BF16)
+    }
+
+    /// Input, projection and residual share one physical format. Both norm weights carry BF16 words.
+    pub fn with_activation_dtype(
+        ctx: &Arc<CudaContext>,
+        views: GatedResidualViews,
+        epsilon: f32,
+        clamp: f32,
+        dtype: safetensors::Dtype,
+    ) -> Result<Self> {
+        let symbol = match dtype {
+            safetensors::Dtype::BF16 => "normalized_gate_residual",
+            #[cfg(feature = "cuda")]
+            safetensors::Dtype::F16 if cubin::capability(ctx)? < 80 => {
+                "normalized_gate_residual_fp16"
+            }
+            _ => anyhow::bail!(
+                "unsupported gated residual activation storage {dtype:?} on this device"
+            ),
+        };
         let (shape, blocks) = geometry(views)?;
         ensure!(
             epsilon.is_finite() && epsilon > 0.0 && clamp.is_finite() && clamp > 0.0,
             "gated residual requires positive finite epsilon/clamp"
         );
         Ok(Self {
-            kernel: cubin::module(ctx, "gated_residual")?
-                .load_function("normalized_gate_residual")?,
+            kernel: cubin::module(ctx, "gated_residual")?.load_function(symbol)?,
             views,
             shape,
             epsilon,
@@ -207,6 +227,143 @@ mod tests {
             })
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gated_residual_physical_half_words() {
+        let gate = 1.0f32 / (1.0 + (-0.001f32).exp());
+        let unit = half::f16::ONE.to_bits();
+        let wrong = bf16::from_bits(unit).to_f32();
+        assert_eq!(half::f16::from_f32(1.0 + gate).to_bits(), 0x3e00);
+        assert_eq!(bf16::from_f32(wrong + gate * wrong).to_bits(), 0x3c40);
+        assert!((65504.0 + gate * 65504.0).is_finite());
+        assert!((65504.0 + gate * 65504.0) > 65504.0);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA lease"]
+    fn gated_residual_storage_gpu() -> Result<()> {
+        use cudarc::driver::sys::CUresult;
+        use safetensors::Dtype;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = crate::backend::cuda::Device::new(0)?;
+        let s = &device.stream;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let overflow = std::env::var_os("FF_GATED_RESIDUAL_OVERFLOW_CHILD").is_some();
+        ensure!(!overflow || fp16, "overflow control needs physical FP16");
+        let one = bf16::ONE;
+        let weight = s.clone_htod(&vec![bf16::from_f32(1.0 / 64.0); 4 * 5120])?;
+        let kw = s.clone_htod(&vec![one; 4 * 5120])?;
+        let mask = s.clone_htod(&[1u8, 0, 1, 1])?;
+        let meta = s.clone_htod(&[0i32, 3, 3, 4, 1, 0, 0, 0])?;
+        let stop = bf16::from_bits(0x51a5);
+        let mut baseline_gates = None;
+        for dtype in [Dtype::BF16, Dtype::F16] {
+            if (dtype == Dtype::F16 && !fp16) || (dtype == Dtype::BF16 && overflow) {
+                continue;
+            }
+            let encode = |x: f32| {
+                if dtype == Dtype::F16 {
+                    bf16::from_bits(half::f16::from_f32(x).to_bits())
+                } else {
+                    bf16::from_f32(x)
+                }
+            };
+            let unit = encode(if overflow { 65504.0 } else { 1.0 });
+            let h = s.clone_htod(&vec![unit; 4 * 20480])?;
+            let mut projection = vec![encode(0.0); 4 * 25600];
+            for (row, kv) in projection.chunks_exact_mut(25600).enumerate() {
+                if row == 2 {
+                    kv[..20480].fill(encode(1.0));
+                }
+                kv[20480..].fill(unit);
+            }
+            let kv = s.clone_htod(&projection)?;
+            let out = s.clone_htod(&vec![stop; 4 * 20480 + 16])?;
+            let gates = s.clone_htod(&[12345.0f32; 20])?;
+            let plan = GatedResidualPlan::with_activation_dtype(
+                &device.ctx,
+                GatedResidualViews {
+                    input: view(&h, s, 0, [4, 4, 5120], [20480, 5120, 1])?,
+                    projection: view(&kv, s, 0, [4, 25600], [25600, 1])?,
+                    q_weight: view(&weight, s, 0, [4, 5120], [5120, 1])?,
+                    k_weight: view(&kw, s, 0, [4, 5120], [5120, 1])?,
+                    mask: view(&mask, s, 0, [4], [1])?,
+                    output: view(&out, s, 0, [4, 4, 5120], [20480, 5120, 1])?,
+                    gates: view(&gates, s, 0, [4, 4], [4, 1])?,
+                    sequence: SeqRef {
+                        ptr: meta.device_ptr(s).0,
+                    },
+                },
+                1e-6,
+                1e-6,
+                dtype,
+            )?;
+            s.synchronize()?;
+            plan.run(s)?;
+            if overflow {
+                let error = s
+                    .synchronize()
+                    .expect_err("finite FP16 store overflow escaped");
+                ensure!(
+                    matches!(
+                        error.0,
+                        CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+                            | CUresult::CUDA_ERROR_LAUNCH_FAILED
+                    ),
+                    "unexpected CUDA error {error:?}"
+                );
+                std::process::exit(83);
+            }
+            let eager = (s.clone_dtoh(&out)?, s.clone_dtoh(&gates)?);
+            let graph = crate::backend::cuda::moe::testing::capture(s, || plan.run(s))?;
+            graph.launch()?;
+            let words = s.clone_dtoh(&out)?;
+            let g = s.clone_dtoh(&gates)?;
+            assert_eq!(eager, (words.clone(), g.clone()));
+            for row in 0..3 {
+                for copy in 0..4 {
+                    let at = row * 20480 + copy * 5120;
+                    let expected = if row == 1 {
+                        unit
+                    } else {
+                        encode(1.0 + g[4 * row + copy])
+                    };
+                    assert!(
+                        words[at..at + 5120]
+                            .iter()
+                            .all(|x| x.to_bits() == expected.to_bits())
+                    );
+                }
+            }
+            assert_eq!(words[0].to_bits(), encode(1.5).to_bits());
+            assert!(g[8].is_finite() && g[8] > g[0]);
+            assert!(g[4..8].iter().all(|&x| x == 0.0));
+            assert!(g[12..].iter().all(|&x| x == 12345.0));
+            assert!(words[3 * 20480..].iter().all(|&x| x == stop));
+            if let Some(reference) = &baseline_gates {
+                assert_eq!(&g, reference);
+            } else {
+                baseline_gates = Some(g);
+            }
+        }
+        if fp16 {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "backend::cuda::gated_residual::tests::gated_residual_storage_gpu",
+                    "--exact",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env("FF_GATED_RESIDUAL_OVERFLOW_CHILD", "1")
+                .status()?;
+            assert_eq!(child.code(), Some(83), "checked FP16 store overflow");
+        }
         Ok(())
     }
 
