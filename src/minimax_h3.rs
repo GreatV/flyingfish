@@ -2034,6 +2034,7 @@ pub fn prepare_i2va(
     keyframe: &crate::serve::image::RgbImage,
     (frames, seed): (usize, u64),
     (evaluations, shifts): (usize, (f64, f64)),
+    tokenizer: (&Path, &crate::serve::detok::Shared),
 ) -> Result<H3Request> {
     let spec = H3Spec::read(model)?;
     prepare_video(
@@ -2042,6 +2043,7 @@ pub fn prepare_i2va(
         prompt,
         &[(KeyframeAnchor::First, keyframe)],
         ((frames, seed), (evaluations, shifts)),
+        tokenizer,
     )
 }
 
@@ -2051,7 +2053,15 @@ pub(crate) fn prepare_video(
     prompt: &str,
     keyframes: &[(KeyframeAnchor, &crate::serve::image::RgbImage)],
     ((frames, seed), (evaluations, shifts)): ((usize, u64), (usize, (f64, f64))),
+    tokenizer: (&Path, &crate::serve::detok::Shared),
 ) -> Result<H3Request> {
+    let encoder = model.join("text_encoder");
+    ensure!(
+        tokenizer.0 == encoder,
+        "tokenizer loaded from {} but the request's text encoder is {}",
+        tokenizer.0.display(),
+        encoder.display()
+    );
     ensure!(
         keyframes.len() <= 2
             && keyframes.windows(2).all(|pair| {
@@ -2064,7 +2074,6 @@ pub(crate) fn prepare_video(
     });
     let (height, width) = canvas_size(spec, aspect_width, aspect_height)?;
     let geometry = Geometry::resolve(spec, height, width, frames)?;
-    let encoder = model.join("text_encoder");
     let mut grids = Vec::new();
     let mut pixel_values = Vec::new();
     let mut image_tokens = Vec::new();
@@ -2090,8 +2099,7 @@ pub(crate) fn prepare_video(
             pixels.push((anchor, planes));
         }
     }
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
-    let (token_ids, text_tags) = presentation(&tokenizer, prompt, &image_tokens)?;
+    let (token_ids, text_tags) = presentation(tokenizer.1, prompt, &image_tokens)?;
     Ok(H3Request {
         token_ids,
         text_tags,
@@ -2240,7 +2248,7 @@ fn read_video_keyframe(path: &Path) -> Result<crate::serve::image::RgbImage> {
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl MiniMaxH3I2vaRequest {
-    pub fn prepare(&self) -> Result<H3Request> {
+    pub fn prepare(&self, tokenizer: (&Path, &crate::serve::detok::Shared)) -> Result<H3Request> {
         H3Spec::read(&self.model)?;
         let keyframe = read_video_keyframe(&self.keyframe)?;
         prepare_i2va(
@@ -2249,6 +2257,7 @@ impl MiniMaxH3I2vaRequest {
             &keyframe,
             (self.frames, self.seed),
             (8, (6.0, 3.0)),
+            tokenizer,
         )
     }
 }
@@ -2256,10 +2265,11 @@ impl MiniMaxH3I2vaRequest {
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn run_minimax_h3_i2va(
     request: &MiniMaxH3I2vaRequest,
+    tokenizer: (&Path, &crate::serve::detok::Shared),
     options: crate::RunOptions,
 ) -> Result<H3Output> {
     crate::backend::with_verbose(options.verbose, || {
-        let prepared = request.prepare()?;
+        let prepared = request.prepare(tokenizer)?;
         generate(
             &request.model,
             &request.lora,
@@ -2273,7 +2283,7 @@ pub fn run_minimax_h3_i2va(
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl HyperFlowH3Request {
     #[cfg(feature = "cuda")]
-    pub fn prepare(&self) -> Result<H3Request> {
+    pub fn prepare(&self, tokenizer: (&Path, &crate::serve::detok::Shared)) -> Result<H3Request> {
         let (_, spec) = load_hyperflow_component(&self.model, "fl2va_int8_convrot", true)?
             .with_context(|| {
                 format!(
@@ -2281,10 +2291,14 @@ impl HyperFlowH3Request {
                     self.model.display()
                 )
             })?;
-        self.prepare_with_spec(&spec)
+        self.prepare_with_spec(&spec, tokenizer)
     }
 
-    fn prepare_with_spec(&self, spec: &H3Spec) -> Result<H3Request> {
+    fn prepare_with_spec(
+        &self,
+        spec: &H3Spec,
+        tokenizer: (&Path, &crate::serve::detok::Shared),
+    ) -> Result<H3Request> {
         let image = |path: &Option<PathBuf>| path.as_deref().map(read_video_keyframe).transpose();
         let (first, last) = (image(&self.first_frame)?, image(&self.last_frame)?);
         let anchors: Vec<_> = [
@@ -2300,6 +2314,7 @@ impl HyperFlowH3Request {
             &self.prompt,
             &anchors,
             ((self.frames, self.seed), (6, (12.0, 3.0))),
+            tokenizer,
         )
     }
 }
@@ -2363,6 +2378,7 @@ fn select_hyperflow_component<'a>(
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn run_hyperflow_h3_video(
     request: &HyperFlowH3Request,
+    tokenizer: (&Path, &crate::serve::detok::Shared),
     options: crate::RunOptions,
 ) -> Result<H3Output> {
     crate::backend::with_verbose(options.verbose, || {
@@ -2390,7 +2406,7 @@ pub fn run_hyperflow_h3_video(
                     )
                 })?
         };
-        let prepared = request.prepare_with_spec(spec)?;
+        let prepared = request.prepare_with_spec(spec, tokenizer)?;
         let component = select_hyperflow_component(
             &request.model,
             bf16.as_ref(),
@@ -3019,14 +3035,21 @@ pub fn image_presentation(
     spec: &ImageSpec,
     prompt: &str,
     references: &[ImageReference],
+    tokenizer: (&Path, &crate::serve::detok::Shared),
 ) -> Result<ImagePresentation> {
     let encoder = model.join("text_encoder");
+    ensure!(
+        tokenizer.0 == encoder,
+        "tokenizer loaded from {} but the request's text encoder is {}",
+        tokenizer.0.display(),
+        encoder.display()
+    );
+    let tokenizer = tokenizer.1;
     let text_spec = crate::model_spec::ModelSpec::read(&encoder)?;
     let vision = text_spec
         .vision
         .as_ref()
         .context("text encoder without vision")?;
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
     let prompt_ids = tokenizer.encode_chat(prompt)?;
     let modality_of = |ids: &[u32]| -> Vec<u8> {
         ids.iter()
@@ -3046,7 +3069,7 @@ pub fn image_presentation(
             pixel_values: Vec::new(),
         });
     }
-    let processor = crate::serve::image::Processor::load(&encoder, Some(&tokenizer))?
+    let processor = crate::serve::image::Processor::load(&encoder, Some(tokenizer))?
         .context("text encoder has no image processor")?;
     let start = tokenizer.token_id("<|vision_start|>")?;
     let pad = tokenizer.token_id("<|image_pad|>")?;
@@ -3531,6 +3554,8 @@ fn hyperflow_preparation_matches_the_published_capture() -> Result<()> {
             .collect(),
     };
     let (first, last) = (image(273, 481, 17), image(389, 267, 83));
+    let encoder = model.join("text_encoder");
+    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
     let mut defects = 0;
     let mut fields = 0;
     for (case, anchors) in [
@@ -3551,6 +3576,7 @@ fn hyperflow_preparation_matches_the_published_capture() -> Result<()> {
             "A small animal walks beside a wooden bridge in warm daylight.",
             &anchors,
             ((124, 42), (6, (12.0, 3.0))),
+            (&encoder, &tokenizer),
         )?;
         let geometry = Geometry::resolve(&spec, request.height, request.width, request.frames)?;
         let layout = PackedLayout::build(

@@ -1382,7 +1382,12 @@ struct ImageInput {
 }
 
 impl ImageInput {
-    fn read(model: &Path, spec: &ImageSpec, request: &ImageRequest) -> Result<Self> {
+    fn read(
+        model: &Path,
+        spec: &ImageSpec,
+        request: &ImageRequest,
+        tokenizer: (&Path, &crate::serve::detok::Shared),
+    ) -> Result<Self> {
         ensure!(
             !request.prompt.is_empty() && request.references.len() <= 1,
             "resident image requests require a prompt and at most one reference"
@@ -1415,6 +1420,7 @@ impl ImageInput {
             spec,
             &request.prompt,
             &request.references,
+            tokenizer,
         )?;
         let prompt = ConditionerPrompt {
             tokens: pres.token_ids,
@@ -2923,6 +2929,7 @@ pub(super) fn same_f32_bits(a: &[f32], b: &[f32]) -> bool {
 /// those requests, one each.
 pub struct ImageSession {
     model: PathBuf,
+    tokenizer: crate::serve::detok::Shared,
     image: ImageSpec,
     spec: H3Spec,
     shape: ImageShape,
@@ -2950,6 +2957,7 @@ impl ImageSession {
         use crate::backend::cuda::ops::CommonOpsRef;
         let image = ImageSpec::read(model)?;
         let dir = model.join("text_encoder");
+        let tokenizer = crate::serve::detok::Shared::load(&dir)?;
         let text_spec = crate::model_spec::ModelSpec::read(&dir)?;
         let image_token = text_spec
             .vision
@@ -2961,7 +2969,8 @@ impl ImageSession {
             let first = requests
                 .next()
                 .context("resident image workload is empty")??;
-            let ImageInput { shape, prompt } = ImageInput::read(model, &image, &first)?;
+            let ImageInput { shape, prompt } =
+                ImageInput::read(model, &image, &first, (&dir, &tokenizer))?;
             let count = prompt.tokens.len();
             let media = if shape.reference.is_some() {
                 LayerNormTower::request_bytes(
@@ -2976,7 +2985,7 @@ impl ImageSession {
         };
         let mut request_count = 1;
         for request in requests {
-            let input = ImageInput::read(model, &image, &request?)?;
+            let input = ImageInput::read(model, &image, &request?, (&dir, &tokenizer))?;
             shape.check(&input.shape)?;
             request_count += 1;
         }
@@ -3361,6 +3370,7 @@ impl ImageSession {
         };
         Ok(Self {
             model: model.to_path_buf(),
+            tokenizer,
             image,
             spec,
             shape,
@@ -3381,7 +3391,12 @@ impl ImageSession {
     }
 
     pub fn render(&mut self, request: &ImageRequest) -> Result<ImageLatents> {
-        let input = ImageInput::read(&self.model, &self.image, request)?;
+        let input = ImageInput::read(
+            &self.model,
+            &self.image,
+            request,
+            (&self.model.join("text_encoder"), &self.tokenizer),
+        )?;
         self.shape.check(&input.shape)?;
         image_render(
             request,
@@ -3480,11 +3495,14 @@ impl ImageStages<'_> {
                 budget,
                 ..
             } => {
+                let encoder = model.join("text_encoder");
+                let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
                 let pres = crate::minimax_h3::image_presentation(
                     model,
                     spec,
                     prompt,
                     &request.references,
+                    (&encoder, &tokenizer),
                 )?;
                 let layout = crate::minimax_h3::image_layout(
                     spec,
