@@ -962,7 +962,7 @@ mod tests {
             rows: (vec![0], vec![]),
             cols: (vec![0], vec![]),
         };
-        assert!(stitch_tiles_f32(&vec![1.0; 16], &single, 1, [2, 6]).is_err());
+        assert!(stitch_tiles_f32(&[1.0; 16], &single, 1, [2, 6]).is_err());
         assert!(
             stitch_tiles_f32(
                 &[],
@@ -1003,7 +1003,7 @@ mod tests {
                 cols: (vec![0], vec![]),
             },
         ] {
-            assert!(stitch_tiles_f32(&vec![0.0; 32], &bad, 1, [4, 4]).is_err());
+            assert!(stitch_tiles_f32(&[0.0; 32], &bad, 1, [4, 4]).is_err());
         }
 
         assert!(
