@@ -498,6 +498,7 @@ fn tree_compact_commit_matches_source_rows() -> Result<()> {
         }
         let tree = Tree::edges(&tokens, &parents, prefix, capacity)?;
         state.load(&tree)?;
+        s.memcpy_htod(&[prefix as i32], &mut state.prefix)?;
         state.load_commit(&tree.select(&predictions, 1, &[])?)?;
         s.synchronize()?;
         #[cfg(feature = "cuda")]
