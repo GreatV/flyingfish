@@ -398,6 +398,41 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
             ? (w + uint64_t(n0 + w_row) * uint64_t(k >> 1) + uint64_t(w_half * 16))
             : w;
         auto stage_tile = [&](int stage, int k0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+            if constexpr (BM == 128) {
+                // Each copy forms its 64-bit row offset at issue from the current K panel.
+                auto offset = [](uint32_t row, uint32_t pitch, uint32_t col) {
+                    uint64_t index;
+                    asm volatile("mad.wide.u32 %0, %1, %2, %3;"
+                        : "=l"(index) : "r"(row), "r"(pitch), "l"(uint64_t(col)));
+                    return index;
+                };
+                auto copy16 = [](void* dst, const void* src, bool live) {
+                    const unsigned addr = (unsigned)__cvta_generic_to_shared(dst);
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                        :: "r"(addr), "l"(src), "r"(live ? 16 : 0) : "memory");
+                };
+                #pragma unroll 1
+                for (int xr = x_row_base; xr < BM; xr += 32) {
+                    const bool live = xr < m_valid;
+                    const auto src = offset(live ? m0 + xr : 0, k, k0 + x_col);
+                    copy16(&smem.pipe.x[stage][xr][x_col], x + src, live);
+                }
+                const auto packed = offset(w_live ? n0 + w_row : 0, k >> 1,
+                                           (k0 >> 1) + w_half * 16);
+                copy16(&smem.pipe.w_codes[stage][w_row][w_swz_col], w + packed, w_live);
+                if (tid < BN) {
+                    uint32_t group_scales = 0;
+                    if (tid < n_valid) {
+                        const auto group_offset = offset(n0 + tid, k >> 4, k0 >> 4);
+                        group_scales = __ldg(reinterpret_cast<const uint32_t*>(scales + group_offset));
+                    }
+                    smem.pipe.w_scales[stage][tid] = group_scales;
+                }
+                asm volatile("cp.async.commit_group;" ::: "memory");
+                return;
+            }
+#endif
             #pragma unroll
             for (int i = 0; i < BM / 32; ++i) {
                 const int xr = x_row_base + i * 32;
