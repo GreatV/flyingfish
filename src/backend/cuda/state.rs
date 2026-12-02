@@ -65,6 +65,14 @@ impl CacheView {
     }
 }
 
+#[derive(Clone)]
+struct CompactKernels {
+    pack: CudaFunction,
+    tail: CudaFunction,
+    update: CudaFunction,
+    dequant: CudaFunction,
+}
+
 pub struct CompactKv {
     pub k_code: CudaSlice<u8>,
     pub v_code: CudaSlice<u8>,
@@ -72,15 +80,39 @@ pub struct CompactKv {
     pub v_stats: CudaSlice<f32>,
     pub cursor: CudaSlice<i32>,
     pub layout: crate::kv::KvLayout,
-    pack: CudaFunction,
-    tail: CudaFunction,
-    update: CudaFunction,
-    dequant: CudaFunction,
+    kernels: CompactKernels,
 }
 
 impl CompactKv {
-    fn new(layout: crate::kv::KvLayout, stream: &Arc<CudaStream>) -> Result<Self> {
-        let module = super::cubin::module(stream.context(), "tcmqa_d256")?;
+    fn new(
+        layout: crate::kv::KvLayout,
+        stream: &Arc<CudaStream>,
+        shared: &mut Option<CompactKernels>,
+    ) -> Result<Self> {
+        let kernels = match shared {
+            Some(kernels) => kernels,
+            empty @ None => {
+                let module = super::cubin::module(stream.context(), "tcmqa_d256")?;
+                let pack = module.load_function("kv_cache_pack")?;
+                #[cfg(feature = "cuda")]
+                {
+                    use cudarc::driver::sys::CUfunction_attribute as F;
+                    let local = pack.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+                    let active =
+                        pack.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
+                    ensure!(
+                        local == 0 && active >= 2,
+                        "Affine8 K sealing requires zero local memory and two resident blocks: local={local} active={active}"
+                    );
+                }
+                empty.insert(CompactKernels {
+                    pack,
+                    tail: module.load_function("kv_cache_tail")?,
+                    update: module.load_function("kv_cache_cursor")?,
+                    dequant: module.load_function("kv_cache_dequant")?,
+                })
+            }
+        };
         Ok(Self {
             k_code: stream.alloc_zeros(layout.codes)?,
             v_code: stream.alloc_zeros(layout.codes)?,
@@ -88,10 +120,7 @@ impl CompactKv {
             v_stats: stream.alloc_zeros(layout.v_stats)?,
             cursor: stream.alloc_zeros(4)?,
             layout,
-            pack: module.load_function("kv_cache_pack")?,
-            tail: module.load_function("kv_cache_tail")?,
-            update: module.load_function("kv_cache_cursor")?,
-            dequant: module.load_function("kv_cache_dequant")?,
+            kernels: kernels.clone(),
         })
     }
     pub fn view(&self, k: &CudaSlice<bf16>, v: &CudaSlice<bf16>, s: &Arc<CudaStream>) -> CacheView {
@@ -126,7 +155,7 @@ impl CompactKv {
             "compact KV cursor mode outside 0..3"
         );
         unsafe {
-            s.launch_builder(&self.update)
+            s.launch_builder(&self.kernels.update)
                 .arg(&view)
                 .arg(&meta.ptr)
                 .arg(&mode)
@@ -161,7 +190,7 @@ impl CompactKv {
         });
         let force = i32::from(force);
         unsafe {
-            s.launch_builder(&self.pack)
+            s.launch_builder(&self.kernels.pack)
                 .arg(&view)
                 .arg(&k)
                 .arg(&v)
@@ -176,12 +205,12 @@ impl CompactKv {
         }
         if full.is_some() {
             unsafe {
-                s.launch_builder(&self.tail)
+                s.launch_builder(&self.kernels.tail)
                     .arg(&view)
                     .arg(&k)
                     .arg(&v)
                     .arg(&meta.ptr)
-                    .launch(super::ops::flat(4 * self.layout.ring * 256))
+                    .launch(super::ops::flat(4 * rows.min(self.layout.ring) * 256))
                     .context("compact KV live-tail launch")?;
             }
         }
@@ -219,7 +248,7 @@ impl CompactKv {
         );
         if prefix > 0 {
             unsafe {
-                s.launch_builder(&self.dequant)
+                s.launch_builder(&self.kernels.dequant)
                     .arg(&view)
                     .arg(&k.device_ptr(s).0)
                     .arg(&v.device_ptr(s).0)
@@ -861,6 +890,7 @@ impl StateStore {
         let embedding = spec.architecture == crate::model_spec::Architecture::EmbeddingGemma2;
         let mut kv = Vec::new();
         let mut kv_rings = Vec::new();
+        let mut compact_kernels = None;
         let mut gdn = Vec::new();
         let mut latent = Vec::new();
         let mut dsa = Vec::new();
@@ -947,7 +977,7 @@ impl StateStore {
                         compact: if format == crate::kv::KvFormat::Bf16 {
                             None
                         } else {
-                            Some(CompactKv::new(layout, stream)?)
+                            Some(CompactKv::new(layout, stream, &mut compact_kernels)?)
                         },
                     });
                     kv_rings.push(layout.ring);
