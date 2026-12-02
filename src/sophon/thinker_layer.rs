@@ -242,11 +242,13 @@ impl ThinkerLayer {
                             let kj = k[((b * seq + j) * self.kv_heads + kv) * hd + d].to_f32();
                             dot += qi * kj;
                         }
-                        scores[i * seq + j] = if causal && j > i {
-                            f32::NEG_INFINITY
-                        } else {
-                            dot * scale
-                        };
+                        // The softmax score is one BF16 value. A future key adds 0xFF7F.
+                        let mut score = bf16::from_f32(dot * scale);
+                        if causal && j > i {
+                            score =
+                                bf16::from_f32(score.to_f32() + bf16::from_bits(0xFF7F).to_f32());
+                        }
+                        scores[i * seq + j] = score.to_f32();
                     }
                 }
                 for i in 0..seq {
