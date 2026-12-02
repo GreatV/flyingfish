@@ -2645,9 +2645,35 @@ impl Engine {
             crate::model::LayerProgram::Hc(stages) => &stages[..],
             crate::model::LayerProgram::PerLayerInput(stages) => &stages[..],
         };
-        for (position, &stage) in stages.iter().enumerate() {
-            self.run_layer_stage(position, stage, layer, step, trace)?;
+        let pair = matches!(program, crate::model::LayerProgram::Hc(_)) && trace.is_none();
+        if pair {
+            self.hc
+                .as_mut()
+                .context("mHC runtime is not bound")?
+                .begin_stream_pair()?;
         }
+        let result = stages
+            .iter()
+            .enumerate()
+            .try_for_each(|(position, &stage)| {
+                self.run_layer_stage(position, stage, layer, step, trace)
+            });
+        if pair {
+            let restore = self
+                .hc
+                .as_mut()
+                .context("mHC runtime is not bound")?
+                .finish_stream_pair(&self.device.stream, result.is_ok());
+            if let Err(error) = restore {
+                return match result {
+                    Err(stage) => {
+                        Err(stage.context(format!("mHC stream restoration failed: {error:#}")))
+                    }
+                    Ok(()) => Err(error),
+                };
+            }
+        }
+        result?;
         #[cfg(test)]
         self.check_capture_layer(layer)?;
         Ok(())
