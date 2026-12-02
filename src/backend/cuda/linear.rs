@@ -3666,6 +3666,7 @@ mod tests {
     }
 
     /// Words whose bits differ from `want`.
+    #[cfg(feature = "cuda")]
     fn differing_words(got: &[bf16], want: &[u32]) -> usize {
         got.iter()
             .zip(want)
@@ -3674,6 +3675,7 @@ mod tests {
     }
 
     /// The bits of `value` stored as F16.
+    #[cfg(feature = "cuda")]
     fn f16_bits(value: f32) -> u32 {
         u32::from(half::f16::from_f32(value).to_bits())
     }
