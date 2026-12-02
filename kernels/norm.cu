@@ -418,6 +418,8 @@ __device__ __forceinline__ void add_rmsnorm_row(const __nv_bfloat16* __restrict_
 
 }  // namespace
 
+#include "rmsnorm_rotary_gqa.cuh"
+
 extern "C" {
 
 // y[r][:] = rmsnorm(x[r][:], w) — one block per row, grid == rows.
@@ -1538,6 +1540,8 @@ __device__ __forceinline__ void add_rmsnorm_row(const __nv_bfloat16* __restrict_
 }
 
 }  // namespace
+
+#include "rmsnorm_rotary_gqa.cuh"
 
 extern "C" {
 

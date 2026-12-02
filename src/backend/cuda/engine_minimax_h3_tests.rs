@@ -1543,6 +1543,99 @@ fn f32_abs_diff(actual: &[bf16], expected: &[f32]) -> (usize, f32) {
     (n, max)
 }
 
+#[test]
+#[ignore = "GPU test"]
+fn conditioner_qk_matches_serial_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let kernels = BlockKernels::new(&device)?;
+    let word = |x| {
+        if kernels.fp16_store {
+            bf16::from_bits(half::f16::from_f32(x).to_bits())
+        } else {
+            bf16::from_f32(x)
+        }
+    };
+    for (rows, qh, kh, d) in [(7usize, 64usize, 8usize, 128usize), (3, 4, 2, 18)] {
+        let dims = [rows, qh, kh, d];
+        let eps = 1e-6f32;
+        let data = |count: usize, seed: usize| {
+            (0..count)
+                .map(|i| word(((i * seed + seed) % 251) as f32 / 91.0 - 1.0))
+                .collect::<Vec<_>>()
+        };
+        let q = s.clone_htod(&data(rows * qh * d, 13))?;
+        let k = s.clone_htod(&data(rows * kh * d, 19))?;
+        let v = s.clone_htod(&data(rows * kh * d, 31))?;
+        let qw = s.clone_htod(&data(d, 11))?;
+        let kw = s.clone_htod(&data(d, 43))?;
+        let table = s.clone_htod(&data(rows * d, 23))?;
+        let alloc = |n| s.alloc_zeros::<bf16>(n);
+        let qo = alloc(q.len())?;
+        let ko = alloc(k.len())?;
+        let vo = alloc(v.len())?;
+        let expected_q = alloc(q.len())?;
+        let norm_k = alloc(k.len())?;
+        let expected_k = alloc(k.len())?;
+        let expected_v = alloc(v.len())?;
+        for (x, w, y, heads) in [(&q, &qw, &expected_q, qh), (&k, &kw, &norm_k, kh)] {
+            kernels.rms_norm(
+                s,
+                NormRows {
+                    input: pointer(x, s),
+                    weight: pointer(w, s),
+                    output: pointer(y, s),
+                    rows: rows * heads,
+                    dim: d,
+                    threads: HEAD_NORM_THREADS,
+                    eps,
+                },
+            )?;
+        }
+        unsafe {
+            s.launch_builder(&kernels.rotary)
+                .arg(&pointer(&expected_q, s))
+                .arg(&pointer(&norm_k, s))
+                .arg(&pointer(&v, s))
+                .arg(&pointer(&expected_k, s))
+                .arg(&pointer(&expected_v, s))
+                .arg(&pointer(&table, s))
+                .arg(&0i32)
+                .arg(&(rows as i32))
+                .arg(&(qh as i32))
+                .arg(&(kh as i32))
+                .arg(&(d as i32))
+                .arg(&(d as i32))
+                .arg(&(rows as i32))
+                .launch(flat(rows * (qh + kh) * d))?;
+        }
+        kernels.conditioner_qk(
+            s,
+            [pointer(&q, s), pointer(&k, s), pointer(&v, s)],
+            [pointer(&qw, s), pointer(&kw, s), pointer(&table, s)],
+            [pointer(&qo, s), pointer(&ko, s), pointer(&vo, s)],
+            dims,
+            eps,
+        )?;
+        for (got, want) in [(&qo, &expected_q), (&ko, &expected_k), (&vo, &expected_v)] {
+            ensure!(
+                s.clone_dtoh(got)?
+                    .iter()
+                    .zip(s.clone_dtoh(want)?)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "Q/K/V word mismatch"
+            );
+        }
+        let got = s.clone_dtoh(&ko)?;
+        ensure!(
+            (0..rows * kh).any(|i| got[i * d..(i + 1) * d]
+                != got[(i % kh * rows + i / kh) * d..(i % kh * rows + i / kh + 1) * d]),
+            "row-major K control escaped"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a reserved GPU window"]

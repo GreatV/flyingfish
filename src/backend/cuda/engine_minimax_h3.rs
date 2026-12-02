@@ -3264,6 +3264,8 @@ pub(crate) struct BlockKernels {
     #[cfg(test)]
     norm_modulate: crate::backend::gpu::CudaFunction,
     norm_modulate_f32: crate::backend::gpu::CudaFunction,
+    conditioner_qk: CudaFunction,
+    #[cfg(test)]
     rotary: crate::backend::gpu::CudaFunction,
     rotary_q: crate::backend::gpu::CudaFunction,
     rotary_kv: crate::backend::gpu::CudaFunction,
@@ -3280,7 +3282,6 @@ pub(crate) struct BlockKernels {
     norm_module: Arc<CudaModule>,
     modulate_module: Arc<CudaModule>,
     act_module: Arc<CudaModule>,
-    rope_module: Arc<CudaModule>,
     fp16_store: bool,
     wide: Option<WideKernels>,
     stored_launch: std::sync::OnceLock<StoredLaunch>,
@@ -3305,6 +3306,7 @@ impl BlockKernels {
         let modulate_module = cubin::module(ctx, "modulate")?;
         let norm_module = cubin::module(ctx, "norm")?;
         let act_module = cubin::module(ctx, "act")?;
+        #[cfg(test)]
         let rope_module = cubin::module(ctx, "rope")?;
         let plain = norm_module.load_function("rms_norm_bf16")?;
         let norm_f32 = norm_module.load_function("rms_norm")?;
@@ -3356,6 +3358,8 @@ impl BlockKernels {
             norm_modulate,
             norm_modulate_f32,
             residual: norm_module.load_function("residual")?,
+            conditioner_qk: norm_module.load_function("rmsnorm_rotary_gqa")?,
+            #[cfg(test)]
             rotary: rope_module.load_function("rotary_prefix_kv")?,
             rotary_q: norm_module.load_function("rmsnorm_rotary_q")?,
             rotary_kv: norm_module.load_function("rmsnorm_rotary_kv")?,
@@ -3371,7 +3375,6 @@ impl BlockKernels {
             norm_module,
             modulate_module,
             act_module,
-            rope_module,
             fp16_store: d.info.arch.fp16_stored_half(),
             wide,
             stored_launch: std::sync::OnceLock::new(),
@@ -5340,6 +5343,44 @@ impl BlockKernels {
                 })?;
         }
         self.finish_fp16_store(s, &self.norm_module, "gated_residual")
+    }
+
+    fn conditioner_qk(
+        &self,
+        s: &Arc<CudaStream>,
+        [q, k, v]: [u64; 3],
+        [qw, kw, table]: [u64; 3],
+        [qo, ko, vo]: [u64; 3],
+        [rows, q_heads, kv_heads, dim]: [usize; 4],
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(
+            dim > 0 && dim.is_multiple_of(2) && q_heads > 0 && kv_heads > 0,
+            "conditioner Q/K shape"
+        );
+        self.prepare_fp16_store(s, &self.norm_module)?;
+        unsafe {
+            s.launch_builder(&self.conditioner_qk)
+                .arg(&q)
+                .arg(&k)
+                .arg(&v)
+                .arg(&qw)
+                .arg(&kw)
+                .arg(&table)
+                .arg(&qo)
+                .arg(&ko)
+                .arg(&vo)
+                .arg(&i32::try_from(q_heads)?)
+                .arg(&i32::try_from(kv_heads)?)
+                .arg(&i32::try_from(dim)?)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(q_heads + kv_heads)?, 1),
+                    block_dim: (HEAD_NORM_THREADS, 1, 1),
+                    shared_mem_bytes: u32::try_from(dim * 2)?,
+                })?;
+        }
+        self.finish_fp16_store(s, &self.norm_module, "conditioner Q/K")
     }
 
     fn rms_norm(&self, s: &Arc<CudaStream>, n: NormRows) -> Result<()> {
@@ -10000,42 +10041,30 @@ impl Conditioner {
             linear(layer.q, &self.normed, h, &self.attention, qw)?;
             linear(layer.k, &self.normed, h, &self.keys, kvw)?;
             linear(layer.v, &self.normed, h, &self.v, kvw)?;
-            norm(
-                &self.attention,
-                &layer.q_norm,
-                &self.q,
-                (rows * self.q_heads, d, HEAD_NORM_THREADS),
+            kernels.conditioner_qk(
+                s,
+                [
+                    pointer(&self.attention, s),
+                    pointer(&self.keys, s),
+                    pointer(&self.v, s),
+                ],
+                [
+                    pointer(&layer.q_norm, s),
+                    pointer(&layer.k_norm, s),
+                    pointer(&self.rope, s),
+                ],
+                [
+                    pointer(&self.q, s),
+                    pointer(&self.k, s),
+                    pointer(&self.values, s),
+                ],
+                [rows, self.q_heads, self.kv_heads, d],
+                self.eps,
             )?;
-            norm(
-                &self.keys,
-                &layer.k_norm,
-                &self.k,
-                (rows * self.kv_heads, d, HEAD_NORM_THREADS),
-            )?;
-            // q rotates in place; k and v land head-major [kv_heads, rows, head_dim] in keys and values.
-            kernels.prepare_fp16_store(s, &kernels.rope_module)?;
-            unsafe {
-                s.launch_builder(&kernels.rotary)
-                    .arg(&pointer(&self.q, s))
-                    .arg(&pointer(&self.k, s))
-                    .arg(&pointer(&self.v, s))
-                    .arg(&pointer(&self.keys, s))
-                    .arg(&pointer(&self.values, s))
-                    .arg(&pointer(&self.rope, s))
-                    .arg(&0i32)
-                    .arg(&rows_i)
-                    .arg(&i32::try_from(self.q_heads)?)
-                    .arg(&i32::try_from(self.kv_heads)?)
-                    .arg(&i32::try_from(d)?)
-                    .arg(&i32::try_from(d)?)
-                    .arg(&rows_i)
-                    .launch(flat(rows * (self.q_heads + self.kv_heads) * d))?;
-            }
-            kernels.finish_fp16_store(s, &kernels.rope_module, "qk")?;
             self.flash.run(
                 &self.q,
                 qw,
-                &self.keys,
+                &self.k,
                 &self.values,
                 &mut self.attention,
                 Shape {
