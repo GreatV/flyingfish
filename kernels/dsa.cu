@@ -283,7 +283,9 @@ void dsa_index_score_topk(const __nv_bfloat16* q, const __nv_bfloat16* weights,
                         dot += __shfl_down_sync(FF_WARP_MASK, dot, delta);
                     }
                     if (lane == 0) {
-                        total_score += fmaxf(dot * 0.0883883461356163f, 0.0f) * sw[h];
+                        const float contrib =
+                            __fmul_rn(fmaxf(__fmul_rn(dot, 0.0883883461356163f), 0.0f), sw[h]);
+                        total_score = __fadd_rn(total_score, contrib);
                     }
                 }
                 if (lane == 0) s_scores[head] = total_score;
