@@ -260,6 +260,93 @@ fn prefill_sequence_masks_gpu() -> Result<()> {
     Ok(())
 }
 
+fn d128_boundary_on_device(
+    device: &Device,
+    config: &crate::config::Config,
+    plan: AttentionPlan,
+) -> Result<()> {
+    let s = &device.stream;
+    let cap = 129usize;
+    let plan = AttentionPlan { chunk: 128, ..plan };
+    let mut attention = Attention::new(&device.ctx, s, config, cap, plan)?;
+    let width = config.num_attention_heads * 128;
+    let q = s.alloc_zeros::<bf16>(width + 8)?;
+    let k = s.alloc_zeros::<bf16>(config.num_key_value_heads * cap * 128)?;
+    let mut vals = vec![bf16::ZERO; k.len()];
+    for head in vals.chunks_exact_mut(cap * 128) {
+        head[(cap - 1) * 128..].fill(bf16::from_f32(129.));
+    }
+    let v = s.clone_htod(&vals)?;
+    let sentinel = bf16::from_f32(-7.);
+    let mut out = s.clone_htod(&vec![sentinel; width + 24])?;
+    let mut length = s.clone_htod(&[7i32])?;
+    {
+        let _range = super::profile::Range::new(true, c"d128.bounds.valid");
+        for live in [128, 129] {
+            attention.set_length(s, live, &mut length)?;
+            attention.run_with(
+                s,
+                GqaDecodeInput {
+                    q: &q,
+                    q_offset: 8,
+                    k: &k,
+                    v: &v,
+                    output: &mut out,
+                    output_offset: 16,
+                    length: &length,
+                    sinks: None,
+                    window: None,
+                },
+            )?;
+            let got = s.clone_dtoh(&out)?;
+            let expected = if live == 128 { bf16::ZERO } else { bf16::ONE };
+            ensure!(got[16..16 + width].iter().all(|&x| x == expected));
+            ensure!(
+                got[..16]
+                    .iter()
+                    .chain(&got[16 + width..])
+                    .all(|&x| x == sentinel),
+                "D128 output guards"
+            );
+        }
+    }
+    let saved = s.clone_dtoh(&out)?;
+    {
+        let _range = super::profile::Range::new(true, c"d128.bounds.rejected");
+        for value in [-1, 0, 130, 256] {
+            ensure!(attention.set_length(s, value, &mut length).is_err());
+        }
+        for (q_offset, output_offset) in [(9, 16), (8, 25), (q.len() + 1, 16), (8, usize::MAX)] {
+            ensure!(
+                attention
+                    .run_with(
+                        s,
+                        GqaDecodeInput {
+                            q: &q,
+                            q_offset,
+                            k: &k,
+                            v: &v,
+                            output: &mut out,
+                            output_offset,
+                            length: &length,
+                            sinks: None,
+                            window: None
+                        }
+                    )
+                    .is_err()
+            );
+        }
+    }
+    ensure!(
+        s.clone_dtoh(&length)? == [129] && s.clone_dtoh(&out)? == saved,
+        "rejected D128 operation modified device storage"
+    );
+    println!(
+        "PASS D128 logical capacity 129 accepted 128/129, rejected 130/256 and invalid offsets, guarded output unchanged"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "GPU window required; HD128 Flint attention gate"]
 fn gqa32_attention_window_sink_gpu() -> Result<()> {
@@ -360,6 +447,7 @@ fn gqa32_attention_window_sink_gpu() -> Result<()> {
         attention_bias: false,
         mlp_bias: false,
     };
+    d128_boundary_on_device(&device, &config, plan)?;
     let mut attention = Attention::new(&device.ctx, s, &config, capacity, plan)?;
 
     let expected_attention = |k: &[bf16], v: &[bf16], cache_len: usize, sinks: &[bf16]| {
