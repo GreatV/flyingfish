@@ -52,7 +52,7 @@ fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
     ensure!(
         packed == 64
             && v.keys.shape[1] == 64
-            && heads <= i32::MAX as u32
+            && heads <= (i32::MAX - 7) as u32
             && rows <= i32::MAX as u32
             && capacity <= (i32::MAX - 3) as u32
             && u64::from(rows)
@@ -144,6 +144,84 @@ fn order_geometry(input: Tensor<i32, 2>, output: Tensor<i32, 2>) -> Result<u32> 
     Ok(input.shape[0])
 }
 
+#[cfg(feature = "cuda")]
+fn tensor_grid(rows: u32, columns: u32, candidates: bool) -> Result<u32> {
+    let row_groups = if candidates { rows } else { rows.div_ceil(8) };
+    let grid = u64::from(row_groups) * u64::from(columns.div_ceil(64));
+    ensure!(
+        grid > 0 && grid <= i32::MAX as u64,
+        "index tensor grid extent"
+    );
+    Ok(grid as u32)
+}
+
+#[cfg(feature = "cuda")]
+fn tensor_selected(sm: u32, sm_count: u32, grid: u32) -> bool {
+    (sm == 75 || (80..=90).contains(&sm)) && grid >= sm_count.saturating_mul(4)
+}
+
+fn score_launch(
+    ctx: &Arc<CudaContext>,
+    views: IndexScoreViews,
+    shape: [i32; 4],
+    simt_grid: u32,
+) -> Result<(CudaFunction, LaunchConfig)> {
+    let candidates = views.candidates.is_some();
+    #[cfg(feature = "cuda")]
+    let sm = cubin::capability(ctx)?;
+    #[cfg(feature = "cuda")]
+    let (tensor, grid) = {
+        let rows = shape[0] as u32;
+        let columns = shape[3] as u32;
+        let sm_count = u32::try_from(ctx.attribute(
+            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+        )?)?;
+        ensure!(sm_count > 0, "index score SM count is zero");
+        let tensor_grid = tensor_grid(rows, columns, candidates)?;
+        let tensor = tensor_selected(sm, sm_count, tensor_grid);
+        (tensor, if tensor { tensor_grid } else { simt_grid })
+    };
+    #[cfg(feature = "rocm")]
+    let (tensor, grid) = {
+        let _ = shape;
+        (false, simt_grid)
+    };
+    let function = if !tensor {
+        if candidates {
+            "index_score_fp4_128_candidates"
+        } else {
+            "index_score_fp4_128"
+        }
+    } else {
+        #[cfg(feature = "cuda")]
+        {
+            if sm == 75 {
+                if candidates {
+                    "index_score_fp4_128_candidates_tensor_fp16"
+                } else {
+                    "index_score_fp4_128_tensor_fp16"
+                }
+            } else if candidates {
+                "index_score_fp4_128_candidates_tensor_bf16"
+            } else {
+                "index_score_fp4_128_tensor_bf16"
+            }
+        }
+        #[cfg(feature = "rocm")]
+        unreachable!("ROCm index score uses SIMT")
+    };
+    let kernel = cubin::module(ctx, "index_score")?.load_function(function)?;
+    check_launch_config(ctx, &kernel, grid, 128)?;
+    Ok((
+        kernel,
+        LaunchConfig {
+            grid_dim: (grid, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        },
+    ))
+}
+
 /// Native E2M1/E8M0 scoring; raw BF16 head weights are scaled at the model boundary.
 pub struct IndexScorePlan {
     kernel: CudaFunction,
@@ -157,24 +235,14 @@ pub struct IndexScorePlan {
 impl IndexScorePlan {
     pub fn new(ctx: &Arc<CudaContext>, views: IndexScoreViews, ratio: u32) -> Result<Self> {
         let (shape, blocks) = geometry(views, ratio)?;
-        let kernel =
-            cubin::module(ctx, "index_score")?.load_function(if views.candidates.is_some() {
-                "index_score_fp4_128_candidates"
-            } else {
-                "index_score_fp4_128"
-            })?;
-        check_launch_config(ctx, &kernel, blocks, 128)?;
+        let (kernel, grid) = score_launch(ctx, views, shape, blocks)?;
         Ok(Self {
             kernel,
             views,
             shape,
             ratio: ratio as i32,
             weight_scale: (128.0f64 * f64::from(shape[1])).sqrt().recip() as f32,
-            grid: LaunchConfig {
-                grid_dim: (blocks, 1, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            },
+            grid,
         })
     }
 
@@ -390,6 +458,8 @@ impl IndexPositionOrder {
 mod tests {
     use super::super::contracts::view;
     use super::*;
+    #[cfg(feature = "cuda")]
+    use crate::backend::gpu::CudaSlice;
     use crate::backend::gpu::DevicePtr;
     use anyhow::Context;
 
@@ -599,6 +669,805 @@ mod tests {
         Ok(control)
     }
 
+    #[cfg(feature = "cuda")]
+    fn launch_score_views(
+        stream: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        views: IndexScoreViews,
+        shape: [i32; 4],
+        ratio: u32,
+        weight_scale: f32,
+        grid: LaunchConfig,
+    ) -> Result<()> {
+        let candidates = views.candidates.map_or(0, |v| v.ptr);
+        unsafe {
+            stream
+                .launch_builder(kernel)
+                .arg(&views.query.ptr)
+                .arg(&views.query_scales.ptr)
+                .arg(&views.keys.ptr)
+                .arg(&views.key_scales.ptr)
+                .arg(&views.weights.ptr)
+                .arg(&views.sequence.ptr)
+                .arg(&views.committed.ptr)
+                .arg(&candidates)
+                .arg(&views.scores.ptr)
+                .arg(&views.positions.ptr)
+                .arg(&shape[0])
+                .arg(&shape[1])
+                .arg(&shape[2])
+                .arg(&shape[3])
+                .arg(&(ratio as i32))
+                .arg(&weight_scale)
+                .launch(grid)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[derive(Clone, Copy)]
+    struct TensorScoreCase {
+        rows: usize,
+        capacity: usize,
+        restrict: bool,
+        ratio: usize,
+        graph: bool,
+        heads: usize,
+        valid_rows: usize,
+        committed: usize,
+        poison_inactive: bool,
+        poison_tail: bool,
+        overflow_unreachable: bool,
+        operand_overflow_unreachable: bool,
+        negative_inf_group: bool,
+        scale_cancellation: bool,
+        scale_underflow: bool,
+        masked_query_poison: bool,
+        dispatch: bool,
+        repeats: usize,
+    }
+
+    #[cfg(feature = "cuda")]
+    fn tensor_score_case(ctx: &Arc<CudaContext>, case: TensorScoreCase) -> Result<()> {
+        let TensorScoreCase {
+            rows,
+            capacity,
+            restrict,
+            ratio,
+            graph,
+            heads,
+            valid_rows,
+            committed,
+            poison_inactive,
+            poison_tail,
+            overflow_unreachable,
+            operand_overflow_unreachable,
+            negative_inf_group,
+            scale_cancellation,
+            scale_underflow,
+            masked_query_poison,
+            dispatch,
+            repeats,
+        } = case;
+        let stream = ctx.new_stream()?;
+        let columns = if restrict { 16384 } else { capacity };
+        let (mut q, mut qs) = native_pattern(rows * heads * 128, 37, 11);
+        let (mut k, mut ks) = native_pattern(capacity * 128, 29, 18);
+        if poison_inactive {
+            for row in valid_rows..rows {
+                qs[row * heads * 4..(row + 1) * heads * 4].fill(0xff);
+            }
+        }
+        if poison_tail {
+            ks[committed * 4..].fill(0xff);
+        }
+        if overflow_unreachable {
+            qs[..heads * 4].fill(200);
+            qs[heads * 4..rows * heads * 4].fill(127);
+            ks[(committed - 1) * 4..committed * 4].fill(200);
+        }
+        if operand_overflow_unreachable {
+            for key in committed..capacity {
+                k[key * 64..(key + 1) * 64].fill(0x66);
+                ks[key * 4..(key + 1) * 4].fill(253);
+            }
+        }
+        if negative_inf_group {
+            q.fill(0x77);
+            qs.fill(252);
+            k.fill(0xff);
+            ks.fill(252);
+        }
+        if scale_cancellation {
+            q.fill(0x22);
+            for head in 0..rows * heads {
+                qs[head * 4..head * 4 + 4].copy_from_slice(&[190, 190, 127, 127]);
+            }
+            for key in 0..capacity {
+                k[key * 64..key * 64 + 16].fill(0x22);
+                k[key * 64 + 16..key * 64 + 32].fill(0xaa);
+                k[key * 64 + 32..key * 64 + 48].fill(0x22);
+                k[key * 64 + 48..key * 64 + 64].fill(0x00);
+                ks[key * 4..key * 4 + 4].copy_from_slice(&[190, 190, 127, 127]);
+            }
+        }
+        if scale_underflow {
+            q.fill(0);
+            k.fill(0);
+            for head in 0..rows * heads {
+                qs[head * 4..head * 4 + 4].copy_from_slice(&[252, 127, 127, 127]);
+                q[head * 64..head * 64 + 8].fill(0x66);
+                q[head * 64 + 16..head * 64 + 32].fill(0x22);
+            }
+            for key in 0..capacity {
+                ks[key * 4..key * 4 + 4].copy_from_slice(&[252, 127, 127, 127]);
+                k[key * 64 + 8..key * 64 + 16].fill(0x66);
+                k[key * 64 + 16..key * 64 + 32].fill(0x22);
+            }
+        }
+        if masked_query_poison {
+            qs.fill(0xff);
+        }
+        let query = stream.clone_htod(&q)?;
+        let query_scales = stream.clone_htod(&qs)?;
+        let keys = stream.clone_htod(&k)?;
+        let key_scales = stream.clone_htod(&ks)?;
+        let weights: Vec<_> = (0..rows * heads)
+            .map(|i| bf16::from_f32((((i * 13 + 5) % 47) as i32 - 23) as f32 / 32.0))
+            .collect();
+        let weights = stream.clone_htod(&weights)?;
+        let committed_device = stream.clone_htod(&[committed as u32])?;
+        let (prefix, key_count) = if masked_query_poison {
+            ensure!(
+                committed == 0 && ratio == 2 && valid_rows == 1,
+                "masked query control geometry"
+            );
+            (0, 1)
+        } else {
+            let prefix = committed * ratio - valid_rows;
+            (prefix, committed * ratio)
+        };
+        let metadata = stream.clone_htod(&[
+            prefix as i32,
+            valid_rows as i32,
+            key_count as i32,
+            (capacity * ratio) as i32,
+            1,
+            0,
+            0,
+            0,
+        ])?;
+        let sequence = SeqRef {
+            ptr: metadata.device_ptr(&stream).0,
+        };
+        let block_count = committed.div_ceil(8);
+        let candidate_ids: Vec<_> = (0..rows * 2048)
+            .map(|i| {
+                let row = i / 2048;
+                let slot = i % 2048;
+                if poison_inactive && row >= valid_rows {
+                    -999
+                } else if slot >= block_count {
+                    -1
+                } else {
+                    (block_count - 1 - slot) as i32
+                }
+            })
+            .collect();
+        let candidates = stream.clone_htod(&candidate_ids)?;
+        let baseline_scores = stream.clone_htod(&vec![12345.0f32; rows * columns + 16])?;
+        let baseline_ids = stream.clone_htod(&vec![12345i32; rows * columns + 16])?;
+        let actual_scores = stream.clone_htod(&vec![12345.0f32; rows * columns + 16])?;
+        let actual_ids = stream.clone_htod(&vec![12345i32; rows * columns + 16])?;
+        let make_views =
+            |scores: &CudaSlice<f32>, ids: &CudaSlice<i32>| -> Result<IndexScoreViews> {
+                Ok(IndexScoreViews {
+                    query: view(
+                        &query,
+                        &stream,
+                        0,
+                        [rows as u32, heads as u32, 64],
+                        [heads as u64 * 64, 64, 1],
+                    )?,
+                    query_scales: view(
+                        &query_scales,
+                        &stream,
+                        0,
+                        [rows as u32, heads as u32, 4],
+                        [heads as u64 * 4, 4, 1],
+                    )?,
+                    keys: view(&keys, &stream, 0, [capacity as u32, 64], [64, 1])?,
+                    key_scales: view(&key_scales, &stream, 0, [capacity as u32, 4], [4, 1])?,
+                    weights: view(
+                        &weights,
+                        &stream,
+                        0,
+                        [rows as u32, heads as u32],
+                        [heads as u64, 1],
+                    )?,
+                    committed: view(&committed_device, &stream, 0, [1], [1])?,
+                    scores: view(
+                        scores,
+                        &stream,
+                        0,
+                        [rows as u32, columns as u32],
+                        [columns as u64, 1],
+                    )?,
+                    positions: view(
+                        ids,
+                        &stream,
+                        0,
+                        [rows as u32, columns as u32],
+                        [columns as u64, 1],
+                    )?,
+                    sequence,
+                    candidates: if restrict {
+                        Some(view(
+                            &candidates,
+                            &stream,
+                            0,
+                            [rows as u32, 2048],
+                            [2048, 1],
+                        )?)
+                    } else {
+                        None
+                    },
+                })
+            };
+        let shape = [rows as i32, heads as i32, capacity as i32, columns as i32];
+        let weight_scale = (128.0f64 * heads as f64).sqrt().recip() as f32;
+        let simt_grid = LaunchConfig {
+            grid_dim: ((rows * columns.div_ceil(4)) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let tensor_launch = LaunchConfig {
+            grid_dim: (tensor_grid(rows as u32, columns as u32, restrict)?, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let module = cubin::module(ctx, "index_score")?;
+        let simt = module.load_function(if restrict {
+            "index_score_fp4_128_candidates"
+        } else {
+            "index_score_fp4_128"
+        })?;
+        let tensor = module.load_function(if cubin::capability(ctx)? == 75 {
+            if restrict {
+                "index_score_fp4_128_candidates_tensor_fp16"
+            } else {
+                "index_score_fp4_128_tensor_fp16"
+            }
+        } else if restrict {
+            "index_score_fp4_128_candidates_tensor_bf16"
+        } else {
+            "index_score_fp4_128_tensor_bf16"
+        })?;
+        launch_score_views(
+            &stream,
+            &simt,
+            make_views(&baseline_scores, &baseline_ids)?,
+            shape,
+            ratio as u32,
+            weight_scale,
+            simt_grid,
+        )?;
+        let tensor_views = make_views(&actual_scores, &actual_ids)?;
+        launch_score_views(
+            &stream,
+            &tensor,
+            tensor_views,
+            shape,
+            ratio as u32,
+            weight_scale,
+            tensor_launch,
+        )?;
+        let eager_scores = stream.clone_dtoh(&actual_scores)?;
+        let eager_ids = stream.clone_dtoh(&actual_ids)?;
+        if graph {
+            crate::backend::cuda::moe::testing::capture(&stream, || {
+                launch_score_views(
+                    &stream,
+                    &tensor,
+                    tensor_views,
+                    shape,
+                    ratio as u32,
+                    weight_scale,
+                    tensor_launch,
+                )
+            })?
+            .launch()?;
+        } else {
+            launch_score_views(
+                &stream,
+                &tensor,
+                tensor_views,
+                shape,
+                ratio as u32,
+                weight_scale,
+                tensor_launch,
+            )?;
+        }
+        let actual_scores_host = stream.clone_dtoh(&actual_scores)?;
+        let actual_ids_host = stream.clone_dtoh(&actual_ids)?;
+        let baseline_scores_host = stream.clone_dtoh(&baseline_scores)?;
+        let baseline_ids_host = stream.clone_dtoh(&baseline_ids)?;
+        ensure!(
+            actual_scores_host == eager_scores && actual_ids_host == eager_ids,
+            "index tensor graph/eager bits DEFECT"
+        );
+        for _ in 1..repeats {
+            launch_score_views(
+                &stream,
+                &tensor,
+                tensor_views,
+                shape,
+                ratio as u32,
+                weight_scale,
+                tensor_launch,
+            )?;
+            ensure!(
+                stream.clone_dtoh(&actual_scores)? == eager_scores
+                    && stream.clone_dtoh(&actual_ids)? == eager_ids,
+                "index tensor repeat bits DEFECT"
+            );
+        }
+        if dispatch {
+            let plan =
+                IndexScorePlan::new(ctx, make_views(&actual_scores, &actual_ids)?, ratio as u32)?;
+            let sm = cubin::capability(ctx)?;
+            let sm_count = u32::try_from(ctx.attribute(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+            )?)?;
+            let tensor_expected = tensor_selected(sm, sm_count, tensor_launch.grid_dim.0);
+            let expected_grid = if tensor_expected {
+                tensor_launch.grid_dim.0
+            } else {
+                simt_grid.grid_dim.0
+            };
+            ensure!(
+                plan.grid.grid_dim.0 == expected_grid,
+                "index tensor dispatch grid DEFECT sm={sm} expected={expected_grid} actual={}",
+                plan.grid.grid_dim.0
+            );
+            plan.run(&stream)?;
+            ensure!(
+                stream.clone_dtoh(&actual_scores)? == eager_scores
+                    && stream.clone_dtoh(&actual_ids)? == eager_ids,
+                "index tensor dispatch bits DEFECT"
+            );
+        }
+        let mut maximum = 0.0f64;
+        for i in 0..rows * columns {
+            ensure!(
+                actual_ids_host[i] == baseline_ids_host[i],
+                "index tensor position DEFECT at {i}"
+            );
+            if baseline_scores_host[i] == f32::NEG_INFINITY {
+                ensure!(
+                    actual_scores_host[i] == f32::NEG_INFINITY,
+                    "index tensor padding DEFECT at {i}"
+                );
+            } else {
+                ensure!(
+                    actual_scores_host[i].is_finite(),
+                    "index tensor finite DEFECT at {i}"
+                );
+                maximum = maximum.max(f64::from(
+                    (actual_scores_host[i] - baseline_scores_host[i]).abs(),
+                ));
+            }
+        }
+        ensure!(
+            maximum <= SCORE_LIMIT,
+            "index tensor score DEFECT max={maximum}"
+        );
+        ensure!(
+            actual_scores_host[rows * columns..]
+                .iter()
+                .all(|&v| v == 12345.0)
+                && actual_ids_host[rows * columns..]
+                    .iter()
+                    .all(|&v| v == 12345),
+            "index tensor guard DEFECT"
+        );
+        println!(
+            "INDEX_TENSOR rows={rows} capacity={capacity} restricted={restrict} ratio={ratio} graph={graph} max_abs={maximum}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn tensor_score_cell(
+        ctx: &Arc<CudaContext>,
+        rows: usize,
+        capacity: usize,
+        restrict: bool,
+        ratio: usize,
+        graph: bool,
+    ) -> Result<()> {
+        tensor_score_case(
+            ctx,
+            TensorScoreCase {
+                rows,
+                capacity,
+                restrict,
+                ratio,
+                graph,
+                heads: 32,
+                valid_rows: rows,
+                committed: capacity,
+                poison_inactive: false,
+                poison_tail: false,
+                overflow_unreachable: false,
+                operand_overflow_unreachable: false,
+                negative_inf_group: false,
+                scale_cancellation: false,
+                scale_underflow: false,
+                masked_query_poison: false,
+                dispatch: false,
+                repeats: 1,
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn tensor_control_cell(ctx: &Arc<CudaContext>) -> Result<()> {
+        let stream = ctx.new_stream()?;
+        let capacity = 16usize;
+        let columns = 16384usize;
+        let query = stream.clone_htod(&vec![0x22u8; 32 * 64])?;
+        let mut qs = vec![127u8; 32 * 4];
+        let mut query_scales = stream.clone_htod(&qs)?;
+        let mut keys = vec![0x22u8; capacity * 64];
+        keys[8 * 64..].fill(0xaa);
+        let keys = stream.clone_htod(&keys)?;
+        let key_scales = stream.clone_htod(&vec![127u8; capacity * 4])?;
+        let weights = stream.clone_htod(&vec![bf16::from_f32(1.0); 32])?;
+        let committed = stream.clone_htod(&[capacity as u32])?;
+        let metadata = stream.clone_htod(&[15i32, 1, 16, 16, 1, 0, 0, 0])?;
+        let sequence = SeqRef {
+            ptr: metadata.device_ptr(&stream).0,
+        };
+        let mut candidate_ids = vec![-1i32; 2048];
+        candidate_ids[0] = 0;
+        candidate_ids[1] = 1;
+        let mut candidates = stream.clone_htod(&candidate_ids)?;
+        let scores = stream.clone_htod(&vec![12345.0f32; columns + 16])?;
+        let ids = stream.clone_htod(&vec![12345i32; columns + 16])?;
+        let views = IndexScoreViews {
+            query: view(&query, &stream, 0, [1, 32, 64], [2048, 64, 1])?,
+            query_scales: view(&query_scales, &stream, 0, [1, 32, 4], [128, 4, 1])?,
+            keys: view(&keys, &stream, 0, [capacity as u32, 64], [64, 1])?,
+            key_scales: view(&key_scales, &stream, 0, [capacity as u32, 4], [4, 1])?,
+            weights: view(&weights, &stream, 0, [1, 32], [32, 1])?,
+            committed: view(&committed, &stream, 0, [1], [1])?,
+            scores: view(
+                &scores,
+                &stream,
+                0,
+                [1, columns as u32],
+                [columns as u64, 1],
+            )?,
+            positions: view(&ids, &stream, 0, [1, columns as u32], [columns as u64, 1])?,
+            sequence,
+            candidates: Some(view(&candidates, &stream, 0, [1, 2048], [2048, 1])?),
+        };
+        let module = cubin::module(ctx, "index_score")?;
+        let tensor = module.load_function(if cubin::capability(ctx)? == 75 {
+            "index_score_fp4_128_candidates_tensor_fp16"
+        } else {
+            "index_score_fp4_128_candidates_tensor_bf16"
+        })?;
+        let grid = LaunchConfig {
+            grid_dim: (tensor_grid(1, columns as u32, true)?, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let weight_scale = (128.0f64 * 32.0).sqrt().recip() as f32;
+        let run = || {
+            launch_score_views(
+                &stream,
+                &tensor,
+                views,
+                [1, 32, capacity as i32, columns as i32],
+                1,
+                weight_scale,
+                grid,
+            )
+        };
+        run()?;
+        let first = stream.clone_dtoh(&scores)?;
+        let first_ids = stream.clone_dtoh(&ids)?;
+        ensure!(
+            first[..8].iter().all(|&v| v == 64.0),
+            "index ReLU positive control escaped"
+        );
+        ensure!(
+            first[8..16].iter().all(|&v| v == 0.0),
+            "index ReLU negative control escaped"
+        );
+        ensure!(
+            first_ids[..8] == (0..8).collect::<Vec<_>>(),
+            "index candidate position control escaped"
+        );
+        ensure!(
+            first_ids[8..16] == (8..16).collect::<Vec<_>>(),
+            "index candidate position control escaped"
+        );
+        candidate_ids.swap(0, 1);
+        stream.memcpy_htod(&candidate_ids, &mut candidates)?;
+        run()?;
+        let swapped = stream.clone_dtoh(&scores)?;
+        let swapped_ids = stream.clone_dtoh(&ids)?;
+        ensure!(
+            swapped[..8].iter().all(|&v| v == 0.0),
+            "index swapped negative control escaped"
+        );
+        ensure!(
+            swapped[8..16].iter().all(|&v| v == 64.0),
+            "index swapped positive control escaped"
+        );
+        ensure!(
+            swapped_ids[..8] == (8..16).collect::<Vec<_>>(),
+            "index swapped ID control escaped"
+        );
+        qs.fill(128);
+        stream.memcpy_htod(&qs, &mut query_scales)?;
+        run()?;
+        let scaled = stream.clone_dtoh(&scores)?;
+        ensure!(
+            scaled[..8].iter().all(|&v| v == 0.0),
+            "index scaled negative control escaped"
+        );
+        ensure!(
+            scaled[8..16].iter().all(|&v| v == 128.0),
+            "index scale control escaped"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn tensor_score_base() -> TensorScoreCase {
+        TensorScoreCase {
+            rows: 5,
+            capacity: 32_705,
+            restrict: false,
+            ratio: 1,
+            graph: false,
+            heads: 32,
+            valid_rows: 5,
+            committed: 32_705,
+            poison_inactive: false,
+            poison_tail: false,
+            overflow_unreachable: false,
+            operand_overflow_unreachable: false,
+            negative_inf_group: false,
+            scale_cancellation: false,
+            scale_underflow: false,
+            masked_query_poison: false,
+            dispatch: false,
+            repeats: 1,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn masked_tile_cases(ctx: &Arc<CudaContext>) -> Result<()> {
+        tensor_score_case(
+            ctx,
+            TensorScoreCase {
+                rows: 1,
+                capacity: 65_536,
+                committed: 64,
+                valid_rows: 1,
+                poison_tail: true,
+                graph: true,
+                ..tensor_score_base()
+            },
+        )?;
+        tensor_score_case(
+            ctx,
+            TensorScoreCase {
+                rows: 1,
+                capacity: 64,
+                committed: 0,
+                ratio: 2,
+                valid_rows: 1,
+                masked_query_poison: true,
+                ..tensor_score_base()
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn scale_cancellation_case(ctx: &Arc<CudaContext>) -> Result<()> {
+        tensor_score_case(
+            ctx,
+            TensorScoreCase {
+                rows: 1,
+                capacity: 1,
+                committed: 1,
+                valid_rows: 1,
+                scale_cancellation: true,
+                ..tensor_score_base()
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn scale_underflow_case(ctx: &Arc<CudaContext>) -> Result<()> {
+        tensor_score_case(
+            ctx,
+            TensorScoreCase {
+                rows: 1,
+                capacity: 1,
+                committed: 1,
+                valid_rows: 1,
+                scale_underflow: true,
+                ..tensor_score_base()
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; tensor-core index score correctness gate"]
+    fn index_score_tensor_gpu() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        tensor_score_cell(&ctx, 2, 129, false, 1, false)?;
+        tensor_score_cell(&ctx, 4, 129, false, 1, false)?;
+        for capacity in [32_704, 32_705, 32_706] {
+            tensor_score_cell(&ctx, 1, capacity, false, 1, false)?;
+        }
+        for capacity in [16_320, 16_321, 16_322] {
+            tensor_score_cell(&ctx, 9, capacity, false, 1, false)?;
+        }
+        tensor_score_cell(&ctx, 3, 129, false, 2, true)?;
+        tensor_score_cell(&ctx, 8, 4097, false, 1, true)?;
+        tensor_score_cell(&ctx, 8, 65536, false, 1, true)?;
+        tensor_score_cell(&ctx, 1, 32769, true, 1, true)?;
+        tensor_score_cell(&ctx, 8, 32769, true, 1, true)?;
+        tensor_control_cell(&ctx)?;
+        let base = tensor_score_base();
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                valid_rows: 3,
+                poison_inactive: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                capacity: 32_769,
+                restrict: true,
+                committed: 32_769,
+                valid_rows: 3,
+                poison_inactive: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                committed: 32_703,
+                poison_tail: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                capacity: 32_769,
+                restrict: true,
+                committed: 32_703,
+                poison_tail: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(&ctx, TensorScoreCase { heads: 29, ..base })?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                rows: 6,
+                capacity: 16_321,
+                restrict: true,
+                committed: 16_321,
+                valid_rows: 6,
+                heads: 31,
+                ..base
+            },
+        )?;
+        for rows in [5, 6, 7] {
+            tensor_score_case(
+                &ctx,
+                TensorScoreCase {
+                    rows,
+                    valid_rows: rows,
+                    ..base
+                },
+            )?;
+        }
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                rows: 9,
+                valid_rows: 9,
+                committed: 32_705,
+                dispatch: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                rows: 2,
+                capacity: 129,
+                committed: 129,
+                valid_rows: 2,
+                overflow_unreachable: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                committed: 32_703,
+                operand_overflow_unreachable: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                rows: 1,
+                capacity: 1,
+                committed: 1,
+                valid_rows: 1,
+                negative_inf_group: true,
+                ..base
+            },
+        )?;
+        tensor_score_case(
+            &ctx,
+            TensorScoreCase {
+                rows: 8,
+                valid_rows: 8,
+                repeats: 32,
+                ..base
+            },
+        )?;
+        masked_tile_cases(&ctx)?;
+        scale_cancellation_case(&ctx)?;
+        scale_underflow_case(&ctx)?;
+        println!(
+            "PASS INDEX_TENSOR cases=31 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; masked-tile early-return regression gate"]
+    fn index_score_masked_tile_gpu() -> Result<()> {
+        masked_tile_cases(&CudaContext::new(0)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; scale-group cancellation regression gate"]
+    fn index_score_scale_cancellation_gpu() -> Result<()> {
+        scale_cancellation_case(&CudaContext::new(0)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; scale-group underflow regression gate"]
+    fn index_score_scale_underflow_gpu() -> Result<()> {
+        scale_underflow_case(&CudaContext::new(0)?)
+    }
+
     #[test]
     #[ignore = "requires GPU lease and D1_F1_INDEX_REFERENCE model-definition fixture"]
     fn index_score_gpu() -> Result<()> {
@@ -634,8 +1503,7 @@ mod tests {
 
     #[test]
     fn index_score_rejects_i64_query_overflow_and_invalid_launch_or_order() -> Result<()> {
-        let heads = 1u32 << 30;
-        let mk_views = |rows: u32| -> Result<IndexScoreViews> {
+        let mk_views = |rows: u32, heads: u32| -> Result<IndexScoreViews> {
             Ok(IndexScoreViews {
                 keys: tensor(0x0100_0000, [1, 64])?,
                 key_scales: tensor(0x0200_0000, [1, 4])?,
@@ -649,9 +1517,12 @@ mod tests {
                 candidates: None,
             })
         };
+        let heads = 1u32 << 30;
         // (2^27 - 1) * 2^30 * 64 = 2^63 - 2^36 <= i64::MAX passes; 2^27 * 2^30 * 64 = 2^63 overflows int64_t.
-        assert!(geometry(mk_views((1u32 << 27) - 1)?, 1).is_ok());
-        assert!(geometry(mk_views(1u32 << 27)?, 1).is_err());
+        assert!(geometry(mk_views((1u32 << 27) - 1, heads)?, 1).is_ok());
+        assert!(geometry(mk_views(1u32 << 27, heads)?, 1).is_err());
+        assert!(geometry(mk_views(1, (i32::MAX - 7) as u32)?, 1).is_ok());
+        assert!(geometry(mk_views(1, (i32::MAX - 6) as u32)?, 1).is_err());
 
         let input = tensor::<i32, 2>(0x1000_0000, [8, 512])?;
         let output = tensor::<i32, 2>(0x2000_0000, [8, 512])?;
@@ -680,6 +1551,28 @@ mod tests {
         assert!(check_launch_bounds(65536, 65535, 256, 1024).is_err());
         assert!(check_launch_bounds(1, 65535, 0, 1024).is_err());
         assert!(check_launch_bounds(1, 65535, 256, 128).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn index_tensor_dispatch_bounds() -> Result<()> {
+        assert_eq!(tensor_grid(1, 32_705, false)?, 512);
+        assert_eq!(tensor_grid(9, 16_321, false)?, 512);
+        assert_eq!(tensor_grid(1, 16_384, true)?, 256);
+        assert_eq!(tensor_grid(2, 16_384, true)?, 512);
+        assert!(!tensor_selected(89, 128, tensor_grid(1, 32_704, false)?));
+        assert!(tensor_selected(89, 128, tensor_grid(1, 32_705, false)?));
+        assert!(tensor_selected(89, 128, tensor_grid(1, 32_706, false)?));
+        assert!(!tensor_selected(89, 128, tensor_grid(9, 16_320, false)?));
+        assert!(tensor_selected(89, 128, tensor_grid(9, 16_321, false)?));
+        assert!(tensor_selected(89, 128, tensor_grid(9, 16_322, false)?));
+        assert!(!tensor_selected(89, 128, tensor_grid(1, 16_384, true)?));
+        assert!(tensor_selected(89, 128, tensor_grid(2, 16_384, true)?));
+        assert!(!tensor_selected(75, 40, tensor_grid(1, 10_176, false)?));
+        assert!(tensor_selected(75, 40, tensor_grid(1, 10_177, false)?));
+        assert!(!tensor_selected(120, 188, tensor_grid(8, 65_536, false)?));
+        assert!(!tensor_selected(89, u32::MAX, 1));
         Ok(())
     }
 
