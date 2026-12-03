@@ -412,18 +412,16 @@ fn sinusoidal_rows(length: usize, channels: usize) -> Result<Vec<f32>> {
     Ok(rows)
 }
 
-fn attention_workspace(queries: u32, keys: u32) -> Result<usize> {
-    let key_chunk = keys.div_ceil(32).max(512).next_multiple_of(4);
-    let parts = keys.div_ceil(key_chunk) as usize;
-    let row_bytes = (HEADS as usize)
-        .checked_mul((keys as usize) * 8 + parts * (HEAD_DIM as usize) * 4)
-        .context("F32 attention workspace overflow")?;
-    row_bytes
-        .checked_mul(queries as usize)
-        .context("F32 attention workspace overflow")
-}
-
 impl Canary {
+    fn new_attention(&self, queries: u32, keys: u32) -> Result<F32Attention> {
+        let geometry = [HEADS, queries, keys, HEAD_DIM, HEAD_DIM];
+        F32Attention::new(
+            Arc::clone(&self.stream),
+            geometry,
+            F32Attention::required_bytes(geometry)?,
+        )
+    }
+
     pub fn load(directory: &Path, device: &Device) -> Result<Self> {
         let spec = CanarySpec::read(directory)?;
         ensure!(
@@ -895,16 +893,8 @@ impl Canary {
         self.residual(&mut hidden, &positions, 1.0)?;
         hidden = self.normalize(&hidden, queries, &self.embedding_norm)?;
         let embeddings = self.stream.clone_dtoh(&hidden)?;
-        let self_attn = F32Attention::new(
-            Arc::clone(&self.stream),
-            [HEADS, queries, queries, HEAD_DIM, HEAD_DIM],
-            attention_workspace(queries, queries)?,
-        )?;
-        let cross_attn = F32Attention::new(
-            Arc::clone(&self.stream),
-            [HEADS, queries, keys, HEAD_DIM, HEAD_DIM],
-            attention_workspace(queries, keys)?,
-        )?;
+        let self_attn = self.new_attention(queries, queries)?;
+        let cross_attn = self.new_attention(queries, keys)?;
         let pass = Pass {
             encoder: encoder_state,
             queries,
@@ -960,14 +950,14 @@ impl Canary {
         Ok((rows, valid_keys))
     }
 
-    fn open_cache(&self, encoder: &[f32], valid: usize) -> Result<KvCache> {
+    fn open_cache(&self, encoder: &[f32], valid: usize, prefill: usize) -> Result<KvCache> {
         let (rows, valid_keys) = self.encoder_rows(encoder.len(), valid)?;
         ensure!(
             encoder.iter().all(|x| x.is_finite()),
             "non-finite encoder state"
         );
         let source = self.stream.clone_htod(encoder)?;
-        self.open_device_cache(&source, rows, valid_keys)
+        self.open_device_cache(&source, rows, valid_keys, prefill)
     }
 
     fn open_device_cache(
@@ -975,7 +965,10 @@ impl Canary {
         source: &CudaSlice<f32>,
         rows: u32,
         valid_keys: u32,
+        prefill: usize,
     ) -> Result<KvCache> {
+        require_prompt_length(prefill)?;
+        let queries = u32::try_from(prefill)?;
         let mut self_k = Vec::with_capacity(self.layers.len());
         let mut self_v = Vec::with_capacity(self.layers.len());
         let mut cross_k = Vec::with_capacity(self.layers.len());
@@ -1006,22 +999,8 @@ impl Canary {
             rows,
             valid: valid_keys,
             filled: 0,
-            self_attn: F32Attention::new(
-                Arc::clone(&self.stream),
-                [
-                    HEADS,
-                    MAX_POSITIONS as u32,
-                    MAX_POSITIONS as u32,
-                    HEAD_DIM,
-                    HEAD_DIM,
-                ],
-                attention_workspace(MAX_POSITIONS as u32, MAX_POSITIONS as u32)?,
-            )?,
-            cross_attn: F32Attention::new(
-                Arc::clone(&self.stream),
-                [HEADS, MAX_POSITIONS as u32, rows, HEAD_DIM, HEAD_DIM],
-                attention_workspace(MAX_POSITIONS as u32, rows)?,
-            )?,
+            self_attn: self.new_attention(queries, MAX_POSITIONS as u32)?,
+            cross_attn: self.new_attention(queries, rows)?,
             scratch: self.row_scratch()?,
         };
         self.project_cross(source, &mut cache)?;
@@ -1576,7 +1555,7 @@ impl Canary {
         let handoff = super::profile::Range::new(true, c"speech.canary.handoff");
         self.encoder.check_device_encoder(&encoded.hidden)?;
         let (rows, valid) = self.encoder_rows(encoded.hidden.len(), encoded.valid)?;
-        let cache = self.open_device_cache(&encoded.hidden, rows, valid)?;
+        let cache = self.open_device_cache(&encoded.hidden, rows, valid, prompt.len())?;
         drop(encoded);
         #[cfg(test)]
         drop(handoff);
@@ -1590,7 +1569,7 @@ impl Canary {
         valid: usize,
         prompt: &[u32],
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let cache = self.open_cache(encoder, valid)?;
+        let cache = self.open_cache(encoder, valid, prompt.len())?;
         self.greedy_loop(cache, prompt)
     }
 
@@ -1607,7 +1586,7 @@ impl Canary {
             "decoder prefill length"
         );
         self.clear_steps();
-        let mut cache = self.open_cache(encoder, valid)?;
+        let mut cache = self.open_cache(encoder, valid, prefill)?;
         let mut logits = Vec::with_capacity(tokens.len() * self.vocab as usize);
         if prefill == 1 {
             let id = self.cached_row(&mut cache, TokenSource::Host(tokens[0]))?;
@@ -1643,9 +1622,12 @@ impl Canary {
         tokens: &[u32],
         prefill: usize,
     ) -> Result<Vec<f32>> {
-        ensure!(tokens.len() == prefill + 1, "decoder shift length");
+        ensure!(
+            tokens.len().checked_sub(1) == Some(prefill),
+            "decoder shift length"
+        );
         self.clear_steps();
-        let mut cache = self.open_cache(encoder, valid)?;
+        let mut cache = self.open_cache(encoder, valid, prefill)?;
         if prefill == 1 {
             self.cached_row(&mut cache, TokenSource::Host(tokens[0]))?;
         } else {
@@ -1666,7 +1648,7 @@ impl Canary {
         prompt: &[u32],
         next: u32,
     ) -> Result<(u32, Vec<f32>, Vec<f32>)> {
-        let mut cache = self.open_cache(encoder, valid)?;
+        let mut cache = self.open_cache(encoder, valid, prompt.len())?;
         let (id, logits) = self.greedy_prefill(&mut cache, prompt)?;
         ensure!(cache.filled as usize == prompt.len(), "prompt KV extent");
         self.cached_row(&mut cache, TokenSource::Host(next))?;
@@ -1763,6 +1745,25 @@ mod position_tests {
         assert_eq!(row[512], 1f32.cos() / 32.0);
         assert!(sinusoidal_rows(0, 1024).is_err());
         assert!(sinusoidal_rows(1025, 1024).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and published Canary weights"]
+    fn cache_scratch_follows_prefill() -> anyhow::Result<()> {
+        use super::{Canary, Device};
+        use anyhow::{Context, ensure};
+
+        ensure!(std::env::var("FF_CANARY_GPU_WINDOW").as_deref() == Ok("granted"));
+        let model = std::env::var_os("FF_CANARY_MODEL").context("missing Canary model")?;
+        let engine = Canary::load(model.as_ref(), &Device::new(0)?)?;
+        let encoder = vec![0.0; 376 * 1024];
+        for prefill in [1, 9, 127, 128, 129, 1024] {
+            let cache = engine.open_cache(&encoder, 375, prefill)?;
+            let tile = prefill.min(128);
+            assert_eq!(cache.self_attn.workspace_bytes(), tile * 73_728);
+            assert_eq!(cache.cross_attn.workspace_bytes(), tile * 28_160);
+        }
+        Ok(())
     }
 
     #[test]
