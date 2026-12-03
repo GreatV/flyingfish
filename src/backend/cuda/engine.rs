@@ -50,6 +50,9 @@ pub(crate) use self::diffusion::{
     DISK_MARK, HOST_MARK, TieredCall, canvas_window as diffusion_canvas_window,
     commit_window as diffusion_commit_window, contribute_tiered,
 };
+#[cfg(feature = "cuda")]
+#[path = "engine_haru.rs"]
+pub mod haru;
 #[path = "engine_minimax_h3.rs"]
 pub mod minimax_h3;
 #[path = "engine_moe.rs"]
@@ -666,6 +669,9 @@ enum SetupMode {
     Mtp {
         verify_rows: usize,
     },
+    /// The conversation of a Haru checkpoint beside its backbone.
+    #[cfg(feature = "cuda")]
+    Haru,
 }
 
 impl SetupMode {
@@ -675,6 +681,8 @@ impl SetupMode {
             Self::Prepare => true,
             #[cfg(feature = "cuda")]
             Self::Mtp { .. } => true,
+            #[cfg(feature = "cuda")]
+            Self::Haru => false,
         }
     }
 }
@@ -1003,6 +1011,26 @@ impl Engine {
         settings: Settings,
     ) -> Result<Self> {
         Self::load_kind(dir, ordinal, capacity, requested_chunk, settings, false)
+    }
+    /// The engine of a Haru checkpoint with its conversation bound: the codec, the projectors
+    /// and the head beside the backbone. Their plans bind inside the load, before the choices
+    /// freeze, and the decode step's segments capture with the audio streams.
+    #[cfg(feature = "cuda")]
+    pub fn load_haru(
+        dir: &Path,
+        ordinal: usize,
+        capacity: usize,
+        requested_chunk: Option<usize>,
+        settings: Settings,
+    ) -> Result<Self> {
+        Self::load_kind_for(
+            dir,
+            ordinal,
+            capacity,
+            requested_chunk,
+            settings,
+            SetupMode::Haru,
+        )
     }
     #[cfg(feature = "cuda")]
     pub fn calibrate(
@@ -4614,21 +4642,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Holds `values`, `rows × hidden` BF16, as one more stream of embeddings added to the token
-    /// embeddings of the next `rows` rows the embed operators gather, after the streams held
-    /// before it. A captured decode step has no path for an added row: an error.
-    pub fn set_added_embeddings(&mut self, values: &[bf16]) -> Result<()> {
-        ensure!(
-            !self.has_graph(Graph::Decode),
-            "the decode step is captured: added embeddings have no path in a captured step"
-        );
-        let qwen = self
-            .qwen
-            .as_mut()
-            .context("the dense Qwen runtime is missing")?;
-        qwen.set_added_embeddings(&self.device.stream, self.config.hidden_size, values)
-    }
-
     pub fn decode_logits(&self) -> Result<Vec<f32>> {
         self.logits_cache.read()?;
         #[cfg(feature = "cuda")]
@@ -6741,6 +6754,7 @@ impl Engine {
         self.prepare_graphs()?;
         self.closure.expect_captures(self.graphs.len())?;
         self.check_graphs()?;
+        self.capture_haru_frames()?;
         let capture_ms = capture.elapsed().as_secs_f64() * 1000.0;
         let restore = Instant::now();
         self.restore_setup()?;

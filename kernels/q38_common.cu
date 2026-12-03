@@ -1832,51 +1832,47 @@ __device__ __forceinline__ float conv_transpose_sum(
 }
 
 // Transposed convolution with an overlap state and kernel 2 * stride over x [rows, in_dim]:
-// w [in_dim, out_dim, 2 * stride] and bias [out_dim] as published, state_in [stride, out_dim].
-// out [rows * stride, out_dim] is T(T(acc + state_in[t]) + bias) on its first `stride` rows and
-// T(acc + bias) after; state_out [stride, out_dim] is T(acc) of the positions rows * stride and
-// on, which read the last input row alone. The three roundings are the publisher's. One thread
-// an element of out or of state_out.
+// w [in_dim, out_dim, 2 * stride] and bias [out_dim] as published, state [stride, out_dim].
+// out [rows * stride, out_dim] is T(T(acc + state[t]) + bias) on its first `stride` rows and
+// T(acc + bias) after; state takes T(acc) of the positions rows * stride and on, which read the
+// last input row alone. The three roundings are the publisher's. One thread an element of `out`;
+// one of the first `stride` rows writes its element of `state` after reading it, so a call reads
+// and replaces one slot.
 template <typename T>
 __device__ __forceinline__ void conv_transpose_overlap_impl(
-    const T* __restrict__ x, const T* __restrict__ w, const T* __restrict__ bias,
-    const T* __restrict__ state_in, T* __restrict__ out, T* __restrict__ state_out,
-    long long rows, int in_dim, int out_dim, int stride) {
-    if (!x || !w || !bias || !state_in || !out || !state_out || rows < 1 || in_dim < 1 ||
-        out_dim < 1 || stride < 1) { __trap(); return; }
+    const T* __restrict__ x, const T* __restrict__ w, const T* __restrict__ bias, T* state,
+    T* __restrict__ out, long long rows, int in_dim, int out_dim, int stride) {
+    if (!x || !w || !bias || !state || !out || rows < 1 || in_dim < 1 || out_dim < 1 ||
+        stride < 1) { __trap(); return; }
     const int kernel = 2 * stride;
     const long long out_rows = rows * stride;
-    const long long total = (out_rows + stride) * out_dim;
+    const long long total = out_rows * out_dim;
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long)gridDim.x * blockDim.x) {
         const long long t = i / out_dim;
         const int o = (int)(i - t * out_dim);
-        const float acc = conv_transpose_sum(x, w, t, o, rows, in_dim, out_dim, kernel, stride);
-        if (t < out_rows) {
-            // The convolution's output is stored in T before the overlap and the bias are added.
-            float value = q38_to_f32(q38_from_f32<T>(acc));
-            if (t < stride)
-                value = q38_to_f32(q38_from_f32<T>(__fadd_rn(value, q38_to_f32(state_in[t * out_dim + o]))));
-            out[i] = q38_from_f32<T>(__fadd_rn(value, q38_to_f32(bias[o])));
-        } else {
-            state_out[i - out_rows * out_dim] = q38_from_f32<T>(acc);
+        // The convolution's output is stored in T before the overlap and the bias are added.
+        float value = q38_to_f32(q38_from_f32<T>(conv_transpose_sum(x, w, t, o, rows, in_dim, out_dim, kernel, stride)));
+        if (t < stride) {
+            value = q38_to_f32(q38_from_f32<T>(__fadd_rn(value, q38_to_f32(state[i]))));
+            state[i] = q38_from_f32<T>(conv_transpose_sum(x, w, out_rows + t, o, rows, in_dim, out_dim, kernel, stride));
         }
+        out[i] = q38_from_f32<T>(__fadd_rn(value, q38_to_f32(bias[o])));
     }
 }
 
 extern "C" __global__ void conv_transpose_overlap_bf16(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ state_in,
-    __nv_bfloat16* __restrict__ out, __nv_bfloat16* __restrict__ state_out,
+    const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* state, __nv_bfloat16* __restrict__ out,
     long long rows, int in_dim, int out_dim, int stride) {
-    conv_transpose_overlap_impl(x, w, bias, state_in, out, state_out, rows, in_dim, out_dim, stride);
+    conv_transpose_overlap_impl(x, w, bias, state, out, rows, in_dim, out_dim, stride);
 }
 
 extern "C" __global__ void conv_transpose_overlap_f16(
     const __half* __restrict__ x, const __half* __restrict__ w, const __half* __restrict__ bias,
-    const __half* __restrict__ state_in, __half* __restrict__ out, __half* __restrict__ state_out,
+    __half* state, __half* __restrict__ out,
     long long rows, int in_dim, int out_dim, int stride) {
-    conv_transpose_overlap_impl(x, w, bias, state_in, out, state_out, rows, in_dim, out_dim, stride);
+    conv_transpose_overlap_impl(x, w, bias, state, out, rows, in_dim, out_dim, stride);
 }
 
 // Haru audio, in the published precision.
@@ -1978,6 +1974,197 @@ extern "C" __global__ void haru_scalar_features_f16(
     const __half* __restrict__ value, const float* __restrict__ freqs,
     __half* __restrict__ out, long long rows) {
     scalar_features_impl(value, freqs, out, rows);
+}
+
+// out[i] = T(T(mean[i] + T(T(scale[0]) * factor) * noise[i])) over `count` values: the publisher's
+// `mean + scale * (latent_std / 0.8) * noise`, three roundings in T.
+template <typename T>
+__device__ __forceinline__ void codec_sample_impl(
+    const T* __restrict__ mean, const T* __restrict__ scale, float factor,
+    const T* __restrict__ noise, T* __restrict__ out, long long count) {
+    if (!mean || !scale || !noise || !out || count < 1 || !(factor > 0.0f)) { __trap(); return; }
+    const float spread = q38_to_f32(q38_from_f32<T>(__fmul_rn(q38_to_f32(scale[0]), factor)));
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)gridDim.x * blockDim.x) {
+        const float product =
+            q38_to_f32(q38_from_f32<T>(__fmul_rn(spread, q38_to_f32(noise[i]))));
+        out[i] = q38_from_f32<T>(__fadd_rn(q38_to_f32(mean[i]), product));
+    }
+}
+
+extern "C" __global__ void haru_codec_sample_bf16(
+    const __nv_bfloat16* __restrict__ mean, const __nv_bfloat16* __restrict__ scale, float factor,
+    const __nv_bfloat16* __restrict__ noise, __nv_bfloat16* __restrict__ out, long long count) {
+    codec_sample_impl(mean, scale, factor, noise, out, count);
+}
+
+extern "C" __global__ void haru_codec_sample_f16(
+    const __half* __restrict__ mean, const __half* __restrict__ scale, float factor,
+    const __half* __restrict__ noise, __half* __restrict__ out, long long count) {
+    codec_sample_impl(mean, scale, factor, noise, out, count);
+}
+
+// y[i] = T((F32(x[i]) + bias) * scale) over `count` values: the publisher's `scale_latents` of a
+// sampled latent, one rounding.
+template <typename T>
+__device__ __forceinline__ void latent_scale_half_impl(
+    const T* __restrict__ x, float bias, float scale, T* __restrict__ y, long long count) {
+    if (!x || !y || count < 1) { __trap(); return; }
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)gridDim.x * blockDim.x) {
+        y[i] = q38_from_f32<T>(__fmul_rn(__fadd_rn(q38_to_f32(x[i]), bias), scale));
+    }
+}
+
+extern "C" __global__ void haru_latent_scale_half_bf16(
+    const __nv_bfloat16* __restrict__ x, float bias, float scale, __nv_bfloat16* __restrict__ y,
+    long long count) {
+    latent_scale_half_impl(x, bias, scale, y, count);
+}
+
+extern "C" __global__ void haru_latent_scale_half_f16(
+    const __half* __restrict__ x, float bias, float scale, __half* __restrict__ y,
+    long long count) {
+    latent_scale_half_impl(x, bias, scale, y, count);
+}
+
+// y[i] = T(x[i]) over `count` values.
+template <typename T>
+__device__ __forceinline__ void cast_f32_impl(
+    const float* __restrict__ x, T* __restrict__ y, long long count) {
+    if (!x || !y || count < 1) { __trap(); return; }
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)gridDim.x * blockDim.x) {
+        y[i] = q38_from_f32<T>(x[i]);
+    }
+}
+
+extern "C" __global__ void haru_cast_f32_bf16(
+    const float* __restrict__ x, __nv_bfloat16* __restrict__ y, long long count) {
+    cast_f32_impl(x, y, count);
+}
+
+extern "C" __global__ void haru_cast_f32_f16(
+    const float* __restrict__ x, __half* __restrict__ y, long long count) {
+    cast_f32_impl(x, y, count);
+}
+
+// The text decision of a frame, first pass: out[i] = F32(logits[i]) over `vocab` cells, then
+// out[pad] and out[eop] are the F32 dot products of `hidden [width]` with `pad_row` and `eop_row`.
+// Block 0 runs each dot product over blockDim.x threads, a multiple of 32.
+template <typename T>
+__device__ __forceinline__ void decide_impl(
+    const T* __restrict__ logits, const T* __restrict__ hidden, const T* __restrict__ pad_row,
+    const T* __restrict__ eop_row, float* __restrict__ out, int vocab, int width, int pad, int eop) {
+    if (!logits || !hidden || !pad_row || !eop_row || !out || vocab < 1 || width < 1 || pad < 0 ||
+        pad >= vocab || eop < 0 || eop >= vocab || (blockDim.x & 31) != 0) { __trap(); return; }
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < vocab;
+         i += (long long)gridDim.x * blockDim.x) {
+        // Cells pad and eop take the F32 dot products block 0 writes below, in any block order.
+        if (i != pad && i != eop) out[i] = q38_to_f32(logits[i]);
+    }
+    if (blockIdx.x != 0) return;
+    __syncthreads();
+    float pad_sum = 0.0f;
+    float eop_sum = 0.0f;
+    for (int k = threadIdx.x; k < width; k += blockDim.x) {
+        const float value = q38_to_f32(hidden[k]);
+        pad_sum = __fmaf_rn(value, q38_to_f32(pad_row[k]), pad_sum);
+        eop_sum = __fmaf_rn(value, q38_to_f32(eop_row[k]), eop_sum);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        pad_sum += __shfl_down_sync(FF_WARP_MASK, pad_sum, offset);
+        eop_sum += __shfl_down_sync(FF_WARP_MASK, eop_sum, offset);
+    }
+    __shared__ float pad_warps[32];
+    __shared__ float eop_warps[32];
+    if ((threadIdx.x & 31) == 0) {
+        pad_warps[threadIdx.x >> 5] = pad_sum;
+        eop_warps[threadIdx.x >> 5] = eop_sum;
+    }
+    __syncthreads();
+    if (threadIdx.x >= 32) return;
+    const int warps = blockDim.x >> 5;
+    pad_sum = threadIdx.x < warps ? pad_warps[threadIdx.x] : 0.0f;
+    eop_sum = threadIdx.x < warps ? eop_warps[threadIdx.x] : 0.0f;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        pad_sum += __shfl_xor_sync(FF_WARP_MASK, pad_sum, offset);
+        eop_sum += __shfl_xor_sync(FF_WARP_MASK, eop_sum, offset);
+    }
+    if (threadIdx.x == 0) {
+        out[pad] = pad_sum;
+        out[eop] = eop_sum;
+    }
+}
+
+extern "C" __global__ void haru_decide_f32(
+    const __nv_bfloat16* __restrict__ logits, const __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ pad_row, const __nv_bfloat16* __restrict__ eop_row,
+    float* __restrict__ out, int vocab, int width, int pad, int eop) {
+    decide_impl(logits, hidden, pad_row, eop_row, out, vocab, width, pad, eop);
+}
+
+extern "C" __global__ void haru_decide_f16(
+    const __half* __restrict__ logits, const __half* __restrict__ hidden,
+    const __half* __restrict__ pad_row, const __half* __restrict__ eop_row,
+    float* __restrict__ out, int vocab, int width, int pad, int eop) {
+    decide_impl(logits, hidden, pad_row, eop_row, out, vocab, width, pad, eop);
+}
+
+// The text decision, second pass: out[ids[i]] -= values[i] for the first `control[0]` entries,
+// then -inf at the first `control[1]` ids of `banned`.
+extern "C" __global__ void haru_penalize_f32(
+    float* __restrict__ out, const int* __restrict__ ids, const float* __restrict__ values,
+    const int* __restrict__ control, const int* __restrict__ banned, int vocab) {
+    if (!out || !control || vocab < 1 || gridDim.x != 1 || gridDim.y != 1 || gridDim.z != 1) {
+        __trap();
+        return;
+    }
+    const int count = control[0];
+    const int banned_count = control[1];
+    if (count < 0 || banned_count < 0 || (count > 0 && (!ids || !values)) ||
+        (banned_count > 0 && !banned)) { __trap(); return; }
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int id = ids[i];
+        if (id < 0 || id >= vocab) { __trap(); return; }
+        out[id] = __fsub_rn(out[id], values[i]);
+    }
+    // A banned id may carry a penalty: the penalties of every thread land before the bans.
+    __syncthreads();
+    for (int i = threadIdx.x; i < banned_count; i += blockDim.x) {
+        const int id = banned[i];
+        if (id < 0 || id >= vocab) { __trap(); return; }
+        out[id] = -INFINITY;
+    }
+}
+
+// second = the greatest of out[0 .. vocab) other than out[token[0]], as its ordered key: the bits
+// with the sign set for a value of at least zero, inverted below zero. The cell is 0 before the
+// launch.
+extern "C" __global__ void haru_second_f32(
+    const float* __restrict__ out, int vocab, const unsigned int* __restrict__ token,
+    unsigned int* __restrict__ second) {
+    if (!out || !token || !second || vocab < 1 || (blockDim.x & 31) != 0) { __trap(); return; }
+    const int chosen = (int)(*token);
+    if (chosen < 0 || chosen >= vocab) { __trap(); return; }
+    float best = -INFINITY;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < vocab;
+         i += (long long)gridDim.x * blockDim.x) {
+        if (i != chosen && out[i] > best) best = out[i];
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        best = fmaxf(best, __shfl_down_sync(FF_WARP_MASK, best, offset));
+    }
+    __shared__ float block_best[32];
+    if ((threadIdx.x & 31) == 0) block_best[threadIdx.x >> 5] = best;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    for (int warp = 1; warp < (blockDim.x >> 5); ++warp) best = fmaxf(best, block_best[warp]);
+    const unsigned int bits = __float_as_uint(best);
+    atomicMax(second, best >= 0.0f ? (bits | 0x80000000u) : ~bits);
 }
 
 extern "C" __global__ void pad_rows_n_bf16(const __nv_bfloat16* __restrict__ x,

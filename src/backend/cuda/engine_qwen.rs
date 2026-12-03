@@ -712,7 +712,9 @@ pub(super) struct Runtime {
     pub(super) scratch: CudaSlice<u8>,
     kv_scratch: Option<(CudaSlice<bf16>, CudaSlice<bf16>)>,
     pub(super) prompt: Option<CudaSlice<bf16>>,
-    added_embeddings: Vec<AddedEmbeddings>,
+    /// Haru's conversation on this backbone, bound by `Engine::load_haru` inside the load.
+    #[cfg(feature = "cuda")]
+    pub(super) haru: Option<super::haru::Session>,
     mask: CudaSlice<u64>,
     layers: Vec<Layer>,
     head: Option<LinearWeightRef>,
@@ -726,14 +728,6 @@ pub(super) struct Runtime {
     verify_rows: usize,
 }
 
-/// One stream of embeddings added to the token embeddings of the rows the embed operators gather:
-/// `rows × hidden` BF16. Each embed takes the rows it gathers from every stream held, in the order
-/// the streams were held; the embed that takes a stream's last row drops it.
-struct AddedEmbeddings {
-    values: CudaSlice<bf16>,
-    rows: usize,
-    taken: usize,
-}
 struct Layer {
     linear: LayerLinearPlan,
     ffn: BoundFfn,
@@ -2271,7 +2265,8 @@ impl Runtime {
             scratch: scratch_buffer,
             kv_scratch,
             prompt: None,
-            added_embeddings: Vec::new(),
+            #[cfg(feature = "cuda")]
+            haru: None,
             mask,
             layers,
             head,
@@ -2538,32 +2533,6 @@ impl Runtime {
             "Q38 prefill Lt bucket {bound} was not bound before Ready"
         );
         Ok(bound)
-    }
-
-    /// Holds `values`, `rows × hidden` BF16, as one more stream the embed operators add to the
-    /// token embeddings of the next `rows` rows they gather, after the streams held before it.
-    pub(super) fn set_added_embeddings(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        hidden: usize,
-        values: &[bf16],
-    ) -> Result<()> {
-        ensure!(
-            hidden.is_multiple_of(8)
-                && !values.is_empty()
-                && values.len().is_multiple_of(hidden)
-                && values.len() <= i32::MAX as usize,
-            "added embeddings hold {} values in {hidden}-wide rows",
-            values.len()
-        );
-        let mut values_on_device = stream.alloc_zeros::<bf16>(values.len())?;
-        stream.memcpy_htod(values, &mut values_on_device)?;
-        self.added_embeddings.push(AddedEmbeddings {
-            values: values_on_device,
-            rows: values.len() / hidden,
-            taken: 0,
-        });
-        Ok(())
     }
 
     fn ensure_complete(&self) -> Result<()> {
@@ -4437,6 +4406,10 @@ impl Engine {
             .context("Q38 runtime missing")?
             .ensure_complete()?;
         #[cfg(feature = "cuda")]
+        if matches!(mode, super::SetupMode::Haru) {
+            engine.bind_haru_session(dir)?;
+        }
+        #[cfg(feature = "cuda")]
         if let Some(spec) = &engine.spec {
             let profile = super::super::closure::Profile::draft(
                 &spec.draft.config,
@@ -4472,6 +4445,8 @@ impl Engine {
             let captures = captures + engine.glm_graph_count();
             engine.closure.expect_captures(captures)?;
             engine.check_graphs()?;
+            #[cfg(feature = "cuda")]
+            engine.capture_haru_frames()?;
             engine.reset()?;
             engine.closure.ready(started)?;
         }
@@ -5248,6 +5223,7 @@ impl Engine {
             Ok(())
         }
     }
+
     pub(super) fn glm_dsa_mixer(&mut self, i: usize, step: crate::backend::Step<'_>) -> Result<()> {
         use crate::op_contract::ExecutionPhase;
         let rows = step.rows;
@@ -7272,26 +7248,18 @@ impl Engine {
                             .launch(flat(rows * h))?;
                     }
                 }
-                // The added embeddings meet the token embeddings before another operator reads the rows.
-                for added in &q.added_embeddings {
-                    ensure!(
-                        added.rows - added.taken >= rows,
-                        "added embeddings hold {} rows for {rows} embedded rows",
-                        added.rows - added.taken
-                    );
-                    let skip = added.taken * h;
-                    unsafe {
-                        s.launch_builder(&self.ops.residual)
-                            .arg(&mut w.x.slice_mut(..rows * h))
-                            .arg(&added.values.slice(skip..skip + rows * h))
-                            .arg(&i32::try_from(rows * h)?)
-                            .launch(flat(rows * h))?;
-                    }
+                // Haru's two audio streams meet the token embeddings before another operator
+                // reads the rows.
+                #[cfg(feature = "cuda")]
+                if let Some(haru) = q.haru.as_mut() {
+                    let mut x = w.x.slice_mut(..rows * h);
+                    haru.add_streams(
+                        &self.ops.residual,
+                        &mut x,
+                        rows,
+                        step.input == crate::backend::Input::Token,
+                    )?;
                 }
-                for added in &mut q.added_embeddings {
-                    added.taken += rows;
-                }
-                q.added_embeddings.retain(|added| added.taken < added.rows);
                 if step.input == crate::backend::Input::Ids
                     && let Some(images) = &self.images
                 {
@@ -7803,6 +7771,10 @@ impl Engine {
                     )?;
                 }
                 trace_value(trace, s, "norm", &w.n, rows, h)?;
+                #[cfg(feature = "cuda")]
+                if let Some(haru) = q.haru.as_mut() {
+                    haru.take_norm_row(&w.n.slice((rows - 1) * h..rows * h))?;
+                }
                 if step.head == Head::All {
                     if gemma {
                         #[cfg(test)]

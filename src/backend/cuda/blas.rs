@@ -79,6 +79,14 @@ struct PlanOperands {
     device_alpha: bool,
 }
 
+/// A plan over a strided batch: the count and, a batch, the offset of each operand in values;
+/// the offset of the bias when its vectors differ a batch.
+struct PlanBatch {
+    count: i32,
+    offsets: [i64; 3],
+    bias: Option<i64>,
+}
+
 /// Config identity of a raw Lt algorithm struct.
 fn algo_config(algo: &sys::cublasLtMatmulAlgo_t) -> Result<LtAlgorithm> {
     use sys::cublasLtMatmulAlgoConfigAttributes_t as A;
@@ -247,6 +255,19 @@ impl Plan {
         operands: PlanOperands,
         select: PlanAlgo,
     ) -> Result<Self> {
+        Self::build_with(handle, geometry, workspace, bias, operands, select, None)
+    }
+
+    /// `batch` makes the plan a strided batch.
+    fn build_with(
+        handle: sys::cublasLtHandle_t,
+        geometry: (usize, usize, usize, usize),
+        workspace: usize,
+        bias: Option<u64>,
+        operands: PlanOperands,
+        select: PlanAlgo,
+        batch: Option<PlanBatch>,
+    ) -> Result<Self> {
         let (rows, output, input, b_ld) = geometry;
         let b_ld = i64::try_from(b_ld).context("Lt B leading dimension")?;
         ensure!(
@@ -314,6 +335,36 @@ impl Plan {
         p.a = lt::create_matrix_layout(dtype, input as u64, output as u64, input as i64)?;
         p.b = lt::create_matrix_layout(dtype, input as u64, rows as u64, b_ld)?;
         p.c = lt::create_matrix_layout(operands.c, output as u64, rows as u64, output as i64)?;
+        if let Some(batch) = batch {
+            for (layout, offset) in [p.a, p.b, p.c].into_iter().zip(batch.offsets) {
+                unsafe {
+                    lt::set_matrix_layout_attribute(
+                        layout,
+                        sys::cublasLtMatrixLayoutAttribute_t::CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                        (&batch.count as *const i32).cast(),
+                        size_of::<i32>(),
+                    )?;
+                    lt::set_matrix_layout_attribute(
+                        layout,
+                        sys::cublasLtMatrixLayoutAttribute_t::CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                        (&offset as *const i64).cast(),
+                        size_of::<i64>(),
+                    )?;
+                }
+            }
+            if let Some(stride) = batch.bias
+                && bias.is_some()
+            {
+                unsafe {
+                    lt::set_matmul_desc_attribute(
+                        p.desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE,
+                        (&stride as *const i64).cast(),
+                        size_of::<i64>(),
+                    )?;
+                }
+            }
+        }
         p.pref = lt::create_matmul_pref()?;
         unsafe {
             // Biased plans are single-pass; split-K bias epilogues round before bias.
@@ -531,6 +582,18 @@ impl Drop for RouteLogits {
 
 type LinearPlans = RefCell<BTreeMap<(usize, usize, usize, u32, bool), Plan>>;
 
+/// A strided-batch biased linear: `batch` matmuls of `rows × output × input`; the weights, the
+/// inputs and the outputs sit `offsets` values apart a batch, the biases `bias_stride` values apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BatchedLinear {
+    pub rows: usize,
+    pub output: usize,
+    pub input: usize,
+    pub batch: usize,
+    pub offsets: [i64; 3],
+    pub bias_stride: i64,
+}
+
 fn biased_group_dtypes(half: sys::cudaDataType_t) -> (sys::cudaDataType_t, sys::cudaDataType_t) {
     (half, half)
 }
@@ -574,6 +637,7 @@ pub struct Blas {
     pitched_b: RefCell<BTreeMap<(usize, usize, usize, usize), Plan>>,
     row_families: RefCell<BTreeMap<(usize, usize), (sys::cublasLtMatmulAlgo_t, usize)>>,
     biased_plans: RefCell<BTreeMap<(LinearShape, u64, super::linear::LinearBiasMode), Plan>>,
+    batched_biased: RefCell<BTreeMap<(BatchedLinear, u64), Plan>>,
     wide_plans: RefCell<BTreeMap<(LinearShape, u8), Plan>>,
     biased_f32_out: RefCell<BTreeMap<(LinearShape, u64), Plan>>,
     // F32 bias storage. Dropped after the Lt descriptors, which keep this pointer.
@@ -856,6 +920,7 @@ impl Blas {
             pitched_b: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeMap::new()),
             biased_plans: RefCell::new(BTreeMap::new()),
+            batched_biased: RefCell::new(BTreeMap::new()),
             wide_plans: RefCell::new(BTreeMap::new()),
             biased_f32_out: RefCell::new(BTreeMap::new()),
             biased_f32_bias: RefCell::new(BTreeMap::new()),
@@ -1266,6 +1331,7 @@ impl Drop for Blas {
         drop_result("synchronize BLAS stream", self.stream.synchronize());
         self.plans.borrow_mut().clear();
         self.biased_plans.borrow_mut().clear();
+        self.batched_biased.borrow_mut().clear();
         self.wide_plans.borrow_mut().clear();
         self.biased_f32_out.borrow_mut().clear();
         self.pitched_b.borrow_mut().clear();
@@ -2169,6 +2235,75 @@ impl Blas {
         Ok(())
     }
 
+    /// `y[b] = x[b] W[b]^T` over a strided batch in BF16 with FP32 accumulation: the weights
+    /// `[batch, output, input]` beside each other, `x [batch, rows, input]`, `y [batch, rows, output]`.
+    pub(crate) fn linear_bf16_batched(
+        &self,
+        weight: super::contracts::Tensor<bf16, 3>,
+        x: super::contracts::Tensor<bf16, 3>,
+        y: &mut super::contracts::TensorMut<bf16, 3>,
+    ) -> Result<()> {
+        use super::contracts::no_overlap;
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let [batch, rows, input] = x.shape;
+        let output = weight.shape[1];
+        checked_dims(
+            usize::try_from(rows)?,
+            usize::try_from(output)?,
+            usize::try_from(input)?,
+        )?;
+        ensure!(
+            self.bf16_row_family(),
+            "a batched BF16 projection takes BF16 rows, which this device does not store"
+        );
+        ensure!(
+            batch > 0
+                && weight.shape == [batch, output, input]
+                && weight.stride == [u64::from(output) * u64::from(input), u64::from(input), 1]
+                && x.stride == [x.stride[0], u64::from(input), 1]
+                && y.0.shape == [batch, rows, output]
+                && y.0.stride == [y.0.stride[0], u64::from(output), 1]
+                && x.stride[0] >= u64::from(input)
+                && y.0.stride[0] >= u64::from(output),
+            "linear_bf16_batched requires dense weights and unit-stride rows"
+        );
+        no_overlap(&weight, &y.0, "weights", "output")?;
+        no_overlap(&x, &y.0, "input", "output")?;
+        let alpha = 1f32;
+        let beta = 0f32;
+        unsafe {
+            bs::cublasGemmStridedBatchedEx(
+                *self.decode.handle(),
+                bs::cublasOperation_t::CUBLAS_OP_T,
+                bs::cublasOperation_t::CUBLAS_OP_N,
+                output as i32,
+                rows as i32,
+                input as i32,
+                (&alpha as *const f32).cast(),
+                weight.ptr as *const core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16BF,
+                input as i32,
+                i64::try_from(weight.stride[0])?,
+                x.ptr as *const core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16BF,
+                input as i32,
+                i64::try_from(x.stride[0])?,
+                (&beta as *const f32).cast(),
+                y.0.ptr as *mut core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16BF,
+                output as i32,
+                i64::try_from(y.0.stride[0])?,
+                i32::try_from(batch)?,
+                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+            .result()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn linear_bf16_to_f32(
         &self,
         weight: super::contracts::Tensor<bf16, 2>,
@@ -2676,6 +2811,136 @@ impl Blas {
                         256,
                     ))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Request-bound strided-batch biased Lt plans are keyed by geometry and bias pointer. The
+    /// bias is added before the output round.
+    pub(crate) fn prepare_biased_batched(
+        &mut self,
+        shape: BatchedLinear,
+        bias: super::contracts::Tensor<bf16, 1>,
+    ) -> Result<()> {
+        let BatchedLinear {
+            rows,
+            output,
+            input,
+            batch,
+            offsets,
+            bias_stride,
+        } = shape;
+        ensure!(
+            [rows, output, input, batch]
+                .iter()
+                .all(|&n| n > 0 && n <= i32::MAX as usize)
+                && offsets.iter().all(|&offset| offset > 0)
+                && bias_stride > 0,
+            "invalid batched biased linear geometry {shape:?}"
+        );
+        bias.validate()?;
+        ensure!(
+            bias.shape == [u32::try_from(output)?] && bias.stride == [1],
+            "linear bias shape mismatch"
+        );
+        let mut plans = self.batched_biased.borrow_mut();
+        if let std::collections::btree_map::Entry::Vacant(entry) = plans.entry((shape, bias.ptr)) {
+            let plan = Plan::build_with(
+                self.handle,
+                (rows, output, input, input),
+                self.workspace.borrow().len(),
+                Some(bias.ptr),
+                PlanOperands {
+                    ab: self.half_dtype,
+                    c: self.half_dtype,
+                    device_alpha: false,
+                },
+                PlanAlgo::Heuristic(0),
+                Some(PlanBatch {
+                    count: i32::try_from(batch)?,
+                    offsets,
+                    bias: Some(bias_stride),
+                }),
+            )?;
+            entry.insert(plan);
+        }
+        Ok(())
+    }
+
+    /// BF16 inputs/weights/bias and FP32 accumulation over a strided batch: `weight [batch,
+    /// output, input]`, `x [batch, rows, input]`, `y [batch, rows, output]`, the bias before the
+    /// BF16 output round.
+    pub(crate) fn linear_biased_batched(
+        &self,
+        shape: BatchedLinear,
+        weight: super::contracts::Tensor<bf16, 3>,
+        bias: super::contracts::Tensor<bf16, 1>,
+        x: super::contracts::Tensor<bf16, 3>,
+        y: &mut super::contracts::TensorMut<bf16, 3>,
+    ) -> Result<()> {
+        use super::contracts::no_overlap;
+        weight.validate()?;
+        bias.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let [batch, rows, output, input] = [
+            u32::try_from(shape.batch)?,
+            u32::try_from(shape.rows)?,
+            u32::try_from(shape.output)?,
+            u32::try_from(shape.input)?,
+        ];
+        ensure!(
+            self.bf16_row_family(),
+            "a biased batched projection takes BF16 rows, which this device does not store"
+        );
+        let [a, b, c] = shape.offsets.map(|offset| offset as u64);
+        ensure!(
+            weight.shape == [batch, output, input]
+                && weight.stride == [a, u64::from(input), 1]
+                && x.shape == [batch, rows, input]
+                && x.stride == [b, u64::from(input), 1]
+                && y.0.shape == [batch, rows, output]
+                && y.0.stride == [c, u64::from(output), 1]
+                && bias.shape == [output]
+                && bias.stride == [1],
+            "strided-batch biased linear layout mismatch {shape:?}"
+        );
+        no_overlap(&weight, &y.0, "weights", "output")?;
+        no_overlap(&bias, &y.0, "bias", "output")?;
+        no_overlap(&x, &y.0, "input", "output")?;
+        let plans = self.batched_biased.borrow();
+        let p = plans.get(&(shape, bias.ptr)).with_context(|| {
+            format!("strided-batch biased Lt plan missing {shape:?}; bind before run/capture")
+        })?;
+        let workspace_owner = self.workspace.borrow();
+        ensure!(
+            p.workspace <= workspace_owner.len(),
+            "the biased batched plan's workspace {} exceeds the bound {}",
+            p.workspace,
+            workspace_owner.len()
+        );
+        let (workspace, _read) = workspace_owner.device_ptr(&self.stream);
+        let alpha = 1f32;
+        let beta = 0f32;
+        unsafe {
+            lt::matmul(
+                self.handle,
+                p.desc,
+                (&alpha as *const f32).cast(),
+                (&beta as *const f32).cast(),
+                weight.ptr as _,
+                p.a,
+                x.ptr as _,
+                p.b,
+                y.0.ptr as _,
+                p.c,
+                y.0.ptr as _,
+                p.c,
+                p.algo.as_ref().context("biased Lt algo missing")?,
+                workspace as _,
+                self.workspace.borrow().len(),
+                self.stream.cu_stream() as _,
+            )?;
         }
         Ok(())
     }

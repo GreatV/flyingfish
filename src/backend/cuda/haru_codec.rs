@@ -10,7 +10,7 @@ use super::ops::{CommonOpsRef, GeluMode, RmsMode, RmsOptions, flat};
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use crate::haru::{CodecModule, CodecModuleKind, HaruConfig, conv_state_start};
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView, CudaViewMut};
 use half::bf16;
 use safetensors::Dtype;
 use std::path::Path;
@@ -74,6 +74,26 @@ impl Rows {
         let end = self.first + self.rows * self.channels;
         Ok(stream.clone_dtoh(&stack.slots[self.buffer].slice(self.first..end))?)
     }
+
+    /// Copies the rows into `out` on the device.
+    fn write(
+        &self,
+        stack: &Stack,
+        stream: &Arc<CudaStream>,
+        out: &mut CudaViewMut<bf16>,
+    ) -> Result<()> {
+        let end = self.first + self.rows * self.channels;
+        ensure!(
+            out.len() == self.rows * self.channels,
+            "the codec's output holds {} values, not {}",
+            out.len(),
+            self.rows * self.channels
+        );
+        Ok(stream.memcpy_dtod(
+            &stack.slots[self.buffer].slice(self.first..end),
+            &mut out.slice_mut(..),
+        )?)
+    }
 }
 
 /// A block module's published weights on the device.
@@ -112,8 +132,8 @@ enum Buffers {
         columns: usize,
         out: usize,
     },
-    /// A transposed convolution keeps its overlap state before and after a call.
-    Transpose { out: usize, overlap: [usize; 2] },
+    /// A transposed convolution reads and replaces its overlap state in a call.
+    Transpose { out: usize, state: usize },
     /// A block updates its input rows in place; its depthwise convolution reads `context + rows`
     /// rows.
     Block {
@@ -150,29 +170,52 @@ pub(super) fn upload(
     stream: &Arc<CudaStream>,
     tensors: &[(String, Vec<usize>)],
 ) -> Result<Vec<CudaSlice<bf16>>> {
+    let singles: Vec<Vec<(String, Vec<usize>)>> =
+        tensors.iter().map(|tensor| vec![tensor.clone()]).collect();
+    upload_groups(dir, stream, &singles)
+}
+
+/// The published BF16 tensors of the checkpoint in `dir`, on the device, each checked against
+/// its shape: the tensors of a group beside each other in one allocation, in the group's order.
+pub(super) fn upload_groups(
+    dir: &Path,
+    stream: &Arc<CudaStream>,
+    groups: &[Vec<(String, Vec<usize>)>],
+) -> Result<Vec<CudaSlice<bf16>>> {
     let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
     let views = mapped.views()?;
-    tensors
+    groups
         .iter()
-        .map(|(name, shape)| {
-            let shard = mapped
-                .index
-                .weight_map
-                .get(name)
-                .with_context(|| format!("codec tensor {name} is absent"))?;
-            let tensor = views[shard].tensor(name)?;
-            ensure!(
-                tensor.dtype() == Dtype::BF16 && tensor.shape() == shape.as_slice(),
-                "codec tensor {name} is not BF16 of shape {shape:?}"
-            );
-            let values: Vec<bf16> = tensor
-                .data()
-                .as_chunks::<2>()
-                .0
+        .map(|group| {
+            let values: Vec<Vec<bf16>> = group
                 .iter()
-                .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair)))
-                .collect();
-            Ok(stream.clone_htod(&values)?)
+                .map(|(name, shape)| {
+                    let shard = mapped
+                        .index
+                        .weight_map
+                        .get(name)
+                        .with_context(|| format!("codec tensor {name} is absent"))?;
+                    let tensor = views[shard].tensor(name)?;
+                    ensure!(
+                        tensor.dtype() == Dtype::BF16 && tensor.shape() == shape.as_slice(),
+                        "codec tensor {name} is not BF16 of shape {shape:?}"
+                    );
+                    Ok(tensor
+                        .data()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair)))
+                        .collect())
+                })
+                .collect::<Result<_>>()?;
+            let mut slot = stream.alloc_zeros::<bf16>(values.iter().map(Vec::len).sum())?;
+            let mut first = 0usize;
+            for value in &values {
+                stream.memcpy_htod(value, &mut slot.slice_mut(first..first + value.len()))?;
+                first += value.len();
+            }
+            Ok(slot)
         })
         .collect()
 }
@@ -307,7 +350,7 @@ impl Stack {
                     let bias = next()?;
                     buffers.push(Buffers::Transpose {
                         out: slot(rows * output)?,
-                        overlap: [slot(stride * output)?, slot(stride * output)?],
+                        state: slot(stride * output)?,
                     });
                     weights.push(Weights::Transpose { weight, bias });
                 }
@@ -442,6 +485,7 @@ struct CodecOps {
     im2col: CudaFunction,
     transpose: CudaFunction,
     gated_add: CudaFunction,
+    sample: CudaFunction,
     /// The gate tables' row indices: every row takes entry 0.
     index: CudaSlice<u32>,
     eps: f32,
@@ -510,9 +554,23 @@ impl CodecOps {
     }
 }
 
-/// Runs one stack over a call: `input` holds the first module's rows. Returns the rows the last
-/// module wrote.
-fn run(ops: &CodecOps, blas: &mut Blas, stack: &mut Stack, input: &[bf16]) -> Result<Rows> {
+/// A call's input rows of a stack: on the host, or resident on the device.
+enum Input<'a> {
+    Host(&'a [bf16]),
+    Device(&'a CudaView<'a, bf16>),
+}
+
+/// Runs one stack over a call: `input` holds the first module's rows. A call holds a frame, or the
+/// last frame of a clip when `tail` is the clip's samples it holds: then the publisher's strided
+/// convolutions pad their input with zeros, so after every module the rows that start beyond those
+/// samples are zero. Returns the rows the last module wrote.
+fn run(
+    ops: &CodecOps,
+    blas: &mut Blas,
+    stack: &mut Stack,
+    input: Input<'_>,
+    tail: Option<usize>,
+) -> Result<Rows> {
     let stream = &ops.stream;
     let Buffers::Conv {
         input: stem, state, ..
@@ -522,23 +580,30 @@ fn run(ops: &CodecOps, blas: &mut Blas, stack: &mut Stack, input: &[bf16]) -> Re
     };
     let first = &stack.modules[0];
     let channels = usize::try_from(first.channels.0)?;
+    let frame = stack.rows[0];
     let mut source = Rows {
         buffer: stem,
         first: usize::try_from(first.context)? * channels,
         rows: stack.rows[0],
         channels,
     };
+    let count = match &input {
+        Input::Host(values) => values.len(),
+        Input::Device(values) => values.len(),
+    };
     ensure!(
-        input.len() == source.rows * source.channels,
-        "the codec's input holds {} values, not {} rows of {} channels",
-        input.len(),
+        count == source.rows * source.channels,
+        "the codec's input holds {count} values, not {} rows of {} channels",
         source.rows,
         source.channels
     );
     // The stem's state into its input's head, then the input rows after it.
     copy(&mut stack.slots, stream, state, 0, stem, 0, source.first)?;
-    let mut target = stack.slots[stem].slice_mut(source.first..source.first + input.len());
-    stream.memcpy_htod(input, &mut target)?;
+    let mut target = stack.slots[stem].slice_mut(source.first..source.first + count);
+    match input {
+        Input::Host(values) => stream.memcpy_htod(values, &mut target)?,
+        Input::Device(values) => stream.memcpy_dtod(values, &mut target)?,
+    }
     stack.outputs.clear();
     for index in 0..stack.modules.len() {
         let module = &stack.modules[index];
@@ -552,7 +617,6 @@ fn run(ops: &CodecOps, blas: &mut Blas, stack: &mut Stack, input: &[bf16]) -> Re
             usize::try_from(module.stride)?,
             usize::try_from(module.context)?,
         );
-        let mut swapped = false;
         source = match (&stack.buffers[index], &stack.weights[index]) {
             (
                 Buffers::Conv {
@@ -615,40 +679,29 @@ fn run(ops: &CodecOps, blas: &mut Blas, stack: &mut Stack, input: &[bf16]) -> Re
                 )?;
                 written
             }
-            (
-                Buffers::Transpose {
-                    overlap: [before, after],
-                    ..
-                },
-                Weights::Transpose { weight, bias },
-            ) => {
+            (Buffers::Transpose { state, .. }, Weights::Transpose { weight, bias }) => {
                 let written =
                     stack.writes[index].context("a transposed convolution writes rows")?;
-                let (x, y) = (
+                let (x, y, held) = (
                     source.pointer(stack, stream),
                     written.pointer(stack, stream),
+                    stack.slots[*state].device_ptr(stream).0,
                 );
-                let (state_in, state_out) = (
-                    stack.slots[*before].device_ptr(stream).0,
-                    stack.slots[*after].device_ptr(stream).0,
-                );
-                // The kernel takes the rows of the source and writes `stride` rows of each.
                 unsafe {
                     stream
                         .launch_builder(&ops.transpose)
                         .arg(&x)
                         .arg(weight)
                         .arg(bias)
-                        .arg(&state_in)
+                        .arg(&held)
                         .arg(&y)
-                        .arg(&state_out)
+                        // The kernel takes the rows of the source and writes `stride` rows of each.
                         .arg(&(source.rows as i64))
                         .arg(&(in_channels as i32))
                         .arg(&(out_channels as i32))
                         .arg(&(stride as i32))
-                        .launch(flat((rows + stride) * out_channels))?;
+                        .launch(flat(rows * out_channels))?;
                 }
-                swapped = true;
                 written
             }
             (
@@ -788,11 +841,15 @@ fn run(ops: &CodecOps, blas: &mut Blas, stack: &mut Stack, input: &[bf16]) -> Re
             }
             _ => anyhow::bail!("module {} holds slots of another kind", module.name),
         };
-        if swapped {
-            let Buffers::Transpose { overlap, .. } = &mut stack.buffers[index] else {
-                unreachable!("a transposed convolution swaps its overlap slots")
-            };
-            overlap.swap(0, 1);
+        if let Some(real) = tail {
+            let kept = (source.rows * real).div_ceil(frame);
+            if kept < source.rows {
+                let buffer = &mut stack.slots[source.buffer];
+                let end = source.first + source.rows * source.channels;
+                stream.memset_zeros(
+                    &mut buffer.slice_mut(source.first + kept * source.channels..end),
+                )?;
+            }
         }
         if stack.traced {
             stack.outputs.push(source.read(stack, stream)?);
@@ -828,6 +885,8 @@ pub struct HaruCodec {
     decoder: Stack,
     samples: usize,
     latent_dim: usize,
+    /// `latent_std / 0.8`: the factor the sample's scale multiplies its noise by.
+    factor: f32,
 }
 
 impl HaruCodec {
@@ -851,6 +910,7 @@ impl HaruCodec {
         let depthwise = module.load_function("causal_depthwise_rows_bf16")?;
         let im2col = module.load_function("conv_im2col_strided_bf16")?;
         let transpose = module.load_function("conv_transpose_overlap_bf16")?;
+        let sample = module.load_function("haru_codec_sample_bf16")?;
         let gated_add = cubin::module(&device.ctx, "modulate")?.load_function("row_gated_add")?;
         let latent_dim = usize::try_from(config.latent_dim)?;
         let frame_samples = usize::try_from(config.codec.frame_samples())?;
@@ -875,6 +935,7 @@ impl HaruCodec {
                 im2col,
                 transpose,
                 gated_add,
+                sample,
                 index,
                 eps: config.codec.norm_eps,
             },
@@ -883,50 +944,214 @@ impl HaruCodec {
             decoder,
             samples,
             latent_dim,
+            factor: (config.codec.latent_std / 0.8) as f32,
         })
     }
 
     /// Encodes `audio`: the `samples` samples the codec is bound for, F32 and cast to BF16 once.
     /// Returns the latent means, the frames of the clip a row of `latent_dim`.
+    #[cfg(test)]
     pub fn encode(&mut self, audio: &[f32]) -> Result<Vec<bf16>> {
+        let values = self.halves(audio)?;
+        let rows = run(
+            &self.ops,
+            &mut self.blas,
+            &mut self.encoder,
+            Input::Host(&values),
+            None,
+        )?;
+        rows.read(&self.encoder, &self.ops.stream)
+    }
+
+    /// Encodes `audio` into `mean`, the frames of the clip a row of `latent_dim`, on the device.
+    pub fn encode_into(&mut self, audio: &[f32], mean: &mut CudaViewMut<bf16>) -> Result<()> {
+        let values = self.halves(audio)?;
+        let rows = run(
+            &self.ops,
+            &mut self.blas,
+            &mut self.encoder,
+            Input::Host(&values),
+            None,
+        )?;
+        rows.write(&self.encoder, &self.ops.stream, mean)
+    }
+
+    /// Encodes the partial last frame of a clip (`1 .. samples` samples) into `mean`: every
+    /// module zeroes the rows beyond `audio`'s samples so strided convolutions see the publisher's
+    /// zero-padded tail, not the previous module's bias over padded rows.
+    pub fn encode_tail_into(&mut self, audio: &[f32], mean: &mut CudaViewMut<bf16>) -> Result<()> {
+        ensure!(
+            !audio.is_empty() && audio.len() < self.samples,
+            "a clip's tail holds 1..{} samples, not {}",
+            self.samples,
+            audio.len()
+        );
+        let mut values = vec![bf16::ZERO; self.samples];
+        for (target, value) in values.iter_mut().zip(audio) {
+            *target = bf16::from_f32(*value);
+        }
+        let rows = run(
+            &self.ops,
+            &mut self.blas,
+            &mut self.encoder,
+            Input::Host(&values),
+            Some(audio.len()),
+        )?;
+        rows.write(&self.encoder, &self.ops.stream, mean)
+    }
+
+    /// Encodes the resident `audio`, the `samples` samples the codec is bound for as BF16, into
+    /// `mean`: the encoder's whole path on the device.
+    pub fn encode_device(
+        &mut self,
+        audio: &CudaView<'_, bf16>,
+        mean: &mut CudaViewMut<bf16>,
+    ) -> Result<()> {
         ensure!(
             audio.len() == self.samples,
             "the encoder is bound for {} samples, not {}",
             self.samples,
             audio.len()
         );
-        let values: Vec<bf16> = audio.iter().map(|value| bf16::from_f32(*value)).collect();
-        let rows = run(&self.ops, &mut self.blas, &mut self.encoder, &values)?;
-        rows.read(&self.encoder, &self.ops.stream)
+        let rows = run(
+            &self.ops,
+            &mut self.blas,
+            &mut self.encoder,
+            Input::Device(audio),
+            None,
+        )?;
+        rows.write(&self.encoder, &self.ops.stream, mean)
+    }
+
+    /// `audio` cast to BF16 once: the `samples` samples the codec is bound for.
+    fn halves(&self, audio: &[f32]) -> Result<Vec<bf16>> {
+        ensure!(
+            audio.len() == self.samples,
+            "the encoder is bound for {} samples, not {}",
+            self.samples,
+            audio.len()
+        );
+        Ok(audio.iter().map(|value| bf16::from_f32(*value)).collect())
     }
 
     /// Decodes `latents`: the frames of the clip a row of `latent_dim`. Returns the audio, the
     /// clip's samples as rows of one channel.
+    #[cfg(test)]
     pub fn decode(&mut self, latents: &[bf16]) -> Result<Vec<bf16>> {
-        let frames = self.decoder.rows[0];
-        ensure!(
-            latents.len() == frames * self.latent_dim,
-            "the decoder is bound for {} frames of {} latents, not {} values",
-            frames,
-            self.latent_dim,
-            latents.len()
-        );
-        let rows = run(&self.ops, &mut self.blas, &mut self.decoder, latents)?;
+        self.check_latents(latents.len())?;
+        let rows = run(
+            &self.ops,
+            &mut self.blas,
+            &mut self.decoder,
+            Input::Host(latents),
+            None,
+        )?;
         rows.read(&self.decoder, &self.ops.stream)
     }
 
+    /// Decodes the resident `latents` into `audio`, the clip's samples as rows of one channel,
+    /// both on the device.
+    pub fn decode_into(
+        &mut self,
+        latents: &CudaView<'_, bf16>,
+        audio: &mut CudaViewMut<bf16>,
+    ) -> Result<()> {
+        self.check_latents(latents.len())?;
+        let rows = run(
+            &self.ops,
+            &mut self.blas,
+            &mut self.decoder,
+            Input::Device(latents),
+            None,
+        )?;
+        rows.write(&self.decoder, &self.ops.stream, audio)
+    }
+
+    fn check_latents(&self, count: usize) -> Result<()> {
+        let frames = self.decoder.rows[0];
+        ensure!(
+            count == frames * self.latent_dim,
+            "the decoder is bound for {} frames of {} latents, not {} values",
+            frames,
+            self.latent_dim,
+            count
+        );
+        Ok(())
+    }
+
+    /// The publisher's sample on the device: `out` takes
+    /// `mean + scale * (latent_std / 0.8) * noise` over the resident `mean [rows, latent]`,
+    /// `noise` of the same shape and the one value of `scale`, three roundings in BF16.
+    pub fn sample_into(
+        &mut self,
+        mean: &CudaView<'_, bf16>,
+        scale: &CudaView<'_, bf16>,
+        noise: &CudaView<'_, bf16>,
+        out: &mut CudaViewMut<bf16>,
+    ) -> Result<()> {
+        let count = mean.len();
+        ensure!(
+            count > 0
+                && count == noise.len()
+                && count == out.len()
+                && scale.len() == 1
+                && count.is_multiple_of(self.latent_dim),
+            "a sample takes one noise and one output value a mean of {} latents and one scale, not {}, {} and {}",
+            self.latent_dim,
+            count,
+            noise.len(),
+            scale.len()
+        );
+        unsafe {
+            self.ops
+                .stream
+                .launch_builder(&self.ops.sample)
+                .arg(mean)
+                .arg(scale)
+                .arg(&self.factor)
+                .arg(noise)
+                .arg(&mut *out)
+                .arg(&i64::try_from(count)?)
+                .launch(flat(count))?;
+        }
+        Ok(())
+    }
+
+    /// Zeros every state both stacks carry from a call to the next: the codec of a new conversation.
+    pub fn reset(&mut self) -> Result<()> {
+        let stream = self.ops.stream.clone();
+        for stack in [&mut self.encoder, &mut self.decoder] {
+            let states = stack
+                .buffers
+                .iter()
+                .flat_map(|buffer| match buffer {
+                    Buffers::Conv { state, .. }
+                    | Buffers::Block { state, .. }
+                    | Buffers::Transpose { state, .. } => vec![*state],
+                })
+                .collect::<Vec<_>>();
+            for slot in states {
+                stream.memset_zeros(&mut stack.slots[slot])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the modules' output rows of the calls to come are kept.
+    #[cfg(test)]
     pub fn trace_modules(&mut self, traced: bool) {
         self.encoder.traced = traced;
         self.decoder.traced = traced;
     }
 
     /// The modules' output rows of the encoder's last call, in the modules' order.
+    #[cfg(test)]
     pub fn encoder_outputs(&self) -> &[Vec<bf16>] {
         &self.encoder.outputs
     }
 
     /// The modules' output rows of the decoder's last call, in the modules' order.
+    #[cfg(test)]
     pub fn decoder_outputs(&self) -> &[Vec<bf16>] {
         &self.decoder.outputs
     }
@@ -934,15 +1159,37 @@ impl HaruCodec {
     /// The encoder's states after its last call, in the modules' order: a convolution's and a
     /// block's are the last rows of their input, a transposed convolution's the overlap rows of
     /// its output.
+    #[cfg(test)]
     pub fn encoder_states(&self) -> Result<Vec<Vec<bf16>>> {
         self.states(true)
     }
 
     /// The decoder's states after its last call, in the modules' order.
+    #[cfg(test)]
     pub fn decoder_states(&self) -> Result<Vec<Vec<bf16>>> {
         self.states(false)
     }
 
+    /// Zeros the overlap state of the decoder's `index`-th transposed convolution: a gate's plant.
+    #[cfg(test)]
+    pub fn zero_overlap(&mut self, index: usize) -> Result<()> {
+        let slot = self
+            .decoder
+            .buffers
+            .iter()
+            .filter_map(|buffer| match buffer {
+                Buffers::Transpose { state, .. } => Some(*state),
+                _ => None,
+            })
+            .nth(index)
+            .with_context(|| format!("the decoder's transposed convolution {index}"))?;
+        self.ops
+            .stream
+            .memset_zeros(&mut self.decoder.slots[slot])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn states(&self, encoder: bool) -> Result<Vec<Vec<bf16>>> {
         let stack = if encoder {
             &self.encoder
@@ -956,10 +1203,7 @@ impl HaruCodec {
             .map(|(buffer, module)| {
                 let (slot, rows, channels) = match buffer {
                     Buffers::Conv { state, .. } => (*state, module.context, module.channels.0),
-                    Buffers::Transpose {
-                        overlap: [before, ..],
-                        ..
-                    } => (*before, module.stride, module.channels.1),
+                    Buffers::Transpose { state, .. } => (*state, module.stride, module.channels.1),
                     Buffers::Block { state, .. } => (*state, module.context, module.channels.1),
                 };
                 let end = rows as usize * channels as usize;

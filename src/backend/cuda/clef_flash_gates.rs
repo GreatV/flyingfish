@@ -1179,7 +1179,7 @@ mod gates {
         Ok(())
     }
 
-    /// A Haru-4B M1 reference arm: its manifest, its taps as F32 and its token ids.
+    /// A Haru-4B layer reference arm: its manifest, its taps as F32 and its token ids.
     struct HaruArm {
         manifest: serde_json::Value,
         taps: BTreeMap<String, Vec<f32>>,
@@ -1212,7 +1212,7 @@ mod gates {
     }
 
     fn haru_arm() -> Result<HaruArm> {
-        let dir = PathBuf::from(std::env::var("FF_HARU_M1_ARM").context("FF_HARU_M1_ARM")?);
+        let dir = PathBuf::from(std::env::var("FF_HARU_LAYER_ARM").context("FF_HARU_LAYER_ARM")?);
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
         let taps_bytes = std::fs::read(dir.join("taps.safetensors"))?;
@@ -1277,7 +1277,7 @@ mod gates {
         let (max, rmse) = crate::verify::max_abs_rmse(got_name, got, want)?;
         let bound = haru_floor(frozen, tap)?;
         println!(
-            "HARU_M1 {got_name} against {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
+            "HARU_LAYER {got_name} against {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
             bound.0, bound.1
         );
         ensure!(
@@ -1287,17 +1287,17 @@ mod gates {
         Ok(())
     }
 
-    /// Haru-4B M1 cells G1 and G2: the dense engine's layer outputs of a token prefill against
+    /// Haru-4B backbone cells: the dense engine's layer outputs of a token prefill against
     /// the publisher's `q` chain, the mixer cells of the sentinel layers, the text logits of the
     /// last row, and each teacher-forced step against `t<r>`. The control carries the conv weights
     /// of layer 4 in layer 0 and must stand beyond ten times its floor.
     #[test]
-    #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_M1_ARM, FF_HARU_M1_FROZEN"]
-    fn haru_m1_backbone_cells() -> Result<()> {
+    #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_LAYER_ARM, FF_HARU_LAYER_FROZEN"]
+    fn haru_backbone_cells() -> Result<()> {
         std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let frozen: serde_json::Value = serde_json::from_slice(&std::fs::read(PathBuf::from(
-            std::env::var("FF_HARU_M1_FROZEN").context("FF_HARU_M1_FROZEN")?,
+            std::env::var("FF_HARU_LAYER_FROZEN").context("FF_HARU_LAYER_FROZEN")?,
         ))?)?;
         let arm = haru_arm()?;
         let list = |key: &str| -> Result<Vec<usize>> {
@@ -1325,7 +1325,7 @@ mod gates {
             "arm of {rows} rows, {} layers and sentinels {sentinels:?}",
             kinds.len()
         );
-        let runtime = std::env::temp_dir().join(format!("haru-m1-backbone-{}", std::process::id()));
+        let runtime = std::env::temp_dir().join(format!("haru-backbone-{}", std::process::id()));
         Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
         let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime))?;
         let mut cells = 0usize;
@@ -1400,7 +1400,7 @@ mod gates {
         drop(engine);
         // The control: layer 0's conv weights carry layer 4's.
         let runtime =
-            std::env::temp_dir().join(format!("haru-m1-backbone-control-{}", std::process::id()));
+            std::env::temp_dir().join(format!("haru-backbone-control-{}", std::process::id()));
         unsafe {
             std::env::set_var("FF_CLEF_TEST_PLANT", "conv:4:0");
         }
@@ -1415,7 +1415,7 @@ mod gates {
         let (max, rmse) = crate::verify::max_abs_rmse(&name, &got, &arm.taps["q.l0.gdn_core"])?;
         let bound = haru_floor(&frozen, "q.l0.gdn_core")?;
         println!(
-            "HARU_M1_CONTROL layer 0 mixer_out max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
+            "HARU_LAYER_CONTROL layer 0 mixer_out max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
             10.0 * bound.0,
             10.0 * bound.1
         );
@@ -1425,7 +1425,7 @@ mod gates {
         );
         drop(engine);
         println!(
-            "PASS haru_m1_backbone cells={cells} layers={} steps={} control=distinct",
+            "PASS haru_backbone cells={cells} layers={} steps={} control=distinct",
             kinds.len(),
             arm.steps.len()
         );
@@ -1495,20 +1495,20 @@ mod gates {
         haru_embedded_rows(&trace)
     }
 
-    /// The added-embedding streams of the dense runtime: a prefill's embedded rows are its token
-    /// embeddings plus the streams held, each after the ones held before it, a step's row is
-    /// likewise, the embed that takes a stream's last row drops it, and a stream shorter than the
-    /// rows of a prefill is an error.
+    /// The audio streams of the dense runtime with a Haru session: a prefill's embedded rows are
+    /// its token embeddings plus row 0 on of each stream, the model's first, one BF16 rounding a
+    /// stream; a decode step's row is its token embedding plus row 0 of each stream; two streams
+    /// of different sizes are an error.
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL"]
-    fn haru_m1_added_embeddings() -> Result<()> {
+    fn haru_added_embeddings() -> Result<()> {
         std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let load = |name: &str| -> Result<Engine> {
             let runtime =
-                std::env::temp_dir().join(format!("haru-m1-added-{name}-{}", std::process::id()));
+                std::env::temp_dir().join(format!("haru-added-{name}-{}", std::process::id()));
             Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
-            Engine::load(&dir, 0, 4096, None, settings(runtime))
+            Engine::load_haru(&dir, 0, 4096, None, settings(runtime))
         };
         let mut plain = load("plain")?;
         let hidden = plain.config().hidden_size;
@@ -1529,72 +1529,60 @@ mod gates {
             embeddings.len()
         );
 
-        let mut engine = load("added")?;
+        let mut engine = load("streams")?;
         let added: Vec<bf16> = (0..512 * hidden)
             .map(|e| bf16::from_f32(((e * 7 + 3) % 13) as f32 / 8.0 - 0.75))
             .collect();
-        engine.set_added_embeddings(&added)?;
+        let zeros = vec![bf16::ZERO; 512 * hidden];
+        engine.haru_streams(&added, &zeros)?;
         haru_added_rows(
             &haru_prefill_embeddings(&mut engine, &ids)?,
             &embeddings,
-            &[&added],
+            &[&added, &zeros],
             "the prefill's rows",
         )?;
-        let row: Vec<bf16> = (0..hidden)
-            .map(|c| bf16::from_f32((c % 11) as f32 / 4.0 - 1.25))
-            .collect();
-        engine.set_added_embeddings(&row)?;
-        engine.set_token(11 % vocab)?;
-        let mut trace = Trace::all_layers();
-        engine.decode(false, Some((&mut trace, "step")))?;
-        haru_added_rows(
-            &trace.values(&haru_trace_name(&trace, "embed")?)?,
-            &step_embeddings[0],
-            &[&row],
-            "the step's row",
-        )?;
-        // The step's embed took the stream's last row: the next step embeds its token alone.
-        engine.set_token(12 % vocab)?;
-        let mut trace = Trace::all_layers();
-        engine.decode(false, Some((&mut trace, "step")))?;
-        let got = trace.values(&haru_trace_name(&trace, "embed")?)?;
-        ensure!(
-            got.len() == step_embeddings[1].len()
-                && got
-                    .iter()
-                    .zip(&step_embeddings[1])
-                    .all(|(got, plain)| got.to_bits() == plain.to_bits()),
-            "the step after the added row differs from its token embedding"
-        );
-        // Two streams: each row is its token embedding, then the first stream, then the second.
+        // Two streams: each row is its token embedding, then the model's, then the user's.
         engine.reset()?;
         let second: Vec<bf16> = (0..512 * hidden)
             .map(|e| bf16::from_f32(((e * 5 + 1) % 17) as f32 / 16.0 - 0.5))
             .collect();
-        engine.set_added_embeddings(&added)?;
-        engine.set_added_embeddings(&second)?;
+        engine.haru_streams(&added, &second)?;
         haru_added_rows(
             &haru_prefill_embeddings(&mut engine, &ids)?,
             &embeddings,
             &[&added, &second],
             "the prefill's rows over two streams",
         )?;
-        drop(engine);
-
-        let mut short = load("short")?;
-        short.set_added_embeddings(&vec![bf16::ZERO; 2 * hidden])?;
-        let error = short
-            .prefill(&ids, None)
-            .expect_err("two held rows served a 512-row prefill");
+        // A decode step's row: its token embedding plus row 0 of each stream.
+        engine.reset()?;
+        let row: Vec<bf16> = (0..hidden)
+            .map(|c| bf16::from_f32((c % 11) as f32 / 4.0 - 1.25))
+            .collect();
+        let other: Vec<bf16> = (0..hidden)
+            .map(|c| bf16::from_f32((c % 7) as f32 / 8.0 - 0.375))
+            .collect();
+        engine.haru_streams(&row, &other)?;
+        engine.prefill(&ids[..1], None)?;
+        engine.set_token(11 % vocab)?;
+        let mut trace = Trace::all_layers();
+        engine.decode(false, Some((&mut trace, "step")))?;
+        haru_added_rows(
+            &trace.values(&haru_trace_name(&trace, "embed")?)?,
+            &step_embeddings[0],
+            &[&row, &other],
+            "the step's row",
+        )?;
+        // Two streams of different sizes are an error.
+        let error = engine
+            .haru_streams(&added, &row)
+            .expect_err("streams of 512 rows and of one row were held together");
         ensure!(
-            error
-                .to_string()
-                .contains("added embeddings hold 2 rows for"),
-            "a short buffer gave another error: {error:#}"
+            error.to_string().contains("the streams hold"),
+            "uneven streams gave another error: {error:#}"
         );
-        drop(short);
+        drop(engine);
         println!(
-            "PASS haru_m1_added_embeddings rows=512 hidden={hidden} steps=exact dropped=exact two_streams=exact short=error"
+            "PASS haru_added_embeddings rows=512 hidden={hidden} steps=exact two_streams=exact step_streams=exact uneven=error"
         );
         Ok(())
     }

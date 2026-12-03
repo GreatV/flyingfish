@@ -1,6 +1,8 @@
-//! Haru: the published `config.json` as the model's definition and the census of its checkpoint.
-use anyhow::{Context, Result, ensure};
+//! Haru: the published `config.json` as the model's definition, the census of its checkpoint and the
+//! host side of a frame's text decision.
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{collections::BTreeMap, path::Path};
 
 use crate::{
@@ -17,6 +19,8 @@ pub struct CodecConfig {
     pub decoder_depths: Vec<u32>,
     /// The epsilon of the stacks' RMS norms.
     pub norm_eps: f32,
+    /// The standard deviation of the latents the codec's sample draws around its means.
+    pub latent_std: f64,
 }
 
 /// The head: `layers` blocks, each an FFN of width `ffn` modulated by a shift, a scale and a gate,
@@ -51,6 +55,12 @@ pub struct HaruConfig {
     pub latent_dim: u32,
     pub codec: CodecConfig,
     pub head: HeadConfig,
+    /// The token of a frame without text.
+    pub pad_token_id: u32,
+    /// The token of the frame a turn ends on.
+    pub eop_token_id: u32,
+    /// The model's audio rate, samples a second.
+    pub sample_rate: u32,
 }
 
 impl CodecConfig {
@@ -80,7 +90,7 @@ impl CodecConfig {
             );
             Ok(value)
         };
-        positive_value("latent_std")?;
+        let latent_std = positive_value("latent_std")?;
         let norm_eps = positive_value("norm_eps")? as f32;
         let ratios = u32_list(codec, "ratios")?;
         let frame = ratios.iter().try_fold(1u64, |frame, ratio| {
@@ -108,6 +118,7 @@ impl CodecConfig {
             encoder_depths,
             decoder_depths,
             norm_eps,
+            latent_std,
         })
     }
 
@@ -446,11 +457,21 @@ impl HaruConfig {
         let frame_samples = u64::from(positive(root, "frame_samples")?);
         let codec = CodecConfig::from_value(&root["codec"], latent_dim, frame_samples)?;
         let head = HeadConfig::from_value(&root["head"], lm.hidden, latent_dim)?;
+        let pad_token_id = positive(root, "pad_token_id")?;
+        let eop_token_id = positive(root, "eop_token_id")?;
+        ensure!(
+            pad_token_id < lm.vocab && eop_token_id < lm.vocab,
+            "Haru pad_token_id ({pad_token_id}) and eop_token_id ({eop_token_id}) must lie below vocab {}",
+            lm.vocab
+        );
         Ok(Self {
             lm,
             latent_dim,
             codec,
             head,
+            pad_token_id,
+            eop_token_id,
+            sample_rate: positive(root, "sample_rate")?,
         })
     }
 
@@ -459,6 +480,180 @@ impl HaruConfig {
         let mut expected = BTreeMap::new();
         MappedCheckpoint::haru_entries(self, &mut expected)?;
         Ok(expected)
+    }
+
+    /// The tokens that never enter the DRY history and are never penalized: PAD, EOP and the
+    /// backbone's end-of-text tokens.
+    pub fn silent_tokens(&self) -> Vec<u32> {
+        [&self.pad_token_id, &self.eop_token_id]
+            .into_iter()
+            .chain(self.lm.eos.iter())
+            .copied()
+            .collect()
+    }
+}
+
+/// The DRY repetition penalty of the publisher's sampling: a token that would extend an earlier repeat
+/// of `match` tokens loses `min(max_penalty, multiplier * base ^ (match - allowed_length))`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DryRule {
+    pub multiplier: f64,
+    pub base: f64,
+    pub allowed_length: usize,
+    pub lookback: usize,
+    pub max_match_length: usize,
+    pub max_penalty: f64,
+}
+
+impl DryRule {
+    /// The publisher's session defaults.
+    pub const PUBLISHED: Self = Self {
+        multiplier: 0.8,
+        base: 1.75,
+        allowed_length: 1,
+        lookback: 1024,
+        max_match_length: 32,
+        max_penalty: 32.0,
+    };
+
+    /// The tokens of the history a penalty reads: the lookback, the longest match and the last token.
+    pub fn history_size(&self) -> usize {
+        self.lookback + self.max_match_length + 1
+    }
+}
+
+/// The penalties of the tokens that would extend an earlier repeat of the end of `history`, in the
+/// order of their first match, each at its longest match: the publisher's `dry_penalties`. The
+/// values are F32, the type the logits hold.
+pub fn dry_penalties(history: &[u32], rule: &DryRule) -> Vec<(u32, f32)> {
+    let n = history.len();
+    if n < rule.allowed_length.max(1) {
+        return Vec::new();
+    }
+    let last = history[n - 1];
+    let first = (n as isize - 1 - rule.lookback as isize).max(0) as usize;
+    let mut longest: Vec<(u32, usize)> = Vec::new();
+    for j in (first..n - 1).rev() {
+        if history[j] != last {
+            continue;
+        }
+        let mut length = 1;
+        while length < rule.max_match_length
+            && j >= length
+            && history[j - length] == history[n - 1 - length]
+        {
+            length += 1;
+        }
+        if length < rule.allowed_length {
+            continue;
+        }
+        let candidate = history[j + 1];
+        match longest.iter_mut().find(|entry| entry.0 == candidate) {
+            Some((_, kept)) => *kept = (*kept).max(length),
+            None => longest.push((candidate, length)),
+        }
+    }
+    longest
+        .into_iter()
+        .map(|(token, length)| {
+            (
+                token,
+                rule.max_penalty
+                    .min(rule.multiplier * rule.base.powf((length - rule.allowed_length) as f64))
+                    as f32,
+            )
+        })
+        .collect()
+}
+
+/// The DRY history of one text stream, the publisher's `DryState`: the tokens that are not exempt,
+/// the newest `history_size` of them, and the table `dry_penalties` gives over them.
+#[derive(Debug)]
+pub struct DryState {
+    rule: DryRule,
+    /// The tokens that never enter the history and are never penalized.
+    exempt: Vec<u32>,
+    history: Vec<u32>,
+    penalties: Vec<(u32, f32)>,
+}
+
+impl DryState {
+    pub fn new(rule: DryRule, exempt: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            rule,
+            exempt: exempt.into_iter().collect(),
+            history: Vec::new(),
+            penalties: Vec::new(),
+        }
+    }
+
+    /// Takes a frame's token; an exempt one changes nothing.
+    pub fn update(&mut self, token: u32) {
+        if self.exempt.contains(&token) {
+            return;
+        }
+        self.history.push(token);
+        let extra = self.history.len().saturating_sub(self.rule.history_size());
+        self.history.drain(..extra);
+        self.penalties = dry_penalties(&self.history, &self.rule)
+            .into_iter()
+            .filter(|(token, _)| !self.exempt.contains(token))
+            .collect();
+    }
+
+    /// The penalties of the frame in flight: each token and the value subtracted from its logit.
+    pub fn penalties(&self) -> &[(u32, f32)] {
+        &self.penalties
+    }
+
+    #[cfg(test)]
+    fn history(&self) -> &[u32] {
+        &self.history
+    }
+}
+
+/// The text of the model's token stream, the publisher's `StreamDetokenizer`: a run of PAD and EOP
+/// renders as one space; a token whose text ends in an incomplete character waits for the tokens
+/// that complete it.
+#[derive(Debug)]
+pub struct TextStream {
+    tokenizer: Arc<tokenizers::Tokenizer>,
+    /// PAD and EOP: the frames without text.
+    silent: [u32; 2],
+    pending: Vec<u32>,
+    in_gap: bool,
+}
+
+impl TextStream {
+    pub fn new(tokenizer: Arc<tokenizers::Tokenizer>, silent: [u32; 2]) -> Self {
+        Self {
+            tokenizer,
+            silent,
+            pending: Vec::new(),
+            in_gap: false,
+        }
+    }
+
+    /// The new text of a frame.
+    pub fn push(&mut self, token: u32) -> Result<String> {
+        if self.silent.contains(&token) {
+            if self.in_gap {
+                return Ok(String::new());
+            }
+            self.in_gap = true;
+            return Ok(" ".to_owned());
+        }
+        self.in_gap = false;
+        self.pending.push(token);
+        let text = self
+            .tokenizer
+            .decode(&self.pending, false)
+            .map_err(|error| anyhow!("tokenizer decode: {error}"))?;
+        if text.ends_with('\u{FFFD}') {
+            return Ok(String::new());
+        }
+        self.pending.clear();
+        Ok(text)
     }
 }
 
@@ -705,6 +900,14 @@ mod tests {
     #[test]
     fn the_codec_modules_follow_the_published_order_and_names() -> Result<()> {
         let config = HaruConfig::from_value(&small())?;
+        for field in ["pad_token_id", "eop_token_id"] {
+            let mut bad = small();
+            bad[field] = json!(config.lm.vocab);
+            assert!(
+                HaruConfig::from_value(&bad).is_err(),
+                "{field} at vocab must be rejected"
+            );
+        }
         let census = config.census()?;
         let encoder = config.codec.encoder_modules(config.latent_dim);
         let decoder = config.codec.decoder_modules(config.latent_dim);
@@ -874,6 +1077,107 @@ mod tests {
         assert_eq!(transpose_taps(0, 3), [(0, 0), (3, -1)]);
         assert_eq!(transpose_taps(3, 3), [(0, 1), (3, 0)]);
         assert_eq!(transpose_taps(rows as u64 * 3 + 1, 3), [(1, 2), (4, 1)]);
+    }
+
+    /// A tokenizer whose tokens are the bytes of its text: the byte-level alphabet, one token a byte.
+    fn byte_tokenizer() -> Result<tokenizers::Tokenizer> {
+        let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect::<Vec<_>>();
+        alphabet.sort_unstable();
+        let vocab: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, character)| Ok((character.to_string(), u32::try_from(id)?)))
+            .collect::<Result<_>>()?;
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, Vec::new())
+            .build()
+            .map_err(|error| anyhow!("fixture model: {error}"))?;
+        let mut tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, false, false),
+        ));
+        tokenizer.with_decoder(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::default(),
+        ));
+        Ok(tokenizer)
+    }
+
+    /// The published cases of the publisher's sampling tests: the penalty of a repeat, its growth
+    /// and its cap, the state's exempt tokens and bounded history, the text stream's space and its
+    /// held characters.
+    #[test]
+    fn the_dry_penalties_and_the_text_stream_follow_the_published_rules() -> Result<()> {
+        let rule = DryRule::PUBLISHED;
+        let first = (0.8 * 1.75_f64.powf(1.0)) as f32;
+        assert_eq!(dry_penalties(&[1, 2, 3, 1, 2], &rule), vec![(3_u32, first)]);
+        assert!(dry_penalties(&[1, 2, 3, 4], &rule).is_empty());
+        assert!(dry_penalties(&[], &rule).is_empty());
+        let capped = DryRule {
+            max_penalty: 5.0,
+            ..rule
+        };
+        assert_eq!(
+            dry_penalties(&[7, 8, 9, 8], &capped),
+            vec![(9_u32, 0.8)],
+            "a match of the allowed length is a repeat"
+        );
+        let second = (0.8 * 1.75_f64.powf(2.0)) as f32;
+        assert_eq!(
+            dry_penalties(&[6, 7, 8, 9, 6, 7, 8], &capped),
+            vec![(9_u32, second)]
+        );
+        let twice = (0..20).chain(0..20).collect::<Vec<_>>();
+        assert_eq!(dry_penalties(&twice, &capped), vec![(0_u32, 5.0)]);
+
+        let short = DryRule {
+            lookback: 4,
+            max_match_length: 2,
+            ..rule
+        };
+        let mut state = DryState::new(short, [0]);
+        for token in [1, 0, 2, 0, 3, 1, 2] {
+            state.update(token);
+        }
+        assert_eq!(
+            state.history(),
+            &[1, 2, 3, 1, 2][..],
+            "an exempt token stays out of the history"
+        );
+        assert_eq!(state.penalties(), [(3_u32, first)].as_slice());
+        for token in 10..30 {
+            state.update(token);
+        }
+        assert_eq!(state.history().len(), short.history_size());
+
+        let tokenizer = Arc::new(byte_tokenizer()?);
+        let ids = |text: &str| -> Result<Vec<u32>> {
+            Ok(tokenizer
+                .encode(text, false)
+                .map_err(|error| anyhow!("fixture encode: {error}"))?
+                .get_ids()
+                .to_vec())
+        };
+        // Two ids outside the fixture's vocabulary stand for PAD and EOP: they are never decoded.
+        let silent = [256, 257];
+        let mut stream = TextStream::new(tokenizer.clone(), silent);
+        let mut pieces = Vec::new();
+        for token in ids("はい")? {
+            pieces.push(stream.push(token)?);
+        }
+        assert_eq!(pieces, ["", "", "は", "", "", "い"]);
+        let text = ids("abc")?;
+        let tokens = [
+            silent[0], silent[1], silent[0], text[0], text[1], silent[1], silent[1], text[2],
+        ];
+        let mut stream = TextStream::new(tokenizer, silent);
+        let mut joined = String::new();
+        for token in tokens {
+            joined.push_str(&stream.push(token)?);
+        }
+        assert_eq!(joined, " ab c", "a text token ends the silent run");
+        Ok(())
     }
 
     /// The frequencies against `10000^(-i / 128)` in F32: one at index 0, decreasing.
