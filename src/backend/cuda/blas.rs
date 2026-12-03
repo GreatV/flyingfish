@@ -1568,8 +1568,11 @@ impl Blas {
         })
     }
 
-    /// Full replacement allocation while the old workspace remains live.
+    /// Full replacement allocation while the old workspace remains live. A CUDA graph captured in
+    /// the frozen stage holds the workspace pointer recorded at its capture, so the replacement is
+    /// a fixed-operator binding.
     pub(crate) fn bind_workspace(&self, bytes: usize) -> Result<()> {
+        self.closure.bind_fixed()?;
         if bytes > self.workspace.borrow().len() {
             let workspace = self.stream.alloc_zeros::<u8>(bytes)?;
             *self.workspace.borrow_mut() = workspace;
@@ -3225,6 +3228,43 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn bind_workspace_is_refused_once_the_closure_is_ready() -> Result<()> {
+        let runtime =
+            std::env::temp_dir().join(format!("ff-bind-workspace-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime)?;
+        let result = (|| -> Result<()> {
+            let device = super::super::Device::new(0)?;
+            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let closure = Rc::new(super::super::closure::Closure::new(
+                true,
+                "bind workspace guard".into(),
+            ));
+            let blas = Blas::new(&device, &ops, &runtime, closure.clone())?;
+            let initial = blas.workspace_bytes();
+            blas.bind_workspace(initial + 1024 * 1024)?;
+            ensure!(
+                blas.workspace.borrow().len() == initial + 1024 * 1024,
+                "the workspace did not grow before Ready: {} against {initial}",
+                blas.workspace.borrow().len()
+            );
+            closure.freeze_fixed()?;
+            closure.ready(std::time::Instant::now())?;
+            let error = blas
+                .bind_workspace(initial + 2 * 1024 * 1024)
+                .expect_err("bind_workspace ran after Ready");
+            ensure!(error.to_string().contains("must precede Ready"), "{error}");
+            ensure!(
+                closure.assert_ready().is_err(),
+                "the late binding was not recorded"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&runtime);
+        result
     }
 
     #[test]
