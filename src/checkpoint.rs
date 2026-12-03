@@ -2497,6 +2497,25 @@ impl MappedCheckpoint {
         Ok(())
     }
 
+    /// The tensors a Q38-family checkpoint of `spec` publishes, as `manifest` expects them: text,
+    /// vision when `spec.vision` is set, and MTP.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn qwen35_expected(
+        spec: &crate::model_spec::ModelSpec,
+    ) -> Result<BTreeMap<String, ExpectedTensor>> {
+        let mut expected = BTreeMap::new();
+        Self::text_entries(spec, &mut expected)?;
+        if spec.vision.is_some() {
+            Self::qwen_vision_entries(
+                spec,
+                crate::model_spec::Architecture::Qwen35Text,
+                &mut expected,
+            )?;
+        }
+        Self::qwen35_mtp_entries(spec, &mut expected);
+        Ok(expected)
+    }
+
     /// Qwen3.5 MTP decoder: `mtp_layers` full-attention dense layers in the text layers' linear format, the
     /// `[hidden, 2 * hidden]` BF16 fusion projection and three BF16 RMSNorms; none when `mtp_layers` is 0.
     fn qwen35_mtp_entries(
