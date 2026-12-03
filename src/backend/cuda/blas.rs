@@ -1298,12 +1298,12 @@ impl Blas {
         Self::fp8_direct_rows(self.invariant_rows)
     }
 
+    /// The rows an NVFP4 weight serves on its codes; none when no NVFP4 operator is bound.
     pub(crate) fn direct_quant_rows(&self) -> std::ops::RangeInclusive<usize> {
-        if let Some(nvfp4) = &self.nvfp4 {
-            1..=nvfp4.direct_max_rows()
-        } else {
-            self.direct_fp8_rows()
-        }
+        1..=self
+            .nvfp4
+            .as_ref()
+            .map_or(0, |nvfp4| nvfp4.direct_max_rows())
     }
 
     pub(crate) fn bind_invariant(
@@ -2252,15 +2252,18 @@ impl Blas {
                 scale,
                 layout,
             } => {
-                let direct_rows = self.direct_fp8_rows();
+                let fp8 = self.fp8_ops()?;
+                let direct_rows = match layout {
+                    crate::fp8::Fp8ScaleLayout::PerChannel => 1..=fp8.channel_direct_rows(),
+                    crate::fp8::Fp8ScaleLayout::Block(_) => self.direct_fp8_rows(),
+                };
                 ensure!(
                     direct_rows.contains(&(x.shape[0] as usize)),
                     "direct FP8 rows={} exceeds the bound={} and requires materialized BF16 weight",
                     x.shape[0],
                     direct_rows.end()
                 );
-                self.fp8_ops()?
-                    .small_gemm(&self.stream, codes, scale, layout, x, y)
+                fp8.small_gemm(&self.stream, codes, scale, layout, x, y)
             }
             LinearWeightRef::NvFp4 {
                 codes,

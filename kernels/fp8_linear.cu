@@ -1,5 +1,6 @@
 // Row-major E4M3 codes; BF16 block-128 or per-output-channel scales.
-// CUDA M1..16 rounds weights in registers; larger M materializes BF16 weights.
+// CUDA M1..16 rounds weights in registers; a per-channel weight runs the fused MMA kernels above the
+// rows its operator's skinny table holds, up to the plan's last row; larger M materializes BF16 weights.
 // HIP projections decode BF16-rounded weights in SIMT registers or WMMA tiles.
 // Format: __nv_fp8_e4m3 (CUDA Math API).
 #include "gpu_compat.cuh"
@@ -918,6 +919,59 @@ FP8_SKINNY_ENTRY(16)
 FP8_SKINNY_CHANNEL_ENTRY(16)
 #undef FP8_SKINNY_ENTRY
 #undef FP8_SKINNY_CHANNEL_ENTRY
+
+#include "quant_mma_common.cuh"
+// Two E4M3 codes and the BF16 scale of their output row as a packed pair of BF16 weights.
+struct Fp8ChannelWeight {
+    __device__ __forceinline__ uint32_t operator()(uint16_t codes, __nv_bfloat16 scale) const {
+        const float2 value = e4m3_decode_pair(codes);
+        const float s = __bfloat162float(scale);
+        const __nv_bfloat162 weight = __floats2bfloat162_rn(value.x * s, value.y * s);
+        return uint32_t(__bfloat16_as_ushort(weight.x)) |
+               (uint32_t(__bfloat16_as_ushort(weight.y)) << 16);
+    }
+};
+// The per-channel MMA kernels: the weights are decoded in registers from the codes and the scales.
+// m64 serves 6 to 64 rows, 3 CTAs an SM; m128 serves the rows above them in tiles of 128 rows,
+// 2 CTAs an SM.
+extern "C" __global__ __launch_bounds__(256, 3) void fp8_channel_mma_bf16_m64(
+        const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x,
+        __nv_bfloat16* y, int m, int n, int k) {
+    quant_mma::mma_bf16<64, 1, 8>(w, scales, x, y, m, n, k, Fp8ChannelWeight{});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void fp8_channel_mma_bf16_m128(
+        const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x,
+        __nv_bfloat16* y, int m, int n, int k) {
+    quant_mma::mma_bf16<128, 2, 4>(w, scales, x, y, m, n, k, Fp8ChannelWeight{});
+}
+// An accumulator stored as the device's half: a non-finite value or a magnitude above 65504 latches
+// ff_fp16_store_fault.
+struct Fp8StoredHalf {
+    __device__ __forceinline__ unsigned short operator()(float value) const {
+        return __half_as_ushort(Fp8Half<__half>::store(value));
+    }
+};
+// An output row's table entry of an E4M3 code: f16_table_word of BF16(code times scale). Building a
+// table latches no fault; an entry that is the quiet NaN makes its products NaN, and the output's
+// store latches it.
+struct Fp8ChannelTableEntry {
+    __device__ __forceinline__ unsigned short operator()(uint8_t code, __nv_bfloat16 scale) const {
+        return f16_table_word(__float2bfloat16_rn(e4m3_decode(code) * __bfloat162float(scale)));
+    }
+};
+// The per-channel MMA kernel of sm_75: F16 inputs, the weights read from a table a output row built in
+// 57,344 bytes of dynamic shared memory; one CTA an SM. It serves 6 rows up to the plan's last row,
+// a tile of 128 rows a CTA.
+extern "C" __global__ __launch_bounds__(256, 1) void fp8_channel_mma_f16_m128(
+        const uint8_t* w, const __nv_bfloat16* scales, const __half* x,
+        __half* y, int m, int n, int k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+    quant_mma::mma_f16_table<128, 64, 2, 4>(
+        w, scales, x, y, m, n, k, Fp8ChannelTableEntry{}, Fp8StoredHalf{});
+#else
+    __trap();
+#endif
+}
 #else
 template<int M, bool PER_CHANNEL>
 __device__ void fp8_small_hip(
