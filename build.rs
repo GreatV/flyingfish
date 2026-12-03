@@ -166,6 +166,8 @@ fn compile_device(
             format!("-C target-cpu=sm_{sm} --cfg ff_sm75")
         } else if sm == 80 {
             format!("-C target-cpu=sm_{sm} --cfg ff_sm80")
+        } else if sm == 86 {
+            format!("-C target-cpu=sm_{sm} --cfg ff_sm86")
         } else if sm == 120 {
             format!("-C target-cpu=sm_{sm} --cfg ff_sm120")
         } else {
@@ -183,6 +185,9 @@ fn compile_device(
         h.update_str(&sm.to_string());
         h.update_str(&rustflags);
         h.update_str("-O3");
+        if sm == 80 {
+            h.update_str("sm80_d128_lb3");
+        }
         h.update_str(&tree_digest);
         jobs.push(DeviceJob {
             sm,
@@ -270,13 +275,39 @@ fn compile_device(
         } else {
             version
         };
-        let ptx_path = if (major, minor) != version {
+        let mut patched = if (major, minor) != version {
+            Some(format!("{prefix}\n.version {major}.{minor}\n{suffix}"))
+        } else {
+            None
+        };
+        if sm == 80 {
+            let mut text = patched.take().unwrap_or(ptx);
+            for sym in [
+                "attention_prefill_d128",
+                "attention_prefill_d128_bidirectional",
+                "attention_prefill_d128_prefix",
+                "attention_prefill_d128_window",
+                "attention_prefill_d72_bidirectional",
+            ] {
+                let needle = format!(".visible .entry {sym}(");
+                let start = text
+                    .find(&needle)
+                    .ok_or_else(|| format!("native attention sm_80 PTX missing {sym}"))?;
+                let close_paren = text[start..]
+                    .find(')')
+                    .ok_or_else(|| format!("native attention sm_80 PTX malformed {sym}"))?;
+                let open_brace = text[start + close_paren..]
+                    .find('{')
+                    .ok_or_else(|| format!("native attention sm_80 PTX missing body for {sym}"))?;
+                let insert_at = start + close_paren + open_brace;
+                text.insert_str(insert_at, "\n.maxntid 128, 1, 1\n.minnctapersm 3\n");
+            }
+            patched = Some(text);
+        }
+        let ptx_path = if let Some(text) = patched {
             let assembler_input = target.join("attention_native.ptx");
-            fs::write(
-                &assembler_input,
-                format!("{prefix}\n.version {major}.{minor}\n{suffix}"),
-            )
-            .map_err(|e| format!("set native attention PTX ISA sm_{sm}: {e}"))?;
+            fs::write(&assembler_input, text)
+                .map_err(|e| format!("set native attention PTX ISA sm_{sm}: {e}"))?;
             assembler_input
         } else {
             ptx_path

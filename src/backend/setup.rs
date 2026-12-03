@@ -197,6 +197,14 @@ pub(crate) const DECODER_F32_NARROW_FP16: &str = "vision_downcast_f32_to_f16_che
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) const DECODER_F32_NARROW_BF16: &str = "vision_downcast_f32_to_bf16_checked";
 
+#[cfg(feature = "cuda")]
+pub(crate) const IMAGE_D128_SINGLE_PV_Q128: &str =
+    "attention_prefill_d128_bidirectional_single_pv_q128";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const IMAGE_D128_Q128_SMEM_BYTES: u32 = 65_536;
+#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
+pub(crate) const IMAGE_D128_Q128_TILE: usize = 128;
+
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecoderNarrow {
@@ -556,6 +564,12 @@ impl DeviceArchitecture {
             Self::Cuda(sm) if *sm < 80 => DECODER_F32_NARROW_FP16,
             Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => DECODER_F32_NARROW_BF16,
         }
+    }
+
+    // BQ=128 (32 Q rows/warp, 65536 B SMEM) single-PV D128 prefill for sm_80.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn image_d128_q128_eligible(&self, optin_shared_bytes: usize) -> bool {
+        matches!(self, Self::Cuda(80)) && optin_shared_bytes >= IMAGE_D128_Q128_SMEM_BYTES as usize
     }
 }
 
@@ -1233,5 +1247,20 @@ mod long_tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn image_d128_q128_qualifies_sm80_and_skips_other_arches() {
+        let arch = DeviceArchitecture::Cuda(80);
+        assert!(arch.image_d128_q128_eligible(166_912));
+        assert!(arch.image_d128_q128_eligible(IMAGE_D128_Q128_SMEM_BYTES as usize));
+        assert!(!arch.image_d128_q128_eligible(IMAGE_D128_Q128_SMEM_BYTES as usize - 1));
+        assert!(!arch.image_d128_q128_eligible(49_152));
+        assert_eq!(arch.image_d128_full_symbol(), IMAGE_D128_SINGLE_PV);
+        for sm in [75, 86, 89, 90, 120] {
+            assert!(!DeviceArchitecture::Cuda(sm).image_d128_q128_eligible(232_448));
+        }
+        assert!(!DeviceArchitecture::Hip("gfx1100".into()).image_d128_q128_eligible(232_448));
+        assert!(!DeviceArchitecture::Tpu("TPU v6e".into()).image_d128_q128_eligible(232_448));
     }
 }
