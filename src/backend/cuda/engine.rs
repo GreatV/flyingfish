@@ -1081,6 +1081,7 @@ impl Engine {
                 &self.device.key,
                 bucket,
                 self.capacity,
+                super::calibrate::head_geometry(&self.config),
             );
             self.closure.preflight(&[path])?;
             self.closure
@@ -1684,14 +1685,11 @@ impl Engine {
         if self.decode.is_some() {
             return Ok(());
         }
-        let gqa = self.config.num_attention_heads / self.config.num_key_value_heads;
-        let q_heads = self.config.num_attention_heads;
         let calibrated = super::calibrate::load_recorded(
             &self.device,
             &self.runtime,
             self.capacity,
-            gqa,
-            q_heads,
+            super::calibrate::head_geometry(&self.config),
         )?;
         let setup = crate::backend::setup::Setup::select(
             self.device.info.clone(),
@@ -6410,9 +6408,13 @@ impl Engine {
         use super::closure::Attention as Kind;
         for &kind in &profile.attention {
             paths.push(match kind {
-                Kind::Decode => {
-                    super::calibrate::cache_path(&self.runtime, &key, bucket, self.capacity)
-                }
+                Kind::Decode => super::calibrate::cache_path(
+                    &self.runtime,
+                    &key,
+                    bucket,
+                    self.capacity,
+                    super::calibrate::head_geometry(&self.config),
+                ),
                 Kind::Draft | Kind::Verify | Kind::Tree => {
                     let spec = self
                         .spec
@@ -6424,6 +6426,16 @@ impl Engine {
                         Kind::Tree => self.spec_budget.rows(),
                         Kind::Decode => anyhow::bail!("decode attention has no multirow cache"),
                     };
+                    let draft = &spec.draft.config;
+                    let heads = if kind == Kind::Draft {
+                        [
+                            draft.num_attention_heads,
+                            draft.num_key_value_heads,
+                            draft.kv_dim(),
+                        ]
+                    } else {
+                        super::calibrate::head_geometry(&self.config)
+                    };
                     super::multi_calibrate::cache_path(
                         &self.runtime,
                         &key,
@@ -6434,6 +6446,7 @@ impl Engine {
                             capacity: self.capacity,
                         },
                         kind == Kind::Tree,
+                        heads,
                     )
                 }
             });
