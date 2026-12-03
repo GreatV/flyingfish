@@ -6111,14 +6111,18 @@ impl Engine {
         }
         let draft_ms = draft_start.elapsed().as_secs_f64() * 1000.0;
         let verify_start = std::time::Instant::now();
-        let predictions = self.verify_tree(
-            &tree,
-            trace.map(|trace| Target {
-                trace,
-                prefix,
-                skip: 0,
-            }),
-        )?;
+        let predictions = {
+            #[cfg(all(test, feature = "cuda"))]
+            let _range = super::profile::Range::new(true, c"tree_round_verify");
+            self.verify_tree(
+                &tree,
+                trace.map(|trace| Target {
+                    trace,
+                    prefix,
+                    skip: 0,
+                }),
+            )?
+        };
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
         let eos = self
             .spec
@@ -6128,7 +6132,11 @@ impl Engine {
             .clone();
         let plan = tree.select(&predictions, limit, &eos)?;
         let commit_start = std::time::Instant::now();
-        self.commit_tree(&tree, &plan, &eos)?;
+        {
+            #[cfg(all(test, feature = "cuda"))]
+            let _range = super::profile::Range::new(true, c"tree_round_commit");
+            self.commit_tree_checked(&tree, &plan, &eos, &predictions)?;
+        }
         let commit_ms = commit_start.elapsed().as_secs_f64() * 1000.0;
         Ok(crate::dspark::Round {
             logits_rows: plan.rows.clone(),

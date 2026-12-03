@@ -2146,6 +2146,119 @@ fn target_hidden_capture_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window and the MiniCPM5 target and draft"]
+fn tree_round_reuses_verified_predictions_gpu() -> Result<()> {
+    for budget in [SpecBudget::Tree16, SpecBudget::Tree32, SpecBudget::Tree64] {
+        let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
+        let settings = Settings {
+            tree_builder: TreeBuilder::Waves,
+            spec_budget: budget,
+            spec_graph: true,
+            draft_model: Some(PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?)),
+            runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
+            prefix_cache: false,
+            device_budget_gib: None,
+            kv_format: crate::kv::KvFormat::Bf16,
+        };
+        Engine::calibrate(&target, 0, 128, Some(16), settings.clone())?;
+        let mut model = Engine::load(&target, 0, 128, Some(16), settings)?;
+        let mut ids = vec![19, 31, 131];
+        model.set_spec_graph(false)?;
+        let first = loop {
+            model.reset()?;
+            let anchor = model.prefill(&ids, None)?;
+            let round = model.spec_round(8, None, "")?;
+            println!("TREE_ROUND_VERIFY_BYTES {}", round.predictions.len() * 4);
+            if round.output.len() > 1 {
+                break round.output[0];
+            }
+            ensure!(
+                ids.len() < 32,
+                "no accepted edge for the truncation control"
+            );
+            ids.push(anchor);
+        };
+        for graph in [false, true] {
+            model.set_spec_graph(graph)?;
+            for builder in [TreeBuilder::Serial, TreeBuilder::Waves] {
+                model.tree_builder = builder;
+                for (limit, eos) in [
+                    (8, &[][..]),
+                    (1, &[][..]),
+                    (8, std::slice::from_ref(&first)),
+                ] {
+                    model.reset()?;
+                    model.prefill(&ids, None)?;
+                    model.set_spec_eos(eos)?;
+                    let round = model.spec_round(limit, None, "")?;
+                    let rows = round.predictions.len();
+                    println!("TREE_ROUND_VERIFY_BYTES {}", rows * 4);
+                    ensure!(
+                        rows == budget.rows(),
+                        "tree did not fill its production budget"
+                    );
+                    let state = model
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.tree.as_ref())
+                        .context("tree state missing")?;
+                    let stream = &model.device.stream;
+                    let tokens = stream.clone_dtoh(&state.ids().slice(..rows))?;
+                    let ancestors = stream.clone_dtoh(&state.ancestors().slice(..rows))?;
+                    let mut parents = vec![-1];
+                    for (row, &mask) in ancestors.iter().enumerate().skip(1) {
+                        let earlier = mask & ((1u64 << row) - 1);
+                        ensure!(earlier > 0, "verified node has no parent");
+                        parents.push(earlier.ilog2() as i32);
+                    }
+                    let tree =
+                        crate::tree::Tree::edges(&tokens, &parents, ids.len(), model.capacity)?;
+                    let logits = model.decode_logits()?;
+                    let kv = model.kv_snapshot(0, model.position())?;
+                    let continuation = model.decode(false, None)?;
+                    model.reset()?;
+                    model.prefill(&ids, None)?;
+                    let predictions = model.verify_tree(&tree, None)?;
+                    let plan = tree.select(&predictions, limit, eos)?;
+                    ensure!(
+                        predictions == round.predictions
+                            && plan.output == round.output
+                            && plan.rows == round.logits_rows
+                            && plan.position == round.position,
+                        "round differs from independent verification"
+                    );
+                    ensure!(
+                        round.output[0] == first
+                            && if limit == 1 || !eos.is_empty() {
+                                round.output.len() == 1
+                            } else {
+                                round.output.len() > 1
+                            },
+                        "EOS/limit control did not distinguish the accepted edge"
+                    );
+                    ensure!(
+                        model.verification_logits(plan.logits_row)? == logits,
+                        "selected verification logits differ"
+                    );
+                    model.commit_tree(&tree, &plan, eos)?;
+                    ensure!(
+                        model.decode_logits()? == logits
+                            && model.kv_snapshot(0, model.position())? == kv
+                            && model.decode(false, None)? == continuation,
+                        "public commit changed logits, committed KV or continuation"
+                    );
+                }
+            }
+        }
+    }
+    println!(
+        "PASS tree round predictions, selected logits, committed KV and continuation for Tree16/32/64, both builders, eager and graph, limit and EOS"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a full-model GPU window, FF_Q38_MODEL and a calibrated FLYINGFISH_RUNTIME_DIR"]
 fn q38_tail_prefill_after_ready_uses_bound_linear_bucket() -> Result<()> {
