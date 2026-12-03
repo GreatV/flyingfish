@@ -4485,10 +4485,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
     fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> Result<()> {
         use super::super::ops::CommonOpsRef;
-        use cudarc::driver::sys;
         let stream = &device.stream;
         let common = CommonOpsRef::new(&device.ctx)?;
         let mut defects = 0;
@@ -4579,13 +4577,25 @@ mod tests {
                         Ok(())
                     };
                     if graph {
-                        stream.begin_capture(
-                            sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                        )?;
-                        let result = execute();
-                        let capture = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-                        result?;
-                        capture?.context("empty fused GDN graph")?.launch()?;
+                        #[cfg(feature = "cuda")]
+                        {
+                            use cudarc::driver::sys;
+                            stream.begin_capture(
+                                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                            )?;
+                            let result = execute();
+                            let capture = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+                            result?;
+                            capture?.context("empty fused GDN graph")?.launch()?;
+                        }
+                        #[cfg(feature = "rocm")]
+                        {
+                            let capture = stream.begin_capture()?;
+                            let result = execute();
+                            let graph = capture.finish();
+                            result?;
+                            graph?.launch()?;
+                        }
                     } else {
                         execute()?;
                     }
@@ -4646,6 +4656,27 @@ mod tests {
             "DEFECT fused GDN byte identity cases={defects}"
         );
         Ok(())
+    }
+
+    /// The fused GDN step against the unfused one on MiniCPM's spec: the fused kernel serves 32
+    /// value heads.
+    #[test]
+    #[ignore = "requires an exclusive GPU window"]
+    fn gdn_fused_identity_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = crate::backend::cuda::Device::new(0)?;
+        let root = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/minicpm-config.json"
+        )))?;
+        let minicpm = crate::model_spec::ModelSpec::minicpm(
+            &root,
+            &serde_json::json!({"eos_token_id": [248044, 248046]}),
+        )?;
+        fused_step_identity(&device, GdnSpec::from_model(&minicpm)?)
     }
 
     #[test]
