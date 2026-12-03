@@ -611,6 +611,17 @@ impl RouteOps {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn half_logits_f32(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Tensor<bf16, 2>,
+        router: Tensor<bf16, 2>,
+        logits: &mut TensorMut<f32, 2>,
+    ) -> Result<()> {
+        self.logits_f32_with_operands(stream, x, router, logits, bs::cudaDataType_t::CUDA_R_16F)
+    }
+
     pub fn workspace_bytes(&self) -> usize {
         self.completed.len() * size_of::<u32>()
     }
@@ -626,6 +637,24 @@ impl RouteOps {
         x: Tensor<bf16, 2>,
         router: Tensor<bf16, 2>,
         logits: &mut TensorMut<f32, 2>,
+    ) -> Result<()> {
+        self.logits_f32_with_operands(
+            stream,
+            x,
+            router,
+            logits,
+            #[cfg(feature = "cuda")]
+            bs::cudaDataType_t::CUDA_R_16BF,
+        )
+    }
+
+    fn logits_f32_with_operands(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Tensor<bf16, 2>,
+        router: Tensor<bf16, 2>,
+        logits: &mut TensorMut<f32, 2>,
+        #[cfg(feature = "cuda")] operand: bs::cudaDataType_t,
     ) -> Result<()> {
         let (rows, experts, hidden) = self.validate_logits(stream, x, router, logits)?;
         #[cfg(feature = "rocm")]
@@ -656,10 +685,10 @@ impl RouteOps {
                     hidden as i32,
                     (&alpha as *const f32).cast(),
                     router.ptr as *const core::ffi::c_void,
-                    bs::cudaDataType_t::CUDA_R_16BF,
+                    operand,
                     hidden as i32,
                     x.ptr as *const core::ffi::c_void,
-                    bs::cudaDataType_t::CUDA_R_16BF,
+                    operand,
                     hidden as i32,
                     (&beta as *const f32).cast(),
                     logits.0.ptr as *mut core::ffi::c_void,
