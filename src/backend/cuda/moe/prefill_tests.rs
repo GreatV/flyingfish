@@ -7,9 +7,9 @@ use super::combine::{
 };
 use super::prefill::{
     GEMM1_PTR_WORDS, GEMM2_PTR_WORDS, MAX_EXPERTS, MoePrefill, MoePrefillContribute,
-    MoePrefillFinish, PrefillOps, d2h_active_total_word, d2h_window_words, group_runs,
-    prefill_layout, prefill_scratch_bytes, prefill_scratch_bytes_mixed,
-    prefill_scratch_bytes_mixed_with_boundary, problem_order,
+    MoePrefillFinish, PrefillOps, d2h_window_words, group_runs, prefill_layout,
+    prefill_scratch_bytes, prefill_scratch_bytes_mixed, prefill_scratch_bytes_mixed_with_boundary,
+    problem_order, read_count_window,
 };
 use super::reference::{self, Combine, MoeDims, MoeFixture};
 use super::testing;
@@ -1056,28 +1056,31 @@ fn hip_fp8_prefill_reference(
     Ok(errors.into_iter().sum())
 }
 
-/// Stage capacities: the D2H window holds counts[E], the 256-byte-aligned
-/// active total and offsets[E+1] for every experts count up to MAX_EXPERTS,
-/// and the pointer blocks hold one A/B/C pointer per active expert plus the
-/// shared entries.
 #[test]
 fn stage_capacity_math() {
-    for experts in [1usize, 2, 8, 255, 256, 257, 1023, MAX_EXPERTS] {
-        let padded_counts = up256(experts as u64 * 4) as usize;
-        assert_eq!(d2h_active_total_word(experts), padded_counts / 4);
-        assert_eq!(
-            d2h_window_words(experts),
-            padded_counts / 4 + up256(4) as usize / 4 + experts + 1,
-            "experts={experts}"
-        );
-    }
     for experts in 1..=MAX_EXPERTS {
-        assert!(
-            d2h_window_words(experts) <= d2h_window_words(MAX_EXPERTS),
-            "D2H window exceeds the stage capacity at experts={experts}"
+        let sentinel = experts * 4;
+        let counts_at = up256((sentinel + 4) as u64) as usize;
+        let total_at = counts_at + up256(sentinel as u64) as usize;
+        let words = (total_at - sentinel) / 4 + 1;
+        assert_eq!(d2h_window_words(experts), words);
+        assert!(words <= d2h_window_words(MAX_EXPERTS));
+        let counts: Vec<i32> = (0..experts).map(|e| (e % 7) as i32).collect();
+        let total = counts.iter().sum::<i32>();
+        let mut readback = vec![-99; words];
+        let first = (counts_at - sentinel) / 4;
+        readback[first..first + experts].copy_from_slice(&counts);
+        readback[0] = total;
+        readback[words - 1] = total;
+        assert_eq!(
+            read_count_window(&readback, experts).unwrap(),
+            (counts.as_slice(), total as u64)
         );
+        readback[0] += 1;
+        assert!(read_count_window(&readback, experts).is_err());
     }
-    assert_eq!(d2h_window_words(MAX_EXPERTS), 2113);
+    assert_eq!(d2h_window_words(256) * 4, 1284);
+    assert_eq!(d2h_window_words(MAX_EXPERTS) * 4, 4356);
     assert_eq!(GEMM1_PTR_WORDS, 4 * (MAX_EXPERTS + 2));
     assert_eq!(GEMM2_PTR_WORDS, 4 * (MAX_EXPERTS + 1));
 }
@@ -2848,22 +2851,23 @@ fn prefill_pos_of_bounds_gpu() -> Result<()> {
 
 #[test]
 fn stage_accounting_is_pinned() {
-    assert_eq!(super::prefill::stage_host_pinned_bytes(), 74_084);
+    assert_eq!(super::prefill::stage_host_pinned_bytes(), 69_988);
     assert_eq!(super::prefill::stage_device_bytes(), 69_736);
 }
 
 fn check_compact_dispatch(
     d: &crate::backend::cuda::Device,
-    rows: usize,
-    hidden: usize,
+    module: &Arc<crate::backend::gpu::CudaModule>,
+    dimensions: (usize, usize, usize),
     live: usize,
     from_slots: bool,
 ) -> Result<()> {
     let s = &d.stream;
-    let (experts, top_k) = (256usize, 8usize);
+    let (rows, hidden, experts) = dimensions;
+    let top_k = 8usize;
     let assignments = rows * top_k;
     let mut ids: Vec<i32> = (0..assignments)
-        .map(|a| ((a / top_k * 13 + a % top_k * 17) % 255 + 1) as i32)
+        .map(|a| ((a / top_k * 13 + a % top_k * 17) % (experts - 1) + 1) as i32)
         .collect();
     let mut active = vec![0u32; assignments];
     if live == assignments {
@@ -2921,7 +2925,6 @@ fn check_compact_dispatch(
     let permuted = s.alloc_zeros::<bf16>(live.max(1) * hidden)?;
     let sentinel = bf16::from_f32(-4.0);
     let contributions = s.clone_htod(&vec![sentinel; assignments * hidden])?;
-    let module = cubin::module(&d.ctx, "moe_prefill")?;
     let count = module.load_function("moe_count_scan")?;
     let permute = module.load_function("moe_permute")?;
     let scatter = module.load_function("moe_scatter")?;
@@ -2989,10 +2992,22 @@ fn check_compact_dispatch(
             s.clone_dtoh(&counts)? == want_counts,
             "compact counts repeat={repeat}"
         );
+        let actual_offsets = s.clone_dtoh(&offsets)?;
         anyhow::ensure!(
-            s.clone_dtoh(&offsets)? == want_offsets,
+            actual_offsets == want_offsets,
             "compact offsets repeat={repeat}"
         );
+        anyhow::ensure!(
+            s.clone_dtoh(&cursor)? == want_offsets[..experts],
+            "compact initial cursors"
+        );
+        if experts > 32 && want_offsets[32] > 0 {
+            let within_group = actual_offsets[32] - want_counts[..32].iter().sum::<i32>();
+            anyhow::ensure!(
+                within_group == 0 && actual_offsets[32] != within_group,
+                "expert 32 fails to distinguish a dropped group carry"
+            );
+        }
         anyhow::ensure!(
             s.clone_dtoh(&total)? == [live as i32],
             "compact active total"
@@ -3075,6 +3090,38 @@ fn check_compact_dispatch(
     Ok(())
 }
 
+fn check_prefix_boundaries(
+    d: &crate::backend::cuda::Device,
+    module: &Arc<crate::backend::gpu::CudaModule>,
+) -> Result<()> {
+    for experts in [31, 32, 33, 255, 256, 257, 1023, 1024] {
+        for from_slots in [false, true] {
+            for live in [0, 4, 2056] {
+                check_compact_dispatch(d, module, (257, 8, experts), live, from_slots)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "CUDA GPU, include the sm_86 cubin for the warp scan on Ada"]
+fn prefill_warp_prefix_gpu() -> Result<()> {
+    use cudarc::nvrtc::Ptx;
+    let d = crate::backend::cuda::Device::new(0)?;
+    let arch = cubin::capability(&d.ctx)?;
+    let sm = if arch == 89 { 86 } else { arch };
+    let bytes = cubin::bytes("moe_prefill", sm)
+        .with_context(|| format!("missing sm_{sm} prefill cubin"))?;
+    let module = d.ctx.load_module(Ptx::from_binary(bytes.to_vec()))?;
+    check_prefix_boundaries(&d, &module)?;
+    eprintln!(
+        "PASS sm_{sm} two-CTA prefix scan across eight expert extents with exact cursors and carry control"
+    );
+    Ok(())
+}
+
 /// Small frozen case for the prefill racecheck: rows=64, E=16, K=4, H=128,
 /// I=64 exercises count/scan/permute/GEMMs/silu/scatter/shared_scale/
 /// combine once each within a sanitizer budget.
@@ -3082,6 +3129,7 @@ fn check_compact_dispatch(
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_racecheck_small_gpu() -> Result<()> {
     let d = crate::backend::cuda::Device::new(0)?;
+    let module = cubin::module(&d.ctx, "moe_prefill")?;
     for (rows, hidden, active) in [
         (1, 128, 0),
         (257, 2048, 2056),
@@ -3090,10 +3138,11 @@ fn prefill_racecheck_small_gpu() -> Result<()> {
         (19, 260, 3),
     ] {
         for from_slots in [false, true] {
-            check_compact_dispatch(&d, rows, hidden, active, from_slots)?;
+            check_compact_dispatch(&d, &module, (rows, hidden, 256), active, from_slots)?;
         }
     }
     let s = &d.stream;
+    check_prefix_boundaries(&d, &module)?;
     let fx = reference::fixture(MoeDims::new(64, 16, 4, 128, 64), 0);
     let (experts, top_k, hidden, inter) = (
         fx.dims.experts,
@@ -3579,7 +3628,10 @@ fn prefill_stage_backtoback_gpu() -> Result<()> {
         inter,
         None,
     )?;
-    let scratch_buf: CudaSlice<u8> = s.alloc_zeros(scratch_bytes as usize)?;
+    let mut scratch_buf: CudaSlice<u8> = s.alloc_zeros(scratch_bytes as usize)?;
+    let first = experts * 4;
+    let end = first + d2h_window_words(experts) * 4;
+    s.memcpy_htod(&vec![0xa5u8; end], &mut scratch_buf.slice_mut(..end))?;
     let (scratch_ptr, _gs) = scratch_buf.device_ptr(s);
     let scratch = Scratch {
         ptr: scratch_ptr,
@@ -3592,7 +3644,7 @@ fn prefill_stage_backtoback_gpu() -> Result<()> {
         seg: s.clone_htod(fx.shared_expert_gate.as_slice())?,
     };
     let rows = fx.dims.rows;
-    let (ids, weights) = planted_uniform(rows, experts, top_k);
+    let (ids, weights) = planted_skewed(rows, top_k);
     let gens = vec![1u64; rows * top_k];
     let run_once = |y: &CudaSlice<bf16>| -> Result<()> {
         let bufs = case_bufs(
@@ -3632,7 +3684,35 @@ fn prefill_stage_backtoback_gpu() -> Result<()> {
         all_equal,
         "back-to-back prefill outputs diverged: the stage mirror was rewritten before a queued copy completed"
     );
-    eprintln!("moe_prefill H1 back-to-back 3x outputs bitwise-identical PASS");
+    let bytes = s.clone_dtoh(&scratch_buf.slice(first..end))?;
+    let mut words: Vec<i32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|v| i32::from_ne_bytes(*v))
+        .collect();
+    let mut wanted = vec![0i32; experts];
+    for &id in &ids {
+        wanted[id as usize] += 1;
+    }
+    let (counts, active) = read_count_window(&words, experts)?;
+    anyhow::ensure!(
+        counts == wanted && active == ids.len() as u64,
+        "count readback differs"
+    );
+    anyhow::ensure!(
+        words[1] == i32::from_ne_bytes([0xa5; 4]),
+        "count padding overwritten"
+    );
+    words[0] += 1;
+    anyhow::ensure!(
+        read_count_window(&words, experts).is_err(),
+        "mismatched scan sentinel accepted"
+    );
+    eprintln!(
+        "PASS prefill back-to-back outputs and {}-byte count window",
+        bytes.len()
+    );
     Ok(())
 }
 
