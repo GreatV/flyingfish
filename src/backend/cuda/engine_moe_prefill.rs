@@ -102,12 +102,24 @@ fn record_route_trace(
     Ok(())
 }
 
+fn trace_hidden_words(words: &[bf16], physical_half: bool) -> Vec<f32> {
+    if physical_half {
+        words
+            .iter()
+            .map(|word| half::f16::from_bits(word.to_bits()).to_f32())
+            .collect()
+    } else {
+        words.iter().map(|word| word.to_f32()).collect()
+    }
+}
+
 fn record_span_moe_trace(
     trace: &mut Trace,
     stream: &Arc<CudaStream>,
     route_prefix: &str,
     slice: (usize, usize, usize),
     span_peer: (&Span, bool),
+    physical_half: bool,
 ) -> Result<()> {
     let (base, rows, top_k) = slice;
     let (span, on_peer) = span_peer;
@@ -126,7 +138,7 @@ fn record_span_moe_trace(
         trace.add(
             format!("{route_prefix}.moe.routed"),
             vec![rows, hidden],
-            routed.iter().map(|value| value.to_f32()).collect(),
+            trace_hidden_words(&routed, physical_half),
         )?;
     } else {
         let mut contributions = vec![bf16::ZERO; rows * top_k * hidden];
@@ -142,7 +154,7 @@ fn record_span_moe_trace(
         trace.add(
             format!("{route_prefix}.moe.contributions"),
             vec![rows, top_k, hidden],
-            contributions.iter().map(|value| value.to_f32()).collect(),
+            trace_hidden_words(&contributions, physical_half),
         )?;
     }
     Ok(())
@@ -153,6 +165,7 @@ fn record_wave_hidden_trace(
     waves: &[Wave],
     layer: (usize, usize, bool),
     hidden: usize,
+    physical_half: bool,
     ffn_span: Option<&[bf16]>,
     residual_span: &[bf16],
 ) -> Result<()> {
@@ -188,11 +201,7 @@ fn record_wave_hidden_trace(
             trace.add(
                 format!("{prefix}.{ffn_name}"),
                 vec![1, rows, hidden],
-                ffn[row_start * hidden..row_end * hidden]
-                    .iter()
-                    .copied()
-                    .map(bf16::to_f32)
-                    .collect(),
+                trace_hidden_words(&ffn[row_start * hidden..row_end * hidden], physical_half),
             )?;
         }
         ensure!(
@@ -205,11 +214,10 @@ fn record_wave_hidden_trace(
         trace.add(
             format!("{prefix}.{layer_name}"),
             vec![1, rows, hidden],
-            residual_span[row_start * hidden..row_end * hidden]
-                .iter()
-                .copied()
-                .map(bf16::to_f32)
-                .collect(),
+            trace_hidden_words(
+                &residual_span[row_start * hidden..row_end * hidden],
+                physical_half,
+            ),
         )?;
     }
     Ok(())
@@ -1235,7 +1243,13 @@ impl Prefill {
                 peer.plan.cpu().len()
             );
             peer.contribute(
-                device,
+                (
+                    device,
+                    decode
+                        .peer
+                        .as_ref()
+                        .context("missing prefill peer binding")?,
+                ),
                 slots,
                 span,
                 &self.gpu.cpu_arithmetic,
@@ -1268,7 +1282,8 @@ impl Prefill {
             );
         }
         self.gpu.read_ahead.begin_layer(slots, layer, plan)?;
-        self.cpu.prepare(&self.gpu, span, slots, layer, plan)?;
+        self.cpu
+            .prepare(&self.gpu, span, slots, layer, plan, decode.physical_half)?;
         self.gpu
             .prepare_tables(&device.stream, slots, layer, plan)?;
         if !self.cpu.experts.is_empty() {
@@ -1342,6 +1357,10 @@ impl Prefill {
         gpu_result?;
         host_result?;
         disk_result?;
+        Cpu::encode_output(
+            &mut self.cpu.out.as_mut_slice()?[..cpu_choices * self.geometry.hidden as usize],
+            decode.physical_half,
+        )?;
         self.cpu
             .upload(&self.gpu.mailbox, stream, span, &mut slots.events)?;
         // SAFETY: the complete routed union contains exactly rows*top_k u32 words.
@@ -1504,13 +1523,14 @@ impl Prefill {
 impl PeerPrefill {
     fn contribute(
         &mut self,
-        device: &Device,
+        devices: (&Device, &PeerDecode),
         slots: &mut Slots,
         span: &Span,
         cpu_arithmetic: &[bool],
         run: (u32, u32, BoundFfn),
         resident_slots: &mut Vec<u32>,
     ) -> Result<()> {
+        let (device, peer) = devices;
         let (layer, rows, ffn) = run;
         let BoundFfn::Moe {
             shared,
@@ -1590,6 +1610,9 @@ impl PeerPrefill {
                 stream.as_ref(),
             )
             .context("cuMemcpyPeerAsync prefill weights 0->1")?;
+        }
+        if let Some(handles) = &peer.convert_peer {
+            Decode::convert_peer_words(stream, handles, dst_x, rows as usize * hidden, true)?;
         }
         let tables = self.tables.bindings(stream, 0, geometry.experts)?;
         let active_ptr = self.active.device_ptr(stream).0;
@@ -1738,6 +1761,15 @@ impl PeerPrefill {
         self.join_event.record(stream)?;
         device.stream.wait(&self.join_event)?;
         device.ctx.bind_to_thread()?;
+        if let Some(handles) = &peer.convert_peer {
+            Decode::convert_peer_words(
+                &device.stream,
+                handles,
+                dst_routed.ptr,
+                rows as usize * hidden,
+                false,
+            )?;
+        }
         let ticket = slots.events.record(&device.stream)?;
         resident_slots.clear();
         for &expert in self.plan.resident() {
@@ -2255,6 +2287,7 @@ impl Engine {
                             &route_prefix,
                             (base, rows, top_k),
                             (span, *slot_layer >= prefill.capacity.gpu0_layers),
+                            decode.physical_half,
                         )?;
                     }
                 }
@@ -2297,6 +2330,7 @@ impl Engine {
                                 &route_prefix,
                                 (row_start, traced_rows, top_k),
                                 (span, on_peer),
+                                decode.physical_half,
                             )?;
                         }
                     }
@@ -2305,6 +2339,7 @@ impl Engine {
                         waves,
                         (layer, self.trace_layer, all_layers),
                         hidden,
+                        decode.physical_half,
                         selected_layer.then_some(ffn_trace.as_slice()),
                         &residual_trace,
                     )?;
@@ -2408,6 +2443,31 @@ impl Engine {
 }
 
 impl Cpu {
+    fn decode_input(words: &mut [bf16], physical_half: bool) -> Result<()> {
+        if physical_half {
+            for word in words {
+                let value = half::f16::from_bits(word.to_bits()).to_f32();
+                ensure!(value.is_finite(), "nonfinite FP16 prefill CPU expert input");
+                *word = bf16::from_f32(value);
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_output(words: &mut [bf16], physical_half: bool) -> Result<()> {
+        if physical_half {
+            for word in words {
+                let value = word.to_f32();
+                ensure!(
+                    value.is_finite() && value.abs() <= 65_504.0,
+                    "prefill CPU expert contribution exceeds finite FP16 range"
+                );
+                *word = bf16::from_bits(half::f16::from_f32(value).to_bits());
+            }
+        }
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         gpu: &Gpu,
@@ -2415,6 +2475,7 @@ impl Cpu {
         slots: &Slots,
         layer: u32,
         plan: &SpanPlan,
+        physical_half: bool,
     ) -> Result<()> {
         self.choices.clear();
         self.rows.clear();
@@ -2503,7 +2564,10 @@ impl Cpu {
             }
         }
         gpu.mailbox.synchronize()?;
-        Ok(())
+        Self::decode_input(
+            &mut self.x.as_mut_slice()?[..self.rows.len() * geometry.hidden as usize],
+            physical_half,
+        )
     }
 
     fn upload(
@@ -2847,6 +2911,101 @@ mod tests {
     };
 
     #[test]
+    fn prefill_cpu_experts_exchange_physical_words() -> Result<()> {
+        let raw = [0xdead, 0x3c00, 0xb800, 0x8000, 0xbeef];
+        let mut words = raw.map(bf16::from_bits);
+        assert_eq!(trace_hidden_words(&words[1..4], true), [1.0, -0.5, -0.0]);
+        let mut trace = Trace::default();
+        record_wave_hidden_trace(
+            &mut trace,
+            &[(0, 1, 0, true, "cpu".to_owned())],
+            (0, 0, false),
+            3,
+            true,
+            Some(&words[1..4]),
+            &words[1..4],
+        )?;
+        assert_eq!(trace.values("cpu.ffn")?, [1.0, -0.5, -0.0]);
+        assert_eq!(trace.values("cpu.layer.0")?, [1.0, -0.5, -0.0]);
+        Cpu::decode_input(&mut words[1..4], true)?;
+        assert_eq!(
+            words.map(bf16::to_bits),
+            [0xdead, 0x3f80, 0xbf00, 0x8000, 0xbeef]
+        );
+        assert_eq!(trace_hidden_words(&words[1..4], false), [1.0, -0.5, -0.0]);
+        Cpu::encode_output(&mut words[1..4], true)?;
+        assert_eq!(words.map(bf16::to_bits), raw);
+        let mut native = [bf16::from_f32(65_536.0), bf16::ONE];
+        let expected = native.map(bf16::to_bits);
+        Cpu::decode_input(&mut native, false)?;
+        Cpu::encode_output(&mut native, false)?;
+        assert_eq!(native.map(bf16::to_bits), expected);
+        for bits in [0x7c00, 0xfc00, 0x7e00] {
+            assert!(Cpu::decode_input(&mut [bf16::from_bits(bits)], true).is_err());
+        }
+        for value in [65_536.0, -65_536.0, f32::INFINITY, f32::NAN] {
+            assert!(Cpu::encode_output(&mut [bf16::from_f32(value)], true).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+    fn prefill_peer_physical_words_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let stream = &device.stream;
+        let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
+        let function = module.load_function("moe_convert_peer_words")?;
+        let pattern = [0x3c00, 0xc200, 0x2100, 0x3c01, 0x8000, 0x7bf0, 0x3555, 1];
+        let convert = |word, to_half| {
+            if to_half {
+                half::f16::from_f32(bf16::from_bits(word).to_f32()).to_bits()
+            } else {
+                bf16::from_f32(half::f16::from_bits(word).to_f32()).to_bits()
+            }
+        };
+        let count = 3 * 257;
+        for peer_half in [true, false] {
+            let handles = (function.clone(), function.clone(), peer_half);
+            let mut expected = vec![0x5a5a; count + 16];
+            for (i, word) in expected[8..8 + count].iter_mut().enumerate() {
+                let half = pattern[(i * 3 + i / 257) % pattern.len()];
+                *word = if peer_half {
+                    convert(half, false)
+                } else {
+                    half
+                };
+            }
+            let data = stream.clone_htod(&expected)?;
+            let ptr = data.device_ptr(stream).0 + 16;
+            for (to_peer, half) in [(true, peer_half), (false, !peer_half)] {
+                let mut skipped = 0;
+                for word in &mut expected[8..8 + count] {
+                    let converted = convert(*word, half);
+                    skipped += usize::from(converted != *word);
+                    *word = converted;
+                }
+                ensure!(
+                    skipped > count / 2,
+                    "skipped peer conversion is indistinguishable"
+                );
+                Decode::convert_peer_words(stream, &handles, ptr, count, to_peer)?;
+                ensure!(
+                    stream.clone_dtoh(&data)? == expected,
+                    "peer_half={peer_half} to_peer={to_peer} word or guard mismatch"
+                );
+            }
+        }
+        eprintln!("PREFILL_PEER_WORDS_PASS orientations=2 conversions=4 live_words=771 guards=16");
+        Ok(())
+    }
+
+    #[test]
     fn route_trace_names_include_the_wave() -> Result<()> {
         let mut trace = Trace::default();
         for base in [0, 256] {
@@ -2948,6 +3107,7 @@ mod tests {
             &all_waves,
             (0, 0, true),
             hidden,
+            false,
             Some(&ffn_all),
             &residual_all,
         )?;
@@ -2998,6 +3158,7 @@ mod tests {
             &tail_waves,
             (0, 0, false),
             hidden,
+            false,
             Some(&ffn_tail),
             &residual_l0,
         )?;
@@ -3006,6 +3167,7 @@ mod tests {
             &tail_waves,
             (3, 0, false),
             hidden,
+            false,
             None,
             &residual_l3,
         )?;

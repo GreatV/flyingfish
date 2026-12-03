@@ -25,6 +25,358 @@ fn decode_scratch_bytes_sizes_h_shared_and_scale() {
     assert_eq!(decode_scratch_bytes(3, 4, 64), 3 * 5 * 64 * 2 + 3 * 2);
 }
 
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn decode_w8a16_physical_words_gpu() -> Result<()> {
+    use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let device = Device::new(0)?;
+    let stream = &device.stream;
+    let half = device.info.arch.fp16_stored_half();
+    #[cfg(feature = "cuda")]
+    {
+        use crate::backend::cuda::cubin;
+        use cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+        let module = cubin::module(&device.ctx, "act")?;
+        let capture = device.ctx.new_stream()?;
+        capture.begin_capture(CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let prepare = cubin::prepare_fp16_store_at(true, &capture, &module);
+        let finish = cubin::finish_fp16_store_at(true, &capture, &module, "activation");
+        drop(capture.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?);
+        for result in [prepare, finish] {
+            ensure!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("uncaptured stream"),
+                "FP16 capture control"
+            );
+        }
+    }
+    let pack = |v: f32| {
+        if half {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let widen = |v: bf16| {
+        if half {
+            half::f16::from_bits(v.to_bits()).to_f32()
+        } else {
+            v.to_f32()
+        }
+    };
+    let round = |v: f32| widen(pack(v));
+    const H: usize = 2048;
+    const I: usize = 512;
+    let geometry = ExpertGeometry {
+        first_layer: 0,
+        layers: 1,
+        experts: 1,
+        top_k: 1,
+        hidden: H as u32,
+        intermediate: I as u32,
+    };
+    let layout = ExpertLayout::new(ExpertFormat::Fp8W8a16, &geometry)?;
+    let slot = layout.fp8_slot().context("missing W8A16 slot")?;
+    let mut bytes = vec![0u8; layout.slot_bytes() as usize];
+    bytes[slot.gate.start as usize] = 0x38;
+    bytes[slot.up.start as usize] = 0x40;
+    for &(offset, n, value) in &[
+        (slot.gate_scale.start, I, 1.0),
+        (slot.up_scale.start, I, 1.0),
+        (slot.down_scale.start, H, 0.5),
+    ] {
+        for word in bytes[offset as usize..][..n * 2].as_chunks_mut::<2>().0 {
+            word.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
+        }
+    }
+    for col in 0..H {
+        bytes[slot.down.start as usize + col * I] = if col % 2 == 0 { 0x38 } else { 0xb8 };
+    }
+    let arena = stream.clone_htod(&bytes)?;
+    let base = arena.device_ptr(stream).0;
+    let table = testing::slots(
+        stream,
+        1,
+        base,
+        layout.slot_bytes(),
+        base,
+        layout.slot_bytes(),
+    )?;
+    let ids = stream.clone_htod(&[0i32; 2])?;
+    let active = stream.clone_htod(&[1u32; 2])?;
+    let generation = stream.clone_htod(&[1u64; 2])?;
+    let weights = stream.clone_htod(&[bf16::from_f32(0.375); 2])?;
+    let mut shared_words = vec![bf16::ZERO; H * I];
+    shared_words[0] = bf16::ONE;
+    let shared_weight = stream.clone_htod(&shared_words)?;
+    let seg = stream.clone_htod(&shared_words[..H])?;
+    let scratch_mem = stream.alloc_zeros::<u8>(decode_scratch_bytes(2, 1, I) as usize)?;
+    let scratch = Scratch {
+        ptr: scratch_mem.device_ptr(stream).0,
+        bytes: scratch_mem.len() as u64,
+    };
+    let overflow_lane = std::env::var("FF_MOE_W8A16_OVERFLOW_CHILD").ok();
+    let over = overflow_lane.is_some();
+    let mut input = vec![bf16::ZERO; 2 * H];
+    input[0] = pack(if over { 65_504.0 } else { 1.0 });
+    input[H] = pack(-2.0);
+    let x = stream.clone_htod(&input)?;
+    if !over {
+        let mut logits = stream.alloc_zeros::<bf16>(4)?;
+        let mut route_ids = stream.alloc_zeros::<i32>(2)?;
+        let mut route_weights = stream.alloc_zeros::<bf16>(2)?;
+        for prefill in [false, true] {
+            let router = super::route::RouteOps::for_decode(
+                &device.ctx,
+                stream,
+                2,
+                if half && prefill { 1 } else { 2 },
+                half,
+            )?;
+            stream.memcpy_htod(&[bf16::NAN; 4], &mut logits)?;
+            stream.memcpy_htod(&[-1i32; 2], &mut route_ids)?;
+            stream.memset_zeros(&mut route_weights)?;
+            let execute = if prefill {
+                super::route::RouteOps::route_prefill
+            } else {
+                super::route::RouteOps::route
+            };
+            execute(
+                &router,
+                testing::dense(&x, stream, 2, H as u32)?,
+                testing::dense(&shared_weight, stream, 2, H as u32)?,
+                &mut testing::dense_mut(&route_ids, stream, 2, 1)?,
+                &mut testing::dense_mut(&route_weights, stream, 2, 1)?,
+                &mut testing::dense_mut(&logits, stream, 2, 2)?,
+                crate::model_spec::RouterScore::Softmax,
+            )?;
+            assert_eq!(
+                stream
+                    .clone_dtoh(&logits)?
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                [pack(1.0).to_bits(), 0, pack(-2.0).to_bits(), 0]
+            );
+            assert_eq!(stream.clone_dtoh(&route_ids)?, [0, 1]);
+            assert_eq!(stream.clone_dtoh(&route_weights)?, [bf16::ONE; 2]);
+        }
+    }
+    let rt = Routing {
+        ids: testing::dense(&ids, stream, 2, 1)?,
+        weights: testing::dense(&weights, stream, 2, 1)?,
+        active: testing::dense(&active, stream, 2, 1)?,
+        agen: testing::dense(&generation, stream, 2, 1)?,
+        gu: testing::view(&table.gate_up, stream, [1], [1])?,
+        dn: testing::view(&table.down, stream, [1], [1])?,
+        slot_gen: testing::view(&table.generation, stream, [1], [1])?,
+    };
+    let combine = CombineOps::for_decode(&device.ctx, half)?;
+    for lane16 in [false, true] {
+        if over && overflow_lane.as_deref() != Some(if lane16 { "16" } else { "8" }) {
+            continue;
+        }
+        let ctor = if lane16 {
+            DecodeOps::new_invariant_with_boundaries
+        } else {
+            DecodeOps::new_with_boundaries
+        };
+        let ops = ctor(
+            &device.ctx,
+            SwigluRounding::Twice,
+            RoutedWeightBoundary::AfterDownBf16,
+        )?;
+        let gate = W8Gate {
+            ops: &ops,
+            s: stream,
+            x: testing::dense(&x, stream, 2, H as u32)?,
+            shared_gate: testing::dense(&shared_weight, stream, I as u32, H as u32)?,
+            shared_up: testing::dense(&shared_weight, stream, I as u32, H as u32)?,
+            shared_down: testing::dense(&shared_weight, stream, H as u32, I as u32)?,
+            seg: testing::view(&seg, stream, [H as u32], [1])?,
+            valid: testing::view(&table.valid, stream, [1], [1])?,
+            slot_bytes: layout.slot_bytes(),
+            top_k: 1,
+            hidden: H as u32,
+        };
+        let mut io = decode_io(stream, 2, 1, H as u32)?;
+        {
+            let input = gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
+            ops.contribute_routed_w8a16(stream, &input, slot, &scratch, I as u32)?;
+        }
+        if over {
+            #[cfg(feature = "cuda")]
+            if let Err(DriverError(CUresult::CUDA_ERROR_ASSERT)) = stream.synchronize() {
+                std::process::exit(42);
+            }
+            anyhow::bail!("finite FP16 range assertion missing");
+        }
+        {
+            let input = gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
+            ops.contribute_shared(stream, &input, &scratch, I as u32, true)?;
+        }
+        let mut all = decode_io(stream, 2, 1, H as u32)?;
+        let input = gate.input(
+            2,
+            &rt,
+            all.contributions,
+            &mut all.shared_out,
+            &mut all.done,
+        )?;
+        ops.contribute_w8a16(stream, &input, slot, &scratch, I as u32)?;
+        assert_eq!(stream.clone_dtoh(&all._done_dev)?, [1, 1]);
+        assert_eq!(
+            stream.clone_dtoh(&all._contrib_dev)?,
+            stream.clone_dtoh(&io._contrib_dev)?
+        );
+        assert_eq!(
+            stream.clone_dtoh(&all._shared_out_dev)?,
+            stream.clone_dtoh(&io._shared_out_dev)?
+        );
+        let scales = stream.alloc_zeros::<bf16>(2)?;
+        combine.shared_scale(
+            stream,
+            gate.x,
+            gate.seg,
+            &mut testing::dense_mut(&scales, stream, 2, 1)?,
+        )?;
+        let scales = stream.clone_dtoh(&scales)?;
+        let shared = stream.clone_dtoh(&io._shared_out_dev)?;
+        combine.combine_residual(
+            stream,
+            &super::combine::MoeCombineResidual {
+                ids: rt.ids,
+                final_active: rt.active,
+                done: io.done.read(),
+                contributions: io.contributions,
+                shared_out: io.shared_out.read(),
+                x: gate.x,
+                shared_expert_gate: Some(gate.seg),
+                residual: None,
+                y_out: Some(io.y),
+            },
+            1,
+        )?;
+        stream.synchronize()?;
+        let y = stream.clone_dtoh(&io.y_dev)?;
+        if !lane16 {
+            use super::prefill::{MoePrefillFinish, PrefillOps, prefill_scratch_bytes};
+            let prefill = PrefillOps::new(&device.ctx, stream, ExpertFormat::Fp8W8a16)?;
+            let bytes = prefill_scratch_bytes(2, 2, 1, 1, H, I, Some(slot))?;
+            let buffer = stream.alloc_zeros::<u8>(bytes as usize)?;
+            let scratch = Scratch {
+                ptr: buffer.device_ptr(stream).0,
+                bytes,
+            };
+            let finish = |x: Tensor<bf16, 2>, y: TensorMut<bf16, 2>| -> Result<MoePrefillFinish> {
+                Ok(MoePrefillFinish {
+                    x,
+                    expert_inter: I as u32,
+                    ids: rt.ids,
+                    final_active: rt.active,
+                    contributions: all.contributions,
+                    done: all.done.read(),
+                    experts: 1,
+                    shared_gate: gate.shared_gate,
+                    shared_up: gate.shared_up,
+                    shared_down: gate.shared_down,
+                    shared_expert_gate: Some(gate.seg),
+                    y,
+                })
+            };
+            for (peer, residual) in [(false, false), (true, false), (false, true), (true, true)] {
+                stream.memset_zeros(&mut all.y_dev)?;
+                let f = finish(gate.x, testing::dense_mut(&all.y_dev, stream, 2, H as u32)?)?;
+                let routed = testing::dense(&all._contrib_dev, stream, 2, H as u32)?;
+                match (peer, residual) {
+                    (false, false) => prefill.prefill_finish(stream, f, &scratch)?,
+                    (true, false) => prefill.prefill_finish_routed(stream, f, routed, &scratch)?,
+                    (false, true) => prefill.prefill_finish_residual(stream, f, &scratch)?,
+                    (true, true) => {
+                        prefill.prefill_finish_routed_residual(stream, f, routed, &scratch)?
+                    }
+                }
+                assert_eq!(
+                    stream.clone_dtoh(&all.y_dev)?,
+                    y,
+                    "prefill finish peer={peer} residual={residual}"
+                );
+            }
+            if half {
+                let mut overflowing = vec![pack(0.0); 2 * H];
+                overflowing[0] = pack(256.0);
+                let x = stream.clone_htod(&overflowing)?;
+                let err = prefill
+                    .prefill_finish(
+                        stream,
+                        finish(
+                            testing::dense(&x, stream, 2, H as u32)?,
+                            testing::dense_mut(&all.y_dev, stream, 2, H as u32)?,
+                        )?,
+                        &scratch,
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("MoE shared SiLU product"),
+                    "{err:#}"
+                );
+            }
+        }
+        let intermediates = stream.clone_dtoh(&scratch_mem)?;
+        assert_eq!(stream.clone_dtoh(&io._done_dev)?, [1, 1]);
+        for (row, a) in [1.0f32, -2.0].into_iter().enumerate() {
+            let h = round(round(a / (1.0 + (-a).exp())) * (2.0 * a));
+            let scale = round(1.0 / (1.0 + (-a).exp()));
+            let shared0 = round(round(a / (1.0 + (-a).exp())) * a);
+            assert_eq!(scales[row].to_bits(), pack(scale).to_bits());
+            assert_eq!(shared[row * H].to_bits(), pack(shared0).to_bits());
+            let index = 2 * row * I;
+            assert_eq!(
+                u16::from_le_bytes(intermediates[index..index + 2].try_into()?),
+                pack(h).to_bits()
+            );
+            for (col, got) in y[row * H..][..H].iter().enumerate() {
+                let routed = round(round(h * if col % 2 == 0 { 0.5 } else { -0.5 }) * 0.375);
+                let target = routed
+                    + if col == 0 {
+                        round(scale * shared0)
+                    } else {
+                        0.0
+                    };
+                assert_eq!(
+                    got.to_bits(),
+                    pack(target).to_bits(),
+                    "lane16={lane16} row={row} col={col}"
+                );
+            }
+        }
+    }
+    if half {
+        let name = concat!(module_path!(), "::decode_w8a16_physical_words_gpu");
+        let short = name.split_once("::").context("test crate module")?.1;
+        for lane in ["8", "16"] {
+            let status = Command::new(std::env::current_exe()?)
+                .args([short, "--exact", "--include-ignored", "--test-threads=1"])
+                .env("FF_MOE_W8A16_OVERFLOW_CHILD", lane)
+                .status()?;
+            ensure!(
+                status.code() == Some(42),
+                "W8A16 lane{lane} narrowing child returned {status}"
+            );
+        }
+    }
+    println!(
+        "W8A16_PHYSICAL_WORDS_PASS H={H} I={I} legacy=1 lane16=1 channel_scale=3f80 fp16={half}"
+    );
+    Ok(())
+}
+
 fn pow2i(e: i32) -> f32 {
     f32::from_bits(((e + 127) as u32) << 23)
 }
@@ -359,7 +711,7 @@ fn invariant_decode(
                             &mut io.done,
                         )?;
                         ensure!(
-                            ops.contribute_shared(s, &input, &wide.scratch, i as u32)
+                            ops.contribute_shared(s, &input, &wide.scratch, i as u32, false)
                                 .is_err()
                         );
                         ensure!(ops.contribute(s, &input, &wide.scratch, i as u32).is_err());
@@ -1658,6 +2010,9 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
         "GPU window not acknowledged"
     );
     let device = Device::new(0)?;
+    if device.info.arch.fp16_stored_half() {
+        return decode_w8a16_physical_words_gpu();
+    }
     let ops = DecodeOps::new(&device.ctx)?;
     let s = &device.stream;
     let fx = reference::fixture(MoeDims::new(4, 16, 4, 128, 64), 0);

@@ -4,6 +4,75 @@ use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, ValidAsZ
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+pub(super) fn check_expert_quant_nonfinite(
+    gate: &str,
+    bind: impl FnOnce(
+        &Arc<crate::backend::gpu::CudaContext>,
+    ) -> Result<crate::backend::gpu::CudaFunction>,
+) -> Result<()> {
+    use crate::backend::cuda::Device;
+    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+    use anyhow::ensure;
+    use cudarc::driver::sys::CUresult;
+    use half::bf16;
+
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window not acknowledged"
+    );
+    let rejecting = std::env::var("FF_MOE_CHILD").as_deref() == Ok(gate);
+    let device = Device::new(0)?;
+    let stream = &device.stream;
+    let quantize = bind(&device.ctx)?;
+    let mut row = [bf16::ONE; 32];
+    if rejecting {
+        row[17] = bf16::NAN;
+    }
+    let input = stream.clone_htod(&row)?;
+    let mut codes = stream.alloc_zeros::<u8>(32)?;
+    let mut scales = stream.alloc_zeros::<u8>(1)?;
+    unsafe {
+        stream
+            .launch_builder(&quantize)
+            .arg(&input)
+            .arg(&mut codes)
+            .arg(&mut scales)
+            .arg(&32i32)
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    let result = stream.synchronize();
+    if rejecting {
+        let error = result.expect_err("mixed NaN group was encoded as finite");
+        ensure!(
+            matches!(
+                error.0,
+                CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION | CUresult::CUDA_ERROR_LAUNCH_FAILED
+            ),
+            "unexpected quantizer failure {error:?}"
+        );
+        std::process::exit(3);
+    }
+    result?;
+    ensure!(
+        stream.clone_dtoh(&codes)? == [0x78; 32] && stream.clone_dtoh(&scales)? == [119],
+        "finite activation quantization changed"
+    );
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([gate, "--ignored", "--test-threads=1"])
+        .env("FF_MOE_CHILD", gate)
+        .status()?;
+    ensure!(
+        status.code() == Some(3),
+        "nonfinite expert quantization child returned {status}"
+    );
+    Ok(())
+}
+
 pub(crate) fn capture(
     stream: &Arc<CudaStream>,
     operation: impl FnOnce() -> Result<()>,

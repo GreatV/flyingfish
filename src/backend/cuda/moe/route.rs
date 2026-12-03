@@ -205,6 +205,7 @@ pub(crate) struct DiffusionRoute<'a> {
 }
 
 pub(crate) struct RouteOps {
+    physical_half: bool,
     decode: CudaFunction,
     launch: Vec<(u32, LaunchConfig)>,
     #[cfg(feature = "cuda")]
@@ -249,6 +250,16 @@ impl RouteOps {
         experts: u32,
         max_rows: usize,
     ) -> Result<Self> {
+        Self::for_decode(ctx, stream, experts, max_rows, false)
+    }
+
+    pub(crate) fn for_decode(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        experts: u32,
+        max_rows: usize,
+        physical_half: bool,
+    ) -> Result<Self> {
         #[cfg(feature = "cuda")]
         use cudarc::driver::sys::CUdevice_attribute as A;
         ensure!(
@@ -260,7 +271,11 @@ impl RouteOps {
             "invalid route capacity={max_rows}"
         );
         let module = cubin::module(ctx, "moe_route")?;
-        let decode = module.load_function("moe_route_decode_bf16")?;
+        let decode = module.load_function(if physical_half {
+            "moe_route_decode_fp16"
+        } else {
+            "moe_route_decode_bf16"
+        })?;
         let grid_y = crate::backend::cuda::max_grid_dim(ctx)?[1];
         #[cfg(feature = "cuda")]
         let (sms, max_threads, shared_limit) = (
@@ -329,6 +344,7 @@ impl RouteOps {
                 .result()?;
         }
         Ok(Self {
+            physical_half,
             decode,
             launch,
             #[cfg(feature = "cuda")]
@@ -371,6 +387,10 @@ impl RouteOps {
     /// scaled per expert. `prescaled` and `logits` are caller scratch.
     #[cfg(feature = "cuda")]
     pub fn diffusion_topk(&self, stream: &Arc<CudaStream>, call: DiffusionRoute<'_>) -> Result<()> {
+        ensure!(
+            !self.physical_half,
+            "diffusion router requires BF16 activations"
+        );
         let DiffusionRoute {
             x,
             scale,
@@ -456,6 +476,22 @@ impl RouteOps {
         logits: &mut TensorMut<bf16, 2>,
         score: crate::model_spec::RouterScore,
     ) -> Result<()> {
+        ensure!(
+            x.shape[0] as usize <= self.launch.len(),
+            "route rows exceed admitted capacity"
+        );
+        self.route_chunks(x, router, ids, weights, logits, score)
+    }
+
+    fn route_chunks(
+        &self,
+        x: Tensor<bf16, 2>,
+        router: Tensor<bf16, 2>,
+        ids: &mut TensorMut<i32, 2>,
+        weights: &mut TensorMut<bf16, 2>,
+        logits: &mut TensorMut<bf16, 2>,
+        score: crate::model_spec::RouterScore,
+    ) -> Result<()> {
         let stream = &self.stream;
         let plan = validate(&x, &router, &ids.0, &weights.0)?;
         check_logits(&plan, &x, &router, &ids.0, &weights.0, &logits.0)?;
@@ -466,10 +502,6 @@ impl RouteOps {
             self.experts,
             plan.rows
         );
-        let &(owners, launch) = self
-            .launch
-            .get(plan.rows as usize - 1)
-            .context("route rows exceed admitted capacity")?;
         let score_mode = match score {
             crate::model_spec::RouterScore::Softmax => 0i32,
             crate::model_spec::RouterScore::Sigmoid => 1,
@@ -477,23 +509,33 @@ impl RouteOps {
                 anyhow::bail!("sqrt-softplus requires the FP32 noaux entry")
             }
         };
+        no_overlap(&x, &ids.0, "x", "ids")?;
+        no_overlap(&router, &ids.0, "router", "ids")?;
+        no_overlap(&x, &weights.0, "x", "weights")?;
+        no_overlap(&router, &weights.0, "router", "weights")?;
+        no_overlap(&ids.0, &weights.0, "ids", "weights")?;
         let (completed, _guard) = self.completed.device_ptr(stream);
-        unsafe {
-            stream
-                .launch_builder(&self.decode)
-                .arg(&x.ptr)
-                .arg(&router.ptr)
-                .arg(&logits.0.ptr)
-                .arg(&ids.0.ptr)
-                .arg(&weights.0.ptr)
-                .arg(&completed)
-                .arg(&plan.rows)
-                .arg(&plan.experts)
-                .arg(&plan.hidden)
-                .arg(&plan.top_k)
-                .arg(&owners)
-                .arg(&score_mode)
-                .launch(launch)?;
+        for first in (0..plan.rows).step_by(self.launch.len()) {
+            let rows = (plan.rows - first).min(self.launch.len() as u32);
+            let (owners, launch) = self.launch[rows as usize - 1];
+            let offset = u64::from(first);
+            unsafe {
+                stream
+                    .launch_builder(&self.decode)
+                    .arg(&(x.ptr + offset * u64::from(plan.hidden) * 2))
+                    .arg(&router.ptr)
+                    .arg(&(logits.0.ptr + offset * u64::from(plan.experts) * 2))
+                    .arg(&(ids.0.ptr + offset * u64::from(plan.top_k) * 4))
+                    .arg(&(weights.0.ptr + offset * u64::from(plan.top_k) * 2))
+                    .arg(&completed)
+                    .arg(&rows)
+                    .arg(&plan.experts)
+                    .arg(&plan.hidden)
+                    .arg(&plan.top_k)
+                    .arg(&owners)
+                    .arg(&score_mode)
+                    .launch(launch)?;
+            }
         }
         Ok(())
     }
@@ -573,11 +615,10 @@ impl RouteOps {
         logits: &mut TensorMut<bf16, 2>,
         score: crate::model_spec::RouterScore,
     ) -> Result<()> {
+        if self.physical_half {
+            return self.route_chunks(x, router, ids, weights, logits, score);
+        }
         let stream = &self.stream;
-        ensure!(
-            Arc::ptr_eq(stream, &self.stream),
-            "moe route prefill stream is not the RouteOps construction stream (cuBLAS handle bound at construction)"
-        );
         let plan = validate(&x, &router, &ids.0, &weights.0)?;
         check_logits(&plan, &x, &router, &ids.0, &weights.0, &logits.0)?;
         self.logits_bf16(x, router, logits)?;
@@ -654,6 +695,7 @@ impl RouteOps {
         router: Tensor<bf16, 2>,
         logits: &TensorMut<T, 2>,
     ) -> Result<(u32, u32, u32)> {
+        ensure!(!self.physical_half, "router GEMM requires BF16 activations");
         ensure!(
             Arc::ptr_eq(stream, &self.stream),
             "moe route logits stream is not the RouteOps construction stream (cuBLAS handle bound at construction)"
@@ -694,6 +736,7 @@ impl RouteOps {
 
     #[cfg(feature = "cuda")]
     pub fn prepare_logits_f32(&mut self, rows: u32, hidden: u32) -> Result<()> {
+        ensure!(!self.physical_half, "Lt router requires BF16 activations");
         if self.logits_gemm.is_none() {
             self.logits_gemm = Some(super::super::blas::RouteLogits::new(&self.stream)?);
         }
@@ -784,6 +827,10 @@ impl RouteOps {
         let (rows, experts) = (logits.shape[0], logits.shape[1]);
         let top_k = ids.0.shape[1];
         if TypeId::of::<T>() == TypeId::of::<bf16>() {
+            ensure!(
+                !self.physical_half,
+                "BF16 sigmoid router cannot read FP16 logits"
+            );
             ensure!(
                 experts > 0
                     && experts <= 1024
