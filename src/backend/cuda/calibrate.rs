@@ -125,6 +125,7 @@ fn plans(bucket: usize, gqa: usize) -> Vec<AttentionPlan> {
 struct Cache {
     schema: u32,
     key: CacheKey,
+    heads: [usize; 3],
     winner: AttentionPlan,
     bucket: usize,
     capacity: usize,
@@ -248,18 +249,34 @@ fn cmp_trial(a: &Trial, b: &Trial) -> std::cmp::Ordering {
         .then_with(|| (usize::MAX - a.plan.chunk).cmp(&(usize::MAX - b.plan.chunk)))
 }
 
+/// `[q_heads, kv_heads, kv_dim]` of an attention calibration: every count positive, and `q_heads` and `kv_dim`
+/// whole multiples of `kv_heads`.
 #[cfg(feature = "cuda")]
-fn check(cache: &Cache, key: &CacheKey, capacity: usize, gqa: usize, q_heads: usize) -> Result<()> {
+pub(super) fn check_head_geometry(heads: [usize; 3]) -> Result<()> {
+    let [q_heads, kv_heads, kv_dim] = heads;
     ensure!(
-        gqa > 0 && q_heads > 0 && q_heads.is_multiple_of(gqa),
-        "invalid attention calibration head geometry q_heads={q_heads} gqa={gqa}"
+        q_heads > 0
+            && kv_heads > 0
+            && kv_dim > 0
+            && q_heads.is_multiple_of(kv_heads)
+            && kv_dim.is_multiple_of(kv_heads),
+        "invalid attention calibration head geometry {heads:?}"
     );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn check(cache: &Cache, key: &CacheKey, capacity: usize, heads: [usize; 3]) -> Result<()> {
+    check_head_geometry(heads)?;
+    let [q_heads, kv_heads, _] = heads;
+    let gqa = q_heads / kv_heads;
     let bucket = attention_bucket(capacity)?;
     let evaluation_lengths = attention_lengths(capacity, 0)?;
     let expected = plans(bucket, gqa);
     let filtered = bucket >= 3;
     ensure!(
-        cache.schema == 3
+        cache.schema == 4
+            && cache.heads == heads
             && cache.capacity == capacity
             && cache.lengths == LENGTHS
             && cache.key == *key
@@ -343,10 +360,22 @@ fn check(cache: &Cache, key: &CacheKey, capacity: usize, gqa: usize, q_heads: us
     Ok(())
 }
 
+/// `[q_heads, kv_heads, kv_dim]`: the head geometry a calibration cache is measured on.
 #[cfg(feature = "cuda")]
-pub(super) fn cache_path(dir: &Path, key: &CacheKey, bucket: usize, capacity: usize) -> PathBuf {
+pub(super) fn head_geometry(c: &Config) -> [usize; 3] {
+    [c.num_attention_heads, c.num_key_value_heads, c.kv_dim()]
+}
+
+#[cfg(feature = "cuda")]
+pub(super) fn cache_path(
+    dir: &Path,
+    key: &CacheKey,
+    bucket: usize,
+    capacity: usize,
+    [q_heads, kv_heads, kv_dim]: [usize; 3],
+) -> PathBuf {
     dir.join(format!(
-        "attention-long-v3-b{bucket}-c{capacity}-{}.json",
+        "attention-long-v4-b{bucket}-c{capacity}-q{q_heads}-kv{kv_heads}-d{kv_dim}-{}.json",
         key.tag()
     ))
 }
@@ -361,24 +390,24 @@ pub(super) fn load(
     closure: &super::closure::Closure,
 ) -> Result<Calibrated> {
     let bucket = attention_bucket(capacity)?;
-    let gqa = crate::backend::setup::check_decode_attention_shape(c, 1)?;
-    let q_heads = c.num_attention_heads;
+    crate::backend::setup::check_decode_attention_shape(c, 1)?;
+    let heads = head_geometry(c);
     let key = d.key.clone();
-    let path = cache_path(dir, &key, bucket, capacity);
+    let path = cache_path(dir, &key, bucket, capacity, heads);
     let (cache, hit) = if closure.access(&path)? {
         let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)
             .with_context(|| format!("read calibration cache {}", path.display()))?;
         ensure!(cache.sms == d.info.sms, "attention cache SM count mismatch");
-        check(&cache, &key, capacity, gqa, q_heads)?;
+        check(&cache, &key, capacity, heads)?;
         (cache, true)
     } else {
         eprintln!(
             "{}",
-            serde_json::json!({"attention_calibration_cache":{"schema":3,"lengths":LENGTHS,"bucket":bucket,"capacity":capacity,"path":path,"cached":false,"action":"measure requested bucket"}})
+            serde_json::json!({"attention_calibration_cache":{"schema":4,"heads":heads,"lengths":LENGTHS,"bucket":bucket,"capacity":capacity,"path":path,"cached":false,"action":"measure requested bucket"}})
         );
         let cache =
             measure(d, ops, c, key, capacity, closure).context("measure attention candidates")?;
-        check(&cache, &cache.key, capacity, gqa, q_heads)?;
+        check(&cache, &cache.key, capacity, heads)?;
         super::closure::write_cache(&path, &cache)?;
         (cache, false)
     };
@@ -390,16 +419,15 @@ pub(super) fn load_recorded(
     d: &Device,
     dir: &Path,
     capacity: usize,
-    gqa: usize,
-    q_heads: usize,
+    heads: [usize; 3],
 ) -> Result<Calibrated> {
     let bucket = attention_bucket(capacity)?;
     let key = d.key.clone();
-    let path = cache_path(dir, &key, bucket, capacity);
+    let path = cache_path(dir, &key, bucket, capacity, heads);
     let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)
         .with_context(|| format!("read calibration cache {}", path.display()))?;
     ensure!(cache.sms == d.info.sms, "attention cache SM count mismatch");
-    check(&cache, &key, capacity, gqa, q_heads)?;
+    check(&cache, &key, capacity, heads)?;
     Ok(Calibrated {
         cache,
         hit: true,
@@ -677,7 +705,8 @@ fn measure(
     }
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(Cache {
-        schema: 3,
+        schema: 4,
+        heads: head_geometry(c),
         capacity,
         lengths: LENGTHS,
         key,
@@ -2456,7 +2485,7 @@ mod long_tests {
         let (plan, mut decode, mut multi, path) = if rows == 1 {
             let calibrated = load(d, ops, c, dir, capacity, &writer)?;
             let plan = calibrated.choose(capacity)?.0;
-            let path = cache_path(dir, &d.key, bucket, capacity);
+            let path = cache_path(dir, &d.key, bucket, capacity, head_geometry(c));
             let bytes = std::fs::read(&path)?;
             let hit = load(d, ops, c, dir, capacity, &reader)?;
             ensure!(
@@ -2487,7 +2516,14 @@ mod long_tests {
                 super::super::multi_calibrate::load(d, ops, c, dir, shape, &writer)?
             };
             let plan = calibrated.choose(capacity)?.0;
-            let path = super::super::multi_calibrate::cache_path(dir, &d.key, bucket, shape, tree);
+            let path = super::super::multi_calibrate::cache_path(
+                dir,
+                &d.key,
+                bucket,
+                shape,
+                tree,
+                head_geometry(c),
+            );
             let bytes = std::fs::read(&path)?;
             let hit = if tree {
                 super::super::multi_calibrate::load_tree(d, ops, c, dir, rows, capacity, &reader)?
@@ -2733,6 +2769,23 @@ mod long_tests {
     fn cache_requires_measured_bucket_and_complete_candidates() -> Result<()> {
         let gqa = 8usize;
         let q_heads = 16usize;
+        let config = |q_heads: usize, kv_heads: usize| -> Result<Config> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "model_type": "test", "hidden_size": 2048, "intermediate_size": 6144,
+                "num_hidden_layers": 1, "num_attention_heads": q_heads,
+                "num_key_value_heads": kv_heads, "head_dim": 128, "vocab_size": 32,
+                "max_position_embeddings": 131072, "rms_norm_eps": 1e-6, "rope_theta": 1e6,
+                "rope_scaling": null, "hidden_act": "silu", "tie_word_embeddings": false,
+                "torch_dtype": "bfloat16", "eos_token_id": 1
+            }))?)
+        };
+        let heads = head_geometry(&config(q_heads, q_heads / gqa)?);
+        let more_q = head_geometry(&config(2 * q_heads, q_heads / gqa)?);
+        let more_kv = head_geometry(&config(q_heads, 2 * q_heads / gqa)?);
+        let mut narrow = config(q_heads, q_heads / gqa)?;
+        narrow.head_dim = 64;
+        let narrow = head_geometry(&narrow);
+        assert_eq!(heads, [16, 2, 256]);
         assert_eq!(
             driver_release(
                 "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64 595.99.02 Release Build"
@@ -2782,7 +2835,8 @@ mod long_tests {
                 });
             }
             let mut cache = Cache {
-                schema: 3,
+                schema: 4,
+                heads,
                 key,
                 winner: trials[0].plan,
                 bucket,
@@ -2793,28 +2847,35 @@ mod long_tests {
                 phase1,
                 wall_ms: 1.0,
             };
-            check(&cache, &cache.key, capacity, gqa, q_heads)?;
-            assert!(check(&cache, &cache.key, capacity - 1, gqa, q_heads).is_err());
+            check(&cache, &cache.key, capacity, heads)?;
+            assert!(check(&cache, &cache.key, capacity - 1, heads).is_err());
             let mut stale = cache.key.clone();
             stale.cublaslt_version += 1;
-            assert!(check(&cache, &stale, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &stale, capacity, heads).is_err());
             let winner = cache.winner;
             cache.winner = cache.trials[1].plan;
-            assert!(check(&cache, &cache.key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &cache.key, capacity, heads).is_err());
             cache.winner = winner;
             if bucket >= 3 {
                 cache.phase1[0].blocks += 1;
-                assert!(check(&cache, &cache.key, capacity, gqa, q_heads).is_err());
+                assert!(check(&cache, &cache.key, capacity, heads).is_err());
                 cache.phase1[0].blocks -= 1;
             }
-            cache.schema = 2;
-            assert!(check(&cache, &cache.key, capacity, gqa, q_heads).is_err());
             cache.schema = 3;
+            assert!(check(&cache, &cache.key, capacity, heads).is_err());
+            cache.schema = 4;
+            for other in [more_q, more_kv, narrow] {
+                assert!(check(&cache, &cache.key, capacity, other).is_err());
+                assert_ne!(
+                    cache_path(Path::new(""), &cache.key, bucket, capacity, heads),
+                    cache_path(Path::new(""), &cache.key, bucket, capacity, other)
+                );
+            }
             cache.trials[0].evaluation_lengths[3] = capacity + 1;
-            assert!(check(&cache, &cache.key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &cache.key, capacity, heads).is_err());
             cache.trials[0].evaluation_lengths = lengths;
             cache.trials.pop();
-            assert!(check(&cache, &cache.key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &cache.key, capacity, heads).is_err());
         }
         Ok(())
     }
@@ -2921,8 +2982,10 @@ mod tests {
                 }
             }
             assert!(!trials.is_empty());
+            let heads = [q_heads, q_heads / gqa, 128 * (q_heads / gqa)];
             let mut cache = Cache {
-                schema: 3,
+                schema: 4,
+                heads,
                 key: key.clone(),
                 winner: trials[0].plan,
                 bucket,
@@ -2933,23 +2996,40 @@ mod tests {
                 phase1,
                 wall_ms: 1.0,
             };
-            check(&cache, &key, capacity, gqa, q_heads)?;
-            assert!(check(&cache, &key, capacity, 0, q_heads).is_err());
-            assert!(check(&cache, &key, capacity, gqa, 0).is_err());
-            assert!(check(&cache, &key, capacity, gqa, q_heads + 1).is_err());
+            check(&cache, &key, capacity, heads)?;
+            // Stored and requested alike: no KV heads, no query heads, no KV width, and (with more than one KV head) query
+            // heads or KV width that the KV heads do not divide.
+            let [_, kv_heads, kv_dim] = heads;
+            let mut bad = vec![
+                [q_heads, 0, kv_dim],
+                [0, kv_heads, kv_dim],
+                [q_heads, kv_heads, 0],
+            ];
+            if kv_heads > 1 {
+                bad.push([q_heads + 1, kv_heads, kv_dim]);
+                bad.push([q_heads, kv_heads, kv_heads + 1]);
+            }
+            for geometry in bad {
+                cache.heads = geometry;
+                assert!(
+                    check(&cache, &key, capacity, geometry).is_err(),
+                    "{geometry:?}"
+                );
+            }
+            cache.heads = heads;
 
             let orig_p90 = cache.trials[0].p90_us;
             cache.trials[0].p90_us = f64::NAN;
-            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &key, capacity, heads).is_err());
             cache.trials[0].p90_us = 0.0;
-            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &key, capacity, heads).is_err());
             cache.trials[0].p90_us = orig_p90;
 
             let orig_p10 = cache.trials[0].p10_us;
             cache.trials[0].p10_us = f64::NAN;
-            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &key, capacity, heads).is_err());
             cache.trials[0].p10_us = 0.0;
-            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            assert!(check(&cache, &key, capacity, heads).is_err());
             cache.trials[0].p10_us = orig_p10;
         }
         Ok(())

@@ -37,6 +37,7 @@ struct Trial {
 #[derive(Serialize, Deserialize)]
 struct Cache {
     key: CacheKey,
+    heads: [usize; 3],
     rows: usize,
     causal: bool,
     tree: bool,
@@ -320,13 +321,23 @@ fn check(
     shape: MultiShape,
     tree: bool,
     budget: Budget,
+    heads: [usize; 3],
 ) -> Result<()> {
+    calibrate::check_head_geometry(heads)?;
+    ensure!(
+        heads[1] == budget.kv_heads
+            && heads[2] * std::mem::size_of::<bf16>() * 2 == budget.kv_bytes_per_token,
+        "multi attention calibration heads {heads:?} differ from {} KV heads and {} KV bytes per token",
+        budget.kv_heads,
+        budget.kv_bytes_per_token
+    );
     let bucket = attention_bucket(shape.capacity)?;
     let rows = shape.rows;
     let causal = shape.causal;
     let evaluation_lengths = attention_lengths(shape.capacity, rows)?;
     ensure!(
-        cache.schema == 4
+        cache.schema == 5
+            && cache.heads == heads
             && cache.capacity == shape.capacity
             && cache.evaluation_lengths == evaluation_lengths
             && cache.lengths == LENGTHS
@@ -425,11 +436,12 @@ pub(super) fn cache_path(
     bucket: usize,
     shape: MultiShape,
     tree: bool,
+    [q_heads, kv_heads, kv_dim]: [usize; 3],
 ) -> PathBuf {
     let rows = shape.rows;
     let capacity = shape.capacity;
     dir.join(format!(
-        "multi-long-v4-b{bucket}-c{capacity}-m{rows}-{}-{}.json",
+        "multi-long-v5-b{bucket}-c{capacity}-m{rows}-q{q_heads}-kv{kv_heads}-d{kv_dim}-{}-{}.json",
         if tree {
             "tree"
         } else if shape.causal {
@@ -470,18 +482,26 @@ fn load_mask(
     check_config(c)?;
     let key = d.key.clone();
     attention_lengths(shape.capacity, rows)?;
-    let path = cache_path(dir, &key, bucket, shape, tree);
+    let heads = calibrate::head_geometry(c);
+    let path = cache_path(dir, &key, bucket, shape, tree, heads);
     let (cache, hit) = if closure.access(&path)? {
         let cache: Cache = serde_json::from_slice(&std::fs::read(&path)?)?;
-        check(&cache, &key, shape, tree, budget(d, c, shape, tree)?)?;
+        check(&cache, &key, shape, tree, budget(d, c, shape, tree)?, heads)?;
         (cache, true)
     } else {
         eprintln!(
             "{}",
-            serde_json::json!({"attention_calibration_cache":{"schema":4,"lengths":LENGTHS,"bucket":bucket,"capacity":shape.capacity,"path":path,"cached":false,"action":"measure requested bucket"}})
+            serde_json::json!({"attention_calibration_cache":{"schema":5,"heads":heads,"lengths":LENGTHS,"bucket":bucket,"capacity":shape.capacity,"path":path,"cached":false,"action":"measure requested bucket"}})
         );
         let cache = measure(d, ops, c, key, shape, tree, closure)?;
-        check(&cache, &cache.key, shape, tree, budget(d, c, shape, tree)?)?;
+        check(
+            &cache,
+            &cache.key,
+            shape,
+            tree,
+            budget(d, c, shape, tree)?,
+            heads,
+        )?;
         super::closure::write_cache(&path, &cache)?;
         (cache, false)
     };
@@ -892,7 +912,8 @@ fn measure(
     }
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(Cache {
-        schema: 4,
+        schema: 5,
+        heads: calibrate::head_geometry(c),
         capacity,
         evaluation_lengths,
         lengths: LENGTHS,
@@ -1109,6 +1130,7 @@ mod long_tests {
 
     #[test]
     fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
+        let heads = [16, 2, 256];
         let budget = Budget {
             kv_bytes_per_token: 2 * 128 * size_of::<bf16>() * 2,
             l2_bytes: 4 << 20,
@@ -1192,6 +1214,7 @@ mod long_tests {
                 }
                 let mut cache = Cache {
                     key,
+                    heads,
                     rows,
                     causal,
                     tree,
@@ -1199,12 +1222,12 @@ mod long_tests {
                     bucket,
                     capacity,
                     evaluation_lengths: attention_lengths(capacity, rows)?,
-                    schema: 4,
+                    schema: 5,
                     lengths: LENGTHS,
                     trials,
                     wall_ms: 1.0,
                 };
-                check(&cache, &cache.key, shape, tree, budget)?;
+                check(&cache, &cache.key, shape, tree, budget, heads)?;
                 assert!(
                     check(
                         &cache,
@@ -1214,21 +1237,46 @@ mod long_tests {
                             ..shape
                         },
                         tree,
-                        budget
+                        budget,
+                        heads
                     )
                     .is_err()
                 );
-                cache.schema = 3;
-                assert!(check(&cache, &cache.key, shape, tree, budget).is_err());
                 cache.schema = 4;
+                assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
+                cache.schema = 5;
+                for other in [[32, 2, 256], [16, 4, 512], [16, 2, 128]] {
+                    assert!(check(&cache, &cache.key, shape, tree, budget, other).is_err());
+                    assert_ne!(
+                        cache_path(Path::new(""), &cache.key, bucket, shape, tree, heads),
+                        cache_path(Path::new(""), &cache.key, bucket, shape, tree, other)
+                    );
+                }
+                // Stored and requested alike: degenerate geometries, then KV heads and KV bytes the budget does not hold.
+                for bad in [
+                    [0, 2, 256],
+                    [16, 0, 256],
+                    [17, 2, 256],
+                    [16, 2, 0],
+                    [16, 2, 255],
+                    [16, 4, 256],
+                    [16, 2, 512],
+                ] {
+                    cache.heads = bad;
+                    assert!(
+                        check(&cache, &cache.key, shape, tree, budget, bad).is_err(),
+                        "{bad:?}"
+                    );
+                }
+                cache.heads = heads;
                 cache.evaluation_lengths[3] = capacity;
-                assert!(check(&cache, &cache.key, shape, tree, budget).is_err());
+                assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
                 cache.evaluation_lengths = attention_lengths(capacity, rows)?;
                 cache.winner = cache.trials[1].plan;
-                assert!(check(&cache, &cache.key, shape, tree, budget).is_err());
+                assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
                 cache.winner = cache.trials[0].plan;
                 cache.trials.pop();
-                assert!(check(&cache, &cache.key, shape, tree, budget).is_err());
+                assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
             }
             assert!(
                 candidates(
@@ -1429,6 +1477,7 @@ mod long_tests {
                 }
             })
             .collect();
+        let heads = [16, 2, 256];
         let mut cache = Cache {
             key: key.clone(),
             rows: shape.rows,
@@ -1438,30 +1487,31 @@ mod long_tests {
             bucket,
             capacity: shape.capacity,
             evaluation_lengths: attention_lengths(shape.capacity, shape.rows)?,
-            schema: 4,
+            schema: 5,
+            heads,
             lengths: LENGTHS,
             trials,
             wall_ms: 1.0,
         };
-        check(&cache, &key, shape, false, full_budget)?;
+        check(&cache, &key, shape, false, full_budget, heads)?;
         let saved_m = cache.trials[0].median_us;
         cache.trials[0].p90_us = -1.0;
-        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
         cache.trials[0].p90_us = saved_m - 0.5;
-        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
         cache.trials[0].p90_us = saved_m;
         cache.trials[0].p10_us = 0.0;
-        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
         cache.trials[0].p10_us = saved_m + 0.5;
-        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
         cache.trials[0].p10_us = saved_m;
         cache.trials[0].max_abs_error = -1e-6;
-        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
         cache.trials[0].max_abs_error = 0.0;
         cache.wall_ms = -1.0;
-        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
         cache.wall_ms = 1.0;
-        check(&cache, &key, shape, false, full_budget)?;
+        check(&cache, &key, shape, false, full_budget, heads)?;
 
         assert!(should_continue_timing(0, Duration::from_millis(100), 10));
         assert!(!should_continue_timing(4, Duration::from_millis(10), 10));
