@@ -702,9 +702,10 @@ fn body_launches(cross_rows: u32, cross_valid: u32) -> StepTally {
     let exclude = 8 + if cross_valid == cross_rows { 0 } else { 8 };
     StepTally {
         gemm_ex: 65,
-        bias: 65,
+        bias: 41,
+        bias_residual: 24,
         norm: 26,
-        residual: 25,
+        residual: 1,
         activation: 8,
         gather: 2,
         place: 16,
@@ -725,6 +726,7 @@ fn body_launches(cross_rows: u32, cross_valid: u32) -> StepTally {
 fn launch_total(step: &StepTally) -> u64 {
     step.gemm_ex
         + step.bias
+        + step.bias_residual
         + step.norm
         + step.residual
         + step.activation
@@ -757,6 +759,7 @@ fn replay_tally(teacher: bool) -> StepTally {
     StepTally {
         gemm_ex: 0,
         bias: 0,
+        bias_residual: 0,
         norm: 0,
         residual: 0,
         activation: 0,
@@ -927,9 +930,10 @@ fn one_row_launch_inventory() {
         full,
         StepTally {
             gemm_ex: 65,
-            bias: 65,
+            bias: 41,
+            bias_residual: 24,
             norm: 26,
-            residual: 25,
+            residual: 1,
             activation: 8,
             gather: 2,
             place: 16,
@@ -946,15 +950,15 @@ fn one_row_launch_inventory() {
             graph_captures: 0,
         }
     );
-    assert_eq!(launch_total(&full), 287);
+    assert_eq!(launch_total(&full), 263);
     let wide = body_launches(513, 513);
     assert_eq!(wide.strided, 48);
     assert_eq!(wide.exclude, 8);
-    assert_eq!(launch_total(&wide), 295);
+    assert_eq!(launch_total(&wide), 271);
     let dropped = body_launches(376, 375);
     assert_eq!(dropped.exclude, 16);
     assert_eq!(dropped.strided, 40);
-    assert_eq!(launch_total(&dropped), 295);
+    assert_eq!(launch_total(&dropped), 271);
     assert_eq!(TEACHER_H2D, 12);
     assert_eq!(DEVICE_H2D, 8);
     assert_eq!(ARGMAX_D2H, 4);
@@ -971,8 +975,8 @@ fn one_row_launch_inventory() {
     assert_eq!(replay_tally(false).d2d, 4);
     assert_eq!(eager_tally(376, 376, true).graph_captures, 0);
     assert_eq!(eager_tally(376, 376, true).gemm_ex, 65);
-    assert_eq!(launch_total(&eager_tally(513, 513, true)), 295);
-    assert_eq!(launch_total(&eager_tally(376, 375, true)), 295);
+    assert_eq!(launch_total(&eager_tally(513, 513, true)), 271);
+    assert_eq!(launch_total(&eager_tally(376, 375, true)), 271);
 }
 
 fn match_greedy(engine: &Canary, fixtures: &Path, floors: &Value, model: &Path) -> Result<()> {
