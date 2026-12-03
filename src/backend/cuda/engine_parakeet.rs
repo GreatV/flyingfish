@@ -159,8 +159,7 @@ pub struct ParakeetTdt {
     selection: CudaSlice<u32>,
     step_index: CudaSlice<i32>,
     gather: CudaFunction,
-    token_graph: Option<CudaGraph>,
-    blank_graph: Option<CudaGraph>,
+    step_graphs: Option<(CudaGraph, CudaGraph)>,
     projected: Option<CudaSlice<f32>>,
     initialized: bool,
     #[cfg(test)]
@@ -173,10 +172,10 @@ pub struct ParakeetTdt {
     lstm_calls: std::cell::Cell<usize>,
 }
 
-struct SubsampleOutput {
-    hidden: CudaSlice<f32>,
+pub(super) struct EncodedRows {
+    pub(super) hidden: CudaSlice<f32>,
     mask: Vec<u8>,
-    valid: usize,
+    pub(super) valid: usize,
 }
 
 pub(crate) fn tensor(
@@ -1100,7 +1099,7 @@ impl ParakeetEncoder {
         )
     }
 
-    fn subsample_device(&self, input: &[f32], valid: usize) -> Result<SubsampleOutput> {
+    fn subsample_device(&self, input: &[f32], valid: usize) -> Result<EncodedRows> {
         ensure!(
             valid > 0
                 && valid * 128 <= input.len()
@@ -1181,7 +1180,7 @@ impl ParakeetEncoder {
         let mask = (0..time)
             .map(|index| u8::from(index < current_valid))
             .collect();
-        Ok(SubsampleOutput {
+        Ok(EncodedRows {
             hidden,
             mask,
             valid: current_valid,
@@ -1212,7 +1211,7 @@ impl ParakeetEncoder {
         &self,
         index: usize,
         input: &CudaSlice<f32>,
-        mask: &[u8],
+        mask: &CudaSlice<u8>,
         positions: &CudaSlice<f32>,
         right_chunks: u32,
     ) -> Result<CudaSlice<f32>> {
@@ -1225,11 +1224,9 @@ impl ParakeetEncoder {
         ensure!(
             rows > 0
                 && input.len() == rows as usize * self.conformer.hidden as usize
-                && mask.iter().all(|value| *value <= 1)
                 && positions.len() == (2 * rows - 1) as usize * self.conformer.hidden as usize,
             "encoder layer input, mask or position shape mismatch"
         );
-        let mask = self.stream.clone_htod(mask)?;
         let feed_forward =
             |hidden: &mut CudaSlice<f32>, ff: &FeedForward, scale: f32| -> Result<()> {
                 let normalized = self.normalize(hidden, rows, &ff.norm)?;
@@ -1253,7 +1250,7 @@ impl ParakeetEncoder {
             relative: &relative,
             bias_u: &block.attention.bias_u,
             bias_v: &block.attention.bias_v,
-            mask: &mask,
+            mask,
             output: &core,
             rows,
             key_rows: rows,
@@ -1275,7 +1272,7 @@ impl ParakeetEncoder {
                 .launch_builder(&self.ops.depthwise)
                 .arg(&activated)
                 .arg(&block.convolution.depthwise)
-                .arg(&mask)
+                .arg(mask)
                 .arg(&convolved)
                 .arg(&rows)
                 .arg(&self.conformer.hidden)
@@ -1360,7 +1357,8 @@ impl ParakeetEncoder {
     ) -> Result<Vec<f32>> {
         let positions = self.stream.clone_htod(&self.positions(mask.len())?)?;
         let input = self.stream.clone_htod(input)?;
-        let output = self.layer_device(index, &input, mask, &positions, right_chunks)?;
+        let mask = self.upload_mask(mask)?;
+        let output = self.layer_device(index, &input, &mask, &positions, right_chunks)?;
         Ok(self.stream.clone_dtoh(&output)?)
     }
 
@@ -1375,6 +1373,53 @@ impl ParakeetEncoder {
         valid: usize,
         right_chunks: u32,
     ) -> Result<(Vec<f32>, Vec<u8>, usize)> {
+        let encoded = self.encode_device(input, valid, right_chunks)?;
+        Ok((
+            self.stream.clone_dtoh(&encoded.hidden)?,
+            encoded.mask,
+            encoded.valid,
+        ))
+    }
+
+    fn upload_mask(&self, mask: &[u8]) -> Result<CudaSlice<u8>> {
+        ensure!(
+            !mask.is_empty() && mask.iter().all(|&v| v <= 1),
+            "invalid encoder mask"
+        );
+        #[cfg(test)]
+        let _range = super::profile::Range::new(true, c"speech.encoder.mask");
+        Ok(self.stream.clone_htod(mask)?)
+    }
+
+    pub(super) fn check_device_encoder(&self, hidden: &CudaSlice<f32>) -> Result<()> {
+        // A dot product with zeros is zero for finite inputs and NaN for either infinity or NaN.
+        let zeros = self.stream.alloc_zeros::<f32>(hidden.len())?;
+        let mut sum = 0.0f32;
+        unsafe {
+            cublas_sys::cublasSdot_v2_64(
+                *self.blas.handle(),
+                i64::try_from(hidden.len())?,
+                hidden.device_ptr(&self.stream).0 as *const f32,
+                1,
+                zeros.device_ptr(&self.stream).0 as *const f32,
+                1,
+                &mut sum,
+            )
+            .result()
+            .context("encoder finite check")?;
+        }
+        ensure!(sum == 0.0, "non-finite encoder state");
+        Ok(())
+    }
+
+    pub(super) fn encode_device(
+        &self,
+        input: &[f32],
+        valid: usize,
+        right_chunks: u32,
+    ) -> Result<EncodedRows> {
+        #[cfg(test)]
+        let _range = super::profile::Range::new(true, c"speech.encoder.offline");
         #[cfg(test)]
         {
             self.encode_calls.fetch_add(1, Ordering::Relaxed);
@@ -1385,16 +1430,16 @@ impl ParakeetEncoder {
         let positions = self
             .stream
             .clone_htod(&self.positions(subsampled.mask.len())?)?;
+        let mask = self.upload_mask(&subsampled.mask)?;
         let mut hidden = subsampled.hidden;
         for index in 0..self.blocks.len() {
-            hidden =
-                self.layer_device(index, &hidden, &subsampled.mask, &positions, right_chunks)?;
+            hidden = self.layer_device(index, &hidden, &mask, &positions, right_chunks)?;
         }
-        Ok((
-            self.stream.clone_dtoh(&hidden)?,
-            subsampled.mask,
-            subsampled.valid,
-        ))
+        Ok(EncodedRows {
+            hidden,
+            mask: subsampled.mask,
+            valid: subsampled.valid,
+        })
     }
 
     #[cfg(test)]
@@ -2179,8 +2224,7 @@ impl ParakeetTdt {
             selection,
             step_index,
             gather,
-            token_graph: None,
-            blank_graph: None,
+            step_graphs: None,
             projected: None,
             initialized: false,
             #[cfg(test)]
@@ -2195,8 +2239,12 @@ impl ParakeetTdt {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.token_graph = None;
-        self.blank_graph = None;
+        self.step_graphs = None;
+        self.projected = None;
+        self.reset_state()
+    }
+
+    fn reset_state(&mut self) -> Result<()> {
         for layer in &mut self.lstm {
             self.encoder.stream.memset_zeros(&mut layer.hidden)?;
             self.encoder.stream.memset_zeros(&mut layer.cell)?;
@@ -2215,7 +2263,6 @@ impl ParakeetTdt {
         self.encoder.stream.memset_zeros(&mut self.joint_logits)?;
         self.encoder.stream.memset_zeros(&mut self.selection)?;
         self.encoder.stream.memset_zeros(&mut self.step_index)?;
-        self.projected = None;
         self.initialized = false;
         #[cfg(test)]
         self.lstm_calls.set(0);
@@ -2518,7 +2565,9 @@ impl ParakeetTdt {
         self.joint_device(physical_rows)
     }
 
-    fn capture_step(&mut self, token_step: bool, physical_rows: usize) -> Result<()> {
+    fn capture_step(&mut self, token_step: bool, physical_rows: usize) -> Result<CudaGraph> {
+        #[cfg(test)]
+        let _capture = super::profile::Range::new(true, c"parakeet.tdt.step_capture");
         self.encoder.stream.begin_capture(
             cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
         )?;
@@ -2535,14 +2584,9 @@ impl ParakeetTdt {
         let graph = captured?.context("empty tdt step graph")?;
         graph.upload().context("tdt step graph upload")?;
         self.encoder.stream.synchronize()?;
-        if token_step {
-            self.token_graph = Some(graph);
-        } else {
-            self.blank_graph = Some(graph);
-        }
         #[cfg(test)]
         self.graph_captures.set(self.graph_captures.get() + 1);
-        Ok(())
+        Ok(graph)
     }
 
     fn replay_step(&mut self, token_step: bool, #[cfg(test)] physical_rows: usize) -> Result<()> {
@@ -2554,18 +2598,12 @@ impl ParakeetTdt {
                 self.blank_body(physical_rows)
             };
         }
-        let launched = if token_step {
-            self.token_graph
-                .as_ref()
-                .context("tdt token graph missing")?
-                .launch()
-        } else {
-            self.blank_graph
-                .as_ref()
-                .context("tdt blank graph missing")?
-                .launch()
-        };
-        launched.context("tdt step graph launch")?;
+        let (token, blank) = self
+            .step_graphs
+            .as_ref()
+            .context("tdt step graphs missing")?;
+        let graph = if token_step { token } else { blank };
+        graph.launch().context("tdt step graph launch")?;
         #[cfg(test)]
         self.graph_launches.set(self.graph_launches.get() + 1);
         Ok(())
@@ -2577,31 +2615,49 @@ impl ParakeetTdt {
         valid: usize,
         mut on_step: impl FnMut(&Self),
     ) -> Result<TdtTrajectory> {
-        self.reset()?;
+        #[cfg(test)]
+        let _request = super::profile::Range::new(true, c"parakeet.decode.request");
+        self.reset_state()?;
         #[cfg(test)]
         self.encoder.reset_encode_calls();
-        let (encoded, _, valid_rows) = self.encoder.encode(input, valid)?;
-        let projected = self.project_encoder(&encoded)?;
-        let width = self.spec.decoder_hidden as usize;
-        ensure!(
-            !projected.is_empty() && projected.len().is_multiple_of(width),
-            "decode projected extent differs from decoder hidden size"
-        );
-        let physical_rows = projected.len() / width;
+        let encoded = self.encoder.encode_device(input, valid, 0)?;
+        let valid_rows = encoded.valid;
+        #[cfg(test)]
+        let handoff = super::profile::Range::new(true, c"speech.tdt.handoff");
+        self.encoder.check_device_encoder(&encoded.hidden)?;
+        let physical_rows = encoded.mask.len();
         ensure!(
             valid_rows > 0 && valid_rows <= physical_rows,
             "decode valid encoder rows outside projected extent"
         );
+        let rows = u32::try_from(physical_rows).context("tdt projected rows")?;
         let capacity = decode_capacity(self.spec.max_symbols as usize, physical_rows)?;
-        self.projected = Some(self.encoder.stream.clone_htod(&projected)?);
+        let elements = physical_rows
+            .checked_mul(self.spec.decoder_hidden as usize)
+            .context("tdt projected extent overflow")?;
+        if self
+            .projected
+            .as_ref()
+            .is_none_or(|buf| buf.len() != elements)
+        {
+            self.step_graphs = None;
+            self.projected = Some(self.encoder.stream.alloc_zeros(elements)?);
+        }
+        let projection = self.projected.as_mut().context("tdt projection missing")?;
+        self.encoder
+            .linear_into(&encoded.hidden, rows, &self.encoder_projector, projection)?;
+        drop(encoded);
+        #[cfg(test)]
+        drop(handoff);
         self.encoder.stream.synchronize()?;
         #[cfg(test)]
         let eager = self.eager_steps.get();
         #[cfg(not(test))]
         let eager = false;
-        if !eager {
-            self.capture_step(true, physical_rows)?;
-            self.capture_step(false, physical_rows)?;
+        if !eager && self.step_graphs.is_none() {
+            let token = self.capture_step(true, physical_rows)?;
+            let blank = self.capture_step(false, physical_rows)?;
+            self.step_graphs = Some((token, blank));
         }
         let mut trajectory = TdtTrajectory {
             tokens: Vec::with_capacity(capacity),

@@ -1291,3 +1291,101 @@ fn canary_greedy_matches_reference() -> Result<()> {
     let engine = Canary::load(&model, &device)?;
     match_greedy(&engine, &fixtures, &floors, &model)
 }
+
+#[test]
+#[ignore = "requires an exclusive CUDA device, published decoder and frozen logits"]
+fn greedy_last_row_and_prompt_cache_gpu() -> Result<()> {
+    ensure!(std::env::var("FF_CANARY_GPU_WINDOW").as_deref() == Ok("granted"));
+    let model = PathBuf::from(std::env::var_os("FF_CANARY_MODEL").context("missing Canary model")?);
+    let dir = PathBuf::from(
+        std::env::var_os("FF_CANARY_GREEDY_FIXTURES").context("missing greedy fixtures")?,
+    );
+    let floors: Value = serde_json::from_slice(&std::fs::read(
+        std::env::var_os("FF_CANARY_GREEDY_FLOORS").context("missing greedy floors")?,
+    )?)?;
+    let max_bound = floors["cases"]["short"]["max_abs"]
+        .as_f64()
+        .context("short max_abs")?;
+    let rmse_bound = floors["cases"]["short"]["rmse"]
+        .as_f64()
+        .context("short rmse")?;
+    let items = read_numeric(&dir.join("numeric/short.safetensors"))?;
+    let item = items.first().context("missing short input")?;
+    let device = Device::new(0)?;
+    let engine = Canary::load(&model, &device)?;
+    let mut defects = Vec::new();
+    for prefix in [1, PREFILL] {
+        let start = (prefix - 1) * VOCAB;
+        let mut eager: Option<(Vec<f32>, Vec<f32>)> = None;
+        for graph in [false, true] {
+            engine.set_graph(graph);
+            let full = engine.cached_logits(
+                &item.encoder,
+                item.valid_rows,
+                &item.tokens[..=prefix],
+                prefix,
+            )?;
+            ensure!(full.len() == (prefix + 1) * VOCAB);
+            let (id, last, next) = engine.greedy_prefix_and_forced_row(
+                &item.encoder,
+                item.valid_rows,
+                &item.tokens[..prefix],
+                item.tokens[prefix],
+            )?;
+            within(
+                &mut defects,
+                "last prompt row",
+                &last,
+                &item.logits[start..start + VOCAB],
+                max_bound,
+                rmse_bound,
+            )?;
+            within(
+                &mut defects,
+                "full diagnostic last row",
+                &last,
+                &full[start..start + VOCAB],
+                max_bound,
+                rmse_bound,
+            )?;
+            ensure!(
+                bit_equal(&next, &full[start + VOCAB..])?,
+                "continuation KV mismatch"
+            );
+            let (expected, margin) = argmax_rows(&full[start..start + VOCAB])?[0];
+            ensure!(
+                id as usize == expected,
+                "greedy prompt id mismatch with margin {margin}"
+            );
+            if prefix == 1 {
+                ensure!(bit_equal(&last, &full[..VOCAB])?);
+            } else {
+                far(
+                    &mut defects,
+                    "penultimate prompt row",
+                    &last,
+                    &full[start - VOCAB..start],
+                    max_bound,
+                    rmse_bound,
+                )?;
+            }
+            if let Some((old_last, old_next)) = &eager {
+                ensure!(
+                    bit_equal(&last, old_last)? && bit_equal(&next, old_next)?,
+                    "graph/eager mismatch"
+                );
+            } else {
+                eager = Some((last.clone(), next));
+            }
+            println!(
+                "CANARY_LAST_ROW prefix={prefix} graph={graph} logits={} id={id} margin={margin}",
+                last.len()
+            );
+        }
+    }
+    ensure!(defects.is_empty(), "Canary last-row defects {defects:?}");
+    println!(
+        "PASS CANARY_LAST_ROW full logits, P1/P9 last row, stale-row control and forced graph/eager continuation"
+    );
+    Ok(())
+}

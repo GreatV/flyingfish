@@ -600,7 +600,7 @@ impl Canary {
 
     fn normalize_into(
         &self,
-        input: &CudaSlice<f32>,
+        input: &impl DevicePtr<f32>,
         rows: u32,
         norm: &Norm,
         output: &mut CudaSlice<f32>,
@@ -610,10 +610,11 @@ impl Canary {
             input.len() == rows as usize * width as usize && output.len() == input.len(),
             "layer norm length"
         );
+        let (source, _hold) = input.device_ptr(&self.stream);
         unsafe {
             self.stream
                 .launch_builder(&self.ops.layer_norm)
-                .arg(input)
+                .arg(&source)
                 .arg(&norm.weight)
                 .arg(&norm.bias)
                 .arg(&*output)
@@ -870,9 +871,23 @@ impl Canary {
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         require_prompt_length(tokens.len())?;
         require_token_ids(tokens, self.vocab)?;
-        let queries = u32::try_from(tokens.len()).context("decoder sequence length")?;
-        let (keys, valid_keys) = self.encoder_rows(encoder, valid)?;
+        let (keys, valid_keys) = self.encoder_rows(encoder.len(), valid)?;
+        ensure!(
+            encoder.iter().all(|x| x.is_finite()),
+            "non-finite encoder state"
+        );
         let encoder_state = self.stream.clone_htod(encoder)?;
+        self.decode_device(&encoder_state, keys, valid_keys, tokens)
+    }
+
+    fn decode_device(
+        &self,
+        encoder_state: &CudaSlice<f32>,
+        keys: u32,
+        valid_keys: u32,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let queries = u32::try_from(tokens.len()).context("decoder sequence length")?;
         let token_index: Vec<i32> = tokens.iter().map(|&id| id as i32).collect();
         let position_index: Vec<i32> = (0..queries as i32).collect();
         let mut hidden = self.gather(&self.embed, &token_index, self.vocab)?;
@@ -891,7 +906,7 @@ impl Canary {
             attention_workspace(queries, keys)?,
         )?;
         let pass = Pass {
-            encoder: &encoder_state,
+            encoder: encoder_state,
             queries,
             keys,
             valid: valid_keys,
@@ -921,32 +936,46 @@ impl Canary {
         valid_frames: usize,
         tokens: &[u32],
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        let (hidden, _mask, valid) = self.encoder.encode(mel, valid_frames)?;
-        self.decode(&hidden, valid, tokens)
+        require_prompt_length(tokens.len())?;
+        require_token_ids(tokens, self.vocab)?;
+        let encoded = self.encoder.encode_device(mel, valid_frames, 0)?;
+        self.encoder.check_device_encoder(&encoded.hidden)?;
+        let (rows, valid) = self.encoder_rows(encoded.hidden.len(), encoded.valid)?;
+        self.decode_device(&encoded.hidden, rows, valid, tokens)
     }
 
-    fn encoder_rows(&self, encoder: &[f32], valid: usize) -> Result<(u32, u32)> {
+    fn encoder_rows(&self, elements: usize, valid: usize) -> Result<(u32, u32)> {
         let width = self.hidden as usize;
         ensure!(
-            width > 0 && encoder.len().is_multiple_of(width),
+            width > 0 && elements.is_multiple_of(width),
             "encoder length is not rows*{width}"
         );
-        let rows = u32::try_from(encoder.len() / width).context("encoder rows")?;
+        let rows = u32::try_from(elements / width).context("encoder rows")?;
         let valid_keys = u32::try_from(valid).context("encoder valid count")?;
         ensure!(valid_keys > 0, "encoder valid count is 0");
         ensure!(
             valid_keys <= rows,
             "encoder valid count {valid_keys} exceeds rows {rows}"
         );
-        ensure!(
-            encoder.iter().all(|value| value.is_finite()),
-            "non-finite encoder state"
-        );
         Ok((rows, valid_keys))
     }
 
     fn open_cache(&self, encoder: &[f32], valid: usize) -> Result<KvCache> {
-        let (rows, valid_keys) = self.encoder_rows(encoder, valid)?;
+        let (rows, valid_keys) = self.encoder_rows(encoder.len(), valid)?;
+        ensure!(
+            encoder.iter().all(|x| x.is_finite()),
+            "non-finite encoder state"
+        );
+        let source = self.stream.clone_htod(encoder)?;
+        self.open_device_cache(&source, rows, valid_keys)
+    }
+
+    fn open_device_cache(
+        &self,
+        source: &CudaSlice<f32>,
+        rows: u32,
+        valid_keys: u32,
+    ) -> Result<KvCache> {
         let mut self_k = Vec::with_capacity(self.layers.len());
         let mut self_v = Vec::with_capacity(self.layers.len());
         let mut cross_k = Vec::with_capacity(self.layers.len());
@@ -995,8 +1024,7 @@ impl Canary {
             )?,
             scratch: self.row_scratch()?,
         };
-        let encoder_state = self.stream.clone_htod(encoder)?;
-        self.project_cross(&encoder_state, &mut cache)?;
+        self.project_cross(source, &mut cache)?;
         Ok(cache)
     }
 
@@ -1221,16 +1249,14 @@ impl Canary {
         Ok(())
     }
 
-    fn row_head(&self, cache: &mut KvCache) -> Result<()> {
-        self.normalize_into(&cache.scratch.state, 1, &self.norm, &mut cache.scratch.mix)?;
-        self.linear_into(
-            &cache.scratch.mix,
-            1,
-            &self.proj,
-            &mut cache.scratch.logits,
-            0,
-        )?;
-        Ok(())
+    fn row_head(
+        &self,
+        hidden: &impl DevicePtr<f32>,
+        normed: &mut CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        self.normalize_into(hidden, 1, &self.norm, normed)?;
+        self.linear_into(normed, 1, &self.proj, logits, 0)
     }
 
     fn row_body(&self, cache: &mut KvCache) -> Result<()> {
@@ -1240,7 +1266,11 @@ impl Canary {
             self.row_cross(cache, index)?;
             self.row_mlp(cache, index)?;
         }
-        self.row_head(cache)
+        self.row_head(
+            &cache.scratch.state,
+            &mut cache.scratch.mix,
+            &mut cache.scratch.logits,
+        )
     }
 
     fn stage_bounds(&self, cache: &mut KvCache) -> Result<()> {
@@ -1377,7 +1407,7 @@ impl Canary {
         self.device_argmax(ptr, picked)
     }
 
-    fn cached_block(&self, cache: &mut KvCache, tokens: &[u32]) -> Result<CudaSlice<f32>> {
+    fn cached_block_hidden(&self, cache: &mut KvCache, tokens: &[u32]) -> Result<CudaSlice<f32>> {
         require_prompt_length(tokens.len())?;
         require_step_position(cache.filled as usize)?;
         require_token_ids(tokens, self.vocab)?;
@@ -1451,26 +1481,17 @@ impl Canary {
             let delta = self.linear(&activated, queries, &self.layers[index].fc2)?;
             self.residual(&mut hidden, &delta, 1.0)?;
         }
-        hidden = self.normalize(&hidden, queries, &self.norm)?;
-        let logits = self.linear(&hidden, queries, &self.proj)?;
         cache.filled = filled_after;
-        Ok(logits)
+        Ok(hidden)
     }
 
-    fn last_logit_row(&self, logits: &CudaSlice<f32>, rows: u32) -> Result<Vec<f32>> {
-        let width = self.vocab as usize;
-        ensure!(
-            rows > 0 && logits.len() == rows as usize * width,
-            "logit length"
-        );
-        let row = logits.slice((rows as usize - 1) * width..rows as usize * width);
-        let mut host = vec![0f32; width];
-        self.stream.memcpy_dtoh(&row, &mut host)?;
-        ensure!(
-            host.iter().all(|value| value.is_finite()),
-            "non-finite logits"
-        );
-        Ok(host)
+    fn cached_block(&self, cache: &mut KvCache, tokens: &[u32]) -> Result<CudaSlice<f32>> {
+        let hidden = self.cached_block_hidden(cache, tokens)?;
+        let rows = u32::try_from(tokens.len())?;
+        #[cfg(test)]
+        let _range = super::profile::Range::new(true, c"canary.prefill.full_head");
+        let normed = self.normalize(&hidden, rows, &self.norm)?;
+        self.linear(&normed, rows, &self.proj)
     }
 
     fn argmax_row(row: &[f32]) -> Result<u32> {
@@ -1487,29 +1508,37 @@ impl Canary {
         u32::try_from(best).context("argmax index")
     }
 
+    fn greedy_prefill(&self, cache: &mut KvCache, prompt: &[u32]) -> Result<(u32, Vec<f32>)> {
+        let id = if prompt.len() == 1 {
+            self.cached_row(cache, TokenSource::Host(prompt[0]))?
+        } else {
+            let hidden = self.cached_block_hidden(cache, prompt)?;
+            let last = hidden.slice(hidden.len() - self.hidden as usize..);
+            #[cfg(test)]
+            let _range = super::profile::Range::new(true, c"canary.prefill.last_head");
+            self.row_head(&last, &mut cache.scratch.mix, &mut cache.scratch.logits)?;
+            let ptr = cache.scratch.logits.device_ptr(&self.stream).0;
+            self.device_argmax(ptr, &mut cache.scratch.picked)?
+        };
+        let logits = self
+            .stream
+            .clone_dtoh(&cache.scratch.logits)
+            .context("prefill logits")?;
+        if prompt.len() > 1 {
+            ensure!(
+                id == Self::argmax_row(&logits)?,
+                "prefill device argmax {id}"
+            );
+        }
+        Ok((id, logits))
+    }
+
     fn greedy_loop(&self, mut cache: KvCache, prompt: &[u32]) -> Result<(Vec<u32>, Vec<f32>)> {
         self.clear_steps();
         require_prompt_length(prompt.len())?;
         require_token_ids(prompt, self.vocab)?;
         let mut ids = prompt.to_vec();
-        let rows = u32::try_from(prompt.len()).context("decoder sequence length")?;
-        let (mut next, prefill_logits) = if prompt.len() == 1 {
-            let id = self.cached_row(&mut cache, TokenSource::Host(prompt[0]))?;
-            let prefill_logits = self
-                .stream
-                .clone_dtoh(&cache.scratch.logits)
-                .context("prefill logits")?;
-            (id, prefill_logits)
-        } else {
-            let logits = self.cached_block(&mut cache, prompt)?;
-            let prefill_logits = self.last_logit_row(&logits, rows)?;
-            let id = self.argmax_last(&logits, rows, &mut cache.scratch.picked)?;
-            ensure!(
-                id == Self::argmax_row(&prefill_logits)?,
-                "prefill device argmax {id}"
-            );
-            (id, prefill_logits)
-        };
+        let (mut next, prefill_logits) = self.greedy_prefill(&mut cache, prompt)?;
         loop {
             ids.push(next);
             if next == 3 {
@@ -1542,8 +1571,16 @@ impl Canary {
         valid_frames: usize,
         prompt: &[u32],
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let (hidden, _mask, valid) = self.encoder.encode(mel, valid_frames)?;
-        self.greedy(&hidden, valid, prompt)
+        let encoded = self.encoder.encode_device(mel, valid_frames, 0)?;
+        #[cfg(test)]
+        let handoff = super::profile::Range::new(true, c"speech.canary.handoff");
+        self.encoder.check_device_encoder(&encoded.hidden)?;
+        let (rows, valid) = self.encoder_rows(encoded.hidden.len(), encoded.valid)?;
+        let cache = self.open_device_cache(&encoded.hidden, rows, valid)?;
+        drop(encoded);
+        #[cfg(test)]
+        drop(handoff);
+        self.greedy_loop(cache, prompt)
     }
 
     /// Greedy decode over a recorded encoder state. Does not call the encoder.
@@ -1619,6 +1656,21 @@ impl Canary {
         self.stream
             .clone_dtoh(&cache.scratch.logits)
             .context("shifted logits")
+    }
+
+    #[cfg(test)]
+    pub(super) fn greedy_prefix_and_forced_row(
+        &self,
+        encoder: &[f32],
+        valid: usize,
+        prompt: &[u32],
+        next: u32,
+    ) -> Result<(u32, Vec<f32>, Vec<f32>)> {
+        let mut cache = self.open_cache(encoder, valid)?;
+        let (id, logits) = self.greedy_prefill(&mut cache, prompt)?;
+        ensure!(cache.filled as usize == prompt.len(), "prompt KV extent");
+        self.cached_row(&mut cache, TokenSource::Host(next))?;
+        Ok((id, logits, self.stream.clone_dtoh(&cache.scratch.logits)?))
     }
 
     #[cfg(test)]
