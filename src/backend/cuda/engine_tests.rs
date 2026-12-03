@@ -505,6 +505,116 @@ fn chain_argmax_matches_single_on_real_logits() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a GPU window and the MiniCPM5 target and draft"]
+fn tree_commit_requires_the_verified_tree_gpu() -> Result<()> {
+    let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Tree16,
+        spec_graph: true,
+        draft_model: Some(PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?)),
+        runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
+        prefix_cache: false,
+        device_budget_gib: None,
+        kv_format: crate::kv::KvFormat::Bf16,
+    };
+    Engine::calibrate(&target, 0, 64, Some(16), settings.clone())?;
+    let mut model = Engine::load(&target, 0, 64, Some(16), settings)?;
+    let ids = [19, 31, 131];
+    let mut reference = None;
+    for graph in [false, true] {
+        model.reset()?;
+        model.set_spec_graph(graph)?;
+        let root = model.prefill(&ids, None)?;
+        let prefix = model.position();
+        let tree = crate::tree::Tree::edges(&[root], &[-1], prefix, model.capacity)?;
+        let other = crate::tree::Tree::edges(
+            &[(root + 1) % model.config.vocab_size as u32],
+            &[-1],
+            prefix,
+            model.capacity,
+        )?;
+        let predictions = model.verify_tree(&tree, None)?;
+        let plan = tree.select(&predictions, 1, &[])?;
+        model.verify_tree(&other, None)?;
+        let before = (
+            model.kv_snapshot(0, prefix)?,
+            model.tree_kv_path(&[0])?,
+            model.token()?,
+            model.position(),
+        );
+        ensure!(
+            model
+                .commit_tree_fixture(&tree, &plan, &[], &predictions)
+                .is_err(),
+            "accepted a foreign verified root"
+        );
+        ensure!(
+            before
+                == (
+                    model.kv_snapshot(0, prefix)?,
+                    model.tree_kv_path(&[0])?,
+                    model.token()?,
+                    model.position()
+                ),
+            "foreign commit changed state"
+        );
+        let mut parents = vec![0; 17];
+        parents[0] = -1;
+        let tokens: [u32; 17] =
+            std::array::from_fn(|i| (root + i as u32) % model.config.vocab_size as u32);
+        let oversized = crate::tree::Tree::edges(&tokens, &parents, prefix, model.capacity)?;
+        ensure!(
+            model.commit_tree(&oversized, &plan, &[]).is_err(),
+            "oversized commit accepted"
+        );
+        model.verify_tree(&tree, None)?;
+        ensure!(
+            model.verify_tree(&oversized, None).is_err()
+                && model.commit_tree(&tree, &plan, &[]).is_err(),
+            "failed verification retained authority"
+        );
+        model.verify_tree(&tree, None)?;
+        model.reset()?;
+        model.prefill(&ids, None)?;
+        ensure!(
+            model.commit_tree(&tree, &plan, &[]).is_err(),
+            "reset retained verification"
+        );
+        model.verify_tree(&tree, None)?;
+        model.rewind(prefix, root)?;
+        ensure!(
+            model.commit_tree(&tree, &plan, &[]).is_err(),
+            "rewind retained verification"
+        );
+        let actual = model.verify_tree(&tree, None)?;
+        ensure!(actual == predictions, "reset changed verification");
+        model.commit_tree(&tree, &plan, &[])?;
+        ensure!(
+            model.commit_tree(&tree, &plan, &[]).is_err(),
+            "committed twice"
+        );
+        let result = (
+            model.decode_logits()?,
+            model.kv_snapshot(0, model.position())?,
+            model.decode(false, None)?,
+        );
+        if let Some(expected) = &reference {
+            ensure!(
+                expected == &result,
+                "graph commit changed logits, KV or continuation"
+            );
+        } else {
+            reference = Some(result);
+        }
+    }
+    println!(
+        "PASS tree verification identity, failed verification, reset, single commit and eager/graph continuation"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn target_capture_wave_offsets_gpu() -> Result<()> {
     use super::super::{

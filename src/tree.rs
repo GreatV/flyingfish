@@ -153,7 +153,7 @@ pub struct Node {
     pub logp: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tree {
     nodes: Vec<Node>,
     prefix: usize,
