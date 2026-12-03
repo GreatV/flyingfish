@@ -361,30 +361,28 @@ fn payload_key(embeds: &[f32], probs: &[f32]) -> Vec<u8> {
     key
 }
 
-fn stack_features(
-    features: &[f32],
-    mel_offset: usize,
-    rows: usize,
-    mel_bins: usize,
-    factor: usize,
-) -> Result<Vec<f32>> {
+fn stack_features(features: &[f32], mel_bins: usize, factor: usize) -> Result<Cow<'_, [f32]>> {
     ensure!(
         mel_bins > 0 && factor > 0 && features.len().is_multiple_of(mel_bins),
         "diarization feature extent"
     );
-    let frames = features.len() / mel_bins;
-    ensure!(mel_offset <= frames, "diarization feature offset");
-    let mut output = vec![0.0; rows * factor * mel_bins];
-    for row in 0..rows {
-        let mel = mel_offset + row * factor;
-        let take = frames.saturating_sub(mel).min(factor);
-        if take > 0 {
-            let begin = row * factor * mel_bins;
-            output[begin..begin + take * mel_bins]
-                .copy_from_slice(&features[mel * mel_bins..(mel + take) * mel_bins]);
-        }
+    let width = mel_bins
+        .checked_mul(factor)
+        .context("diarization stack width overflow")?;
+    let length = features
+        .len()
+        .checked_next_multiple_of(width)
+        .context("diarization stacked feature count overflow")?;
+    if length == features.len() {
+        return Ok(Cow::Borrowed(features));
     }
-    Ok(output)
+    let mut padded = Vec::new();
+    padded
+        .try_reserve_exact(length)
+        .context("allocating padded diarization features")?;
+    padded.extend_from_slice(features);
+    padded.resize(length, 0.0);
+    Ok(Cow::Owned(padded))
 }
 
 fn require_prefix_mask(mask: &[bool]) -> Result<()> {
@@ -1178,7 +1176,7 @@ impl Diarization {
         require_prefix_mask(mask)?;
         let num_embeds = feature_frames.div_ceil(factor);
         self.grow_input_capacity(num_embeds)?;
-        let full_features = stack_features(features, 0, num_embeds, mel_bins, factor)?;
+        let full_features = stack_features(features, mel_bins, factor)?;
         self.embed_all_features(&full_features, num_embeds as u32)?;
         let mut logits = Vec::with_capacity(feature_frames * speakers);
         let mut updates = Vec::new();
@@ -1287,7 +1285,7 @@ impl Diarization {
                     .slice_mut(cache_len * hidden..cached * hidden),
             )?;
         }
-        let chunk_features = stack_features(features, 0, num_embeds, mel_bins, factor)?;
+        let chunk_features = stack_features(features, mel_bins, factor)?;
         let chunk_mask = step_mask(mask, 0, num_embeds, cached, factor);
         self.embed_features(&chunk_features, num_embeds as u32, cached * hidden)?;
         let valid = chunk_mask.iter().filter(|flag| **flag).count() as u32;
@@ -1445,14 +1443,7 @@ impl Diarization {
             "diarization window {rows} exceeds {}",
             self.max_rows
         );
-        let length = (rows as usize) * (self.spec.factor as usize) * mel;
-        let padded = if length == features.len() {
-            Cow::Borrowed(features)
-        } else {
-            let mut values = features.to_vec();
-            values.resize(length, 0.0);
-            Cow::Owned(values)
-        };
+        let padded = stack_features(features, mel, self.spec.factor as usize)?;
         self.embed_features(padded.as_ref(), rows, 0)?;
         let valid = u32::try_from(valid_frames.div_ceil(self.spec.factor as usize))?;
         let mask = vec![true; rows as usize];
@@ -1677,6 +1668,54 @@ mod tests {
             defects += 1;
         }
         Ok(defects)
+    }
+
+    #[test]
+    fn mel_blocks_borrow_aligned_frames_and_pad_only_the_tail() -> Result<()> {
+        let bins = 128;
+        let factor = 8;
+        for frames in [0usize, 1, 7, 8, 9, 48, 64, 104] {
+            let input: Vec<_> = (0..frames * bins)
+                .map(|i| {
+                    if i % 131 == 0 {
+                        -0.0
+                    } else {
+                        (i % 251) as f32 - 125.5
+                    }
+                })
+                .collect();
+            let stacked = stack_features(&input, bins, factor)?;
+            let mut reference = vec![0.0f32; frames.div_ceil(factor) * factor * bins];
+            for (dst, src) in reference
+                .chunks_mut(factor * bins)
+                .zip(input.chunks(factor * bins))
+            {
+                dst[..src.len()].copy_from_slice(src);
+            }
+            assert!(
+                stacked
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(reference.iter().map(|x| x.to_bits()))
+            );
+            if frames.is_multiple_of(factor) {
+                assert!(matches!(stacked, Cow::Borrowed(_)));
+                assert!(std::ptr::eq(stacked.as_ref(), input.as_slice()));
+            } else {
+                assert!(matches!(stacked, Cow::Owned(_)));
+                assert_ne!(stacked.as_ptr(), input.as_ptr());
+            }
+            if frames >= factor {
+                reference.rotate_left(bins);
+                assert_ne!(&*stacked, reference.as_slice());
+            }
+        }
+        assert!(stack_features(&[1.0], bins, factor).is_err());
+        assert!(stack_features(&[], 0, factor).is_err());
+        assert!(stack_features(&[], bins, 0).is_err());
+        assert!(stack_features(&[], bins, usize::MAX).is_err());
+        assert!(stack_features(&[1.0], 1, usize::MAX).is_err());
+        Ok(())
     }
 
     #[test]
