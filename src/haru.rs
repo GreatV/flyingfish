@@ -15,6 +15,8 @@ pub struct CodecConfig {
     pub ratios: Vec<u32>,
     pub encoder_depths: Vec<u32>,
     pub decoder_depths: Vec<u32>,
+    /// The epsilon of the stacks' RMS norms.
+    pub norm_eps: f32,
 }
 
 /// The head: `layers` blocks, each an FFN of width `ffn` modulated by a shift, a scale and a gate,
@@ -52,7 +54,7 @@ impl CodecConfig {
             "Haru codec config",
         )?;
         equal(codec, "latent_dim", latent_dim.into())?;
-        for key in ["latent_std", "norm_eps"] {
+        let positive_value = |key: &str| -> Result<f64> {
             let value = codec
                 .get(key)
                 .and_then(Value::as_f64)
@@ -61,7 +63,10 @@ impl CodecConfig {
                 value.is_finite() && value > 0.0,
                 "Haru codec {key} is {value}"
             );
-        }
+            Ok(value)
+        };
+        positive_value("latent_std")?;
+        let norm_eps = positive_value("norm_eps")? as f32;
         let ratios = u32_list(codec, "ratios")?;
         let frame = ratios.iter().try_fold(1u64, |frame, ratio| {
             ensure!(*ratio > 0, "Haru codec ratio {ratio} is not positive");
@@ -87,8 +92,237 @@ impl CodecConfig {
             ratios,
             encoder_depths,
             decoder_depths,
+            norm_eps,
         })
     }
+
+    /// The samples of a frame: the product of the ratios.
+    pub fn frame_samples(&self) -> u64 {
+        self.ratios
+            .iter()
+            .fold(1u64, |frame, ratio| frame * u64::from(*ratio))
+    }
+
+    /// The encoder's modules in the order the stack runs them: the stem, then each later
+    /// stage's stride and its blocks, then the head of `latent` channels. The encoder strides
+    /// down by the ratios in reverse.
+    pub fn encoder_modules(&self, latent: u32) -> Vec<CodecModule> {
+        let channels = self.base_channels;
+        let stages = self.encoder_depths.len();
+        let mut rows = self.frame_samples();
+        let mut modules = Vec::new();
+        for (index, depth) in self.encoder_depths.iter().enumerate() {
+            let width = channels << index;
+            if index == 0 {
+                modules.push(CodecModule::conv(
+                    1,
+                    width,
+                    7,
+                    1,
+                    rows,
+                    "codec.encoder.stem",
+                ));
+            } else {
+                let stride = self.ratios[stages - 1 - index];
+                rows /= u64::from(stride);
+                modules.push(CodecModule::conv(
+                    width >> 1,
+                    width,
+                    2 * stride,
+                    stride,
+                    rows,
+                    &format!("codec.encoder.down.{}", index - 1),
+                ));
+            }
+            modules.extend(CodecModule::blocks(
+                width,
+                rows,
+                *depth,
+                &format!("codec.encoder.stages.{index}"),
+            ));
+        }
+        modules.push(CodecModule::conv(
+            channels << (stages - 1),
+            latent,
+            7,
+            1,
+            rows,
+            "codec.encoder.head",
+        ));
+        modules
+    }
+
+    /// The decoder's modules in the order the stack runs them: the stem of `latent` channels,
+    /// then each later stage's stride and its blocks, then the head. The decoder strides up by
+    /// the ratios as listed.
+    pub fn decoder_modules(&self, latent: u32) -> Vec<CodecModule> {
+        let channels = self.base_channels;
+        let stages = self.decoder_depths.len();
+        let mut rows = 1u64;
+        let mut modules = Vec::new();
+        for (index, depth) in self.decoder_depths.iter().enumerate() {
+            let width = channels << (stages - 1 - index);
+            if index == 0 {
+                modules.push(CodecModule::conv(
+                    latent,
+                    width,
+                    7,
+                    1,
+                    rows,
+                    "codec.decoder.stem",
+                ));
+            } else {
+                let stride = self.ratios[index - 1];
+                rows *= u64::from(stride);
+                modules.push(CodecModule::transpose(
+                    width << 1,
+                    width,
+                    stride,
+                    rows,
+                    &format!("codec.decoder.up.{}", index - 1),
+                ));
+            }
+            modules.extend(CodecModule::blocks(
+                width,
+                rows,
+                *depth,
+                &format!("codec.decoder.stages.{index}"),
+            ));
+        }
+        modules.push(CodecModule::conv(
+            channels,
+            1,
+            7,
+            1,
+            rows,
+            "codec.decoder.head",
+        ));
+        modules
+    }
+}
+
+/// What a codec module computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecModuleKind {
+    /// A causal convolution over full channels: im2col and a biased GEMM.
+    Conv,
+    /// A transposed convolution of kernel `2 * stride`; its first `stride` output rows take the
+    /// overlap state.
+    Transpose,
+    /// A depthwise causal convolution mixer and an FFN, each with a scaled residual.
+    Block,
+}
+
+/// One module of a codec stack, in the order the stack runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecModule {
+    pub kind: CodecModuleKind,
+    /// The channels into and out of the module; a block's are its width, twice.
+    pub channels: (u32, u32),
+    /// The taps of a convolution module's kernel.
+    pub kernel: u32,
+    /// The input rows an output row moves on.
+    pub stride: u32,
+    /// The rows of state the module carries between calls: the last rows of its input.
+    pub context: u32,
+    /// The rows a frame leaves after the module.
+    pub rows: u64,
+    /// The prefix of the module's tensors in the checkpoint.
+    pub name: String,
+}
+
+impl CodecModule {
+    fn conv(input: u32, output: u32, kernel: u32, stride: u32, rows: u64, name: &str) -> Self {
+        Self {
+            kind: CodecModuleKind::Conv,
+            channels: (input, output),
+            kernel,
+            stride,
+            context: kernel - stride,
+            rows,
+            name: name.to_owned(),
+        }
+    }
+
+    fn transpose(input: u32, output: u32, stride: u32, rows: u64, name: &str) -> Self {
+        Self {
+            kind: CodecModuleKind::Transpose,
+            channels: (input, output),
+            kernel: 2 * stride,
+            stride,
+            context: stride,
+            rows,
+            name: name.to_owned(),
+        }
+    }
+
+    /// The module's tensors in the checkpoint: their names and shapes.
+    pub fn tensors(&self) -> Vec<(String, Vec<usize>)> {
+        let (input, output) = (self.channels.0 as usize, self.channels.1 as usize);
+        let kernel = self.kernel as usize;
+        let tensors: Vec<(&str, Vec<usize>)> = match self.kind {
+            CodecModuleKind::Conv => vec![
+                ("weight", vec![output, input, kernel]),
+                ("bias", vec![output]),
+            ],
+            CodecModuleKind::Transpose => vec![
+                ("weight", vec![input, output, kernel]),
+                ("bias", vec![output]),
+            ],
+            CodecModuleKind::Block => vec![
+                ("norm.weight", vec![output]),
+                ("conv.weight", vec![output, 1, kernel]),
+                ("conv.bias", vec![output]),
+                ("gamma", vec![output]),
+                ("ffn_norm.weight", vec![output]),
+                ("fc1.weight", vec![4 * output, output]),
+                ("fc1.bias", vec![4 * output]),
+                ("fc2.weight", vec![output, 4 * output]),
+                ("fc2.bias", vec![output]),
+                ("ffn_gamma", vec![output]),
+            ],
+        };
+        tensors
+            .into_iter()
+            .map(|(suffix, shape)| (format!("{}.{}", self.name, suffix), shape))
+            .collect()
+    }
+
+    fn blocks(width: u32, rows: u64, depth: u32, prefix: &str) -> impl Iterator<Item = Self> {
+        (0..depth).map(move |block| Self {
+            kind: CodecModuleKind::Block,
+            channels: (width, width),
+            kernel: 7,
+            stride: 1,
+            context: 6,
+            rows,
+            name: format!("{prefix}.{block}"),
+        })
+    }
+}
+
+/// The input row of tap `k` of output row `t` of a causal convolution of stride `stride`: the
+/// im2col column `c * kernel + k` of output row `t` holds column `c` of that input row.
+pub fn conv_source_row(t: u64, k: u32, stride: u32) -> u64 {
+    t * u64::from(stride) + u64::from(k)
+}
+
+/// The first input row a causal convolution keeps as its state after `rows` output rows: its
+/// input holds `context + rows * stride` rows and the state is its last `context` rows.
+pub fn conv_state_start(rows: u64, stride: u32) -> u64 {
+    rows * u64::from(stride)
+}
+
+/// The taps of output position `t` of the overlap transposed convolution of stride `stride`:
+/// `(tap, source row)`. A source row below zero or at the input's rows is no tap; the positions
+/// from `rows * stride` on give the new state.
+pub fn transpose_taps(t: u64, stride: u32) -> [(u32, i64); 2] {
+    let stride = u64::from(stride);
+    let (row, first) = (t / stride, t % stride);
+    [
+        (first as u32, row as i64),
+        ((first + stride) as u32, row as i64 - 1),
+    ]
 }
 
 impl HeadConfig {
@@ -207,6 +441,7 @@ mod tests {
     use crate::linear_plan::LayerDequantPlan;
     use crate::model_spec::{Architecture, LinearFormat};
     use safetensors::Dtype;
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -425,6 +660,192 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// One module as a line: its kind, channels, kernel, stride, context and rows a frame.
+    fn codec_line(module: &CodecModule) -> (CodecModuleKind, (u32, u32), u32, u32, u32, u64) {
+        (
+            module.kind,
+            module.channels,
+            module.kernel,
+            module.stride,
+            module.context,
+            module.rows,
+        )
+    }
+
+    #[test]
+    fn the_codec_modules_follow_the_published_order_and_names() -> Result<()> {
+        let config = HaruConfig::from_value(&small())?;
+        let census = config.census()?;
+        let encoder = config.codec.encoder_modules(config.latent_dim);
+        let decoder = config.codec.decoder_modules(config.latent_dim);
+        let names = |modules: &[CodecModule]| -> Vec<String> {
+            modules
+                .iter()
+                .map(|module| {
+                    module
+                        .name
+                        .strip_prefix("codec.")
+                        .unwrap_or(&module.name)
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(&encoder),
+            [
+                "encoder.stem",
+                "encoder.stages.0.0",
+                "encoder.down.0",
+                "encoder.stages.1.0",
+                "encoder.down.1",
+                "encoder.stages.2.0",
+                "encoder.stages.2.1",
+                "encoder.head",
+            ]
+        );
+        assert_eq!(
+            names(&decoder),
+            [
+                "decoder.stem",
+                "decoder.stages.0.0",
+                "decoder.stages.0.1",
+                "decoder.up.0",
+                "decoder.stages.1.0",
+                "decoder.up.1",
+                "decoder.stages.2.0",
+                "decoder.head",
+            ]
+        );
+        use CodecModuleKind::{Block, Conv, Transpose};
+        // The encoder strides down by the ratios in reverse, 4 then 2; the decoder strides up by
+        // them as listed, 2 then 4.
+        assert_eq!(
+            encoder.iter().map(codec_line).collect::<Vec<_>>(),
+            [
+                (Conv, (1, 2), 7, 1, 6, 8),
+                (Block, (2, 2), 7, 1, 6, 8),
+                (Conv, (2, 4), 8, 4, 4, 2),
+                (Block, (4, 4), 7, 1, 6, 2),
+                (Conv, (4, 8), 4, 2, 2, 1),
+                (Block, (8, 8), 7, 1, 6, 1),
+                (Block, (8, 8), 7, 1, 6, 1),
+                (Conv, (8, 4), 7, 1, 6, 1),
+            ]
+        );
+        assert_eq!(
+            decoder.iter().map(codec_line).collect::<Vec<_>>(),
+            [
+                (Conv, (4, 8), 7, 1, 6, 1),
+                (Block, (8, 8), 7, 1, 6, 1),
+                (Block, (8, 8), 7, 1, 6, 1),
+                (Transpose, (8, 4), 4, 2, 2, 2),
+                (Block, (4, 4), 7, 1, 6, 2),
+                (Transpose, (4, 2), 8, 4, 4, 8),
+                (Block, (2, 2), 7, 1, 6, 8),
+                (Conv, (2, 1), 7, 1, 6, 8),
+            ]
+        );
+        ensure!(
+            encoder.last().is_some_and(|module| module.rows == 1)
+                && decoder
+                    .last()
+                    .is_some_and(|module| module.rows == config.codec.frame_samples()),
+            "a frame leaves one latent row in the encoder and one frame of rows in the decoder"
+        );
+        let mut covered = BTreeSet::new();
+        for module in encoder.iter().chain(&decoder) {
+            for (name, shape) in module.tensors() {
+                assert_eq!(
+                    census.get(&name).map(|(_, shape, _)| shape),
+                    Some(&shape),
+                    "{name}"
+                );
+                covered.insert(name);
+            }
+        }
+        let published = census
+            .keys()
+            .filter(|name| name.starts_with("codec."))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(covered, published, "the codec's tensors of the census");
+        Ok(())
+    }
+
+    #[test]
+    fn the_codec_index_functions_match_a_scatter_form() {
+        // A strided causal convolution: 3 channels, kernel 4, stride 2, 3 output rows over an
+        // input of 2 + 6 rows.
+        let (channels, kernel, stride, rows) = (3usize, 4usize, 2usize, 3usize);
+        let input_rows = kernel - stride + rows * stride;
+        let value = |row: usize, c: usize| (row * 7 + c * 3 + 1) as i64;
+        for t in 0..rows {
+            for c in 0..channels {
+                let gather: i64 = (0..kernel)
+                    .map(|k| {
+                        value(
+                            conv_source_row(t as u64, k as u32, stride as u32) as usize,
+                            c,
+                        )
+                    })
+                    .sum();
+                let scatter: i64 = (0..input_rows)
+                    .flat_map(|row| {
+                        (0..kernel).filter_map(move |k| {
+                            let start = row as i64 - k as i64;
+                            (start >= 0
+                                && start % stride as i64 == 0
+                                && start == t as i64 * stride as i64)
+                                .then(|| value(row, c))
+                        })
+                    })
+                    .sum();
+                assert_eq!(gather, scatter, "output row {t}, channel {c}");
+            }
+        }
+        let start = conv_state_start(rows as u64, stride as u32);
+        assert_eq!(
+            (start, input_rows as u64 - start),
+            ((rows * stride) as u64, (kernel - stride) as u64)
+        );
+        // The overlap transposed convolution: 2 input channels, 3 output channels, stride 3,
+        // 2 input rows, kernel 6.
+        let (in_dim, out_dim, stride, rows) = (2usize, 3usize, 3usize, 2usize);
+        let kernel = 2 * stride;
+        let weight = |c: usize, o: usize, k: usize| (c * 11 + o * 5 + k + 1) as i64;
+        let input = |t: usize, c: usize| (t * 3 + c * 2 + 5) as i64;
+        for t in 0..rows * stride + stride {
+            for o in 0..out_dim {
+                let gather: i64 = transpose_taps(t as u64, stride as u32)
+                    .into_iter()
+                    .filter(|&(_, row)| row >= 0 && (row as usize) < rows)
+                    .map(|(k, row)| {
+                        (0..in_dim)
+                            .map(|c| input(row as usize, c) * weight(c, o, k as usize))
+                            .sum::<i64>()
+                    })
+                    .sum();
+                let scatter: i64 = (0..rows)
+                    .flat_map(|row| {
+                        (0..kernel)
+                            .filter(move |&k| row * stride + k == t)
+                            .map(move |k| {
+                                (0..in_dim)
+                                    .map(|c| input(row, c) * weight(c, o, k))
+                                    .sum::<i64>()
+                            })
+                    })
+                    .sum();
+                assert_eq!(gather, scatter, "position {t}, output channel {o}");
+            }
+        }
+        // The first `stride` positions read input row 0 alone; the state's positions read the
+        // last input row through the taps `stride..2 * stride` alone.
+        assert_eq!(transpose_taps(0, 3), [(0, 0), (3, -1)]);
+        assert_eq!(transpose_taps(3, 3), [(0, 1), (3, 0)]);
+        assert_eq!(transpose_taps(rows as u64 * 3 + 1, 3), [(1, 2), (4, 1)]);
     }
 
     #[test]

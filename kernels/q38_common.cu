@@ -1742,6 +1742,143 @@ extern "C" __global__ void pack_heads_bf16(const __nv_bfloat16* __restrict__ in,
     out[h * tokens * head_dim + t * head_dim + d] = in[i];
 }
 
+// Haru codec. Rows are positions and columns are channels: x [rows, channels].
+
+// Causal depthwise convolution over x [context + rows, channels] with w [channels, 1, kernel]
+// and bias [channels] as published: y[t, c] = T(bias[c] + sum_k w[c, k] * x[t + k, c]), F32
+// accumulation and one rounding. One thread an output element.
+template <typename T>
+__device__ __forceinline__ void causal_depthwise_rows_impl(
+    const T* __restrict__ x, const T* __restrict__ w, const T* __restrict__ bias,
+    T* __restrict__ y, long long rows, int channels, int kernel) {
+    if (!x || !w || !bias || !y || rows < 1 || channels < 1 || kernel < 1) { __trap(); return; }
+    const long long total = rows * channels;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long t = i / channels;
+        const int c = (int)(i - t * channels);
+        const T* wr = w + (long long)c * kernel;
+        const T* xr = x + t * channels + c;
+        float acc = 0.0f;
+        for (int k = 0; k < kernel; k++)
+            acc = __fadd_rn(acc, __fmul_rn(q38_to_f32(xr[(long long)k * channels]), q38_to_f32(wr[k])));
+        y[i] = q38_from_f32<T>(__fadd_rn(acc, q38_to_f32(bias[c])));
+    }
+}
+
+extern "C" __global__ void causal_depthwise_rows_bf16(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y,
+    long long rows, int channels, int kernel) {
+    causal_depthwise_rows_impl(x, w, bias, y, rows, channels, kernel);
+}
+
+extern "C" __global__ void causal_depthwise_rows_f16(
+    const __half* __restrict__ x, const __half* __restrict__ w, const __half* __restrict__ bias,
+    __half* __restrict__ y, long long rows, int channels, int kernel) {
+    causal_depthwise_rows_impl(x, w, bias, y, rows, channels, kernel);
+}
+
+// im2col of a causal convolution of stride `stride` over x [kernel - stride + rows * stride,
+// channels]: a[t, c * kernel + k] = x[t * stride + k, c]. The column order is the flattening of
+// the published weight [out, channels, kernel].
+template <typename T>
+__device__ __forceinline__ void conv_im2col_strided_impl(
+    const T* __restrict__ x, T* __restrict__ a, long long rows, int channels, int kernel, int stride) {
+    if (!x || !a || rows < 1 || channels < 1 || kernel < 1 || stride < 1 || stride > kernel) {
+        __trap(); return;
+    }
+    const long long cols = (long long)channels * kernel;
+    const long long total = rows * cols;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long t = i / cols;
+        const int col = (int)(i - t * cols);
+        const int c = col / kernel;
+        const int k = col - c * kernel;
+        a[i] = x[(t * stride + k) * channels + c];
+    }
+}
+
+extern "C" __global__ void conv_im2col_strided_bf16(
+    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ a,
+    long long rows, int channels, int kernel, int stride) {
+    conv_im2col_strided_impl(x, a, rows, channels, kernel, stride);
+}
+
+extern "C" __global__ void conv_im2col_strided_f16(
+    const __half* __restrict__ x, __half* __restrict__ a,
+    long long rows, int channels, int kernel, int stride) {
+    conv_im2col_strided_impl(x, a, rows, channels, kernel, stride);
+}
+
+// The F32 sum of output position `t` of a transposed convolution over x [rows, in_dim] with
+// w [in_dim, out_dim, kernel]: the taps k with source row (t - k) / stride inside [0, rows),
+// the tap outermost and the input channel innermost.
+template <typename T>
+__device__ __forceinline__ float conv_transpose_sum(
+    const T* __restrict__ x, const T* __restrict__ w, long long t, int o, long long rows,
+    int in_dim, int out_dim, int kernel, int stride) {
+    float acc = 0.0f;
+    for (int k = (int)(t % stride); k < kernel; k += stride) {
+        const long long j = (t - k) / stride;
+        if (j < 0 || j >= rows) continue;
+        const T* xr = x + j * in_dim;
+        const T* wr = w + (long long)o * kernel + k;
+        for (int c = 0; c < in_dim; c++)
+            acc = __fadd_rn(acc, __fmul_rn(q38_to_f32(xr[c]), q38_to_f32(wr[(long long)c * out_dim * kernel])));
+    }
+    return acc;
+}
+
+// Transposed convolution with an overlap state and kernel 2 * stride over x [rows, in_dim]:
+// w [in_dim, out_dim, 2 * stride] and bias [out_dim] as published, state_in [stride, out_dim].
+// out [rows * stride, out_dim] is T(T(acc + state_in[t]) + bias) on its first `stride` rows and
+// T(acc + bias) after; state_out [stride, out_dim] is T(acc) of the positions rows * stride and
+// on, which read the last input row alone. The three roundings are the publisher's. One thread
+// an element of out or of state_out.
+template <typename T>
+__device__ __forceinline__ void conv_transpose_overlap_impl(
+    const T* __restrict__ x, const T* __restrict__ w, const T* __restrict__ bias,
+    const T* __restrict__ state_in, T* __restrict__ out, T* __restrict__ state_out,
+    long long rows, int in_dim, int out_dim, int stride) {
+    if (!x || !w || !bias || !state_in || !out || !state_out || rows < 1 || in_dim < 1 ||
+        out_dim < 1 || stride < 1) { __trap(); return; }
+    const int kernel = 2 * stride;
+    const long long out_rows = rows * stride;
+    const long long total = (out_rows + stride) * out_dim;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long t = i / out_dim;
+        const int o = (int)(i - t * out_dim);
+        const float acc = conv_transpose_sum(x, w, t, o, rows, in_dim, out_dim, kernel, stride);
+        if (t < out_rows) {
+            // The convolution's output is stored in T before the overlap and the bias are added.
+            float value = q38_to_f32(q38_from_f32<T>(acc));
+            if (t < stride)
+                value = q38_to_f32(q38_from_f32<T>(__fadd_rn(value, q38_to_f32(state_in[t * out_dim + o]))));
+            out[i] = q38_from_f32<T>(__fadd_rn(value, q38_to_f32(bias[o])));
+        } else {
+            state_out[i - out_rows * out_dim] = q38_from_f32<T>(acc);
+        }
+    }
+}
+
+extern "C" __global__ void conv_transpose_overlap_bf16(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ state_in,
+    __nv_bfloat16* __restrict__ out, __nv_bfloat16* __restrict__ state_out,
+    long long rows, int in_dim, int out_dim, int stride) {
+    conv_transpose_overlap_impl(x, w, bias, state_in, out, state_out, rows, in_dim, out_dim, stride);
+}
+
+extern "C" __global__ void conv_transpose_overlap_f16(
+    const __half* __restrict__ x, const __half* __restrict__ w, const __half* __restrict__ bias,
+    const __half* __restrict__ state_in, __half* __restrict__ out, __half* __restrict__ state_out,
+    long long rows, int in_dim, int out_dim, int stride) {
+    conv_transpose_overlap_impl(x, w, bias, state_in, out, state_out, rows, in_dim, out_dim, stride);
+}
+
 extern "C" __global__ void pad_rows_n_bf16(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ out, long long rows, long long pad, long long width) {
     const long long total = (rows + 2 * pad) * width;

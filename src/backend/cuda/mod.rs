@@ -45,6 +45,10 @@ pub mod engine_trellis2;
 pub mod flash;
 pub mod gated_residual;
 pub(crate) mod gdn;
+#[cfg(all(test, feature = "cuda"))]
+mod haru_codec;
+#[cfg(all(test, feature = "cuda"))]
+mod haru_ops_tests;
 pub mod hc;
 pub mod index_score;
 #[cfg(feature = "cuda")]
