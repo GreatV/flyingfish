@@ -112,73 +112,102 @@ pub(crate) struct PublishedTensor<'a> {
     pub data: &'a [u8],
 }
 
-fn published_tensors(map: &[u8]) -> Result<BTreeMap<String, PublishedTensor<'_>>> {
-    ensure!(map.len() >= 8, "truncated safetensors header");
-    let length = usize::try_from(u64::from_le_bytes(map[..8].try_into()?))?;
-    let end = 8usize.checked_add(length).context("header size overflow")?;
-    ensure!(
-        length <= 16 * 1024 * 1024 && end <= map.len(),
-        "invalid safetensors header size"
-    );
-    let header: Header = serde_json::from_slice(&map[8..end])?;
-    let mut tensors = BTreeMap::new();
-    let mut ranges = Vec::new();
-    for (name, value) in header.0 {
-        if name == "__metadata__" {
-            let _: BTreeMap<String, String> = serde_json::from_value(value)?;
-            continue;
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Entry {
-            dtype: String,
-            shape: Vec<usize>,
-            data_offsets: [usize; 2],
-        }
-        let entry: Entry = serde_json::from_value(value)?;
-        let bits = if entry.dtype == "C64" {
-            64
-        } else {
-            serde_json::from_value::<Dtype>(serde_json::Value::String(entry.dtype.clone()))?
-                .bitsize()
-        };
-        let elements = entry.shape.iter().try_fold(1usize, |n, &d| {
-            n.checked_mul(d).context("tensor shape overflow")
-        })?;
-        let total_bits = elements
-            .checked_mul(bits)
-            .context("tensor byte size overflow")?;
-        let [start, stop] = entry.data_offsets;
+struct SafetensorsHeader {
+    // None denotes the published C64 format, which has no safetensors Dtype.
+    tensors: BTreeMap<String, (Option<Dtype>, StoredTensor)>,
+    contains_c64: bool,
+}
+
+impl SafetensorsHeader {
+    fn parse(map: &[u8]) -> Result<Self> {
+        ensure!(map.len() >= 8, "truncated safetensors header");
+        let length = usize::try_from(u64::from_le_bytes(map[..8].try_into()?))?;
+        let end = 8usize.checked_add(length).context("header size overflow")?;
         ensure!(
-            total_bits.is_multiple_of(8) && stop.checked_sub(start) == Some(total_bits / 8),
-            "invalid tensor byte span for {name}"
+            length <= 16 * 1024 * 1024 && end <= map.len(),
+            "invalid safetensors header size"
         );
-        let data = map[end..]
-            .get(start..stop)
-            .with_context(|| format!("tensor range outside file: {name}"))?;
-        ranges.push([start, stop]);
-        tensors.insert(
-            name,
-            PublishedTensor {
-                dtype: entry.dtype,
-                shape: entry.shape,
-                data,
-            },
-        );
+        let header: Header = serde_json::from_slice(&map[8..end])?;
+        let mut tensors = BTreeMap::new();
+        let mut ranges = Vec::new();
+        let mut contains_c64 = false;
+        for (name, value) in header.0 {
+            if name == "__metadata__" {
+                let _: BTreeMap<String, String> = serde_json::from_value(value)?;
+                continue;
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Entry {
+                dtype: String,
+                shape: Vec<usize>,
+                data_offsets: [usize; 2],
+            }
+            let entry: Entry = serde_json::from_value(value)?;
+            let dtype = if entry.dtype == "C64" {
+                contains_c64 = true;
+                None
+            } else {
+                Some(serde_json::from_value::<Dtype>(serde_json::Value::String(
+                    entry.dtype,
+                ))?)
+            };
+            let bits = dtype.as_ref().map_or(64, Dtype::bitsize);
+            let elements = entry.shape.iter().try_fold(1usize, |n, &d| {
+                n.checked_mul(d).context("tensor shape overflow")
+            })?;
+            let total_bits = elements
+                .checked_mul(bits)
+                .context("tensor byte size overflow")?;
+            let [start, stop] = entry.data_offsets;
+            ensure!(
+                total_bits.is_multiple_of(8) && stop.checked_sub(start) == Some(total_bits / 8),
+                "invalid tensor byte span for {name}"
+            );
+            ensure!(stop <= map.len() - end, "tensor range outside file: {name}");
+            ranges.push([start, stop]);
+            tensors.insert(
+                name,
+                (
+                    dtype,
+                    StoredTensor {
+                        shape: entry.shape,
+                        range: end + start..end + stop,
+                    },
+                ),
+            );
+        }
+        ranges.sort_unstable();
+        let mut next = 0;
+        for [start, stop] in ranges {
+            ensure!(start == next, "tensor ranges overlap or contain holes");
+            next = stop;
+        }
+        ensure!(next == map.len() - end, "unindexed bytes in checkpoint");
+        Ok(Self {
+            tensors,
+            contains_c64,
+        })
     }
-    ranges.sort_unstable();
-    let mut next = 0;
-    for [start, stop] in ranges {
-        ensure!(start == next, "tensor ranges overlap or contain holes");
-        next = stop;
+
+    fn published<'a>(&self, map: &'a [u8]) -> impl Iterator<Item = (String, PublishedTensor<'a>)> {
+        self.tensors.iter().map(move |(name, (dtype, t))| {
+            (
+                name.clone(),
+                PublishedTensor {
+                    dtype: dtype.map_or_else(|| "C64".into(), |d| d.to_string()),
+                    shape: t.shape.clone(),
+                    data: &map[t.range.clone()],
+                },
+            )
+        })
     }
-    ensure!(next == map.len() - end, "unindexed bytes in checkpoint");
-    Ok(tensors)
 }
 
 pub struct MappedCheckpoint {
     pub(crate) index: Index,
     maps: BTreeMap<String, Mmap>,
+    headers: BTreeMap<String, SafetensorsHeader>,
     zip_tensors: Option<BTreeMap<String, StoredTensor>>,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     files: BTreeMap<String, File>,
@@ -230,39 +259,8 @@ impl MappedCheckpoint {
             return Self::open_stored_zip(dir, stem);
         }
         let indexed = dir.join(format!("{stem}.safetensors.index.json"));
-        let index = if indexed.is_file() {
-            serde_json::from_slice::<Index>(&std::fs::read(indexed)?)?
-        } else {
-            let map = unsafe {
-                MmapOptions::new().map(&File::open(dir.join(format!("{stem}.safetensors")))?)?
-            };
-            let tensors = published_tensors(&map)?;
-            Index {
-                weight_map: tensors
-                    .keys()
-                    .map(|s| (s.to_owned(), format!("{stem}.safetensors")))
-                    .collect(),
-            }
-        };
-        ensure!(!index.weight_map.is_empty(), "empty checkpoint index");
         let base = dir.canonicalize()?;
-        let mut needed_shards = BTreeSet::new();
-        let mut required_names = BTreeSet::new();
-        for (name, shard) in &index.weight_map {
-            if keep_tensor(name) {
-                needed_shards.insert(shard);
-                required_names.insert(name.as_str());
-            }
-        }
-        ensure!(
-            !needed_shards.is_empty(),
-            "checkpoint shard filter matched zero tensors"
-        );
-        let mut maps = BTreeMap::new();
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
-        let mut files = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        for shard in needed_shards {
+        let open = |shard: &str| -> Result<(File, Mmap, SafetensorsHeader)> {
             ensure!(
                 Path::new(shard)
                     .components()
@@ -276,8 +274,50 @@ impl MappedCheckpoint {
             );
             let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
             let map = unsafe { MmapOptions::new().map(&file)? };
-            let tensors = published_tensors(&map)?;
-            for name in tensors.keys() {
+            let header = SafetensorsHeader::parse(&map)?;
+            Ok((file, map, header))
+        };
+        let mut single = None;
+        let index = if indexed.is_file() {
+            serde_json::from_slice::<Index>(&std::fs::read(indexed)?)?
+        } else {
+            let shard = format!("{stem}.safetensors");
+            let opened = open(&shard)?;
+            let weight_map = opened
+                .2
+                .tensors
+                .keys()
+                .map(|n| (n.clone(), shard.clone()))
+                .collect();
+            single = Some(opened);
+            Index { weight_map }
+        };
+        ensure!(!index.weight_map.is_empty(), "empty checkpoint index");
+        let mut needed_shards = BTreeSet::new();
+        let mut required_names = BTreeSet::new();
+        for (name, shard) in &index.weight_map {
+            if keep_tensor(name) {
+                needed_shards.insert(shard);
+                required_names.insert(name.as_str());
+            }
+        }
+        ensure!(
+            !needed_shards.is_empty(),
+            "checkpoint shard filter matched zero tensors"
+        );
+        let mut maps = BTreeMap::new();
+        let mut headers = BTreeMap::new();
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let mut files = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for shard in needed_shards {
+            let (file, map, header) = match single.take() {
+                Some(opened) => opened,
+                None => open(shard)?,
+            };
+            #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+            drop(file);
+            for name in header.tensors.keys() {
                 ensure!(
                     index.weight_map.get(name) == Some(shard),
                     "index/header mismatch for {name}"
@@ -287,6 +327,7 @@ impl MappedCheckpoint {
                     "duplicate tensor across shards: {name}"
                 );
             }
+            headers.insert(shard.clone(), header);
             maps.insert(shard.clone(), map);
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             files.insert(shard.clone(), file);
@@ -298,6 +339,7 @@ impl MappedCheckpoint {
         Ok(Self {
             index,
             maps,
+            headers,
             zip_tensors: None,
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             files,
@@ -322,6 +364,7 @@ impl MappedCheckpoint {
         Ok(Self {
             index,
             maps: BTreeMap::from([(name.to_owned(), map)]),
+            headers: BTreeMap::new(),
             zip_tensors: Some(tensors),
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             files: BTreeMap::from([(name.to_owned(), file)]),
@@ -353,6 +396,7 @@ impl MappedCheckpoint {
         Ok(Self {
             index,
             maps: BTreeMap::from([(name.clone(), map)]),
+            headers: BTreeMap::new(),
             zip_tensors: Some(tensors),
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             files: BTreeMap::from([(name, file)]),
@@ -373,7 +417,23 @@ impl MappedCheckpoint {
                 &map[tensor.range.clone()],
             )?);
         }
-        Ok(SafeTensors::deserialize(map)?.tensor(name)?)
+        let header = self
+            .headers
+            .get(shard)
+            .context("unknown safetensors header")?;
+        ensure!(
+            !header.contains_c64,
+            "shard {shard} contains C64 and cannot provide a typed view for {name}"
+        );
+        let (dtype, t) = header
+            .tensors
+            .get(name)
+            .with_context(|| format!("checkpoint lacks {name}"))?;
+        Ok(TensorView::new(
+            dtype.context("C64 has no typed view")?,
+            t.shape.clone(),
+            &map[t.range.clone()],
+        )?)
     }
 
     pub(crate) fn component_tensors(&self) -> Result<BTreeMap<String, PublishedTensor<'_>>> {
@@ -382,8 +442,8 @@ impl MappedCheckpoint {
             "component range inventory requires safetensors"
         );
         let mut result = BTreeMap::new();
-        for map in self.maps.values() {
-            result.extend(published_tensors(map)?);
+        for (shard, header) in &self.headers {
+            result.extend(header.published(&self.maps[shard]));
         }
         Ok(result)
     }
@@ -510,7 +570,7 @@ impl MappedCheckpoint {
                 .iter()
                 .filter(|(name, _)| name.starts_with("model.visual."))
             {
-                let tensor = views[shard].tensor(name)?;
+                let tensor = opened_shard(&views, shard, name)?.tensor(name)?;
                 put(
                     &mut expected,
                     name.clone(),
@@ -753,7 +813,7 @@ impl MappedCheckpoint {
             } else {
                 continue;
             };
-            let tensor = views[shard].tensor(name)?;
+            let tensor = opened_shard(&views, shard, name)?.tensor(name)?;
             put(
                 &mut expected,
                 name.clone(),
@@ -1143,7 +1203,7 @@ impl MappedCheckpoint {
             } else {
                 continue;
             };
-            let tensor = views[shard].tensor(name)?;
+            let tensor = opened_shard(&views, shard, name)?.tensor(name)?;
             put(
                 &mut expected,
                 name.clone(),
@@ -2706,7 +2766,7 @@ impl MappedCheckpoint {
                 .remove(name)
                 .with_context(|| format!("unknown {label} tensor {name}"))?;
             let load = policy.selects_tensor(scope, name);
-            let t = views[shard].tensor(name)?;
+            let t = opened_shard(&views, shard, name)?.tensor(name)?;
             ensure!(
                 t.dtype() == dtype && t.shape() == shape,
                 "{label} dtype/shape mismatch: {name}"
@@ -2716,7 +2776,7 @@ impl MappedCheckpoint {
                     .checked_add(t.data().len())
                     .context("resident size overflow")?;
             }
-            let map = &self.maps[shard];
+            let map = opened_shard(&self.maps, shard, name)?;
             let data_start = 8u64
                 .checked_add(u64::from_le_bytes(map[..8].try_into()?))
                 .context("data start overflow")?;
@@ -4152,6 +4212,16 @@ const LAYER_PREFIXES: [&str; 8] = [
 
 pub type ExpectedTensor = (Dtype, Vec<usize>, TensorScope);
 
+fn opened_shard<'a, T>(
+    opened: &'a BTreeMap<String, T>,
+    shard: &str,
+    tensor: &str,
+) -> Result<&'a T> {
+    opened
+        .get(shard)
+        .with_context(|| format!("manifest tensor {tensor} requires unopened shard {shard}"))
+}
+
 fn planned_bytes(expected: &BTreeMap<String, ExpectedTensor>, policy: LoadPolicy) -> Result<usize> {
     expected
         .iter()
@@ -5330,6 +5400,99 @@ mod component_tests {
     }
 
     #[test]
+    fn cached_safetensors_offsets_survive_header_control() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("ff-cache-offsets-{}", std::process::id()));
+        std::fs::create_dir(&path)?;
+        let result = (|| -> Result<()> {
+            let shard = "model.safetensors";
+            let write = |header: &str, payload: &[u8]| -> Result<()> {
+                let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(header.as_bytes());
+                bytes.extend_from_slice(payload);
+                Ok(std::fs::write(path.join(shard), bytes)?)
+            };
+            let src = [0x34, 0x12, 0x00, 0x80, 0xfe, 0x76];
+            let valid = r#"{"b":{"dtype":"U8","shape":[2],"data_offsets":[4,6]},"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"z":{"dtype":"U8","shape":[0],"data_offsets":[6,6]}}"#;
+            write(valid, &src)?;
+            let mut checkpoint = MappedCheckpoint::open(&path)?;
+            assert_eq!(checkpoint.headers.len(), 1);
+            let mut altered = memmap2::MmapMut::map_anon(checkpoint.maps[shard].len())?;
+            altered.copy_from_slice(&checkpoint.maps[shard]);
+            altered[8..8 + valid.len()].fill(b'!');
+            checkpoint
+                .maps
+                .insert(shard.into(), altered.make_read_only()?);
+            assert!(SafeTensors::deserialize(&checkpoint.maps[shard]).is_err());
+            for _ in 0..3 {
+                let a = checkpoint.tensor("a")?;
+                assert_eq!(
+                    (a.dtype(), a.shape(), a.data()),
+                    (Dtype::BF16, &[2][..], &src[..4])
+                );
+                assert_eq!(checkpoint.tensor("b")?.data(), &src[4..]);
+                assert!(checkpoint.tensor("z")?.data().is_empty());
+                assert_eq!(checkpoint.component_tensors()?["a"].data, &src[..4]);
+            }
+            drop(checkpoint);
+            for invalid in [
+                r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+                r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+                r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"U8","shape":[1],"data_offsets":[2,3]}}"#,
+                r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+            ] {
+                write(invalid, &[0; 3])?;
+                assert!(MappedCheckpoint::open(&path).is_err());
+            }
+            write(
+                r#"{"x":{"dtype":"C64","shape":[1],"data_offsets":[0,8]},"y":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}"#,
+                &[0; 12],
+            )?;
+            let mixed = MappedCheckpoint::open(&path)?;
+            let inventory = mixed.component_tensors()?;
+            assert_eq!(inventory["x"].dtype, "C64");
+            assert_eq!(inventory["x"].data.len(), 8);
+            assert_eq!(inventory["y"].dtype, "F32");
+            assert!(mixed.tensor("x").is_err() && mixed.tensor("y").is_err());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(path)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "requires the published Canary checkpoint"]
+    fn cached_canary_decoder_offsets_match_published() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("FF_CANARY_MODEL")?);
+        let checkpoint = MappedCheckpoint::open(&path)?;
+        assert_eq!(checkpoint.headers.len(), 1);
+        let map = &checkpoint.maps["model.safetensors"];
+        let reference = SafeTensors::deserialize(map)?;
+        let header = u64::from_le_bytes(map[..8].try_into()?);
+        assert_eq!((header, reference.len()), (180_464, 1_507));
+        let mut count = 0;
+        for name in checkpoint
+            .index
+            .weight_map
+            .keys()
+            .filter(|n| n.starts_with("model.decoder.") || n.starts_with("proj_out."))
+        {
+            let actual = checkpoint.tensor(name)?;
+            let want = reference.tensor(name)?;
+            assert_eq!(
+                (actual.dtype(), actual.shape(), actual.data().as_ptr_range()),
+                (want.dtype(), want.shape(), want.data().as_ptr_range()),
+                "{name}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 215);
+        eprintln!(
+            "CANARY_CACHED_HEADER_PASS lookups=215 tensors=1507 header_bytes={header} repeated_parses_removed=214 range_diffs=0"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn complex_checkpoint_ranges_are_checked() -> Result<()> {
         let make = |shape: usize, start: usize, stop: usize| -> Result<Vec<u8>> {
             let header = serde_json::to_vec(&serde_json::json!({
@@ -5343,16 +5506,17 @@ mod component_tests {
             Ok(bytes)
         };
         let bytes = make(2, 0, 16)?;
-        let tensors = published_tensors(&bytes)?;
+        let header = SafetensorsHeader::parse(&bytes)?;
+        let tensors: BTreeMap<_, _> = header.published(&bytes).collect();
         assert_eq!(tensors["phases"].shape, [2]);
         assert_eq!(tensors["phases"].data.len(), 16);
         assert_eq!(
             f32::from_le_bytes(tensors["phases"].data[8..12].try_into()?),
             -1.0
         );
-        assert!(published_tensors(&make(2, 0, 8)?).is_err());
-        assert!(published_tensors(&make(2, 8, 24)?).is_err());
-        assert!(published_tensors(&make(usize::MAX, 0, 16)?).is_err());
+        assert!(SafetensorsHeader::parse(&make(2, 0, 8)?).is_err());
+        assert!(SafetensorsHeader::parse(&make(2, 8, 24)?).is_err());
+        assert!(SafetensorsHeader::parse(&make(usize::MAX, 0, 16)?).is_err());
         let root = std::env::temp_dir().join(format!("ff-indexed-packed-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         let write_shard = |name: &str, dtype: &str, bytes: usize| -> Result<()> {
@@ -7959,6 +8123,24 @@ mod image_manifest_tests {
             serde_json::to_vec(&index)?,
         )?;
 
+        let expected = BTreeMap::from([
+            (
+                "active.weight".to_owned(),
+                (Dtype::BF16, vec![4], TensorScope::Text),
+            ),
+            (
+                "dormant.weight".to_owned(),
+                (Dtype::BF16, vec![4], TensorScope::Dormant),
+            ),
+        ]);
+        let full = MappedCheckpoint::open_component(&dir.0, "model")?.assemble_manifest(
+            "two shards",
+            expected.clone(),
+            LoadPolicy::TextOnly,
+            8,
+            None,
+        )?;
+        assert_eq!((full.entries.len(), full.resident_bytes), (2, 8));
         // Removing shard 2 succeeds when only shard 1 is requested; full open fails.
         std::fs::remove_file(dir.0.join("model-00002-of-00002.safetensors"))?;
         assert!(MappedCheckpoint::open_component(&dir.0, "model").is_err());
@@ -7967,6 +8149,14 @@ mod image_manifest_tests {
         assert_eq!(partial.index.weight_map.len(), 2);
         assert_eq!(partial.tensor("active.weight")?.shape(), &[4]);
         assert!(partial.tensor("dormant.weight").is_err());
+        let error = partial
+            .assemble_manifest("two shards", expected, LoadPolicy::TextOnly, 8, None)
+            .expect_err("incomplete full manifest")
+            .to_string();
+        assert!(
+            error.contains("dormant.weight") && error.contains("model-00002-of-00002.safetensors"),
+            "{error}"
+        );
 
         // Removing shard 1 fails even with the active filter.
         std::fs::remove_file(dir.0.join("model-00001-of-00002.safetensors"))?;
