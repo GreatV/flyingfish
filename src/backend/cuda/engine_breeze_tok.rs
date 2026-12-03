@@ -75,9 +75,9 @@ struct Kernels {
 }
 
 struct Snake {
-    alpha: CudaSlice<f32>,
-    beta: CudaSlice<f32>,
-    channels: i32,
+    frequency: CudaSlice<f32>,
+    inv_beta: CudaSlice<f32>,
+    channels: u32,
 }
 
 struct Causal {
@@ -322,7 +322,7 @@ impl Tokenizer {
             rope: kernel("rope_cos_sin_f32")?,
             rotate: kernel("rope_rotate_half_f32")?,
             add: kernel("add_scale_f32")?,
-            snake: kernel("snake_beta_rows_f32")?,
+            snake: kernel("snake_beta_prepared_rows_f32")?,
             norm: kernel("q38_layer_norm_f32")?,
             gelu: kernel("q38_gelu_f32")?,
             scale: kernel("channel_scale_residual_f32")?,
@@ -500,7 +500,27 @@ impl Tokenizer {
                 tf32,
             )?);
         }
-        let tail_act = snake(&st, &stream, &mut weight_bytes, "decoder.decoder.5", 96)?;
+        let mut tail_act = snake(&st, &stream, &mut weight_bytes, "decoder.decoder.5", 96)?;
+        let prepare = kernel("prepare_snake_beta_f32")?;
+        let prepare_snake = |act: &mut Snake| -> Result<()> {
+            unsafe {
+                stream
+                    .launch_builder(&prepare)
+                    .arg(&mut act.frequency)
+                    .arg(&mut act.inv_beta)
+                    .arg(&act.channels)
+                    .launch(ops::flat(act.channels as usize))?;
+            }
+            Ok(())
+        };
+        for block in &mut blocks {
+            prepare_snake(&mut block.act)?;
+            for unit in &mut block.units {
+                prepare_snake(&mut unit.act1)?;
+                prepare_snake(&mut unit.act2)?;
+            }
+        }
+        prepare_snake(&mut tail_act)?;
         let tail_conv = causal_conv(
             &st,
             &stream,
@@ -839,9 +859,9 @@ fn snake(
     channels: usize,
 ) -> Result<Snake> {
     Ok(Snake {
-        alpha: f32_tensor(st, stream, bytes, &format!("{prefix}.alpha"), &[channels])?,
-        beta: f32_tensor(st, stream, bytes, &format!("{prefix}.beta"), &[channels])?,
-        channels: i32::try_from(channels)?,
+        frequency: f32_tensor(st, stream, bytes, &format!("{prefix}.alpha"), &[channels])?,
+        inv_beta: f32_tensor(st, stream, bytes, &format!("{prefix}.beta"), &[channels])?,
+        channels: u32::try_from(channels)?,
     })
 }
 
@@ -1454,19 +1474,22 @@ fn attend(
 }
 
 fn snake_act(op: &mut Op<'_>, act: &Snake, x: u64, y: u64, rows: i32) -> Result<()> {
-    let count = i64::from(i32::try_from(rows as usize * act.channels as usize)?);
-    let ap = dev(&act.alpha, op.stream);
-    let bp = dev(&act.beta, op.stream);
+    let rows = u32::try_from(rows)?;
+    let grid = LaunchConfig {
+        grid_dim: (rows.div_ceil(8), act.channels.div_ceil(32), 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
     unsafe {
         op.stream
             .launch_builder(&op.kernels.snake)
             .arg(&x)
-            .arg(&ap)
-            .arg(&bp)
+            .arg(&act.frequency)
+            .arg(&act.inv_beta)
             .arg(&y)
-            .arg(&count)
+            .arg(&rows)
             .arg(&act.channels)
-            .launch(ops::flat(count as usize))?;
+            .launch(grid)?;
     }
     op.tick();
     Ok(())
