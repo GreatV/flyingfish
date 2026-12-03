@@ -2723,6 +2723,19 @@ fn hip_projection_closure_excludes_native_and_invariant_calls() -> Result<()> {
 }
 
 #[cfg(test)]
+pub(super) fn q4_0_block_f32(block: &[u8], high_nibble_first: bool) -> [f32; 32] {
+    let d = half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+    let low = |j: usize| ((block[2 + j] & 0x0f) as i32 - 8) as f32 * d;
+    let high = |j: usize| ((block[2 + j] >> 4) as i32 - 8) as f32 * d;
+    let mut out = [0.0f32; 32];
+    for j in 0..16 {
+        out[j] = if high_nibble_first { high(j) } else { low(j) };
+        out[16 + j] = if high_nibble_first { low(j) } else { high(j) };
+    }
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::cuda::Device;
@@ -5865,22 +5878,6 @@ mod tests {
         Ok(())
     }
 
-    fn q4_0_scale_f32(block: &[u8]) -> f32 {
-        half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32()
-    }
-
-    fn q4_0_block_f32(block: &[u8], high_nibble_first: bool) -> [f32; 32] {
-        let d = q4_0_scale_f32(block);
-        let low = |j: usize| ((block[2 + j] & 0x0f) as i32 - 8) as f32 * d;
-        let high = |j: usize| ((block[2 + j] >> 4) as i32 - 8) as f32 * d;
-        let mut out = [0.0f32; 32];
-        for j in 0..16 {
-            out[j] = if high_nibble_first { high(j) } else { low(j) };
-            out[16 + j] = if high_nibble_first { low(j) } else { high(j) };
-        }
-        out
-    }
-
     fn q4_0_synthetic_blocks(count: usize) -> Vec<u8> {
         const SCALES: [u16; 8] = [
             0x3c00, 0x4000, 0x3800, 0x3eaa, 0x3d55, 0x42f6, 0x392a, 0x459c,
@@ -6047,90 +6044,122 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
+    fn q4_0_guarded_output<T: crate::backend::gpu::DeviceRepr + Copy + Eq>(
+        stream: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        source: &crate::backend::gpu::CudaView<'_, u8>,
+        dims: &[i64],
+        expected: &[T],
+        canary: T,
+        prefix: usize,
+    ) -> Result<()> {
+        let end = prefix + expected.len();
+        let mut output = stream.clone_htod(&vec![canary; end + 8])?;
+        {
+            let mut view = output.slice_mut(prefix..end);
+            let mut args = stream.launch_builder(kernel);
+            args.arg(source).arg(&mut view);
+            for dim in dims {
+                args.arg(dim);
+            }
+            unsafe {
+                args.launch(crate::backend::cuda::ops::flat(expected.len() / 32))?;
+            }
+        }
+        let actual = stream.clone_dtoh(&output)?;
+        ensure!(
+            actual[..prefix]
+                .iter()
+                .chain(&actual[end..])
+                .all(|&v| v == canary),
+            "dequant wrote past its destination"
+        );
+        if let Some(i) = actual[prefix..end]
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a != b)
+        {
+            anyhow::bail!("dequant bit mismatch at element {i}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "GPU window required; FF_H3_GGUF, FF_H3_GGUF_GOLDEN; Q4_0 dequant kernels vs CPU golden"]
     fn q4_0_dequant_kernels_match_cpu_golden() -> Result<()> {
         let device = Device::new(0)?;
+        if device.info.arch.fp16_stored_half() {
+            return q4_0_fp16_kernel_golden(&device);
+        }
         let stream = &device.stream;
         let module = crate::backend::cuda::cubin::module(&device.ctx, "q4_0_linear")?;
-        let grid = |count: i64| -> u32 { ((count + 255) / 256) as u32 };
-        let launch = |count: i64| crate::backend::gpu::LaunchConfig {
-            grid_dim: (grid(count), 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let blocks = q4_0_synthetic_blocks(64);
-        let flat = q4_0_flat_f32(&blocks, false);
-        let blocks_device = stream.clone_htod(&blocks)?;
-        let blocks_count = (blocks.len() / 18) as i64;
-
+        let launch = |count: i64| crate::backend::cuda::ops::flat(count as usize);
         let dequant_bf16 = module.load_function("q4_0_dequant_bf16")?;
-        let mut out_bf16 = stream.alloc_zeros::<bf16>(flat.len())?;
-        unsafe {
-            stream
-                .launch_builder(&dequant_bf16)
-                .arg(&blocks_device)
-                .arg(&mut out_bf16)
-                .arg(&blocks_count)
-                .launch(launch(blocks_count))?;
-        }
-        let actual = stream.clone_dtoh(&out_bf16)?;
-        let expected: Vec<bf16> = flat.iter().map(|&value| bf16::from_f32(value)).collect();
-        ensure!(
-            actual.len() == expected.len()
-                && actual
-                    .iter()
-                    .zip(&expected)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "q4_0_dequant_bf16 bit mismatch"
-        );
-
         let dequant_f32 = module.load_function("q4_0_dequant_f32")?;
-        let mut out_f32 = stream.alloc_zeros::<f32>(flat.len())?;
-        unsafe {
-            stream
-                .launch_builder(&dequant_f32)
-                .arg(&blocks_device)
-                .arg(&mut out_f32)
-                .arg(&blocks_count)
-                .launch(launch(blocks_count))?;
-        }
-        let actual = stream.clone_dtoh(&out_f32)?;
-        ensure!(
-            actual
-                .iter()
-                .zip(&flat)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "q4_0_dequant_f32 bit mismatch"
-        );
-
         let swap = module.load_function("q4_0_dequant_swap_halves_bf16")?;
-        for (rows, cols) in [(8i64, 128i64), (2, 5376)] {
-            let swap_blocks = q4_0_synthetic_blocks((rows * cols / 32) as usize);
-            let swap_device = stream.clone_htod(&swap_blocks)?;
-            let swapped = q4_0_swap_halves_f32(&swap_blocks, rows as usize, cols as usize);
-            let mut out_swap = stream.alloc_zeros::<bf16>(swapped.len())?;
+        let tail_shapes = (1usize..=257).map(|count| {
+            let rows = if count.is_multiple_of(2) { 2 } else { 1 };
+            (rows, count * 32 / rows)
+        });
+        for (rows, cols) in tail_shapes.chain([(6, 96), (8, 128), (2, 5376), (2, 14336)]) {
             let count = rows * cols / 32;
-            unsafe {
-                stream
-                    .launch_builder(&swap)
-                    .arg(&swap_device)
-                    .arg(&mut out_swap)
-                    .arg(&rows)
-                    .arg(&cols)
-                    .launch(launch(count))?;
+            let blocks = q4_0_synthetic_blocks(count);
+            let flat = q4_0_flat_f32(&blocks, false);
+            let rounded = |v: f32| bf16::from_f32(v).to_bits();
+            let bf16_words: Vec<_> = flat.iter().copied().map(rounded).collect();
+            let f32_words: Vec<_> = flat.into_iter().map(f32::to_bits).collect();
+            let swap_words = rows.is_multiple_of(2).then(|| {
+                q4_0_swap_halves_f32(&blocks, rows, cols)
+                    .into_iter()
+                    .map(rounded)
+                    .collect::<Vec<_>>()
+            });
+            for (displacement, prefix) in [(0, 4), (0, 5), (18, 4), (1, 5), (3, 5)] {
+                let mut input = vec![0xd3; displacement];
+                input.extend_from_slice(&blocks);
+                let source = stream.clone_htod(&input)?;
+                let view = source.slice(displacement..);
+                let dims = [count as i64];
+                let context =
+                    || format!("rows={rows} cols={cols} src_byte={displacement} dst_word={prefix}");
+                q4_0_guarded_output(
+                    stream,
+                    &dequant_bf16,
+                    &view,
+                    &dims,
+                    &bf16_words,
+                    0x7fc1,
+                    prefix,
+                )
+                .with_context(|| format!("BF16 {}", context()))?;
+                q4_0_guarded_output(
+                    stream,
+                    &dequant_f32,
+                    &view,
+                    &dims,
+                    &f32_words,
+                    0x7fc00001,
+                    prefix,
+                )
+                .with_context(|| format!("F32 {}", context()))?;
+                if let Some(expected) = &swap_words {
+                    q4_0_guarded_output(
+                        stream,
+                        &swap,
+                        &view,
+                        &[rows as i64, cols as i64],
+                        expected,
+                        0x7fc1,
+                        prefix,
+                    )
+                    .with_context(|| format!("half swap {}", context()))?;
+                }
             }
-            let actual = stream.clone_dtoh(&out_swap)?;
-            let expected: Vec<bf16> = swapped.iter().map(|&value| bf16::from_f32(value)).collect();
-            ensure!(
-                actual.len() == expected.len()
-                    && actual
-                        .iter()
-                        .zip(&expected)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "q4_0_dequant_swap_halves_bf16 bit mismatch rows={rows} cols={cols}"
-            );
         }
+        println!(
+            "H3_GGUF_Q4_0_BOUNDS blocks=1..257 widths=5376,14336 alignments=5 bit_mismatches=0 guard_changes=0"
+        );
 
         let f16_bits = q4_0_f16_bits();
         let f16_device = stream.clone_htod(&f16_bits)?;
@@ -6393,6 +6422,141 @@ mod tests {
         }
         Ok(())
     }
+    #[cfg(feature = "cuda")]
+    fn q4_0_fp16_kernel_golden(device: &Device) -> Result<()> {
+        let s = &device.stream;
+        let module = crate::backend::cuda::cubin::module(&device.ctx, "q4_0_linear")?;
+        let cast = module.load_function("f16_to_bf16")?;
+        let half = module.load_function("q4_0_dequant_bf16")?;
+        let wide = module.load_function("q4_0_dequant_f32")?;
+        let swap = module.load_function("q4_0_dequant_swap_halves_bf16")?;
+        let finite: Vec<u16> = (0..=u16::MAX).filter(|w| w & 0x7c00 != 0x7c00).collect();
+        let words = s.clone_htod(&finite)?;
+        let mut result = s.alloc_zeros::<u16>(finite.len())?;
+        unsafe {
+            s.launch_builder(&cast)
+                .arg(&words)
+                .arg(&mut result)
+                .arg(&(finite.len() as i64))
+                .launch(crate::backend::cuda::ops::flat(finite.len()))?;
+        }
+        ensure!(
+            s.clone_dtoh(&result)? == finite && finite.len() == 63488,
+            "FP16 identity"
+        );
+        let gguf = crate::gguf::GgufFile::open(
+            std::env::var_os("FF_H3_GGUF")
+                .context("FF_H3_GGUF")?
+                .as_ref(),
+        )?;
+        let real = real_q4_0_blocks(&gguf, "blocks.0.attn.qkv_proj.weight", 5376 / 32)?;
+        let golden =
+            std::fs::read(std::env::var_os("FF_H3_GGUF_GOLDEN").context("FF_H3_GGUF_GOLDEN")?)?;
+        let f32_words = q4_0_flat_f32(&real, false);
+        ensure!(
+            f32_words.iter().flat_map(|v| v.to_le_bytes()).eq(golden),
+            "published QKV row reference"
+        );
+        let configs = (1..=257usize)
+            .map(|b| (if b.is_multiple_of(2) { 2 } else { 1 }, b))
+            .chain([
+                (2, 2 * 5376 / 32),
+                (2, 2 * 14336 / 32),
+                (1, real.len() / 18),
+            ]);
+        for (rows, blocks) in configs {
+            let raw = if rows == 1 && blocks == real.len() / 18 {
+                real.clone()
+            } else {
+                q4_0_synthetic_blocks(blocks)
+            };
+            let cols = blocks * 32 / rows;
+            let flat = q4_0_flat_f32(&raw, false);
+            let round = |v| half::f16::from_f32(v).to_bits();
+            let expected: Vec<_> = flat.iter().copied().map(round).collect();
+            ensure!(
+                q4_0_flat_f32(&raw, true)
+                    .into_iter()
+                    .map(round)
+                    .ne(expected.iter().copied()),
+                "nibble-order control escaped"
+            );
+            for (offset, prefix) in [(0, 4), (1, 5), (3, 5), (18, 4)] {
+                let mut padded = vec![0xc3u8; offset];
+                padded.extend_from_slice(&raw);
+                let packed = s.clone_htod(&padded)?;
+                let src = packed.slice(offset..);
+                let mut packed_half = s.clone_htod(&vec![0x7e01u16; prefix + flat.len() + 4])?;
+                let mut packed_f32 = s.clone_htod(&vec![0x7fc00001u32; prefix + flat.len() + 4])?;
+                let n = blocks as i64;
+                let cfg = crate::backend::cuda::ops::flat(blocks);
+                {
+                    let mut h = packed_half.slice_mut(prefix..prefix + flat.len());
+                    let mut f = packed_f32.slice_mut(prefix..prefix + flat.len());
+                    unsafe {
+                        s.launch_builder(&half)
+                            .arg(&src)
+                            .arg(&mut h)
+                            .arg(&n)
+                            .launch(cfg)?;
+                        s.launch_builder(&wide)
+                            .arg(&src)
+                            .arg(&mut f)
+                            .arg(&n)
+                            .launch(cfg)?;
+                    }
+                }
+                let h = s.clone_dtoh(&packed_half)?;
+                let f = s.clone_dtoh(&packed_f32)?;
+                let end = prefix + flat.len();
+                ensure!(
+                    h[prefix..end] == expected
+                        && f[prefix..end]
+                            .iter()
+                            .copied()
+                            .eq(flat.iter().map(|v| v.to_bits())),
+                    "Q4_0 output at {blocks} blocks"
+                );
+                ensure!(
+                    h[..prefix].iter().chain(&h[end..]).all(|w| *w == 0x7e01)
+                        && f[..prefix]
+                            .iter()
+                            .chain(&f[end..])
+                            .all(|w| *w == 0x7fc00001),
+                    "Q4_0 overwrite"
+                );
+                if rows == 2 {
+                    let mut h = packed_half.slice_mut(prefix..end);
+                    unsafe {
+                        s.launch_builder(&swap)
+                            .arg(&src)
+                            .arg(&mut h)
+                            .arg(&(rows as i64))
+                            .arg(&(cols as i64))
+                            .launch(cfg)?;
+                    }
+                    let h = s.clone_dtoh(&packed_half)?;
+                    let control = q4_0_swap_halves_f32(&raw, rows, cols);
+                    ensure!(
+                        h[prefix..end]
+                            .iter()
+                            .copied()
+                            .eq(control.into_iter().map(round)),
+                        "Q4_0 swapped FP16"
+                    );
+                    ensure!(
+                        h[..prefix].iter().chain(&h[end..]).all(|w| *w == 0x7e01),
+                        "Q4_0 swap overwrite"
+                    );
+                }
+            }
+        }
+        println!(
+            "GGUF_FP16_WORDS_PASS finite=63488 block_counts=257 widths=5376,14336 word_diffs=0 guard_diffs=0 nibble_control=detected"
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "GPU window required"]
     #[cfg(feature = "cuda")]

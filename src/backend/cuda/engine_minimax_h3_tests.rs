@@ -4776,7 +4776,8 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
         MappedCheckpoint::open_component(&lora_dir, stem)?.minimax_h3_lora_manifest(&spec)?;
     let gguf_dir = gguf_path.parent().context("GGUF directory")?.to_owned();
 
-    let sizing = dense_sizing(&manifest, spec.layers)?;
+    let device = Device::new(0)?;
+    let sizing = dense_sizing(&manifest, spec.layers, device.info.arch.fp16_stored_half())?;
     let owned = lora_manifest
         .entries
         .iter()
@@ -4786,8 +4787,6 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
         + spec.layers * 2 * (2 * spec.hidden + 2 * spec.head_dim)
         + sizing.staging
         + sizing.transient;
-
-    let device = Device::new(0)?;
     let stream = &device.stream;
     let mismatches =
         |placement: Placement, perturb: Option<(usize, &str, isize)>| -> Result<Vec<usize>> {
@@ -4847,6 +4846,17 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                 }
                 tier.dense.end(layer, stream)?;
                 let actual = stream.clone_dtoh(&actual)?;
+                if perturb.is_none() {
+                    let (layout, _) = matrix_layout(&manifest, &name, &LINEAR_ROLES)?;
+                    gguf_ffn_slot_matches_blocks(
+                        &gguf,
+                        &spec,
+                        layer,
+                        &layout,
+                        &actual,
+                        device.info.arch.fp16_stored_half(),
+                    )?;
+                }
                 if actual
                     .iter()
                     .map(|v| v.to_bits())
@@ -4872,11 +4882,61 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
             "{placement:?}: the shifted source offset control did not fail exactly layer 0: {control:?}"
         );
         println!(
-            "H3_GGUF_STREAMED {placement:?} layers={} bit_exact_mismatches=0 control=FAIL_AS_REQUIRED",
-            spec.layers
+            "H3_GGUF_STREAMED {placement:?} layers={} bit_exact_mismatches=0 control=FAIL_AS_REQUIRED ffn_source_widths={},{}",
+            spec.layers, spec.hidden, spec.ffn
         );
     }
     println!("H3_GGUF_STREAMED_GATE PASS");
+    Ok(())
+}
+
+fn gguf_ffn_slot_matches_blocks(
+    gguf: &crate::gguf::GgufFile,
+    spec: &H3Spec,
+    layer: usize,
+    layout: &MatrixLayout,
+    slot: &[bf16],
+    fp16: bool,
+) -> Result<()> {
+    for (role, tensor, rows, cols, swap) in [
+        (FF_IN, "fc1", 2 * spec.ffn, spec.hidden, true),
+        (FF_OUT, "fc2", spec.hidden, spec.ffn, false),
+    ] {
+        let name = format!("blocks.{layer}.mlp.{tensor}.weight");
+        let stored = gguf
+            .tensor(&name)
+            .with_context(|| format!("missing {name}"))?;
+        let (offset, shape) = layout[LINEAR_ROLES[role]];
+        ensure!(
+            stored.ggml_type == crate::gguf::GgmlType::Q4_0
+                && stored.dims == [cols as u64, rows as u64]
+                && shape == [rows as u32, cols as u32],
+            "{name} FFN source/slot shapes differ"
+        );
+        let start = usize::try_from(gguf.data_start() + stored.offset)?;
+        for row in [0, rows / 2 - 1, rows / 2, rows - 1] {
+            let dest = if swap { (row + rows / 2) % rows } else { row };
+            for block in [0, 3, 4, 31, 32, cols / 32 - 1] {
+                let src = start + (row * (cols / 32) + block) * 18;
+                let words = crate::backend::cuda::linear::q4_0_block_f32(
+                    &gguf.data()[src..src + 18],
+                    false,
+                );
+                let dst = offset + dest * cols + block * 32;
+                for (j, value) in words.into_iter().enumerate() {
+                    let expected = if fp16 {
+                        half::f16::from_f32(value).to_bits()
+                    } else {
+                        bf16::from_f32(value).to_bits()
+                    };
+                    ensure!(
+                        slot[dst + j].to_bits() == expected,
+                        "{name} row={row} block={block} element={j} stored_fp16={fp16}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -8763,10 +8823,10 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
     let dir = model.join("transformer_diffusers");
     let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
         .minimax_h3_image_manifest(&image_spec)?;
-    let sizing = super::dense_sizing(&manifest, spec.layers)?;
+    let device = Device::new(0)?;
+    let sizing = super::dense_sizing(&manifest, spec.layers, device.info.arch.fp16_stored_half())?;
     let owned =
         spec.layers * 2 * (2 * spec.hidden + 2 * spec.head_dim) + sizing.staging + sizing.transient;
-    let device = Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     println!("H3_IMAGE_4096 arch={:?} fp16={fp16}", device.info.arch);
     let ops = Ops::new(&device.ctx)?;
@@ -11561,6 +11621,260 @@ fn image_e2e_matches_the_frozen_cells() -> Result<()> {
         "H3_IMAGE_E2E_GATE DEFECT cells outside the frozen taus: {defects:?}"
     );
     println!("H3_IMAGE_E2E_GATE PASS cells=a,b,e e_t2i={t2i_decision} e_edit={edit_decision}");
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU window required"]
+fn gguf_physical_slots_and_projection_io() -> Result<()> {
+    use crate::backend::cuda::weights::DenseStreaming;
+    use crate::checkpoint::TensorScope;
+
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let fp16 = d.info.arch.fp16_stored_half();
+    let word = |v| {
+        if fp16 {
+            half::f16::from_f32(v).to_bits()
+        } else {
+            bf16::from_f32(v).to_bits()
+        }
+    };
+    let dir = std::env::temp_dir().join(format!("ff-gguf-half-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let _cleanup = BlockRuntime(dir.clone());
+    let mut manifest = TensorManifest {
+        entries: BTreeMap::new(),
+        resident_bytes: 0,
+    };
+    let mut bytes = Vec::new();
+    let mut add = |name: &str, layer: Option<u32>, shape: Vec<usize>, kind, raw: Vec<u8>| {
+        let start = bytes.len();
+        bytes.extend_from_slice(&raw);
+        manifest.entries.insert(
+            name.to_owned(),
+            TensorEntry {
+                shape,
+                dtype: Dtype::BF16,
+                shard: "words.gguf".to_owned(),
+                load: true,
+                bytes: raw.len(),
+                data_start: 0,
+                data_offsets: [start as u64, bytes.len() as u64],
+                scope: TensorScope::Text,
+                layer,
+                role: name.to_owned(),
+                scale_name: None,
+                quant: Some(kind),
+                swap_halves: false,
+            },
+        );
+    };
+    let finite: Vec<_> = (0..=u16::MAX).filter(|w| w & 0x7c00 != 0x7c00).collect();
+    add(
+        "finite",
+        None,
+        vec![finite.len()],
+        GgmlType::F16,
+        finite.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    );
+    let kinds = [
+        [GgmlType::F16, GgmlType::F16],
+        [GgmlType::Bf16, GgmlType::Q4_0],
+        [GgmlType::Q4_0, GgmlType::Q4_0],
+    ];
+    let mut order = vec![Vec::new(); 3];
+    let mut reference = vec![Vec::new(); 3];
+    let mut sizes = [0usize; 3];
+    for (layer, pair) in kinds.into_iter().enumerate() {
+        for (part, kind) in pair.into_iter().enumerate() {
+            let name = format!("model.layers.{layer}.p{part}.weight");
+            let value = if part == 0 {
+                (layer + 1) as f32
+            } else {
+                -((layer + 1) as f32)
+            };
+            let dense: Vec<f32> = (0..1024)
+                .map(|i| {
+                    if i % 32 == 0 {
+                        value
+                    } else {
+                        0.0f32.copysign(value)
+                    }
+                })
+                .collect();
+            let raw = if kind == GgmlType::Q4_0 {
+                let mut block = [0x88u8; 18];
+                block[..2].copy_from_slice(&half::f16::from_f32(value).to_le_bytes());
+                block[2] = 0x89;
+                block.repeat(32)
+            } else if kind == GgmlType::F16 {
+                dense
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                    .collect()
+            } else {
+                dense
+                    .iter()
+                    .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
+                    .collect()
+            };
+            sizes[layer] += raw.len();
+            add(&name, Some(layer as u32), vec![32, 32], kind, raw);
+            reference[layer].extend(dense.into_iter().map(word));
+            order[layer].push(name);
+        }
+    }
+    bytes.resize(bytes.len().next_multiple_of(4096), 0);
+    fs::write(dir.join("words.gguf"), &bytes)?;
+    let mut source = Source::new(&dir, &manifest, fp16);
+    let all = source.tensor::<bf16>(s, "finite", finite.len())?;
+    ensure!(
+        s.clone_dtoh(&all)?.into_iter().map(bf16::to_bits).eq(finite
+            .iter()
+            .map(|w| word(half::f16::from_bits(*w).to_f32()))),
+        "resident finite F16 words"
+    );
+    for (layer, names) in order.iter().enumerate() {
+        for (part, name) in names.iter().enumerate() {
+            let weight = source.tensor::<bf16>(s, name, 1024)?;
+            let actual = s.clone_dtoh(&weight)?;
+            ensure!(
+                actual
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(reference[layer][part * 1024..(part + 1) * 1024]
+                        .iter()
+                        .copied()),
+                "resident {name}"
+            );
+        }
+    }
+    for pinned in [true, false] {
+        let budget = if pinned { sizes.iter().sum() } else { 0 };
+        let plan = crate::prefill::DensePlacement::with_allocations(
+            &[4096; 3],
+            &[4096; 3],
+            Some(&sizes),
+            8192,
+            budget,
+            0,
+            2,
+        )?;
+        ensure!(
+            plan.slots == [Some(0), Some(1), Some(0)] && plan.host == [pinned; 3],
+            "GGUF fixture placement"
+        );
+        let mut tier = DenseStreaming::new(&dir, &manifest, plan, &d, Some(&order), None, 1)?;
+        if pinned {
+            for (i, names) in order.iter().enumerate() {
+                let mut host = tier.host_layer(i)?.context("missing GGUF pinned layer")?;
+                let mut requests = Vec::new();
+                for name in names {
+                    let entry = &manifest.entries[name];
+                    let (dst, rest) = host.split_at_mut(entry.bytes);
+                    requests.push(DirectRead {
+                        name,
+                        entry,
+                        dest: dst.as_mut_ptr(),
+                        dest_len: dst.len(),
+                        cast: weight_fill_cast(fp16, entry),
+                    });
+                    host = rest;
+                }
+                source.reader.read_many_direct(&mut requests, 1)?;
+            }
+        }
+        let mut rewrite_bytes = 0;
+        for i in [0, 1, 2, 0] {
+            tier.begin(i, s)?;
+            if fp16 && !pinned && i == 1 {
+                rewrite_bytes = sizes[i];
+            }
+            ensure!(
+                tier.disk_rewrite_bytes() == rewrite_bytes,
+                "unnecessary or missing disk rewrite for layer {i}"
+            );
+            let mut actual = vec![0u16; 2048];
+            unsafe {
+                crate::backend::cuda::copy::dtoh_async(&mut actual, tier.pointer(i, 0, 4096)?, s)?;
+            }
+            s.synchronize()?;
+            tier.end(i, s)?;
+            ensure!(
+                actual == reference[i],
+                "streamed layer {i} pinned={pinned} differs from source oracle"
+            );
+        }
+    }
+    let checker = GgufFp16Check::for_source(s, &source)?;
+    ensure!(checker.is_some() == fp16, "GGUF FP16 checker selection");
+    let weight = source.tensor::<bf16>(s, &order[0][0], 1024)?;
+    let bias = s.alloc_zeros::<bf16>(32)?;
+    let ops = Ops::new(&d.ctx)?;
+    d.finish_upload()?;
+    let mut blas = open_blas(
+        &d,
+        &ops,
+        &dir,
+        Rc::new(Closure::new(false, "GGUF projection".into())),
+    )?;
+    let mode = LinearBiasMode::BeforeOutputRound;
+    let bias = vector(&bias, s)?;
+    blas.prepare_biased(16, 32, 32, bias, mode)?;
+    let y = s.alloc_zeros::<bf16>(16 * 32)?;
+    let check_projection = |data: &CudaSlice<bf16>, operand: u16| -> Result<Vec<bf16>> {
+        let mut host = vec![bf16::from_bits(0); 16 * 32];
+        for row in host.as_chunks_mut::<32>().0 {
+            row[0] = bf16::from_bits(operand);
+        }
+        let x = s.clone_htod(&host)?;
+        let input = matrix(&x, s, 16, 32)?;
+        let output = matrix(&y, s, 16, 32)?;
+        let w = matrix(data, s, 32, 32)?;
+        blas.linear_biased(w, bias, input, &mut TensorMut(output), mode)?;
+        if let Some(check) = &checker {
+            let tag = check.register(["tested.projection".to_owned()])?;
+            s.memset_zeros(&mut *check.fault.borrow_mut())?;
+            let graph = capture_graph(s, false, || check.scan(s, tag, input, output))?;
+            graph.launch()?;
+            check.finish(s)?;
+        }
+        Ok(s.clone_dtoh(&y)?)
+    };
+    ensure!(
+        check_projection(&weight, word(1.0))?
+            .iter()
+            .all(|v| v.to_bits() == word(1.0)),
+        "one-hot projection"
+    );
+    if fp16 {
+        let raw = vec![bf16::from_bits(0x3f80); 1024];
+        let mutant = s.clone_htod(&raw)?;
+        ensure!(
+            check_projection(&mutant, 0x3c00)?
+                .iter()
+                .all(|v| v.to_bits() == word(1.875)),
+            "BF16-word control escaped"
+        );
+        let double = source.tensor::<bf16>(s, &order[1][0], 1024)?;
+        for operand in [word(32768.0), 0x7e01] {
+            let fault = check_projection(&double, operand)
+                .expect_err("FP16 guard accepted an invalid projection");
+            ensure!(
+                fault.to_string().contains("tested.projection"),
+                "wrong guard failure {fault}"
+            );
+        }
+        ensure!(
+            check_projection(&weight, word(1.0)).is_ok(),
+            "FP16 fault leaked to next execution"
+        );
+    }
+    println!(
+        "GGUF_STORAGE_GATE_PASS fp16={fp16} finite=63488 slot_word_diffs=0 placements=resident,host,disk visits=0,1,2,0"
+    );
     Ok(())
 }
 
