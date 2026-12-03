@@ -274,28 +274,25 @@ pub fn feature_log_mel(features: &Value, extractor_type: &str) -> Result<LogMelC
 
 pub(crate) fn require_checkpoint(
     checkpoint: &MappedCheckpoint,
-    expected: &BTreeMap<String, (Dtype, Vec<usize>)>,
+    mut expected: BTreeMap<String, (Dtype, Vec<usize>)>,
     label: &str,
 ) -> Result<usize> {
-    let mut actual = BTreeMap::new();
+    let count = expected.len();
     for shard in checkpoint.views()?.values() {
         for (name, tensor) in shard.iter() {
-            actual.insert(name.to_owned(), (tensor.dtype(), tensor.shape().to_vec()));
+            let (dtype, shape) = expected
+                .remove(name)
+                .with_context(|| format!("{label} tensor unexpected: {name}"))?;
+            ensure!(
+                tensor.dtype() == dtype && tensor.shape() == shape,
+                "{label} tensor contract mismatch: {name}"
+            );
         }
     }
-    if let Some(name) = expected.keys().find(|name| !actual.contains_key(*name)) {
+    if let Some((name, _)) = expected.first_key_value() {
         anyhow::bail!("{label} tensor missing: {name}");
     }
-    if let Some(name) = actual.keys().find(|name| !expected.contains_key(*name)) {
-        anyhow::bail!("{label} tensor unexpected: {name}");
-    }
-    for (name, entry) in expected {
-        ensure!(
-            actual[name] == *entry,
-            "{label} tensor contract mismatch: {name}"
-        );
-    }
-    Ok(expected.len())
+    Ok(count)
 }
 
 pub struct ParakeetSpec {
@@ -580,7 +577,7 @@ impl ParakeetSpec {
         }
         insert("joint.head.weight".into(), Dtype::F32, &[joint, d]);
         insert("joint.head.bias".into(), Dtype::F32, &[joint]);
-        require_checkpoint(checkpoint, &expected, "Parakeet")
+        require_checkpoint(checkpoint, expected, "Parakeet")
     }
 }
 
@@ -1060,6 +1057,42 @@ mod tests {
         );
         assert_eq!(boundary_only.segments.len(), 1);
         assert_eq!(boundary_only.segments[0].text, "hello world");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires four published speech checkpoints"]
+    fn published_speech_manifests_match_four_headers() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("FF_SPEECH_MODELS")?);
+        for (name, count) in [
+            ("parakeet-tdt-0.6b-v3", 723),
+            ("nemotron-3.5-asr-streaming-0.6b", 655),
+            ("canary-1b-v2", 1507),
+            ("Nemotron-3-Diarization", 417),
+        ] {
+            let dir = root.join(name);
+            match name {
+                "parakeet-tdt-0.6b-v3" => {
+                    ParakeetSpec::read(&dir)?;
+                }
+                "nemotron-3.5-asr-streaming-0.6b" => {
+                    crate::nemotron::NemotronSpec::read(&dir)?;
+                }
+                "canary-1b-v2" => {
+                    crate::canary::CanarySpec::read(&dir)?;
+                }
+                _ => {
+                    crate::diarization::DiarizationSpec::read(&dir)?;
+                }
+            }
+            assert_eq!(
+                MappedCheckpoint::open(&dir)?
+                    .views()?
+                    .values()
+                    .map(|shard| shard.len())
+                    .sum::<usize>(),
+                count
+            );
+        }
         Ok(())
     }
 }

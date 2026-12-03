@@ -367,7 +367,7 @@ impl NemotronSpec {
     }
 
     pub fn validate_checkpoint(&self, checkpoint: &MappedCheckpoint) -> Result<usize> {
-        parakeet::require_checkpoint(checkpoint, &self.expected_tensors()?, "Nemotron")
+        parakeet::require_checkpoint(checkpoint, self.expected_tensors()?, "Nemotron")
     }
 }
 
