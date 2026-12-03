@@ -1178,6 +1178,407 @@ mod gates {
         println!("CLEF_JOINT_CELLS ok");
         Ok(())
     }
+
+    /// A Haru-4B M1 reference arm: its manifest, its taps as F32 and its token ids.
+    struct HaruArm {
+        manifest: serde_json::Value,
+        taps: BTreeMap<String, Vec<f32>>,
+        ids: Vec<u32>,
+        steps: Vec<u32>,
+    }
+
+    /// A tensor of token ids as u32.
+    fn tensor_u32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<u32>> {
+        let t = view
+            .tensor(name)
+            .with_context(|| format!("tensor {name}"))?;
+        let bytes = t.data();
+        let token = |value: i64| u32::try_from(value).context("token id overflows u32");
+        match t.dtype() {
+            safetensors::Dtype::I64 => bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| token(i64::from_le_bytes(*c)))
+                .collect(),
+            safetensors::Dtype::I32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| token(i64::from(i32::from_le_bytes(*c))))
+                .collect(),
+            other => anyhow::bail!("unsupported token dtype {other:?}"),
+        }
+    }
+
+    fn haru_arm() -> Result<HaruArm> {
+        let dir = PathBuf::from(std::env::var("FF_HARU_M1_ARM").context("FF_HARU_M1_ARM")?);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
+        let taps_bytes = std::fs::read(dir.join("taps.safetensors"))?;
+        let view = SafeTensors::deserialize(&taps_bytes)?;
+        let mut taps = BTreeMap::new();
+        for name in view.names() {
+            taps.insert(name.to_owned(), tensor_f32(&view, name)?);
+        }
+        let inputs_bytes = std::fs::read(dir.join("inputs.safetensors"))?;
+        let inputs = SafeTensors::deserialize(&inputs_bytes)?;
+        Ok(HaruArm {
+            manifest,
+            taps,
+            ids: tensor_u32(&inputs, "tokens_a")?,
+            steps: tensor_u32(&inputs, "step_tokens")?,
+        })
+    }
+
+    /// The frozen floor of a tap: the greatest absolute difference and the RMSE the device may
+    /// show against the arm.
+    fn haru_floor(frozen: &serde_json::Value, tap: &str) -> Result<(f64, f64)> {
+        let cell = &frozen["floors"]["taps.safetensors"][tap];
+        Ok((
+            cell["tau_abs"]
+                .as_f64()
+                .with_context(|| format!("frozen tau_abs of {tap}"))?,
+            cell["tau_rmse"]
+                .as_f64()
+                .with_context(|| format!("frozen tau_rmse of {tap}"))?,
+        ))
+    }
+
+    /// The one trace tensor named `suffix` or ending in `.{suffix}`: the points of a prefill chunk
+    /// carry the chunk's prefix, the points of a step the step's prefix.
+    fn haru_trace_name(trace: &Trace, suffix: &str) -> Result<String> {
+        let names: Vec<&str> = trace
+            .names()
+            .into_iter()
+            .filter(|name| *name == suffix || name.ends_with(&format!(".{suffix}")))
+            .collect();
+        ensure!(
+            names.len() == 1,
+            "the trace holds {} tensors named {suffix}: {names:?}",
+            names.len()
+        );
+        Ok(names[0].to_owned())
+    }
+
+    fn haru_cell(
+        frozen: &serde_json::Value,
+        got_name: &str,
+        got: &[f32],
+        want: &[f32],
+        tap: &str,
+    ) -> Result<()> {
+        ensure!(
+            got.len() == want.len(),
+            "cell {got_name} against {tap}: got {} want {}",
+            got.len(),
+            want.len()
+        );
+        let (max, rmse) = crate::verify::max_abs_rmse(got_name, got, want)?;
+        let bound = haru_floor(frozen, tap)?;
+        println!(
+            "HARU_M1 {got_name} against {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
+            bound.0, bound.1
+        );
+        ensure!(
+            max <= bound.0 && rmse <= bound.1,
+            "cell {got_name} against {tap} exceeds the frozen floor"
+        );
+        Ok(())
+    }
+
+    /// Haru-4B M1 cells G1 and G2: the dense engine's layer outputs of a token prefill against
+    /// the publisher's `q` chain, the mixer cells of the sentinel layers, the text logits of the
+    /// last row, and each teacher-forced step against `t<r>`. The control carries the conv weights
+    /// of layer 4 in layer 0 and must stand beyond ten times its floor.
+    #[test]
+    #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_M1_ARM, FF_HARU_M1_FROZEN"]
+    fn haru_m1_backbone_cells() -> Result<()> {
+        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
+        let frozen: serde_json::Value = serde_json::from_slice(&std::fs::read(PathBuf::from(
+            std::env::var("FF_HARU_M1_FROZEN").context("FF_HARU_M1_FROZEN")?,
+        ))?)?;
+        let arm = haru_arm()?;
+        let list = |key: &str| -> Result<Vec<usize>> {
+            arm.manifest[key]
+                .as_array()
+                .with_context(|| format!("arm manifest {key}"))?
+                .iter()
+                .map(|value| {
+                    Ok(usize::try_from(value.as_u64().with_context(|| {
+                        format!("arm manifest entry of {key}")
+                    })?)?)
+                })
+                .collect()
+        };
+        let kinds: Vec<&str> = arm.manifest["layer_types"]
+            .as_array()
+            .context("arm manifest layer_types")?
+            .iter()
+            .map(|kind| kind.as_str().context("arm manifest layer type"))
+            .collect::<Result<_>>()?;
+        let sentinels = list("sentinels")?;
+        let rows = usize::try_from(arm.manifest["rows"].as_u64().context("arm manifest rows")?)?;
+        ensure!(
+            rows == arm.ids.len() && kinds.len() == 32 && !sentinels.is_empty(),
+            "arm of {rows} rows, {} layers and sentinels {sentinels:?}",
+            kinds.len()
+        );
+        let runtime = std::env::temp_dir().join(format!("haru-m1-backbone-{}", std::process::id()));
+        Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
+        let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime))?;
+        let mut cells = 0usize;
+        let mut trace = Trace::all_layers();
+        engine.prefill(&arm.ids, Some(&mut trace))?;
+        for layer in 0..kinds.len() {
+            let name = haru_trace_name(&trace, &format!("{layer}.debug.layer_out"))?;
+            let tap = format!("q.l{layer}.out");
+            haru_cell(&frozen, &name, &trace.values(&name)?, &arm.taps[&tap], &tap)?;
+            cells += 1;
+        }
+        for &layer in &sentinels {
+            let core = if kinds[layer] == "linear_attention" {
+                "gdn_core"
+            } else {
+                "core"
+            };
+            for (point, part) in [
+                ("o_proj", "mixer"),
+                ("mixer_out", core),
+                ("norm1", "norm1"),
+                ("norm2", "norm2"),
+            ] {
+                let name = haru_trace_name(&trace, &format!("{layer}.debug.{point}"))?;
+                let tap = format!("q.l{layer}.{part}");
+                haru_cell(&frozen, &name, &trace.values(&name)?, &arm.taps[&tap], &tap)?;
+                cells += 1;
+            }
+        }
+        let logit_rows = list("logit_rows")?;
+        let vocab = arm.taps["q.logits"].len() / logit_rows.len();
+        let last = logit_rows
+            .iter()
+            .position(|&row| row == rows - 1)
+            .context("the last row is not a logit row")?;
+        let want = &arm.taps["q.logits"][last * vocab..(last + 1) * vocab];
+        haru_cell(
+            &frozen,
+            "logits of the last prefill row",
+            &engine.decode_logits()?,
+            want,
+            "q.logits",
+        )?;
+        cells += 1;
+        for (step, token) in arm.steps.iter().enumerate() {
+            engine.set_token(*token)?;
+            let mut step_trace = Trace::all_layers();
+            let prefix = format!("s{step}");
+            engine.decode(false, Some((&mut step_trace, &prefix)))?;
+            for layer in 0..kinds.len() {
+                let name = haru_trace_name(&step_trace, &format!("{layer}.debug.layer_out"))?;
+                let tap = format!("t{step}.l{layer}.out");
+                haru_cell(
+                    &frozen,
+                    &name,
+                    &step_trace.values(&name)?,
+                    &arm.taps[&tap],
+                    &tap,
+                )?;
+                cells += 1;
+            }
+            let tap = format!("t{step}.logits");
+            haru_cell(
+                &frozen,
+                &format!("logits of step {step}"),
+                &engine.decode_logits()?,
+                &arm.taps[&tap],
+                &tap,
+            )?;
+            cells += 1;
+        }
+        drop(engine);
+        // The control: layer 0's conv weights carry layer 4's.
+        let runtime =
+            std::env::temp_dir().join(format!("haru-m1-backbone-control-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("FF_CLEF_TEST_PLANT", "conv:4:0");
+        }
+        let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime))?;
+        unsafe {
+            std::env::remove_var("FF_CLEF_TEST_PLANT");
+        }
+        let mut trace = Trace::all_layers();
+        engine.prefill(&arm.ids, Some(&mut trace))?;
+        let name = haru_trace_name(&trace, "0.debug.mixer_out")?;
+        let got = trace.values(&name)?;
+        let (max, rmse) = crate::verify::max_abs_rmse(&name, &got, &arm.taps["q.l0.gdn_core"])?;
+        let bound = haru_floor(&frozen, "q.l0.gdn_core")?;
+        println!(
+            "HARU_M1_CONTROL layer 0 mixer_out max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
+            10.0 * bound.0,
+            10.0 * bound.1
+        );
+        ensure!(
+            max >= 10.0 * bound.0 && rmse >= 10.0 * bound.1,
+            "the conv overwrite control stays under ten times its floor"
+        );
+        drop(engine);
+        println!(
+            "PASS haru_m1_backbone cells={cells} layers={} steps={} control=distinct",
+            kinds.len(),
+            arm.steps.len()
+        );
+        Ok(())
+    }
+
+    /// The embedded rows of a prefill's trace: its chunks in order.
+    fn haru_embedded_rows(trace: &Trace) -> Result<Vec<f32>> {
+        let mut chunks: Vec<(usize, &str)> = Vec::new();
+        for name in trace.names() {
+            if let Some(index) = name
+                .strip_suffix(".embed")
+                .and_then(|rest| rest.strip_prefix("prefill."))
+            {
+                chunks.push((
+                    index
+                        .parse()
+                        .with_context(|| format!("prefill chunk of {name}"))?,
+                    name,
+                ));
+            }
+        }
+        ensure!(!chunks.is_empty(), "the trace holds no embedded rows");
+        chunks.sort();
+        let mut rows = Vec::new();
+        for (_, name) in chunks {
+            rows.extend(trace.values(name)?);
+        }
+        Ok(rows)
+    }
+
+    /// Every embedded row is its token embedding plus its added row, one BF16 rounding.
+    fn haru_added_rows(got: &[f32], embeddings: &[f32], added: &[bf16], name: &str) -> Result<()> {
+        ensure!(
+            got.len() == embeddings.len() && added.len() == got.len(),
+            "{name}: {} embedded, {} reference and {} added values",
+            got.len(),
+            embeddings.len(),
+            added.len()
+        );
+        let first =
+            got.iter()
+                .zip(embeddings)
+                .zip(added)
+                .position(|((&got, &embedding), &added)| {
+                    got.to_bits()
+                        != bf16::from_f32(embedding + added.to_f32())
+                            .to_f32()
+                            .to_bits()
+                });
+        ensure!(
+            first.is_none(),
+            "{name}: value {} is not the token embedding plus the added row",
+            first.unwrap_or(0)
+        );
+        Ok(())
+    }
+
+    fn haru_prefill_embeddings(engine: &mut Engine, ids: &[u32]) -> Result<Vec<f32>> {
+        let mut trace = Trace::all_layers();
+        engine.prefill(ids, Some(&mut trace))?;
+        haru_embedded_rows(&trace)
+    }
+
+    /// The added-embeddings buffer of the dense runtime: a prefill's embedded rows are its token
+    /// embeddings plus the held rows, a step's row is likewise, the embed that takes the last row
+    /// drops the buffer, and a buffer shorter than the rows of a prefill is an error.
+    #[test]
+    #[ignore = "requires a granted GPU window; FF_HARU_MODEL"]
+    fn haru_m1_added_embeddings() -> Result<()> {
+        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
+        let load = |name: &str| -> Result<Engine> {
+            let runtime =
+                std::env::temp_dir().join(format!("haru-m1-added-{name}-{}", std::process::id()));
+            Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
+            Engine::load(&dir, 0, 4096, None, settings(runtime))
+        };
+        let mut plain = load("plain")?;
+        let hidden = plain.config().hidden_size;
+        let vocab = u32::try_from(plain.config().vocab_size)?;
+        let ids: Vec<u32> = (0..512).map(|i| (i * 7919 + 13) % vocab).collect();
+        let embeddings = haru_prefill_embeddings(&mut plain, &ids)?;
+        let mut step_embeddings = Vec::new();
+        for step in 11..13 {
+            plain.set_token(step % vocab)?;
+            let mut trace = Trace::all_layers();
+            plain.decode(false, Some((&mut trace, "step")))?;
+            step_embeddings.push(trace.values(&haru_trace_name(&trace, "embed")?)?);
+        }
+        drop(plain);
+        ensure!(
+            embeddings.len() == 512 * hidden && step_embeddings.len() == 2,
+            "the plain engine embedded {} values in its prefill",
+            embeddings.len()
+        );
+
+        let mut engine = load("added")?;
+        let added: Vec<bf16> = (0..512 * hidden)
+            .map(|e| bf16::from_f32(((e * 7 + 3) % 13) as f32 / 8.0 - 0.75))
+            .collect();
+        engine.set_added_embeddings(&added)?;
+        haru_added_rows(
+            &haru_prefill_embeddings(&mut engine, &ids)?,
+            &embeddings,
+            &added,
+            "the prefill's rows",
+        )?;
+        let row: Vec<bf16> = (0..hidden)
+            .map(|c| bf16::from_f32((c % 11) as f32 / 4.0 - 1.25))
+            .collect();
+        engine.set_added_embeddings(&row)?;
+        engine.set_token(11 % vocab)?;
+        let mut trace = Trace::all_layers();
+        engine.decode(false, Some((&mut trace, "step")))?;
+        haru_added_rows(
+            &trace.values(&haru_trace_name(&trace, "embed")?)?,
+            &step_embeddings[0],
+            &row,
+            "the step's row",
+        )?;
+        // The step's embed took the buffer's last row: the next step embeds its token alone.
+        engine.set_token(12 % vocab)?;
+        let mut trace = Trace::all_layers();
+        engine.decode(false, Some((&mut trace, "step")))?;
+        let got = trace.values(&haru_trace_name(&trace, "embed")?)?;
+        ensure!(
+            got.len() == step_embeddings[1].len()
+                && got
+                    .iter()
+                    .zip(&step_embeddings[1])
+                    .all(|(got, plain)| got.to_bits() == plain.to_bits()),
+            "the step after the added row differs from its token embedding"
+        );
+        drop(engine);
+
+        let mut short = load("short")?;
+        short.set_added_embeddings(&vec![bf16::ZERO; 2 * hidden])?;
+        let error = short
+            .prefill(&ids, None)
+            .expect_err("two held rows served a 512-row prefill");
+        ensure!(
+            error
+                .to_string()
+                .contains("added embeddings hold 2 rows for"),
+            "a short buffer gave another error: {error:#}"
+        );
+        drop(short);
+        println!(
+            "PASS haru_m1_added_embeddings rows=512 hidden={hidden} steps=exact dropped=exact short=error"
+        );
+        Ok(())
+    }
 }
 
 /// Applies FF_CLEF_TEST_PLANT entries to the loaded catalog before plan

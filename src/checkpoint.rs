@@ -604,6 +604,30 @@ impl MappedCheckpoint {
             let planned = planned_bytes(&expected, policy)?;
             return self.assemble_manifest("DeepSeek41", expected, policy, planned, Some("scale"));
         }
+        // Haru: the backbone is stored under `lm.` with a tied output embedding; every other
+        // tensor is the audio side and stays in the file under the text load policy.
+        if spec.architecture == Architecture::Qwen35Text
+            && self.index.weight_map.contains_key("lm.embed_tokens.weight")
+        {
+            let mut expected = BTreeMap::new();
+            Self::text_entries_under(spec, &mut expected, "lm", true)?;
+            let views = self.views()?;
+            for (name, shard) in &self.index.weight_map {
+                if name.starts_with("lm.") {
+                    continue;
+                }
+                let tensor = views[shard].tensor(name)?;
+                put(
+                    &mut expected,
+                    name.clone(),
+                    tensor.dtype(),
+                    tensor.shape().to_vec(),
+                    TensorScope::Audio,
+                );
+            }
+            let planned = planned_bytes(&expected, policy)?;
+            return self.assemble_manifest("Haru", expected, policy, planned, None);
+        }
         let label = match spec.architecture {
             Architecture::Qwen3 => "Qwen3",
             Architecture::Qwen35Text => "Q38",
@@ -4218,13 +4242,14 @@ fn ggml_block(ggml_type: crate::gguf::GgmlType) -> Result<(u64, u64)> {
 }
 
 /// Layer name prefixes of the published checkpoints.
-const LAYER_PREFIXES: [&str; 8] = [
+const LAYER_PREFIXES: [&str; 9] = [
     "model.layers.",
     "model.language_model.layers.",
     "language_model.layers.",
     "layers.",
     "model.decoder.layers.",
     "model.encoder.language_model.layers.",
+    "lm.layers.",
     "transformer_blocks.",
     "block.layers.",
 ];

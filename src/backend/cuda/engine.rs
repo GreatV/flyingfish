@@ -4614,6 +4614,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Holds `values`, `rows × hidden` BF16, as the embeddings added to the token embeddings of
+    /// the next `rows` rows the embed operators gather. A captured decode step has no path for
+    /// an added row: an error.
+    pub fn set_added_embeddings(&mut self, values: &[bf16]) -> Result<()> {
+        ensure!(
+            !self.has_graph(Graph::Decode),
+            "the decode step is captured: added embeddings have no path in a captured step"
+        );
+        let qwen = self
+            .qwen
+            .as_mut()
+            .context("the dense Qwen runtime is missing")?;
+        qwen.set_added_embeddings(&self.device.stream, self.config.hidden_size, values)
+    }
+
     pub fn decode_logits(&self) -> Result<Vec<f32>> {
         self.logits_cache.read()?;
         #[cfg(feature = "cuda")]

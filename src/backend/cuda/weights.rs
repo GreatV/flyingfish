@@ -4192,6 +4192,8 @@ impl WeightCatalog {
             crate::checkpoint::GLM_EMBED_TOKENS
         } else if self.tensors.contains_key("model.embed_tokens.weight") {
             "model.embed_tokens.weight"
+        } else if self.tensors.contains_key("lm.embed_tokens.weight") {
+            "lm.embed_tokens.weight"
         } else {
             "language_model.embed_tokens.weight"
         };
@@ -4202,6 +4204,8 @@ impl WeightCatalog {
             crate::checkpoint::GLM_LANGUAGE_NORM
         } else if self.tensors.contains_key("model.norm.weight") {
             "model.norm.weight"
+        } else if self.tensors.contains_key("lm.norm.weight") {
+            "lm.norm.weight"
         } else {
             "language_model.norm.weight"
         };

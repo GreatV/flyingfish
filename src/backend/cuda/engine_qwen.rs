@@ -712,6 +712,7 @@ pub(super) struct Runtime {
     pub(super) scratch: CudaSlice<u8>,
     kv_scratch: Option<(CudaSlice<bf16>, CudaSlice<bf16>)>,
     pub(super) prompt: Option<CudaSlice<bf16>>,
+    added_embeddings: Option<AddedEmbeddings>,
     mask: CudaSlice<u64>,
     layers: Vec<Layer>,
     head: Option<LinearWeightRef>,
@@ -723,6 +724,15 @@ pub(super) struct Runtime {
     workspace_rows: u32,
     #[cfg(feature = "cuda")]
     verify_rows: usize,
+}
+
+/// Embeddings added to the token embeddings of the rows the embed operators gather: `rows × hidden`
+/// BF16. Each embed takes the rows it gathers, in order; the embed that takes the last row drops
+/// the buffer.
+struct AddedEmbeddings {
+    values: CudaSlice<bf16>,
+    rows: usize,
+    taken: usize,
 }
 struct Layer {
     linear: LayerLinearPlan,
@@ -2261,6 +2271,7 @@ impl Runtime {
             scratch: scratch_buffer,
             kv_scratch,
             prompt: None,
+            added_embeddings: None,
             mask,
             layers,
             head,
@@ -2528,6 +2539,33 @@ impl Runtime {
         );
         Ok(bound)
     }
+
+    /// Holds `values`, `rows × hidden` BF16, as the embeddings the embed operators add to the
+    /// token embeddings of the next `rows` rows they gather.
+    pub(super) fn set_added_embeddings(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        hidden: usize,
+        values: &[bf16],
+    ) -> Result<()> {
+        ensure!(
+            hidden.is_multiple_of(8)
+                && !values.is_empty()
+                && values.len().is_multiple_of(hidden)
+                && values.len() <= i32::MAX as usize,
+            "added embeddings hold {} values in {hidden}-wide rows",
+            values.len()
+        );
+        let mut values_on_device = stream.alloc_zeros::<bf16>(values.len())?;
+        stream.memcpy_htod(values, &mut values_on_device)?;
+        self.added_embeddings = Some(AddedEmbeddings {
+            values: values_on_device,
+            rows: values.len() / hidden,
+            taken: 0,
+        });
+        Ok(())
+    }
+
     fn ensure_complete(&self) -> Result<()> {
         // These allocations own every address retained by the operator plans.
         ensure!(
@@ -7232,6 +7270,28 @@ impl Engine {
                             .arg(&(rows as i32))
                             .arg(&(h as i32))
                             .launch(flat(rows * h))?;
+                    }
+                }
+                // The added embeddings meet the token embeddings before another operator reads the rows.
+                if let Some(added) = &q.added_embeddings {
+                    ensure!(
+                        added.rows - added.taken >= rows,
+                        "added embeddings hold {} rows for {rows} embedded rows",
+                        added.rows - added.taken
+                    );
+                    let skip = added.taken * h;
+                    unsafe {
+                        s.launch_builder(&self.ops.residual)
+                            .arg(&mut w.x.slice_mut(..rows * h))
+                            .arg(&added.values.slice(skip..skip + rows * h))
+                            .arg(&i32::try_from(rows * h)?)
+                            .launch(flat(rows * h))?;
+                    }
+                }
+                if let Some(added) = q.added_embeddings.as_mut() {
+                    added.taken += rows;
+                    if added.taken == added.rows {
+                        q.added_embeddings = None;
                     }
                 }
                 if step.input == crate::backend::Input::Ids
