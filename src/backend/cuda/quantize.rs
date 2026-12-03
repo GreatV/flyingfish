@@ -6,6 +6,7 @@ use super::{
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Result, ensure};
 use half::bf16;
+use safetensors::Dtype;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -226,7 +227,7 @@ fn geometry(v: Fp4PackViews, block: u32, group_rows: u32) -> Result<(i32, i32, u
             );
         }
     }
-    let grid = (u64::from(rows) * u64::from(width)).div_ceil(256);
+    let grid = (u64::from(rows) * u64::from(width)).div_ceil(512);
     ensure!(grid <= i32::MAX as u64, "FP4 launch extent");
     Ok((rows as i32, width as i32, grid as u32))
 }
@@ -248,14 +249,36 @@ impl Fp4PackPlan {
         block: u32,
         group_rows: u32,
     ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        ensure!(
+            cubin::capability(ctx)? >= 80,
+            "DSA FP4 input requires verified FP16 projection, norm and rotary storage on sm_75"
+        );
+        Self::with_input_storage(ctx, views, block, group_rows, Dtype::BF16)
+    }
+
+    /// The producer declares the physical words in the input view.
+    pub fn with_input_storage(
+        ctx: &Arc<CudaContext>,
+        views: Fp4PackViews,
+        block: u32,
+        group_rows: u32,
+        storage: Dtype,
+    ) -> Result<Self> {
         let (rows, width, blocks) = geometry(views, block, group_rows)?;
-        let module = cubin::module(ctx, "quantize")?;
+        let symbol = match (storage, block) {
+            (Dtype::BF16, 16) => "fp4_pack_e4m3_16",
+            (Dtype::BF16, 32) => "fp4_pack_e8m0_32",
+            #[cfg(feature = "cuda")]
+            (Dtype::F16, 16) if cubin::capability(ctx)? == 75 => "fp4_pack_e4m3_16_f16",
+            #[cfg(feature = "cuda")]
+            (Dtype::F16, 32) if cubin::capability(ctx)? == 75 => "fp4_pack_e8m0_32_f16",
+            _ => anyhow::bail!(
+                "unsupported FP4 block {block} and input storage {storage:?} on this device"
+            ),
+        };
         Ok(Self {
-            kernel: module.load_function(if block == 16 {
-                "fp4_pack_e4m3_16"
-            } else {
-                "fp4_pack_e8m0_32"
-            })?,
+            kernel: cubin::module(ctx, "quantize")?.load_function(symbol)?,
             views,
             rows,
             width,
@@ -306,7 +329,7 @@ mod tests {
                 scales: tensor(0x30000, [5, 512 / block])?,
                 sequence: SeqRef { ptr: 0x40000 },
             };
-            assert_eq!(geometry(v, block, 2)?, (5, 512, 10));
+            assert_eq!(geometry(v, block, 2)?, (5, 512, 5));
             assert!(
                 geometry(
                     Fp4PackViews {
@@ -358,25 +381,33 @@ mod tests {
         cases: Vec<Cell>,
     }
 
-    fn gate_cell(ctx: &Arc<CudaContext>, cell: &Cell, graph: bool, group: u32) -> Result<bool> {
+    fn gate_cell(
+        ctx: &Arc<CudaContext>,
+        cell: &Cell,
+        graph: bool,
+        group: u32,
+        storage: Dtype,
+    ) -> Result<bool> {
         let stream = ctx.new_stream()?;
         let capacity = cell.rows + 1;
         ensure!(
             cell.input.bytes.len() == cell.rows * cell.width * 2 && !cell.runs.is_empty(),
             "FP4 fixture input extent"
         );
-        let mut host: Vec<_> = cell
-            .input
-            .bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair)))
-            .collect();
-        host.resize(capacity * cell.width, bf16::from_f32(31.0));
+        let pad = usize::from(!cell.width.is_multiple_of(64)) * 16;
+        let mut host = vec![bf16::NAN; pad / 2];
+        host.extend(
+            cell.input
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair))),
+        );
+        host.resize(pad / 2 + capacity * cell.width, bf16::NAN);
         let mut input = stream.clone_htod(&host)?;
-        let code_count = capacity * cell.width / 2;
-        let scale_count = capacity * cell.width / cell.block as usize;
+        let code_count = pad + capacity * cell.width / 2;
+        let scale_count = pad + capacity * cell.width / cell.block as usize;
         let mut codes = stream.clone_htod(&vec![0xa5u8; code_count + 16])?;
         let mut scales = stream.clone_htod(&vec![0xa5u8; scale_count + 16])?;
         let prefix = i32::from(group == 2);
@@ -396,27 +427,65 @@ mod tests {
             input: view(
                 &input,
                 &stream,
-                0,
+                pad / 2,
                 [capacity as u32, cell.width as u32],
                 [cell.width as u64, 1],
             )?,
             codes: view(
                 &codes,
                 &stream,
-                0,
+                pad,
                 [capacity as u32, cell.width as u32 / 2],
                 [cell.width as u64 / 2, 1],
             )?,
             scales: view(
                 &scales,
                 &stream,
-                0,
+                pad,
                 [capacity as u32, cell.width as u32 / cell.block],
                 [cell.width as u64 / u64::from(cell.block), 1],
             )?,
             sequence: SeqRef { ptr: pointer },
         };
-        let plan = Fp4PackPlan::new(ctx, views, cell.block, group)?;
+        let plan = Fp4PackPlan::with_input_storage(ctx, views, cell.block, group, storage)?;
+        if storage == Dtype::F16 {
+            ensure!(
+                Fp4PackPlan::new(ctx, views, cell.block, group).is_err(),
+                "unverified FP16 producer accepted"
+            );
+        }
+        if cell.pattern == "physical-rotary" {
+            let rows = i32::try_from(cell.rows)?;
+            let heads = if cell.width == 4096 { 32i32 } else { 1 };
+            let width = i32::try_from(cell.width)? / heads;
+            let angles = stream.clone_htod(&[0.0f32, 1.0].repeat(cell.rows * 32))?;
+            let symbol = if storage == Dtype::F16 {
+                "rope_pair_tail_f16"
+            } else {
+                "rope_pair_tail"
+            };
+            let rotate = cubin::module(ctx, "rope")?.load_function(symbol)?;
+            let tail = 64i32;
+            let rotary_heads = 1i32;
+            unsafe {
+                let mut launch = stream.launch_builder(&rotate);
+                launch
+                    .arg(&views.input.ptr)
+                    .arg(&angles)
+                    .arg(&rows)
+                    .arg(&heads)
+                    .arg(&width)
+                    .arg(&tail);
+                if storage == Dtype::F16 {
+                    launch.arg(&rotary_heads);
+                }
+                launch.launch(LaunchConfig {
+                    grid_dim: ((rows as u32 * heads as u32 * 32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            }
+        }
         let captured = if graph {
             Some(crate::backend::cuda::moe::testing::capture(
                 &stream,
@@ -437,8 +506,31 @@ mod tests {
             Ok(())
         };
         execute()?;
+        #[cfg(feature = "cuda")]
+        if cell.pattern == "trap" {
+            use cudarc::driver::sys::CUresult;
+            use std::io::Write;
+            let error = stream
+                .synchronize()
+                .expect_err("nonfinite FP4 input accepted");
+            ensure!(
+                matches!(
+                    error.0,
+                    CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION | CUresult::CUDA_ERROR_LAUNCH_FAILED
+                ),
+                "unrelated CUDA error {error:?}"
+            );
+            println!("FP4_NONFINITE_REJECTED");
+            std::io::stdout().flush()?;
+            std::process::exit(0);
+        }
         let c = stream.clone_dtoh(&codes)?;
         let s = stream.clone_dtoh(&scales)?;
+        ensure!(
+            c[..pad].iter().chain(&s[..pad]).all(|&x| x == 0xa5),
+            "FP4 leading guard"
+        );
+        let (c, s) = (&c[pad..], &s[pad..]);
         let reference = &cell.runs[0];
         ensure!(
             reference.codes.bytes.len() == cell.rows * cell.width / 2
@@ -487,15 +579,15 @@ mod tests {
         if control {
             let block = cell.block as usize;
             for lane in 0..block {
-                host.swap(lane, lane + block);
+                host.swap(pad / 2 + lane, pad / 2 + lane + block);
             }
             stream.memcpy_htod(&host, &mut input)?;
             execute()?;
             let c = stream.clone_dtoh(&codes)?;
             let s = stream.clone_dtoh(&scales)?;
             ensure!(
-                c[..reference.codes.bytes.len()] != reference.codes.bytes
-                    || s[..reference.scales.bytes.len()] != reference.scales.bytes,
+                c[pad..pad + reference.codes.bytes.len()] != reference.codes.bytes
+                    || s[pad..pad + reference.scales.bytes.len()] != reference.scales.bytes,
                 "FP4 wrong-group control escaped"
             );
         }
@@ -518,7 +610,7 @@ mod tests {
         for cell in &fixture.cases {
             for graph in [false, true] {
                 for group in [1, 2] {
-                    controls += usize::from(gate_cell(&ctx, cell, graph, group)?);
+                    controls += usize::from(gate_cell(&ctx, cell, graph, group, Dtype::BF16)?);
                     cases += 1;
                 }
             }
@@ -526,6 +618,159 @@ mod tests {
         ensure!(controls == 2, "FP4 control coverage");
         println!(
             "PASS FP4_PACK cases={cases} native_bits=0 guards=true graph_replay=true incomplete_group=true wrong_group_controls={controls}"
+        );
+        Ok(())
+    }
+
+    fn physical_cell(width: usize, block: u32, storage: Dtype) -> Cell {
+        let rows = 3;
+        let vector = if width == 4096 { 128 } else { width };
+        let rotating = vector >= 64;
+        let mut input = Vec::new();
+        let mut codes = Vec::new();
+        let mut scales = Vec::new();
+        for i in (0..width * rows).step_by(2) {
+            let shift = (i / block as usize) % 3;
+            let magnitude = (1 << shift) as f32;
+            if i % block as usize == 0 {
+                scales.push(if block == 16 {
+                    0x23 + 8 * shift as u8
+                } else {
+                    0x7d + shift as u8
+                });
+            }
+            let rotate = rotating && i % vector >= vector - 64;
+            let (x, y) = match (i / 2) % 7 {
+                0 if !rotate => (0.0, -0.0),
+                1 | 4 => (-magnitude, magnitude),
+                2 => (-magnitude, -magnitude),
+                5 => (magnitude, magnitude),
+                _ => (magnitude, -magnitude),
+            };
+            for value in [x, y] {
+                let word = if storage == Dtype::F16 {
+                    half::f16::from_f32(value).to_bits()
+                } else {
+                    bf16::from_f32(value).to_bits()
+                };
+                input.extend(word.to_le_bytes());
+            }
+            let (low, high) = if rotate { (-y, x) } else { (x, y) };
+            let nibble = |v: f32| {
+                let mag = if v == 0.0 {
+                    0
+                } else if block == 16 {
+                    7
+                } else {
+                    6
+                };
+                mag | (u8::from(v.is_sign_negative()) << 3)
+            };
+            codes.push(nibble(low) | (nibble(high) << 4));
+        }
+        Cell {
+            rows,
+            width,
+            block,
+            pattern: if rotating {
+                "physical-rotary"
+            } else {
+                "physical"
+            }
+            .into(),
+            input: Bytes { bytes: input },
+            runs: vec![Native {
+                codes: Bytes { bytes: codes },
+                scales: Bytes { bytes: scales },
+            }],
+        }
+    }
+
+    #[test]
+    fn fp4_pack_words_distinguish_storage() {
+        for raw in [0x7c00u16, 0x7e00] {
+            assert!(!half::f16::from_bits(raw).is_finite() && bf16::from_bits(raw).is_finite());
+        }
+        for block in [16, 32] {
+            let correct = physical_cell(32, block, Dtype::F16);
+            let reference = &correct.runs[0];
+            assert_eq!(reference.codes.bytes[0], 0x80);
+            let bits = u16::from_le_bytes(correct.input.bytes[4..6].try_into().unwrap());
+            assert_eq!(half::f16::from_bits(bits).to_f32(), -1.0);
+            let wrong = bf16::from_bits(bits).to_f32().abs();
+            assert_eq!(wrong, 1.0 / 128.0);
+            if block == 32 {
+                assert_eq!(reference.scales.bytes[0], 0x7d);
+                assert_eq!(reference.codes.bytes[1], 0x6e);
+                assert_eq!((wrong / 6.0).log2().ceil() as i32 + 127, 0x76);
+            } else {
+                assert_eq!(reference.scales.bytes[0], 0x23);
+                assert_eq!(reference.codes.bytes[1], 0x7f);
+                assert_eq!(crate::fp8::encode_e4m3(wrong / 6.0), 0x01);
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "CUDA FP4 physical input, RoPE and isolated nonfinite gates"]
+    fn fp4_pack_physical_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let ctx = CudaContext::new(0)?;
+        let fp16 = cubin::capability(&ctx)? == 75;
+        let storage = if fp16 { Dtype::F16 } else { Dtype::BF16 };
+        if let Ok(id) = std::env::var("FF_DSA_GUARD_CHILD") {
+            let (block, bad) = id.split_once('-').context("FP4 child case")?;
+            let mut cell = physical_cell(32, block.parse()?, storage);
+            cell.pattern = "trap".into();
+            let word = match (fp16, bad) {
+                (true, "nan") => 0x7e00u16,
+                (true, "inf") => 0x7c00,
+                (false, "nan") => 0x7fc0,
+                (false, "inf") => 0x7f80,
+                _ => anyhow::bail!("unexpected FP4 trap case {id}"),
+            };
+            let lane = if bad == "nan" { 17 } else { 6 };
+            cell.input.bytes[2 * lane..2 * lane + 2].copy_from_slice(&word.to_le_bytes());
+            gate_cell(&ctx, &cell, false, 1, storage)?;
+            anyhow::bail!("FP4 trap child returned");
+        }
+        for block in [16, 32] {
+            for width in [32, 96, 128, 512, 4096] {
+                let cell = physical_cell(width, block, storage);
+                for graph in [false, true] {
+                    for group in [1, 2] {
+                        gate_cell(&ctx, &cell, graph, group, storage)?;
+                    }
+                }
+            }
+            for bad in ["nan", "inf"] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "backend::cuda::quantize::tests::fp4_pack_physical_gpu",
+                        "--exact",
+                        "--include-ignored",
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .env("FF_DSA_GUARD_CHILD", format!("{block}-{bad}"))
+                    .output()?;
+                ensure!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .contains("FP4_NONFINITE_REJECTED"),
+                    "FP4 {block}-{bad} child {:?}: {} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        println!(
+            "PASS FP4_PHYSICAL storage={storage:?} finite=40 controls=4 guard_and_native_bytes=exact"
         );
         Ok(())
     }
@@ -1221,7 +1466,7 @@ mod tests {
                 }],
             };
             for graph in [false, true] {
-                match gate_cell(&ctx, &cell, graph, 1) {
+                match gate_cell(&ctx, &cell, graph, 1, Dtype::BF16) {
                     Ok(_) => {}
                     Err(e) if format!("{e:#}").contains("DEFECT") => {
                         defects += 1;
@@ -1253,7 +1498,7 @@ mod tests {
                         },
                     }],
                 };
-                controls += usize::from(gate_cell(&ctx, &first, false, 1)?);
+                controls += usize::from(gate_cell(&ctx, &first, false, 1, Dtype::BF16)?);
             }
         }
         println!(
