@@ -17,7 +17,7 @@
 
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{Scratch, Tensor, TensorMut, dense_layout};
+use super::contracts::{Scratch, Tensor, TensorMut, dense_layout, no_overlap, spans_disjoint};
 use super::cubin;
 use super::linear::LinearBiasMode;
 use super::ops::{CommonOpsRef, GeluMode};
@@ -87,19 +87,29 @@ impl VisionSpec {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.hq == HQ && self.d == D,
+            self.hq == HQ && self.d == D && (!self.rope || self.merge == MERGE),
             "unsupported vision attention geometry"
         );
         ensure!(
             self.hidden > 0
                 && self.merger_fc1 > 0
+                && self.merger_fc1 <= i32::MAX as u32
                 && self.merger_fc2 > 0
+                && self.merger_fc2 <= i32::MAX as u32
                 && self.merge > 0
                 && self.ln_eps == LN_EPS,
             "unsupported vision merger geometry"
         );
+        let merge_area = self
+            .merge
+            .checked_mul(self.merge)
+            .context("vision merge area overflow")?;
+        let covered = self
+            .hidden
+            .checked_mul(merge_area)
+            .context("vision merger width overflow")?;
         ensure!(
-            self.merger_fc1 == self.hidden * self.merge * self.merge,
+            self.merger_fc1 == covered,
             "vision merger width does not cover one merge block"
         );
         Ok(())
@@ -559,15 +569,89 @@ impl VisionAttnOps {
     }
 }
 
+fn merger_geometry(spec: &VisionSpec, rows: u32) -> Result<(u32, u32)> {
+    spec.validate()?;
+    let merge_area = spec
+        .merge
+        .checked_mul(spec.merge)
+        .context("vision merge area overflow")?;
+    ensure!(rows > 0, "merger needs at least one patch row");
+    ensure!(
+        rows.is_multiple_of(merge_area),
+        "merger rows must be whole merge blocks"
+    );
+    let tokens = rows / merge_area;
+    let (ln_rows, norm_width) = match spec.merger_norm {
+        MergerNorm::PerPatch => (rows, spec.hidden),
+        MergerNorm::Grouped => (tokens, spec.merger_fc1),
+    };
+    ensure!(
+        tokens > 0 && tokens <= i32::MAX as u32 && ln_rows <= i32::MAX as u32,
+        "merger row extent exceeds kernel i32 limit"
+    );
+    Ok((tokens, norm_width))
+}
+
+fn validate_merger_bindings(
+    spec: &VisionSpec,
+    bindings: &VisionMergerBindings,
+) -> Result<(u32, u32)> {
+    let rows = bindings.x.shape[0];
+    let (tokens, norm_width) = merger_geometry(spec, rows)?;
+    want(&bindings.x, [rows, spec.hidden], "x")?;
+    dense(&bindings.x, "x")?;
+    for (view, name) in [(&bindings.norm_w, "norm_w"), (&bindings.norm_b, "norm_b")] {
+        want(view, [norm_width], name)?;
+        dense(view, name)?;
+    }
+    want(&bindings.fc1_w, [spec.merger_fc1, spec.merger_fc1], "fc1_w")?;
+    want(&bindings.fc1_b, [spec.merger_fc1], "fc1_b")?;
+    want(&bindings.fc2_w, [spec.merger_fc2, spec.merger_fc1], "fc2_w")?;
+    want(&bindings.fc2_b, [spec.merger_fc2], "fc2_b")?;
+    let out = bindings.out.read();
+    want(&out, [tokens, spec.merger_fc2], "out")?;
+    dense(&out, "out")?;
+    dense(&bindings.fc1_w, "fc1_w")?;
+    dense(&bindings.fc2_w, "fc2_w")?;
+    no_overlap(&out, &bindings.x, "out", "x")?;
+    no_overlap(&out, &bindings.norm_w, "out", "norm_w")?;
+    no_overlap(&out, &bindings.norm_b, "out", "norm_b")?;
+    no_overlap(&out, &bindings.fc1_w, "out", "fc1_w")?;
+    no_overlap(&out, &bindings.fc1_b, "out", "fc1_b")?;
+    no_overlap(&out, &bindings.fc2_w, "out", "fc2_w")?;
+    no_overlap(&out, &bindings.fc2_b, "out", "fc2_b")?;
+    Ok((rows, tokens))
+}
+
+fn validate_merger_scratch(
+    bindings: &VisionMergerBindings,
+    scratch: &Scratch,
+    scratch_bytes: u64,
+) -> Result<()> {
+    scratch.validate(scratch_bytes)?;
+    let out = bindings.out.read();
+    for (ptr, span_bytes, name) in [
+        (bindings.x.ptr, bindings.x.span_bytes, "x"),
+        (bindings.norm_w.ptr, bindings.norm_w.span_bytes, "norm_w"),
+        (bindings.norm_b.ptr, bindings.norm_b.span_bytes, "norm_b"),
+        (bindings.fc1_w.ptr, bindings.fc1_w.span_bytes, "fc1_w"),
+        (bindings.fc1_b.ptr, bindings.fc1_b.span_bytes, "fc1_b"),
+        (bindings.fc2_w.ptr, bindings.fc2_w.span_bytes, "fc2_w"),
+        (bindings.fc2_b.ptr, bindings.fc2_b.span_bytes, "fc2_b"),
+        (out.ptr, out.span_bytes, "out"),
+    ] {
+        ensure!(
+            spans_disjoint(scratch.ptr, scratch_bytes, ptr, span_bytes)?,
+            "vision merger scratch overlaps {name}"
+        );
+    }
+    Ok(())
+}
+
 impl VisionMergerOps {
     /// CPU-only checked sizing of the LayerNorm output and the fc1 activation.
     pub(crate) fn workspace(spec: &VisionSpec, rows: u32) -> Result<WorkspaceReq> {
-        spec.validate()?;
-        ensure!(rows > 0, "merger needs at least one patch row");
-        ensure!(
-            rows.is_multiple_of(spec.merge * spec.merge),
-            "merger rows must be whole merge blocks"
-        );
+        merger_geometry(spec, rows)?;
         let (_, _, bytes) = merger_layout(rows, spec.hidden)?;
         Ok(WorkspaceReq {
             bytes,
@@ -582,29 +666,7 @@ impl VisionMergerOps {
         common: CommonOpsRef,
         blas: &mut Blas,
     ) -> Result<VisionMergerPlan> {
-        spec.validate()?;
-        let rows = bindings.x.shape[0];
-        let tokens = rows / (spec.merge * spec.merge);
-        ensure!(
-            rows > 0 && rows.is_multiple_of(spec.merge * spec.merge) && tokens > 0,
-            "merger rows must be whole merge blocks"
-        );
-        want(&bindings.x, [rows, spec.hidden], "x")?;
-        dense(&bindings.x, "x")?;
-        let norm_width = match spec.merger_norm {
-            MergerNorm::PerPatch => spec.hidden,
-            MergerNorm::Grouped => spec.merger_fc1,
-        };
-        for (view, name) in [(&bindings.norm_w, "norm_w"), (&bindings.norm_b, "norm_b")] {
-            want(view, [norm_width], name)?;
-        }
-        want(&bindings.fc1_w, [spec.merger_fc1, spec.merger_fc1], "fc1_w")?;
-        want(&bindings.fc1_b, [spec.merger_fc1], "fc1_b")?;
-        want(&bindings.fc2_w, [spec.merger_fc2, spec.merger_fc1], "fc2_w")?;
-        want(&bindings.fc2_b, [spec.merger_fc2], "fc2_b")?;
-        want(&bindings.out.read(), [tokens, spec.merger_fc2], "out")?;
-        dense(&bindings.fc1_w, "fc1_w")?;
-        dense(&bindings.fc2_w, "fc2_w")?;
+        let (rows, tokens) = validate_merger_bindings(spec, &bindings)?;
 
         let (off_ln, off_fc1, scratch_bytes) = merger_layout(rows, spec.hidden)?;
 
@@ -643,10 +705,17 @@ impl VisionMergerOps {
         blas: &Blas,
         scratch: Scratch,
     ) -> Result<()> {
-        scratch.validate(plan.scratch_bytes)?;
+        ensure!(
+            Arc::ptr_eq(stream, blas.stream()),
+            "vision merger run stream differs from Blas stream"
+        );
+        validate_merger_scratch(&plan.bindings, &scratch, plan.scratch_bytes)?;
         let b = &plan.bindings;
         let elem = std::mem::size_of::<bf16>() as u64;
-        let ln_span = u64::from(plan.rows) * u64::from(plan.hidden) * elem;
+        let ln_span = u64::from(plan.rows)
+            .checked_mul(u64::from(plan.hidden))
+            .and_then(|n| n.checked_mul(elem))
+            .context("vision merger span overflow")?;
 
         // The LayerNorm output is the [tokens, fc1] linear input in place; the norm covers either
         // each patch row (before grouping) or the grouped row (after grouping).
@@ -927,6 +996,159 @@ mod tests {
         assert_eq!(req.bytes, 2 * 4096 * 1152 * 2);
         assert!(VisionMergerOps::workspace(&VisionSpec::q38(), 4095).is_err());
     }
+
+    #[test]
+    fn vision_spec_and_merger_validation_reject_overflow_non_dense_and_overlaps() -> Result<()> {
+        assert!(
+            VisionSpec {
+                hidden: 0x4000_0001,
+                merge: 2,
+                merger_fc1: 4,
+                ..VisionSpec::q38()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            VisionSpec {
+                hidden: 1,
+                merge: 65_537,
+                merger_fc1: 131_073,
+                rope: false,
+                ..VisionSpec::q38()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            VisionSpec {
+                merge: 4,
+                merger_fc1: HIDDEN * 16,
+                rope: true,
+                ..VisionSpec::q38()
+            }
+            .validate()
+            .is_err()
+        );
+        VisionSpec {
+            merge: 4,
+            merger_fc1: HIDDEN * 16,
+            rope: false,
+            ..VisionSpec::q38()
+        }
+        .validate()?;
+
+        let huge_spec = VisionSpec {
+            hidden: 3_037_000_500,
+            merge: 1,
+            merger_fc1: 3_037_000_500,
+            rope: false,
+            ..VisionSpec::q38()
+        };
+        assert!(VisionMergerOps::workspace(&huge_spec, 3_037_000_500).is_err());
+        assert!(VisionMergerOps::workspace(&VisionSpec::q38(), 0x8000_0000).is_err());
+        let grouped = VisionSpec {
+            merger_norm: MergerNorm::Grouped,
+            ..VisionSpec::q38()
+        };
+        assert!(VisionMergerOps::workspace(&grouped, 0x8000_0000).is_ok());
+
+        // Disjoint synthetic bindings & scratch: 4 rows, hidden=1152, fc1=4608, fc2=5120.
+        let spec = VisionSpec::q38();
+        let rows = 4u32;
+        let tokens = 1u32;
+        let mut next = 1u64 << 32;
+        let mut alloc = |bytes: u64| -> u64 {
+            let ptr = next;
+            next += bytes.div_ceil(WS_ALIGN) * WS_ALIGN;
+            ptr
+        };
+        let t2 = |ptr: u64, r: u32, c: u32| -> Result<Tensor<bf16, 2>> {
+            let span = u64::from(r) * u64::from(c) * 2;
+            unsafe { Tensor::new(ptr, [r, c], [u64::from(c), 1], span) }
+        };
+        let t1 = |ptr: u64, n: u32| -> Result<Tensor<bf16, 1>> {
+            unsafe { Tensor::new(ptr, [n], [1], u64::from(n) * 2) }
+        };
+        let x_ptr = alloc(u64::from(rows) * u64::from(spec.hidden) * 2);
+        let nw_ptr = alloc(u64::from(spec.hidden) * 2);
+        let nb_ptr = alloc(u64::from(spec.hidden) * 2);
+        let fc1_w_ptr = alloc(u64::from(spec.merger_fc1) * u64::from(spec.merger_fc1) * 2);
+        let fc1_b_ptr = alloc(u64::from(spec.merger_fc1) * 2);
+        let fc2_w_ptr = alloc(u64::from(spec.merger_fc2) * u64::from(spec.merger_fc1) * 2);
+        let fc2_b_ptr = alloc(u64::from(spec.merger_fc2) * 2);
+        let out_ptr = alloc(u64::from(tokens) * u64::from(spec.merger_fc2) * 2);
+        let scratch_bytes = VisionMergerOps::workspace(&spec, rows)?.bytes;
+        let scratch_ptr = alloc(scratch_bytes);
+
+        let make = || -> Result<VisionMergerBindings> {
+            Ok(VisionMergerBindings {
+                x: t2(x_ptr, rows, spec.hidden)?,
+                norm_w: t1(nw_ptr, spec.hidden)?,
+                norm_b: t1(nb_ptr, spec.hidden)?,
+                fc1_w: t2(fc1_w_ptr, spec.merger_fc1, spec.merger_fc1)?,
+                fc1_b: t1(fc1_b_ptr, spec.merger_fc1)?,
+                fc2_w: t2(fc2_w_ptr, spec.merger_fc2, spec.merger_fc1)?,
+                fc2_b: t1(fc2_b_ptr, spec.merger_fc2)?,
+                out: TensorMut(t2(out_ptr, tokens, spec.merger_fc2)?),
+            })
+        };
+        let valid = make()?;
+        assert_eq!(validate_merger_bindings(&spec, &valid)?, (rows, tokens));
+        validate_merger_scratch(
+            &valid,
+            &Scratch {
+                ptr: scratch_ptr,
+                bytes: scratch_bytes,
+            },
+            scratch_bytes,
+        )?;
+
+        // Non-dense norm_w, norm_b, and out are rejected at prepare.
+        let mut bad_nw = make()?;
+        bad_nw.norm_w =
+            unsafe { Tensor::new(nw_ptr, [spec.hidden], [2], u64::from(spec.hidden) * 4)? };
+        assert!(validate_merger_bindings(&spec, &bad_nw).is_err());
+        let mut bad_nb = make()?;
+        bad_nb.norm_b =
+            unsafe { Tensor::new(nb_ptr, [spec.hidden], [2], u64::from(spec.hidden) * 4)? };
+        assert!(validate_merger_bindings(&spec, &bad_nb).is_err());
+        let mut bad_out_stride = make()?;
+        bad_out_stride.out = TensorMut(unsafe {
+            Tensor::new(
+                out_ptr,
+                [tokens, spec.merger_fc2],
+                [u64::from(spec.merger_fc2) + 8, 1],
+                u64::from(spec.merger_fc2 + 8) * 2,
+            )?
+        });
+        assert!(validate_merger_bindings(&spec, &bad_out_stride).is_err());
+
+        // out overlapping each binding is rejected.
+        for alias in [
+            x_ptr, nw_ptr, nb_ptr, fc1_w_ptr, fc1_b_ptr, fc2_w_ptr, fc2_b_ptr,
+        ] {
+            let mut aliased = make()?;
+            aliased.out = TensorMut(t2(alias, tokens, spec.merger_fc2)?);
+            assert!(validate_merger_bindings(&spec, &aliased).is_err());
+        }
+
+        // scratch overlapping fc1_w, fc2_w, or out is rejected.
+        for bad_scratch in [fc1_w_ptr, fc2_w_ptr, out_ptr] {
+            assert!(
+                validate_merger_scratch(
+                    &valid,
+                    &Scratch {
+                        ptr: bad_scratch,
+                        bytes: scratch_bytes,
+                    },
+                    scratch_bytes,
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1083,10 +1305,12 @@ mod probe {
                 let mean = xr.iter().sum::<f32>() / fc1 as f32;
                 let var = xr.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / fc1 as f32;
                 let inv = 1.0 / (var + LN_EPS).sqrt();
+                assert!(w.nw.len() == hidden || w.nw.len() == fc1);
+                assert_eq!(w.nb.len(), w.nw.len());
                 for j in 0..fc1 {
                     ln[t * fc1 + j] = bf16::from_f32(
-                        (xr[j] - mean) * inv * w.nw[j % hidden].to_f32()
-                            + w.nb[j % hidden].to_f32(),
+                        (xr[j] - mean) * inv * w.nw[j % w.nw.len()].to_f32()
+                            + w.nb[j % w.nb.len()].to_f32(),
                     )
                     .to_f32();
                 }

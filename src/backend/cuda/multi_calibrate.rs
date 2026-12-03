@@ -183,10 +183,19 @@ fn baseline_chunks(bucket: usize, rows: usize) -> [usize; 2] {
 }
 
 fn candidates(shape: MultiShape, tree: bool, budget: Budget) -> Result<Vec<MultiPlan>> {
-    let bucket = attention_bucket(shape.capacity)?;
-    let length = attention_lengths(shape.capacity, shape.rows)?[0];
     let rows = shape.rows;
     let causal = shape.causal;
+    ensure!(
+        (1..=64).contains(&rows),
+        "multi attention M must be within 1..64"
+    );
+    ensure!(!(tree && causal), "tree attention cannot be causal");
+    ensure!(
+        budget.sms > 0 && budget.kv_heads > 0 && budget.warp > 0,
+        "invalid multi attention device budget"
+    );
+    let bucket = attention_bucket(shape.capacity)?;
+    let length = attention_lengths(shape.capacity, shape.rows)?[0];
     let mut plans = Vec::new();
     if causal && !tree && rows <= 16 {
         for &chunk in attention_chunks(bucket) {
@@ -205,56 +214,71 @@ fn candidates(shape: MultiShape, tree: bool, budget: Budget) -> Result<Vec<Multi
             }
         }
     }
-    // Chunk lattice shared by all phase-1 variants: baseline seeds plus every
-    // variant's whole-wave chunks.
-    let mut chunks: Vec<usize> = baseline_chunks(bucket, rows).to_vec();
-    for implementation in [MultiImpl::Tcmqa, MultiImpl::TcmqaW, MultiImpl::TcmqaWs] {
-        chunks.extend(wave_chunks(
-            shape.capacity,
-            rows,
-            budget.kv_heads,
-            budget,
-            implementation,
-        ));
-    }
-    chunks.sort_unstable();
-    chunks.dedup();
-    for &chunk in &chunks {
-        plans.push(MultiPlan {
-            implementation: MultiImpl::Tcmqa,
-            launch: AttentionPlan {
-                chunk,
-                qpack: 8,
-                threads: 128,
-                merge_threads: 256,
-            },
-        });
-    }
-    // 128-row tile variant: offered when rows span two or more 64-row tiles and one layer's K/V prefix exceeds L2.
-    if 8 * rows > 64 && length * budget.kv_bytes_per_token > budget.l2_bytes {
-        for &chunk in &chunks {
-            plans.push(MultiPlan {
-                implementation: MultiImpl::TcmqaW,
-                launch: AttentionPlan {
-                    chunk,
-                    qpack: 8,
-                    threads: 256,
-                    merge_threads: 256,
-                },
-            });
+    let has_tcmqa = budget.phase1_resident[MultiImpl::Tcmqa as usize] > 0;
+    let has_wide = 8 * rows > 64 && length * budget.kv_bytes_per_token > budget.l2_bytes;
+    let has_tcmqa_w = has_wide && budget.phase1_resident[MultiImpl::TcmqaW as usize] > 0;
+    let has_tcmqa_ws = has_wide && budget.phase1_resident[MultiImpl::TcmqaWs as usize] > 0;
+    // Chunk lattice shared by active phase-1 variants: baseline seeds plus resident whole-wave chunks.
+    if has_tcmqa || has_tcmqa_w || has_tcmqa_ws {
+        let mut chunks: Vec<usize> = baseline_chunks(bucket, rows).to_vec();
+        for implementation in [MultiImpl::Tcmqa, MultiImpl::TcmqaW, MultiImpl::TcmqaWs] {
+            if budget.phase1_resident[implementation as usize] > 0 {
+                chunks.extend(wave_chunks(
+                    shape.capacity,
+                    rows,
+                    budget.kv_heads,
+                    budget,
+                    implementation,
+                ));
+            }
         }
-        for &chunk in &chunks {
-            plans.push(MultiPlan {
-                implementation: MultiImpl::TcmqaWs,
-                launch: AttentionPlan {
-                    chunk,
-                    qpack: 8,
-                    threads: 256,
-                    merge_threads: 256,
-                },
-            });
+        chunks.sort_unstable();
+        chunks.dedup();
+        if has_tcmqa {
+            for &chunk in &chunks {
+                plans.push(MultiPlan {
+                    implementation: MultiImpl::Tcmqa,
+                    launch: AttentionPlan {
+                        chunk,
+                        qpack: 8,
+                        threads: 128,
+                        merge_threads: 256,
+                    },
+                });
+            }
+        }
+        // 128-row tile variant: offered when rows span two or more 64-row tiles and one layer's K/V prefix exceeds L2.
+        if has_tcmqa_w {
+            for &chunk in &chunks {
+                plans.push(MultiPlan {
+                    implementation: MultiImpl::TcmqaW,
+                    launch: AttentionPlan {
+                        chunk,
+                        qpack: 8,
+                        threads: 256,
+                        merge_threads: 256,
+                    },
+                });
+            }
+        }
+        if has_tcmqa_ws {
+            for &chunk in &chunks {
+                plans.push(MultiPlan {
+                    implementation: MultiImpl::TcmqaWs,
+                    launch: AttentionPlan {
+                        chunk,
+                        qpack: 8,
+                        threads: 256,
+                        merge_threads: 256,
+                    },
+                });
+            }
         }
     }
+    ensure!(
+        !plans.is_empty(),
+        "no supported multi attention candidates for rows={rows} causal={causal} tree={tree}"
+    );
     if bucket < 2 {
         let capacity = shape.capacity;
         let short: Vec<_> = plans
@@ -311,14 +335,13 @@ fn check(
             && cache.causal == causal
             && cache.tree == tree
             && bucket < LENGTHS.len()
-            && cache.bucket == bucket
-            && cache.trials.len() == candidates(shape, tree, budget)?.len(),
+            && cache.bucket == bucket,
         "multi attention cache identity mismatch"
     );
     let expected = candidates(shape, tree, budget)?;
     let trials: Vec<_> = cache.trials.iter().filter(|t| t.bucket == bucket).collect();
     ensure!(
-        trials.len() == expected.len(),
+        cache.trials.len() == expected.len() && trials.len() == expected.len(),
         "multi attention cache candidate count mismatch"
     );
     for plan in expected {
@@ -328,10 +351,18 @@ fn check(
         );
     }
     ensure!(
-        trials.iter().all(|t| t.samples > 0
-            && t.median_us.is_finite()
-            && t.median_us > 0.0
-            && t.p90_us.is_finite()),
+        cache.wall_ms.is_finite()
+            && cache.wall_ms >= 0.0
+            && trials.iter().all(|t| t.samples > 0
+                && t.median_us.is_finite()
+                && t.median_us > 0.0
+                && t.p10_us.is_finite()
+                && t.p10_us > 0.0
+                && t.p10_us <= t.median_us
+                && t.p90_us.is_finite()
+                && t.p90_us >= t.median_us
+                && t.max_abs_error.is_finite()
+                && t.max_abs_error >= 0.0),
         "invalid multi attention timing"
     );
     let best = trials
@@ -410,6 +441,17 @@ pub(super) fn cache_path(
     ))
 }
 
+fn check_config(c: &Config) -> Result<()> {
+    ensure!(
+        c.num_attention_heads == 16
+            && c.num_key_value_heads == 2
+            && c.head_dim == 128
+            && c.hidden_size == 16 * 128,
+        "multi attention calibration requires 16 Q heads, 2 KV heads, head_dim 128, hidden_size 2048"
+    );
+    Ok(())
+}
+
 fn load_mask(
     d: &Device,
     ops: &Ops,
@@ -423,8 +465,9 @@ fn load_mask(
     let bucket = attention_bucket(shape.capacity)?;
     ensure!(
         (1..=64).contains(&rows),
-        "multi attention M must be within1..64"
+        "multi attention M must be within 1..64"
     );
+    check_config(c)?;
     let key = d.key.clone();
     attention_lengths(shape.capacity, rows)?;
     let path = cache_path(dir, &key, bucket, shape, tree);
@@ -658,7 +701,7 @@ fn measure(
     )?;
     let q_values = fixture_words(random(rows * c.qkv_dim(), 4), native_half)?;
     let zero_q = vec![bf16::ZERO; q_values.len()];
-    let mut q = s.clone_htod(&q_values)?;
+    let q = s.clone_htod(&q_values)?;
     let k = s.clone_htod(&fixture_words(
         random(capacity * c.kv_dim(), 1),
         native_half,
@@ -685,6 +728,10 @@ fn measure(
         })
         .collect::<Result<_>>()?;
     s.synchronize()?;
+    let zero_q_dev = s.clone_htod(&zero_q)?;
+    let eval_lengths_dev = s.clone_htod(&evaluation_lengths.map(|x| x as i32))?;
+    let poison_out = s.clone_htod(&vec![bf16::NAN; out.len()])?;
+    let mut current_length = None;
     let mut trials = Vec::new();
     let mut winner = None;
     let bucket = selected;
@@ -750,12 +797,14 @@ fn measure(
                 causal,
                 window_left: None,
             };
-            s.memcpy_htod(&zero_q, &mut q)?;
-            s.memcpy_htod(&[l as i32], &mut length)?;
+            s.memcpy_dtod(&poison_out, &mut out)?;
+            if needs_length_update(&mut current_length, l) {
+                s.memcpy_dtod(&eval_lengths_dev.slice(0..1), &mut length)?;
+            }
             execute(
                 &mut op,
                 Query {
-                    qkv: &q,
+                    qkv: &zero_q_dev,
                     k: &k,
                     v: &v,
                     out: &mut out,
@@ -782,7 +831,6 @@ fn measure(
                 ratio <= 1.0,
                 "multi attention uniform reference mismatch: max_error={max_error} error/bound={ratio}"
             );
-            s.memcpy_htod(&q_values, &mut q)?;
             s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
             let launched = execute(
                 &mut op,
@@ -804,9 +852,11 @@ fn measure(
             s.synchronize()?;
             let timer = Instant::now();
             let mut samples = Vec::new();
-            while timer.elapsed() < Duration::from_millis(trial_ms) {
+            while should_continue_timing(samples.len(), timer.elapsed(), trial_ms) {
                 for (index, (begin, end)) in events.iter().enumerate() {
-                    s.memcpy_htod(&[evaluation_lengths[index] as i32], &mut length)?;
+                    if needs_length_update(&mut current_length, evaluation_lengths[index]) {
+                        s.memcpy_dtod(&eval_lengths_dev.slice(index..index + 1), &mut length)?;
+                    }
                     unsafe {
                         s.launch_builder(&ops.residual)
                             .arg(&mut flush)
@@ -855,6 +905,19 @@ fn measure(
         trials,
         wall_ms,
     })
+}
+
+fn should_continue_timing(samples: usize, elapsed: Duration, trial_ms: u64) -> bool {
+    samples == 0 || elapsed < Duration::from_millis(trial_ms)
+}
+
+fn needs_length_update(current: &mut Option<usize>, target: usize) -> bool {
+    if *current == Some(target) {
+        false
+    } else {
+        *current = Some(target);
+        true
+    }
 }
 
 fn execute(
@@ -1180,6 +1243,261 @@ mod long_tests {
                 .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn residency_bounds_config_timing_poison_and_length_dedup_contracts() -> Result<()> {
+        let partial_budget = Budget {
+            kv_bytes_per_token: 2 * 128 * size_of::<bf16>() * 2,
+            l2_bytes: 4 << 20,
+            sms: 48,
+            phase1_resident: [0, 2, 0, 2],
+            kv_heads: 2,
+            warp: 32,
+        };
+        let plans = candidates(
+            MultiShape {
+                capacity: 131_072,
+                rows: 16,
+                causal: false,
+            },
+            false,
+            partial_budget,
+        )?;
+        assert!(plans.iter().any(|p| p.implementation == MultiImpl::Tcmqa));
+        assert!(plans.iter().any(|p| p.implementation == MultiImpl::TcmqaWs));
+        assert!(
+            !plans
+                .iter()
+                .any(|p| matches!(p.implementation, MultiImpl::TcmqaW | MultiImpl::TcmqaWShort))
+        );
+
+        let v1_only_budget = Budget {
+            phase1_resident: [0, 0, 0, 0],
+            ..partial_budget
+        };
+        let v1_plans = candidates(
+            MultiShape {
+                capacity: 16_384,
+                rows: 8,
+                causal: true,
+            },
+            false,
+            v1_only_budget,
+        )?;
+        assert!(!v1_plans.is_empty());
+        assert!(v1_plans.iter().all(|p| p.implementation == MultiImpl::V1));
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows: 7,
+                    causal: false,
+                },
+                false,
+                v1_only_budget,
+            )
+            .is_err()
+        );
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows: 17,
+                    causal: true,
+                },
+                false,
+                v1_only_budget,
+            )
+            .is_err()
+        );
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows: 0,
+                    causal: true,
+                },
+                false,
+                partial_budget,
+            )
+            .is_err()
+        );
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows: 65,
+                    causal: false,
+                },
+                false,
+                partial_budget,
+            )
+            .is_err()
+        );
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows: 16,
+                    causal: true,
+                },
+                true,
+                partial_budget,
+            )
+            .is_err()
+        );
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows: 8,
+                    causal: true,
+                },
+                false,
+                Budget {
+                    kv_heads: 0,
+                    ..partial_budget
+                },
+            )
+            .is_err()
+        );
+
+        let mut cfg = Config {
+            model_type: "qwen3".into(),
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_hidden_layers: 1,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 128,
+            vocab_size: 151_936,
+            max_position_embeddings: 131_072,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e6,
+            rope_scaling: None,
+            hidden_act: "silu".into(),
+            tie_word_embeddings: false,
+            torch_dtype: "bfloat16".into(),
+            eos_token_id: vec![1],
+            attention_bias: false,
+            mlp_bias: false,
+        };
+        check_config(&cfg)?;
+        cfg.num_attention_heads = 32;
+        assert!(check_config(&cfg).is_err());
+        cfg.num_attention_heads = 16;
+        cfg.num_key_value_heads = 0;
+        assert!(check_config(&cfg).is_err());
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+        assert!(check_config(&cfg).is_err());
+        cfg.head_dim = 128;
+        cfg.hidden_size = 4096;
+        assert!(check_config(&cfg).is_err());
+
+        let shape = MultiShape {
+            capacity: 16_384,
+            rows: 8,
+            causal: true,
+        };
+        let key = CacheKey {
+            device_uuid: "test".into(),
+            driver_version: "test".into(),
+            binary_version: "test".into(),
+            cublaslt_version: 130201,
+        };
+        let full_budget = Budget {
+            phase1_resident: [0, 2, 1, 2],
+            ..partial_budget
+        };
+        let bucket = attention_bucket(shape.capacity)?;
+        let trials: Vec<_> = candidates(shape, false, full_budget)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, plan)| {
+                let m = (i + 1) as f64;
+                Trial {
+                    bucket,
+                    plan,
+                    samples: 4,
+                    median_us: m,
+                    p90_us: m,
+                    p10_us: m,
+                    max_abs_error: 0.0,
+                }
+            })
+            .collect();
+        let mut cache = Cache {
+            key: key.clone(),
+            rows: shape.rows,
+            causal: shape.causal,
+            tree: false,
+            winner: trials[0].plan,
+            bucket,
+            capacity: shape.capacity,
+            evaluation_lengths: attention_lengths(shape.capacity, shape.rows)?,
+            schema: 4,
+            lengths: LENGTHS,
+            trials,
+            wall_ms: 1.0,
+        };
+        check(&cache, &key, shape, false, full_budget)?;
+        let saved_m = cache.trials[0].median_us;
+        cache.trials[0].p90_us = -1.0;
+        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        cache.trials[0].p90_us = saved_m - 0.5;
+        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        cache.trials[0].p90_us = saved_m;
+        cache.trials[0].p10_us = 0.0;
+        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        cache.trials[0].p10_us = saved_m + 0.5;
+        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        cache.trials[0].p10_us = saved_m;
+        cache.trials[0].max_abs_error = -1e-6;
+        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        cache.trials[0].max_abs_error = 0.0;
+        cache.wall_ms = -1.0;
+        assert!(check(&cache, &key, shape, false, full_budget).is_err());
+        cache.wall_ms = 1.0;
+        check(&cache, &key, shape, false, full_budget)?;
+
+        assert!(should_continue_timing(0, Duration::from_millis(100), 10));
+        assert!(!should_continue_timing(4, Duration::from_millis(10), 10));
+        assert!(should_continue_timing(4, Duration::from_millis(9), 10));
+
+        let mut cur = None;
+        let same_lens = attention_lengths(1024, 16)?;
+        let updates: usize = same_lens
+            .iter()
+            .filter(|&&len| needs_length_update(&mut cur, len))
+            .count();
+        assert_eq!(updates, 1);
+        let mut cur_distinct = None;
+        let distinct_lens = attention_lengths(16_384, 8)?;
+        let distinct_updates: usize = distinct_lens
+            .iter()
+            .filter(|&&len| needs_length_update(&mut cur_distinct, len))
+            .count();
+        assert_eq!(distinct_updates, 4);
+
+        // Stale zero masks unwritten element when |expected| < uniform bound; NaN poison catches it.
+        cfg.hidden_size = 2048;
+        let expected = vec![5e-5f64; 2 * 128];
+        let stale_zero = vec![bf16::ZERO; 16 * 128];
+        let (_, ratio) = calibrate::uniform_attention_error(
+            &cfg,
+            stale_zero.iter().map(|v| v.to_f32()),
+            &expected,
+            4096,
+            130_752,
+            0.5,
+        );
+        assert!(ratio <= 1.0 && stale_zero.iter().all(|v| v.is_finite()));
+        let mut poisoned = stale_zero;
+        poisoned[17] = bf16::NAN;
+        assert!(!poisoned.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

@@ -54,7 +54,10 @@ impl VisionGeometry {
         vision.validate(model.architecture)?;
         let spec = match model.architecture {
             crate::model_spec::Architecture::Qwen35Text
-            | crate::model_spec::Architecture::Qwen3Vl => VisionSpec::q38(),
+            | crate::model_spec::Architecture::Qwen3Vl => VisionSpec {
+                merger_fc2: vision.output,
+                ..VisionSpec::q38()
+            },
             crate::model_spec::Architecture::MiniCpmV47 => {
                 ensure!(
                     vision.heads > 0 && vision.hidden.is_multiple_of(vision.heads),
@@ -352,6 +355,10 @@ impl VisionIo {
             bias,
             trace_patches,
         } = input;
+        ensure!(
+            hidden == 1152,
+            "bilinear position interpolation requires hidden=1152, got {hidden}"
+        );
         matrix(&table, hidden)?;
         ensure!(
             table.shape[0] == 2304,
@@ -1313,6 +1320,11 @@ impl UnifiedTower {
     ) -> Result<Self> {
         vision.validate(Architecture::Gemma4)?;
         ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "UnifiedTower requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
+        ensure!(
             vision.unified.is_some(),
             "unified vision configuration missing"
         );
@@ -1425,147 +1437,153 @@ impl UnifiedTower {
         mut trace: Option<&mut crate::trace::Trace>,
     ) -> Result<EncodedImages> {
         use crate::backend::cuda::contracts::{RowDomain, SeqRef};
-        let rows = u32::try_from(request.positions.patch_rows())?;
-        let h = self.vision.hidden;
-        let patch = self.patch.shape[1];
-        let count = u64::from(rows) * u64::from(patch);
-        unsafe {
-            stream
-                .launch_builder(&self.cast)
-                .arg(&request.pixels)
-                .arg(&request.patches)
-                .arg(&count)
-                .arg(&0.0f32)
-                .arg(&1.0f32)
-                .launch(flat(count as usize))?;
-        }
-        self.layer_norm(stream, &request.patches, rows, 0)?;
-        record(
-            &mut trace,
-            stream,
-            "vision.patch_ln1",
-            &request.patches,
-            patch,
-            rows,
-        )?;
-        self.patch.run(
-            stream,
-            blas,
-            dense(&request.patches, stream, [rows, patch])?,
-            &mut TensorMut(dense(&request.hidden, stream, [rows, h])?),
-        )?;
-        record(
-            &mut trace,
-            stream,
-            "vision.patch_dense",
-            &request.hidden,
-            h,
-            rows,
-        )?;
-        self.layer_norm(stream, &request.hidden, rows, 1)?;
-        record(
-            &mut trace,
-            stream,
-            "vision.patch_ln2",
-            &request.hidden,
-            h,
-            rows,
-        )?;
-        for slot in request.positions.slots() {
-            let offset = slot.patches.start * h as usize;
-            let end = slot.patches.end * h as usize;
+        let launched = (|| -> Result<()> {
+            let rows = u32::try_from(request.positions.patch_rows())?;
+            let h = self.vision.hidden;
+            let patch = self.patch.shape[1];
+            let count = u64::from(rows) * u64::from(patch);
             unsafe {
                 stream
-                    .launch_builder(&self.axis)
-                    .arg(&request.hidden.slice(offset..end))
-                    .arg(&self.position)
-                    .arg(&request.hidden.slice(offset..end))
-                    .arg(&slot.grid.h)
-                    .arg(&slot.grid.w)
-                    .arg(&h)
-                    .arg(&self.vision.position_side)
-                    .arg(&u64::from(h))
-                    .arg(&(2 * u64::from(h)))
-                    .launch(flat(slot.patches.len() * h as usize))?;
+                    .launch_builder(&self.cast)
+                    .arg(&request.pixels)
+                    .arg(&request.patches)
+                    .arg(&count)
+                    .arg(&0.0f32)
+                    .arg(&1.0f32)
+                    .launch(flat(count as usize))?;
             }
-        }
-        record(
-            &mut trace,
-            stream,
-            "vision.position",
-            &request.hidden,
-            h,
-            rows,
-        )?;
-        self.layer_norm(stream, &request.hidden, rows, 2)?;
-        record(
-            &mut trace,
-            stream,
-            "vision.pos_norm",
-            &request.hidden,
-            h,
-            rows,
-        )?;
-        let domain = RowDomain {
-            meta: SeqRef {
-                ptr: request.meta.device_ptr(stream).0,
-            },
-            row_base: 0,
-            row_capacity: rows,
-        };
-        self.common.norm.rms_with(
-            stream,
-            domain,
-            dense(&request.hidden, stream, [rows, 1, h])?,
-            dense(&self.ones, stream, [h])?,
-            &mut TensorMut(dense(&request.norm, stream, [rows, 1, h])?),
-            RmsOptions {
-                mode: RmsMode::Unrounded,
-                eps: self
-                    .vision
-                    .unified
-                    .as_ref()
-                    .context("unified config missing")?
-                    .rms_eps,
-            },
-        )?;
-        record(&mut trace, stream, "vision.rms", &request.norm, h, rows)?;
-        let output = request.projected.as_ref().unwrap_or(&request.features);
-        blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
-            LinearWeightRef::Bf16(dense(&self.projection, stream, [self.vision.output, h])?),
-            dense(&request.norm, stream, [rows, h])?,
-            &mut TensorMut(dense_at(output, stream, [rows, self.vision.output], 0)?),
-        )?;
-        record(
-            &mut trace,
-            stream,
-            "vision.features",
-            output,
-            self.vision.output,
-            rows,
-        )?;
-        if request.projected.is_some() {
+            self.layer_norm(stream, &request.patches, rows, 0)?;
+            record(
+                &mut trace,
+                stream,
+                "vision.patch_ln1",
+                &request.patches,
+                patch,
+                rows,
+            )?;
+            self.patch.run(
+                stream,
+                blas,
+                dense(&request.patches, stream, [rows, patch])?,
+                &mut TensorMut(dense(&request.hidden, stream, [rows, h])?),
+            )?;
+            record(
+                &mut trace,
+                stream,
+                "vision.patch_dense",
+                &request.hidden,
+                h,
+                rows,
+            )?;
+            self.layer_norm(stream, &request.hidden, rows, 1)?;
+            record(
+                &mut trace,
+                stream,
+                "vision.patch_ln2",
+                &request.hidden,
+                h,
+                rows,
+            )?;
             for slot in request.positions.slots() {
-                self.io.splice(
-                    stream,
-                    dense(output, stream, [rows, self.vision.output])?,
-                    &mut TensorMut(dense(
-                        &request.features,
-                        stream,
-                        [
-                            u32::try_from(request.positions.feature_rows())?,
-                            self.vision.output,
-                        ],
-                    )?),
-                    &SpliceRange {
-                        chunk_rows: slot.features.clone(),
-                        feature_rows: slot.patches.clone(),
-                    },
-                )?;
+                let offset = slot.patches.start * h as usize;
+                let end = slot.patches.end * h as usize;
+                unsafe {
+                    stream
+                        .launch_builder(&self.axis)
+                        .arg(&request.hidden.slice(offset..end))
+                        .arg(&self.position)
+                        .arg(&request.hidden.slice(offset..end))
+                        .arg(&slot.grid.h)
+                        .arg(&slot.grid.w)
+                        .arg(&h)
+                        .arg(&self.vision.position_side)
+                        .arg(&u64::from(h))
+                        .arg(&(2 * u64::from(h)))
+                        .launch(flat(slot.patches.len() * h as usize))?;
+                }
             }
-        }
-        stream.synchronize()?;
+            record(
+                &mut trace,
+                stream,
+                "vision.position",
+                &request.hidden,
+                h,
+                rows,
+            )?;
+            self.layer_norm(stream, &request.hidden, rows, 2)?;
+            record(
+                &mut trace,
+                stream,
+                "vision.pos_norm",
+                &request.hidden,
+                h,
+                rows,
+            )?;
+            let domain = RowDomain {
+                meta: SeqRef {
+                    ptr: request.meta.device_ptr(stream).0,
+                },
+                row_base: 0,
+                row_capacity: rows,
+            };
+            self.common.norm.rms_with(
+                stream,
+                domain,
+                dense(&request.hidden, stream, [rows, 1, h])?,
+                dense(&self.ones, stream, [h])?,
+                &mut TensorMut(dense(&request.norm, stream, [rows, 1, h])?),
+                RmsOptions {
+                    mode: RmsMode::Unrounded,
+                    eps: self
+                        .vision
+                        .unified
+                        .as_ref()
+                        .context("unified config missing")?
+                        .rms_eps,
+                },
+            )?;
+            record(&mut trace, stream, "vision.rms", &request.norm, h, rows)?;
+            let output = request.projected.as_ref().unwrap_or(&request.features);
+            blas.linear_typed(
+                crate::op_contract::ExecutionPhase::Prefill,
+                LinearWeightRef::Bf16(dense(&self.projection, stream, [self.vision.output, h])?),
+                dense(&request.norm, stream, [rows, h])?,
+                &mut TensorMut(dense_at(output, stream, [rows, self.vision.output], 0)?),
+            )?;
+            record(
+                &mut trace,
+                stream,
+                "vision.features",
+                output,
+                self.vision.output,
+                rows,
+            )?;
+            if request.projected.is_some() {
+                for slot in request.positions.slots() {
+                    self.io.splice(
+                        stream,
+                        dense(output, stream, [rows, self.vision.output])?,
+                        &mut TensorMut(dense(
+                            &request.features,
+                            stream,
+                            [
+                                u32::try_from(request.positions.feature_rows())?,
+                                self.vision.output,
+                            ],
+                        )?),
+                        &SpliceRange {
+                            chunk_rows: slot.features.clone(),
+                            feature_rows: slot.patches.clone(),
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        // All request allocations outlive asynchronous work, including the error path.
+        let synchronized = stream.synchronize();
+        launched?;
+        synchronized?;
         EncodedImages::new(request.positions, request.features, self.io.clone())
     }
 }
@@ -1749,9 +1767,10 @@ fn tower_bytes(geometry: &VisionGeometry, packings: &VisionPackings) -> Result<(
         0
     };
     let gathered = usize::from(packings.down.is_some());
+    let work_slots = 4 + usize::from(geometry.spec.rope) + gathered;
     let payload = [
         prefix_bytes(rows, geometry)?,
-        rows.checked_mul(((5 + gathered) * hidden + 3 * hidden + geometry.mlp as usize) * 2)
+        rows.checked_mul((work_slots * hidden + 3 * hidden + geometry.mlp as usize) * 2)
             .context("tower work overflow")?,
         (packings.v_rows() as usize)
             .checked_mul(hidden * 2)
@@ -1904,12 +1923,17 @@ impl LayerNormTower {
         let merge = spec.merge;
         let tower_rows = rows / geometry.insert_scale;
         let s = &device.stream;
-        let prefix = self.prepare_prefix(device, blas, input, capacity)?;
+        let prefix = self.prepare_prefix(device, blas, input, positions, reserve)?;
         let vrows = packings.v_rows();
         let norm = s.alloc_zeros(rows as usize * hidden as usize)?;
         let qkv = s.alloc_zeros(rows as usize * 3 * hidden as usize)?;
         let q = s.alloc_zeros(rows as usize * hidden as usize)?;
-        let k = s.alloc_zeros(rows as usize * hidden as usize)?;
+        let k = s.alloc_zeros(if spec.rope {
+            rows as usize * hidden as usize
+        } else {
+            0
+        })?;
+        let k_buf = if spec.rope { &k } else { &q };
         let v = s.alloc_zeros(vrows as usize * hidden as usize)?;
         let core = s.alloc_zeros(rows as usize * hidden as usize)?;
         let delta = s.alloc_zeros(rows as usize * hidden as usize)?;
@@ -1940,7 +1964,7 @@ impl LayerNormTower {
             &packings.tower,
             VisionAttnBindings {
                 q_in: dense(&q, s, [spec.hq, rows, spec.d])?,
-                k_in: dense(&k, s, [spec.hq, rows, spec.d])?,
+                k_in: dense(k_buf, s, [spec.hq, rows, spec.d])?,
                 v: stage_view(&v, s, [spec.hq, packing.padded_rows(), spec.d])?,
                 o: TensorMut(dense(&core, s, [rows, spec.hq, spec.d])?),
             },
@@ -1960,7 +1984,7 @@ impl LayerNormTower {
                     down_packing,
                     VisionAttnBindings {
                         q_in: stage_view(&q, s, [spec.hq, tower_rows, spec.d])?,
-                        k_in: stage_view(&k, s, [spec.hq, tower_rows, spec.d])?,
+                        k_in: stage_view(k_buf, s, [spec.hq, tower_rows, spec.d])?,
                         v: stage_view(&v, s, [spec.hq, down_packing.padded_rows(), spec.d])?,
                         o: TensorMut(stage_view(&core, s, [tower_rows, spec.hq, spec.d])?),
                     },
@@ -1971,7 +1995,7 @@ impl LayerNormTower {
                     window_packing,
                     VisionAttnBindings {
                         q_in: dense(&q, s, [spec.hq, rows, spec.d])?,
-                        k_in: dense(&k, s, [spec.hq, rows, spec.d])?,
+                        k_in: dense(k_buf, s, [spec.hq, rows, spec.d])?,
                         v: stage_view(&v, s, [spec.hq, window_packing.padded_rows(), spec.d])?,
                         o: TensorMut(dense(&core, s, [rows, spec.hq, spec.d])?),
                     },
@@ -2342,10 +2366,10 @@ impl LayerNormTower {
         {
             let normed = stage_view(buffers.norm, stream, [rows, width])?;
             let q = stage_view(buffers.q, stream, [spec.hq, rows, spec.d])?;
-            let k = stage_view(buffers.k, stream, [spec.hq, rows, spec.d])?;
             let v = stage_view(buffers.v, stream, [spec.hq, stage.padded, spec.d])?;
             match &block.qkv {
                 QkvWeights::Fused(weight) => {
+                    let k = stage_view(buffers.k, stream, [spec.hq, rows, spec.d])?;
                     weight.run(
                         stream,
                         blas,
@@ -2670,6 +2694,11 @@ impl LayerNormTower {
         device: &Device,
         common: CommonOpsRef,
     ) -> Result<Self> {
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "LayerNormTower requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         let geometry = VisionGeometry::from_model(model)?;
         let vision = model
             .vision
@@ -2691,15 +2720,15 @@ impl LayerNormTower {
         device: &Device,
         blas: &mut Blas,
         input: &MultimodalInput<'_>,
-        capacity: usize,
+        positions: PositionPlan,
+        reserve: usize,
     ) -> Result<VisionPrefix> {
-        let positions = input.validate(&self.model, capacity)?;
         let rows = positions.patch_rows();
         let geometry = self.geometry;
         let bytes = prefix_bytes(rows, &geometry)?;
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, _) = device.ctx.mem_get_info()?;
         ensure!(
-            free.checked_sub(total / 16)
+            free.checked_sub(reserve)
                 .is_some_and(|available| bytes <= available),
             "vision prefix does not fit memory budget: required={bytes} free={free}"
         );
@@ -2750,7 +2779,7 @@ impl LayerNormTower {
         } else {
             self.weights.patch.prepare(s, blas, row_count)?;
         }
-        let prefix = VisionPrefix {
+        Ok(VisionPrefix {
             positions,
             pixels: s.clone_htod(input.pixel_values)?,
             packed: s.alloc_zeros(rows * geometry.patch as usize)?,
@@ -2758,9 +2787,7 @@ impl LayerNormTower {
             hidden: s.alloc_zeros(rows * hidden)?,
             indices,
             bilinear,
-        };
-        s.synchronize()?;
-        Ok(prefix)
+        })
     }
 
     /// Computes only patch embedding and learned-position addition, not a full tower.
@@ -2774,65 +2801,59 @@ impl LayerNormTower {
         let rows = u32::try_from(request.positions.patch_rows())?;
         let geometry = self.geometry;
         let packed = dense(&request.packed, stream, [rows, geometry.patch])?;
-        let launched = (|| -> Result<()> {
-            match self.model.architecture {
-                Architecture::Qwen35Text | Architecture::Qwen3Vl => {
-                    self.io.cast_patches(
-                        stream,
-                        dense(&request.pixels, stream, [rows, geometry.patch])?,
-                        &mut TensorMut(packed),
-                        geometry.patch,
-                    )?;
-                }
-                Architecture::MiniCpmV47 => {
-                    let vision = self
-                        .model
-                        .vision
-                        .as_ref()
-                        .context("vision configuration missing")?;
-                    self.io.patch_rows(
-                        stream,
-                        dense(&request.pixels, stream, [rows, geometry.patch])?,
-                        &mut TensorMut(packed),
-                        rows,
-                        vision.channels,
-                        vision.patch,
-                    )?;
-                }
-                Architecture::Llama
-                | Architecture::Qwen3
-                | Architecture::Flint
-                | Architecture::Glm5Next
-                | Architecture::LoopVl
-                | Architecture::Gemma4
-                | Architecture::EmbeddingGemma2
-                | Architecture::Clover
-                | Architecture::DiffusionGemma => {
-                    bail!("vision configuration requires a multimodal architecture")
-                }
-                Architecture::DeepseekV41 => {
-                    bail!("DeepSeek-V4.1 vision execution is not bound yet")
-                }
+        match self.model.architecture {
+            Architecture::Qwen35Text | Architecture::Qwen3Vl => {
+                self.io.cast_patches(
+                    stream,
+                    dense(&request.pixels, stream, [rows, geometry.patch])?,
+                    &mut TensorMut(packed),
+                    geometry.patch,
+                )?;
             }
-            self.io.project_position(
-                stream,
-                blas,
-                PatchPositionBindings {
-                    patch: &self.weights.patch,
-                    position: &self.weights.position,
-                    indices: &request.indices,
-                    bilinear: request.bilinear.as_ref(),
-                    packed: &request.packed,
-                    patch_output: &request.patch_output,
-                    hidden: &request.hidden,
-                    trace_patches,
-                },
-            )?;
-            Ok(())
-        })();
-        let synchronized = stream.synchronize();
-        launched?;
-        synchronized?;
+            Architecture::MiniCpmV47 => {
+                let vision = self
+                    .model
+                    .vision
+                    .as_ref()
+                    .context("vision configuration missing")?;
+                self.io.patch_rows(
+                    stream,
+                    dense(&request.pixels, stream, [rows, geometry.patch])?,
+                    &mut TensorMut(packed),
+                    rows,
+                    vision.channels,
+                    vision.patch,
+                )?;
+            }
+            Architecture::Llama
+            | Architecture::Qwen3
+            | Architecture::Flint
+            | Architecture::Glm5Next
+            | Architecture::LoopVl
+            | Architecture::Gemma4
+            | Architecture::EmbeddingGemma2
+            | Architecture::Clover
+            | Architecture::DiffusionGemma => {
+                bail!("vision configuration requires a multimodal architecture")
+            }
+            Architecture::DeepseekV41 => {
+                bail!("DeepSeek-V4.1 vision execution is not bound yet")
+            }
+        }
+        self.io.project_position(
+            stream,
+            blas,
+            PatchPositionBindings {
+                patch: &self.weights.patch,
+                position: &self.weights.position,
+                indices: &request.indices,
+                bilinear: request.bilinear.as_ref(),
+                packed: &request.packed,
+                patch_output: &request.patch_output,
+                hidden: &request.hidden,
+                trace_patches,
+            },
+        )?;
         Ok(())
     }
 }
@@ -2919,6 +2940,11 @@ impl AxialTower {
         projection_name: &str,
     ) -> Result<Self> {
         vision.validate(crate::model_spec::Architecture::Gemma4)?;
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "AxialTower requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         let axial = vision
             .axial
             .as_ref()
@@ -2926,6 +2952,11 @@ impl AxialTower {
         let h = vision.hidden;
         let i = vision.intermediate;
         let d = axial.head_dim;
+        #[cfg(feature = "rocm")]
+        ensure!(
+            d != 72,
+            "ROCm AxialTower head_dim=72 attention is not bound"
+        );
         let patch = ClippedLinear::take(
             catalog,
             &format!("{tower_prefix}.patch_embedder.input_proj.weight"),
@@ -3029,7 +3060,12 @@ impl AxialTower {
         let h = u128::from(vision.hidden);
         let i = u128::from(vision.intermediate);
         let soft = max_rows / u128::from(vision.merge).pow(2);
-        let workspace = 2 * max_rows * (patch + 10 * h + 3 * i + i.max(h).max(patch))
+        let clipped = if axial.clipped_linears {
+            i.max(h).max(patch)
+        } else {
+            0
+        };
+        let workspace = 2 * max_rows * (patch + 10 * h + 3 * i + clipped)
             + 4 * soft * h
             + 4 * max_rows * u128::from(vision.heads);
         let inputs = plan.patch_rows() as u128 * (4 * patch + 2 * u128::from(axial.head_dim))
@@ -3163,7 +3199,11 @@ impl AxialTower {
             gate: s.alloc_zeros(rows * i)?,
             up: s.alloc_zeros(rows * i)?,
             activation: s.alloc_zeros(rows * i)?,
-            clipped: s.alloc_zeros(rows * i.max(h).max(patch))?,
+            clipped: s.alloc_zeros(if axial.clipped_linears {
+                rows * i.max(h).max(patch)
+            } else {
+                0
+            })?,
             pooled: s.alloc_zeros(soft * h)?,
             pool_norm: s.alloc_zeros(soft * h)?,
             features,
@@ -3222,16 +3262,17 @@ impl AxialTower {
                 };
                 let linear =
                     |weight: &ClippedLinear, input: &CudaSlice<bf16>, output: &CudaSlice<bf16>| {
+                        let scratch = if weight.bounds.is_some() {
+                            &request.clipped
+                        } else {
+                            input
+                        };
                         weight.run(
                             stream,
                             blas,
                             &self.ops.clamp,
                             stage_view(input, stream, [rows, weight.shape[1]])?,
-                            TensorMut(stage_view(
-                                &request.clipped,
-                                stream,
-                                [rows, weight.shape[1]],
-                            )?),
+                            TensorMut(stage_view(scratch, stream, [rows, weight.shape[1]])?),
                             &mut TensorMut(stage_view(output, stream, [rows, weight.shape[0]])?),
                         )
                     };
@@ -3442,12 +3483,17 @@ impl AxialTower {
                     stage_view(&request.pool_norm, stream, [soft, 1, h])?,
                     axial.rms_eps,
                 )?;
+                let proj_scratch = if self.projection.bounds.is_some() {
+                    &request.clipped
+                } else {
+                    &request.pool_norm
+                };
                 self.projection.run(
                     stream,
                     blas,
                     &self.ops.clamp,
                     stage_view(&request.pool_norm, stream, [soft, h])?,
-                    TensorMut(stage_view(&request.clipped, stream, [soft, h])?),
+                    TensorMut(stage_view(proj_scratch, stream, [soft, h])?),
                     &mut TensorMut(dense_at(
                         &request.features,
                         stream,
@@ -3592,13 +3638,17 @@ impl VisionEncoderConfig {
                 && cfg.proj_bias
                 && cfg.mlp_bias
                 && cfg.hidden_size > 0
+                && cfg.intermediate_size >= cfg.hidden_size
                 && cfg.num_attention_heads > 0
                 && cfg.hidden_size.is_multiple_of(cfg.num_attention_heads)
                 && (cfg.hidden_size / cfg.num_attention_heads).is_multiple_of(4)
                 && cfg.patch_size > 0
                 && cfg.num_channels == 3
                 && cfg.num_hidden_layers > 0
-                && cfg.layer_norm_eps > 0.0,
+                && cfg.layer_norm_eps.is_finite()
+                && cfg.layer_norm_eps > 0.0
+                && cfg.rope_theta.is_finite()
+                && cfg.rope_theta > 0.0,
             "unsupported DINOv3 configuration"
         );
         Ok(cfg)
@@ -3753,10 +3803,11 @@ impl VisionEncoderConfig {
         let hu = self.hidden_size as usize;
         let patch_elems = self.patch_rows(image_side)? as usize * self.patch_dim() as usize;
         let scalar_bytes = if self.use_gated_mlp { 2 } else { 4 };
+        let mlp_buffers = if self.use_gated_mlp { 3 } else { 2 };
         Ok(patch_elems * size_of::<f32>()
             + patch_elems * scalar_bytes
             + (if self.position_size > 0 { 3 } else { 5 }) * rows * hu * scalar_bytes
-            + 3 * rows * self.intermediate_size as usize * scalar_bytes
+            + mlp_buffers * rows * self.intermediate_size as usize * scalar_bytes
             + usize::from(self.position_size == 0) * rows * self.head_dim() as usize * scalar_bytes
             + (if self.model_type == "clip" { 1 } else { rows }) * hu * size_of::<f32>())
     }
@@ -3792,10 +3843,11 @@ impl Flux2VaeConfig {
         };
         let cfg: Self = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         let n = cfg.block_out_channels.len();
+        let mid_ch = cfg.block_out_channels.last().copied().unwrap_or(0);
         ensure!(
             cfg.class_name == "AutoencoderKLFlux2"
                 && cfg.act_fn == "silu"
-                && n > 0
+                && (1..=32).contains(&n)
                 && cfg.down_block_types.len() == n
                 && cfg
                     .down_block_types
@@ -3807,10 +3859,12 @@ impl Flux2VaeConfig {
                 && cfg.in_channels == 3
                 && cfg.latent_channels > 0
                 && cfg.norm_num_groups > 0
+                && cfg.batch_norm_eps.is_finite()
+                && cfg.batch_norm_eps > 0.0
                 && cfg
                     .block_out_channels
                     .iter()
-                    .all(|&c| c > 0 && c.is_multiple_of(cfg.norm_num_groups))
+                    .all(|&c| c > 0 && c <= mid_ch && c.is_multiple_of(cfg.norm_num_groups))
                 && cfg.patch_size == [2, 2]
                 && cfg.sample_size > 0
                 && (cfg.sample_size >> (n - 1)) > 0
@@ -4121,15 +4175,31 @@ impl<'a> SafetensorsLoader<'a> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|b| T::from_float(bf16::from_le_bytes(*b).to_f32()))
-                .collect(),
+                .map(|b| {
+                    let f = bf16::from_le_bytes(*b).to_f32();
+                    let v = T::from_float(f);
+                    ensure!(
+                        f.is_finite() && T::into_float(v).is_finite(),
+                        "non-finite weight in tensor {name}"
+                    );
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?,
             safetensors::Dtype::F32 => view
                 .data()
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|b| T::from_float(f32::from_le_bytes(*b)))
-                .collect(),
+                .map(|b| {
+                    let f = f32::from_le_bytes(*b);
+                    let v = T::from_float(f);
+                    ensure!(
+                        f.is_finite() && T::into_float(v).is_finite(),
+                        "non-finite weight in tensor {name}"
+                    );
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?,
             dt => bail!("unsupported dtype {dt:?} for {name}"),
         };
         self.loaded_tensors += 1;
@@ -4162,15 +4232,27 @@ impl<'a> SafetensorsLoader<'a> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|b| half::f16::from_le_bytes(*b))
-                .collect(),
+                .map(|b| {
+                    let v = half::f16::from_le_bytes(*b);
+                    ensure!(v.is_finite(), "non-finite F16 weight in tensor {name}");
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?,
             safetensors::Dtype::F32 => view
                 .data()
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|b| half::f16::from_f32(f32::from_le_bytes(*b)))
-                .collect(),
+                .map(|b| {
+                    let f = f32::from_le_bytes(*b);
+                    let v = half::f16::from_f32(f);
+                    ensure!(
+                        f.is_finite() && v.is_finite(),
+                        "weight {name} overflows F16 or is non-finite"
+                    );
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?,
             dt => bail!("unsupported dtype {dt:?} for {name}"),
         };
         let bytes = host.len() * size_of::<half::f16>();
@@ -4204,8 +4286,12 @@ impl<'a> SafetensorsLoader<'a> {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
+            .map(|b| {
+                let v = f32::from_le_bytes(*b);
+                ensure!(v.is_finite(), "non-finite F32 weight in tensor {name}");
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let bytes = host.len() * size_of::<f32>();
         self.loaded_tensors += 1;
         self.loaded_elements += host.len();
@@ -4224,6 +4310,54 @@ impl<'a> SafetensorsLoader<'a> {
     ) -> Result<CudaSlice<f32>> {
         let host = self.take_f32_host(name, expected_shape)?;
         let dev = s.clone_htod(&host)?;
+        Ok(dev)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn take_f32_as_f16(
+        &mut self,
+        s: &Arc<CudaStream>,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<CudaSlice<half::f16>> {
+        ensure!(
+            self.remaining.remove(name),
+            "missing or duplicate tensor {name}"
+        );
+        let view = self
+            .st
+            .tensor(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        ensure!(
+            view.shape() == expected_shape,
+            "tensor {name} shape {:?} != expected {expected_shape:?}",
+            view.shape()
+        );
+        ensure!(
+            view.dtype() == safetensors::Dtype::F32,
+            "expected F32 for {name}, got {:?}",
+            view.dtype()
+        );
+        let host = view
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| {
+                let v = f32::from_le_bytes(*b);
+                ensure!(v.is_finite(), "non-finite F32 weight in tensor {name}");
+                let h = half::f16::from_f32(v);
+                ensure!(h.is_finite(), "F16 overflow in tensor {name}");
+                Ok(h)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes = host.len() * size_of::<half::f16>();
+        let dev = s.clone_htod(&host)?;
+        self.loaded_tensors += 1;
+        self.loaded_elements += host.len();
+        self.runtime_bytes += bytes;
+        self.f16_tensors += 1;
+        self.f16_bytes += bytes;
         Ok(dev)
     }
 
@@ -4365,6 +4499,7 @@ impl BiasedWeight<f32> {
         s: &Arc<CudaStream>,
         name: &str,
         shape: [u32; 2],
+        f32_bias: &CudaFunction,
     ) -> Result<Self> {
         Ok(Self {
             weight: loader.take_f32(
@@ -4373,9 +4508,7 @@ impl BiasedWeight<f32> {
                 &[shape[0] as usize, shape[1] as usize],
             )?,
             bias: loader.take_f32(s, &format!("{name}.bias"), &[shape[0] as usize])?,
-            f32_bias: Some(
-                cubin::module(s.context(), "vision_ops")?.load_function("vision_bias_f32")?,
-            ),
+            f32_bias: Some(f32_bias.clone()),
             shape,
             bias_mode: LinearBiasMode::AfterOutputRound,
         })
@@ -4404,17 +4537,19 @@ fn load_biased_weight<T: DinoScalar>(
     shape: [u32; 2],
     stored_shape: &[usize],
     bias_mode: LinearBiasMode,
+    f32_bias: Option<&CudaFunction>,
 ) -> Result<BiasedWeight<T>> {
+    let f32_bias = if T::F32 {
+        Some(f32_bias.context("F32 bias kernel handle missing")?.clone())
+    } else {
+        None
+    };
     Ok(BiasedWeight {
         weight: loader.take_scalar(s, &format!("{name}.weight"), stored_shape)?,
         bias: loader.take_scalar(s, &format!("{name}.bias"), &[shape[0] as usize])?,
         shape,
         bias_mode,
-        f32_bias: if T::F32 {
-            Some(cubin::module(s.context(), "vision_ops")?.load_function("vision_bias_f32")?)
-        } else {
-            None
-        },
+        f32_bias,
     })
 }
 
@@ -4510,6 +4645,17 @@ impl<T: DinoScalar> DinoEncoder<T> {
             T::F32 != cfg.use_gated_mlp,
             "DINO scalar/MLP contract requires F32 GELU or BF16 gated SiLU"
         );
+        ensure!(
+            T::F32 || !device.info.arch.fp16_stored_half(),
+            "BF16 DinoEncoder requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
+        let vis_mod = cubin::module(&device.ctx, "vision_ops")?;
+        let f32_bias = if T::F32 {
+            Some(vis_mod.load_function("vision_bias_f32")?)
+        } else {
+            None
+        };
         let s = &device.stream;
         let h = cfg.hidden_size;
         let hu = h as usize;
@@ -4624,6 +4770,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 [h, patch_dim],
                 &[hu, cfg.num_channels as usize, patch_u, patch_u],
                 LinearBiasMode::AfterOutputRound,
+                f32_bias.as_ref(),
             )?
         };
         patch_embed.prepare(s, blas, patch_rows)?;
@@ -4669,6 +4816,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 [h, h],
                 &[hu, hu],
                 LinearBiasMode::BeforeOutputRound,
+                f32_bias.as_ref(),
             )?;
             let k = UnbiasedWeight::load(&mut loader, s, &attention("k"), [h, h])?;
             let k_bias = if cfg.key_bias {
@@ -4683,6 +4831,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 [h, h],
                 &[hu, hu],
                 LinearBiasMode::BeforeOutputRound,
+                f32_bias.as_ref(),
             )?;
             let o = load_biased_weight(
                 &mut loader,
@@ -4691,6 +4840,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 [h, h],
                 &[hu, hu],
                 LinearBiasMode::BeforeOutputRound,
+                f32_bias.as_ref(),
             )?;
             let scale1 = if clip {
                 s.alloc_zeros(0)?
@@ -4711,6 +4861,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                     [inter, h],
                     &[inter_u, hu],
                     LinearBiasMode::BeforeOutputRound,
+                    f32_bias.as_ref(),
                 )?)
             } else {
                 None
@@ -4722,6 +4873,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 [inter, h],
                 &[inter_u, hu],
                 LinearBiasMode::BeforeOutputRound,
+                f32_bias.as_ref(),
             )?;
             let down = load_biased_weight(
                 &mut loader,
@@ -4730,6 +4882,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 [h, inter],
                 &[hu, inter_u],
                 LinearBiasMode::BeforeOutputRound,
+                f32_bias.as_ref(),
             )?;
             let scale2 = if clip {
                 s.alloc_zeros(0)?
@@ -4806,7 +4959,11 @@ impl<T: DinoScalar> DinoEncoder<T> {
             v_cache: s.alloc_zeros(if absolute { 0 } else { rows_u * hu })?,
             mlp_a: s.alloc_zeros(rows_u * inter_u)?,
             mlp_b: s.alloc_zeros(rows_u * inter_u)?,
-            mlp_c: s.alloc_zeros(rows_u * inter_u)?,
+            mlp_c: s.alloc_zeros(if cfg.use_gated_mlp {
+                rows_u * inter_u
+            } else {
+                0
+            })?,
             rope_table: s.clone_htod(&rope_host)?,
             feature1: s.alloc_zeros(if clip { hu } else { rows_u * hu })?,
             flash_d64: {
@@ -4817,7 +4974,6 @@ impl<T: DinoScalar> DinoEncoder<T> {
             completed_encodes: 0,
         };
         let q38_mod = cubin::module(&device.ctx, "q38_common")?;
-        let vis_mod = cubin::module(&device.ctx, "vision_ops")?;
         let act_mod = cubin::module(&device.ctx, "act")?;
         ensure!(
             absolute || rope_host.len() == rows_u * (head_dim as usize),
@@ -4943,7 +5099,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                     .arg(branch)
                     .arg(&i64::try_from(count)?)
                     .arg(&1.0f32)
-                    .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
+                    .launch(grid(count.div_ceil(256) as usize, 256))?;
             }
             return Ok(());
         }
@@ -5055,7 +5211,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                     .arg(&self.positions)
                     .arg(&count)
                     .arg(&1.0f32)
-                    .launch(grid((count as usize).div_ceil(256).min(65535), 256))?;
+                    .launch(grid((count as usize).div_ceil(256), 256))?;
             }
         }
         if let Some(norm) = &self.pre_norm {
@@ -5085,8 +5241,20 @@ impl<T: DinoScalar> DinoEncoder<T> {
         let heads = self.cfg.num_attention_heads;
         let head_dim = self.cfg.head_dim();
         let inter = self.cfg.intermediate_size;
-        let rope_slice = rope_override.unwrap_or(&ws.rope_table);
         let absolute = self.cfg.position_size > 0;
+        let _ = i32::try_from(u64::from(rows) * u64::from(h))
+            .context("DINO activation element count exceeds i32")?;
+        if let Some(rope) = rope_override {
+            let expected = (rows as usize)
+                .checked_mul(head_dim as usize)
+                .context("DINO RoPE override length overflow")?;
+            ensure!(
+                !absolute && rope.len() == expected,
+                "DINO RoPE override length {} != expected {expected}",
+                rope.len()
+            );
+        }
+        let rope_slice = rope_override.unwrap_or(&ws.rope_table);
         let mut layer0 = None;
         let mut layer15 = None;
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -5204,31 +5372,33 @@ impl<T: DinoScalar> DinoEncoder<T> {
                         .launch(cfg)?;
                 }
             } else {
-                layer.up.run(
-                    s,
-                    blas,
-                    dense(&ws.x_b, s, [rows, h])?,
-                    &mut TensorMut(dense(&ws.mlp_b, s, [rows, inter])?),
+                ensure!(T::F32, "un-gated GELU MLP requires F32");
+                blas.linear_f32(
+                    dino_tensor_cast(dense(&layer.up.weight, s, layer.up.shape)?)?,
+                    dino_tensor_cast(dense(&ws.x_b, s, [rows, h])?)?,
+                    &mut TensorMut(dino_tensor_cast(dense(&ws.mlp_b, s, [rows, inter])?)?),
                 )?;
+                let gelu_elems = u32::try_from(u64::from(rows) * u64::from(inter))
+                    .context("DINO GELU element count exceeds u32")?;
                 unsafe {
                     s.launch_builder(&self.gelu)
                         .arg(&ws.mlp_b)
-                        .arg(&0u64)
-                        .arg(&ws.mlp_c)
+                        .arg(&layer.up.bias)
+                        .arg(&ws.mlp_b)
                         .arg(&rows)
                         .arg(&inter)
-                        .launch(grid(
-                            (u64::from(rows) * u64::from(inter))
-                                .div_ceil(256)
-                                .min(65535) as usize,
-                            256,
-                        ))?;
+                        .launch(grid((gelu_elems as usize).div_ceil(256).min(65535), 256))?;
                 }
             }
+            let mlp_out = if layer.gate.is_some() {
+                &ws.mlp_c
+            } else {
+                &ws.mlp_b
+            };
             layer.down.run(
                 s,
                 blas,
-                dense(&ws.mlp_c, s, [rows, inter])?,
+                dense(mlp_out, s, [rows, inter])?,
                 &mut TensorMut(dense(&ws.x_c, s, [rows, h])?),
             )?;
             self.scale_residual(s, &ws.x_a, &ws.x_c, &layer.scale2, rows)?;
@@ -5411,7 +5581,7 @@ pub struct Flux2VaeEncoder {
     quant_conv: BiasedWeight,
     bn_mean: CudaSlice<bf16>,
     bn_var: CudaSlice<bf16>,
-    ops: crate::backend::cuda::ops::Ops,
+    residual_fn: CudaFunction,
     chw_scale_shift: CudaFunction,
     im2col_fn: CudaFunction,
     group_norm_fn: CudaFunction,
@@ -5425,6 +5595,27 @@ pub struct Flux2VaeOutput {
 }
 
 impl Flux2VaeEncoder {
+    fn prepare_conv_strips(
+        s: &Arc<CudaStream>,
+        blas: &mut Blas,
+        conv: &BiasedWeight,
+        out_h: u32,
+        out_w: u32,
+        strip_pixels: u32,
+    ) -> Result<()> {
+        let strip_h = (strip_pixels / out_w).min(out_h);
+        ensure!(
+            strip_h > 0,
+            "FLUX.2 VAE strip_pixels={strip_pixels} cannot cover row width {out_w}"
+        );
+        conv.prepare(s, blas, strip_h * out_w)?;
+        let rem_h = out_h % strip_h;
+        if rem_h > 0 {
+            conv.prepare(s, blas, rem_h * out_w)?;
+        }
+        Ok(())
+    }
+
     fn load_resnet(
         loader: &mut SafetensorsLoader<'_>,
         s: &Arc<CudaStream>,
@@ -5442,6 +5633,7 @@ impl Flux2VaeEncoder {
             [c_out, c_in * 9],
             &[c_out as usize, c_in as usize, 3, 3],
             LinearBiasMode::AfterOutputRound,
+            None,
         )?;
         let norm2 = load_affine_weights(loader, s, &format!("{prefix}.norm2"), c_out)?;
         let conv2 = load_biased_weight(
@@ -5451,10 +5643,10 @@ impl Flux2VaeEncoder {
             [c_out, c_out * 9],
             &[c_out as usize, c_out as usize, 3, 3],
             LinearBiasMode::AfterOutputRound,
+            None,
         )?;
-        let strip_rows = ((strip_pixels / w).min(h)) * w;
-        conv1.prepare(s, blas, strip_rows)?;
-        conv2.prepare(s, blas, strip_rows)?;
+        Self::prepare_conv_strips(s, blas, &conv1, h, w, strip_pixels)?;
+        Self::prepare_conv_strips(s, blas, &conv2, h, w, strip_pixels)?;
         let shortcut = if c_in != c_out {
             let sc = load_biased_weight(
                 loader,
@@ -5463,6 +5655,7 @@ impl Flux2VaeEncoder {
                 [c_out, c_in],
                 &[c_out as usize, c_in as usize, 1, 1],
                 LinearBiasMode::AfterOutputRound,
+                None,
             )?;
             sc.prepare(s, blas, h * w)?;
             Some(sc)
@@ -5490,6 +5683,11 @@ impl Flux2VaeEncoder {
         safetensors_bytes: &[u8],
         reserve_bytes: usize,
     ) -> Result<(Self, Flux2VaeWorkspace)> {
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "Flux2VaeEncoder requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         let s = &device.stream;
         let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
         let names: Vec<String> = loader.remaining.iter().cloned().collect();
@@ -5522,25 +5720,39 @@ impl Flux2VaeEncoder {
         let moments_elems = (quant_ch as usize) * (latent_spatial as usize);
         let feature2_elems = feature2_rows * (bn_ch as usize);
         let base_ws = cfg.base_workspace_bytes(prefix_rows)?;
+        let weight_bytes = cfg
+            .expected_loaded_elements()
+            .checked_mul(size_of::<bf16>())
+            .context("FLUX.2 VAE weight bytes overflow")?;
+        let flash_lse_bytes = (latent_spatial as usize) * size_of::<f32>();
+        let fixed_bytes = base_ws
+            .checked_add(weight_bytes)
+            .and_then(|n| n.checked_add(flash_lse_bytes))
+            .context("FLUX.2 VAE fixed bytes overflow")?;
         let (free, _) = device.ctx.mem_get_info()?;
         let avail = free.saturating_sub(reserve_bytes);
         let avail_im2col = avail
-            .checked_sub(base_ws)
-            .context("FLUX.2 VAE fixed workspace exceeds available device memory")?;
+            .checked_sub(fixed_bytes)
+            .context("FLUX.2 VAE weights and fixed workspace exceed available device memory")?;
         let max_c_stage = cfg
             .block_out_channels
             .iter()
             .position(|&c| c == mid_ch)
             .context("mid_channels missing from block_out_channels")?;
-        let peak_max_c_side = sample_size >> max_c_stage;
-        let peak_max_c_pixels = (peak_max_c_side * peak_max_c_side) as usize;
+        let peak_max_c_side = (sample_size >> max_c_stage) as usize;
+        let peak_max_c_pixels = peak_max_c_side
+            .checked_mul(peak_max_c_side)
+            .context("FLUX.2 VAE peak spatial pixels overflow")?;
         let col_bytes = (mid_ch as usize) * 9 * size_of::<bf16>();
-        let max_fit_pixels = (avail_im2col / col_bytes).min(peak_max_c_pixels);
+        let min_strip_pixels = (sample_size as usize).max((latent_spatial as usize).div_ceil(9));
+        let max_fit_pixels =
+            (avail_im2col / col_bytes).min(peak_max_c_pixels.max(min_strip_pixels));
         ensure!(
-            max_fit_pixels >= sample_size as usize,
-            "FLUX.2 VAE im2col workspace does not fit a single row strip ({avail_im2col} B available)"
+            max_fit_pixels >= min_strip_pixels,
+            "FLUX.2 VAE im2col workspace does not fit required {min_strip_pixels} strip pixels ({avail_im2col} B available)"
         );
-        let strip_pixels = 1u32 << (max_fit_pixels as u32).ilog2();
+        let max_fit_u32 = u32::try_from(max_fit_pixels).unwrap_or(u32::MAX);
+        let strip_pixels = (1u32 << max_fit_u32.ilog2()).max(u32::try_from(min_strip_pixels)?);
 
         let c0_init = cfg.block_out_channels[0];
         let conv_in = load_biased_weight(
@@ -5550,12 +5762,9 @@ impl Flux2VaeEncoder {
             [c0_init, in_ch * 9],
             &[c0_init as usize, in_ch as usize, 3, 3],
             LinearBiasMode::AfterOutputRound,
+            None,
         )?;
-        conv_in.prepare(
-            s,
-            blas,
-            ((strip_pixels / sample_size).min(sample_size)) * sample_size,
-        )?;
+        Self::prepare_conv_strips(s, blas, &conv_in, sample_size, sample_size, strip_pixels)?;
         let num_stages = cfg.block_out_channels.len();
         let mut down_blocks = Vec::with_capacity(num_stages);
         for (idx, &c1) in cfg.block_out_channels.iter().enumerate() {
@@ -5591,10 +5800,10 @@ impl Flux2VaeEncoder {
                     [c1, c1 * 9],
                     &[c1 as usize, c1 as usize, 3, 3],
                     LinearBiasMode::AfterOutputRound,
+                    None,
                 )?;
                 let out_hw = hw / 2;
-                let strip_rows = ((strip_pixels / out_hw).min(out_hw)) * out_hw;
-                conv.prepare(s, blas, strip_rows)?;
+                Self::prepare_conv_strips(s, blas, &conv, out_hw, out_hw, strip_pixels)?;
                 Some((conv, hw, hw, c1))
             } else {
                 None
@@ -5627,6 +5836,7 @@ impl Flux2VaeEncoder {
                 [mid_ch, mid_ch],
                 &[mcu, mcu],
                 LinearBiasMode::BeforeOutputRound,
+                None,
             )?,
             to_k: load_biased_weight(
                 &mut loader,
@@ -5635,6 +5845,7 @@ impl Flux2VaeEncoder {
                 [mid_ch, mid_ch],
                 &[mcu, mcu],
                 LinearBiasMode::BeforeOutputRound,
+                None,
             )?,
             to_v: load_biased_weight(
                 &mut loader,
@@ -5643,6 +5854,7 @@ impl Flux2VaeEncoder {
                 [mid_ch, mid_ch],
                 &[mcu, mcu],
                 LinearBiasMode::BeforeOutputRound,
+                None,
             )?,
             to_out: load_biased_weight(
                 &mut loader,
@@ -5651,6 +5863,7 @@ impl Flux2VaeEncoder {
                 [mid_ch, mid_ch],
                 &[mcu, mcu],
                 LinearBiasMode::BeforeOutputRound,
+                None,
             )?,
         };
         for w in [
@@ -5678,12 +5891,9 @@ impl Flux2VaeEncoder {
             [quant_ch, mid_ch * 9],
             &[qcu, mcu, 3, 3],
             LinearBiasMode::AfterOutputRound,
+            None,
         )?;
-        conv_out.prepare(
-            s,
-            blas,
-            ((strip_pixels / latent_side).min(latent_side)) * latent_side,
-        )?;
+        Self::prepare_conv_strips(s, blas, &conv_out, latent_side, latent_side, strip_pixels)?;
         let quant_conv = load_biased_weight(
             &mut loader,
             s,
@@ -5691,6 +5901,7 @@ impl Flux2VaeEncoder {
             [quant_ch, quant_ch],
             &[qcu, qcu, 1, 1],
             LinearBiasMode::AfterOutputRound,
+            None,
         )?;
         quant_conv.prepare(s, blas, latent_spatial)?;
         let bn_mean = loader.take_bf16(s, "bn.running_mean", &[bn_ch as usize])?;
@@ -5730,6 +5941,7 @@ impl Flux2VaeEncoder {
         };
         let vis_mod = cubin::module(&device.ctx, "vision_ops")?;
         let q38_mod = cubin::module(&device.ctx, "q38_common")?;
+        let norm_mod = cubin::module(&device.ctx, "norm")?;
         let im2col_bytes = (strip_pixels as usize) * mcu * 9 * size_of::<bf16>();
         let ws_bytes = base_ws + im2col_bytes;
         if crate::backend::diagnostics_enabled() {
@@ -5758,7 +5970,7 @@ impl Flux2VaeEncoder {
                 quant_conv,
                 bn_mean,
                 bn_var,
-                ops: crate::backend::cuda::ops::Ops::new(&device.ctx)?,
+                residual_fn: norm_mod.load_function("residual")?,
                 chw_scale_shift: vis_mod.load_function("chw_to_nhwc_scale_shift_bf16")?,
                 im2col_fn: vis_mod.load_function("masked_strided_patch_bf16")?,
                 group_norm_fn: q38_mod.load_function("group_norm_nhwc_bf16")?,
@@ -5825,7 +6037,7 @@ impl Flux2VaeEncoder {
     ) -> Result<()> {
         let n = i32::try_from(count)?;
         unsafe {
-            s.launch_builder(&self.ops.residual)
+            s.launch_builder(&self.residual_fn)
                 .arg(dst)
                 .arg(src)
                 .arg(&n)
@@ -5855,6 +6067,10 @@ impl Flux2VaeEncoder {
         }
         let (out_h, out_w) = geom.out_hw();
         let strip_h = geom.strip_h(strip_pixels);
+        ensure!(
+            strip_h > 0,
+            "FLUX.2 VAE im2col strip_h is zero for width {out_w} and strip_pixels={strip_pixels}"
+        );
         let col_width = geom.c_in * geom.kh * geom.kw;
         let mut y0 = 0u32;
         while y0 < out_h {
@@ -5881,16 +6097,13 @@ impl Flux2VaeEncoder {
                     .arg(&yc)
                     .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
             }
+            let out_offset =
+                usize::try_from(u64::from(y0) * u64::from(out_w) * u64::from(geom.c_out))?;
             conv.run(
                 s,
                 blas,
                 stage_view(im2col, s, [strip_rows, col_width])?,
-                &mut TensorMut(dense_at(
-                    output,
-                    s,
-                    [strip_rows, geom.c_out],
-                    (y0 * out_w * geom.c_out) as usize,
-                )?),
+                &mut TensorMut(dense_at(output, s, [strip_rows, geom.c_out], out_offset)?),
             )?;
             y0 += yc;
         }
@@ -6003,6 +6216,23 @@ impl Flux2VaeEncoder {
         let quant_ch = self.cfg.quant_channels();
         let latent_ch = self.cfg.latent_channels;
         let bn_ch = self.cfg.bn_channels() as usize;
+        ensure!(
+            chw_f32.len() == ws.input_chw.len(),
+            "FLUX.2 VAE input_chw length {} != expected {}",
+            chw_f32.len(),
+            ws.input_chw.len()
+        );
+        ensure!(
+            noise_bf16.len() == ws.noise_nchw.len(),
+            "FLUX.2 VAE noise_bf16 length {} != expected {}",
+            noise_bf16.len(),
+            ws.noise_nchw.len()
+        );
+        ensure!(
+            downsample_pad[0] + downsample_pad[1] == 1
+                && downsample_pad[2] + downsample_pad[3] == 1,
+            "FLUX.2 VAE downsample_pad {downsample_pad:?} must sum to 1 per spatial axis"
+        );
 
         s.memcpy_htod(chw_f32, &mut ws.input_chw)?;
         s.memcpy_htod(noise_bf16, &mut ws.noise_nchw)?;
@@ -6159,10 +6389,9 @@ impl Flux2VaeEncoder {
             sp,
         )?;
         let prefix_elems = self.prefix_rows * bn_ch;
-        s.memcpy_htod(
-            &vec![0.0f32; prefix_elems],
-            &mut ws.feature2.slice_mut(0..prefix_elems),
-        )?;
+        if prefix_elems > 0 {
+            s.memset_zeros(&mut ws.feature2.slice_mut(0..prefix_elems))?;
+        }
         let (feat2_ptr, _feat2_guard) = ws.feature2.device_ptr(s);
         let feat2_patch_ptr = feat2_ptr + (prefix_elems * size_of::<f32>()) as u64;
         let count = u64::from(latent_ch) * u64::from(latent_spatial);
@@ -6211,11 +6440,18 @@ impl IdolVisionEncoderRuntime {
     ) -> Result<usize> {
         let dinov3_cfg = VisionEncoderConfig::from_dir(dinov3_dir)?;
         let vae_cfg = Flux2VaeConfig::from_dir(vae_dir)?;
+        let min_strip_pixels =
+            (vae_cfg.sample_size as usize).max((vae_cfg.latent_spatial() as usize).div_ceil(9));
+        let min_im2col_bytes =
+            min_strip_pixels * (vae_cfg.mid_channels() as usize) * 9 * size_of::<bf16>();
+        let flash_lse_bytes = (vae_cfg.latent_spatial() as usize) * size_of::<f32>();
         Ok(
             (dinov3_cfg.expected_loaded_elements() + vae_cfg.expected_loaded_elements())
                 * size_of::<bf16>()
                 + dinov3_cfg.workspace_bytes(vae_cfg.sample_size)?
-                + vae_cfg.base_workspace_bytes(dinov3_cfg.prefix_rows())?,
+                + vae_cfg.base_workspace_bytes(dinov3_cfg.prefix_rows())?
+                + min_im2col_bytes
+                + flash_lse_bytes,
         )
     }
 
@@ -6546,6 +6782,7 @@ pub struct TrellisImageConditioner {
     workspace: DinoWorkspace<f32>,
     capture: Vec<CudaSlice<f32>>,
     captured_order: Vec<usize>,
+    encoded: bool,
     pub allocated_bytes: usize,
 }
 
@@ -6578,11 +6815,25 @@ impl TrellisImageConditioner {
             cfg.model_type == "dinov3_vit",
             "TRELLIS.2 image encoder family mismatch"
         );
+        let last = cfg.num_hidden_layers - 1;
+        for &block in captured_blocks {
+            ensure!(
+                block < cfg.num_hidden_layers,
+                "captured block {block} out of range for {} layers",
+                cfg.num_hidden_layers
+            );
+        }
+        let non_last = captured_blocks
+            .iter()
+            .copied()
+            .filter(|&block| block != last)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         let rows = cfg.total_rows(image_side)? as usize * cfg.hidden_size as usize;
         let live = cfg.expected_loaded_elements() * 4
             + cfg.workspace_bytes(image_side)?
             + rows * 4
-            + (1 + captured_blocks.len()) * rows * 4;
+            + (1 + non_last) * rows * 4;
         device.workspace_budget(free_before, limit, live)?;
         let file = std::fs::File::open(dino_dir.join("model.safetensors"))?;
         let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
@@ -6595,12 +6846,13 @@ impl TrellisImageConditioner {
             &map,
             false,
         )?;
-        let capture = (0..1 + captured_blocks.len())
+        let capture = (0..1 + non_last)
             .map(|_| device.stream.alloc_zeros::<f32>(rows))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let (free_after, _) = device.ctx.mem_get_info()?;
+        let allocated_bytes = free_before.saturating_sub(free_after);
         ensure!(
-            free_before - free_after <= limit,
+            allocated_bytes <= limit,
             "image conditioner exceeded whole-request device limit"
         );
         Ok(Self {
@@ -6609,7 +6861,8 @@ impl TrellisImageConditioner {
             workspace,
             capture,
             captured_order: Vec::new(),
-            allocated_bytes: free_before - free_after,
+            encoded: false,
+            allocated_bytes,
         })
     }
 
@@ -6617,14 +6870,34 @@ impl TrellisImageConditioner {
     /// outputs, `final_hidden` the last layer output, `features` the per-token unit-norm
     /// output (definition image_feature_extractor.py:81-92,118).
     pub fn stage(&mut self, chw_f32: &[f32]) -> Result<()> {
+        self.encoded = false;
         self.encoder
             .stage_input(&self.stream, &mut self.workspace, chw_f32)
     }
 
     pub fn compute(&mut self, blas: &Blas, captured_blocks: &[usize]) -> Result<()> {
+        self.encoded = false;
+        let last = self.encoder.layers.len() - 1;
+        for &block in captured_blocks {
+            ensure!(
+                block < self.encoder.layers.len(),
+                "captured block {block} out of range for {} layers",
+                self.encoder.layers.len()
+            );
+        }
+        let non_last = captured_blocks
+            .iter()
+            .copied()
+            .filter(|&block| block != last)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        ensure!(
+            non_last <= self.capture.len().saturating_sub(1),
+            "requested {non_last} captured blocks exceeds {} allocated capture slots",
+            self.capture.len().saturating_sub(1)
+        );
         self.encoder
             .embed(&self.stream, blas, &mut self.workspace)?;
-        let last = self.encoder.layers.len() - 1;
         self.captured_order.clear();
         {
             let capture = &mut self.capture;
@@ -6649,10 +6922,15 @@ impl TrellisImageConditioner {
                 Some(&mut tap),
             )?;
         }
+        self.encoded = true;
         Ok(())
     }
 
     pub fn read_stages(&self, captured_blocks: &[usize]) -> Result<TrellisConditioningStages> {
+        ensure!(
+            self.encoded,
+            "image conditioner stages requested before compute"
+        );
         let final_hidden = self.stream.clone_dtoh(&self.workspace.x_a)?.to_vec();
         let features = self.stream.clone_dtoh(&self.workspace.feature1)?.to_vec();
         let last = self.encoder.layers.len() - 1;
@@ -6702,7 +6980,15 @@ impl TrellisImageConditioner {
     ) -> Result<(Vec<u8>, [usize; 2])> {
         let [height, width, channels] = shape;
         ensure!(
-            height > 0 && width > 0 && channels == 4 && rgba_hwc_u8.len() == height * width * 4,
+            factor.is_finite() && factor > 0.0,
+            "preprocess RGBA crop factor must be finite and positive, got {factor}"
+        );
+        let expected_len = height
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(4))
+            .context("preprocess RGBA dimensions overflow")?;
+        ensure!(
+            height > 0 && width > 0 && channels == 4 && rgba_hwc_u8.len() == expected_len,
             "preprocess RGBA extent mismatch"
         );
         let mut x_min = usize::MAX;
@@ -6721,8 +7007,12 @@ impl TrellisImageConditioner {
         }
         ensure!(x_min <= x_max && y_min <= y_max, "empty alpha mask");
         let span = (x_max - x_min).max(y_max - y_min);
-        let size = (span as f64 * factor).trunc() as i64;
-        ensure!(size > 0, "degenerate crop side");
+        let size_f = (span as f64 * factor).trunc();
+        ensure!(
+            size_f.is_finite() && size_f > 0.0 && size_f <= (i64::MAX / 2) as f64,
+            "degenerate crop side"
+        );
+        let size = size_f as i64;
         let half = (size / 2) as f64;
         let center_x = (x_min + x_max) as f64 / 2.0;
         let center_y = (y_min + y_max) as f64 / 2.0;
@@ -6739,9 +7029,13 @@ impl TrellisImageConditioner {
         let right = round(center_x + half);
         let bottom = round(center_y + half);
         ensure!(right > left && bottom > top, "empty crop box");
-        let crop_w = (right - left) as usize;
-        let crop_h = (bottom - top) as usize;
-        let mut output = vec![0u8; crop_w * crop_h * 3];
+        let crop_w = usize::try_from(right - left).context("crop width overflow")?;
+        let crop_h = usize::try_from(bottom - top).context("crop height overflow")?;
+        let out_bytes = crop_w
+            .checked_mul(crop_h)
+            .and_then(|n| n.checked_mul(3))
+            .context("preprocess RGBA crop output overflow")?;
+        let mut output = vec![0u8; out_bytes];
         for y in 0..crop_h {
             let source_y = top + y as i64;
             let inside_y = (0..height as i64).contains(&source_y);
@@ -6770,6 +7064,11 @@ impl TrellisImageConditioner {
     /// (definition image_feature_extractor.py:109-112). The ImageNet normalization is
     /// applied by `stage_input` (dinov3_pack_normalized_chw), not here.
     pub fn prepare_chw(rgb_hwc_u8: &[u8], shape: [usize; 3], side: u32) -> Result<Vec<f32>> {
+        ensure!(
+            shape[2] == 3,
+            "prepare_chw requires 3-channel RGB input, got {}",
+            shape[2]
+        );
         let resized = crate::serve::image::resize_lanczos(
             rgb_hwc_u8,
             shape,
@@ -6779,7 +7078,9 @@ impl TrellisImageConditioner {
         Ok((0..3)
             .flat_map(|c| {
                 resized
-                    .chunks_exact(shape[2])
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(move |p| f32::from(p[c]) / 255.0)
             })
             .collect())
@@ -6898,7 +7199,7 @@ impl NafEncoder {
                         bias: s.clone_htod(&bias)?,
                         shape: [128, channels * kernel * kernel],
                         bias_mode: LinearBiasMode::AfterOutputRound,
-                        f32_bias: Some(module.load_function("vision_bias_f32")?),
+                        f32_bias: None,
                     },
                 })
             };
@@ -7012,8 +7313,10 @@ impl NafEncoder {
         input: &CudaSlice<f32>,
         output: &CudaSlice<f32>,
         ws: &NafWorkspace,
+        layout: (u32, bool),
     ) -> Result<()> {
         let (s, blas) = context;
+        let (input_layout, output_nhwc) = layout;
         let pixels = ws.image_side * ws.image_side;
         let cols = conv.input_channels * conv.kernel * conv.kernel;
         ensure!(
@@ -7022,43 +7325,49 @@ impl NafEncoder {
             "NAF convolution tensor extent"
         );
         let weight = stage_view(&conv.weight.weight, s, [128, cols])?;
-        for first in (0..pixels).step_by(ws.conv_rows as usize) {
-            let rows = ws.conv_rows.min(pixels - first);
-            unsafe {
-                s.launch_builder(&self.im2col)
-                    .arg(input)
-                    .arg(&ws.columns)
-                    .arg(&conv.input_channels)
-                    .arg(&ws.image_side)
-                    .arg(&ws.image_side)
-                    .arg(&ws.image_side)
-                    .arg(&1u32)
-                    .arg(&conv.kernel)
-                    .arg(&1u32)
-                    .arg(&(conv.kernel / 2))
-                    .arg(&u64::from(first))
-                    .arg(&rows)
-                    .arg(&1u32)
-                    .launch(grid(
-                        (u64::from(rows) * u64::from(cols)).div_ceil(256).min(65535) as usize,
-                        256,
-                    ))?;
-            }
-            let (ptr, _read) = output.device_ptr(s);
-            let target = unsafe {
-                Tensor::new(
-                    ptr + u64::from(first) * 4,
-                    [rows, 128],
-                    [1, u64::from(pixels)],
-                    (output.len() as u64 - u64::from(first)) * 4,
-                )?
-            };
+        if conv.kernel == 1 && input_layout == 0 && output_nhwc {
             blas.linear_f32(
                 weight,
-                stage_view(&ws.columns, s, [rows, cols])?,
-                &mut TensorMut(target),
+                stage_view(input, s, [pixels, cols])?,
+                &mut TensorMut(stage_view(output, s, [pixels, 128])?),
             )?;
+        } else {
+            for first in (0..pixels).step_by(ws.conv_rows as usize) {
+                let rows = ws.conv_rows.min(pixels - first);
+                unsafe {
+                    s.launch_builder(&self.im2col)
+                        .arg(input)
+                        .arg(&ws.columns)
+                        .arg(&conv.input_channels)
+                        .arg(&ws.image_side)
+                        .arg(&ws.image_side)
+                        .arg(&ws.image_side)
+                        .arg(&1u32)
+                        .arg(&conv.kernel)
+                        .arg(&1u32)
+                        .arg(&(conv.kernel / 2))
+                        .arg(&u64::from(first))
+                        .arg(&rows)
+                        .arg(&input_layout)
+                        .launch(grid((rows as usize).min(65535), 256))?;
+                }
+                let (ptr, _read) = output.device_ptr(s);
+                let target = unsafe {
+                    Tensor::new(
+                        ptr + u64::from(first) * 4,
+                        [rows, 128],
+                        [1, u64::from(pixels)],
+                        (output.len() as u64 - u64::from(first)) * 4,
+                    )?
+                };
+                blas.linear_f32(
+                    weight,
+                    stage_view(&ws.columns, s, [rows, cols])?,
+                    &mut TensorMut(target),
+                )?;
+            }
         }
+        let bias_inner = if output_nhwc { 1u64 } else { u64::from(pixels) };
         unsafe {
             s.launch_builder(&self.bias)
                 .arg(output)
@@ -7066,7 +7375,7 @@ impl NafEncoder {
                 .arg(&0u64)
                 .arg(&(u64::from(pixels) * 128))
                 .arg(&128u32)
-                .arg(&u64::from(pixels))
+                .arg(&bias_inner)
                 .launch(grid(
                     (u64::from(pixels) * 128).div_ceil(256).min(65535) as usize,
                     256,
@@ -7145,8 +7454,10 @@ impl NafEncoder {
         features.validate()?;
         let pixels = u64::from(ws.image_side) * u64::from(ws.image_side);
         for (branch_index, branch) in self.branches.iter().enumerate() {
-            self.transpose(s, image, &ws.b, [ws.image_side * ws.image_side, 3])?;
-            self.convolve((s, blas), &branch.initial, &ws.b, &ws.a, ws)?;
+            let nhwc = branch.initial.kernel == 1
+                && branch.blocks.iter().all(|(_, conv)| conv.kernel == 1);
+            let block_layout = if nhwc { 0u32 } else { 1u32 };
+            self.convolve((s, blas), &branch.initial, image, &ws.a, ws, (0, nhwc))?;
             for (norm, conv) in &branch.blocks {
                 unsafe {
                     s.launch_builder(&self.group_norm)
@@ -7158,16 +7469,21 @@ impl NafEncoder {
                         .arg(&128u32)
                         .arg(&8u32)
                         .arg(&1.0e-5f32)
-                        .arg(&1u32)
+                        .arg(&block_layout)
                         .arg(&1u32)
                         .launch(grid(8, 512))?;
                 }
-                self.convolve((s, blas), conv, &ws.b, &ws.a, ws)?;
+                self.convolve((s, blas), conv, &ws.b, &ws.a, ws, (block_layout, nhwc))?;
             }
-            self.transpose(s, &ws.a, &ws.b, [128, ws.image_side * ws.image_side])?;
+            let pooled_src = if nhwc {
+                &ws.a
+            } else {
+                self.transpose(s, &ws.a, &ws.b, [128, ws.image_side * ws.image_side])?;
+                &ws.b
+            };
             self.pool(
                 s,
-                &ws.b,
+                pooled_src,
                 &ws.guide,
                 [ws.image_side, ws.output_side],
                 [128, 256, branch_index as u32 * 128],
@@ -7266,8 +7582,9 @@ impl Hi3DImageConditioner {
             .map_err(|_| anyhow::anyhow!("image encoder count mismatch"))?;
         let context = device.stream.alloc_zeros(2917 * 2048)?;
         let (free_after, _) = device.ctx.mem_get_info()?;
+        let allocated_bytes = free_before.saturating_sub(free_after);
         ensure!(
-            free_before - free_after <= limit,
+            allocated_bytes <= limit,
             "image conditioner exceeded whole-request device limit"
         );
         Ok(Self {
@@ -7277,7 +7594,7 @@ impl Hi3DImageConditioner {
             concatenate: cubin::module(&device.ctx, "vision_ops")?
                 .load_function("concat_rows_broadcast_f32")?,
             encoded: false,
-            allocated_bytes: free_before.saturating_sub(free_after),
+            allocated_bytes,
         })
     }
 
@@ -8061,6 +8378,7 @@ pub struct IdolConfig {
 impl IdolConfig {
     pub fn from_dir(dir: &std::path::Path) -> Result<Self> {
         let cfg: Self = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+        let rep = &cfg.decoder_gs.args.representation_config;
         ensure!(
             cfg.denoiser.name == "LatentSeqMMFlowModel"
                 && cfg.denoiser.args.q_token_length == 8192
@@ -8086,7 +8404,24 @@ impl IdolConfig {
                 && cfg.decoder_gs.args.num_blocks == 16
                 && cfg.decoder_gs.args.num_heads == 16
                 && cfg.decoder_gs.args.mlp_ratio == 4
-                && cfg.decoder_gs.args.representation_config.num_gaussians == 32
+                && rep.num_gaussians == 32
+                && rep.scaling_bias.is_finite()
+                && rep.scaling_bias > 0.0
+                && rep.opacity_bias.is_finite()
+                && rep.opacity_bias > 0.0
+                && rep.opacity_bias < 1.0
+                && rep.filter_kernel_size.is_finite()
+                && rep.filter_kernel_size >= 0.0
+                && rep.perturbe_size.is_finite()
+                && [
+                    rep.lr.xyz,
+                    rep.lr.features_dc,
+                    rep.lr.scaling,
+                    rep.lr.rotation,
+                    rep.lr.opacity,
+                ]
+                .iter()
+                .all(|v| v.is_finite())
                 && cfg.image_size == 1024
                 && cfg.max_voxel_level == 8,
             "unsupported Idol configuration"
@@ -8152,7 +8487,7 @@ impl IdolRepoLayer {
 
 #[cfg(feature = "cuda")]
 struct IdolUnifiedBlock {
-    shift_table: Option<CudaSlice<f32>>,
+    shift_table: Option<CudaSlice<half::f16>>,
     norm1: Option<AffineWeights<f32>>,
     norm2: Option<AffineWeights<f32>>,
     qkv: BiasedWeight<half::f16>,
@@ -8173,7 +8508,7 @@ impl IdolUnifiedBlock {
     ) -> Result<Self> {
         let (shift_table, norm1, norm2) = if modulation {
             (
-                Some(loader.take_f32(s, &format!("{prefix}.shift_table"), &[1, 6144])?),
+                Some(loader.take_f32_as_f16(s, &format!("{prefix}.shift_table"), &[1, 6144])?),
                 None,
                 None,
             )
@@ -8230,6 +8565,7 @@ impl IdolUnifiedBlock {
 
 #[cfg(feature = "cuda")]
 struct IdolSharedKernels {
+    bias_f32: CudaFunction,
     bias_f16: CudaFunction,
     ln_f16: CudaFunction,
     ln_f16_to_f32: CudaFunction,
@@ -8265,6 +8601,7 @@ impl IdolSharedKernels {
         let mod_m = cubin::module(&device.ctx, "modulate")?;
         let samp = cubin::module(&device.ctx, "sample")?;
         Ok(Self {
+            bias_f32: vis.load_function("vision_bias_f32")?,
             bias_f16: q38.load_function("q38_bias_add_f16")?,
             ln_f16: q38.load_function("q38_layer_norm_f16")?,
             ln_f16_to_f32: q38.load_function("q38_layer_norm_f16_to_f32")?,
@@ -8272,7 +8609,7 @@ impl IdolSharedKernels {
             gelu_f32: q38.load_function("q38_gelu_f32")?,
             silu_row_f32: vis.load_function("vision_add_row_silu_f32")?,
             silu_mul_split_f32: act.load_function("silu_mul_split_f32")?,
-            downcast_f32_to_f16: vis.load_function("vision_downcast_f32_to_f16")?,
+            downcast_f32_to_f16: vis.load_function("vision_downcast_f32_to_f16_checked")?,
             sinusoidal_f32: vis.load_function("sinusoidal_embed_f32")?,
             pcd_pos_f32: vis.load_function("pcd_pos_embed_f32")?,
             qkv_unpack_hm_f16: vis.load_function("qkv_unpack_hm_f16")?,
@@ -8401,6 +8738,7 @@ pub struct IdolDenoiserWorkspace {
     v_latent_out_f32: CudaSlice<f32>,
     v_camera_out_f32: CudaSlice<f32>,
     prefill_f16: Flash,
+    cond_ready: Option<(usize, u32)>,
 }
 
 #[cfg(feature = "cuda")]
@@ -8489,17 +8827,48 @@ impl IdolDenoiser {
         let s = &device.stream;
         let kernels = IdolSharedKernels::new(device)?;
         let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
-        let t_mlp0 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "t_embedder.mlp.0", [1024, 256])?;
-        let t_mlp2 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "t_embedder.mlp.2", [1024, 1024])?;
-        let adaln_modulation =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "adaLN_modulation.1", [6144, 1024])?;
-        let input_layer = BiasedWeight::<f32>::load_f32(&mut loader, s, "input_layer", [1024, 16])?;
-        let cond_embedder =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "cond_embedder", [1024, 1280])?;
-        let cond_embedder2 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "cond_embedder2", [1024, 128])?;
+        let t_mlp0 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "t_embedder.mlp.0",
+            [1024, 256],
+            &kernels.bias_f32,
+        )?;
+        let t_mlp2 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "t_embedder.mlp.2",
+            [1024, 1024],
+            &kernels.bias_f32,
+        )?;
+        let adaln_modulation = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "adaLN_modulation.1",
+            [6144, 1024],
+            &kernels.bias_f32,
+        )?;
+        let input_layer = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "input_layer",
+            [1024, 16],
+            &kernels.bias_f32,
+        )?;
+        let cond_embedder = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "cond_embedder",
+            [1024, 1280],
+            &kernels.bias_f32,
+        )?;
+        let cond_embedder2 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "cond_embedder2",
+            [1024, 128],
+            &kernels.bias_f32,
+        )?;
         let pos_pe = loader.take_f32(s, "pos_pe", &[1, 8192, 3])?;
         let mut noise_repo_layers = Vec::with_capacity(args.num_refiner_blocks);
         for i in 0..args.num_refiner_blocks {
@@ -8543,10 +8912,20 @@ impl IdolDenoiser {
                 false,
             )?);
         }
-        let cam_mlp0 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "cam_refiner.mlp.0", [1024, 5])?;
-        let cam_mlp2 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "cam_refiner.mlp.2", [1024, 1024])?;
+        let cam_mlp0 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "cam_refiner.mlp.0",
+            [1024, 5],
+            &kernels.bias_f32,
+        )?;
+        let cam_mlp2 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "cam_refiner.mlp.2",
+            [1024, 1024],
+            &kernels.bias_f32,
+        )?;
         let mut blocks = Vec::with_capacity(args.num_blocks);
         for i in 0..args.num_blocks {
             blocks.push(IdolUnifiedBlock::load(
@@ -8557,9 +8936,20 @@ impl IdolDenoiser {
             )?);
         }
         let shift_table = loader.take_f32(s, "shift_table", &[1, 2, 1024])?;
-        let out_layer = BiasedWeight::<f32>::load_f32(&mut loader, s, "out_layer", [16, 1024])?;
-        let cam_out_layer =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "cam_out_layer", [5, 1024])?;
+        let out_layer = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "out_layer",
+            [16, 1024],
+            &kernels.bias_f32,
+        )?;
+        let cam_out_layer = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "cam_out_layer",
+            [5, 1024],
+            &kernels.bias_f32,
+        )?;
         ensure!(
             loader.remaining.is_empty(),
             "unconsumed denoiser safetensors keys: {:?}",
@@ -8568,7 +8958,7 @@ impl IdolDenoiser {
         ensure!(
             loader.loaded_tensors == 560
                 && loader.loaded_elements == 370_550_677
-                && loader.runtime_bytes == 777_043_540,
+                && loader.runtime_bytes == 776_724_052,
             "unexpected denoiser weight counts: tensors={} elems={} bytes={}",
             loader.loaded_tensors,
             loader.loaded_elements,
@@ -8611,6 +9001,8 @@ impl IdolDenoiser {
                 .arg(&count_pe)
                 .launch(grid((count_pe as usize).div_ceil(256).min(65535), 256))?;
         }
+        s.synchronize()?;
+        drop((pos_pe_f32, pos_pe, pcd_freqs));
 
         let b = cfg_batch;
         let ws_bytes = IdolDenoiserWorkspace::byte_size(b);
@@ -8672,6 +9064,7 @@ impl IdolDenoiser {
                 d,
                 Score::from_tokens((d as f32).sqrt().recip(), None)?,
             )?,
+            cond_ready: None,
         };
         if crate::backend::diagnostics_enabled() {
             eprintln!(
@@ -8794,19 +9187,17 @@ impl IdolDenoiser {
         }
 
         if let Some(st) = &block.shift_table {
-            let mod_elems = 6144u32;
-            let b_mod_ptr = ws.block_mod_f16.device_ptr(s).0;
-            for b_idx in 0..batch {
-                let dst_ptr = b_mod_ptr + u64::from(b_idx * mod_elems) * 2;
-                unsafe {
-                    s.launch_builder(&self.kernels.downcast_f32_to_f16)
-                        .arg(st)
-                        .arg(&dst_ptr)
-                        .arg(&mod_elems)
-                        .launch(grid((mod_elems as usize).div_ceil(256), 256))?;
-                }
+            let mod_elems = 6144usize;
+            for b_idx in 0..batch as usize {
+                s.memcpy_dtod(
+                    st,
+                    &mut ws
+                        .block_mod_f16
+                        .slice_mut(b_idx * mod_elems..(b_idx + 1) * mod_elems),
+                )?;
             }
-            let total_mod = i32::try_from(batch * mod_elems)?;
+            let b_mod_ptr = ws.block_mod_f16.device_ptr(s).0;
+            let total_mod = i32::try_from(batch * mod_elems as u32)?;
             unsafe {
                 s.launch_builder(&self.kernels.residual_f16)
                     .arg(&ws.block_mod_f16)
@@ -9060,12 +9451,18 @@ impl IdolDenoiser {
             "invalid batch {batch} for ws.cfg_batch={}",
             ws.cfg_batch
         );
+        ensure!(
+            t_val.is_finite() && qk_scale.is_finite() && qk_scale > 0.0,
+            "invalid denoiser scalar t_val={t_val} qk_scale={qk_scale}"
+        );
         let b = batch as u32;
         let l_lat = 8192u32;
         let l_cond = 4101u32;
         let l_cam = 1u32;
         let l_mm = l_lat + l_cond + l_cam;
         let c = 1024u32;
+        let cond_key = (batch, qk_scale.to_bits());
+        let recompute_cond = ws.cond_ready != Some(cond_key);
 
         self.input_layer.run(
             s,
@@ -9092,31 +9489,34 @@ impl IdolDenoiser {
             }
         }
 
-        self.cond_embedder.run(
-            s,
-            blas,
-            stage_view(&ws.cond_f1_in_f32, s, [b * l_cond, 1280])?,
-            &mut TensorMut(stage_view(&ws.h_f32_scratch, s, [b * l_cond, c])?),
-        )?;
-        self.cond_embedder2.run(
-            s,
-            blas,
-            stage_view(&ws.cond_f2_in_f32, s, [b * l_cond, 128])?,
-            &mut TensorMut(stage_view(&ws.h_f32_aux, s, [b * l_cond, c])?),
-        )?;
-        let cond_elems = b * l_cond * c;
-        unsafe {
-            s.launch_builder(&self.kernels.add_scale_f32)
-                .arg(&ws.h_f32_scratch)
-                .arg(&ws.h_f32_aux)
-                .arg(&i64::from(cond_elems))
-                .arg(&1.0f32)
-                .launch(grid((cond_elems as usize).div_ceil(256), 256))?;
-            s.launch_builder(&self.kernels.downcast_f32_to_f16)
-                .arg(&ws.h_f32_scratch)
-                .arg(&ws.h_cond_f16)
-                .arg(&cond_elems)
-                .launch(grid((cond_elems as usize).div_ceil(256).min(65535), 256))?;
+        if recompute_cond {
+            ws.cond_ready = None;
+            self.cond_embedder.run(
+                s,
+                blas,
+                stage_view(&ws.cond_f1_in_f32, s, [b * l_cond, 1280])?,
+                &mut TensorMut(stage_view(&ws.h_f32_scratch, s, [b * l_cond, c])?),
+            )?;
+            self.cond_embedder2.run(
+                s,
+                blas,
+                stage_view(&ws.cond_f2_in_f32, s, [b * l_cond, 128])?,
+                &mut TensorMut(stage_view(&ws.h_f32_aux, s, [b * l_cond, c])?),
+            )?;
+            let cond_elems = b * l_cond * c;
+            unsafe {
+                s.launch_builder(&self.kernels.add_scale_f32)
+                    .arg(&ws.h_f32_scratch)
+                    .arg(&ws.h_f32_aux)
+                    .arg(&i64::from(cond_elems))
+                    .arg(&1.0f32)
+                    .launch(grid((cond_elems as usize).div_ceil(256), 256))?;
+                s.launch_builder(&self.kernels.downcast_f32_to_f16)
+                    .arg(&ws.h_f32_scratch)
+                    .arg(&ws.h_cond_f16)
+                    .arg(&cond_elems)
+                    .launch(grid((cond_elems as usize).div_ceil(256).min(65535), 256))?;
+            }
         }
 
         s.memcpy_htod(&vec![t_val; batch], &mut ws.t_in_f32.slice_mut(0..batch))?;
@@ -9182,8 +9582,11 @@ impl IdolDenoiser {
         for (repo, blk) in self.noise_repo_layers.iter().zip(&self.noise_refiner) {
             self.run_repo_and_block(s, blas, ws, repo, blk, (b, l_lat, false, qk_scale))?;
         }
-        for (repo, blk) in self.context_repo_layers.iter().zip(&self.context_refiner) {
-            self.run_repo_and_block(s, blas, ws, repo, blk, (b, l_cond, false, qk_scale))?;
+        if recompute_cond {
+            for (repo, blk) in self.context_repo_layers.iter().zip(&self.context_refiner) {
+                self.run_repo_and_block(s, blas, ws, repo, blk, (b, l_cond, false, qk_scale))?;
+            }
+            ws.cond_ready = Some(cond_key);
         }
 
         self.cam_mlp0.run(
@@ -9364,6 +9767,7 @@ impl IdolDenoiser {
         feature1: &[f32],
         feature2: &[f32],
     ) -> Result<()> {
+        ws.cond_ready = None;
         let f1_len = 4101 * 1280;
         let f2_len = 4101 * 128;
         ensure!(
@@ -9390,6 +9794,18 @@ impl IdolDenoiser {
         cond: (&[f32], &[f32]),
         (t_val, qk_scale): (f32, f32),
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(
+            latent_f32.len() == 8192 * 16
+                && camera_f32.len() == 5
+                && cond.0.len() == 4101 * 1280
+                && cond.1.len() == 4101 * 128,
+            "unexpected denoiser eval_single lengths: lat={} cam={} f1={} f2={}",
+            latent_f32.len(),
+            camera_f32.len(),
+            cond.0.len(),
+            cond.1.len()
+        );
+        ws.cond_ready = None;
         s.memcpy_htod(latent_f32, &mut ws.latent_in_f32.slice_mut(0..8192 * 16))?;
         s.memcpy_htod(camera_f32, &mut ws.camera_in_f32.slice_mut(0..5))?;
         s.memcpy_htod(cond.0, &mut ws.cond_f1_in_f32.slice_mut(0..4101 * 1280))?;
@@ -9410,6 +9826,17 @@ impl IdolDenoiser {
             !batch_cfg || ws.cfg_batch == 2,
             "batch_cfg=true requires ws.cfg_batch=2"
         );
+        ensure!(
+            init_latent.len() == 8192 * 16
+                && init_camera.len() == 5
+                && cond.0.len() == 4101 * 1280
+                && cond.1.len() == 4101 * 128,
+            "unexpected denoiser sample_flow lengths: lat={} cam={} f1={} f2={}",
+            init_latent.len(),
+            init_camera.len(),
+            cond.0.len(),
+            cond.1.len()
+        );
         let steps = 50usize;
         let rescale_t = 3.0f64;
         let cfg_strength = 3.0f32;
@@ -9421,8 +9848,7 @@ impl IdolDenoiser {
         }
         let mut lat = init_latent.to_vec();
         let mut cam = init_camera.to_vec();
-        let zero_f1 = vec![0.0f32; 4101 * 1280];
-        let zero_f2 = vec![0.0f32; 4101 * 128];
+        let uncond = (!batch_cfg).then(|| (vec![0.0f32; 4101 * 1280], vec![0.0f32; 4101 * 128]));
         if batch_cfg {
             self.prepare_conditioning(s, ws, cond.0, cond.1)?;
         }
@@ -9450,6 +9876,9 @@ impl IdolDenoiser {
                     both_cam[5..].to_vec(),
                 )
             } else {
+                let (zero_f1, zero_f2) = uncond
+                    .as_ref()
+                    .context("unconditional conditioning buffers missing")?;
                 let (vcl, vcc) =
                     self.eval_single(s, blas, ws, (&lat, &cam), cond, (t_model, 8.0f32))?;
                 let (vul, vuc) = self.eval_single(
@@ -9457,7 +9886,7 @@ impl IdolDenoiser {
                     blas,
                     ws,
                     (&lat, &cam),
-                    (&zero_f1, &zero_f2),
+                    (zero_f1, zero_f2),
                     (t_model, 8.0f32),
                 )?;
                 (vcl, vcc, vul, vuc)
@@ -9583,8 +10012,9 @@ pub struct IdolOctreeWorkspace {
     norm_f16: CudaSlice<half::f16>,
     q_f16: CudaSlice<half::f16>,
     kv_f16: CudaSlice<half::f16>,
-    k_hm_f16: CudaSlice<half::f16>,
-    v_hm_f16: CudaSlice<half::f16>,
+    k_hm_f16: Vec<CudaSlice<half::f16>>,
+    v_hm_f16: Vec<CudaSlice<half::f16>>,
+    cached_cond_host: Vec<f32>,
     attn_out_f16: CudaSlice<half::f16>,
     proj_out_f16: CudaSlice<half::f16>,
     mlp_fc1_f16: CudaSlice<half::f16>,
@@ -9596,6 +10026,10 @@ pub struct IdolOctreeWorkspace {
 #[cfg(feature = "cuda")]
 impl IdolOctreeWorkspace {
     pub fn byte_size() -> usize {
+        Self::byte_size_for_blocks(4)
+    }
+
+    pub fn byte_size_for_blocks(blocks: usize) -> usize {
         let n_max = 8192usize;
         let c = 1024usize;
         let h = 16usize;
@@ -9616,7 +10050,7 @@ impl IdolOctreeWorkspace {
                 + 6 * c
                 + 3 * n_max * c
                 + n_max * 2 * c
-                + 2 * h * n_max * d
+                + 2 * blocks * h * n_max * d
                 + 2 * n_max * c
                 + n_max * m
                 + n_max * c)
@@ -9651,15 +10085,36 @@ impl IdolOctreeDecoder {
         let s = &device.stream;
         let kernels = IdolSharedKernels::new(device)?;
         let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
-        let in_proj = BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3])?;
-        let input_layer =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "input_layer", [1024, 1024])?;
-        let l_mlp0 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "l_embedder.mlp.0", [1024, 256])?;
-        let l_mlp2 =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "l_embedder.mlp.2", [1024, 1024])?;
-        let adaln_modulation =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "adaLN_modulation.1", [6144, 1024])?;
+        let in_proj =
+            BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3], &kernels.bias_f32)?;
+        let input_layer = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "input_layer",
+            [1024, 1024],
+            &kernels.bias_f32,
+        )?;
+        let l_mlp0 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "l_embedder.mlp.0",
+            [1024, 256],
+            &kernels.bias_f32,
+        )?;
+        let l_mlp2 = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "l_embedder.mlp.2",
+            [1024, 1024],
+            &kernels.bias_f32,
+        )?;
+        let adaln_modulation = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "adaLN_modulation.1",
+            [6144, 1024],
+            &kernels.bias_f32,
+        )?;
         let mut blocks = Vec::with_capacity(args.num_blocks);
         for i in 0..args.num_blocks {
             blocks.push(IdolCrossOnlyBlock::load(
@@ -9668,7 +10123,13 @@ impl IdolOctreeDecoder {
                 &format!("blocks.{i}"),
             )?);
         }
-        let out_proj = BiasedWeight::<f32>::load_f32(&mut loader, s, "out_proj", [8, 1024])?;
+        let out_proj = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "out_proj",
+            [8, 1024],
+            &kernels.bias_f32,
+        )?;
         ensure!(
             loader.remaining.is_empty(),
             "unconsumed octree decoder keys: {:?}",
@@ -9696,7 +10157,7 @@ impl IdolOctreeDecoder {
             .collect();
         let pcd_freqs = s.clone_htod(&pcd_freqs_host)?;
 
-        let ws_bytes = IdolOctreeWorkspace::byte_size();
+        let ws_bytes = IdolOctreeWorkspace::byte_size_for_blocks(args.num_blocks);
         let (free, _) = device.ctx.mem_get_info()?;
         ensure!(
             free >= ws_bytes,
@@ -9724,8 +10185,13 @@ impl IdolOctreeDecoder {
             norm_f16: s.alloc_zeros(n_max * c)?,
             q_f16: s.alloc_zeros(n_max * c)?,
             kv_f16: s.alloc_zeros(n_max * 2 * c)?,
-            k_hm_f16: s.alloc_zeros(h * n_max * d)?,
-            v_hm_f16: s.alloc_zeros(h * n_max * d)?,
+            k_hm_f16: (0..args.num_blocks)
+                .map(|_| s.alloc_zeros(h * n_max * d))
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            v_hm_f16: (0..args.num_blocks)
+                .map(|_| s.alloc_zeros(h * n_max * d))
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            cached_cond_host: Vec::new(),
             attn_out_f16: s.alloc_zeros(n_max * c)?,
             proj_out_f16: s.alloc_zeros(n_max * c)?,
             mlp_fc1_f16: s.alloc_zeros(n_max * m)?,
@@ -9794,19 +10260,82 @@ impl IdolOctreeDecoder {
         let d = 64u32;
         let m_dim = 4096u32;
         let n_ctx = 8192u32;
+        ensure!(
+            cond_latent_f32.len() == (n_ctx as usize) * 16,
+            "invalid octree conditioning latent length {} != {}",
+            cond_latent_f32.len(),
+            (n_ctx as usize) * 16
+        );
+        ensure!(
+            res_level.is_finite(),
+            "non-finite octree resolution level {res_level}"
+        );
+        let project = |weight: &BiasedWeight<half::f16>,
+                       input: Tensor<half::f16, 2>,
+                       output: &mut TensorMut<half::f16, 2>| {
+            blas.linear_f16_biased_with_fill(
+                &self.bias_fill,
+                dense(&weight.weight, s, weight.shape)?,
+                dense(&weight.bias, s, [weight.shape[0]])?,
+                input,
+                output,
+            )
+        };
 
         s.memcpy_htod(
             coords_norm_f32,
             &mut ws.coords_f32.slice_mut(0..coords_norm_f32.len()),
         )?;
-        s.memcpy_htod(cond_latent_f32, &mut ws.cond_in_f32)?;
-        let ctx_elems = n_ctx * 16;
-        unsafe {
-            s.launch_builder(&self.kernels.downcast_f32_to_f16)
-                .arg(&ws.cond_in_f32)
-                .arg(&ws.context_f16)
-                .arg(&ctx_elems)
-                .launch(grid((ctx_elems as usize).div_ceil(256), 256))?;
+        let cond_hit = ws.cached_cond_host.len() == cond_latent_f32.len()
+            && ws
+                .cached_cond_host
+                .iter()
+                .zip(cond_latent_f32)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        if !cond_hit {
+            ws.cached_cond_host.clear();
+            s.memcpy_htod(cond_latent_f32, &mut ws.cond_in_f32)?;
+            let ctx_elems = n_ctx * 16;
+            unsafe {
+                s.launch_builder(&self.kernels.downcast_f32_to_f16)
+                    .arg(&ws.cond_in_f32)
+                    .arg(&ws.context_f16)
+                    .arg(&ctx_elems)
+                    .launch(grid((ctx_elems as usize).div_ceil(256), 256))?;
+            }
+            let kv_total = u64::from(n_ctx) * u64::from(c);
+            for (blk_idx, blk) in self.blocks.iter().enumerate() {
+                project(
+                    &blk.to_kv,
+                    stage_view(&ws.context_f16, s, [n_ctx, 16])?,
+                    &mut TensorMut(stage_view(&ws.kv_f16, s, [n_ctx, 2 * c])?),
+                )?;
+                unsafe {
+                    s.launch_builder(&self.kernels.qkv_unpack_hm_f16)
+                        .arg(&ws.kv_f16)
+                        .arg(&0u64)
+                        .arg(&ws.attn_out_f16)
+                        .arg(&ws.v_hm_f16[blk_idx])
+                        .arg(&1u32)
+                        .arg(&n_ctx)
+                        .arg(&h)
+                        .arg(&d)
+                        .arg(&2i32)
+                        .launch(grid(kv_total.div_ceil(256).min(65535) as usize, 256))?;
+                    s.launch_builder(&self.kernels.l2_norm_scale_f16)
+                        .arg(&ws.attn_out_f16)
+                        .arg(&blk.k_norm)
+                        .arg(&ws.k_hm_f16[blk_idx])
+                        .arg(&n_ctx)
+                        .arg(&h)
+                        .arg(&d)
+                        .arg(&8.0f32)
+                        .arg(&1e-12f32)
+                        .arg(&n_ctx)
+                        .launch(grid((n_ctx * h) as usize, 64))?;
+                }
+            }
+            ws.cached_cond_host = cond_latent_f32.to_vec();
         }
 
         self.in_proj.run(
@@ -9903,18 +10432,7 @@ impl IdolOctreeDecoder {
         let out_ptr = ws.out_f16.device_ptr(s).0;
         let norm_f16_ptr = ws.norm_f16.device_ptr(s).0;
         let mod_ptr = ws.level_mod_f16.device_ptr(s).0;
-        let project = |weight: &BiasedWeight<half::f16>,
-                       input: Tensor<half::f16, 2>,
-                       output: &mut TensorMut<half::f16, 2>| {
-            blas.linear_f16_biased_with_fill(
-                &self.bias_fill,
-                dense(&weight.weight, s, weight.shape)?,
-                dense(&weight.bias, s, [weight.shape[0]])?,
-                input,
-                output,
-            )
-        };
-        for blk in &self.blocks {
+        for (blk_idx, blk) in self.blocks.iter().enumerate() {
             self.kernels
                 .launch_ln_f16(s, out_ptr, None, norm_f16_ptr, rows, 1e-6f32)?;
             let shift_msa_ptr = mod_ptr;
@@ -9941,24 +10459,7 @@ impl IdolOctreeDecoder {
                 stage_view(&ws.norm_f16, s, [rows, c])?,
                 &mut TensorMut(stage_view(&ws.q_f16, s, [rows, c])?),
             )?;
-            project(
-                &blk.to_kv,
-                stage_view(&ws.context_f16, s, [n_ctx, 16])?,
-                &mut TensorMut(stage_view(&ws.kv_f16, s, [n_ctx, 2 * c])?),
-            )?;
-            let kv_total = u64::from(n_ctx) * u64::from(c);
             unsafe {
-                s.launch_builder(&self.kernels.qkv_unpack_hm_f16)
-                    .arg(&ws.kv_f16)
-                    .arg(&0u64)
-                    .arg(&ws.attn_out_f16)
-                    .arg(&ws.v_hm_f16)
-                    .arg(&1u32)
-                    .arg(&n_ctx)
-                    .arg(&h)
-                    .arg(&d)
-                    .arg(&2i32)
-                    .launch(grid(kv_total.div_ceil(256).min(65535) as usize, 256))?;
                 s.launch_builder(&self.kernels.l2_norm_scale_f16)
                     .arg(&ws.q_f16)
                     .arg(&blk.q_norm)
@@ -9970,21 +10471,10 @@ impl IdolOctreeDecoder {
                     .arg(&1e-12f32)
                     .arg(&0u32)
                     .launch(grid((rows * h) as usize, 64))?;
-                s.launch_builder(&self.kernels.l2_norm_scale_f16)
-                    .arg(&ws.attn_out_f16)
-                    .arg(&blk.k_norm)
-                    .arg(&ws.k_hm_f16)
-                    .arg(&n_ctx)
-                    .arg(&h)
-                    .arg(&d)
-                    .arg(&8.0f32)
-                    .arg(&1e-12f32)
-                    .arg(&n_ctx)
-                    .launch(grid((n_ctx * h) as usize, 64))?;
             }
             let q_view = ws.q_f16.slice(0..(rows as usize) * (c as usize));
-            let k_view = ws.k_hm_f16.slice(0..(n_ctx as usize) * (c as usize));
-            let v_view = ws.v_hm_f16.slice(0..(n_ctx as usize) * (c as usize));
+            let k_view = ws.k_hm_f16[blk_idx].slice(0..(n_ctx as usize) * (c as usize));
+            let v_view = ws.v_hm_f16[blk_idx].slice(0..(n_ctx as usize) * (c as usize));
             let mut o_view = ws.attn_out_f16.slice_mut(0..(rows as usize) * (c as usize));
             ws.prefill_f16.run_f16(
                 &q_view,
@@ -10077,6 +10567,10 @@ impl IdolOctreeDecoder {
             &mut TensorMut(stage_view(&ws.logits_f32, s, [rows, 8])?),
         )?;
         let logits = s.clone_dtoh(&ws.logits_f32.slice(0..(rows as usize) * 8))?;
+        ensure!(
+            logits.iter().all(|v| v.is_finite()),
+            "non-finite octree logits"
+        );
         let mut probs = vec![0.0f32; logits.len()];
         for (l_row, p_row) in logits
             .as_chunks::<8>()
@@ -10104,6 +10598,14 @@ impl IdolOctreeDecoder {
     ) -> Result<Vec<i64>> {
         let rows = counts.len();
         ensure!(probs_flat.len() == rows * 8, "probs/counts length mismatch");
+        ensure!(
+            probs_flat.iter().all(|p| p.is_finite()),
+            "non-finite octree sampling probability"
+        );
+        ensure!(
+            counts.iter().all(|&c| c >= 0),
+            "negative octree parent sample count"
+        );
         let mut cdf = vec![[0.0f32; 8]; rows];
         for r in 0..rows {
             let row = &probs_flat[r * 8..(r + 1) * 8];
@@ -10152,6 +10654,12 @@ impl IdolOctreeDecoder {
                 u0_vec.len(),
                 group_rows.len()
             );
+            ensure!(
+                u0_vec
+                    .iter()
+                    .all(|&u| u.is_finite() && (0.0f32..=1.0f32).contains(&u)),
+                "non-finite or out-of-range octree uniform draw"
+            );
             let nf = n as f32;
             for (&r_idx, &u0_raw) in group_rows.iter().zip(u0_vec) {
                 let u0 = u0_raw / nf;
@@ -10186,6 +10694,10 @@ impl IdolOctreeDecoder {
         (num_points, max_level, seed): (i64, u32, u64),
     ) -> Result<Vec<f32>> {
         let total_pts = usize::try_from(num_points).context("num_points is negative")?;
+        ensure!(
+            (1..32).contains(&max_level),
+            "invalid octree max_level {max_level}"
+        );
         let jitter_len = total_pts
             .checked_mul(3)
             .context("num_points x 3 overflows")?;
@@ -10482,9 +10994,15 @@ impl IdolGaussianDecoder {
         let s = &device.stream;
         let kernels = IdolSharedKernels::new(device)?;
         let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
-        let in_proj = BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3])?;
-        let input_layer =
-            BiasedWeight::<f32>::load_f32(&mut loader, s, "input_layer", [1024, 1024])?;
+        let in_proj =
+            BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3], &kernels.bias_f32)?;
+        let input_layer = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "input_layer",
+            [1024, 1024],
+            &kernels.bias_f32,
+        )?;
         let mut blocks = Vec::with_capacity(args.num_blocks);
         for i in 0..args.num_blocks {
             blocks.push(IdolCrossBlock::load(
@@ -10493,7 +11011,13 @@ impl IdolGaussianDecoder {
                 &format!("blocks.{i}"),
             )?);
         }
-        let out_proj = BiasedWeight::<f32>::load_f32(&mut loader, s, "out_proj", [480, 1024])?;
+        let out_proj = BiasedWeight::<f32>::load_f32(
+            &mut loader,
+            s,
+            "out_proj",
+            [480, 1024],
+            &kernels.bias_f32,
+        )?;
         let points_offset_perturbation =
             loader.take_f32_host("points_offset_perturbation", &[32, 3])?;
         let base_offset_scale = loader.take_f32_host("base_offset_scale", &[])?[0];
@@ -10881,11 +11405,23 @@ impl IdolGaussianDecoder {
             points_f32.len() == n_anchors * 3 && features_f32.len() == n_anchors * 480,
             "invalid to_representation shapes"
         );
+        ensure!(
+            points_f32.iter().all(|v| v.is_finite()) && features_f32.iter().all(|v| v.is_finite()),
+            "non-finite Gaussian representation input"
+        );
         let rep = &self.args.representation_config;
         let base_off = base_offset_scale_override.unwrap_or(self.base_offset_scale);
+        ensure!(
+            base_off.is_finite(),
+            "non-finite Gaussian base_offset_scale {base_off}"
+        );
         let softplus = |x: f32| -> f32 { if x > 20.0f32 { x } else { x.exp().ln_1p() } };
         let scaling_offset = rep.scaling_bias + (-(-rep.scaling_bias).exp_m1()).ln();
         let opacity_offset = (rep.opacity_bias / (1.0f32 - rep.opacity_bias)).ln();
+        ensure!(
+            scaling_offset.is_finite() && opacity_offset.is_finite(),
+            "non-finite Gaussian representation bias offsets"
+        );
         let min_k2 = rep.filter_kernel_size * rep.filter_kernel_size;
         let s_quat = 0.5f64.sqrt();
 
@@ -10991,6 +11527,10 @@ impl IdolCamera {
             "expected 5 camera parameters, got {}",
             cam.len()
         );
+        ensure!(
+            cam.iter().all(|v| v.is_finite()),
+            "non-finite camera parameters"
+        );
         let norm = (cam[0] * cam[0] + cam[1] * cam[1] + cam[2] * cam[2]).sqrt() as f64;
         let (dx, dy, dz) = if norm > 1e-6 {
             (
@@ -11021,7 +11561,8 @@ impl IdolCamera {
 
 /// Device bytes the Idol denoiser, octree decoder and Gaussian decoder loaders hold for one F32 checkpoint: the
 /// attention and MLP linears (weight and bias) of the block stacks (`blocks.N`, `context_refiner.N`,
-/// `noise_refiner.N`) are F16, every other tensor stays F32.
+/// `noise_refiner.N`) plus block shift tables (`blocks.N.shift_table`, `noise_refiner.N.shift_table`) are F16,
+/// every other tensor stays F32.
 #[cfg(feature = "cuda")]
 fn idol_resident_bytes(checkpoint: &[u8]) -> Result<usize> {
     let st = safetensors::SafeTensors::deserialize(checkpoint)?;
@@ -11033,11 +11574,18 @@ fn idol_resident_bytes(checkpoint: &[u8]) -> Result<usize> {
             view.dtype()
         );
         let parts: Vec<&str> = name.split('.').collect();
-        let half = parts.len() >= 4
+        let indexed_block = parts.len() >= 3
+            && !parts[1].is_empty()
+            && parts[1].bytes().all(|b| b.is_ascii_digit());
+        let half = (parts.len() >= 4
+            && indexed_block
             && matches!(parts[0], "blocks" | "context_refiner" | "noise_refiner")
-            && parts[1].bytes().all(|b| b.is_ascii_digit())
             && matches!(parts[2], "attn" | "cross_attn" | "self_attn" | "mlp")
-            && matches!(parts.last(), Some(&"weight") | Some(&"bias"));
+            && matches!(parts.last(), Some(&"weight") | Some(&"bias")))
+            || (parts.len() == 3
+                && indexed_block
+                && matches!(parts[0], "blocks" | "noise_refiner")
+                && parts[2] == "shift_table");
         bytes += view.shape().iter().product::<usize>() * if half { 2 } else { 4 };
     }
     Ok(bytes)
@@ -11074,6 +11622,11 @@ impl IdolPipelineRuntime {
             };
             let started = std::time::Instant::now();
             let device = Device::new(options.device)?;
+            ensure!(
+                !device.info.arch.fp16_stored_half(),
+                "IdolPipelineRuntime requires native BF16 support; device architecture {} uses FP16 stored half",
+                device.info.arch
+            );
             let common = CommonOpsRef::new(&device.ctx)?;
             let ops = Ops::new(&device.ctx)?;
             let closure = std::rc::Rc::new(Closure::new(false, "Idol".into()));
@@ -11097,6 +11650,7 @@ impl IdolPipelineRuntime {
             let m3_weight_bytes = idol_resident_bytes(&den_mmap)?
                 + idol_resident_bytes(&oct_mmap)?
                 + idol_resident_bytes(&gs_mmap)?;
+            let den_pos_pe_bytes = 8192usize * 1024 * size_of::<half::f16>();
             let oct_ws_bytes = IdolOctreeWorkspace::byte_size();
             let gs_ws_bytes = IdolGaussianWorkspace::byte_size();
             let den_ws_b2 = IdolDenoiserWorkspace::byte_size(2);
@@ -11105,12 +11659,13 @@ impl IdolPipelineRuntime {
             let needed_b2 = driver_headroom
                 + min_m2_bytes
                 + m3_weight_bytes
+                + den_pos_pe_bytes
                 + den_ws_b2
                 + oct_ws_bytes
                 + gs_ws_bytes;
             let cfg_batch = if free_vram >= needed_b2 { 2 } else { 1 };
             let den_ws_bytes = if cfg_batch == 2 { den_ws_b2 } else { den_ws_b1 };
-            let m3_ws_bytes = den_ws_bytes + oct_ws_bytes + gs_ws_bytes;
+            let m3_ws_bytes = den_pos_pe_bytes + den_ws_bytes + oct_ws_bytes + gs_ws_bytes;
             let vae_reserve_bytes = driver_headroom + m3_weight_bytes + m3_ws_bytes;
             if crate::backend::diagnostics_enabled() {
                 eprintln!(
@@ -11141,6 +11696,7 @@ impl IdolPipelineRuntime {
                 denoiser.weight_bytes + octree.weight_bytes + gaussian.weight_bytes
             );
 
+            device.finish_upload()?;
             closure.freeze_fixed()?;
             closure.ready(started)?;
             Ok(Self {
@@ -11975,10 +12531,10 @@ mod tests {
         let window = packings.window.as_ref().context("insert window packing")?;
         assert_eq!((window.real_rows(), window.padded_rows()), (1120, 1120));
         let prefix = if cfg!(feature = "rocm") { 5_160_960 } else { 0 };
-        assert_eq!(tower_bytes(&geometry, &packings)?.0, 54_704_920 + prefix);
+        assert_eq!(tower_bytes(&geometry, &packings)?.0, 52_124_440 + prefix);
         // Planted mutant: the windows padded to the key tile, the recorded request bytes.
         packings.window = Some(PatchPacking::build(&[PatchGrid { h: 2, w: 2 }; 280])?);
-        assert_eq!(tower_bytes(&geometry, &packings)?.0, 131_971_864 + prefix);
+        assert_eq!(tower_bytes(&geometry, &packings)?.0, 129_391_384 + prefix);
         Ok(())
     }
 
@@ -16072,6 +16628,284 @@ mod tests {
             "I1_M3_GATE DEFECT cells outside the frozen thresholds: {defects:?}"
         );
         println!("I1_M3_GATE PASS cases=2 cfg_modes=2 e2e=PASS");
+        Ok(())
+    }
+
+    fn temp_config_dir(tag: &str, json: &serde_json::Value) -> Result<std::path::PathBuf> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ff-vision-cfg-{tag}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(json)?)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn tower_bytes_omits_k_buffer_when_rope_disabled() -> Result<()> {
+        let packing = PatchPacking::build(&[PatchGrid { h: 2, w: 2 }, PatchGrid { h: 2, w: 4 }])?;
+        let packings = VisionPackings {
+            tower: packing,
+            down: None,
+            window: None,
+        };
+        let rope_geom = VisionGeometry {
+            spec: VisionSpec::q38(),
+            patch: PATCH,
+            mlp: 4304,
+            insert_scale: 1,
+            insert_layer: None,
+            deepstack: None,
+        };
+        let no_rope_geom = VisionGeometry {
+            spec: VisionSpec {
+                rope: false,
+                ..VisionSpec::q38()
+            },
+            ..rope_geom
+        };
+        let (rope_bytes, rope_scratch) = tower_bytes(&rope_geom, &packings)?;
+        let (no_rope_bytes, no_rope_scratch) = tower_bytes(&no_rope_geom, &packings)?;
+        let saved_k = 12 * (rope_geom.hidden() as usize) * 2;
+        assert_eq!(
+            (rope_bytes - rope_scratch) - (no_rope_bytes - no_rope_scratch),
+            saved_k
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vision_geometry_honors_qwen35_output_width() -> Result<()> {
+        let mut model = ModelSpec::qwen(
+            &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
+            &serde_json::Value::Null,
+        )?;
+        model.vision.as_mut().context("vision missing")?.output = 3584;
+        let geom = VisionGeometry::from_model(&model)?;
+        assert_eq!(geom.output(), 3584);
+        assert_eq!(geom.spec.merger_fc2, 3584);
+        Ok(())
+    }
+
+    #[test]
+    fn vision_encoder_and_flux2_vae_configs_reject_invalid_bounds() -> Result<()> {
+        let valid_dino = serde_json::json!({
+            "model_type": "dinov3_vit",
+            "hidden_act": "gelu",
+            "hidden_size": 1024,
+            "intermediate_size": 4096,
+            "key_bias": false,
+            "layer_norm_eps": 1e-6,
+            "mlp_bias": true,
+            "num_attention_heads": 16,
+            "num_channels": 3,
+            "num_hidden_layers": 24,
+            "num_register_tokens": 4,
+            "patch_size": 16,
+            "proj_bias": true,
+            "query_bias": true,
+            "rope_theta": 100.0,
+            "use_gated_mlp": false,
+            "value_bias": true
+        });
+        let dir = temp_config_dir("dino-ok", &valid_dino)?;
+        let cfg = VisionEncoderConfig::from_dir(&dir)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws_gelu = cfg.workspace_bytes(512)?;
+        let mut gated = cfg.clone();
+        gated.use_gated_mlp = true;
+        assert_ne!(ws_gelu, gated.workspace_bytes(512)?);
+
+        for (tag, mut bad) in [
+            ("inter", valid_dino.clone()),
+            ("rope", valid_dino.clone()),
+            ("eps", valid_dino.clone()),
+        ] {
+            match tag {
+                "inter" => bad["intermediate_size"] = serde_json::json!(512),
+                "rope" => bad["rope_theta"] = serde_json::json!(0.0),
+                _ => bad["layer_norm_eps"] = serde_json::json!(0.0),
+            }
+            let dir = temp_config_dir(tag, &bad)?;
+            let res = VisionEncoderConfig::from_dir(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(res.is_err(), "VisionEncoderConfig accepted invalid {tag}");
+        }
+
+        let valid_vae = serde_json::json!({
+            "_class_name": "AutoencoderKLFlux2",
+            "act_fn": "silu",
+            "batch_norm_eps": 1e-4,
+            "block_out_channels": [128, 256, 512, 512],
+            "down_block_types": [
+                "DownEncoderBlock2D",
+                "DownEncoderBlock2D",
+                "DownEncoderBlock2D",
+                "DownEncoderBlock2D"
+            ],
+            "in_channels": 3,
+            "latent_channels": 32,
+            "layers_per_block": 2,
+            "mid_block_add_attention": true,
+            "norm_num_groups": 32,
+            "patch_size": [2, 2],
+            "sample_size": 1024,
+            "use_quant_conv": true
+        });
+        let dir = temp_config_dir("vae-ok", &valid_vae)?;
+        assert!(Flux2VaeConfig::from_dir(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (tag, mut bad) in [
+            ("shift33", valid_vae.clone()),
+            ("bn-eps", valid_vae.clone()),
+            ("nonmono", valid_vae.clone()),
+        ] {
+            match tag {
+                "shift33" => {
+                    bad["block_out_channels"] = serde_json::json!(vec![32u32; 33]);
+                    bad["down_block_types"] = serde_json::json!(vec!["DownEncoderBlock2D"; 33]);
+                }
+                "bn-eps" => bad["batch_norm_eps"] = serde_json::json!(0.0),
+                _ => {
+                    bad["block_out_channels"] = serde_json::json!([512, 256]);
+                    bad["down_block_types"] =
+                        serde_json::json!(["DownEncoderBlock2D", "DownEncoderBlock2D"]);
+                }
+            }
+            let dir = temp_config_dir(tag, &bad)?;
+            let res = Flux2VaeConfig::from_dir(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(res.is_err(), "Flux2VaeConfig accepted invalid {tag}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn idol_camera_octree_and_config_reject_nonfinite_and_invalid_inputs() -> Result<()> {
+        assert!(IdolCamera::from_raw(&[0.0, 1.0, 0.0, 0.5, 0.5]).is_ok());
+        for bad in [
+            [f32::NAN, 1.0, 0.0, 0.5, 0.5],
+            [0.0, f32::INFINITY, 0.0, 0.5, 0.5],
+            [0.0, 1.0, 0.0, f32::NEG_INFINITY, 0.5],
+            [0.0, 1.0, 0.0, 0.5, f32::NAN],
+        ] {
+            assert!(IdolCamera::from_raw(&bad).is_err());
+        }
+
+        let mut u0 = std::collections::BTreeMap::new();
+        u0.insert(8i64, vec![0.25f32]);
+        let valid_probs = [0.125f32; 8];
+        let sampled = IdolOctreeDecoder::systematic_sample_level(&valid_probs, &[8], &u0)?;
+        assert_eq!(sampled.iter().sum::<i64>(), 8);
+
+        let mut nan_probs = valid_probs;
+        nan_probs[3] = f32::NAN;
+        assert!(IdolOctreeDecoder::systematic_sample_level(&nan_probs, &[8], &u0).is_err());
+        assert!(IdolOctreeDecoder::systematic_sample_level(&valid_probs, &[-1], &u0).is_err());
+
+        let mut bad_u0 = std::collections::BTreeMap::new();
+        bad_u0.insert(8i64, vec![f32::NAN]);
+        assert!(IdolOctreeDecoder::systematic_sample_level(&valid_probs, &[8], &bad_u0).is_err());
+        bad_u0.insert(8i64, vec![1.5f32]);
+        assert!(IdolOctreeDecoder::systematic_sample_level(&valid_probs, &[8], &bad_u0).is_err());
+
+        let valid_idol = serde_json::json!({
+            "denoiser": {
+                "name": "LatentSeqMMFlowModel",
+                "args": {
+                    "q_token_length": 8192,
+                    "in_channels": 16,
+                    "cam_channels": 5,
+                    "model_channels": 1024,
+                    "cond_channels": 1280,
+                    "cond2_channels": 128,
+                    "num_blocks": 24,
+                    "num_refiner_blocks": 2,
+                    "num_heads": 16,
+                    "mlp_ratio": 4
+                }
+            },
+            "decoder": {
+                "name": "OctreeProbabilityFixedlenDecoder",
+                "args": {
+                    "model_channels": 1024,
+                    "cond_channels": 16,
+                    "num_blocks": 4,
+                    "num_heads": 16,
+                    "mlp_ratio": 4
+                }
+            },
+            "decoder_gs": {
+                "name": "GaussianFixedlenDecoder",
+                "args": {
+                    "in_channels": 3,
+                    "model_channels": 1024,
+                    "cond_channels": 16,
+                    "num_blocks": 16,
+                    "num_heads": 16,
+                    "mlp_ratio": 4,
+                    "representation_config": {
+                        "num_gaussians": 32,
+                        "lr": {
+                            "_xyz": 1.0,
+                            "_features_dc": 1.0,
+                            "_opacity": 1.0,
+                            "_scaling": 1.0,
+                            "_rotation": 1.0
+                        },
+                        "perturbe_size": 0.1,
+                        "3d_filter_kernel_size": 0.1,
+                        "scaling_bias": 0.04,
+                        "opacity_bias": 0.1
+                    }
+                }
+            },
+            "image_size": 1024,
+            "max_voxel_level": 8
+        });
+        let dir = temp_config_dir("idol-ok", &valid_idol)?;
+        assert!(IdolConfig::from_dir(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (tag, mut bad) in [
+            ("scale0", valid_idol.clone()),
+            ("op1", valid_idol.clone()),
+            ("filtneg", valid_idol.clone()),
+        ] {
+            let rep = &mut bad["decoder_gs"]["args"]["representation_config"];
+            match tag {
+                "scale0" => rep["scaling_bias"] = serde_json::json!(0.0),
+                "op1" => rep["opacity_bias"] = serde_json::json!(1.0),
+                _ => rep["3d_filter_kernel_size"] = serde_json::json!(-0.1),
+            }
+            let dir = temp_config_dir(tag, &bad)?;
+            let res = IdolConfig::from_dir(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(res.is_err(), "IdolConfig accepted invalid {tag}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn trellis_preprocess_and_prepare_chw_validate_inputs() -> Result<()> {
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        rgba[3] = 255;
+        rgba[(3 * 4 + 3) * 4 + 3] = 255;
+        assert!(TrellisImageConditioner::preprocess_rgba(&rgba, [4, 4, 4], 1.0).is_ok());
+        for bad_factor in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                TrellisImageConditioner::preprocess_rgba(&rgba, [4, 4, 4], bad_factor).is_err()
+            );
+        }
+        assert!(
+            TrellisImageConditioner::preprocess_rgba(&[], [1usize << (usize::BITS - 2), 1, 4], 1.0)
+                .is_err()
+        );
+        assert!(TrellisImageConditioner::prepare_chw(&[0u8; 16], [4, 4, 1], 4).is_err());
+        assert!(TrellisImageConditioner::prepare_chw(&rgba, [4, 4, 4], 4).is_err());
         Ok(())
     }
 }

@@ -127,7 +127,7 @@ pub struct GdnBlockMixer {
     z: Projection,
     output: Projection,
     plans: [GdnBlockPlan; 2],
-    tail: Option<GdnBlockPlan>,
+    tail: Option<(u32, GdnBlockPlan)>,
     core: CudaSlice<bf16>,
     normalized: CudaSlice<bf16>,
     norm: Tensor<bf16, 1>,
@@ -246,9 +246,7 @@ impl GdnBlockMixer {
             &self.plans[usize::from(!preview)]
         } else {
             ensure!(!preview, "GDN preview requires the full block");
-            self.tail
-                .as_ref()
-                .context("GDN causal tail is not prepared")?
+            resolve_tail_plan(self.tail.as_ref(), input.shape[0], "GDN")?
         };
         plan.run(stream)?;
         plan.rms_gated(
@@ -328,16 +326,30 @@ impl AttentionBlockMixer {
         let s = &device.stream;
         let hidden = weights.q_gate.shape[1];
         let (h, kv, d) = (weights.heads, weights.kv_heads, weights.dim);
+        let q_dim = h
+            .checked_mul(d)
+            .context("attention block q dimension overflow")?;
+        let q_gate_dim = q_dim
+            .checked_mul(2)
+            .context("attention block q_gate dimension overflow")?;
+        let kv_dim = kv
+            .checked_mul(d)
+            .context("attention block kv dimension overflow")?;
+        let kv_elems = usize::try_from(kv)
+            .ok()
+            .and_then(|v| v.checked_mul(weights.table.shape[0] as usize))
+            .and_then(|v| v.checked_mul(d as usize))
+            .context("attention block kv cache extent overflow")?;
         ensure!(
             h > 0
                 && kv > 0
                 && h.is_multiple_of(kv)
                 && d == 256
-                && weights.q_gate.shape == [2 * h * d, hidden]
-                && weights.k.shape == [kv * d, hidden]
+                && weights.q_gate.shape == [q_gate_dim, hidden]
+                && weights.k.shape == [kv_dim, hidden]
                 && weights.v.shape == weights.k.shape
-                && weights.output.shape == [hidden, h * d]
-                && k.len() == kv as usize * weights.table.shape[0] as usize * d as usize
+                && weights.output.shape == [hidden, q_dim]
+                && k.len() == kv_elems
                 && v.len() == k.len(),
             "attention block geometry/cache extent mismatch"
         );
@@ -652,12 +664,9 @@ impl PreNormBlock {
         prefix: u32,
     ) -> Result<Self> {
         let hidden = weights[0].shape[0];
+        let (elements, meta) = block_sequence_meta(rows, hidden)?;
         ensure!(
-            (1..=32).contains(&rows)
-                && hidden > 0
-                && weights[1].shape == [hidden]
-                && eps.is_finite()
-                && eps > 0.0,
+            weights[1].shape == [hidden] && eps.is_finite() && eps > 0.0,
             "pre-norm block geometry/epsilon mismatch"
         );
         for weight in weights {
@@ -666,10 +675,10 @@ impl PreNormBlock {
         let s = &device.stream;
         Ok(Self {
             weights,
-            normalized: s.alloc_zeros((rows * hidden) as usize)?,
-            moe_input: s.alloc_zeros((rows * hidden) as usize)?,
-            moe_output: s.alloc_zeros((rows * hidden) as usize)?,
-            metadata: s.clone_htod(&[0i32, rows as i32, rows as i32, hidden as i32, 1, 0, 0, 0])?,
+            normalized: s.alloc_zeros(elements)?,
+            moe_input: s.alloc_zeros(elements)?,
+            moe_output: s.alloc_zeros(elements)?,
+            metadata: s.clone_htod(&meta)?,
             common: CommonOpsRef::new(&device.ctx)?,
             mixer,
             rows,
@@ -693,11 +702,9 @@ impl PreNormBlock {
             rows > 0 && rows <= self.rows,
             "block active rows exceed capacity"
         );
+        let (elements, _) = block_sequence_meta(rows, self.hidden)?;
         let s = &device.stream;
-        ensure!(
-            x.len() >= (rows * self.hidden) as usize,
-            "pre-norm block input extent mismatch"
-        );
+        ensure!(x.len() >= elements, "pre-norm block input extent mismatch");
         let domain = RowDomain {
             meta: SeqRef {
                 ptr: self.metadata.device_ptr(s).0,
@@ -755,8 +762,8 @@ impl PreNormBlock {
             s.launch_builder(&ops.residual)
                 .arg(&mut x.slice_mut(..))
                 .arg(&self.moe_output)
-                .arg(&((rows * self.hidden) as i32))
-                .launch(flat((rows * self.hidden) as usize))?;
+                .arg(&(elements as i32))
+                .launch(flat(residual_launch_items(elements)))?;
         }
         if !preview {
             self.prefix = self
@@ -778,7 +785,7 @@ struct BlockMoe {
     ops: PrefillOps,
     router: RouteOps,
     plans: [BlockRoutePlan; 2],
-    tail: Option<BlockRoutePlan>,
+    tail: Option<(u32, BlockRoutePlan)>,
     logits: CudaSlice<bf16>,
     ids: CudaSlice<i32>,
     weights: CudaSlice<f32>,
@@ -792,7 +799,6 @@ struct BlockMoe {
     gu_host: Vec<u64>,
     dn_host: Vec<u64>,
     live_host: Vec<u32>,
-    epoch: u64,
     scratch: CudaSlice<u8>,
     _route_scratch: CudaSlice<u8>,
     _valid: CudaSlice<i32>,
@@ -856,11 +862,10 @@ impl BlockMoe {
             gu: s.alloc_zeros(256)?,
             dn: s.alloc_zeros(256)?,
             live: s.alloc_zeros(256)?,
-            generation: s.alloc_zeros(256)?,
+            generation: s.clone_htod(&block_moe_generation_init())?,
             gu_host: vec![0; 256],
             dn_host: vec![0; 256],
             live_host: vec![0; 256],
-            epoch: 0,
             scratch: s.alloc_zeros(bytes as usize)?,
             _route_scratch: route_scratch,
             _valid: valid,
@@ -876,14 +881,8 @@ impl BlockMoe {
         x: Tensor<bf16, 2>,
     ) -> Result<()> {
         let rows = x.shape[0];
-        self.epoch = self
-            .epoch
-            .checked_add(1)
-            .context("cohort generation overflow")?;
-        s.memcpy_htod(&self.gu_host, &mut self.gu)?;
-        s.memcpy_htod(&self.dn_host, &mut self.dn)?;
+        // mask_from_slots reads only slot_valid on device; GEMM pointers come from *_host and generation stays non-zero.
         s.memcpy_htod(&self.live_host, &mut self.live)?;
-        s.memcpy_htod(&[self.epoch; 256], &mut self.generation)?;
         self.ops.prefill_contribute(
             s,
             MoePrefillContribute {
@@ -944,9 +943,7 @@ impl BlockMoe {
             &self.plans[usize::from(!preview)]
         } else {
             ensure!(!preview, "MoE preview requires the full block");
-            self.tail
-                .as_ref()
-                .context("MoE causal tail is not prepared")?
+            resolve_tail_plan(self.tail.as_ref(), rows, "MoE")?
         };
         plan.run(s)?;
         let mut selected = [0i32; 256];
@@ -1098,6 +1095,7 @@ impl BlockForward {
         use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
         use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
         let spec = crate::model_spec::ModelSpec::read(directory)?;
+        validate_clover_block_geometry(&spec)?;
         let manifest = MappedCheckpoint::open(directory)?.manifest(&spec, LoadPolicy::TextOnly)?;
         let plan =
             PreNormBlock::model_residency(device, &spec, &manifest, capacity, device_budget_bytes)?;
@@ -1245,28 +1243,35 @@ impl BlockForward {
     }
 
     pub(crate) fn prepare_causal_rows(&mut self, device: &Device, rows: u32) -> Result<()> {
-        ensure!((1..=32).contains(&rows), "causal setup rows must be 1..32");
-        self.tail_rows = rows;
-        if rows == 32 {
+        if !causal_tail_action(self.tail_rows, rows)? {
             return Ok(());
         }
+        self.tail_rows = 0;
         for block in &mut self.layers {
-            let projections = match &mut block.mixer {
+            match &mut block.mixer {
                 BlockMixer::Gdn(m) => {
-                    m.tail = Some(m.plans[1].causal_rows(&device.ctx, rows)?);
-                    vec![&m.qkv, &m.a, &m.b, &m.z, &m.output]
+                    m.tail = Some((rows, m.plans[1].causal_rows(&device.ctx, rows)?));
+                    for projection in [&m.qkv, &m.a, &m.b, &m.z, &m.output] {
+                        self.blas.prepare_request_fixed(
+                            rows,
+                            projection.weight.shape[0],
+                            projection.weight.shape[1],
+                        )?;
+                    }
                 }
-                BlockMixer::Attention(m) => vec![&m.q_gate, &m.key, &m.value, &m.output],
-            };
-            for projection in projections {
-                self.blas.prepare_request_fixed(
-                    rows,
-                    projection.weight.shape[0],
-                    projection.weight.shape[1],
-                )?;
+                BlockMixer::Attention(m) => {
+                    for projection in [&m.q_gate, &m.key, &m.value, &m.output] {
+                        self.blas.prepare_request_fixed(
+                            rows,
+                            projection.weight.shape[0],
+                            projection.weight.shape[1],
+                        )?;
+                    }
+                }
             }
         }
-        self.moe.tail = Some(self.moe.plans[1].causal_rows(&device.ctx, rows)?);
+        self.moe.tail = Some((rows, self.moe.plans[1].causal_rows(&device.ctx, rows)?));
+        self.tail_rows = rows;
         Ok(())
     }
 
@@ -1279,7 +1284,6 @@ impl BlockForward {
                 device.stream.memset_zeros(&mut m.history)?;
             }
         }
-        self.tail_rows = 0;
         Ok(())
     }
 
@@ -1432,6 +1436,80 @@ impl BlockForward {
     }
 }
 
+fn block_sequence_meta(rows: u32, hidden: u32) -> Result<(usize, [i32; 8])> {
+    ensure!(
+        (1..=32).contains(&rows) && hidden > 0,
+        "pre-norm block geometry mismatch"
+    );
+    let elements = rows
+        .checked_mul(hidden)
+        .filter(|&n| n <= i32::MAX as u32)
+        .context("pre-norm block element extent overflow")?;
+    let rows = rows as i32;
+    Ok((elements as usize, [0, rows, rows, rows, 1, 0, 0, 0]))
+}
+
+fn residual_launch_items(elements: usize) -> usize {
+    if elements.is_multiple_of(8) {
+        elements / 8
+    } else {
+        elements
+    }
+}
+
+fn causal_tail_action(prepared: u32, requested: u32) -> Result<bool> {
+    ensure!(
+        (1..=32).contains(&requested),
+        "causal setup rows must be 1..32"
+    );
+    Ok(requested != 32 && prepared != requested)
+}
+
+fn resolve_tail_plan<'a, T>(tail: Option<&'a (u32, T)>, rows: u32, label: &str) -> Result<&'a T> {
+    let (prepared, plan) = tail.with_context(|| format!("{label} causal tail is not prepared"))?;
+    ensure!(
+        *prepared == rows,
+        "{label} causal tail width {prepared} != active rows {rows}"
+    );
+    Ok(plan)
+}
+
+fn block_moe_generation_init() -> [u64; 256] {
+    [1; 256]
+}
+
+fn validate_clover_block_geometry(spec: &crate::model_spec::ModelSpec) -> Result<()> {
+    ensure!(!spec.layers.is_empty(), "block model has no layers");
+    ensure!(
+        spec.layers
+            .iter()
+            .all(|layer| layer.ffn == crate::model_spec::FfnKind::Moe),
+        "block model requires MoE FFN on every layer"
+    );
+    ensure!(
+        spec.hidden == 2048
+            && spec.q_heads == 16
+            && spec.kv_heads == 2
+            && spec.head_dim == 256
+            && spec.rotary_dim == 64,
+        "block forward requires hidden=2048 q_heads=16 kv_heads=2 head_dim=256 rotary_dim=64"
+    );
+    let moe = spec.moe.as_ref().context("block MoE config missing")?;
+    ensure!(
+        moe.experts == 256
+            && moe.experts_per_tok == 8
+            && moe.expert_intermediate == 512
+            && moe.shared_intermediate == 512,
+        "block forward requires experts=256 top_k=8 expert_inter=512 shared_inter=512"
+    );
+    let gdn = GdnSpec::from_model(spec)?;
+    ensure!(
+        gdn.hv == 32 && gdn.conv_dim()? == 8192,
+        "block forward requires GDN hv=32 conv_dim=8192"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 fn transpose_state(x: &[f32]) -> Vec<f32> {
     (0..x.len())
@@ -1471,4 +1549,74 @@ fn cache_values(
             result
         }
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn block_sequence_meta_sets_row_capacity_and_bounds_elements() -> Result<()> {
+        let (elements, meta) = block_sequence_meta(32, 16)?;
+        assert_eq!(elements, 512);
+        assert_eq!(meta, [0, 32, 32, 32, 1, 0, 0, 0]);
+        assert!(meta[3] >= meta[2] && meta[3] > 0);
+        assert!(block_sequence_meta(32, (i32::MAX as u32 / 32) + 1).is_err());
+        assert!(block_sequence_meta(0, 2048).is_err());
+        assert!(block_sequence_meta(33, 2048).is_err());
+        assert!(block_sequence_meta(16, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn causal_tail_action_and_resolution_enforce_width_and_preserve_cache() -> Result<()> {
+        assert!(!causal_tail_action(5, 32)?);
+        assert!(!causal_tail_action(5, 5)?);
+        assert!(causal_tail_action(5, 3)?);
+        assert!(causal_tail_action(0, 0).is_err());
+        assert!(causal_tail_action(0, 33).is_err());
+        let tail = (7u32, 99u32);
+        assert_eq!(*resolve_tail_plan(Some(&tail), 7, "GDN")?, 99);
+        assert!(resolve_tail_plan(Some(&tail), 5, "GDN").is_err());
+        assert!(resolve_tail_plan::<u32>(None, 5, "MoE").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_clover_block_geometry_accepts_fixture_and_rejects_mismatches() -> Result<()> {
+        let root: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/clover_config.json"))?;
+        let generation: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/clover_generation_config.json"
+        ))?;
+        let base = crate::model_spec::ModelSpec::clover(&root, &generation)?;
+        validate_clover_block_geometry(&base)?;
+
+        let mut bad_hidden = base.clone();
+        bad_hidden.hidden = 1024;
+        assert!(validate_clover_block_geometry(&bad_hidden).is_err());
+
+        let mut bad_heads = base.clone();
+        bad_heads.q_heads = 8;
+        assert!(validate_clover_block_geometry(&bad_heads).is_err());
+
+        let mut bad_moe = base.clone();
+        bad_moe.moe.as_mut().context("moe")?.experts = 128;
+        assert!(validate_clover_block_geometry(&bad_moe).is_err());
+
+        let mut empty_layers = base;
+        empty_layers.layers.clear();
+        assert!(validate_clover_block_geometry(&empty_layers).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn residual_launch_items_and_generation_init_match_kernel_contracts() {
+        assert_eq!(residual_launch_items(32 * 2048), 8192);
+        assert_eq!(flat(residual_launch_items(32 * 2048)).grid_dim.0, 32);
+        assert_eq!(residual_launch_items(15), 15);
+        let init = block_moe_generation_init();
+        assert_eq!(init.len(), 256);
+        assert!(init.iter().all(|&g| g != 0));
+    }
 }
