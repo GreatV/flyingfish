@@ -1915,7 +1915,12 @@ pub fn image_sample(
     (device, _runtime): (usize, &Path),
     rows: &[f32],
     text: &[bf16],
+    low_precision_attention: bool,
 ) -> Result<Vec<f32>> {
+    ensure!(
+        !low_precision_attention,
+        "low-precision attention is CUDA-only"
+    );
     let dev = TpuDevice::open_default(device)?;
     let (sampled, _) = image_sample_with_device(&dev, model, layout, rows, text)?;
     Ok(sampled)
@@ -2534,6 +2539,10 @@ pub fn image_latents(
     options: &ImageRunOptions,
     request: &ImageRequest,
 ) -> Result<ImageLatents> {
+    ensure!(
+        !options.low_precision_attention,
+        "low-precision attention is CUDA-only"
+    );
     let dev = TpuDevice::open_default(options.device)?;
     image_latents_with_device(&dev, model, request, None)
 }

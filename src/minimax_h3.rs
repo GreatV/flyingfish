@@ -2267,6 +2267,7 @@ pub fn run_minimax_h3_i2va(
     request: &MiniMaxH3I2vaRequest,
     tokenizer: (&Path, &crate::serve::detok::Shared),
     options: crate::RunOptions,
+    low_precision_attention: bool,
 ) -> Result<H3Output> {
     crate::backend::with_verbose(options.verbose, || {
         let prepared = request.prepare(tokenizer)?;
@@ -2276,6 +2277,7 @@ pub fn run_minimax_h3_i2va(
             &prepared,
             (options.device, &options.runtime_dir),
             request.gguf.as_deref(),
+            low_precision_attention,
         )
     })
 }
@@ -2380,6 +2382,7 @@ pub fn run_hyperflow_h3_video(
     request: &HyperFlowH3Request,
     tokenizer: (&Path, &crate::serve::detok::Shared),
     options: crate::RunOptions,
+    low_precision_attention: bool,
 ) -> Result<H3Output> {
     crate::backend::with_verbose(options.verbose, || {
         let bf16 = load_hyperflow_component(&request.model, "fl2va_bf16", false)?;
@@ -2427,6 +2430,7 @@ pub fn run_hyperflow_h3_video(
             component,
             &prepared,
             (options.device, &options.runtime_dir),
+            low_precision_attention,
         )
     })
 }
@@ -3283,6 +3287,7 @@ pub fn unpatchify_latents(
 pub struct ImageRunOptions {
     pub device: usize,
     pub runtime_dir: PathBuf,
+    pub low_precision_attention: bool,
 }
 
 /// One edit reference: upright RGB8. The pipeline encodes it.

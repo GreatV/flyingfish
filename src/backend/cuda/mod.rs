@@ -57,6 +57,7 @@ pub mod latent_window_attention;
 pub(crate) mod linear;
 #[cfg(feature = "cuda")]
 mod linear_calibrate;
+mod lowp_attention;
 mod markov;
 #[cfg(feature = "cuda")]
 mod markov_calibrate;

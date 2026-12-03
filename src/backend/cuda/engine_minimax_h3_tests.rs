@@ -6558,6 +6558,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         &crate::minimax_h3::ImageRunOptions {
             device: 0,
             runtime_dir: pipe_runtime,
+            low_precision_attention: false,
         },
         &gate.cells[0].1,
     )?;
@@ -7159,7 +7160,7 @@ fn end_to_end_generates_from_seeds() -> Result<()> {
     let mut seed43 = None;
     for (cell, seed) in [("A", 42), ("P", 42), ("B", 42), ("A", 43)] {
         let request = seeded_request(&s0, cell, seed)?;
-        let generated = super::pipeline::run(&model, &lora, &request, (0, &runtime), None)?;
+        let generated = super::pipeline::run(&model, &lora, &request, (0, &runtime), None, false)?;
         let o = &generated.output;
         println!(
             "H3_E2E cell={cell} seed={seed} frames={} size={}x{} samples={} rate={} video_u8_mean={:.3}",
@@ -7454,8 +7455,8 @@ fn gguf_end_to_end_measurement_against_the_bf16_path() -> Result<()> {
     let request = seeded_request(&s0, "A", 42)?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-gguf-e2e-{}", std::process::id()));
     fs::create_dir(&runtime)?;
-    let bf16 = super::generate(&model, &lora, &request, (0, &runtime), None)?;
-    let quantized = super::generate(&model, &lora, &request, (0, &runtime), Some(&gguf))?;
+    let bf16 = super::generate(&model, &lora, &request, (0, &runtime), None, false)?;
+    let quantized = super::generate(&model, &lora, &request, (0, &runtime), Some(&gguf), false)?;
     fs::remove_dir_all(&runtime)?;
     let (a, b) = (&bf16, &quantized);
     ensure!(
@@ -8281,6 +8282,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             (
                 placement,
                 crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
+                false,
             ),
         )?;
         println!("H3_IMAGE_DIT setup=ok");
@@ -8416,6 +8418,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
                 (
                     Placement::Streamed,
                     crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
+                    false,
                 ),
             )?;
             let context = BlockContext {
@@ -8498,6 +8501,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             (
                 placement,
                 crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
+                false,
             ),
         )?;
         let kernels = BlockKernels::new(&device)?;
@@ -8882,7 +8886,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
             (&spec, &image_spec),
             &layout,
             (&dir, &manifest),
-            (placement, visits),
+            (placement, visits, false),
         )?;
         let kernels = BlockKernels::new(&device)?;
         let context = BlockContext {
@@ -9158,7 +9162,7 @@ fn image_dit_2048_streamed_admission() -> Result<()> {
         (&spec, &image_spec),
         &layout,
         (&dir, &manifest),
-        (Placement::Streamed, visits),
+        (Placement::Streamed, visits, false),
     )?;
     let host_budget = dit.placement.host_budget;
     let plan = dit
@@ -9829,8 +9833,11 @@ fn image_e2e_teacher(job: &ImageE2eTeacher<'_>, defects: &mut Vec<&'static str>)
         (0, job.runtime),
         job.rows,
         &text,
-        Some(&mut trace),
-        entering.as_deref(),
+        super::ImageSampleTrace {
+            trace: Some(&mut trace),
+            entering: entering.as_deref(),
+        },
+        false,
     )?;
     let prefix = job.layout.reference_rows * width;
     let generated = job.layout.image_indices.len() - job.layout.reference_rows;
@@ -10023,6 +10030,7 @@ fn image_e2e_run_pass(
         let options = crate::minimax_h3::ImageRunOptions {
             device: 0,
             runtime_dir: runtime.clone(),
+            low_precision_attention: false,
         };
         let (latents, text) = super::pipeline::image_pass(model, &options, &request, Some(&noise))?;
         ensure!(
@@ -10091,6 +10099,7 @@ fn image_e2e_run_control(model: &Path, arm_a: &Path, edit: bool) -> Result<f64> 
         let options = crate::minimax_h3::ImageRunOptions {
             device: 0,
             runtime_dir: runtime.clone(),
+            low_precision_attention: false,
         };
         let latents = super::image_latents(model, &options, &request)?;
         ensure!(
@@ -10849,6 +10858,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
     let options = ImageRunOptions {
         device: 0,
         runtime_dir: runtime.clone(),
+        low_precision_attention: false,
     };
     let result = (|| -> Result<()> {
         // A gate leg posts a bound for the text encoder's stage: its record is planted once,
@@ -11286,12 +11296,13 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
         };
         let request_b = &requests[1];
         let mut reference = if let Some(lora) = &lora {
-            pipeline::run(&model, lora, request_b, (0, &runtime), None)?
+            pipeline::run(&model, lora, request_b, (0, &runtime), None, false)?
         } else {
             pipeline::run_hyperflow(
                 (&base, &model.join("fl2va_int8_convrot")),
                 request_b,
                 (0, &runtime),
+                false,
             )?
         };
         reference.video_decoded = Default::default();
@@ -11321,6 +11332,7 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
             (lora.as_deref(), None),
             &options,
             requests.iter().cloned().map(Ok),
+            false,
         )?;
         ensure!(
             session.render(&requests[0])?.video != fresh.video,
@@ -11469,6 +11481,7 @@ fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
                 (47, 379, (8, (6.0, 3.0)), "a boat passing a stone pier"),
             )?]
             .map(Ok),
+            false,
         )?;
         let tiers = session
             .dit_tiers()
@@ -11567,6 +11580,7 @@ fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Res
                 (47, 379, (8, (6.0, 3.0)), "a boat passing a stone pier"),
             )?]
             .map(Ok),
+            false,
         )?;
         let [
             (conditioner, conditioner_disk),

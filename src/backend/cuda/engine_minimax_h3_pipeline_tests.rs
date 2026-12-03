@@ -731,7 +731,10 @@ fn one_shot_request_host_buffers_reduce_the_dit_host_budget() -> Result<()> {
     let remaining = tight.host_remaining;
     assert!(charge_request_host(&mut tight, "video_request_host", &[remaining, 1]).is_err());
     assert!(charge_request_host(&mut tight, "video_request_host", &[usize::MAX, 1]).is_err());
-    assert_eq!(charge_request_host(&mut tight, "video_request_host", &[remaining])?, remaining);
+    assert_eq!(
+        charge_request_host(&mut tight, "video_request_host", &[remaining])?,
+        remaining
+    );
     assert_eq!(tight.host_remaining, 0);
     Ok(())
 }
@@ -891,7 +894,12 @@ fn conv_decoder_gate<const SERIAL: bool>(
             Some(device.stream.clone_htod(&values)?)
         };
         let mut budget = H3Budget::sample(&device)?;
-        let produced = keyframes((&device, &blas, &mut budget), &model, &request, eps.as_ref())?;
+        let produced = keyframes(
+            (&device, &blas, &mut budget),
+            &model,
+            &request,
+            eps.as_ref(),
+        )?;
         ensure!(
             produced.len() == anchors.len(),
             "Runner FAIL conv anchor count"
@@ -1260,7 +1268,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 (&device, &mut blas, &mut budget),
                 (&component, None, None),
                 (&spec, &layout),
-                (request.evaluations, 1, request.shifts),
+                (request.evaluations, 1, request.shifts, false),
                 &mut |budget, args, bind_ffn| {
                     choose_single_video_dit(
                         budget,
@@ -1422,6 +1430,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 (0, &runtime),
                 None,
                 NoiseDraws::Recorded(input),
+                false,
             )?;
             let replay = generated
                 .replay
@@ -2023,7 +2032,7 @@ fn hyperflow_conditioner_effect_gpu() -> Result<()> {
             (&device, &mut blas, &mut dit_budget),
             (&component, None, None),
             (&spec, &layout),
-            (request.evaluations, 1, request.shifts),
+            (request.evaluations, 1, request.shifts, false),
             &mut |budget, args, bind_ffn| {
                 choose_single_video_dit(
                     budget,

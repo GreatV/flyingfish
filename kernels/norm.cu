@@ -2219,4 +2219,110 @@ extern "C" __global__ __launch_bounds__(kQkRopeThreads, 6) void rmsnorm_rotary_k
         *reinterpret_cast<const uint4*>(value + src + lane * 8);
   }
 }
+
+#if !defined(__HIP__)
+#include "lowp_quant.cuh"
+
+// 128-wide int8 Q and one f32 scale per row-head. Does not store BF16 Q.
+extern "C" __global__ __launch_bounds__(kQkRopeThreads, 4) void rmsnorm_rotary_q_i8(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, int8_t* q, float* q_scale,
+    const __nv_bfloat16* table, int start, int rows, int q_heads, int dim, int rotary, int capacity,
+    float eps) {
+    if (dim != 128 || q == nullptr || q_scale == nullptr || !qk_rope_aligned(x) || !qk_rope_aligned(q)) {
+        __trap();
+        return;
+    }
+    __shared__ alignas(16) __nv_bfloat16 s_w[kQkRopeMaxDim];
+    __shared__ alignas(16) __nv_bfloat16 s_buf[kQkRopeWarps][kQkRopeMaxDim];
+    size_t hr = 0;
+    int head = 0, pos = 0;
+    if (!qk_rope_setup(w, s_w, rows, q_heads, dim, rotary, capacity, start, &hr, &head, &pos)) return;
+    const int warp = threadIdx.x >> 5;
+    qk_rope_norm_head(x + hr * dim, s_w, s_buf[warp], table, pos, dim, rotary, eps);
+    lowp_store_i8_row(s_buf[warp], q + hr * dim, q_scale + hr);
+}
+
+// One block per 64-row query tile and head. Four warps write the tile, then one channel mean.
+extern "C" __global__ __launch_bounds__(128) void rmsnorm_rotary_q_blockmean(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, int8_t* q, float* q_scale, float* q_bar,
+    const __nv_bfloat16* table, int start, int rows, int q_heads, int dim, int rotary, int capacity,
+    float eps) {
+    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1 || dim != 128 ||
+        rows <= 0 || q_heads <= 0 || gridDim.y != q_heads || rotary < 0 || rotary > dim ||
+        (rotary & 1) != 0 || capacity <= 0 ||
+        start < 0 || q == nullptr || q_scale == nullptr || q_bar == nullptr || table == nullptr ||
+        !qk_rope_aligned(x) || !qk_rope_aligned(w) || !qk_rope_aligned(q)) {
+        __trap();
+        return;
+    }
+    const int tile = (int)blockIdx.x;
+    const int head = (int)blockIdx.y;
+    const int row0 = tile * 64;
+    if (row0 >= rows) {
+        __trap();
+        return;
+    }
+    const int tile_rows = rows - row0 < 64 ? rows - row0 : 64;
+    const int first_pos = start + row0;
+    const int last_pos = first_pos + tile_rows - 1;
+    if (first_pos < start || first_pos < 0 || last_pos < first_pos || last_pos >= capacity) {
+        __trap();
+        return;
+    }
+    __shared__ alignas(16) __nv_bfloat16 s_w[128];
+    __shared__ alignas(16) __nv_bfloat16 s_buf[4][128];
+    __shared__ alignas(16) __nv_bfloat16 tile_q[64 * 128];
+    if (threadIdx.x < 16) {
+        *reinterpret_cast<uint4*>(&s_w[threadIdx.x * 8]) =
+            *reinterpret_cast<const uint4*>(&w[threadIdx.x * 8]);
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int local = warp; local < tile_rows; local += 4) {
+        const int row = row0 + local;
+        const int pos = start + row;
+        const size_t hr = (size_t)row * (size_t)q_heads + (size_t)head;
+        qk_rope_norm_head(x + hr * (size_t)dim, s_w, s_buf[warp], table, pos, dim, rotary, eps);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) tile_q[local * 128 + lane + 32 * i] = s_buf[warp][lane + 32 * i];
+    }
+    __syncthreads();
+    lowp_quantize_centered_tile(tile_q, tile_rows, q, q_scale,
+                                 q_bar + ((size_t)tile * (size_t)q_heads + (size_t)head) * 128, row0,
+                                 q_heads, head);
+}
+
+// BF16 K and V use the standard head-major slots. fp8 also stores e4m3 V and its scale.
+extern "C" __global__ __launch_bounds__(kQkRopeThreads, 4) void rmsnorm_rotary_kv_lowp(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* value, __nv_bfloat16* k,
+    __nv_bfloat16* v, uint8_t* v_e4m3, float* v_scale, const __nv_bfloat16* table, int start, int rows,
+    int kv_heads, int dim, int rotary, int capacity, float eps, int fp8) {
+    if (dim != 128 || (fp8 != 0 && fp8 != 1) || !qk_rope_aligned(x) || !qk_rope_aligned(value) ||
+        !qk_rope_aligned(k) || !qk_rope_aligned(v) ||
+        (fp8 == 1 && (v_e4m3 == nullptr || v_scale == nullptr))) {
+        __trap();
+        return;
+    }
+    __shared__ alignas(16) __nv_bfloat16 s_w[kQkRopeMaxDim];
+    __shared__ alignas(16) __nv_bfloat16 s_buf[kQkRopeWarps][kQkRopeMaxDim];
+    size_t hr = 0;
+    int head = 0, pos = 0;
+    if (!qk_rope_setup(w, s_w, rows, kv_heads, dim, rotary, capacity, start, &hr, &head, &pos)) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t src = hr * dim;
+    const size_t dst = ((size_t)head * capacity + pos) * dim;
+    __nv_bfloat16* const buf = s_buf[warp];
+    qk_rope_norm_head(x + src, s_w, buf, table, pos, dim, rotary, eps);
+    if (lane < (dim >> 3)) {
+        *reinterpret_cast<uint4*>(k + dst + lane * 8) = *reinterpret_cast<const uint4*>(&buf[lane * 8]);
+        *reinterpret_cast<uint4*>(v + dst + lane * 8) =
+            *reinterpret_cast<const uint4*>(value + src + lane * 8);
+    }
+    if (fp8) {
+        lowp_store_e4m3_row(value + src, v_e4m3 + dst, v_scale + ((size_t)head * capacity + pos));
+    }
+}
+#endif
 #endif /* ff-sm80 */

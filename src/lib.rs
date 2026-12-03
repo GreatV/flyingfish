@@ -35,6 +35,8 @@ pub mod gguf;
 pub mod haru;
 pub mod kv;
 pub mod linear_plan;
+#[cfg(test)]
+mod lowp_capture;
 pub mod magi2;
 pub mod media;
 pub mod minimax_h3;
