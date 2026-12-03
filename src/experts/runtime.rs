@@ -1591,6 +1591,17 @@ impl Residency {
         Ok(self.host_block[layer as usize][expert as usize])
     }
 
+    #[cfg(any(test, feature = "cuda", feature = "rocm"))]
+    pub(crate) fn dispatch_with_host_blocks(
+        &mut self,
+        layer: u32,
+        routes: &[Route],
+    ) -> Result<(&Dispatch, &[u32])> {
+        self.dispatch(layer, routes)?;
+        let index = layer as usize;
+        Ok((&self.dispatches[index], &self.host_block[index]))
+    }
+
     pub fn free_host_blocks(&self) -> u32 {
         u32::try_from(self.free_blocks.len()).expect("free host block count fits u32")
     }
@@ -2357,6 +2368,46 @@ pub(crate) mod tests {
         assert_eq!((entry.expert, entry.victim), (candidate, victim));
         residency.record_copy(&[entry.slot], event)?;
         Ok(entry)
+    }
+
+    #[test]
+    fn compact_host_weights_follow_sorted_unique_dispatch() -> Result<()> {
+        let mut residency = build(6, 2)?;
+        let host = (0..8)
+            .filter(|&i| matches!(residency.ledger().tier(0, i), Ok(Tier::Host)))
+            .collect::<Vec<_>>();
+        assert!(host.len() >= 2);
+        let a = host[0];
+        let b = host[1];
+        let blocks = [residency.host_block(0, a)?, residency.host_block(0, b)?];
+        residency.begin_token()?;
+        let (dispatch, physical) = residency.dispatch_with_host_blocks(
+            0,
+            &[
+                route(0, 0, b),
+                route(0, 1, 0),
+                route(1, 2, b),
+                route(1, 3, a),
+            ],
+        )?;
+        assert_eq!(dispatch.host_experts, [a, b]);
+        assert_eq!(
+            dispatch
+                .host_experts
+                .iter()
+                .map(|&id| physical[id as usize])
+                .collect::<Vec<_>>(),
+            blocks
+        );
+        assert_eq!(
+            dispatch
+                .host
+                .iter()
+                .map(|hit| hit.expert)
+                .collect::<Vec<_>>(),
+            [1, 1, 0]
+        );
+        Ok(())
     }
 
     #[test]
