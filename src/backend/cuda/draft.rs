@@ -418,11 +418,12 @@ impl Draft {
     #[cfg(feature = "cuda")]
     pub(super) fn capture_staged(
         &mut self,
+        depth: usize,
         target: (&CudaSlice<bf16>, &CudaSlice<bf16>),
         compute: Compute<'_>,
     ) -> Result<()> {
         match &mut self.runtime {
-            Runtime::Staged(d) => d.capture(target, compute),
+            Runtime::Staged(d) => d.capture(depth, target, compute),
             Runtime::Dense(_) => anyhow::bail!("staged capture requires a native draft"),
         }
     }
@@ -443,10 +444,10 @@ impl Draft {
         start: usize,
         target: (&CudaSlice<bf16>, &CudaSlice<bf16>),
         compute: Compute<'_>,
-        graph: bool,
+        execution: (bool, Option<usize>),
     ) -> Result<Vec<u32>> {
         match &mut self.runtime {
-            Runtime::Staged(d) => d.propose_joint(owner, anchor, start, target, compute, graph),
+            Runtime::Staged(d) => d.propose_joint(owner, anchor, start, target, compute, execution),
             Runtime::Dense(_) => anyhow::bail!("joint native pool requires a staged draft"),
         }
     }
@@ -2309,9 +2310,10 @@ mod tests {
                     .filter(|v| **v != 123.0)
                     .count();
             }
-            let run_heads = |combined: &mut CudaSlice<f32>,
-                             tokens: &mut CudaSlice<u32>,
-                             confidences: &mut CudaSlice<f32>|
+            let mut proposal_fault = s.alloc_zeros::<u32>(1)?;
+            let mut run_heads = |combined: &mut CudaSlice<f32>,
+                                 tokens: &mut CudaSlice<u32>,
+                                 confidences: &mut CudaSlice<f32>|
              -> Result<()> {
                 for row in 0..rows {
                     unsafe {
@@ -2321,6 +2323,8 @@ mod tests {
                             .arg(&mut combined.slice_mut(row * v..(row + 1) * v))
                             .arg(&mut tokens.slice_mut(row..row + 1))
                             .arg(&(v as i32))
+                            .arg(&mut proposal_fault)
+                            .arg(&(row as u32))
                             .launch(grid(1, 1024))?;
                     }
                 }
@@ -2336,6 +2340,7 @@ mod tests {
                         .arg(&(h as i32))
                         .arg(&(rank as i32))
                         .arg(&(v as i32))
+                        .arg(&proposal_fault)
                         .launch(grid(rows, 256))?;
                 }
                 Ok(())

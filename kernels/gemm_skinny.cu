@@ -41,6 +41,15 @@ __device__ __forceinline__ void mma_1688(float (&d)[4], unsigned a0, unsigned a1
 }
 
 constexpr int WT_BYTES = NW * RT * LDS * 2;
+
+__device__ __forceinline__ unsigned bf16_pair_to_fp16(unsigned bits) {
+  const float a = __uint_as_float(bits << 16);
+  const float b = __uint_as_float(bits & 0xffff0000u);
+  return __half_as_ushort(__float2half_rn(a)) |
+         ((unsigned)__half_as_ushort(__float2half_rn(b)) << 16);
+}
+
+template <bool Canonical = false>
 __device__ __forceinline__ void stage8(void* dst, const void* src, int alive) {
   unsigned x = 0u, y = 0u, z = 0u, w = 0u;
   if (alive == 8 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
@@ -63,10 +72,14 @@ __device__ __forceinline__ void stage8(void* dst, const void* src, int alive) {
     z = (unsigned)e4 | ((unsigned)e5 << 16);
     w = (unsigned)e6 | ((unsigned)e7 << 16);
   }
+  if constexpr (Canonical) {
+    x = bf16_pair_to_fp16(x); y = bf16_pair_to_fp16(y);
+    z = bf16_pair_to_fp16(z); w = bf16_pair_to_fp16(w);
+  }
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_u32(dst)), "r"(x), "r"(y), "r"(z), "r"(w));
 }
 
-template <typename Output>
+template <typename Output, bool CanonicalWeight = false>
 __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, const __half* __restrict__ X,
                                                 Output* __restrict__ Y, int out_features, int in_features, long ldw,
                                                 int m, int tiny) {
@@ -141,7 +154,7 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
         if (alive > 8) alive = 8;
         src = W + (size_t)(row0 + r) * ldw + k;
       }
-      stage8(wbuf + r * LDS + seg * 8, src, alive);
+      stage8<CanonicalWeight>(wbuf + r * LDS + seg * 8, src, alive);
     }
     __syncwarp();
   };
@@ -224,6 +237,11 @@ __device__ __forceinline__ void skinny_project(const __half* __restrict__ W, con
     }
     __syncthreads();
   }
+}
+
+extern "C" __global__ __launch_bounds__(NT_) void gemm_skinny_bf16_weight_f16_input_f32(
+    const __half* W, const __half* X, float* Y, int out_features, int in_features, long ldw, int m) {
+  skinny_project<float, true>(W, X, Y, out_features, in_features, ldw, m, 0);
 }
 
 extern "C" __global__ __launch_bounds__(NT_) void gemm_skinny_bf16(const __half* __restrict__ W,

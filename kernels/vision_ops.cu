@@ -452,6 +452,10 @@ extern "C" __global__ void vision_upcast_f32(
 #endif
 }
 
+extern "C" __global__ void bf16_words_to_f32(const __nv_bfloat16* input, float* output, uint32_t count) {
+    vision_upcast(input, output, count);
+}
+
 extern "C" __global__ void vision_bias_f32(
     const float* input, const float* bias, float* output, uint32_t rows, uint32_t width) {
     if (!vision_flat_launch() || !input || !bias || !output || !rows || !width) { __trap(); return; }

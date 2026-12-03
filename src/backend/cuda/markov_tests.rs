@@ -17,6 +17,109 @@ use std::{hint::black_box, path::Path, time::Instant};
 #[path = "markov_reference.rs"]
 mod reference;
 
+#[test]
+#[ignore = "requires a GPU window"]
+fn staged_score_faults_gpu() -> Result<()> {
+    use crate::backend::cuda::{cubin, moe::testing::capture, ops::grid};
+    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    let d = Device::new(0)?;
+    d.finish_upload()?;
+    let s = &d.stream;
+    let module = cubin::module(&d.ctx, "markov")?;
+    let validate = module.load_function("validate_draft_anchor")?;
+    let sum = module.load_function("sum_argmax_f32")?;
+    let embed = module.load_function("guarded_parent_embedding")?;
+    let confidence = module.load_function("concat_dot")?;
+    let v = 1031usize;
+    let mut base = s.alloc_zeros::<f32>(v)?;
+    let mut bias = s.alloc_zeros::<f32>(v)?;
+    let mut scores = s.clone_htod(&vec![123.0f32; v + 1])?;
+    let mut anchor = s.alloc_zeros::<u32>(1)?;
+    let mut ids = s.clone_htod(&[0u32, 0, 0, 0xabcd])?;
+    let mut fault = s.alloc_zeros::<u32>(1)?;
+    let one = if d.info.arch.fp16_stored_half() {
+        bf16::from_bits(0x3c00)
+    } else {
+        bf16::ONE
+    };
+    let table = s.clone_htod(&vec![one; v])?;
+    let weights = s.clone_htod(&[one; 2])?;
+    let mut parent = s.alloc_zeros::<bf16>(1)?;
+    let mut raw = s.alloc_zeros::<f32>(1)?;
+    let graph = capture(s, || {
+        unsafe {
+            s.launch_builder(&validate)
+                .arg(&mut anchor)
+                .arg(&mut ids)
+                .arg(&mut fault)
+                .arg(&(v as u32))
+                .launch(grid(1, 1))?;
+            for row in 0..2 {
+                s.launch_builder(&sum)
+                    .arg(&base)
+                    .arg(&bias)
+                    .arg(&mut scores.slice_mut(..v))
+                    .arg(&mut ids.slice_mut(row + 1..row + 2))
+                    .arg(&(v as i32))
+                    .arg(&mut fault)
+                    .arg(&(row as u32))
+                    .launch(grid(1, 1024))?;
+            }
+            s.launch_builder(&embed)
+                .arg(&table)
+                .arg(&ids.slice(1..2))
+                .arg(&fault)
+                .arg(&mut parent)
+                .arg(&1i32)
+                .launch(grid(1, 32))?;
+            s.launch_builder(&confidence)
+                .arg(&table)
+                .arg(&table)
+                .arg(&ids.slice(..1))
+                .arg(&ids.slice(1..))
+                .arg(&weights)
+                .arg(&mut raw)
+                .arg(&1i32)
+                .arg(&1i32)
+                .arg(&1i32)
+                .arg(&(v as i32))
+                .arg(&fault)
+                .launch(grid(1, 256))?;
+        }
+        Ok(())
+    })?;
+    for (case, expected) in [(0, 0u32), (1, 2), (2, 2), (3, 2), (4, 1), (0, 0)] {
+        let mut a = vec![0.0f32; v];
+        let mut b = vec![0.0f32; v];
+        a[7] = 7.0;
+        a[1025] = 7.0;
+        match case {
+            1 => a[0] = f32::NAN,
+            2 => a.fill(f32::NAN),
+            3 => {
+                a[v - 1] = f32::MAX;
+                b[v - 1] = f32::MAX;
+            }
+            _ => (),
+        }
+        s.memcpy_htod(&a, &mut base)?;
+        s.memcpy_htod(&b, &mut bias)?;
+        s.memcpy_htod(&[if case == 4 { v as u32 } else { 3 }], &mut anchor)?;
+        graph.launch()?;
+        let actual = s.clone_dtoh(&ids)?;
+        ensure!(s.clone_dtoh(&fault)? == [expected] && actual[3] == 0xabcd);
+        ensure!(s.clone_dtoh(&scores.slice(v..))? == [123.0]);
+        if expected == 0 {
+            ensure!(actual[..3] == [3, 7, 7] && s.clone_dtoh(&parent)? == [one]);
+            ensure!(s.clone_dtoh(&raw)? == [2.0]);
+        } else {
+            ensure!(actual[1..3] == [0, 0] && s.clone_dtoh(&parent)? == [bf16::ZERO]);
+            ensure!(s.clone_dtoh(&raw)?[0].is_nan());
+        }
+    }
+    Ok(())
+}
+
 const BATCH_COUNTS: [usize; 16] = [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 129];
 
 #[test]
