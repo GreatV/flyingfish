@@ -17,6 +17,8 @@ pub mod backend;
 pub mod bench;
 #[cfg(any(feature = "cuda", test))]
 pub mod breeze;
+#[cfg(test)]
+mod build_cache;
 pub mod canary;
 pub mod checkpoint;
 pub mod config;

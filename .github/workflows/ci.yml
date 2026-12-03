@@ -65,6 +65,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.nocuda == 'true'
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -73,7 +77,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: no-cuda
+          key: no-cuda-test-opt1
+          env-vars: CARGO
       - run: cargo --locked clippy --no-default-features --all-targets -- -D warnings
       - run: cargo --locked test --no-default-features --all-targets
 
@@ -85,6 +90,10 @@ jobs:
     env:
       CUDA_ARCH_LIST: "8.6;8.9"
       CARGO_BUILD_JOBS: "4"
+      FF_KERNEL_CACHE_DIR: "${{ runner.temp }}/ff-kernel-cache"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
     steps:
       - name: Install build tools and Rust
         run: |
@@ -94,6 +103,12 @@ jobs:
           sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.0 --component clippy --component rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v6
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ff-kernel-cache
+          key: ff-kernel-v1-cuda13.2-sm86-sm89-${{ hashFiles('kernels/**', 'device/**', 'third_party/flash-attention/**', 'third_party/cutlass/include/**', 'build.rs', 'src/build_arch.rs', 'src/build_cache.rs') }}
+          restore-keys: |
+            ff-kernel-v1-cuda13.2-sm86-sm89-
       - uses: Swatinem/rust-cache@v2
         with:
           key: cuda-13.2-sm86-sm89
@@ -101,10 +116,9 @@ jobs:
       - name: Install pinned native device toolchain
         run: |
           rustup toolchain install nightly-2026-10-06 --profile minimal --component rust-src,llvm-tools,llvm-bitcode-linker,rustfmt,clippy --target nvptx64-nvidia-cuda
-          RUSTFLAGS='-C target-cpu=sm_86' cargo +nightly-2026-10-06 --locked build --manifest-path device/Cargo.toml --target nvptx64-nvidia-cuda -Z build-std=core --release
       - name: Check native device source
         run: |
           cargo +nightly-2026-10-06 --locked fmt --manifest-path device/Cargo.toml --all --check
-          RUSTFLAGS='-C target-cpu=sm_86' cargo +nightly-2026-10-06 --locked clippy --manifest-path device/Cargo.toml --target nvptx64-nvidia-cuda -Z build-std=core --release --offline -- -D warnings
+          RUSTFLAGS='-C target-cpu=sm_86' cargo +nightly-2026-10-06 --locked clippy --manifest-path device/Cargo.toml --target nvptx64-nvidia-cuda -Z build-std=core --release -- -D warnings
       - run: cargo --locked clippy --all-targets -- -D warnings
       - run: cargo --locked test --workspace --all-targets
