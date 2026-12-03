@@ -1,9 +1,10 @@
 //! QK is INT8 m16n8k32. PV is e4m3 on sm_89, sm_90, and sm_120, and FP16 on sm_80 and sm_86.
+//! sm_120 loads Q, K, and V by TMA from lowp_attention_sm120. sm_90 stays on lowp_attention.
 //! Dynamic shared memory is 41728 bytes for e4m3 and 49664 bytes for FP16.
 //! Setup accepts sm_80, sm_86, sm_89, sm_90, and sm_120.
 
 use crate::backend::cuda::Device;
-use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig};
+use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 #[cfg(any(feature = "cuda", test))]
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Context, Result, bail, ensure};
@@ -32,6 +33,7 @@ pub(crate) struct LowpKernels {
     pub quantize_k: CudaFunction,
     pub attention: CudaFunction,
     pub fp8: bool,
+    pub tma: bool,
     pub shared: u32,
     #[cfg(any(feature = "cuda", test))]
     pub registers: i32,
@@ -76,12 +78,22 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
     let norm = super::cubin::module(ctx, "norm")?;
     let module = super::cubin::module(ctx, "lowp_attention")?;
     let fp8 = lowp_pv_e4m3(&device.info.arch);
+    let cap = match &device.info.arch {
+        DeviceArchitecture::Cuda(cap) => *cap,
+        other => bail!("low-precision attention is not implemented for capability {other}"),
+    };
+    let tma = attention_uses_tma(cap);
+    ensure!(!tma || fp8, "low-precision TMA requires e4m3 PV");
     let symbol = if fp8 {
         "attention_lowp_d128_fp8"
     } else {
         "attention_lowp_d128_fp16"
     };
-    let attention = module.load_function(symbol)?;
+    let attention = if tma {
+        super::cubin::module(ctx, attention_cubin(cap))?.load_function(symbol)?
+    } else {
+        module.load_function(symbol)?
+    };
     let registers = attention.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
     let local_bytes = attention.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
     ensure!(
@@ -116,6 +128,7 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
         quantize_k: module.load_function("lowp_k_quantize_i8")?,
         attention,
         fp8,
+        tma,
         shared,
         registers,
         local_bytes,
@@ -126,6 +139,8 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
             "{}",
             serde_json::json!({"low_precision_attention": {
                 "symbol": symbol,
+                "cubin": attention_cubin(cap),
+                "tma": bound.tma,
                 "registers": bound.registers,
                 "local_bytes": bound.local_bytes,
                 "dynamic_shared_bytes": bound.shared,
@@ -267,6 +282,217 @@ pub(crate) fn k_quantize_launch(rows: usize, heads: usize) -> Result<LaunchConfi
     })
 }
 
+#[cfg(any(feature = "cuda", test))]
+fn attention_cubin(cap: u32) -> &'static str {
+    match cap {
+        120 => "lowp_attention_sm120",
+        _ => "lowp_attention",
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn attention_uses_tma(cap: u32) -> bool {
+    cap == 120
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn lowp_tma_u8_geometry(
+    base: u64,
+    dims: [usize; 3],
+    strides_elems: [usize; 2],
+    box_dims: [u32; 3],
+) -> Result<([u64; 3], [u64; 2], [u32; 3])> {
+    ensure!(
+        base != 0 && base.is_multiple_of(16),
+        "low-precision TMA base 0x{base:x} is not 16-byte aligned"
+    );
+    ensure!(
+        dims.iter().all(|&d| d > 0 && d <= u32::MAX as usize),
+        "low-precision TMA dimensions {dims:?} out of range"
+    );
+    ensure!(
+        box_dims[0] == 128 && box_dims.iter().all(|&b| b > 0 && b <= 256),
+        "low-precision TMA box {box_dims:?} requires a 128-byte inner slab"
+    );
+    let mut strides_bytes = [0u64; 2];
+    for (dst, elems) in strides_bytes.iter_mut().zip(strides_elems) {
+        let bytes = u64::try_from(elems).context("low-precision TMA stride")?;
+        ensure!(
+            bytes > 0 && bytes.is_multiple_of(16) && bytes < (1u64 << 40),
+            "low-precision TMA byte stride {bytes} violates 16B alignment or 40-bit limit"
+        );
+        *dst = bytes;
+    }
+    Ok((
+        [
+            u64::try_from(dims[0])?,
+            u64::try_from(dims[1])?,
+            u64::try_from(dims[2])?,
+        ],
+        strides_bytes,
+        box_dims,
+    ))
+}
+
+#[cfg(feature = "cuda")]
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+struct LowpTensorMap(cudarc::driver::sys::CUtensorMap);
+
+#[cfg(feature = "cuda")]
+unsafe impl crate::backend::gpu::DeviceRepr for LowpTensorMap {}
+
+#[cfg(feature = "cuda")]
+fn encode_lowp_tma_u8(
+    base: u64,
+    dims: [usize; 3],
+    strides_elems: [usize; 2],
+    box_dims: [u32; 3],
+) -> Result<LowpTensorMap> {
+    use cudarc::driver::sys::{
+        CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
+        CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeTiled,
+    };
+    let (global_dim, global_strides, box_dim) =
+        lowp_tma_u8_geometry(base, dims, strides_elems, box_dims)?;
+    let element_strides = [1u32, 1, 1];
+    let mut map = CUtensorMap { opaque: [0; 16] };
+    let status = unsafe {
+        cuTensorMapEncodeTiled(
+            &mut map,
+            CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            3,
+            base as *mut std::ffi::c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    };
+    ensure!(
+        status == CUresult::CUDA_SUCCESS,
+        "cuTensorMapEncodeTiled failed: {status:?}"
+    );
+    Ok(LowpTensorMap(map))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fp8Launch<'a> {
+    pub q: &'a CudaSlice<i8>,
+    pub q_scale: &'a CudaSlice<f32>,
+    pub k: &'a CudaSlice<i8>,
+    pub k_scale: &'a CudaSlice<f32>,
+    pub v: &'a CudaSlice<u8>,
+    pub v_scale: &'a CudaSlice<f32>,
+    pub out: &'a CudaSlice<half::bf16>,
+    pub rows: usize,
+    pub heads: usize,
+    pub shared: u32,
+    pub tma: bool,
+}
+
+pub(crate) fn launch_fp8(
+    s: &Arc<CudaStream>,
+    function: &CudaFunction,
+    attn: &Fp8Launch<'_>,
+) -> Result<()> {
+    let launch = attention_launch(attn.rows, attn.heads, attn.shared)?;
+    let rows_i = i32::try_from(attn.rows)?;
+    let heads_i = i32::try_from(attn.heads)?;
+    if attn.tma {
+        launch_fp8_tma(s, function, attn, launch, rows_i, heads_i)?;
+    } else {
+        unsafe {
+            s.launch_builder(function)
+                .arg(attn.q)
+                .arg(attn.q_scale)
+                .arg(attn.k)
+                .arg(attn.k_scale)
+                .arg(attn.v)
+                .arg(attn.v_scale)
+                .arg(attn.out)
+                .arg(&rows_i)
+                .arg(&heads_i)
+                .launch(launch)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn launch_fp8_tma(
+    s: &Arc<CudaStream>,
+    function: &CudaFunction,
+    attn: &Fp8Launch<'_>,
+    launch: LaunchConfig,
+    rows_i: i32,
+    heads_i: i32,
+) -> Result<()> {
+    use crate::backend::gpu::DevicePtr;
+    s.context().bind_to_thread()?;
+    let (q_addr, q_guard) = attn.q.device_ptr(s);
+    let (k_addr, k_guard) = attn.k.device_ptr(s);
+    let (v_addr, v_guard) = attn.v.device_ptr(s);
+    let q_stride = attn
+        .heads
+        .checked_mul(DIM)
+        .context("low-precision TMA Q stride")?;
+    let kv_stride = attn
+        .rows
+        .checked_mul(DIM)
+        .context("low-precision TMA K stride")?;
+    let tmap_q = encode_lowp_tma_u8(
+        q_addr,
+        [DIM, attn.heads, attn.rows],
+        [DIM, q_stride],
+        [DIM as u32, 1, 64],
+    )?;
+    let tmap_k = encode_lowp_tma_u8(
+        k_addr,
+        [DIM, attn.rows, attn.heads],
+        [DIM, kv_stride],
+        [DIM as u32, 64, 1],
+    )?;
+    let tmap_v = encode_lowp_tma_u8(
+        v_addr,
+        [DIM, attn.rows, attn.heads],
+        [DIM, kv_stride],
+        [DIM as u32, 64, 1],
+    )?;
+    unsafe {
+        s.launch_builder(function)
+            .arg(&tmap_q)
+            .arg(&tmap_k)
+            .arg(&tmap_v)
+            .arg(attn.q_scale)
+            .arg(attn.k_scale)
+            .arg(attn.v_scale)
+            .arg(attn.out)
+            .arg(&rows_i)
+            .arg(&heads_i)
+            .launch(launch)?;
+    }
+    drop((q_guard, k_guard, v_guard));
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn launch_fp8_tma(
+    s: &Arc<CudaStream>,
+    function: &CudaFunction,
+    attn: &Fp8Launch<'_>,
+    launch: LaunchConfig,
+    rows_i: i32,
+    heads_i: i32,
+) -> Result<()> {
+    let _ = (s, function, attn, launch, rows_i, heads_i);
+    bail!("low-precision TMA is CUDA-only");
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::flash::Flash;
@@ -281,6 +507,40 @@ mod tests {
 
     const REL_L2_BAR: f64 = 0.025;
     const TILE_SWAP_REL_L2: f64 = 0.01;
+
+    #[test]
+    fn lowp_tma_selects_sm120_only() -> Result<()> {
+        assert_eq!(super::attention_cubin(89), "lowp_attention");
+        assert_eq!(super::attention_cubin(80), "lowp_attention");
+        assert_eq!(super::attention_cubin(86), "lowp_attention");
+        assert_eq!(super::attention_cubin(75), "lowp_attention");
+        assert_eq!(super::attention_cubin(90), "lowp_attention");
+        assert_eq!(super::attention_cubin(120), "lowp_attention_sm120");
+        assert!(super::attention_uses_tma(120));
+        for cap in [75u32, 80, 86, 89, 90] {
+            assert!(!super::attention_uses_tma(cap), "cap {cap}");
+        }
+        let (dims, strides, box_dims) =
+            super::lowp_tma_u8_geometry(0x1000, [128, 56, 128], [128, 128 * 56], [128, 1, 64])?;
+        assert_eq!(dims, [128, 56, 128]);
+        assert_eq!(strides, [128, 7168]);
+        assert_eq!(box_dims, [128, 1, 64]);
+        let kv =
+            super::lowp_tma_u8_geometry(0x2000, [128, 128, 56], [128, 128 * 128], [128, 64, 1])?;
+        assert_eq!(kv.1, [128, 16384]);
+        assert_eq!(kv.2, [128, 64, 1]);
+        assert!(
+            super::lowp_tma_u8_geometry(0x1000, [128, 56, 128], [128, 7168], [64, 1, 64]).is_err()
+        );
+        assert!(
+            super::lowp_tma_u8_geometry(0x1008, [128, 56, 128], [128, 7168], [128, 1, 64]).is_err()
+        );
+        assert!(super::lowp_tma_u8_geometry(0, [128, 56, 128], [128, 7168], [128, 1, 64]).is_err());
+        assert!(
+            super::lowp_tma_u8_geometry(0x1000, [128, 56, 128], [128, 7169], [128, 1, 64]).is_err()
+        );
+        Ok(())
+    }
     const SYNTH_ROWS: usize = 37717;
     const HEADS: usize = 56;
 
@@ -347,6 +607,15 @@ mod tests {
         match &device.info.arch {
             DeviceArchitecture::Cuda(89) => Ok(()),
             other => bail_capability(other),
+        }
+    }
+
+    fn require_sm120(device: &Device) -> Result<()> {
+        match &device.info.arch {
+            DeviceArchitecture::Cuda(120) => Ok(()),
+            other => {
+                anyhow::bail!("lowp_attention_fp8_tma requires capability 120, found {other}")
+            }
         }
     }
 
@@ -1704,14 +1973,115 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CUDA sm120"]
+    fn lowp_attention_fp8_tma() -> Result<()> {
+        let device = Device::new(0)?;
+        require_sm120(&device)?;
+        let bound = super::bind(&device)?;
+        ensure!(
+            bound.tma
+                && bound.fp8
+                && bound.local_bytes == 0
+                && bound.registers <= 160
+                && bound.shared == super::FP8_SHARED,
+            "bind tma={} fp8={} registers={} local={} shared={}",
+            bound.tma,
+            bound.fp8,
+            bound.registers,
+            bound.local_bytes,
+            bound.shared
+        );
+        let kernels = Kernels::load(&device)?;
+        let (rows, heads) = (197usize, 2usize);
+        ensure!(
+            rows / 64 >= 3 && rows % 64 != 0,
+            "rows={rows} does not cover three full tiles and a partial tail"
+        );
+        let q = fill(rows, heads, false);
+        let k = fill(rows, heads, true);
+        let v = fill(rows, heads, true);
+        let q_d = kernels.upload(&q)?;
+        let k_d = kernels.upload(&k)?;
+        let v_d = kernels.upload(&v)?;
+        let flash = kernels.bf16(&q_d, &k_d, &v_d, rows, heads)?;
+        let quantized = kernels.row_scales(&q_d, &k_d, &v_d, rows, heads, false)?;
+        let count = rows * heads * super::DIM;
+        let out = kernels.stream.alloc_zeros::<bf16>(count)?;
+        super::launch_fp8(
+            &kernels.stream,
+            &bound.attention,
+            &super::Fp8Launch {
+                q: &quantized.q,
+                q_scale: &quantized.q_scale,
+                k: &quantized.k,
+                k_scale: &quantized.k_scale,
+                v: &quantized.v,
+                v_scale: &quantized.v_scale,
+                out: &out,
+                rows,
+                heads,
+                shared: bound.shared,
+                tma: true,
+            },
+        )?;
+        let lowp = kernels.stream.clone_dtoh(&out)?;
+        let fp8_rel = rel_l2(&lowp, &flash)?;
+        let tail_start = (rows / 64) * 64;
+        let tail = rel_l2(
+            &rows_slice(&lowp, heads, tail_start, rows),
+            &rows_slice(&flash, heads, tail_start, rows),
+        )?;
+        ensure!(
+            fp8_rel > 0.0 && fp8_rel <= REL_L2_BAR,
+            "fp8 rel_l2 {fp8_rel} bar {REL_L2_BAR}"
+        );
+        ensure!(tail <= REL_L2_BAR, "tail rel_l2 {tail} bar {REL_L2_BAR}");
+        let q_host = kernels.stream.clone_dtoh(&quantized.q_scale)?;
+        let k_host = kernels.stream.clone_dtoh(&quantized.k_scale)?;
+        let q_rot = neighbour_token_scales(&q_host, rows, heads, false);
+        let k_rot = neighbour_token_scales(&k_host, rows, heads, true);
+        let q_scale = kernels.stream.clone_htod(&q_rot)?;
+        let k_scale = kernels.stream.clone_htod(&k_rot)?;
+        let control_out = kernels.stream.alloc_zeros::<bf16>(count)?;
+        super::launch_fp8(
+            &kernels.stream,
+            &bound.attention,
+            &super::Fp8Launch {
+                q: &quantized.q,
+                q_scale: &q_scale,
+                k: &quantized.k,
+                k_scale: &k_scale,
+                v: &quantized.v,
+                v_scale: &quantized.v_scale,
+                out: &control_out,
+                rows,
+                heads,
+                shared: bound.shared,
+                tma: true,
+            },
+        )?;
+        let control_host = kernels.stream.clone_dtoh(&control_out)?;
+        let control = rel_l2(&control_host, &flash)?;
+        ensure!(
+            control > REL_L2_BAR,
+            "index control rel_l2 {control} does not exceed {REL_L2_BAR}"
+        );
+        println!(
+            "cuda_sm=120 tma=1 cubin=lowp_attention_sm120 fp8_rel_l2={fp8_rel:.8} tail_rel_l2={tail:.8} control_rel_l2={control:.8}"
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "CUDA sm89"]
     fn lowp_attention_both_kernels() -> Result<()> {
         let device = Device::new(0)?;
         require_sm89(&device)?;
         let bound = super::bind(&device)?;
         ensure!(
-            bound.local_bytes == 0 && bound.registers <= 160,
-            "bind registers={} local={}",
+            !bound.tma && bound.local_bytes == 0 && bound.registers <= 160,
+            "bind tma={} registers={} local={}",
+            bound.tma,
             bound.registers,
             bound.local_bytes
         );
@@ -1898,6 +2268,46 @@ mod tests {
                         ensure!(!required && !trap, "sm_{sm} {name} missing");
                     }
                 }
+            }
+        }
+        if built.contains(&90) {
+            ensure!(
+                super::super::cubin::bytes("lowp_attention_sm90", 90).is_none(),
+                "lowp_attention_sm90 is in the sm_90 build"
+            );
+            println!("lowp_attention_sm90 sm_90 ABSENT");
+        }
+        if built.contains(&120) {
+            let Some(bytes) = super::super::cubin::bytes("lowp_attention_sm120", 120) else {
+                anyhow::bail!("lowp_attention_sm120 missing from the sm_120 build");
+            };
+            let path = std::env::temp_dir()
+                .join(format!("lowp-attention-sm120-{}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("lowp sm120 cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump sm120 resources")?;
+            let _ = std::fs::remove_file(&path);
+            let dump = String::from_utf8_lossy(&resources.stdout);
+            let err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources lowp_attention_sm120 status {} {err}",
+                resources.status
+            );
+            match cubin_resources(&dump, "attention_lowp_d128_fp8") {
+                Some((reg, stack, local)) => {
+                    println!(
+                        "lowp_attention_sm120 sm_120 attention_lowp_d128_fp8 REG={reg} STACK={stack} LOCAL={local}"
+                    );
+                    ensure!(
+                        reg <= 160 && stack == 0 && local == 0,
+                        "lowp_attention_sm120 REG={reg} STACK={stack} LOCAL={local}"
+                    );
+                }
+                None => anyhow::bail!("lowp_attention_sm120 attention_lowp_d128_fp8 missing"),
             }
         }
         Ok(())

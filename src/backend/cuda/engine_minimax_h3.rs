@@ -4828,19 +4828,23 @@ fn launch_low_precision(
     if lowp.fp8 {
         let v = buffers.v_e4m3.as_ref().context("e4m3 V")?;
         let scale = buffers.v_scale.as_ref().context("e4m3 V scale")?;
-        unsafe {
-            s.launch_builder(&lowp.attention)
-                .arg(&buffers.q)
-                .arg(&buffers.q_scale)
-                .arg(&buffers.k)
-                .arg(&buffers.k_scale)
-                .arg(v)
-                .arg(scale)
-                .arg(&work.v_raw)
-                .arg(&rows_i)
-                .arg(&heads_i)
-                .launch(attention)?;
-        }
+        crate::backend::cuda::lowp_attention::launch_fp8(
+            s,
+            &lowp.attention,
+            &crate::backend::cuda::lowp_attention::Fp8Launch {
+                q: &buffers.q,
+                q_scale: &buffers.q_scale,
+                k: &buffers.k,
+                k_scale: &buffers.k_scale,
+                v,
+                v_scale: scale,
+                out: &work.v_raw,
+                rows,
+                heads,
+                shared: lowp.shared,
+                tma: lowp.tma,
+            },
+        )?;
     } else {
         unsafe {
             let q_bar = buffers.q_bar.as_ref().context("q block mean")?;
