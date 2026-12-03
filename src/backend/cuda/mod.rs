@@ -109,11 +109,16 @@ pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
 }
 
 /// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
-/// The holders of one kernel share its function, so a smaller request keeps the larger limit.
+/// The holders of one kernel share its function, so a smaller request keeps the larger limit, and
+/// the read of the limit and its raise never interleave with another thread's.
 pub(crate) fn set_max_dynamic_shared_bytes(function: &CudaFunction, bytes: u32) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
         use cudarc::driver::sys::CUfunction_attribute_enum as Attribute;
+        static LIMIT_RAISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _raise = LIMIT_RAISE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("dynamic shared memory limit mutex poisoned"))?;
         let current =
             function.get_attribute(Attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)?;
         if i64::from(bytes) > i64::from(current) {
