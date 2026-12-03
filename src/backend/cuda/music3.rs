@@ -1409,7 +1409,7 @@ pub(crate) fn generate_inner(
     use super::engine_music3_syn::Music3Syn;
 
     let spec = crate::music3::SynSpec::read(model)?;
-    let length = spec.latent_length(request.frames);
+    let length = spec.latent_length(request.frames)?;
     let channels = spec.in_channels as usize;
     ensure!(!request.prompt_ids.is_empty(), "empty AR prompt");
     ensure!(

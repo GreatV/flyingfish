@@ -255,7 +255,7 @@ impl Music3Syn {
         }
         let mut condition_plans = 0usize;
         for frames in 1..=max_length {
-            if spec.latent_length(frames) == max_length {
+            if spec.latent_length(frames)? == max_length {
                 prepare(
                     frames,
                     spec.cond_out as usize,
@@ -1040,7 +1040,7 @@ impl Music3Syn {
         audio: &mut CudaSlice<bf16>,
     ) -> Result<()> {
         let s = &self.stream;
-        let length = self.spec.latent_length(frames);
+        let length = self.spec.latent_length(frames)?;
         ensure!(length <= self.max_length, "length exceeds workspace");
         self.condition_encode(ws, condition_input, frames)?;
         let channels = self.spec.in_channels as usize;
@@ -1110,7 +1110,7 @@ impl Music3Syn {
         let cond_hidden = self.spec.cond_hidden as usize;
         let cond_out = self.spec.cond_out as usize;
         let layers = self.spec.cond_layers as usize;
-        let length = self.spec.latent_length(frames);
+        let length = self.spec.latent_length(frames)?;
         ensure!(
             input.len() == frames * layers * cond_hidden
                 && ws.cond.len() >= length * cond_out

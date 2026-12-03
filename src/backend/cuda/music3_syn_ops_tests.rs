@@ -431,7 +431,7 @@ mod encoder {
             .context("frozen condition_encoder rmse bound missing")?;
 
         let frames = 25usize;
-        let length = engine.spec.latent_length(frames);
+        let length = engine.spec.latent_length(frames)?;
         ensure!(length == 86, "unexpected latent length {length}");
         let cond_out = engine.spec.cond_out as usize;
         let want = tensor_f32(&view, "condition_encoder")?;
@@ -566,7 +566,7 @@ mod vocoder_gate {
             .as_f64()
             .context("vocoder rmse bound missing")?;
 
-        let length = engine.spec.latent_length(25);
+        let length = engine.spec.latent_length(25)?;
         let channels = engine.spec.in_channels as usize;
         let total: usize = engine.spec.upsampling.iter().map(|r| *r as usize).product();
         let latent = super::tensor_bf16(&view, "syn_vocoder_latent")?;
@@ -759,7 +759,7 @@ mod end_to_end {
             .as_f64()
             .context("final_audio rmse bound missing")?;
 
-        let length = engine.spec.latent_length(25);
+        let length = engine.spec.latent_length(25)?;
         let total: usize = engine.spec.upsampling.iter().map(|r| *r as usize).product();
         let initial = super::tensor_bf16(&view, "syn_x_t_000")?;
         let cond_input = super::tensor_bf16(&view, "condition_input")?;
@@ -892,7 +892,7 @@ mod e2e {
             std::env::var("FF_MUSIC3_MODEL").context("model dir")?,
         ))?;
         let frames = 25usize;
-        let length = spec.latent_length(frames);
+        let length = spec.latent_length(frames)?;
         let channels = spec.in_channels as usize;
         let initial = tensor_f32(&view, "syn_x_t_000")?;
         ensure!(
@@ -972,7 +972,7 @@ mod e2e {
 
         let device = Device::new(0)?;
         let spec = crate::music3::SynSpec::read(&model)?;
-        let count = spec.in_channels as usize * spec.latent_length(25);
+        let count = spec.in_channels as usize * spec.latent_length(25)?;
         ensure!(drawn_latent.len() == count, "drawn latent extent");
         let module = super::super::cubin::module(&device.ctx, "sample")?;
         let philox = module.load_function("philox_normal_bf16")?;
@@ -1085,7 +1085,7 @@ mod e2e {
                 vec![
                     1usize,
                     spec.latent_channels as usize,
-                    spec.latent_length(input.request.frames),
+                    spec.latent_length(input.request.frames)?,
                 ]
             };
             let latent_view =
@@ -1150,7 +1150,7 @@ mod e2e {
         // latent as the stage input.
         let device = Device::new(0)?;
         let spec = crate::music3::SynSpec::read(&model)?;
-        let length = spec.latent_length(25);
+        let length = spec.latent_length(25)?;
         let total: usize = spec.upsampling.iter().map(|r| *r as usize).product();
         let mut engine = Music3Syn::load(&model, &device, length)?;
         let mut ws = Music3Syn::workspace(&engine.spec, &device, length)?;
@@ -1288,7 +1288,7 @@ mod pair_flow {
         let s = engine.stream.clone();
         let channels = engine.spec.in_channels as usize;
         let cond_dim = engine.spec.cond_out as usize;
-        let length = engine.spec.latent_length(25);
+        let length = engine.spec.latent_length(25)?;
         let timesteps = tensor_f32(&view, "syn_timesteps")?;
 
         // Pair call on step 0 inputs: x_t_000 + cond_000, t = timesteps[0].
