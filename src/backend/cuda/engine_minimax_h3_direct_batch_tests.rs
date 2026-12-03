@@ -281,21 +281,26 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
 /// The arena a blocked fill writes into must not free before the fill joins. A FIFO
 /// shard blocks the worker in its O_DIRECT open until a writer appears, so the owner's
 /// drop is observed in two orders: the tier's (join first) and the freed-arena-first
-/// control that mirrors the reversed declaration order.
+/// control that mirrors the reversed declaration order. Each fill reads its own FIFO:
+/// a writer's open of one FIFO waits for that FIFO's reader alone, whatever the order
+/// the two workers reach their opens in.
 #[test]
 fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("ff-h3-filldrop-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let fifo = dir.join("blocked.bin");
-    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
-        .context("fifo path encoding")?;
-    let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
-    ensure!(rc == 0, "mkfifo {fifo:?} failed: {rc}");
+    let tier_fifo = dir.join("tier.bin");
+    let control_fifo = dir.join("control.bin");
+    for fifo in [&tier_fifo, &control_fifo] {
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+            .context("fifo path encoding")?;
+        let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        ensure!(rc == 0, "mkfifo {fifo:?} failed: {rc}");
+    }
     let align = 4096usize;
-    let entry = TensorEntry {
+    let entry = |shard: &str| TensorEntry {
         dtype: Dtype::BF16,
         shape: vec![align / 2],
-        shard: "blocked.bin".to_owned(),
+        shard: shard.to_owned(),
         bytes: align,
         load: true,
         data_start: 0,
@@ -328,10 +333,10 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
         arena: ArenaFreed,
         fill: Option<PendingFill>,
     }
-    let spawn_pending = |arena: &mut AlignedBytes| -> Result<PendingFill> {
+    let spawn_pending = |arena: &mut AlignedBytes, shard: &str| -> Result<PendingFill> {
         PendingFill::spawn(
             &dir,
-            vec![owned(entry.clone(), arena, 0)],
+            vec![owned(entry(shard), arena, 0)],
             FillBounce::reserve(0),
         )
     };
@@ -339,7 +344,7 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
     let mut arena = AlignedBytes::new(2 * align, align)?;
     let freed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tier = TierOrder {
-        fill: Some(spawn_pending(&mut arena)?),
+        fill: Some(spawn_pending(&mut arena, "tier.bin")?),
         arena: ArenaFreed(std::sync::Arc::clone(&freed)),
     };
     ensure!(
@@ -359,7 +364,7 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
     let control_freed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let control = TierFreedFirst {
         arena: ArenaFreed(std::sync::Arc::clone(&control_freed)),
-        fill: Some(spawn_pending(&mut control_arena)?),
+        fill: Some(spawn_pending(&mut control_arena, "control.bin")?),
     };
     ensure!(
         control.fill.is_some() && !control.arena.0.load(std::sync::atomic::Ordering::SeqCst),
@@ -379,10 +384,15 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
         "control order never freed the arena; the observation is blind"
     );
 
-    std::fs::OpenOptions::new()
+    let tier_writer = std::fs::OpenOptions::new()
         .write(true)
-        .open(&fifo)
-        .context("open fifo writer")?;
+        .open(&tier_fifo)
+        .context("open tier fifo writer")?;
+    let control_writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&control_fifo)
+        .context("open control fifo writer")?;
+    drop((tier_writer, control_writer));
     joined
         .join()
         .map_err(|_| anyhow::anyhow!("tier dropper panicked"))?;
