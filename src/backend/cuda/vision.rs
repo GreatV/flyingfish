@@ -271,9 +271,7 @@ pub(crate) struct VisionAttnPlan {
     grid_w: CudaSlice<i32>,
     rows: u32,
     nblocks: u32,
-    copies: Vec<super::copy::Rect>,
-    off_q_rot: u64,
-    off_k_rot: u64,
+    padded_rope_rows: Option<i32>,
     off_k_pad: u64,
     scratch_bytes: u64,
     rope_enabled: bool,
@@ -304,27 +302,22 @@ fn align(n: u64) -> Result<u64> {
         & !(WS_ALIGN - 1))
 }
 
-/// Attention offsets are (rotated Q, rotated K, padded K, end) in bytes.
-fn attn_layout(rows: u32, krows: u32, rope: bool) -> Result<(u64, u64, u64, u64)> {
+/// Rotated Q starts at zero. K occupies the final head-major padded plane.
+fn attn_layout(rows: u32, krows: u32, rope: bool) -> Result<(u64, u64)> {
+    ensure!(
+        rows > 0 && rows <= krows,
+        "invalid vision attention row extents"
+    );
     let row_bytes = u64::from(HQ) * u64::from(D) * 2;
-    let rot_bytes = if rope {
+    let off_k_pad = if rope {
         align(u64::from(rows) * row_bytes)?
     } else {
         0
     };
-    let off_q_rot = 0u64;
-    let off_k_rot = rot_bytes;
-    let off_k_pad = if rows == krows {
-        off_k_rot
-    } else {
-        off_k_rot
-            .checked_add(rot_bytes)
-            .context("workspace addition overflow")?
-    };
     let bytes = off_k_pad
         .checked_add(u64::from(krows) * row_bytes)
         .context("workspace addition overflow")?;
-    Ok((off_q_rot, off_k_rot, off_k_pad, bytes))
+    Ok((off_k_pad, bytes))
 }
 
 /// Scratch layout of the merger: `(ln, fc1, bytes)`; both buffers are `rows * hidden * 2` bytes.
@@ -349,26 +342,6 @@ fn dense<T: Copy, const R: usize>(view: &Tensor<T, R>, name: &str) -> Result<()>
     Ok(())
 }
 
-impl PatchPacking {
-    fn rotated_key_copies(&self, rope: bool) -> Vec<super::copy::Rect> {
-        if !rope || self.real_rows() == self.padded_rows() {
-            return Vec::new();
-        }
-        self.cu_seqlens()
-            .windows(2)
-            .zip(self.k_bases())
-            .map(|(rows, &base)| super::copy::Rect {
-                rows: HQ as usize,
-                width: (rows[1] - rows[0]) as usize * D as usize,
-                src_col: rows[0] as usize * D as usize,
-                dst_col: base as usize * D as usize,
-                src_pitch: self.real_rows() as usize * D as usize,
-                dst_pitch: self.padded_rows() as usize * D as usize,
-            })
-            .collect()
-    }
-}
-
 impl VisionAttnPlan {
     /// Destination of the padded key rows when the spec skips RoPE.
     pub(crate) fn padded_key_ptr(&self, scratch: &Scratch) -> u64 {
@@ -380,7 +353,7 @@ impl VisionAttnOps {
     /// CPU-only checked sizing of the RoPE outputs and the padded K staging.
     pub(crate) fn workspace(spec: &VisionSpec, packing: &PatchPacking) -> Result<WorkspaceReq> {
         spec.validate()?;
-        let (_, _, _, bytes) = attn_layout(packing.real_rows(), packing.padded_rows(), spec.rope)?;
+        let (_, bytes) = attn_layout(packing.real_rows(), packing.padded_rows(), spec.rope)?;
         Ok(WorkspaceReq {
             bytes,
             alignment: WS_ALIGN,
@@ -436,9 +409,24 @@ impl VisionAttnOps {
             "query tiles exceed the grid x limit"
         );
 
-        let (off_q_rot, off_k_rot, off_k_pad, scratch_bytes) = attn_layout(rows, krows, spec.rope)?;
+        let (off_k_pad, scratch_bytes) = attn_layout(rows, krows, spec.rope)?;
 
-        let copies = packing.rotated_key_copies(spec.rope);
+        let padded_rope_rows = (spec.rope && rows != krows)
+            .then(|| i32::try_from(krows))
+            .transpose()?;
+        if padded_rope_rows.is_some() {
+            ensure!(
+                kb.first() == Some(&0)
+                    && cu.len() == kb.len()
+                    && cu.windows(2).zip(kb.windows(2)).all(|(r, k)| {
+                        let count = i64::from(r[1]) - i64::from(r[0]);
+                        count > 0
+                            && i64::from(k[1]) - i64::from(k[0])
+                                == (count + i64::from(KT) - 1) / i64::from(KT) * i64::from(KT)
+                    }),
+                "padded vision key segments do not match real rows"
+            );
+        }
 
         let stream = &device.stream;
         let cu_dev = stream.clone_htod(cu)?;
@@ -462,8 +450,13 @@ impl VisionAttnOps {
         } else {
             "vision_attn_kernel"
         })?;
-        let rope =
-            cubin::module(&device.ctx, "vision_rope")?.load_function("vision_rope_kernel")?;
+        let rope = cubin::module(&device.ctx, "vision_rope")?.load_function(
+            if padded_rope_rows.is_some() {
+                "vision_rope_padded_kernel"
+            } else {
+                "vision_rope_kernel"
+            },
+        )?;
 
         let rope_cfg = LaunchConfig {
             grid_dim: (
@@ -501,9 +494,7 @@ impl VisionAttnOps {
             grid_w,
             rows,
             nblocks,
-            copies,
-            off_q_rot,
-            off_k_rot,
+            padded_rope_rows,
             off_k_pad,
             scratch_bytes,
             rope_enabled: spec.rope,
@@ -512,7 +503,7 @@ impl VisionAttnOps {
         })
     }
 
-    /// Allocation-free, same-stream forward: RoPE, K scatter into the padded layout, attention.
+    /// Allocation-free, same-stream forward: optional RoPE into the attention layout, then attention.
     pub(crate) fn run(
         plan: &VisionAttnPlan,
         stream: &Arc<CudaStream>,
@@ -524,34 +515,44 @@ impl VisionAttnOps {
         let (kb_ptr, _kb_hold) = plan.kb.device_ptr(stream);
         let (gh_ptr, _gh_hold) = plan.grid_h.device_ptr(stream);
         let (gw_ptr, _gw_hold) = plan.grid_w.device_ptr(stream);
-        let q_rot = scratch.ptr + plan.off_q_rot;
-        let k_rot = scratch.ptr + plan.off_k_rot;
+        let q_rot = scratch.ptr;
+        if plan.padded_rope_rows.is_some() {
+            for (ptr, bytes) in [
+                (b.q_in.ptr, b.q_in.span_bytes),
+                (b.k_in.ptr, b.k_in.span_bytes),
+                (b.v.ptr, b.v.span_bytes),
+                (b.o.0.ptr, b.o.0.span_bytes),
+            ] {
+                ensure!(
+                    spans_disjoint(q_rot, plan.scratch_bytes, ptr, bytes)?,
+                    "padded vision scratch overlaps attention tensor"
+                );
+            }
+        }
         let k_pad = scratch.ptr + plan.off_k_pad;
         let rows = plan.rows as i32;
         let nblocks = plan.nblocks as i32;
 
         if plan.rope_enabled {
             unsafe {
-                stream
-                    .launch_builder(&plan.rope)
+                let mut launch = stream.launch_builder(&plan.rope);
+                launch
                     .arg(&b.q_in.ptr)
                     .arg(&b.k_in.ptr)
                     .arg(&q_rot)
-                    .arg(&k_rot)
+                    .arg(&k_pad)
                     .arg(&cu_ptr)
                     .arg(&gh_ptr)
                     .arg(&gw_ptr)
                     .arg(&nblocks)
-                    .arg(&rows)
-                    .launch(plan.rope_cfg)?;
+                    .arg(&rows);
+                if let Some(padded_rows) = &plan.padded_rope_rows {
+                    launch.arg(&kb_ptr).arg(padded_rows);
+                }
+                launch.launch(plan.rope_cfg)?;
             }
         }
         let q_source = if plan.rope_enabled { q_rot } else { b.q_in.ptr };
-
-        for &rect in &plan.copies {
-            // Both planes are disjoint parts of the validated scratch span.
-            unsafe { super::copy::columns_raw(stream, k_rot, k_pad, rect, size_of::<bf16>())? };
-        }
 
         unsafe {
             stream
@@ -805,42 +806,13 @@ mod tests {
 
     #[test]
     fn rotated_key_plane_matches_packing() -> Result<()> {
-        let aligned = PatchPacking::build(&[PatchGrid { h: 64, w: 96 }])?;
-        assert!(aligned.rotated_key_copies(true).is_empty());
-        assert_eq!(
-            attn_layout(6144, 6144, true)?,
-            (0, 14_155_776, 14_155_776, 28_311_552)
-        );
-        let mixed = PatchPacking::build(&[PatchGrid { h: 4, w: 6 }, PatchGrid { h: 8, w: 8 }])?;
-        let copies = mixed.rotated_key_copies(true);
-        assert_eq!(copies.len(), 2);
-        let pitch = 128 * D as usize;
-        let mut words = vec![None; HQ as usize * pitch];
-        for rect in copies {
-            for h in 0..rect.rows {
-                for j in 0..rect.width {
-                    let src = h * rect.src_pitch + rect.src_col + j;
-                    let dst = h * rect.dst_pitch + rect.dst_col + j;
-                    assert!(words[dst].replace(src).is_none());
-                }
-            }
+        for (r, p) in [(6144, 6144), (88, 128), (1120, 1152), (4632, 4672)] {
+            let plane = u64::from(r) * u64::from(HIDDEN) * 2;
+            let padded = u64::from(p) * u64::from(HIDDEN) * 2;
+            assert_eq!(attn_layout(r, p, true)?, (plane, plane + padded));
+            assert_eq!(attn_layout(r, p, false)?, (0, padded));
         }
-        for (dst, word) in words.into_iter().enumerate() {
-            let head = dst / pitch;
-            let col = dst % pitch;
-            let row = col / D as usize;
-            let src = match row {
-                0..24 => Some(row),
-                64..128 => Some(row - 40),
-                _ => None,
-            };
-            assert_eq!(
-                word,
-                src.map(|r| (head * 88 + r) * D as usize + col % D as usize)
-            );
-        }
-        assert!(mixed.rotated_key_copies(false).is_empty());
-        assert_eq!(attn_layout(88, 128, false)?, (0, 0, 0, 128 * 16 * 72 * 2));
+        assert!(attn_layout(65, 64, true).is_err());
         Ok(())
     }
 
@@ -862,8 +834,19 @@ mod tests {
         use crate::backend::cuda::contracts::view;
         let device = Device::new(0)?;
         let s = &device.stream;
-        for second in [PatchGrid { h: 8, w: 16 }, PatchGrid { h: 4, w: 6 }] {
-            let packing = PatchPacking::build(&[PatchGrid { h: 8, w: 8 }, second])?;
+        let compact =
+            cubin::module(&device.ctx, "vision_rope")?.load_function("vision_rope_kernel")?;
+        for grids in [
+            vec![PatchGrid { h: 96, w: 74 }],
+            vec![PatchGrid { h: 28, w: 40 }],
+            vec![
+                PatchGrid { h: 64, w: 64 },
+                PatchGrid { h: 10, w: 28 },
+                PatchGrid { h: 16, w: 16 },
+            ],
+            vec![PatchGrid { h: 4, w: 6 }, PatchGrid { h: 8, w: 8 }],
+        ] {
+            let packing = PatchPacking::build(&grids)?;
             let r = packing.real_rows();
             let p = packing.padded_rows();
             let n = (HQ * r * D) as usize;
@@ -883,7 +866,7 @@ mod tests {
             let q = s.clone_htod(&values(n, 13))?;
             let k = s.clone_htod(&values(n, 19))?;
             let v = s.clone_htod(&values(np, 23))?;
-            let o = s.alloc_zeros::<bf16>(n)?;
+            let mut o = s.alloc_zeros::<bf16>(n)?;
             let bind = |input_q: &CudaSlice<bf16>| -> Result<_> {
                 Ok(VisionAttnBindings {
                     q_in: view(
@@ -918,6 +901,25 @@ mod tests {
                 },
             )?;
             let actual = s.clone_dtoh(&o)?;
+            assert!(actual.windows(2).any(|w| w[0].to_bits() != w[1].to_bits()));
+            assert!(actual.iter().all(|word| {
+                if device.info.arch.fp16_stored_half() {
+                    half::f16::from_bits(word.to_bits()).is_finite()
+                } else {
+                    word.is_finite()
+                }
+            }));
+            assert!(
+                VisionAttnOps::run(
+                    &plan,
+                    s,
+                    Scratch {
+                        ptr,
+                        bytes: plan.scratch_bytes - 1
+                    }
+                )
+                .is_err()
+            );
             let contents = s.clone_dtoh(&scratch)?;
             ensure!(
                 contents[words..]
@@ -928,7 +930,7 @@ mod tests {
             let mut rq = s.alloc_zeros::<bf16>(n)?;
             let mut rk = s.alloc_zeros::<bf16>(n)?;
             unsafe {
-                s.launch_builder(&plan.rope)
+                s.launch_builder(&compact)
                     .arg(&q)
                     .arg(&k)
                     .arg(&mut rq)
@@ -940,6 +942,14 @@ mod tests {
                     .arg(&(r as i32))
                     .launch(plan.rope_cfg)?;
             }
+            let rotated_q = s.clone_dtoh(&rq)?;
+            ensure!(
+                contents[..n]
+                    .iter()
+                    .zip(&rotated_q)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "compact Q differs"
+            );
             let rotated = s.clone_dtoh(&rk)?;
             let mut padded = vec![guard; np];
             for h in 0..HQ as usize {
@@ -984,8 +994,58 @@ mod tests {
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "padded attention output differs"
             );
-            assert_eq!(plan.copies.len(), if r == p { 0 } else { packing.images() });
-            assert!(independent.copies.is_empty());
+            if packing.images() > 1 {
+                let mut invalid = packing.clone();
+                invalid.k_bases[1] -= 1;
+                assert!(
+                    VisionAttnOps::prepare(&device, &VisionSpec::q38(), &invalid, bind(&q)?)
+                        .is_err()
+                );
+            }
+            if r != p {
+                for invalid_ptr in [plan.bindings.q_in.ptr, ptr + 2] {
+                    let bad = Scratch {
+                        ptr: invalid_ptr,
+                        bytes: plan.scratch_bytes,
+                    };
+                    assert!(VisionAttnOps::run(&plan, s, bad).is_err());
+                }
+            }
+            s.memset_zeros(&mut o)?;
+            device.finish_upload()?;
+            let replay = s.clone_htod(&vec![guard; words + 128])?;
+            let replay_ptr = replay.device_ptr(s).0;
+            let graph = crate::backend::cuda::moe::testing::capture(s, || {
+                VisionAttnOps::run(
+                    &plan,
+                    s,
+                    Scratch {
+                        ptr: replay_ptr,
+                        bytes: plan.scratch_bytes,
+                    },
+                )
+            })?;
+            graph.launch()?;
+            let graph_words = s.clone_dtoh(&replay)?;
+            ensure!(
+                graph_words
+                    .iter()
+                    .zip(&contents)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "captured workspace differs"
+            );
+            ensure!(
+                s.clone_dtoh(&o)?
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "captured attention differs"
+            );
+            println!(
+                "VISION_PADDED_KEY_PASS rows={r} padded={p} images={} scratch={} eager_graph_word_diffs=0",
+                packing.images(),
+                plan.scratch_bytes
+            );
         }
         Ok(())
     }
