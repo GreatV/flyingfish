@@ -3926,41 +3926,22 @@ impl Engine {
                 #[cfg(feature = "cuda")]
                 || Ok(blas.nvfp4_ops()?.direct_max_rows()),
             )?;
-            let solve_dense = |req: crate::prefill::WorkspaceRequest| -> Result<(crate::prefill::WorkspaceBudget, usize)> {
-                let initial = crate::prefill::WorkspaceBudget::new(req, workspace, |admitted| {
-                    Ok(default_chunk(admitted))
-                })?;
-                let prompt_bytes = crate::prefill::dense_prompt_bytes(
-                    &model_spec,
-                    capacity,
-                    initial.plan.chunk,
-                    settings.kv_format,
+            let solve_dense = |req: crate::prefill::WorkspaceRequest| {
+                crate::prefill::dense_workspace_budget(
+                    req,
                     prompt_direct_max_rows,
-                )?;
-                let solved = if prompt_bytes == 0 {
-                    initial
-                } else {
-                    crate::prefill::WorkspaceBudget::new(
-                        crate::prefill::WorkspaceRequest {
-                            fixed_transient_bytes: req
-                                .fixed_transient_bytes
-                                .checked_add(prompt_bytes)
-                                .context("dense prefill fixed bytes overflow")?,
-                            ..req
-                        },
-                        workspace,
-                        |admitted| {
-                            ensure!(
-                                initial.plan.chunk <= admitted,
-                                "dense prefill prompt buffers cannot preserve chunk {} within {admitted} rows",
-                                initial.plan.chunk
-                            );
-                            Ok(initial.plan.chunk)
-                        },
-                    )
-                    .context("dense prefill prompt-buffer admission")?
-                };
-                Ok((solved, prompt_bytes))
+                    workspace,
+                    |admitted| Ok(default_chunk(admitted)),
+                    |chunk| {
+                        crate::prefill::dense_prompt_bytes(
+                            &model_spec,
+                            capacity,
+                            chunk,
+                            settings.kv_format,
+                            prompt_direct_max_rows,
+                        )
+                    },
+                )
             };
             #[cfg(feature = "cuda")]
             if model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4 {
