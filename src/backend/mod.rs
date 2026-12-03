@@ -88,6 +88,17 @@ pub use cuda::moe::prefill_w4a8_sm120::{
 };
 #[cfg(feature = "cuda")]
 pub use cuda::pixal3d::{Conditioning as FlowConditioning, Flow};
+#[cfg(feature = "cuda")]
+pub use cuda::tcmqa_sm90::{
+    TCMQA_SM90_D128_PHASE1, TCMQA_SM90_D128_SMEM_BYTES, TCMQA_SM90_D256_PHASE1,
+    TCMQA_SM90_D256_SMEM_BYTES, TCMQA_SM90_PHASE2_MERGE, TcmqaSm90, TcmqaSm90Dispatch,
+    tcmqa_sm90_eligible,
+};
+#[cfg(feature = "cuda")]
+pub use cuda::vision_sm90::{
+    VISION_ATTN_SM90_KERNEL, VISION_ATTN_SM90_SMEM_BYTES, VisionAttnSm90, VisionAttnSm90Dispatch,
+    vision_attn_sm90_eligible,
+};
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 mod missing;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]

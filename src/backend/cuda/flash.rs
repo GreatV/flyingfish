@@ -4,7 +4,10 @@ use crate::backend::setup::{CONDITIONER_D128, IMAGE_D128_RESIDUAL, VAE_D64_WINDO
 #[cfg(feature = "cuda")]
 use crate::backend::setup::{
     DeviceArchitecture, IMAGE_D128_SINGLE_PV, SM90_D64_SMEM_BYTES, SM90_D64_WINDOWS_SINGLE_PV,
-    SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES, VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128,
+    SM90_D128_BIDIR, SM90_D128_CAUSAL, SM90_D128_PREFIX, SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES,
+    SM90_D128_WINDOW, SM90_D256_BIDIR, SM90_D256_CAUSAL, SM90_D256_SMEM_BYTES, SM90_D256_SYMMETRIC,
+    SM90_D256_WINDOW, SM90_D512_BIDIR, SM90_D512_CAUSAL, SM90_D512_SMEM_BYTES, VAE_D64_SINGLE_PV,
+    VAE_D64_SINGLE_PV_Q128,
 };
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -120,7 +123,7 @@ pub struct Flash {
     sink_rescale: CudaFunction,
     native: Vec<CudaFunction>,
     #[cfg(feature = "cuda")]
-    sm90_d128: Option<Sm90Kernel>,
+    sm90_prefill: Option<Box<Sm90Prefill>>,
     #[cfg(feature = "cuda")]
     sm90_d64_windows: Option<Sm90Kernel>,
     geometry: [usize; 3],
@@ -141,9 +144,19 @@ struct Sm90Kernel {
 }
 
 #[cfg(feature = "cuda")]
+struct Sm90Prefill {
+    shared: u32,
+    causal: Option<CudaFunction>,
+    bidir: Option<CudaFunction>,
+    prefix: Option<CudaFunction>,
+    window: Option<CudaFunction>,
+    symmetric: Option<CudaFunction>,
+}
+
+#[cfg(feature = "cuda")]
 #[repr(C, align(128))]
 #[derive(Clone, Copy)]
-struct TensorMapArg(cudarc::driver::sys::CUtensorMap);
+pub(super) struct TensorMapArg(cudarc::driver::sys::CUtensorMap);
 
 #[cfg(feature = "cuda")]
 unsafe impl DeviceRepr for TensorMapArg {}
@@ -186,7 +199,7 @@ fn sm90_tma_geometry(
 }
 
 #[cfg(feature = "cuda")]
-fn encode_tma_3d_bf16(
+pub(super) fn encode_tma_3d_bf16(
     base: u64,
     dims: [usize; 3],
     strides_elems: [usize; 2],
@@ -249,9 +262,13 @@ fn load_sm90_function(
         local == 0 && (1..=255).contains(&registers),
         "{name} resource limit: registers={registers} local={local}"
     );
+    let total_smem = usize::try_from(shared)?
+        .checked_next_multiple_of(1024)
+        .and_then(|aligned| aligned.checked_add(dynamic_shared as usize))
+        .context("sm90 attention shared memory overflow")?;
     ensure!(
-        usize::try_from(dynamic_shared as i32 + shared)? <= optin,
-        "{name} shared memory exceeds opt-in limit {optin}"
+        total_smem <= optin,
+        "{name} shared memory {total_smem} exceeds opt-in limit {optin}"
     );
     super::set_max_dynamic_shared_bytes(&function, dynamic_shared)?;
     let active = function
@@ -615,11 +632,19 @@ impl Flash {
             let arch = DeviceArchitecture::Cuda(sm);
             let optin = super::optin_shared_bytes(ctx)?;
             if arch.sm90_wgmma_d128_eligible(optin) {
-                this.sm90_d128 = Some(Sm90Kernel {
-                    function: load_sm90_function(ctx, SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES)?,
-                    shared: SM90_D128_SMEM_BYTES,
-                    tiles: 0,
-                });
+                let single_pv = load_sm90_function(ctx, SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES)?;
+                if let Some(sm90) = this.sm90_prefill.as_mut() {
+                    sm90.bidir = Some(single_pv);
+                } else {
+                    this.sm90_prefill = Some(Box::new(Sm90Prefill {
+                        shared: SM90_D128_SMEM_BYTES,
+                        causal: None,
+                        bidir: Some(single_pv),
+                        prefix: None,
+                        window: None,
+                        symmetric: None,
+                    }));
+                }
             }
             let name = arch.image_d128_full_symbol();
             if name == IMAGE_D128_SINGLE_PV {
@@ -950,6 +975,107 @@ impl Flash {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        #[cfg(feature = "cuda")]
+        let sm90_prefill = if head_dim == 128 && score.is_none() {
+            let ctx = stream.context();
+            let sm = super::cubin::capability(ctx)?;
+            let optin = super::optin_shared_bytes(ctx)?;
+            if DeviceArchitecture::Cuda(sm).sm90_wgmma_d128_eligible(optin) {
+                let causal = Some(load_sm90_function(
+                    ctx,
+                    SM90_D128_CAUSAL,
+                    SM90_D128_SMEM_BYTES,
+                )?);
+                if (heads, kv_heads) == (32, 4) {
+                    Some(Sm90Prefill {
+                        shared: SM90_D128_SMEM_BYTES,
+                        causal,
+                        bidir: None,
+                        prefix: None,
+                        window: Some(load_sm90_function(
+                            ctx,
+                            SM90_D128_WINDOW,
+                            SM90_D128_SMEM_BYTES,
+                        )?),
+                        symmetric: None,
+                    })
+                } else {
+                    Some(Sm90Prefill {
+                        shared: SM90_D128_SMEM_BYTES,
+                        causal,
+                        bidir: Some(load_sm90_function(
+                            ctx,
+                            SM90_D128_BIDIR,
+                            SM90_D128_SMEM_BYTES,
+                        )?),
+                        prefix: Some(load_sm90_function(
+                            ctx,
+                            SM90_D128_PREFIX,
+                            SM90_D128_SMEM_BYTES,
+                        )?),
+                        window: None,
+                        symmetric: None,
+                    })
+                }
+            } else {
+                None
+            }
+        } else if head_dim == 256 {
+            let ctx = stream.context();
+            let sm = super::cubin::capability(ctx)?;
+            let optin = super::optin_shared_bytes(ctx)?;
+            if DeviceArchitecture::Cuda(sm).sm90_wgmma_d256_eligible(optin) {
+                let has_window = score.as_ref().is_some_and(|s| s.window_left.is_some());
+                Some(Sm90Prefill {
+                    shared: SM90_D256_SMEM_BYTES,
+                    causal: (!has_window)
+                        .then(|| load_sm90_function(ctx, SM90_D256_CAUSAL, SM90_D256_SMEM_BYTES))
+                        .transpose()?,
+                    bidir: Some(load_sm90_function(
+                        ctx,
+                        SM90_D256_BIDIR,
+                        SM90_D256_SMEM_BYTES,
+                    )?),
+                    prefix: None,
+                    window: has_window
+                        .then(|| load_sm90_function(ctx, SM90_D256_WINDOW, SM90_D256_SMEM_BYTES))
+                        .transpose()?,
+                    symmetric: Some(load_sm90_function(
+                        ctx,
+                        SM90_D256_SYMMETRIC,
+                        SM90_D256_SMEM_BYTES,
+                    )?),
+                })
+            } else {
+                None
+            }
+        } else if head_dim == 512 {
+            let ctx = stream.context();
+            let sm = super::cubin::capability(ctx)?;
+            let optin = super::optin_shared_bytes(ctx)?;
+            if DeviceArchitecture::Cuda(sm).sm90_wgmma_d512_eligible(optin) {
+                Some(Sm90Prefill {
+                    shared: SM90_D512_SMEM_BYTES,
+                    causal: Some(load_sm90_function(
+                        ctx,
+                        SM90_D512_CAUSAL,
+                        SM90_D512_SMEM_BYTES,
+                    )?),
+                    bidir: Some(load_sm90_function(
+                        ctx,
+                        SM90_D512_BIDIR,
+                        SM90_D512_SMEM_BYTES,
+                    )?),
+                    prefix: None,
+                    window: None,
+                    symmetric: None,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let split = if head_dim == 512 {
             Some(Split::new(&stream, rows, heads, capacity)?)
         } else {
@@ -964,7 +1090,7 @@ impl Flash {
             sink_rescale,
             native,
             #[cfg(feature = "cuda")]
-            sm90_d128: None,
+            sm90_prefill: sm90_prefill.map(Box::new),
             #[cfg(feature = "cuda")]
             sm90_d64_windows: None,
             geometry: [heads, kv_heads, head_dim],
@@ -1055,7 +1181,7 @@ impl Flash {
                 lse,
                 sink_rescale,
                 native,
-                sm90_d128: None,
+                sm90_prefill: None,
                 sm90_d64_windows: None,
                 geometry: [heads, kv_heads, head_dim],
                 score: Some(score),
@@ -1651,52 +1777,141 @@ impl Flash {
             return Ok(());
         }
         #[cfg(feature = "cuda")]
-        if let Some(sm90) = self.sm90_d128.as_ref().filter(|_| {
-            mode == 1 && windows.is_none() && image_blocks.is_none() && self.position == 0
+        if let Some(sm90) = self.sm90_prefill.as_ref().filter(|_| {
+            windows.is_none()
+                && image_blocks.is_none()
+                && (self.position == 0 || shape.head_dim == 512)
+                && !(shape.head_dim == 512
+                    && mode == 0
+                    && shape.rows <= 16
+                    && self.split.as_ref().is_some_and(|s| s.parts > 1))
         }) {
-            let tmap_q = encode_tma_3d_bf16(
-                q,
-                [128, shape.q_heads, shape.rows],
-                [128, q_row_stride],
-                [64, 1, 64],
-            )?;
-            let tmap_k = encode_tma_3d_bf16(
-                k,
-                [128, keys, shape.kv_heads],
-                [128, shape.capacity * 128],
-                [64, 128, 1],
-            )?;
-            let tmap_v = encode_tma_3d_bf16(
-                v,
-                [128, keys, shape.kv_heads],
-                [128, shape.capacity * 128],
-                [64, 128, 1],
-            )?;
-            let rows_i = i32::try_from(shape.rows)?;
-            let keys_i = i32::try_from(keys)?;
-            let q_heads_i = i32::try_from(shape.q_heads)?;
-            let group_i = i32::try_from(shape.q_heads / shape.kv_heads)?;
-            let scale = std::f32::consts::FRAC_1_SQRT_2 / 8.0f32;
-            unsafe {
-                self.stream
-                    .launch_builder(&sm90.function)
-                    .arg(&tmap_q)
-                    .arg(&tmap_k)
-                    .arg(&tmap_v)
-                    .arg(&out)
-                    .arg(&lse)
-                    .arg(&rows_i)
-                    .arg(&keys_i)
-                    .arg(&q_heads_i)
-                    .arg(&group_i)
-                    .arg(&scale)
-                    .launch(LaunchConfig {
-                        grid_dim: (shape.rows.div_ceil(128) as u32, shape.q_heads as u32, 1),
-                        block_dim: (384, 1, 1),
-                        shared_mem_bytes: sm90.shared,
-                    })?;
+            ensure!(
+                shape.window_left.is_none()
+                    || self.geometry == [32, 4, 128]
+                    || (self.geometry[2] == 256 && self.score.is_some()),
+                "native prefill window is not bound for this geometry"
+            );
+            ensure!(
+                self.score
+                    .is_none_or(|score| shape.window_left == score.window_left),
+                "native prefill window differs from setup binding"
+            );
+            if let Some(split) = &self.split {
+                ensure!(
+                    shape.capacity == split.capacity,
+                    "D512 capacity differs from setup binding"
+                );
             }
-            return Ok(());
+            let sm90_window = shape.window_left.is_some() && mode == 0;
+            let func = if sm90_window {
+                sm90.window.as_ref()
+            } else {
+                match mode {
+                    0 => sm90.causal.as_ref(),
+                    1 => sm90.bidir.as_ref(),
+                    2 => sm90.prefix.as_ref(),
+                    6 => sm90.symmetric.as_ref(),
+                    _ => None,
+                }
+            };
+            if let Some(function) = func {
+                let d = shape.head_dim;
+                let bq: usize = if d == 512 { 64 } else { 128 };
+                let bk: u32 = if d >= 256 { 64 } else { 128 };
+                let kv_rows = if d == 512 && mode == 0 && self.position != 0 {
+                    shape.capacity
+                } else {
+                    keys
+                };
+                let tmap_q = encode_tma_3d_bf16(
+                    q,
+                    [d, shape.q_heads, shape.rows],
+                    [d, q_row_stride],
+                    [64, 1, 64],
+                )?;
+                let tmap_k = encode_tma_3d_bf16(
+                    k,
+                    [d, kv_rows, shape.kv_heads],
+                    [d, shape.capacity * d],
+                    [64, bk, 1],
+                )?;
+                let tmap_v = encode_tma_3d_bf16(
+                    v,
+                    [d, kv_rows, shape.kv_heads],
+                    [d, shape.capacity * d],
+                    [64, bk, 1],
+                )?;
+                let start_i = i32::try_from(if self.position == 0 {
+                    shape.start
+                } else {
+                    (self.position_limit as usize).min(shape.capacity - shape.rows)
+                })?;
+                let pos_ptr = self.position;
+                let rows_i = i32::try_from(shape.rows)?;
+                let keys_i = i32::try_from(keys)?;
+                let extra_i = if sm90_window || mode == 6 {
+                    i32::try_from(shape.window_left.context("window missing")?)?
+                } else if mode == 2 {
+                    i32::try_from(prefix.context("prefix missing")?)?
+                } else {
+                    0i32
+                };
+                let right_i = if mode == 6 {
+                    let left = shape.window_left.context("symmetric window missing")?;
+                    i32::try_from(self.score.and_then(|s| s.window_right).unwrap_or(left))?
+                } else {
+                    0i32
+                };
+                let q_heads_i = i32::try_from(shape.q_heads)?;
+                let group_i = i32::try_from(shape.q_heads / shape.kv_heads)?;
+                let scale = self.score.map_or_else(
+                    || {
+                        if d == 256 {
+                            0.0625f32
+                        } else {
+                            std::f32::consts::FRAC_1_SQRT_2 / 8.0f32
+                        }
+                    },
+                    |s| s.scale,
+                );
+                let launch_cfg = LaunchConfig {
+                    grid_dim: (shape.rows.div_ceil(bq) as u32, shape.q_heads as u32, 1),
+                    block_dim: (384, 1, 1),
+                    shared_mem_bytes: sm90.shared,
+                };
+                unsafe {
+                    let mut launch = self.stream.launch_builder(function);
+                    launch
+                        .arg(&tmap_q)
+                        .arg(&tmap_k)
+                        .arg(&tmap_v)
+                        .arg(&out)
+                        .arg(&lse);
+                    if d == 512 && mode == 0 {
+                        launch.arg(&pos_ptr).arg(&start_i).arg(&rows_i).arg(&keys_i);
+                    } else if mode == 6 {
+                        launch
+                            .arg(&start_i)
+                            .arg(&rows_i)
+                            .arg(&keys_i)
+                            .arg(&extra_i)
+                            .arg(&right_i);
+                    } else if sm90_window || mode == 2 {
+                        launch.arg(&start_i).arg(&rows_i).arg(&keys_i).arg(&extra_i);
+                    } else if mode == 0 {
+                        launch.arg(&start_i).arg(&rows_i).arg(&keys_i);
+                    } else {
+                        launch.arg(&rows_i).arg(&keys_i);
+                    }
+                    launch
+                        .arg(&q_heads_i)
+                        .arg(&group_i)
+                        .arg(&scale)
+                        .launch(launch_cfg)?;
+                }
+                return Ok(());
+            }
         }
         if !self.native.is_empty() {
             ensure!(
@@ -2430,6 +2645,1105 @@ mod tests {
         if super::super::cubin::arches().contains(&89) {
             assert!(super::super::cubin::bytes("attention_sm90", 89).is_none());
         }
+        Ok(())
+    }
+
+    struct Sm90TileQuery {
+        mode: u8,
+        bq: usize,
+        bk: usize,
+        qstart: usize,
+        start_pos: usize,
+        keys: usize,
+        extent: usize,
+        right_win: usize,
+    }
+
+    fn sm90_tile_bounds(q: &Sm90TileQuery) -> (usize, usize) {
+        let diagonal = q.start_pos + q.qstart;
+        let first_key = if matches!(q.mode, 3 | 6) {
+            diagonal.saturating_sub(q.extent)
+        } else {
+            0
+        };
+        let first_kt = first_key / q.bk;
+        let stop_cta = match q.mode {
+            0 | 3 => q.keys.min(diagonal + q.bq),
+            2 => q.keys.min(q.extent.max(diagonal + q.bq)),
+            6 => q.keys.min(diagonal + q.bq + q.right_win),
+            _ => q.keys,
+        };
+        (first_kt, stop_cta.div_ceil(q.bk))
+    }
+
+    fn sm90_key_visible(mode: u8, q_abs: usize, key: usize, extent: usize, right: usize) -> bool {
+        match mode {
+            0 => key <= q_abs,
+            1 => true,
+            2 => key < extent.max(q_abs + 1),
+            3 => key <= q_abs && q_abs - key <= extent,
+            6 => key + extent >= q_abs && key <= q_abs + right,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn sm90_tile_bounds_cover_causal_prefix_and_window() {
+        let cases = [
+            (0u8, 128, 128, 0, 0, 1024, 0, 0, (0, 1)),
+            (0, 128, 128, 128, 67, 260, 0, 0, (0, 3)),
+            (1, 128, 128, 0, 67, 260, 0, 0, (0, 3)),
+            (2, 128, 128, 0, 0, 1024, 200, 0, (0, 2)),
+            (2, 128, 128, 0, 67, 260, 96, 0, (0, 2)),
+            (3, 128, 128, 256, 100, 1024, 73, 0, (2, 4)),
+            (3, 128, 128, 0, 263, 456, 73, 0, (1, 4)),
+            (3, 128, 128, 128, 67, 260, 73, 0, (0, 3)),
+        ];
+        for (mode, bq, bk, qstart, start_pos, keys, extent, right_win, expected) in cases {
+            let query = Sm90TileQuery {
+                mode,
+                bq,
+                bk,
+                qstart,
+                start_pos,
+                keys,
+                extent,
+                right_win,
+            };
+            let bounds = sm90_tile_bounds(&query);
+            assert_eq!(bounds, expected, "mode={mode} qstart={qstart}");
+            let (first_kt, last_kt) = bounds;
+            for r in qstart..qstart + bq {
+                let q_abs = start_pos + r;
+                for k in 0..keys {
+                    let vis = sm90_key_visible(mode, q_abs, k, extent, right_win);
+                    let kt = k / bk;
+                    if vis {
+                        assert!(
+                            (first_kt..last_kt).contains(&kt),
+                            "missed visible key={k} kt={kt} mode={mode}"
+                        );
+                    }
+                    if kt < first_kt || kt >= last_kt {
+                        assert!(!vis, "pruned tile kt={kt} had visible key={k} mode={mode}");
+                    }
+                }
+            }
+        }
+        // Discriminating control: shrinking last_kt by 1 drops a visible key.
+        let causal = Sm90TileQuery {
+            mode: 0,
+            bq: 128,
+            bk: 128,
+            qstart: 0,
+            start_pos: 67,
+            keys: 260,
+            extent: 0,
+            right_win: 0,
+        };
+        let (first_kt, last_kt) = sm90_tile_bounds(&causal);
+        assert_eq!((first_kt, last_kt), (0, 2));
+        let dropped_key = (last_kt - 1) * causal.bk;
+        assert!(sm90_key_visible(0, 67 + 127, dropped_key, 0, 0));
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm90_cuobjdump_bin() -> std::path::PathBuf {
+        if let Some(home) = std::env::var_os("CUDA_HOME") {
+            let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        std::path::PathBuf::from("cuobjdump")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm90_function_sass<'a>(dump: &'a str, name: &str) -> Option<&'a str> {
+        let marker = format!("Function : {name}\n");
+        let start = dump.find(&marker)? + marker.len();
+        let rest = &dump[start..];
+        let end = rest.find("Function :").unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm90_function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
+        let marker = format!("Function {function}:");
+        let rest = dump
+            .find(&marker)
+            .map(|start| &dump[start + marker.len()..])
+            .with_context(|| format!("{function} resources missing"))?;
+        let end = rest.find("Function ").unwrap_or(rest.len());
+        let block = &rest[..end];
+        let field = |name: &str| -> Result<u32> {
+            block
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(name)?.parse().ok())
+                .with_context(|| format!("{function} missing {name}"))
+        };
+        Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm90_assert_cubin_kernels(tag: &str, specs: &[(&str, usize, usize)]) -> Result<()> {
+        if super::super::cubin::arches().contains(&89) {
+            ensure!(
+                super::super::cubin::bytes("attention_sm90", 89).is_none(),
+                "attention_sm90 unexpectedly present for sm_89"
+            );
+        }
+        if !super::super::cubin::arches().contains(&90) {
+            return Ok(());
+        }
+        let bytes = super::super::cubin::bytes("attention_sm90", 90)
+            .context("attention_sm90 sm_90 cubin missing")?;
+        let path =
+            std::env::temp_dir().join(format!("attention-sm90-{tag}-{}.cubin", std::process::id()));
+        std::fs::write(&path, bytes).context("write sm90 cubin")?;
+        let sass_out = std::process::Command::new(sm90_cuobjdump_bin())
+            .arg("-sass")
+            .arg(&path)
+            .output()
+            .context("cuobjdump -sass")?;
+        let res_out = std::process::Command::new(sm90_cuobjdump_bin())
+            .arg("-res-usage")
+            .arg(&path)
+            .output()
+            .context("cuobjdump -res-usage")?;
+        let _ = std::fs::remove_file(&path);
+        ensure!(
+            sass_out.status.success(),
+            "cuobjdump -sass failed: {}",
+            String::from_utf8_lossy(&sass_out.stderr)
+        );
+        ensure!(
+            res_out.status.success(),
+            "cuobjdump -res-usage failed: {}",
+            String::from_utf8_lossy(&res_out.stderr)
+        );
+        let sass_text = String::from_utf8_lossy(&sass_out.stdout);
+        let res_text = String::from_utf8_lossy(&res_out.stdout);
+        for &(symbol, want_gmma, min_utmaldg) in specs {
+            let body = sm90_function_sass(&sass_text, symbol)
+                .with_context(|| format!("{symbol} missing from sm_90 SASS"))?;
+            let ops: Vec<&str> = body
+                .split_whitespace()
+                .map(|w| w.trim_end_matches(';'))
+                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                .collect();
+            let gmma = ops
+                .iter()
+                .filter(|o| o.starts_with("HGMMA.") || o.starts_with("GMMA."))
+                .count();
+            let utmaldg = ops.iter().filter(|o| o.starts_with("UTMALDG.")).count();
+            let setmaxreg = ops
+                .iter()
+                .filter(|o| o.starts_with("USETMAXREG.") || o.starts_with("SETMAXNREG."))
+                .count();
+            let wga = ops.iter().filter(|&&o| o == "WARPGROUP.ARRIVE").count();
+            let wgd = ops
+                .iter()
+                .filter(|o| o.starts_with("WARPGROUP.DEPBAR.LE"))
+                .count();
+            let ldsm = ops.iter().filter(|o| o.starts_with("LDSM.")).count();
+            let spills = ops
+                .iter()
+                .filter(|&&o| {
+                    o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL.")
+                })
+                .count();
+            let (reg, stack, local) = sm90_function_resources(&res_text, symbol)?;
+            println!(
+                "SM90_SASS {symbol} GMMA={gmma} UTMALDG={utmaldg} USETMAXREG={setmaxreg} WGA={wga} WGD={wgd} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+            ensure!(
+                gmma == want_gmma
+                    && utmaldg >= min_utmaldg
+                    && setmaxreg == 2
+                    && wga >= 2
+                    && wgd >= 2
+                    && ldsm == 0
+                    && reg <= 232
+                    && stack == 0
+                    && local == 0
+                    && spills == 0,
+                "sm_90 {symbol} failed SASS/resource gate: GMMA={gmma}/{want_gmma} UTMALDG={utmaldg} USETMAXREG={setmaxreg} WGA={wga} WGD={wgd} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_d128_residual_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
+        sm90_assert_cubin_kernels(
+            "d128-residual",
+            &[
+                (SM90_D128_SINGLE_PV, 24, 20),
+                (SM90_D128_CAUSAL, 40, 20),
+                (SM90_D128_BIDIR, 40, 20),
+                (SM90_D128_PREFIX, 40, 20),
+                (SM90_D128_WINDOW, 40, 20),
+                (SM90_D64_WINDOWS_SINGLE_PV, 12, 12),
+            ],
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm90_f64_reference(
+        case: &Case,
+        q_host: &[bf16],
+        k_host: &[bf16],
+        v_host: &[bf16],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let inv_scale = f64::from(case.scale.unwrap_or_else(|| {
+            if case.d == 256 {
+                0.0625
+            } else {
+                std::f32::consts::FRAC_1_SQRT_2 / 8.0
+            }
+        }));
+        let mut ref_out = Vec::with_capacity(case.rows * case.hq * case.d);
+        let mut ref_lse = Vec::with_capacity(case.rows * case.hq);
+        for row in 0..case.rows {
+            for h in 0..case.hq {
+                let kvh = h * case.hkv / case.hq;
+                let valid_keys: Vec<usize> =
+                    (0..case.keys).filter(|&k| visible(case, row, k)).collect();
+                let mut scores = Vec::with_capacity(valid_keys.len());
+                for &k_idx in &valid_keys {
+                    let mut dot = 0.0f64;
+                    for dim in 0..case.d {
+                        let qv = q_host[row * case.pitch + h * case.d + dim].to_f64();
+                        let kv = k_host[(kvh * case.capacity + k_idx) * case.d + dim].to_f64();
+                        dot += qv * kv;
+                    }
+                    scores.push(dot * inv_scale);
+                }
+                let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - max_score).exp()).collect();
+                let sum: f64 = weights.iter().sum();
+                ref_lse.push(max_score + sum.ln());
+                for dim in 0..case.d {
+                    let acc: f64 = weights
+                        .iter()
+                        .zip(&valid_keys)
+                        .map(|(w, &k_idx)| {
+                            (w / sum)
+                                * v_host[(kvh * case.capacity + k_idx) * case.d + dim].to_f64()
+                        })
+                        .sum();
+                    ref_out.push(acc);
+                }
+            }
+        }
+        (ref_out, ref_lse)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm90_verify_case_gpu(
+        stream: &Arc<CudaStream>,
+        case: &Case,
+        bound: &serde_json::Value,
+    ) -> Result<(Vec<f64>, Vec<bf16>, f64)> {
+        let mut buffers = case.buffers(stream)?;
+        let mut op = case.binding(stream)?;
+        ensure!(
+            op.sm90_prefill.is_some(),
+            "RUNNER_FAIL sm90 path not bound for {}",
+            case.name
+        );
+        case.run(&mut op, &mut buffers)?;
+        let eager = stream.clone_dtoh(&buffers.out)?;
+        let eager_lse = stream.clone_dtoh(&op.lse)?;
+        ensure!(
+            eager[..case.rows * case.hq * case.d]
+                .iter()
+                .all(|x| x.is_finite())
+                && eager_lse.iter().all(|x| x.is_finite()),
+            "RUNNER_FAIL non-finite sm90 output for {}",
+            case.name
+        );
+        ensure!(
+            eager[case.rows * case.hq * case.d..]
+                .iter()
+                .all(|x| x.to_bits() == 0x7fc1),
+            "DEFECT output guard overwritten for {}",
+            case.name
+        );
+        stream.begin_capture(
+            cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        )?;
+        case.run(&mut op, &mut buffers)?;
+        let graph = stream
+            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
+            .context("sm90 graph missing")?;
+        graph.launch()?;
+        let captured = stream.clone_dtoh(&buffers.out)?;
+        ensure!(
+            eager
+                .iter()
+                .zip(&captured)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "DEFECT sm90 graph/eager mismatch for {}",
+            case.name
+        );
+        let q_host = stream.clone_dtoh(&buffers.q)?;
+        let k_host = stream.clone_dtoh(&buffers.k)?;
+        let v_host = stream.clone_dtoh(&buffers.v)?;
+        let (ref_out, ref_lse) = sm90_f64_reference(case, &q_host, &k_host, &v_host);
+        let actual: Vec<f64> = eager[..case.rows * case.hq * case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let actual_lse: Vec<f64> = (0..case.rows)
+            .flat_map(|r| {
+                let vals = &eager_lse;
+                (0..case.hq).map(move |h| f64::from(vals[h * case.rows + r]))
+            })
+            .collect();
+        let normalized = case.scale.is_none();
+        let (out_max, out_rms) = errors(&actual, &ref_out, normalized)?;
+        let (lse_max, _) = errors(&actual_lse, &ref_lse, normalized)?;
+        let max_lim = bound["output_max"].as_f64().context("output_max")?;
+        let rms_lim = bound["output_rms"].as_f64().context("output_rms")?;
+        let lse_lim = bound["lse_max"].as_f64().context("lse_max")?;
+        let bad = out_max > max_lim || out_rms > rms_lim || lse_max > lse_lim;
+        println!(
+            "SM90_FLASH name={} mode={} rows={} start={} keys={} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e} status={}",
+            case.name,
+            case.mode,
+            case.rows,
+            case.start,
+            case.keys,
+            if bad { "DEFECT" } else { "PASS" }
+        );
+        ensure!(
+            !bad,
+            "DEFECT sm90 {} exceeded frozen limits: out_max={out_max:e}/{max_lim:e} out_rms={out_rms:e}/{rms_lim:e} lse_max={lse_max:e}/{lse_lim:e}",
+            case.name
+        );
+        Ok((ref_out, eager, max_lim))
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; H100 sm_90a D128 causal/bidir/prefix/window equivalence"]
+    fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let sm = super::super::cubin::capability(&ctx)?;
+        ensure!(
+            sm == 90,
+            "RUNNER_FAIL sm90 D128 gate requires sm_90 (got sm_{sm})"
+        );
+        let optin = super::super::optin_shared_bytes(&ctx)?;
+        ensure!(
+            DeviceArchitecture::Cuda(sm).sm90_wgmma_d128_eligible(optin),
+            "RUNNER_FAIL sm90 opt-in SMEM {optin} below D128 requirement"
+        );
+        // SAFETY: all allocations, copies and launches use this one stream.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream()?;
+        let limits: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/attention_reference.json"
+        ))?;
+        let cases = [
+            ("sm90-d128-causal-193", 8, 2, "causal", 193, 67, 260, 0),
+            (
+                "sm90-d128-bidir-193",
+                8,
+                2,
+                "bidirectional",
+                193,
+                67,
+                260,
+                0,
+            ),
+            ("sm90-d128-prefix-193", 8, 2, "prefix", 193, 67, 260, 96),
+            ("sm90-d128-window-193", 32, 4, "window", 193, 67, 260, 73),
+            ("sm90-d128-window-prune", 32, 4, "window", 193, 263, 456, 73),
+            ("sm90-d128-causal-17", 8, 2, "causal", 17, 67, 84, 0),
+            ("sm90-d128-bidir-17", 8, 2, "bidirectional", 17, 67, 84, 0),
+            ("sm90-d128-prefix-17", 8, 2, "prefix", 17, 67, 109, 96),
+            ("sm90-d128-window-17", 32, 4, "window", 17, 67, 84, 73),
+        ];
+        for (name, hq, hkv, mode, rows, start, keys, extent) in cases {
+            let case = Case {
+                name: name.into(),
+                d: 128,
+                hq,
+                hkv,
+                mode: mode.into(),
+                seed: 47,
+                rows,
+                start,
+                keys,
+                extent,
+                capacity: keys + 19,
+                pitch: hq * 128 + 64,
+                scale: None,
+            };
+            let family = format!("128-{mode}");
+            sm90_verify_case_gpu(&stream, &case, &limits["limits"][family])?;
+        }
+        // Negative control 1: 1-row Q shift must exceed frozen tolerance.
+        let ctrl_case = Case {
+            name: "sm90-d128-ctrl-qshift".into(),
+            d: 128,
+            hq: 8,
+            hkv: 2,
+            mode: "causal".into(),
+            seed: 47,
+            rows: 193,
+            start: 67,
+            keys: 260,
+            extent: 0,
+            capacity: 279,
+            pitch: 8 * 128 + 64,
+            scale: None,
+        };
+        let (ref_out, causal_out, max_lim) =
+            sm90_verify_case_gpu(&stream, &ctrl_case, &limits["limits"]["128-causal"])?;
+        let mut buffers = ctrl_case.buffers(&stream)?;
+        let q_host = stream.clone_dtoh(&buffers.q)?;
+        let mut shifted_q = q_host.clone();
+        for r in 0..ctrl_case.rows {
+            let src = (r + 1) % ctrl_case.rows;
+            shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
+                .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
+        }
+        stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
+        let mut op = ctrl_case.binding(&stream)?;
+        ctrl_case.run(&mut op, &mut buffers)?;
+        let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
+            [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (qshift_err, _) = errors(&shifted_actual, &ref_out, true)?;
+        ensure!(
+            qshift_err > max_lim,
+            "RUNNER_FAIL sm90 D128 1-row Q shift control escaped: err={qshift_err:e}"
+        );
+        // Negative control 2: causal vs bidirectional mask violation on identical inputs.
+        let mut bidir_case = ctrl_case.clone();
+        bidir_case.mode = "bidirectional".into();
+        let (_, bidir_out, _) =
+            sm90_verify_case_gpu(&stream, &bidir_case, &limits["limits"]["128-bidirectional"])?;
+        let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (mask_diff, _) = errors(&causal_f64, &bidir_f64, true)?;
+        ensure!(
+            mask_diff > max_lim,
+            "RUNNER_FAIL sm90 D128 causal-vs-bidir control escaped: diff={mask_diff:e}"
+        );
+        println!(
+            "PASS SM90_D128_PREFILL cases={} qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
+            cases.len()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_d256_tma_geometry_and_symmetric_tile_bounds() -> Result<()> {
+        assert_eq!(
+            sm90_tma_geometry(0x4000, [256, 24, 1536], [256, 24 * 256 + 128], [64, 1, 64])?,
+            ([256, 24, 1536], [512, 12_544], [64, 1, 64])
+        );
+        assert_eq!(
+            sm90_tma_geometry(0x8000, [256, 4096, 4], [256, 4096 * 256], [64, 64, 1])?,
+            ([256, 4096, 4], [512, 2_097_152], [64, 64, 1])
+        );
+        assert!(sm90_tma_geometry(0x4008, [256, 24, 64], [256, 6144], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x4000, [256, 24, 64], [256, 6148], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x4000, [256, 24, 64], [256, 6144], [32, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x4000, [256, 0, 64], [256, 6144], [64, 1, 64]).is_err());
+        assert!(
+            sm90_tma_geometry(0x4000, [256, 4096, 4], [256, 4096 * 256], [64, 512, 1]).is_err()
+        );
+        let cases = [
+            (0u8, 128, 64, 0, 0, 1024, 0, 0, (0, 2)),
+            (0, 128, 64, 128, 67, 260, 0, 0, (0, 5)),
+            (1, 128, 64, 0, 67, 260, 0, 0, (0, 5)),
+            (3, 128, 64, 0, 263, 456, 73, 0, (2, 7)),
+            (6, 128, 64, 128, 67, 512, 73, 73, (1, 7)),
+            (6, 128, 64, 128, 67, 512, 73, 41, (1, 6)),
+        ];
+        for (mode, bq, bk, qstart, start_pos, keys, extent, right_win, expected) in cases {
+            let query = Sm90TileQuery {
+                mode,
+                bq,
+                bk,
+                qstart,
+                start_pos,
+                keys,
+                extent,
+                right_win,
+            };
+            let bounds = sm90_tile_bounds(&query);
+            assert_eq!(bounds, expected, "d256 mode={mode} qstart={qstart}");
+            let (first_kt, last_kt) = bounds;
+            for r in qstart..qstart + bq {
+                let q_abs = start_pos + r;
+                for k in 0..keys {
+                    let vis = sm90_key_visible(mode, q_abs, k, extent, right_win);
+                    let kt = k / bk;
+                    if vis {
+                        assert!(
+                            (first_kt..last_kt).contains(&kt),
+                            "d256 missed key={k} kt={kt} mode={mode}"
+                        );
+                    }
+                    if kt < first_kt || kt >= last_kt {
+                        assert!(!vis, "d256 pruned kt={kt} had visible key={k} mode={mode}");
+                    }
+                }
+            }
+        }
+        // Discriminating control: tightening either side of symmetric bounds drops a visible key.
+        let sym = Sm90TileQuery {
+            mode: 6,
+            bq: 128,
+            bk: 64,
+            qstart: 128,
+            start_pos: 67,
+            keys: 512,
+            extent: 73,
+            right_win: 41,
+        };
+        let (first_kt, last_kt) = sm90_tile_bounds(&sym);
+        assert_eq!((first_kt, last_kt), (1, 6));
+        assert!(sm90_key_visible(6, 67 + 128, first_kt * 64 + 63, 73, 41));
+        assert!(sm90_key_visible(6, 67 + 255, (last_kt - 1) * 64, 73, 41));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_d256_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
+        sm90_assert_cubin_kernels(
+            "d256-all-modes",
+            &[
+                (SM90_D256_CAUSAL, 32, 12),
+                (SM90_D256_BIDIR, 32, 12),
+                (SM90_D256_WINDOW, 32, 12),
+                (SM90_D256_SYMMETRIC, 32, 12),
+            ],
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; H100 sm_90a D256 causal/bidir/window/symmetric equivalence"]
+    fn sm90_d256_all_modes_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let sm = super::super::cubin::capability(&ctx)?;
+        ensure!(
+            sm == 90,
+            "RUNNER_FAIL sm90 D256 gate requires sm_90 (got sm_{sm})"
+        );
+        let optin = super::super::optin_shared_bytes(&ctx)?;
+        ensure!(
+            DeviceArchitecture::Cuda(sm).sm90_wgmma_d256_eligible(optin),
+            "RUNNER_FAIL sm90 opt-in SMEM {optin} below D256 requirement"
+        );
+        // SAFETY: all allocations, copies and launches use this one stream.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream()?;
+        let limits: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/attention_reference.json"
+        ))?;
+        let cases = [
+            (
+                "sm90-d256-causal-193",
+                "causal",
+                193,
+                67,
+                260,
+                0,
+                None,
+                "256-causal",
+            ),
+            (
+                "sm90-d256-causal-scored-193",
+                "causal",
+                193,
+                67,
+                260,
+                0,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-bidir-193",
+                "bidirectional",
+                193,
+                67,
+                260,
+                0,
+                None,
+                "256-bidirectional",
+            ),
+            (
+                "sm90-d256-bidir-scored-193",
+                "bidirectional",
+                193,
+                67,
+                260,
+                0,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-window-193",
+                "window",
+                193,
+                67,
+                260,
+                73,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-window-prune",
+                "window",
+                193,
+                263,
+                456,
+                73,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-sym-193",
+                "symmetric",
+                193,
+                67,
+                260,
+                73,
+                Some(0.0625f32),
+                "e256-legacy",
+            ),
+            (
+                "sm90-d256-sym-unit-193",
+                "symmetric",
+                193,
+                67,
+                260,
+                73,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-causal-17",
+                "causal",
+                17,
+                67,
+                84,
+                0,
+                None,
+                "256-causal",
+            ),
+            (
+                "sm90-d256-bidir-17",
+                "bidirectional",
+                17,
+                67,
+                84,
+                0,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-window-17",
+                "window",
+                17,
+                67,
+                84,
+                73,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+            (
+                "sm90-d256-sym-17",
+                "symmetric",
+                17,
+                67,
+                84,
+                73,
+                Some(1.0f32),
+                "e256-unit",
+            ),
+        ];
+        for (name, mode, rows, start, keys, extent, scale, family) in cases {
+            let case = Case {
+                name: name.into(),
+                d: 256,
+                hq: 16,
+                hkv: 4,
+                mode: mode.into(),
+                seed: 47,
+                rows,
+                start,
+                keys,
+                extent,
+                capacity: keys + 19,
+                pitch: 16 * 256 + 64,
+                scale,
+            };
+            sm90_verify_case_gpu(&stream, &case, &limits["limits"][family])?;
+        }
+        // Negative control 1: 1-row Q shift must exceed frozen tolerance.
+        let ctrl_case = Case {
+            name: "sm90-d256-ctrl-qshift".into(),
+            d: 256,
+            hq: 16,
+            hkv: 4,
+            mode: "causal".into(),
+            seed: 47,
+            rows: 193,
+            start: 67,
+            keys: 260,
+            extent: 0,
+            capacity: 279,
+            pitch: 16 * 256 + 64,
+            scale: None,
+        };
+        let (ref_out, causal_out, max_lim) =
+            sm90_verify_case_gpu(&stream, &ctrl_case, &limits["limits"]["256-causal"])?;
+        let mut buffers = ctrl_case.buffers(&stream)?;
+        let q_host = stream.clone_dtoh(&buffers.q)?;
+        let mut shifted_q = q_host.clone();
+        for r in 0..ctrl_case.rows {
+            let src = (r + 1) % ctrl_case.rows;
+            shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
+                .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
+        }
+        stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
+        let mut op = ctrl_case.binding(&stream)?;
+        ctrl_case.run(&mut op, &mut buffers)?;
+        let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
+            [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (qshift_err, _) = errors(&shifted_actual, &ref_out, true)?;
+        ensure!(
+            qshift_err > max_lim,
+            "RUNNER_FAIL sm90 D256 1-row Q shift control escaped: err={qshift_err:e}"
+        );
+        // Negative control 2: causal vs bidirectional mask violation on identical inputs.
+        let mut bidir_case = ctrl_case.clone();
+        bidir_case.mode = "bidirectional".into();
+        let (_, bidir_out, _) =
+            sm90_verify_case_gpu(&stream, &bidir_case, &limits["limits"]["256-bidirectional"])?;
+        let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (mask_diff, _) = errors(&causal_f64, &bidir_f64, true)?;
+        ensure!(
+            mask_diff > max_lim,
+            "RUNNER_FAIL sm90 D256 causal-vs-bidir control escaped: diff={mask_diff:e}"
+        );
+        println!(
+            "PASS SM90_D256_PREFILL cases={} qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
+            cases.len()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_d512_tma_geometry_and_tile_bounds() -> Result<()> {
+        assert_eq!(
+            sm90_tma_geometry(0x4000, [512, 16, 193], [512, 16 * 512 + 64], [64, 1, 64])?,
+            ([512, 16, 193], [1024, 16_512], [64, 1, 64])
+        );
+        assert_eq!(
+            sm90_tma_geometry(0x8000, [512, 4096, 2], [512, 4096 * 512], [64, 64, 1])?,
+            ([512, 4096, 2], [1024, 4_194_304], [64, 64, 1])
+        );
+        assert!(sm90_tma_geometry(0x4008, [512, 16, 64], [512, 8192], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x4000, [512, 16, 64], [512, 8196], [64, 1, 64]).is_err());
+        assert!(sm90_tma_geometry(0x4000, [512, 16, 64], [512, 8192], [32, 1, 64]).is_err());
+        for (mode, qstart, start_pos, keys, expected) in [
+            (0u8, 0usize, 0usize, 1024usize, (0usize, 1usize)),
+            (0, 64, 67, 260, (0, 4)),
+            (0, 128, 67, 260, (0, 5)),
+            (1, 0, 0, 260, (0, 5)),
+        ] {
+            let query = Sm90TileQuery {
+                mode,
+                bq: 64,
+                bk: 64,
+                qstart,
+                start_pos,
+                keys,
+                extent: 0,
+                right_win: 0,
+            };
+            let (first_kt, last_kt) = sm90_tile_bounds(&query);
+            assert_eq!((first_kt, last_kt), expected);
+            for r in qstart..qstart + 64 {
+                for k in 0..keys {
+                    let vis = sm90_key_visible(mode, start_pos + r, k, 0, 0);
+                    let kt = k / 64;
+                    if vis {
+                        assert!((first_kt..last_kt).contains(&kt));
+                    }
+                    if kt >= last_kt {
+                        assert!(!vis);
+                    }
+                }
+            }
+        }
+        // Discriminating control: shrinking causal last_kt by 1 drops a visible diagonal key.
+        let causal = Sm90TileQuery {
+            mode: 0,
+            bq: 64,
+            bk: 64,
+            qstart: 64,
+            start_pos: 67,
+            keys: 260,
+            extent: 0,
+            right_win: 0,
+        };
+        let (_, last_kt) = sm90_tile_bounds(&causal);
+        assert!(sm90_key_visible(0, 67 + 127, (last_kt - 1) * 64, 0, 0));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm90_d512_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
+        sm90_assert_cubin_kernels(
+            "d512-splitd",
+            &[(SM90_D512_CAUSAL, 32, 24), (SM90_D512_BIDIR, 32, 24)],
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; H100 sm_90a D512 causal/bidir/device-position equivalence"]
+    fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let sm = super::super::cubin::capability(&ctx)?;
+        ensure!(
+            sm == 90,
+            "RUNNER_FAIL sm90 D512 gate requires sm_90 (got sm_{sm})"
+        );
+        let optin = super::super::optin_shared_bytes(&ctx)?;
+        ensure!(
+            DeviceArchitecture::Cuda(sm).sm90_wgmma_d512_eligible(optin),
+            "RUNNER_FAIL sm90 opt-in SMEM {optin} below D512 requirement"
+        );
+        // SAFETY: all allocations, copies and launches use this one stream.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream()?;
+        let limits: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/attention_reference.json"
+        ))?;
+        let cases = [
+            (
+                "sm90-d512-causal-193",
+                "causal",
+                193,
+                67,
+                260,
+                Some(1.0f32),
+                "e512-unit",
+            ),
+            (
+                "sm90-d512-causal-17",
+                "causal",
+                17,
+                67,
+                84,
+                Some(1.0f32),
+                "e512-unit",
+            ),
+            (
+                "sm90-d512-bidir-193",
+                "bidirectional",
+                193,
+                0,
+                260,
+                Some(1.0f32),
+                "e512-unit",
+            ),
+            (
+                "sm90-d512-bidir-17",
+                "bidirectional",
+                17,
+                0,
+                84,
+                Some(1.0f32),
+                "e512-unit",
+            ),
+        ];
+        for (name, mode, rows, start, keys, scale, family) in cases {
+            let case = Case {
+                name: name.into(),
+                d: 512,
+                hq: 8,
+                hkv: 2,
+                mode: mode.into(),
+                seed: 47,
+                rows,
+                start,
+                keys,
+                extent: 0,
+                capacity: keys + 19,
+                pitch: 8 * 512 + 64,
+                scale,
+            };
+            sm90_verify_case_gpu(&stream, &case, &limits["limits"][family])?;
+        }
+        // Gemma 4 CUDA-graph bind_position dynamic-start equivalence + stale-position control.
+        let pos_case = Case {
+            name: "sm90-d512-pos-65".into(),
+            d: 512,
+            hq: 8,
+            hkv: 2,
+            mode: "causal".into(),
+            seed: 47,
+            rows: 65,
+            start: 0,
+            keys: 640,
+            extent: 0,
+            capacity: 640,
+            pitch: 8 * 512 + 64,
+            scale: Some(1.0),
+        };
+        let mut pos_buffers = pos_case.buffers(&stream)?;
+        let q_pos = stream.clone_dtoh(&pos_buffers.q)?;
+        let k_pos = stream.clone_dtoh(&pos_buffers.k)?;
+        let v_pos = stream.clone_dtoh(&pos_buffers.v)?;
+        let mut pos_op = pos_case.binding(&stream)?;
+        ensure!(
+            pos_op.sm90_prefill.is_some(),
+            "RUNNER_FAIL D512 sm90 missing"
+        );
+        let mut position = stream.clone_htod(&[3i32])?;
+        let limit = 512usize;
+        pos_op.bind_position(&position, limit)?;
+        pos_case.run(&mut pos_op, &mut pos_buffers)?;
+        stream.synchronize()?;
+        stream.begin_capture(
+            cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        )?;
+        pos_case.run(&mut pos_op, &mut pos_buffers)?;
+        let pos_graph = stream
+            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
+            .context("D512 position graph missing")?;
+        let bound = &limits["limits"]["e512-unit"];
+        let max_lim = bound["output_max"].as_f64().context("output_max")?;
+        let rms_lim = bound["output_rms"].as_f64().context("output_rms")?;
+        for start in [3usize, 109, 511, 512, 701] {
+            stream.memcpy_htod(&[start as i32], &mut position)?;
+            pos_graph.launch()?;
+            let graph_out = stream.clone_dtoh(&pos_buffers.out)?;
+            pos_case.run(&mut pos_op, &mut pos_buffers)?;
+            let eager_out = stream.clone_dtoh(&pos_buffers.out)?;
+            ensure!(
+                graph_out
+                    .iter()
+                    .zip(&eager_out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "DEFECT D512 bind_position graph/eager mismatch start={start}"
+            );
+            let mut dyn_case = pos_case.clone();
+            dyn_case.start = start.min(limit);
+            dyn_case.keys = dyn_case.start + pos_case.rows;
+            let (ref_out, _) = sm90_f64_reference(&dyn_case, &q_pos, &k_pos, &v_pos);
+            let actual: Vec<f64> = graph_out[..pos_case.rows * pos_case.hq * pos_case.d]
+                .iter()
+                .map(|v| v.to_f64())
+                .collect();
+            let (out_max, out_rms) = errors(&actual, &ref_out, false)?;
+            ensure!(
+                out_max <= max_lim && out_rms <= rms_lim,
+                "DEFECT D512 bind_position start={start} out_max={out_max:e}/{max_lim:e} out_rms={out_rms:e}/{rms_lim:e}"
+            );
+        }
+        // Negative control 1: 1-row Q shift must exceed frozen tolerance.
+        let ctrl_case = Case {
+            name: "sm90-d512-ctrl-qshift".into(),
+            d: 512,
+            hq: 8,
+            hkv: 2,
+            mode: "causal".into(),
+            seed: 47,
+            rows: 193,
+            start: 67,
+            keys: 260,
+            extent: 0,
+            capacity: 279,
+            pitch: 8 * 512 + 64,
+            scale: Some(1.0),
+        };
+        let (ref_out, causal_out, ctrl_lim) = sm90_verify_case_gpu(&stream, &ctrl_case, bound)?;
+        let mut buffers = ctrl_case.buffers(&stream)?;
+        let q_host = stream.clone_dtoh(&buffers.q)?;
+        let mut shifted_q = q_host.clone();
+        for r in 0..ctrl_case.rows {
+            let src = (r + 1) % ctrl_case.rows;
+            shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
+                .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
+        }
+        stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
+        let mut op = ctrl_case.binding(&stream)?;
+        ctrl_case.run(&mut op, &mut buffers)?;
+        let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
+            [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (qshift_err, _) = errors(&shifted_actual, &ref_out, false)?;
+        ensure!(
+            qshift_err > ctrl_lim,
+            "RUNNER_FAIL sm90 D512 1-row Q shift control escaped: err={qshift_err:e}"
+        );
+        // Negative control 2: causal vs bidirectional mask violation on identical inputs.
+        let mut bidir_case = ctrl_case.clone();
+        bidir_case.mode = "bidirectional".into();
+        let (_, bidir_out, _) = sm90_verify_case_gpu(&stream, &bidir_case, bound)?;
+        let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (mask_diff, _) = errors(&causal_f64, &bidir_f64, false)?;
+        ensure!(
+            mask_diff > ctrl_lim,
+            "RUNNER_FAIL sm90 D512 causal-vs-bidir control escaped: diff={mask_diff:e}"
+        );
+        println!(
+            "PASS SM90_D512_PREFILL cases={} pos_starts=5 qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
+            cases.len()
+        );
         Ok(())
     }
 
