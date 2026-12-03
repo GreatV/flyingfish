@@ -132,26 +132,27 @@ fn scratch_sizing_matches_region_math() {
     ] {
         let assignments = rows * top_k;
         let contribute_assignments = contribute_rows * top_k;
-        let regions: [(usize, u64); 14] = [
-            (experts, 4),
-            (1, 4),
-            (experts + 1, 4),
-            (experts, 4),
-            (contribute_assignments, 4),
-            (assignments, 4),
-            (assignments * hidden, 2),
-            (assignments * 2 * inter, 2),
-            (assignments * inter, 2),
-            (assignments * hidden, 2),
-            (rows * 2 * inter, 2),
-            (rows * inter, 2),
-            (rows * hidden, 2),
-            (rows, 2),
+        let metadata = [
+            experts * 4,
+            4,
+            (experts + 1) * 4,
+            experts * 4,
+            contribute_assignments * 4,
+            assignments * 4,
         ];
-        let expected: u64 = regions
-            .iter()
-            .map(|&(n, size)| up256((n as u64) * size))
-            .sum();
+        let metadata: u64 = metadata.into_iter().map(|bytes| up256(bytes as u64)).sum();
+        let routed = up256((2 * assignments * hidden.max(inter)) as u64)
+            + up256((assignments * (4 * inter).max(2 * hidden)) as u64);
+        let shared: u64 = [
+            rows * 4 * inter,
+            rows * 2 * inter,
+            rows * 2 * hidden,
+            rows * 2,
+        ]
+        .into_iter()
+        .map(|bytes| up256(bytes as u64))
+        .sum();
+        let expected = metadata + routed.max(shared);
         let got = prefill_scratch_bytes(rows, contribute_rows, top_k, experts, hidden, inter, None)
             .unwrap();
         assert_eq!(
@@ -159,24 +160,30 @@ fn scratch_sizing_matches_region_math() {
             "rows={rows} contribute_rows={contribute_rows} top_k={top_k}"
         );
         assert_eq!(got % 256, 0);
-        assert!(
-            got > regions.iter().map(|&(n, s)| (n as u64) * s).sum::<u64>(),
-            "scratch must pad at least one region"
+        let layout =
+            prefill_layout(rows, contribute_rows, top_k, experts, hidden, inter, None).unwrap();
+        assert_eq!(layout.act, metadata);
+        assert_eq!(layout.h1, layout.y_perm);
+    }
+    for (rows, expected) in [(16, 1_053_184), (64, 4_201_984)] {
+        assert_eq!(
+            prefill_scratch_bytes(rows, rows, 8, 256, 2048, 512, None).unwrap(),
+            expected
         );
     }
     // Production scratch includes 8192 compact-index bytes at 256 active rows.
     assert_eq!(
         prefill_scratch_bytes(256, 2144, 8, 256, 2048, 512, None).unwrap(),
-        24_984_576
+        16_857_600
     );
     assert_eq!(
         prefill_scratch_bytes(256, 16352, 8, 256, 2048, 512, None).unwrap(),
-        25_439_232
+        17_312_256
     );
     assert!(prefill_scratch_bytes(256, 16352, 8, 256, 2048, 512, None).unwrap() <= 33_312_768);
     assert_eq!(
         prefill_scratch_bytes(4096, 4096, 8, 256, 2048, 512, None).unwrap(),
-        398_732_800
+        268_701_184
     );
     assert!(
         prefill_scratch_bytes(4096, 4096, 8, 256, 2048, 512, None).unwrap()
@@ -240,6 +247,21 @@ fn scratch_sizing_matches_region_math() {
 #[test]
 #[ignore = "GPU window and FF_MINICPM_REFERENCE_DIR required"]
 fn fp8_prefill_gpu() -> Result<()> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("FF_MINICPM_REFERENCE_DIR").context("FF_MINICPM_REFERENCE_DIR missing")?,
+    );
+    let bytes = std::fs::read(root.join("expert_l0e0_dequant.safetensors"))?;
+    let anchor = safetensors::SafeTensors::deserialize(&bytes)?;
+    compare_prefill_projections(Some(&anchor))
+}
+
+#[test]
+#[ignore = "requires a CUDA or HIP device"]
+fn fp8_prefill_scratch_gpu() -> Result<()> {
+    compare_prefill_projections(None)
+}
+
+fn compare_prefill_projections(anchor: Option<&safetensors::SafeTensors<'_>>) -> Result<()> {
     use crate::{
         experts::catalogue::{ExpertGeometry, ExpertLayout},
         model_spec::ExpertFormat,
@@ -249,11 +271,6 @@ fn fp8_prefill_gpu() -> Result<()> {
         std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
         "GPU window required"
     );
-    let root = std::path::PathBuf::from(
-        std::env::var_os("FF_MINICPM_REFERENCE_DIR").context("FF_MINICPM_REFERENCE_DIR missing")?,
-    );
-    let bytes = std::fs::read(root.join("expert_l0e0_dequant.safetensors"))?;
-    let anchor = safetensors::SafeTensors::deserialize(&bytes)?;
     let model = crate::model_spec::ModelSpec::minicpm(
         &serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -283,27 +300,46 @@ fn fp8_prefill_gpu() -> Result<()> {
         ("up", inter, hidden, &slot.up, &slot.up_scale),
         ("down", hidden, inter, &slot.down, &slot.down_scale),
     ] {
-        let code = anchor.tensor(&format!("{op}_proj.weight_fp8"))?;
-        let scale = anchor.tensor(&format!("{op}_proj.weight_scale"))?;
-        let want = anchor.tensor(op)?;
-        ensure!(
-            code.dtype() == safetensors::Dtype::F8_E4M3
-                && code.shape() == [n, k]
-                && scale.dtype() == safetensors::Dtype::BF16
-                && scale.shape() == [n, 1]
-                && want.dtype() == safetensors::Dtype::BF16
-                && want.shape() == [n, k],
-            "invalid real expert anchor {op}"
-        );
+        let (codes, scales, reference_words) = if let Some(anchor) = anchor {
+            let code = anchor.tensor(&format!("{op}_proj.weight_fp8"))?;
+            let scale = anchor.tensor(&format!("{op}_proj.weight_scale"))?;
+            let want = anchor.tensor(op)?;
+            ensure!(
+                code.dtype() == safetensors::Dtype::F8_E4M3
+                    && code.shape() == [n, k]
+                    && scale.dtype() == safetensors::Dtype::BF16
+                    && scale.shape() == [n, 1]
+                    && want.dtype() == safetensors::Dtype::BF16
+                    && want.shape() == [n, k],
+                "invalid real expert anchor {op}"
+            );
+            (
+                code.data().to_vec(),
+                scale.data().to_vec(),
+                Some(want.data().to_vec()),
+            )
+        } else {
+            let mut codes = vec![0u8; n * k];
+            for row in 0..n {
+                for j in 0..5 {
+                    codes[row * k + (row * 37 + j * 53 + op.len()) % k] =
+                        [0x38, 0xb0, 0x30, 0x28, 0xa0][j];
+                }
+            }
+            let scales = (0..n)
+                .flat_map(|row| bf16::from_f32(if row % 3 == 0 { 0.5 } else { 0.25 }).to_le_bytes())
+                .collect();
+            (codes, scales, None)
+        };
         for e in 0..experts {
             let base = e * native_layout.slot_bytes() as usize;
             for row in 0..n {
                 for col in 0..k {
                     native[base + code_range.start as usize + row * k + col] =
-                        code.data()[row * k + (col + e * 37) % k];
+                        codes[row * k + (col + e * 37) % k];
                 }
             }
-            for (row, value) in scale.data().as_chunks::<2>().0.iter().enumerate() {
+            for (row, value) in scales.as_chunks::<2>().0.iter().enumerate() {
                 let scale = bf16::from_f32(
                     bf16::from_le_bytes(*value).to_f32() * (1.0 + ((e * 3) % 7) as f32 / 16.0),
                 );
@@ -313,10 +349,12 @@ fn fp8_prefill_gpu() -> Result<()> {
                     let code = native[base + code_range.start as usize + row * k + col];
                     let value = crate::fp8::effective_weight(code, scale);
                     ensure!(value.is_finite(), "nonfinite effective expert weight");
-                    if e == 0 {
+                    if e == 0
+                        && let Some(want) = &reference_words
+                    {
                         let at = (row * k + col) * 2;
                         ensure!(
-                            value.to_le_bytes() == want.data()[at..at + 2],
+                            value.to_le_bytes() == want[at..at + 2],
                             "real expert scalar anchor mismatch"
                         );
                     }
@@ -364,6 +402,7 @@ fn fp8_prefill_gpu() -> Result<()> {
         sd: s.clone_htod(&fx.shared_down)?,
         seg: s.clone_htod(&fx.shared_expert_gate)?,
     };
+    let mut ops = ops;
     let mut defects = 0;
     for (rows, arithmetic) in [1usize, 17, 37, 129, 257]
         .into_iter()
@@ -375,7 +414,7 @@ fn fp8_prefill_gpu() -> Result<()> {
         let layout = prefill_layout(rows, rows, top_k, experts, hidden, inter, Some(slot))?;
         let scratch_bytes =
             prefill_scratch_bytes(rows, rows, top_k, experts, hidden, inter, Some(slot))?;
-        let scratch_buf = s.alloc_zeros::<u8>(scratch_bytes as usize)?;
+        let scratch_buf = s.clone_htod(&vec![0xa5u8; scratch_bytes as usize + 256])?;
         let scratch = Scratch {
             ptr: scratch_buf.device_ptr(s).0,
             bytes: scratch_bytes,
@@ -397,17 +436,25 @@ fn fp8_prefill_gpu() -> Result<()> {
         let mut reference_input =
             contribute_input(s, &fx, rows, &bufs, &bf16_slots, &shared, &reference)?;
         reference_input.cpu_arithmetic = &cpu_arithmetic;
+        ops.gate_up_snapshot = Some(s.alloc_zeros(rows * top_k * 4 * inter)?);
         ops.prefill_contribute(s, reference_input, &scratch)?;
         let expected = s.clone_dtoh(&reference.contributions)?;
         let canonical = || -> Result<Vec<u8>> {
+            ensure!(
+                s.clone_dtoh(&scratch_buf.slice(scratch_bytes as usize..))?
+                    .iter()
+                    .all(|&v| v == 0xa5),
+                "FP8 scratch tail changed"
+            );
             let assignments = rows * top_k;
             let positions = s.clone_dtoh(
                 &scratch_buf
                     .slice(layout.pos_of as usize..layout.pos_of as usize + assignments * 4),
             )?;
             let gate_up = s.clone_dtoh(
-                &scratch_buf
-                    .slice(layout.h1 as usize..layout.h1 as usize + assignments * 2 * inter * 2),
+                ops.gate_up_snapshot
+                    .as_ref()
+                    .context("missing first projection snapshot")?,
             )?;
             let down = s.clone_dtoh(&scratch_buf.slice(
                 layout.y_perm as usize..layout.y_perm as usize + assignments * hidden * 2,
@@ -675,7 +722,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
     let slot = layout.fp8_slot().context("missing per-channel FP8 slot")?;
     let d = crate::backend::cuda::Device::new(0)?;
     let s = &d.stream;
-    let ops = PrefillOps::new(&d.ctx, s, ExpertFormat::Fp8W8a16)?;
+    let mut ops = PrefillOps::new(&d.ctx, s, ExpertFormat::Fp8W8a16)?;
     let fp16 = d.info.arch.fp16_stored_half();
     let bits = |v: f32| {
         if fp16 {
@@ -811,6 +858,12 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
         let scratch_buf = s.alloc_zeros::<u8>(bytes as usize)?;
         let base = scratch_buf.device_ptr(s).0;
         let scratch = Scratch { ptr: base, bytes };
+        let permuted = s.alloc_zeros::<u8>(rows * h * 2)?;
+        let gate_up = s.alloc_zeros::<u8>(rows * i * 4)?;
+        let x_at = permuted.device_ptr(s).0;
+        let gate_up_at = gate_up.device_ptr(s).0;
+        ops.x_perm_snapshot = Some(permuted);
+        ops.gate_up_snapshot = Some(gate_up);
         for lane16 in [false, true] {
             let mask = vec![lane16; e];
             let run = |fx: &MoeFixture, route_words: &[bf16]| -> Result<CohortBufs> {
@@ -835,28 +888,12 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
             };
             if rows == 17 {
                 for (col, input, stage, at, width, channel, expected_value) in [
-                    (
-                        0,
-                        65536.0,
-                        "input permutation",
-                        layout.x_perm,
-                        h,
-                        0,
-                        65536.0,
-                    ),
-                    (17, 256.0, "gate/up", layout.h1, 2 * i, 1, 65536.0),
-                    (h + 17, -256.0, "gate/up", layout.h1, 2 * i, 1, -65536.0),
-                    (0, 256.0, "SiLU product", layout.act, i, 0, 65536.0),
-                    (0, 16.0, "down", layout.y_perm, h, 1, 65536.0),
-                    (
-                        17,
-                        f32::NAN,
-                        "input permutation",
-                        layout.x_perm,
-                        h,
-                        17,
-                        f32::NAN,
-                    ),
+                    (0, 65536.0, "input permutation", x_at, h, 0, 65536.0),
+                    (17, 256.0, "gate/up", gate_up_at, 2 * i, 1, 65536.0),
+                    (h + 17, -256.0, "gate/up", gate_up_at, 2 * i, 1, -65536.0),
+                    (0, 256.0, "SiLU product", base + layout.act, i, 0, 65536.0),
+                    (0, 16.0, "down", base + layout.y_perm, h, 1, 65536.0),
+                    (17, f32::NAN, "input permutation", x_at, h, 17, f32::NAN),
                 ] {
                     let saved = fx.x[col];
                     fx.x[col] = bf16::from_bits(bits(input));
@@ -873,7 +910,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
                         let p = usize::try_from(pos[0])?;
                         anyhow::ensure!(p < rows, "invalid wide-range control position");
                         let mut out = [bf16::ZERO];
-                        raw_dtoh(s, base + at + ((p * width + channel) * 2) as u64, &mut out)?;
+                        raw_dtoh(s, at + ((p * width + channel) * 2) as u64, &mut out)?;
                         out[0].to_f32() == expected_value
                             || (out[0].is_nan() && expected_value.is_nan())
                     };
@@ -911,16 +948,16 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
                 seen[p] = true;
             }
             for (j, (at, width)) in [
-                (layout.x_perm, h),
-                (layout.h1, 2 * i),
-                (layout.act, i),
-                (layout.y_perm, h),
+                (x_at, h),
+                (gate_up_at, 2 * i),
+                (base + layout.act, i),
+                (base + layout.y_perm, h),
             ]
             .into_iter()
             .enumerate()
             {
                 let mut actual = vec![0u16; rows * width];
-                raw_dtoh(s, base + at, &mut actual)?;
+                raw_dtoh(s, at, &mut actual)?;
                 for r in 0..rows {
                     let p = positions[r * k] as usize;
                     errors[j] += actual[p * width..(p + 1) * width]
@@ -1272,6 +1309,111 @@ struct CaseBufs {
     contributions: CudaSlice<bf16>,
     done: CudaSlice<u32>,
     y: CudaSlice<bf16>,
+}
+
+#[test]
+#[ignore = "requires a CUDA or HIP device"]
+fn prefill_writable_views_gpu() -> Result<()> {
+    let device = crate::backend::cuda::Device::new(0)?;
+    let s = &device.stream;
+    let fx = reference::fixture(MoeDims::new(2, 16, 4, 128, 64), 3);
+    let setup = child_setup(s, &fx, vec![1; 16])?;
+    let routes = fx.dims.rows * fx.dims.top_k;
+    let bufs = case_bufs(
+        s,
+        &fx,
+        fx.dims.rows,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        &[1; 8],
+        &[bf16::ONE; 8],
+        &[1; 8],
+    )?;
+    let cohort = CohortBufs {
+        contributions: s.clone_htod(&vec![bf16::from_bits(0x4242); routes * fx.dims.hidden])?,
+        done: s.alloc_zeros(routes)?,
+    };
+    let input = || {
+        contribute_input(
+            s,
+            &fx,
+            fx.dims.rows,
+            &bufs,
+            &setup.slots,
+            &setup.shared,
+            &cohort,
+        )
+    };
+    let ops = PrefillOps::new(&device.ctx, s, crate::model_spec::ExpertFormat::Bf16)?;
+    let tail = (cohort.contributions.len() * 2 - 16) as u64;
+    for offset in [0, tail] {
+        let mut alias = input()?;
+        alias.done.0.ptr = alias.contributions.ptr + offset;
+        anyhow::ensure!(
+            ops.prefill_contribute(s, alias, &setup.scratch).is_err(),
+            "overlapping done word accepted"
+        );
+    }
+    let mut alias = input()?;
+    alias.done.0.ptr = setup.scratch.ptr;
+    anyhow::ensure!(
+        ops.prefill_contribute(s, alias, &setup.scratch).is_err(),
+        "scratch alias accepted"
+    );
+    assert!(
+        s.clone_dtoh(&cohort.contributions)?
+            .iter()
+            .all(|v| v.to_bits() == 0x4242)
+    );
+    let used = setup.scratch.bytes;
+    let storage = s.alloc_zeros::<u32>((used / 4 + 64) as usize)?;
+    let ptr = storage.device_ptr(s).0;
+    let scratch = Scratch {
+        ptr,
+        bytes: used + 256,
+    };
+    let mut adjacent = input()?;
+    adjacent.done.0.ptr = ptr + used;
+    ops.prefill_contribute(s, adjacent, &scratch)?;
+    let words = s.clone_dtoh(&storage)?;
+    let first = used as usize / 4;
+    assert_eq!(&words[first..first + routes], &[1; 8]);
+    assert_eq!(words[first + routes], 0);
+    let make_finish = || -> Result<MoePrefillFinish> {
+        let v = input()?;
+        Ok(MoePrefillFinish {
+            expert_inter: 64,
+            x: v.x,
+            ids: v.ids,
+            final_active: v.active,
+            done: v.done.read(),
+            contributions: v.contributions,
+            experts: 16,
+            shared_gate: v.shared_gate,
+            shared_up: v.shared_up,
+            shared_down: v.shared_down,
+            shared_expert_gate: v.shared_expert_gate,
+            y: TensorMut(testing::dense(&bufs.y, s, fx.dims.rows as u32, 128)?),
+        })
+    };
+    for name in ["done", "active", "peer"] {
+        let mut fin = make_finish()?;
+        match name {
+            "done" => fin.done.ptr = fin.y.0.ptr,
+            "active" => fin.final_active.ptr = fin.y.0.ptr,
+            _ => {
+                let mut peer = fin.x;
+                peer.ptr = ptr;
+                assert!(
+                    ops.prefill_finish_routed_residual(s, fin, peer, &scratch)
+                        .is_err()
+                );
+                continue;
+            }
+        }
+        assert!(ops.prefill_finish(s, fin, &scratch).is_err());
+    }
+    assert!(s.clone_dtoh(&bufs.y)?.iter().all(|v| v.to_bits() == 0));
+    Ok(())
 }
 
 fn case_bufs(
