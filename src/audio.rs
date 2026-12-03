@@ -32,20 +32,26 @@ impl Radix2Fft {
 
     /// Input is `[size]` real samples; output is interleaved `[size,2]` complex values.
     pub fn run(&self, input: &[f32], output: &mut [f32]) -> Result<()> {
+        ensure!(
+            output.len() == 2 * self.size,
+            "FFT input/output shape or finite-value mismatch"
+        );
         let mut scratch = vec![[0.0f64; 2]; self.size];
-        self.run_with_scratch(input, &mut scratch, output)
+        self.transform(input, &mut scratch)?;
+        for (pair, bin) in output.as_chunks_mut::<2>().0.iter_mut().zip(scratch) {
+            *pair = bin.map(|value| value as f32);
+        }
+        ensure!(
+            output.iter().all(|value| value.is_finite()),
+            "FFT produced a non-finite value"
+        );
+        Ok(())
     }
 
-    fn run_with_scratch(
-        &self,
-        input: &[f32],
-        spectrum: &mut [[f64; 2]],
-        output: &mut [f32],
-    ) -> Result<()> {
+    fn transform(&self, input: &[f32], spectrum: &mut [[f64; 2]]) -> Result<()> {
         ensure!(
             input.len() == self.size
                 && spectrum.len() == self.size
-                && output.len() == 2 * self.size
                 && input.iter().all(|value| value.is_finite()),
             "FFT input/output shape or finite-value mismatch"
         );
@@ -78,16 +84,24 @@ impl Radix2Fft {
             }
             span *= 2;
         }
-        for (index, value) in spectrum.iter().enumerate() {
-            output[2 * index] = value[0] as f32;
-            output[2 * index + 1] = value[1] as f32;
-        }
-        ensure!(
-            output.iter().all(|value| value.is_finite()),
-            "FFT produced a non-finite value"
-        );
         Ok(())
     }
+}
+
+fn write_one_sided_power(spectrum: &[[f64; 2]], power: &mut [f32]) -> Result<()> {
+    let (active, mirrored) = spectrum.split_at(power.len());
+    let mut finite = true;
+    for (bin, p) in active.iter().zip(power) {
+        let [re, im] = bin.map(|value| value as f32);
+        finite &= re.is_finite() & im.is_finite();
+        let magnitude = (re * re + im * im).sqrt();
+        *p = magnitude * magnitude;
+    }
+    ensure!(
+        finite && mirrored.iter().flatten().all(|&x| (x as f32).is_finite()),
+        "FFT produced a non-finite value"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -313,7 +327,6 @@ impl LogMel {
         let run_range = |start_time: usize, dst_slice: &mut [f32]| -> Result<()> {
             let mut frame = vec![0.0f32; n_fft];
             let mut fft_scratch = vec![[0.0f64; 2]; n_fft];
-            let mut spectrum = vec![0.0f32; n_fft * 2];
             let mut power = vec![0.0f32; bins];
             for (local_t, out_row) in dst_slice.chunks_exact_mut(mel_bins).enumerate() {
                 let time = start_time + local_t;
@@ -332,14 +345,8 @@ impl LogMel {
                         *value = s * self.window[index];
                     }
                 }
-                self.fft
-                    .run_with_scratch(&frame, &mut fft_scratch, &mut spectrum)?;
-                for (bin, p) in power.iter_mut().enumerate() {
-                    let re = spectrum[2 * bin];
-                    let im = spectrum[2 * bin + 1];
-                    let magnitude = (re * re + im * im).sqrt();
-                    *p = magnitude * magnitude;
-                }
+                self.fft.transform(&frame, &mut fft_scratch)?;
+                write_one_sided_power(&fft_scratch, &mut power)?;
                 for (mel, dst_val) in out_row.iter_mut().enumerate() {
                     let (lo, hi) = self.mel_spans[mel];
                     let mut value = 0.0f32;
@@ -545,6 +552,51 @@ mod tests {
             Radix2Fft::new(1).is_err() && Radix2Fft::new(15).is_err(),
             "invalid FFT size accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn one_sided_power_matches_full_fft() -> Result<()> {
+        for n in [2, 16, 512] {
+            let fft = Radix2Fft::new(n)?;
+            let input: Vec<_> = (0..n)
+                .map(|i| (((i * 37 + 11) % 101) as f32 - 40.0) / 64.0)
+                .collect();
+            let mut interleaved = vec![0.0; 2 * n];
+            fft.run(&input, &mut interleaved)?;
+            let expected: Vec<_> = interleaved.as_chunks::<2>().0[..n / 2 + 1]
+                .iter()
+                .map(|&[re, im]| {
+                    let magnitude = (re * re + im * im).sqrt();
+                    (magnitude * magnitude).to_bits()
+                })
+                .collect();
+            let mut spectrum = vec![[0.0; 2]; n];
+            fft.transform(&input, &mut spectrum)?;
+            let mut power = vec![0.0; n / 2 + 1];
+            write_one_sided_power(&spectrum, &mut power)?;
+            assert!(
+                power
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.iter().copied())
+            );
+            spectrum.rotate_left(1);
+            write_one_sided_power(&spectrum, &mut power)?;
+            assert!(power.iter().map(|x| x.to_bits()).ne(expected));
+        }
+
+        let mut bins = [[-0.0, 0.0]; 4];
+        let mut power = [1.0; 3];
+        write_one_sided_power(&bins, &mut power)?;
+        assert_eq!(power.map(f32::to_bits), [0; 3]);
+        for index in [0, 2, 3] {
+            for invalid in [f64::NAN, f64::INFINITY, f64::from(f32::MAX) * 2.0] {
+                bins[index][1] = invalid;
+                assert!(write_one_sided_power(&bins, &mut power).is_err());
+                bins[index][1] = 0.0;
+            }
+        }
         Ok(())
     }
 
