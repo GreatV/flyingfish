@@ -2,6 +2,18 @@
 #include <stdint.h>
 #include <math.h>
 #include "q38_contract.cuh"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+// Patches, hidden, and delta hold FP16 stored half on sm_75. table and bias stay raw BF16.
+__device__ __forceinline__ float vision_io_load_act(__nv_bfloat16 v) {
+    return ff_f32_from_f16(v);
+}
+__device__ __forceinline__ __nv_bfloat16 vision_io_store_act(float v) {
+    const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
+    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+    return rounded;
+}
+#endif
 
 __device__ __forceinline__ bool flat_launch() {
     return blockDim.x == 256 && blockDim.y == 1 && blockDim.z == 1 &&
@@ -14,8 +26,13 @@ extern "C" __global__ void q38_vision_cast_patches(
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x;
          i < count; i += uint64_t(gridDim.x) * 256) {
         float x = input[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        __nv_bfloat16 y = vision_io_store_act(x);
+        if (!isfinite(x) || !isfinite(vision_io_load_act(y))) { __trap(); return; }
+#else
         __nv_bfloat16 y = __float2bfloat16_rn(x);
         if (!isfinite(x) || !isfinite(__bfloat162float(y))) { __trap(); return; }
+#endif
         output[i] = y;
     }
 }
@@ -51,9 +68,18 @@ extern "C" __global__ void q38_vision_position_add(
         }
         if (!isfinite(sum)) { __trap(); return; }
         interpolated[i] = sum;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        const __nv_bfloat16 patch = bias
+            ? vision_io_store_act(vision_io_load_act(patches[i]) + __bfloat162float(bias[d]))
+            : patches[i];
+        if (trace_patches) trace_patches[i] = patch;
+        const __nv_bfloat16 sum_h = vision_io_store_act(sum);
+        hidden[i] = vision_io_store_act(vision_io_load_act(patch) + vision_io_load_act(sum_h));
+#else
         const __nv_bfloat16 patch = bias ? __hadd(patches[i], bias[d]) : patches[i];
         if (trace_patches) trace_patches[i] = patch;
         hidden[i] = __hadd(patch, __float2bfloat16_rn(sum));
+#endif
     }
 }
 
@@ -119,7 +145,13 @@ extern "C" __global__ void q38_vision_residual(
     __nv_bfloat16* hidden, const __nv_bfloat16* delta, uint64_t count) {
     if (!flat_launch() || !hidden || !delta || !count) { __trap(); return; }
     for (uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x; i<count;
-         i+=uint64_t(gridDim.x)*256) hidden[i]=__hadd(hidden[i],delta[i]);
+         i+=uint64_t(gridDim.x)*256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        hidden[i] = vision_io_store_act(vision_io_load_act(hidden[i]) + vision_io_load_act(delta[i]));
+#else
+        hidden[i] = __hadd(hidden[i], delta[i]);
+#endif
+    }
 }
 
 
