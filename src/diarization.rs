@@ -51,6 +51,14 @@ pub struct DiarizationSpec {
 
 pub const DIARIZATION_THRESHOLD: f64 = 0.5;
 
+fn validate_threshold(threshold: f64) -> Result<()> {
+    ensure!(
+        threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+        "invalid diarization threshold"
+    );
+    Ok(())
+}
+
 pub fn speaker_segments(
     logits: &[f32],
     speakers: usize,
@@ -67,10 +75,7 @@ pub fn speaker_segments(
         logits.iter().all(|value| value.is_finite()),
         "non-finite logit"
     );
-    ensure!(
-        threshold.is_finite() && (0.0..=1.0).contains(&threshold),
-        "invalid diarization threshold"
-    );
+    validate_threshold(threshold)?;
     ensure!(
         frame_seconds.is_finite() && frame_seconds > 0.0,
         "invalid frame duration"
@@ -189,7 +194,7 @@ fn emitted_stream_mask<'a>(
 /// Frame logits and validity over the whole clip: `logits` is
 /// `[frames][speakers]` at the spectrogram frame grid, `valid` one flag per
 /// frame, `frame_seconds` the frame period, `factor` the head's subsampling.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 struct DiarizationFrames {
     logits: Vec<f32>,
     valid: Vec<bool>,
@@ -265,7 +270,7 @@ fn diarization_frames(
 /// each `factor` consecutive spectrogram frames, then the threshold; a
 /// pooled frame is valid when its window's first frame is). One bool per
 /// `[frame][speaker]`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 pub struct SpeakerMasks {
     pub frames: usize,
     pub speakers: usize,
@@ -283,8 +288,23 @@ pub fn speaker_masks(
     threshold: f64,
     options: crate::RunOptions,
 ) -> Result<SpeakerMasks> {
-    let frames = diarization_frames(directory, waveform, stream, options)?;
-    ensure!(frames.factor > 0, "diarization subsampling factor");
+    validate_threshold(threshold)?;
+    pool_frames(
+        diarization_frames(directory, waveform, stream, options)?,
+        threshold,
+    )
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn pool_frames(frames: DiarizationFrames, threshold: f64) -> Result<SpeakerMasks> {
+    ensure!(
+        frames.speakers > 0 && frames.factor > 0,
+        "diarization pooling geometry"
+    );
+    ensure!(
+        frames.logits.iter().all(|x| x.is_finite()),
+        "non-finite diarization mask logit"
+    );
     let raw = frames.logits.len() / frames.speakers;
     ensure!(
         frames.logits.len() == raw * frames.speakers && frames.valid.len() == raw,
@@ -328,6 +348,7 @@ pub fn diarize(
     threshold: f64,
     options: crate::RunOptions,
 ) -> Result<Vec<crate::media::TextSegment>> {
+    validate_threshold(threshold)?;
     let frames = diarization_frames(directory, waveform, stream, options)?;
     speaker_segments(
         &frames.logits,
@@ -618,6 +639,45 @@ impl DiarizationSpec {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn pooled_masks_reject_invalid_logits_and_keep_threshold_ties() -> Result<()> {
+        for threshold in [f64::NAN, f64::INFINITY, -0.001, 1.001] {
+            assert!(validate_threshold(threshold).is_err());
+        }
+        for threshold in [0.0, 0.5, 1.0] {
+            validate_threshold(threshold)?;
+        }
+        let frames = |bad: f32| {
+            let mut logits = vec![0.0; 16 * 8];
+            for row in 0..8 {
+                logits[row * 8 + 1] = 2.0;
+                logits[row * 8 + 2] = 1.0;
+            }
+            logits[7 * 8 + 7] = bad;
+            let mut valid = vec![true; 16];
+            valid[8] = false;
+            DiarizationFrames {
+                logits,
+                valid,
+                speakers: 8,
+                factor: 8,
+                frame_seconds: 0.01,
+            }
+        };
+        let masks = pool_frames(frames(0.0), 0.5)?;
+        assert_eq!(
+            (masks.frames, masks.speakers, masks.frame_seconds),
+            (2, 8, 0.08)
+        );
+        assert_eq!(&masks.active[..4], &[false, true, true, false]);
+        assert_eq!(masks.pooled[0], 0.5);
+        assert!(masks.active[8..].iter().all(|&v| !v));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(pool_frames(frames(invalid), 0.5).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn speaker_segments_preserve_overlap_mask_and_default_threshold() -> Result<()> {
