@@ -14,6 +14,7 @@ pub struct CombineOps {
     combine: CudaFunction,
     combine_ungated: CudaFunction,
     combine_accum: CudaFunction,
+    prefill_half: Option<CudaFunction>,
     combine_bf16: CudaFunction,
     combine_routed: CudaFunction,
     combine_routed_vector: CudaFunction,
@@ -86,6 +87,8 @@ pub struct MoeCombineResidual {
 /// The FP32-accumulated combine of the DeepSeek-V4.1 MoE: per-choice BF16
 /// contributions plus one weight-1 shared row, one BF16 round at the output.
 pub enum Accumulator {
+    /// FP32 sum with the routed producer's declared row encoding.
+    SharedPrefill(safetensors::Dtype),
     /// The routed sum rounds to BF16 before the shared join (the family
     /// gated/ungated boundary).
     #[cfg(test)]
@@ -463,6 +466,14 @@ impl CombineOps {
 
     pub(crate) fn for_decode(ctx: &Arc<CudaContext>, physical_half: bool) -> Result<Self> {
         let module = cubin::module(ctx, "moe_combine")?;
+        #[cfg(feature = "cuda")]
+        let prefill_half = if cubin::capability(ctx)? == 75 {
+            Some(module.load_function("moe_combine_prefill_fp16")?)
+        } else {
+            None
+        };
+        #[cfg(feature = "rocm")]
+        let prefill_half = None;
         let decode = |name: &str| {
             if physical_half {
                 module.load_function(&format!("{name}_fp16"))
@@ -472,6 +483,7 @@ impl CombineOps {
         };
         Ok(Self {
             physical_half,
+            prefill_half,
             shared_scale: decode("moe_shared_scale")?,
             combine: module.load_function("moe_combine")?,
             combine_ungated: module.load_function("moe_combine_ungated")?,
@@ -608,22 +620,28 @@ impl CombineOps {
             "combine_accum requires BF16 activation words"
         );
         let (rows, top_k, hidden) = input.validate()?;
-        let fp32 = match input.accumulator {
-            Accumulator::Fp32 => 1i32,
+        let (kernel, mode) = match input.accumulator {
+            Accumulator::Fp32 => (&self.combine_accum, 1i32),
+            Accumulator::SharedPrefill(dtype) => match (&self.prefill_half, dtype) {
+                (Some(kernel), safetensors::Dtype::BF16) => (kernel, 0),
+                (Some(kernel), safetensors::Dtype::F16) => (kernel, 1),
+                (None, safetensors::Dtype::BF16) => (&self.combine_accum, 1),
+                _ => anyhow::bail!("unsupported routed prefill contribution dtype {dtype:?}"),
+            },
             #[cfg(test)]
-            Accumulator::Bf16 => 0i32,
+            Accumulator::Bf16 => (&self.combine_accum, 0i32),
         };
         // SAFETY: validated views cover rows*top_k contributions and rows*hidden outputs.
         unsafe {
             stream
-                .launch_builder(&self.combine_accum)
+                .launch_builder(kernel)
                 .arg(&input.contributions.ptr)
                 .arg(&input.shared_out.ptr)
                 .arg(&input.y.0.ptr)
                 .arg(&(rows as i32))
                 .arg(&(top_k as i32))
                 .arg(&(hidden as i64))
-                .arg(&fp32)
+                .arg(&mode)
                 .launch(grid(rows as usize, 256))?;
         }
         Ok(())

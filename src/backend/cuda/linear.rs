@@ -979,6 +979,8 @@ pub(crate) struct Fp8Ops {
     sm90_block: Option<[CudaFunction; 2]>,
     #[cfg(feature = "cuda")]
     sm120_block: Option<[CudaFunction; 2]>,
+    #[cfg(feature = "cuda")]
+    shared_prefill_half: Option<CudaFunction>,
     #[cfg(feature = "rocm")]
     channel: [CudaFunction; 2],
     #[cfg(feature = "rocm")]
@@ -1044,6 +1046,38 @@ impl Fp8Ops {
         scale: Fp8ScaleRef,
         output: &TensorMut<bf16, 2>,
     ) -> Result<Fp8BlockPlan> {
+        self.bind_block_inner::<false>(weight, codes, scale, output, false)
+    }
+
+    pub(crate) fn bind_prefill_block(
+        &self,
+        weight: LinearWeightRef,
+        codes: Tensor<u8, 2>,
+        scale: Fp8ScaleRef,
+        output: &TensorMut<bf16, 2>,
+    ) -> Result<Fp8BlockPlan> {
+        self.bind_block_inner::<false>(weight, codes, scale, output, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_prefill_warp_mma(
+        &self,
+        weight: LinearWeightRef,
+        codes: Tensor<u8, 2>,
+        scale: Fp8ScaleRef,
+        output: &TensorMut<bf16, 2>,
+    ) -> Result<Fp8BlockPlan> {
+        self.bind_block_inner::<true>(weight, codes, scale, output, true)
+    }
+
+    fn bind_block_inner<const WARP_MMA: bool>(
+        &self,
+        weight: LinearWeightRef,
+        codes: Tensor<u8, 2>,
+        scale: Fp8ScaleRef,
+        output: &TensorMut<bf16, 2>,
+        prefill: bool,
+    ) -> Result<Fp8BlockPlan> {
         use crate::fp8::Fp8BlockScale;
         use safetensors::Dtype;
         let LinearWeightRef::Fp8 {
@@ -1071,6 +1105,10 @@ impl Fp8Ops {
         let [m, k] = codes.shape;
         let n = weight.shape[0];
         ensure!(
+            !prefill || (family == 1 && m >= 2 && k.is_multiple_of(32)),
+            "shared FP8 prefill requires multiple rows and full E8M0 K32 blocks"
+        );
+        ensure!(
             k == weight.shape[1]
                 && output.0.shape == [m, n]
                 && output.0.stride == [u64::from(n), 1],
@@ -1082,6 +1120,8 @@ impl Fp8Ops {
         scale.disjoint(&output.0)?;
         #[cfg(feature = "cuda")]
         if let Some(sm120_kernels) = &self.sm120_block
+            && !WARP_MMA
+            && (!prefill || m >= SM120_FP8_BM / 2)
             && sm120_fp8_eligible(m, k, weight.ptr, codes.ptr)
         {
             let blocks = sm120_fp8_grid_blocks(m, n);
@@ -1100,9 +1140,11 @@ impl Fp8Ops {
                 sm90_tmaps: None,
             });
         }
-        let tiled = m > 8;
+        let tiled = prefill || m > 8;
         #[cfg(feature = "cuda")]
         if let Some(sm90) = self.sm90_block.as_ref()
+            && !WARP_MMA
+            && (!prefill || m >= 64)
             && sm90_fp8_wgmma_eligible(
                 90,
                 SM90_FP8_SMEM_BYTES as usize,
@@ -1138,8 +1180,15 @@ impl Fp8Ops {
             u64::from(m) * u64::from(n.div_ceil(8))
         };
         ensure!(blocks <= i32::MAX as u64, "native FP8 grid extent overflow");
+        let kernel = &self.native_block[family][usize::from(tiled)];
+        #[cfg(feature = "cuda")]
+        let kernel = if prefill {
+            self.shared_prefill_half.as_ref().unwrap_or(kernel)
+        } else {
+            kernel
+        };
         Ok(Fp8BlockPlan {
-            kernel: self.native_block[family][usize::from(tiled)].clone(),
+            kernel: kernel.clone(),
             grid: super::ops::grid(blocks as usize, if tiled { 128 } else { 256 }),
             pointers: [
                 weight.ptr,
@@ -1272,6 +1321,11 @@ impl Fp8Ops {
             small: [load("")?, load("_per_channel")?],
             sm90_block,
             sm120_block,
+            shared_prefill_half: if super::cubin::capability(ctx)? == 75 {
+                Some(module.load_function("fp8_block_e8m0_32_prefill_fp16")?)
+            } else {
+                None
+            },
             accurate_block: module.load_function("fp8_block_e8m0_32_exact")?,
             native_block: [
                 [

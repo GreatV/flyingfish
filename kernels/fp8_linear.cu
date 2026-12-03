@@ -108,7 +108,7 @@ __device__ __forceinline__ uint32_t fp8_block_bf16(uint32_t packed) {
            (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(value.y))) << 16);
 }
 
-template <typename Scale, int BLOCK>
+template <typename Scale, int BLOCK, typename OutputWord = Fp8ProjectionWord<BLOCK>, bool Tile = false>
 __device__ __forceinline__ void fp8_block_mma(
         const uint8_t* w, const Scale* sw, const uint8_t* x, const Scale* sx,
         __nv_bfloat16* y, int m, int n, int k) {
@@ -189,12 +189,12 @@ __device__ __forceinline__ void fp8_block_mma(
         const uint64_t row = row_base + group + (i / 2) * 8;
         const uint64_t col = col_base + 2 * thread + (i & 1);
         if (row < uint64_t(m) && col < uint64_t(n))
-            y[row * n + col] = Fp8ProjectionWord<BLOCK>::encode(result[i]);
+            y[Tile ? (row % 16) * 32 + col % 32 : row * n + col] = OutputWord::encode(result[i]);
     }
 }
 
 #else
-template <typename Scale, int BLOCK>
+template <typename Scale, int BLOCK, typename OutputWord = Fp8ProjectionWord<BLOCK>, bool Tile = false>
 __device__ __forceinline__ void fp8_block_mma(
         const uint8_t* w, const Scale* sw, const uint8_t* x, const Scale* sx,
         __nv_bfloat16* y, int m, int n, int k) {
@@ -240,7 +240,7 @@ __device__ __forceinline__ void fp8_block_mma(
         const uint64_t row = row_base + lane % 16;
         const uint64_t col = col_base + 2 * i + lane / 16;
         if (row < uint64_t(m) && col < uint64_t(n))
-            y[row * n + col] = __float2bfloat16_rn(result[i]);
+            y[Tile ? (row % 16) * 32 + col % 32 : row * n + col] = OutputWord::encode(result[i]);
     }
 }
 #endif
@@ -261,6 +261,68 @@ FP8_BLOCK_ENTRY(fp8_block_f32_128_mma, float, 128, true)
 FP8_BLOCK_ENTRY(fp8_block_e8m0_32_decode, uint8_t, 32, false)
 FP8_BLOCK_ENTRY(fp8_block_e8m0_32_mma, uint8_t, 32, true)
 #undef FP8_BLOCK_ENTRY
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+struct CheckedPrefillHalf {
+    __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
+        if (!(fabsf(value) <= 65504.0f)) __trap();
+        return ff_from_u16<__nv_bfloat16>(__half_as_ushort(__float2half_rn(value)));
+    }
+};
+extern "C" __global__ void fp8_block_e8m0_32_prefill_fp16(
+        const uint8_t* w, const uint8_t* sw, const uint8_t* x, const uint8_t* sx,
+        __nv_bfloat16* y, int m, int n, int k) {
+    if (m < 2 || n <= 0 || k <= 0 || k % 32 || blockDim.x != 128 ||
+        blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1) __trap();
+    fp8_block_mma<uint8_t, 32, CheckedPrefillHalf>(w, sw, x, sx, y, m, n, k);
+}
+#endif
+
+extern "C" __global__ void fp8_block_gate_up_quant32(
+        const uint8_t* x, const uint8_t* xs, const uint8_t* gate, const uint8_t* gs,
+        const uint8_t* up, const uint8_t* us, uint8_t* hidden, uint8_t* hs,
+        int m, int n, int k, float limit) {
+    if (m < 2 || n < 32 || k < 32 || n % 32 || k % 32 || blockDim.x != 128 ||
+        blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1 ||
+        !(limit > 0.0f) || !isfinite(limit)) __trap();
+    __shared__ __align__(16) unsigned short words[2][16 * 32];
+    auto* g = reinterpret_cast<__nv_bfloat16*>(words[0]);
+    auto* u = reinterpret_cast<__nv_bfloat16*>(words[1]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    using Word = CheckedPrefillHalf;
+#else
+    using Word = Fp8BlockBf16Word;
+#endif
+    fp8_block_mma<uint8_t, 32, Word, true>(gate, gs, x, xs, g, m, n, k);
+    fp8_block_mma<uint8_t, 32, Word, true>(up, us, x, xs, u, m, n, k);
+    __syncthreads();
+    const unsigned groups = unsigned(n) / 32;
+    const unsigned tile_row = blockIdx.x / groups;
+    const unsigned tile_col = blockIdx.x % groups;
+    for (unsigned idx = threadIdx.x; idx < 512; idx += 128) {
+        const unsigned row = tile_row * 16 + idx / 32;
+        if (row >= unsigned(m)) continue;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        float a = ff_f32_from_f16(g[idx]), b = ff_f32_from_f16(u[idx]);
+#else
+        float a = __bfloat162float(g[idx]), b = __bfloat162float(u[idx]);
+#endif
+        if (!isfinite(a) || !isfinite(b)) __trap();
+        a = fminf(a, limit);
+        float v = (a / (1.0f + expf(-a))) * fminf(limit, fmaxf(-limit, b));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        v = ff_f32_from_f16(Word::encode(v));
+#else
+        v = __bfloat162float(Word::encode(v));
+#endif
+        if (!isfinite(v)) __trap();
+        uint8_t code, scale;
+        act_quant32(v, &code, &scale);
+        const size_t group = size_t(row) * groups + tile_col;
+        hidden[group * 32 + idx % 32] = code;
+        if (!(idx % 32)) hs[group] = scale;
+    }
+}
 
 extern "C" __global__ void fp8_block_e8m0_32_compensated(
         const uint8_t* w, const uint8_t* sw, const uint8_t* x, const uint8_t* sx,

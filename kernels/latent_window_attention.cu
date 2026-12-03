@@ -82,9 +82,10 @@ __device__ __forceinline__ uint32_t lwa_bf16_pair(float a, float b) {
 }
 
 template <bool MMA>
-__device__ __forceinline__ void latent_window_attention_core(
-    const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ k_codes,
-    const uint8_t* __restrict__ k_scales, const int* __restrict__ slot_ids,
+struct LwaAttention {
+template <typename Bank, typename Slots>
+static __device__ __forceinline__ void run(
+    const __nv_bfloat16* __restrict__ q, Bank k_codes, Bank k_scales, Slots slot_ids,
     const float* __restrict__ sink, const float* __restrict__ inv_rotary,
     __nv_bfloat16* __restrict__ out, int heads, int head_dim, int window,
     int slots, int rope_tail, float scale, int p_mode,
@@ -458,6 +459,8 @@ __device__ __forceinline__ void latent_window_attention_core(
 }
 
 
+};
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
 extern "C" __global__ __launch_bounds__(LWA_THREADS, 4) void latent_window_attention(
 #else
@@ -469,7 +472,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_window_attentio
     __nv_bfloat16* __restrict__ out, int heads, int head_dim, int window,
     int slots, int rope_tail, float scale, int p_mode,
     const Q38SequenceMeta* __restrict__ seq, int position) {
-  latent_window_attention_core<false>(q, k_codes, k_scales, slot_ids, sink, inv_rotary, out, heads, head_dim, window, slots, rope_tail, scale, p_mode, seq, position);
+  LwaAttention<false>::run(q, k_codes, k_scales, slot_ids, sink, inv_rotary, out, heads, head_dim, window, slots, rope_tail, scale, p_mode, seq, position);
 }
 
 extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_window_attention_mma(
@@ -479,7 +482,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_window_attentio
     __nv_bfloat16* __restrict__ out, int heads, int head_dim, int window,
     int slots, int rope_tail, float scale, int p_mode,
     const Q38SequenceMeta* __restrict__ seq, int position) {
-  latent_window_attention_core<true>(q, k_codes, k_scales, slot_ids, sink, inv_rotary, out, heads, head_dim, window, slots, rope_tail, scale, p_mode, seq, position);
+  LwaAttention<true>::run(q, k_codes, k_scales, slot_ids, sink, inv_rotary, out, heads, head_dim, window, slots, rope_tail, scale, p_mode, seq, position);
 }
 
 // ---------------------------------------------------------------------------
@@ -856,4 +859,56 @@ extern "C" __global__ __launch_bounds__(256) void latent_indexed_attention_trace
     int heads, int width, int window, int capacity, int ratio, int query,
     int rotary_dim, float scale, float* trace) {
   indexed_attention_core<true>(q, raw, raw_scales, packed, packed_scales, selected, committed, sink, inverse, sequence, output, heads, width, window, capacity, ratio, query, rotary_dim, scale, trace);
+}
+
+// Logical rows [0,window) are committed, followed by immutable rows from this chunk.
+struct LwaPrefillBank {
+  const uint8_t* ring;
+  const uint8_t* chunk;
+  size_t boundary;
+  __device__ const uint8_t* operator+(size_t offset) const {
+    return offset < boundary ? ring + offset : chunk + (offset - boundary);
+  }
+  __device__ uint8_t operator[](size_t offset) const { return *(*this + offset); }
+};
+
+struct LwaCausalSlots {
+  int oldest, prefix, window;
+  __device__ int operator[](int i) const {
+    const int absolute = oldest + i;
+    return absolute < prefix ? absolute % window : window + (absolute - prefix);
+  }
+};
+
+extern "C" __global__ void latent_window_causal_prefill(
+    const __nv_bfloat16* q, const uint8_t* ring, const uint8_t* ring_scales,
+    const uint8_t* chunk, const uint8_t* scales, const float* sink, const float* rotary,
+    __nv_bfloat16* out, const Q38SequenceMeta* seq, int heads, int dim, int window, int tail, float scale) {
+  q38_meta_guard(seq);
+  const int row = blockIdx.y, rows = gridDim.y;
+  if (rows > seq->valid_rows) __trap();
+  const int position = seq->prefix + row;
+  const int count = min(window, position + 1);
+  const size_t offset = size_t(row) * heads * dim;
+  LwaAttention<false>::run(q+offset,
+      LwaPrefillBank{ring,chunk,size_t(window)*dim},
+      LwaPrefillBank{ring_scales,scales,size_t(window)*(dim/32)},
+      LwaCausalSlots{position+1-count,seq->prefix,window}, sink,rotary+size_t(row)*tail,
+      out+offset,heads,dim,window+rows,count,tail,scale,0,nullptr,position);
+}
+
+extern "C" __global__ void latent_window_commit_prefill(
+    const uint8_t* chunk, const uint8_t* scales, uint8_t* ring, uint8_t* ring_scales,
+    const Q38SequenceMeta* seq, int dim, int window) {
+  q38_meta_guard(seq);
+  const int row = blockIdx.x;
+  if (seq->valid_rows < 1 || gridDim.x > (unsigned)seq->valid_rows || dim <= 0 || dim % 32 ||
+      window <= 0 || blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1) __trap();
+  if (row < int(gridDim.x) - window) return;
+  const int slot = (seq->prefix + row) % window;
+  for (int d=threadIdx.x; d<dim/4; d+=blockDim.x)
+    reinterpret_cast<uint32_t*>(ring)[size_t(slot)*(dim/4)+d] =
+        reinterpret_cast<const uint32_t*>(chunk)[size_t(row)*(dim/4)+d];
+  for (int d=threadIdx.x; d<dim/32; d+=blockDim.x)
+    ring_scales[size_t(slot)*(dim/32)+d] = scales[size_t(row)*(dim/32)+d];
 }

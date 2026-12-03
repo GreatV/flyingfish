@@ -288,6 +288,8 @@ pub struct MoeExpertW4A8 {
 }
 
 impl MoeExpertW4A8 {
+    pub(crate) const OUTPUT_DTYPE: safetensors::Dtype = safetensors::Dtype::BF16;
+
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = cubin::module(ctx, "moe_ffn")?;
         Ok(Self {
