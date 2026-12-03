@@ -157,6 +157,7 @@ pub struct Residency {
     capacity: Capacity,
     pub admission: Admission,
     max_rows: u32,
+    max_routes: usize,
     ledger: TierLedger,
     events: SlotEvents,
     host_block: Vec<Vec<u32>>,
@@ -167,7 +168,15 @@ pub struct Residency {
     generation: Vec<Vec<u64>>,
     next_generation: u64,
     scores: Vec<Vec<f64>>,
-    routed: Vec<Vec<bool>>,
+    routed_epoch: Vec<u32>,
+    token_epoch: u32,
+    seen_choice: Vec<u32>,
+    choice_epoch: u32,
+    row_hit_epoch: Vec<u32>,
+    row_compact: Vec<u32>,
+    row_epoch: u32,
+    target_mask: Vec<u32>,
+    target_epoch: u32,
     missed: Vec<Vec<u32>>,
     dispatches: Vec<Dispatch>,
     out: Vec<u32>,
@@ -227,13 +236,14 @@ pub struct AdmitReplay {
     pub max_layer_admits: u32,
 }
 
-fn compact_row(miss_rows: &[u32], row: u32) -> Result<u32> {
-    u32::try_from(
-        miss_rows
-            .binary_search(&row)
-            .map_err(|_| anyhow::anyhow!("miss row {row} is not compacted"))?,
-    )
-    .context("miss row index exceeds u32")
+fn next_epoch(epoch: &mut u32, marks: &mut [u32]) -> u32 {
+    if *epoch == u32::MAX {
+        marks.fill(0);
+        *epoch = 1;
+    } else {
+        *epoch += 1;
+    }
+    *epoch
 }
 
 fn fresh_dispatch(max_routes: usize, experts: usize, max_rows: usize) -> Dispatch {
@@ -314,6 +324,10 @@ impl Residency {
         let started = Instant::now();
         ensure!(max_rows > 0, "zero dispatch row bound");
         ensure!(
+            catalogue.geometry() == geometry && catalogue.layout() == &capacity.layout,
+            "expert catalogue geometry/layout differs from residency plan"
+        );
+        ensure!(
             capacity.slots_per_layer.len() == geometry.layers as usize,
             "slot plan layer count mismatch"
         );
@@ -321,6 +335,18 @@ impl Residency {
             initial.len() == geometry.layers as usize,
             "initial set layer count mismatch"
         );
+        ensure!(
+            capacity.gpu0_layers <= geometry.layers,
+            "gpu0_layers {} exceeds {}",
+            capacity.gpu0_layers,
+            geometry.layers
+        );
+        let mut positions = 0u32;
+        for &count in &capacity.slots_per_layer {
+            positions = positions
+                .checked_add(count)
+                .context("slot position count overflow")?;
+        }
         let slot_bytes = capacity.slot_bytes();
         let cap = admission.hard_cap(slot_bytes)?;
         let routed = u64::from(geometry.layers) * u64::from(geometry.experts);
@@ -328,7 +354,7 @@ impl Residency {
             .iter()
             .all(|&slots| slots == geometry.experts);
         let swappable = u64::from(capacity.gpu0_layers) * u64::from(geometry.experts);
-        let reserve = if u64::from(capacity.slots_total()) == routed
+        let reserve = if u64::from(positions) == routed
             || u64::from(capacity.host_blocks) == routed
             || (peer_complete && u64::from(capacity.host_blocks) == swappable)
         {
@@ -363,12 +389,6 @@ impl Residency {
                 arena.block_elements(),
                 slot_bytes / 2
             );
-        }
-        let mut positions = 0u32;
-        for &count in &capacity.slots_per_layer {
-            positions = positions
-                .checked_add(count)
-                .context("slot position count overflow")?;
         }
         let layout = SlotLayout::new(geometry, &capacity)?;
         let mut ledger = TierLedger::new(layout, capacity.host_blocks, initial)?;
@@ -409,7 +429,12 @@ impl Residency {
         let free_blocks: VecDeque<FreeBlock> = (order.len() as u32..host_blocks)
             .map(|id| FreeBlock { id, wait: None })
             .collect();
-        let max_routes = max_rows as usize * geometry.top_k as usize;
+        let max_routes = usize::try_from(max_rows)?
+            .checked_mul(geometry.top_k as usize)
+            .context("dispatch route bound overflow")?;
+        let routed_len = layers
+            .checked_mul(experts)
+            .context("routed epoch table overflow")?;
         let select_capacity = (positions as usize).max(cap as usize);
         let dispatches = (0..layers)
             .map(|_| fresh_dispatch(max_routes, experts, max_rows as usize))
@@ -419,6 +444,7 @@ impl Residency {
             capacity,
             admission,
             max_rows,
+            max_routes,
             ledger,
             events: SlotEvents::new(positions as usize),
             host_block,
@@ -428,7 +454,15 @@ impl Residency {
             generation,
             next_generation,
             scores: vec![vec![0.0; experts]; layers],
-            routed: vec![vec![false; experts]; layers],
+            routed_epoch: vec![0u32; routed_len],
+            token_epoch: 0,
+            seen_choice: vec![0u32; max_routes],
+            choice_epoch: 0,
+            row_hit_epoch: vec![0u32; max_rows as usize],
+            row_compact: vec![0u32; max_rows as usize],
+            row_epoch: 0,
+            target_mask: vec![0u32; experts],
+            target_epoch: 0,
             missed: vec![Vec::with_capacity(experts); layers],
             dispatches,
             out: Vec::with_capacity(experts),
@@ -478,9 +512,15 @@ impl Residency {
         for layer in 0..self.geometry.layers {
             let l = layer as usize;
             let target = &initial[l];
+            let t_epoch = next_epoch(&mut self.target_epoch, &mut self.target_mask);
+            for &expert in target {
+                self.target_mask[expert as usize] = t_epoch;
+            }
             self.out.clear();
             for expert in 0..self.geometry.experts {
-                if self.ledger.tier(layer, expert)? == Tier::Gpu && !target.contains(&expert) {
+                if self.target_mask[expert as usize] != t_epoch
+                    && self.ledger.tier(layer, expert)? == Tier::Gpu
+                {
                     self.out.push(expert);
                 }
             }
@@ -549,11 +589,7 @@ impl Residency {
                 "layer {layer} leaves {} evicted experts without a replacement",
                 self.out.len() - paired
             );
-            let installs = self
-                .plan
-                .iter()
-                .filter(|planned| planned.layer == layer && planned.victim.is_none())
-                .count() as u32;
+            let installs = (self.incoming.len() - paired) as u32;
             let empty = self.ledger.empty_slots(layer)?;
             ensure!(
                 installs <= empty,
@@ -604,6 +640,7 @@ impl Residency {
                         }
                         Tier::Gpu => unreachable!("incoming experts are not GPU resident"),
                     }
+                    self.generation[l][victim as usize] = 0;
                     (dest_block, dest_wait, slot)
                 }
                 None => {
@@ -664,9 +701,11 @@ impl Residency {
         );
         self.drain_released()?;
         self.token_open = true;
-        for layer in 0..self.geometry.layers as usize {
-            self.routed[layer].fill(false);
-            self.missed[layer].clear();
+        next_epoch(&mut self.token_epoch, &mut self.routed_epoch);
+        for missed in &mut self.missed {
+            if !missed.is_empty() {
+                missed.clear();
+            }
         }
         self.dispatched.fill(false);
         self.pending.clear();
@@ -687,11 +726,13 @@ impl Residency {
             "layer {layer} dispatched twice in one token"
         );
         ensure!(
-            routes.len() <= self.dispatches[l].active.capacity(),
+            routes.len() <= self.max_routes,
             "{} routes exceed the {} row bound",
             routes.len(),
-            self.dispatches[l].active.capacity()
+            self.max_routes
         );
+        let mut sequential = true;
+        let mut c_epoch = 0u32;
         for (index, route) in routes.iter().enumerate() {
             ensure!(
                 route.expert < experts,
@@ -710,17 +751,64 @@ impl Residency {
                 route.choice,
                 route.row
             );
-            ensure!(
-                !routes[..index]
-                    .iter()
-                    .any(|other| other.choice == route.choice),
-                "duplicate (row, choice) {} in layer {layer}",
-                route.choice
-            );
+            if sequential {
+                if usize::try_from(route.choice) != Ok(index) {
+                    sequential = false;
+                    c_epoch = next_epoch(&mut self.choice_epoch, &mut self.seen_choice);
+                    self.seen_choice[..index].fill(c_epoch);
+                    let choice_idx = route.choice as usize;
+                    ensure!(
+                        self.seen_choice[choice_idx] != c_epoch,
+                        "duplicate (row, choice) {} in layer {layer}",
+                        route.choice
+                    );
+                    self.seen_choice[choice_idx] = c_epoch;
+                }
+            } else {
+                let choice_idx = route.choice as usize;
+                ensure!(
+                    self.seen_choice[choice_idx] != c_epoch,
+                    "duplicate (row, choice) {} in layer {layer}",
+                    route.choice
+                );
+                self.seen_choice[choice_idx] = c_epoch;
+            }
         }
-        for score in self.scores[l].iter_mut() {
-            *score *= F_DECAY;
+        let count_prefill = self.prefill_rank.is_none() || self.prefill_open;
+        if count_prefill {
+            let add_bound = u32::try_from(routes.len()).context("route count exceeds u32")?;
+            let mut near_overflow = false;
+            for route in routes {
+                if self.prefill_counts[l][route.expert as usize]
+                    .checked_add(add_bound)
+                    .is_none()
+                {
+                    near_overflow = true;
+                    break;
+                }
+            }
+            if near_overflow {
+                let mut per_expert = vec![0u32; experts as usize];
+                for route in routes {
+                    let e = route.expert as usize;
+                    per_expert[e] = per_expert[e]
+                        .checked_add(1)
+                        .context("prefill route count overflow")?;
+                    self.prefill_counts[l][e]
+                        .checked_add(per_expert[e])
+                        .context("prefill route count overflow")?;
+                }
+            }
         }
+        let has_slots = self.capacity.slots_per_layer[l] > 0;
+        if has_slots {
+            for score in self.scores[l].iter_mut() {
+                *score *= F_DECAY;
+            }
+        }
+        let routed_base = l * experts as usize;
+        let t_epoch = self.token_epoch;
+        let r_epoch = next_epoch(&mut self.row_epoch, &mut self.row_hit_epoch);
         let dispatch = &mut self.dispatches[l];
         dispatch.active.clear();
         dispatch.generation.clear();
@@ -730,29 +818,27 @@ impl Residency {
         dispatch.miss_rows.clear();
         for route in routes {
             let e = route.expert as usize;
-            if !self.routed[l][e] {
-                self.routed[l][e] = true;
-                self.scores[l][e] += 1.0;
+            if self.routed_epoch[routed_base + e] != t_epoch {
+                self.routed_epoch[routed_base + e] = t_epoch;
+                if has_slots {
+                    self.scores[l][e] += 1.0;
+                }
             }
-            if self.prefill_rank.is_none() || self.prefill_open {
-                self.prefill_counts[l][e] = self.prefill_counts[l][e]
-                    .checked_add(1)
-                    .context("prefill route count overflow")?;
+            if count_prefill {
+                self.prefill_counts[l][e] += 1;
             }
-        }
-        for route in routes {
             let tier = self.ledger.tier(layer, route.expert)?;
             match tier {
                 Tier::Gpu => {
                     dispatch.active.push(1);
-                    dispatch
-                        .generation
-                        .push(self.generation[l][route.expert as usize]);
+                    dispatch.generation.push(self.generation[l][e]);
                 }
                 Tier::Host | Tier::Disk => {
                     dispatch.active.push(0);
                     dispatch.generation.push(0);
-                    if !dispatch.miss_rows.contains(&route.row) {
+                    let row_idx = route.row as usize;
+                    if self.row_hit_epoch[row_idx] != r_epoch {
+                        self.row_hit_epoch[row_idx] = r_epoch;
                         dispatch.miss_rows.push(route.row);
                     }
                     if tier == Tier::Host {
@@ -761,44 +847,39 @@ impl Residency {
                 }
             }
         }
-        dispatch.miss_rows.sort_unstable();
-        dispatch.host_experts.sort_unstable();
-        dispatch.host_experts.dedup();
-        for route in routes {
-            match self.ledger.tier(layer, route.expert)? {
-                Tier::Gpu => {}
-                Tier::Host => {
-                    let row = compact_row(&dispatch.miss_rows, route.row)?;
-                    let expert = u32::try_from(
-                        dispatch
-                            .host_experts
-                            .binary_search(&route.expert)
-                            .expect("host expert is listed"),
-                    )
-                    .context("host expert index exceeds u32")?;
+        if !dispatch.miss_rows.is_empty() {
+            dispatch.miss_rows.sort_unstable();
+            for (compact, &row) in dispatch.miss_rows.iter().enumerate() {
+                self.row_compact[row as usize] =
+                    u32::try_from(compact).context("miss row index exceeds u32")?;
+            }
+            dispatch.host_experts.sort_unstable();
+            dispatch.host_experts.dedup();
+            for (index, route) in routes.iter().enumerate() {
+                if dispatch.active[index] == 1 {
+                    continue;
+                }
+                let row = self.row_compact[route.row as usize];
+                if let Ok(host_idx) = dispatch.host_experts.binary_search(&route.expert) {
+                    let expert =
+                        u32::try_from(host_idx).context("host expert index exceeds u32")?;
                     dispatch.host.push(Assignment {
                         row,
                         choice: route.choice,
                         expert,
                         weight: route.weight,
                     });
-                }
-                Tier::Disk => {
-                    let row = compact_row(&dispatch.miss_rows, route.row)?;
+                } else {
                     dispatch.disk.push(Route { row, ..*route });
                 }
             }
-        }
-        for expert in dispatch
-            .host_experts
-            .iter()
-            .chain(dispatch.disk.iter().map(|miss| &miss.expert))
-        {
-            if !self.missed[l].contains(expert) {
-                self.missed[l].push(*expert);
+            if has_slots {
+                self.missed[l].extend_from_slice(&dispatch.host_experts);
+                self.missed[l].extend(dispatch.disk.iter().map(|miss| miss.expert));
+                self.missed[l].sort_unstable();
+                self.missed[l].dedup();
             }
         }
-        self.missed[l].sort_unstable();
         self.dispatched[l] = true;
         Ok(dispatch)
     }
@@ -815,127 +896,138 @@ impl Residency {
         );
         let l = layer as usize;
         ensure!(self.dispatched[l], "layer {layer} resolved before dispatch");
-        let mut unique = experts.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        for &expert in &unique {
+        self.candidates.clear();
+        for &expert in experts {
             ensure!(
                 expert < self.geometry.experts,
                 "resolve expert {expert} of layer {layer} outside {}",
                 self.geometry.experts
             );
+            if self.ledger.tier(layer, expert)? != Tier::Gpu {
+                self.candidates.push(expert);
+            }
         }
-        self.drain_released()?;
+        if self.candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.candidates.sort_unstable();
+        self.candidates.dedup();
+        let miss_count = self.candidates.len();
+        self.validate_released()?;
+        ensure!(
+            self.ledger.empty_slot(layer)?.is_none(),
+            "layer {layer} has an empty slot; synchronous tier resolution requires a victim"
+        );
+        let routed_base = l * self.geometry.experts as usize;
+        let t_epoch = self.token_epoch;
         self.victims.clear();
         for expert in 0..self.geometry.experts {
-            if !self.routed[l][expert as usize] && self.ledger.tier(layer, expert)? == Tier::Gpu {
+            if self.routed_epoch[routed_base + expert as usize] != t_epoch
+                && self.ledger.tier(layer, expert)? == Tier::Gpu
+            {
                 self.victims.push(expert);
             }
         }
-        self.victims.sort_by(|&a, &b| {
-            self.scores[l][a as usize]
-                .total_cmp(&self.scores[l][b as usize])
-                .then(a.cmp(&b))
-        });
+        ensure!(
+            self.victims.len() >= miss_count,
+            "no unrouted GPU victim for a synchronous expert miss"
+        );
         let backed = self.ledger.has_full_host_backing();
-        let mut pool =
-            u32::try_from(self.free_blocks.len()).context("free host blocks exceed u32")?;
-        self.published.clear();
-        for expert in unique {
-            if self.ledger.tier(layer, expert)? == Tier::Gpu {
-                continue;
-            }
-            let empty = self.ledger.empty_slot(layer)?;
-            let victim = if empty.is_some() {
-                anyhow::bail!(
-                    "layer {layer} has an empty slot; synchronous tier resolution requires a victim"
-                )
-            } else {
-                let victim = *self
-                    .victims
-                    .first()
-                    .context("no unrouted GPU victim for a synchronous expert miss")?;
-                self.victims.remove(0);
-                Some(victim)
-            };
-            let source_block = match self.ledger.tier(layer, expert)? {
+        let mut sim_pool = u32::try_from(self.free_blocks.len() + self.released.len())
+            .context("free host blocks exceed u32")?;
+        for &expert in &self.candidates {
+            match self.ledger.tier(layer, expert)? {
                 Tier::Host => {
-                    let block = self.host_block[l][expert as usize];
                     ensure!(
-                        block != NO_BLOCK,
+                        self.host_block[l][expert as usize] != NO_BLOCK,
                         "host expert {expert} of layer {layer} has no block"
                     );
-                    Some(block)
-                }
-                Tier::Disk | Tier::Gpu => None,
-            };
-            let (slot, dest_block, dest_wait) = match victim {
-                Some(victim) => {
-                    let slot = self.ledger.slot(layer, victim)?;
-                    let (dest_block, dest_wait) = match self.ledger.tier(layer, expert)? {
-                        Tier::Host if backed => (None, None),
-                        Tier::Host => {
-                            ensure!(pool >= 1, "synchronous host swap needs a free block");
-                            pool -= 1;
-                            let free = self.pool_block()?;
-                            (Some(free.id), free.wait)
-                        }
-                        Tier::Disk => {
-                            if pool > self.reserve {
-                                pool -= 1;
-                                let free = self.pool_block()?;
-                                (Some(free.id), free.wait)
-                            } else {
-                                (None, None)
-                            }
-                        }
-                        Tier::Gpu => unreachable!("resolved expert is not GPU resident"),
-                    };
-                    match self.ledger.tier(layer, expert)? {
-                        Tier::Host => {
-                            self.ledger.admit_host(layer, expert, victim)?;
-                            if !backed {
-                                self.host_block[l][expert as usize] = NO_BLOCK;
-                                self.host_block[l][victim as usize] =
-                                    dest_block.context("host swap has no destination block")?;
-                                self.released.push(ReleasedBlock {
-                                    block: source_block.context("host swap source missing")?,
-                                    slot,
-                                    event: None,
-                                });
-                            }
-                        }
-                        Tier::Disk => {
-                            self.ledger
-                                .admit_disk(layer, expert, victim, dest_block.is_some())?;
-                            if let Some(block) = dest_block {
-                                self.host_block[l][victim as usize] = block;
-                            }
-                        }
-                        Tier::Gpu => unreachable!("resolved expert is not GPU resident"),
+                    if !backed {
+                        ensure!(sim_pool >= 1, "synchronous host swap needs a free block");
+                        sim_pool -= 1;
                     }
-                    (slot, dest_block, dest_wait)
                 }
-                None => {
-                    let slot = self.ledger.install(layer, expert)?;
-                    if self.ledger.tier(layer, expert)? == Tier::Host && !backed {
-                        let block = source_block.context("host miss without a source block")?;
+                Tier::Disk => {
+                    if !backed && sim_pool > self.reserve {
+                        sim_pool -= 1;
+                    }
+                }
+                Tier::Gpu => unreachable!("resolved candidate is not GPU resident"),
+            }
+        }
+        let scores = &self.scores[l];
+        let cmp_victim = |&a: &u32, &b: &u32| {
+            scores[a as usize]
+                .total_cmp(&scores[b as usize])
+                .then(a.cmp(&b))
+        };
+        if miss_count < self.victims.len() {
+            self.victims.select_nth_unstable_by(miss_count, cmp_victim);
+        }
+        self.victims[..miss_count].sort_unstable_by(cmp_victim);
+        self.drain_released()?;
+        let mut pool =
+            u32::try_from(self.free_blocks.len()).context("free host blocks exceed u32")?;
+        let mut out = Vec::with_capacity(miss_count);
+        for index in 0..miss_count {
+            let expert = self.candidates[index];
+            let victim = self.victims[index];
+            let tier = self.ledger.tier(layer, expert)?;
+            let source_block = match tier {
+                Tier::Host => Some(self.host_block[l][expert as usize]),
+                Tier::Disk => None,
+                Tier::Gpu => unreachable!("resolved expert is not GPU resident"),
+            };
+            let slot = self.ledger.slot(layer, victim)?;
+            let (dest_block, dest_wait) = match tier {
+                Tier::Host if backed => (None, None),
+                Tier::Host => {
+                    pool -= 1;
+                    let free = self.pool_block()?;
+                    (Some(free.id), free.wait)
+                }
+                Tier::Disk => {
+                    if !backed && pool > self.reserve {
+                        pool -= 1;
+                        let free = self.pool_block()?;
+                        (Some(free.id), free.wait)
+                    } else {
+                        (None, None)
+                    }
+                }
+                Tier::Gpu => unreachable!("resolved expert is not GPU resident"),
+            };
+            match tier {
+                Tier::Host => {
+                    self.ledger.admit_host(layer, expert, victim)?;
+                    if !backed {
                         self.host_block[l][expert as usize] = NO_BLOCK;
+                        self.host_block[l][victim as usize] =
+                            dest_block.context("host swap has no destination block")?;
                         self.released.push(ReleasedBlock {
-                            block,
+                            block: source_block.context("host swap source missing")?,
                             slot,
                             event: None,
                         });
                     }
-                    (slot, None, None)
                 }
-            };
+                Tier::Disk => {
+                    self.ledger
+                        .admit_disk(layer, expert, victim, dest_block.is_some())?;
+                    if let Some(block) = dest_block {
+                        self.host_block[l][victim as usize] = block;
+                    }
+                }
+                Tier::Gpu => unreachable!("resolved expert is not GPU resident"),
+            }
+            self.generation[l][victim as usize] = 0;
             self.next_generation += 1;
             self.generation[l][expert as usize] = self.next_generation;
-            self.published.push(Published {
+            self.routed_epoch[routed_base + expert as usize] = t_epoch;
+            out.push(Published {
                 layer,
                 expert,
-                victim: victim.expect("synchronous tier victim is present"),
+                victim,
                 from_host: source_block.is_some(),
                 source_block,
                 dest_block,
@@ -944,9 +1036,9 @@ impl Residency {
                 generation: self.next_generation,
             });
         }
-        self.missed[l].retain(|expert| !self.published.iter().any(|p| p.expert == *expert));
-        self.ledger.check()?;
-        Ok(std::mem::take(&mut self.published))
+        self.missed[l].retain(|expert| self.candidates.binary_search(expert).is_err());
+        debug_assert!(self.ledger.check().is_ok());
+        Ok(out)
     }
 
     /// Sources of the experts one layer without resident slots routes this token; each is read
@@ -959,33 +1051,48 @@ impl Residency {
             "layer {layer} has resident slots; it resolves instead of leasing"
         );
         ensure!(self.dispatched[l], "layer {layer} leased before dispatch");
-        let mut unique = experts.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        let sorted_unique = experts.windows(2).all(|w| w[0] < w[1]);
+        let count = if sorted_unique {
+            experts.len()
+        } else {
+            self.candidates.clear();
+            self.candidates.extend_from_slice(experts);
+            self.candidates.sort_unstable();
+            self.candidates.dedup();
+            self.candidates.len()
+        };
         ensure!(
-            unique.len() <= pool_slots,
-            "layer {layer} routes {} experts; the pool holds {}",
-            unique.len(),
-            pool_slots
+            count <= pool_slots,
+            "layer {layer} routes {count} experts; the pool holds {pool_slots}"
         );
-        let mut leased = Vec::with_capacity(unique.len());
-        for expert in unique {
+        let selected: &[u32] = if sorted_unique {
+            experts
+        } else {
+            &self.candidates
+        };
+        for &expert in selected {
             ensure!(
                 expert < self.geometry.experts,
                 "lease expert {expert} of layer {layer} outside {}",
                 self.geometry.experts
             );
-            let source_block = match self.ledger.tier(layer, expert)? {
+            match self.ledger.tier(layer, expert)? {
                 Tier::Host => {
-                    let block = self.host_block[l][expert as usize];
                     ensure!(
-                        block != NO_BLOCK,
+                        self.host_block[l][expert as usize] != NO_BLOCK,
                         "host expert {expert} of layer {layer} has no block"
                     );
-                    Some(block)
                 }
-                Tier::Disk => None,
+                Tier::Disk => {}
                 Tier::Gpu => anyhow::bail!("expert {expert} of layer {layer} is GPU resident"),
+            }
+        }
+        let mut leased = Vec::with_capacity(count);
+        for &expert in selected {
+            let source_block = match self.ledger.tier(layer, expert)? {
+                Tier::Host => Some(self.host_block[l][expert as usize]),
+                Tier::Disk => None,
+                Tier::Gpu => unreachable!("validated non-GPU expert"),
             };
             self.next_generation += 1;
             self.generation[l][expert as usize] = self.next_generation;
@@ -1002,51 +1109,81 @@ impl Residency {
     /// Publishes at most the hard per-token cap after validating block requirements.
     pub fn finish_token(&mut self) -> Result<&[Published]> {
         ensure!(self.token_open, "no token open");
+        self.validate_released()?;
         let cap = self.admission.hard_cap(self.capacity.slot_bytes())?;
+        if cap == 0 {
+            self.drain_released()?;
+            self.published.clear();
+            self.token_open = false;
+            debug_assert!(self.ledger.check().is_ok());
+            return Ok(&self.published);
+        }
         self.pending.clear();
+        let cap_usize = cap as usize;
+        let num_experts = self.geometry.experts as usize;
+        let t_epoch = self.token_epoch;
         for layer in 0..self.geometry.layers {
             let l = layer as usize;
-            if self.missed[l].is_empty() {
+            if self.capacity.slots_per_layer[l] == 0 || self.missed[l].is_empty() {
                 continue;
             }
+            let routed_base = l * num_experts;
             self.victims.clear();
             for expert in 0..self.geometry.experts {
-                if !self.routed[l][expert as usize] && self.ledger.tier(layer, expert)? == Tier::Gpu
+                if self.routed_epoch[routed_base + expert as usize] != t_epoch
+                    && self.ledger.tier(layer, expert)? == Tier::Gpu
                 {
                     self.victims.push(expert);
                 }
             }
-            self.victims.sort_unstable_by(|&a, &b| {
-                self.scores[l][a as usize]
-                    .total_cmp(&self.scores[l][b as usize])
-                    .then(a.cmp(&b))
-            });
+            if self.victims.is_empty() {
+                continue;
+            }
             self.candidates.clear();
             self.candidates.extend_from_slice(&self.missed[l]);
-            self.candidates.sort_unstable_by(|&a, &b| {
-                self.scores[l][b as usize]
-                    .total_cmp(&self.scores[l][a as usize])
+            let limit = self.victims.len().min(self.candidates.len()).min(cap_usize);
+            let scores = &self.scores[l];
+            let cmp_victim = |&a: &u32, &b: &u32| {
+                scores[a as usize]
+                    .total_cmp(&scores[b as usize])
                     .then(a.cmp(&b))
-            });
-            for (rank, &candidate) in self.candidates.iter().enumerate() {
-                let Some(&victim) = self.victims.get(rank) else {
+            };
+            let cmp_cand = |&a: &u32, &b: &u32| {
+                scores[b as usize]
+                    .total_cmp(&scores[a as usize])
+                    .then(a.cmp(&b))
+            };
+            if limit < self.victims.len() {
+                self.victims.select_nth_unstable_by(limit, cmp_victim);
+            }
+            self.victims[..limit].sort_unstable_by(cmp_victim);
+            if limit < self.candidates.len() {
+                self.candidates.select_nth_unstable_by(limit, cmp_cand);
+            }
+            self.candidates[..limit].sort_unstable_by(cmp_cand);
+            for rank in 0..limit {
+                let candidate = self.candidates[rank];
+                let victim = self.victims[rank];
+                let candidate_score = scores[candidate as usize];
+                let delta = candidate_score - scores[victim as usize];
+                if candidate_score < THETA_MIN || delta <= 0.0 {
                     break;
-                };
-                let candidate_score = self.scores[l][candidate as usize];
-                let delta = candidate_score - self.scores[l][victim as usize];
-                if candidate_score >= THETA_MIN && delta > 0.0 {
-                    self.pending.push((delta, layer, candidate, victim));
                 }
+                self.pending.push((delta, layer, candidate, victim));
             }
         }
-        self.pending
-            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        self.pending.truncate(cap as usize);
+        let cmp_global = |a: &(f64, u32, u32, u32), b: &(f64, u32, u32, u32)| {
+            b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        };
+        if self.pending.len() > cap_usize {
+            self.pending.select_nth_unstable_by(cap_usize, cmp_global);
+            self.pending.truncate(cap_usize);
+        }
         self.pending
             .sort_unstable_by(|a, b| a.1.cmp(&b.1).then(b.0.total_cmp(&a.0)).then(a.2.cmp(&b.2)));
         let backed = self.ledger.has_full_host_backing();
-        let mut pool =
-            u32::try_from(self.free_blocks.len()).context("free host blocks exceed u32")?;
+        let mut pool = u32::try_from(self.free_blocks.len() + self.released.len())
+            .context("free host blocks exceed u32")?;
         self.block_needs.clear();
         for index in 0..self.pending.len() {
             let (_, layer, candidate, _) = self.pending[index];
@@ -1067,6 +1204,7 @@ impl Residency {
                 self.block_needs.push(false);
             }
         }
+        self.drain_released()?;
         self.published.clear();
         for index in 0..self.pending.len() {
             let (_, layer, candidate, victim) = self.pending[index];
@@ -1105,6 +1243,7 @@ impl Residency {
                 }
                 (None, dest_block, dest_wait)
             };
+            self.generation[l][victim as usize] = 0;
             self.next_generation += 1;
             self.generation[l][candidate as usize] = self.next_generation;
             self.published.push(Published {
@@ -1173,6 +1312,7 @@ impl Residency {
         );
         borrow.host_waits.resize(borrow.experts.len(), None);
         for (index, &(layer, expert)) in borrow.experts.iter().enumerate() {
+            self.generation[layer as usize][expert as usize] = 0;
             if borrow.write_back[index] {
                 let free = self.pool_block()?;
                 self.host_block[layer as usize][expert as usize] = free.id;
@@ -1215,7 +1355,13 @@ impl Residency {
 
     /// Replaces the rank with the prefill counts accumulated for the open request.
     pub fn freeze_prefill_rank(&mut self) -> Result<()> {
-        self.prefill_rank = Some(self.prefill_counts.clone());
+        if let Some(rank) = &mut self.prefill_rank {
+            for (dst, src) in rank.iter_mut().zip(&self.prefill_counts) {
+                dst.copy_from_slice(src);
+            }
+        } else {
+            self.prefill_rank = Some(self.prefill_counts.clone());
+        }
         self.prefill_open = false;
         Ok(())
     }
@@ -1260,34 +1406,60 @@ impl Residency {
             "expert layer {layer} outside {}",
             self.geometry.layers
         );
+        let l = layer as usize;
         ensure!(
-            self.capacity.slots_per_layer[layer as usize] == 0,
+            self.capacity.slots_per_layer[l] == 0,
             "resident layer {layer} does not take a host admission"
         );
+        if !self.token_open || !self.dispatched[l] || self.dispatches[l].disk.is_empty() {
+            return Ok(Vec::new());
+        }
         let experts = self.geometry.experts as usize;
-        let counts = &rank[layer as usize];
-        let mut misses: Vec<usize> = self.dispatches[layer as usize]
-            .disk
-            .iter()
-            .map(|route| route.expert as usize)
-            .collect();
-        misses.sort_unstable();
-        misses.dedup();
-        misses.sort_by(|&left, &right| counts[right].cmp(&counts[left]).then(left.cmp(&right)));
-        let mut host = vec![false; experts];
-        for (expert, on) in host.iter_mut().enumerate() {
-            if self.ledger.tier(layer, expert as u32)? == Tier::Host {
-                *on = true;
+        let counts = &rank[l];
+        let mut misses: Vec<usize> = Vec::with_capacity(self.dispatches[l].disk.len());
+        for route in &self.dispatches[l].disk {
+            if self.ledger.tier(layer, route.expert)? == Tier::Disk {
+                misses.push(route.expert as usize);
             }
         }
-        let blocks = &self.host_block[layer as usize];
-        let mut planned = Vec::new();
-        for miss in misses {
-            let victim =
-                lowest_host_victim(layer, &host, counts, blocks, reserved, ignore_reserve)?;
-            let Some(victim) = victim else {
-                break;
-            };
+        if misses.is_empty() {
+            return Ok(Vec::new());
+        }
+        if misses.len() > 1 {
+            misses.sort_unstable();
+            misses.dedup();
+            misses.sort_unstable_by(|&left, &right| {
+                counts[right].cmp(&counts[left]).then(left.cmp(&right))
+            });
+        }
+        let need = misses.len();
+        let blocks = &self.host_block[l];
+        let mut worst: Vec<usize> = Vec::with_capacity(need);
+        for expert in 0..experts {
+            if self.ledger.tier(layer, expert as u32)? != Tier::Host {
+                continue;
+            }
+            if !ignore_reserve && reserved.contains(&blocks[expert]) {
+                continue;
+            }
+            let pos = worst
+                .binary_search_by(|&cur| counts[cur].cmp(&counts[expert]).then(expert.cmp(&cur)))
+                .unwrap_or_else(|idx| idx);
+            if pos < need {
+                if worst.len() == need {
+                    worst.pop();
+                }
+                worst.insert(pos, expert);
+            }
+        }
+        let mut planned = Vec::with_capacity(worst.len());
+        for (miss, victim) in misses.into_iter().zip(worst) {
+            if ignore_reserve && reserved.contains(&blocks[victim]) {
+                anyhow::bail!(
+                    "reserved host source: layer {layer} expert {victim} block {}",
+                    blocks[victim]
+                );
+            }
             if !prefill_rank_beats(counts, miss, victim) {
                 break;
             }
@@ -1296,8 +1468,6 @@ impl Residency {
                 block != NO_BLOCK,
                 "host expert {victim} of layer {layer} has no block"
             );
-            host[victim] = false;
-            host[miss] = true;
             planned.push(PlannedAdmit {
                 layer,
                 expert: miss as u32,
@@ -1315,21 +1485,37 @@ impl Residency {
             "host admission before the prefill rank is frozen"
         );
         ensure!(
+            !self.prefill_open,
+            "host admission while prefill is accumulating"
+        );
+        ensure!(
             admit.layer < self.geometry.layers
                 && admit.expert < self.geometry.experts
                 && admit.victim < self.geometry.experts,
             "host admission outside the geometry"
         );
-        let block = self.host_block[admit.layer as usize][admit.victim as usize];
+        let l = admit.layer as usize;
+        ensure!(
+            self.capacity.slots_per_layer[l] == 0,
+            "resident layer {} does not take a host admission",
+            admit.layer
+        );
+        let block = self.host_block[l][admit.victim as usize];
         ensure!(
             block == admit.block && block != NO_BLOCK,
             "host admission block {} differs from victim block {block}",
             admit.block
         );
+        ensure!(
+            self.host_block[l][admit.expert as usize] == NO_BLOCK,
+            "host admission target expert {} of layer {} already holds a host block",
+            admit.expert,
+            admit.layer
+        );
         self.ledger
             .replace_host(admit.layer, admit.expert, admit.victim)?;
-        self.host_block[admit.layer as usize][admit.victim as usize] = NO_BLOCK;
-        self.host_block[admit.layer as usize][admit.expert as usize] = block;
+        self.host_block[l][admit.victim as usize] = NO_BLOCK;
+        self.host_block[l][admit.expert as usize] = block;
         #[cfg(test)]
         {
             self.admit_copies = self
@@ -1411,42 +1597,6 @@ fn prefill_rank_beats(counts: &[u32], miss: usize, victim: usize) -> bool {
     left > right || (left == right && miss < victim)
 }
 
-fn lowest_host_victim(
-    layer: u32,
-    host: &[bool],
-    counts: &[u32],
-    blocks: &[u32],
-    reserved: &[u32],
-    ignore_reserve: bool,
-) -> Result<Option<usize>> {
-    let mut victim = None;
-    for expert in 0..host.len() {
-        if !host[expert] {
-            continue;
-        }
-        if !ignore_reserve && reserved.contains(&blocks[expert]) {
-            continue;
-        }
-        victim = Some(match victim {
-            None => expert,
-            Some(current) => {
-                let worse = counts[expert] < counts[current]
-                    || (counts[expert] == counts[current] && expert > current);
-                if worse { expert } else { current }
-            }
-        });
-    }
-    if let Some(expert) = victim
-        && reserved.contains(&blocks[expert])
-    {
-        anyhow::bail!(
-            "reserved host source: layer {layer} expert {expert} block {}",
-            blocks[expert]
-        );
-    }
-    Ok(victim)
-}
-
 /// Replays decode admissions from recorded route ids. GPU banks stay the id-ordered initial set.
 /// The host set starts at `host_fill_order` and changes only by this admission rule.
 pub fn replay_admit_on_miss(
@@ -1463,13 +1613,16 @@ pub fn replay_admit_on_miss(
             && experts > 0
             && top_k > 0
             && capacity.slots_per_layer.len() == layers
+            && capacity.gpu0_layers <= geometry.layers
             && !decode.is_empty()
             && decode.len() <= 64
             && capacity.slot_bytes().is_multiple_of(64),
         "admit replay shape layers={layers} experts={experts} steps={}",
         decode.len()
     );
-    let width = layers * top_k;
+    let width = layers
+        .checked_mul(top_k)
+        .context("admit replay route width overflow")?;
     let frequency = vec![vec![1.0f64; experts]; layers];
     let initial = initial_residency(&frequency, &capacity.slots_per_layer, geometry)?;
     let mut gpu = vec![vec![false; experts]; layers];
@@ -1481,6 +1634,11 @@ pub fn replay_admit_on_miss(
     let peer_complete = capacity.slots_per_layer[capacity.gpu0_layers as usize..]
         .iter()
         .all(|&slots| slots == geometry.experts);
+    let routed = u64::from(geometry.layers) * u64::from(geometry.experts);
+    let swappable = u64::from(capacity.gpu0_layers) * u64::from(geometry.experts);
+    let full_backed = u64::from(capacity.host_blocks) == routed
+        || (peer_complete && u64::from(capacity.host_blocks) == swappable);
+    let non_gpu: usize = (0..layers).map(|l| experts - initial[l].len()).sum();
     let order = host_fill_order(
         &initial,
         geometry,
@@ -1488,18 +1646,25 @@ pub fn replay_admit_on_miss(
         peer_complete,
         capacity.host_blocks,
     );
+    let expected_order = if full_backed {
+        capacity.host_blocks as usize
+    } else {
+        (capacity.host_blocks as usize).min(non_gpu)
+    };
     ensure!(
-        order.len() == capacity.host_blocks as usize,
-        "host fill {} differs from host_blocks {}",
-        order.len(),
-        capacity.host_blocks
+        order.len() == expected_order,
+        "host fill {} differs from expected {expected_order}",
+        order.len()
     );
     let mut host = vec![vec![false; experts]; layers];
     for &(layer, expert) in &order {
-        ensure!(
-            !gpu[layer as usize][expert as usize],
-            "host fill pair ({layer},{expert}) is GPU resident"
-        );
+        if gpu[layer as usize][expert as usize] {
+            ensure!(
+                full_backed,
+                "host fill pair ({layer},{expert}) is GPU resident"
+            );
+            continue;
+        }
         host[layer as usize][expert as usize] = true;
     }
     let mut counts = vec![vec![0u32; experts]; layers];
@@ -1614,7 +1779,9 @@ pub fn replay_admit_on_miss(
         let kept = row.iter().filter(|&&on| on).count();
         let initial_kept = order
             .iter()
-            .filter(|&&(host_layer, _)| host_layer as usize == layer)
+            .filter(|&&(host_layer, host_expert)| {
+                host_layer as usize == layer && !gpu[layer][host_expert as usize]
+            })
             .count();
         ensure!(
             kept == initial_kept,
@@ -3253,6 +3420,124 @@ mod tests {
         whole.dispatch(1, &[route(0, 0, disk)])?;
         let whole_plan = whole.plan_streamed_admits(1, &[])?;
         assert_eq!(split_plan, whole_plan);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_failure_is_atomic_and_does_not_brick_runtime() -> Result<()> {
+        let mut state = build(4, 1)?;
+        state.begin_token()?;
+        state.dispatch(0, &[route(0, 0, 2), route(0, 1, 3)])?;
+        assert!(state.resolve(0, &[2, 3]).is_err());
+        assert_eq!(state.ledger().tier(0, 2)?, Tier::Host);
+        assert_eq!(state.ledger().tier(0, 3)?, Tier::Host);
+        assert_eq!(state.free_host_blocks(), 1);
+        assert!(state.released.is_empty());
+        assert!(state.validate_released().is_ok());
+        let _ = state.finish_token()?;
+
+        let mut victim_short = build(6, 2)?;
+        victim_short.begin_token()?;
+        victim_short.dispatch(0, &[route(0, 0, 0), route(0, 1, 2)])?;
+        assert!(victim_short.resolve(0, &[2, 3]).is_err());
+        assert_eq!(victim_short.ledger().tier(0, 2)?, Tier::Host);
+        assert_eq!(victim_short.free_host_blocks(), 2);
+        assert!(victim_short.released.is_empty());
+        let _ = victim_short.finish_token()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finish_token_drains_stamped_released_blocks_and_clears_victim_generation() -> Result<()> {
+        let mut state = build(4, 1)?;
+        state.begin_token()?;
+        set_scores(&mut state, 1, [0.0, 1.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        state.dispatch(0, &[route(0, 0, 2)])?;
+        let resolved = state.resolve(0, &[2])?;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(state.generation(0, resolved[0].victim)?, 0);
+        assert_eq!(state.free_host_blocks(), 0);
+        state.record_copy(&[resolved[0].slot], 11)?;
+        state.dispatch(1, &[route(0, 0, 0), route(0, 1, 2)])?;
+        let published = state.finish_token()?.to_vec();
+        assert_eq!(published.len(), 1);
+        assert_eq!((published[0].layer, published[0].expert), (1, 2));
+        assert_eq!(state.generation(1, published[0].victim)?, 0);
+        assert!(state.ledger().check().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_streamed_admits_rejects_stale_tokens_and_promoted_experts() -> Result<()> {
+        let (mut state, _dir) = open_streamed()?;
+        let disk = (0..8u32)
+            .find(|&expert| {
+                state
+                    .ledger()
+                    .tier(1, expert)
+                    .is_ok_and(|tier| tier == Tier::Disk)
+            })
+            .context("layer 1 has no disk expert")?;
+        state.begin_token()?;
+        state.dispatch(1, &[route(0, 0, disk)])?;
+        state.finish_token()?;
+        state.freeze_prefill_rank()?;
+        assert!(state.plan_streamed_admits(1, &[])?.is_empty());
+
+        state.begin_token()?;
+        assert!(state.plan_streamed_admits(1, &[])?.is_empty());
+        state.dispatch(1, &[route(0, 0, disk)])?;
+        let first = state.plan_streamed_admits(1, &[])?;
+        assert_eq!(first.len(), 1);
+        state.commit_host_admit(first[0])?;
+        assert!(state.plan_streamed_admits(1, &[])?.is_empty());
+
+        state.accumulate_prefill();
+        assert!(state.commit_host_admit(first[0]).is_err());
+        let mut resident_admit = first[0];
+        resident_admit.layer = 0;
+        assert!(state.commit_host_admit(resident_admit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_and_load_guard_gpu0_layers_and_support_backed_or_surplus_plans() -> Result<()> {
+        let geom = geometry();
+        let mut bad_cap = replay_capacity(vec![2, 0], 2)?;
+        bad_cap.gpu0_layers = 9;
+        let decode = vec![vec![(0, 0), (0, 1), (1, 0), (1, 1)]];
+        assert!(replay_admit_on_miss(&geom, &bad_cap, &[], &decode).is_err());
+
+        let mut backed_cap = replay_capacity(vec![2, 2], 16)?;
+        backed_cap.gpu0_layers = 2;
+        let backed_replay = replay_admit_on_miss(&geom, &backed_cap, &[], &decode)?;
+        assert_eq!(backed_replay.gpu_hits, 4);
+        assert_eq!(backed_replay.file_hits, 0);
+
+        let mut surplus_cap = replay_capacity(vec![2, 2], 14)?;
+        surplus_cap.gpu0_layers = 2;
+        let surplus_replay = replay_admit_on_miss(&geom, &surplus_cap, &[], &decode)?;
+        assert_eq!(surplus_replay.gpu_hits, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn lease_is_atomic_on_error_and_dispatch_handles_non_sequential_choices() -> Result<()> {
+        let (mut streamed, _dir) = open_streamed()?;
+        streamed.begin_token()?;
+        streamed.dispatch(1, &[route(1, 3, 5), route(0, 0, 3)])?;
+        assert!(streamed.lease(1, &[3, 99], 4).is_err());
+        assert_eq!(streamed.generation(1, 3)?, 0);
+        let leased = streamed.lease(1, &[3, 5], 2)?;
+        assert_eq!(leased.iter().map(|l| l.expert).collect::<Vec<_>>(), [3, 5]);
+        assert!(streamed.generation(1, 3)? > 0);
+        streamed.finish_token()?;
+
+        let mut res = build(4, 1)?;
+        res.begin_token()?;
+        res.dispatch(0, &[route(1, 3, 1), route(0, 0, 0)])?;
+        assert!(res.resolve(0, &[0, 1])?.is_empty());
+        res.finish_token()?;
         Ok(())
     }
 }

@@ -2,7 +2,8 @@
 use crate::checkpoint::TensorManifest;
 use crate::model_spec::{ExpertFormat, ModelSpec};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -164,8 +165,8 @@ impl ExpertLayout {
                         .checked_add(hidden.checked_mul(2).context("scale extent overflow")?)
                         .context("FP8 down scale extent overflow")?;
                 ensure!(
-                    down_scale.end.is_multiple_of(16),
-                    "FP8 slot alignment: slot_bytes={}",
+                    weight.is_multiple_of(16) && down_scale.end.is_multiple_of(16),
+                    "FP8 slot alignment: weight={weight} slot_bytes={}",
                     down_scale.end
                 );
                 Ok(Self::Fp8W8a16(Fp8Slot {
@@ -205,8 +206,8 @@ impl ExpertLayout {
                         .checked_add(down_scale_bytes)
                         .context("FP8 down scale extent overflow")?;
                 ensure!(
-                    down_scale.end.is_multiple_of(16),
-                    "FP8 block slot alignment: slot_bytes={}",
+                    weight.is_multiple_of(16) && down_scale.end.is_multiple_of(16),
+                    "FP8 block slot alignment: weight={weight} slot_bytes={}",
                     down_scale.end
                 );
                 Ok(Self::Fp8W8a16Block(
@@ -226,6 +227,10 @@ impl ExpertLayout {
                     block == [1, 32] && scale_dtype == safetensors::Dtype::F8_E8M0,
                     "E2M1 expert layout requires the published per-row-per-32-column E8M0 scales, got block {block:?} dtype {scale_dtype:?}"
                 );
+                ensure!(
+                    hidden.is_multiple_of(2) && intermediate.is_multiple_of(2),
+                    "E2M1 expert layout requires even hidden={hidden} and intermediate={intermediate}"
+                );
                 let block_scale = crate::fp8::Fp8BlockScale::new(block, scale_dtype)?;
                 let gate_scale_bytes =
                     u64::try_from(block_scale.scale_bytes(intermediate as u32, hidden as u32)?)?;
@@ -233,11 +238,11 @@ impl ExpertLayout {
                 let down_scale_bytes =
                     u64::try_from(block_scale.scale_bytes(hidden as u32, intermediate as u32)?)?;
                 let gate_bytes = intermediate
-                    .checked_mul(hidden.div_ceil(2))
+                    .checked_mul(hidden / 2)
                     .context("E2M1 gate code extent overflow")?;
                 let up_bytes = gate_bytes;
                 let down_bytes = hidden
-                    .checked_mul(intermediate.div_ceil(2))
+                    .checked_mul(intermediate / 2)
                     .context("E2M1 down code extent overflow")?;
                 let next = |start: u64, bytes: u64, what: &str| {
                     start
@@ -251,8 +256,8 @@ impl ExpertLayout {
                 let up_scale = gate_scale.end..next(gate_scale.end, up_scale_bytes, "up scales")?;
                 let down_scale = up_scale.end..next(up_scale.end, down_scale_bytes, "down scales")?;
                 ensure!(
-                    down_scale.end.is_multiple_of(16),
-                    "E2M1 slot alignment: slot_bytes={}",
+                    gate_bytes.is_multiple_of(16) && down_scale.end.is_multiple_of(16),
+                    "E2M1 slot alignment: gate_bytes={gate_bytes} slot_bytes={}",
                     down_scale.end
                 );
                 Ok(Self::Fp4E2m1Block(
@@ -358,14 +363,21 @@ impl ExpertGeometry {
             model.hidden > 0 && moe.expert_intermediate > 0,
             "expert geometry has a zero dimension"
         );
+        let first_index = model
+            .layers
+            .iter()
+            .position(|layer| layer.ffn == crate::model_spec::FfnKind::Moe)
+            .context("model has no routed experts")?;
+        let end_index = first_index + moe_layers;
+        ensure!(
+            model.layers[first_index..end_index]
+                .iter()
+                .all(|layer| layer.ffn == crate::model_spec::FfnKind::Moe),
+            "MoE layers must form a contiguous range starting at layer {first_index}"
+        );
         Ok(Self {
             layers,
-            first_layer: model
-                .layers
-                .iter()
-                .position(|layer| layer.ffn == crate::model_spec::FfnKind::Moe)
-                .and_then(|index| u32::try_from(index).ok())
-                .context("model has no routed experts")?,
+            first_layer: u32::try_from(first_index).context("MoE first layer exceeds u32")?,
             experts: moe.experts,
             hidden: model.hidden,
             intermediate: moe.expert_intermediate,
@@ -374,46 +386,46 @@ impl ExpertGeometry {
     }
 }
 
-/// Native ranges of every routable expert, in manifest order.
+/// Native ranges of every routable expert, flattened `layer * experts + expert`.
 #[derive(Debug)]
 pub struct ExpertCatalogue {
     geometry: ExpertGeometry,
     layout: ExpertLayout,
-    ranges: Vec<Vec<ExpertRange>>,
+    ranges: Vec<ExpertRange>,
 }
 
-fn layer_entry<'a>(
+fn intern_shard<'a>(shards: &mut HashMap<&'a str, Arc<str>>, shard: &'a str) -> Arc<str> {
+    if let Some(existing) = shards.get(shard) {
+        return Arc::clone(existing);
+    }
+    let arc: Arc<str> = Arc::from(shard);
+    shards.insert(shard, Arc::clone(&arc));
+    arc
+}
+
+fn lookup_entry<'a>(
     manifest: &'a TensorManifest,
-    layer: u32,
-    prefix: &str,
-    role: &str,
+    name: &str,
+    scope: crate::checkpoint::TensorScope,
 ) -> Result<&'a crate::checkpoint::TensorEntry> {
-    let name = format!("{prefix}.layers.{layer}.mlp.experts.{role}");
-    manifest
+    let entry = manifest
         .entries
-        .get(&name)
-        .with_context(|| format!("expert tensor missing: {name}"))
+        .get(name)
+        .with_context(|| format!("expert tensor missing: {name}"))?;
+    ensure!(
+        entry.scope == scope,
+        "expert tensor {name} has scope {:?}, expected {scope:?}",
+        entry.scope
+    );
+    Ok(entry)
 }
 
-fn expert_entry<'a>(
-    manifest: &'a TensorManifest,
-    layer: u32,
-    prefix: &str,
-    expert: u32,
-    role: &str,
-) -> Result<&'a crate::checkpoint::TensorEntry> {
-    let name = format!("{prefix}.layers.{layer}.mlp.experts.{expert}.{role}");
-    manifest
-        .entries
-        .get(&name)
-        .with_context(|| format!("expert tensor missing: {name}"))
-}
-
-fn slice_ranges(
-    entry: &crate::checkpoint::TensorEntry,
+fn slice_ranges<'a>(
+    entry: &'a crate::checkpoint::TensorEntry,
     experts: u32,
     shape: &[usize],
     slice_bytes: u64,
+    shards: &mut HashMap<&'a str, Arc<str>>,
 ) -> Result<Vec<NativeRange>> {
     ensure!(
         entry.dtype == safetensors::Dtype::BF16,
@@ -442,7 +454,11 @@ fn slice_ranges(
         .data_start
         .checked_add(entry.data_offsets[0])
         .context("expert tensor start overflow")?;
-    let shard: Arc<str> = Arc::from(entry.shard.as_str());
+    let tensor_end = entry
+        .data_start
+        .checked_add(entry.data_offsets[1])
+        .context("expert tensor end overflow")?;
+    let shard = intern_shard(shards, entry.shard.as_str());
     let mut ranges = Vec::with_capacity(experts as usize);
     for expert in 0..experts {
         let offset = u64::from(expert)
@@ -453,20 +469,20 @@ fn slice_ranges(
             .checked_add(slice_bytes)
             .context("expert slice end overflow")?;
         ensure!(
-            end <= entry.data_start + entry.data_offsets[1],
+            end <= tensor_end,
             "expert {expert} of {} exceeds the tensor",
             entry.role
         );
         ranges.push(NativeRange {
-            shard: shard.clone(),
+            shard: Arc::clone(&shard),
             offset,
             len: slice_bytes,
         });
     }
     ensure!(
-        ranges.last().is_some_and(
-            |range| range.offset + range.len == entry.data_start + entry.data_offsets[1]
-        ),
+        ranges
+            .last()
+            .is_some_and(|range| range.offset.checked_add(range.len) == Some(tensor_end)),
         "expert slices of {} do not end at the tensor end",
         entry.role
     );
@@ -474,10 +490,11 @@ fn slice_ranges(
 }
 
 /// One whole per-expert tensor as a native range, validated against its manifest dtype and shape.
-fn native_entry(
-    entry: &crate::checkpoint::TensorEntry,
+fn native_entry<'a>(
+    entry: &'a crate::checkpoint::TensorEntry,
     dtype: safetensors::Dtype,
     shape: &[usize],
+    shards: &mut HashMap<&'a str, Arc<str>>,
 ) -> Result<NativeRange> {
     ensure!(
         entry.dtype == dtype,
@@ -511,12 +528,25 @@ fn native_entry(
         "expert tensor {} holds {len} bytes, expected {expected}",
         entry.role
     );
+    let offset = entry
+        .data_start
+        .checked_add(entry.data_offsets[0])
+        .context("expert tensor start overflow")?;
+    let end = offset
+        .checked_add(len)
+        .context("expert tensor end overflow")?;
+    let tensor_end = entry
+        .data_start
+        .checked_add(entry.data_offsets[1])
+        .context("expert tensor end overflow")?;
+    ensure!(
+        end == tensor_end,
+        "expert tensor {} end {end} disagrees with manifest end {tensor_end}",
+        entry.role
+    );
     Ok(NativeRange {
-        shard: Arc::from(entry.shard.as_str()),
-        offset: entry
-            .data_start
-            .checked_add(entry.data_offsets[0])
-            .context("expert tensor start overflow")?,
+        shard: intern_shard(shards, entry.shard.as_str()),
+        offset,
         len,
     })
 }
@@ -569,72 +599,90 @@ impl ExpertCatalogue {
         scope: crate::checkpoint::TensorScope,
     ) -> Result<Self> {
         let layout = ExpertLayout::new(format, &geometry)?;
-        let mut routed = manifest
+        let end_layer = geometry
+            .first_layer
+            .checked_add(geometry.layers)
+            .context("expert checkpoint layer overflow")?;
+        let total_experts = (geometry.layers as usize)
+            .checked_mul(geometry.experts as usize)
+            .context("expert catalogue count overflow")?;
+        let first = manifest
             .entries
             .iter()
-            .filter(|(name, entry)| {
-                entry.scope == scope
-                    && (name.contains(".mlp.experts.") || name.contains(".ffn.experts."))
+            .find_map(|(name, entry)| {
+                (entry.scope == scope
+                    && (name.contains(".mlp.experts.") || name.contains(".ffn.experts.")))
+                .then_some(name.as_str())
             })
-            .peekable();
-        let first = routed
-            .peek()
-            .context("manifest has no routed expert tensors")?
-            .0;
-        let prefix = if scope == crate::checkpoint::TensorScope::Mtp {
+            .context("manifest has no routed expert tensors")?;
+        let layer_prefix: &str = if scope == crate::checkpoint::TensorScope::Mtp {
             ensure!(
                 first.starts_with("mtp."),
                 "invalid staged expert namespace {first}"
             );
-            "mtp"
+            "mtp."
         } else if let Some((prefix, _)) = first.split_once(".layers.") {
-            ensure!(
-                ["model", "model.language_model"].contains(&prefix),
-                "unsupported expert namespace {prefix}"
-            );
-            prefix
+            match prefix {
+                "model" => "model.layers.",
+                "model.language_model" => "model.language_model.layers.",
+                _ => anyhow::bail!("unsupported expert namespace {prefix}"),
+            }
         } else {
             ensure!(
                 first.starts_with("layers."),
                 "invalid routed-expert layer name {first}"
             );
-            ""
+            "layers."
         };
-        let layer_prefix = if scope == crate::checkpoint::TensorScope::Mtp {
-            "mtp.".to_owned()
-        } else if prefix.is_empty() {
-            "layers.".to_owned()
-        } else {
-            format!("{prefix}.layers.")
-        };
-        let layer_ids: BTreeSet<u32> = routed
-            .map(|(name, _)| {
-                let layer = name
-                    .strip_prefix(&layer_prefix)
-                    .and_then(|suffix| suffix.split('.').next())
-                    .with_context(|| format!("invalid routed-expert layer name {name}"))?;
-                layer
-                    .parse::<u32>()
-                    .with_context(|| format!("routed-expert layer index overflow in {name}"))
-            })
-            .collect::<Result<_>>()?;
-        let end_layer = geometry
-            .first_layer
-            .checked_add(geometry.layers)
-            .context("expert checkpoint layer overflow")?;
-        let expected_ids = (geometry.first_layer..end_layer).collect::<BTreeSet<_>>();
-        ensure!(
-            layer_ids == expected_ids,
-            "routed layer IDs {:?} differ from geometry {:?}",
-            layer_ids,
-            expected_ids
-        );
-        let mut ranges = Vec::with_capacity(geometry.layers as usize);
+        let mut seen = vec![false; geometry.layers as usize];
+        let mut seen_count = 0usize;
+        let mut layer_mismatch = false;
+        let mut routed_count = 0usize;
+        for (name, entry) in &manifest.entries {
+            if entry.scope != scope
+                || !(name.contains(".mlp.experts.") || name.contains(".ffn.experts."))
+            {
+                continue;
+            }
+            routed_count += 1;
+            let layer_str = name
+                .strip_prefix(layer_prefix)
+                .and_then(|suffix| suffix.split('.').next())
+                .with_context(|| format!("invalid routed-expert layer name {name}"))?;
+            let layer_id = layer_str
+                .parse::<u32>()
+                .with_context(|| format!("routed-expert layer index overflow in {name}"))?;
+            if layer_id >= geometry.first_layer && layer_id < end_layer {
+                let slot = &mut seen[(layer_id - geometry.first_layer) as usize];
+                if !*slot {
+                    *slot = true;
+                    seen_count += 1;
+                }
+            } else {
+                layer_mismatch = true;
+            }
+        }
+        if layer_mismatch || seen_count != geometry.layers as usize {
+            let mut layer_ids = BTreeSet::new();
+            for (name, entry) in &manifest.entries {
+                if entry.scope == scope
+                    && (name.contains(".mlp.experts.") || name.contains(".ffn.experts."))
+                    && let Some(layer_id) = name
+                        .strip_prefix(layer_prefix)
+                        .and_then(|suffix| suffix.split('.').next())
+                        .and_then(|s| s.parse::<u32>().ok())
+                {
+                    layer_ids.insert(layer_id);
+                }
+            }
+            let expected_ids = (geometry.first_layer..end_layer).collect::<BTreeSet<_>>();
+            anyhow::bail!("routed layer IDs {layer_ids:?} differ from geometry {expected_ids:?}");
+        }
+        let mut shards: HashMap<&str, Arc<str>> = HashMap::new();
+        let mut name_buf = String::with_capacity(96);
+        let mut ranges = Vec::with_capacity(total_experts);
         for layer in 0..geometry.layers {
-            let checkpoint_layer = geometry
-                .first_layer
-                .checked_add(layer)
-                .context("expert checkpoint layer overflow")?;
+            let checkpoint_layer = geometry.first_layer + layer;
             match layout {
                 ExpertLayout::Bf16Fused { gate_up_bytes, .. } => {
                     let gate_shape = [
@@ -647,47 +695,59 @@ impl ExpertCatalogue {
                         geometry.hidden as usize,
                         geometry.intermediate as usize,
                     ];
-                    let gate = layer_entry(manifest, checkpoint_layer, prefix, "gate_up_proj")?;
-                    let down = layer_entry(manifest, checkpoint_layer, prefix, "down_proj")?;
-                    let gate_ranges =
-                        slice_ranges(gate, geometry.experts, &gate_shape, gate_up_bytes)?;
+                    name_buf.clear();
+                    let _ = write!(
+                        name_buf,
+                        "{layer_prefix}{checkpoint_layer}.mlp.experts.gate_up_proj"
+                    );
+                    let gate = lookup_entry(manifest, &name_buf, scope)?;
+                    name_buf.clear();
+                    let _ = write!(
+                        name_buf,
+                        "{layer_prefix}{checkpoint_layer}.mlp.experts.down_proj"
+                    );
+                    let down = lookup_entry(manifest, &name_buf, scope)?;
+                    let gate_ranges = slice_ranges(
+                        gate,
+                        geometry.experts,
+                        &gate_shape,
+                        gate_up_bytes,
+                        &mut shards,
+                    )?;
                     let down_ranges = slice_ranges(
                         down,
                         geometry.experts,
                         &down_shape,
                         layout.slot_bytes() - gate_up_bytes,
+                        &mut shards,
                     )?;
-                    ranges.push(
+                    ranges.extend(
                         gate_ranges
                             .into_iter()
                             .zip(down_ranges)
-                            .map(|(gate_up, down)| ExpertRange::Bf16 { gate_up, down })
-                            .collect(),
+                            .map(|(gate_up, down)| ExpertRange::Bf16 { gate_up, down }),
                     );
                 }
                 ExpertLayout::Bf16Separate { .. } => {
                     let hidden = geometry.hidden as usize;
                     let intermediate = geometry.intermediate as usize;
-                    let mut layer_ranges = Vec::with_capacity(geometry.experts as usize);
                     for expert in 0..geometry.experts {
-                        let weight = |role: &str, shape: &[usize]| {
-                            let name = format!(
-                                "{prefix}.layers.{checkpoint_layer}.mlp.experts.{expert}.{role}"
+                        let mut weight = |role: &str, shape: &[usize]| {
+                            name_buf.clear();
+                            let _ = write!(
+                                name_buf,
+                                "{layer_prefix}{checkpoint_layer}.mlp.experts.{expert}.{role}"
                             );
-                            native_entry(
-                                expert_entry(manifest, checkpoint_layer, prefix, expert, role)?,
-                                safetensors::Dtype::BF16,
-                                shape,
-                            )
-                            .with_context(|| format!("separate BF16 expert tensor {name}"))
+                            let entry = lookup_entry(manifest, &name_buf, scope)?;
+                            native_entry(entry, safetensors::Dtype::BF16, shape, &mut shards)
+                                .with_context(|| format!("separate BF16 expert tensor {name_buf}"))
                         };
-                        layer_ranges.push(ExpertRange::Bf16Separate {
+                        ranges.push(ExpertRange::Bf16Separate {
                             gate: weight("gate_proj.weight", &[intermediate, hidden])?,
                             up: weight("up_proj.weight", &[intermediate, hidden])?,
                             down: weight("down_proj.weight", &[hidden, intermediate])?,
                         });
                     }
-                    ranges.push(layer_ranges);
                 }
                 ExpertLayout::Fp8W8a16(_) | ExpertLayout::Fp8W8a16Block(..) => {
                     let block_scale = match layout {
@@ -695,104 +755,140 @@ impl ExpertCatalogue {
                         ExpertLayout::Fp8W8a16Block(_, block_scale) => Some(block_scale),
                         _ => unreachable!(),
                     };
+                    let scale_suffix = if block_scale.is_some() {
+                        "weight_scale_inv"
+                    } else {
+                        "weight_scale"
+                    };
+                    let scale_dtype = block_scale.map_or(safetensors::Dtype::BF16, |d| d.dtype());
                     let hidden = geometry.hidden as usize;
                     let intermediate = geometry.intermediate as usize;
-                    let scales = geometry.experts as usize;
-                    let mut layer_ranges = Vec::with_capacity(scales);
+                    let gate_scale_shape = block_scale.map_or([intermediate, 1], |d| {
+                        d.scale_shape(intermediate as u32, hidden as u32)
+                    });
+                    let down_scale_shape = block_scale.map_or([hidden, 1], |d| {
+                        d.scale_shape(hidden as u32, intermediate as u32)
+                    });
                     for expert in 0..geometry.experts {
-                        let weight = |role: &str, shape: &[usize]| {
-                            native_entry(
-                                expert_entry(manifest, checkpoint_layer, prefix, expert, role)?,
+                        let mut fetch = |role_prefix: &str,
+                                         role_suffix: &str,
+                                         dtype: safetensors::Dtype,
+                                         shape: &[usize]| {
+                            name_buf.clear();
+                            let _ = write!(
+                                name_buf,
+                                "{layer_prefix}{checkpoint_layer}.mlp.experts.{expert}.{role_prefix}.{role_suffix}"
+                            );
+                            let entry = lookup_entry(manifest, &name_buf, scope)?;
+                            native_entry(entry, dtype, shape, &mut shards)
+                        };
+                        ranges.push(ExpertRange::Fp8 {
+                            gate: fetch(
+                                "gate_proj",
+                                "weight",
                                 safetensors::Dtype::F8_E4M3,
-                                shape,
-                            )
-                        };
-                        let scale = |role: &str, rows: usize, columns: usize| {
-                            let suffix = if block_scale.is_some() {
-                                "weight_scale_inv"
-                            } else {
-                                "weight_scale"
-                            };
-                            let role = format!("{role}.{suffix}");
-                            let shape = if let Some(descriptor) = block_scale {
-                                descriptor.scale_shape(rows as u32, columns as u32)
-                            } else {
-                                [rows, 1]
-                            };
-                            native_entry(
-                                expert_entry(manifest, checkpoint_layer, prefix, expert, &role)?,
-                                block_scale.map_or(safetensors::Dtype::BF16, |descriptor| {
-                                    descriptor.dtype()
-                                }),
-                                &shape,
-                            )
-                        };
-                        layer_ranges.push(ExpertRange::Fp8 {
-                            gate: weight("gate_proj.weight", &[intermediate, hidden])?,
-                            up: weight("up_proj.weight", &[intermediate, hidden])?,
-                            down: weight("down_proj.weight", &[hidden, intermediate])?,
-                            gate_scale: scale("gate_proj", intermediate, hidden)?,
-                            up_scale: scale("up_proj", intermediate, hidden)?,
-                            down_scale: scale("down_proj", hidden, intermediate)?,
+                                &[intermediate, hidden],
+                            )?,
+                            up: fetch(
+                                "up_proj",
+                                "weight",
+                                safetensors::Dtype::F8_E4M3,
+                                &[intermediate, hidden],
+                            )?,
+                            down: fetch(
+                                "down_proj",
+                                "weight",
+                                safetensors::Dtype::F8_E4M3,
+                                &[hidden, intermediate],
+                            )?,
+                            gate_scale: fetch(
+                                "gate_proj",
+                                scale_suffix,
+                                scale_dtype,
+                                &gate_scale_shape,
+                            )?,
+                            up_scale: fetch(
+                                "up_proj",
+                                scale_suffix,
+                                scale_dtype,
+                                &gate_scale_shape,
+                            )?,
+                            down_scale: fetch(
+                                "down_proj",
+                                scale_suffix,
+                                scale_dtype,
+                                &down_scale_shape,
+                            )?,
                         });
                     }
-                    ranges.push(layer_ranges);
                 }
                 ExpertLayout::Fp4E2m1Block(_, block_scale) => {
                     let hidden = geometry.hidden as usize;
                     let intermediate = geometry.intermediate as usize;
-                    let mut layer_ranges = Vec::with_capacity(geometry.experts as usize);
+                    let scale_dtype = block_scale.dtype();
+                    let w1_scale_shape =
+                        block_scale.scale_shape(intermediate as u32, hidden as u32);
+                    let w2_scale_shape =
+                        block_scale.scale_shape(hidden as u32, intermediate as u32);
                     for expert in 0..geometry.experts {
-                        let native =
-                            |role: &str, dtype: safetensors::Dtype, rows: usize, cols: usize| {
-                                let name = format!(
-                                    "{layer_prefix}{checkpoint_layer}.ffn.experts.{expert}.{role}"
+                        let mut native =
+                            |role_prefix: &str,
+                             role_suffix: &str,
+                             dtype: safetensors::Dtype,
+                             shape: &[usize]| {
+                                name_buf.clear();
+                                let _ = write!(
+                                    name_buf,
+                                    "{layer_prefix}{checkpoint_layer}.ffn.experts.{expert}.{role_prefix}.{role_suffix}"
                                 );
-                                native_entry(
-                                    manifest.entries.get(&name).with_context(|| {
-                                        format!("expert tensor missing: {name}")
-                                    })?,
-                                    dtype,
-                                    &[rows, cols],
-                                )
-                                .with_context(|| format!("E2M1 expert tensor {name}"))
+                                let entry = lookup_entry(manifest, &name_buf, scope)?;
+                                native_entry(entry, dtype, shape, &mut shards)
+                                    .with_context(|| format!("E2M1 expert tensor {name_buf}"))
                             };
-                        let scale = |role: &str, rows: usize, cols: usize| {
-                            native(
-                                &format!("{role}.scale"),
-                                block_scale.dtype(),
-                                block_scale.scale_shape(rows as u32, cols as u32)[0],
-                                block_scale.scale_shape(rows as u32, cols as u32)[1],
-                            )
-                        };
-                        layer_ranges.push(ExpertRange::E2m1 {
+                        ranges.push(ExpertRange::E2m1 {
                             gate: native(
-                                "w1.weight",
+                                "w1",
+                                "weight",
                                 safetensors::Dtype::I8,
-                                intermediate,
-                                hidden.div_ceil(2),
+                                &[intermediate, hidden / 2],
                             )?,
                             up: native(
-                                "w3.weight",
+                                "w3",
+                                "weight",
                                 safetensors::Dtype::I8,
-                                intermediate,
-                                hidden.div_ceil(2),
+                                &[intermediate, hidden / 2],
                             )?,
                             down: native(
-                                "w2.weight",
+                                "w2",
+                                "weight",
                                 safetensors::Dtype::I8,
-                                hidden,
-                                intermediate.div_ceil(2),
+                                &[hidden, intermediate / 2],
                             )?,
-                            gate_scale: scale("w1", intermediate, hidden)?,
-                            up_scale: scale("w3", intermediate, hidden)?,
-                            down_scale: scale("w2", hidden, intermediate)?,
+                            gate_scale: native("w1", "scale", scale_dtype, &w1_scale_shape)?,
+                            up_scale: native("w3", "scale", scale_dtype, &w1_scale_shape)?,
+                            down_scale: native("w2", "scale", scale_dtype, &w2_scale_shape)?,
                         });
                     }
-                    ranges.push(layer_ranges);
                 }
             }
         }
+        let expected_tensors = match layout {
+            ExpertLayout::Bf16Fused { .. } => (geometry.layers as usize)
+                .checked_mul(2)
+                .context("expected routed tensor count overflow")?,
+            ExpertLayout::Bf16Separate { .. } => total_experts
+                .checked_mul(3)
+                .context("expected routed tensor count overflow")?,
+            ExpertLayout::Fp8W8a16(_)
+            | ExpertLayout::Fp8W8a16Block(..)
+            | ExpertLayout::Fp4E2m1Block(..) => total_experts
+                .checked_mul(6)
+                .context("expected routed tensor count overflow")?,
+        };
+        ensure!(
+            routed_count == expected_tensors,
+            "manifest has {routed_count} routed expert tensors in scope {scope:?}, expected {expected_tensors}"
+        );
         Ok(Self {
             geometry,
             layout,
@@ -823,7 +919,7 @@ impl ExpertCatalogue {
             "expert {expert} outside {}",
             self.geometry.experts
         );
-        Ok(&self.ranges[layer as usize][expert as usize])
+        Ok(&self.ranges[layer as usize * self.geometry.experts as usize + expert as usize])
     }
 }
 
@@ -1381,6 +1477,116 @@ mod tests {
         let error =
             ExpertCatalogue::from_manifest(&bad, geometry(), ExpertFormat::Fp8W8a16).unwrap_err();
         assert!(format!("{error:#}").contains("gate_proj.weight"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_hardening_guards_prefix_bounds_scope_contiguous_and_interning() -> Result<()> {
+        // 1. Unprefixed `layers.{l}.mlp.experts...` succeeds for BF16 fused and FP8, and interns shard Arc<str>.
+        let mut bare_bf16 = manifest();
+        bare_bf16.entries = bare_bf16
+            .entries
+            .into_iter()
+            .map(|(name, entry)| (name.replace("model.language_model.", ""), entry))
+            .collect();
+        let cat_bf16 = ExpertCatalogue::from_manifest(&bare_bf16, geometry(), ExpertFormat::Bf16)?;
+        let (ExpertRange::Bf16 { gate_up: a, .. }, ExpertRange::Bf16 { gate_up: b, .. }) =
+            (cat_bf16.range(0, 0)?, cat_bf16.range(1, 3)?)
+        else {
+            bail!("BF16 range expected");
+        };
+        assert!(Arc::ptr_eq(&a.shard, &b.shard));
+
+        let mut bare_fp8 = fp8_manifest();
+        bare_fp8.entries = bare_fp8
+            .entries
+            .into_iter()
+            .map(|(name, entry)| (name.replace("model.language_model.", ""), entry))
+            .collect();
+        let cat_fp8 =
+            ExpertCatalogue::from_manifest(&bare_fp8, geometry(), ExpertFormat::Fp8W8a16)?;
+        let (ExpertRange::Fp8 { gate: ga, .. }, ExpertRange::Fp8 { down_scale: db, .. }) =
+            (cat_fp8.range(0, 0)?, cat_fp8.range(1, 3)?)
+        else {
+            bail!("FP8 range expected");
+        };
+        assert!(Arc::ptr_eq(&ga.shard, &db.shard));
+
+        // 2. Odd hidden/intermediate rejected for packed E2M1.
+        let e2m1 = ExpertFormat::Fp4E2m1Block {
+            block: [1, 32],
+            scale_dtype: safetensors::Dtype::F8_E8M0,
+        };
+        assert!(
+            ExpertLayout::new(
+                e2m1,
+                &ExpertGeometry {
+                    hidden: 9,
+                    ..geometry()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            ExpertLayout::new(
+                e2m1,
+                &ExpertGeometry {
+                    intermediate: 5,
+                    ..geometry()
+                }
+            )
+            .is_err()
+        );
+
+        // 3. Non-contiguous MoE layers rejected by ExpertGeometry::from_model.
+        let mut model = crate::model_spec::ModelSpec::minicpm(
+            &serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/data/minicpm-config.json"
+            )))?,
+            &serde_json::json!({"eos_token_id": [248044, 248046]}),
+        )?;
+        assert!(ExpertGeometry::from_model(&model).is_ok());
+        model.layers[1].ffn = crate::model_spec::FfnKind::Dense;
+        assert!(ExpertGeometry::from_model(&model).is_err());
+
+        // 4. Offset end overflow rejected cleanly in slice_ranges and native_entry.
+        let mut ovf_bf16 = manifest();
+        ovf_bf16
+            .entries
+            .get_mut("model.language_model.layers.0.mlp.experts.gate_up_proj")
+            .unwrap()
+            .data_start = u64::MAX - 8;
+        assert!(ExpertCatalogue::from_manifest(&ovf_bf16, geometry(), ExpertFormat::Bf16).is_err());
+
+        let mut ovf_fp8 = fp8_manifest();
+        ovf_fp8
+            .entries
+            .get_mut("model.language_model.layers.0.mlp.experts.0.gate_proj.weight")
+            .unwrap()
+            .data_start = u64::MAX - 8;
+        assert!(
+            ExpertCatalogue::from_manifest(&ovf_fp8, geometry(), ExpertFormat::Fp8W8a16).is_err()
+        );
+
+        // 5. Extra unreferenced routed tensor in scope is rejected.
+        let mut extra = manifest();
+        extra.entries.insert(
+            "model.language_model.layers.0.mlp.experts.stray".into(),
+            entry("mlp.experts.stray", vec![1], "shard-0.safetensors", 0, 2),
+        );
+        assert!(ExpertCatalogue::from_manifest(&extra, geometry(), ExpertFormat::Bf16).is_err());
+
+        // 6. Scope mismatch on fetched tensor is rejected even when another tensor covers the layer.
+        let mut mixed_scope = manifest();
+        mixed_scope
+            .entries
+            .get_mut("model.language_model.layers.0.mlp.experts.down_proj")
+            .unwrap()
+            .scope = crate::checkpoint::TensorScope::Mtp;
+        assert!(
+            ExpertCatalogue::from_manifest(&mixed_scope, geometry(), ExpertFormat::Bf16).is_err()
+        );
         Ok(())
     }
 
