@@ -122,7 +122,7 @@ impl GdnPolicy {
     pub const P2: Self = Self { cw_p2: true };
     pub const fn for_device(info: &DeviceInfo) -> Self {
         Self {
-            cw_p2: matches!(info.arch, crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80)
+            cw_p2: matches!(info.arch, crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 75)
                 && info.sms > 0
                 && info.warp == 32
                 && info.max_threads >= 256
@@ -328,13 +328,14 @@ mod tests {
             clock_khz: 1_560_000,
             memory_bytes_per_second: 448_064_000_000.0,
         };
-        // (architecture, SMs, chunkwise): the mma.m16n8k16 stages trap below sm80.
+        // (architecture, SMs, chunkwise): sm75 runs each m16n8k16 as two mma.m16n8k8.f16; sm70 has neither.
         for (arch, sms, chunkwise) in [
             (86, 48, true),
             (89, 128, true),
             (89, 80, true),
             (90, 128, true),
-            (75, 40, false),
+            (75, 40, true),
+            (70, 40, false),
         ] {
             info.arch = crate::backend::setup::DeviceArchitecture::Cuda(arch);
             info.sms = sms;
@@ -347,7 +348,15 @@ mod tests {
                 assert_eq!(policy.cw_p2_for_step(rows), chunkwise, "sm{arch}");
             }
         }
+        // T4: 64 KiB opt-in shared memory.
+        let optin = info.optin_shared_bytes;
+        info.optin_shared_bytes = 64 << 10;
+        info.arch = crate::backend::setup::DeviceArchitecture::Cuda(75);
+        info.sms = 40;
+        assert!(GdnPolicy::for_device(&info).cw_p2_for_step(4096));
+        info.optin_shared_bytes = optin;
         info.arch = crate::backend::setup::DeviceArchitecture::Cuda(90);
+        info.sms = 128;
         for (threads, shared, eligible) in [
             (256, cw_p2::SMEM_BYTES, true),
             (255, cw_p2::SMEM_BYTES, false),

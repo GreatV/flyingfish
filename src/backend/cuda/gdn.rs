@@ -977,11 +977,11 @@ impl GdnOps {
             matches!(spec.hv, 32 | 48 | 64) && !cw_p2,
             "HIP GDN requires hv32/hv48/hv64 and the FP32 chunked/recurrent policy"
         );
-        // The chunkwise stages use mma.m16n8k16, which traps below sm80.
+        // The chunkwise stages use mma.m16n8k16 from sm80 and two mma.m16n8k8.f16 steps on sm75.
         #[cfg(feature = "cuda")]
         ensure!(
-            !cw_p2 || cubin::capability(ctx)? >= 80,
-            "GDN chunkwise P2 requires an sm80 or later CUDA device"
+            !cw_p2 || cubin::capability(ctx)? >= 75,
+            "GDN chunkwise P2 requires an sm75 or later CUDA device"
         );
 
         #[cfg(feature = "cuda")]
@@ -1864,12 +1864,18 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
+    /// One cell on `fp16` (physical FP16, the compute_75 modules) or BF16 storage (the native modules): with `ulps`
+    /// set, output element 7 is within `tolerance` of the recurrence and the state, history and snapshots are checked.
+    /// `tolerance` `(ulps, 0)`: within `ulps` storage ulps; `(ulps, floor)`: `|out - want| <= floor * ulp_bf16(want) +
+    /// ulps * ulp_fp16(want)`. Returns the largest storage-ulp distance, the gated core output and the F32 state.
     fn gdn_half_rows(
         device: &crate::backend::cuda::Device,
         spec: GdnSpec,
         rows: u32,
         graph: bool,
-    ) -> Result<()> {
+        cw_p2: bool,
+        (fp16, tolerance): (bool, Option<(u16, u16)>),
+    ) -> Result<(u16, Vec<bf16>, Vec<f32>)> {
         use cudarc::driver::sys;
         let stream = &device.stream;
         let verify = rows == 4;
@@ -1877,8 +1883,27 @@ mod tests {
         let hv = spec.hv as usize;
         let hk = spec.hk as usize;
         let cd = spec.conv_dim()? as usize;
-        let word = |v| bf16::from_bits(half::f16::from_f32(v).to_bits());
-        let round = |v| half::f16::from_f32(v).to_f32();
+        let word = |v: f32| {
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(v).to_bits())
+            } else {
+                bf16::from_f32(v)
+            }
+        };
+        let round = |v: f32| {
+            if fp16 {
+                half::f16::from_f32(v).to_f32()
+            } else {
+                bf16::from_f32(v).to_f32()
+            }
+        };
+        let widen = |v: bf16| {
+            if fp16 {
+                half::f16::from_bits(v.to_bits()).to_f32()
+            } else {
+                v.to_f32()
+            }
+        };
         let mut buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
         let mut raw = vec![word(0.0); rows as usize * cd];
         for (r, row) in raw.chunks_exact_mut(cd).enumerate() {
@@ -1917,9 +1942,15 @@ mod tests {
             &spec,
             rows,
             buffers.bindings(stream, spec, rows, 0)?,
-            false,
-            true,
-            |name| gdn_half_module(&device.ctx, name),
+            cw_p2,
+            fp16,
+            |name| {
+                if fp16 {
+                    gdn_half_module(&device.ctx, name)
+                } else {
+                    cubin::module(&device.ctx, name)
+                }
+            },
         )?;
         let plan = if verify {
             bound.for_rows(rows, Some(buffers.bind_snapshots(stream, spec)?))?
@@ -1953,21 +1984,33 @@ mod tests {
                 super::super::ops::GatedRmsMode::SiluBf16
             },
         };
+        let common = super::super::ops::CommonOpsRef::new(&device.ctx)?;
         let execute = || -> Result<()> {
             let phase = if rows == 1 {
                 ExecutionPhase::Decode
             } else {
                 ExecutionPhase::Prefill
             };
-            ensure!(GdnOps::run_step(
-                &plan,
-                stream,
-                meta,
-                phase,
-                scratch,
-                verify,
-                Some(&gated)
-            )?);
+            let normed =
+                GdnOps::run_step(&plan, stream, meta, phase, scratch, verify, Some(&gated))?;
+            ensure!(
+                normed || !fp16,
+                "the compute_75 GDN step skipped its gated norm"
+            );
+            if !normed {
+                // The native modules leave the gated norm to the shared BF16 operator.
+                common.norm.rms_gated(
+                    stream,
+                    RowDomain {
+                        meta,
+                        row_base: 0,
+                        row_capacity: plan.max_rows,
+                    },
+                    gated,
+                    &mut TensorMut(plan.bindings.core_out.read()),
+                    spec.rms_eps,
+                )?;
+            }
             Ok(())
         };
         if graph {
@@ -1988,11 +2031,24 @@ mod tests {
             .as_ref()
             .map(|(s, h)| -> Result<_> { Ok((stream.clone_dtoh(s)?, stream.clone_dtoh(h)?)) })
             .transpose()?;
+        if tolerance.is_none() {
+            return Ok((0, output, state));
+        }
         let sig = |x: f32| 1. / (1. + (-x).exp());
+        // 2026-12-03: chunkwise cells hold the state to 2x the measured BF16 chunkwise-vs-recurrent state floor (hv 32
+        // 3.03e-5, hv 48 1.42e-4); recurrent and fused cells, and hv 64 (per-channel gates; its chunkwise P2 stages
+        // compute in FP32 without 16-bit MMA operands), to 2e-5.
+        let state_bound: f32 = match (cw_p2, hv) {
+            (true, 32) => 6.06e-5,
+            (true, 48) => 2.85e-4,
+            (_, 32 | 48 | 64) => 2e-5,
+            _ => anyhow::bail!("no GDN state bound for hv {hv}"),
+        };
         let decay = (-(-0.25f32).exp() * 1.125f32.exp().ln_1p()).exp();
         let beta = round(sig(-1.0));
         let key = round(sig(1.));
         let k = key / (key * key + spec.l2_eps).sqrt();
+        let mut worst = 0u16;
         for h in 0..hv {
             let index = (h * 128 + 3) * 128 + 7;
             let mut cell = 0.0;
@@ -2009,13 +2065,28 @@ mod tests {
                     round(scale) * sig(1.)
                 });
                 let row = &output[(r * hv + h) * 128..(r * hv + h + 1) * 128];
-                // The fused and split reductions may straddle a single FP16 rounding boundary.
+                let distance = row[7].to_bits().abs_diff(word(want).to_bits());
+                worst = worst.max(distance);
                 ensure!(
-                    row[7].to_bits().abs_diff(word(want).to_bits()) <= 1
-                        && row
-                            .iter()
-                            .enumerate()
-                            .all(|(d, x)| d == 7 || x.to_bits() & 0x7fff == 0),
+                    tolerance.is_none_or(|(ulps, floor)| {
+                        if floor == 0 {
+                            return distance <= ulps;
+                        }
+                        // Spacing of a 16-bit format between `bits` and the next larger magnitude.
+                        let spacing =
+                            |bits: u16, next: fn(u16) -> f32| (next(bits + 1) - next(bits)).abs();
+                        let w = widen(word(want));
+                        let fp16 = spacing(half::f16::from_f32(w.abs()).to_bits(), |b| {
+                            half::f16::from_bits(b).to_f32()
+                        });
+                        let bf = spacing(bf16::from_f32(w.abs()).to_bits(), |b| {
+                            bf16::from_bits(b).to_f32()
+                        });
+                        (widen(row[7]) - w).abs() <= f32::from(floor) * bf + f32::from(ulps) * fp16
+                    }) && row
+                        .iter()
+                        .enumerate()
+                        .all(|(d, x)| d == 7 || x.to_bits() & 0x7fff == 0),
                     "GDN output h={h} row={r} expected {want} bits={:04x}",
                     row[7].to_bits()
                 );
@@ -2023,12 +2094,15 @@ mod tests {
                     && r + 1 < valid as usize
                 {
                     ensure!(
-                        (snap[r * state.len() + index] - cell).abs() < 0.00002,
+                        (snap[r * state.len() + index] - cell).abs() < state_bound,
                         "GDN state snapshot {r}/{h}"
                     );
                 }
             }
-            ensure!((state[index] - cell).abs() < 0.00002, "GDN state head {h}");
+            ensure!(
+                (state[index] - cell).abs() < state_bound,
+                "GDN state head {h}"
+            );
             ensure!(
                 state[h * 16384..(h + 1) * 16384]
                     .iter()
@@ -2039,9 +2113,9 @@ mod tests {
         let check_history = |hist: &[f32], end: usize| -> Result<()> {
             for (c, lanes) in hist.as_chunks::<3>().0.iter().enumerate() {
                 for (j, &value) in lanes.iter().enumerate() {
-                    let expected = (end + j).checked_sub(3).map_or(0., |r| {
-                        half::f16::from_bits(raw[r * cd + c].to_bits()).to_f32()
-                    });
+                    let expected = (end + j)
+                        .checked_sub(3)
+                        .map_or(0., |r| widen(raw[r * cd + c]));
                     ensure!(
                         value == expected,
                         "GDN history row {end} channel {c} tap {j} {value} != {expected}"
@@ -2064,9 +2138,10 @@ mod tests {
             );
         }
         println!(
-            "PASS GDN FP16 channels={cd} rows={rows} valid={valid} graph={graph} output state history snapshot suffix"
+            "PASS GDN {} channels={cd} rows={rows} valid={valid} graph={graph} cw_p2={cw_p2} worst_ulps={worst} output state history snapshot suffix",
+            if fp16 { "FP16" } else { "BF16" }
         );
-        Ok(())
+        Ok((worst, output, state))
     }
 
     #[test]
@@ -2091,12 +2166,88 @@ mod tests {
                 },
                 ..GdnSpec::q38()
             };
-            for rows in [1, 4, 33] {
+            for rows in [1, 4, 33, 65, 512, 4096] {
                 for graph in [false, true] {
-                    gdn_half_rows(&device, spec, rows, graph)?;
+                    for cw_p2 in [false, true] {
+                        // The chunkwise core serves only the step sizes the planner gives it.
+                        if cw_p2 && !crate::gdn_plan::GdnPolicy::P2.cw_p2_for_step(rows) {
+                            continue;
+                        }
+                        // 2026-12-03 erratum: chunkwise cells within 2 BF16 ulps (`gdn_bf16_chunkwise_floor_gpu`, worst_ulps=2) plus
+                        // 1 FP16 ulp at the value's magnitude, not 3 FP16 ulps (1 BF16 ulp is 8 FP16 ulps). Recurrent cells: 1 ulp.
+                        let bound = if cw_p2 { (1, 2) } else { (1, 0) };
+                        gdn_half_rows(&device, spec, rows, graph, cw_p2, (true, Some(bound)))?;
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The native chunkwise core against the native recurrent core on BF16 storage (sm80 and newer), same inputs, over
+    /// the chunkwise cells of `gdn_physical_half_rows_gpu`: prints the largest element-wise BF16-ulp distance of the
+    /// gated core output and the largest F32 state difference. A measurement; the compute_75 chunkwise bound is frozen
+    /// from it.
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires an sm80+ CUDA device"]
+    fn gdn_bf16_chunkwise_floor_gpu() -> Result<()> {
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = crate::backend::cuda::Device::new(0)?;
+        ensure!(
+            cubin::capability(&device.ctx)? >= 80,
+            "RUNNER_FAIL the BF16 chunkwise floor needs native sm80+ modules"
+        );
+        // BF16 bits mapped to a monotone integer line, so the distance of a sign change counts ulps.
+        let ordered = |b: bf16| {
+            let bits = i32::from(b.to_bits());
+            if bits & 0x8000 != 0 {
+                0x8000 - (bits & 0x7fff)
+            } else {
+                0x8000 + bits
+            }
+        };
+        let (mut worst, mut state_worst) = (0i32, 0f32);
+        for hv in [32, 48, 64] {
+            let spec = GdnSpec {
+                hv,
+                rms_eps: if hv == 64 { 1e-5 } else { 1e-6 },
+                hk: if hv == 64 { 64 } else { 16 },
+                gate_mode: if hv == 64 {
+                    GdnGateMode::PerChannel { lower_bound: None }
+                } else {
+                    GdnGateMode::PerHead
+                },
+                ..GdnSpec::q38()
+            };
+            for rows in [33, 65, 512, 4096] {
+                for graph in [false, true] {
+                    let (_, chunked, chunked_state) =
+                        gdn_half_rows(&device, spec, rows, graph, true, (false, None))?;
+                    let (_, recurrent, recurrent_state) =
+                        gdn_half_rows(&device, spec, rows, graph, false, (false, None))?;
+                    let ulps = chunked
+                        .iter()
+                        .zip(&recurrent)
+                        .map(|(&a, &b)| (ordered(a) - ordered(b)).abs())
+                        .max()
+                        .unwrap_or(0);
+                    let state = chunked_state
+                        .iter()
+                        .zip(&recurrent_state)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    println!(
+                        "GDN_BF16_CHUNKWISE hv={hv} rows={rows} graph={graph} ulps={ulps} state_abs={state:e}"
+                    );
+                    worst = worst.max(ulps);
+                    state_worst = state_worst.max(state);
+                }
+            }
+        }
+        println!(
+            "GDN_BF16_CHUNKWISE_FLOOR worst_ulps={worst} worst_state_abs={state_worst:e} MEASUREMENT"
+        );
         Ok(())
     }
 
@@ -3690,6 +3841,10 @@ mod tests {
         }
         #[cfg(feature = "cuda")]
         let p1 = if let GeometryCore::P1(split) = core {
+            ensure!(
+                cubin::capability(&device.ctx)? >= 80,
+                "GDN chunkwise P1 requires an sm80 or later CUDA device"
+            );
             let (plan, metadata) = &plans[0];
             let meta = SeqRef {
                 ptr: metadata.device_ptr(stream).0,
