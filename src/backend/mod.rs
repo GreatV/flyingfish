@@ -64,6 +64,29 @@ pub use cuda::mhc::{
     MhcOps, mix_rows, validate_params,
 };
 #[cfg(feature = "cuda")]
+pub use cuda::moe::prefill_w4a8_mma::{
+    MOE_W4A8_SM89_ACT_QUANT, MOE_W4A8_SM89_COUNT_SCAN, MOE_W4A8_SM89_DOWN_M32,
+    MOE_W4A8_SM89_DOWN_M64, MOE_W4A8_SM89_GATE_UP_M32, MOE_W4A8_SM89_GATE_UP_M64,
+    MOE_W4A8_SM89_PERMUTE, MoePrefillW4A8Mma, MoePrefillW4A8MmaDispatch,
+    moe_prefill_w4a8_sm89_eligible, moe_prefill_w4a8_sm89_max_m_tiles,
+    moe_prefill_w4a8_sm89_scratch_bytes, validate_ue8m0_scales_sm89,
+};
+#[cfg(feature = "cuda")]
+pub use cuda::moe::prefill_w4a8_sm90::{
+    MOE_W4A8_SM90_ACT_QUANT, MOE_W4A8_SM90_COUNT_SCAN, MOE_W4A8_SM90_DOWN_M64,
+    MOE_W4A8_SM90_GATE_UP_M64, MOE_W4A8_SM90_PERMUTE, MoePrefillW4A8Sm90,
+    MoePrefillW4A8Sm90Dispatch, moe_prefill_w4a8_sm90_eligible, moe_prefill_w4a8_sm90_max_m_tiles,
+    moe_prefill_w4a8_sm90_scratch_bytes, validate_ue8m0_scales_sm90,
+};
+#[cfg(feature = "cuda")]
+pub use cuda::moe::prefill_w4a8_sm120::{
+    MOE_W4A8_SM120_ACT_QUANT, MOE_W4A8_SM120_COUNT_SCAN, MOE_W4A8_SM120_DOWN_M32,
+    MOE_W4A8_SM120_DOWN_M64, MOE_W4A8_SM120_GATE_UP_M32, MOE_W4A8_SM120_GATE_UP_M64,
+    MOE_W4A8_SM120_PERMUTE, MoePrefillW4A8Dispatch, MoePrefillW4A8Sm120,
+    moe_prefill_w4a8_max_m_tiles, moe_prefill_w4a8_sm120_eligible,
+    moe_prefill_w4a8_sm120_scratch_bytes, validate_ue8m0_scales,
+};
+#[cfg(feature = "cuda")]
 pub use cuda::pixal3d::{Conditioning as FlowConditioning, Flow};
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 mod missing;

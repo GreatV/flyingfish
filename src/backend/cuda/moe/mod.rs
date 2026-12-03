@@ -1,6 +1,12 @@
 pub mod combine;
 pub(crate) mod decode;
 pub(crate) mod prefill;
+#[cfg(feature = "cuda")]
+pub(crate) mod prefill_w4a8_mma;
+#[cfg(feature = "cuda")]
+pub(crate) mod prefill_w4a8_sm120;
+#[cfg(feature = "cuda")]
+pub(crate) mod prefill_w4a8_sm90;
 pub(crate) mod route;
 
 #[cfg(feature = "cuda")]
