@@ -54,6 +54,57 @@ pub(crate) fn dense_prompt_bytes(
         .context("dense prefill prompt buffer extent overflow")
 }
 
+/// Dense prefill workspace and its prompt-buffer bytes. Without an explicit chunk: the
+/// default chunk when it needs no prompt buffers; else the default chunk beside the
+/// `prompt` bytes when that chunk still needs them; else at most `direct_max_rows`
+/// rows without them. An explicit chunk is admitted beside its prompt bytes or rejected.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+pub(crate) fn dense_workspace_budget(
+    request: WorkspaceRequest,
+    direct_max_rows: usize,
+    workspace: impl Fn(usize) -> Result<usize>,
+    select: impl Fn(usize) -> Result<usize>,
+    prompt: impl Fn(usize) -> Result<usize>,
+) -> Result<(WorkspaceBudget, usize)> {
+    let initial = WorkspaceBudget::new(request, &workspace, &select)?;
+    let bytes = prompt(initial.plan.chunk)?;
+    if bytes == 0 {
+        return Ok((initial, 0));
+    }
+    let beside = WorkspaceRequest {
+        fixed_transient_bytes: request
+            .fixed_transient_bytes
+            .checked_add(bytes)
+            .context("dense prefill fixed bytes overflow")?,
+        ..request
+    };
+    if request.requested.is_some() {
+        let budget = WorkspaceBudget::new(beside, &workspace, &select)
+            .with_context(|| format!("dense prefill prompt buffers of {bytes} bytes"))?;
+        return Ok((budget, bytes));
+    }
+    // `beside` differs from `request` only in its fixed bytes: an error means no row fits beside them.
+    if let Ok(budget) = WorkspaceBudget::new(beside, &workspace, &select)
+        && prompt(budget.plan.chunk)? == bytes
+    {
+        return Ok((budget, bytes));
+    }
+    let direct = WorkspaceBudget::new(
+        WorkspaceRequest {
+            capacity: request.capacity.min(direct_max_rows),
+            ..request
+        },
+        &workspace,
+        &select,
+    )?;
+    ensure!(
+        prompt(direct.plan.chunk)? == 0,
+        "dense prefill direct chunk {} still needs prompt buffers",
+        direct.plan.chunk
+    );
+    Ok((direct, 0))
+}
+
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn chunk_end(start: usize, expected: usize, rows: usize, total: usize) -> Result<usize> {
     ensure!(
@@ -2300,7 +2351,7 @@ mod tests {
 
     use super::{
         Plan, WorkspaceBudget, WorkspaceRequest, chunk_end, dense_prompt_bytes,
-        pcie_payload_bytes_per_second, prompt_direct_max_rows,
+        dense_workspace_budget, pcie_payload_bytes_per_second, prompt_direct_max_rows,
     };
 
     #[test]
@@ -2494,6 +2545,65 @@ mod tests {
         println!(
             "PASS dense_prefill_chunk_order_control rows=16320 swapped_start=8192 expected_start=0 rejected=true"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dense_workspace_budget_fits_prompt_buffers_or_direct_rows() -> anyhow::Result<()> {
+        use crate::{
+            kv::KvFormat,
+            model_spec::{LinearFormat, ModelSpec},
+        };
+        let root = serde_json::from_str(include_str!("../tests/data/q38-config.json"))?;
+        let mut model = ModelSpec::qwen(&root, &serde_json::json!({}))?;
+        model.linear_format = LinearFormat::fp8_block([128, 128], safetensors::Dtype::BF16)?;
+        let direct = 384;
+        let row_bytes = (1 << 20) + 4096;
+        let total = 48usize << 30;
+        let workspace = |rows: usize| Ok(4096 * rows);
+        let select = |admitted: usize| Ok(admitted);
+        let solve = |model: &ModelSpec, capacity: usize, requested: Option<usize>, rows: usize| {
+            let request = WorkspaceRequest {
+                capacity,
+                requested,
+                free_after_resident: total / 16 + rows * (row_bytes + 4096),
+                total,
+                alignment: 32,
+                row_bytes,
+                fixed_transient_bytes: 0,
+            };
+            let prompt = |chunk| dense_prompt_bytes(model, capacity, chunk, KvFormat::Bf16, direct);
+            dense_workspace_budget(request, direct, workspace, select, prompt)
+        };
+        // Workspace-bound: 8192 rows admitted alone, 4096 beside the [2, 16384, 5120] BF16 prompt buffers.
+        let prompt = 16384 * 5120 * 4;
+        let (budget, bytes) = solve(&model, 16384, None, 8192)?;
+        assert_eq!((budget.plan.chunk, bytes), (4096, prompt));
+        assert_eq!(
+            budget.planned_transient_bytes,
+            4096 * row_bytes + prompt + 4096 * 4096
+        );
+        let (budget, bytes) = solve(&model, 16384, Some(4096), 8192)?;
+        assert_eq!((budget.plan.chunk, bytes), (4096, prompt));
+        assert!(solve(&model, 16384, Some(8192), 8192).is_err());
+        // The chunk beside the prompt buffers falls to the direct rows: direct rows without them.
+        let (budget, bytes) = solve(&model, 16384, None, 600)?;
+        assert_eq!((budget.plan.chunk, bytes), (256, 0));
+        assert_eq!(budget.planned_transient_bytes, 256 * row_bytes + 256 * 4096);
+        // No row fits beside [2, 65536, 5120]: direct rows without them.
+        let (budget, bytes) = solve(&model, 65536, None, 1000)?;
+        assert_eq!((budget.plan.chunk, bytes), (256, 0));
+        assert!(solve(&model, 65536, Some(512), 1000).is_err());
+        // One chunk holds the capacity: no prompt buffers, the plain budget.
+        let (budget, bytes) = solve(&model, 1024, None, 8192)?;
+        assert_eq!((budget.plan.chunk, bytes), (1024, 0));
+        assert_eq!(
+            budget.planned_transient_bytes,
+            1024 * row_bytes + 1024 * 4096
+        );
+        model.linear_format = LinearFormat::Bf16;
+        let (budget, bytes) = solve(&model, 16384, None, 8192)?;
+        assert_eq!((budget.plan.chunk, bytes), (8192, 0));
         Ok(())
     }
 
