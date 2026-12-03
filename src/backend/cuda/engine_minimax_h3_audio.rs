@@ -8,7 +8,9 @@ use crate::backend::cuda::{
     cubin,
     ops::flat,
 };
-use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::gpu::{
+    CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use crate::checkpoint::TensorManifest;
 use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS, AudioVaeSpec};
 use anyhow::{Context, Result, ensure};
