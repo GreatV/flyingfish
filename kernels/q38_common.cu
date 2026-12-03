@@ -2095,3 +2095,83 @@ extern "C" __global__ void alias_free_activation_rows_f32(const float* __restric
     }
     y[(long long)t * channels + channel] = acc;
 }
+
+// Implicit-pad conv1d. pad = dilation * (kernel - 1) / 2.
+// r ascending, c = r / kernel, tap = r - c * kernel, src = t + tap * dilation - pad.
+// src outside [0, rows) contributes 0. y[t, o] is that __fmaf_rn sum.
+// One block owns a 32 by 32 output tile, 128 threads, 8 accumulators.
+// Each K panel is 16. c and tap are formed while the activation panel is stored.
+// Static shared memory is two 32 by 16 panels, 1024 f32.
+extern "C" __global__ void conv1d_implicit_rows_f32(
+    const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ y,
+    int rows, int input, int out_dim, int kernel, int dilation) {
+    const int k_m1 = kernel > 1 ? kernel - 1 : 1;
+    const bool span_ok = dilation > 0 && dilation <= 2147483647 / k_m1;
+    const int span = span_ok ? dilation * k_m1 : 0;
+    const bool row_ok = rows > 0 && rows <= 2147483647 - 31 && span_ok && rows <= 2147483647 - span;
+    const bool k_ok = kernel > 1 && (kernel & 1) && input > 0 && input <= 2147483647 / kernel;
+    const int k_total = k_ok ? input * kernel : 0;
+    const bool bad = !x || !weight || !y || x == y || weight == y || out_dim <= 0
+        || out_dim > 2147483647 - 31 || !row_ok || !k_ok || k_total <= 0 || k_total >= 4194304
+        || blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
+        || gridDim.x != ((unsigned)rows + 31u) / 32u
+        || gridDim.y != ((unsigned)out_dim + 31u) / 32u;
+    if (bad) {
+        __trap();
+        return;
+    }
+    const int pad = span >> 1;
+    const int lane = (int)threadIdx.x;
+    const int t0 = (int)blockIdx.x * 32;
+    const int o0 = (int)blockIdx.y * 32;
+    const int local_k = lane & 15;
+    const int group = lane >> 4;
+    const int row_in_tile = lane >> 2;
+    const int col_group = lane & 3;
+    __shared__ float act_panel[32 * 16];
+    __shared__ float wgt_panel[32 * 16];
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    for (int r0 = 0; r0 < k_total; r0 += 16) {
+        const int r = r0 + local_k;
+        int c = 0;
+        int tap = 0;
+        if (r < k_total) {
+            c = r / kernel;
+            tap = r - c * kernel;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int local = group + i * 8;
+            float xv = 0.0f;
+            const int t = t0 + local;
+            if (t < rows && r < k_total) {
+                const int src = t + tap * dilation - pad;
+                if ((unsigned)src < (unsigned)rows) xv = x[(long long)src * input + c];
+            }
+            act_panel[local * 16 + local_k] = xv;
+            float wv = 0.0f;
+            const int o = o0 + local;
+            if (o < out_dim && r < k_total) wv = weight[(long long)o * k_total + r];
+            wgt_panel[local * 16 + local_k] = wv;
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int kk = 0; kk < 16; ++kk) {
+            const float a = act_panel[row_in_tile * 16 + kk];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                acc[i] = __fmaf_rn(a, wgt_panel[(col_group * 8 + i) * 16 + kk], acc[i]);
+        }
+        __syncthreads();
+    }
+    const int t_out = t0 + row_in_tile;
+    if (t_out < rows) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int o = o0 + col_group * 8 + i;
+            if (o < out_dim) y[(long long)t_out * out_dim + o] = acc[i];
+        }
+    }
+}
