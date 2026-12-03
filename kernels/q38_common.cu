@@ -1945,3 +1945,69 @@ extern "C" __global__ void rope_rotate_half_f32(
         xh[half + d] = __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
     }
 }
+
+// 12-tap ratio-2 alias-free activation. pad 5, crop 15, lowpass left 5, scale 2.
+// One CTA is 256 output rows of one channel. window[524] stores SnakeBeta at up indices
+// [2 * t0 - 5, 2 * t0 + 516]. Slots 522 and 523 are unused.
+__device__ __forceinline__ float alias_free_upsample_f32(const float* __restrict__ x,
+    const float* __restrict__ filter, int rows, int channels, int channel, int s) {
+    const long long u = (long long)s + 15;
+    const long long padded = (long long)rows + 10;
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int k = (int)(u % 2); k < 12; k += 2) {
+        const long long j = (u - k) / 2;
+        if (j < 0 || j >= padded) continue;
+        long long src = j - 5;
+        if (src < 0) src = 0;
+        if (src > (long long)rows - 1) src = (long long)rows - 1;
+        acc = __fadd_rn(acc, __fmul_rn(x[src * (long long)channels + channel], filter[k]));
+    }
+    return __fmul_rn(2.0f, acc);
+}
+
+extern "C" __global__ void alias_free_activation_rows_f32(const float* __restrict__ x,
+    const float* __restrict__ up_filter, const float* __restrict__ down_filter,
+    const float* __restrict__ alpha, const float* __restrict__ beta, float* __restrict__ y,
+    int rows, int channels) {
+    // 2 * t0 + 516 fits in int when rows <= (2147483647 - 516) / 2.
+    const bool bad = !x || !up_filter || !down_filter || !alpha || !beta || !y || x == y
+        || rows <= 0 || rows > (2147483647 - 516) / 2 || channels <= 0 || blockDim.x != 256
+        || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
+        || gridDim.y != (unsigned)channels || gridDim.x != ((unsigned)rows + 255u) / 256u;
+    if (bad) {
+        __trap();
+        return;
+    }
+    const int channel = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    const int t0 = (int)blockIdx.x * 256;
+    const int base = t0 * 2 - 5;
+    const int up_rows = rows * 2;
+    const float alpha_e = expf(alpha[channel]);
+    const float beta_r = __frcp_rn(__fadd_rn(expf(beta[channel]), 1e-9f));
+    __shared__ float window[524];
+#pragma unroll 1
+    for (int i = lane; i < 522; i += 256) {
+        const int s = base + i;
+        float v = 0.0f;
+        if ((unsigned)s < (unsigned)up_rows) {
+            const float upv = alias_free_upsample_f32(x, up_filter, rows, channels, channel, s);
+            const float sn = sinf(__fmul_rn(alpha_e, upv));
+            v = __fadd_rn(upv, __fmul_rn(beta_r, __fmul_rn(sn, sn)));
+        }
+        window[i] = v;
+    }
+    __syncthreads();
+    const int t = t0 + lane;
+    if (t >= rows) return;
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int k = 0; k < 12; k++) {
+        int src = t * 2 + k - 5;
+        if (src < 0) src = 0;
+        if (src >= up_rows) src = up_rows - 1;
+        acc = __fadd_rn(acc, __fmul_rn(window[src - base], down_filter[k]));
+    }
+    y[(long long)t * channels + channel] = acc;
+}

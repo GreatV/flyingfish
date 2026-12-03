@@ -232,7 +232,7 @@ fn publish_decoder(
     publish_slice(src, s)?;
     publish_slice(pcm, s)?;
     for buffer in [
-        &w.a, &w.b, &w.c, &w.t, &w.acc, &w.act, &w.up, &w.padded, &w.columns,
+        &w.a, &w.b, &w.c, &w.t, &w.acc, &w.act, &w.padded, &w.columns,
     ] {
         publish_slice(buffer, s)?;
     }
@@ -304,8 +304,7 @@ struct AudioKernels {
     transpose: CudaFunction,
     conv_transpose: CudaFunction,
     snake: CudaFunction,
-    up: CudaFunction,
-    down: CudaFunction,
+    alias_free: CudaFunction,
     add_scale: CudaFunction,
     clamp: CudaFunction,
     bias_residual: CudaFunction,
@@ -403,7 +402,6 @@ struct AudioWork {
     t: CudaSlice<f32>,
     acc: CudaSlice<f32>,
     act: CudaSlice<f32>,
-    up: CudaSlice<f32>,
     padded: CudaSlice<f32>,
     columns: CudaSlice<f32>,
 }
@@ -427,8 +425,7 @@ impl AudioDecoder {
             transpose: q38.load_function("transpose_f32")?,
             conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
             snake: q38.load_function("snake_beta_rows_f32")?,
-            up: q38.load_function("fir_upsample_rows_f32")?,
-            down: q38.load_function("fir_downsample_rows_f32")?,
+            alias_free: q38.load_function("alias_free_activation_rows_f32")?,
             add_scale: q38.load_function("add_scale_f32")?,
             clamp: q38.load_function("clamp_f32")?,
             bias_residual: vision.load_function("bias_residual_f32")?,
@@ -568,7 +565,7 @@ impl AudioDecoder {
         (channels, frames): (usize, usize),
     ) -> Result<usize> {
         let (widest, columns, padded) = Self::extents(spec, frames)?;
-        Ok(4 * ((6 + AUDIO_RESAMPLE_RATIO) * widest
+        Ok(4 * (6 * widest
             + columns
             + padded
             + channels * frames * spec.hop()
@@ -586,7 +583,6 @@ impl AudioDecoder {
             t: buffer(widest)?,
             acc: buffer(widest)?,
             act: buffer(widest)?,
-            up: buffer(AUDIO_RESAMPLE_RATIO * widest)?,
             padded: buffer(padded)?,
             columns: buffer(columns)?,
         })
@@ -684,10 +680,10 @@ impl AudioDecoder {
         }
     }
 
-    /// `y [rows, C] = activation(x [rows, C])`: 2x Kaiser upsample, SnakeBeta, Kaiser lowpass downsample.
+    /// `y [rows, C] = activation(x [rows, C])`. Alias-free is one 12-tap ratio-2 upsample, SnakeBeta, and lowpass.
     fn activation(
         &self,
-        (s, w): (&Arc<CudaStream>, &AudioWork),
+        s: &Arc<CudaStream>,
         a: &Activation,
         (x, rows, channels): (&CudaSlice<f32>, usize, usize),
         y: &CudaSlice<f32>,
@@ -709,48 +705,51 @@ impl AudioDecoder {
         if !self.alias_free {
             return snake(x, y, rows * channels);
         }
+        ensure!(
+            ratio == 2
+                && taps == 12
+                && rows > 0
+                && channels > 0
+                && rows <= (i32::MAX as usize - 516) / 2,
+            "alias-free activation is 12 taps at ratio 2, got {taps} taps ratio {ratio} over {rows} x {channels}"
+        );
+        ensure!(
+            !std::ptr::eq(x, y),
+            "alias-free activation aliases its output"
+        );
         let pad = taps / ratio - 1;
         let crop = pad * ratio + (taps - ratio) / 2;
         let crop_right = pad * ratio + (taps - ratio).div_ceil(2);
         ensure!(
-            (rows + 2 * pad - 1) * ratio + taps - crop - crop_right == rows * ratio
-                && rows * ratio * channels <= w.up.len(),
+            (rows + 2 * pad - 1) * ratio + taps - crop - crop_right == rows * ratio,
             "activation resampling of {rows} rows does not return {} rows",
             rows * ratio
         );
-        let (left, right) = (taps / 2 - usize::from(taps % 2 == 0), taps / 2);
+        let (left, right) = (taps / 2 - usize::from(taps.is_multiple_of(2)), taps / 2);
         let up_rows = rows * ratio;
         ensure!(
             (up_rows + left + right - taps) / ratio + 1 == rows,
             "lowpass of {up_rows} rows does not return {rows} rows"
         );
         unsafe {
-            s.launch_builder(&self.kernels.up)
+            s.launch_builder(&self.kernels.alias_free)
                 .arg(&address(x, s)?)
                 .arg(&address(&a.up, s)?)
-                .arg(&address(&w.up, s)?)
-                .arg(&i32::try_from(rows)?)
-                .arg(&i32::try_from(channels)?)
-                .arg(&i32::try_from(taps)?)
-                .arg(&i32::try_from(ratio)?)
-                .arg(&i32::try_from(pad)?)
-                .arg(&i32::try_from(crop)?)
-                .arg(&(ratio as f32))
-                .launch(flat(up_rows * channels))?;
-        }
-        snake(&w.up, &w.up, up_rows * channels)?;
-        unsafe {
-            s.launch_builder(&self.kernels.down)
-                .arg(&address(&w.up, s)?)
                 .arg(&address(&a.down, s)?)
+                .arg(&address(&a.alpha, s)?)
+                .arg(&address(&a.beta, s)?)
                 .arg(&address(y, s)?)
-                .arg(&i32::try_from(up_rows)?)
-                .arg(&i32::try_from(channels)?)
-                .arg(&i32::try_from(taps)?)
-                .arg(&i32::try_from(ratio)?)
-                .arg(&i32::try_from(left)?)
                 .arg(&i32::try_from(rows)?)
-                .launch(flat(rows * channels))?;
+                .arg(&i32::try_from(channels)?)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(256))?,
+                        u32::try_from(channels)?,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }
@@ -806,9 +805,9 @@ impl AudioDecoder {
             for (j, block) in level.blocks.iter().enumerate() {
                 let mut current = &w.a;
                 for ((c1, c2), (a1, a2)) in block.convs.iter().zip(&block.activations) {
-                    self.activation((s, &*w), a1, (current, rows, c), &w.act)?;
+                    self.activation(s, a1, (current, rows, c), &w.act)?;
                     self.conv((s, blas, &*w), c1, (&w.act, rows), &w.t, None)?;
-                    self.activation((s, &*w), a2, (&w.t, rows, c), &w.act)?;
+                    self.activation(s, a2, (&w.t, rows, c), &w.act)?;
                     let target = if std::ptr::eq(current, &w.b) {
                         &w.c
                     } else {
@@ -850,7 +849,7 @@ impl AudioDecoder {
             .context("audio decoder without levels")?
             .up
             .out;
-        self.activation((s, &*w), &self.post, (&w.a, rows, c), &w.act)?;
+        self.activation(s, &self.post, (&w.a, rows, c), &w.act)?;
         ensure!(
             rows == samples,
             "decoded {rows} samples, expected {samples}"
@@ -971,14 +970,15 @@ impl AudioDecoder {
 mod tests {
     use super::{
         Activation, AmpBlock, AudioDecoder, AudioKernels, AudioVaeSpec, Conv, ConvTranspose,
-        EDGE_KERNEL, GRAPH_CAPTURES, Level,
+        EDGE_KERNEL, GRAPH_CAPTURES, Level, address,
     };
     use crate::backend::cuda::Device;
     use crate::backend::cuda::closure::Closure;
     use crate::backend::cuda::cubin;
-    use crate::backend::cuda::ops::Ops;
-    use crate::minimax_h3::AUDIO_RESAMPLE_TAPS;
-    use anyhow::{Result, ensure};
+    use crate::backend::cuda::ops::{Ops, flat};
+    use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+    use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS};
+    use anyhow::{Context, Result, ensure};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -1124,8 +1124,7 @@ mod tests {
             transpose: q38.load_function("transpose_f32")?,
             conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
             snake: q38.load_function("snake_beta_rows_f32")?,
-            up: q38.load_function("fir_upsample_rows_f32")?,
-            down: q38.load_function("fir_downsample_rows_f32")?,
+            alias_free: q38.load_function("alias_free_activation_rows_f32")?,
             add_scale: q38.load_function("add_scale_f32")?,
             clamp: q38.load_function("clamp_f32")?,
             bias_residual: vision.load_function("bias_residual_f32")?,
@@ -1205,6 +1204,507 @@ mod tests {
                 && halves_differ(&graph_next_h),
             "stereo channels collapsed"
         );
+        Ok(())
+    }
+
+    fn published_audio_spec() -> AudioVaeSpec {
+        AudioVaeSpec {
+            encoder_dim: 64,
+            encoder_rates: vec![2, 4, 4, 5, 5],
+            latent_dim: 2048,
+            latent_channels: 32,
+            heads: 8,
+            decoder_dim: 1024,
+            decoder_rates: vec![5, 5, 2, 2, 2, 2, 2],
+            decoder_kernels: vec![9, 9, 4, 4, 4, 4, 4],
+            resblock_kernels: vec![3, 7, 11],
+            resblock_dilations: vec![vec![1, 3, 5], vec![1, 3, 5], vec![1, 3, 5]],
+            sampling_rate: 32000,
+            latents_mean: vec![0.0; 32],
+            latents_std: vec![1.0; 32],
+        }
+    }
+
+    /// 207 latent frames, 2 channels: 127 activations, 153941760 inputs, work_bytes 97450496.
+    #[test]
+    fn alias_free_work_bytes_drops_the_upsample_buffer() -> Result<()> {
+        let spec = published_audio_spec();
+        let frames = 207usize;
+        ensure!(spec.hop() == 800, "hop {}", spec.hop());
+        ensure!(
+            AUDIO_RESAMPLE_RATIO == 2 && AUDIO_RESAMPLE_TAPS == 12,
+            "resample ratio {AUDIO_RESAMPLE_RATIO} taps {AUDIO_RESAMPLE_TAPS}"
+        );
+        ensure!(
+            spec.resblock_kernels.len() == spec.resblock_dilations.len(),
+            "resblock groups"
+        );
+        let mut per_level = 0usize;
+        for dilations in &spec.resblock_dilations {
+            per_level = per_level
+                .checked_add(dilations.len().checked_mul(2).context("pairs")?)
+                .context("pairs")?;
+        }
+        let mut rows = frames;
+        let mut channels = spec.decoder_dim;
+        let mut elements = 0usize;
+        for &rate in &spec.decoder_rates {
+            rows = rows.checked_mul(rate).context("rows")?;
+            channels /= 2;
+            let tile = per_level
+                .checked_mul(rows)
+                .and_then(|v| v.checked_mul(channels))
+                .context("level elements")?;
+            elements = elements.checked_add(tile).context("elements")?;
+        }
+        elements = elements
+            .checked_add(rows.checked_mul(channels).context("post")?)
+            .context("elements")?;
+        let activations = per_level
+            .checked_mul(spec.decoder_rates.len())
+            .and_then(|v| v.checked_add(1))
+            .context("activations")?;
+        ensure!(
+            activations == 127 && elements == 153_941_760 && rows == 165_600,
+            "activations {activations} elements {elements} rows {rows}"
+        );
+        ensure!(
+            rows.div_ceil(256) == 647,
+            "post grid {}",
+            rows.div_ceil(256)
+        );
+        ensure!(
+            AudioDecoder::work_bytes(&spec, (2, frames))? == 97_450_496,
+            "work_bytes"
+        );
+        Ok(())
+    }
+
+    #[derive(Copy, Clone)]
+    struct AliasFreeLaunch<'a> {
+        s: &'a Arc<CudaStream>,
+        x: &'a CudaSlice<f32>,
+        up_filter: &'a CudaSlice<f32>,
+        down_filter: &'a CudaSlice<f32>,
+        alpha: &'a CudaSlice<f32>,
+        beta: &'a CudaSlice<f32>,
+        rows: usize,
+        channels: usize,
+    }
+
+    fn alias_free_signal(rows: usize, channels: usize) -> Vec<f32> {
+        let mut x = vec![0f32; rows * channels];
+        for (t, row) in x.chunks_mut(channels).enumerate() {
+            for (c, value) in row.iter_mut().enumerate() {
+                let n = (t * 17 + c * 13 + 3) % 97;
+                *value = (n as f32) * 0.015f32 - 0.4f32;
+            }
+        }
+        x
+    }
+
+    fn alias_free_taps(seed: i32) -> Vec<f32> {
+        (0..AUDIO_RESAMPLE_TAPS)
+            .map(|k| ((k as i32 * seed + 5) % 19) as f32 * 0.02f32 - 0.11f32)
+            .collect()
+    }
+
+    fn launch_alias_free_reference(
+        launch: &AliasFreeLaunch<'_>,
+        (up, snake, down): (&CudaFunction, &CudaFunction, &CudaFunction),
+        up_buf: &CudaSlice<f32>,
+        y: &CudaSlice<f32>,
+    ) -> Result<()> {
+        let AliasFreeLaunch {
+            s,
+            x,
+            up_filter,
+            down_filter,
+            alpha,
+            beta,
+            rows,
+            channels,
+        } = *launch;
+        let ratio = AUDIO_RESAMPLE_RATIO;
+        let taps = AUDIO_RESAMPLE_TAPS;
+        let pad = taps / ratio - 1;
+        let crop = pad * ratio + (taps - ratio) / 2;
+        let left = taps / 2 - usize::from(taps.is_multiple_of(2));
+        let up_rows = rows * ratio;
+        let scale = ratio as f32;
+        unsafe {
+            s.launch_builder(up)
+                .arg(&address(x, s)?)
+                .arg(&address(up_filter, s)?)
+                .arg(&address(up_buf, s)?)
+                .arg(&i32::try_from(rows)?)
+                .arg(&i32::try_from(channels)?)
+                .arg(&i32::try_from(taps)?)
+                .arg(&i32::try_from(ratio)?)
+                .arg(&i32::try_from(pad)?)
+                .arg(&i32::try_from(crop)?)
+                .arg(&scale)
+                .launch(flat(up_rows * channels))?;
+            s.launch_builder(snake)
+                .arg(&address(up_buf, s)?)
+                .arg(&address(alpha, s)?)
+                .arg(&address(beta, s)?)
+                .arg(&address(up_buf, s)?)
+                .arg(&i64::try_from(up_rows * channels)?)
+                .arg(&i32::try_from(channels)?)
+                .launch(flat(up_rows * channels))?;
+            s.launch_builder(down)
+                .arg(&address(up_buf, s)?)
+                .arg(&address(down_filter, s)?)
+                .arg(&address(y, s)?)
+                .arg(&i32::try_from(up_rows)?)
+                .arg(&i32::try_from(channels)?)
+                .arg(&i32::try_from(taps)?)
+                .arg(&i32::try_from(ratio)?)
+                .arg(&i32::try_from(left)?)
+                .arg(&i32::try_from(rows)?)
+                .launch(flat(rows * channels))?;
+        }
+        Ok(())
+    }
+
+    fn launch_alias_free_fused(
+        launch: &AliasFreeLaunch<'_>,
+        kernel: &CudaFunction,
+        y: &CudaSlice<f32>,
+    ) -> Result<()> {
+        let AliasFreeLaunch {
+            s,
+            x,
+            up_filter,
+            down_filter,
+            alpha,
+            beta,
+            rows,
+            channels,
+        } = *launch;
+        unsafe {
+            s.launch_builder(kernel)
+                .arg(&address(x, s)?)
+                .arg(&address(up_filter, s)?)
+                .arg(&address(down_filter, s)?)
+                .arg(&address(alpha, s)?)
+                .arg(&address(beta, s)?)
+                .arg(&address(y, s)?)
+                .arg(&i32::try_from(rows)?)
+                .arg(&i32::try_from(channels)?)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(256))?,
+                        u32::try_from(channels)?,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Bitwise against fir_upsample, snake, and fir_downsample, including both edges and the 256-row seam.
+    #[test]
+    #[ignore = "requires the GPU"]
+    fn alias_free_activation_matches_three_kernels() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let q38 = cubin::module(s.context(), "q38_common")?;
+        let up = q38.load_function("fir_upsample_rows_f32")?;
+        let snake = q38.load_function("snake_beta_rows_f32")?;
+        let down = q38.load_function("fir_downsample_rows_f32")?;
+        let fused = q38.load_function("alias_free_activation_rows_f32")?;
+        let shapes = [
+            (1usize, 3usize),
+            (2, 3),
+            (13, 8),
+            (255, 5),
+            (256, 5),
+            (257, 5),
+            (5175, 256),
+        ];
+        for (rows, channels) in shapes {
+            let up_h = alias_free_taps(7);
+            let down_h = alias_free_taps(3);
+            let alpha_h: Vec<f32> = (0..channels)
+                .map(|c| 0.02f32 + (c % 9) as f32 * 0.01f32)
+                .collect();
+            let beta_h: Vec<f32> = (0..channels)
+                .map(|c| -0.15f32 + (c % 7) as f32 * 0.03f32)
+                .collect();
+            let x = s.clone_htod(&alias_free_signal(rows, channels))?;
+            let up_filter = s.clone_htod(&up_h)?;
+            let down_filter = s.clone_htod(&down_h)?;
+            let alpha = s.clone_htod(&alpha_h)?;
+            let beta = s.clone_htod(&beta_h)?;
+            let up_buf = s.alloc_zeros::<f32>(rows * AUDIO_RESAMPLE_RATIO * channels)?;
+            let y_ref = s.alloc_zeros::<f32>(rows * channels)?;
+            let y_fused = s.alloc_zeros::<f32>(rows * channels)?;
+            let launch = AliasFreeLaunch {
+                s,
+                x: &x,
+                up_filter: &up_filter,
+                down_filter: &down_filter,
+                alpha: &alpha,
+                beta: &beta,
+                rows,
+                channels,
+            };
+            launch_alias_free_reference(&launch, (&up, &snake, &down), &up_buf, &y_ref)?;
+            launch_alias_free_fused(&launch, &fused, &y_fused)?;
+            s.synchronize().context("alias-free reference")?;
+            let reference = s.clone_dtoh(&y_ref)?;
+            let got = s.clone_dtoh(&y_fused)?;
+            ensure!(
+                reference.len() == rows * channels
+                    && reference.iter().all(|v| v.is_finite())
+                    && reference.iter().any(|v| v.to_bits() != 0)
+                    && same_bits(&got, &reference),
+                "fused activation differs at {rows} x {channels}"
+            );
+            let mut down_bad = down_h.clone();
+            down_bad[0] += 0.25f32;
+            ensure!(
+                down_bad[0].to_bits() != down_h[0].to_bits(),
+                "lowpass control did not change"
+            );
+            let down_mut = s.clone_htod(&down_bad)?;
+            let y_bad = s.alloc_zeros::<f32>(rows * channels)?;
+            let mutated = AliasFreeLaunch {
+                down_filter: &down_mut,
+                ..launch
+            };
+            launch_alias_free_fused(&mutated, &fused, &y_bad)?;
+            s.synchronize().context("alias-free control")?;
+            let bad = s.clone_dtoh(&y_bad)?;
+            ensure!(
+                bad.iter().all(|v| v.is_finite()) && !same_bits(&bad, &reference),
+                "changed lowpass tap matched at {rows} x {channels}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuobjdump_bin() -> std::path::PathBuf {
+        if let Some(home) = std::env::var_os("CUDA_HOME") {
+            let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        std::path::PathBuf::from("cuobjdump")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn resource_field(block: &str, name: &str) -> Result<u32> {
+        let mut words = block.split_whitespace();
+        while let Some(word) = words.next() {
+            if let Some(rest) = word.strip_prefix(name) {
+                if !rest.is_empty() {
+                    return rest.parse().with_context(|| format!("bad {name}"));
+                }
+                let next = words.next().with_context(|| format!("missing {name}"))?;
+                return next.parse().with_context(|| format!("bad {name}"));
+            }
+        }
+        anyhow::bail!("missing {name}")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32, u32)> {
+        let markers = [
+            format!("Function {function}:"),
+            format!("Function : {function}"),
+        ];
+        let rest = markers
+            .iter()
+            .find_map(|marker| dump.find(marker).map(|start| &dump[start + marker.len()..]))
+            .with_context(|| format!("{function} resources"))?;
+        let end = ["\nFunction ", "\nFunction :"]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+        let block = &rest[..end];
+        Ok((
+            resource_field(block, "REG:")?,
+            resource_field(block, "STACK:")?,
+            resource_field(block, "SHARED:")?,
+            resource_field(block, "LOCAL:")?,
+        ))
+    }
+
+    /// STACK 0 and LOCAL 0. SHARED is 2096 below sm_90 and 3120 at sm_90 and above.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn alias_free_activation_cubin_is_spill_free() -> Result<()> {
+        let sms = cubin::arches();
+        ensure!(!sms.is_empty(), "alias-free cubin missing");
+        for &sm in sms {
+            let bytes = cubin::bytes("q38_common", sm)
+                .with_context(|| format!("q38_common cubin sm_{sm}"))?;
+            let path =
+                std::env::temp_dir().join(format!("alias-free-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("alias-free cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump resources")?;
+            let _ = std::fs::remove_file(&path);
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let usage_err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources sm_{sm} status {} {usage_err}",
+                resources.status
+            );
+            let (reg, stack, shared, local) =
+                function_resources(&usage, "alias_free_activation_rows_f32")
+                    .with_context(|| format!("sm_{sm} alias_free_activation_rows_f32"))?;
+            // sm_90 and sm_120 cuobjdump SHARED is 2096 + 1024.
+            let shared_expect = if sm >= 90 { 3120 } else { 2096 };
+            ensure!(
+                stack == 0 && local == 0 && shared == shared_expect,
+                "sm_{sm} alias_free_activation_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    fn rocm_llvm_bin(tool: &str) -> std::path::PathBuf {
+        for var in ["HIP_HOME", "ROCM_PATH"] {
+            if let Some(home) = std::env::var_os(var) {
+                for rel in [format!("llvm/bin/{tool}"), format!("bin/{tool}")] {
+                    let candidate = std::path::Path::new(&home).join(rel);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let direct = dir.join(tool);
+                if direct.is_file() {
+                    return direct;
+                }
+                if let Some(parent) = dir.parent() {
+                    let llvm = parent.join("llvm/bin").join(tool);
+                    if llvm.is_file() {
+                        return llvm;
+                    }
+                }
+            }
+        }
+        std::path::PathBuf::from(tool)
+    }
+
+    #[cfg(feature = "rocm")]
+    fn rocm_kernel_disasm<'a>(dump: &'a str, name: &str) -> Option<&'a str> {
+        let marker = format!("<{name}>:\n");
+        let start = dump.find(&marker)? + marker.len();
+        let rest = &dump[start..];
+        let end = rest
+            .lines()
+            .scan(0usize, |offset, line| {
+                let pos = *offset;
+                *offset += line.len() + 1;
+                Some((pos, line))
+            })
+            .find(|(_, line)| line.ends_with(">:") && line.contains('<'))
+            .map(|(pos, _)| pos)
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+
+    #[cfg(feature = "rocm")]
+    fn rocm_segment_sizes(notes: &str, name: &str) -> Result<(u32, u32)> {
+        let block = notes
+            .split("\n  - .")
+            .find(|chunk| {
+                chunk
+                    .lines()
+                    .any(|line| line.trim().strip_prefix(".name:").map(str::trim) == Some(name))
+            })
+            .with_context(|| format!("{name} missing from llvm-readelf --notes"))?;
+        let field = |key: &str| -> Result<u32> {
+            block
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix(key)
+                        .and_then(|rest| rest.trim().parse().ok())
+                })
+                .with_context(|| format!("missing {key} for {name}"))
+        };
+        Ok((
+            field(".private_segment_fixed_size:")?,
+            field(".group_segment_fixed_size:")?,
+        ))
+    }
+
+    /// Private segment 0, no scratch loads or stores, group segment 2096.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn alias_free_activation_hsaco_is_spill_free() -> Result<()> {
+        let arches = cubin::rocm_arches();
+        ensure!(!arches.is_empty(), "alias-free hsaco missing");
+        for arch in arches {
+            let bytes = cubin::rocm_bytes("q38_common", arch)
+                .with_context(|| format!("q38_common hsaco {arch}"))?;
+            let pid = std::process::id();
+            let hsaco = std::env::temp_dir().join(format!("alias-free-{pid}-{arch}.hsaco"));
+            let elf = std::env::temp_dir().join(format!("alias-free-{pid}-{arch}.elf"));
+            std::fs::write(&hsaco, bytes).context("write alias-free hsaco")?;
+            let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
+                .arg("--type=o")
+                .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
+                .arg(format!("--input={}", hsaco.display()))
+                .arg(format!("--output={}", elf.display()))
+                .arg("--unbundle")
+                .output()
+                .context("clang-offload-bundler")?;
+            let _ = std::fs::remove_file(&hsaco);
+            ensure!(
+                unbundle.status.success(),
+                "clang-offload-bundler {arch} failed: {}",
+                String::from_utf8_lossy(&unbundle.stderr)
+            );
+            let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
+                .arg("--disassemble")
+                .arg(format!("--mcpu={arch}"))
+                .arg(&elf)
+                .output()
+                .context("llvm-objdump")?;
+            let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
+                .arg("--notes")
+                .arg(&elf)
+                .output()
+                .context("llvm-readelf")?;
+            let _ = std::fs::remove_file(&elf);
+            ensure!(
+                disasm.status.success() && notes.status.success(),
+                "llvm-objdump/llvm-readelf {arch} failed"
+            );
+            let disasm_text = String::from_utf8_lossy(&disasm.stdout);
+            let notes_text = String::from_utf8_lossy(&notes.stdout);
+            let body = rocm_kernel_disasm(&disasm_text, "alias_free_activation_rows_f32")
+                .context("alias_free_activation_rows_f32 missing from llvm-objdump")?;
+            let scratch =
+                body.matches("scratch_load").count() + body.matches("scratch_store").count();
+            let (private, group) =
+                rocm_segment_sizes(&notes_text, "alias_free_activation_rows_f32")?;
+            ensure!(
+                private == 0 && scratch == 0 && group == 2096,
+                "{arch} alias_free_activation_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
+            );
+        }
         Ok(())
     }
 }
