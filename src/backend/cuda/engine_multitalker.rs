@@ -9,6 +9,27 @@ use super::Device;
 use super::engine_parakeet::{Linear, MultitalkerStep, ParakeetEncoder, linear, tensor};
 use super::engine_rnnt::{RnntConfig, RnntDecodeStream, RnntDecoder, RnntHypothesis, RnntLayer};
 use crate::backend::gpu::{CudaSlice, CudaStream};
+use std::borrow::Cow;
+
+fn mel_window<'a>(features: &'a [f32], width: usize, mask: Option<&[f32]>) -> Cow<'a, [f32]> {
+    let Some(mask) = mask else {
+        return Cow::Borrowed(features);
+    };
+    let frames = features.len() / width;
+    let left_pad = frames.saturating_sub(mask.len() * 8);
+    let mut window = Vec::with_capacity(features.len());
+    for (frame, row) in features.chunks_exact(width).enumerate() {
+        let active = frame
+            .checked_sub(left_pad)
+            .is_some_and(|offset| mask[offset / 8] > 0.5);
+        let scale = u8::from(active) as f32;
+        window.extend(
+            row.iter()
+                .map(|&v| if v == 0.0 { -16.6355 } else { v * scale }),
+        );
+    }
+    Cow::Owned(window)
+}
 
 /// Layer-0 speaker kernel: Linear(d, d) -> ReLU -> Linear(d, d), applied to the
 /// mask-multiplied layer-0 input with a residual add, per speaker lane.
@@ -492,36 +513,11 @@ impl Multitalker {
                 bg[lane * step_rows + frame] = u8::from(others) as f32;
             }
         }
-        let mut windows = Vec::with_capacity(lanes);
-        for lane in 0..lanes {
-            let mut window = vec![0.0f32; window_len * width];
-            window.copy_from_slice(&session.features[window_start * width..window_end * width]);
-            if session.masked_asr {
-                // mask_features: the 8x-repeated diar mask left-pads to the
-                // window (end-aligned) when shorter, or trims from the front of
-                // the mask when longer; original-zero features take the floor.
-                let mask_mel = mask_frames * 8;
-                for frame in 0..window_len {
-                    // mask_features trims the mask from the front when it is
-                    // wider than the window, and left-pads zeros when narrower.
-                    let mask = if mask_mel >= window_len {
-                        let slot = frame / 8;
-                        u8::from(spk[lane * mask_frames + slot] > 0.5) as f32
-                    } else if frame < window_len - mask_mel {
-                        0.0
-                    } else {
-                        let slot = (frame - (window_len - mask_mel)) / 8;
-                        u8::from(spk[lane * mask_frames + slot] > 0.5) as f32
-                    };
-                    for bin in 0..width {
-                        let value = session.features[(window_start + frame) * width + bin];
-                        window[frame * width + bin] =
-                            if value == 0.0 { -16.6355 } else { value * mask };
-                    }
-                }
-            }
-            windows.push(window);
-        }
+        let features = &session.features[window_start * width..window_end * width];
+        let windows: Vec<_> = spk
+            .chunks_exact(mask_frames)
+            .map(|mask| mel_window(features, width, session.masked_asr.then_some(mask)))
+            .collect();
         if session.masked_asr {
             // Degenerate layer-0 targets of the published masked path.
             spk.fill(1.0);
@@ -790,6 +786,68 @@ mod gate_tests {
                 (value * 32768.0).floor().clamp(-32768.0, 32767.0) / 32768.0
             })
             .collect()
+    }
+
+    #[test]
+    fn mel_windows_preserve_raw_bits_and_lane_masks() {
+        let width = 128;
+        for frames in [1, 23, 105, 112, 121] {
+            let features: Vec<_> = (0..frames * width)
+                .map(|n| match n % 127 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => (n % 97) as f32 - 51.25,
+                })
+                .collect();
+            let original: Vec<_> = features.iter().map(|v| v.to_bits()).collect();
+            for lanes in [1, 4] {
+                for lane in 0..lanes {
+                    let mask: Vec<_> = (0..14)
+                        .map(|i| match (i + lane) % 4 {
+                            _ if lane == 3 => 0.0,
+                            0 => 0.75,
+                            1 => 0.5,
+                            2 => 0.25,
+                            _ => 1.0,
+                        })
+                        .collect();
+                    let raw = mel_window(&features, width, None);
+                    assert!(std::ptr::eq(raw.as_ref(), features.as_slice()));
+                    let masked = mel_window(&features, width, Some(&mask));
+                    let mut reference = features.clone();
+                    for (n, v) in reference.iter_mut().enumerate() {
+                        let frame = n / width;
+                        let scale = if frames <= 112 {
+                            u8::from(mask[frame / 8] > 0.5) as f32
+                        } else if frame < frames - 112 {
+                            0.0
+                        } else {
+                            u8::from(mask[(frame - (frames - 112)) / 8] > 0.5) as f32
+                        };
+                        *v = if *v == 0.0 { -16.6355 } else { *v * scale };
+                    }
+                    assert!(
+                        masked
+                            .iter()
+                            .zip(&reference)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                    assert_eq!(masked.len(), reference.len());
+                    if lanes == 4 && lane == 0 {
+                        let mut swapped = mask.clone();
+                        swapped.rotate_left(1);
+                        let wrong = mel_window(&features, width, Some(&swapped));
+                        assert!(
+                            wrong
+                                .iter()
+                                .zip(&reference)
+                                .any(|(a, b)| a.to_bits() != b.to_bits())
+                        );
+                    }
+                }
+            }
+            assert!(features.iter().map(|v| v.to_bits()).eq(original));
+        }
     }
 
     fn synth_masks(frames: usize) -> Vec<f32> {
