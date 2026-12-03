@@ -699,7 +699,7 @@ fn attention_parts(keys: u32) -> u32 {
 fn body_launches(cross_rows: u32, cross_valid: u32) -> StepTally {
     let strided =
         u64::from(8 * (1 + attention_parts(1024)) + 8 * (1 + attention_parts(cross_rows)));
-    let exclude = 8 + if cross_valid == cross_rows { 0 } else { 8 };
+    let masked_softmax = 8 + if cross_valid == cross_rows { 0 } else { 8 };
     StepTally {
         gemm_ex: 65,
         bias: 65,
@@ -708,8 +708,8 @@ fn body_launches(cross_rows: u32, cross_valid: u32) -> StepTally {
         activation: 8,
         gather: 2,
         place: 16,
-        exclude,
-        softmax: 16,
+        masked_softmax,
+        softmax: 16 - masked_softmax,
         sum_parts: 16,
         strided,
         argmax: 0,
@@ -730,7 +730,7 @@ fn launch_total(step: &StepTally) -> u64 {
         + step.activation
         + step.gather
         + step.place
-        + step.exclude
+        + step.masked_softmax
         + step.softmax
         + step.sum_parts
         + step.strided
@@ -762,7 +762,7 @@ fn replay_tally(teacher: bool) -> StepTally {
         activation: 0,
         gather: 0,
         place: 0,
-        exclude: 0,
+        masked_softmax: 0,
         softmax: 0,
         sum_parts: 0,
         strided: 0,
@@ -778,12 +778,15 @@ fn replay_tally(teacher: bool) -> StepTally {
 
 fn assert_named(label: &str, step: &StepTally, valid_eq_rows: bool) -> Result<()> {
     ensure!(step.gather == 2, "{label} gather {}", step.gather);
-    ensure!(step.softmax == 16, "{label} softmax {}", step.softmax);
+    ensure!(
+        step.softmax == if valid_eq_rows { 8 } else { 0 },
+        "{label} plain softmax"
+    );
     ensure!(step.sum_parts == 16, "{label} sum_parts {}", step.sum_parts);
     ensure!(
-        step.exclude == if valid_eq_rows { 8 } else { 16 },
-        "{label} exclude {}",
-        step.exclude
+        step.masked_softmax == if valid_eq_rows { 8 } else { 16 },
+        "{label} masked_softmax {}",
+        step.masked_softmax
     );
     Ok(())
 }
@@ -933,8 +936,8 @@ fn one_row_launch_inventory() {
             activation: 8,
             gather: 2,
             place: 16,
-            exclude: 8,
-            softmax: 16,
+            masked_softmax: 8,
+            softmax: 8,
             sum_parts: 16,
             strided: 40,
             argmax: 0,
@@ -946,15 +949,15 @@ fn one_row_launch_inventory() {
             graph_captures: 0,
         }
     );
-    assert_eq!(launch_total(&full), 287);
+    assert_eq!(launch_total(&full), 279);
     let wide = body_launches(513, 513);
     assert_eq!(wide.strided, 48);
-    assert_eq!(wide.exclude, 8);
-    assert_eq!(launch_total(&wide), 295);
+    assert_eq!(wide.masked_softmax, 8);
+    assert_eq!(launch_total(&wide), 287);
     let dropped = body_launches(376, 375);
-    assert_eq!(dropped.exclude, 16);
+    assert_eq!(dropped.masked_softmax, 16);
     assert_eq!(dropped.strided, 40);
-    assert_eq!(launch_total(&dropped), 295);
+    assert_eq!(launch_total(&dropped), 279);
     assert_eq!(TEACHER_H2D, 12);
     assert_eq!(DEVICE_H2D, 8);
     assert_eq!(ARGMAX_D2H, 4);
@@ -971,8 +974,8 @@ fn one_row_launch_inventory() {
     assert_eq!(replay_tally(false).d2d, 4);
     assert_eq!(eager_tally(376, 376, true).graph_captures, 0);
     assert_eq!(eager_tally(376, 376, true).gemm_ex, 65);
-    assert_eq!(launch_total(&eager_tally(513, 513, true)), 295);
-    assert_eq!(launch_total(&eager_tally(376, 375, true)), 295);
+    assert_eq!(launch_total(&eager_tally(513, 513, true)), 287);
+    assert_eq!(launch_total(&eager_tally(376, 375, true)), 279);
 }
 
 fn match_greedy(engine: &Canary, fixtures: &Path, floors: &Value, model: &Path) -> Result<()> {

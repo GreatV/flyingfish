@@ -178,7 +178,7 @@ pub(crate) struct StepTally {
     pub activation: u64,
     pub gather: u64,
     pub place: u64,
-    pub exclude: u64,
+    pub masked_softmax: u64,
     pub softmax: u64,
     pub sum_parts: u64,
     pub strided: u64,
@@ -274,7 +274,7 @@ impl Tally {
             activation: self.activation.get(),
             gather: self.gather.get(),
             place: self.place.get(),
-            exclude: 0,
+            masked_softmax: 0,
             softmax: 0,
             sum_parts: 0,
             strided: 0,
@@ -317,7 +317,7 @@ impl StepTally {
             activation: self.activation - earlier.activation,
             gather: self.gather - earlier.gather,
             place: self.place - earlier.place,
-            exclude: self.exclude - earlier.exclude,
+            masked_softmax: self.masked_softmax - earlier.masked_softmax,
             softmax: self.softmax - earlier.softmax,
             sum_parts: self.sum_parts - earlier.sum_parts,
             strided: self.strided - earlier.strided,
@@ -1697,7 +1697,7 @@ impl Canary {
         let cross_attn = cache.cross_attn.attention_launches();
         let mut host = self.tally.host();
         host.strided = self_attn[0] + cross_attn[0];
-        host.exclude = self_attn[1] + cross_attn[1];
+        host.masked_softmax = self_attn[1] + cross_attn[1];
         host.softmax = self_attn[2] + cross_attn[2];
         host.sum_parts = self_attn[3] + cross_attn[3];
         Snap {
