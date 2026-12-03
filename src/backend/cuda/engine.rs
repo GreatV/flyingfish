@@ -4255,11 +4255,20 @@ impl Engine {
             !graph || trace.is_none(),
             "graph tracing is unsupported; use eager tracing"
         );
-        let committed_token = match self.pending_token {
-            Some(token) => token,
-            None => self.token()?,
+        let committed_token = if self.model_spec.architecture
+            == crate::model_spec::Architecture::Llama
+            && self.spec.is_none()
+            && self.deepseek_engram.is_none()
+        {
+            None
+        } else {
+            let token = match self.pending_token {
+                Some(token) => token,
+                None => self.token()?,
+            };
+            self.prepare_deepseek_engram(&[token], None)?;
+            Some(token)
         };
-        self.prepare_deepseek_engram(&[committed_token], None)?;
         if graph {
             {
                 let result = if self.model_spec.architecture
@@ -4298,7 +4307,9 @@ impl Engine {
                 skip: 0,
             }))?;
         }
-        self.committed_prefix_ids.push(committed_token);
+        if let Some(token) = committed_token {
+            self.committed_prefix_ids.push(token);
+        }
         self.pending_token = None;
         self.last_input_kind = Some(PrefixLastInputKind::DecodeToken);
         self.position += 1;
@@ -4674,11 +4685,7 @@ impl Engine {
 
     pub fn check_samples(&self, src: &Logits) -> Result<usize> {
         let values = self.device.stream.clone_dtoh(&src.0)?;
-        ensure!(
-            values.iter().all(|v| v.is_finite()),
-            "nonfinite logits in benchmark samples"
-        );
-        Ok(values.len())
+        finite_sample_words(&values, self.device.info.arch.fp16_stored_half())
     }
 
     #[cfg(feature = "cuda")]
@@ -4739,6 +4746,18 @@ impl Engine {
     pub fn attention_plan(&self) -> Option<crate::backend::setup::AttentionPlan> {
         self.decode.as_ref().map(Attention::plan)
     }
+}
+
+fn finite_sample_words(words: &[bf16], fp16: bool) -> Result<usize> {
+    let finite = if fp16 {
+        words
+            .iter()
+            .all(|word| half::f16::from_bits(word.to_bits()).is_finite())
+    } else {
+        words.iter().all(|word| word.is_finite())
+    };
+    ensure!(finite, "nonfinite logits in benchmark samples");
+    Ok(words.len())
 }
 
 impl Drop for Engine {
