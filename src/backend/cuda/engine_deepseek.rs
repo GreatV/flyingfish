@@ -23,6 +23,10 @@ use crate::backend::gpu::DevicePtr;
 use crate::model::hc_pre_policy;
 use crate::model_spec::{DeepseekV41Config, ModelSpec, RouterScore};
 
+#[cfg(feature = "cuda")]
+#[path = "deepseek_half_input.rs"]
+mod half_input;
+
 #[path = "engine_deepseek_dsa.rs"]
 mod dsa;
 #[cfg(test)]
@@ -1973,9 +1977,140 @@ struct SharedPrefill {
     _workspace: w8a8::SharedPrefillWorkspace,
 }
 
+#[cfg(feature = "cuda")]
+fn half_last_logits(
+    blas: &Blas,
+    s: &Arc<CudaStream>,
+    operands: (&CudaSlice<bf16>, &CudaSlice<bf16>),
+    shape: (usize, usize, usize),
+    logits: &mut CudaSlice<f32>,
+) -> Result<()> {
+    let (x, weight) = operands;
+    let (rows, hidden, vocab) = shape;
+    let elements = rows
+        .checked_mul(hidden)
+        .context("DeepSeek head input span")?;
+    ensure!(
+        rows != 0
+            && hidden != 0
+            && vocab != 0
+            && elements <= x.len()
+            && weight.len()
+                == hidden
+                    .checked_mul(vocab)
+                    .context("DeepSeek head weight span")?
+            && logits.len() == vocab,
+        "DeepSeek last-head extent differs"
+    );
+    let (h, v) = (u32::try_from(hidden)?, u32::try_from(vocab)?);
+    blas.linear_wide_f32(
+        view(weight, s, 0, [v, h], [hidden as u64, 1])?,
+        view(x, s, elements - hidden, [1, h], [hidden as u64, 1])?,
+        &mut TensorMut(view(logits, s, 0, [1, v], [vocab as u64, 1])?),
+    )
+}
+
+#[cfg(feature = "cuda")]
+struct BackboneHalfRms {
+    ordinary_head: bool,
+    kernel: crate::backend::gpu::CudaFunction,
+    fault: CudaSlice<u32>,
+}
+
+#[cfg(feature = "cuda")]
+impl BackboneHalfRms {
+    fn new(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, ordinary_head: bool) -> Result<Self> {
+        Ok(Self {
+            ordinary_head,
+            kernel: crate::backend::cuda::cubin::module(ctx, "q38_common")?
+                .load_function("rms_bf16_io_half_gain")?,
+            fault: s.alloc_zeros(1)?,
+        })
+    }
+
+    fn run(
+        &self,
+        s: &Arc<CudaStream>,
+        seq: SeqRef,
+        x: &CudaSlice<bf16>,
+        gain: Tensor<bf16, 1>,
+        y: &mut CudaSlice<bf16>,
+        output: (usize, f32, bool),
+    ) -> Result<()> {
+        let (rows, eps, physical_half) = output;
+        ensure!(eps.is_finite() && eps > 0.0, "invalid RMS epsilon");
+        ensure!(gain.stride == [1], "RMS gain must be contiguous");
+        u32::try_from(rows).context("RMS row count exceeds CUDA grid range")?;
+        seq.validate()?;
+        gain.validate()?;
+        let width = gain.shape[0];
+        let elements = rows
+            .checked_mul(width as usize)
+            .context("RMS span overflow")?;
+        ensure!(
+            width > 0 && rows > 0 && x.len() >= elements && y.len() >= elements,
+            "RMS span exceeds storage"
+        );
+        unsafe {
+            s.launch_builder(&self.kernel)
+                .arg(x)
+                .arg(&gain.ptr)
+                .arg(y)
+                .arg(&seq.ptr)
+                .arg(&width)
+                .arg(&eps)
+                .arg(&u32::from(physical_half))
+                .arg(&self.fault)
+                .launch(crate::backend::cuda::ops::grid(rows, 256))?;
+        }
+        Ok(())
+    }
+
+    fn clear_fault(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        s.memset_zeros(&mut self.fault)?;
+        Ok(())
+    }
+
+    fn check(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        let flags = s.clone_dtoh(&self.fault)?[0];
+        if flags != 0 {
+            self.clear_fault(s)?;
+            anyhow::bail!(
+                "DeepSeek RMS activation is non-finite or above FP16 range (flags {flags})"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn stage_backbone_rms_gain<T: crate::backend::gpu::DeviceRepr>(
+    mapped: &crate::checkpoint::MappedCheckpoint,
+    name: &str,
+    dst: &mut CudaSlice<T>,
+    s: &Arc<CudaStream>,
+) -> Result<()> {
+    let tensor = mapped.tensor(name)?;
+    let bytes = tensor.data();
+    ensure!(
+        tensor.dtype() == safetensors::Dtype::BF16
+            && tensor.shape().len() == 1
+            && bytes.len() == dst.len() * std::mem::size_of::<T>(),
+        "RMS gain extent differs for {name}"
+    );
+    let mut words = bytes.to_vec();
+    crate::tensors::bf16_weight_to_fp16(name, &mut words, false)?;
+    // The gain allocation has this exact byte extent.
+    let mut view = unsafe { dst.transmute_mut::<u8>(words.len()) }.context("RMS gain span")?;
+    s.memcpy_htod(&words, &mut view)?;
+    Ok(())
+}
+
 /// Native W4A8 routed experts, W8A8 shared expert and FP32 combine.
 /// Routing IDs and weights cross to host at each tier-service boundary.
 pub struct DeepseekFfn {
+    #[cfg(feature = "cuda")]
+    half_rms: Option<BackboneHalfRms>,
     route: RouteOps,
     experts: w4a8::MoeExpertW4A8,
     shared: w8a8::MoeSharedW8A8,
@@ -1988,6 +2123,8 @@ pub struct DeepseekFfn {
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
     route_weights: CudaSlice<f32>,
+    #[cfg(feature = "cuda")]
+    half_router: Option<half_input::CheckedHalfInput>,
     contributions: CudaSlice<bf16>,
     shared_out: CudaSlice<bf16>,
     routed_scratch: CudaSlice<u8>,
@@ -2120,6 +2257,8 @@ impl DeepseekFfn {
         let expert_intermediate = geometry.expert_intermediate;
         Ok(Self {
             #[cfg(feature = "cuda")]
+            half_rms: None,
+            #[cfg(feature = "cuda")]
             graphs: Vec::new(),
             #[cfg(feature = "cuda")]
             verify_graphs: std::collections::BTreeMap::new(),
@@ -2161,6 +2300,8 @@ impl DeepseekFfn {
                 ))?
                 .max(1),
             )?,
+            #[cfg(feature = "cuda")]
+            half_router: None,
             tiered: false,
             eps: spec.rms_eps,
         })
@@ -2455,6 +2596,13 @@ impl DeepseekFfn {
             layer.bias_expanded = Self::expand_bias(s, &layer.gate_bias, g.experts, rows)?;
         }
         self.logits = s.alloc_zeros(rows * g.experts)?;
+        #[cfg(feature = "cuda")]
+        if let Some(cast) = &mut self.half_router {
+            cast.input = s.alloc_zeros(
+                rows.checked_mul(g.hidden)
+                    .context("router activation extent")?,
+            )?;
+        }
         self.ids = s.alloc_zeros(rows * g.top_k)?;
         self.route_weights = s.alloc_zeros(rows * g.top_k)?;
         self.contributions = s.alloc_zeros(rows * g.top_k * g.hidden)?;
@@ -2545,6 +2693,10 @@ impl DeepseekFfn {
             ("norm", &bound.weights.norm)
         };
         let weight = weight_view::<bf16, 1>(bytes, s, [g.hidden as u32], name)?;
+        #[cfg(feature = "cuda")]
+        if let Some(rms) = &self.half_rms {
+            return rms.run(s, seq, x, weight, n, (rows, self.eps, !post));
+        }
         let x3 = view(
             x,
             s,
@@ -2599,6 +2751,10 @@ impl DeepseekFfn {
             "DeepSeek-V4.1 final norm work buffers do not hold {rows} rows"
         );
         let weight = view(weight, s, 0, [g.hidden as u32], [1])?;
+        #[cfg(feature = "cuda")]
+        if let Some(rms) = &self.half_rms {
+            return rms.run(s, seq, x, weight, n, (rows, self.eps, rms.ordinary_head));
+        }
         let x3 = view(
             x,
             s,
@@ -2642,7 +2798,10 @@ impl DeepseekFfn {
         layer: usize,
         route_rows: usize,
     ) -> Result<()> {
-        ensure!(route_rows > 0 && route_rows <= rows, "router row extent");
+        ensure!(
+            route_rows > 0 && route_rows <= rows && rows <= self.rows,
+            "router row extent"
+        );
         let g = &self.geometry;
         let bound = self
             .layers
@@ -2656,6 +2815,26 @@ impl DeepseekFfn {
             [g.experts as u32, g.hidden as u32],
             "gate_weight",
         )?;
+        #[cfg(feature = "cuda")]
+        let physical = self.half_router.is_some();
+        #[cfg(feature = "cuda")]
+        let x = if let Some(cast) = &mut self.half_router {
+            cast.activation(
+                s,
+                x,
+                0,
+                rows.checked_mul(g.hidden)
+                    .context("router activation extent")?,
+            )?;
+            if s.capture_status()?
+                == cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+            {
+                cast.check(s, "DeepSeek router activation")?;
+            }
+            &cast.input
+        } else {
+            x
+        };
         for first in (0..rows).step_by(route_rows) {
             let count = route_rows.min(rows - first);
             let input = view(
@@ -2672,6 +2851,11 @@ impl DeepseekFfn {
                 [count as u32, g.experts as u32],
                 [g.experts as u64, 1],
             )?);
+            #[cfg(feature = "cuda")]
+            if physical {
+                self.route.half_logits_f32(s, input, router, &mut logits)?;
+                continue;
+            }
             self.route.logits_f32(s, input, router, &mut logits)?;
         }
         self.select_only::<false>(s, rows, layer)
@@ -2811,6 +2995,10 @@ impl DeepseekFfn {
         layer: usize,
         slots: &mut super::moe::Slots,
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(cast) = self.half_router.as_mut() {
+            cast.check(s, "DeepSeek router activation")?;
+        }
         ensure!(self.tiered, "DeepSeek tier executor is not bound");
         let count = rows * self.geometry.top_k;
         let ids = s.clone_dtoh(&self.ids.slice(..count))?;
@@ -3319,7 +3507,11 @@ impl Engine {
             ffn.verify_graphs.insert(rows, graphs);
         }
         executed?;
-        completed
+        completed?;
+        if let Some(rms) = ffn.half_rms.as_mut() {
+            rms.check(&self.device.stream)?;
+        }
+        Ok(())
     }
 
     pub(super) fn capture_deepseek_input(&mut self, layer: usize, rows: usize) -> Result<()> {
@@ -3350,6 +3542,14 @@ impl Engine {
     }
 
     fn deepseek_embed(&mut self, step: crate::backend::Step<'_>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(rms) = self
+            .deepseek_ffn
+            .as_mut()
+            .and_then(|ffn| ffn.half_rms.as_mut())
+        {
+            rms.clear_fault(&self.device.stream)?;
+        }
         let ids = if matches!(step.input, crate::backend::Input::Token) {
             &self.work.token
         } else {
@@ -3399,6 +3599,16 @@ impl Engine {
         );
         if matches!(op, crate::backend::Operator::Head) {
             #[cfg(feature = "cuda")]
+            if let Some(rms) = self
+                .deepseek_ffn
+                .as_mut()
+                .and_then(|ffn| ffn.half_rms.as_mut())
+                && self.device.stream.capture_status()?
+                    == cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+            {
+                rms.check(&self.device.stream)?;
+            }
+            #[cfg(feature = "cuda")]
             if step.head == Head::All {
                 return self.staged_head(step.rows);
             }
@@ -3414,11 +3624,30 @@ impl Engine {
                 "DeepSeek-V4.1 Head rows outside workspace"
             );
             let h = self.config.hidden_size;
-            let input = self.work.n.slice((step.rows - 1) * h..step.rows * h);
             let logits = self
                 .logits_f32
                 .as_mut()
                 .context("FP32 head logits not bound")?;
+            #[cfg(feature = "cuda")]
+            let physical = self
+                .deepseek_ffn
+                .as_ref()
+                .and_then(|ffn| ffn.half_rms.as_ref())
+                .is_some_and(|rms| rms.ordinary_head);
+            #[cfg(feature = "cuda")]
+            if physical {
+                half_last_logits(
+                    &self.blas,
+                    &self.device.stream,
+                    (&self.work.n, &self.weights.head),
+                    (step.rows, h, self.config.vocab_size),
+                    logits,
+                )?;
+                self.ops
+                    .argmax_f32(&self.device.stream, logits, &mut self.work.token)?;
+                return Ok(());
+            }
+            let input = self.work.n.slice((step.rows - 1) * h..step.rows * h);
             self.ops
                 .lm_head_f32(&self.device.stream, &input, &self.weights.head, logits)?;
             self.ops
@@ -3899,12 +4128,18 @@ impl Engine {
             ffn: Vec<FfnWeights>,
             routed: Vec<Vec<RoutedExpertWeights>>,
         }
+        #[cfg(feature = "cuda")]
+        let ordinary_half_head = !staged && device.info.arch.fp16_stored_half();
         let dense = crate::backend::cuda::weights::checkpoint_mapped(
             &mapped,
             &device,
             Some(&manifest),
             false,
             |loader| {
+                #[cfg(feature = "cuda")]
+                if ordinary_half_head {
+                    loader.select_fp16(&manifest, |e| e.layer.is_none() && e.role == "head.weight");
+                }
                 let mut ffn_layers = Vec::with_capacity(layers);
                 engram.load_weights(loader)?;
                 let dsa = dsa::load_weights(loader, &model_spec)?;
@@ -3986,8 +4221,50 @@ impl Engine {
             dense.uploaded,
             dense.expert_uploads
         );
+        #[cfg(feature = "cuda")]
+        let dense = if device.info.arch.fp16_stored_half() {
+            let mut dense = dense;
+            for (layer, w) in dense.ffn.iter_mut().enumerate() {
+                stage_backbone_rms_gain(
+                    &mapped,
+                    &format!("layers.{layer}.attn_norm.weight"),
+                    &mut w.norm,
+                    s,
+                )?;
+                stage_backbone_rms_gain(
+                    &mapped,
+                    &format!("layers.{layer}.ffn_norm.weight"),
+                    &mut w.post_norm,
+                    s,
+                )?;
+            }
+            stage_backbone_rms_gain(&mapped, "norm.weight", &mut dense.norm, s)?;
+            ffn.half_rms = Some(BackboneHalfRms::new(&device.ctx, s, ordinary_half_head)?);
+            dense
+        } else {
+            dense
+        };
         for (layer, weights) in dense.ffn.into_iter().enumerate() {
             ffn.bind_layer(s, layer, weights)?;
+        }
+        #[cfg(feature = "cuda")]
+        if device.info.arch.fp16_stored_half() {
+            let mut cast = half_input::CheckedHalfInput::new(
+                &device.ctx,
+                s,
+                workspace_rows
+                    .checked_mul(hidden)
+                    .context("router activation extent")?,
+            )?;
+            for (layer, bound) in ffn.layers.iter_mut().enumerate() {
+                let bound = bound.as_mut().context("missing backbone router")?;
+                cast.weight(
+                    s,
+                    &format!("layers.{layer}.ffn.gate.weight"),
+                    &mut bound.weights.gate_weight,
+                )?;
+            }
+            ffn.half_router = Some(cast);
         }
         for (layer, slots) in dense.routed.into_iter().enumerate() {
             for (expert, weights) in slots.into_iter().enumerate() {
@@ -4012,6 +4289,14 @@ impl Engine {
         let mut blas = Blas::new(device.stream.clone())?;
         blas.enable_fp8(&device.ctx)?;
         ffn.prefill = ffn.prefill_plans(s, blas.fp8_ops()?, &ffn.shared_out, workspace_rows)?;
+        #[cfg(feature = "cuda")]
+        if ordinary_half_head {
+            ensure!(
+                !blas.bf16_row_family(),
+                "DeepSeek head requires physical FP16 operands"
+            );
+            blas.prepare_wide_f32(1, model_spec.vocab as usize, hidden, false)?;
+        }
         let mut work = Work::new(s, &model_spec, workspace_rows)?;
         mixer.dsa = Some(dsa::Runtime::new(
             (&device, &blas, &model_spec, &state, &mixer, &work),
@@ -4192,6 +4477,246 @@ mod tests {
     use crate::model_spec::Architecture;
     use half::bf16;
     use std::collections::BTreeMap;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn backbone_rms_half_range_and_words_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        device.finish_upload()?;
+        let s = &device.stream;
+        let mut rms = BackboneHalfRms::new(&device.ctx, s, true)?;
+        let width = 5120usize;
+        let meta = s.clone_htod(&[0i32, 1, 1, 2, 1, 0, 0, 0])?;
+        let seq = SeqRef {
+            ptr: meta.device_ptr(s).0,
+        };
+        let one = bf16::from_f32(1.0);
+        let mut gain = vec![one; width];
+        gain[1] = bf16::from_f32(-1.0);
+        crate::tensors::bf16_table_to_runtime_half("layers.0.attn_norm.weight", &mut gain)?;
+        assert_eq!(gain[0].to_bits(), 0x3c00);
+        let weights = s.clone_htod(&gain)?;
+        let weight = view(&weights, s, 0, [width as u32], [1])?;
+        let mut src = vec![one; 2 * width];
+        let x = s.clone_htod(&src)?;
+        let mut out = s.clone_htod(&vec![bf16::from_f32(7.0); 2 * width])?;
+        for (physical_half, positive, negative) in [(true, 0x3c00, 0xbc00), (false, 0x3f80, 0xbf80)]
+        {
+            rms.run(s, seq, &x, weight, &mut out, (2, 1e-6, physical_half))?;
+            rms.check(s)?;
+            let result = s.clone_dtoh(&out)?;
+            assert_eq!(
+                (result[0].to_bits(), result[1].to_bits()),
+                (positive, negative)
+            );
+            assert!(result[width..].iter().all(|v| v.to_f32() == 7.0));
+        }
+        for eps in [0.0, f32::NAN] {
+            assert!(
+                rms.run(s, seq, &x, weight, &mut out, (1, eps, false))
+                    .is_err()
+            );
+        }
+        let mut strided = weight;
+        strided.stride = [2];
+        assert!(
+            rms.run(s, seq, &x, strided, &mut out, (1, 1e-6, true))
+                .is_err()
+        );
+        assert!(
+            rms.run(s, seq, &x, weight, &mut out, (usize::MAX, 1e-6, true))
+                .is_err()
+        );
+        src[0] = bf16::from_f32(65536.0);
+        let x = s.clone_htod(&src)?;
+        rms.run(s, seq, &x, weight, &mut out, (1, 1e-6, false))?;
+        assert_eq!(s.clone_dtoh(&rms.fault)?, [1]);
+        assert!(
+            s.clone_dtoh(&out)?[..width]
+                .iter()
+                .all(|v| v.to_bits() == 0)
+        );
+        rms.clear_fault(s)?;
+        rms.check(s)?;
+        src.fill(bf16::ZERO);
+        src[0] = one;
+        let x = s.clone_htod(&src)?;
+        gain[0] = bf16::from_bits(half::f16::from_f32(65280.0).to_bits());
+        let weights = s.clone_htod(&gain)?;
+        rms.run(
+            s,
+            seq,
+            &x,
+            view(&weights, s, 0, [width as u32], [1])?,
+            &mut out,
+            (1, 1e-6, true),
+        )?;
+        assert_eq!(s.clone_dtoh(&rms.fault)?, [2]);
+        assert!(rms.check(s).is_err());
+        rms.check(s)?;
+        src.fill(one);
+        let x = s.clone_htod(&src)?;
+        let boundary = half::f16::from_f32(65440.0).to_bits();
+        gain[0] = bf16::from_bits(boundary);
+        gain[1] = bf16::from_bits(boundary | 0x8000);
+        let weights = s.clone_htod(&gain)?;
+        let weight = view(&weights, s, 0, [width as u32], [1])?;
+        rms.run(s, seq, &x, weight, &mut out, (1, 1e-12, true))?;
+        rms.check(s)?;
+        let result = s.clone_dtoh(&out)?;
+        assert_eq!(
+            (result[0].to_bits(), result[1].to_bits()),
+            (boundary, boundary | 0x8000)
+        );
+        rms.run(s, seq, &x, weight, &mut out, (1, 1e-12, false))?;
+        assert_eq!(s.clone_dtoh(&rms.fault)?, [2]);
+        let result = s.clone_dtoh(&out)?;
+        assert_eq!((result[0].to_bits(), result[1].to_bits()), (0, 0));
+        assert!(rms.check(s).is_err());
+        let mut replay_input = s.clone_htod(&vec![one; width])?;
+        let graph = super::super::moe::graphs::record_stream(s, || {
+            rms.clear_fault(s)?;
+            rms.run(s, seq, &replay_input, weight, &mut out, (1, 1e-12, true))
+        })?;
+        graph.upload()?;
+        for v in [one, bf16::NAN, bf16::INFINITY, bf16::NEG_INFINITY, one] {
+            s.memcpy_htod(&[v], &mut replay_input.slice_mut(..1))?;
+            graph.launch()?;
+            if v.is_finite() {
+                rms.check(s)?;
+                assert_eq!(s.clone_dtoh(&out.slice(..1))?[0].to_bits(), boundary);
+            } else {
+                assert_eq!(s.clone_dtoh(&rms.fault)?, [1]);
+                let error = rms.check(s).unwrap_err().to_string();
+                assert!(error.contains("DeepSeek RMS activation") && error.contains("flags 1"));
+            }
+        }
+        let name = "layers.0.ffn_norm.weight";
+        let mut invalid = [bf16::from_f32(65536.)];
+        assert!(
+            crate::tensors::bf16_table_to_runtime_half(name, &mut invalid)
+                .unwrap_err()
+                .to_string()
+                .contains(name)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn backbone_last_head_physical_words_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = device.stream.clone();
+        let ops = Ops::new(&device.ctx)?;
+        let closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+            false,
+            "half head".into(),
+        ));
+        let mut blas = Blas::new(&device, &ops, &std::env::temp_dir(), closure)?;
+        blas.qualify_stored_operand(crate::backend::setup::DeviceArchitecture::Cuda(75));
+        assert!(!blas.bf16_row_family());
+        let (v, h) = (129280, 5120);
+        blas.prepare_wide_f32(1, v, h, false)?;
+        let mut head = s.alloc_zeros::<bf16>(v * h)?;
+        for (token, col, value) in [
+            (7, 0, 1.),
+            (4099, 1, 256.),
+            (v - 1, 0, -4.),
+            (14, 2, 1.),
+            (15, 3, 1.),
+            (16, 4, 1.),
+        ] {
+            let mut bytes = bf16::from_f32(value).to_le_bytes();
+            crate::tensors::bf16_weight_to_fp16("head.weight", &mut bytes, false)?;
+            let word = bf16::from_le_bytes(bytes);
+            let index = token * h + col;
+            s.memcpy_htod(&[word], &mut head.slice_mut(index..index + 1))?;
+        }
+        assert_eq!(
+            s.clone_dtoh(&head.slice(7 * h..7 * h + 1))?[0].to_bits(),
+            0x3c00
+        );
+        for invalid in [65536., f32::NAN, f32::NEG_INFINITY] {
+            let mut bytes = bf16::from_f32(invalid).to_le_bytes();
+            assert!(
+                crate::tensors::bf16_weight_to_fp16("head.weight", &mut bytes, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("head.weight")
+            );
+        }
+        let physical = |n| bf16::from_bits(half::f16::from_f32(n).to_bits());
+        let mut rows = vec![physical(0.0); 2 * h];
+        rows[0] = physical(9.);
+        rows[h..h + 5].copy_from_slice(&[
+            physical(1.),
+            physical(512.),
+            physical(65280.),
+            physical(-0.),
+            bf16::from_bits(1),
+        ]);
+        let mut normed = s.clone_htod(&rows)?;
+        let mut logits = s.alloc_zeros(v)?;
+        for wrong in [(0, h, v), (3, h, v), (2, h, v - 1), (usize::MAX, h, v)] {
+            assert!(half_last_logits(&blas, &s, (&normed, &head), wrong, &mut logits).is_err());
+        }
+        half_last_logits(&blas, &s, (&normed, &head), (2, h, v), &mut logits)?;
+        let got = s.clone_dtoh(&logits)?;
+        for (token, &value) in got.iter().enumerate() {
+            let expected = match token {
+                7 => 1.,
+                4099 => 131072.,
+                last if last == v - 1 => -4.,
+                14 => 65280.,
+                16 => half::f16::from_bits(1).to_f32(),
+                _ => 0.,
+            };
+            assert_eq!(value, expected);
+        }
+        assert_eq!(got[4099] - got[7], 131071.);
+        let one = bf16::from_f32(1.);
+        let mut input = s.clone_htod(&vec![one; 2 * h])?;
+        let mut gain = vec![physical(1.); h];
+        gain[1] = physical(512.);
+        gain[2] = physical(65280.);
+        let gains = s.clone_htod(&gain)?;
+        let weight = view(&gains, &s, 0, [h as u32], [1])?;
+        let meta = s.clone_htod(&[0i32, 2, 2, 2, 1, 0, 0, 0])?;
+        let seq = SeqRef {
+            ptr: meta.device_ptr(&s).0,
+        };
+        let mut rms = BackboneHalfRms::new(&device.ctx, &s, true)?;
+        device.finish_upload()?;
+        let graph = super::super::moe::graphs::record_stream(&s, || {
+            rms.clear_fault(&s)?;
+            rms.run(
+                &s,
+                seq,
+                &input,
+                weight,
+                &mut normed,
+                (2, 1e-12, rms.ordinary_head),
+            )?;
+            half_last_logits(&blas, &s, (&normed, &head), (2, h, v), &mut logits)
+        })?;
+        graph.upload()?;
+        for value in [1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -65536., 1.] {
+            s.memcpy_htod(&[bf16::from_f32(value)], &mut input.slice_mut(h..h + 1))?;
+            graph.launch()?;
+            if value == 1. {
+                rms.check(&s)?;
+                let got = s.clone_dtoh(&logits)?;
+                assert_eq!((got[7], got[4099], got[14]), (1., 131072., 65280.));
+            } else {
+                let message = rms.check(&s).unwrap_err().to_string();
+                assert!(message.contains("DeepSeek RMS activation") && message.contains("flags 1"));
+                assert!(s.clone_dtoh(&logits)?.iter().all(|v| *v == 0.));
+            }
+        }
+        Ok(())
+    }
 
     #[derive(serde::Deserialize)]
     struct CompositionRow {
@@ -10271,6 +10796,162 @@ mod tests {
             error.contains("SwiGLU limit"),
             "geometry error {error:?} does not name the limit"
         );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn backbone_router_checked_half_gpu() -> Result<()> {
+        let config = serde_json::from_str(include_str!(
+            "../../../tests/data/deepseek41-flash-config.json"
+        ))?;
+        let spec = ModelSpec::deepseek_v41(&config, &serde_json::Value::Null)?;
+        let device = Device::new(0)?;
+        device.finish_upload()?;
+        let s = &device.stream;
+        let mut ffn = DeepseekFfn::new(&device.ctx, s, &spec, 1, 17)?;
+        let (experts, h) = (ffn.geometry.experts, ffn.geometry.hidden);
+        assert_eq!((experts, h), (384, 5120));
+        let extent = ffn.geometry.ffn_weight_extents();
+        let blank = |i: usize| s.alloc_zeros(extent[i].1);
+        let mut codes = vec![bf16::ZERO; experts * h];
+        let coeff = |e: usize| if e < 8 { e as f32 - 4.0 } else { -16.0 };
+        for e in 0..experts {
+            codes[e * h] = bf16::from_f32(coeff(e));
+        }
+        codes[7 * h + 1] = bf16::from_f32(256.);
+        let mut bias = vec![0f32; experts];
+        bias[0] = 64.;
+        let mut gate_weight = s.clone_htod(&mix_bytes(&codes))?;
+        let mut cast = half_input::CheckedHalfInput::new(&device.ctx, s, 17 * h)?;
+        let name = "layers.0.ffn.gate.weight";
+        for invalid in [65536., f32::NAN, f32::NEG_INFINITY] {
+            let original = mix_bytes(&[bf16::from_f32(1.), bf16::from_f32(invalid)]);
+            let mut invalid_weight = s.clone_htod(&original)?;
+            let message = cast
+                .weight(s, name, &mut invalid_weight)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(name));
+            assert_eq!(s.clone_dtoh(&invalid_weight)?, original);
+        }
+        let edge = [
+            bf16::ZERO,
+            bf16::NEG_ZERO,
+            bf16::from_f32(65280.),
+            bf16::from_bits((102 << 7) | 64),
+        ];
+        let source = s.clone_htod(&edge)?;
+        let mut weight_edge = s.clone_htod(&mix_bytes(&edge))?;
+        cast.weight(s, name, &mut weight_edge)?;
+        let bytes = s.clone_dtoh(&weight_edge)?;
+        let words: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|w| u16::from_le_bytes(*w))
+            .collect();
+        assert_eq!(words, [0, 0x8000, half::f16::from_f32(65280.).to_bits(), 0]);
+        cast.activation(s, &source, 0, edge.len())?;
+        cast.check(s, "DeepSeek router activation")?;
+        let activation = s.clone_dtoh(&cast.input.slice(..edge.len()))?;
+        assert_eq!(
+            activation.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [0, 0x8000, half::f16::from_f32(65280.).to_bits(), 1]
+        );
+        cast.weight(s, name, &mut gate_weight)?;
+        ffn.bind_layer(
+            s,
+            0,
+            FfnWeights {
+                gate_weight,
+                gate_bias: s.clone_htod(
+                    &bias
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?,
+                norm: blank(2)?,
+                post_norm: blank(3)?,
+                shared_gate_codes: blank(4)?,
+                shared_gate_scales: blank(5)?,
+                shared_up_codes: blank(6)?,
+                shared_up_scales: blank(7)?,
+                shared_down_codes: blank(8)?,
+                shared_down_scales: blank(9)?,
+            },
+        )?;
+        ffn.half_router = Some(cast);
+        let mut src = vec![bf16::ZERO; 17 * h];
+        for r in 0..17 {
+            src[r * h] = bf16::from_f32((r % 3 + 1) as f32);
+            src[r * h + 1] = bf16::from_f32(512.);
+        }
+        let x = s.clone_htod(&src)?;
+        for (rows, chunk) in [(1, 1), (4, 4), (17, 17), (17, 1)] {
+            ffn.route_only(s, rows, &x, 0, chunk)?;
+            let logits = s.clone_dtoh(&ffn.logits.slice(..rows * experts))?;
+            let ids = s.clone_dtoh(&ffn.ids.slice(..rows * 6))?;
+            let weights = s.clone_dtoh(&ffn.route_weights.slice(..rows * 6))?;
+            for r in 0..rows {
+                let expected: Vec<f32> = (0..experts)
+                    .map(|e| coeff(e) * src[r * h].to_f32() + if e == 7 { 131072. } else { 0. })
+                    .collect();
+                assert_eq!(&logits[r * experts..(r + 1) * experts], &expected);
+                let (want_ids, want_weights) =
+                    crate::backend::cuda::moe::reference::noaux_tc_route(
+                        &expected,
+                        &bias,
+                        6,
+                        RouterScore::SqrtSoftplus,
+                        1.5,
+                    )?;
+                assert_eq!(&ids[r * 6..(r + 1) * 6], &want_ids);
+                for (got, want) in weights[r * 6..(r + 1) * 6].iter().zip(want_weights) {
+                    assert!((got - want).abs() <= 2e-6);
+                }
+            }
+        }
+        let mut changing = s.clone_htod(&src)?;
+        for (index, invalid) in [65536., -65536., f32::INFINITY, f32::NAN]
+            .into_iter()
+            .enumerate()
+        {
+            ffn.tiered = index % 2 == 0;
+            s.memcpy_htod(&[bf16::from_f32(invalid)], &mut changing.slice_mut(..1))?;
+            let error = ffn
+                .route_only(s, 1, &changing, 0, 1)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("DeepSeek router activation"));
+            ffn.route_only(s, 1, &x, 0, 1)?;
+        }
+        assert!(ffn.route_only(s, 1, &changing, usize::MAX, 1).is_err());
+        ffn.tiered = false;
+        let graph =
+            super::super::moe::graphs::record_stream(s, || ffn.route_only(s, 1, &changing, 0, 1))?;
+        graph.upload()?;
+        for value in [1., f32::NEG_INFINITY, 1.] {
+            s.memcpy_htod(&[bf16::from_f32(value)], &mut changing.slice_mut(..1))?;
+            graph.launch()?;
+            let cast = ffn
+                .half_router
+                .as_mut()
+                .context("missing router conversion")?;
+            let checked = cast.check(s, "DeepSeek router activation");
+            if value.is_finite() {
+                checked?;
+                assert_eq!(s.clone_dtoh(&ffn.logits.slice(7..8))?[0], 131075.);
+            } else {
+                assert!(
+                    checked
+                        .unwrap_err()
+                        .to_string()
+                        .contains("DeepSeek router activation")
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

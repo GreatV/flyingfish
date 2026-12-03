@@ -96,13 +96,17 @@ extern "C" __global__ void q38_copy_finite_bf16(const __nv_bfloat16* source,
 }
 #if !defined(__HIP__)
 extern "C" __global__ void checked_bf16_to_f16_words(
-    const uint16_t* src, uint16_t* dst, uint64_t count, unsigned* fault) {
+    const uint16_t* src, uint16_t* dst, uint64_t count, unsigned weight, unsigned* fault) {
+    if (!src || !dst || !fault || !count || weight > 1u ||
+        gridDim.y != 1u || gridDim.z != 1u || blockDim.y != 1u || blockDim.z != 1u) __trap();
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
          i < count; i += (uint64_t)gridDim.x * blockDim.x) {
         const unsigned word = src[i];
         const unsigned exponent = (word >> 7) & 255u;
         if (exponent >= 143u) {
             atomicOr(fault, 1u);
+            dst[i] = 0;
+        } else if (weight && exponent <= 102u && (word & 32767u)) {
             dst[i] = 0;
         } else {
             dst[i] = __half_as_ushort(__float2half_rn(__uint_as_float(word << 16)));
@@ -551,6 +555,60 @@ __device__ __forceinline__ void norm_body(
         y[uint64_t(d)*ys2]=norm_scale<Gate>(a,inv,wd,zd,mode);
     }
 }
+#if !defined(__HIP__)
+extern "C" __global__ void rms_bf16_io_half_gain(
+    const __nv_bfloat16* x, const __half* gain, __nv_bfloat16* y,
+    const Q38SequenceMeta* meta, unsigned width, float eps, unsigned physical_half, unsigned* fault) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !width || !(eps > 0.0f) ||
+        !isfinite(eps) || !x || !gain || !y || !fault || !meta || physical_half > 1u) __trap();
+    q38_meta_guard(meta);
+    if ((unsigned)meta->valid_rows > gridDim.x) __trap();
+    const unsigned row = blockIdx.x;
+    if (row >= (unsigned)meta->valid_rows) return;
+    const size_t base = (size_t)row * width;
+    __shared__ float sums[256];
+    float sum = 0.0f;
+    bool invalid_input = false;
+    for (unsigned col = threadIdx.x; col < width; col += blockDim.x) {
+        const float value = __bfloat162float(x[base + col]);
+        if (!isfinite(value) || fabsf(value) > 65504.0f) {
+            invalid_input = true;
+        } else {
+            const float a = __half2float(__float2half_rn(value));
+            sum = fmaf(a, a, sum);
+        }
+    }
+    sums[threadIdx.x] = sum;
+    if (__syncthreads_or(invalid_input)) {
+        if (threadIdx.x == 0) atomicOr(fault, 1u);
+        for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
+            y[base + col] = __ushort_as_bfloat16(0u);
+        return;
+    }
+    for (unsigned stride = 128; stride; stride >>= 1) {
+        if (threadIdx.x < stride) sums[threadIdx.x] += sums[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sums[0] / (float)width + eps);
+    for (unsigned col = threadIdx.x; col < width; col += blockDim.x) {
+        const float value = __bfloat162float(x[base + col]);
+        const float out = __half2float(__float2half_rn(value)) * inv * __half2float(gain[col]);
+        const __half rounded = __float2half_rn(out);
+        const __nv_bfloat16 encoded = physical_half
+            ? __ushort_as_bfloat16(__half_as_ushort(rounded))
+            : __float2bfloat16_rn(__half2float(rounded));
+        if (!isfinite(out) || fabsf(out) > 65504.0f ||
+            (!physical_half && (__bfloat16_as_ushort(encoded) & 0x7f80u) >= (143u << 7))) {
+            atomicOr(fault, 2u);
+            y[base + col] = __ushort_as_bfloat16(0u);
+        } else {
+            y[base + col] = encoded;
+        }
+    }
+}
+#endif
+
 extern "C" __global__ __launch_bounds__(256, 4) void q38_norm(
     __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
     const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,

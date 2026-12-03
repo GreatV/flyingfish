@@ -1441,6 +1441,7 @@ impl StagedHalfHead {
                 .arg(&src)
                 .arg(&dst)
                 .arg(&(count as u64))
+                .arg(&0u32)
                 .arg(fault)
                 .launch(super::super::super::ops::grid(
                     count.div_ceil(256).min(65535),

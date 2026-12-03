@@ -1425,6 +1425,14 @@ impl Blas {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn qualify_stored_operand(
+        &mut self,
+        arch: crate::backend::setup::DeviceArchitecture,
+    ) {
+        self.half_dtype = cuda_lt_dtype(arch.published_bf16_lt());
+    }
+
     pub(crate) fn bf16_row_family(&self) -> bool {
         self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF
     }

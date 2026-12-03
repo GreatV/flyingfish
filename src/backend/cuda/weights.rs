@@ -1062,7 +1062,11 @@ impl UploadHashWorker {
 }
 
 impl Loader<'_> {
-    fn select_fp16(&mut self, manifest: &TensorManifest, select: impl Fn(&TensorEntry) -> bool) {
+    pub(super) fn select_fp16(
+        &mut self,
+        manifest: &TensorManifest,
+        select: impl Fn(&TensorEntry) -> bool,
+    ) {
         self.fp16_names.extend(
             manifest
                 .entries
