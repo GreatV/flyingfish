@@ -461,7 +461,7 @@ impl Canary {
         let sample = cubin::module(&device.ctx, "sample")?;
         let ops = Ops {
             gather: vision.load_function("vision_row_gather_f32")?,
-            place: vision.load_function("row_place_f32")?,
+            place: vision.load_function("bias_row_place_f32")?,
             residual: speech.load_function("speech_residual_f32")?,
             activation: vision.load_function("activation_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
@@ -808,27 +808,33 @@ impl Canary {
         Ok(output)
     }
 
-    fn place_row(
+    fn project_cache_row(
         &self,
-        src: &CudaSlice<f32>,
+        scratch: &mut RowScratch,
+        weight: &Linear,
         dst: &mut CudaSlice<f32>,
-        row: &CudaSlice<i32>,
-        rows: u32,
     ) -> Result<()> {
-        let width = self.hidden;
+        let width = self.hidden as usize;
+        let extent = MAX_POSITIONS.checked_mul(width).context("KV cache size")?;
         ensure!(
-            src.len() == width as usize && dst.len() == rows as usize * width as usize,
-            "row place length"
+            weight.output == self.hidden
+                && scratch.kv.len() == width
+                && weight.bias.len() == width
+                && dst.len() == extent
+                && scratch.bounds.len() == 2,
+            "KV projection placement geometry"
         );
+        let raw = self.project_into(&scratch.mix, 1, weight, &mut scratch.kv, 0)?;
         unsafe {
             self.stream
                 .launch_builder(&self.ops.place)
-                .arg(src)
+                .arg(&raw)
+                .arg(&weight.bias)
                 .arg(&*dst)
-                .arg(row)
-                .arg(&width)
-                .arg(&rows)
-                .launch(ops::flat(width as usize))?;
+                .arg(&scratch.bounds)
+                .arg(&self.hidden)
+                .arg(&(MAX_POSITIONS as u32))
+                .launch(ops::flat(width))?;
         }
         self.mark(Mark::Place);
         Ok(())
@@ -1184,32 +1190,9 @@ impl Canary {
             &mut cache.scratch.q,
             0,
         )?;
-        self.linear_into(
-            &cache.scratch.mix,
-            1,
-            &self.layers[index].self_attn.k,
-            &mut cache.scratch.kv,
-            0,
-        )?;
-        self.place_row(
-            &cache.scratch.kv,
-            &mut cache.self_k[index],
-            &cache.scratch.bounds,
-            MAX_POSITIONS as u32,
-        )?;
-        self.linear_into(
-            &cache.scratch.mix,
-            1,
-            &self.layers[index].self_attn.v,
-            &mut cache.scratch.kv,
-            0,
-        )?;
-        self.place_row(
-            &cache.scratch.kv,
-            &mut cache.self_v[index],
-            &cache.scratch.bounds,
-            MAX_POSITIONS as u32,
-        )?;
+        let attention = &self.layers[index].self_attn;
+        self.project_cache_row(&mut cache.scratch, &attention.k, &mut cache.self_k[index])?;
+        self.project_cache_row(&mut cache.scratch, &attention.v, &mut cache.self_v[index])?;
         let query = cache.scratch.bound_ptr;
         cache.self_attn.set_length_device(query, query + 4);
         let attended = self.attend_into(
