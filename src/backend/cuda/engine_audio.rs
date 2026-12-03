@@ -122,13 +122,15 @@ impl AudioRuntime {
         input: &MultimodalInput<'_>,
         positions: &PositionPlan,
         capacity: usize,
-    ) -> Result<usize> {
+    ) -> Result<[usize; 2]> {
         match model
             .audio
             .as_ref()
             .context("audio configuration missing")?
         {
-            AudioConfig::Encoder(_) => EncoderAudioRuntime::request_bytes(model, input, capacity),
+            AudioConfig::Encoder(_) => {
+                Ok([EncoderAudioRuntime::request_bytes(model, input, capacity)?; 2])
+            }
             AudioConfig::Raw(_) => RawAudioEmbedder::request_bytes(model, positions),
         }
     }
@@ -1078,20 +1080,56 @@ pub(super) struct RawAudioEmbedder {
     projection: CudaSlice<bf16>,
     ones: CudaSlice<bf16>,
     cast: CudaFunction,
-    common: CommonOpsRef,
+    norm: RawAudioNorm,
     io: Arc<VisionIo>,
+}
+
+enum RawAudioNorm {
+    Bf16(CommonOpsRef),
+    #[cfg(feature = "cuda")]
+    Fp16 {
+        rms: CudaFunction,
+        vision: Arc<crate::backend::gpu::CudaModule>,
+    },
+}
+
+enum RawAudioInput {
+    Bf16 {
+        samples: CudaSlice<f32>,
+        meta: CudaSlice<i32>,
+    },
+    #[cfg(feature = "cuda")]
+    Fp16 {
+        samples: CudaSlice<bf16>,
+        accumulator: CudaSlice<f32>,
+    },
+}
+
+#[cfg(feature = "cuda")]
+fn raw_half_samples(samples: &[f32]) -> Result<Vec<bf16>> {
+    samples
+        .iter()
+        .map(|&v| {
+            ensure!(
+                v.is_finite() && v.abs() <= half::f16::MAX.to_f32(),
+                "audio.raw_samples exceeds finite FP16 range"
+            );
+            Ok(bf16::from_bits(half::f16::from_f32(v).to_bits()))
+        })
+        .collect()
 }
 
 pub(super) struct RawAudioRequest {
     positions: PositionPlan,
-    samples: CudaSlice<f32>,
+    input: RawAudioInput,
     norm: CudaSlice<bf16>,
     projected: Option<CudaSlice<bf16>>,
-    meta: CudaSlice<i32>,
     rows: u32,
 }
 
 impl RawAudioEmbedder {
+    const PROJECTION: &'static str = "model.embed_audio.embedding_projection.weight";
+
     pub(super) fn from_catalog(
         model: &ModelSpec,
         catalog: &mut WeightCatalog,
@@ -1102,23 +1140,51 @@ impl RawAudioEmbedder {
         else {
             anyhow::bail!("raw audio configuration required");
         };
+        let projection = catalog.take_bf16(
+            Self::PROJECTION,
+            &[config.output as usize, config.frame as usize],
+        )?;
+        Self::new(config, device, common, projection)
+    }
+
+    fn new(
+        config: &crate::model_spec::RawAudioConfig,
+        device: &Device,
+        common: CommonOpsRef,
+        projection: CudaSlice<bf16>,
+    ) -> Result<Self> {
+        let vision = cubin::module(&device.ctx, "vision_ops")?;
+        let cast = vision.load_function("vision_affine_cast_bf16")?;
+        #[cfg(feature = "cuda")]
+        let (projection, norm, one) = if device.info.arch.fp16_stored_half() {
+            let mut projection = projection;
+            let mut words = device.stream.clone_dtoh(&projection)?;
+            crate::tensors::bf16_table_to_runtime_half(Self::PROJECTION, &mut words)?;
+            device.stream.memcpy_htod(&words, &mut projection)?;
+            let rms = cubin::module(&device.ctx, "norm")?.load_function("rms_norm")?;
+            (
+                projection,
+                RawAudioNorm::Fp16 { rms, vision },
+                bf16::from_bits(half::f16::ONE.to_bits()),
+            )
+        } else {
+            (projection, RawAudioNorm::Bf16(common), bf16::ONE)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (norm, one) = (RawAudioNorm::Bf16(common), bf16::ONE);
         Ok(Self {
             config: config.clone(),
-            projection: catalog.take_bf16(
-                "model.embed_audio.embedding_projection.weight",
-                &[config.output as usize, config.frame as usize],
-            )?,
+            projection,
             ones: device
                 .stream
-                .clone_htod(&vec![bf16::ONE; config.frame as usize])?,
-            cast: cubin::module(&device.ctx, "vision_ops")?
-                .load_function("vision_affine_cast_bf16")?,
-            common,
+                .clone_htod(&vec![one; config.frame as usize])?,
+            cast,
+            norm,
             io: Arc::new(VisionIo::new(device, config.output)?),
         })
     }
 
-    pub(super) fn request_bytes(model: &ModelSpec, plan: &PositionPlan) -> Result<usize> {
+    pub(super) fn request_bytes(model: &ModelSpec, plan: &PositionPlan) -> Result<[usize; 2]> {
         let AudioConfig::Raw(config) = model.audio.as_ref().context("raw audio config missing")?
         else {
             anyhow::bail!("raw audio configuration required");
@@ -1132,8 +1198,14 @@ impl RawAudioEmbedder {
         } else {
             2 * rows as u128 * u128::from(config.output)
         };
-        usize::try_from(6 * rows as u128 * u128::from(config.frame) + projected + 32)
-            .context("raw audio workspace exceeds host indexing")
+        let frame = rows as u128 * u128::from(config.frame);
+        let output = rows as u128 * u128::from(config.output);
+        Ok([
+            usize::try_from(6 * frame + projected + 32)
+                .context("raw BF16 audio workspace overflow")?,
+            usize::try_from(4 * frame + 4 * output + projected)
+                .context("raw FP16 audio workspace overflow")?,
+        ])
     }
 
     pub(super) fn empty_features(
@@ -1177,18 +1249,39 @@ impl RawAudioEmbedder {
                         .sum::<usize>(),
             "raw audio packed row mismatch"
         );
-        blas.prepare_request_fixed(rows, self.config.output, self.config.frame)?;
         let s = &device.stream;
+        let input = match &self.norm {
+            RawAudioNorm::Bf16(_) => {
+                blas.prepare_request_fixed(rows, self.config.output, self.config.frame)?;
+                RawAudioInput::Bf16 {
+                    samples: s.clone_htod(&samples)?,
+                    meta: s.clone_htod(&[0, rows as i32, rows as i32, rows as i32, 0, 0, 0, 0])?,
+                }
+            }
+            #[cfg(feature = "cuda")]
+            RawAudioNorm::Fp16 { .. } => {
+                let words = raw_half_samples(&samples)?;
+                blas.prepare_wide_f32(
+                    rows as usize,
+                    self.config.output as usize,
+                    self.config.frame as usize,
+                    false,
+                )?;
+                RawAudioInput::Fp16 {
+                    samples: s.clone_htod(&words)?,
+                    accumulator: s.alloc_zeros(rows as usize * self.config.output as usize)?,
+                }
+            }
+        };
         Ok(RawAudioRequest {
             positions: positions.clone(),
-            samples: s.clone_htod(&samples)?,
+            input,
             norm: s.alloc_zeros(samples.len())?,
             projected: if positions.slots().is_empty() {
                 None
             } else {
                 Some(s.alloc_zeros(rows as usize * self.config.output as usize)?)
             },
-            meta: s.clone_htod(&[0, rows as i32, rows as i32, rows as i32, 0, 0, 0, 0])?,
             rows,
         })
     }
@@ -1201,39 +1294,94 @@ impl RawAudioEmbedder {
         features: &CudaSlice<bf16>,
         mut trace: Option<&mut crate::trace::Trace>,
     ) -> Result<()> {
-        use crate::backend::cuda::contracts::{RowDomain, SeqRef};
         let rows = request.rows;
         let width = self.config.frame;
-        let count = u64::from(rows) * u64::from(width);
-        unsafe {
-            stream
-                .launch_builder(&self.cast)
-                .arg(&request.samples)
-                .arg(&request.norm)
-                .arg(&count)
-                .arg(&0.0f32)
-                .arg(&1.0f32)
-                .launch(flat(count as usize))?;
+        let output = request.projected.as_ref().unwrap_or(features);
+        let weight = dense(&self.projection, stream, [self.config.output, width])?;
+        let x = dense(&request.norm, stream, [rows, width])?;
+        let shape = [rows, self.config.output];
+        let y = dense_at(output, stream, shape, 0)?;
+        match (&self.norm, &request.input) {
+            (RawAudioNorm::Bf16(common), RawAudioInput::Bf16 { samples, meta }) => {
+                let count = u64::from(rows) * u64::from(width);
+                unsafe {
+                    stream
+                        .launch_builder(&self.cast)
+                        .arg(samples)
+                        .arg(&request.norm)
+                        .arg(&count)
+                        .arg(&0.0f32)
+                        .arg(&1.0f32)
+                        .launch(flat(count as usize))?;
+                }
+                let domain = RowDomain {
+                    meta: SeqRef {
+                        ptr: meta.device_ptr(stream).0,
+                    },
+                    row_base: 0,
+                    row_capacity: rows,
+                };
+                common.norm.rms_with(
+                    stream,
+                    domain,
+                    dense(&request.norm, stream, [rows, 1, width])?,
+                    dense(&self.ones, stream, [width])?,
+                    &mut TensorMut(dense(&request.norm, stream, [rows, 1, width])?),
+                    RmsOptions {
+                        mode: RmsMode::Unrounded,
+                        eps: self.config.rms_eps,
+                    },
+                )?;
+                blas.linear_typed(
+                    crate::op_contract::ExecutionPhase::Prefill,
+                    LinearWeightRef::Bf16(weight),
+                    x,
+                    &mut TensorMut(y),
+                )?;
+            }
+            #[cfg(feature = "cuda")]
+            (
+                RawAudioNorm::Fp16 { rms, vision },
+                RawAudioInput::Fp16 {
+                    samples,
+                    accumulator,
+                },
+            ) => {
+                unsafe {
+                    stream
+                        .launch_builder(rms)
+                        .arg(samples)
+                        .arg(&self.ones)
+                        .arg(&request.norm)
+                        .arg(&(rows as i32))
+                        .arg(&(width as i32))
+                        .arg(&self.config.rms_eps)
+                        .launch(grid(rows as usize, 256))?;
+                }
+                blas.linear_wide_f32(
+                    weight,
+                    x,
+                    &mut TensorMut(dense(accumulator, stream, shape)?),
+                )?;
+                super::minimax_h3::prepare_fp16_store_at(true, stream, vision)?;
+                let count = u64::from(rows) * u64::from(self.config.output);
+                unsafe {
+                    stream
+                        .launch_builder(&self.cast)
+                        .arg(accumulator)
+                        .arg(&y.ptr)
+                        .arg(&count)
+                        .arg(&0.0f32)
+                        .arg(&1.0f32)
+                        .launch(flat(count as usize))?;
+                }
+                super::minimax_h3::finish_fp16_store_at(true, stream, vision, "audio.features")
+                    .context("audio.features FP16 projection range check")?;
+            }
+            #[cfg(feature = "cuda")]
+            _ => anyhow::bail!("raw audio request physical dtype mismatch"),
         }
-        let domain = RowDomain {
-            meta: SeqRef {
-                ptr: request.meta.device_ptr(stream).0,
-            },
-            row_base: 0,
-            row_capacity: rows,
-        };
-        self.common.norm.rms_with(
-            stream,
-            domain,
-            dense(&request.norm, stream, [rows, 1, width])?,
-            dense(&self.ones, stream, [width])?,
-            &mut TensorMut(dense(&request.norm, stream, [rows, 1, width])?),
-            RmsOptions {
-                mode: RmsMode::Unrounded,
-                eps: self.config.rms_eps,
-            },
-        )?;
-        record(
+        self.record(
             &mut trace,
             stream,
             "audio.raw_norm",
@@ -1241,18 +1389,7 @@ impl RawAudioEmbedder {
             width,
             rows,
         )?;
-        let output = request.projected.as_ref().unwrap_or(features);
-        blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
-            LinearWeightRef::Bf16(dense(
-                &self.projection,
-                stream,
-                [self.config.output, width],
-            )?),
-            dense(&request.norm, stream, [rows, width])?,
-            &mut TensorMut(dense_at(output, stream, [rows, self.config.output], 0)?),
-        )?;
-        record(
+        self.record(
             &mut trace,
             stream,
             "audio.features",
@@ -1284,6 +1421,219 @@ impl RawAudioEmbedder {
             }
         }
         stream.synchronize()?;
+        Ok(())
+    }
+
+    fn record(
+        &self,
+        trace: &mut Option<&mut crate::trace::Trace>,
+        stream: &Arc<CudaStream>,
+        name: &str,
+        data: &CudaSlice<bf16>,
+        width: u32,
+        rows: u32,
+    ) -> Result<()> {
+        match &self.norm {
+            RawAudioNorm::Bf16(_) => record(trace, stream, name, data, width, rows),
+            #[cfg(feature = "cuda")]
+            RawAudioNorm::Fp16 { .. } => {
+                if let Some(t) = trace.as_deref_mut() {
+                    let count = rows as usize * width as usize;
+                    ensure!(count <= data.len(), "raw audio trace extent exceeds buffer");
+                    let words = stream.clone_dtoh(&data.slice(..count))?;
+                    t.add(
+                        name.into(),
+                        vec![rows as usize, width as usize],
+                        words
+                            .into_iter()
+                            .map(|v| half::f16::from_bits(v.to_bits()).to_f32())
+                            .collect(),
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod raw_tests {
+    use super::*;
+    use crate::vision_input::ImageGrid;
+
+    #[test]
+    fn raw_half_waveform_range_and_storage() -> Result<()> {
+        let words = raw_half_samples(&[1.0, 0.5, -0.0, -65504.0, 65504.0])?;
+        assert_eq!(
+            words.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [0x3c00, 0x3800, 0x8000, 0xfbff, 0x7bff]
+        );
+        assert_eq!(words[0].to_f32() / words[1].to_f32(), 256.0);
+        for value in [
+            65505.0,
+            -65505.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert!(raw_half_samples(&[1.0, value]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an admitted GPU for raw waveform normalization, projection and splice"]
+    fn raw_audio_norm_projection_and_splice_gpu() -> Result<()> {
+        use crate::backend::cuda::{closure::Closure, ops::Ops};
+        let spec = ModelSpec::gemma4(
+            &serde_json::from_str(include_str!("../../../tests/data/gemma4-12b-config.json"))?,
+            &serde_json::Value::Null,
+        )?;
+        let Some(AudioConfig::Raw(cfg)) = spec.audio.as_ref() else {
+            anyhow::bail!("unified raw audio config missing")
+        };
+        let (frame, width) = (cfg.frame as usize, cfg.output as usize);
+        assert_eq!((frame, width), (640, 3840));
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let common = CommonOpsRef::new(&device.ctx)?;
+        let mut blas = Blas::new(
+            &device,
+            &Ops::new(&device.ctx)?,
+            &std::env::temp_dir(),
+            std::rc::Rc::new(Closure::new(false, "raw audio gate".into())),
+        )?;
+        let mut weight = vec![bf16::ZERO; width * frame];
+        for (out, row) in weight.chunks_exact_mut(frame).enumerate() {
+            row[out * 37 % frame] = bf16::from_f32(if out % 2 == 0 { 1.0 } else { -0.5 });
+        }
+        let runtime = RawAudioEmbedder::new(cfg, &device, common.clone(), s.clone_htod(&weight)?)?;
+        let physical = |v: f32| {
+            if fp16 {
+                half::f16::from_f32(v).to_f32()
+            } else {
+                bf16::from_f32(v).to_f32()
+            }
+        };
+        let palette = [1.0, 0.5, -0.25, 2.0, -0.125, 0.125, -1.0];
+        let samples: Vec<_> = (0..4 * frame)
+            .map(|i| palette[(i * 37 + i / frame * 31) % 7])
+            .collect();
+        let clips = [
+            AudioClip {
+                features: &samples[..3 * frame],
+                mask: &[true, false, true],
+            },
+            AudioClip {
+                features: &samples[3 * frame..],
+                mask: &[true],
+            },
+        ];
+        let pixels = vec![0.5; 6912];
+        let grids = [ImageGrid { t: 1, h: 1, w: 1 }];
+        let mut expected_norm = Vec::new();
+        let mut expected_features = Vec::new();
+        for index in [0, 2, 3] {
+            let x = &samples[index * frame..(index + 1) * frame];
+            let second_moment = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / frame as f64;
+            let rms = (second_moment + f64::from(cfg.rms_eps)).sqrt();
+            let row: Vec<_> = x
+                .iter()
+                .map(|&v| physical((f64::from(v) / rms) as f32))
+                .collect();
+            expected_features.extend((0..width).map(|out| {
+                physical(row[out * 37 % frame] * if out % 2 == 0 { 1.0 } else { -0.5 })
+            }));
+            expected_norm.extend(row);
+        }
+        assert_ne!(&expected_features[..width], &expected_features[2 * width..]);
+        for mixed in [false, true] {
+            let mut ids = vec![2, cfg.start_token, cfg.token, cfg.token, cfg.end_token];
+            let mut modalities = vec![0, 0, 3, 3, 0];
+            if mixed {
+                ids.extend([255999, 258880, 258882]);
+                modalities.extend([0, 1, 0]);
+            }
+            ids.extend([cfg.start_token, cfg.token, cfg.end_token, 5]);
+            modalities.extend([0, 3, 0, 0]);
+            let input = MultimodalInput {
+                input_ids: &ids,
+                modality_ids: &modalities,
+                pixel_values: if mixed { &pixels } else { &[] },
+                grids: if mixed { &grids } else { &[] },
+                audio: &clips,
+            };
+            let plan = input.validate(&spec, 32)?;
+            let projected = usize::from(mixed) * 2 * 3 * width;
+            assert_eq!(
+                RawAudioEmbedder::request_bytes(&spec, &plan)?,
+                [
+                    6 * 3 * frame + projected + 32,
+                    4 * 3 * frame + 4 * 3 * width + projected
+                ]
+            );
+            let guard = bf16::from_bits(0x4a37);
+            let features = s.clone_htod(&vec![guard; plan.feature_rows() * width])?;
+            let request = runtime.prepare(&device, &mut blas, &input, &plan)?;
+            let mut trace = crate::trace::Trace::default();
+            runtime.encode(s, &blas, request, &features, Some(&mut trace))?;
+            assert_eq!(trace.values("audio.raw_norm")?, expected_norm);
+            assert_eq!(trace.values("audio.features")?, expected_features);
+            let actual = s.clone_dtoh(&features)?;
+            let mut expected = Vec::new();
+            for chunk in expected_features.chunks_exact(width) {
+                expected.extend(chunk.iter().map(|&v| {
+                    if fp16 {
+                        half::f16::from_f32(v).to_bits()
+                    } else {
+                        bf16::from_f32(v).to_bits()
+                    }
+                }));
+            }
+            if mixed {
+                expected.splice(
+                    2 * width..2 * width,
+                    std::iter::repeat_n(guard.to_bits(), width),
+                );
+            }
+            assert_eq!(
+                actual.into_iter().map(bf16::to_bits).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        if fp16 {
+            weight[0] = bf16::from_f32(65536.0);
+            let err = RawAudioEmbedder::new(cfg, &device, common.clone(), s.clone_htod(&weight)?)
+                .err()
+                .context("accepted an overflowing projection weight")?;
+            assert!(err.to_string().contains(RawAudioEmbedder::PROJECTION));
+            weight.fill(bf16::ZERO);
+            weight[0] = bf16::from_f32(65280.0);
+            weight[1] = bf16::from_f32(225.0);
+            let runtime = RawAudioEmbedder::new(cfg, &device, common, s.clone_htod(&weight)?)?;
+            let full = vec![1.0; frame];
+            let input = MultimodalInput {
+                input_ids: &[cfg.start_token, cfg.token, cfg.end_token],
+                modality_ids: &[0, 3, 0],
+                pixel_values: &[],
+                grids: &[],
+                audio: &[AudioClip {
+                    features: &full,
+                    mask: &[true],
+                }],
+            };
+            let plan = input.validate(&spec, 32)?;
+            let request = runtime.prepare(&device, &mut blas, &input, &plan)?;
+            let features = s.alloc_zeros(width)?;
+            let err = runtime
+                .encode(s, &blas, request, &features, None)
+                .expect_err("65505 rounded to finite FP16");
+            assert!(format!("{err:#}").contains("65504"));
+        }
+        println!(
+            "PASS RAW_AUDIO_PHYSICAL frame={frame} output={width} physical_fp16={fp16} rows=3 clips=2 direct=true mixed=true"
+        );
         Ok(())
     }
 }

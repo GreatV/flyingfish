@@ -3051,13 +3051,13 @@ impl Engine {
     pub(super) fn multimodal_request_bytes(
         model: &crate::model_spec::ModelSpec,
         input: &crate::vision_input::MultimodalInput<'_>,
+        plan: &crate::vision_input::PositionPlan,
         capacity: usize,
-    ) -> Result<(usize, usize, usize)> {
-        let plan = input.validate(model, capacity)?;
+    ) -> Result<(usize, usize, [usize; 2])> {
         let audio_bytes = if input.audio.is_empty() {
-            0
+            [0; 2]
         } else {
-            super::audio_runtime::AudioRuntime::request_bytes(model, input, &plan, capacity)?
+            super::audio_runtime::AudioRuntime::request_bytes(model, input, plan, capacity)?
         };
         let vision_bytes = if plan.slots().is_empty() {
             0
@@ -3069,13 +3069,6 @@ impl Engine {
             .checked_mul(model.hidden as usize)
             .and_then(|n| n.checked_mul(2))
             .context("media feature bytes overflow")?;
-        let audio_peak = if audio_bytes == 0 {
-            0
-        } else {
-            audio_bytes
-                .checked_add(feature_bytes)
-                .context("audio request bytes overflow")?
-        };
         let block_bytes = if model.per_layer_input.is_none()
             && model.architecture == crate::model_spec::Architecture::Gemma4
             && !plan.slots().is_empty()
@@ -3086,11 +3079,19 @@ impl Engine {
         } else {
             0
         };
-        let request_bytes = vision_bytes
-            .max(audio_peak)
-            .checked_add(block_bytes)
-            .context("media request bytes overflow")?;
-        Ok((audio_bytes, vision_bytes, request_bytes))
+        let mut request = audio_bytes;
+        for bytes in &mut request {
+            if *bytes != 0 {
+                *bytes = bytes
+                    .checked_add(feature_bytes)
+                    .context("audio request bytes overflow")?;
+            }
+            *bytes = vision_bytes
+                .max(*bytes)
+                .checked_add(block_bytes)
+                .context("media request bytes overflow")?;
+        }
+        Ok((audio_bytes[0], vision_bytes, request))
     }
 
     pub(super) fn prepare_multimodal(
@@ -3114,8 +3115,9 @@ impl Engine {
         );
         let plan = input.validate(&self.model_spec, self.capacity)?;
         let positions = plan.packed_axes()?;
-        let (audio_bytes, vision_bytes, request_bytes) =
-            Self::multimodal_request_bytes(&self.model_spec, input, self.capacity)?;
+        let (audio_bytes, vision_bytes, request) =
+            Self::multimodal_request_bytes(&self.model_spec, input, &plan, self.capacity)?;
+        let request_bytes = request[usize::from(self.device.info.arch.fp16_stored_half())];
         self.qwen
             .as_ref()
             .context("media runtime missing")?
@@ -3205,7 +3207,7 @@ impl Engine {
             trace.add(
                 "media_features".into(),
                 vec![plan.feature_rows(), self.model_spec.hidden as usize],
-                values.into_iter().map(bf16::to_f32).collect(),
+                media_feature_values(&values, self.device.info.arch.fp16_stored_half()),
             )?;
         }
         self.device
@@ -3394,10 +3396,6 @@ impl Engine {
             _ => require_qwen35_geometry(&model_spec)?,
         }
         let write = mode.writes();
-        let media_bytes = match mode {
-            super::SetupMode::Media { reserved_bytes } => reserved_bytes,
-            _ => 0,
-        };
         #[cfg(feature = "cuda")]
         let reserve_mtp = matches!(mode, super::SetupMode::Mtp { .. });
         #[cfg(feature = "rocm")]
@@ -3532,6 +3530,12 @@ impl Engine {
             .to_owned();
         std::fs::create_dir_all(&runtime)?;
         let device = Device::new(ordinal)?;
+        let media_bytes = match mode {
+            super::SetupMode::Media { reserved_bytes } => {
+                reserved_bytes[usize::from(device.info.arch.fp16_stored_half())]
+            }
+            _ => 0,
+        };
         #[cfg(feature = "cuda")]
         ensure!(
             model_spec.linear_format != crate::model_spec::LinearFormat::NvFp4
@@ -6648,10 +6652,13 @@ impl Engine {
                 && self.graph.is_none(),
             "invalid 31B six-layer control scope"
         );
+        let plan = input.validate(&self.model_spec, self.capacity)?;
         let (_, vision, request) =
-            Self::multimodal_request_bytes(&self.model_spec, input, self.capacity)?;
+            Self::multimodal_request_bytes(&self.model_spec, input, &plan, self.capacity)?;
         ensure!(vision != 0, "prefix scope requires image input");
-        self.prepare_vision_weights(request)?;
+        self.prepare_vision_weights(
+            request[usize::from(self.device.info.arch.fp16_stored_half())],
+        )?;
         let runtime = self.qwen.as_mut().context("prefix runtime missing")?;
         ensure!(
             runtime.dense_graphs.len() == runtime.layers.len() + 2,
