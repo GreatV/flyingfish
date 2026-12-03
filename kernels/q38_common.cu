@@ -2005,6 +2005,37 @@ extern "C" __global__ void causal_conv_rows_f32(
     y[(long long)t * out_dim + o] = acc;
 }
 
+// x[rows,96], w[7,96], y[rows]; six history rows precede each 64-sample tile.
+extern "C" __global__ void causal_conv_mono_clamp_f32(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
+    float* __restrict__ y, int rows) {
+    if (!x || !w || !bias || !y || x == y || rows <= 0 ||
+        blockDim.x != 64 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.x != 1u + (uint32_t(rows) - 1u) / 64u || gridDim.y != 1 || gridDim.z != 1) {
+        __trap();
+        return;
+    }
+    __shared__ float tile[70][97];
+    const int base = int(blockIdx.x) * 64;
+    const int lane = int(threadIdx.x);
+    for (int i = lane; i < 70 * 96; i += 64) {
+        const int row = i / 96;
+        const int src = base - 6 + row;
+        if (uint32_t(src) < uint32_t(rows))
+            tile[row][i % 96] = x[int64_t(src) * 96 + i % 96];
+    }
+    __syncthreads();
+    const int t = base + lane;
+    if (t >= rows) return;
+    float acc = bias[0];
+    for (int k = max(0, 6 - t); k < 7; ++k) {
+#pragma unroll 8
+        for (int c = 0; c < 96; ++c)
+            acc = __fmaf_rn(tile[lane + k][c], w[k * 96 + c], acc);
+    }
+    y[t] = fminf(fmaxf(acc, -1.0f), 1.0f);
+}
+
 // cos/sin [rows, dim] from inv[dim/2], position t, duplicated across the two halves.
 extern "C" __global__ void rope_cos_sin_f32(
     const float* __restrict__ inv, float* __restrict__ cosv, float* __restrict__ sinv,
