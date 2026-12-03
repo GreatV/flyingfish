@@ -130,10 +130,13 @@ pub struct Flash {
     score: Option<Score>,
     tile: usize,
     shared: u32,
+    threads: u32,
     split: Option<Split>,
     windows: Option<Windows>,
     position: u64,
     position_limit: u32,
+    #[cfg(feature = "cuda")]
+    full_q128: Option<CudaFunction>,
 }
 
 #[cfg(feature = "cuda")]
@@ -305,6 +308,85 @@ struct Split {
     capacity: usize,
     parts: u32,
     chunk: u32,
+    shared: u32,
+}
+
+#[cfg(feature = "cuda")]
+const SM80_D512_SMEM_BYTES: u32 = 131_072;
+#[cfg(feature = "cuda")]
+const SM80_D256_SMEM_BYTES: u32 = 131_072;
+#[cfg(feature = "cuda")]
+const SM80_164K_THREADS: u32 = 256;
+
+#[cfg(feature = "cuda")]
+pub(crate) fn sm80_164k_plan(
+    sm: u32,
+    head_dim: usize,
+    optin_shared_bytes: usize,
+) -> Option<(usize, u32, u32)> {
+    if sm != 80 {
+        return None;
+    }
+    let (tile, shared) = match head_dim {
+        512 => (64usize, SM80_D512_SMEM_BYTES),
+        256 => (128usize, SM80_D256_SMEM_BYTES),
+        _ => return None,
+    };
+    (optin_shared_bytes >= shared as usize).then_some((tile, shared, SM80_164K_THREADS))
+}
+
+#[cfg(feature = "cuda")]
+fn sm80_native_names(head_dim: usize, score: Option<Score>) -> &'static [&'static str] {
+    let bidir_256 = if score.as_ref().is_some_and(|s| s.scale != 0.0625) {
+        "attention_prefill_d256_bidirectional_scored_sm80"
+    } else {
+        "attention_prefill_d256_bidirectional_sm80"
+    };
+    if head_dim == 512 {
+        &[
+            "attention_prefill_d512_sm80",
+            "attention_prefill_d512_bidirectional_sm80",
+        ]
+    } else if let Some(score) = score {
+        if score.window_left.is_some() {
+            if bidir_256 == "attention_prefill_d256_bidirectional_scored_sm80" {
+                &[
+                    "attention_prefill_d256_window_sm80",
+                    "attention_prefill_d256_bidirectional_scored_sm80",
+                    "attention_prefill_d256_symmetric_sm80",
+                    "attention_prefill_d256_blocks_sm80",
+                ]
+            } else {
+                &[
+                    "attention_prefill_d256_window_sm80",
+                    "attention_prefill_d256_bidirectional_sm80",
+                    "attention_prefill_d256_symmetric_sm80",
+                    "attention_prefill_d256_blocks_sm80",
+                ]
+            }
+        } else if bidir_256 == "attention_prefill_d256_bidirectional_scored_sm80" {
+            &[
+                "attention_prefill_d256_scored_sm80",
+                "attention_prefill_d256_bidirectional_scored_sm80",
+                "attention_prefill_d256_symmetric_sm80",
+                "attention_prefill_d256_blocks_sm80",
+            ]
+        } else {
+            &[
+                "attention_prefill_d256_scored_sm80",
+                "attention_prefill_d256_bidirectional_sm80",
+                "attention_prefill_d256_symmetric_sm80",
+                "attention_prefill_d256_blocks_sm80",
+            ]
+        }
+    } else {
+        &[
+            "attention_prefill_d256_sm80",
+            "attention_prefill_d256_bidirectional_sm80",
+            "attention_prefill_d256_symmetric_sm80",
+            "attention_prefill_d256_blocks_sm80",
+        ]
+    }
 }
 
 // D128 native prefill requires head_dim 128 and q_heads a multiple of kv_heads.
@@ -322,6 +404,7 @@ fn check_native_function(
     ctx: &Arc<crate::backend::gpu::CudaContext>,
     function: &CudaFunction,
     name: &str,
+    threads: u32,
     dynamic_shared: u32,
     set_dynamic: bool,
 ) -> Result<i64> {
@@ -354,7 +437,7 @@ fn check_native_function(
     #[cfg(feature = "rocm")]
     {
         ensure!(
-            function.max_threads_per_block()? >= 128
+            function.max_threads_per_block()? >= threads as i32
                 && function.local_size_bytes()? == 0
                 && function.shared_size_bytes()? as usize <= optin,
             "HIP native prefill {name} resources exceed device limits"
@@ -364,7 +447,7 @@ fn check_native_function(
         }
     }
     let active = function
-        .occupancy_max_active_blocks_per_multiprocessor(128, dynamic_shared as usize, None)
+        .occupancy_max_active_blocks_per_multiprocessor(threads, dynamic_shared as usize, None)
         .with_context(|| format!("{name} active blocks per SM"))?;
     ensure!(
         active > 0,
@@ -399,7 +482,7 @@ impl Split {
         let partial = module.load_function("attention_partial_d512")?;
         let merge = module.load_function("attention_merge_d512")?;
         for function in [&partial, &merge] {
-            check_native_function(ctx, function, "attention_d512_split", 0, true)?;
+            check_native_function(ctx, function, "attention_d512_split", 128, 0, true)?;
         }
         let resident =
             partial.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? as usize;
@@ -438,6 +521,7 @@ impl Split {
             capacity,
             parts: u32::try_from(parts)?,
             chunk: u32::try_from(chunk)?,
+            shared: 0,
         })
     }
 }
@@ -458,7 +542,7 @@ impl Split {
         let merge = module.load_function("attention_merge_d512")?;
         let partial_shared = d512_dynamic_shared_bytes(super::cubin::capability(ctx)?);
         for (function, shared) in [(&partial, partial_shared), (&merge, 0)] {
-            check_native_function(ctx, function, "attention_d512_split", shared, true)?;
+            check_native_function(ctx, function, "attention_d512_split", 128, shared, true)?;
         }
         let resident = partial.occupancy_max_active_blocks_per_multiprocessor(
             128,
@@ -499,6 +583,7 @@ impl Split {
             capacity,
             parts: u32::try_from(parts)?,
             chunk: u32::try_from(chunk)?,
+            shared: partial_shared,
         })
     }
 }
@@ -639,6 +724,18 @@ impl Flash {
         )
     }
 
+    // Compares resident Q-rows/SM: q128_resident * 128 >= baseline_resident * baseline_tile.
+    #[cfg(any(feature = "cuda", test))]
+    fn q128_qrow_occupancy_ok(
+        q128_resident: u32,
+        baseline_resident: u32,
+        baseline_tile: usize,
+    ) -> bool {
+        q128_resident > 0
+            && (q128_resident as usize).saturating_mul(crate::backend::setup::IMAGE_D128_Q128_TILE)
+                >= (baseline_resident as usize).saturating_mul(baseline_tile)
+    }
+
     pub(crate) fn with_full_single_probability(self) -> Result<Self> {
         ensure!(
             self.geometry[2] == 128 && self.score.is_none() && self.native.len() == 3,
@@ -688,12 +785,12 @@ impl Flash {
                     this.shared as i32,
                 )?;
                 let resident = function.occupancy_max_active_blocks_per_multiprocessor(
-                    128,
+                    this.threads,
                     this.shared as usize,
                     None,
                 )?;
                 let previous = this.native[1].occupancy_max_active_blocks_per_multiprocessor(
-                    128,
+                    this.threads,
                     this.shared as usize,
                     None,
                 )?;
@@ -712,6 +809,49 @@ impl Flash {
                     );
                 }
                 this.native[1] = function;
+                let optin = super::optin_shared_bytes(ctx)?;
+                if DeviceArchitecture::Cuda(sm).image_d128_q128_eligible(optin) {
+                    let q128_name = crate::backend::setup::IMAGE_D128_SINGLE_PV_Q128;
+                    let q128_shared = crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES;
+                    let q128 = module.load_function(q128_name)?;
+                    let q128_regs = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
+                    let q128_local = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+                    let q128_static = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
+                    ensure!(
+                        q128_local == 0 && q128_regs <= 255,
+                        "{q128_name} registers={q128_regs} local={q128_local}"
+                    );
+                    ensure!(
+                        q128_static + q128_shared as i32 <= i32::try_from(optin)?,
+                        "{q128_name} shared memory exceeds capacity"
+                    );
+                    q128.set_attribute(
+                        F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        q128_shared as i32,
+                    )?;
+                    let q128_resident = q128.occupancy_max_active_blocks_per_multiprocessor(
+                        128,
+                        q128_shared as usize,
+                        None,
+                    )?;
+                    ensure!(
+                        Self::q128_qrow_occupancy_ok(q128_resident, resident, this.tile),
+                        "{q128_name} Q-row occupancy {} < baseline {}",
+                        q128_resident as usize * crate::backend::setup::IMAGE_D128_Q128_TILE,
+                        resident as usize * this.tile
+                    );
+                    if crate::backend::diagnostics_enabled() {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"attention_probability": {
+                                "symbol":q128_name,"registers":q128_regs,"local_bytes":q128_local,
+                                "dynamic_shared_bytes":q128_shared,"resident_blocks":q128_resident,
+                                "previous_resident_blocks":resident
+                            }})
+                        );
+                    }
+                    this.full_q128 = Some(q128);
+                }
             } else if crate::backend::diagnostics_enabled() {
                 eprintln!(
                     "{}",
@@ -732,7 +872,7 @@ impl Flash {
             let name = "attention_prefill_d128_bidirectional_single_pv";
             let module = super::cubin::module(ctx, "attention")?;
             let function = module.load_function(name)?;
-            check_native_function(ctx, &function, name, 0, true)?;
+            check_native_function(ctx, &function, name, 128, 0, true)?;
             let resident = function.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
             let previous =
                 this.native[1].occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
@@ -827,12 +967,14 @@ impl Flash {
         score: Option<Score>,
         capacity: usize,
     ) -> Result<Self> {
-        let tile = Self::tile(head_dim)?;
+        let base_tile = Self::tile(head_dim)?;
         #[cfg(feature = "cuda")]
-        let dynamic_shared = if head_dim == 256 {
-            d256_dynamic_shared_bytes(super::cubin::capability(stream.context())?)
+        let sm = super::cubin::capability(stream.context())?;
+        #[cfg(feature = "cuda")]
+        let base_shared = if head_dim == 256 {
+            d256_dynamic_shared_bytes(sm)
         } else if head_dim == 512 {
-            d512_dynamic_shared_bytes(super::cubin::capability(stream.context())?)
+            d512_dynamic_shared_bytes(sm)
         } else {
             (384 * if head_dim == 72 { 128 } else { head_dim }) as u32
         };
@@ -844,8 +986,6 @@ impl Flash {
             matches!(head_dim, 64 | 72 | 128 | 256 | 512),
             "unsupported prefill attention head dimension {head_dim}"
         );
-        #[cfg(feature = "rocm")]
-        let dynamic_shared = 0;
         #[cfg(feature = "rocm")]
         ensure!(
             capacity >= rows,
@@ -859,20 +999,25 @@ impl Flash {
             "prefill LSE indexing exceeds u32"
         );
         #[cfg(feature = "cuda")]
-        let bidirectional_256 = if score.as_ref().is_some_and(|score| score.scale != 0.0625) {
-            "attention_prefill_d256_bidirectional_scored"
-        } else {
-            "attention_prefill_d256_bidirectional"
-        };
-        #[cfg(feature = "cuda")]
-        let native =
+        let (tile, dynamic_shared, threads, native) = {
+            let bidirectional_256 = if score.as_ref().is_some_and(|score| score.scale != 0.0625) {
+                "attention_prefill_d256_bidirectional_scored"
+            } else {
+                "attention_prefill_d256_bidirectional"
+            };
             if matches!(head_dim, 64 | 72 | 256 | 512) || native_d128(heads, kv_heads, head_dim) {
                 let ctx = stream.context();
                 ensure!(
                     heads <= super::max_grid_dim(ctx)?[1] as usize,
                     "prefill heads exceed grid limit"
                 );
-                let names: &[&str] = if matches!(head_dim, 64 | 72) {
+                let optin = super::optin_shared_bytes(ctx)?;
+                let sm80 = sm80_164k_plan(sm, head_dim, optin);
+                let (tile, dynamic_shared, threads) =
+                    sm80.unwrap_or((base_tile, base_shared, 128u32));
+                let names: &[&str] = if sm80.is_some() {
+                    sm80_native_names(head_dim, score)
+                } else if matches!(head_dim, 64 | 72) {
                     if head_dim == 72 {
                         &["attention_prefill_d72_bidirectional"]
                     } else {
@@ -919,15 +1064,19 @@ impl Flash {
                 let mut functions = Vec::with_capacity(names.len());
                 for name in names {
                     let function = module.load_function(name)?;
-                    check_native_function(ctx, &function, name, dynamic_shared, true)?;
+                    check_native_function(ctx, &function, name, threads, dynamic_shared, true)?;
                     functions.push(function);
                 }
-                functions
+                (tile, dynamic_shared, threads, functions)
             } else {
-                Vec::new()
-            };
+                (base_tile, base_shared, 128u32, Vec::new())
+            }
+        };
         #[cfg(feature = "rocm")]
-        let native = {
+        let (tile, dynamic_shared, threads, native) = {
+            let tile = base_tile;
+            let dynamic_shared = 0u32;
+            let threads = 128u32;
             let ctx = stream.context();
             ctx.require_wmma().context("native prefill attention")?;
             let [max_grid_x, max_grid_y, _] = super::max_grid_dim(ctx)?;
@@ -980,14 +1129,15 @@ impl Flash {
                 ]
             };
             let module = super::cubin::module(ctx, "attention")?;
-            names
+            let functions = names
                 .iter()
                 .map(|name| {
                     let function = module.load_function(name)?;
-                    check_native_function(ctx, &function, name, 0, true)?;
+                    check_native_function(ctx, &function, name, threads, 0, true)?;
                     Ok(function)
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            (tile, dynamic_shared, threads, functions)
         };
         #[cfg(feature = "cuda")]
         let sm90_prefill = if head_dim == 128 && score.is_none() {
@@ -1111,10 +1261,13 @@ impl Flash {
             score,
             tile,
             shared: dynamic_shared,
+            threads,
             split,
             windows: None,
             position: 0,
             position_limit: 0,
+            #[cfg(feature = "cuda")]
+            full_q128: None,
         })
     }
 
@@ -1201,10 +1354,12 @@ impl Flash {
                 score: Some(score),
                 tile,
                 shared: dynamic_shared,
+                threads: 128,
                 split: None,
                 windows: None,
                 position: 0,
                 position_limit: 0,
+                full_q128: None,
             })
         }
     }
@@ -1369,12 +1524,12 @@ impl Flash {
         };
         let function = load(name)?;
         let set_dynamic = shared > self.shared;
-        let active = check_native_function(ctx, &function, name, shared, set_dynamic)?;
+        let active = check_native_function(ctx, &function, name, 128, shared, set_dynamic)?;
         #[cfg(feature = "cuda")]
         if name == VAE_D64_SINGLE_PV || name == VAE_D64_SINGLE_PV_Q128 {
             let residual = load(VAE_D64_WINDOWS)?;
             let previous =
-                check_native_function(ctx, &residual, VAE_D64_WINDOWS, self.shared, false)?;
+                check_native_function(ctx, &residual, VAE_D64_WINDOWS, 128, self.shared, false)?;
             ensure!(
                 active * i64::from(tile) >= previous * 64,
                 "{name} resident Q rows/SM {} below {VAE_D64_WINDOWS} {}",
@@ -1998,7 +2153,7 @@ impl Flash {
                             .launch(LaunchConfig {
                                 grid_dim: grid,
                                 block_dim: (128, 1, 1),
-                                shared_mem_bytes: self.shared,
+                                shared_mem_bytes: split.shared,
                             })?;
                         self.stream
                             .launch_builder(&split.merge)
@@ -2048,7 +2203,7 @@ impl Flash {
                             shape.q_heads as u32,
                             1,
                         ),
-                        block_dim: (128, 1, 1),
+                        block_dim: (self.threads, 1, 1),
                         shared_mem_bytes: self.shared,
                     })?;
                     return Ok(());
@@ -2080,8 +2235,31 @@ impl Flash {
                             shape.q_heads as u32,
                             1,
                         ),
-                        block_dim: (128, 1, 1),
+                        block_dim: (self.threads, 1, 1),
                         shared_mem_bytes: self.shared,
+                    })?;
+                    return Ok(());
+                }
+                #[cfg(feature = "cuda")]
+                if mode == 1
+                    && !window
+                    && shape.rows >= crate::backend::setup::IMAGE_D128_Q128_TILE
+                    && let Some(q128) = &self.full_q128
+                {
+                    drop(launch);
+                    let mut q128_launch = self.stream.launch_builder(q128);
+                    q128_launch.arg(&args).arg(&extent);
+                    q128_launch.launch(LaunchConfig {
+                        grid_dim: (
+                            shape
+                                .rows
+                                .div_ceil(crate::backend::setup::IMAGE_D128_Q128_TILE)
+                                as u32,
+                            shape.q_heads as u32,
+                            1,
+                        ),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES,
                     })?;
                     return Ok(());
                 }
@@ -2103,7 +2281,7 @@ impl Flash {
                         shape.q_heads as u32,
                         1,
                     ),
-                    block_dim: (128, 1, 1),
+                    block_dim: (self.threads, 1, 1),
                     shared_mem_bytes: self.shared,
                 })?;
             }
@@ -3828,6 +4006,489 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn d128_res_and_d256_sm80_sm120_pipelined_sass_and_occupancy() -> Result<()> {
+        let cuobjdump = std::env::var_os("CUDA_HOME")
+            .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
+        let parse_field = |line: &str, key: &str| -> Option<usize> {
+            let start = line.find(key)? + key.len();
+            let digits: String = line[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse().ok()
+        };
+        let active_ctas = |sm: u32, regs: usize, dyn_smem: usize, static_smem: usize| -> usize {
+            let reg_per_warp = (regs * 32).div_ceil(256) * 256;
+            let ctas_reg = 16_384 / reg_per_warp;
+            let sm_smem = if sm == 80 { 167_936 } else { 102_400 };
+            let smem_cta = (dyn_smem + static_smem).div_ceil(1024) * 1024;
+            let ctas_smem = sm_smem / smem_cta;
+            let max_ctas = if sm == 80 { 16 } else { 12 };
+            ctas_reg.min(ctas_smem).min(max_ctas)
+        };
+        let specs: [(&str, usize, usize, usize, usize, usize); 13] = [
+            (
+                "attention_prefill_d128_bidirectional_single_pv",
+                256,
+                144,
+                49_152,
+                168,
+                255,
+            ),
+            ("attention_prefill_d128", 384, 144, 49_152, 168, 255),
+            (
+                "attention_prefill_d128_bidirectional",
+                384,
+                144,
+                49_152,
+                168,
+                255,
+            ),
+            ("attention_prefill_d128_prefix", 384, 144, 49_152, 168, 255),
+            ("attention_prefill_d128_window", 384, 144, 49_152, 168, 255),
+            (
+                "attention_prefill_d72_bidirectional",
+                384,
+                144,
+                49_152,
+                168,
+                255,
+            ),
+            ("attention_prefill_d256", 512, 288, 98_304, 255, 250),
+            (
+                "attention_prefill_d256_bidirectional",
+                512,
+                288,
+                98_304,
+                255,
+                250,
+            ),
+            (
+                "attention_prefill_d256_symmetric",
+                512,
+                288,
+                98_304,
+                255,
+                250,
+            ),
+            ("attention_prefill_d256_scored", 512, 288, 98_304, 255, 250),
+            (
+                "attention_prefill_d256_bidirectional_scored",
+                512,
+                288,
+                98_304,
+                255,
+                250,
+            ),
+            ("attention_prefill_d256_window", 512, 288, 98_304, 255, 250),
+            ("attention_prefill_d256_blocks", 512, 288, 98_304, 255, 250),
+        ];
+        for sm in [80u32, 120u32] {
+            let Some(bytes) = super::super::cubin::bytes("attention_native", sm) else {
+                continue;
+            };
+            let path = std::env::temp_dir().join(format!(
+                "attention-native-pipe-sm{sm}-{}.cubin",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).with_context(|| format!("write sm_{sm} cubin"))?;
+            let sass_out = std::process::Command::new(&cuobjdump)
+                .arg("-sass")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -sass")?;
+            let res_out = std::process::Command::new(&cuobjdump)
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -res-usage")?;
+            let _ = std::fs::remove_file(&path);
+            ensure!(
+                sass_out.status.success(),
+                "cuobjdump -sass sm_{sm} failed: {}",
+                String::from_utf8_lossy(&sass_out.stderr)
+            );
+            ensure!(
+                res_out.status.success(),
+                "cuobjdump -res-usage sm_{sm} failed: {}",
+                String::from_utf8_lossy(&res_out.stderr)
+            );
+            let sass = String::from_utf8_lossy(&sass_out.stdout);
+            let res = String::from_utf8_lossy(&res_out.stdout);
+            for (symbol, exp_hmma, exp_ldsm, dyn_smem, max_reg_80, max_reg_120) in specs {
+                // sm_80 D=256 dispatches to 256T BQ=128 *_sm80 kernels (checked in sm80_164k_plan_and_cubin).
+                if sm == 80 && dyn_smem == 98_304 {
+                    continue;
+                }
+                let marker = format!("Function : {symbol}\n");
+                let pos = sass
+                    .find(&marker)
+                    .with_context(|| format!("sm_{sm} missing {symbol}"))?;
+                let rest = &sass[pos + marker.len()..];
+                let end = rest.find("Function :").unwrap_or(rest.len());
+                let body = &rest[..end];
+                let res_marker = format!("Function {symbol}:");
+                let res_line = res
+                    .lines()
+                    .skip_while(|line| !line.contains(&res_marker))
+                    .nth(1)
+                    .with_context(|| format!("sm_{sm} missing res-usage for {symbol}"))?;
+                let reg = parse_field(res_line, "REG:")
+                    .with_context(|| format!("sm_{sm} {symbol} REG missing"))?;
+                let stack = parse_field(res_line, "STACK:")
+                    .with_context(|| format!("sm_{sm} {symbol} STACK missing"))?;
+                let local = parse_field(res_line, "LOCAL:")
+                    .with_context(|| format!("sm_{sm} {symbol} LOCAL missing"))?;
+                let shared = parse_field(res_line, "SHARED:")
+                    .with_context(|| format!("sm_{sm} {symbol} SHARED missing"))?;
+                let ops: Vec<&str> = body
+                    .split_whitespace()
+                    .map(|w| w.trim_end_matches(';'))
+                    .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    .collect();
+                let hmma = ops
+                    .iter()
+                    .filter(|op| op.starts_with("HMMA.16816."))
+                    .count();
+                let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
+                let spills = ops
+                    .iter()
+                    .filter(|op| {
+                        **op == "STL"
+                            || op.starts_with("STL.")
+                            || **op == "LDL"
+                            || op.starts_with("LDL.")
+                    })
+                    .count();
+                let ctas = active_ctas(sm, reg, dyn_smem, shared);
+                let max_reg = if sm == 80 { max_reg_80 } else { max_reg_120 };
+                let min_ctas = if dyn_smem == 98_304 {
+                    1
+                } else if sm == 80 {
+                    3
+                } else {
+                    2
+                };
+                println!(
+                    "ATTN_PIPE_SASS sm={sm} {symbol} REG={reg} CTAS={ctas} HMMA={hmma} LDSM={ldsm} STACK={stack} LOCAL={local} SPILLS={spills}"
+                );
+                ensure!(
+                    hmma == exp_hmma
+                        && ldsm == exp_ldsm
+                        && stack == 0
+                        && local == 0
+                        && spills == 0
+                        && reg <= max_reg
+                        && ctas >= min_ctas,
+                    "sm_{sm} {symbol} REG={reg} (max {max_reg}) CTAS={ctas} (min {min_ctas}) HMMA={hmma} (exp {exp_hmma}) LDSM={ldsm} (exp {exp_ldsm}) STACK={stack} LOCAL={local} SPILLS={spills}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; D128 residual and D256 pipelined equivalence"]
+    fn d128_res_and_d256_pipelined_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream()?;
+        let sm = super::super::cubin::capability(&ctx)?;
+        if sm < 80 {
+            return Ok(());
+        }
+        let (out_max_lim, out_rms_lim, lse_max_lim) = (3.0e-2f64, 4.0e-3f64, 2.0e-2f64);
+        let cases = [
+            ("d128-causal", 128, 8, 2, "causal", 73, 17, 90, 0, None),
+            (
+                "d128-bidir",
+                128,
+                8,
+                2,
+                "bidirectional",
+                73,
+                0,
+                137,
+                0,
+                None,
+            ),
+            ("d128-prefix", 128, 8, 2, "prefix", 73, 0, 137, 64, None),
+            ("d128-window", 128, 32, 4, "window", 73, 17, 90, 31, None),
+            (
+                "d72-bidir",
+                72,
+                8,
+                8,
+                "bidirectional",
+                73,
+                0,
+                137,
+                0,
+                Some(1.0 / 72.0f32.sqrt()),
+            ),
+            ("d256-causal", 256, 8, 2, "causal", 73, 17, 90, 0, None),
+            (
+                "d256-bidir",
+                256,
+                8,
+                2,
+                "bidirectional",
+                73,
+                0,
+                137,
+                0,
+                None,
+            ),
+            (
+                "d256-scored",
+                256,
+                8,
+                2,
+                "causal",
+                73,
+                17,
+                90,
+                0,
+                Some(0.1f32),
+            ),
+            (
+                "d256-bidir-scored",
+                256,
+                8,
+                2,
+                "bidirectional",
+                73,
+                0,
+                137,
+                0,
+                Some(0.1f32),
+            ),
+            (
+                "d256-window",
+                256,
+                8,
+                2,
+                "window",
+                73,
+                17,
+                90,
+                31,
+                Some(0.1f32),
+            ),
+            (
+                "d256-symmetric",
+                256,
+                8,
+                2,
+                "symmetric",
+                73,
+                0,
+                137,
+                31,
+                Some(0.1f32),
+            ),
+        ];
+        for (name, d, hq, hkv, mode, rows, start, keys, extent, scale) in cases {
+            let capacity = keys + 16;
+            let case = Case {
+                name: name.into(),
+                d,
+                hq,
+                hkv,
+                mode: mode.into(),
+                seed: 53,
+                rows,
+                start,
+                keys,
+                extent,
+                capacity,
+                pitch: hq * d + 32,
+                scale,
+            };
+            let mut buffers = case.buffers(&stream)?;
+            let mut op = case.binding(&stream)?;
+            case.run(&mut op, &mut buffers)?;
+            let out_host = stream.clone_dtoh(&buffers.out)?;
+            let lse_host = stream.clone_dtoh(&op.lse)?;
+            let q_host = stream.clone_dtoh(&buffers.q)?;
+            let k_host = stream.clone_dtoh(&buffers.k)?;
+            let v_host = stream.clone_dtoh(&buffers.v)?;
+            let inv_scale = f64::from(scale.unwrap_or_else(|| {
+                if d == 256 {
+                    0.0625
+                } else {
+                    std::f32::consts::FRAC_1_SQRT_2 / 8.0
+                }
+            }));
+            let mut ref_out = Vec::with_capacity(rows * hq * d);
+            let mut ref_lse = Vec::with_capacity(rows * hq);
+            for row in 0..rows {
+                for h in 0..hq {
+                    let kvh = h * hkv / hq;
+                    let valid: Vec<usize> = (0..keys).filter(|&k| visible(&case, row, k)).collect();
+                    let mut scores = Vec::with_capacity(valid.len());
+                    for &k_idx in &valid {
+                        let mut dot = 0.0f64;
+                        for dim in 0..d {
+                            dot += q_host[row * case.pitch + h * d + dim].to_f64()
+                                * k_host[(kvh * capacity + k_idx) * d + dim].to_f64();
+                        }
+                        scores.push(dot * inv_scale);
+                    }
+                    let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let w: Vec<f64> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                    let sum: f64 = w.iter().sum();
+                    ref_lse.push(max_s + sum.ln());
+                    for dim in 0..d {
+                        let acc: f64 = w
+                            .iter()
+                            .zip(&valid)
+                            .map(|(wt, &k_idx)| {
+                                (wt / sum) * v_host[(kvh * capacity + k_idx) * d + dim].to_f64()
+                            })
+                            .sum();
+                        ref_out.push(acc);
+                    }
+                }
+            }
+            let actual: Vec<f64> = out_host[..rows * hq * d]
+                .iter()
+                .map(|v| v.to_f64())
+                .collect();
+            let lse_ref = &lse_host;
+            let actual_lse: Vec<f64> = (0..rows)
+                .flat_map(|r| (0..hq).map(move |h| f64::from(lse_ref[h * rows + r])))
+                .collect();
+            let (out_max, out_rms) = errors(&actual, &ref_out, true)?;
+            let (lse_max, _) = errors(&actual_lse, &ref_lse, true)?;
+            println!(
+                "ATTN_PIPE_GPU name={name} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e}"
+            );
+            ensure!(
+                out_max <= out_max_lim && out_rms <= out_rms_lim && lse_max <= lse_max_lim,
+                "DEFECT {name} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e}"
+            );
+            if matches!(name, "d128-causal" | "d256-causal") {
+                let mut shifted_q = q_host.clone();
+                shifted_q.rotate_left(case.pitch);
+                stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
+                case.run(&mut op, &mut buffers)?;
+                let wrong: Vec<f64> = stream.clone_dtoh(&buffers.out)?[..rows * hq * d]
+                    .iter()
+                    .map(|v| v.to_f64())
+                    .collect();
+                let (wrong_max, _) = errors(&wrong, &ref_out, true)?;
+                ensure!(
+                    wrong_max > out_max_lim,
+                    "RUNNER_FAIL Q-shift control did not fail for {name}: wrong_max={wrong_max:e}"
+                );
+            }
+        }
+        // D256 image-blocks mode (MODE == 5).
+        let (d, hq, hkv, rows, keys, window, scale) = (256, 8, 2, 73, 137, 31, 0.1f32);
+        let capacity = keys + 16;
+        let case = Case {
+            name: "d256-blocks".into(),
+            d,
+            hq,
+            hkv,
+            mode: "window".into(),
+            seed: 59,
+            rows,
+            start: 0,
+            keys,
+            extent: window,
+            capacity,
+            pitch: hq * d + 32,
+            scale: Some(scale),
+        };
+        let mut blocks_host = Vec::with_capacity(keys * 2);
+        for q in 0..keys {
+            if (64..96).contains(&q) {
+                blocks_host.push(64u32);
+                blocks_host.push(96u32);
+            } else {
+                blocks_host.push(q as u32);
+                blocks_host.push(q as u32 + 1);
+            }
+        }
+        let blocks_dev = stream.clone_htod(&blocks_host)?;
+        let mut buffers = case.buffers(&stream)?;
+        let mut op = case.binding(&stream)?;
+        op.run_masked(Query {
+            q: &buffers.q,
+            q_row_stride: case.pitch,
+            k: &buffers.k,
+            v: &buffers.v,
+            out: &mut buffers.out,
+            shape: Shape {
+                rows,
+                start: 0,
+                q_heads: hq,
+                kv_heads: hkv,
+                capacity,
+                head_dim: d,
+                causal: true,
+                window_left: Some(window),
+            },
+            keys,
+            prefix: None,
+            image_blocks: Some((&blocks_dev, 0)),
+        })?;
+        let out_host = stream.clone_dtoh(&buffers.out)?;
+        let q_host = stream.clone_dtoh(&buffers.q)?;
+        let k_host = stream.clone_dtoh(&buffers.k)?;
+        let v_host = stream.clone_dtoh(&buffers.v)?;
+        let mut ref_out = Vec::with_capacity(rows * hq * d);
+        for row in 0..rows {
+            let lo = row.saturating_sub(window);
+            let hi = (row + 1).max(blocks_host[row * 2 + 1] as usize).min(keys);
+            for h in 0..hq {
+                let kvh = h * hkv / hq;
+                let mut scores = Vec::with_capacity(hi - lo);
+                for k_idx in lo..hi {
+                    let mut dot = 0.0f64;
+                    for dim in 0..d {
+                        dot += q_host[row * case.pitch + h * d + dim].to_f64()
+                            * k_host[(kvh * capacity + k_idx) * d + dim].to_f64();
+                    }
+                    scores.push(dot * f64::from(scale));
+                }
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let w: Vec<f64> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                let sum: f64 = w.iter().sum();
+                for dim in 0..d {
+                    let acc: f64 = w
+                        .iter()
+                        .enumerate()
+                        .map(|(off, wt)| {
+                            (wt / sum) * v_host[(kvh * capacity + lo + off) * d + dim].to_f64()
+                        })
+                        .sum();
+                    ref_out.push(acc);
+                }
+            }
+        }
+        let actual: Vec<f64> = out_host[..rows * hq * d]
+            .iter()
+            .map(|v| v.to_f64())
+            .collect();
+        let (out_max, out_rms) = errors(&actual, &ref_out, true)?;
+        println!("ATTN_PIPE_GPU name=d256-blocks out_max={out_max:e} out_rms={out_rms:e}");
+        ensure!(
+            out_max <= out_max_lim && out_rms <= out_rms_lim,
+            "DEFECT d256-blocks out_max={out_max:e} out_rms={out_rms:e}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn split_chunks_cover_each_key_once() {
         for capacity in [1usize, 31, 32, 33, 129, 131072, 262144] {
@@ -4166,8 +4827,11 @@ mod tests {
         )?;
         assert_eq!(flash_split.shared, d512_dynamic_shared_bytes(sm));
         ensure!(
-            flash_split.split.as_ref().is_some_and(|sp| sp.parts > 1),
-            "expected split D512 parts > 1"
+            flash_split
+                .split
+                .as_ref()
+                .is_some_and(|sp| sp.parts > 1 && sp.shared == d512_dynamic_shared_bytes(sm)),
+            "expected split D512 parts > 1 with architecture-specific shared memory"
         );
         let q_s = fill_q(rows_s);
         let (k_s, v_s) = fill_kv(cap_s);
@@ -4221,6 +4885,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn d128_single_pv_sm86_pipelined_sass_and_occupancy() -> Result<()> {
+        let Some(bytes) = super::super::cubin::bytes("attention_native", 86) else {
+            return Ok(());
+        };
+        let cuobjdump = std::env::var_os("CUDA_HOME")
+            .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
+        let path = std::env::temp_dir().join(format!(
+            "attention-native-sm86-{}.cubin",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).context("write attention_native sm_86 cubin")?;
+        let sass_out = std::process::Command::new(&cuobjdump)
+            .arg("-sass")
+            .arg(&path)
+            .output()
+            .context("cuobjdump -sass")?;
+        let res_out = std::process::Command::new(&cuobjdump)
+            .arg("-res-usage")
+            .arg(&path)
+            .output()
+            .context("cuobjdump -res-usage")?;
+        let _ = std::fs::remove_file(&path);
+        ensure!(
+            sass_out.status.success(),
+            "cuobjdump -sass sm_86 failed: {}",
+            String::from_utf8_lossy(&sass_out.stderr)
+        );
+        ensure!(
+            res_out.status.success(),
+            "cuobjdump -res-usage sm_86 failed: {}",
+            String::from_utf8_lossy(&res_out.stderr)
+        );
+        let sass = String::from_utf8_lossy(&sass_out.stdout);
+        let res = String::from_utf8_lossy(&res_out.stdout);
+        let parse_field = |line: &str, key: &str| -> Option<usize> {
+            let start = line.find(key)? + key.len();
+            let digits: String = line[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse().ok()
+        };
+        let symbol = "attention_prefill_d128_bidirectional_single_pv";
+        let marker = format!("Function : {symbol}\n");
+        let pos = sass
+            .find(&marker)
+            .with_context(|| format!("sm_86 missing {symbol}"))?;
+        let rest = &sass[pos + marker.len()..];
+        let end = rest.find("Function :").unwrap_or(rest.len());
+        let body = &rest[..end];
+        let res_marker = format!("Function {symbol}:");
+        let res_line = res
+            .lines()
+            .skip_while(|line| !line.contains(&res_marker))
+            .nth(1)
+            .with_context(|| format!("sm_86 missing res-usage for {symbol}"))?;
+        let reg = parse_field(res_line, "REG:").context("sm_86 REG missing")?;
+        let stack = parse_field(res_line, "STACK:").context("sm_86 STACK missing")?;
+        let local = parse_field(res_line, "LOCAL:").context("sm_86 LOCAL missing")?;
+        let shared = parse_field(res_line, "SHARED:").context("sm_86 SHARED missing")?;
+        let ops: Vec<&str> = body
+            .split_whitespace()
+            .map(|w| w.trim_end_matches(';'))
+            .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            .collect();
+        let hmma = ops
+            .iter()
+            .filter(|op| op.starts_with("HMMA.16816."))
+            .count();
+        let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
+        let spills = ops
+            .iter()
+            .filter(|op| {
+                **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
+            })
+            .count();
+        let reg_per_warp = (reg * 32).div_ceil(256) * 256;
+        let ctas_reg = 16_384 / reg_per_warp;
+        let smem_cta = (49_152 + shared).div_ceil(1024) * 1024;
+        let ctas_smem = 102_400 / smem_cta;
+        let ctas = ctas_reg.min(ctas_smem).min(12);
+        println!(
+            "ATTN_SM86_SASS {symbol} REG={reg} CTAS={ctas} HMMA={hmma} LDSM={ldsm} STACK={stack} LOCAL={local} SHARED={shared} SPILLS={spills}"
+        );
+        ensure!(
+            hmma == 256
+                && ldsm == 144
+                && stack == 0
+                && local == 0
+                && spills == 0
+                && reg <= 168
+                && ctas >= 2,
+            "sm_86 {symbol} REG={reg} CTAS={ctas} HMMA={hmma} LDSM={ldsm} STACK={stack} LOCAL={local} SPILLS={spills}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -4597,7 +5362,9 @@ mod tests {
     fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
         let ctx = crate::backend::gpu::CudaContext::new(0)?;
         let s = ctx.new_stream()?;
-        let fp16 = super::super::cubin::capability(&ctx)? < 80;
+        let sm = super::super::cubin::capability(&ctx)?;
+        let optin = super::super::optin_shared_bytes(&ctx)?;
+        let fp16 = sm < 80;
         let word = |x: f32| {
             if fp16 {
                 bf16::from_bits(half::f16::from_f32(x).to_bits())
@@ -4607,7 +5374,9 @@ mod tests {
         };
         let (hq, hkv, d, prefix, cap) = (16usize, 4usize, 256usize, 7usize, 96usize);
         let mut flash = Flash::new(s.clone(), 65, hq, hkv, d)?;
-        assert_eq!(flash.shared, if fp16 { 65536 } else { 98304 });
+        let expected_shared = sm80_164k_plan(sm, d, optin)
+            .map_or(if fp16 { 65536 } else { 98304 }, |(_, shared, _)| shared);
+        assert_eq!(flash.shared, expected_shared);
         let mut keys = vec![word(0.0); hkv * cap * d];
         let mut values = vec![word(0.0); hkv * cap * d];
         for group in 0..hkv {
@@ -8021,6 +8790,602 @@ mod tests {
             "PASS HIP_FLASH cells={} disjoint_windows=8 defects=0",
             cases.len()
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn d128_q128_native_cubin_is_present_on_sm80_spill_free_and_absent_on_other_arches()
+    -> Result<()> {
+        let cuobjdump = std::env::var_os("CUDA_HOME")
+            .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
+        let symbol = crate::backend::setup::IMAGE_D128_SINGLE_PV_Q128;
+        let sms = crate::backend::cuda::cubin::arches();
+        ensure!(!sms.is_empty(), "attention_native cubin missing");
+        let parse_field = |line: &str, key: &str| -> Option<u32> {
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix(key)?.parse::<u32>().ok())
+        };
+        for &sm in sms {
+            let bytes = crate::backend::cuda::cubin::bytes("attention_native", sm)
+                .with_context(|| format!("attention_native cubin sm_{sm}"))?;
+            let path = std::env::temp_dir()
+                .join(format!("attn-d128-q128-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("write attention_native cubin")?;
+            let sass_out = std::process::Command::new(&cuobjdump)
+                .arg("-sass")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -sass")?;
+            let res_out = std::process::Command::new(&cuobjdump)
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -res-usage")?;
+            let _ = std::fs::remove_file(&path);
+            ensure!(
+                sass_out.status.success(),
+                "cuobjdump -sass sm_{sm} failed: {}",
+                String::from_utf8_lossy(&sass_out.stderr)
+            );
+            ensure!(
+                res_out.status.success(),
+                "cuobjdump -res-usage sm_{sm} failed: {}",
+                String::from_utf8_lossy(&res_out.stderr)
+            );
+            let sass = String::from_utf8_lossy(&sass_out.stdout);
+            let res = String::from_utf8_lossy(&res_out.stdout);
+            let marker = format!("Function : {symbol}\n");
+            let found = sass.find(&marker).map(|pos| {
+                let rest = &sass[pos + marker.len()..];
+                let end = rest.find("Function :").unwrap_or(rest.len());
+                &rest[..end]
+            });
+            if sm == 80 {
+                let body = found.with_context(|| format!("sm_{sm} missing {symbol}"))?;
+                let res_marker = format!("Function {symbol}:");
+                let res_line = res
+                    .lines()
+                    .skip_while(|line| !line.contains(&res_marker))
+                    .nth(1)
+                    .with_context(|| format!("sm_{sm} missing res-usage for {symbol}"))?;
+                let reg = parse_field(res_line, "REG:")
+                    .with_context(|| format!("sm_{sm} {symbol} REG missing in {res_line}"))?;
+                let stack = parse_field(res_line, "STACK:")
+                    .with_context(|| format!("sm_{sm} {symbol} STACK missing in {res_line}"))?;
+                let local = parse_field(res_line, "LOCAL:")
+                    .with_context(|| format!("sm_{sm} {symbol} LOCAL missing in {res_line}"))?;
+                let ops: Vec<&str> = body
+                    .split_whitespace()
+                    .map(|w| w.trim_end_matches(';'))
+                    .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    .collect();
+                let hmma = ops
+                    .iter()
+                    .filter(|op| op.starts_with("HMMA.16816."))
+                    .count();
+                let ldsm_m88 = ops
+                    .iter()
+                    .filter(|op| op.starts_with("LDSM.16.M88.4"))
+                    .count();
+                let ldsm_mt88 = ops
+                    .iter()
+                    .filter(|op| op.starts_with("LDSM.16.MT88.4"))
+                    .count();
+                let spills = ops
+                    .iter()
+                    .filter(|op| {
+                        **op == "STL"
+                            || op.starts_with("STL.")
+                            || **op == "LDL"
+                            || op.starts_with("LDL.")
+                    })
+                    .count();
+                println!(
+                    "ATTN_D128_Q128_SASS sm_{sm} HMMA={hmma} LDSM_M88={ldsm_m88} LDSM_MT88={ldsm_mt88} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+                );
+                ensure!(
+                    hmma >= 256
+                        && ldsm_m88 >= 48
+                        && ldsm_mt88 >= 32
+                        && reg <= 255
+                        && stack == 0
+                        && local == 0
+                        && spills == 0,
+                    "sm_{sm} {symbol} HMMA={hmma} LDSM_M88={ldsm_m88} LDSM_MT88={ldsm_mt88} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+                );
+            } else {
+                ensure!(found.is_none(), "sm_{sm} unexpectedly contains {symbol}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn q128_qrow_occupancy_accounts_for_double_tile() {
+        assert!(Flash::q128_qrow_occupancy_ok(2, 3, 64));
+        assert!(Flash::q128_qrow_occupancy_ok(2, 4, 64));
+        assert!(!Flash::q128_qrow_occupancy_ok(1, 3, 64));
+        assert!(!Flash::q128_qrow_occupancy_ok(0, 0, 64));
+        assert!(!Flash::q128_qrow_occupancy_ok(1, 2, 128));
+        assert!(Flash::q128_qrow_occupancy_ok(2, 2, 128));
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm80_cuobjdump_bin() -> std::path::PathBuf {
+        if let Some(home) = std::env::var_os("CUDA_HOME") {
+            let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        std::path::PathBuf::from("cuobjdump")
+    }
+
+    #[cfg(feature = "cuda")]
+    struct Sm80RefMask<'a> {
+        keys: usize,
+        prefix: Option<usize>,
+        window_right: Option<usize>,
+        image_blocks: Option<&'a [u32]>,
+    }
+
+    #[cfg(feature = "cuda")]
+    fn sm80_ref_f64(
+        q: &[bf16],
+        k: &[bf16],
+        v: &[bf16],
+        shape: Shape,
+        scale: f64,
+        mask: Sm80RefMask<'_>,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let gqa = shape.q_heads / shape.kv_heads;
+        let d = shape.head_dim;
+        let mut out = vec![0.0f64; shape.rows * shape.q_heads * d];
+        let mut lse = vec![0.0f64; shape.q_heads * shape.rows];
+        for r in 0..shape.rows {
+            let pos = shape.start + r;
+            let lo = shape.window_left.map_or(0, |w| pos.saturating_sub(w));
+            let hi = if let Some(blocks) = mask.image_blocks {
+                let end = blocks[pos * 2 + 1] as usize;
+                end.max(pos + 1).min(mask.keys)
+            } else if let Some(pref) = mask.prefix {
+                pref.max(pos + 1).min(mask.keys)
+            } else if let Some(right) = mask.window_right {
+                (pos + right + 1).min(mask.keys)
+            } else if !shape.causal {
+                mask.keys
+            } else {
+                (pos + 1).min(mask.keys)
+            };
+            for h in 0..shape.q_heads {
+                let kvh = h / gqa;
+                let q_off = (r * shape.q_heads + h) * d;
+                let mut scores = vec![f64::NEG_INFINITY; mask.keys];
+                let mut max_s = f64::NEG_INFINITY;
+                for (c, slot) in scores.iter_mut().enumerate().take(hi).skip(lo) {
+                    let k_off = (kvh * shape.capacity + c) * d;
+                    let mut dot = 0.0f64;
+                    for j in 0..d {
+                        dot += f64::from(q[q_off + j].to_f32()) * f64::from(k[k_off + j].to_f32());
+                    }
+                    let s = dot * scale;
+                    *slot = s;
+                    max_s = max_s.max(s);
+                }
+                let mut sum = 0.0f64;
+                for s in &mut scores {
+                    if s.is_finite() {
+                        *s = (*s - max_s).exp();
+                        sum += *s;
+                    } else {
+                        *s = 0.0;
+                    }
+                }
+                lse[h * shape.rows + r] = max_s + sum.ln();
+                for j in 0..d {
+                    let mut acc = 0.0f64;
+                    for (c, &w) in scores.iter().enumerate() {
+                        if w != 0.0 {
+                            let v_off = (kvh * shape.capacity + c) * d;
+                            acc += w * f64::from(v[v_off + j].to_f32());
+                        }
+                    }
+                    out[q_off + j] = acc / sum;
+                }
+            }
+        }
+        (out, lse)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sm80_164k_plan_and_cubin() -> Result<()> {
+        assert_eq!(sm80_164k_plan(80, 512, 166_912), Some((64, 131_072, 256)));
+        assert_eq!(sm80_164k_plan(80, 256, 166_912), Some((128, 131_072, 256)));
+        assert_eq!(sm80_164k_plan(80, 128, 166_912), None);
+        assert_eq!(sm80_164k_plan(80, 512, 101_376), None);
+        assert_eq!(sm80_164k_plan(80, 256, 101_376), None);
+        assert_eq!(sm80_164k_plan(80, 128, 49_152), None);
+        assert_eq!(sm80_164k_plan(80, 64, 166_912), None);
+        for sm in [75, 86, 89, 90, 120] {
+            for d in [128, 256, 512] {
+                assert_eq!(sm80_164k_plan(sm, d, 232_448), None);
+            }
+        }
+
+        let sm80_syms = [
+            "attention_prefill_d512_sm80",
+            "attention_prefill_d512_bidirectional_sm80",
+            "attention_prefill_d256_sm80",
+            "attention_prefill_d256_bidirectional_sm80",
+            "attention_prefill_d256_scored_sm80",
+            "attention_prefill_d256_bidirectional_scored_sm80",
+            "attention_prefill_d256_window_sm80",
+            "attention_prefill_d256_symmetric_sm80",
+            "attention_prefill_d256_blocks_sm80",
+        ];
+
+        if let Some(bytes89) = super::super::cubin::bytes("attention_native", 89) {
+            let p89 = std::env::temp_dir()
+                .join(format!("attn-sm80-check-89-{}.cubin", std::process::id()));
+            std::fs::write(&p89, bytes89)?;
+            let out = std::process::Command::new(sm80_cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&p89)
+                .output()
+                .context("cuobjdump sm_89")?;
+            let _ = std::fs::remove_file(&p89);
+            ensure!(out.status.success());
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for sym in sm80_syms {
+                ensure!(
+                    !txt.contains(&format!("Function {sym}:")),
+                    "{sym} leaked into sm_89 cubin"
+                );
+            }
+        }
+
+        if !super::super::cubin::arches().contains(&80) {
+            return Ok(());
+        }
+        let bytes = super::super::cubin::bytes("attention_native", 80)
+            .context("attention_native sm_80 cubin missing")?;
+        ensure!(&bytes[..4] == b"\x7fELF", "sm_80 cubin is not ELF");
+        let path =
+            std::env::temp_dir().join(format!("attn-sm80-check-80-{}.cubin", std::process::id()));
+        std::fs::write(&path, bytes)?;
+        let res_out = std::process::Command::new(sm80_cuobjdump_bin())
+            .arg("-res-usage")
+            .arg(&path)
+            .output()
+            .context("cuobjdump -res-usage sm_80")?;
+        let sass_out = std::process::Command::new(sm80_cuobjdump_bin())
+            .arg("-sass")
+            .arg(&path)
+            .output()
+            .context("cuobjdump -sass sm_80")?;
+        let _ = std::fs::remove_file(&path);
+        ensure!(res_out.status.success() && sass_out.status.success());
+        let res_text = String::from_utf8_lossy(&res_out.stdout);
+        let sass_text = String::from_utf8_lossy(&sass_out.stdout);
+
+        for removed in [
+            "attention_prefill_d128_sm80",
+            "attention_prefill_d128_bidirectional_sm80",
+            "attention_prefill_d128_bidirectional_single_pv_sm80",
+            "attention_prefill_d128_prefix_sm80",
+            "attention_prefill_d128_window_sm80",
+        ] {
+            ensure!(
+                !res_text.contains(&format!("Function {removed}:")),
+                "{removed} should not be compiled in sm_80 cubin"
+            );
+        }
+
+        for sym in sm80_syms {
+            let rmarker = format!("Function {sym}:");
+            let rrest = res_text
+                .find(&rmarker)
+                .map(|i| &res_text[i + rmarker.len()..])
+                .with_context(|| format!("{sym} missing from sm_80 res-usage"))?;
+            let rblock = &rrest[..rrest.find("Function ").unwrap_or(rrest.len())];
+            let field = |name: &str| -> Result<u32> {
+                rblock
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix(name)?.parse().ok())
+                    .with_context(|| format!("{sym} missing {name}"))
+            };
+            let (reg, stack, local) = (field("REG:")?, field("STACK:")?, field("LOCAL:")?);
+            let smarker = format!("Function : {sym}\n");
+            let sstart = sass_text
+                .find(&smarker)
+                .with_context(|| format!("{sym} missing from sm_80 SASS"))?
+                + smarker.len();
+            let srest = &sass_text[sstart..];
+            let sbody = &srest[..srest.find("Function :").unwrap_or(srest.len())];
+            let ops: Vec<&str> = sbody
+                .split_whitespace()
+                .map(|w| w.trim_end_matches(';'))
+                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                .collect();
+            let hmma = ops
+                .iter()
+                .filter(|o| o.starts_with("HMMA.16816.F32.BF16"))
+                .count();
+            let ldgsts = ops.iter().filter(|o| o.starts_with("LDGSTS.")).count();
+            let ldsm = ops.iter().filter(|o| o.starts_with("LDSM.")).count();
+            let spills = ops
+                .iter()
+                .filter(|&&o| {
+                    o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL.")
+                })
+                .count();
+            println!(
+                "SM80_ATTN_SASS sym={sym} REG={reg} STACK={stack} LOCAL={local} HMMA={hmma} LDGSTS={ldgsts} LDSM={ldsm} SPILLS={spills}"
+            );
+            ensure!(
+                reg <= 255
+                    && stack == 0
+                    && local == 0
+                    && spills == 0
+                    && hmma > 0
+                    && ldgsts > 0
+                    && ldsm > 0,
+                "{sym} failed sm_80 SASS/resource gate"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; Ampere sm_80 164-KiB D512/D256 F64 oracle & negative control"]
+    fn sm80_164k_attention_matches_oracle_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let sm = super::super::cubin::capability(&ctx)?;
+        let optin = super::super::optin_shared_bytes(&ctx)?;
+        ensure!(
+            sm == 80 && optin >= SM80_D512_SMEM_BYTES as usize,
+            "RUNNER_FAIL sm80 164-KiB attention gate requires sm_80 (got sm_{sm}, optin={optin})"
+        );
+        // SAFETY: all allocations, copies and launches use this one stream.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream()?;
+        let make_vec = |len: usize, seed: usize| -> Vec<bf16> {
+            (0..len)
+                .map(|i| {
+                    bf16::from_f32(
+                        (((i * 17 + seed * 31) as f64 * 0.618_033_988_749_894_9).sin() * 0.35)
+                            as f32,
+                    )
+                })
+                .collect()
+        };
+
+        #[derive(Clone, Copy)]
+        enum Sm80Mode {
+            Causal,
+            Bidir,
+            ScoredCausal,
+            ScoredBidir,
+            ScoredWindow(usize),
+            Symmetric(usize, usize),
+            Blocks(usize),
+        }
+        let cases = [
+            (
+                "d512_causal",
+                512usize,
+                4usize,
+                2usize,
+                131usize,
+                131usize,
+                Sm80Mode::ScoredCausal,
+            ),
+            ("d512_bidir", 512, 4, 2, 131, 131, Sm80Mode::ScoredBidir),
+            ("d256_causal", 256, 4, 2, 197, 197, Sm80Mode::Causal),
+            ("d256_bidir", 256, 4, 2, 197, 197, Sm80Mode::Bidir),
+            (
+                "d256_scored_causal",
+                256,
+                4,
+                2,
+                131,
+                131,
+                Sm80Mode::ScoredCausal,
+            ),
+            (
+                "d256_scored_bidir",
+                256,
+                4,
+                2,
+                131,
+                131,
+                Sm80Mode::ScoredBidir,
+            ),
+            (
+                "d256_window",
+                256,
+                4,
+                2,
+                131,
+                131,
+                Sm80Mode::ScoredWindow(37),
+            ),
+            (
+                "d256_symmetric",
+                256,
+                4,
+                2,
+                131,
+                131,
+                Sm80Mode::Symmetric(29, 31),
+            ),
+            ("d256_blocks", 256, 4, 2, 131, 131, Sm80Mode::Blocks(43)),
+        ];
+
+        for (label, d, hq, hkv, rows, keys, mode) in cases {
+            let scored = matches!(
+                mode,
+                Sm80Mode::ScoredCausal
+                    | Sm80Mode::ScoredBidir
+                    | Sm80Mode::ScoredWindow(_)
+                    | Sm80Mode::Symmetric(_, _)
+                    | Sm80Mode::Blocks(_)
+            );
+            let causal = matches!(
+                mode,
+                Sm80Mode::Causal
+                    | Sm80Mode::ScoredCausal
+                    | Sm80Mode::ScoredWindow(_)
+                    | Sm80Mode::Blocks(_)
+            );
+            let window_left = match mode {
+                Sm80Mode::ScoredWindow(w) | Sm80Mode::Symmetric(w, _) | Sm80Mode::Blocks(w) => {
+                    Some(w)
+                }
+                _ => None,
+            };
+            let window_right = match mode {
+                Sm80Mode::Symmetric(_, r) => Some(r),
+                _ => None,
+            };
+            let prefix = None;
+            let use_blocks = matches!(mode, Sm80Mode::Blocks(_));
+            let scale_f64 = if scored && d == 256 {
+                0.0825f64
+            } else {
+                (d as f64).powf(-0.5)
+            };
+            let scale = scale_f64 as f32;
+            let mut flash = if scored {
+                let score = Score {
+                    scale,
+                    window_left,
+                    window_right,
+                };
+                Flash::new_with_score(Arc::clone(&stream), rows, hq, hkv, d, score, keys)?
+            } else {
+                Flash::new(Arc::clone(&stream), rows, hq, hkv, d)?
+            };
+            ensure!(
+                flash.threads == SM80_164K_THREADS,
+                "RUNNER_FAIL expected sm_80 256T path for {label}"
+            );
+            let q_h = make_vec(rows * hq * d, d + 1);
+            let k_h = make_vec(hkv * keys * d, d + 7);
+            let v_h = make_vec(hkv * keys * d, d + 13);
+            let q_d = stream.clone_htod(&q_h)?;
+            let k_d = stream.clone_htod(&k_h)?;
+            let v_d = stream.clone_htod(&v_h)?;
+            let mut out_d = stream.alloc_zeros::<bf16>(rows * hq * d)?;
+            let blocks_h = use_blocks.then(|| {
+                let mut b = vec![0u32; rows * 2];
+                for pos in 16..64 {
+                    b[pos * 2] = 16;
+                    b[pos * 2 + 1] = 64;
+                }
+                for pos in 80..112 {
+                    b[pos * 2] = 80;
+                    b[pos * 2 + 1] = 112;
+                }
+                b
+            });
+            let blocks_d = blocks_h
+                .as_ref()
+                .map(|b| stream.clone_htod(b))
+                .transpose()?;
+            let shape = Shape {
+                rows,
+                start: 0,
+                q_heads: hq,
+                kv_heads: hkv,
+                capacity: keys,
+                head_dim: d,
+                causal,
+                window_left,
+            };
+            flash.run_masked(Query {
+                q: &q_d,
+                q_row_stride: hq * d,
+                k: &k_d,
+                v: &v_d,
+                out: &mut out_d,
+                shape,
+                keys,
+                prefix,
+                image_blocks: blocks_d.as_ref().map(|b| (b, 0usize)),
+            })?;
+            let got = stream.clone_dtoh(&out_d)?;
+            let got_lse = stream.clone_dtoh(&flash.lse)?;
+            let (want, want_lse) = sm80_ref_f64(
+                &q_h,
+                &k_h,
+                &v_h,
+                shape,
+                scale_f64,
+                Sm80RefMask {
+                    keys,
+                    prefix,
+                    window_right,
+                    image_blocks: blocks_h.as_deref(),
+                },
+            );
+            let mut max_abs = 0.0f64;
+            let mut sq = 0.0f64;
+            for (g, &w) in got.iter().zip(&want) {
+                let e = (f64::from(g.to_f32()) - w).abs();
+                max_abs = max_abs.max(e);
+                sq += e * e;
+            }
+            let rms = (sq / want.len() as f64).sqrt();
+            let lse_max = got_lse
+                .iter()
+                .zip(&want_lse)
+                .map(|(&g, &w)| (f64::from(g) - w).abs())
+                .fold(0.0f64, f64::max);
+            println!(
+                "SM80_ATTN_GPU label={label} d={d} max_abs={max_abs:e} rms={rms:e} lse_max={lse_max:e}"
+            );
+            ensure!(
+                max_abs <= 2.5e-2 && rms <= 3.5e-3 && lse_max <= 2.5e-2,
+                "DEFECT sm80 {label} max_abs={max_abs:e} rms={rms:e} lse_max={lse_max:e}"
+            );
+            let mut v_flip = v_h.clone();
+            for h in 0..hkv {
+                for r in 0..keys {
+                    let idx = (h * keys + r) * d + (d - 1);
+                    v_flip[idx] = bf16::from_f32(-v_flip[idx].to_f32());
+                }
+            }
+            let v_flip_d = stream.clone_htod(&v_flip)?;
+            flash.run_masked(Query {
+                q: &q_d,
+                q_row_stride: hq * d,
+                k: &k_d,
+                v: &v_flip_d,
+                out: &mut out_d,
+                shape,
+                keys,
+                prefix,
+                image_blocks: blocks_d.as_ref().map(|b| (b, 0usize)),
+            })?;
+            let got_flip = stream.clone_dtoh(&out_d)?;
+            let diff = got
+                .iter()
+                .zip(&got_flip)
+                .map(|(a, b)| (f64::from(a.to_f32()) - f64::from(b.to_f32())).abs())
+                .fold(0.0f64, f64::max);
+            ensure!(
+                diff > 0.1,
+                "RUNNER_FAIL sm80 last-dim V sign-flip control escaped for {label}: {diff:e}"
+            );
+        }
         Ok(())
     }
 }

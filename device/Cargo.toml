@@ -12,6 +12,6 @@ opt-level = 3
 
 [workspace]
 
-# ff_sm75, ff_sm80, ff_sm120 are passed in RUSTFLAGS per target SM.
+# ff_sm75, ff_sm80, ff_sm86, ff_sm120 are passed in RUSTFLAGS per target SM.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ff_sm75)", "cfg(ff_sm80)", "cfg(ff_sm120)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ff_sm75)", "cfg(ff_sm80)", "cfg(ff_sm86)", "cfg(ff_sm120)"] }
