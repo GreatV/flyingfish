@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 
 use super::Device;
 use super::engine_parakeet::{Linear, LstmLayer, ParakeetEncoder, tensor};
-use crate::backend::gpu::{CudaSlice, PushKernelArg};
+use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, PushKernelArg};
 
 const MAX_SYMBOLS: usize = 10;
 
@@ -25,6 +25,7 @@ pub struct Eou {
     joint_activated: CudaSlice<f32>,
     joint_logits: CudaSlice<f32>,
     selection: CudaSlice<u32>,
+    select_two: CudaFunction,
     projected: Option<CudaSlice<f32>>,
     initialized: bool,
 }
@@ -118,7 +119,9 @@ impl Eou {
         let joint_sum = stream.alloc_zeros(hidden)?;
         let joint_activated = stream.alloc_zeros(hidden)?;
         let joint_logits = stream.alloc_zeros(classes)?;
-        let selection = stream.alloc_zeros(1)?;
+        let selection = stream.alloc_zeros(3)?;
+        let select_two =
+            super::cubin::module(&device.ctx, "topk")?.load_function("finite_top_two_f32")?;
         stream.synchronize()?;
         Ok(Self {
             encoder,
@@ -135,6 +138,7 @@ impl Eou {
             joint_activated,
             joint_logits,
             selection,
+            select_two,
             projected: None,
             initialized: false,
         })
@@ -222,21 +226,18 @@ impl Eou {
         Ok(())
     }
 
-    fn joint_argmax(&mut self, frame: usize) -> Result<u32> {
+    fn joint_decision(&mut self, frame: usize) -> Result<(u32, f32)> {
         let width = self.spec.pred_hidden as usize;
         let projected = self.projected.as_ref().context("EOU projector missing")?;
         let rows = projected.len() / width;
         ensure!(frame < rows, "EOU joint frame {frame} outside {rows}");
         let row = projected.slice(frame * width..(frame + 1) * width);
-        self.encoder
-            .stream
-            .memcpy_dtod(&self.cache, &mut self.joint_sum)?;
         let count = self.joint_sum.len() as u64;
         unsafe {
             self.encoder
                 .stream
                 .launch_builder(&self.encoder.ops.residual)
-                .arg(&self.joint_sum)
+                .arg(&self.cache)
                 .arg(&row)
                 .arg(&self.joint_sum)
                 .arg(&count)
@@ -256,24 +257,12 @@ impl Eou {
             &self.joint,
             &mut self.joint_logits,
         )?;
-        unsafe {
-            self.encoder
-                .stream
-                .launch_builder(&self.encoder.ops.argmax)
-                .arg(&self.joint_logits)
-                .arg(&mut self.selection.slice_mut(..1))
-                .arg(&(self.joint_logits.len() as i32))
-                .launch(super::ops::grid(1, 1024))?;
-        }
-        let selected = self.encoder.stream.clone_dtoh(&self.selection)?;
-        Ok(selected[0])
-    }
-
-    /// Top1-top2 gap of the current joint logits, in logit units.
-    fn joint_margin(&self) -> Result<f32> {
-        let logits = self.encoder.stream.clone_dtoh(&self.joint_logits)?;
-        let (_, margin) = crate::verify::top_two("eou.joint", &logits)?;
-        Ok(margin as f32)
+        select_joint(
+            &self.encoder.stream,
+            &self.select_two,
+            &self.joint_logits,
+            &mut self.selection,
+        )
     }
 
     /// Greedy RNNT decode over the offline encoder output; emits non-blank token indices.
@@ -309,7 +298,7 @@ impl Eou {
             self.predict(self.blank())?;
             let mut symbols = 0usize;
             loop {
-                let selected = self.joint_argmax(frame)?;
+                let (selected, _) = self.joint_decision(frame)?;
                 ensure!(
                     tokens.len() < capacity,
                     "EOU decode capacity exceeded: tokens={} capacity={capacity}",
@@ -331,6 +320,37 @@ impl Eou {
     }
 }
 
+fn select_joint(
+    stream: &Arc<CudaStream>,
+    kernel: &CudaFunction,
+    logits: &CudaSlice<f32>,
+    output: &mut CudaSlice<u32>,
+) -> Result<(u32, f32)> {
+    let classes = i32::try_from(logits.len())?;
+    ensure!(
+        classes >= 2 && output.len() == 3,
+        "EOU joint selection extent"
+    );
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(logits)
+            .arg(&mut *output)
+            .arg(&classes)
+            .launch(super::ops::grid(1, 256))?;
+    }
+    let mut words = [0u32; 3];
+    stream.memcpy_dtoh(&*output, &mut words)?;
+    let [id, first, second] = words;
+    ensure!(
+        id >> 31 == 0,
+        "non-finite eou.joint logit at index {}",
+        id & 0x7fff_ffff
+    );
+    let gap = f64::from(f32::from_bits(first)) - f64::from(f32::from_bits(second));
+    Ok((id, gap as f32))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -339,6 +359,54 @@ pub(crate) mod tests {
 
     pub(crate) fn read_wave_public(path: &std::path::Path) -> Result<Vec<f32>> {
         read_wave(path)
+    }
+
+    #[test]
+    #[ignore = "admitted CUDA, F32 joint reduction against the finite host oracle"]
+    fn eou_finite_joint_selection_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let kernel = super::super::cubin::module(&device.ctx, "topk")?
+            .load_function("finite_top_two_f32")?;
+        let mut record = s.alloc_zeros::<u32>(3)?;
+        for n in [2usize, 255, 256, 257, 1027] {
+            let mut host: Vec<_> = (0..n).map(|i| -((i * 31 % 101 + 1) as f32)).collect();
+            for (a, b, top, next) in [
+                (n - 1, 0, 7.0, -1.0),
+                (0, n - 1, 0.0, -0.0),
+                (n.saturating_sub(4), n - 1, -0.0, 0.0),
+                (n - 1, 0, f32::from_bits(0x3f80_0001), 1.0),
+            ] {
+                host[a] = top;
+                host[b] = next;
+                let (expected, gap) = crate::verify::top_two("eou.joint", &host)?;
+                let (id, actual_gap) =
+                    select_joint(s, &kernel, &s.clone_htod(&host)?, &mut record)?;
+                assert_eq!(id, expected);
+                assert_eq!(actual_gap.to_bits(), (gap as f32).to_bits());
+                host[a] = -200.0;
+                host[b] = -200.0;
+            }
+        }
+        for winner in [0, 1026] {
+            for (index, invalid) in [
+                (7, f32::NAN),
+                (1025, f32::INFINITY),
+                (31, f32::NEG_INFINITY),
+            ] {
+                let mut host = vec![0.0; 1027];
+                host[winner] = 1.0;
+                host[index] = invalid;
+                let error =
+                    select_joint(s, &kernel, &s.clone_htod(&host)?, &mut record).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("non-finite eou.joint logit at index {index}"))
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_wave(path: &std::path::Path) -> Result<Vec<f32>> {
@@ -573,11 +641,11 @@ impl Eou {
             self.predict(self.blank())?;
             let mut symbols = 0usize;
             loop {
-                let selected = self.joint_argmax(0)?;
+                let (selected, margin) = self.joint_decision(0)?;
                 if selected == self.blank() {
                     break;
                 }
-                min_margin = min_margin.min(self.joint_margin()?);
+                min_margin = min_margin.min(margin);
                 current.push(selected);
                 self.predict(selected)?;
                 symbols += 1;
