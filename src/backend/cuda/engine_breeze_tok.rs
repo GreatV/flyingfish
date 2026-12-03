@@ -2099,7 +2099,7 @@ mod gate {
             let first = stream.clone_dtoh(&first)?;
             let rest = stream.clone_dtoh(&rest)?;
             assert_eq!([first[0], first[n + 1], rest[0], rest[n + 1]], [guard; 4]);
-            for (row, frame) in codes.chunks_exact(BOOKS).take(rows).enumerate() {
+            for (row, frame) in codes.as_chunks::<BOOKS>().0.iter().take(rows).enumerate() {
                 for channel in 0..CODE_DIM {
                     let i = 1 + row * CODE_DIM + channel;
                     let semantic = value(0, frame[0] as usize, channel);
