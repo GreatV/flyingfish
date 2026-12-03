@@ -21,7 +21,7 @@ pub struct Eou {
     joint: Linear,
     input: CudaSlice<f32>,
     cache: CudaSlice<f32>,
-    joint_sum: CudaSlice<f32>,
+    add_relu: CudaFunction,
     joint_activated: CudaSlice<f32>,
     joint_logits: CudaSlice<f32>,
     selection: CudaSlice<u32>,
@@ -116,7 +116,8 @@ impl Eou {
         )?;
         let input = stream.alloc_zeros(hidden)?;
         let cache = stream.alloc_zeros(hidden)?;
-        let joint_sum = stream.alloc_zeros(hidden)?;
+        let add_relu = super::cubin::module(&device.ctx, "speech_ops")?
+            .load_function("speech_add_relu_f32")?;
         let joint_activated = stream.alloc_zeros(hidden)?;
         let joint_logits = stream.alloc_zeros(classes)?;
         let selection = stream.alloc_zeros(3)?;
@@ -134,7 +135,7 @@ impl Eou {
             joint,
             input,
             cache,
-            joint_sum,
+            add_relu,
             joint_activated,
             joint_logits,
             selection,
@@ -229,28 +230,20 @@ impl Eou {
     fn joint_decision(&mut self, frame: usize) -> Result<(u32, f32)> {
         let width = self.spec.pred_hidden as usize;
         let projected = self.projected.as_ref().context("EOU projector missing")?;
+        ensure!(width == self.joint_activated.len(), "EOU joint width");
         let rows = projected.len() / width;
         ensure!(frame < rows, "EOU joint frame {frame} outside {rows}");
         let row = projected.slice(frame * width..(frame + 1) * width);
-        let count = self.joint_sum.len() as u64;
         unsafe {
             self.encoder
                 .stream
-                .launch_builder(&self.encoder.ops.residual)
+                .launch_builder(&self.add_relu)
                 .arg(&self.cache)
                 .arg(&row)
-                .arg(&self.joint_sum)
-                .arg(&count)
-                .arg(&1.0f32)
-                .launch(super::ops::flat(self.joint_sum.len()))?;
+                .arg(&mut self.joint_activated)
+                .arg(&(width as u64))
+                .launch(super::ops::flat(width))?;
         }
-        self.encoder.activate_into(
-            &self.joint_sum,
-            1,
-            self.spec.pred_hidden,
-            0,
-            &mut self.joint_activated,
-        )?;
         self.encoder.linear_into(
             &self.joint_activated,
             1,
@@ -359,6 +352,77 @@ pub(crate) mod tests {
 
     pub(crate) fn read_wave_public(path: &std::path::Path) -> Result<Vec<f32>> {
         read_wave(path)
+    }
+
+    #[test]
+    #[ignore = "requires an admitted CUDA device"]
+    fn joint_add_relu_matches_separate_ops() -> Result<()> {
+        let device = Device::new(0)?;
+        let stream = &device.stream;
+        let speech = super::super::cubin::module(&device.ctx, "speech_ops")?;
+        let fused = speech.load_function("speech_add_relu_f32")?;
+        let residual = speech.load_function("speech_residual_f32")?;
+        let activation = super::super::cubin::module(&device.ctx, "vision_ops")?
+            .load_function("activation_f32")?;
+        let cases = [
+            (-3.0, 5.0),
+            (3.0, -5.0),
+            (-0.0, -0.0),
+            (1.0, -1.0),
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (f32::NAN, 4.0),
+            (4.0, f32::NAN),
+            (f32::MAX, f32::MAX),
+            (f32::from_bits(1), 0.0),
+        ];
+        for width in [1usize, 255, 256, 257, 640] {
+            let (left, right): (Vec<_>, Vec<_>) =
+                (0..width).map(|i| cases[i % cases.len()]).unzip();
+            let left = stream.clone_htod(&left)?;
+            let right = stream.clone_htod(&right)?;
+            let mut sum = stream.alloc_zeros::<f32>(width)?;
+            let mut reference = stream.alloc_zeros::<f32>(width)?;
+            let guard = -12345.0f32;
+            let mut guarded = stream.clone_htod(&vec![guard; width + 2])?;
+            let grid = super::super::ops::flat(width);
+            let count = width as u64;
+            unsafe {
+                stream
+                    .launch_builder(&residual)
+                    .arg(&left)
+                    .arg(&right)
+                    .arg(&mut sum)
+                    .arg(&count)
+                    .arg(&1.0f32)
+                    .launch(grid)?;
+                stream
+                    .launch_builder(&activation)
+                    .arg(&sum)
+                    .arg(&mut reference)
+                    .arg(&1u32)
+                    .arg(&(width as u32))
+                    .arg(&0i32)
+                    .launch(grid)?;
+                stream
+                    .launch_builder(&fused)
+                    .arg(&left)
+                    .arg(&right)
+                    .arg(&mut guarded.slice_mut(1..=width))
+                    .arg(&count)
+                    .launch(grid)?;
+            }
+            let got = stream.clone_dtoh(&guarded)?;
+            let expected = stream.clone_dtoh(&reference)?;
+            assert_eq!(got[0], guard);
+            assert_eq!(got[width + 1], guard);
+            for (a, b) in got[1..=width].iter().zip(expected) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            let (left, right) = cases[0];
+            assert_eq!(got[1], 2.0);
+            assert_ne!(got[1], left.max(0.0) + right);
+        }
+        Ok(())
     }
 
     #[test]
