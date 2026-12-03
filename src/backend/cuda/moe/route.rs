@@ -185,6 +185,40 @@ impl BlockRoutePlan {
     }
 }
 
+#[cfg(feature = "cuda")]
+pub(super) fn diffusion_route_counts(
+    rows: usize,
+    hidden: usize,
+    experts: usize,
+    top_k: usize,
+    eps: f32,
+    capacity: usize,
+) -> Result<[usize; 4]> {
+    ensure!(
+        (1..=capacity).contains(&rows) && i32::try_from(rows).is_ok(),
+        "diffusion route rows={rows} outside capacity={capacity}"
+    );
+    ensure!(
+        hidden >= 8 && hidden.is_multiple_of(8) && hidden <= i32::MAX as usize - 255,
+        "diffusion route hidden={hidden} outside aligned kernel extent"
+    );
+    ensure!(
+        (1..=32).contains(&top_k) && top_k < experts && experts <= 1024,
+        "diffusion route top_k={top_k} experts={experts}"
+    );
+    ensure!(
+        eps.is_finite() && eps >= 0.0,
+        "diffusion route invalid epsilon {eps}"
+    );
+    let mul = |a: usize, b| a.checked_mul(b).context("diffusion route extent overflow");
+    Ok([
+        mul(rows, hidden)?,
+        mul(experts, hidden)?,
+        mul(rows, experts)?,
+        mul(rows, top_k)?,
+    ])
+}
+
 /// Affine-prescaled block router call: x [rows, hidden] residual rows,
 /// scale [hidden], proj [experts, hidden], per_expert [experts]; outputs
 /// ids/weights [rows, top_k] with prescaled/logits caller scratch.
@@ -211,7 +245,9 @@ pub(crate) struct RouteOps {
     #[cfg(feature = "cuda")]
     prescale: CudaFunction,
     #[cfg(feature = "cuda")]
-    logits_bf16: CudaFunction,
+    logits_bf16: [CudaFunction; 2],
+    #[cfg(feature = "cuda")]
+    four_row_min: u32,
     #[cfg(feature = "cuda")]
     topk_scale: CudaFunction,
     completed: CudaSlice<u32>,
@@ -289,7 +325,35 @@ impl RouteOps {
             ctx.properties.max_threads,
             ctx.properties.shared_bytes,
         );
+        #[cfg(feature = "cuda")]
+        {
+            let grid_x = u32::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)?)?;
+            ensure!(
+                max_rows <= grid_x as usize && experts.div_ceil(32) <= grid_x,
+                "diffusion route exceeds device grid x limit"
+            );
+        }
         let sms = u32::try_from(sms)?;
+        #[cfg(feature = "cuda")]
+        let (logits_bf16, four_row_min) = {
+            let one = module.load_function("moe_route_logits_bf16")?;
+            let four = module.load_function("moe_route_logits_bf16_rows4")?;
+            let resident = |f: &CudaFunction| -> Result<u32> {
+                Ok(f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?)
+            };
+            let (direct, tiled) = (resident(&one)?, resident(&four)?);
+            ensure!(
+                direct > 0 && tiled > 0,
+                "diffusion router has zero resident logit blocks"
+            );
+            let minimum = if 4 * tiled >= direct {
+                let blocks = sms.max((sms * direct).div_ceil(4));
+                (4 * ((blocks - 1) / experts.div_ceil(32)) + 1).max(4)
+            } else {
+                u32::MAX
+            };
+            ([one, four], minimum)
+        };
         let threads = experts.div_ceil(32) * 32;
         ensure!(sms > 0, "route device has no SMs");
         ensure!(
@@ -350,7 +414,9 @@ impl RouteOps {
             #[cfg(feature = "cuda")]
             prescale: module.load_function("moe_route_prescale_bf16")?,
             #[cfg(feature = "cuda")]
-            logits_bf16: module.load_function("moe_route_logits_bf16")?,
+            logits_bf16,
+            #[cfg(feature = "cuda")]
+            four_row_min,
             #[cfg(feature = "cuda")]
             topk_scale: module.load_function("moe_route_topk_softmax_scale_f32")?,
             completed: stream.alloc_zeros(max_rows)?,
@@ -406,20 +472,25 @@ impl RouteOps {
             eps,
         } = call;
         let experts = self.experts as usize;
+        let [activations, router, logit_count, assignments] =
+            diffusion_route_counts(rows, hidden, experts, top_k, eps, self.launch.len())?;
         ensure!(
-            experts >= top_k
-                && top_k > 0
-                && rows > 0
-                && x.len() >= rows * hidden
+            x.len() >= activations
                 && scale.len() == hidden
-                && proj.len() == experts * hidden
+                && proj.len() == router
                 && per_expert.len() == experts
-                && prescaled.len() >= rows * hidden
-                && logits.len() >= rows * experts
-                && ids.len() >= rows * top_k
-                && weights.len() >= rows * top_k,
+                && prescaled.len() >= activations
+                && logits.len() >= logit_count
+                && ids.len() >= assignments
+                && weights.len() >= assignments,
             "diffusion route extents mismatch rows={rows} hidden={hidden} experts={experts} top_k={top_k}"
         );
+        let four_rows = rows as u32 >= self.four_row_min;
+        let logit_rows = if four_rows {
+            (rows as u32).div_ceil(4)
+        } else {
+            rows as u32
+        };
         let root = (hidden as f64).powf(-0.5) as f32;
         let (lptr, _) = logits.device_ptr(stream);
         let (eptr, _) = per_expert.device_ptr(stream);
@@ -440,7 +511,7 @@ impl RouteOps {
                 .arg(&root)
                 .launch(grid(rows, 256))?;
             stream
-                .launch_builder(&self.logits_bf16)
+                .launch_builder(&self.logits_bf16[usize::from(four_rows)])
                 .arg(prescaled)
                 .arg(proj)
                 .arg(logits)
@@ -448,7 +519,7 @@ impl RouteOps {
                 .arg(&self.experts)
                 .arg(&(hidden as i32))
                 .launch(LaunchConfig {
-                    grid_dim: (self.experts / 32, rows as u32, 1),
+                    grid_dim: (self.experts.div_ceil(32), logit_rows, 1),
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
@@ -826,36 +897,6 @@ impl RouteOps {
         let (kernel, score, routed_scaling) = launch;
         let (rows, experts) = (logits.shape[0], logits.shape[1]);
         let top_k = ids.0.shape[1];
-        if TypeId::of::<T>() == TypeId::of::<bf16>() {
-            ensure!(
-                !self.physical_half,
-                "BF16 sigmoid router cannot read FP16 logits"
-            );
-            ensure!(
-                experts > 0
-                    && experts <= 1024
-                    && top_k > 0
-                    && top_k < experts
-                    && top_k <= 32
-                    && bias.is_none()
-                    && score == crate::model_spec::RouterScore::Sigmoid
-                    && routed_scaling == 1.0
-                    && logits.ptr.is_multiple_of(16),
-                "BF16 sigmoid requires zero bias, unit scaling and top_k below experts"
-            );
-            unsafe {
-                self.stream
-                    .launch_builder(&self.sigmoid_topk)
-                    .arg(&logits.ptr)
-                    .arg(&ids.0.ptr)
-                    .arg(&weights.0.ptr)
-                    .arg(&rows)
-                    .arg(&experts)
-                    .arg(&top_k)
-                    .launch(grid(rows as usize, experts.div_ceil(32) * 32))?;
-            }
-            return Ok(());
-        }
         logits.validate()?;
         ids.0.validate()?;
         weights.0.validate()?;
@@ -880,6 +921,32 @@ impl RouteOps {
         no_overlap(&logits, &ids.0, "logits", "ids")?;
         no_overlap(&logits, &weights.0, "logits", "weights")?;
         no_overlap(&ids.0, &weights.0, "ids", "weights")?;
+        if TypeId::of::<T>() == TypeId::of::<bf16>() {
+            ensure!(
+                !self.physical_half,
+                "BF16 sigmoid router cannot read FP16 logits"
+            );
+            ensure!(
+                TypeId::of::<W>() == TypeId::of::<bf16>()
+                    && top_k < experts
+                    && bias.is_none()
+                    && score == crate::model_spec::RouterScore::Sigmoid
+                    && routed_scaling == 1.0,
+                "BF16 sigmoid requires BF16 weights, zero bias, unit scaling and top_k below experts"
+            );
+            unsafe {
+                self.stream
+                    .launch_builder(&self.sigmoid_topk)
+                    .arg(&logits.ptr)
+                    .arg(&ids.0.ptr)
+                    .arg(&weights.0.ptr)
+                    .arg(&rows)
+                    .arg(&experts)
+                    .arg(&top_k)
+                    .launch(grid(rows as usize, experts.div_ceil(32) * 32))?;
+            }
+            return Ok(());
+        }
         if let Some(bias) = bias {
             bias.validate()?;
             ensure!(
@@ -1033,6 +1100,11 @@ pub(crate) fn validate(
         top_k < experts,
         "route top_k {top_k} must be below the expert count {experts}"
     );
+    no_overlap(x, ids, "x", "ids")?;
+    no_overlap(x, weights, "x", "weights")?;
+    no_overlap(router, ids, "router", "ids")?;
+    no_overlap(router, weights, "router", "weights")?;
+    no_overlap(ids, weights, "ids", "weights")?;
     Ok(RoutePlan {
         rows,
         experts,
