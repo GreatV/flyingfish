@@ -2283,11 +2283,7 @@ mod tests {
         x: &[f32],
         w: &[f32],
         bias: &[f32],
-        rows: usize,
-        input: usize,
-        out: usize,
-        kernel: usize,
-        stride: usize,
+        (rows, input, out, kernel, stride): (usize, usize, usize, usize, usize),
     ) -> Vec<f32> {
         let pad = (kernel - stride) / 2;
         let out_rows = rows * stride;
@@ -2315,7 +2311,7 @@ mod tests {
 
     fn launch_transpose_rows(
         s: &Arc<CudaStream>,
-        kernel: &CudaFunction,
+        rows_fn: &CudaFunction,
         x: &CudaSlice<f32>,
         w: &CudaSlice<f32>,
         bias: &CudaSlice<f32>,
@@ -2324,7 +2320,7 @@ mod tests {
     ) -> Result<()> {
         let pad = i32::try_from((kernel - stride) / 2)?;
         unsafe {
-            s.launch_builder(kernel)
+            s.launch_builder(rows_fn)
                 .arg(&address(x, s)?)
                 .arg(&address(w, s)?)
                 .arg(&address(bias, s)?)
@@ -2463,7 +2459,7 @@ mod tests {
         ];
         for (sm, tiles, bytes) in ladders {
             let mut sum = 0usize;
-            for (level, &expect) in frozen.iter().zip(tiles) {
+            for (level, expect) in frozen.iter().zip(tiles) {
                 let got = AudioDecoder::transpose_time_tiles(sm, level.2, level.5)?;
                 ensure!(got == expect, "sm {sm} out {} tiles {got}", level.2);
                 sum += level.6 * got;
@@ -2483,11 +2479,11 @@ mod tests {
             "out rows 0"
         );
         let (x, w, bias) = transpose_signal(1, 4, 3, 9);
-        let base = transpose_scalar(&x, &w, &bias, 1, 4, 3, 9, 5);
+        let base = transpose_scalar(&x, &w, &bias, (1, 4, 3, 9, 5));
         let mut dead = w.clone();
         dead[0] += 0.25f32;
         ensure!(dead[0].is_finite(), "k=0 control weight");
-        let stayed = transpose_scalar(&x, &dead, &bias, 1, 4, 3, 9, 5);
+        let stayed = transpose_scalar(&x, &dead, &bias, (1, 4, 3, 9, 5));
         ensure!(
             same_bits(&base, &stayed),
             "k=0 weight changed the rows=1 sum"
@@ -2495,7 +2491,7 @@ mod tests {
         let mut live_w = w;
         live_w[2] += 0.25f32;
         ensure!(live_w[2].is_finite(), "k=2 control weight");
-        let moved = transpose_scalar(&x, &live_w, &bias, 1, 4, 3, 9, 5);
+        let moved = transpose_scalar(&x, &live_w, &bias, (1, 4, 3, 9, 5));
         ensure!(
             !same_bits(&base, &moved),
             "k=2 weight left the rows=1 sum unchanged"
@@ -2519,7 +2515,7 @@ mod tests {
         let check_scalar =
             |rows: usize, input: usize, out: usize, kernel: usize, stride: usize| -> Result<()> {
                 let (x, w, bias) = transpose_signal(rows, input, out, kernel);
-                let scalar = transpose_scalar(&x, &w, &bias, rows, input, out, kernel, stride);
+                let scalar = transpose_scalar(&x, &w, &bias, (rows, input, out, kernel, stride));
                 let (got, reference, tiles) = transpose_device(
                     s,
                     kernels,
@@ -2537,7 +2533,7 @@ mod tests {
         check_scalar(1, 4, 3, 9, 5)?;
         check_scalar(2, 3, 5, 4, 2)?;
         let (x, w, bias) = transpose_signal(1, 4, 3, 9);
-        let base = transpose_scalar(&x, &w, &bias, 1, 4, 3, 9, 5);
+        let base = transpose_scalar(&x, &w, &bias, (1, 4, 3, 9, 5));
         let mut dead = w.clone();
         dead[0] += 0.25f32;
         let (got_dead, ref_dead, _) =
@@ -2548,7 +2544,7 @@ mod tests {
         );
         let mut live = w;
         live[2] += 0.25f32;
-        let moved = transpose_scalar(&x, &live, &bias, 1, 4, 3, 9, 5);
+        let moved = transpose_scalar(&x, &live, &bias, (1, 4, 3, 9, 5));
         ensure!(
             !same_bits(&moved, &base),
             "k=2 weight left the rows=1 sum unchanged"
@@ -2561,7 +2557,7 @@ mod tests {
         );
         let (rows, input, out, kernel, stride) = (300usize, 4usize, 2usize, 4usize, 2usize);
         let (x, w, bias) = transpose_signal(rows, input, out, kernel);
-        let scalar = transpose_scalar(&x, &w, &bias, rows, input, out, kernel, stride);
+        let scalar = transpose_scalar(&x, &w, &bias, (rows, input, out, kernel, stride));
         let (got, reference, tiles) = transpose_device(
             s,
             kernels,
