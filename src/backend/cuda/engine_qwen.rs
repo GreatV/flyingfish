@@ -3053,6 +3053,7 @@ impl Engine {
         input: &crate::vision_input::MultimodalInput<'_>,
         plan: &crate::vision_input::PositionPlan,
         capacity: usize,
+        trace: bool,
     ) -> Result<(usize, usize, [usize; 2])> {
         let audio_bytes = if input.audio.is_empty() {
             [0; 2]
@@ -3062,7 +3063,7 @@ impl Engine {
         let vision_bytes = if plan.slots().is_empty() {
             0
         } else {
-            super::vision_runtime::VisionRuntime::request_bytes(model, input, capacity)?
+            super::vision_runtime::VisionRuntime::request_bytes(model, input, capacity, trace)?
         };
         let feature_bytes = plan
             .feature_rows()
@@ -3115,8 +3116,13 @@ impl Engine {
         );
         let plan = input.validate(&self.model_spec, self.capacity)?;
         let positions = plan.packed_axes()?;
-        let (audio_bytes, vision_bytes, request) =
-            Self::multimodal_request_bytes(&self.model_spec, input, &plan, self.capacity)?;
+        let (audio_bytes, vision_bytes, request) = Self::multimodal_request_bytes(
+            &self.model_spec,
+            input,
+            &plan,
+            self.capacity,
+            trace.is_some(),
+        )?;
         let request_bytes = request[usize::from(self.device.info.arch.fp16_stored_half())];
         self.qwen
             .as_ref()
@@ -3147,9 +3153,9 @@ impl Engine {
                 &self.device,
                 &mut self.blas,
                 input,
-                self.capacity,
                 plan.clone(),
                 reserve,
+                trace.is_some(),
             )?;
             let images = vision.encode(
                 &self.device.stream,
@@ -6675,7 +6681,7 @@ impl Engine {
         );
         let plan = input.validate(&self.model_spec, self.capacity)?;
         let (_, vision, request) =
-            Self::multimodal_request_bytes(&self.model_spec, input, &plan, self.capacity)?;
+            Self::multimodal_request_bytes(&self.model_spec, input, &plan, self.capacity, false)?;
         ensure!(vision != 0, "prefix scope requires image input");
         self.prepare_vision_weights(
             request[usize::from(self.device.info.arch.fp16_stored_half())],

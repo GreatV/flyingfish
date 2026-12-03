@@ -5822,7 +5822,14 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
             grids: &cell.grids,
             audio: &[],
         };
-        let request = tower.prepare(&device, &mut blas, &input, cell.tokens.len(), 0)?;
+        let request = tower.prepare(
+            &device,
+            &mut blas,
+            &input,
+            input.validate(&spec, cell.tokens.len())?,
+            0,
+            false,
+        )?;
         let encoded = tower.encode(&device.stream, &blas, request, None)?;
         std::iter::once(&encoded.features)
             .chain(&encoded.deepstack)
@@ -6431,6 +6438,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
             &gate.spec,
             &input,
             c.tokens.len(),
+            false,
         )?);
     }
     let mut budget = H3Budget::sample(&device)?;
@@ -6456,7 +6464,14 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
             grids: &inputs.grids,
             audio: &[],
         };
-        let request = tower.prepare(&device, &mut blas, &input, inputs.tokens.len(), 0)?;
+        let request = tower.prepare(
+            &device,
+            &mut blas,
+            &input,
+            input.validate(&gate.spec, inputs.tokens.len())?,
+            0,
+            false,
+        )?;
         let encoded = tower.encode(&device.stream, &blas, request, None)?;
         let merged = device.stream.clone_dtoh(&encoded.features)?;
         conditioner.prepare(&blas, inputs.tokens.len())?;

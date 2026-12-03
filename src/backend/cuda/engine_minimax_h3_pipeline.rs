@@ -204,8 +204,9 @@ fn condition_prompt(
             grids: &prompt.grids,
             audio: &[],
         };
-        let media =
-            super::super::vision_runtime::LayerNormTower::request_bytes(&spec, &input, count)?;
+        let media = super::super::vision_runtime::LayerNormTower::request_bytes(
+            &spec, &input, count, false,
+        )?;
         let conditioner = Conditioner::new(
             (device, budget),
             &spec,
@@ -215,7 +216,14 @@ fn condition_prompt(
             1,
             workers,
         )?;
-        let prepared = tower.prepare(device, blas, &input, count, 0)?;
+        let prepared = tower.prepare(
+            device,
+            blas,
+            &input,
+            input.validate(&spec, count)?,
+            0,
+            false,
+        )?;
         let encoded = tower.encode(&device.stream, blas, prepared, None)?;
         #[cfg(test)]
         println!("HYPERFLOW_VISION_ENCODER_CALL rows={count} calls=1");
@@ -1485,8 +1493,14 @@ impl ConditionerStage {
             .as_ref()
             .map(|tower| -> Result<_> {
                 let input = conditioner_vision_input(prompt);
-                let prepared =
-                    tower.prepare(device, &mut self.blas, &input, prompt.tokens.len(), 0)?;
+                let prepared = tower.prepare(
+                    device,
+                    &mut self.blas,
+                    &input,
+                    input.validate(&self.spec, prompt.tokens.len())?,
+                    0,
+                    false,
+                )?;
                 let encoded = tower.encode(&device.stream, &self.blas, prepared, None)?;
                 #[cfg(test)]
                 println!(
@@ -2402,7 +2416,12 @@ impl VideoSession {
             0
         } else {
             let prompt = video_conditioner_prompt(&first, image_token);
-            LayerNormTower::request_bytes(&text_spec, &conditioner_vision_input(&prompt), count)?
+            LayerNormTower::request_bytes(
+                &text_spec,
+                &conditioner_vision_input(&prompt),
+                count,
+                false,
+            )?
         };
         drop(first);
         let mut request_count = 1;
@@ -3046,6 +3065,7 @@ impl ImageSession {
                     &text_spec,
                     &conditioner_vision_input(&prompt),
                     count,
+                    false,
                 )?
             } else {
                 0

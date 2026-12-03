@@ -968,7 +968,7 @@ impl Engine {
             );
         }
         let (audio, vision, request) =
-            Self::multimodal_request_bytes(&spec, input, &plan, capacity)?;
+            Self::multimodal_request_bytes(&spec, input, &plan, capacity, true)?;
         let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
         let mut reserved_bytes = request;
         for (present, policy) in [

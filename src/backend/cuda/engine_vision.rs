@@ -344,7 +344,7 @@ impl VisionIo {
         stream: &Arc<CudaStream>,
         input: PositionInputs,
         output: &mut TensorMut<bf16, 2>,
-        interpolated: &mut TensorMut<f32, 2>,
+        interpolated: Option<TensorMut<f32, 2>>,
         hidden: u32,
     ) -> Result<()> {
         let PositionInputs {
@@ -373,20 +373,32 @@ impl VisionIo {
             "bilinear tables need four corners"
         );
         matrix(&output.0, hidden)?;
-        matrix(&interpolated.0, hidden)?;
         ensure!(
-            patches.shape == output.0.shape && patches.shape == interpolated.0.shape,
+            patches.shape == output.0.shape,
             "vision position output shape mismatch"
         );
         disjoint(&patches, &output.0)?;
-        disjoint(&patches, &interpolated.0)?;
-        disjoint(&output.0, &interpolated.0)?;
         disjoint(&table, &output.0)?;
         disjoint(&indices, &output.0)?;
         disjoint(&weights, &output.0)?;
-        disjoint(&table, &interpolated.0)?;
-        disjoint(&indices, &interpolated.0)?;
-        disjoint(&weights, &interpolated.0)?;
+        let pos_ptr = if let Some(pos) = interpolated {
+            matrix(&pos.0, hidden)?;
+            ensure!(
+                pos.0.shape == patches.shape,
+                "position trace shape mismatch"
+            );
+            disjoint(&patches, &pos.0)?;
+            disjoint(&output.0, &pos.0)?;
+            disjoint(&table, &pos.0)?;
+            disjoint(&indices, &pos.0)?;
+            disjoint(&weights, &pos.0)?;
+            if let Some(b) = bias {
+                disjoint(&b, &pos.0)?;
+            }
+            pos.0.ptr
+        } else {
+            0
+        };
         let bias_ptr = if let Some(bias) = bias {
             bias.validate()?;
             ensure!(
@@ -395,7 +407,6 @@ impl VisionIo {
             );
             disjoint(&bias, &patches)?;
             disjoint(&bias, &output.0)?;
-            disjoint(&bias, &interpolated.0)?;
             bias.ptr
         } else {
             ensure!(!trace_patches, "position patch trace requires bias");
@@ -418,7 +429,7 @@ impl VisionIo {
                 .arg(&bias_ptr)
                 .arg(&trace_ptr)
                 .arg(&output.0.ptr)
-                .arg(&interpolated.0.ptr)
+                .arg(&pos_ptr)
                 .arg(&rows)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
         }
@@ -441,6 +452,11 @@ impl VisionIo {
             hidden,
             trace_patches,
         } = bindings;
+        let pos_out = if trace_patches {
+            bilinear.map(BilinearTables::trace_values).transpose()?
+        } else {
+            None
+        };
         let width = patch.shape[0];
         let rows = u32::try_from(packed.len() / patch.shape[1] as usize)?;
         let output = dense(patch_output, stream, [rows, width])?;
@@ -476,7 +492,9 @@ impl VisionIo {
                     trace_patches: cfg!(feature = "cuda") && trace_patches,
                 },
                 &mut hidden,
-                &mut TensorMut(dense(&bilinear.values, stream, [rows, width])?),
+                pos_out
+                    .map(|v| dense(v, stream, [rows, width]).map(TensorMut))
+                    .transpose()?,
                 width,
             ),
             None => self.bucket_position_add(
@@ -1175,6 +1193,7 @@ impl VisionRuntime {
         model: &ModelSpec,
         input: &MultimodalInput<'_>,
         capacity: usize,
+        trace: bool,
     ) -> Result<usize> {
         if model.vision.as_ref().is_some_and(|v| v.unified.is_some()) {
             let plan = input.validate(model, capacity)?;
@@ -1194,7 +1213,7 @@ impl VisionRuntime {
                 &input.validate(model, capacity)?,
             )
         } else {
-            LayerNormTower::request_bytes(model, input, capacity)
+            LayerNormTower::request_bytes(model, input, capacity, trace)
         }
     }
 
@@ -1248,13 +1267,13 @@ impl VisionRuntime {
         device: &Device,
         blas: &mut Blas,
         input: &MultimodalInput<'_>,
-        capacity: usize,
         positions: PositionPlan,
         reserve: usize,
+        trace: bool,
     ) -> Result<VisionRequest> {
         match self {
             Self::LayerNorm(tower) => Ok(VisionRequest::LayerNorm(Box::new(
-                tower.prepare(device, blas, input, capacity, reserve)?,
+                tower.prepare(device, blas, input, positions, reserve, trace)?,
             ))),
             Self::Axial(tower) => Ok(VisionRequest::Axial(Box::new(
                 tower.prepare(device, blas, input, positions, reserve)?,
@@ -1610,7 +1629,27 @@ pub(super) struct VisionPrefix {
 /// Q38 bilinear position tables and their interpolation trace buffer.
 struct BilinearTables {
     coefficients: CudaSlice<f32>,
-    values: CudaSlice<f32>,
+    values: Option<CudaSlice<f32>>,
+}
+
+impl BilinearTables {
+    fn new(
+        stream: &Arc<CudaStream>,
+        coefficients: &[f32],
+        elements: usize,
+        trace: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            coefficients: stream.clone_htod(coefficients)?,
+            values: trace.then(|| stream.alloc_zeros(elements)).transpose()?,
+        })
+    }
+
+    fn trace_values(&self) -> Result<&CudaSlice<f32>> {
+        self.values
+            .as_ref()
+            .context("pos_embeds trace buffer missing")
+    }
 }
 
 pub(super) struct LayerNormRequest {
@@ -1730,7 +1769,11 @@ impl VisionPackings {
     }
 }
 
-fn tower_bytes(geometry: &VisionGeometry, packings: &VisionPackings) -> Result<(usize, usize)> {
+fn tower_bytes(
+    geometry: &VisionGeometry,
+    packings: &VisionPackings,
+    trace: bool,
+) -> Result<(usize, usize)> {
     let packing = &packings.tower;
     let rows = packing.real_rows() as usize;
     let spec = geometry.spec;
@@ -1769,7 +1812,7 @@ fn tower_bytes(geometry: &VisionGeometry, packings: &VisionPackings) -> Result<(
     let gathered = usize::from(packings.down.is_some());
     let work_slots = 4 + usize::from(geometry.spec.rope) + gathered;
     let payload = [
-        prefix_bytes(rows, geometry)?,
+        prefix_bytes(rows, geometry, trace)?,
         rows.checked_mul((work_slots * hidden + 3 * hidden + geometry.mlp as usize) * 2)
             .context("tower work overflow")?,
         (packings.v_rows() as usize)
@@ -1820,11 +1863,26 @@ pub(super) fn record(
     Ok(())
 }
 
-fn prefix_bytes(rows: usize, geometry: &VisionGeometry) -> Result<usize> {
+fn check_vision_budget(bytes: usize, free: usize, reserve: usize) -> Result<()> {
+    ensure!(
+        free.checked_sub(reserve).is_some_and(|n| bytes <= n),
+        "vision request exceeds memory budget: required={bytes} free={free} reserve={reserve}"
+    );
+    Ok(())
+}
+
+fn prefix_bytes(rows: usize, geometry: &VisionGeometry, trace: bool) -> Result<usize> {
     ensure!(rows > 0, "empty vision prefix");
+    let hidden_bytes = if geometry.insert_layer.is_none() && !trace {
+        4
+    } else {
+        8
+    };
     let projection_bytes = if cfg!(feature = "rocm") { 4 } else { 0 };
     rows.checked_mul(
-        geometry.patch as usize * 6 + geometry.hidden() as usize * (8 + projection_bytes) + 4 * 8,
+        geometry.patch as usize * 6
+            + geometry.hidden() as usize * (hidden_bytes + projection_bytes)
+            + 4 * 8,
     )
     .context("vision prefix byte overflow")
 }
@@ -1887,33 +1945,31 @@ impl LayerNormTower {
         model: &ModelSpec,
         input: &MultimodalInput<'_>,
         capacity: usize,
+        trace: bool,
     ) -> Result<usize> {
         input.validate(model, capacity)?;
         let geometry = VisionGeometry::from_model(model)?;
         let packings = VisionPackings::new(&geometry, input.grids)?;
-        Ok(tower_bytes(&geometry, &packings)?.0)
+        Ok(tower_bytes(&geometry, &packings, trace)?.0)
     }
     pub(super) fn prepare(
         &self,
         device: &Device,
         blas: &mut Blas,
         input: &MultimodalInput<'_>,
-        capacity: usize,
+        positions: PositionPlan,
         reserve: usize,
+        trace: bool,
     ) -> Result<LayerNormRequest> {
-        let positions = input.validate(&self.model, capacity)?;
         let packings = VisionPackings::new(&self.geometry, input.grids)?;
         let packing = packings.tower.clone();
         ensure!(
             packing.real_rows() as usize == positions.patch_rows(),
             "patch packing/input mismatch"
         );
-        let (bytes, scratch_bytes) = tower_bytes(&self.geometry, &packings)?;
+        let (bytes, scratch_bytes) = tower_bytes(&self.geometry, &packings, trace)?;
         let (free, _) = device.ctx.mem_get_info()?;
-        ensure!(
-            free.checked_sub(reserve).is_some_and(|n| bytes <= n),
-            "vision tower budget exceeded: required={bytes} free={free}"
-        );
+        check_vision_budget(bytes, free, reserve)?;
         let rows = packing.real_rows();
         let padded = packing.padded_rows();
         let geometry = self.geometry;
@@ -1923,7 +1979,7 @@ impl LayerNormTower {
         let merge = spec.merge;
         let tower_rows = rows / geometry.insert_scale;
         let s = &device.stream;
-        let prefix = self.prepare_prefix(device, blas, input, positions, reserve)?;
+        let prefix = self.prepare_prefix(device, blas, input, positions, reserve, trace)?;
         let vrows = packings.v_rows();
         let norm = s.alloc_zeros(rows as usize * hidden as usize)?;
         let qkv = s.alloc_zeros(rows as usize * 3 * hidden as usize)?;
@@ -2180,7 +2236,7 @@ impl LayerNormTower {
                 t.add(
                     "pos_embeds".into(),
                     vec![rows as usize, width as usize],
-                    stream.clone_dtoh(&bilinear.values)?,
+                    stream.clone_dtoh(bilinear.trace_values()?)?,
                 )?;
             }
             let (scratch_ptr, _hold) = request.scratch.device_ptr(stream);
@@ -2722,16 +2778,13 @@ impl LayerNormTower {
         input: &MultimodalInput<'_>,
         positions: PositionPlan,
         reserve: usize,
+        trace: bool,
     ) -> Result<VisionPrefix> {
         let rows = positions.patch_rows();
         let geometry = self.geometry;
-        let bytes = prefix_bytes(rows, &geometry)?;
+        let bytes = prefix_bytes(rows, &geometry, trace)?;
         let (free, _) = device.ctx.mem_get_info()?;
-        ensure!(
-            free.checked_sub(reserve)
-                .is_some_and(|available| bytes <= available),
-            "vision prefix does not fit memory budget: required={bytes} free={free}"
-        );
+        check_vision_budget(bytes, free, reserve)?;
         let row_count = u32::try_from(rows)?;
         let vision = self
             .model
@@ -2747,10 +2800,12 @@ impl LayerNormTower {
                 let coefficients: Vec<_> = tables.bilinear_weights.into_iter().flatten().collect();
                 (
                     s.clone_htod(&indices)?,
-                    Some(BilinearTables {
-                        coefficients: s.clone_htod(&coefficients)?,
-                        values: s.alloc_zeros(rows * geometry.hidden() as usize)?,
-                    }),
+                    Some(BilinearTables::new(
+                        s,
+                        &coefficients,
+                        rows * geometry.hidden() as usize,
+                        trace,
+                    )?),
                 )
             }
             Architecture::MiniCpmV47 => {
@@ -12531,10 +12586,16 @@ mod tests {
         let window = packings.window.as_ref().context("insert window packing")?;
         assert_eq!((window.real_rows(), window.padded_rows()), (1120, 1120));
         let prefix = if cfg!(feature = "rocm") { 5_160_960 } else { 0 };
-        assert_eq!(tower_bytes(&geometry, &packings)?.0, 52_124_440 + prefix);
+        assert_eq!(
+            tower_bytes(&geometry, &packings, true)?.0,
+            52_124_440 + prefix
+        );
         // Planted mutant: the windows padded to the key tile, the recorded request bytes.
         packings.window = Some(PatchPacking::build(&[PatchGrid { h: 2, w: 2 }; 280])?);
-        assert_eq!(tower_bytes(&geometry, &packings)?.0, 129_391_384 + prefix);
+        assert_eq!(
+            tower_bytes(&geometry, &packings, true)?.0,
+            129_391_384 + prefix
+        );
         Ok(())
     }
 
@@ -12547,7 +12608,7 @@ mod tests {
             down: None,
             window: None,
         };
-        let (bytes, scratch) = tower_bytes(&q38_geometry(), &packings)?;
+        let (bytes, scratch) = tower_bytes(&q38_geometry(), &packings, true)?;
         let row_bytes = if cfg!(feature = "rocm") { 23072 } else { 18464 };
         let expected = 12 * row_bytes
             + 12 * (1152 * 5 + 3456 + 4304) * 2
@@ -12562,7 +12623,7 @@ mod tests {
             ..q38_geometry()
         };
         assert_eq!(
-            tower_bytes(&deepstack, &packings)?,
+            tower_bytes(&deepstack, &packings, true)?,
             (expected + 3 * 3 * 5120 * 2, scratch)
         );
         let root =
@@ -12596,14 +12657,14 @@ mod tests {
             pixel_values: &pixels[..2520 * 768],
             grids: &grids[..1],
         };
-        let single_bytes = VisionRuntime::request_bytes(&model, &single, 1024)?;
-        let pair_bytes = VisionRuntime::request_bytes(&model, &input, 1024)?;
+        let single_bytes = VisionRuntime::request_bytes(&model, &single, 1024, false)?;
+        let pair_bytes = VisionRuntime::request_bytes(&model, &input, 1024, false)?;
         assert_eq!(
             pair_bytes - single_bytes,
             2520 * (4 * 768 + 2 * 64) + 280 * 1536 * 2 + 64
         );
         assert!(single_bytes >= 2520 * 768 * 4 + 280 * 1536 * 2 + 2520 * 768 * 2);
-        assert!(VisionRuntime::request_bytes(&model, &input, 512).is_err());
+        assert!(VisionRuntime::request_bytes(&model, &input, 512, false).is_err());
         Ok(())
     }
 
@@ -12723,9 +12784,34 @@ mod tests {
     #[test]
     fn prefix_budget_is_checked_and_counts_each_live_buffer() {
         let row_bytes = if cfg!(feature = "rocm") { 23072 } else { 18464 };
-        assert_eq!(prefix_bytes(256, &q38_geometry()).unwrap(), 256 * row_bytes);
-        assert!(prefix_bytes(0, &q38_geometry()).is_err());
-        assert!(prefix_bytes(usize::MAX, &q38_geometry()).is_err());
+        assert_eq!(
+            prefix_bytes(256, &q38_geometry(), true).unwrap(),
+            256 * row_bytes
+        );
+        for (rows, delta) in [(1120, 5_160_960), (7104, 32_735_232)] {
+            let geometry = q38_geometry();
+            let off = prefix_bytes(rows, &geometry, false).unwrap();
+            let on = prefix_bytes(rows, &geometry, true).unwrap();
+            assert_eq!(on - off, delta);
+            let packing = VisionPackings::new(
+                &geometry,
+                &[ImageGrid {
+                    t: 1,
+                    h: 2,
+                    w: rows as u32 / 2,
+                }],
+            )
+            .unwrap();
+            let (off_total, scratch) = tower_bytes(&geometry, &packing, false).unwrap();
+            let (on_total, trace_scratch) = tower_bytes(&geometry, &packing, true).unwrap();
+            assert_eq!(on_total - off_total, delta);
+            assert_eq!(scratch, trace_scratch);
+            let free = off_total + 4096;
+            assert!(check_vision_budget(off_total, free, 4096).is_ok());
+            assert!(check_vision_budget(on_total, free, 4096).is_err());
+        }
+        assert!(prefix_bytes(0, &q38_geometry(), true).is_err());
+        assert!(prefix_bytes(usize::MAX, &q38_geometry(), true).is_err());
     }
     #[test]
     fn splice_guards_reject_mismatched_ranges_and_aliases() -> Result<()> {
@@ -12794,6 +12880,21 @@ mod tests {
         )?;
         let image_grids = [crate::vision_input::ImageGrid { t: 1, h: 4, w: 6 }];
         let rows = 24u32;
+        let physical_fp16 = device.info.arch.fp16_stored_half();
+        let store = |x: f32| {
+            if physical_fp16 {
+                bf16::from_bits(half::f16::from_f32(x).to_bits())
+            } else {
+                bf16::from_f32(x)
+            }
+        };
+        let load = |x: bf16| {
+            if physical_fp16 {
+                half::f16::from_bits(x.to_bits()).to_f32()
+            } else {
+                x.to_f32()
+            }
+        };
         let pattern = [
             -1.0f32,
             -0.25,
@@ -12823,7 +12924,7 @@ mod tests {
                 == pixels
                     .iter()
                     .copied()
-                    .map(|v| bf16::from_f32(v).to_bits())
+                    .map(|v| store(v).to_bits())
                     .collect::<Vec<_>>(),
             "patch cast mismatch"
         );
@@ -12840,48 +12941,80 @@ mod tests {
             .map(|i| bf16::from_f32((i % 17) as f32 / 32.0 - 0.25))
             .collect();
         let patch_host: Vec<_> = (0..rows as usize * HIDDEN as usize)
-            .map(|i| bf16::from_f32((i % 7) as f32 / 16.0 - 0.125))
+            .map(|i| store((i % 7) as f32 / 16.0 - 0.125))
             .collect();
         let position = s.clone_htod(&position_host)?;
         let patch = s.clone_htod(&patch_host)?;
         let index = s.clone_htod(&indices)?;
-        let coefficient = s.clone_htod(&coefficients)?;
-        let hidden = s.clone_htod(&vec![bf16::NAN; patch_host.len()])?;
-        let interpolation = s.clone_htod(&vec![f32::NAN; patch_host.len()])?;
-        io.position_add(
-            s,
-            PositionInputs {
-                table: dense(&position, s, [2304, HIDDEN])?,
-                indices: dense(&index, s, [4, rows])?,
-                weights: dense(&coefficient, s, [4, rows])?,
-                patches: dense(&patch, s, [rows, HIDDEN])?,
-                bias: None,
-                trace_patches: false,
-            },
-            &mut TensorMut(dense(&hidden, s, [rows, HIDDEN])?),
-            &mut TensorMut(dense(&interpolation, s, [rows, HIDDEN])?),
-            HIDDEN,
-        )?;
-        let got = s.clone_dtoh(&interpolation)?;
-        let got_hidden = s.clone_dtoh(&hidden)?;
-        for r in 0..rows as usize {
-            for d in 0..HIDDEN as usize {
-                let mut sum = 0f32;
-                for k in 0..4 {
-                    sum += position_host
-                        [indices[k * rows as usize + r] as usize * HIDDEN as usize + d]
-                        .to_f32()
-                        * coefficients[k * rows as usize + r];
+        let mut expected_pos = Vec::with_capacity(patch_host.len());
+        let mut expected_hidden = Vec::with_capacity(patch_host.len());
+        for (i, patch_word) in patch_host.iter().enumerate() {
+            let row = i / HIDDEN as usize;
+            let col = i % HIDDEN as usize;
+            let mut sum = 0f32;
+            for corner in 0..4 {
+                let ix = corner * rows as usize + row;
+                sum += position_host[indices[ix] as usize * HIDDEN as usize + col].to_f32()
+                    * coefficients[ix];
+            }
+            expected_pos.push(sum.to_bits());
+            expected_hidden.push(store(load(*patch_word) + load(store(sum))).to_bits());
+        }
+        let rounded_mismatches = expected_pos
+            .iter()
+            .filter(|&&word| load(store(f32::from_bits(word))).to_bits() != word)
+            .count();
+        ensure!(
+            rounded_mismatches > 0,
+            "rounded-position control did not discriminate"
+        );
+        for trace in [false, true] {
+            let tables = BilinearTables::new(s, &coefficients, patch_host.len(), trace)?;
+            assert_eq!(tables.values.is_some(), trace);
+            assert_eq!(tables.trace_values().is_ok(), trace);
+            for graph in [false, true] {
+                let hidden = s.clone_htod(&vec![bf16::NAN; patch_host.len()])?;
+                device.finish_upload()?;
+                let pos = tables
+                    .values
+                    .as_ref()
+                    .map(|v| dense(v, s, [rows, HIDDEN]).map(TensorMut))
+                    .transpose()?;
+                let inputs = PositionInputs {
+                    table: dense(&position, s, [2304, HIDDEN])?,
+                    indices: dense(&index, s, [4, rows])?,
+                    weights: dense(&tables.coefficients, s, [4, rows])?,
+                    patches: dense(&patch, s, [rows, HIDDEN])?,
+                    bias: None,
+                    trace_patches: false,
+                };
+                let hidden_view = dense(&hidden, s, [rows, HIDDEN])?;
+                let launch =
+                    || io.position_add(s, inputs, &mut TensorMut(hidden_view), pos, HIDDEN);
+                if graph {
+                    crate::backend::cuda::moe::testing::capture(s, launch)?.launch()?;
+                } else {
+                    launch()?;
                 }
-                let i = r * HIDDEN as usize + d;
                 ensure!(
-                    got[i].to_bits() == sum.to_bits(),
-                    "bilinear FP32 mismatch at {r},{d}"
+                    s.clone_dtoh(&hidden)?
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(expected_hidden.iter().copied()),
+                    "position hidden mismatch trace={trace} graph={graph}"
                 );
-                let gold = bf16::from_f32(patch_host[i].to_f32() + bf16::from_f32(sum).to_f32());
-                ensure!(
-                    got_hidden[i].to_bits() == gold.to_bits(),
-                    "position cast/add mismatch at {r},{d}"
+                if let Some(values) = &tables.values {
+                    ensure!(
+                        s.clone_dtoh(values)?
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .eq(expected_pos.iter().copied()),
+                        "FP32 position trace mismatch graph={graph}"
+                    );
+                }
+                println!(
+                    "VISION_POSITION_PASS trace={trace} graph={graph} trace_elements={} rounded_control_mismatches={rounded_mismatches}",
+                    tables.values.as_ref().map_or(0, |v| v.len())
                 );
             }
         }
@@ -13174,8 +13307,9 @@ mod tests {
                 &device,
                 &mut blas,
                 &input,
-                ids.len(),
+                input.validate(&model, ids.len())?,
                 device.ctx.mem_get_info()?.1 / 16,
+                true,
             )?;
             let feature_rows = request.prefix.positions.feature_rows();
             let mut trace = crate::trace::Trace::default();
@@ -13318,8 +13452,9 @@ mod tests {
                 &device,
                 &mut blas,
                 &input,
-                merged.ids.len(),
+                input.validate(&model, merged.ids.len())?,
                 device.ctx.mem_get_info()?.1 / 16,
+                true,
             )?;
             let mut trace = crate::trace::Trace::default();
             trace.set_device(&device.info.name)?;
@@ -13674,7 +13809,7 @@ mod tests {
             patch.prepare(s, blas, rows)?;
             Some(BilinearTables {
                 coefficients: s.clone_htod(&coefficients)?,
-                values: s.alloc_zeros((rows * width) as usize)?,
+                values: Some(s.alloc_zeros((rows * width) as usize)?),
             })
         } else {
             patch.prepare(s, blas, rows)?;
@@ -14216,7 +14351,7 @@ mod tests {
             let indices = stream.clone_htod(&indices)?;
             let bilinear = BilinearTables {
                 coefficients: stream.clone_htod(&coefficients)?,
-                values: stream.alloc_zeros(rows as usize * vision.hidden as usize)?,
+                values: None,
             };
             let hidden = stream.alloc_zeros::<bf16>(rows as usize * vision.hidden as usize)?;
             let execute = || {
@@ -14378,8 +14513,9 @@ mod tests {
                 &device,
                 &mut blas,
                 &input,
-                ids.len(),
+                input.validate(&model, ids.len())?,
                 device.ctx.mem_get_info()?.1 / 16,
+                true,
             )?;
             let rows = request.prefix.positions.patch_rows();
             let mut trace = crate::trace::Trace::default();
@@ -16664,8 +16800,8 @@ mod tests {
             },
             ..rope_geom
         };
-        let (rope_bytes, rope_scratch) = tower_bytes(&rope_geom, &packings)?;
-        let (no_rope_bytes, no_rope_scratch) = tower_bytes(&no_rope_geom, &packings)?;
+        let (rope_bytes, rope_scratch) = tower_bytes(&rope_geom, &packings, true)?;
+        let (no_rope_bytes, no_rope_scratch) = tower_bytes(&no_rope_geom, &packings, true)?;
         let saved_k = 12 * (rope_geom.hidden() as usize) * 2;
         assert_eq!(
             (rope_bytes - rope_scratch) - (no_rope_bytes - no_rope_scratch),
