@@ -35,6 +35,8 @@ pub(in crate::backend::cuda) struct ReadAhead {
     recycled: Vec<u32>,
     pub stats: [u64; 6],
     #[cfg(test)]
+    copy_polls: usize,
+    #[cfg(test)]
     pub(in crate::backend::cuda) claims: u64,
     #[cfg(test)]
     pub(in crate::backend::cuda) reclaims: u64,
@@ -62,6 +64,8 @@ impl ReadAhead {
                 taken: Vec::new(),
                 recycled: Vec::new(),
                 stats: [0; 6],
+                #[cfg(test)]
+                copy_polls: 0,
                 #[cfg(test)]
                 claims: 0,
                 #[cfg(test)]
@@ -119,6 +123,8 @@ impl ReadAhead {
             recycled: Vec::with_capacity(rings as usize),
             stats: [0; 6],
             #[cfg(test)]
+            copy_polls: 0,
+            #[cfg(test)]
             claims: 0,
             #[cfg(test)]
             reclaims: 0,
@@ -152,40 +158,45 @@ impl ReadAhead {
         disk: &mut Option<Reader>,
         wait: bool,
     ) -> Result<bool> {
+        ensure!(
+            !self.failed,
+            "native read-ahead is invalid after an earlier failure"
+        );
         if !self.pending {
             return Ok(false);
         }
-        let completed = if wait {
-            Some(
-                self.output
-                    .as_ref()
-                    .context("prefetch pending read has no receiver")?
-                    .recv()
-                    .context("native read-ahead worker stopped")?,
-            )
-        } else {
-            match self
+        let completed = (|| -> Result<Option<Completed>> {
+            let output = self
                 .output
                 .as_ref()
-                .context("prefetch pending read has no receiver")?
-                .try_recv()
-            {
-                Ok(completed) => Some(completed),
-                Err(TryRecvError::Empty) => None,
+                .context("prefetch pending read has no receiver")?;
+            if wait {
+                return Ok(Some(
+                    output.recv().context("native read-ahead worker stopped")?,
+                ));
+            }
+            match output.try_recv() {
+                Ok(completed) => Ok(Some(completed)),
+                Err(TryRecvError::Empty) => Ok(None),
                 Err(TryRecvError::Disconnected) => {
                     anyhow::bail!("native read-ahead worker disconnected")
                 }
             }
-        };
+        })()
+        .inspect_err(|_| {
+            self.failed = true;
+            self.pending = false;
+        })?;
         let Some(completed) = completed else {
             return Ok(false);
         };
+        self.failed = true;
+        self.pending = false;
         ensure!(
             disk.is_none(),
             "prefetch completion has a second disk reader owner"
         );
         *disk = Some(completed.reader);
-        self.pending = false;
         let mut reclaimed = completed.reclaimed;
         for ring in reclaimed.drain(..) {
             self.release(ring)?;
@@ -202,6 +213,7 @@ impl ReadAhead {
             .as_mut()
             .context("prefetch completion has no queue")?
             .complete(completed.layer, completed.expert, ring)?;
+        self.failed = false;
         self.stats[0] += 1;
         Ok(true)
     }
@@ -211,14 +223,21 @@ impl ReadAhead {
     }
 
     fn reclaim_copy(&mut self, reader: &mut Reader, ring: usize, wait: bool) -> Result<()> {
-        let copy = reader.copied[ring]
-            .take()
-            .context("prefetch copied ring has no event")?;
-        if wait {
-            copy.event.synchronize()?;
+        let result = (|| {
+            let copy = reader.copied[ring]
+                .as_ref()
+                .context("prefetch copied ring has no event")?;
+            if wait {
+                copy.event.synchronize()?;
+            }
+            reader.disk.reclaim(ring as u32, copy.id)?;
+            reader.copied[ring] = None;
+            self.release(ring as u32)
+        })();
+        if result.is_err() {
+            self.failed = true;
         }
-        reader.disk.reclaim(ring as u32, copy.id)?;
-        self.release(ring as u32)
+        result
     }
 
     pub(in crate::backend::cuda) fn reclaim_reader(
@@ -226,13 +245,26 @@ impl ReadAhead {
         disk: &mut Option<Reader>,
         wait: bool,
     ) -> Result<bool> {
+        ensure!(
+            !self.failed,
+            "native read-ahead is invalid after an earlier failure"
+        );
         let Some(reader) = disk.as_mut() else {
             return Ok(false);
         };
         let mut reclaimed = false;
         for ring in 0..reader.copied.len() {
-            if let Some(copy) = &reader.copied[ring]
-                && copy.event.try_is_complete()?
+            let Some(copy) = &reader.copied[ring] else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                self.copy_polls += 1;
+            }
+            if copy
+                .event
+                .try_is_complete()
+                .inspect_err(|_| self.failed = true)?
             {
                 self.reclaim_copy(reader, ring, false)?;
                 reclaimed = true;
@@ -263,49 +295,67 @@ impl ReadAhead {
         disk: &mut Option<Reader>,
         h2d_context: &Arc<CudaContext>,
     ) -> Result<()> {
+        self.poll_reader(disk)?;
+        self.submit_reader(disk, h2d_context)
+    }
+
+    fn poll_reader(&mut self, disk: &mut Option<Reader>) -> Result<()> {
         ensure!(
             !self.failed,
             "native read-ahead is invalid after an earlier failure"
         );
         self.receive_reader(disk, false)?;
+        if !self.pending {
+            self.reclaim_reader(disk, false)?;
+        }
+        Ok(())
+    }
+
+    fn submit_reader(
+        &mut self,
+        disk: &mut Option<Reader>,
+        h2d_context: &Arc<CudaContext>,
+    ) -> Result<()> {
         if self.pending {
             return Ok(());
         }
-        self.reclaim_reader(disk, false)?;
         let next = self.queue.as_mut().and_then(Prefetch::begin_read);
         if let Some((layer, expert)) = next {
-            let reader = disk.take().context("prefetch disk reader has no owner")?;
+            self.failed = true;
+            let reader = disk.as_ref().context("prefetch disk reader has no owner")?;
             ensure!(
                 reader.copied.len() == self.taken.len(),
                 "prefetch reader rings={} differ from setup rings={}",
                 reader.copied.len(),
                 self.taken.len()
             );
+            ensure!(
+                self.recycled.is_empty() && self.recycled.capacity() >= self.taken.len(),
+                "prefetch completion scratch len={} capacity={} rings={}",
+                self.recycled.len(),
+                self.recycled.capacity(),
+                self.taken.len()
+            );
+            ensure!(
+                Arc::ptr_eq(&reader.context, h2d_context),
+                "prefetch reader and H2D stream contexts differ: layer={layer} expert={expert}"
+            );
+            reader.validate(layer, expert)?;
+            let input = self.input.as_ref().context("prefetch input is closed")?;
             let request = Read {
-                reader,
+                reader: disk.take().context("validated prefetch reader missing")?,
                 layer,
                 expert,
                 reclaimed: std::mem::take(&mut self.recycled),
             };
-            ensure!(
-                request.reclaimed.is_empty() && request.reclaimed.capacity() >= self.taken.len(),
-                "prefetch completion scratch len={} capacity={} rings={}",
-                request.reclaimed.len(),
-                request.reclaimed.capacity(),
-                self.taken.len()
-            );
-            ensure!(
-                Arc::ptr_eq(&request.reader.context, h2d_context),
-                "prefetch reader and H2D stream contexts differ: layer={} expert={}",
-                request.layer,
-                request.expert
-            );
-            request.reader.validate(request.layer, request.expert)?;
-            self.input
-                .as_ref()
-                .context("prefetch input is closed")?
-                .send(request)
-                .map_err(|_| anyhow::anyhow!("native read-ahead submission failed"))?;
+            if let Err(error) = input.send(request) {
+                *disk = Some(error.0.reader);
+                self.recycled = error.0.reclaimed;
+                anyhow::bail!(
+                    "native read-ahead submission failed for layer={layer} expert={expert}"
+                );
+            }
+            self.failed = false;
             self.pending = true;
         }
         Ok(())
@@ -364,10 +414,7 @@ impl ReadAhead {
         layer: u32,
         plan: &SpanPlan,
     ) -> Result<()> {
-        self.receive(slots, false)?;
-        if !self.pending {
-            self.reclaim(slots, false)?;
-        }
+        self.poll_reader(&mut slots.disk)?;
         for &expert in plan.staged() {
             if slots.policy.ledger().tier(layer, expert)? != Tier::Disk
                 || self.predictions.contains(&(layer, expert))
@@ -390,7 +437,7 @@ impl ReadAhead {
             self.predictions.push((layer, expert));
             self.stats[3] += 1;
         }
-        self.drive(slots)
+        self.submit_reader(&mut slots.disk, slots.transfers.h2d.context())
     }
 
     pub(in crate::backend::cuda::engine) fn predict(
@@ -560,6 +607,165 @@ impl Drop for ReadAhead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GPU window"]
+    fn prime_polls_each_delayed_copy_once_gpu() -> Result<()> {
+        use crate::backend::cuda::engine::moe::tests::{hybrid_spec, tier_capacity, tier_fixture};
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let geometry = ExpertGeometry::from_model(&hybrid_spec()?)?;
+        let cap = tier_capacity(geometry, false, crate::model_spec::ExpertFormat::Bf16)?;
+        let root =
+            std::env::temp_dir().join(format!("flyingfish-prefetch-prime-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let result = Engine::load_moe_placed(
+            &tier_fixture(0, 8),
+            &root,
+            &cap,
+            &[vec![0, 1, 2, 3], vec![0, 1, 2, 3]],
+            crate::experts::plan::Admission {
+                budget_bytes_per_token: u64::from(cap.spare_blocks) * cap.slot_bytes(),
+            },
+            2,
+            8,
+        );
+        std::fs::remove_dir_all(root)?;
+        let mut engine = result?;
+        let slots = engine.moe_slots.as_mut().context("missing fixture slots")?;
+        let mut ahead = ReadAhead::new(2, 2, 16)?;
+        let plan = SpanPlan::new(&geometry, cap.slot_bytes(), 2, 2)?;
+        let stream = slots.transfers.h2d.clone();
+        let words = usize::try_from(cap.slot_bytes() / 2)?;
+        let target = stream.alloc_zeros::<bf16>(2 * words)?;
+        let base = target.device_ptr(&stream).0;
+        let mut expected = vec![bf16::ZERO; 2 * words];
+        let mut events = Events::new(&engine.device.ctx, 2)?;
+        let rings = [ahead.demand(slots, 0, 14)?, ahead.demand(slots, 0, 15)?];
+        ensure!(rings[0] != rings[1] && ahead.claims == 2);
+        let reader = slots.disk.as_mut().context("missing disk reader")?;
+        let mut guards = Vec::with_capacity(2);
+        for (i, &r) in rings.iter().enumerate() {
+            let guard = reader.disk.values(r)?;
+            guard.copy_logical(&mut expected[i * words..(i + 1) * words])?;
+            submit_disk_copies(&guard, base + (i as u64) * cap.slot_bytes(), &stream)?;
+            guards.push(guard);
+        }
+        unsafe extern "C" fn delayed(data: *mut std::ffi::c_void) {
+            let receiver = unsafe { Box::from_raw(data.cast::<Receiver<()>>()) };
+            let _ = receiver.recv();
+        }
+        let (release, wait) = sync_channel::<()>(1);
+        let wait = Box::into_raw(Box::new(wait));
+        if let Err(error) =
+            unsafe { crate::backend::cuda::launch_host_func(&stream, delayed, wait.cast()) }
+        {
+            unsafe {
+                drop(Box::from_raw(wait));
+            }
+            return Err(error);
+        }
+        let check = (|| -> Result<()> {
+            for (guard, r) in guards.into_iter().zip(rings) {
+                let ticket = events.record(&stream)?;
+                guard.copied(ticket.id)?;
+                reader.copied[r as usize] = Some(ticket);
+            }
+            Ok(())
+        })();
+        let observed = check.and_then(|()| {
+            let before = ahead.copy_polls;
+            ahead.prime(slots, 0, &plan)?;
+            ensure!(ahead.copy_polls - before == 2 && ahead.reclaims == 0 && ahead.stats[2] == 0);
+            Ok(())
+        });
+        drop(release);
+        stream.synchronize()?;
+        observed?;
+        ahead.prime(slots, 0, &plan)?;
+        ahead.finish(slots)?;
+        ensure!(ahead.claims == 2 && ahead.reclaims == 2 && ahead.stats[2] == 0);
+        ensure!(stream.clone_dtoh(&target)? == expected);
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_prefetch_completion_is_terminal() -> Result<()> {
+        for wait in [false, true] {
+            let mut ahead = ReadAhead::new(1, 0, 1)?;
+            let (sender, receiver) = sync_channel(1);
+            drop(sender);
+            ahead.output = Some(receiver);
+            ahead.pending = true;
+            assert!(ahead.receive_reader(&mut None, wait).is_err());
+            assert!(ahead.failed && !ahead.pending);
+        }
+        Ok(())
+    }
+
+    fn registered_reader(device: &Device, rings: u32) -> Result<Reader> {
+        use crate::backend::cuda::engine::moe::tests::{native_fixture, tier_fixture};
+        let root =
+            std::env::temp_dir().join(format!("flyingfish-prefetch-reader-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let result = (|| {
+            let catalogue = native_fixture(
+                &tier_fixture(0, 2),
+                &root,
+                crate::model_spec::ExpertFormat::Bf16,
+            )?;
+            Reader::new(
+                device,
+                false,
+                DiskReader::open(&catalogue, &root, rings)?,
+                &catalogue,
+            )
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "requires a GPU window"]
+    fn prefetch_failure_preserves_registration_gpu() -> Result<()> {
+        ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+        let device = Device::new(0)?;
+        let mut disk = Some(registered_reader(&device, 2)?);
+        let spans = disk.as_ref().unwrap().disk.ring_spans();
+        for bad_layer in [true, false] {
+            let mut ahead = ReadAhead::new(2, 2, 16)?;
+            let layer = if bad_layer { u32::MAX } else { 0 };
+            if !bad_layer {
+                let (sender, receiver) = sync_channel(1);
+                drop(receiver);
+                ahead.input = Some(sender);
+            }
+            ahead
+                .queue
+                .as_mut()
+                .unwrap()
+                .request(layer, 0, false, false)?;
+            let recycled = ahead.recycled.as_ptr();
+            ensure!(ahead.drive_reader(&mut disk, &device.ctx).is_err());
+            ensure!(ahead.failed && !ahead.pending && ahead.recycled.as_ptr() == recycled);
+            ensure!(disk.as_ref().unwrap().disk.ring_spans() == spans);
+            ensure!(ahead.drive_reader(&mut disk, &device.ctx).is_err());
+        }
+        let reader = disk.as_mut().unwrap();
+        let ring = reader.read(0, 0)?;
+        let mut events = Events::new(&device.ctx, 2)?;
+        let ticket = events.record(&device.stream)?;
+        reader.disk.values(ring)?.copied(ticket.id + 1)?;
+        let id = ticket.id;
+        reader.copied[ring as usize] = Some(ticket);
+        let mut ahead = ReadAhead::new(2, 2, 16)?;
+        ensure!(ahead.reclaim_copy(reader, ring as usize, true).is_err());
+        ensure!(
+            ahead.failed
+                && reader.copied[ring as usize].as_ref().unwrap().id == id
+                && !reader.disk.slot_is_free(ring as usize)
+        );
+        Ok(())
+    }
 
     #[test]
     fn forecast_cancellations_ignore_read_completion() -> Result<()> {
