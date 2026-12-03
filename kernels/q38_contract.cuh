@@ -186,31 +186,6 @@ __device__ __forceinline__ uint8_t e2m1_encode(float value) {
     return code | uint8_t((__float_as_uint(value) >> 28) & 8);
 }
 
-// All 32 lanes participate; a 16-wide specialization reduces each half-warp separately.
-template<int Block, bool PowerOfTwoScale>
-__device__ __forceinline__ void fp4_act_quant(
-    float value, uint8_t* code, uint8_t* scale_code) {
-    static_assert((Block == 16 && !PowerOfTwoScale) || (Block == 32 && PowerOfTwoScale));
-    if (!isfinite(value)) __trap();
-    float amax = fabsf(value);
-#pragma unroll
-    for (int offset = Block / 2; offset > 0; offset >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(FF_WARP_MASK, amax, offset));
-    const float unrounded = __fdiv_rn(amax, 6.0f);
-    float scale;
-    if constexpr (PowerOfTwoScale) {
-        const int exponent = act_quant_log2_ceil(fmaxf(unrounded, 0x1p-126f));
-        if (exponent > 127) __trap();
-        *scale_code = uint8_t(exponent + 127);
-        scale = act_quant_pow2(exponent);
-    } else {
-        uint8_t rounded = e4m3_encode_finite(unrounded);
-        *scale_code = rounded == 0 ? 1 : rounded;
-        scale = e4m3_decode(*scale_code);
-    }
-    *code = e2m1_encode(__fdiv_rn(value, scale));
-}
-
 #if !defined(__HIP__)
 #include <cuda_fp16.h>
 #endif

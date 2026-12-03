@@ -493,6 +493,30 @@ fn dsa_attention_gpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn writable_views_reject_all_overlapping_pairs() -> Result<()> {
+    for (input_count, output_count) in [(2, 3), (9, 4)] {
+        let spans: Vec<_> = (0..input_count + output_count)
+            .map(|index| ("view", 256 + index as u64 * 32, 32))
+            .collect();
+        let (reads, writes) = spans.split_at(input_count);
+        writable_spans(reads, writes)?;
+        let mut shared_reads = reads.to_vec();
+        shared_reads[1] = shared_reads[0];
+        writable_spans(&shared_reads, writes)?;
+        for i in 0..writes.len() {
+            for &(_, addr, _) in reads.iter().chain(&writes[..i]) {
+                for shift in [0, 16] {
+                    let mut overlapping = writes.to_vec();
+                    overlapping[i].1 = addr + shift;
+                    assert!(writable_spans(reads, &overlapping).is_err());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
     let s = &device.stream;
     let spec = DsaSpec::glm53();
@@ -538,12 +562,19 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
     let scores = s.alloc_zeros::<f32>(f.rows * 512)?;
     let margins = s.alloc_zeros::<f32>(f.rows)?;
     let indices = s.alloc_zeros::<i32>(f.rows * 2051)?;
-    let output = DsaIndexOutput {
+    let mut output = DsaIndexOutput {
         selected: testing::dense_mut(&selected, s, f.rows as u32, 512)?,
         scores: testing::dense_mut(&scores, s, f.rows as u32, 512)?,
         margins: testing::mut_view(&margins, s, [f.rows as u32], [1])?,
         indices: testing::dense_mut(&indices, s, f.rows as u32, 2051)?,
     };
+    let score_ptr = output.scores.0.ptr;
+    output.scores.0.ptr = output.selected.0.ptr;
+    ensure!(
+        bound.index(&state, &input, &output, s).is_err(),
+        "projected DSA accepted selected IDs overlapping scores"
+    );
+    output.scores.0.ptr = score_ptr;
     let expected = index_reference(f, 3);
     let mut defects = 0;
     device.finish_upload()?;
@@ -723,6 +754,28 @@ fn dsa_state_gpu() -> Result<()> {
     let s = &device.stream;
     let spec = DsaSpec::glm53();
     let mut defects = 0;
+    let small_plan = DsaPlan::new(&device.ctx, &device.info, spec, 11, 1)?;
+    let mut small = DsaState::new(spec, 11, s)?;
+    macro_rules! short {
+        ($field:ident) => {{
+            let n = small.$field.len();
+            let full = std::mem::replace(&mut small.$field, s.alloc_zeros(n - 1)?);
+            assert!(small_plan.state(&small, s).is_err(), stringify!($field));
+            small.$field = full;
+        }};
+    }
+    short!(latent);
+    short!(packed);
+    short!(pool_keys);
+    short!(token_ids);
+    short!(pool_ids);
+    short!(meta);
+    small_plan.state(&small, s)?;
+    let alias = DsaAppendInput {
+        latent: testing::dense(&small.latent, s, 1, 512)?,
+        packed: testing::dense(&small.packed, s, 1, 257)?,
+    };
+    assert!(small_plan.append(&small, &alias, s).is_err());
     let plan_overflow = DsaPlan::new(&device.ctx, &device.info, spec, 11, 12).is_ok();
     let checkpoint_overflow = DsaCheckpoint::new(spec, 11, 12, s).is_ok();
     defects += usize::from(plan_overflow) + usize::from(checkpoint_overflow);
@@ -819,12 +872,12 @@ fn direct_spec() -> DsaSpec {
     }
 }
 
-fn direct_reference(q: &[bf16], kv: &[bf16], sinks: &[f32], ids: &[i32]) -> Vec<bf16> {
+fn direct_reference(q: &[bf16], kv: &[bf16], sinks: Option<&[f32]>, ids: &[i32]) -> Vec<bf16> {
     let rows = q.len() / (64 * 512);
     let mut output = vec![bf16::ZERO; q.len()];
     for row in 0..rows {
         for head in 0..64 {
-            let mut maximum = -1e30f64;
+            let mut maximum = f64::NEG_INFINITY;
             let mut total = 0.0f64;
             let mut accumulated = [0.0f64; 512];
             for block in ids[row * 640..(row + 1) * 640].chunks(64) {
@@ -841,6 +894,9 @@ fn direct_reference(q: &[bf16], kv: &[bf16], sinks: &[f32], ids: &[i32]) -> Vec<
                     }
                 }
                 let next = scores.iter().copied().fold(maximum, f64::max);
+                if next == f64::NEG_INFINITY {
+                    continue;
+                }
                 let scale = (maximum - next).exp();
                 total *= scale;
                 for value in &mut accumulated {
@@ -858,9 +914,15 @@ fn direct_reference(q: &[bf16], kv: &[bf16], sinks: &[f32], ids: &[i32]) -> Vec<
                 }
                 maximum = next;
             }
-            total += (f64::from(sinks[head]) - maximum).exp();
+            if total == 0.0 {
+                continue;
+            }
+            let sink = sinks.map_or(f64::NEG_INFINITY, |v| f64::from(v[head]));
+            let anchor = maximum.max(sink);
+            let scale = (maximum - anchor).exp();
+            total = total * scale + (sink - anchor).exp();
             for (d, value) in accumulated.into_iter().enumerate() {
-                output[(row * 64 + head) * 512 + d] = round_bf16(value / total);
+                output[(row * 64 + head) * 512 + d] = round_bf16((value * scale) / total);
             }
         }
     }
@@ -877,6 +939,114 @@ fn stored_f32(source: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
         .iter()
         .map(|x| f32::from_le_bytes(*x))
         .collect())
+}
+
+#[test]
+fn direct_one_key_reference_returns_the_value() {
+    let key = bf16::from_f32(-2.0f32.powi(50));
+    let q = vec![-key; 64 * 512];
+    let kv = vec![key; 512];
+    let mut ids = vec![-1; 640];
+    ids[128] = 0;
+    let sinks = [-2.0f32.powi(106); 64];
+    for sink in [None, Some(sinks.as_slice())] {
+        assert!(
+            direct_reference(&q, &kv, sink, &ids)
+                .iter()
+                .all(|&v| v == key)
+        );
+    }
+    ids[128] = -1;
+    assert!(
+        direct_reference(&q, &kv, None, &ids)
+            .iter()
+            .all(|&v| v == bf16::ZERO)
+    );
+}
+
+#[test]
+#[ignore = "requires admitted GPU"]
+fn direct_live_key_and_empty_tiles_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let half = device.info.arch.fp16_stored_half();
+    let word = |v: f32| {
+        if half {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let plan = DsaPlan::new(&device.ctx, &device.info, direct_spec(), 1, 1)?;
+    let mut state = DsaState::new(direct_spec(), 1, s)?;
+    s.memcpy_htod(&[0], &mut state.token_ids)?;
+    state.set_meta(
+        s,
+        DsaMeta {
+            prefix: 0,
+            valid_rows: 1,
+            key_count: 1,
+            capacity: 1,
+            first_key: 0,
+            reserved: [0; 3],
+        },
+    )?;
+    let storage = s.alloc_zeros::<bf16>(64 * 512)?;
+    let out = testing::mut_view(&storage, s, [1, 64, 512], [32768, 512, 1])?;
+    let large = if half { 2.0 } else { 2.0f32.powi(50) };
+    let query = if half { 0.0 } else { large };
+    let mut cases = vec![
+        (query, -large, None, true, -large),
+        (query, -large, Some(-2.0f32.powi(106)), true, -large),
+        (0.0, -2.0, Some(0.0), true, -1.0),
+        (0.0, -2.0, None, false, 0.0),
+        (0.0, -2.0, Some(0.0), false, 0.0),
+    ];
+    if !half {
+        let value = 2.0f32.powi(100);
+        cases.push((
+            0.0,
+            value,
+            Some(96.0),
+            true,
+            (f64::from(value) / (1.0 + 96.0f64.exp())) as f32,
+        ));
+    }
+    for (query, value, sink, live, expected) in cases {
+        let q = s.clone_htod(&vec![word(query); 64 * 512])?;
+        s.memcpy_htod(&vec![word(value); 512], &mut state.latent)?;
+        let mut ids = [-1; 129];
+        if live {
+            ids[128] = 0;
+        }
+        let indices = s.clone_htod(&ids)?;
+        let sink_buffer = sink.map(|v| s.clone_htod(&[v; 64])).transpose()?;
+        let input = DsaAttentionInput {
+            q: testing::view(&q, s, [1, 64, 512], [32768, 512, 1])?,
+            kv_b: None,
+            indices: testing::dense(&indices, s, 1, 129)?,
+            sinks: sink_buffer
+                .as_ref()
+                .map(|b| testing::view(b, s, [64], [1]))
+                .transpose()?,
+            out: &out,
+        };
+        device.finish_upload()?;
+        for graph in [false, true] {
+            if graph {
+                testing::capture(s, || plan.attention(&state, &input, s))?.launch()?;
+            } else {
+                plan.attention(&state, &input, s)?;
+            }
+            assert!(
+                s.clone_dtoh(&storage)?
+                    .iter()
+                    .all(|v| v.to_bits() == word(expected).to_bits()),
+                "live={live} sink={sink:?} graph={graph}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -898,7 +1068,7 @@ fn dsa_direct_reference_cpu() -> Result<()> {
         let result = direct_reference(
             &stored_bf16(&f, "q")?,
             &stored_bf16(&f, "kv")?,
-            &stored_f32(&f, "sinks")?,
+            Some(&stored_f32(&f, "sinks")?),
             &stored_i32(&f, "indices")?,
         );
         let (maximum, rms) = crate::verify::max_abs_rmse(
@@ -1086,11 +1256,18 @@ fn dsa_bounded_topk_gpu() -> Result<()> {
             scores: testing::dense(&scores, s, 3, candidates as u32)?,
             ids: testing::dense(&ids, s, 3, candidates as u32)?,
         };
-        let output = DsaTopKOutput {
+        let mut output = DsaTopKOutput {
             scores: testing::dense_mut(&values, s, 3, keep as u32)?,
             ids: testing::dense_mut(&selected, s, 3, keep as u32)?,
             margins: testing::mut_view(&margins, s, [3], [1])?,
         };
+        let margin_ptr = output.margins.0.ptr;
+        output.margins.0.ptr = output.ids.0.ptr + 16;
+        ensure!(
+            plan.select_scores(&input, &output, s).is_err(),
+            "bounded selection accepted margins inside selected IDs"
+        );
+        output.margins.0.ptr = margin_ptr;
         device.finish_upload()?;
         for graph in [false, true] {
             if graph {

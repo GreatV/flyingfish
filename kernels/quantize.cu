@@ -1,32 +1,74 @@
 #include "q38_contract.cuh"
 
-template<int Block, bool PowerOfTwo>
+__device__ __forceinline__ float2 pack_pair(const __nv_bfloat16* input, int64_t pair) {
+    return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(input)[pair]);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__device__ __forceinline__ float2 pack_pair(const __half* input, int64_t pair) {
+    return __half22float2(reinterpret_cast<const __half2*>(input)[pair]);
+}
+#endif
+
+template<int Block, typename T>
 __device__ __forceinline__ void pack_rows(
-    const __nv_bfloat16* input, uint8_t* output, uint8_t* scales,
+    const T* input, uint8_t* output, uint8_t* scales,
     const Q38SequenceMeta* sequence, int rows, int width, int group_rows) {
     q38_meta_guard(sequence);
     const int valid = sequence->key_count / group_rows - sequence->prefix / group_rows;
     if (valid > rows) __trap();
-    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= int64_t(valid) * width) return;
-    uint8_t code, scale;
-    fp4_act_quant<Block, PowerOfTwo>(__bfloat162float(input[index]), &code, &scale);
-    const int adjacent = __shfl_down_sync(FF_WARP_MASK, int(code), 1);
-    if ((index & 1) == 0) output[index / 2] = code | (adjacent << 4);
-    if (index % Block == 0) scales[index / Block] = scale;
+    const int64_t pair = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t pairs = int64_t(valid) * (width / 2);
+    if ((pair & ~int64_t(31)) >= pairs) return;
+    const float2 v = pair < pairs ? pack_pair(input, pair) : make_float2(0.f, 0.f);
+    if (!isfinite(v.x) || !isfinite(v.y)) __trap();
+    float amax = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+    for (int offset = Block / 4; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(FF_WARP_MASK, amax, offset));
+    if (pair >= pairs) return;
+    const float unrounded = __fdiv_rn(amax, 6.0f);
+    uint8_t scale_code;
+    float scale;
+    if constexpr (Block == 32) {
+        const int exponent = act_quant_log2_ceil(fmaxf(unrounded, 0x1p-126f));
+        if (exponent > 127) __trap();
+        scale_code = uint8_t(exponent + 127);
+        scale = act_quant_pow2(exponent);
+    } else {
+        const uint8_t rounded = e4m3_encode_finite(unrounded);
+        scale_code = rounded == 0 ? 1 : rounded;
+        scale = e4m3_decode(scale_code);
+    }
+    output[pair] = e2m1_encode(__fdiv_rn(v.x, scale)) | (e2m1_encode(__fdiv_rn(v.y, scale)) << 4);
+    if (pair % (Block / 2) == 0) scales[pair / (Block / 2)] = scale_code;
 }
 
 extern "C" __global__ void fp4_pack_e4m3_16(
     const __nv_bfloat16* input, uint8_t* output, uint8_t* scales,
     const Q38SequenceMeta* sequence, int rows, int width, int group_rows) {
-    pack_rows<16, false>(input, output, scales, sequence, rows, width, group_rows);
+    pack_rows<16>(input, output, scales, sequence, rows, width, group_rows);
 }
 
 extern "C" __global__ void fp4_pack_e8m0_32(
     const __nv_bfloat16* input, uint8_t* output, uint8_t* scales,
     const Q38SequenceMeta* sequence, int rows, int width, int group_rows) {
-    pack_rows<32, true>(input, output, scales, sequence, rows, width, group_rows);
+    pack_rows<32>(input, output, scales, sequence, rows, width, group_rows);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+extern "C" __global__ void fp4_pack_e4m3_16_f16(
+    const __half* input, uint8_t* output, uint8_t* scales,
+    const Q38SequenceMeta* sequence, int rows, int width, int group_rows) {
+    pack_rows<16>(input, output, scales, sequence, rows, width, group_rows);
+}
+
+extern "C" __global__ void fp4_pack_e8m0_32_f16(
+    const __half* input, uint8_t* output, uint8_t* scales,
+    const Q38SequenceMeta* sequence, int rows, int width, int group_rows) {
+    pack_rows<32>(input, output, scales, sequence, rows, width, group_rows);
+}
+#endif
 
 // Records contain width E4M3 bytes followed by width/32 E8M0 bytes.
 __device__ __forceinline__ float lookup_round(float scaled) {

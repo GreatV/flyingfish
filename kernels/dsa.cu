@@ -35,6 +35,25 @@ __device__ __forceinline__ __nv_bfloat16 dsa_store_half(float v) {
 #define DSA_HEAD_DIM 256
 #define DSA_LATENT_DIM 512
 
+__device__ __forceinline__ void dsa_direct_normalizer(float* stats, float sink) {
+    if (isnan(sink) || sink == INFINITY) __trap();
+    const float shift = stats[1] > 0.0f ? sink - stats[0] : -INFINITY;
+    // Half of a large sink shift keeps the weighted numerator representable.
+    if (shift > 80.0f) {
+        const float scale = expf(-0.5f * shift);
+        stats[2] = scale;
+        stats[3] = fmaf(stats[1] * scale, scale, 1.0f);
+    } else {
+        stats[2] = 1.0f;
+        stats[3] = stats[1] + expf(shift);
+    }
+}
+
+__device__ __forceinline__ float dsa_direct_logit(float dot) {
+    if (!isfinite(dot)) __trap();
+    return dot * 0.04419417382415922f;
+}
+
 struct alignas(16) DsaSequenceMeta {
     int prefix, valid_rows, key_count, capacity, first_key, reserved[3];
 };
@@ -719,7 +738,7 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
     __shared__ float query[512], score[64], stats[4];
     __shared__ int physical[64];
     query[tid] = __bfloat162float(q[((size_t)row * 64 + head) * 512 + tid]);
-    if (tid == 0) { stats[0] = -1e30f; stats[1] = 0.0f; }
+    if (tid == 0) { stats[0] = -INFINITY; stats[1] = 0.0f; }
     __syncthreads();
     float accumulator = 0.0f;
     const int live_begin = dsa_live_begin(meta);
@@ -766,7 +785,7 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
                 }
             }
             if (lane == 0) {
-                score[slot] = at >= 0 ? dot * 0.04419417382415922f : -INFINITY;
+                score[slot] = at >= 0 ? dsa_direct_logit(dot) : -INFINITY;
             }
         }
         __syncthreads();
@@ -780,8 +799,9 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
                 bmax = fmaxf(bmax, __shfl_xor_sync(FF_WARP_MASK, bmax, off));
             }
             const float largest = fmaxf(stats[0], bmax);
-            const float p0 = expf(s0 - largest);
-            const float p1 = expf(s1 - largest);
+            const float origin = largest == -INFINITY ? 0.0f : largest;
+            const float p0 = expf(s0 - origin);
+            const float p1 = expf(s1 - origin);
             score[tid] = bround(p0);
             score[tid + 32] = bround(p1);
             float bsum = p0 + p1;
@@ -790,7 +810,7 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
                 bsum += __shfl_xor_sync(FF_WARP_MASK, bsum, off);
             }
             if (tid == 0) {
-                const float rescale = expf(stats[0] - largest);
+                const float rescale = expf(stats[0] - origin);
                 stats[2] = rescale;
                 stats[1] = stats[1] * rescale + bsum;
                 stats[0] = largest;
@@ -812,15 +832,15 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
         }
         __syncthreads();
     }
-    if (tid == 0) stats[3] = stats[1] + (sinks ? expf(sinks[head] - stats[0]) : 0.0f);
+    if (tid == 0) dsa_direct_normalizer(stats, sinks ? sinks[head] : -INFINITY);
     __syncthreads();
     out[((size_t)row * 64 + head) * 512 + tid] =
-        __float2bfloat16_rn(stats[3] > 0.0f ? accumulator / stats[3] : 0.0f);
+        __float2bfloat16_rn(stats[3] > 0.0f ? (accumulator * stats[2]) * stats[2] / stats[3] : 0.0f);
 #else
     __shared__ float query[512], score[64], reduction[16], stats[4];
     __shared__ int physical[64];
     query[tid] = dsa_load_half(q[((size_t)row * 64 + head) * 512 + tid]);
-    if (tid == 0) { stats[0] = -1e30f; stats[1] = 0.0f; }
+    if (tid == 0) { stats[0] = -INFINITY; stats[1] = 0.0f; }
     __syncthreads();
     float accumulator = 0.0f;
     for (int64_t begin = 0; begin < width; begin += 64) {
@@ -840,17 +860,18 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
             if (tid == 0) {
                 float sum = 0.0f;
                 for (int w = 0; w < 16; ++w) sum += reduction[w];
-                score[slot] = at >= 0 ? sum * 0.04419417382415922f : -INFINITY;
+                score[slot] = at >= 0 ? dsa_direct_logit(sum) : -INFINITY;
             }
             __syncthreads();
         }
         if (tid == 0) {
             float largest = stats[0];
             for (int slot = 0; slot < 64; ++slot) largest = fmaxf(largest, score[slot]);
-            stats[2] = expf(stats[0] - largest);
+            const float origin = largest == -INFINITY ? 0.0f : largest;
+            stats[2] = expf(stats[0] - origin);
             stats[1] *= stats[2];
             for (int slot = 0; slot < 64; ++slot) {
-                float probability = expf(score[slot] - largest);
+                float probability = expf(score[slot] - origin);
                 stats[1] += probability;
                 score[slot] = bround(probability);
             }
@@ -864,9 +885,9 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
         }
         __syncthreads();
     }
-    if (tid == 0) stats[3] = stats[1] + (sinks ? expf(sinks[head] - stats[0]) : 0.0f);
+    if (tid == 0) dsa_direct_normalizer(stats, sinks ? sinks[head] : -INFINITY);
     __syncthreads();
-    out[((size_t)row * 64 + head) * 512 + tid] = dsa_store_half(stats[3] > 0.0f ? accumulator / stats[3] : 0.0f);
+    out[((size_t)row * 64 + head) * 512 + tid] = dsa_store_half(stats[3] > 0.0f ? (accumulator * stats[2]) * stats[2] / stats[3] : 0.0f);
 #endif
 }
 

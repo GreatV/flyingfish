@@ -1,6 +1,6 @@
 //! Indexed-pool selection and sparse latent attention with bounded per-query top-k state.
 use super::{
-    contracts::{Tensor, TensorMut, no_overlap},
+    contracts::{Tensor, TensorMut, no_overlap, spans_disjoint},
     cubin,
 };
 use crate::backend::gpu::{
@@ -68,6 +68,46 @@ impl DsaState {
     #[cfg(any(feature = "cuda", test))]
     pub(super) fn spec(&self) -> DsaSpec {
         self.spec
+    }
+    fn validate_storage(&self) -> Result<()> {
+        let capacity = u64::from(self.capacity);
+        let pools = u64::from(self.spec.pool_capacity(self.capacity));
+        for (name, actual, need) in [
+            (
+                "latent",
+                self.latent.len(),
+                capacity * u64::from(self.spec.latent_dim),
+            ),
+            (
+                "packed",
+                self.packed.len(),
+                capacity * u64::from(self.spec.packed_width()),
+            ),
+            (
+                "pool keys",
+                self.pool_keys.len(),
+                pools * u64::from(self.spec.index_dim),
+            ),
+            ("token IDs", self.token_ids.len(), capacity),
+            ("pool IDs", self.pool_ids.len(), pools),
+            ("metadata", self.meta.len(), 8),
+        ] {
+            ensure!(
+                actual as u64 >= need,
+                "DSA {name} holds {actual} elements, needs {need}"
+            );
+        }
+        Ok(())
+    }
+    fn spans(&self, view: DsaStateView) -> [(&'static str, u64, u64); 6] {
+        [
+            ("latent state", view.latent, self.latent.len() as u64 * 2),
+            ("packed state", view.packed, self.packed.len() as u64 * 2),
+            ("pool keys", view.pool_keys, self.pool_keys.len() as u64 * 2),
+            ("token IDs", view.token_ids, self.token_ids.len() as u64 * 4),
+            ("pool IDs", view.pool_ids, self.pool_ids.len() as u64 * 4),
+            ("metadata", view.meta, self.meta.len() as u64 * 4),
+        ]
     }
     pub fn bytes(&self) -> usize {
         (self.latent.len() + self.packed.len() + self.pool_keys.len()) * 2
@@ -142,6 +182,25 @@ pub struct DsaTopKOutput {
     pub(crate) scores: TensorMut<f32, 2>,
     pub(crate) ids: TensorMut<i32, 2>,
     pub(crate) margins: TensorMut<f32, 1>,
+}
+
+fn tensor_span<T, const R: usize>(
+    name: &'static str,
+    view: &Tensor<T, R>,
+) -> (&'static str, u64, u64) {
+    (name, view.ptr, view.span_bytes)
+}
+
+fn writable_spans(reads: &[(&str, u64, u64)], writes: &[(&str, u64, u64)]) -> Result<()> {
+    for (i, &(name, ptr, bytes)) in writes.iter().enumerate() {
+        for &(other, base, len) in reads.iter().chain(&writes[..i]) {
+            ensure!(
+                spans_disjoint(ptr, bytes, base, len)?,
+                "DSA {name} overlaps {other}"
+            );
+        }
+    }
+    Ok(())
 }
 #[derive(Clone, Copy, Debug)]
 pub struct DsaAttentionInput<'a> {
@@ -258,17 +317,16 @@ impl DsaPlan {
                 && output.margins.read().stride == [1],
             "DSA selection output geometry"
         );
-        no_overlap(
-            &input.scores,
-            &output.scores.read(),
-            "DSA scores",
-            "DSA selected scores",
-        )?;
-        no_overlap(
-            &input.ids,
-            &output.ids.read(),
-            "DSA IDs",
-            "DSA selected IDs",
+        writable_spans(
+            &[
+                tensor_span("scores", &input.scores),
+                tensor_span("IDs", &input.ids),
+            ],
+            &[
+                tensor_span("selected scores", &output.scores.0),
+                tensor_span("selected IDs", &output.ids.0),
+                tensor_span("margins", &output.margins.0),
+            ],
         )?;
         let candidates = candidates as i32;
         let keep = keep as i32;
@@ -320,6 +378,7 @@ impl DsaPlan {
             state.spec == self.spec && state.capacity == self.capacity,
             "DSA state/plan geometry mismatch"
         );
+        state.validate_storage()?;
         let view = state.view(stream);
         for ptr in [
             view.latent,
@@ -354,6 +413,15 @@ impl DsaPlan {
     ) -> Result<()> {
         self.append_input(input)?;
         let view = self.state(state, stream)?;
+        let [latent, packed, _, token_ids, _, meta] = state.spans(view);
+        writable_spans(
+            &[
+                tensor_span("latent input", &input.latent),
+                tensor_span("packed input", &input.packed),
+                meta,
+            ],
+            &[latent, packed, token_ids],
+        )?;
         let latent_width = self.spec.latent_dim as i32;
         unsafe {
             stream
@@ -388,6 +456,11 @@ impl DsaPlan {
             ape.shape == [4, 128] && ape.stride == [128, 1],
             "DSA APE must be [4,128] contiguous"
         );
+        let [_, packed, keys, token_ids, ids, meta] = state.spans(view);
+        writable_spans(
+            &[tensor_span("APE", ape), packed, token_ids, meta],
+            &[keys, ids],
+        )?;
         let pool_capacity = self.spec.pool_capacity(self.capacity) as i32;
         unsafe {
             stream
@@ -453,6 +526,26 @@ impl DsaPlan {
             output.margins.read().shape == [rows] && output.margins.read().stride == [1],
             "DSA margins must be [rows] contiguous"
         );
+        let [latent, packed, keys, tokens, pools, meta] = state.spans(view);
+        writable_spans(
+            &[
+                tensor_span("Q", &ape.q),
+                tensor_span("weights", &ape.weights),
+                tensor_span("APE", &ape.ape),
+                latent,
+                packed,
+                keys,
+                tokens,
+                pools,
+                meta,
+            ],
+            &[
+                tensor_span("selected IDs", &output.selected.0),
+                tensor_span("selected scores", &output.scores.0),
+                tensor_span("margins", &output.margins.0),
+                tensor_span("indices", &output.indices.0),
+            ],
+        )?;
         let pool_capacity = self.spec.pool_capacity(self.capacity) as i32;
         unsafe {
             stream
@@ -518,6 +611,9 @@ impl DsaPlan {
                 && (self.spec.kv_form == DsaKvForm::Direct || width == 2051),
             "DSA attention indices must be contiguous and unique per row"
         );
+        let output = input.out.read();
+        no_overlap(&input.indices, &output, "DSA indices", "output")?;
+        writable_spans(&state.spans(view), &[tensor_span("output", &output)])?;
         let kv_b = match self.spec.kv_form {
             DsaKvForm::Projected => {
                 let weights = input.kv_b.context("projected DSA kv_b is missing")?;
@@ -526,6 +622,7 @@ impl DsaPlan {
                     weights.shape == [32768, 512] && weights.stride == [512, 1],
                     "DSA kv_b must be [32768,512] contiguous"
                 );
+                no_overlap(&weights, &output, "DSA kv_b", "output")?;
                 weights.ptr
             }
             DsaKvForm::Direct => {
@@ -539,6 +636,7 @@ impl DsaPlan {
                 values.shape == [64] && values.stride == [1],
                 "DSA sinks must be [64] contiguous"
             );
+            no_overlap(&values, &output, "DSA sinks", "output")?;
             values.ptr
         } else {
             0
