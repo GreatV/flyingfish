@@ -882,6 +882,137 @@ extern "C" __global__ __launch_bounds__(256, 6) void rms_rotary_pack_qkv_bf16(
     }
 }
 
+// rms_rotary_pack_qkv_bf16 for dim <= 64 with 4 [row, head] items a warp, held in registers: lane l holds elements
+// 2l and 2l + 1 of each item's q, k and v, and all 12 loads of a warp's items are issued before any arithmetic. The
+// sum of squares runs the same chunk trees and the same chunk sum as head_pack_smem_q_or_k, and every element
+// operation is the same, so q, k and v are identical to rms_rotary_pack_qkv_bf16.
+__device__ __forceinline__ float head_pack_lane_float(uint32_t word, uint32_t slot) {
+    const unsigned short bits = slot ? static_cast<unsigned short>(word >> 16) : static_cast<unsigned short>(word);
+    const __nv_bfloat16 v = *reinterpret_cast<const __nv_bfloat16*>(&bits);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return ff_f32_from_f16(v);
+#else
+    return float(v);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 head_pack_lane_bf16(uint32_t word, uint32_t slot) {
+    const unsigned short bits = slot ? static_cast<unsigned short>(word >> 16) : static_cast<unsigned short>(word);
+    return *reinterpret_cast<const __nv_bfloat16*>(&bits);
+}
+
+__device__ __forceinline__ uint32_t head_pack_lane_word(__nv_bfloat16 even, __nv_bfloat16 odd) {
+    return uint32_t(*reinterpret_cast<const unsigned short*>(&even)) |
+           (uint32_t(*reinterpret_cast<const unsigned short*>(&odd)) << 16);
+}
+
+// One item's q or k word of lane `lane` -> its normalised, rotated word.
+__device__ __forceinline__ uint32_t head_pack_lane_q_or_k(
+    uint32_t word, const float* t_row, uint32_t lane, uint32_t dim, uint32_t half, float eps) {
+    float sq[2];
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        const float x = head_pack_lane_float(word, slot);
+        sq[slot] = __fmul_rn(x, x);
+    }
+    for (int delta = 8; delta; delta >>= 1) {
+        const float even = __shfl_down_sync(FF_WARP_MASK, sq[0], delta);
+        const float odd = __shfl_down_sync(FF_WARP_MASK, sq[1], delta);
+        sq[0] = __fadd_rn(sq[0], even);
+        sq[1] = __fadd_rn(sq[1], odd);
+    }
+    const float chunk = __fadd_rn(sq[0], sq[1]);
+    const float p0 = __shfl_sync(FF_WARP_MASK, chunk, 0);
+    const float p1 = dim > 32u ? __shfl_sync(FF_WARP_MASK, chunk, 16) : 0.0f;
+    const float rstd = rsqrtf(__fadd_rn(__fadd_rn(p0, p1) / float(dim), eps));
+    __nv_bfloat16 normed[2];
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        const float normalized = __fmul_rn(head_pack_lane_float(word, slot), rstd);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        normed[slot] = ff_f16_from_f32<__nv_bfloat16>(__fmul_rn(normalized, 1.0f));
+#else
+        normed[slot] = __float2bfloat16_rn(__fmul_rn(normalized, 1.0f));
+#endif
+    }
+    const uint32_t packed = head_pack_lane_word(normed[0], normed[1]);
+    __nv_bfloat16 out[2] = {normed[0], normed[1]};
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        const uint32_t e = 2u * lane + slot;
+        const bool first = e < half;
+        const uint32_t partner = first ? e + half : e - half;
+        const uint32_t pair = first ? e : e - half;
+        const uint32_t from = __shfl_sync(FF_WARP_MASK, packed, (partner / 2u) & 31u);
+        if (e >= 2u * half || e >= dim) continue;
+        const __nv_bfloat16 own = normed[slot];
+        const __nv_bfloat16 other = head_pack_lane_bf16(from, partner & 1u);
+        const __nv_bfloat16 a = first ? own : other;
+        const __nv_bfloat16 b = first ? other : own;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        const auto c = ff_f16_from_f32<__nv_bfloat16>(t_row[pair]);
+        const auto s = ff_f16_from_f32<__nv_bfloat16>(t_row[pair + half]);
+#else
+        const auto c = __float2bfloat16_rn(t_row[pair]);
+        const auto s = __float2bfloat16_rn(t_row[pair + half]);
+#endif
+        out[slot] = first ? bf16_sub_round(bf16_mul_round(a, c), bf16_mul_round(b, s))
+                          : bf16_add_round(bf16_mul_round(b, c), bf16_mul_round(a, s));
+    }
+    return head_pack_lane_word(out[0], out[1]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void rms_rotary_pack_qkv_lanes_bf16(
+    const __nv_bfloat16* qkv, const float* table, __nv_bfloat16* q_out,
+    __nv_bfloat16* k_out, __nv_bfloat16* v_out,
+    uint32_t rows, uint32_t tokens, uint32_t heads, uint32_t dim, uint32_t rotary, float eps) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !qkv || !table || !q_out || !k_out || !v_out ||
+        ((reinterpret_cast<uintptr_t>(qkv) | reinterpret_cast<uintptr_t>(q_out) |
+          reinterpret_cast<uintptr_t>(k_out) | reinterpret_cast<uintptr_t>(v_out)) & 3u) ||
+        !rows || !tokens || rows % tokens || !heads || !dim || (dim & 1u) ||
+        dim > 64u || !rotary || rotary > dim || (rotary & 1u) || !(eps > 0.0f)) {
+        __trap();
+        return;
+    }
+    constexpr uint32_t ITEMS = 4u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t pairs = dim / 2u, half = rotary / 2u;
+    const uint64_t total_head_rows = uint64_t(rows) * heads;
+    const uint64_t elements = total_head_rows * dim;
+    const auto* in32 = reinterpret_cast<const uint32_t*>(qkv);
+    auto* q32 = reinterpret_cast<uint32_t*>(q_out);
+    auto* k32 = reinterpret_cast<uint32_t*>(k_out);
+    auto* v32 = reinterpret_cast<uint32_t*>(v_out);
+    const bool held = lane < pairs;
+    for (uint64_t first = (uint64_t(blockIdx.x) * 8u + warp) * ITEMS; first < total_head_rows;
+         first += uint64_t(gridDim.x) * 8u * ITEMS) {
+        uint32_t q[ITEMS], k[ITEMS], v[ITEMS];
+        for (uint32_t i = 0u; i < ITEMS; ++i) {
+            const uint64_t hr = first + i;
+            const bool live = held && hr < total_head_rows;
+            const uint64_t src = (hr * dim) / 2u + lane;
+            q[i] = live ? in32[src] : 0u;
+            k[i] = live ? in32[elements / 2u + src] : 0u;
+            v[i] = live ? in32[elements + src] : 0u;
+        }
+        for (uint32_t i = 0u; i < ITEMS; ++i) {
+            const uint64_t hr = first + i;
+            if (hr >= total_head_rows) break;
+            const uint64_t row = hr / heads;
+            const uint32_t head = uint32_t(hr % heads);
+            const uint64_t src = (hr * dim) / 2u + lane;
+            const uint64_t kv = ((uint64_t(head) * rows + row) * dim) / 2u + lane;
+            const float* t_row = table + (row % tokens) * rotary;
+            const uint32_t qo = head_pack_lane_q_or_k(q[i], t_row, lane, dim, half, eps);
+            const uint32_t ko = head_pack_lane_q_or_k(k[i], t_row, lane, dim, half, eps);
+            if (held) {
+                v32[kv] = v[i];
+                q32[src] = qo;
+                k32[kv] = ko;
+            }
+        }
+    }
+}
+
 
 // Planar [channels, pixels] -> [pixels, channels], with F32 multiply then add.
 extern "C" __global__ void planar_bf16_affine_rows_f32(
