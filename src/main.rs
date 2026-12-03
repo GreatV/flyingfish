@@ -293,6 +293,11 @@ enum Command {
         requests: Option<PathBuf>,
         #[arg(long, help = "Print output size, seed and reference count as JSON")]
         json: bool,
+        #[arg(
+            long,
+            help = "Low-precision H3 attention; the default is the publisher BF16 kernel"
+        )]
+        low_precision_attention: bool,
     },
     Video {
         #[arg(
@@ -349,6 +354,11 @@ enum Command {
             help = "Print resolved output metadata, including the aligned frame count, as JSON"
         )]
         json: bool,
+        #[arg(
+            long,
+            help = "Low-precision H3 attention; the default is the publisher BF16 kernel"
+        )]
+        low_precision_attention: bool,
     },
     Speak {
         #[arg(value_name = "TEXT", help = "Text to synthesize, or - to read stdin")]
@@ -1156,9 +1166,17 @@ fn prepare_image_request(request: ImageCliRequest) -> Result<flyingfish::minimax
 
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
 fn image_options(cli: &Cli) -> Result<flyingfish::minimax_h3::ImageRunOptions> {
+    let Command::Image {
+        low_precision_attention,
+        ..
+    } = &cli.command
+    else {
+        bail!("image options require the image subcommand");
+    };
     Ok(flyingfish::minimax_h3::ImageRunOptions {
         device: cli.device,
         runtime_dir: cli.runtime_dir(),
+        low_precision_attention: *low_precision_attention,
     })
 }
 
@@ -1497,6 +1515,7 @@ fn video(cli: &Cli) -> Result<()> {
             output,
             requests,
             json,
+            low_precision_attention,
         } = &cli.command
         else {
             bail!("video requires the video subcommand");
@@ -1620,12 +1639,18 @@ fn video(cli: &Cli) -> Result<()> {
         let once = |record: Request| -> Result<()> {
             let paths = validate_output(&record.output)?;
             let generated = match model_request(&record)? {
-                ModelRequest::MiniMax(request) => {
-                    run_minimax_h3_i2va(&request, (&encoder, &text_tokenizer), options.clone())
-                }
-                ModelRequest::HyperFlow(request) => {
-                    run_hyperflow_h3_video(&request, (&encoder, &text_tokenizer), options.clone())
-                }
+                ModelRequest::MiniMax(request) => run_minimax_h3_i2va(
+                    &request,
+                    (&encoder, &text_tokenizer),
+                    options.clone(),
+                    *low_precision_attention,
+                ),
+                ModelRequest::HyperFlow(request) => run_hyperflow_h3_video(
+                    &request,
+                    (&encoder, &text_tokenizer),
+                    options.clone(),
+                    *low_precision_attention,
+                ),
             }?;
             write_video(paths, generated, record.seed, *json)
         };
@@ -1671,6 +1696,7 @@ fn video(cli: &Cli) -> Result<()> {
                 (lora.as_deref(), gguf.as_deref()),
                 &options,
                 check_requests,
+                *low_precision_attention,
             )?;
             for record in read_request_lines::<Request>(path, "video")? {
                 let record = record?;
@@ -1765,6 +1791,7 @@ fn run() -> Result<()> {
             output,
             requests,
             json,
+            low_precision_attention: _,
         } => {
             if let Some(path) = requests {
                 return image_requests(&cli, path, *size, *json);
@@ -2589,6 +2616,7 @@ mod tests {
                 output,
                 requests,
                 json,
+                low_precision_attention: _,
             } => {
                 assert_eq!(prompt.as_deref(), Some("a red cube"));
                 assert!(requests.is_none());
@@ -2633,6 +2661,97 @@ mod tests {
             ])
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn low_precision_attention_flag_parses_without_a_value() -> Result<()> {
+        let image = Cli::try_parse_from([
+            "flyingfish",
+            "--model",
+            "model",
+            "image",
+            "--prompt",
+            "a red cube",
+            "--size",
+            "1024x1024",
+            "--seed",
+            "1",
+            "-o",
+            "out.png",
+            "--low-precision-attention",
+        ])?;
+        match image.command {
+            Command::Image {
+                low_precision_attention,
+                ..
+            } => assert!(low_precision_attention),
+            _ => panic!("image subcommand was not selected"),
+        }
+        let image_off = Cli::try_parse_from([
+            "flyingfish",
+            "--model",
+            "model",
+            "image",
+            "--prompt",
+            "a red cube",
+            "--size",
+            "1024x1024",
+            "--seed",
+            "1",
+            "-o",
+            "out.png",
+        ])?;
+        match image_off.command {
+            Command::Image {
+                low_precision_attention,
+                ..
+            } => assert!(!low_precision_attention),
+            _ => panic!("image subcommand was not selected"),
+        }
+        let video = Cli::try_parse_from([
+            "flyingfish",
+            "--model",
+            "model",
+            "video",
+            "--prompt",
+            "a boat",
+            "--frames",
+            "121",
+            "--seed",
+            "1",
+            "-o",
+            "out.y4m",
+            "--low-precision-attention",
+        ])?;
+        match video.command {
+            Command::Video {
+                low_precision_attention,
+                ..
+            } => assert!(low_precision_attention),
+            _ => panic!("video subcommand was not selected"),
+        }
+        let video_off = Cli::try_parse_from([
+            "flyingfish",
+            "--model",
+            "model",
+            "video",
+            "--prompt",
+            "a boat",
+            "--frames",
+            "121",
+            "--seed",
+            "1",
+            "-o",
+            "out.y4m",
+        ])?;
+        match video_off.command {
+            Command::Video {
+                low_precision_attention,
+                ..
+            } => assert!(!low_precision_attention),
+            _ => panic!("video subcommand was not selected"),
+        }
         Ok(())
     }
 
@@ -2770,6 +2889,7 @@ mod tests {
                 output,
                 requests,
                 json,
+                low_precision_attention: _,
             } => {
                 assert_eq!(prompt.as_deref(), Some("a boat"));
                 assert_eq!(image, Some(PathBuf::from("keyframe.png")));

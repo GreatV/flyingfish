@@ -435,6 +435,7 @@ pub(crate) fn run(
     request: &H3Request,
     (index, runtime): (usize, &Path),
     gguf: Option<&Path>,
+    low_precision_attention: bool,
 ) -> Result<Generated> {
     run_mode::<false>(
         (model, &model.join("transformer")),
@@ -443,6 +444,7 @@ pub(crate) fn run(
         (index, runtime),
         gguf,
         NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
+        low_precision_attention,
     )
 }
 
@@ -450,6 +452,7 @@ pub(crate) fn run_hyperflow(
     (model, transformer): (&Path, &Path),
     request: &H3Request,
     device: (usize, &Path),
+    low_precision_attention: bool,
 ) -> Result<Generated> {
     run_mode::<false>(
         (model, transformer),
@@ -458,6 +461,7 @@ pub(crate) fn run_hyperflow(
         device,
         None,
         NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
+        low_precision_attention,
     )
 }
 
@@ -475,6 +479,7 @@ pub(crate) fn decoder_setup(
         (0, runtime),
         None,
         NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
+        false,
     )
 }
 
@@ -599,7 +604,7 @@ fn prepare_transformer(
     (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     (transformer, lora, gguf): (&Path, Option<&Path>, Option<&Path>),
     (spec, layout): (&H3Spec, &PackedLayout),
-    (evaluations, requests, shifts): (usize, usize, (f64, f64)),
+    (evaluations, requests, shifts, low_precision_attention): (usize, usize, (f64, f64), bool),
     choose: &mut super::VideoPlacementChooser<'_>,
 ) -> Result<VideoTransformer> {
     let hyperflow = spec.is_hyperflow()?;
@@ -658,7 +663,10 @@ fn prepare_transformer(
         (rank, layout, &table),
         (base, lora),
         // One supply serves every request of the session.
-        crate::prefill::placement_visits(plan.len(), requests)?,
+        (
+            crate::prefill::placement_visits(plan.len(), requests)?,
+            low_precision_attention,
+        ),
         choose,
     )?;
     Ok(VideoTransformer {
@@ -791,6 +799,7 @@ fn run_mode<const SETUP_ONLY: bool>(
     (index, runtime): (usize, &Path),
     gguf: Option<&Path>,
     draws: NoiseDraws,
+    low_precision_attention: bool,
 ) -> Result<Generated> {
     let device = Device::new(index)?;
     let ops = Ops::new(&device.ctx)?;
@@ -819,7 +828,7 @@ fn run_mode<const SETUP_ONLY: bool>(
     let audio_spec = AudioVaeSpec::read(model)?;
     let (geometry, layout) = request.layout(&spec)?;
     let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
-    let kernels = BlockKernels::new(&device)?;
+    let mut kernels = BlockKernels::new(&device)?;
     let mut budget = H3Budget::sample(&device)?;
     let noise = video_noise(
         (&device, &normal),
@@ -921,7 +930,12 @@ fn run_mode<const SETUP_ONLY: bool>(
             (&device, &mut blas, &mut dit_budget),
             (transformer, lora, gguf),
             (&spec, &layout),
-            (request.evaluations, 1, request.shifts),
+            (
+                request.evaluations,
+                1,
+                request.shifts,
+                low_precision_attention,
+            ),
             &mut |budget, args, bind_ffn| {
                 choose_single_video_dit(
                     budget,
@@ -938,6 +952,15 @@ fn run_mode<const SETUP_ONLY: bool>(
             if let NoiseDraws::Recorded(input) = &draws {
                 dit.trace_gate = Some((input.case, Rc::clone(&input.gate)));
             }
+        }
+        if low_precision_attention {
+            super::bind_low_precision(
+                &device,
+                &mut kernels,
+                &mut dit.work,
+                &mut dit.text_work,
+                &spec,
+            )?;
         }
         let context = BlockContext {
             s,
@@ -2374,6 +2397,7 @@ impl VideoSession {
         (lora, gguf): (Option<&Path>, Option<&Path>),
         options: &crate::RunOptions,
         requests: impl IntoIterator<Item = Result<H3Request>>,
+        low_precision_attention: bool,
     ) -> Result<Self> {
         use crate::backend::cuda::ops::CommonOpsRef;
         use crate::prefill::{DensePlacement, DenseStage, PricedDense};
@@ -2441,7 +2465,7 @@ impl VideoSession {
             )
         };
         let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
-        let kernels = BlockKernels::new(&device)?;
+        let mut kernels = BlockKernels::new(&device)?;
         let text_blas = blas("H3 conditioner")?;
         let mut sample_blas = blas("MiniMax-H3 generate")?;
         let encode_blas = if shape.anchors.is_empty() {
@@ -2585,11 +2609,11 @@ impl VideoSession {
             decoder_weight_bytes(&vae_manifest),
         )?;
         let mut later = None;
-        let transform = prepare_transformer(
+        let mut transform = prepare_transformer(
             (&device, &mut sample_blas, &mut budget),
             (&transformer, lora, gguf),
             (&spec, &layout),
-            (evaluations, request_count, shifts),
+            (evaluations, request_count, shifts, low_precision_attention),
             &mut |budget, args, bind_ffn| {
                 let (dit_layers, dit_source): (Vec<_>, Vec<_>) = args
                     .charged_device
@@ -2820,6 +2844,15 @@ impl VideoSession {
             &options.runtime_dir,
         )?;
         video.bind_groups(&mut sample_blas, &work, cap)?;
+        if low_precision_attention {
+            super::bind_low_precision(
+                &device,
+                &mut kernels,
+                &mut transform.dit.work,
+                &mut transform.dit.text_work,
+                &spec,
+            )?;
+        }
         let rgb_staging = crate::backend::cuda::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
         let untimed = Some(crate::backend::gpu::EVENT_DISABLE_TIMING);
         let rgb_ready = device.ctx.new_event(untimed)?;
@@ -3095,7 +3128,7 @@ impl ImageSession {
             )
         };
         let normal = cubin::module(&d.ctx, "sample")?.load_function("philox_normal_f32")?;
-        let kernels = BlockKernels::new(&d)?;
+        let mut kernels = BlockKernels::new(&d)?;
         let mut decode_blas = blas("image VAE")?;
         let text_blas = blas("MiniMax-H3-Image conditioner")?;
         let mut sample_blas = blas("MiniMax-H3-Image")?;
@@ -3189,13 +3222,16 @@ impl ImageSession {
             AdalnTable::build(&d, &mut sample_blas, &transformer, &manifest, &spec, &adaln)?;
         budget.charge_device("adaln_table", table.device_bytes())?;
         let mut later = None;
-        let dit = ImageDit::resident(
+        let mut dit = ImageDit::resident(
             (&d, &mut sample_blas, &mut budget),
             (&spec, &image),
             &layout,
             (&transformer, &manifest),
             // One supply serves every request of the session.
-            crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
+            (
+                crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
+                options.low_precision_attention,
+            ),
             &mut |budget, args, bind_ffn| {
                 use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts};
                 let fixed = device_fixed
@@ -3422,6 +3458,9 @@ impl ImageSession {
             decode_plan,
             &budget,
         )?;
+        if options.low_precision_attention {
+            super::bind_low_precision(&d, &mut kernels, &mut dit.work, &mut dit.text_work, &spec)?;
+        }
         d.finish_upload()?;
         let (free, _) = d.ctx.mem_get_info()?;
         let required_device = budget
@@ -3642,6 +3681,7 @@ impl ImageStages<'_> {
         match self {
             Self::Single {
                 model,
+                options,
                 device,
                 blas,
                 budget,
@@ -3655,6 +3695,7 @@ impl ImageStages<'_> {
                     layout,
                     (rows, text),
                     (None, None),
+                    options.low_precision_attention,
                 )?;
                 budget.charge_device(
                     "image_sample_blas_workspace",

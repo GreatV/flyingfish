@@ -295,7 +295,9 @@ flyingfish::media::write_wav(File::create("<out.wav>")?, speech.sampling_rate, 1
 ```rust
 pub fn run_minimax_h3_i2va(
     request: &MiniMaxH3I2vaRequest,
+    tokenizer: (&Path, &crate::serve::detok::Shared),
     options: crate::RunOptions,
+    low_precision_attention: bool,
 ) -> Result<H3Output>
 ```
 
@@ -319,6 +321,7 @@ pub struct MiniMaxH3I2vaRequest {
 - `frames`: requested frame count; it rounds up to `17n+5` and the aligned count must be 5-15 seconds at `minimax_h3::FPS` (24).
 - `seed`: seed of the four native noise draws.
 - `gguf`: optional GGUF Q4_0 transformer file that replaces the transformer safetensors; the model directory supplies the other components.
+- `low_precision_attention`: `false` keeps the publisher-precision BF16 attention kernel. `true` selects the low-precision kernel once at setup from the detected capability.
 
 ```rust
 #[derive(Clone, Debug, PartialEq)]
@@ -350,7 +353,9 @@ fn main() -> anyhow::Result<()> {
         seed: 42,
         gguf: None,
     };
-    let out = minimax_h3::run_minimax_h3_i2va(&request, options)?;
+    let encoder = request.model.join("text_encoder");
+    let text_tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
+    let out = minimax_h3::run_minimax_h3_i2va(&request, (&encoder, &text_tokenizer), options, false)?;
     let stereo: Vec<f32> = (0..out.samples).flat_map(|i| [out.audio[i], out.audio[out.samples + i]]).collect();
     media::write_y4m(File::create("<out.y4m>")?, out.width, out.height, (minimax_h3::FPS, 1), out.frames, &out.video)?;
     media::write_wav(File::create("<out.wav>")?, out.sampling_rate, 2, &stereo)?;
@@ -360,14 +365,16 @@ fn main() -> anyhow::Result<()> {
 
 `media::mux_mp4(output: &Path, video: Y4mVideo, audio: Option<(usize, usize, &[f32])>) -> Result<()>` writes MP4 through `ffmpeg` on `PATH`; `audio` is `(sampling_rate, channels, interleaved samples)`. `media::Y4mVideo` has the fields `width`, `height`, `fps: (u32, u32)`, `frames` and `video: Vec<u8>`.
 
-`minimax_h3::generate(model: &Path, lora: &Path, request: &crate::minimax_h3::H3Request, (device, runtime): (usize, &Path), gguf: Option<&Path>) -> Result<crate::minimax_h3::H3Output>` runs a prepared `H3Request` (packed token ids and tags, image grids and pixel values, keyframes, canvas, frames, seed, evaluations and shifts) for callers that build the request themselves.
+`minimax_h3::generate(model: &Path, lora: &Path, request: &crate::minimax_h3::H3Request, (device, runtime): (usize, &Path), gguf: Option<&Path>, low_precision_attention: bool) -> Result<crate::minimax_h3::H3Output>` runs a prepared `H3Request` (packed token ids and tags, image grids and pixel values, keyframes, canvas, frames, seed, evaluations and shifts) for callers that build the request themselves.
 
 ### HyperFlow H3 Flash
 
 ```rust
 pub fn run_hyperflow_h3_video(
     request: &HyperFlowH3Request,
+    tokenizer: (&Path, &crate::serve::detok::Shared),
     options: crate::RunOptions,
+    low_precision_attention: bool,
 ) -> Result<H3Output>
 ```
 
@@ -389,6 +396,7 @@ pub struct HyperFlowH3Request {
 - `first_frame`, `last_frame`: optional keyframe files; neither gives text-to-video, either one gives a single anchor, both give first+last conditioning.
 - `frames`: rounds up to `17n+5`; the aligned count must lie within 5 seconds and 362 frames at 24 fps.
 - `seed`: noise seed.
+- `low_precision_attention`: `false` keeps the publisher-precision BF16 attention kernel. `true` selects the low-precision kernel once at setup from the detected capability.
 
 `convrot::ProductKernel::MFastStriped { tiles, stripes, one_barrier, stages }` exposes the panel schedule. On sm120 and gfx11 (`stages = 2`), setup sets `one_barrier` only for the sm120 INT8 gate/up product with 37,717 rows, 5,376 input columns, 28,672 output columns and five stripes of up to 59 row tiles each, and a false value selects the two-barrier schedule. On CUDA sm80 through sm90, `MFastLdsm { stages }` and `MFastStriped { stages, .. }` run the `cp.async` pipelined single-barrier tile with odd-stripe `n_tile` reversal for `stages` in `2..=4`, picked as the largest stage fitting `stages * 24,576` bytes of opt-in shared memory and passing the register and active-block probe. `convrot::ProductKernel::NFastSwizzled { stages }` selects the swizzled N-fast kernel (`stages` in `2..=4`) on CUDA capability 8.0 and above when opt-in shared memory fits `stages * 24,576` bytes and the register and active-block probe qualifies.
 
@@ -404,7 +412,9 @@ let request = minimax_h3::HyperFlowH3Request {
     frames: 124,
     seed: 42,
 };
-let out = minimax_h3::run_hyperflow_h3_video(&request, options)?;
+let encoder = request.base_model.join("text_encoder");
+let text_tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
+let out = minimax_h3::run_hyperflow_h3_video(&request, (&encoder, &text_tokenizer), options, false)?;
 ```
 
 ### Resident MiniMax-H3 and HyperFlow video
@@ -417,6 +427,7 @@ pub fn open(
     (lora, gguf): (Option<&Path>, Option<&Path>),
     options: &RunOptions,
     requests: impl IntoIterator<Item = Result<H3Request>>,
+    low_precision_attention: bool,
 ) -> Result<VideoSession>
 pub fn render(&mut self, request: &H3Request) -> Result<H3Output>
 ```
@@ -440,6 +451,7 @@ pub fn image_latents(
 pub struct ImageRunOptions {
     pub device: usize,
     pub runtime_dir: PathBuf,
+    pub low_precision_attention: bool,
 }
 
 pub struct ImageReference {
@@ -457,6 +469,7 @@ pub struct ImageRequest {
 }
 ```
 
+- `ImageRunOptions::low_precision_attention`: `false` keeps the publisher-precision BF16 attention kernel. `true` selects the low-precision kernel once at setup from the detected capability.
 - `ImageRequest::new(prompt: impl Into<String>, width: usize, height: usize, seed: u64) -> Self` sets `min_generation_area` to `IMAGE_MIN_GENERATION_AREA` (`2048 * 2048`), no expander and no references.
 - `width`, `height`: size of the returned image.
 - `seed`: one Philox draw from this seed supplies every noise value of the request.
@@ -485,7 +498,7 @@ use std::{fs::File, path::{Path, PathBuf}};
 
 fn main() -> anyhow::Result<()> {
     let model = Path::new("<MiniMax-H3-Image-dir>");
-    let options = minimax_h3::ImageRunOptions { device: 0, runtime_dir: PathBuf::from("<runtime-dir>") };
+    let options = minimax_h3::ImageRunOptions { device: 0, runtime_dir: PathBuf::from("<runtime-dir>"), low_precision_attention: false };
     let mut request = minimax_h3::ImageRequest::new("A red cube on a wooden table", 1024, 1024, 42);
     request.references.push(minimax_h3::ImageReference {
         image: serve::image::decode_image(&std::fs::read("<reference.png>")?, None)?,
@@ -535,6 +548,7 @@ pub fn image_sample(
     (device, runtime): (usize, &Path),
     rows: &[f32],
     text: &[bf16],
+    low_precision_attention: bool,
 ) -> Result<Vec<f32>>
 pub fn image_decode(
     model: &Path,
@@ -545,7 +559,7 @@ pub fn image_decode(
 ```
 
 - `image_encode`: F32 RGB HWC in `[0, 255]` at the pixel `extent` `[height, width]` and the caller's posterior noise to normalized F32 NCHW latents and their latent extent.
-- `image_sample`: the six published Euler evaluations on `rows` (`[image rows, 96]`, references first) with `text` conditioner rows (`half::bf16`); returns the image rows after the six updates, with reference rows unchanged. `minimax_h3::image_layout(spec: &ImageSpec, text_tags: &[u8], references: &[(usize, usize)], latent_height: usize, latent_width: usize) -> Result<ImageLayout>` builds the packed layout.
+- `image_sample`: the six published Euler evaluations on `rows` (`[image rows, 96]`, references first) with `text` conditioner rows (`half::bf16`); returns the image rows after the six updates, with reference rows unchanged. `low_precision_attention` set to `false` keeps the publisher-precision BF16 attention kernel; `true` selects the low-precision kernel once at setup from the detected capability. `minimax_h3::image_layout(spec: &ImageSpec, text_tags: &[u8], references: &[(usize, usize)], latent_height: usize, latent_width: usize) -> Result<ImageLayout>` builds the packed layout.
 - `image_decode`: normalized F32 NCHW latents at the latent `extent` `[height, width]` to F32 RGB HWC before clamp and quantization.
 
 Under `tpu`, `minimax_h3::image_latents`, `minimax_h3::image_encode`, `minimax_h3::image_sample` and `minimax_h3::image_decode` have the same signatures as above, open `backend::tpu::TpuDevice::open_default(device)` (`FF_TPU_LIB` or `libtpu.so` from the dynamic linker search path) and ignore `runtime_dir`. `image_latents` supports both text-to-image and reference editing (`references`) on TPU and rejects `expander`; `ImageSession` is not compiled with `tpu`. To reuse loaded TPU stages across requests on one `TpuDevice`, construct `backend::tpu::vae_encoder::TpuImageVaeEncoder`, `backend::tpu::vision::TpuVisionTower` and `backend::tpu::minimax_h3::{TpuConditioner, TpuImageDit, TpuImageVae}` directly (`TpuConditioner::load`, `encode` and `encode_multimodal` keep layers in host memory and cache compiled executables by `(rows, causal)`).

@@ -3421,6 +3421,7 @@ pub(crate) struct BlockKernels {
     fp16_store: bool,
     wide: Option<WideKernels>,
     stored_launch: std::sync::OnceLock<StoredLaunch>,
+    lowp: Option<crate::backend::cuda::lowp_attention::LowpKernels>,
 }
 
 struct WideKernels {
@@ -3515,6 +3516,7 @@ impl BlockKernels {
             fp16_store: d.info.arch.fp16_stored_half(),
             wide,
             stored_launch: std::sync::OnceLock::new(),
+            lowp: None,
         })
     }
 
@@ -3573,6 +3575,7 @@ pub(crate) struct BlockWork {
     stored: Option<StoredScratch>,
     wide: Option<CudaSlice<f32>>,
     wide_launch: Option<WideResidual>,
+    lowp: Option<crate::backend::cuda::lowp_attention::LowpBuffers>,
 }
 
 /// F32 residual `x`, F32 GEMM output `out`, and the device scale triple.
@@ -4189,6 +4192,7 @@ impl BlockWork {
             stored,
             wide: None,
             wide_launch: None,
+            lowp: None,
         })
     }
 
@@ -4680,6 +4684,248 @@ fn wide_dense(
     }
 }
 
+fn bind_low_precision(
+    device: &Device,
+    kernels: &mut BlockKernels,
+    work: &mut BlockWork,
+    text_work: &mut BlockWork,
+    spec: &H3Spec,
+) -> Result<()> {
+    ensure!(
+        kernels.lowp.is_none() && work.lowp.is_none() && text_work.lowp.is_none(),
+        "low-precision attention is already bound"
+    );
+    ensure!(
+        spec.head_dim == 128,
+        "low-precision attention head_dim {}",
+        spec.head_dim
+    );
+    // Transformer workspace holds the low-precision buffers. The text refiner workspace stays empty.
+    let bound = crate::backend::cuda::lowp_attention::bind(device)?;
+    let main = crate::backend::cuda::lowp_attention::allocate(
+        &device.stream,
+        work.rows,
+        spec.heads,
+        bound.fp8,
+    )?;
+    work.lowp = Some(main);
+    kernels.lowp = Some(bound);
+    ensure!(
+        text_work.lowp.is_none(),
+        "text refiner attention object holds low-precision buffers"
+    );
+    Ok(())
+}
+
+fn launch_low_precision(
+    s: &Arc<CudaStream>,
+    kernels: &BlockKernels,
+    w: &BlockWeights,
+    spec: &H3Spec,
+    work: &BlockWork,
+    rotary: (i32, u64),
+) -> Result<()> {
+    let lowp = kernels
+        .lowp
+        .as_ref()
+        .context("low-precision attention kernel")?;
+    let buffers = work
+        .lowp
+        .as_ref()
+        .context("low-precision attention workspace")?;
+    let rows = work.rows;
+    let heads = spec.heads;
+    let rows_i = i32::try_from(rows)?;
+    let heads_i = i32::try_from(heads)?;
+    let dim = i32::try_from(spec.head_dim)?;
+    ensure!(dim == 128, "low-precision attention head_dim {dim}");
+    let (rotary_width, rotary_table) = rotary;
+    let rope = crate::backend::cuda::lowp_attention::rope_launch(rows, heads)?;
+    let mean = crate::backend::cuda::lowp_attention::k_channel_mean_launch(heads)?;
+    let quantize = crate::backend::cuda::lowp_attention::k_quantize_launch(rows, heads)?;
+    let attention =
+        crate::backend::cuda::lowp_attention::attention_launch(rows, heads, lowp.shared)?;
+    let v_e4m3 = buffers.v_e4m3.as_ref().map(|v| pointer(v, s)).unwrap_or(0);
+    let v_scale = buffers.v_scale.as_ref().map(|v| pointer(v, s)).unwrap_or(0);
+    let fp8 = i32::from(lowp.fp8);
+    let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
+    let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
+    let k_ptr = work.attn_ptr(s, work.k_offset());
+    if lowp.fp8 {
+        unsafe {
+            s.launch_builder(&lowp.rotary_q)
+                .arg(&q_raw_ptr)
+                .arg(&w.norm_q.tensor.ptr)
+                .arg(&buffers.q)
+                .arg(&buffers.q_scale)
+                .arg(&rotary_table)
+                .arg(&0i32)
+                .arg(&rows_i)
+                .arg(&heads_i)
+                .arg(&dim)
+                .arg(&rotary_width)
+                .arg(&rows_i)
+                .arg(&spec.qk_norm_eps)
+                .launch(rope)?;
+        }
+    } else {
+        let q_bar = buffers.q_bar.as_ref().context("q block mean")?;
+        let tiles = crate::backend::cuda::lowp_attention::q_blockmean_launch(rows, heads)?;
+        unsafe {
+            s.launch_builder(&lowp.rotary_q)
+                .arg(&q_raw_ptr)
+                .arg(&w.norm_q.tensor.ptr)
+                .arg(&buffers.q)
+                .arg(&buffers.q_scale)
+                .arg(q_bar)
+                .arg(&rotary_table)
+                .arg(&0i32)
+                .arg(&rows_i)
+                .arg(&heads_i)
+                .arg(&dim)
+                .arg(&rotary_width)
+                .arg(&rows_i)
+                .arg(&spec.qk_norm_eps)
+                .launch(tiles)?;
+        }
+    }
+    unsafe {
+        s.launch_builder(&lowp.rotary_kv)
+            .arg(&k_raw_ptr)
+            .arg(&w.norm_k.tensor.ptr)
+            .arg(&pointer(&work.v_raw, s))
+            .arg(&k_ptr)
+            .arg(&q_raw_ptr)
+            .arg(&v_e4m3)
+            .arg(&v_scale)
+            .arg(&rotary_table)
+            .arg(&0i32)
+            .arg(&rows_i)
+            .arg(&heads_i)
+            .arg(&dim)
+            .arg(&rotary_width)
+            .arg(&rows_i)
+            .arg(&spec.qk_norm_eps)
+            .arg(&fp8)
+            .launch(rope)?;
+        s.launch_builder(&lowp.k_mean)
+            .arg(&k_ptr)
+            .arg(&buffers.k_mean)
+            .arg(&rows_i)
+            .arg(&heads_i)
+            .arg(&1i32)
+            .launch(mean)?;
+        s.launch_builder(&lowp.quantize_k)
+            .arg(&k_ptr)
+            .arg(&buffers.k)
+            .arg(&buffers.k_scale)
+            .arg(&buffers.k_mean)
+            .arg(&rows_i)
+            .arg(&heads_i)
+            .arg(&1i32)
+            .launch(quantize)?;
+    }
+    if lowp.fp8 {
+        let v = buffers.v_e4m3.as_ref().context("e4m3 V")?;
+        let scale = buffers.v_scale.as_ref().context("e4m3 V scale")?;
+        unsafe {
+            s.launch_builder(&lowp.attention)
+                .arg(&buffers.q)
+                .arg(&buffers.q_scale)
+                .arg(&buffers.k)
+                .arg(&buffers.k_scale)
+                .arg(v)
+                .arg(scale)
+                .arg(&work.v_raw)
+                .arg(&rows_i)
+                .arg(&heads_i)
+                .launch(attention)?;
+        }
+    } else {
+        unsafe {
+            let q_bar = buffers.q_bar.as_ref().context("q block mean")?;
+            s.launch_builder(&lowp.attention)
+                .arg(&buffers.q)
+                .arg(&buffers.q_scale)
+                .arg(&buffers.k)
+                .arg(&buffers.k_scale)
+                .arg(&q_raw_ptr)
+                .arg(&work.v_raw)
+                .arg(q_bar)
+                .arg(&k_ptr)
+                .arg(&buffers.k_mean)
+                .arg(&rows_i)
+                .arg(&heads_i)
+                .launch(attention)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn dump_lowp_qkv(
+    s: &Arc<CudaStream>,
+    work: &BlockWork,
+    heads: usize,
+    modulated: bool,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Ok(root) = std::env::var("FF_LOWP_QKV_OUT") else {
+        return Ok(());
+    };
+    let label = std::env::var("FF_LOWP_QKV_LABEL").ok();
+    let one_layer = crate::lowp_capture::lowp_one_layer(label.as_deref())?;
+    let Some(slot) = crate::lowp_capture::lowp_capture_slot(work.rows, modulated, one_layer) else {
+        return Ok(());
+    };
+    static REFINER: AtomicBool = AtomicBool::new(false);
+    static LAYER: AtomicBool = AtomicBool::new(false);
+    static ONE: AtomicBool = AtomicBool::new(false);
+    let taken = match slot {
+        crate::lowp_capture::LowpCaptureSlot::Refiner => &REFINER,
+        crate::lowp_capture::LowpCaptureSlot::Layer => &LAYER,
+        crate::lowp_capture::LowpCaptureSlot::One => &ONE,
+    };
+    if taken.swap(true, Ordering::Relaxed) {
+        return Ok(());
+    }
+    let dir = std::path::Path::new(&root).join(work.rows.to_string());
+    std::fs::create_dir_all(&dir)?;
+    let write = |name: &str, values: &[bf16]| -> Result<()> {
+        let mut bytes = Vec::with_capacity(values.len() * 2);
+        for value in values {
+            bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        std::fs::write(dir.join(name), bytes)?;
+        Ok(())
+    };
+    let packed = s.clone_dtoh(&work.attention_kv)?;
+    let n = work
+        .rows
+        .checked_mul(heads * 128)
+        .context("lowp capture elements")?;
+    let slot = |offset: usize| -> Result<&[bf16]> {
+        let end = offset.checked_add(n).context("lowp capture slot")?;
+        packed
+            .get(offset..end)
+            .context("lowp capture slot exceeds attention_kv")
+    };
+    write("q.bin", slot(work.q_offset())?)?;
+    write("k.bin", slot(work.k_offset())?)?;
+    write("v.bin", slot(work.q_raw_offset())?)?;
+    let label_text = label.as_deref().map(str::trim).unwrap_or("");
+    std::fs::write(
+        dir.join("meta.txt"),
+        format!(
+            "rows={} heads={} dim=128 q=row-major k=head-major v=head-major label={label_text} modulated={}\n",
+            work.rows,
+            heads,
+            u8::from(modulated)
+        ),
+    )?;
+    Ok(())
+}
+
 /// One MiniMax-H3 transformer or token refiner block over `x [rows, hidden]` in place, BF16. The `LORA` monomorph
 /// applies LoRA online at `c.lora_scale`; the other monomorph launches no LoRA GEMM. A modulated block's `rotary`
 /// is `[rows, 6 * rope_freq_dim]` from `rotary_table`. A dropped block returns `x`.
@@ -4896,85 +5142,98 @@ fn block_forward_tail<const LORA: bool>(
         block_dim: (QK_ROPE_THREADS, 1, 1),
         shared_mem_bytes: 0,
     };
-    ensure!(
-        spec.head_dim > 0 && spec.head_dim <= 256 && spec.head_dim.is_multiple_of(8),
-        "H3 query head_dim {} is not a multiple of 8 within 256",
-        spec.head_dim
-    );
-    // `rmsnorm_rotary_q_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of two.
-    let q_items = 2 * (32 / (spec.head_dim / 8).next_power_of_two());
-    let q_cfg = LaunchConfig {
-        grid_dim: (
-            u32::try_from(head_rows.div_ceil(QK_ROPE_WARPS * q_items))?,
-            1,
-            1,
-        ),
-        ..qk_rope_cfg
-    };
-    let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
-    let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
-    let q_ptr = work.attn_ptr(s, work.q_offset());
-    let k_ptr = work.attn_ptr(s, work.k_offset());
-    kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
-    unsafe {
-        s.launch_builder(&kernels.rotary_q)
-            .arg(&q_raw_ptr)
-            .arg(&w.norm_q.tensor.ptr)
-            .arg(&q_ptr)
-            .arg(&rotary_table)
-            .arg(&0i32)
-            .arg(&rows_i)
-            .arg(&i32::try_from(spec.heads)?)
-            .arg(&i32::try_from(spec.head_dim)?)
-            .arg(&i32::try_from(rotary_width)?)
-            .arg(&rows_i)
-            .arg(&spec.qk_norm_eps)
-            .launch(q_cfg)?;
-    }
-    kernels.finish_fp16_store(s, &kernels.norm_module, "q")?;
-    kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
-    unsafe {
-        s.launch_builder(&kernels.rotary_kv)
-            .arg(&k_raw_ptr)
-            .arg(&w.norm_k.tensor.ptr)
-            .arg(&pointer(&work.v_raw, s))
-            .arg(&k_ptr)
-            .arg(&q_raw_ptr)
-            .arg(&rotary_table)
-            .arg(&0i32)
-            .arg(&rows_i)
-            .arg(&i32::try_from(spec.heads)?)
-            .arg(&i32::try_from(spec.head_dim)?)
-            .arg(&i32::try_from(rotary_width)?)
-            .arg(&rows_i)
-            .arg(&spec.qk_norm_eps)
-            .launch(qk_rope_cfg)?;
-    }
-    kernels.finish_fp16_store(s, &kernels.norm_module, "k")?;
-    let flash_offsets = [work.q_offset(), work.k_offset(), work.q_raw_offset(), 0];
-    flash.run_masked_with_offsets(
-        crate::backend::cuda::flash::Query {
-            q: &work.attention_kv,
-            q_row_stride: width,
-            k: &work.attention_kv,
-            v: &work.attention_kv,
-            out: &mut work.v_raw,
-            shape: Shape {
-                rows,
-                start: 0,
-                q_heads: spec.heads,
-                kv_heads: spec.heads,
-                capacity: rows,
-                head_dim: spec.head_dim,
-                causal: false,
-                window_left: None,
+    if work.lowp.is_some() {
+        launch_low_precision(
+            s,
+            kernels,
+            w,
+            spec,
+            work,
+            (i32::try_from(rotary_width)?, rotary_table),
+        )?;
+    } else {
+        ensure!(
+            spec.head_dim > 0 && spec.head_dim <= 256 && spec.head_dim.is_multiple_of(8),
+            "H3 query head_dim {} is not a multiple of 8 within 256",
+            spec.head_dim
+        );
+        // `rmsnorm_rotary_q_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of two.
+        let q_items = 2 * (32 / (spec.head_dim / 8).next_power_of_two());
+        let q_cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(head_rows.div_ceil(QK_ROPE_WARPS * q_items))?,
+                1,
+                1,
+            ),
+            ..qk_rope_cfg
+        };
+        let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
+        let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
+        let q_ptr = work.attn_ptr(s, work.q_offset());
+        let k_ptr = work.attn_ptr(s, work.k_offset());
+        kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
+        unsafe {
+            s.launch_builder(&kernels.rotary_q)
+                .arg(&q_raw_ptr)
+                .arg(&w.norm_q.tensor.ptr)
+                .arg(&q_ptr)
+                .arg(&rotary_table)
+                .arg(&0i32)
+                .arg(&rows_i)
+                .arg(&i32::try_from(spec.heads)?)
+                .arg(&i32::try_from(spec.head_dim)?)
+                .arg(&i32::try_from(rotary_width)?)
+                .arg(&rows_i)
+                .arg(&spec.qk_norm_eps)
+                .launch(q_cfg)?;
+        }
+        kernels.finish_fp16_store(s, &kernels.norm_module, "q")?;
+        kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
+        unsafe {
+            s.launch_builder(&kernels.rotary_kv)
+                .arg(&k_raw_ptr)
+                .arg(&w.norm_k.tensor.ptr)
+                .arg(&pointer(&work.v_raw, s))
+                .arg(&k_ptr)
+                .arg(&q_raw_ptr)
+                .arg(&rotary_table)
+                .arg(&0i32)
+                .arg(&rows_i)
+                .arg(&i32::try_from(spec.heads)?)
+                .arg(&i32::try_from(spec.head_dim)?)
+                .arg(&i32::try_from(rotary_width)?)
+                .arg(&rows_i)
+                .arg(&spec.qk_norm_eps)
+                .launch(qk_rope_cfg)?;
+        }
+        kernels.finish_fp16_store(s, &kernels.norm_module, "k")?;
+        #[cfg(test)]
+        dump_lowp_qkv(s, work, spec.heads, modulation.is_some())?;
+        let flash_offsets = [work.q_offset(), work.k_offset(), work.q_raw_offset(), 0];
+        flash.run_masked_with_offsets(
+            crate::backend::cuda::flash::Query {
+                q: &work.attention_kv,
+                q_row_stride: width,
+                k: &work.attention_kv,
+                v: &work.attention_kv,
+                out: &mut work.v_raw,
+                shape: Shape {
+                    rows,
+                    start: 0,
+                    q_heads: spec.heads,
+                    kv_heads: spec.heads,
+                    capacity: rows,
+                    head_dim: spec.head_dim,
+                    causal: false,
+                    window_left: None,
+                },
+                keys: rows,
+                prefix: None,
+                image_blocks: None,
             },
-            keys: rows,
-            prefix: None,
-            image_blocks: None,
-        },
-        flash_offsets,
-    )?;
+            flash_offsets,
+        )?;
+    }
     if let Some(wide) = wide {
         wide_dense(
             c,
@@ -8253,6 +8512,36 @@ impl BlockWork {
     }
 }
 
+fn charge_low_precision_attention(
+    budget: &mut H3Budget,
+    arch: &crate::backend::setup::DeviceArchitecture,
+    rows: usize,
+    heads: usize,
+    enabled: bool,
+) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if !crate::backend::cuda::lowp_attention::lowp_attention_supported(arch) {
+            bail!("low-precision attention is not implemented for capability {arch}");
+        }
+        let bytes = crate::backend::cuda::lowp_attention::buffer_bytes(
+            rows,
+            heads,
+            crate::backend::cuda::lowp_attention::lowp_pv_e4m3(arch),
+        )?;
+        budget.charge_device("low_precision_attention", bytes)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (budget, arch, rows, heads);
+        bail!("low-precision attention is CUDA-only")
+    }
+}
+
 impl Dit {
     #[cfg(feature = "cuda")]
     fn qualify_projections(&self, blas: &Blas, table: &AdalnTable) -> Result<()> {
@@ -8328,7 +8617,7 @@ impl Dit {
             spec,
             layout,
             (base, lora),
-            visits,
+            (visits, false),
             &mut |budget, args, bind_ffn| {
                 choose_single_video_dit(budget, args, bind_ffn, (hyperflow, placement, visits, 0))
             },
@@ -8340,7 +8629,7 @@ impl Dit {
         spec: &H3Spec,
         (rank, layout, table): (usize, &crate::minimax_h3::PackedLayout, &AdalnTable),
         (mut base, mut lora): (Source<'_>, Option<Source<'_>>),
-        visits: usize,
+        (visits, low_precision_attention): (usize, bool),
         choose: &mut VideoPlacementChooser<'_>,
     ) -> Result<Self> {
         let hyperflow = spec.is_hyperflow()?;
@@ -8518,6 +8807,13 @@ impl Dit {
             + usize::from(context_check.is_some()) * size_of::<u32>();
         budget.charge_device("dit_fixed", fixed_non_ffn)?;
         budget.charge_device("dit_initial_ffn", work.ffn_device_bytes())?;
+        charge_low_precision_attention(
+            budget,
+            &d.info.arch,
+            work.rows,
+            spec.heads,
+            low_precision_attention,
+        )?;
 
         let sizing = dense_sizing(base.manifest, spec.layers, base.fp16_weights)?;
         let lora_bytes = if hyperflow {
@@ -9400,7 +9696,7 @@ impl ImageDit {
         (spec, image): (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         (dir, manifest): (&Path, &TensorManifest),
-        (placement, visits): (Placement, usize),
+        (placement, visits, low_precision_attention): (Placement, usize, bool),
     ) -> Result<Self> {
         let sample_transient = layout.image_indices.len() * image.row_width() * 4
             + layout.text_indices.len() * spec.text_dim * 2
@@ -9410,7 +9706,7 @@ impl ImageDit {
             (spec, image),
             layout,
             (dir, manifest),
-            visits,
+            (visits, low_precision_attention),
             &mut |budget, args, bind_ffn| {
                 choose_single_image_dit(
                     budget,
@@ -9427,10 +9723,17 @@ impl ImageDit {
         specs: (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         source: (&Path, &TensorManifest),
-        visits: usize,
+        (visits, low_precision_attention): (usize, bool),
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<Self> {
-        Self::with_placement((d, blas, budget), specs, layout, source, visits, choose)
+        Self::with_placement(
+            (d, blas, budget),
+            specs,
+            layout,
+            source,
+            (visits, low_precision_attention),
+            choose,
+        )
     }
 
     fn with_placement(
@@ -9438,7 +9741,7 @@ impl ImageDit {
         (spec, image): (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         (dir, manifest): (&Path, &TensorManifest),
-        visits: usize,
+        (visits, low_precision_attention): (usize, bool),
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<Self> {
         ensure!(
@@ -9570,6 +9873,13 @@ impl ImageDit {
             + ws_growth;
         budget.charge_device("image_dit_fixed", fixed_non_ffn)?;
         budget.charge_device("image_dit_initial_ffn", work.ffn_device_bytes())?;
+        charge_low_precision_attention(
+            budget,
+            &d.info.arch,
+            work.rows,
+            spec.heads,
+            low_precision_attention,
+        )?;
         let sizing = dense_sizing(manifest, spec.layers, base.fp16_weights)?;
         let owned =
             spec.layers * 2 * (2 * h + 2 * spec.head_dim) + sizing.staging + sizing.transient;
@@ -10901,8 +11211,17 @@ pub fn generate(
     request: &crate::minimax_h3::H3Request,
     (device, runtime): (usize, &Path),
     gguf: Option<&Path>,
+    low_precision_attention: bool,
 ) -> Result<crate::minimax_h3::H3Output> {
-    Ok(pipeline::run(model, lora, request, (device, runtime), gguf)?.output)
+    Ok(pipeline::run(
+        model,
+        lora,
+        request,
+        (device, runtime),
+        gguf,
+        low_precision_attention,
+    )?
+    .output)
 }
 
 pub(crate) fn generate_hyperflow(
@@ -10910,8 +11229,20 @@ pub(crate) fn generate_hyperflow(
     transformer: &Path,
     request: &crate::minimax_h3::H3Request,
     device: (usize, &Path),
+    low_precision_attention: bool,
 ) -> Result<crate::minimax_h3::H3Output> {
-    Ok(pipeline::run_hyperflow((model, transformer), request, device)?.output)
+    Ok(pipeline::run_hyperflow(
+        (model, transformer),
+        request,
+        device,
+        low_precision_attention,
+    )?
+    .output)
+}
+
+pub(crate) struct ImageSampleTrace<'a> {
+    trace: Option<&'a mut Vec<Vec<f32>>>,
+    entering: Option<&'a [Vec<f32>]>,
 }
 
 /// Six published image evaluations. `rows` is `[image rows, 96]`, references first. The returned buffer is those
@@ -10922,8 +11253,20 @@ pub fn image_sample(
     (device, runtime): (usize, &Path),
     rows: &[f32],
     text: &[bf16],
+    low_precision_attention: bool,
 ) -> Result<Vec<f32>> {
-    image_sample_trace(model, layout, (device, runtime), rows, text, None, None)
+    image_sample_trace(
+        model,
+        layout,
+        (device, runtime),
+        rows,
+        text,
+        ImageSampleTrace {
+            trace: None,
+            entering: None,
+        },
+        low_precision_attention,
+    )
 }
 
 pub(super) fn image_sample_with_device(
@@ -10932,6 +11275,7 @@ pub(super) fn image_sample_with_device(
     layout: &ImageLayout,
     (rows, text): (&[f32], &[bf16]),
     (trace, entering): ImageCaptured<'_>,
+    low_precision_attention: bool,
 ) -> Result<Vec<f32>> {
     let image = ImageSpec::read(model)?;
     let spec = image.to_h3_spec();
@@ -10960,9 +11304,19 @@ pub(super) fn image_sample_with_device(
         (
             Placement::Derived,
             crate::prefill::placement_visits(plan.len(), 1)?,
+            low_precision_attention,
         ),
     )?;
-    let kernels = BlockKernels::new(device)?;
+    let mut kernels = BlockKernels::new(device)?;
+    if low_precision_attention {
+        bind_low_precision(
+            device,
+            &mut kernels,
+            &mut dit.work,
+            &mut dit.text_work,
+            &spec,
+        )?;
+    }
     let s = &device.stream;
     let context = BlockContext {
         s,
@@ -10988,8 +11342,8 @@ pub(crate) fn image_sample_trace(
     (device, runtime): (usize, &Path),
     rows: &[f32],
     text: &[bf16],
-    trace: Option<&mut Vec<Vec<f32>>>,
-    entering: Option<&[Vec<f32>]>,
+    ImageSampleTrace { trace, entering }: ImageSampleTrace<'_>,
+    low_precision_attention: bool,
 ) -> Result<Vec<f32>> {
     let device = Device::new(device)?;
     let ops = ops::Ops::new(&device.ctx)?;
@@ -11007,6 +11361,7 @@ pub(crate) fn image_sample_trace(
         layout,
         (rows, text),
         (trace, entering),
+        low_precision_attention,
     )
 }
 
