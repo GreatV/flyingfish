@@ -33,6 +33,7 @@ pub(crate) struct Batch {
     anchor_token: u32,
     frame_position: usize,
     frame_rows: usize,
+    target_meta_synced: bool,
     #[cfg(test)]
     repair_fail_after: Option<usize>,
     pub(super) calls: usize,
@@ -51,10 +52,14 @@ impl Batch {
 impl Engine {
     /// Depth+1 fixed query shapes retain recurrent prefixes.
     pub(in crate::backend::cuda::engine) fn mtp_batch_enable(&mut self) -> Result<()> {
-        ensure!(
-            self.position == 0 && self.mtp.as_ref().is_some_and(|c| c.batch.is_none()),
-            "M2b setup requires empty MTP Engine"
-        );
+        validate_batch_setup(
+            self.model_spec.architecture,
+            self.poisoned,
+            self.position,
+            self.mtp
+                .as_ref()
+                .map(|c| (c.runtime.is_some(), c.batch.is_some())),
+        )?;
         let verify_rows = self
             .mtp
             .as_ref()
@@ -107,7 +112,7 @@ impl Engine {
                 == snapshot_bytes,
             "snapshot allocation ledger mismatch"
         );
-        self.bind_gdn_snapshots(&snapshots, verify_rows)?;
+        let q38_common = cubin::module(&self.device.ctx, "q38_common")?;
         let mut batch = Batch {
             snapshots,
             frame_epoch: None,
@@ -115,9 +120,8 @@ impl Engine {
             status: s.alloc_zeros(10)?,
             host_predictions: [0; 5],
             row_counts: s.clone_htod(&[1, 2, 3, 4, 5])?,
-            meta: cubin::module(&self.device.ctx, "q38_common")?.load_function("q38_batch_meta")?,
-            sequence_check: cubin::module(&self.device.ctx, "q38_common")?
-                .load_function("q38_sequence_check")?,
+            meta: q38_common.load_function("q38_batch_meta")?,
+            sequence_check: q38_common.load_function("q38_sequence_check")?,
             common: CommonOpsRef::new(&self.device.ctx)?,
             capture_checkpoint: StateCheckpoint::new(&self.state, &self.model_spec, 5, &s)?,
             graphs: Vec::new(),
@@ -126,6 +130,7 @@ impl Engine {
             anchor_token: 0,
             frame_position: 0,
             frame_rows: 0,
+            target_meta_synced: true,
             #[cfg(test)]
             repair_fail_after: None,
             calls: 0,
@@ -136,7 +141,17 @@ impl Engine {
             batch.capture_checkpoint.bytes() == journal,
             "M2b journal ledger mismatch"
         );
-        batch.graphs = optional_verify_graphs(graph, || self.mtp_batch_capture(&mut batch))?;
+        if let Err(err) = self.bind_gdn_snapshots(&batch.snapshots, verify_rows) {
+            self.poisoned = true;
+            return Err(err);
+        }
+        batch.graphs = match optional_verify_graphs(graph, || self.mtp_batch_capture(&mut batch)) {
+            Ok(graphs) => graphs,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(err);
+            }
+        };
         let graph_shapes = if batch.graphs.is_empty() {
             "none".to_owned()
         } else {
@@ -145,7 +160,11 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        self.mtp.as_mut().context("MTP missing")?.batch = Some(batch);
+        let Some(mtp) = self.mtp.as_mut() else {
+            self.poisoned = true;
+            anyhow::bail!("MTP missing");
+        };
+        mtp.batch = Some(batch);
         eprintln!(
             "MTP_M2B_MEMORY additional_device_bytes={needed} capture_checkpoint_bytes={journal} snapshot_bytes={snapshot_bytes} graph_shapes={graph_shapes}"
         );
@@ -156,6 +175,7 @@ impl Engine {
         batch.invalidate_frame();
         self.closure.capture()?;
         let s = self.device.stream.clone();
+        let saved_logits_cache = self.logits_cache;
         batch
             .capture_checkpoint
             .save(&self.state, &self.work.token, 0, &s, None)?;
@@ -173,12 +193,11 @@ impl Engine {
                     self.closure.capture()?;
                 }
                 self.mtp_batch_launch(batch, rows)?;
-                s.synchronize()?;
                 batch
                     .capture_checkpoint
                     .restore(&mut self.state, &mut self.work.token, &s)?;
                 s.memcpy_htod(&logits, &mut self.work.logits)?;
-                self.logits_cache.mark_valid();
+                self.logits_cache = saved_logits_cache;
                 s.synchronize()?;
                 #[cfg(test)]
                 ensure!(
@@ -204,26 +223,24 @@ impl Engine {
                     "injected batch capture instantiate failure"
                 );
                 graph.upload()?;
-                s.synchronize()?;
+                graphs.push(graph);
+            }
+            s.synchronize()?;
+            Ok(graphs)
+        })();
+        let restored = if capture_epilogue_needs_restore(result.is_err()) {
+            (|| -> Result<()> {
                 batch
                     .capture_checkpoint
                     .restore(&mut self.state, &mut self.work.token, &s)?;
                 s.memcpy_htod(&logits, &mut self.work.logits)?;
-                self.logits_cache.mark_valid();
                 s.synchronize()?;
-                graphs.push(graph);
-            }
-            Ok(graphs)
-        })();
-        let restored = (|| -> Result<()> {
-            batch
-                .capture_checkpoint
-                .restore(&mut self.state, &mut self.work.token, &s)?;
-            s.memcpy_htod(&logits, &mut self.work.logits)?;
-            self.logits_cache.mark_valid();
-            s.synchronize()?;
+                Ok(())
+            })()
+        } else {
             Ok(())
-        })();
+        };
+        self.logits_cache = saved_logits_cache;
         if let Err(error) = restored {
             self.poisoned = true;
             return Err(error.context("M2b capture restore failed"));
@@ -349,6 +366,8 @@ impl Engine {
                 "M2b prefix changed outside controller or batch not bound"
             );
             let options = chain.options;
+            let start_pos = self.position;
+            let anchor = chain.pending;
             let eos = self.model_spec.eos.clone();
             let r = policy::run(
                 &mut Bound {
@@ -362,6 +381,18 @@ impl Engine {
                 fault,
             )?;
             self.state.compact_commit(&self.device.stream, true)?;
+            commit_batch_prefix_meta(
+                &mut BatchPrefixMeta {
+                    committed_prefix_ids: &mut self.committed_prefix_ids,
+                    pending_token: &mut self.pending_token,
+                    resident_ids_len: &mut self.resident_ids_len,
+                    last_input_kind: &mut self.last_input_kind,
+                },
+                start_pos,
+                anchor,
+                chain.pending,
+                &r,
+            );
             chain.committed_position = self.position;
             chain
                 .batch
@@ -426,8 +457,10 @@ impl Bound<'_> {
         let flag = view(&batch.status, s, 0, [10], [1])?;
         e.ops
             .finite(s, matrix(&runtime.logits, s, 0, 1, VOCAB)?, flag)?;
-        e.ops
-            .finite(s, matrix(&runtime.hidden, s, 0, 1, HIDDEN)?, flag)?;
+        if draft_needs_hidden_finite_check(depth) {
+            e.ops
+                .finite(s, matrix(&runtime.hidden, s, 0, 1, HIDDEN)?, flag)?;
+        }
         e.ops
             .finite(s, matrix(&runtime.work.n, s, 0, 1, HIDDEN)?, flag)?;
         if c.options.recurrent_tap == MtpRecurrentTap::PreMtpNorm {
@@ -447,10 +480,6 @@ impl Bound<'_> {
             &mut batch.status.slice_mut(depth..depth + 1),
         )?;
         c.cursor += 1;
-        e.mtp_state
-            .as_mut()
-            .context("MTP state missing")?
-            .set_sequence(s, c.cursor as u32, 1, 1)?;
         Ok(())
     }
 
@@ -498,6 +527,7 @@ impl Bound<'_> {
                 .get(rows - 1)
                 .context("M2b graph missing")?
                 .launch()?;
+            e.logits_cache.mark_valid();
         } else {
             e.mtp_batch_launch(batch, rows)?;
         }
@@ -562,13 +592,26 @@ impl Bound<'_> {
             "invalid M2b prediction ID"
         );
         batch.host_predictions.copy_from_slice(&status[4..9]);
+        batch.target_meta_synced = false;
         c.pending = status[rows + 3];
         e.position += rows;
-        s.memcpy_htod(&[e.position as i32], &mut e.work.position)?;
-        s.memcpy_htod(&[(e.position + 1) as i32], &mut e.work.length)?;
-        e.state
-            .set_sequence(&s, e.position as u32, 1, e.workspace_rows as u32)?;
         Ok((status[..rows - 1].to_vec(), status[4..rows + 4].to_vec()))
+    }
+
+    fn sync_target_meta(&mut self) -> Result<()> {
+        let e = &mut self.engine;
+        let s = &e.device.stream;
+        let position = e.position;
+        s.memcpy_htod(&[position as i32], &mut e.work.position)?;
+        s.memcpy_htod(&[(position + 1) as i32], &mut e.work.length)?;
+        e.state
+            .set_sequence(s, position as u32, 1, e.workspace_rows as u32)?;
+        self.chain
+            .batch
+            .as_mut()
+            .context("M2b not bound")?
+            .target_meta_synced = true;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -619,8 +662,12 @@ impl Bound<'_> {
         let flag = view(&batch.status, s, 0, [10], [1])?;
         e.ops
             .finite(s, matrix(&runtime.work.n, s, 0, 1, HIDDEN)?, flag)?;
-        e.ops.finite(s, matrix(source, s, 0, 1, HIDDEN)?, flag)?;
-        Ok(self.verify_device(inputs.len())?.1)
+        if c.options.recurrent_tap == MtpRecurrentTap::PreMtpNorm {
+            e.ops.finite(s, matrix(source, s, 0, 1, HIDDEN)?, flag)?;
+        }
+        let predictions = self.verify_device(inputs.len())?.1;
+        self.sync_target_meta()?;
+        Ok(predictions)
     }
 }
 
@@ -696,6 +743,7 @@ impl BatchedBackend for Bound<'_> {
         s.memcpy_htod(&[(position + 1) as i32], &mut e.work.length)?;
         e.state
             .set_sequence(s, position as u32, 1, e.workspace_rows as u32)?;
+        batch.target_meta_synced = true;
         batch.frame_rows = rows;
         c.pending = batch.host_predictions[row];
         e.position = position;
@@ -765,12 +813,18 @@ impl BatchedBackend for Bound<'_> {
             &batch.frame.slice(row * HIDDEN..(row + 1) * HIDDEN),
             &mut self.chain.last_target,
         )?;
+        let need_target_meta = !batch.target_meta_synced;
         self.chain.cursor = saved.cursor + inputs.len();
-        self.engine
-            .mtp_state
-            .as_mut()
-            .context("MTP state missing")?
-            .set_sequence(s, self.chain.cursor as u32, 1, 1)?;
+        if repair_needs_mtp_sequence_sync(inputs.len()) {
+            self.engine
+                .mtp_state
+                .as_mut()
+                .context("MTP state missing")?
+                .set_sequence(s, self.chain.cursor as u32, 1, 1)?;
+        }
+        if need_target_meta {
+            self.sync_target_meta()?;
+        }
         ensure!(
             self.chain.cursor + 1 == self.engine.position,
             "M2b repair cursor mismatch"
@@ -779,6 +833,167 @@ impl BatchedBackend for Bound<'_> {
     }
 }
 
+struct BatchPrefixMeta<'a> {
+    committed_prefix_ids: &'a mut Vec<u32>,
+    pending_token: &'a mut Option<u32>,
+    resident_ids_len: &'a mut usize,
+    last_input_kind: &'a mut Option<crate::prefix_state::PrefixLastInputKind>,
+}
+
+fn validate_batch_setup(
+    arch: crate::model_spec::Architecture,
+    poisoned: bool,
+    position: usize,
+    mtp: Option<(bool, bool)>,
+) -> Result<()> {
+    ensure!(
+        arch == crate::model_spec::Architecture::Qwen35Text,
+        "M2b batched MTP requires Qwen35Text architecture"
+    );
+    ensure!(!poisoned, "M2b setup requires healthy Engine");
+    ensure!(
+        position == 0 && matches!(mtp, Some((true, false))),
+        "M2b setup requires empty MTP Engine"
+    );
+    Ok(())
+}
+
+fn capture_epilogue_needs_restore(capture_failed: bool) -> bool {
+    capture_failed
+}
+
+fn draft_needs_hidden_finite_check(depth: usize) -> bool {
+    depth == 0
+}
+
+fn repair_needs_mtp_sequence_sync(inputs_len: usize) -> bool {
+    inputs_len > 1
+}
+
+fn commit_batch_prefix_meta(
+    meta: &mut BatchPrefixMeta<'_>,
+    start_pos: usize,
+    anchor: u32,
+    next_pending: u32,
+    round: &BatchRound,
+) {
+    if round.verify_predictions.is_empty() || round.round.consumed == 0 {
+        return;
+    }
+    if meta.committed_prefix_ids.len() == start_pos {
+        meta.committed_prefix_ids.push(anchor);
+        meta.committed_prefix_ids
+            .extend_from_slice(&round.round.proposals[..round.round.accepted]);
+    }
+    *meta.pending_token = Some(next_pending);
+    *meta.resident_ids_len = round.round.consumed;
+    *meta.last_input_kind = Some(crate::prefix_state::PrefixLastInputKind::DecodeToken);
+}
+
 #[cfg(test)]
 #[path = "engine_mtp_batched_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::model_spec::Architecture;
+    use crate::mtp::transaction::Round;
+    use crate::prefix_state::{PrefixLastInputKind, PrefixLogitsCache};
+
+    #[test]
+    fn validate_batch_setup_rejects_poisoned_non_qwen_and_unbound() -> Result<()> {
+        validate_batch_setup(Architecture::Qwen35Text, false, 0, Some((true, false)))?;
+        assert!(
+            validate_batch_setup(Architecture::Glm5Next, false, 0, Some((true, false))).is_err()
+        );
+        assert!(validate_batch_setup(Architecture::Gemma4, false, 0, Some((true, false))).is_err());
+        assert!(
+            validate_batch_setup(Architecture::Qwen35Text, true, 0, Some((true, false))).is_err()
+        );
+        assert!(
+            validate_batch_setup(Architecture::Qwen35Text, false, 1, Some((true, false))).is_err()
+        );
+        assert!(
+            validate_batch_setup(Architecture::Qwen35Text, false, 0, Some((false, false))).is_err()
+        );
+        assert!(
+            validate_batch_setup(Architecture::Qwen35Text, false, 0, Some((true, true))).is_err()
+        );
+        assert!(validate_batch_setup(Architecture::Qwen35Text, false, 0, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn commit_batch_prefix_meta_updates_k_ge_1_and_skips_k0() {
+        let mut committed = vec![10, 20, 30];
+        let mut pending = Some(40);
+        let mut resident = 3;
+        let mut kind = Some(PrefixLastInputKind::PrefillChunk);
+        let mut meta = BatchPrefixMeta {
+            committed_prefix_ids: &mut committed,
+            pending_token: &mut pending,
+            resident_ids_len: &mut resident,
+            last_input_kind: &mut kind,
+        };
+        let batched = BatchRound {
+            round: Round {
+                tokens: vec![50, 60, 70],
+                proposals: vec![50, 60, 80, 90],
+                matched: 2,
+                accepted: 2,
+                consumed: 3,
+            },
+            kept_verify_state: false,
+            verify_predictions: vec![50, 60, 70, 0, 0],
+        };
+        commit_batch_prefix_meta(&mut meta, 3, 40, 70, &batched);
+        assert_eq!(committed, vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(pending, Some(70));
+        assert_eq!(resident, 3);
+        assert_eq!(kind, Some(PrefixLastInputKind::DecodeToken));
+
+        // k == 0 path (verify_predictions empty): e.decode() already pushed token 70.
+        committed.push(70);
+        pending = Some(71);
+        resident = 1;
+        let mut meta_k0 = BatchPrefixMeta {
+            committed_prefix_ids: &mut committed,
+            pending_token: &mut pending,
+            resident_ids_len: &mut resident,
+            last_input_kind: &mut kind,
+        };
+        let k0 = BatchRound {
+            round: Round {
+                tokens: vec![71],
+                proposals: vec![],
+                matched: 0,
+                accepted: 0,
+                consumed: 1,
+            },
+            kept_verify_state: false,
+            verify_predictions: vec![],
+        };
+        commit_batch_prefix_meta(&mut meta_k0, 6, 70, 71, &k0);
+        assert_eq!(committed, vec![10, 20, 30, 40, 50, 60, 70]);
+        assert_eq!(pending, Some(71));
+    }
+
+    #[test]
+    fn capture_epilogue_and_hotloop_predicates_match_contract() {
+        let mut cache = PrefixLogitsCache::default();
+        let saved = cache;
+        cache.mark_valid();
+        assert!(cache.read().is_ok());
+        cache = saved;
+        assert!(cache.read().is_err());
+        assert!(!capture_epilogue_needs_restore(false));
+        assert!(capture_epilogue_needs_restore(true));
+        assert!(draft_needs_hidden_finite_check(0));
+        assert!(!draft_needs_hidden_finite_check(1));
+        assert!(!draft_needs_hidden_finite_check(3));
+        assert!(!repair_needs_mtp_sequence_sync(1));
+        assert!(repair_needs_mtp_sequence_sync(2));
+        assert!(repair_needs_mtp_sequence_sync(5));
+    }
+}

@@ -5,7 +5,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::backend::cuda::closure::Closure;
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::contracts::{spans_disjoint, view};
 #[cfg(test)]
 use crate::model_spec::{LayerPlan, Mixer};
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     op_contract::ExecutionPhase,
 };
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use half::bf16;
 #[cfg(test)]
 use std::path::Path;
@@ -71,6 +71,7 @@ pub(crate) struct MtpRuntime {
     head_runs: usize,
     common: CommonOpsRef,
     flash: Flash,
+    kv_ptrs: [u64; 2],
 }
 
 struct Execution<'a> {
@@ -139,21 +140,27 @@ impl MtpRuntime {
         head_rows: usize,
     ) -> Result<Self> {
         plan.validate(spec)?;
-        let s = &device.stream;
-        let rows = plan.max_rows;
-        let work = Work::new(s, spec, rows)?;
-        let embedding = s.alloc_zeros(rows * HIDDEN)?;
-        let hidden = s.alloc_zeros(rows * HIDDEN)?;
-        let concat = s.alloc_zeros(rows * HIDDEN * 2)?;
-        let logits = s.alloc_zeros(head_rows * VOCAB)?;
-        let positions = s.alloc_zeros(rows * 3)?;
+        let scratch_bytes = plan.memory_with_head_rows(spec, head_rows)?.scratch;
         let dequant = LayerDequantPlan::mtp(&catalog.manifest)?;
         ensure!(
             dequant.bytes as usize == crate::mtp::ARENA_BYTES && dequant.slots.len() == 7,
             "unexpected MTP materialization layout"
         );
+        let s = &device.stream;
+        let kv_ptrs = check_kv_binding(state, s, plan.capacity, None)?;
+        let rows = plan.max_rows;
+        let logits_elems = head_rows
+            .checked_mul(VOCAB)
+            .context("MTP logits extent overflow")?;
+        let (copy_finite, stage_inputs) = load_mtp_common_fns(&device.ctx)?;
+        let work = Work::new(s, spec, rows)?;
+        let embedding = s.alloc_zeros(rows * HIDDEN)?;
+        let hidden = s.alloc_zeros(rows * HIDDEN)?;
+        let concat = s.alloc_zeros(rows * HIDDEN * 2)?;
+        let logits = s.alloc_zeros(logits_elems)?;
+        let positions = s.alloc_zeros(rows * 3)?;
         let arena = s.alloc_zeros(dequant.bytes as usize)?;
-        let scratch_buffer = s.alloc_zeros(plan.memory_with_head_rows(spec, head_rows)?.scratch)?;
+        let scratch_buffer = s.alloc_zeros(scratch_bytes)?;
         let mask = s.clone_htod(
             &(0..64)
                 .map(|i| {
@@ -185,14 +192,13 @@ impl MtpRuntime {
             attention: BTreeMap::new(),
             max_position: spec.max_position as usize,
             head_rows,
-            copy_finite: cubin::module(&device.ctx, "q38_common")?
-                .load_function("q38_copy_finite_bf16")?,
-            stage_inputs: cubin::module(&device.ctx, "q38_common")?
-                .load_function("q38_stage_inputs")?,
+            copy_finite,
+            stage_inputs,
             #[cfg(test)]
             head_runs: 0,
             common,
             flash: Flash::new(s.clone(), rows, 24, 4, 256)?,
+            kv_ptrs,
         };
         runtime.prepare_rows(device, catalog, state, blas, rows)?;
         Ok(runtime)
@@ -209,72 +215,84 @@ impl MtpRuntime {
             rows > 0 && rows <= self.plan.max_rows,
             "MTP binding exceeds workspace"
         );
-        if self.attention.contains_key(&rows) {
-            return Ok(());
-        }
         let s = &device.stream;
-        let linear_rows = bucketed_prefill_rows(rows as u32, self.plan.max_rows as u32)? as usize;
-        self.linear.prepare(blas, linear_rows as u32)?;
-        blas.prepare_fixed(1, HIDDEN as u32, (2 * HIDDEN) as u32)?;
-        blas.prepare_fixed(linear_rows as u32, HIDDEN as u32, (2 * HIDDEN) as u32)?;
+        check_kv_binding(state, s, self.plan.capacity, Some(self.kv_ptrs))?;
+        let linear_rows = mtp_attention_key(ExecutionPhase::Prefill, rows, self.plan.max_rows)?;
         if rows <= self.head_rows {
             blas.prepare_fixed(rows as u32, VOCAB as u32, HIDDEN as u32)?;
         }
-        let mixer = self
-            .work
-            .mixer
-            .as_ref()
-            .context("MTP Q/gate buffers missing")?;
-        let kv = &state.kv[0];
-        let attention = FullAttentionOps::prepare_reusing(
-            &device.ctx,
-            &crate::op_contract::FullAttentionSpec::q38(),
-            limits(rows, self.plan.capacity)?,
-            AttentionBindings {
-                compact: None,
-                q_gate: heads(&self.work.qkv, s, 0, rows, 24, 512)?,
-                k: heads(&self.work.qkv, s, self.plan.max_rows * 12288, rows, 4, 256)?,
-                v: heads(
-                    &self.work.qkv,
-                    s,
-                    self.plan.max_rows * (12288 + 1024),
-                    rows,
-                    4,
-                    256,
-                )?,
-                q: TensorMut(heads(&mixer.q, s, 0, rows, 24, 256)?),
-                gate: Some(TensorMut(heads(&mixer.gate, s, 0, rows, 24, 256)?)),
-                norm_mode: crate::backend::cuda::ops::RmsMode::ZeroCentered,
-                k_cache: TensorMut(view(
-                    &kv.k,
-                    s,
-                    0,
-                    [4, self.plan.capacity as u32, 256],
-                    [(self.plan.capacity * 256) as u64, 256, 1],
-                )?),
-                v_cache: TensorMut(view(
-                    &kv.v,
-                    s,
-                    0,
-                    [4, self.plan.capacity as u32, 256],
-                    [(self.plan.capacity * 256) as u64, 256, 1],
-                )?),
-                core_out: TensorMut(heads(&self.work.attn, s, 0, rows, 24, 256)?),
-                q_norm: vector(catalog.bf16("mtp.layers.0.self_attn.q_norm.weight")?, s)?,
-                k_norm: vector(catalog.bf16("mtp.layers.0.self_attn.k_norm.weight")?, s)?,
-                causal_mask: view(&self.mask, s, 0, [64], [1])?,
-                positions: PositionBindings::Axes(view(
-                    &self.positions,
-                    s,
-                    0,
-                    [rows as u32, 3],
-                    [3, 1],
-                )?),
-            },
-            self.common.clone(),
-            self.attention.values().next(),
-        )?;
-        self.attention.insert(rows, attention);
+        if self.attention.contains_key(&linear_rows) {
+            return Ok(());
+        }
+        self.linear.prepare(blas, linear_rows as u32)?;
+        blas.prepare_fixed(1, HIDDEN as u32, (2 * HIDDEN) as u32)?;
+        blas.prepare_fixed(linear_rows as u32, HIDDEN as u32, (2 * HIDDEN) as u32)?;
+        let attention = if let Some(base) = self.attention.get(&self.plan.max_rows) {
+            base.for_rows(linear_rows as u32)?
+        } else {
+            let mixer = self
+                .work
+                .mixer
+                .as_ref()
+                .context("MTP Q/gate buffers missing")?;
+            let kv = state.kv.first().context("MTP KV state missing")?;
+            FullAttentionOps::prepare_reusing(
+                &device.ctx,
+                &crate::op_contract::FullAttentionSpec::q38(),
+                limits(linear_rows, self.plan.capacity)?,
+                AttentionBindings {
+                    compact: None,
+                    q_gate: heads(&self.work.qkv, s, 0, linear_rows, 24, 512)?,
+                    k: heads(
+                        &self.work.qkv,
+                        s,
+                        self.plan.max_rows * 12288,
+                        linear_rows,
+                        4,
+                        256,
+                    )?,
+                    v: heads(
+                        &self.work.qkv,
+                        s,
+                        self.plan.max_rows * (12288 + 1024),
+                        linear_rows,
+                        4,
+                        256,
+                    )?,
+                    q: TensorMut(heads(&mixer.q, s, 0, linear_rows, 24, 256)?),
+                    gate: Some(TensorMut(heads(&mixer.gate, s, 0, linear_rows, 24, 256)?)),
+                    norm_mode: crate::backend::cuda::ops::RmsMode::ZeroCentered,
+                    k_cache: TensorMut(view(
+                        &kv.k,
+                        s,
+                        0,
+                        [4, self.plan.capacity as u32, 256],
+                        [(self.plan.capacity * 256) as u64, 256, 1],
+                    )?),
+                    v_cache: TensorMut(view(
+                        &kv.v,
+                        s,
+                        0,
+                        [4, self.plan.capacity as u32, 256],
+                        [(self.plan.capacity * 256) as u64, 256, 1],
+                    )?),
+                    core_out: TensorMut(heads(&self.work.attn, s, 0, linear_rows, 24, 256)?),
+                    q_norm: vector(catalog.bf16("mtp.layers.0.self_attn.q_norm.weight")?, s)?,
+                    k_norm: vector(catalog.bf16("mtp.layers.0.self_attn.k_norm.weight")?, s)?,
+                    causal_mask: view(&self.mask, s, 0, [64], [1])?,
+                    positions: PositionBindings::Axes(view(
+                        &self.positions,
+                        s,
+                        0,
+                        [linear_rows as u32, 3],
+                        [3, 1],
+                    )?),
+                },
+                self.common.clone(),
+                self.attention.values().next(),
+            )?
+        };
+        self.attention.insert(linear_rows, attention);
         Ok(())
     }
 
@@ -409,25 +427,23 @@ impl MtpRuntime {
         } else {
             (ids.len(), None)
         };
-        let linear_rows = if phase == ExecutionPhase::Prefill {
-            bucketed_prefill_rows(rows as u32, self.plan.max_rows as u32)? as usize
-        } else {
-            rows
-        };
         self.plan
             .check_absolute_rows(prefix, rows, self.max_position)?;
-        ensure!(
-            phase != ExecutionPhase::Decode || rows == 1,
-            "MTP decode requires one row"
-        );
-        ensure!(
-            output != OutputMode::Repair || rows <= 4,
-            "canonical MTP repair requires one to four rows"
-        );
-        ensure!(
-            matches!(output, OutputMode::StateOnly | OutputMode::Repair) || rows <= self.head_rows,
-            "MTP head rows exceed binding"
-        );
+        validate_run_contract(
+            rows,
+            phase,
+            output,
+            self.head_rows,
+            device_ids.is_some(),
+            embedding.len(),
+        )?;
+        check_kv_binding(
+            state,
+            &device.stream,
+            self.plan.capacity,
+            Some(self.kv_ptrs),
+        )?;
+        let linear_rows = mtp_attention_key(phase, rows, self.plan.max_rows)?;
         let attention = self
             .attention
             .get(&linear_rows)
@@ -452,12 +468,24 @@ impl MtpRuntime {
             let destination = view(&self.work.ids, s, 0, [rows as u32], [1])?;
             let source_ptr = device_source.context("device MTP source missing")?;
             let flag_ptr = flag.element_ptr(flag.shape[0] as usize - 1)?;
+            let seq = state.sequence.as_mut().context("MTP sequence missing")?;
+            ensure!(seq.len() >= 8, "MTP sequence buffer too small");
+            let pos_ptr = self.positions.device_ptr(s).0;
+            let seq_ptr = seq.device_ptr(s).0;
+            check_stage_input_spans(
+                source_ptr,
+                destination.ptr,
+                flag_ptr,
+                pos_ptr,
+                seq_ptr,
+                rows,
+            )?;
             unsafe {
                 s.launch_builder(&self.stage_inputs)
                     .arg(&source_ptr)
                     .arg(&destination.ptr)
                     .arg(&self.positions)
-                    .arg(state.sequence.as_mut().context("MTP sequence missing")?)
+                    .arg(seq)
                     .arg(&(rows as u32))
                     .arg(&(prefix as i32))
                     .arg(&(self.plan.capacity as i32))
@@ -479,14 +507,26 @@ impl MtpRuntime {
             );
             let destination = matrix(&self.hidden, s, 0, rows, HIDDEN)?;
             unsafe {
-                if matches!(output, OutputMode::Queued | OutputMode::Repair) {
-                    cudarc::driver::result::memcpy_dtod_async(
-                        destination.ptr,
-                        source.ptr,
-                        rows * HIDDEN * size_of::<bf16>(),
-                        s.cu_stream(),
-                    )?;
-                } else {
+                if output == OutputMode::Queued {
+                    let bytes = rows * HIDDEN * size_of::<bf16>();
+                    if source.ptr != destination.ptr {
+                        ensure!(
+                            spans_disjoint(
+                                source.ptr,
+                                bytes as u64,
+                                destination.ptr,
+                                bytes as u64,
+                            )?,
+                            "device MTP hidden overlaps workspace"
+                        );
+                        cudarc::driver::result::memcpy_dtod_async(
+                            destination.ptr,
+                            source.ptr,
+                            bytes,
+                            s.cu_stream(),
+                        )?;
+                    }
+                } else if output != OutputMode::Repair {
                     s.launch_builder(&self.copy_finite)
                         .arg(&source.ptr)
                         .arg(&destination.ptr)
@@ -543,11 +583,24 @@ impl MtpRuntime {
         if detailed {
             dump.device("embedding", s, &self.embedding, 0, rows, HIDDEN)?;
         }
-        for (is_hidden, name, buffer) in [
-            (false, "pre_fc_norm_embedding", &self.embedding),
-            (true, "pre_fc_norm_hidden", &self.hidden),
+        let repair_hidden = direct_repair_hidden(output, device_hidden);
+        for (is_hidden, weight_name, buffer) in [
+            (false, "mtp.pre_fc_norm_embedding.weight", &self.embedding),
+            (true, "mtp.pre_fc_norm_hidden.weight", &self.hidden),
         ] {
             let half = usize::from(is_hidden ^ swap_concat);
+            let input_view = if is_hidden && let Some(source) = repair_hidden {
+                unsafe {
+                    Tensor::new(
+                        source.ptr,
+                        [rows as u32, 1, HIDDEN as u32],
+                        [HIDDEN as u64, HIDDEN as u64, 1],
+                        source.span_bytes,
+                    )?
+                }
+            } else {
+                heads(buffer, s, 0, rows, 1, HIDDEN as u32)?
+            };
             let output = view(
                 &self.concat,
                 s,
@@ -558,8 +611,8 @@ impl MtpRuntime {
             self.common.norm.rms_with(
                 s,
                 domain,
-                heads(buffer, s, 0, rows, 1, HIDDEN as u32)?,
-                vector(catalog.bf16(&format!("mtp.{name}.weight"))?, s)?,
+                input_view,
+                vector(catalog.bf16(weight_name)?, s)?,
                 &mut TensorMut(output),
                 options,
             )?;
@@ -666,14 +719,15 @@ impl MtpRuntime {
             )?;
             dump.device("k_norm", s, &self.work.n, 0, rows, 1024)?;
         }
+        let kv = state.kv.first().context("MTP KV state missing")?;
         match output.attention_phase(phase) {
             ExecutionPhase::Prefill => {
                 FullAttentionOps::preprocess(attention, s, domain.meta, scratch(&self.scratch, s))?;
                 self.flash.run(
                     &mixer.q,
                     6144,
-                    &state.kv[0].k,
-                    &state.kv[0].v,
+                    &kv.k,
+                    &kv.v,
                     &mut self.work.attn,
                     Shape {
                         rows,
@@ -695,7 +749,7 @@ impl MtpRuntime {
             dump.device("q_rope", s, &mixer.q, 0, rows, 6144)?;
             dump.device("attention_gate", s, &mixer.gate, 0, rows, 6144)?;
             dump.device("attention_core", s, &self.work.attn, 0, rows, 6144)?;
-            for (name, buf) in [("k_cache", &state.kv[0].k), ("v_cache", &state.kv[0].v)] {
+            for (name, buf) in [("k_cache", &kv.k), ("v_cache", &kv.v)] {
                 dump.bf16(name, vec![4, self.plan.capacity, 256], s.clone_dtoh(buf)?)?;
             }
         }
@@ -854,6 +908,266 @@ impl MtpRuntime {
             dump.device("logits", s, &self.logits, 0, rows, VOCAB)?;
         }
         Ok(dump)
+    }
+}
+
+fn load_mtp_common_fns(ctx: &Arc<CudaContext>) -> Result<(CudaFunction, CudaFunction)> {
+    let module = cubin::module(ctx, "q38_common")?;
+    Ok((
+        module.load_function("q38_copy_finite_bf16")?,
+        module.load_function("q38_stage_inputs")?,
+    ))
+}
+
+fn mtp_attention_key(phase: ExecutionPhase, rows: usize, max_rows: usize) -> Result<usize> {
+    let rows_u32 = u32::try_from(rows).context("MTP rows exceed u32")?;
+    let max_u32 = u32::try_from(max_rows).context("MTP max_rows exceeds u32")?;
+    if phase == ExecutionPhase::Prefill {
+        Ok(bucketed_prefill_rows(rows_u32, max_u32)? as usize)
+    } else {
+        ensure!(
+            rows > 0 && rows <= max_rows,
+            "MTP rows {rows} outside workspace {max_rows}"
+        );
+        Ok(rows)
+    }
+}
+
+fn validate_run_contract(
+    rows: usize,
+    phase: ExecutionPhase,
+    output: OutputMode,
+    head_rows: usize,
+    device_ids: bool,
+    embedding_len: usize,
+) -> Result<()> {
+    ensure!(
+        rows > 0 && rows <= usize::from(u16::MAX),
+        "MTP rows {rows} outside kernel grid limit 1..={}",
+        u16::MAX
+    );
+    ensure!(
+        phase != ExecutionPhase::Decode || rows == 1,
+        "MTP decode requires one row"
+    );
+    ensure!(
+        output != OutputMode::Repair || rows <= 4,
+        "canonical MTP repair requires one to four rows"
+    );
+    ensure!(
+        !matches!(output, OutputMode::PredictDevice | OutputMode::Queued) || rows == 1,
+        "device draft head requires one row"
+    );
+    ensure!(
+        matches!(output, OutputMode::StateOnly | OutputMode::Repair) || rows <= head_rows,
+        "MTP head rows exceed binding"
+    );
+    ensure!(
+        !device_ids || !matches!(output, OutputMode::Predict | OutputMode::PredictDevice),
+        "device MTP IDs are incompatible with host Predict/PredictDevice modes"
+    );
+    let expected_embed = VOCAB
+        .checked_mul(HIDDEN)
+        .context("MTP embedding extent overflow")?;
+    ensure!(
+        embedding_len == expected_embed,
+        "MTP embedding length {embedding_len} differs from expected {expected_embed}"
+    );
+    Ok(())
+}
+
+fn direct_repair_hidden(
+    output: OutputMode,
+    device_hidden: Option<Tensor<bf16, 2>>,
+) -> Option<Tensor<bf16, 2>> {
+    if output == OutputMode::Repair {
+        device_hidden
+    } else {
+        None
+    }
+}
+
+fn check_stage_input_spans(
+    source_ptr: u64,
+    dst_ptr: u64,
+    flag_ptr: u64,
+    pos_ptr: u64,
+    seq_ptr: u64,
+    rows: usize,
+) -> Result<()> {
+    let id_bytes = (rows as u64)
+        .checked_mul(4)
+        .context("MTP stage IDs byte extent overflow")?;
+    let pos_bytes = (rows as u64)
+        .checked_mul(12)
+        .context("MTP stage positions byte extent overflow")?;
+    ensure!(
+        source_ptr == dst_ptr || spans_disjoint(source_ptr, id_bytes, dst_ptr, id_bytes)?,
+        "device MTP IDs partially overlap workspace"
+    );
+    for (name, ptr, bytes) in [
+        ("ids", dst_ptr, id_bytes),
+        ("positions", pos_ptr, pos_bytes),
+        ("sequence", seq_ptr, 32u64),
+    ] {
+        ensure!(
+            spans_disjoint(flag_ptr, 4, ptr, bytes)?,
+            "device MTP flag overlaps {name}"
+        );
+    }
+    Ok(())
+}
+
+fn check_kv_binding(
+    state: &StateStore,
+    s: &Arc<CudaStream>,
+    capacity: usize,
+    expected: Option<[u64; 2]>,
+) -> Result<[u64; 2]> {
+    let kv = state.kv.first().context("MTP KV state missing")?;
+    ensure!(kv.compact.is_none(), "MTP requires dense BF16 KV cache");
+    let required = capacity
+        .checked_mul(4 * 256)
+        .context("MTP KV extent overflow")?;
+    ensure!(
+        kv.k.len() >= required && kv.v.len() >= required,
+        "MTP KV cache too small for capacity {capacity}"
+    );
+    let ptrs = [kv.k.device_ptr(s).0, kv.v.device_ptr(s).0];
+    if let Some(bound) = expected {
+        ensure!(
+            ptrs == bound,
+            "MTP state KV pointers do not match bound runtime"
+        );
+    }
+    Ok(ptrs)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn mtp_attention_key_matches_prefill_bucket_and_decode_exact() -> Result<()> {
+        assert_eq!(mtp_attention_key(ExecutionPhase::Prefill, 20, 64)?, 32);
+        assert_eq!(mtp_attention_key(ExecutionPhase::Prefill, 16, 64)?, 16);
+        assert_eq!(mtp_attention_key(ExecutionPhase::Prefill, 64, 64)?, 64);
+        assert_eq!(mtp_attention_key(ExecutionPhase::Decode, 1, 64)?, 1);
+        assert!(mtp_attention_key(ExecutionPhase::Prefill, 0, 64).is_err());
+        assert!(mtp_attention_key(ExecutionPhase::Prefill, 65, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn run_contract_rejects_invalid_output_device_and_overlap_mutants() -> Result<()> {
+        let embed_len = VOCAB * HIDDEN;
+        validate_run_contract(
+            1,
+            ExecutionPhase::Decode,
+            OutputMode::Queued,
+            1,
+            true,
+            embed_len,
+        )?;
+        validate_run_contract(
+            4,
+            ExecutionPhase::Prefill,
+            OutputMode::Repair,
+            1,
+            true,
+            embed_len,
+        )?;
+        assert!(
+            validate_run_contract(
+                2,
+                ExecutionPhase::Prefill,
+                OutputMode::PredictDevice,
+                4,
+                false,
+                embed_len
+            )
+            .is_err()
+        );
+        assert!(
+            validate_run_contract(
+                2,
+                ExecutionPhase::Prefill,
+                OutputMode::Queued,
+                4,
+                true,
+                embed_len
+            )
+            .is_err()
+        );
+        assert!(
+            validate_run_contract(
+                1,
+                ExecutionPhase::Decode,
+                OutputMode::PredictDevice,
+                1,
+                true,
+                embed_len
+            )
+            .is_err()
+        );
+        assert!(
+            validate_run_contract(
+                1,
+                ExecutionPhase::Decode,
+                OutputMode::Predict,
+                1,
+                true,
+                embed_len
+            )
+            .is_err()
+        );
+        assert!(
+            validate_run_contract(
+                usize::from(u16::MAX) + 1,
+                ExecutionPhase::Prefill,
+                OutputMode::StateOnly,
+                1,
+                false,
+                embed_len
+            )
+            .is_err()
+        );
+        assert!(
+            validate_run_contract(
+                1,
+                ExecutionPhase::Decode,
+                OutputMode::Queued,
+                1,
+                true,
+                embed_len - 1
+            )
+            .is_err()
+        );
+
+        check_stage_input_spans(0x1000, 0x1000, 0x2000, 0x3000, 0x4000, 4)?;
+        check_stage_input_spans(0x1000, 0x1100, 0x2000, 0x3000, 0x4000, 4)?;
+        assert!(check_stage_input_spans(0x1000, 0x1004, 0x2000, 0x3000, 0x4000, 4).is_err());
+        assert!(check_stage_input_spans(0x1000, 0x1100, 0x1104, 0x3000, 0x4000, 4).is_err());
+        assert!(check_stage_input_spans(0x1000, 0x1100, 0x3008, 0x3000, 0x4000, 4).is_err());
+        assert!(check_stage_input_spans(0x1000, 0x1100, 0x4010, 0x3000, 0x4000, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_repair_hidden_only_bypasses_copy_for_repair_mode() -> Result<()> {
+        let src = unsafe {
+            Tensor::<bf16, 2>::new(
+                0x10000,
+                [4, HIDDEN as u32],
+                [HIDDEN as u64, 1],
+                (4 * HIDDEN * 2) as u64,
+            )?
+        };
+        assert!(direct_repair_hidden(OutputMode::Repair, Some(src)).is_some());
+        assert!(direct_repair_hidden(OutputMode::Queued, Some(src)).is_none());
+        assert!(direct_repair_hidden(OutputMode::StateOnly, Some(src)).is_none());
+        assert!(direct_repair_hidden(OutputMode::Repair, None).is_none());
+        Ok(())
     }
 }
 

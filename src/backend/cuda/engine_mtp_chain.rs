@@ -70,6 +70,7 @@ pub(crate) struct Chain {
     pub(crate) options: MtpOptions,
     pub(crate) runtime: Option<MtpRuntime>,
     pub(crate) glm_runtime: Option<GlmMtpRuntime>,
+    pub(crate) glm_common: Option<CommonOpsRef>,
     pub(crate) catalog: Option<WeightCatalog>,
     pub(crate) target_checkpoint: StateCheckpoint,
     pub(crate) mtp_checkpoint: StateCheckpoint,
@@ -203,6 +204,9 @@ pub(crate) struct Saved {
     recurrent: CudaSlice<bf16>,
     pending: u32,
     cursor: usize,
+    pending_token: Option<u32>,
+    resident_ids_len: usize,
+    last_input_kind: Option<crate::prefix_state::PrefixLastInputKind>,
 }
 
 struct Bound<'a> {
@@ -253,7 +257,9 @@ impl Bound<'_> {
         let flag = view(&runtime.prediction, s, 0, [2], [1])?;
         e.ops
             .finite(s, matrix(&runtime.work.n, s, 0, 1, HIDDEN)?, flag)?;
-        e.ops.finite(s, matrix(output, s, 0, 1, HIDDEN)?, flag)?;
+        if recurrent_tap_needs_extra_finite(c.options.recurrent_tap) {
+            e.ops.finite(s, matrix(output, s, 0, 1, HIDDEN)?, flag)?;
+        }
         if mode != OutputMode::StateOnly {
             e.ops
                 .finite(s, matrix(&runtime.logits, s, 0, 1, VOCAB)?, flag)?;
@@ -320,6 +326,9 @@ impl Backend for Bound<'_> {
         s.memcpy_dtod(&c.recurrent, &mut saved.recurrent)?;
         saved.pending = c.pending;
         saved.cursor = c.cursor;
+        saved.pending_token = e.pending_token;
+        saved.resident_ids_len = e.resident_ids_len;
+        saved.last_input_kind = e.last_input_kind;
         saved.position = Some(e.position);
         Ok(())
     }
@@ -346,15 +355,27 @@ impl Backend for Bound<'_> {
         s.memcpy_dtod(&saved.work_position, &mut e.work.position)?;
         s.memcpy_dtod(&saved.work_length, &mut e.work.length)?;
         s.memcpy_dtod(&saved.logits, &mut e.work.logits)?;
-        s.synchronize()?;
-        e.position = position;
+        s.memcpy_dtod(&saved.last_target, &mut c.last_target)?;
+        s.memcpy_dtod(&saved.recurrent, &mut c.recurrent)?;
         if replay {
             e.state.compact_defer(s)?;
         }
+        s.synchronize()?;
+        restore_saved_prefix_meta(
+            &mut e.position,
+            &mut e.committed_prefix_ids,
+            &mut e.pending_token,
+            &mut e.resident_ids_len,
+            &mut e.last_input_kind,
+            SavedPrefixMeta {
+                position,
+                pending_token: saved.pending_token,
+                resident_ids_len: saved.resident_ids_len,
+                last_input_kind: saved.last_input_kind,
+            },
+        );
         e.logits_cache.mark_valid();
         e.poisoned = false;
-        s.memcpy_dtod(&saved.last_target, &mut c.last_target)?;
-        s.memcpy_dtod(&saved.recurrent, &mut c.recurrent)?;
         c.pending = saved.pending;
         c.cursor = saved.cursor;
         c.committed_position = position;
@@ -444,7 +465,7 @@ fn mtp_bound_rows(chunk: usize) -> std::collections::BTreeSet<usize> {
 impl Engine {
     #[cfg(test)]
     pub(crate) fn mtp_enable(&mut self, options: MtpOptions) -> Result<()> {
-        self.mtp_enable_bound(options)
+        self.mtp_enable_bound(options, false)
     }
     pub fn mtp_graph_mode(&self) -> bool {
         if let Some(native) = self.spec.as_ref().and_then(|s| s.staged.as_ref()) {
@@ -488,12 +509,6 @@ impl Engine {
                 b.last_rows = 0;
                 self.device.stream.memset_zeros(&mut b.carry)?;
             }
-            if let Some(snapshots) = chain.gdn_snapshots.as_mut() {
-                for snap in snapshots {
-                    self.device.stream.memset_zeros(&mut snap.s)?;
-                    self.device.stream.memset_zeros(&mut snap.history)?;
-                }
-            }
             if let Some(batch) = chain.batch.as_mut() {
                 batch.invalidate_frame();
             }
@@ -507,10 +522,11 @@ impl Engine {
         result
     }
     pub(crate) fn mtp_enable_resident(&mut self, options: MtpOptions) -> Result<()> {
-        self.mtp_enable_bound(options)
+        self.mtp_enable_bound(options, true)
     }
-    fn mtp_enable_bound(&mut self, options: MtpOptions) -> Result<()> {
+    fn mtp_enable_bound(&mut self, options: MtpOptions, bind_fixed: bool) -> Result<()> {
         options.validate()?;
+        validate_mtp_enable(self.model_spec.architecture, options.depth)?;
         ensure!(
             self.qwen.is_some()
                 && self.position == 0
@@ -518,6 +534,9 @@ impl Engine {
                 && self.mtp.is_none(),
             "MTP setup requires an empty Qwen or GLM text Engine"
         );
+        if bind_fixed {
+            self.closure.bind_fixed()?;
+        }
         if self.model_spec.architecture == Architecture::Glm5Next {
             let verify_rows = options.verify_rows(Some(self.chunk))?;
             let needed = GlmMtpRuntime::attachment_bytes(
@@ -577,9 +596,24 @@ impl Engine {
                     == crate::mtp::snapshot_bytes_for_rows(&self.model_spec, verify_rows)?,
                 "GLM MTP GDN snapshot byte mismatch"
             );
-            self.bind_gdn_snapshots(&gdn_snapshots, verify_rows)?;
             let vocab = self.model_spec.vocab as usize;
             let verify_logits = self.device.stream.alloc_zeros(verify_rows * vocab)?;
+            let glm_common = CommonOpsRef::new(&self.device.ctx)?;
+            let saved = Saved {
+                position: None,
+                cursor: 0,
+                pending: 0,
+                pending_token: None,
+                resident_ids_len: 0,
+                last_input_kind: None,
+                work_position: self.device.stream.alloc_zeros(1)?,
+                work_length: self.device.stream.alloc_zeros(1)?,
+                logits: self.device.stream.alloc_zeros(vocab)?,
+                last_target: self.device.stream.alloc_zeros(HIDDEN)?,
+                recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
+            };
+            let last_target = self.device.stream.alloc_zeros(HIDDEN)?;
+            let recurrent = self.device.stream.alloc_zeros(HIDDEN)?;
             let journal = target_checkpoint.bytes() + mtp_checkpoint.bytes();
             ensure!(
                 glm_runtime.allocation_bytes()
@@ -593,27 +627,23 @@ impl Engine {
                 "GLM MTP attachment allocation/budget mismatch"
             );
             self.device.stream.synchronize()?;
+            if let Err(err) = self.bind_gdn_snapshots(&gdn_snapshots, verify_rows) {
+                self.poisoned = true;
+                return Err(err);
+            }
             self.mtp_state = Some(state);
             self.mtp = Some(Chain {
                 options,
                 runtime: None,
                 glm_runtime: Some(glm_runtime),
+                glm_common: Some(glm_common),
                 catalog: None,
                 target_checkpoint,
                 mtp_checkpoint,
                 gdn_snapshots: Some(gdn_snapshots),
-                saved: Saved {
-                    position: None,
-                    cursor: 0,
-                    pending: 0,
-                    work_position: self.device.stream.alloc_zeros(1)?,
-                    work_length: self.device.stream.alloc_zeros(1)?,
-                    logits: self.device.stream.alloc_zeros(vocab)?,
-                    last_target: self.device.stream.alloc_zeros(HIDDEN)?,
-                    recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
-                },
-                last_target: self.device.stream.alloc_zeros(HIDDEN)?,
-                recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
+                saved,
+                last_target,
+                recurrent,
                 pending: 0,
                 cursor: 0,
                 committed_position: 0,
@@ -688,28 +718,35 @@ impl Engine {
                 == needed,
             "MTP attachment allocation/budget mismatch"
         );
+        let saved = Saved {
+            position: None,
+            cursor: 0,
+            pending: 0,
+            pending_token: None,
+            resident_ids_len: 0,
+            last_input_kind: None,
+            work_position: self.device.stream.alloc_zeros(1)?,
+            work_length: self.device.stream.alloc_zeros(1)?,
+            logits: self.device.stream.alloc_zeros(VOCAB)?,
+            last_target: self.device.stream.alloc_zeros(HIDDEN)?,
+            recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
+        };
+        let last_target = self.device.stream.alloc_zeros(HIDDEN)?;
+        let recurrent = self.device.stream.alloc_zeros(HIDDEN)?;
         self.device.stream.synchronize()?;
         self.mtp_state = Some(state);
         self.mtp = Some(Chain {
             options,
             runtime: Some(runtime),
             glm_runtime: None,
+            glm_common: None,
             catalog: Some(catalog),
             target_checkpoint,
             mtp_checkpoint,
             gdn_snapshots: None,
-            saved: Saved {
-                position: None,
-                cursor: 0,
-                pending: 0,
-                work_position: self.device.stream.alloc_zeros(1)?,
-                work_length: self.device.stream.alloc_zeros(1)?,
-                logits: self.device.stream.alloc_zeros(VOCAB)?,
-                last_target: self.device.stream.alloc_zeros(HIDDEN)?,
-                recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
-            },
-            last_target: self.device.stream.alloc_zeros(HIDDEN)?,
-            recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
+            saved,
+            last_target,
+            recurrent,
             pending: 0,
             cursor: 0,
             committed_position: 0,
@@ -739,7 +776,9 @@ impl Engine {
             self.reset()?;
             if let Some(mtp_state) = self.mtp_state.as_mut() {
                 mtp_state.reset(&self.device.stream)?;
-                mtp_state.clear_dsa(&self.device.stream)?;
+                if self.model_spec.architecture != Architecture::Glm5Next {
+                    mtp_state.clear_dsa(&self.device.stream)?;
+                }
             }
             chain.cursor = 0;
             chain.committed_position = 0;
@@ -753,6 +792,10 @@ impl Engine {
                     .glm_runtime
                     .as_mut()
                     .context("GLM MTP runtime missing")?;
+                let glm_common = chain
+                    .glm_common
+                    .as_ref()
+                    .context("GLM MTP common ops missing")?;
                 let total_ids = ids.len();
                 // Bootstrap 0-based MTP cache slots 0..total_ids-1 from (ids[pos+1], h_post(pos)) (model definition).
                 let token = self.prefill_chunks(ids, None, total_ids, |engine, chunk| {
@@ -767,14 +810,14 @@ impl Engine {
                             .norm
                             .as_ref()
                             .context("final norm weights missing")?;
-                        super::glm::run_rms_norm(
+                        glm_final_rms_norm(
                             &stream,
-                            &glm_runtime.rms_norm,
-                            &engine.work.x,
+                            glm_common,
+                            &engine.state,
+                            &mut engine.work,
                             norm_w,
-                            &mut engine.work.n,
-                            (chunk.len() as i32, 4096),
-                            engine.model_spec.rms_eps,
+                            chunk.len(),
+                            &engine.model_spec,
                         )?;
                     }
                     let mtp_state = engine.mtp_state.as_mut().context("MTP state missing")?;
@@ -800,6 +843,10 @@ impl Engine {
                     Ok(())
                 })?;
                 self.pending_token = Some(token);
+                chain.cursor = total_ids - 1;
+                chain.committed_position = self.position;
+                chain.epoch = self.mtp_epoch;
+                chain.pending = token;
                 return Ok(token);
             }
             self.device.stream.memset_zeros(&mut chain.last_target)?;
@@ -815,13 +862,13 @@ impl Engine {
             let token = self.prefill_chunks(ids, None, ids.len(), |engine, chunk| {
                 chain.bootstrap_chunk(engine, chunk)
             })?;
-            let (carry_last_rows, carry_buf) = {
+            let carry_last_rows = {
                 let b = chain.bootstrap.as_ref().context("MTP bootstrap missing")?;
-                (b.last_rows, b.carry.clone())
+                self.device
+                    .stream
+                    .memcpy_dtod(&b.carry, &mut chain.last_target)?;
+                b.last_rows
             };
-            self.device
-                .stream
-                .memcpy_dtod(&carry_buf, &mut chain.last_target)?;
             let runtime = chain.runtime.as_mut().context("MTP runtime missing")?;
             if carry_last_rows > 0 {
                 let row = carry_last_rows - 1;
@@ -943,17 +990,6 @@ impl Engine {
         )?;
         #[cfg(not(test))]
         let _ = draft_staged_experts;
-        if step_cfg.retain_committed_on_reject {
-            // Snapshot mtp_state after committing validated draft_pos = start_pos - 1 (model definition).
-            chain.mtp_checkpoint.save_rows(
-                mtp_state,
-                &self.work.token,
-                start_pos,
-                2,
-                &stream,
-                None,
-            )?;
-        }
 
         #[cfg(test)]
         let draft_token = if let Some(forces) = &chain.force_proposals {
@@ -994,14 +1030,18 @@ impl Engine {
             .glm_runtime
             .as_mut()
             .context("GLM MTP runtime missing")?;
-        super::glm::run_rms_norm(
+        let glm_common = chain
+            .glm_common
+            .as_ref()
+            .context("GLM MTP common ops missing")?;
+        glm_final_rms_norm(
             &stream,
-            &glm_runtime.rms_norm,
-            &self.work.x,
+            glm_common,
+            &self.state,
+            &mut self.work,
             norm_w,
-            &mut self.work.n,
-            (2, 4096),
-            self.model_spec.rms_eps,
+            2,
+            &self.model_spec,
         )?;
 
         let verify_logits_buf = chain
@@ -1014,7 +1054,7 @@ impl Engine {
             &self.weights.head,
             &self.work.n,
             verify_logits_buf,
-            (2, vocab, 4096),
+            (2, vocab, self.model_spec.hidden as usize),
         )?;
 
         let (plan, [v0, v1], _margins) = glm_runtime.decisions.verify_and_cache(
@@ -1053,12 +1093,14 @@ impl Engine {
                 prefix_rows,
                 &stream,
             )?;
-            chain.mtp_checkpoint.select_prefix(
-                self.mtp_state.as_mut().context("MTP state missing")?,
-                &[],
-                0,
-                &stream,
-            )?;
+            if glm_reject_needs_mtp_restore(step_cfg.retain_committed_on_reject) {
+                chain.mtp_checkpoint.select_prefix(
+                    self.mtp_state.as_mut().context("MTP state missing")?,
+                    &[],
+                    0,
+                    &stream,
+                )?;
+            }
             self.committed_prefix_ids.push(anchor_token);
         } else {
             if plan.commit_mtp_row0 {
@@ -1076,11 +1118,32 @@ impl Engine {
             self.committed_prefix_ids.push(v0);
             if plan.carry_verify_row1_hidden {
                 // Carry both pre-norm (work.x) and final-norm (work.n) verify row 1 into row 0 for next round (model definition).
-                let (x_ptr, _) = self.work.x.device_ptr(&stream);
-                let (n_ptr, _) = self.work.n.device_ptr(&stream);
+                let hidden = self.model_spec.hidden as usize;
+                let required = hidden
+                    .checked_mul(2)
+                    .context("GLM verify hidden row count overflow")?;
+                ensure!(
+                    self.work.x.len() >= required && self.work.n.len() >= required,
+                    "GLM verify hidden workspace too small"
+                );
+                let row_bytes = hidden
+                    .checked_mul(size_of::<bf16>())
+                    .context("GLM verify row byte size overflow")?;
+                let (x_ptr, _x_guard) = self.work.x.device_ptr(&stream);
+                let (n_ptr, _n_guard) = self.work.n.device_ptr(&stream);
                 unsafe {
-                    super::super::copy::dtod_raw(x_ptr, x_ptr + (4096 * 2), 4096 * 2, &stream)?;
-                    super::super::copy::dtod_raw(n_ptr, n_ptr + (4096 * 2), 4096 * 2, &stream)?;
+                    super::super::copy::dtod_raw(
+                        x_ptr,
+                        x_ptr + row_bytes as u64,
+                        row_bytes,
+                        &stream,
+                    )?;
+                    super::super::copy::dtod_raw(
+                        n_ptr,
+                        n_ptr + row_bytes as u64,
+                        row_bytes,
+                        &stream,
+                    )?;
                 }
             }
         }
@@ -1088,8 +1151,9 @@ impl Engine {
         self.set_token(plan.next_pending_token)?;
         stream.memcpy_htod(&[plan.next_position as i32], &mut self.work.position)?;
         stream.memcpy_htod(&[(plan.next_position + 1) as i32], &mut self.work.length)?;
-        stream.memcpy_htod(&[plan.next_pending_token], &mut self.work.token)?;
-        self.pending_token = Some(plan.next_pending_token);
+        chain.committed_position = self.position;
+        chain.cursor = self.position.saturating_sub(1);
+        chain.pending = plan.next_pending_token;
         if self.position < self.capacity {
             self.state.set_sequence(
                 &stream,
@@ -2087,3 +2151,168 @@ mod bound_rows_tests {
 
 #[path = "engine_mtp_batched.rs"]
 mod batched;
+
+fn validate_mtp_enable(arch: Architecture, depth: usize) -> Result<()> {
+    ensure!(
+        matches!(arch, Architecture::Qwen35Text | Architecture::Glm5Next),
+        "MTP setup requires Qwen35Text or Glm5Next architecture"
+    );
+    ensure!(
+        arch != Architecture::Glm5Next || depth == 1,
+        "GLM MTP supports depth=1 only, got depth={depth}"
+    );
+    Ok(())
+}
+
+fn glm_final_rms_mode() -> RmsMode {
+    RmsMode::Standard
+}
+
+fn glm_final_rms_norm(
+    stream: &Arc<CudaStream>,
+    common: &CommonOpsRef,
+    state: &StateStore,
+    work: &mut Work,
+    norm_w: &CudaSlice<bf16>,
+    rows: usize,
+    spec: &ModelSpec,
+) -> Result<()> {
+    let hidden = spec.hidden;
+    common.norm.rms_with(
+        stream,
+        RowDomain {
+            meta: state.seq_ref(stream)?,
+            row_base: 0,
+            row_capacity: u32::try_from(rows)?,
+        },
+        heads(&work.x, stream, 0, rows, 1, hidden)?,
+        vector(norm_w, stream)?,
+        &mut TensorMut(heads(&work.n, stream, 0, rows, 1, hidden)?),
+        RmsOptions {
+            mode: glm_final_rms_mode(),
+            eps: spec.rms_eps,
+        },
+    )
+}
+
+fn glm_reject_needs_mtp_restore(retain_committed_on_reject: bool) -> bool {
+    !retain_committed_on_reject
+}
+
+fn recurrent_tap_needs_extra_finite(tap: MtpRecurrentTap) -> bool {
+    tap == MtpRecurrentTap::PreMtpNorm
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedPrefixMeta {
+    position: usize,
+    pending_token: Option<u32>,
+    resident_ids_len: usize,
+    last_input_kind: Option<crate::prefix_state::PrefixLastInputKind>,
+}
+
+fn restore_saved_prefix_meta(
+    position: &mut usize,
+    committed_prefix_ids: &mut Vec<u32>,
+    pending_token: &mut Option<u32>,
+    resident_ids_len: &mut usize,
+    last_input_kind: &mut Option<crate::prefix_state::PrefixLastInputKind>,
+    saved: SavedPrefixMeta,
+) {
+    *position = saved.position;
+    committed_prefix_ids.truncate(saved.position);
+    *pending_token = saved.pending_token;
+    *resident_ids_len = saved.resident_ids_len;
+    *last_input_kind = saved.last_input_kind;
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::prefix_state::PrefixLastInputKind;
+
+    #[test]
+    fn validate_mtp_enable_rejects_unsupported_arch_and_glm_depth_gt1() -> Result<()> {
+        for depth in 1..=4 {
+            validate_mtp_enable(Architecture::Qwen35Text, depth)?;
+        }
+        validate_mtp_enable(Architecture::Glm5Next, 1)?;
+        for depth in 2..=4 {
+            assert!(validate_mtp_enable(Architecture::Glm5Next, depth).is_err());
+        }
+        assert!(validate_mtp_enable(Architecture::Gemma4, 1).is_err());
+        assert!(validate_mtp_enable(Architecture::EmbeddingGemma2, 1).is_err());
+        assert!(validate_mtp_enable(Architecture::Flint, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mtp_draft_step_config_and_checkpoint_skip() -> Result<()> {
+        assert!(glm_mtp_draft_step_config(0, None, 0).is_err());
+        let prefill_cfg =
+            glm_mtp_draft_step_config(16, Some(PrefixLastInputKind::PrefillChunk), 16)?;
+        assert_eq!(prefill_cfg.draft_pos, 15);
+        assert_eq!(prefill_cfg.committed_row, 15);
+        assert!(prefill_cfg.retain_committed_on_reject);
+        assert!(!glm_reject_needs_mtp_restore(
+            prefill_cfg.retain_committed_on_reject
+        ));
+        assert!(glm_reject_needs_mtp_restore(false));
+
+        let decode_cfg = glm_mtp_draft_step_config(17, Some(PrefixLastInputKind::DecodeToken), 1)?;
+        assert_eq!(decode_cfg.draft_pos, 16);
+        assert_eq!(decode_cfg.committed_row, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn glm_final_rms_mode_is_standard_double_round() {
+        assert!(matches!(glm_final_rms_mode(), RmsMode::Standard));
+        // inv = 0x3f80_7f00 rounds down to bf16 1.0 (0x3f80), so double-round * 1.5 = 0x3fc0 while single-round = 0x3fc1.
+        let x = 1.0f32;
+        let inv = f32::from_bits(0x3f80_7f00);
+        let w = bf16::from_bits(0x3fc0).to_f32();
+        let single = bf16::from_f32((x * inv) * w);
+        let double = bf16::from_f32(bf16::from_f32(x * inv).to_f32() * w);
+        assert_eq!(single.to_bits(), 0x3fc1);
+        assert_eq!(double.to_bits(), 0x3fc0);
+        assert_ne!(single.to_bits(), double.to_bits());
+    }
+
+    #[test]
+    fn saved_prefix_meta_rollback_truncates_committed_ids_and_restores_pending() {
+        let mut position = 7usize;
+        let mut committed = vec![10, 20, 30, 40, 50, 60, 70];
+        let mut pending = Some(99);
+        let mut resident = 1usize;
+        let mut kind = Some(PrefixLastInputKind::DecodeToken);
+        restore_saved_prefix_meta(
+            &mut position,
+            &mut committed,
+            &mut pending,
+            &mut resident,
+            &mut kind,
+            SavedPrefixMeta {
+                position: 3,
+                pending_token: Some(40),
+                resident_ids_len: 3,
+                last_input_kind: Some(PrefixLastInputKind::PrefillChunk),
+            },
+        );
+        assert_eq!(position, 3);
+        assert_eq!(committed, vec![10, 20, 30]);
+        assert_eq!(pending, Some(40));
+        assert_eq!(resident, 3);
+        assert_eq!(kind, Some(PrefixLastInputKind::PrefillChunk));
+    }
+
+    #[test]
+    fn recurrent_tap_finite_check_skips_alias_on_post_mtp_norm() {
+        assert!(!recurrent_tap_needs_extra_finite(
+            MtpRecurrentTap::PostMtpNorm
+        ));
+        assert!(recurrent_tap_needs_extra_finite(
+            MtpRecurrentTap::PreMtpNorm
+        ));
+    }
+}

@@ -34,7 +34,7 @@ fn dense<T: Copy, const R: usize>(v: Tensor<T, R>) -> Result<(u64, u64)> {
 fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
     ensure!(matches!(ratio, 1 | 2), "index score compression ratio");
     v.sequence.validate()?;
-    let mut spans = vec![
+    let mut spans = [
         dense(v.query)?,
         dense(v.query_scales)?,
         dense(v.keys)?,
@@ -44,7 +44,9 @@ fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
         dense(v.scores)?,
         dense(v.positions)?,
         (v.sequence.ptr, 32),
+        (0, 0),
     ];
+    let mut span_count = 9usize;
     let [rows, heads, packed] = v.query.shape;
     let capacity = v.keys.shape[0];
     ensure!(
@@ -52,7 +54,11 @@ fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
             && v.keys.shape[1] == 64
             && heads <= i32::MAX as u32
             && rows <= i32::MAX as u32
-            && capacity <= (i32::MAX - 3) as u32,
+            && capacity <= (i32::MAX - 3) as u32
+            && u64::from(rows)
+                .checked_mul(u64::from(heads))
+                .and_then(|n| n.checked_mul(64))
+                .is_some_and(|n| n <= i64::MAX as u64),
         "index score requires stored D128 E2M1 geometry"
     );
     ensure!(
@@ -64,7 +70,8 @@ fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
         "index weight/count geometry"
     );
     let columns = if let Some(candidates) = v.candidates {
-        spans.push(dense(candidates)?);
+        spans[span_count] = dense(candidates)?;
+        span_count += 1;
         ensure!(
             candidates.shape == [rows, 2048],
             "index candidate-block geometry"
@@ -77,8 +84,9 @@ fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
         v.scores.shape == [rows, columns] && v.positions.shape == [rows, columns],
         "index score/output geometry"
     );
-    for (index, &(ptr, bytes)) in spans.iter().enumerate() {
-        for &(other, count) in &spans[index + 1..] {
+    let active = &spans[..span_count];
+    for (index, &(ptr, bytes)) in active.iter().enumerate() {
+        for &(other, count) in &active[index + 1..] {
             ensure!(
                 spans_disjoint(ptr, bytes, other, count)?,
                 "index score views overlap"
@@ -91,6 +99,49 @@ fn geometry(v: IndexScoreViews, ratio: u32) -> Result<([i32; 4], u32)> {
         [rows as i32, heads as i32, capacity as i32, columns as i32],
         blocks as u32,
     ))
+}
+
+fn check_launch_bounds(grid_x: u32, max_grid_x: u32, block_x: u32, max_threads: u32) -> Result<()> {
+    ensure!(
+        grid_x > 0 && grid_x <= max_grid_x,
+        "index score grid_x={grid_x} outside device limit 1..={max_grid_x}"
+    );
+    ensure!(
+        block_x > 0 && block_x <= max_threads,
+        "index score block_x={block_x} outside kernel limit 1..={max_threads}"
+    );
+    Ok(())
+}
+
+fn check_launch_config(
+    ctx: &Arc<CudaContext>,
+    function: &CudaFunction,
+    grid_x: u32,
+    block_x: u32,
+) -> Result<()> {
+    let max_grid_x = super::max_grid_dim(ctx)?[0];
+    #[cfg(feature = "cuda")]
+    let raw_threads = function.get_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+    )?;
+    #[cfg(feature = "rocm")]
+    let raw_threads = function.max_threads_per_block()?;
+    let max_threads = u32::try_from(raw_threads)?;
+    check_launch_bounds(grid_x, max_grid_x, block_x, max_threads)
+}
+
+fn order_geometry(input: Tensor<i32, 2>, output: Tensor<i32, 2>) -> Result<u32> {
+    dense(input)?;
+    dense(output)?;
+    ensure!(
+        input.shape == output.shape && input.shape[1] == 512 && input.shape[0] <= i32::MAX as u32,
+        "index position order geometry"
+    );
+    ensure!(
+        spans_disjoint(input.ptr, input.span_bytes, output.ptr, output.span_bytes)?,
+        "index position order overlap"
+    );
+    Ok(input.shape[0])
 }
 
 /// Native E2M1/E8M0 scoring; raw BF16 head weights are scaled at the model boundary.
@@ -106,14 +157,15 @@ pub struct IndexScorePlan {
 impl IndexScorePlan {
     pub fn new(ctx: &Arc<CudaContext>, views: IndexScoreViews, ratio: u32) -> Result<Self> {
         let (shape, blocks) = geometry(views, ratio)?;
+        let kernel =
+            cubin::module(ctx, "index_score")?.load_function(if views.candidates.is_some() {
+                "index_score_fp4_128_candidates"
+            } else {
+                "index_score_fp4_128"
+            })?;
+        check_launch_config(ctx, &kernel, blocks, 128)?;
         Ok(Self {
-            kernel: cubin::module(ctx, "index_score")?.load_function(
-                if views.candidates.is_some() {
-                    "index_score_fp4_128_candidates"
-                } else {
-                    "index_score_fp4_128"
-                },
-            )?,
+            kernel,
             views,
             shape,
             ratio: ratio as i32,
@@ -230,9 +282,13 @@ impl IndexCandidatesPlan {
     pub fn new(ctx: &Arc<CudaContext>, views: IndexCandidatesViews, ratio: u32) -> Result<Self> {
         let (shape, grids) = candidate_geometry(views, ratio)?;
         let module = cubin::module(ctx, "index_score")?;
+        let prepare = module.load_function("index_block_scores")?;
+        let publish = module.load_function("index_block_publish")?;
+        check_launch_config(ctx, &prepare, grids[0], 256)?;
+        check_launch_config(ctx, &publish, grids[1], 256)?;
         Ok(Self {
-            prepare: module.load_function("index_block_scores")?,
-            publish: module.load_function("index_block_publish")?,
+            prepare,
+            publish,
             selector: DsaSelectionPlan::new(
                 ctx,
                 shape[0] as u32,
@@ -303,24 +359,15 @@ impl IndexPositionOrder {
         input: Tensor<i32, 2>,
         output: Tensor<i32, 2>,
     ) -> Result<Self> {
-        dense(input)?;
-        dense(output)?;
-        ensure!(
-            input.shape == output.shape
-                && input.shape[1] == 512
-                && input.shape[0] <= i32::MAX as u32,
-            "index position order geometry"
-        );
-        ensure!(
-            spans_disjoint(input.ptr, input.span_bytes, output.ptr, output.span_bytes)?,
-            "index position order overlap"
-        );
+        let rows = order_geometry(input, output)?;
+        let kernel = cubin::module(ctx, "index_score")?.load_function("index_position_order")?;
+        check_launch_config(ctx, &kernel, rows, 256)?;
         Ok(Self {
-            kernel: cubin::module(ctx, "index_score")?.load_function("index_position_order")?,
+            kernel,
             input,
             output,
             grid: LaunchConfig {
-                grid_dim: (input.shape[0], 1, 1),
+                grid_dim: (rows, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             },
@@ -583,6 +630,57 @@ mod tests {
     fn tensor<T: Copy, const R: usize>(ptr: u64, shape: [u32; R]) -> Result<Tensor<T, R>> {
         let (stride, count) = dense_layout(shape)?;
         unsafe { Tensor::new(ptr, shape, stride, count * std::mem::size_of::<T>() as u64) }
+    }
+
+    #[test]
+    fn index_score_rejects_i64_query_overflow_and_invalid_launch_or_order() -> Result<()> {
+        let heads = 1u32 << 30;
+        let mk_views = |rows: u32| -> Result<IndexScoreViews> {
+            Ok(IndexScoreViews {
+                keys: tensor(0x0100_0000, [1, 64])?,
+                key_scales: tensor(0x0200_0000, [1, 4])?,
+                committed: tensor(0x0300_0000, [1])?,
+                sequence: SeqRef { ptr: 0x0400_0000 },
+                scores: tensor(0x1000_0000, [rows, 1])?,
+                positions: tensor(0x4000_0000, [rows, 1])?,
+                query: tensor(0x1_0000_0000, [rows, heads, 64])?,
+                query_scales: tensor(0x9000_0000_0000_0000, [rows, heads, 4])?,
+                weights: tensor(0xb000_0000_0000_0000, [rows, heads])?,
+                candidates: None,
+            })
+        };
+        // (2^27 - 1) * 2^30 * 64 = 2^63 - 2^36 <= i64::MAX passes; 2^27 * 2^30 * 64 = 2^63 overflows int64_t.
+        assert!(geometry(mk_views((1u32 << 27) - 1)?, 1).is_ok());
+        assert!(geometry(mk_views(1u32 << 27)?, 1).is_err());
+
+        let input = tensor::<i32, 2>(0x1000_0000, [8, 512])?;
+        let output = tensor::<i32, 2>(0x2000_0000, [8, 512])?;
+        assert_eq!(order_geometry(input, output)?, 8);
+        assert!(order_geometry(input, input).is_err());
+        assert!(
+            order_geometry(
+                tensor::<i32, 2>(0x1000_0000, [8, 511])?,
+                tensor::<i32, 2>(0x2000_0000, [8, 511])?
+            )
+            .is_err()
+        );
+        assert!(
+            order_geometry(
+                tensor::<i32, 2>(0x1000_0000, [8, 512])?,
+                tensor::<i32, 2>(0x2000_0000, [7, 512])?
+            )
+            .is_err()
+        );
+        let non_dense =
+            unsafe { Tensor::<i32, 2>::new(0x2000_0000, [8, 512], [1024, 1], 1 << 20)? };
+        assert!(order_geometry(input, non_dense).is_err());
+
+        check_launch_bounds(1, 65535, 256, 1024)?;
+        assert!(check_launch_bounds(0, 65535, 256, 1024).is_err());
+        assert!(check_launch_bounds(65536, 65535, 256, 1024).is_err());
+        assert!(check_launch_bounds(1, 65535, 0, 1024).is_err());
+        assert!(check_launch_bounds(1, 65535, 256, 128).is_err());
+        Ok(())
     }
 
     #[test]
