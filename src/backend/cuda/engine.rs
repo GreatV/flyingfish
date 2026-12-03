@@ -6315,80 +6315,152 @@ impl Engine {
 
 impl Engine {
     pub fn kv_snapshot(&self, start: usize, rows: usize) -> Result<Vec<f32>> {
+        let end = start
+            .checked_add(rows)
+            .context("KV snapshot range overflow")?;
+        snapshot_attention_kv(
+            &self.device.stream,
+            &self.state,
+            &self.model_spec,
+            self.position,
+            start..end,
+            self.device.info.arch.fp16_stored_half(),
+        )
+    }
+}
+
+fn snapshot_attention_kv(
+    stream: &Arc<CudaStream>,
+    state: &super::state::StateStore,
+    spec: &crate::model_spec::ModelSpec,
+    position: usize,
+    span: std::ops::Range<usize>,
+    fp16: bool,
+) -> Result<Vec<f32>> {
+    ensure!(
+        span.start <= span.end && span.end <= position,
+        "KV snapshot exceeds valid prefix"
+    );
+    if span.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut publishers = Vec::new();
+    for plan in &spec.layers {
+        if plan.mixer != crate::model_spec::Mixer::FullAttention
+            || plan.geometry.as_ref().is_some_and(|g| g.kv_reader)
+        {
+            continue;
+        }
+        let index = plan.state_index as usize;
+        let kv = state
+            .kv
+            .get(index)
+            .context("layer has no dense attention KV publisher")?;
+        let ring = state.kv_ring(index)?;
+        let dim = plan.geometry.as_ref().map_or(spec.head_dim, |g| g.head_dim) as usize;
+        let heads = plan
+            .geometry
+            .as_ref()
+            .and_then(|g| g.kv_heads)
+            .unwrap_or(spec.kv_heads) as usize;
+        let elements = heads
+            .checked_mul(ring)
+            .and_then(|n| n.checked_mul(dim))
+            .context("KV snapshot storage extent overflow")?;
         ensure!(
-            start
-                .checked_add(rows)
-                .is_some_and(|end| end <= self.position),
-            "KV snapshot exceeds valid prefix"
+            ring > 0 && kv.k.len() == elements && kv.v.len() == elements,
+            "KV publisher storage extent mismatch"
         );
-        let c = &self.config;
-        let mut output = Vec::new();
-        for layer in &self.state.kv {
-            if let Some(compact) = &layer.compact {
-                let s = &self.device.stream;
-                let cursor = s.clone_dtoh(&compact.cursor)?;
-                ensure!(
-                    cursor
-                        == [
-                            self.position as i32,
-                            crate::kv::sealed_until(self.position) as i32,
-                            0,
-                            0
-                        ],
-                    "KV snapshot requires a committed compact cache"
-                );
-                for (buffer, codes, stats, is_k) in [
-                    (&layer.k, &compact.k_code, &compact.k_stats, true),
-                    (&layer.v, &compact.v_code, &compact.v_stats, false),
-                ] {
-                    for head in 0..c.num_key_value_heads {
-                        for pos in start..start + rows {
-                            if pos < crate::kv::SINK_TOKENS || pos >= cursor[1] as usize {
-                                let lo = (head * compact.layout.ring
-                                    + crate::kv::ring_slot(pos, compact.layout.ring)?)
-                                    * c.head_dim;
-                                output.extend(
-                                    s.clone_dtoh(&buffer.slice(lo..lo + c.head_dim))?
-                                        .into_iter()
-                                        .map(bf16::to_f32),
-                                );
-                            } else {
-                                let lo = (head * self.capacity + pos) * c.head_dim;
-                                let code = s.clone_dtoh(&codes.slice(lo..lo + c.head_dim))?;
-                                let lo = if is_k {
-                                    (head * self.capacity.div_ceil(crate::kv::GROUP_TOKENS)
+        ensure!(
+            kv.compact.is_some() || span.start >= position.saturating_sub(ring),
+            "requested KV rows were evicted"
+        );
+        publishers.push((kv, ring, heads, dim));
+    }
+    ensure!(
+        !publishers.is_empty(),
+        "model has no dense attention KV publishers"
+    );
+    let widen = |word: bf16| {
+        if fp16 {
+            half::f16::from_bits(word.to_bits()).to_f32()
+        } else {
+            word.to_f32()
+        }
+    };
+    let mut output = Vec::new();
+    for (layer, ring, heads, dim) in publishers {
+        if let Some(compact) = &layer.compact {
+            let cursor = stream.clone_dtoh(&compact.cursor)?;
+            let sealed = crate::kv::sealed_until(position);
+            ensure!(
+                cursor == [i32::try_from(position)?, i32::try_from(sealed)?, 0, 0],
+                "KV snapshot requires a committed compact cache"
+            );
+            let capacity = compact.layout.capacity;
+            for (buffer, codes, stats, is_k) in [
+                (&layer.k, &compact.k_code, &compact.k_stats, true),
+                (&layer.v, &compact.v_code, &compact.v_stats, false),
+            ] {
+                for head in 0..heads {
+                    for pos in span.clone() {
+                        if pos < crate::kv::SINK_TOKENS || pos >= sealed {
+                            let lo = (head * ring + crate::kv::ring_slot(pos, ring)?) * dim;
+                            output.extend(
+                                stream
+                                    .clone_dtoh(&buffer.slice(lo..lo + dim))?
+                                    .into_iter()
+                                    .map(widen),
+                            );
+                        } else {
+                            let lo = (head * capacity + pos) * dim;
+                            let code = stream.clone_dtoh(&codes.slice(lo..lo + dim))?;
+                            let (lo, count) = if is_k {
+                                (
+                                    (head * capacity.div_ceil(crate::kv::GROUP_TOKENS)
                                         + pos / crate::kv::GROUP_TOKENS)
-                                        * c.head_dim
-                                        * 2
+                                        * dim
+                                        * 2,
+                                    dim * 2,
+                                )
+                            } else {
+                                ((head * capacity + pos) * 2, 2)
+                            };
+                            let statistic = stream.clone_dtoh(&stats.slice(lo..lo + count))?;
+                            for (d, byte) in code.into_iter().enumerate() {
+                                let i = if is_k { 2 * d } else { 0 };
+                                let value = f32::from(byte) * statistic[i + 1] + statistic[i];
+                                output.push(if fp16 {
+                                    half::f16::from_f32(value).to_f32()
                                 } else {
-                                    (head * self.capacity + pos) * 2
-                                };
-                                let statistic = s.clone_dtoh(
-                                    &stats.slice(lo..lo + if is_k { c.head_dim * 2 } else { 2 }),
-                                )?;
-                                for (d, &word) in code.iter().enumerate() {
-                                    let i = if is_k { 2 * d } else { 0 };
-                                    let scaled = f32::from(word) * statistic[i + 1];
-                                    output.push(bf16::from_f32(scaled + statistic[i]).to_f32());
-                                }
+                                    bf16::from_f32(value).to_f32()
+                                });
                             }
                         }
                     }
                 }
-                continue;
             }
+        } else {
             for buffer in [&layer.k, &layer.v] {
-                for head in 0..c.num_key_value_heads {
-                    let values = self.device.stream.clone_dtoh(&buffer.slice(
-                        (head * self.capacity + start) * c.head_dim
-                            ..(head * self.capacity + start + rows) * c.head_dim,
-                    ))?;
-                    output.extend(values.into_iter().map(bf16::to_f32));
+                for head in 0..heads {
+                    let mut pos = span.start;
+                    while pos < span.end {
+                        let slot = pos % ring;
+                        let take = (span.end - pos).min(ring - slot);
+                        let lo = (head * ring + slot) * dim;
+                        output.extend(
+                            stream
+                                .clone_dtoh(&buffer.slice(lo..lo + take * dim))?
+                                .into_iter()
+                                .map(widen),
+                        );
+                        pos += take;
+                    }
                 }
             }
         }
-        Ok(output)
     }
+    Ok(output)
 }
 
 impl Engine {

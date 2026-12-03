@@ -799,6 +799,94 @@ fn rms_add_fp32_boundary_gpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a GPU"]
+fn kv_snapshot_reads_each_physical_publisher_gpu() -> Result<()> {
+    use crate::backend::cuda::state::StateStore;
+    use crate::model_spec::{Mixer, ModelSpec};
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let cfg = serde_json::from_str(include_str!("../../../tests/data/gemma4-e2b-config.json"))?;
+    let gemma = ModelSpec::gemma4(&cfg, &serde_json::json!({"eos_token_id":1}))?;
+    let mut state = StateStore::new(&gemma, 768, s)?;
+    let mut expected = Vec::new();
+    for (index, plan) in gemma.layers.iter().enumerate() {
+        let geometry = plan.geometry.as_ref().unwrap();
+        if geometry.kv_reader {
+            continue;
+        }
+        let dim = geometry.head_dim as usize;
+        let ring = state.kv_ring(index)?;
+        let kv = &mut state.kv[index];
+        for (component, buffer) in [&mut kv.k, &mut kv.v].into_iter().enumerate() {
+            for pos in [511usize, 512] {
+                let raw: Vec<_> = (0..dim)
+                    .map(|lane| {
+                        bf16::from_bits(
+                            0x3c00
+                                + ((index * 37 + component * 17 + pos * 13 + lane * 7) % 257)
+                                    as u16,
+                        )
+                    })
+                    .collect();
+                let lo = (pos % ring) * dim;
+                s.memcpy_htod(&raw, &mut buffer.slice_mut(lo..lo + dim))?;
+                expected.extend(raw);
+            }
+        }
+    }
+    assert_eq!(expected.len(), 2 * 9216);
+    assert!(snapshot_attention_kv(s, &state, &gemma, 513, 0..1, false).is_err());
+    for fp16 in [false, true] {
+        let exact: Vec<_> = expected
+            .iter()
+            .map(|v| {
+                if fp16 {
+                    half::f16::from_bits(v.to_bits()).to_f32()
+                } else {
+                    v.to_f32()
+                }
+            })
+            .collect();
+        assert_eq!(
+            snapshot_attention_kv(s, &state, &gemma, 513, 511..513, fp16)?,
+            exact
+        );
+    }
+    let cfg = serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?;
+    let mut q = ModelSpec::qwen(&cfg, &serde_json::Value::Null)?;
+    q.layers
+        .retain(|layer| layer.mixer == Mixer::FullAttention && layer.state_index == 0);
+    let mut compact = StateStore::new_with_format(&q, 2305, crate::kv::KvFormat::Affine8, s)?;
+    let kv = &mut compact.kv[0];
+    let c = kv.compact.as_mut().unwrap();
+    s.memcpy_htod(&[2177, 128, 0, 0], &mut c.cursor)?;
+    let value = 1.0 + 1.0 / 256.0;
+    s.memcpy_htod(&[value, 0.0], &mut c.k_stats.slice_mut(..2))?;
+    s.memcpy_htod(
+        &[bf16::from_bits(0x3c00)],
+        &mut kv.k.slice_mut(128 * 256..128 * 256 + 1),
+    )?;
+    for fp16 in [false, true] {
+        let v = snapshot_attention_kv(s, &compact, &q, 2177, 127..129, fp16)?;
+        assert_eq!(v[0], if fp16 { value } else { 1.0 });
+        assert_eq!(v[256], if fp16 { 1.0 } else { 1.0 / 128.0 });
+    }
+    let llama = ModelSpec::read(&PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?))?;
+    let mut state = StateStore::new(&llama, 16, s)?;
+    s.memcpy_htod(
+        &[bf16::from_f32(-3.0)],
+        &mut state.kv[0].k.slice_mut(17 * 128..17 * 128 + 1),
+    )?;
+    let got = snapshot_attention_kv(s, &state, &llama, 3, 1..3, false)?;
+    assert_eq!(got.len(), 42 * 2 * 2 * 2 * 128);
+    assert_eq!(got[256], -3.0);
+    println!(
+        "PASS KV snapshot 15 publishers, 20 readers, two wrap rows, D512 lanes, homogeneous Llama and compact sealed/live"
+    );
+    Ok(())
+}
+
 fn captured_trace_bits(
     actual: &[bf16],
     shape: (usize, usize),
