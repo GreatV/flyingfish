@@ -1506,6 +1506,73 @@ fn qwen_target_hidden_capture_gpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a GPU window and the MiniCPM5 target"]
+fn ordinary_llama_steps_keep_tokens_on_device_gpu() -> Result<()> {
+    let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Chain,
+        spec_graph: true,
+        draft_model: None,
+        runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
+        prefix_cache: false,
+        device_budget_gib: None,
+        kv_format: crate::kv::KvFormat::Bf16,
+    };
+    Engine::calibrate(&target, 0, 256, Some(16), settings.clone())?;
+    let mut model = Engine::load(&target, 0, 256, Some(16), settings)?;
+    let ids = [11, 7, 19];
+    let first = model.prefill(&ids, None)?;
+    for _ in 0..200 {
+        model.decode(false, None)?;
+    }
+    let reference = (
+        model.token()?,
+        model.decode_logits()?,
+        model.kv_snapshot(0, model.position())?,
+    );
+    for graph in [false, true] {
+        model.reset()?;
+        assert_eq!(model.prefill(&ids, None)?, first);
+        {
+            let _range = crate::backend::cuda::profile::Range::new(
+                true,
+                if graph {
+                    c"llama_device_steps_graph"
+                } else {
+                    c"llama_device_steps_eager"
+                },
+            );
+            for _ in 0..200 {
+                model.step(graph)?;
+            }
+            model.synchronize()?;
+        }
+        assert_eq!(
+            (
+                model.token()?,
+                model.decode_logits()?,
+                model.kv_snapshot(0, model.position())?
+            ),
+            reference
+        );
+        model.rewind(ids.len(), first)?;
+        model.step(graph)?;
+        model.set_token(113)?;
+        let mixed = (model.decode(graph, None)?, model.decode_logits()?);
+        model.reset()?;
+        model.prefill(&ids, None)?;
+        model.decode(false, None)?;
+        model.set_token(113)?;
+        assert_eq!(mixed, (model.decode(false, None)?, model.decode_logits()?));
+    }
+    println!(
+        "PASS 200 ordinary eager and graph device-token steps with exact KV/logits and mixed cursor operations"
+    );
+    Ok(())
+}
+
 fn qwen_state_bits(engine: &Engine) -> Result<Vec<u8>> {
     let s = &engine.device.stream;
     let mut bits = Vec::with_capacity(engine.state.bytes() + 32);
@@ -1544,6 +1611,54 @@ fn qwen_state_bits(engine: &Engine) -> Result<Vec<u8>> {
     }
     bits.extend_from_slice(&engine.position.to_le_bytes());
     Ok(bits)
+}
+
+#[test]
+#[ignore = "requires a GPU window and the MiniCPM5 target"]
+fn sampled_logits_use_physical_precision_gpu() -> Result<()> {
+    let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Chain,
+        spec_graph: true,
+        draft_model: None,
+        runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
+        prefix_cache: false,
+        device_budget_gib: None,
+        kv_format: crate::kv::KvFormat::Bf16,
+    };
+    Engine::calibrate(&target, 0, 64, Some(16), settings.clone())?;
+    let mut model = Engine::load(&target, 0, 64, Some(16), settings)?;
+    model.prefill(&[3, 11, 71], None)?;
+    let mut public = model.sample_buffer(200)?;
+    for step in 0..200 {
+        model.copy_logits(&mut public, step)?;
+    }
+    assert_eq!(model.check_samples(&public)?, 26_112_000);
+    let stream = &model.device.stream;
+    let mut sample = Logits(stream.alloc_zeros(3)?);
+    for (bits, half_ok, bf16_ok) in [
+        (0x7c00, false, true),
+        (0xfc00, false, true),
+        (0x7bff, true, true),
+        (0x7f80, false, false),
+        (0x3c00, true, true),
+    ] {
+        stream.memcpy_htod(&[bf16::from_bits(bits)], &mut sample.0.slice_mut(1..2))?;
+        let words = stream.clone_dtoh(&sample.0)?;
+        assert_eq!(finite_sample_words(&words, true).is_ok(), half_ok);
+        assert_eq!(finite_sample_words(&words, false).is_ok(), bf16_ok);
+        assert_eq!(
+            model.check_samples(&sample).is_ok(),
+            if model.device.info.arch.fp16_stored_half() {
+                half_ok
+            } else {
+                bf16_ok
+            }
+        );
+    }
+    println!("PASS sampled logits 26112000 values and five raw-word controls");
+    Ok(())
 }
 
 #[test]
