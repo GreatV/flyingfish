@@ -2405,13 +2405,13 @@ pub(crate) struct F32Attention {
     scores: CudaSlice<f32>,
     probabilities: CudaSlice<f32>,
     softmax: CudaFunction,
-    exclude: CudaFunction,
+    masked_softmax: CudaFunction,
     length_query: Cell<u64>,
     length_valid: Cell<u64>,
     #[cfg(test)]
     strided_n: Cell<u64>,
     #[cfg(test)]
-    exclude_n: Cell<u64>,
+    masked_softmax_n: Cell<u64>,
     #[cfg(test)]
     softmax_n: Cell<u64>,
     #[cfg(test)]
@@ -2463,7 +2463,7 @@ impl F32Attention {
             (heads as usize) * (tile as usize) * (value_dim as usize) * (parts as usize);
         let sample = super::cubin::module(stream.context(), "sample")?;
         let softmax = sample.load_function("softmax_rows_dual")?;
-        let exclude = sample.load_function("score_exclude_f32")?;
+        let masked_softmax = sample.load_function("masked_softmax_rows_f32")?;
         Ok(Self {
             geometry,
             tile,
@@ -2474,14 +2474,14 @@ impl F32Attention {
             scores: stream.alloc_zeros(elements)?,
             probabilities: stream.alloc_zeros(elements)?,
             softmax,
-            exclude,
+            masked_softmax,
             stream,
             length_query: Cell::new(0),
             length_valid: Cell::new(0),
             #[cfg(test)]
             strided_n: Cell::new(0),
             #[cfg(test)]
-            exclude_n: Cell::new(0),
+            masked_softmax_n: Cell::new(0),
             #[cfg(test)]
             softmax_n: Cell::new(0),
             #[cfg(test)]
@@ -2496,7 +2496,7 @@ impl F32Attention {
     pub(crate) fn attention_launches(&self) -> [u64; 4] {
         [
             self.strided_n.get(),
-            self.exclude_n.get(),
+            self.masked_softmax_n.get(),
             self.softmax_n.get(),
             self.sum_n.get(),
         ]
@@ -2504,7 +2504,7 @@ impl F32Attention {
     #[cfg(test)]
     pub(crate) fn set_attention_launches(&self, counts: [u64; 4]) {
         self.strided_n.set(counts[0]);
-        self.exclude_n.set(counts[1]);
+        self.masked_softmax_n.set(counts[1]);
         self.softmax_n.set(counts[2]);
         self.sum_n.set(counts[3]);
     }
@@ -2517,16 +2517,8 @@ impl F32Attention {
         if mask.valid_keys == 0 || mask.valid_keys > keys {
             anyhow::bail!("F32 attention launch count keys");
         }
-        let exclude = mask.causal || mask.valid_keys != keys || mask.window != 0;
         let parts = u64::from(keys.div_ceil(self.key_chunk));
-        let mut launches = 0u64;
-        for _start in (0..queries).step_by(self.tile as usize) {
-            launches += 3 + parts;
-            if exclude {
-                launches += 1;
-            }
-        }
-        Ok(launches)
+        Ok(u64::from(queries.div_ceil(self.tile)) * (3 + parts))
     }
     pub(crate) fn run(
         &self,
@@ -2672,24 +2664,19 @@ impl F32Attention {
                 [false, true],
                 (dim as f32).sqrt().recip(),
             )?;
+            let softmax_rows = heads
+                .checked_mul(rows)
+                .context("F32 attention softmax rows overflow")?;
+            let launch = super::ops::grid(softmax_rows as usize, 256);
             if causal || valid_keys != keys || window != 0 {
-                let count = (heads as usize)
-                    .checked_mul(rows as usize)
-                    .and_then(|n| n.checked_mul(keys as usize))
-                    .context("F32 attention exclude count")?;
-                let blocks = count.div_ceil(256);
-                ensure!(
-                    blocks <= u32::MAX as usize,
-                    "F32 attention exclude grid {blocks}"
-                );
                 let query_index = query_base
                     .checked_add(start)
                     .context("F32 attention query_base overflow")?;
                 unsafe {
                     self.stream
-                        .launch_builder(&self.exclude)
+                        .launch_builder(&self.masked_softmax)
                         .arg(&scores.ptr)
-                        .arg(&heads)
+                        .arg(&probabilities.ptr)
                         .arg(&rows)
                         .arg(&keys)
                         .arg(&query_index)
@@ -2698,26 +2685,24 @@ impl F32Attention {
                         .arg(&window)
                         .arg(&query_dev)
                         .arg(&valid_dev)
-                        .launch(super::ops::grid(blocks, 256))?;
+                        .launch(launch)?;
                 }
                 #[cfg(test)]
-                self.exclude_n.set(self.exclude_n.get() + 1);
+                self.masked_softmax_n.set(self.masked_softmax_n.get() + 1);
+            } else {
+                unsafe {
+                    self.stream
+                        .launch_builder(&self.softmax)
+                        .arg(&scores.ptr)
+                        .arg(&probabilities.ptr)
+                        .arg(&0u64)
+                        .arg(&i32::try_from(softmax_rows)?)
+                        .arg(&i64::from(keys))
+                        .launch(launch)?;
+                }
+                #[cfg(test)]
+                self.softmax_n.set(self.softmax_n.get() + 1);
             }
-            let softmax_rows = heads
-                .checked_mul(rows)
-                .context("F32 attention softmax rows overflow")?;
-            unsafe {
-                self.stream
-                    .launch_builder(&self.softmax)
-                    .arg(&scores.ptr)
-                    .arg(&probabilities.ptr)
-                    .arg(&0u64)
-                    .arg(&i32::try_from(softmax_rows)?)
-                    .arg(&i64::from(keys))
-                    .launch(super::ops::grid(softmax_rows as usize, 256))?;
-            }
-            #[cfg(test)]
-            self.softmax_n.set(self.softmax_n.get() + 1);
             let part_elements = u64::from(heads) * u64::from(rows) * u64::from(value_dim);
             for (part, first) in (0..keys).step_by(self.key_chunk as usize).enumerate() {
                 let columns = self.key_chunk.min(keys - first);
@@ -5990,6 +5975,45 @@ mod tests {
         };
         let err_s = max_err(&got_s, &spec_s, &|r, pos| pos <= start_s + r);
         ensure!(err_s <= tol, "d512 split partial+merge err={err_s}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn masked_f32_attention_keeps_tile_and_window_bounds_gpu() -> Result<()> {
+        use crate::backend::cuda::contracts::{TensorMut, view};
+        let device = crate::backend::cuda::Device::new(0)?;
+        let s = &device.stream;
+        let blas = cudarc::cublas::CudaBlas::new(s.clone())?;
+        let geometry = [1, 129, 131, 4, 4];
+        let op = F32Attention::new(s.clone(), geometry, F32Attention::required_bytes(geometry)?)?;
+        assert_eq!(op.tile(), 128);
+        let q = s.clone_htod(&[1.0f32; 129 * 4])?;
+        let mut keys = [0.0f32; 131 * 4];
+        keys[130 * 4] = f32::NAN;
+        let k = s.clone_htod(&keys)?;
+        let values = std::array::from_fn::<_, { 131 * 4 }, _>(|i| (i + 1) as f32);
+        let v = s.clone_htod(&values)?;
+        let out = s.clone_htod(&[-1.0f32; 129 * 4 + 8])?;
+        op.run_cublas(
+            &blas,
+            view(&q, s, 0, [1, 129, 4], [516, 4, 1])?,
+            view(&k, s, 0, [1, 131, 4], [524, 4, 1])?,
+            view(&v, s, 0, [1, 131, 4], [524, 4, 1])?,
+            &mut TensorMut(view(&out, s, 4, [1, 129, 4], [516, 4, 1])?),
+            F32Mask {
+                causal: true,
+                valid_keys: 128,
+                query_base: 0,
+                window: 1,
+            },
+        )?;
+        let output = s.clone_dtoh(&out)?;
+        assert_eq!(&output[4..516], &values[..512]);
+        assert!(output[516..520].iter().all(|v| v.is_nan()));
+        assert_eq!(output[..4], [-1.0; 4]);
+        assert_eq!(output[520..], [-1.0; 4]);
         Ok(())
     }
 

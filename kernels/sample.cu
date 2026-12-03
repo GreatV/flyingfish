@@ -47,20 +47,36 @@ __device__ __forceinline__ float policy_sum(float value, float* shared) {
     return value;
 }
 
-template<bool ACCURATE, bool BF16_COPY>
+template<bool ACCURATE, bool BF16_COPY, bool MASKED = false>
 __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
-    __nv_bfloat16* probs_bf16, long long vocab) {
+    __nv_bfloat16* probs_bf16, long long vocab, long long first = 0, long long end = 0) {
     using Sum = std::conditional_t<ACCURATE, double, float>;
     const bool vec_in = (vocab >= 4) && ((reinterpret_cast<uintptr_t>(row) & 15) == 0);
     const long long vec_end = vec_in ? (vocab & ~3LL) : 0LL;
     const float4* row4 = reinterpret_cast<const float4*>(row);
+    auto load = [&](long long c) -> float {
+        if constexpr (MASKED) {
+            if (c < first || c >= end) return -INFINITY;
+        }
+        return row[c];
+    };
+    auto load4 = [&](long long i) -> float4 {
+        if constexpr (MASKED) {
+            const long long c = i * 4;
+            if (c + 3 < first || c >= end)
+                return make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            if (c < first || c + 3 >= end)
+                return make_float4(load(c), load(c + 1), load(c + 2), load(c + 3));
+        }
+        return row4[i];
+    };
     float m = -INFINITY;
     for (long long i = threadIdx.x; i < (vec_end >> 2); i += blockDim.x) {
-        const float4 r = row4[i];
+        const float4 r = load4(i);
         m = fmaxf(m, fmaxf(fmaxf(r.x, r.y), fmaxf(r.z, r.w)));
     }
     for (long long c = vec_end + threadIdx.x; c < vocab; c += blockDim.x)
-        m = fmaxf(m, row[c]);
+        m = fmaxf(m, load(c));
     __shared__ float s_m[32];
     __shared__ Sum s_s[32];
     for (int off = 16; off > 0; off >>= 1)
@@ -81,11 +97,11 @@ __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
         else return expf(v - m);
     };
     for (long long i = threadIdx.x; i < (vec_end >> 2); i += blockDim.x) {
-        const float4 r = row4[i];
+        const float4 r = load4(i);
         s += exp_acc(r.x) + exp_acc(r.y) + exp_acc(r.z) + exp_acc(r.w);
     }
     for (long long c = vec_end + threadIdx.x; c < vocab; c += blockDim.x)
-        s += exp_acc(row[c]);
+        s += exp_acc(load(c));
     for (int off = 16; off > 0; off >>= 1)
         s += __shfl_xor_sync(FF_WARP_MASK, s, off);
     if ((threadIdx.x & 31) == 0) s_s[threadIdx.x >> 5] = s;
@@ -107,7 +123,7 @@ __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
     const long long out_vec_end = vec_out ? (vocab & ~3LL) : 0LL;
     float4* probs4 = reinterpret_cast<float4*>(probs);
     for (long long i = threadIdx.x; i < (out_vec_end >> 2); i += blockDim.x) {
-        const float4 r = row4[i];
+        const float4 r = load4(i);
         const float4 o = make_float4(eval_prob(r.x), eval_prob(r.y), eval_prob(r.z), eval_prob(r.w));
         probs4[i] = o;
         if constexpr (BF16_COPY) {
@@ -125,7 +141,7 @@ __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
         }
     }
     for (long long c = out_vec_end + threadIdx.x; c < vocab; c += blockDim.x) {
-        const float e = eval_prob(row[c]);
+        const float e = eval_prob(load(c));
         probs[c] = e;
         if constexpr (BF16_COPY) probs_bf16[c] = __float2bfloat16_rn(e);
     }
@@ -1049,32 +1065,25 @@ extern "C" __global__ void argmax_rows_f32(
   }
 }
 
-// scores layout is [heads, queries, keys]. A key is excluded when
-// key >= valid_keys, when causal != 0 and key > query_base + local_query, or when
-// window != 0 and key + window <= query_base + local_query. window 0 drops no extra key.
-// A non-null query_base_dev or valid_keys_dev replaces that by-value argument.
-extern "C" __global__ void score_exclude_f32(
-    float* scores, uint32_t heads, uint32_t queries, uint32_t keys,
-    uint32_t query_base, uint32_t valid_keys, uint32_t causal, uint32_t window,
-    const uint32_t* query_base_dev, const uint32_t* valid_keys_dev) {
+// One block normalizes scores[head, query, :] over the visible key interval [first, end).
+extern "C" __global__ void masked_softmax_rows_f32(
+    const float* __restrict__ scores, float* __restrict__ probs,
+    uint32_t queries, uint32_t keys, uint32_t query_base, uint32_t valid_keys,
+    uint32_t causal, uint32_t window, const uint32_t* query_base_dev,
+    const uint32_t* valid_keys_dev) {
     if (query_base_dev) query_base = *query_base_dev;
     if (valid_keys_dev) valid_keys = *valid_keys_dev;
-    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 ||
-        gridDim.z != 1 || !scores || !heads || !queries || !keys || valid_keys > keys ||
-        causal > 1) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !scores || !probs ||
+        !queries || !keys || valid_keys > keys || causal > 1) {
         __trap();
         return;
     }
-    const uint64_t count = uint64_t(heads) * queries * keys;
-    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * 256) {
-        const uint32_t key = uint32_t(i % keys);
-        const uint32_t local_query = uint32_t((i / keys) % queries);
-        const uint64_t query = uint64_t(query_base) + local_query;
-        if (key >= valid_keys || (causal && uint64_t(key) > query) ||
-            (window && uint64_t(key) + window <= query))
-            scores[i] = -INFINITY;
-    }
+    const long long query = static_cast<long long>(query_base) + blockIdx.x % queries;
+    const long long first = window && query >= window ? query - window + 1 : 0;
+    const long long end = causal && query + 1 < valid_keys ? query + 1 : valid_keys;
+    const uint64_t offset = uint64_t(blockIdx.x) * keys;
+    softmax_row_f32<false, false, true>(scores + offset, probs + offset, nullptr, keys, first, end);
 }
 
 // Row softmax in FP32 with an optional BF16 copy: probs = exp(x-max)/sum.
