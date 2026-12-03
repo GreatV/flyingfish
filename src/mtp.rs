@@ -646,11 +646,35 @@ pub(crate) fn glm_attachment_bytes(
     ])
 }
 
-/// Rows of one batch of the GLM draft layer's prefill bootstrap: the prefill chunk, or fewer when
-/// its row buffers of `row_bytes` each must fit `spare` bytes; one row at least.
+/// Device bytes of one row of the GLM draft layer's prefill buffers: an id and eleven BF16
+/// buffers, five of the hidden width, one of the double, two of the latent's, two of the index's
+/// and the packed index row.
 #[cfg(any(feature = "cuda", test))]
-pub(crate) fn glm_prefill_rows(chunk: usize, spare: usize, row_bytes: usize) -> usize {
-    chunk.max(1).min(spare / row_bytes.max(1)).max(1)
+pub(crate) const GLM_PREFILL_ROW_BYTES: usize =
+    std::mem::size_of::<u32>() + 2 * (7 * 4096 + 2 * 512 + 2 * 128 + 257);
+
+/// The budget of the GLM MTP attachment where `spare` device bytes remain beyond its other
+/// bytes and the BLAS handles: the rows of one batch of the draft layer's prefill, the prefill
+/// chunk bounded by the capacity or fewer when the rows of `row_bytes` each must fit the spare
+/// bytes, one row at least; and the bytes the attachment's allocation equals, `base_needed` and
+/// the rows'.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn glm_prefill_budget(
+    chunk: usize,
+    capacity: usize,
+    spare: usize,
+    base_needed: usize,
+    row_bytes: usize,
+) -> Result<(usize, usize)> {
+    ensure!(
+        spare >= row_bytes,
+        "GLM MTP attachment leaves {spare} bytes for the draft layer's prefill rows, fewer than the {row_bytes} of one row"
+    );
+    let rows = chunk.min(capacity).max(1).min(spare / row_bytes);
+    let needed = base_needed
+        .checked_add(rows * row_bytes)
+        .context("GLM MTP attachment byte overflow")?;
+    Ok((rows, needed))
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
@@ -778,30 +802,58 @@ mod tests {
     }
 
     #[test]
-    fn glm_prefill_rows_stay_inside_the_spare_bytes() {
-        let row = 60_422;
-        assert_eq!(glm_prefill_rows(2_048, usize::MAX, row), 2_048, "the chunk");
-        assert_eq!(
-            glm_prefill_rows(2_048, 100 * row, row),
-            100,
-            "inside the spare bytes"
-        );
-        assert_eq!(
-            glm_prefill_rows(2_048, 100 * row - 1, row),
-            99,
-            "inside the spare bytes"
-        );
-        assert_eq!(glm_prefill_rows(2_048, row, row), 1, "one row");
-        assert_eq!(glm_prefill_rows(2_048, 0, row), 1, "one row");
-        assert_eq!(glm_prefill_rows(0, usize::MAX, row), 1, "one row");
-        for spare in [0, 1, row - 1, row, row + 1, 7 * row, 7 * row + 3] {
-            let rows = glm_prefill_rows(5, spare, row);
-            assert!((1..=5).contains(&rows), "spare {spare}: {rows} rows");
-            assert!(
-                rows == 5 || rows * row <= spare.max(row),
-                "spare {spare}: {rows} rows of {row} B"
+    fn glm_prefill_budget_holds_one_row_inside_the_spare_bytes() -> Result<()> {
+        let row = GLM_PREFILL_ROW_BYTES;
+        assert_eq!(row, 60_422);
+        let base = glm_attachment_bytes(&glm_spec(), 4_096, 2)?;
+        // Fewer spare bytes than one row is an error that names them.
+        for spare in [0, row - 1] {
+            let refused = glm_prefill_budget(2_048, 4_096, spare, base, row)
+                .err()
+                .context("rows were derived below the bytes of one row")?;
+            ensure!(
+                refused.to_string().contains(&format!(
+                    "leaves {spare} bytes for the draft layer's prefill rows"
+                )),
+                "{refused}"
             );
         }
+        // One row at the bytes of one row, fewer rows inside smaller spare bytes, the chunk when
+        // the spare bytes hold it; the budget is the base and the rows' bytes.
+        for (spare, expect) in [
+            (row, 1),
+            (row + 1, 1),
+            (2 * row, 2),
+            (100 * row - 1, 99),
+            (100 * row, 100),
+            (usize::MAX, 2_048),
+        ] {
+            let (rows, needed) = glm_prefill_budget(2_048, 4_096, spare, base, row)?;
+            assert_eq!(rows, expect, "spare {spare}");
+            assert_eq!(needed, base + expect * row, "spare {spare}");
+        }
+        // The rows stop at the prefill chunk and at the capacity.
+        assert_eq!(
+            glm_prefill_budget(256, 4_096, usize::MAX, base, row)?.0,
+            256
+        );
+        assert_eq!(glm_prefill_budget(256, 128, usize::MAX, base, row)?.0, 128);
+        assert_eq!(glm_prefill_budget(0, 4_096, usize::MAX, base, row)?.0, 1);
+        for (chunk, capacity, spare) in [
+            (5, 3, row),
+            (5, 3, 2 * row),
+            (300, 1_000, 7 * row + 3),
+            (2_048, 512, 900 * row),
+            (2_048, 512, usize::MAX),
+        ] {
+            let (rows, needed) = glm_prefill_budget(chunk, capacity, spare, base, row)?;
+            ensure!(
+                (1..=chunk.min(capacity).max(1)).contains(&rows) && rows * row <= spare,
+                "{chunk} {capacity} {spare}: {rows} rows"
+            );
+            assert_eq!(needed, base + rows * row, "{chunk} {capacity} {spare}");
+        }
+        Ok(())
     }
 
     #[test]

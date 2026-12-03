@@ -520,7 +520,7 @@ impl Engine {
         );
         if self.model_spec.architecture == Architecture::Glm5Next {
             let verify_rows = options.verify_rows(Some(self.chunk))?;
-            let needed = GlmMtpRuntime::attachment_bytes(
+            let base_needed = GlmMtpRuntime::attachment_bytes(
                 &self.device,
                 &self.model_spec,
                 self.capacity,
@@ -530,19 +530,24 @@ impl Engine {
                 &self.device.ctx,
                 &self.device.stream,
             )?;
-            let total_needed = needed
+            let without_rows = base_needed
                 .checked_add(handle_bytes)
                 .context("GLM MTP handle reservation overflow")?;
             let (free, total) = self.device.ctx.mem_get_info()?;
             let spare = free
                 .checked_sub(total / 16)
-                .and_then(|n| n.checked_sub(total_needed));
+                .and_then(|n| n.checked_sub(without_rows));
             ensure!(
                 spare.is_some(),
-                "GLM MTP attachment exceeds memory budget: required={total_needed} free={free}"
+                "GLM MTP attachment exceeds memory budget: required={without_rows} free={free}"
             );
-            let prefill_rows =
-                GlmMtpRuntime::prefill_rows_for(self.chunk, spare.unwrap_or_default());
+            let (prefill_rows, budget_needed) = crate::mtp::glm_prefill_budget(
+                self.chunk,
+                self.capacity,
+                spare.unwrap_or_default(),
+                base_needed,
+                crate::mtp::GLM_PREFILL_ROW_BYTES,
+            )?;
             let dir = self
                 .qwen
                 .as_ref()
@@ -592,16 +597,16 @@ impl Engine {
             let vocab = self.model_spec.vocab as usize;
             let verify_logits = self.device.stream.alloc_zeros(verify_rows * vocab)?;
             let journal = target_checkpoint.bytes() + mtp_checkpoint.bytes();
+            let allocated = glm_runtime.allocation_bytes()
+                + state.bytes()
+                + journal
+                + snapshot_bytes
+                + verify_logits.len() * size_of::<f32>()
+                + (4 * HIDDEN + vocab) * size_of::<bf16>()
+                + 8;
             ensure!(
-                glm_runtime.allocation_bytes()
-                    + state.bytes()
-                    + journal
-                    + snapshot_bytes
-                    + verify_logits.len() * size_of::<f32>()
-                    + (4 * HIDDEN + vocab) * size_of::<bf16>()
-                    + 8
-                    == needed,
-                "GLM MTP attachment allocation/budget mismatch"
+                allocated == budget_needed,
+                "GLM MTP attachment allocation/budget mismatch: allocated={allocated} budget={budget_needed} prefill_rows={prefill_rows}"
             );
             self.device.stream.synchronize()?;
             self.mtp_state = Some(state);
@@ -635,8 +640,11 @@ impl Engine {
                 bootstrap: None,
                 verify_logits: Some(verify_logits),
             });
+            let total_needed = budget_needed
+                .checked_add(handle_bytes)
+                .context("GLM MTP handle reservation overflow")?;
             eprintln!(
-                "GLM_MTP_MEMORY additional_device_bytes={total_needed} snapshot_bytes={snapshot_bytes} checkpoint_bytes={journal}"
+                "GLM_MTP_MEMORY additional_device_bytes={total_needed} snapshot_bytes={snapshot_bytes} checkpoint_bytes={journal} prefill_rows={prefill_rows}"
             );
             return Ok(());
         }

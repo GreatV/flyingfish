@@ -460,13 +460,6 @@ impl GlmMtpKvRows {
     const LATENT: usize = 512;
     const INDEX: usize = 128;
     const PACKED: usize = 257;
-    /// Device bytes of one row: an id and eleven BF16 buffers.
-    const ROW_BYTES: usize = size_of::<u32>()
-        + 2 * (5 * Self::HIDDEN
-            + 2 * Self::HIDDEN
-            + 2 * Self::LATENT
-            + 2 * Self::INDEX
-            + Self::PACKED);
 
     fn new(
         ctx: &Arc<CudaContext>,
@@ -492,7 +485,7 @@ impl GlmMtpKvRows {
             embed: cubin::module(ctx, "embed")?.load_function("embed")?,
             plan: DsaPlan::new(ctx, info, DsaSpec::glm53(), capacity, rows as u32)?,
         };
-        debug_assert_eq!(buffers.bytes(), rows * Self::ROW_BYTES);
+        debug_assert_eq!(buffers.bytes(), rows * crate::mtp::GLM_PREFILL_ROW_BYTES);
         Ok(buffers)
     }
 
@@ -1717,12 +1710,6 @@ impl GlmMtpRuntime {
 
     pub(crate) fn prefill_rows(&self) -> usize {
         self.kv_rows.rows
-    }
-
-    /// Rows of one batch of the prefill bootstrap of an engine whose prefill chunk is `chunk` and
-    /// whose spare device bytes after the attachment are `spare`.
-    pub(crate) fn prefill_rows_for(chunk: usize, spare: usize) -> usize {
-        crate::mtp::glm_prefill_rows(chunk, spare, GlmMtpKvRows::ROW_BYTES)
     }
 
     /// The keys and index rows of the positions from `pos`, as commit_kv_device writes one
