@@ -11,6 +11,7 @@
 //   stage H  grid (4, P2_HEADS), 32-wide value strips: the chunk loop in order with
 //             S[:, j0:j0+32] in registers; WS = W@S, v_new = U - WS, out, and the
 //             state update. S is written back at the end.
+//   K and Q 16-row panels reuse dead sT and sV bytes. The BF16 K B operand stays global.
 //
 // The workspace slot of one (chunk, head) is GDN_CW_P2_SLOT_BYTES at
 // ws + (chunk * P2_HEADS + head) * GDN_CW_P2_SLOT_BYTES, in this byte order:
@@ -45,6 +46,8 @@
 #define P2_VLDK    136                   // sV row stride for the d_k axis, bf16 (+8 off 128)
 #define P2_A_LD    68                    // sA row stride, floats (+4 off 64)
 #define P2_T_LD    72                    // sT row stride, bf16 (+8 off 64)
+#define P2_PANEL_LD 132                  // 16-row FP32 K/Q panel stride (+4 off 128)
+#define P2_QPANEL_LD 136                 // 16-row BF16 Q panel stride (+8 off 128)
 
 // One arena for both stages, in order: sA | sT | sV | sVn | sG | sBeta | sSc.
 #ifdef GDN_COMPACT_QK
@@ -67,6 +70,11 @@ static_assert(P2_SMEM_BYTES == P2_C * P2_A_LD * 4 + P2_C * P2_T_LD * 2 + P2_C * 
               "kernel arena and gdn_cw_p2_layout.h disagree on the shared-memory size");
 static_assert(GDN_CW_P2_SLOT_BYTES == 16384 + 32768 + 9216 + 3 * 256,
               "workspace slot size disagrees with the field offsets below");
+static_assert(16 * P2_PANEL_LD * 4 <= P2_C * P2_T_LD * 2, "fp32 panel exceeds sT");
+static_assert(16 * P2_PANEL_LD * 4 <= P2_C * P2_VL * 2, "fp32 panel exceeds sV");
+static_assert(16 * P2_QPANEL_LD * 2 <= P2_C * P2_VL * 2, "bf16 q panel exceeds sV");
+static_assert(P2_PANEL_LD % 32 == 4, "fp32 panel bank residue");
+static_assert((P2_QPANEL_LD / 2) % 32 == 4, "bf16 panel bank residue");
 
 #define P2_SLOT_BYTES GDN_CW_P2_SLOT_BYTES
 #define P2_OFF_W      0
@@ -110,6 +118,60 @@ __device__ __forceinline__ BFrag p1_b_rows(const T* p, int ld, int n, int col0,
     f.r[0] = p1_pack((float)r[col0 + t2] * s0, (float)r[col0 + t2 + 1] * s1);
     f.r[1] = p1_pack((float)r[col0 + t2 + 8] * s8,
                      (float)r[col0 + t2 + 9] * s9);
+    return f;
+}
+
+// 16 rows x 128 columns. A dead row stores 0. Padding columns 128..131 are unread.
+__device__ __forceinline__ void p2_store_f32_panel(float* panel, const float* rows, size_t rstride,
+                                                   int row0, int valid, int begin, int tid) {
+    for (int i = tid; i < 16 * P2_DK; i += P2_THREADS) {
+        const int r = i / P2_DK;
+        const int c = i - r * P2_DK;
+        const int gr = row0 + begin + r;
+        panel[(size_t)r * P2_PANEL_LD + c] =
+            gr < valid ? rows[(size_t)gr * rstride + c] : 0.0f;
+    }
+}
+
+#ifdef GDN_COMPACT_QK
+__device__ __forceinline__ void p2_store_bf16_panel(__nv_bfloat16* panel, const __nv_bfloat16* rows,
+                                                    size_t rstride, int row0, int valid, int begin,
+                                                    int tid) {
+    for (int i = tid; i < 16 * P2_DK; i += P2_THREADS) {
+        const int r = i / P2_DK;
+        const int c = i - r * P2_DK;
+        const int gr = row0 + begin + r;
+        panel[(size_t)r * P2_QPANEL_LD + c] =
+            gr < valid ? rows[(size_t)gr * rstride + c] : __float2bfloat16_rn(0.0f);
+    }
+}
+#endif
+
+__device__ __forceinline__ float p2_kbg_panel(const float* panel, int local, int col, float scale) {
+    return panel[(size_t)local * P2_PANEL_LD + col] * scale;
+}
+
+// Dead rows return before the load. sDec[ci] is exp(G_last - G_ci) on a live row.
+__device__ __forceinline__ float p2_kdec_scaled(const float* kh, size_t ld, int row0, int valid,
+                                                int ci, int col, const float* sDec) {
+    const int gr = row0 + ci;
+    if (gr >= valid) return 0.0f;
+    return kh[(size_t)gr * ld + col] * sDec[ci];
+}
+
+template<bool Residual = false>
+__device__ __forceinline__ AFrag p2_a_kdec_dec(const float* kh, size_t ld, int row0, int valid,
+                                               const float* sDec, int dk, int t2) {
+    const int c0 = t2;
+    AFrag f;
+    f.r[0] = p1_pack<Residual>(p2_kdec_scaled(kh, ld, row0, valid, c0, dk, sDec),
+                               p2_kdec_scaled(kh, ld, row0, valid, c0 + 1, dk, sDec));
+    f.r[1] = p1_pack<Residual>(p2_kdec_scaled(kh, ld, row0, valid, c0, dk + 8, sDec),
+                               p2_kdec_scaled(kh, ld, row0, valid, c0 + 1, dk + 8, sDec));
+    f.r[2] = p1_pack<Residual>(p2_kdec_scaled(kh, ld, row0, valid, c0 + 8, dk, sDec),
+                               p2_kdec_scaled(kh, ld, row0, valid, c0 + 9, dk, sDec));
+    f.r[3] = p1_pack<Residual>(p2_kdec_scaled(kh, ld, row0, valid, c0 + 8, dk + 8, sDec),
+                               p2_kdec_scaled(kh, ld, row0, valid, c0 + 9, dk + 8, sDec));
     return f;
 }
 
@@ -251,24 +313,30 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
         sSc[r] = sBeta[r] * __expf(sG[r]);
 
     // ---- A = -tril( (bf16(beta.K) @ bf16(K)^T) . exp(G_j - G_i), -1 ) -> sA
+    // FP32 K panel of one 16-row M tile, in sT. nt = warp. ks stays the inner reduction.
     __syncthreads();
-    for (int tile = warp; tile < P2_MT * P2_NT_C; tile += P2_WARPS) {
-        const int mt = tile / P2_NT_C, nt = tile - mt * P2_NT_C;
-        const int cl = mt * 16 + gid, ch = cl + 8, bn = nt * 8 + gid;
-        const float* al = kh + (size_t)((row0 + cl) < valid_rows ? row0 + cl : row0) * rstride;
-        const float* ah = kh + (size_t)((row0 + ch) < valid_rows ? row0 + ch : row0) * rstride;
-        const AKey* bp = kb + (size_t)((row0 + bn) < valid_rows ? row0 + bn : row0) * rstride;
-        const float sl = sBeta[cl], sh = sBeta[ch];     // zero on a dead row
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int ks = 0; ks < P2_DK / 16; ++ks) {
-            const AFrag a = p1_a_rows(al, ah, ks * 16, t2, 1.0f, sl, sh);
-            const BFrag b = p1_b_rows(bp, P2_DK, 0, ks * 16, t2, 1.0f, 1.0f, 1.0f, 1.0f);
-            CW_MMA(d, a, b);
+    {
+        float* const kpanel = reinterpret_cast<float*>(sT);
+        for (int mt = 0; mt < P2_MT; ++mt) {
+            p2_store_f32_panel(kpanel, kh, rstride, row0, valid_rows, mt * 16, tid);
+            __syncthreads();
+            const int nt = warp;
+            const int cl = mt * 16 + gid, ch = cl + 8, bn = nt * 8 + gid;
+            const float* al = kpanel + (size_t)gid * P2_PANEL_LD;
+            const float* ah = kpanel + (size_t)(gid + 8) * P2_PANEL_LD;
+            const AKey* bp = kb + (size_t)((row0 + bn) < valid_rows ? row0 + bn : row0) * rstride;
+            const float sl = sBeta[cl], sh = sBeta[ch];     // zero on a dead row
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                const AFrag a = p1_a_rows(al, ah, ks * 16, t2, 1.0f, sl, sh);
+                const BFrag b = p1_b_rows(bp, P2_DK, 0, ks * 16, t2, 1.0f, 1.0f, 1.0f, 1.0f);
+                CW_MMA(d, a, b);
+            }
+            p1_store_f32(sA, P2_A_LD, mt * 16, nt * 8, gid, t2, d);
+            __syncthreads();
         }
-        p1_store_f32(sA, P2_A_LD, mt * 16, nt * 8, gid, t2, d);
     }
-    __syncthreads();
     // tril is applied again after the exp: exp of a masked entry is 1.0.
     for (int idx = tid; idx < P2_C * P2_C; idx += P2_THREADS) {
         const int j = idx / P2_C, i = idx - j * P2_C;
@@ -436,64 +504,101 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
         __syncthreads();
     }
 
-    // ---- W = T @ (beta . K . e^G), materialized bf16 for stage H's A fragment. Warp mt
-    // owns all eight 16-wide d_k windows of its rows.
+    // ---- W = T @ (beta . K . e^G), materialized bf16 for stage H's A fragment.
+    // One FP32 K panel per cs in sV. Each ks accumulator adds cs in order 0..3.
     __nv_bfloat16* const wW = reinterpret_cast<__nv_bfloat16*>(slot + P2_OFF_W);
-    if (warp < P2_MT) {
-        const int mt = warp;
-        #pragma unroll 2
-        for (int ks = 0; ks < P2_DK / 16; ++ks) {
-            float w0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float w1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll 1
-            for (int cs = 0; cs < P2_C / 16; ++cs) {
-                const AFrag a = p1_a_sbf(sT, P2_T_LD, mt * 16, cs * 16, gid, t2);
-                // W's B fragment reads the input TRANSPOSED (fragment row = d_k
-                // index, columns = chunk rows), over the k window [cs*16, cs*16+16).
-                const int c0 = cs * 16 + t2;
-                const int dk0 = ks * 16 + gid;
-                const BFrag b0{ {p1_pack(p1_kbg(kh, rstride, row0, valid_rows, c0, dk0, sSc),
-                                         p1_kbg(kh, rstride, row0, valid_rows, c0 + 1, dk0, sSc)),
-                                p1_pack(p1_kbg(kh, rstride, row0, valid_rows, c0 + 8, dk0, sSc),
-                                        p1_kbg(kh, rstride, row0, valid_rows, c0 + 9, dk0, sSc))} };
-                const BFrag b1{ {p1_pack(p1_kbg(kh, rstride, row0, valid_rows, c0, dk0 + 8, sSc),
-                                         p1_kbg(kh, rstride, row0, valid_rows, c0 + 1, dk0 + 8, sSc)),
-                                p1_pack(p1_kbg(kh, rstride, row0, valid_rows, c0 + 8, dk0 + 8, sSc),
-                                        p1_kbg(kh, rstride, row0, valid_rows, c0 + 9, dk0 + 8, sSc))} };
-                CW_MMA(w0, a, b0);
-                CW_MMA(w1, a, b1);
+    {
+        float* const kpanel = reinterpret_cast<float*>(sV);
+        float w0s[P2_DK / 16][4];
+        float w1s[P2_DK / 16][4];
+        if (warp < P2_MT) {
+            #pragma unroll
+            for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    w0s[ks][i] = 0.0f;
+                    w1s[ks][i] = 0.0f;
+                }
             }
-            // w0 holds d_k columns [ks*16, +8) and w1 [ks*16+8, +8) of the window.
-            const float g0[4] = {w0[0], w0[1], w0[2], w0[3]};
-            const float g1[4] = {w1[0], w1[1], w1[2], w1[3]};
-            p1_store_bf16(wW, P2_DK, mt * 16, ks * 16, gid, t2, g0);
-            p1_store_bf16(wW, P2_DK, mt * 16, ks * 16 + 8, gid, t2, g1);
+        }
+        for (int cs = 0; cs < P2_C / 16; ++cs) {
+            p2_store_f32_panel(kpanel, kh, rstride, row0, valid_rows, cs * 16, tid);
+            __syncthreads();
+            if (warp < P2_MT) {
+                const int mt = warp;
+                const int c0 = cs * 16 + t2;
+                #pragma unroll
+                for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                    const AFrag a = p1_a_sbf(sT, P2_T_LD, mt * 16, cs * 16, gid, t2);
+                    // B is transposed: fragment row is d_k, columns are the panel's local rows.
+                    const int dk0 = ks * 16 + gid;
+                    const BFrag b0{ {p1_pack(p2_kbg_panel(kpanel, t2, dk0, sSc[c0]),
+                                             p2_kbg_panel(kpanel, t2 + 1, dk0, sSc[c0 + 1])),
+                                    p1_pack(p2_kbg_panel(kpanel, t2 + 8, dk0, sSc[c0 + 8]),
+                                            p2_kbg_panel(kpanel, t2 + 9, dk0, sSc[c0 + 9]))} };
+                    const BFrag b1{ {p1_pack(p2_kbg_panel(kpanel, t2, dk0 + 8, sSc[c0]),
+                                             p2_kbg_panel(kpanel, t2 + 1, dk0 + 8, sSc[c0 + 1])),
+                                    p1_pack(p2_kbg_panel(kpanel, t2 + 8, dk0 + 8, sSc[c0 + 8]),
+                                            p2_kbg_panel(kpanel, t2 + 9, dk0 + 8, sSc[c0 + 9]))} };
+                    CW_MMA(w0s[ks], a, b0);
+                    CW_MMA(w1s[ks], a, b1);
+                }
+            }
+            __syncthreads();
+        }
+        if (warp < P2_MT) {
+            const int mt = warp;
+            #pragma unroll
+            for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                const float g0[4] = {w0s[ks][0], w0s[ks][1], w0s[ks][2], w0s[ks][3]};
+                const float g1[4] = {w1s[ks][0], w1s[ks][1], w1s[ks][2], w1s[ks][3]};
+                p1_store_bf16(wW, P2_DK, mt * 16, ks * 16, gid, t2, g0);
+                p1_store_bf16(wW, P2_DK, mt * 16, ks * 16 + 8, gid, t2, g1);
+            }
         }
     }
     __syncthreads();
 
     // ---- qk = (bf16(q) @ bf16(K)^T) . exp(G_j - G_i), tril with the diagonal,
-    // into sA, then to the ws slot.
+    // into sA, then to the ws slot. Q panel is in sV. K's B operand stays global.
     __syncthreads();
-    for (int tile = warp; tile < P2_MT * P2_NT_C; tile += P2_WARPS) {
-        const int mt = tile / P2_NT_C, nt = tile - mt * P2_NT_C;
-        const int cl = mt * 16 + gid, ch = cl + 8, bn = nt * 8 + gid;
-        const AQuery* al = qh + (size_t)((row0 + cl) < valid_rows ? row0 + cl : row0) * rstride;
-        const AQuery* ah = qh + (size_t)((row0 + ch) < valid_rows ? row0 + ch : row0) * rstride;
-        const AKey* bp = kb + (size_t)((row0 + bn) < valid_rows ? row0 + bn : row0) * rstride;
-        const float sl = (row0 + cl) < valid_rows ? 1.0f : 0.0f;
-        const float sh = (row0 + ch) < valid_rows ? 1.0f : 0.0f;
-        const float sb = (row0 + bn) < valid_rows ? 1.0f : 0.0f;
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int ks = 0; ks < P2_DK / 16; ++ks) {
-            const AFrag a = p1_a_rows(al, ah, ks * 16, t2, qscale, sl, sh);
-            const BFrag b = p1_b_rows(bp, P2_DK, 0, ks * 16, t2, sb, sb, sb, sb);
-            CW_MMA(d, a, b);
+    {
+#ifdef GDN_COMPACT_QK
+        __nv_bfloat16* const qpanel = sV;
+#else
+        float* const qpanel = reinterpret_cast<float*>(sV);
+#endif
+        for (int mt = 0; mt < P2_MT; ++mt) {
+#ifdef GDN_COMPACT_QK
+            p2_store_bf16_panel(qpanel, qh, rstride, row0, valid_rows, mt * 16, tid);
+#else
+            p2_store_f32_panel(qpanel, qh, rstride, row0, valid_rows, mt * 16, tid);
+#endif
+            __syncthreads();
+            const int nt = warp;
+            const int cl = mt * 16 + gid, ch = cl + 8, bn = nt * 8 + gid;
+#ifdef GDN_COMPACT_QK
+            const AQuery* al = qpanel + (size_t)gid * P2_QPANEL_LD;
+            const AQuery* ah = qpanel + (size_t)(gid + 8) * P2_QPANEL_LD;
+#else
+            const AQuery* al = qpanel + (size_t)gid * P2_PANEL_LD;
+            const AQuery* ah = qpanel + (size_t)(gid + 8) * P2_PANEL_LD;
+#endif
+            const AKey* bp = kb + (size_t)((row0 + bn) < valid_rows ? row0 + bn : row0) * rstride;
+            const float sl = (row0 + cl) < valid_rows ? 1.0f : 0.0f;
+            const float sh = (row0 + ch) < valid_rows ? 1.0f : 0.0f;
+            const float sb = (row0 + bn) < valid_rows ? 1.0f : 0.0f;
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                const AFrag a = p1_a_rows(al, ah, ks * 16, t2, qscale, sl, sh);
+                const BFrag b = p1_b_rows(bp, P2_DK, 0, ks * 16, t2, sb, sb, sb, sb);
+                CW_MMA(d, a, b);
+            }
+            p1_store_f32(sA, P2_A_LD, mt * 16, nt * 8, gid, t2, d);
+            __syncthreads();
         }
-        p1_store_f32(sA, P2_A_LD, mt * 16, nt * 8, gid, t2, d);
     }
-    __syncthreads();
     for (int idx = tid; idx < P2_C * P2_C; idx += P2_THREADS) {
         const int j = idx / P2_C, i = idx - j * P2_C;
         sA[j * P2_A_LD + i] = j >= i ? sA[j * P2_A_LD + i] * __expf(sG[j] - sG[i]) : 0.0f;
@@ -557,6 +662,7 @@ void gdn_cw_p2_stage_h(const float* __restrict__ q,
     extern __shared__ __align__(16) char p2_smem[];
     const P2Arena ar = p2_arena(p2_smem);
     float* const sA = ar.sA;
+    float* const sQ = reinterpret_cast<float*>(ar.sT);
     __nv_bfloat16* const sV = ar.sV;
     float* const sVn = ar.sVn;
     float* const sG = ar.sG;
@@ -676,34 +782,36 @@ void gdn_cw_p2_stage_h(const float* __restrict__ q,
                     __float2bfloat16_rn(Sr[1][nt][cc]);
             }
         __syncthreads();
-        // The owning warp contracts the full d_k axis onto AD's tile.
-        for (int tile = warp; tile < P2_MT * NT; tile += P2_WARPS) {
-            const int mt = tile / NT, nt = tile - (tile / NT) * NT;
-            const int cl = mt * 16 + gid, ch = cl + 8;
-            const float* al =
-                qh + (size_t)((row0 + cl) < valid_rows ? row0 + cl : row0) * rstride;
-            const float* ah =
-                qh + (size_t)((row0 + ch) < valid_rows ? row0 + ch : row0) * rstride;
-            const float sl = (row0 + cl) < valid_rows ? __expf(sG[cl]) : 0.0f;
-            const float sh = (row0 + ch) < valid_rows ? __expf(sG[ch]) : 0.0f;
-            float* o = sA + (size_t)(mt * 16 + gid) * P2_A_LD + nt * 8 + t2;
-            float d[4] = {o[0], o[1], o[8 * P2_A_LD], o[8 * P2_A_LD + 1]};
-            #pragma unroll
-            for (int ks = 0; ks < P2_DK / 16; ++ks) {
-                const AFrag a = p1_a_rows(al, ah, ks * 16, t2, qscale, sl, sh);
-                const BFrag b = p1_b_sbf(sV, P2_VLDK, nt * 8 + gid, ks * 16, t2);
-                CW_MMA(d, a, b);
+        // Q's 16-row FP32 panel is in sT. Warps 0..NT-1 own nt = warp. ks stays inner.
+        for (int mt = 0; mt < P2_MT; ++mt) {
+            p2_store_f32_panel(sQ, qh, rstride, row0, valid_rows, mt * 16, tid);
+            __syncthreads();
+            if (warp < NT) {
+                const int nt = warp;
+                const int cl = mt * 16 + gid, ch = cl + 8;
+                const float* al = sQ + (size_t)gid * P2_PANEL_LD;
+                const float* ah = sQ + (size_t)(gid + 8) * P2_PANEL_LD;
+                const float sl = (row0 + cl) < valid_rows ? __expf(sG[cl]) : 0.0f;
+                const float sh = (row0 + ch) < valid_rows ? __expf(sG[ch]) : 0.0f;
+                float* o = sA + (size_t)(mt * 16 + gid) * P2_A_LD + nt * 8 + t2;
+                float d[4] = {o[0], o[1], o[8 * P2_A_LD], o[8 * P2_A_LD + 1]};
+                #pragma unroll
+                for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                    const AFrag a = p1_a_rows(al, ah, ks * 16, t2, qscale, sl, sh);
+                    const BFrag b = p1_b_sbf(sV, P2_VLDK, nt * 8 + gid, ks * 16, t2);
+                    CW_MMA(d, a, b);
 #if GDN_HEADS == 32
-                const AFrag residual = p1_a_rows<true>(al, ah, ks * 16, t2, qscale, sl, sh);
-                CW_MMA(d, residual, b);
+                    const AFrag residual = p1_a_rows<true>(al, ah, ks * 16, t2, qscale, sl, sh);
+                    CW_MMA(d, residual, b);
 #endif
+                }
+                o[0] = d[0];
+                o[1] = d[1];
+                o[8 * P2_A_LD] = d[2];
+                o[8 * P2_A_LD + 1] = d[3];
             }
-            o[0] = d[0];
-            o[1] = d[1];
-            o[8 * P2_A_LD] = d[2];
-            o[8 * P2_A_LD + 1] = d[3];
+            __syncthreads();
         }
-        __syncthreads();
 
         // ---- out = BF16_RNE(QS + AD)
         for (int idx = tid; idx < P2_C * P2_VW; idx += P2_THREADS) {
@@ -722,20 +830,24 @@ void gdn_cw_p2_stage_h(const float* __restrict__ q,
             const int r = idx / P2_VW, cc = idx - r * P2_VW;
             sV[cc * P2_VL + r] = __float2bfloat16_rn(sVn[r * P2_VW + cc]);
         }
+        // sQ[0, 64) is exp(G_last - G_row), or 0 when the row is past valid_rows.
+        if (tid < P2_C) {
+            const int gr = row0 + tid;
+            sQ[tid] = gr < valid_rows ? __expf(sG[P2_C - 1] - sG[tid]) : 0.0f;
+        }
         __syncthreads();
         {
             const float decay = __expf(sG[P2_C - 1]);
-            const float gl = sG[P2_C - 1];
             // Every o[nt] contracts over ascending ks, then all Sr rows update in one sweep.
             float o[NT][4] = {{0.0f}};
             #pragma unroll
             for (int ks = 0; ks < P2_C / 16; ++ks) {
                 // ks*16 is the chunk-row offset of the 16-wide k-step.
-                const AFrag a = p1_a_kdec(kh, rstride, row0, valid_rows, sG, gl,
-                                          warp * 16 + gid, ks * 16 + t2);
+                const AFrag a = p2_a_kdec_dec(kh, rstride, row0, valid_rows, sQ,
+                                              warp * 16 + gid, ks * 16 + t2);
 #if GDN_HEADS == 32
-                const AFrag residual = p1_a_kdec<true>(kh, rstride, row0, valid_rows, sG, gl,
-                                                      warp * 16 + gid, ks * 16 + t2);
+                const AFrag residual = p2_a_kdec_dec<true>(kh, rstride, row0, valid_rows, sQ,
+                                                           warp * 16 + gid, ks * 16 + t2);
 #endif
                 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
