@@ -14,8 +14,8 @@ use crate::backend::cuda::{
     weights::DenseStreaming,
 };
 use crate::backend::gpu::{
-    CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig,
-    PushKernelArg,
+    CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
+    LaunchConfig, PushKernelArg,
 };
 use crate::checkpoint::{MappedCheckpoint, TensorEntry, TensorManifest};
 use crate::minimax_h3::{DecodePlan, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VAE_TILE, VaeSpec, VaeTiles};
@@ -892,7 +892,7 @@ struct DecoderBlock<T> {
 }
 
 struct VaeKernels {
-    frame_blend: CudaFunction,
+    video_stitch: CudaFunction,
     latent_rows: CudaFunction,
     rgb: CudaFunction,
     stitch: CudaFunction,
@@ -2866,7 +2866,7 @@ impl VideoDecoder {
             tier: load.dense.map(std::cell::RefCell::new),
             _weights: load.storage,
             kernels: VaeKernels {
-                frame_blend: vision.load_function("frame_blend_bf16")?,
+                video_stitch: vision.load_function("video_tile_stitch_bf16")?,
                 latent_rows: vision.load_function("latent_rows_bf16")?,
                 rgb: vision.load_function("planar_bf16_to_rgb_u8")?,
                 stitch: vision.load_function("tile_stitch_bf16")?,
@@ -2948,7 +2948,7 @@ impl VideoDecoder {
             - spec.chunk_latents() * spec.temporal_ratio
             - spec.frame_pre_padding();
         let canvas = (shape.1 * spec.spatial_ratio, shape.2 * spec.spatial_ratio);
-        let mandatory = decode_bytes(spec, tiles, canvas)
+        let mandatory = decode_bytes(spec, tiles)?
             + 2 * spec.out_channels * total_frames * canvas.0 * canvas.1
             + 2 * spec.latent_channels * shape.0 * shape.1 * shape.2;
         let work_budget = budget.device_available_after("video_vae_work", mandatory)?;
@@ -3392,18 +3392,6 @@ impl VideoDecoder {
         z: LatentVideo<'_>,
         out: &mut CudaSlice<bf16>,
     ) -> Result<DecodePlan> {
-        self.decode_observed((s, blas), w, tiles, z, out, |_, _, _| Ok(()))
-    }
-
-    fn decode_observed(
-        &self,
-        (s, blas): (&Arc<CudaStream>, &Blas),
-        w: &mut TileWork,
-        tiles: &VaeTiles,
-        z: LatentVideo<'_>,
-        out: &mut CudaSlice<bf16>,
-        mut observe: impl FnMut(&str, usize, &CudaSlice<bf16>) -> Result<()>,
-    ) -> Result<DecodePlan> {
         let spec = &self.spec;
         let r = spec.spatial_ratio;
         let plan = DecodePlan::new(spec, z.frames)?;
@@ -3424,20 +3412,18 @@ impl VideoDecoder {
             tiles.height,
             tiles.width
         );
-        let (height, width) = (z.height * r, z.width * r);
-        let plane = height * width;
-        let clip_frames = w.frames * spec.temporal_ratio;
-        let (pre, fade) = (spec.frame_pre_padding(), spec.frame_overlap());
-        let lead = chunk * spec.temporal_ratio;
-        let kept = lead - pre;
-        let tail = clip_frames - lead - pre;
-        let total = plan.chunks * kept + if spec.token_drop > 0 { tail } else { 0 };
-        let channels = spec.out_channels;
+        let height = z
+            .height
+            .checked_mul(r)
+            .context("video stitch height overflow")?;
+        let width = z
+            .width
+            .checked_mul(r)
+            .context("video stitch width overflow")?;
+        let stitch = VideoStitch::new(spec, tiles, [height, width], plan)?;
         ensure!(
-            out.len() == channels * total * plane,
-            "decode output holds {} elements, not {}",
-            out.len(),
-            channels * total * plane
+            out.len() == stitch.output_words,
+            "video stitch output extent mismatch"
         );
         let (rows, cols) = (&tiles.rows, &tiles.cols);
         let grid: Vec<u32> = rows
@@ -3449,42 +3435,15 @@ impl VideoDecoder {
             .map(|&v| u32::try_from(v))
             .collect::<Result<_, _>>()?;
         let grid = s.clone_htod(&grid)?;
-        let slots = tiles.count();
-        let raw = s.alloc_zeros::<bf16>(slots * w.pixels())?;
-        let canvas = s.alloc_zeros::<bf16>(channels * clip_frames * plane)?;
-        let mut faded = s.alloc_zeros::<bf16>(channels * tail * plane)?;
-        ensure!(
-            2 * (raw.len() + canvas.len() + faded.len())
-                == decode_bytes(spec, tiles, (height, width)),
-            "decode buffers differ from decode_bytes"
-        );
+        let raw = s.alloc_zeros::<bf16>(stitch.raw_words)?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"h3_vae_decode": {"chunks": plan.chunks, "tiles": slots, "tokens_per_tile": w.tokens,
-                    "frames": plan.frames, "raw_tile_bytes": 2 * raw.len(), "canvas_bytes": 2 * canvas.len(),
-                    "output_bytes": 2 * out.len()}})
+                serde_json::json!({"h3_vae_decode": {"chunks": plan.chunks, "tiles": tiles.count(), "tokens_per_tile": w.tokens,
+                "frames": plan.frames, "raw_tile_bytes": 2 * raw.len(), "canvas_bytes": 0,
+                "output_bytes": 2 * out.len()}})
             );
         }
-        let copy_frames = |s: &Arc<CudaStream>,
-                           from: &CudaSlice<bf16>,
-                           from_frames: usize,
-                           from_first: usize,
-                           to: &mut CudaSlice<bf16>,
-                           to_frames: usize,
-                           to_first: usize,
-                           count: usize|
-         -> Result<()> {
-            for c in 0..channels {
-                let a = (c * from_frames + from_first) * plane;
-                let b = (c * to_frames + to_first) * plane;
-                s.memcpy_dtod(
-                    &from.slice(a..a + count * plane),
-                    &mut to.slice_mut(b..b + count * plane),
-                )?;
-            }
-            Ok(())
-        };
         let origins: Vec<_> = rows
             .0
             .iter()
@@ -3511,95 +3470,157 @@ impl VideoDecoder {
                     (&raw, group * w.batch),
                 )?;
             }
-            observe("raw", i, &raw)?;
-            let planes = channels * clip_frames;
-            let vision = Arc::clone(&self.kernels.vision);
-            fp16_store(self.kernels.fp16_store, s, &vision, "stitch", || {
-                unsafe {
-                    s.launch_builder(&self.kernels.stitch)
-                        .arg(&pointer(&raw, s))
-                        .arg(&pointer(&canvas, s))
-                        .arg(&pointer(&grid, s))
-                        .arg(&(rows.0.len() as u32))
-                        .arg(&(cols.0.len() as u32))
-                        .arg(&(planes as u32))
-                        .arg(&(tiles.height as u32))
-                        .arg(&(tiles.width as u32))
-                        .arg(&(height as u32))
-                        .arg(&(width as u32))
-                        .launch(flat(planes * plane))?;
-                }
-                Ok(())
-            })?;
+            fp16_store(
+                self.kernels.fp16_store,
+                s,
+                &self.kernels.vision,
+                "stitch",
+                || stitch.launch(s, &self.kernels.video_stitch, &raw, &grid, out, i),
+            )?;
             fp16_batch.finish(s)?;
-            observe("canvas", i, &canvas)?;
-            let dst = i * kept;
-            if i > 0 && fade > 0 {
-                unsafe {
-                    s.launch_builder(&self.kernels.frame_blend)
-                        .arg(&pointer(&faded, s))
-                        .arg(&pointer(&canvas, s))
-                        .arg(&pointer(out, s))
-                        .arg(&(channels as u32))
-                        .arg(&(fade as u32))
-                        .arg(&(plane as u64))
-                        .arg(&(tail as u32))
-                        .arg(&0u32)
-                        .arg(&(clip_frames as u32))
-                        .arg(&(pre as u32))
-                        .arg(&(total as u32))
-                        .arg(&(dst as u32))
-                        .launch(flat(channels * fade * plane))?;
-                }
-                copy_frames(
-                    s,
-                    &canvas,
-                    clip_frames,
-                    pre + fade,
-                    out,
-                    total,
-                    dst + fade,
-                    kept - fade,
-                )?;
-            } else {
-                copy_frames(s, &canvas, clip_frames, pre, out, total, dst, kept)?;
-            }
-            observe("emitted", i, out)?;
-            if spec.token_drop > 0 {
-                copy_frames(
-                    s,
-                    &canvas,
-                    clip_frames,
-                    lead + pre,
-                    &mut faded,
-                    tail,
-                    0,
-                    tail,
-                )?;
-            }
-            observe("tail", i, &faded)?;
         }
-        if spec.token_drop > 0 {
-            copy_frames(s, &faded, tail, 0, out, total, plan.chunks * kept, tail)?;
-        }
-        observe("final", plan.chunks, out)?;
         Ok(plan)
     }
 }
 
-/// Device bytes `VideoDecoder::decode` allocates besides its output for a `height x width` px video through `tiles`:
-/// raw tiles of one clip, the stitched clip canvas and the cross-faded tail, BF16.
-pub(crate) fn decode_bytes(
-    spec: &VaeSpec,
-    tiles: &VaeTiles,
-    (height, width): (usize, usize),
-) -> usize {
-    let clip_frames = (spec.chunk_latents() + spec.overlap_latents()) * spec.temporal_ratio;
-    let lead = spec.chunk_latents() * spec.temporal_ratio;
-    let tail = clip_frames - lead - spec.frame_pre_padding();
-    let channels = spec.out_channels;
-    let tile = channels * clip_frames * tiles.height * tiles.width;
-    2 * (tiles.count() * tile + channels * (clip_frames + tail) * height * width)
+/// BF16 raw tile storage for one video clip.
+pub(crate) fn decode_bytes(spec: &VaeSpec, tiles: &VaeTiles) -> Result<usize> {
+    let latents = spec
+        .chunk_latents()
+        .checked_add(spec.overlap_latents())
+        .context("video stitch latent extent overflow")?;
+    [
+        latents,
+        spec.temporal_ratio,
+        spec.out_channels,
+        tiles.rows.0.len(),
+        tiles.cols.0.len(),
+        tiles.height,
+        tiles.width,
+        size_of::<bf16>(),
+    ]
+    .into_iter()
+    .try_fold(1usize, |n, d| {
+        n.checked_mul(d)
+            .context("video stitch raw byte extent overflow")
+    })
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[path = "engine_minimax_h3_video_stitch_tests.rs"]
+mod video_stitch_tests;
+
+struct VideoStitch {
+    grid: [u32; 2],
+    tile: [u32; 2],
+    canvas: [u32; 2],
+    planes: u32,
+    clip: u32,
+    pre: u32,
+    kept: u32,
+    tail: u32,
+    frames: u32,
+    raw_words: usize,
+    output_words: usize,
+    clip_words: usize,
+}
+
+impl VideoStitch {
+    fn new(spec: &VaeSpec, tiles: &VaeTiles, [h, w]: [usize; 2], plan: DecodePlan) -> Result<Self> {
+        let raw_words = decode_bytes(spec, tiles)? / size_of::<bf16>();
+        let pixels = h.checked_mul(w).context("video stitch canvas overflow")?;
+        let clip = (spec.chunk_latents() + spec.overlap_latents()) * spec.temporal_ratio;
+        let pre = spec.frame_pre_padding();
+        let kept = (spec.chunk_latents() * spec.temporal_ratio)
+            .checked_sub(pre)
+            .context("video stitch pre-padding exceeds lead")?;
+        let tail = if spec.token_drop == 0 {
+            0
+        } else {
+            spec.frame_overlap()
+        };
+        ensure!(
+            pixels > 0
+                && raw_words > 0
+                && kept > 0
+                && tail <= kept
+                && plan.pad == 0
+                && plan
+                    .chunks
+                    .checked_mul(kept)
+                    .and_then(|n| n.checked_add(tail))
+                    == Some(plan.frames),
+            "invalid video stitch frame layout"
+        );
+        let planes = spec.out_channels * clip;
+        let clip_words = pixels
+            .checked_mul(planes)
+            .context("video stitch clip extent overflow")?;
+        let output_words = pixels
+            .checked_mul(spec.out_channels)
+            .and_then(|n| n.checked_mul(plan.frames))
+            .context("video stitch output extent overflow")?;
+        Ok(Self {
+            grid: [
+                tiles.rows.0.len().try_into()?,
+                tiles.cols.0.len().try_into()?,
+            ],
+            tile: [tiles.height.try_into()?, tiles.width.try_into()?],
+            canvas: [h.try_into()?, w.try_into()?],
+            planes: planes.try_into()?,
+            clip: clip.try_into()?,
+            pre: pre.try_into()?,
+            kept: kept.try_into()?,
+            tail: tail.try_into()?,
+            frames: plan.frames.try_into()?,
+            raw_words,
+            output_words,
+            clip_words,
+        })
+    }
+
+    fn launch(
+        &self,
+        s: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        raw: &CudaSlice<bf16>,
+        grid: &CudaSlice<u32>,
+        out: &mut impl DevicePtrMut<bf16>,
+        chunk: usize,
+    ) -> Result<()> {
+        let dst = u32::try_from(chunk)?
+            .checked_mul(self.kept)
+            .context("video stitch frame offset overflow")?;
+        ensure!(
+            u64::from(dst) + u64::from(self.kept) + u64::from(self.tail) <= u64::from(self.frames)
+                && out.len() == self.output_words
+                && raw.len() == self.raw_words
+                && grid.len() == 2 * (self.grid[0] as usize + self.grid[1] as usize) - 2,
+            "video stitch binding extent mismatch"
+        );
+        let (target, _hold) = out.device_ptr_mut(s);
+        unsafe {
+            s.launch_builder(kernel)
+                .arg(raw)
+                .arg(&target)
+                .arg(grid)
+                .arg(&self.grid[0])
+                .arg(&self.grid[1])
+                .arg(&self.planes)
+                .arg(&self.tile[0])
+                .arg(&self.tile[1])
+                .arg(&self.canvas[0])
+                .arg(&self.canvas[1])
+                .arg(&self.clip)
+                .arg(&self.pre)
+                .arg(&self.kept)
+                .arg(&self.tail)
+                .arg(&dst)
+                .arg(&self.frames)
+                .launch(ops::grid(self.clip_words.div_ceil(256).min(65535), 256))?;
+        }
+        Ok(())
+    }
 }
 
 /// A device latent video `[latent_channels, frames, height, width]` BF16.
@@ -4875,7 +4896,7 @@ pub(crate) mod image_tests {
                     - spec.frame_pre_padding();
                 let count = spec.latent_channels * latent_frames * (height / r) * (width / r);
                 let output_count = spec.out_channels * total * height * width;
-                let scratch = decode_bytes(&spec, &tiles, (height, width));
+                let scratch = decode_bytes(&spec, &tiles)?;
                 let future =
                     TileWork::bytes(&spec, tile) + scratch + 2 * (count + output_count) + (1 << 30);
                 for placement in [
@@ -4915,17 +4936,7 @@ pub(crate) mod image_tests {
                     let input_device = s.clone_htod(&input)?;
                     let output = s.alloc_zeros::<bf16>(output_count)?;
                     let raw = s.alloc_zeros::<bf16>(tiles.count() * work.pixels())?;
-                    let canvas = s.alloc_zeros::<bf16>(
-                        spec.out_channels * tile.0 * spec.temporal_ratio * height * width,
-                    )?;
-                    let tail = tile.0 * spec.temporal_ratio
-                        - spec.chunk_latents() * spec.temporal_ratio
-                        - spec.frame_pre_padding();
-                    let faded = s.alloc_zeros::<bf16>(spec.out_channels * tail * height * width)?;
-                    ensure!(
-                        2 * (raw.len() + canvas.len() + faded.len()) == scratch,
-                        "RUNNER_FAIL longest stitch count"
-                    );
+                    ensure!(2 * raw.len() == scratch, "RUNNER_FAIL longest stitch count");
                     let first_frame = (plan.chunks - 1) * spec.chunk_latents();
                     let row = *tiles.rows.0.last().context("no tile rows")? / r;
                     let col = *tiles.cols.0.last().context("no tile columns")? / r;
@@ -4962,12 +4973,7 @@ pub(crate) mod image_tests {
                         differing == 0,
                         "DEFECT longest last-tile BF16 gather {differing}"
                     );
-                    let active = 2
-                        * (input_device.len()
-                            + output.len()
-                            + raw.len()
-                            + canvas.len()
-                            + faded.len())
+                    let active = 2 * (input_device.len() + output.len() + raw.len())
                         + work.allocated_bytes();
                     println!(
                         "PASS VIDEO_BF16_CAPACITY caller={caller} frames={frames} latent=[1,24,{latent_frames},{},{}] canvas=[{height},{width}] placement={placement:?} linear={} attention={} activation_bytes={active} last_tile_differences={differing} transformer_forwards=0",
@@ -4976,7 +4982,7 @@ pub(crate) mod image_tests {
                         work.batch,
                         work.batch
                     );
-                    drop((faded, canvas, raw, output, input_device, work, decoder));
+                    drop((raw, output, input_device, work, decoder));
                     s.synchronize()?;
                 }
             }
