@@ -575,7 +575,7 @@ impl PreNormBlock {
         let sampler =
             super::sample::BlockSampler::work_bytes(rows as u32, spec.vocab, spec.eos.len())?;
         let rotary = mul(u64::from(capacity), u64::from(spec.rotary_dim) * 2)?;
-        let mut work = 4 << 20;
+        let mut work = super::blas::Blas::initial_lt_workspace_bytes(&device.info.arch) as u64;
         for bytes in [
             mixer_buffers,
             block_buffers,

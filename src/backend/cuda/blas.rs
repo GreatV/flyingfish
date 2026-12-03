@@ -420,8 +420,8 @@ impl Drop for Plan {
     }
 }
 
-/// Lt GEMM plans for the MoE route logits: BF16 operands, CUBLAS_COMPUTE_32F,
-/// BF16 or F32 output. Plans are bound on first use per geometry; the
+/// Lt GEMM plans for the MoE route logits: BF16 or FP16 operands, CUBLAS_COMPUTE_32F,
+/// F32 output. Plans are bound on first use per geometry; the
 /// workspace is preallocated so captured launches perform no allocation.
 pub(crate) struct RouteLogits {
     handle: sys::cublasLtHandle_t,
@@ -758,6 +758,15 @@ impl Blas {
         Ok(())
     }
 
+    pub(crate) fn initial_lt_workspace_bytes(
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) -> usize {
+        match arch {
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if *sm >= 90 => 32 * 1024 * 1024,
+            _ => 4 * 1024 * 1024,
+        }
+    }
+
     pub(crate) fn new(
         device: &Device,
         ops: &Ops,
@@ -781,7 +790,8 @@ impl Blas {
             )
             .result()?;
         }
-        let workspace = stream.alloc_zeros::<u8>(4 * 1024 * 1024)?;
+        let workspace =
+            stream.alloc_zeros::<u8>(Self::initial_lt_workspace_bytes(&device.info.arch))?;
         let skinny_module = cubin::module(&device.ctx, "gemm_skinny")?;
         let skinny = skinny_module.load_function("gemm_skinny_bf16")?;
         let skinny_fault = device
@@ -1155,6 +1165,11 @@ impl Blas {
                     .result()?;
                 }
             } else {
+                ensure!(
+                    self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF,
+                    "unsupported decode half dtype {:?}",
+                    self.half_dtype
+                );
                 let cfg = GemmConfig {
                     transa: bs::cublasOperation_t::CUBLAS_OP_T,
                     transb: bs::cublasOperation_t::CUBLAS_OP_N,
@@ -4300,5 +4315,20 @@ mod tests {
         check.biased(&bias_dev, &bias_f32, 7168, 3)?;
         check.biased(&bias_dev, &bias_f32, 5120, 4)?;
         Ok(())
+    }
+
+    #[test]
+    fn initial_lt_workspace_scales_for_hopper_and_blackwell() {
+        use crate::backend::setup::DeviceArchitecture as Arch;
+        for sm in [75, 80, 86, 89] {
+            assert_eq!(Blas::initial_lt_workspace_bytes(&Arch::Cuda(sm)), 4 << 20);
+        }
+        for sm in [90, 120] {
+            assert_eq!(Blas::initial_lt_workspace_bytes(&Arch::Cuda(sm)), 32 << 20);
+        }
+        assert_eq!(
+            Blas::initial_lt_workspace_bytes(&Arch::Hip("gfx1100".into())),
+            4 << 20
+        );
     }
 }
