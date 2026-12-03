@@ -365,15 +365,14 @@ pub fn transcribe(
     let mut token_steps: Vec<Vec<u32>> = vec![Vec::new(); 4];
     let mut active_step = 0u32;
     loop {
-        let Some(step) = model.stream_step(&mut session, &mut stream)? else {
-            break;
-        };
         let before: Vec<usize> = session
             .hypotheses
             .iter()
             .map(|hyp| hyp.tokens.len())
             .collect();
-        let active = model.decode_step(&mut session, &mut dstream, &step)?;
+        let Some(active) = model.transcribe_step(&mut session, &mut stream, &mut dstream)? else {
+            break;
+        };
         if active.is_empty() {
             continue;
         }

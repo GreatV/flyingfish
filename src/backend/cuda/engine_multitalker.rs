@@ -2,7 +2,7 @@
 //! and the RNNT prediction/joint weights, loaded in place from the `.nemo` archive.
 
 use crate::{audio::LogMel, checkpoint::MappedCheckpoint, multitalker::MultitalkerSpec};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{path::Path, sync::Arc};
 
 use super::Device;
@@ -193,20 +193,60 @@ impl Multitalker {
     /// `[4, rows, joint_hidden]` at the shape-constant 4-lane GEMM.
     fn project_step_rows(&self, step: &MultitalkerStep, out_rows: usize) -> Result<CudaSlice<f32>> {
         let width = self.spec.d_model as usize;
-        let lanes = 4;
-        let mut input = vec![0.0f32; lanes * out_rows * width];
-        let present = step.rows.len() / (out_rows * width);
-        for lane in 0..present.min(lanes) {
-            let source = lane * out_rows * width;
-            input[source..source + out_rows * width]
-                .copy_from_slice(&step.rows[source..source + out_rows * width]);
-        }
+        let padded_rows = out_rows.checked_mul(4).context("four-lane row overflow")?;
+        let rows = u32::try_from(padded_rows)?;
+        let elements = padded_rows
+            .checked_mul(width)
+            .context("four-lane extent overflow")?;
+        let mut input = vec![0.0f32; elements];
+        input[..step.rows.len()].copy_from_slice(&step.rows);
         let device_in = self.encoder.stream.clone_htod(&input)?;
-        self.encoder.linear(
-            &device_in,
-            u32::try_from(lanes * out_rows)?,
-            &self.rnnt.enc_projection,
-        )
+        self.encoder
+            .linear(&device_in, rows, &self.rnnt.enc_projection)
+    }
+
+    fn project_device_rows(
+        &self,
+        rows: &CudaSlice<f32>,
+        out_rows: usize,
+    ) -> Result<CudaSlice<f32>> {
+        #[cfg(test)]
+        let _range = super::profile::Range::new(true, c"multitalker.rows.projection");
+        let padded_rows = out_rows.checked_mul(4).context("four-lane row overflow")?;
+        let count = u32::try_from(padded_rows)?;
+        let elements = padded_rows
+            .checked_mul(self.spec.d_model as usize)
+            .context("four-lane extent overflow")?;
+        if rows.len() == elements {
+            return self.encoder.linear(rows, count, &self.rnnt.enc_projection);
+        }
+        ensure!(rows.len() < elements, "multitalker device lane extent");
+        let mut padded = self.encoder.stream.alloc_zeros(elements)?;
+        self.encoder
+            .stream
+            .memcpy_dtod(rows, &mut padded.slice_mut(..rows.len()))?;
+        self.encoder
+            .linear(&padded, count, &self.rnnt.enc_projection)
+    }
+
+    pub(crate) fn transcribe_step(
+        &self,
+        session: &mut MultitalkerSession,
+        stream: &mut super::engine_parakeet::MultitalkerStream,
+        dstream: &mut RnntDecodeStream,
+    ) -> Result<Option<Vec<usize>>> {
+        let Some(rows) = self.stream_step_rows(session, stream, None)? else {
+            return Ok(None);
+        };
+        let active = self
+            .decode_encoded_step(session, dstream, rows.len(), |count| {
+                self.project_device_rows(&rows, count)
+            })
+            .inspect_err(|_| {
+                session.failed = true;
+                stream.failed = true;
+            })?;
+        Ok(Some(active))
     }
 
     /// Greedy RNNT decode of the step `stream_step` just returned: per row,
@@ -220,9 +260,34 @@ impl Multitalker {
         dstream: &mut RnntDecodeStream,
         step: &MultitalkerStep,
     ) -> Result<Vec<usize>> {
-        let hidden = self.spec.d_model as usize;
-        let out_rows = step.rows.len() / (hidden * session.lanes as usize);
-        ensure!(out_rows > 0, "decode step with zero rows");
+        self.decode_encoded_step(session, dstream, step.rows.len(), |out_rows| {
+            self.project_step_rows(step, out_rows)
+        })
+    }
+
+    fn decode_encoded_step(
+        &self,
+        session: &mut MultitalkerSession,
+        dstream: &mut RnntDecodeStream,
+        elements: usize,
+        project: impl FnOnce(usize) -> Result<CudaSlice<f32>>,
+    ) -> Result<Vec<usize>> {
+        ensure!(
+            !session.failed,
+            "multitalker session failed during an earlier step"
+        );
+        let stride = (self.spec.d_model as usize)
+            .checked_mul(session.lanes as usize)
+            .context("multitalker row stride overflow")?;
+        ensure!(
+            stride > 0 && elements > 0 && elements.is_multiple_of(stride),
+            "multitalker encoder rows do not fit the lane geometry"
+        );
+        let out_rows = elements / stride;
+        ensure!(
+            session.hypotheses.len() == session.lanes as usize,
+            "multitalker hypothesis lane count"
+        );
         ensure!(session.step > 0, "decode_step before stream_step");
         let active = if session.gating {
             session.active_lanes(session.step - 1)
@@ -232,15 +297,10 @@ impl Multitalker {
         if active.is_empty() {
             return Ok(active);
         }
-        for &lane in &active {
-            ensure!(
-                lane * out_rows * hidden + out_rows * hidden <= step.rows.len(),
-                "decode row extent for lane {lane}"
-            );
-        }
-        let projected = self.project_step_rows(step, out_rows)?;
+        let projected = project(out_rows)?;
         let mut row_bases = [0usize; 4];
         row_bases[..session.decoded_rows.len()].copy_from_slice(&session.decoded_rows);
+        session.failed = true;
         self.rnnt.decode_rows(
             &self.encoder,
             dstream,
@@ -249,6 +309,7 @@ impl Multitalker {
             &active,
             &row_bases,
         )?;
+        session.failed = false;
         for &lane in &active {
             session.decoded_rows[lane] += out_rows;
         }
@@ -334,7 +395,9 @@ impl Multitalker {
     ) -> Result<MultitalkerSession> {
         let width = self.spec.features as usize;
         ensure!(
-            features.len().is_multiple_of(width)
+            !features.is_empty()
+                && features.len().is_multiple_of(width)
+                && features.iter().chain(&diar).all(|value| value.is_finite())
                 && (1..=4).contains(&lanes)
                 && diar.len().is_multiple_of(lanes as usize),
             "multitalker session inputs"
@@ -350,6 +413,7 @@ impl Multitalker {
             gating,
             buffer_idx: 0,
             step: 0,
+            failed: false,
             hypotheses: (0..lane_count).map(|_| RnntHypothesis::default()).collect(),
             decoded_rows: vec![0usize; lane_count],
         })
@@ -361,6 +425,35 @@ impl Multitalker {
         session: &mut MultitalkerSession,
         stream: &mut super::engine_parakeet::MultitalkerStream,
     ) -> Result<Option<MultitalkerStep>> {
+        let mut taps = MultitalkerStep::default();
+        Ok(self
+            .stream_step_rows(session, stream, Some(&mut taps))?
+            .map(|_| taps))
+    }
+
+    fn stream_step_rows(
+        &self,
+        session: &mut MultitalkerSession,
+        stream: &mut super::engine_parakeet::MultitalkerStream,
+        mut taps: Option<&mut MultitalkerStep>,
+    ) -> Result<Option<CudaSlice<f32>>> {
+        #[cfg(test)]
+        let _range = super::profile::Range::new(
+            true,
+            if taps.is_some() {
+                c"multitalker.rows.diagnostic"
+            } else {
+                c"multitalker.rows.resident"
+            },
+        );
+        ensure!(
+            !session.failed && !stream.failed,
+            "multitalker session failed during an earlier step"
+        );
+        ensure!(
+            stream.lanes() == session.lanes && stream.steps() as usize == session.step,
+            "multitalker encoder stream has different lanes or step"
+        );
         let width = self.spec.features as usize;
         let lanes = session.lanes as usize;
         let (window_start, new_frames, cache_frames, keep_all) = if session.step == 0 {
@@ -439,8 +532,6 @@ impl Multitalker {
         } else {
             (0..session.lanes as usize).collect()
         };
-        session.buffer_idx += if session.step == 0 { 105 } else { 112 };
-        session.step += 1;
         let masks = super::engine_parakeet::MultitalkerMasks { spk: &spk, bg: &bg };
         let kernels = super::engine_parakeet::MultitalkerKernels {
             speaker_up: &self.speaker.up,
@@ -448,6 +539,8 @@ impl Multitalker {
             background_up: &self.background.up,
             background_down: &self.background.down,
         };
+        session.failed = true;
+        stream.failed = true;
         let step = self.encoder.multitanker_encode_step(
             stream,
             &windows,
@@ -457,8 +550,18 @@ impl Multitalker {
             crate::backend::cuda::engine_parakeet::MultitalkerStepMode {
                 keep_all,
                 shared_pre_encode: !session.masked_asr,
+                taps: taps.as_deref_mut(),
             },
         )?;
+        if let Some(taps) = taps {
+            #[cfg(test)]
+            let _range = super::profile::Range::new(true, c"multitalker.rows.final");
+            taps.rows = self.encoder.stream.clone_dtoh(&step)?;
+        }
+        session.buffer_idx += if session.step == 0 { 105 } else { 112 };
+        session.step += 1;
+        stream.failed = false;
+        session.failed = false;
         Ok(Some(step))
     }
 }
@@ -473,6 +576,7 @@ pub struct MultitalkerSession {
     gating: bool,
     buffer_idx: usize,
     step: usize,
+    failed: bool,
     /// Per-speaker greedy hypotheses; index is the speaker lane.
     pub hypotheses: Vec<RnntHypothesis>,
     decoded_rows: Vec<usize>,
@@ -505,6 +609,168 @@ mod gate_tests {
 
     const HOP: f64 = 0.08;
     const CROP0: f64 = 740.0;
+
+    #[test]
+    #[ignore = "GPU and published Multitalker archive"]
+    fn multitalker_failed_steps_preserve_cursor_and_reject_partial_rows() -> Result<()> {
+        let nemo = std::env::var("FF_MULTITALKER_NEMO")?;
+        let mut model = Multitalker::load(Path::new(&nemo), &Device::new(0)?)?;
+        let mel = model.features(&synth_signal())?;
+        let mut nonfinite = mel.clone();
+        nonfinite[0] = f32::NAN;
+        ensure!(
+            model.stream(nonfinite, vec![], false, 2, false).is_err(),
+            "non-finite mel accepted"
+        );
+        let masks: Vec<_> = (0..56).map(|i| f32::from(u8::from(i % 3 == 0))).collect();
+        let start = || model.stream(mel.clone(), masks.clone(), false, 2, false);
+        let mut session = start()?;
+        let mut reference = start()?;
+        let mut other = model.encoder.multitalker_stream(1)?;
+        ensure!(model.stream_step(&mut session, &mut other).is_err());
+        ensure!(session.buffer_idx == 0 && session.steps_taken() == 0 && other.cumulative() == 0);
+        let mut caches = model.encoder.multitalker_stream(2)?;
+        let mut baseline = model.encoder.multitalker_stream(2)?;
+        let mut decoder = model.decode_stream()?;
+        let mut ref_decoder = model.decode_stream()?;
+        for _ in 0..2 {
+            let mut step = model
+                .stream_step(&mut session, &mut caches)?
+                .context("stream step")?;
+            let ref_step = model
+                .stream_step(&mut reference, &mut baseline)?
+                .context("reference step")?;
+            ensure!(step.rows == ref_step.rows && caches.cumulative() == baseline.cumulative());
+            let last = step.rows.pop().context("encoder output")?;
+            ensure!(
+                model
+                    .decode_step(&mut session, &mut decoder, &step)
+                    .is_err()
+            );
+            step.rows.extend([last, 0.0]);
+            ensure!(
+                model
+                    .decode_step(&mut session, &mut decoder, &step)
+                    .is_err()
+            );
+            step.rows.pop();
+            model.decode_step(&mut session, &mut decoder, &step)?;
+            model.decode_step(&mut reference, &mut ref_decoder, &ref_step)?;
+            ensure!(session.decoded_rows == reference.decoded_rows);
+            for (a, b) in session.hypotheses.iter().zip(&reference.hypotheses) {
+                ensure!(
+                    a.tokens == b.tokens
+                        && a.timestamps == b.timestamps
+                        && a.margins == b.margins
+                        && a.emitted == b.emitted
+                );
+            }
+        }
+        let mut broken = start()?;
+        let mut broken_cache = model.encoder.multitalker_stream(2)?;
+        model.speaker.up.input += 1;
+        let failure = model.stream_step(&mut broken, &mut broken_cache);
+        ensure!(failure.err().is_some_and(|error| {
+            error
+                .to_string()
+                .contains("lane GEMM buffer shape mismatch before padding")
+        }));
+        model.speaker.up.input -= 1;
+        ensure!(
+            broken.failed
+                && broken_cache.failed
+                && broken.steps_taken() == 0
+                && broken.buffer_idx == 0
+        );
+        let mut fresh = model.stream(mel, masks, false, 2, false)?;
+        ensure!(model.stream_step(&mut fresh, &mut broken_cache).is_err());
+        let mut fresh_cache = model.encoder.multitalker_stream(2)?;
+        ensure!(model.stream_step(&mut broken, &mut fresh_cache).is_err());
+        println!(
+            "PASS MULTITALKER_STREAM_BOUNDS cursor=exact malformed_rows=2 retry=exact partial_device_error=guarded"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GPU and published Multitalker archive"]
+    fn multitalker_device_handoff_matches_each_lane_and_resumed_history() -> Result<()> {
+        let model = Multitalker::load(
+            Path::new(&std::env::var("FF_MULTITALKER_NEMO")?),
+            &Device::new(0)?,
+        )?;
+        let mel: Vec<f32> = (0..710 * 128)
+            .map(|i| ((i * 17 % 251) as f32 - 104.0) / 53.0)
+            .collect();
+        for lanes in [1u32, 2, 4] {
+            let n = lanes as usize;
+            let diar: Vec<_> = (0..100 * n)
+                .map(|i| {
+                    let (frame, lane) = (i / n, i % n);
+                    f32::from(u8::from(
+                        (frame < 2 && lane == 0)
+                            || ((14..27).contains(&frame) && lane > 0)
+                            || frame >= 70 + lane,
+                    ))
+                })
+                .collect();
+            for masked in [false, true] {
+                let mut reference = model.stream(mel.clone(), diar.clone(), masked, lanes, true)?;
+                let mut candidate = model.stream(mel.clone(), diar.clone(), masked, lanes, true)?;
+                let mut ref_cache = model.encoder.multitalker_stream(lanes)?;
+                let mut cache = model.encoder.multitalker_stream(lanes)?;
+                let mut ref_decode = model.decode_stream()?;
+                let mut decode = model.decode_stream()?;
+                let (mut quiet, mut resumed, mut distinct) = (false, false, false);
+                while let Some(step) = model.stream_step(&mut reference, &mut ref_cache)? {
+                    let rows = model
+                        .stream_step_rows(&mut candidate, &mut cache, None)?
+                        .context("device step")?;
+                    let values = model.encoder.stream.clone_dtoh(&rows)?;
+                    ensure!(
+                        values == step.rows
+                            && !step.layer0_in.is_empty()
+                            && step.layer0_in.len() == step.layer0_post.len()
+                    );
+                    let per_lane = values.len() / n;
+                    if n > 1 && values[..per_lane] != values[per_lane..2 * per_lane] {
+                        distinct = true;
+                    }
+                    let expected = model.decode_step(&mut reference, &mut ref_decode, &step)?;
+                    let active = model.decode_encoded_step(
+                        &mut candidate,
+                        &mut decode,
+                        rows.len(),
+                        |count| model.project_device_rows(&rows, count),
+                    )?;
+                    ensure!(active == expected && reference.decoded_rows == candidate.decoded_rows);
+                    resumed |= quiet && !active.is_empty();
+                    quiet |= active.is_empty();
+                    for (a, b) in reference.hypotheses.iter().zip(&candidate.hypotheses) {
+                        ensure!(
+                            a.tokens == b.tokens
+                                && a.margins == b.margins
+                                && a.emitted == b.emitted
+                                && a.timestamps == b.timestamps
+                        );
+                    }
+                }
+                ensure!(
+                    model
+                        .transcribe_step(&mut candidate, &mut cache, &mut decode)?
+                        .is_none()
+                );
+                ensure!(
+                    quiet && resumed && (n == 1 || distinct),
+                    "quiet/resume or lane-swap control lacks signal"
+                );
+            }
+        }
+        println!(
+            "PASS MULTITALKER_DEVICE_HANDOFF lanes=1,2,4 modes=2 quiet_resume=exact all_rows_margins_timestamps=exact"
+        );
+        Ok(())
+    }
 
     pub(super) fn synth_signal() -> Vec<f32> {
         let n = 16_000 * 3;
