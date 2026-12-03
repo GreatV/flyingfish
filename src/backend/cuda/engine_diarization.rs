@@ -1,7 +1,7 @@
 //! Resident F32 bidirectional encoder and subpixel frame-classification head.
 use super::{
     Device, blas,
-    contracts::{Tensor, TensorMut, view},
+    contracts::{Tensor, TensorMut, no_overlap, view},
     cubin,
     flash::{F32Attention, F32Mask},
     ops,
@@ -36,12 +36,17 @@ struct Layer {
     down: Linear,
 }
 
+enum EncoderEpilogue {
+    Gelu,
+    Residual(Tensor<f32, 2>),
+}
+
 struct Kernels {
     norm: CudaFunction,
-    gelu: CudaFunction,
+    bias_gelu: CudaFunction,
     relu: CudaFunction,
     bias: CudaFunction,
-    residual: CudaFunction,
+    bias_residual: CudaFunction,
     rotary: CudaFunction,
     pad: CudaFunction,
     im2col: CudaFunction,
@@ -441,11 +446,10 @@ impl Diarization {
         let vision = cubin::module(&device.ctx, "vision_ops")?;
         let kernels = Kernels {
             norm: common.load_function("q38_layer_norm_f32")?,
-            gelu: common.load_function("q38_gelu_f32")?,
+            bias_gelu: vision.load_function("vision_bias_gelu_f32")?,
             relu: vision.load_function("activation_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
-            residual: cubin::module(&device.ctx, "speech_ops")?
-                .load_function("speech_residual_f32")?,
+            bias_residual: vision.load_function("bias_residual_f32")?,
             rotary: cubin::module(&device.ctx, "rope")?.load_function("partial_rotary_f32")?,
             pad: common.load_function("pad_rows_n_f32")?,
             im2col: common.load_function("conv_im2col_f32")?,
@@ -611,7 +615,7 @@ impl Diarization {
         })
     }
 
-    fn apply_linear(
+    fn project(
         &self,
         input: Tensor<f32, 2>,
         weight: &Linear,
@@ -623,7 +627,16 @@ impl Diarization {
             weight.shape[0],
             weight.shape[1],
         )?;
-        blas::linear_f32_on(&self.blas, w, input, &mut TensorMut(destination))?;
+        blas::linear_f32_on(&self.blas, w, input, &mut TensorMut(destination))
+    }
+
+    fn apply_linear(
+        &self,
+        input: Tensor<f32, 2>,
+        weight: &Linear,
+        destination: Tensor<f32, 2>,
+    ) -> Result<()> {
+        self.project(input, weight, destination)?;
         if let Some(bias) = &weight.bias {
             unsafe {
                 self.stream
@@ -674,52 +687,73 @@ impl Diarization {
         Ok(())
     }
 
-    fn activation(&self, values: Tensor<f32, 2>, gelu: bool) -> Result<()> {
-        let [rows, width] = values.shape;
-        let count = (rows as usize) * (width as usize);
+    fn encoder_projection(
+        &self,
+        input: Tensor<f32, 2>,
+        weight: &Linear,
+        destination: Tensor<f32, 2>,
+        epilogue: EncoderEpilogue,
+    ) -> Result<()> {
+        let [rows, width] = destination.shape;
+        let count = u64::from(rows) * u64::from(width);
+        let bias = weight
+            .bias
+            .as_ref()
+            .context("missing encoder projection bias")?;
+        ensure!(
+            destination.stride == [u64::from(width), 1] && bias.len() == width as usize,
+            "diarization projection epilogue layout"
+        );
+        if matches!(epilogue, EncoderEpilogue::Gelu) {
+            u32::try_from(count).context("diarization bias GELU extent overflow")?;
+        }
+        if let EncoderEpilogue::Residual(residual) = epilogue {
+            ensure!(
+                residual.shape == destination.shape && residual.stride == destination.stride,
+                "diarization residual layout"
+            );
+            no_overlap(&residual, &destination, "residual", "projection")?;
+        }
+        self.project(input, weight, destination)?;
         unsafe {
-            if gelu {
-                self.stream
-                    .launch_builder(&self.kernels.gelu)
-                    .arg(&values.ptr)
-                    .arg(&values.ptr)
-                    .arg(&rows)
-                    .arg(&1u32)
-                    .arg(&width)
-                    .arg(&u64::from(width))
-                    .arg(&u64::from(width))
-                    .arg(&1u64)
-                    .arg(&u64::from(width))
-                    .arg(&u64::from(width))
-                    .arg(&1u64)
-                    .arg(&0i32)
-                    .launch(ops::flat(count))?;
-            } else {
-                self.stream
-                    .launch_builder(&self.kernels.relu)
-                    .arg(&values.ptr)
-                    .arg(&values.ptr)
-                    .arg(&rows)
-                    .arg(&width)
-                    .arg(&0i32)
-                    .launch(ops::flat(count))?;
+            match epilogue {
+                EncoderEpilogue::Gelu => {
+                    self.stream
+                        .launch_builder(&self.kernels.bias_gelu)
+                        .arg(&destination.ptr)
+                        .arg(bias)
+                        .arg(&destination.ptr)
+                        .arg(&rows)
+                        .arg(&width)
+                        .launch(ops::flat(count as usize))?;
+                }
+                EncoderEpilogue::Residual(residual) => {
+                    self.stream
+                        .launch_builder(&self.kernels.bias_residual)
+                        .arg(&destination.ptr)
+                        .arg(bias)
+                        .arg(&residual.ptr)
+                        .arg(&count)
+                        .arg(&width)
+                        .arg(&1u64)
+                        .launch(ops::flat(count as usize))?;
+                }
             }
         }
         Ok(())
     }
 
-    fn residual(&self, hidden: Tensor<f32, 2>, delta: Tensor<f32, 2>) -> Result<()> {
-        ensure!(hidden.shape == delta.shape, "diarization residual extent");
-        let count = u64::from(hidden.shape[0]) * u64::from(hidden.shape[1]);
+    fn relu(&self, values: Tensor<f32, 2>) -> Result<()> {
+        let [rows, width] = values.shape;
         unsafe {
             self.stream
-                .launch_builder(&self.kernels.residual)
-                .arg(&hidden.ptr)
-                .arg(&delta.ptr)
-                .arg(&hidden.ptr)
-                .arg(&count)
-                .arg(&1f32)
-                .launch(ops::flat(count as usize))?;
+                .launch_builder(&self.kernels.relu)
+                .arg(&values.ptr)
+                .arg(&values.ptr)
+                .arg(&rows)
+                .arg(&width)
+                .arg(&0i32)
+                .launch(ops::flat(rows as usize * width as usize))?;
         }
         Ok(())
     }
@@ -1343,23 +1377,21 @@ impl Diarization {
                 },
             )?;
             let delta = matrix(&self.workspace.delta, &self.stream, rows, h)?;
-            self.apply_linear(
+            self.encoder_projection(
                 matrix(&self.workspace.attention, &self.stream, rows, h)?,
                 &layer.output,
                 delta,
+                EncoderEpilogue::Residual(hidden),
             )?;
-            self.residual(hidden, delta)?;
-            self.normalize(hidden, &layer.norm2, normalized)?;
+            self.normalize(delta, &layer.norm2, normalized)?;
             let up = matrix(
                 &self.workspace.up,
                 &self.stream,
                 rows,
                 self.spec.intermediate,
             )?;
-            self.apply_linear(normalized, &layer.up, up)?;
-            self.activation(up, true)?;
-            self.apply_linear(up, &layer.down, delta)?;
-            self.residual(hidden, delta)?;
+            self.encoder_projection(normalized, &layer.up, up, EncoderEpilogue::Gelu)?;
+            self.encoder_projection(up, &layer.down, hidden, EncoderEpilogue::Residual(delta))?;
         }
         self.normalize(hidden, &self.final_norm, normalized)
     }
@@ -1408,10 +1440,10 @@ impl Diarization {
         )?;
         let output_rows = rows * self.spec.factor;
         let subpixel = matrix(&self.workspace.subpixel, &self.stream, output_rows, c)?;
-        self.activation(subpixel, false)?;
+        self.relu(subpixel)?;
         let classified = matrix(&self.workspace.classifier, &self.stream, output_rows, c)?;
         self.apply_linear(subpixel, &self.dense, classified)?;
-        self.activation(classified, false)?;
+        self.relu(classified)?;
         self.apply_linear(
             classified,
             &self.output,
