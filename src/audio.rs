@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 
 pub struct Radix2Fft {
     size: usize,
-    reverse: Vec<usize>,
+    pair_sources: Vec<usize>,
     twiddles: Vec<[f64; 2]>,
 }
 
@@ -14,7 +14,8 @@ impl Radix2Fft {
             "FFT size must be a power of two of at least two"
         );
         let bits = size.trailing_zeros();
-        let reverse = (0..size)
+        let pair_sources = (0..size)
+            .step_by(2)
             .map(|index| index.reverse_bits() >> (usize::BITS - bits))
             .collect();
         let twiddles = (0..size / 2)
@@ -25,7 +26,7 @@ impl Radix2Fft {
             .collect();
         Ok(Self {
             size,
-            reverse,
+            pair_sources,
             twiddles,
         })
     }
@@ -49,13 +50,16 @@ impl Radix2Fft {
                 && input.iter().all(|value| value.is_finite()),
             "FFT input/output shape or finite-value mismatch"
         );
-        for (slot, &source) in spectrum.iter_mut().zip(&self.reverse) {
-            *slot = [f64::from(input[source]), 0.0];
-        }
-        // First stage (span=2): twiddle is [1, 0] and imaginary inputs are 0.
-        for pair in spectrum.as_chunks_mut::<2>().0 {
-            let ur = pair[0][0];
-            let xr = pair[1][0];
+        // Reversing the odd index sets the high bit of its even partner's source.
+        let half = self.size / 2;
+        for (pair, &source) in spectrum
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&self.pair_sources)
+        {
+            let ur = f64::from(input[source]);
+            let xr = f64::from(input[source + half]);
             pair[0] = [ur + xr, 0.0];
             pair[1] = [ur - xr, 0.0];
         }
@@ -540,6 +544,24 @@ mod tests {
                     && (f64::from(output[2 * k + 1]) - im).abs() < 2e-5,
                 "FFT bin {k} differs from direct transform"
             );
+        }
+        let two = Radix2Fft::new(2)?;
+        let mut pair = [0.0; 4];
+        two.run(&[-0.0, 0.0], &mut pair)?;
+        assert_eq!(pair.map(f32::to_bits), [0, 0, (-0.0f32).to_bits(), 0]);
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(two.run(&[1.0, invalid], &mut pair).is_err());
+        }
+        assert!(two.run(&[f32::MAX, f32::MAX], &mut pair).is_err());
+
+        let mut impulses = [0.0; 512];
+        impulses[0] = 1.0;
+        impulses[256] = -2.0;
+        let mut bins = [0.0; 1024];
+        Radix2Fft::new(512)?.run(&impulses, &mut bins)?;
+        for (k, &[re, im]) in bins.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(re, if k % 2 == 0 { -1.0 } else { 3.0 });
+            assert_eq!(im, 0.0);
         }
         ensure!(
             Radix2Fft::new(1).is_err() && Radix2Fft::new(15).is_err(),
