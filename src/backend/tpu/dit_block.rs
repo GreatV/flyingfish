@@ -1600,24 +1600,6 @@ pub(crate) fn read_f32_ckpt(
     read_f32_view(&view, name, expected_shape)
 }
 
-pub(crate) fn read_f32_narrow_bf16_ckpt(
-    ckpt: &MappedCheckpoint,
-    name: &str,
-    expected_shape: &[usize],
-) -> Result<Vec<bf16>> {
-    let vals = read_f32_ckpt(ckpt, name, expected_shape)?;
-    let mut out = Vec::with_capacity(vals.len());
-    for v in vals {
-        let b = bf16::from_f32(v);
-        ensure!(
-            b.is_finite(),
-            "tensor {name} narrowed to non-finite BF16 from {v}"
-        );
-        out.push(b);
-    }
-    Ok(out)
-}
-
 fn read_bf16_tensor(
     st: &SafeTensors<'_>,
     name: &str,

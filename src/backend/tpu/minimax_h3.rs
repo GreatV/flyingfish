@@ -8,8 +8,8 @@ use super::{
         DitBlockStack, StackStepStats, TpuAdalnCache, ValidatedBf16Bytes,
         compile_h3_dit_block_tiled, compute_all_adaln_tables, log_unaligned_scratch_once,
         plan_prefetch_schedule, prefetch_dit_block_mmap, prefetch_mmap_slice, read_bf16_ckpt,
-        read_f32_ckpt, read_f32_narrow_bf16_ckpt, select_dit_attention_plan,
-        stage_bf16_tensor_from_mmap, stage_dit_block_from_mmap, validate_bf16_view_parallel,
+        read_f32_ckpt, select_dit_attention_plan, stage_bf16_tensor_from_mmap,
+        stage_dit_block_from_mmap, validate_bf16_view_parallel,
     },
     hlo::{
         DitNormOutSpec, DitRefinerBlockHloSpec, Qwen3VlLayerHloSpec, VaeBlockHloSpec,
@@ -161,22 +161,56 @@ pub struct VaeDecodeReport {
 }
 
 fn qwen_head_chunk(rows: usize, q_heads: usize) -> usize {
-    if rows <= COND_DIRECT_ATTN_MAX_ROWS {
-        q_heads
-    } else if rows <= 512 {
-        8
-    } else {
-        4
+    if q_heads == 0 || rows <= COND_DIRECT_ATTN_MAX_ROWS {
+        return q_heads;
     }
+    let max_chunk = if rows <= 512 { 8 } else { 4 };
+    (1..=q_heads.min(max_chunk))
+        .rev()
+        .find(|&hc| q_heads.is_multiple_of(hc))
+        .unwrap_or(1)
 }
 
-fn qwen_layer_bytes(spec: &ModelSpec) -> u64 {
-    let d = spec.hidden as u64;
-    let qw = spec.q_width as u64;
-    let kvw = (spec.kv_heads * spec.head_dim) as u64;
-    let hd = spec.head_dim as u64;
-    let inter = spec.intermediate as u64;
-    (d + qw * d + 2 * kvw * d + 2 * hd + d * qw + d + 2 * inter * d + d * inter) * 2
+fn qwen_layer_bytes(spec: &ModelSpec) -> Result<u64> {
+    let d = u64::from(spec.hidden);
+    let qw = u64::from(spec.q_width);
+    let hd = u64::from(spec.head_dim);
+    let kvw = u64::from(spec.kv_heads)
+        .checked_mul(hd)
+        .context("qwen_layer_bytes kv_width overflow")?;
+    let inter = u64::from(spec.intermediate);
+    let q_proj = qw
+        .checked_mul(d)
+        .context("qwen_layer_bytes q_proj overflow")?;
+    let kv_proj = kvw
+        .checked_mul(d)
+        .and_then(|v| v.checked_mul(2))
+        .context("qwen_layer_bytes kv_proj overflow")?;
+    let qk_norm = hd
+        .checked_mul(2)
+        .context("qwen_layer_bytes qk_norm overflow")?;
+    let o_proj = d
+        .checked_mul(qw)
+        .context("qwen_layer_bytes o_proj overflow")?;
+    let gate_up = inter
+        .checked_mul(d)
+        .and_then(|v| v.checked_mul(2))
+        .context("qwen_layer_bytes gate_up overflow")?;
+    let down_proj = d
+        .checked_mul(inter)
+        .context("qwen_layer_bytes down_proj overflow")?;
+    let elems = d
+        .checked_add(q_proj)
+        .and_then(|v| v.checked_add(kv_proj))
+        .and_then(|v| v.checked_add(qk_norm))
+        .and_then(|v| v.checked_add(o_proj))
+        .and_then(|v| v.checked_add(d))
+        .and_then(|v| v.checked_add(gate_up))
+        .and_then(|v| v.checked_add(down_proj))
+        .context("qwen_layer_bytes element count overflow")?;
+    elems
+        .checked_mul(2)
+        .context("qwen_layer_bytes byte size overflow")
 }
 
 fn derive_conditioner_host_placements(
@@ -208,6 +242,23 @@ fn derive_conditioner_host_placements(
         }
     }
     Ok(placements)
+}
+
+fn conditioner_layer_counts(placements: &[BlockPlacement]) -> (usize, usize) {
+    let pinned_host_layers = placements
+        .iter()
+        .filter(|&&p| p == BlockPlacement::PinnedHostStreamed)
+        .count();
+    let disk_layers = placements
+        .iter()
+        .filter(|&&p| {
+            matches!(
+                p,
+                BlockPlacement::PageableHostStreamed | BlockPlacement::DiskStreamed
+            )
+        })
+        .count();
+    (pinned_host_layers, disk_layers)
 }
 
 fn conditioner_persistent_hbm_bytes(
@@ -330,7 +381,7 @@ impl TpuConditioner {
         if let Some(cap) = host_available_cap_bytes {
             live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
         }
-        let layer_bytes = qwen_layer_bytes(&spec);
+        let layer_bytes = qwen_layer_bytes(&spec)?;
         let load_host_available_bytes = live_topology.host_available_bytes;
         let block_placements =
             derive_conditioner_host_placements(&live_topology, layer_bytes, TEXT_ENCODER_LAYER)?;
@@ -361,13 +412,8 @@ impl TpuConditioner {
                         Some(target),
                         &mut unaligned,
                     )?;
-                    let t_wait = Instant::now();
-                    for buf in &bufs {
-                        buf.await_ready()
-                            .with_context(|| format!("await pinned_host layer {layer}"))?;
-                    }
                     load_read_ms += r_ms;
-                    load_h2d_ms += h_ms + t_wait.elapsed().as_secs_f64() * 1e3;
+                    load_h2d_ms += h_ms;
                     PlacedConditionerLayer::PinnedHost(bufs)
                 }
                 BlockPlacement::PageableHostStreamed | BlockPlacement::DiskStreamed => {
@@ -379,6 +425,17 @@ impl TpuConditioner {
             };
             layers.push(placed);
         }
+        let t_wait = Instant::now();
+        for (layer, placed) in layers.iter().enumerate() {
+            let PlacedConditionerLayer::PinnedHost(bufs) = placed else {
+                continue;
+            };
+            for buf in bufs {
+                buf.await_ready()
+                    .with_context(|| format!("await pinned_host layer {layer}"))?;
+            }
+        }
+        load_h2d_ms += t_wait.elapsed().as_secs_f64() * 1e3;
         log_unaligned_scratch_once(&unaligned);
 
         Ok(Self {
@@ -418,7 +475,7 @@ impl TpuConditioner {
         let Some(PlacedConditionerLayer::PinnedHost(pinned)) = self.layers.first() else {
             return Ok(None);
         };
-        let bytes = usize::try_from(qwen_layer_bytes(&self.spec))
+        let bytes = usize::try_from(qwen_layer_bytes(&self.spec)?)
             .context("conditioner layer bytes overflow usize")?;
         let t0 = Instant::now();
         let mut hbm_bufs = Vec::with_capacity(pinned.len());
@@ -556,10 +613,7 @@ impl TpuConditioner {
             self.spec.vocab as usize,
             hidden,
         )?;
-        let splices = input.pos_plan.splices(0..rows)?;
-        if !input.merged_vision.is_empty() {
-            splice_vision_rows(&mut embeds, input.merged_vision, &splices, hidden)?;
-        }
+        let splices = prepare_conditioner_inputs(input, &mut embeds, hidden)?;
         let rope_f32 = mrope_table(
             input.pos_plan,
             self.mrope_section,
@@ -567,6 +621,10 @@ impl TpuConditioner {
             self.spec.head_dim,
         )?;
         let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
+        ensure!(
+            rope_bf16.iter().all(|v| v.is_finite()),
+            "conditioner mRoPE table contains non-finite value"
+        );
         let open_ms = t_prep.elapsed().as_secs_f64() * 1e3;
 
         #[cfg(not(test))]
@@ -645,11 +703,14 @@ impl TpuConditioner {
         };
 
         let t_in = Instant::now();
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         let mut x = dev.upload_bf16(&embeds, &[rows as i64, hidden as i64], sem)?;
         let rope = dev.upload_bf16(&rope_bf16, &[rows as i64, head_dim as i64], sem)?;
-        let ds_bufs = if use_deepstack {
+        let mut ds_bufs: Vec<Option<TpuBuffer>> = if use_deepstack {
             upload_deepstack_deltas(dev, rows, hidden, input.deepstack, &splices, sem)?
+                .into_iter()
+                .map(Some)
+                .collect()
         } else {
             Vec::new()
         };
@@ -661,6 +722,7 @@ impl TpuConditioner {
 
         let mut active_slot: Option<(usize, Vec<TpuBuffer>)> = None;
         let mut prefetched_slot: Option<(usize, Vec<TpuBuffer>)> = None;
+        let mut pending_ds_events: Vec<TpuEvent> = Vec::with_capacity(ds_bufs.len());
         for step in &schedule {
             let layer = step.block;
             if let Some(load_l) = step.load_before {
@@ -716,22 +778,31 @@ impl TpuConditioner {
                 .with_context(|| format!("Qwen3-VL layer {layer} execute"))?;
             exec_ms += launch_ms + t_wait.elapsed().as_secs_f64() * 1e3;
             x = outs.pop().context("Qwen3-VL layer returned zero outputs")?;
-            if let (Some(add_e), Some(ds)) = (add_exec, ds_bufs.get(layer)) {
-                let t_ds = Instant::now();
-                x = add_e
-                    .execute(&[&x, ds], &[out_bytes])?
-                    .pop()
-                    .context("conditioner deepstack add returned zero outputs")?;
-                exec_ms += t_ds.elapsed().as_secs_f64() * 1e3;
-            }
             if step.release_after {
                 active_slot = None;
+            }
+            if let (Some(add_e), Some(ds)) =
+                (add_exec, ds_bufs.get_mut(layer).and_then(Option::take))
+            {
+                let t_ds = Instant::now();
+                let (mut add_outs, add_ev) = add_e.execute_async(&[&x, &ds], &[out_bytes])?;
+                x = add_outs
+                    .pop()
+                    .context("conditioner deepstack add returned zero outputs")?;
+                drop(ds);
+                pending_ds_events.push(add_ev);
+                exec_ms += t_ds.elapsed().as_secs_f64() * 1e3;
             }
         }
         ensure!(
             active_slot.is_none() && prefetched_slot.is_none(),
             "TpuConditioner leaked staging slot"
         );
+        let t_ds_wait = Instant::now();
+        for ev in pending_ds_events {
+            ev.wait().context("conditioner deepstack add execute")?;
+        }
+        exec_ms += t_ds_wait.elapsed().as_secs_f64() * 1e3;
         let t_dl = Instant::now();
         let output = x.download_bf16()?;
         exec_ms += t_dl.elapsed().as_secs_f64() * 1e3;
@@ -745,16 +816,7 @@ impl TpuConditioner {
             self.logged_runtime_unaligned = true;
         }
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
-        let pinned_host_layers = self
-            .block_placements
-            .iter()
-            .filter(|&&p| p == BlockPlacement::PinnedHostStreamed)
-            .count();
-        let disk_layers = self
-            .block_placements
-            .iter()
-            .filter(|&&p| p == BlockPlacement::DiskStreamed)
-            .count();
+        let (pinned_host_layers, disk_layers) = conditioner_layer_counts(&self.block_placements);
         Ok((
             output,
             ConditionerReport {
@@ -777,6 +839,47 @@ impl TpuConditioner {
     }
 }
 
+fn prepare_conditioner_inputs(
+    input: &MultimodalConditionerInput<'_>,
+    embeds: &mut [bf16],
+    hidden: usize,
+) -> Result<Vec<crate::vision_input::SpliceRange>> {
+    let rows = input.token_ids.len();
+    ensure!(
+        input.pos_plan.prompt_rows() == rows,
+        "conditioner pos_plan prompt_rows {} != token_ids len {rows}",
+        input.pos_plan.prompt_rows()
+    );
+    ensure!(
+        input.deepstack.len() <= TEXT_ENCODER_LAYER,
+        "conditioner deepstack layer count {} exceeds {TEXT_ENCODER_LAYER}",
+        input.deepstack.len()
+    );
+    let splices = input.pos_plan.splices(0..rows)?;
+    if !splices.is_empty() || !input.merged_vision.is_empty() {
+        splice_vision_rows(embeds, input.merged_vision, &splices, hidden)?;
+    }
+    if !input.deepstack.is_empty() {
+        ensure!(
+            !splices.is_empty(),
+            "conditioner deepstack supplied without image splice ranges"
+        );
+        for (idx, ds) in input.deepstack.iter().enumerate() {
+            ensure!(
+                ds.len() == input.merged_vision.len(),
+                "conditioner deepstack[{idx}] len {} != merged_vision len {}",
+                ds.len(),
+                input.merged_vision.len()
+            );
+            ensure!(
+                ds.iter().all(|v| v.is_finite()),
+                "conditioner deepstack[{idx}] contains non-finite value"
+            );
+        }
+    }
+    Ok(splices)
+}
+
 fn splice_vision_rows(
     embeds: &mut [bf16],
     merged_vision: &[bf16],
@@ -784,11 +887,30 @@ fn splice_vision_rows(
     hidden: usize,
 ) -> Result<()> {
     ensure!(
+        hidden > 0,
+        "vision splice hidden dimension must be positive"
+    );
+    ensure!(
         !splices.is_empty(),
         "merged_vision supplied without image splice ranges"
     );
+    ensure!(
+        !merged_vision.is_empty(),
+        "vision splice ranges require non-empty merged_vision"
+    );
+    ensure!(
+        merged_vision.iter().all(|v| v.is_finite()),
+        "vision splice features contain non-finite value"
+    );
     let mut covered = 0usize;
     for sr in splices {
+        ensure!(
+            sr.chunk_rows.start <= sr.chunk_rows.end
+                && sr.feature_rows.start <= sr.feature_rows.end,
+            "inverted vision splice range: chunk={:?} feature={:?}",
+            sr.chunk_rows,
+            sr.feature_rows
+        );
         let count = sr.chunk_rows.len();
         ensure!(
             count == sr.feature_rows.len(),
@@ -821,10 +943,15 @@ fn splice_vision_rows(
             merged_vision.len()
         );
         embeds[dst_start..dst_end].copy_from_slice(&merged_vision[src_start..src_end]);
-        covered += count;
+        covered = covered
+            .checked_add(count)
+            .context("vision splice covered rows overflow")?;
     }
+    let expected_len = covered
+        .checked_mul(hidden)
+        .context("vision splice element count overflow")?;
     ensure!(
-        covered * hidden == merged_vision.len(),
+        expected_len == merged_vision.len(),
         "merged_vision len {} != covered {} * {hidden}",
         merged_vision.len(),
         covered
@@ -840,9 +967,15 @@ fn upload_deepstack_deltas(
     splices: &[crate::vision_input::SpliceRange],
     sem: HostSemantics,
 ) -> Result<Vec<TpuBuffer>> {
+    if deepstack.is_empty() {
+        return Ok(Vec::new());
+    }
+    let delta_len = rows
+        .checked_mul(hidden)
+        .context("deepstack delta length overflow")?;
+    let mut delta = vec![bf16::ZERO; delta_len];
     let mut bufs = Vec::with_capacity(deepstack.len());
     for features in deepstack {
-        let mut delta = vec![bf16::ZERO; rows * hidden];
         splice_vision_rows(&mut delta, features, splices, hidden)?;
         bufs.push(dev.upload_bf16(&delta, &[rows as i64, hidden as i64], sem)?);
     }
@@ -938,10 +1071,7 @@ fn run_conditioner_multimodal_inner(
     let intermediate = spec.intermediate as usize;
 
     let mut embeds = lookup_bf16_embeddings(&ckpt, input.token_ids, spec.vocab as usize, hidden)?;
-    let splices = input.pos_plan.splices(0..rows)?;
-    if !input.merged_vision.is_empty() {
-        splice_vision_rows(&mut embeds, input.merged_vision, &splices, hidden)?;
-    }
+    let splices = prepare_conditioner_inputs(input, &mut embeds, hidden)?;
     let rope_f32 = mrope_table(
         input.pos_plan,
         mrope_section,
@@ -949,6 +1079,10 @@ fn run_conditioner_multimodal_inner(
         spec.head_dim,
     )?;
     let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
+    ensure!(
+        rope_bf16.iter().all(|v| v.is_finite()),
+        "conditioner mRoPE table contains non-finite value"
+    );
     let open_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let t_comp = Instant::now();
@@ -975,7 +1109,7 @@ fn run_conditioner_multimodal_inner(
         None
     };
     let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
-    let layer_bytes = qwen_layer_bytes(&spec);
+    let layer_bytes = qwen_layer_bytes(&spec)?;
     let compiled_block_peak_bytes = exec.compiled_peak_bytes(layer_bytes, "conditioner layer")?;
     let live_topology = TpuTopology::detect(dev, None)?;
     let deepstack_layers = if use_deepstack {
@@ -995,11 +1129,14 @@ fn run_conditioner_multimodal_inner(
     let overlap_next = exec_plan.prefetch_depth >= 2;
 
     let t_in = Instant::now();
-    let sem = HostSemantics::ImmutableOnlyDuringCall;
+    let sem = HostSemantics::ImmutableUntilTransferCompletes;
     let mut x = dev.upload_bf16(&embeds, &[rows as i64, hidden as i64], sem)?;
     let rope = dev.upload_bf16(&rope_bf16, &[rows as i64, head_dim as i64], sem)?;
-    let ds_bufs = if use_deepstack {
+    let mut ds_bufs: Vec<Option<TpuBuffer>> = if use_deepstack {
         upload_deepstack_deltas(dev, rows, hidden, input.deepstack, &splices, sem)?
+            .into_iter()
+            .map(Some)
+            .collect()
     } else {
         Vec::new()
     };
@@ -1017,6 +1154,7 @@ fn run_conditioner_multimodal_inner(
         stage_qwen_layer_from_mmap(dev, &ckpt, &spec, 0, None, &mut unaligned)?;
     read_ms += r0;
     h2d_ms += h0;
+    let mut pending_ds_events: Vec<TpuEvent> = Vec::with_capacity(ds_bufs.len());
     for layer in 0..TEXT_ENCODER_LAYER {
         let t_ready = Instant::now();
         for wb in &cur_weights {
@@ -1051,15 +1189,20 @@ fn run_conditioner_multimodal_inner(
             .with_context(|| format!("Qwen3-VL layer {layer} execute"))?;
         exec_ms += launch_ms + t_wait.elapsed().as_secs_f64() * 1e3;
         x = outs.pop().context("Qwen3-VL layer returned zero outputs")?;
-        if let (Some(add_e), Some(ds)) = (add_exec.as_ref(), ds_bufs.get(layer)) {
+        drop(cur_weights);
+        if let (Some(add_e), Some(ds)) = (
+            add_exec.as_ref(),
+            ds_bufs.get_mut(layer).and_then(Option::take),
+        ) {
             let t_ds = Instant::now();
-            x = add_e
-                .execute(&[&x, ds], &[out_bytes])?
+            let (mut add_outs, add_ev) = add_e.execute_async(&[&x, &ds], &[out_bytes])?;
+            x = add_outs
                 .pop()
                 .context("conditioner deepstack add returned zero outputs")?;
+            drop(ds);
+            pending_ds_events.push(add_ev);
             exec_ms += t_ds.elapsed().as_secs_f64() * 1e3;
         }
-        drop(cur_weights);
         if !overlap_next && layer + 1 < TEXT_ENCODER_LAYER {
             prefetch_qwen_layer_mmap(&ckpt, &spec, layer + 1);
             let (bufs, r_ms, h_ms) =
@@ -1070,6 +1213,11 @@ fn run_conditioner_multimodal_inner(
         }
         cur_weights = next_weights.unwrap_or_default();
     }
+    let t_ds_wait = Instant::now();
+    for ev in pending_ds_events {
+        ev.wait().context("conditioner deepstack add execute")?;
+    }
+    exec_ms += t_ds_wait.elapsed().as_secs_f64() * 1e3;
     let t_dl = Instant::now();
     let output = x.download_bf16()?;
     exec_ms += t_dl.elapsed().as_secs_f64() * 1e3;
@@ -1186,8 +1334,20 @@ impl TpuImageDit {
             layout.reference_rows
         );
         ensure!(
-            text_rows > 0 && img_rows > 0 && text_rows + img_rows == total_rows,
+            text_rows > 0 && img_rows > 0 && text_rows.checked_add(img_rows) == Some(total_rows),
             "invalid image layout counts: text={text_rows} img={img_rows} total={total_rows}"
+        );
+        ensure!(
+            layout.position_ids.len() == total_rows,
+            "image layout position_ids len {} != total_rows {total_rows}",
+            layout.position_ids.len()
+        );
+        ensure!(
+            layout
+                .position_ids
+                .iter()
+                .all(|pos| pos.iter().all(|v| v.is_finite())),
+            "image layout position_ids contains non-finite value"
         );
         ensure!(
             layout
@@ -1218,7 +1378,15 @@ impl TpuImageDit {
         adaln_cache.ensure_all_for_plan(&adaln_plan, |p| {
             compute_all_adaln_tables(dev, &spec, &ckpt, p, &mut unaligned)
         })?;
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        ensure!(
+            adaln_cache.norm_out().iter().all(|v| v.is_finite())
+                && adaln_cache
+                    .layers()
+                    .iter()
+                    .all(|table| table.iter().all(|v| v.is_finite())),
+            "image DiT AdaLN conditioning table contains non-finite value"
+        );
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         let norm_out_adaln_hbm = dev.upload_bf16(
             adaln_cache.norm_out(),
             &[adaln_plan.timesteps.len() as i64, 2, spec.hidden as i64],
@@ -1226,7 +1394,7 @@ impl TpuImageDit {
         )?;
         let load_adaln_ms = t_adaln.elapsed().as_secs_f64() * 1e3;
 
-        // Compile DiT executables and upload persistent small weights and step index tables.
+        // Compile DiT and refiner executables before sensing baseline HBM occupancy.
         let t_compile = Instant::now();
         let compile_topology = TpuTopology::detect(dev, None)?;
         let (head_chunk, q_tile) =
@@ -1249,6 +1417,7 @@ impl TpuImageDit {
         })?)?;
         let pdd_proj_out_exec =
             dev.compile_mlir(&emit_h3_dit_pdd_proj_out(img_rows, spec.hidden, patch_dim)?)?;
+        let compiled_refiner = TpuTextRefiner::compile(dev, &spec, text_rows)?;
         let load_compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
         let t_blocks = Instant::now();
@@ -1312,10 +1481,14 @@ impl TpuImageDit {
         }
         let rotary_dim = 6 * spec.rope_freq_dim;
         let rotary_data = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
+        ensure!(
+            rotary_data.iter().all(|v| v.is_finite()),
+            "image DiT rotary table contains non-finite value"
+        );
         let rotary_hbm =
             dev.upload_bf16(&rotary_data, &[total_rows as i64, rotary_dim as i64], sem)?;
 
-        // Derive live placement plan from sensed HBM, compiled block memory, and host RAM.
+        // Derive live placement plan from sensed HBM, compiled block+refiner peak memory, and host RAM.
         #[cfg(not(test))]
         let live_topology = TpuTopology::detect(dev, None)?;
         #[cfg(test)]
@@ -1325,20 +1498,23 @@ impl TpuImageDit {
             live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
         }
         let active_block_bytes = active_dit_block_bytes(&spec);
-        let compiled_block_peak =
+        let block_exec_peak =
             block_exec.compiled_peak_bytes(active_block_bytes, "image DiT block")?;
-        let adaln_tables_bytes =
-            (spec.layers * adaln_plan.pairs.len() * 6 * spec.hidden * 2) as u64;
-        let persistent_hbm_bytes = adaln_tables_bytes
-            + DIT_ACTIVE_BLOCK_BYTES_HEADROOM
-            + (total_rows * spec.hidden * 2 * 2) as u64;
-        let footprint = ModelFootprint {
-            persistent_hbm_bytes,
-            compiled_block_peak_bytes: compiled_block_peak,
-            compiled_block_weight_arg_bytes: active_block_bytes,
-            block_weight_bytes: vec![active_block_bytes; spec.layers],
+        let ref_exec_peak = if spec.refiner_layers > 0 {
+            compiled_refiner
+                .ref_exec
+                .compiled_peak_bytes(active_block_bytes, "image DiT refiner block")?
+        } else {
+            0
         };
-        let live_plan = TpuPlacementPlan::derive(&live_topology, &footprint)?;
+        let compiled_block_peak = block_exec_peak.max(ref_exec_peak);
+        let live_plan = derive_image_dit_plan(
+            &live_topology,
+            &spec,
+            (text_rows, total_rows, adaln_plan.pairs.len()),
+            active_block_bytes,
+            compiled_block_peak,
+        )?;
         let stack = DitBlockStack::load(
             dev,
             &spec,
@@ -1355,8 +1531,7 @@ impl TpuImageDit {
         let refiner_pinned = dev.pinned_host_memory().filter(|_| {
             live_plan.host_staged_bytes.saturating_add(refiner_bytes) <= live_plan.usable_host_bytes
         });
-        let refiner =
-            TpuTextRefiner::load(dev, &spec, &ckpt, text_rows, refiner_pinned, &mut unaligned)?;
+        let refiner = compiled_refiner.stage(dev, &spec, &ckpt, refiner_pinned, &mut unaligned)?;
         let load_refiner_ms = t_refiner.elapsed().as_secs_f64() * 1e3;
         log_unaligned_scratch_once(&unaligned);
 
@@ -1463,7 +1638,7 @@ impl TpuImageDit {
             }
         }
 
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         #[cfg(not(test))]
         let active_q_tile = self.q_tile;
         #[cfg(test)]
@@ -1583,7 +1758,7 @@ impl TpuImageDit {
                 &[self.img_rows as i64, self.patch_dim as i64],
                 sem,
             )?;
-            let mut packed_outs = self.proj_in_exec.execute(
+            let (mut packed_outs, proj_ev) = self.proj_in_exec.execute_async(
                 &[
                     &refined_text_hbm,
                     &lat_buf,
@@ -1614,13 +1789,16 @@ impl TpuImageDit {
                 x,
                 (&step_row_pairs[ts_slot], rotary_hbm, self.total_rows),
             )?;
+            proj_ev
+                .wait()
+                .with_context(|| format!("proj_in_pack execute step {step}"))?;
             blocks_ms += t_blk.elapsed().as_secs_f64() * 1e3;
             hbm_blocks_ms += stats.hbm_blocks_ms;
             streamed_blocks_ms += stats.streamed_blocks_ms;
             per_step_stats.push(stats);
 
             let t_out = Instant::now();
-            let mut norm_outs = self.norm_out_exec.execute(
+            let (mut norm_outs, norm_ev) = self.norm_out_exec.execute_async(
                 &[
                     &x,
                     &self.norm_out_w,
@@ -1635,7 +1813,7 @@ impl TpuImageDit {
             let head = step;
             #[cfg(test)]
             let head = opts.force_pdd_head.unwrap_or(step);
-            let mut vel_outs = self.pdd_proj_out_exec.execute(
+            let (mut vel_outs, vel_ev) = self.pdd_proj_out_exec.execute_async(
                 &[&norm_img, &self.pdd_w[head], &self.pdd_b[head]],
                 &[vel_bytes],
             )?;
@@ -1643,15 +1821,18 @@ impl TpuImageDit {
             let vel_buf = vel_outs
                 .pop()
                 .context("pdd_proj_out returned zero outputs")?;
+            norm_ev
+                .wait()
+                .with_context(|| format!("norm_out execute step {step}"))?;
+            vel_ev
+                .wait()
+                .with_context(|| format!("pdd_proj_out execute step {step}"))?;
             let vel = vel_buf.download_f32()?;
             drop(vel_buf);
             ensure!(
                 vel.len() == cur_latents.len() && vel.iter().all(|v| v.is_finite()),
                 "non-finite or mismatched velocity at denoising step {step}"
             );
-            if step == 0 {
-                step0_velocity = vel.clone();
-            }
 
             let dt = self.schedule.sigmas[step] - self.schedule.sigmas[step + 1];
             #[cfg(not(test))]
@@ -1671,6 +1852,9 @@ impl TpuImageDit {
             {
                 *x_i += signed_dt * v_i;
                 ensure!(x_i.is_finite(), "non-finite latent after Euler step {step}");
+            }
+            if step == 0 {
+                step0_velocity = vel;
             }
             head_ms += t_out.elapsed().as_secs_f64() * 1e3;
         }
@@ -1801,7 +1985,7 @@ pub(crate) fn run_pdd_proj_out_with_device(
 
     let dir = model.join("transformer_diffusers");
     let ckpt = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?;
-    let sem = HostSemantics::ImmutableOnlyDuringCall;
+    let sem = HostSemantics::ImmutableUntilTransferCompletes;
     let exec = dev.compile_mlir(&emit_h3_dit_pdd_proj_out(img_rows, spec.hidden, patch_dim)?)?;
     let x_buf = dev.upload_bf16(norm_out_bf16, &[img_rows as i64, spec.hidden as i64], sem)?;
     let w_out = dev.upload_f32(
@@ -1848,6 +2032,7 @@ pub struct TpuImageVae {
     patch_w: usize,
     origins: Vec<(usize, usize)>,
     weights: VaeDecoderHbmWeights,
+    rotary_hbm: TpuBuffer,
     pre_exec: TpuExecutable,
     block_exec: TpuExecutable,
     post_exec: TpuExecutable,
@@ -1864,29 +2049,52 @@ impl TpuImageVae {
         let vae_spec = ImageVaeSpec::parse(&serde_json::from_slice(
             &fs::read(&config_path).with_context(|| format!("read {}", config_path.display()))?,
         )?)?;
+        ensure!(
+            vae_spec.out_channels == VAE_PIXEL_STD.len()
+                && vae_spec.out_channels == VAE_PIXEL_MEAN.len(),
+            "image VAE out_channels {} != pixel stats len {}",
+            vae_spec.out_channels,
+            VAE_PIXEL_STD.len()
+        );
         let single = vae_spec.single_frame();
         let [latent_h, latent_w] = extent;
         ensure!(
             latent_h > 0 && latent_w > 0,
             "image VAE latent extent must be positive: {extent:?}"
         );
-        let canvas_h = latent_h * vae_spec.spatial_ratio;
-        let canvas_w = latent_w * vae_spec.spatial_ratio;
+        let canvas_h = latent_h
+            .checked_mul(vae_spec.spatial_ratio)
+            .context("image VAE canvas height overflow")?;
+        let canvas_w = latent_w
+            .checked_mul(vae_spec.spatial_ratio)
+            .context("image VAE canvas width overflow")?;
         let tiles = VaeTiles::released(&single, canvas_h, canvas_w)?;
         let tile_lh = tiles.height / vae_spec.spatial_ratio;
         let tile_lw = tiles.width / vae_spec.spatial_ratio;
-        let patches = tile_lh * tile_lw;
-        let tokens = patches + vae_spec.registers + 1;
+        let patches = tile_lh
+            .checked_mul(tile_lw)
+            .context("image VAE tile patch count overflow")?;
+        let tokens = patches
+            .checked_add(vae_spec.registers)
+            .and_then(|n| n.checked_add(1))
+            .context("image VAE token count overflow")?;
         let tile_count = tiles.count();
         let patch_w = single.patch_width();
         let topology = TpuTopology::detect(dev, None)?;
         let usable_hbm = topology.usable_hbm_bytes();
-        let tile_batch =
-            select_image_vae_tile_batch(&vae_spec, tile_count, tokens, patch_w, usable_hbm)?;
+        let tile_batch = select_image_vae_tile_batch(
+            &vae_spec, tile_count, tokens, patches, patch_w, usable_hbm,
+        )?;
 
         let ckpt = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?;
         let _manifest = ckpt.minimax_h3_image_vae_manifest(&vae_spec)?;
         let weights = VaeDecoderHbmWeights::load(dev, &ckpt, &vae_spec, patch_w)?;
+        let rotary = vae_2d_rotary_table(&vae_spec, tile_lh, tile_lw)?;
+        let rotary_hbm = dev.upload_bf16(
+            &rotary,
+            &[tokens as i64, vae_spec.rope_dims as i64],
+            HostSemantics::ImmutableUntilTransferCompletes,
+        )?;
         let load_weights_ms = t_weights.elapsed().as_secs_f64() * 1e3;
 
         let t_compile = Instant::now();
@@ -1925,9 +2133,14 @@ impl TpuImageVae {
             .max(block_peak.saturating_sub(block_bytes))
             .max(post_peak);
         let total_weights = image_vae_total_weight_bytes(&vae_spec, tokens, patch_w);
+        let live_act =
+            image_vae_live_act_hbm_bytes(&vae_spec, tile_batch, tokens, patches, patch_w);
         ensure!(
-            total_weights.saturating_add(max_exec_ws) <= usable_hbm,
-            "image VAE weights ({total_weights} B) + compiled workspace ({max_exec_ws} B) exceed usable HBM ({usable_hbm} B) for tile_batch={tile_batch}"
+            total_weights
+                .saturating_add(max_exec_ws)
+                .saturating_add(live_act)
+                <= usable_hbm,
+            "image VAE weights ({total_weights} B) + compiled workspace ({max_exec_ws} B) + live activations ({live_act} B) exceed usable HBM ({usable_hbm} B) for tile_batch={tile_batch}"
         );
 
         let mut origins = Vec::with_capacity(tile_count);
@@ -1951,6 +2164,7 @@ impl TpuImageVae {
             patch_w,
             origins,
             weights,
+            rotary_hbm,
             pre_exec,
             block_exec,
             post_exec,
@@ -2010,34 +2224,68 @@ impl TpuImageVae {
             normalized.len()
         );
 
-        let t_rot = Instant::now();
-        #[cfg(not(test))]
-        let rotary = vae_2d_rotary_table(&self.vae_spec, self.tile_lh, self.tile_lw)?;
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         #[cfg(test)]
-        let rotary = vae_2d_rotary_table_with_transpose(
-            &self.vae_spec,
-            self.tile_lh,
-            self.tile_lw,
-            opts.transpose_rope_hw,
-        )?;
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
-        let rotary_hbm = dev.upload_bf16(
-            &rotary,
-            &[self.tokens as i64, self.vae_spec.rope_dims as i64],
-            sem,
-        )?;
+        let t_rot = Instant::now();
+        #[cfg(test)]
+        let transposed_rotary = if opts.transpose_rope_hw {
+            let rotary = vae_2d_rotary_table_with_transpose(
+                &self.vae_spec,
+                self.tile_lh,
+                self.tile_lw,
+                true,
+            )?;
+            Some(dev.upload_bf16(
+                &rotary,
+                &[self.tokens as i64, self.vae_spec.rope_dims as i64],
+                sem,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let rotary_hbm = &self.rotary_hbm;
+        #[cfg(test)]
+        let rotary_hbm = transposed_rotary.as_ref().unwrap_or(&self.rotary_hbm);
+        #[cfg(not(test))]
+        let mut exec_ms = 0.0f64;
+        #[cfg(test)]
         let mut exec_ms = t_rot.elapsed().as_secs_f64() * 1e3;
         let mut cpu_stitch_ms = 0.0f64;
 
-        let stream_bytes = self.tile_batch * self.tokens * self.vae_spec.dim * 4;
-        let post_bytes = self.tile_batch * self.patches * self.patch_w * 2;
-        let tile_pixels = self.vae_spec.out_channels * self.tiles.height * self.tiles.width;
-        let mut raw_tiles = vec![bf16::ZERO; self.tile_count * tile_pixels];
+        let stream_bytes = self
+            .tile_batch
+            .checked_mul(self.tokens)
+            .and_then(|v| v.checked_mul(self.vae_spec.dim))
+            .and_then(|v| v.checked_mul(4))
+            .context("image VAE stream buffer bytes overflow")?;
+        let post_bytes = self
+            .tile_batch
+            .checked_mul(self.patches)
+            .and_then(|v| v.checked_mul(self.patch_w))
+            .and_then(|v| v.checked_mul(2))
+            .context("image VAE post buffer bytes overflow")?;
+        let tile_pixels = self
+            .vae_spec
+            .out_channels
+            .checked_mul(self.tiles.height)
+            .and_then(|v| v.checked_mul(self.tiles.width))
+            .context("image VAE tile pixel count overflow")?;
+        let raw_tile_elems = self
+            .tile_count
+            .checked_mul(tile_pixels)
+            .context("image VAE raw tile buffer overflow")?;
+        let z_batch_elems = self
+            .tile_batch
+            .checked_mul(self.patches)
+            .and_then(|v| v.checked_mul(c_lat))
+            .context("image VAE latent batch buffer overflow")?;
+        let mut raw_tiles = vec![bf16::ZERO; raw_tile_elems];
+        let mut z_batch = vec![bf16::ZERO; z_batch_elems];
 
         for chunk_start in (0..self.tile_count).step_by(self.tile_batch) {
             let t_e = Instant::now();
             let active = (self.tile_count - chunk_start).min(self.tile_batch);
-            let mut z_batch = vec![bf16::ZERO; self.tile_batch * self.patches * c_lat];
             for b in 0..active {
                 let (ly0, lx0) = self.origins[chunk_start + b];
                 let base = b * self.patches * c_lat;
@@ -2055,12 +2303,15 @@ impl TpuImageVae {
                     }
                 }
             }
+            if active < self.tile_batch {
+                z_batch[active * self.patches * c_lat..].fill(bf16::ZERO);
+            }
             let z_buf = dev.upload_bf16(
                 &z_batch,
                 &[self.tile_batch as i64, self.patches as i64, c_lat as i64],
                 sem,
             )?;
-            let mut pre_outs = self.pre_exec.execute(
+            let (mut pre_outs, pre_ev) = self.pre_exec.execute_async(
                 &[
                     &z_buf,
                     &self.weights.post_quant_w,
@@ -2071,14 +2322,19 @@ impl TpuImageVae {
                 ],
                 &[stream_bytes],
             )?;
-            drop(z_buf);
+            let mut pending = Some(super::video_vae::PendingExec::new(
+                pre_ev,
+                z_buf,
+                "image VAE pre",
+                None,
+            ));
             let mut x = pre_outs.pop().context("vae_pre returned zero outputs")?;
 
-            for layer in &self.weights.blocks {
-                let mut blk_outs = self.block_exec.execute(
+            for (layer_idx, layer) in self.weights.blocks.iter().enumerate() {
+                let (mut blk_outs, blk_ev) = self.block_exec.execute_async(
                     &[
                         &x,
-                        &rotary_hbm,
+                        rotary_hbm,
                         &layer.norm1,
                         &layer.wq,
                         &layer.bq,
@@ -2098,10 +2354,20 @@ impl TpuImageVae {
                     ],
                     &[stream_bytes],
                 )?;
-                x = blk_outs.pop().context("vae_block returned zero outputs")?;
+                if let Some(prev) = pending.take() {
+                    prev.wait()?;
+                }
+                let next_x = blk_outs.pop().context("vae_block returned zero outputs")?;
+                pending = Some(super::video_vae::PendingExec::new(
+                    blk_ev,
+                    x,
+                    "image VAE",
+                    Some(layer_idx),
+                ));
+                x = next_x;
             }
 
-            let mut post_outs = self.post_exec.execute(
+            let (mut post_outs, post_ev) = self.post_exec.execute_async(
                 &[
                     &x,
                     &self.weights.norm_out_w,
@@ -2111,7 +2377,12 @@ impl TpuImageVae {
                 ],
                 &[post_bytes],
             )?;
-            drop(x);
+            let post_pending =
+                super::video_vae::PendingExec::new(post_ev, x, "image VAE post", None);
+            if let Some(prev) = pending.take() {
+                prev.wait()?;
+            }
+            post_pending.wait()?;
             let out_buf = post_outs.pop().context("vae_post returned zero outputs")?;
             let out_bf16 = out_buf.download_bf16()?;
             drop(out_buf);
@@ -2141,7 +2412,8 @@ impl TpuImageVae {
             cpu_stitch_ms += t_unpatch.elapsed().as_secs_f64() * 1e3;
         }
 
-        drop(rotary_hbm);
+        #[cfg(test)]
+        drop(transposed_rotary);
         let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
 
         let t_stitch = Instant::now();
@@ -2151,15 +2423,46 @@ impl TpuImageVae {
             self.vae_spec.out_channels,
             [canvas_h, canvas_w],
         )?;
-        let pixels = canvas_h * canvas_w;
-        let mut hwc = vec![0.0f32; pixels * self.vae_spec.out_channels];
-        for p in 0..pixels {
-            for c in 0..self.vae_spec.out_channels {
-                let v = stitched[c * pixels + p].to_f32() * (VAE_PIXEL_STD[c] as f32)
-                    + (VAE_PIXEL_MEAN[c] as f32);
-                ensure!(v.is_finite(), "image VAE denormalized pixel is non-finite");
-                hwc[p * self.vae_spec.out_channels + c] = v;
-            }
+        let pixels = canvas_h
+            .checked_mul(canvas_w)
+            .context("image VAE canvas pixel count overflow")?;
+        let c_out = self.vae_spec.out_channels;
+        ensure!(
+            c_out == VAE_PIXEL_STD.len() && c_out == VAE_PIXEL_MEAN.len(),
+            "image VAE out_channels {c_out} != pixel stats len {}",
+            VAE_PIXEL_STD.len()
+        );
+        let (p0, rest) = stitched.split_at(pixels);
+        let (p1, p2) = rest.split_at(pixels);
+        let (s0, s1, s2) = (
+            VAE_PIXEL_STD[0] as f32,
+            VAE_PIXEL_STD[1] as f32,
+            VAE_PIXEL_STD[2] as f32,
+        );
+        let (m0, m1, m2) = (
+            VAE_PIXEL_MEAN[0] as f32,
+            VAE_PIXEL_MEAN[1] as f32,
+            VAE_PIXEL_MEAN[2] as f32,
+        );
+        let mut hwc = vec![0.0f32; pixels * c_out];
+        for (((dst, &r), &g), &b) in hwc
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(p0)
+            .zip(p1)
+            .zip(p2)
+        {
+            let v0 = r.to_f32() * s0 + m0;
+            let v1 = g.to_f32() * s1 + m1;
+            let v2 = b.to_f32() * s2 + m2;
+            ensure!(
+                v0.is_finite() && v1.is_finite() && v2.is_finite(),
+                "image VAE denormalized pixel is non-finite"
+            );
+            dst[0] = v0;
+            dst[1] = v1;
+            dst[2] = v2;
         }
         cpu_stitch_ms += t_stitch.elapsed().as_secs_f64() * 1e3;
         Ok((
@@ -2337,6 +2640,7 @@ pub fn image_latents_with_device(
         );
         drop(encoder);
     }
+    drop(prepared_refs);
 
     // 2. Build presentation, run vision tower when references are present, then run 50-layer conditioner.
     let encoder = model.join("text_encoder");
@@ -2348,6 +2652,7 @@ pub fn image_latents_with_device(
         &request.references,
         (&encoder, &tokenizer),
     )?;
+    drop((encoder, tokenizer));
     let layout = image_layout(
         &spec,
         &pres.text_tags,
@@ -2386,6 +2691,7 @@ pub fn image_latents_with_device(
             deepstack: &deepstack,
         },
     )?;
+    drop((merged_vision, deepstack, pres));
     if diagnostics_enabled() {
         eprintln!(
             "tpu image stage=conditioner rows={} open_ms={:.1} compile_ms={:.1} read_ms={:.1} h2d_ms={:.1} exec_ms={:.1} total_ms={:.1}",
@@ -2408,12 +2714,14 @@ pub fn image_latents_with_device(
     );
     let mut init_rows = reference_rows.clone();
     init_rows.extend_from_slice(&noise[generated_at..mix_at]);
+    drop(noise);
     let (sampled_rows, dit_rep) =
         image_sample_with_device(dev, model, &layout, &init_rows, &prompt_embeds)?;
     ensure!(
         sampled_rows.len() == init_rows.len() && sampled_rows[..prefix] == reference_rows[..],
         "TPU image sample moved a reference row"
     );
+    drop((init_rows, reference_rows, prompt_embeds, layout));
     if diagnostics_enabled() {
         eprintln!(
             "tpu image stage=dit rows={} q_tile={} resident={} pinned={} disk={} load_open_ms={:.1} load_adaln_ms={:.1} load_compile_ms={:.1} load_blocks_ms={:.1} load_refiner_ms={:.1} refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} hbm_blocks_ms={:.1} streamed_blocks_ms={:.1} head_ms={:.1} total_ms={:.1}",
@@ -2441,6 +2749,7 @@ pub fn image_latents_with_device(
         (spec.in_channels, 1, latent_h, latent_w),
         spec.patch,
     );
+    drop(sampled_rows);
     let (canvas, vae_rep) = image_decode_with_device(dev, model, [latent_h, latent_w], &values)?;
     if diagnostics_enabled() {
         eprintln!(
@@ -2582,67 +2891,32 @@ fn stage_qwen_layer_from_mmap(
 }
 
 fn refiner_head_chunk(text_rows: usize, heads: usize) -> usize {
-    if text_rows <= REFINER_DIRECT_ATTN_MAX_ROWS {
-        heads
-    } else if text_rows <= 512 {
-        8
-    } else {
-        2
+    if heads == 0 || text_rows <= REFINER_DIRECT_ATTN_MAX_ROWS {
+        return heads;
     }
+    let max_chunk = if text_rows <= 512 { 8 } else { 2 };
+    (1..=heads.min(max_chunk))
+        .rev()
+        .find(|&hc| heads.is_multiple_of(hc))
+        .unwrap_or(1)
 }
 
-enum PlacedRefinerWeights {
-    PinnedHost {
-        ctx_w: TpuBuffer,
-        ctx_b: TpuBuffer,
-        blocks: Vec<[TpuBuffer; 10]>,
-        final_norm_w: TpuBuffer,
-    },
-    DiskStreamed,
-}
-
-/// Reusable text refiner compiled once at `TpuImageDit::load` and staged in `pinned_host` when host budget allows.
-struct TpuTextRefiner {
-    spec: ImageSpec,
+struct CompiledTextRefiner {
     text_rows: usize,
     ctx_exec: TpuExecutable,
     ref_exec: TpuExecutable,
     norm_exec: TpuExecutable,
-    weights: PlacedRefinerWeights,
-    logged_runtime_unaligned: Cell<bool>,
 }
 
-impl TpuTextRefiner {
-    fn load(
+impl CompiledTextRefiner {
+    fn stage(
+        self,
         dev: &TpuDevice,
         spec: &ImageSpec,
         ckpt: &MappedCheckpoint,
-        text_rows: usize,
         pinned_target: Option<&MemoryKindInfo>,
         unaligned: &mut Vec<String>,
-    ) -> Result<Self> {
-        let ctx_exec = dev.compile_mlir(&emit_h3_dit_context_embedder(
-            text_rows,
-            spec.text_dim,
-            spec.hidden,
-        )?)?;
-        let ref_exec = dev.compile_mlir(&emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
-            rows: text_rows,
-            hidden: spec.hidden,
-            heads: spec.heads,
-            head_dim: spec.head_dim,
-            ffn: spec.ffn,
-            head_chunk: refiner_head_chunk(text_rows, spec.heads),
-            lora_rank: 0,
-            norm_eps: spec.norm_eps,
-            qk_norm_eps: spec.qk_norm_eps,
-        })?)?;
-        let norm_exec = dev.compile_mlir(&emit_bf16_rms_norm(
-            text_rows,
-            spec.hidden,
-            spec.final_norm_eps,
-        )?)?;
-
+    ) -> Result<TpuTextRefiner> {
         let weights = if let Some(pinned) = pinned_target {
             if let Ok(view) = ckpt.tensor("context_embedder.weight") {
                 prefetch_mmap_slice(view.data());
@@ -2714,14 +2988,67 @@ impl TpuTextRefiner {
             PlacedRefinerWeights::DiskStreamed
         };
 
-        Ok(Self {
+        Ok(TpuTextRefiner {
             spec: spec.clone(),
+            text_rows: self.text_rows,
+            ctx_exec: self.ctx_exec,
+            ref_exec: self.ref_exec,
+            norm_exec: self.norm_exec,
+            weights,
+            logged_runtime_unaligned: Cell::new(false),
+        })
+    }
+}
+
+enum PlacedRefinerWeights {
+    PinnedHost {
+        ctx_w: TpuBuffer,
+        ctx_b: TpuBuffer,
+        blocks: Vec<[TpuBuffer; 10]>,
+        final_norm_w: TpuBuffer,
+    },
+    DiskStreamed,
+}
+
+/// Reusable text refiner compiled once at `TpuImageDit::load` and staged in `pinned_host` when host budget allows.
+struct TpuTextRefiner {
+    spec: ImageSpec,
+    text_rows: usize,
+    ctx_exec: TpuExecutable,
+    ref_exec: TpuExecutable,
+    norm_exec: TpuExecutable,
+    weights: PlacedRefinerWeights,
+    logged_runtime_unaligned: Cell<bool>,
+}
+
+impl TpuTextRefiner {
+    fn compile(dev: &TpuDevice, spec: &ImageSpec, text_rows: usize) -> Result<CompiledTextRefiner> {
+        let ctx_exec = dev.compile_mlir(&emit_h3_dit_context_embedder(
+            text_rows,
+            spec.text_dim,
+            spec.hidden,
+        )?)?;
+        let ref_exec = dev.compile_mlir(&emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
+            rows: text_rows,
+            hidden: spec.hidden,
+            heads: spec.heads,
+            head_dim: spec.head_dim,
+            ffn: spec.ffn,
+            head_chunk: refiner_head_chunk(text_rows, spec.heads),
+            lora_rank: 0,
+            norm_eps: spec.norm_eps,
+            qk_norm_eps: spec.qk_norm_eps,
+        })?)?;
+        let norm_exec = dev.compile_mlir(&emit_bf16_rms_norm(
+            text_rows,
+            spec.hidden,
+            spec.final_norm_eps,
+        )?)?;
+        Ok(CompiledTextRefiner {
             text_rows,
             ctx_exec,
             ref_exec,
             norm_exec,
-            weights,
-            logged_runtime_unaligned: Cell::new(false),
         })
     }
 
@@ -2765,6 +3092,27 @@ impl TpuTextRefiner {
         }
     }
 
+    fn stage_final_norm_async(
+        &self,
+        dev: &TpuDevice,
+        ckpt: &MappedCheckpoint,
+        unaligned: &mut Vec<String>,
+    ) -> Result<TpuBuffer> {
+        match &self.weights {
+            PlacedRefinerWeights::PinnedHost { final_norm_w, .. } => {
+                dev.copy_buffer_to_default_hbm_async(final_norm_w)
+            }
+            PlacedRefinerWeights::DiskStreamed => stage_bf16_tensor_from_mmap(
+                dev,
+                ckpt,
+                "token_refiner.final_norm.weight",
+                &[self.spec.hidden],
+                None,
+                unaligned,
+            ),
+        }
+    }
+
     fn run(
         &self,
         dev: &TpuDevice,
@@ -2773,7 +3121,7 @@ impl TpuTextRefiner {
         #[cfg(test)] skip_refiner_blocks: bool,
         double_buffer: bool,
     ) -> Result<TpuBuffer> {
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         let x_in = dev.upload_bf16(
             text,
             &[self.text_rows as i64, self.spec.text_dim as i64],
@@ -2807,20 +3155,34 @@ impl TpuTextRefiner {
         cw.await_ready().context("await context_embedder.weight")?;
         cb.await_ready().context("await context_embedder.bias")?;
         let out_bytes = self.text_rows * self.spec.hidden * 2;
-        let mut outs = self.ctx_exec.execute(&[&x_in, &cw, &cb], &[out_bytes])?;
-        drop((x_in, cw, cb));
-        let mut x = outs
-            .pop()
-            .context("context_embedder returned zero outputs")?;
+        let (mut outs, ctx_ev) = self
+            .ctx_exec
+            .execute_async(&[&x_in, &cw, &cb], &[out_bytes])?;
 
         #[cfg(not(test))]
         let run_refiner_blocks = self.spec.refiner_layers > 0;
         #[cfg(test)]
         let run_refiner_blocks = !skip_refiner_blocks && self.spec.refiner_layers > 0;
+
+        let mut prefetched_block0 = None;
+        let mut fn_w = None;
+        if run_refiner_blocks && double_buffer {
+            prefetched_block0 =
+                Some(self.stage_block_to_hbm_async(dev, ckpt, 0, &mut runtime_unaligned)?);
+        } else if !run_refiner_blocks {
+            fn_w = Some(self.stage_final_norm_async(dev, ckpt, &mut runtime_unaligned)?);
+        }
+        ctx_ev.wait().context("context_embedder execute")?;
+        drop((x_in, cw, cb));
+        let mut x = outs
+            .pop()
+            .context("context_embedder returned zero outputs")?;
+
         if run_refiner_blocks {
             if double_buffer {
-                let mut cur =
-                    self.stage_block_to_hbm_async(dev, ckpt, 0, &mut runtime_unaligned)?;
+                let mut cur = prefetched_block0
+                    .take()
+                    .context("missing overlapped refiner block 0")?;
                 for layer in 0..self.spec.refiner_layers {
                     for wb in &cur {
                         wb.await_ready()
@@ -2840,6 +3202,8 @@ impl TpuTextRefiner {
                             &mut runtime_unaligned,
                         )?)
                     } else {
+                        fn_w =
+                            Some(self.stage_final_norm_async(dev, ckpt, &mut runtime_unaligned)?);
                         None
                     };
                     ev.wait()
@@ -2867,7 +3231,13 @@ impl TpuTextRefiner {
                     for wb in &cur {
                         args.push(wb);
                     }
-                    let mut r_outs = self.ref_exec.execute(&args, &[out_bytes])?;
+                    let (mut r_outs, ev) = self.ref_exec.execute_async(&args, &[out_bytes])?;
+                    if layer + 1 == self.spec.refiner_layers {
+                        fn_w =
+                            Some(self.stage_final_norm_async(dev, ckpt, &mut runtime_unaligned)?);
+                    }
+                    ev.wait()
+                        .with_context(|| format!("refiner block {layer} execute"))?;
                     drop(cur);
                     x = r_outs
                         .pop()
@@ -2876,19 +3246,7 @@ impl TpuTextRefiner {
             }
         }
 
-        let fn_w = match &self.weights {
-            PlacedRefinerWeights::PinnedHost { final_norm_w, .. } => {
-                dev.copy_buffer_to_default_hbm_async(final_norm_w)?
-            }
-            PlacedRefinerWeights::DiskStreamed => stage_bf16_tensor_from_mmap(
-                dev,
-                ckpt,
-                "token_refiner.final_norm.weight",
-                &[self.spec.hidden],
-                None,
-                &mut runtime_unaligned,
-            )?,
-        };
+        let fn_w = fn_w.context("missing staged token_refiner.final_norm.weight")?;
         fn_w.await_ready()
             .context("await token_refiner.final_norm.weight")?;
         let mut n_outs = self.norm_exec.execute(&[&x, &fn_w], &[out_bytes])?;
@@ -2901,6 +3259,65 @@ impl TpuTextRefiner {
             .pop()
             .context("token_refiner.final_norm returned zero outputs")
     }
+}
+
+fn derive_image_dit_plan(
+    topology: &TpuTopology,
+    spec: &ImageSpec,
+    (text_rows, total_rows, adaln_pairs): (usize, usize, usize),
+    active_block_bytes: u64,
+    compiled_block_peak: u64,
+) -> Result<TpuPlacementPlan> {
+    let adaln_tables_bytes = u64::try_from(spec.layers)
+        .context("DiT layers overflow u64")?
+        .checked_mul(u64::try_from(adaln_pairs).context("AdaLN pairs overflow u64")?)
+        .and_then(|v| v.checked_mul(6))
+        .and_then(|v| v.checked_mul(u64::try_from(spec.hidden).ok()?))
+        .and_then(|v| v.checked_mul(2))
+        .context("DiT AdaLN tables bytes overflow u64")?;
+    let activation_bytes = u64::try_from(total_rows)
+        .context("DiT total_rows overflow u64")?
+        .checked_mul(u64::try_from(spec.hidden).context("DiT hidden overflow u64")?)
+        .and_then(|v| v.checked_mul(4))
+        .context("DiT activation bytes overflow u64")?;
+    let refined_text_bytes = u64::try_from(text_rows)
+        .context("DiT text_rows overflow u64")?
+        .checked_mul(u64::try_from(spec.hidden).context("DiT hidden overflow u64")?)
+        .and_then(|v| v.checked_mul(2))
+        .context("DiT refined_text_hbm bytes overflow u64")?;
+    let persistent_hbm_bytes = adaln_tables_bytes
+        .checked_add(DIT_ACTIVE_BLOCK_BYTES_HEADROOM)
+        .and_then(|v| v.checked_add(activation_bytes))
+        .and_then(|v| v.checked_add(refined_text_bytes))
+        .context("DiT persistent HBM bytes overflow u64")?;
+    let footprint = ModelFootprint {
+        persistent_hbm_bytes,
+        compiled_block_peak_bytes: compiled_block_peak,
+        compiled_block_weight_arg_bytes: active_block_bytes,
+        block_weight_bytes: vec![active_block_bytes; spec.layers],
+    };
+    let plan = TpuPlacementPlan::derive(topology, &footprint)?;
+    if plan.prefetch_depth == 0 && spec.refiner_layers > 0 {
+        let persistent_with_refiner_slot = persistent_hbm_bytes
+            .checked_add(active_block_bytes)
+            .context("DiT persistent HBM bytes with refiner slot overflow u64")?;
+        let re_footprint = ModelFootprint {
+            persistent_hbm_bytes: persistent_with_refiner_slot,
+            ..footprint
+        };
+        let mut re_plan = TpuPlacementPlan::derive(topology, &re_footprint)?;
+        if re_plan.prefetch_depth > 0 {
+            // Streaming reuses `prefetch_depth` staging slots for refiner layers instead of holding a third slot.
+            re_plan.exec_workspace_bytes = re_plan
+                .exec_workspace_bytes
+                .saturating_sub(active_block_bytes);
+            re_plan.hbm_weight_budget_bytes = re_plan
+                .hbm_weight_budget_bytes
+                .saturating_add(active_block_bytes);
+        }
+        return Ok(re_plan);
+    }
+    Ok(plan)
 }
 
 fn active_dit_block_bytes(spec: &ImageSpec) -> u64 {
@@ -2950,104 +3367,181 @@ impl VaeDecoderHbmWeights {
         spec: &ImageVaeSpec,
         patch_width: usize,
     ) -> Result<Self> {
-        let sem = HostSemantics::ImmutableOnlyDuringCall;
+        let sem = HostSemantics::ImmutableUntilTransferCompletes;
         let c = spec.latent_channels;
         let d = spec.dim;
         let f = spec.ffn;
-        let load_bf16 = |name: &str, file_shape: &[usize], tpu_dims: &[i64]| -> Result<TpuBuffer> {
+        let bf16_cap = spec
+            .layers
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(7))
+            .context("image VAE BF16 tensor count overflow")?;
+        // Declared in order `host_bf16`, `bf16_bufs`, `done_events` so drop awaits DMA before freeing buffers.
+        let mut host_bf16: Vec<Vec<bf16>> = Vec::with_capacity(bf16_cap);
+        let mut bf16_bufs: Vec<TpuBuffer> = Vec::with_capacity(bf16_cap);
+        let mut done_events: Vec<TpuEvent> = Vec::with_capacity(bf16_cap);
+        let mut queue_bf16 = |name: &str, file_shape: &[usize], tpu_dims: &[i64]| -> Result<()> {
             ensure!(
                 !decoder_weight_is_raw_f32(name),
                 "expected BF16-narrowed VAE weight, got raw F32 {name}"
             );
-            let v = read_f32_narrow_bf16_ckpt(ckpt, name, file_shape)?;
-            dev.upload_bf16(&v, tpu_dims, sem)
+            let vals = super::video_vae::read_f32_cast_bf16(ckpt, name, file_shape)?;
+            let idx = host_bf16.len();
+            host_bf16.push(vals);
+            let bytes = super::video_vae::bf16_as_le_bytes(&host_bf16[idx]);
+            // SAFETY: `done_events` is declared after `bf16_bufs` and `host_bf16`, and awaited explicitly (and on drop).
+            let (buf, ev) = unsafe { dev.upload_bf16_bytes_async(bytes, tpu_dims, sem, None)? };
+            bf16_bufs.push(buf);
+            done_events.push(ev);
+            Ok(())
         };
-        let load_f32 = |name: &str, shape: &[usize]| -> Result<TpuBuffer> {
+        let read_f32 = |name: &str, shape: &[usize]| -> Result<Vec<f32>> {
             ensure!(
                 decoder_weight_is_raw_f32(name),
                 "expected raw F32 VAE weight, got narrowed {name}"
             );
-            let v = read_f32_ckpt(ckpt, name, shape)?;
-            let dims: Vec<i64> = shape.iter().map(|&s| s as i64).collect();
-            dev.upload_f32(&v, &dims, sem)
+            read_f32_ckpt(ckpt, name, shape)
         };
 
-        let post_quant_w = load_bf16(
+        queue_bf16(
             "post_quant_conv.weight",
             &[c, c, 1, 1],
             &[c as i64, c as i64],
         )?;
-        let post_quant_b = load_bf16("post_quant_conv.bias", &[c], &[c as i64])?;
-        let proj_in_w = load_bf16("decoder.proj_in.weight", &[d, c], &[d as i64, c as i64])?;
-        let proj_in_b = load_bf16("decoder.proj_in.bias", &[d], &[d as i64])?;
-        let register_tokens = load_bf16(
+        queue_bf16("post_quant_conv.bias", &[c], &[c as i64])?;
+        queue_bf16("decoder.proj_in.weight", &[d, c], &[d as i64, c as i64])?;
+        queue_bf16("decoder.proj_in.bias", &[d], &[d as i64])?;
+        queue_bf16(
             "decoder.register_tokens",
             &[1, spec.registers, d],
             &[spec.registers as i64, d as i64],
         )?;
 
-        let mut blocks = Vec::with_capacity(spec.layers);
+        let mut f32_blocks = Vec::with_capacity(spec.layers);
         for layer in 0..spec.layers {
             let p = format!("decoder.transformer_blocks.{layer}");
-            blocks.push(VaeBlockHbmWeights {
-                norm1: load_f32(&format!("{p}.norm1.weight"), &[d])?,
-                wq: load_bf16(
-                    &format!("{p}.attn.to_q.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                bq: load_bf16(&format!("{p}.attn.to_q.bias"), &[d], &[d as i64])?,
-                wk: load_bf16(
-                    &format!("{p}.attn.to_k.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                bk: load_bf16(&format!("{p}.attn.to_k.bias"), &[d], &[d as i64])?,
-                wv: load_bf16(
-                    &format!("{p}.attn.to_v.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                bv: load_bf16(&format!("{p}.attn.to_v.bias"), &[d], &[d as i64])?,
-                wout: load_bf16(
-                    &format!("{p}.attn.to_out.0.weight"),
-                    &[d, d],
-                    &[d as i64, d as i64],
-                )?,
-                bout: load_bf16(&format!("{p}.attn.to_out.0.bias"), &[d], &[d as i64])?,
-                scale1: load_f32(&format!("{p}.scale1"), &[d])?,
-                norm2: load_f32(&format!("{p}.norm2.weight"), &[d])?,
-                wff0: load_bf16(
-                    &format!("{p}.ff.net.0.proj.weight"),
-                    &[2 * f, d],
-                    &[(2 * f) as i64, d as i64],
-                )?,
-                bff0: load_bf16(
-                    &format!("{p}.ff.net.0.proj.bias"),
-                    &[2 * f],
-                    &[(2 * f) as i64],
-                )?,
-                wff2: load_bf16(
-                    &format!("{p}.ff.net.2.weight"),
-                    &[d, f],
-                    &[d as i64, f as i64],
-                )?,
-                bff2: load_bf16(&format!("{p}.ff.net.2.bias"), &[d], &[d as i64])?,
-                scale2: load_f32(&format!("{p}.scale2"), &[d])?,
-            });
+            queue_bf16(
+                &format!("{p}.attn.to_q.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_q.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.attn.to_k.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_k.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.attn.to_v.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_v.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.attn.to_out.0.weight"),
+                &[d, d],
+                &[d as i64, d as i64],
+            )?;
+            queue_bf16(&format!("{p}.attn.to_out.0.bias"), &[d], &[d as i64])?;
+            queue_bf16(
+                &format!("{p}.ff.net.0.proj.weight"),
+                &[2 * f, d],
+                &[(2 * f) as i64, d as i64],
+            )?;
+            queue_bf16(
+                &format!("{p}.ff.net.0.proj.bias"),
+                &[2 * f],
+                &[(2 * f) as i64],
+            )?;
+            queue_bf16(
+                &format!("{p}.ff.net.2.weight"),
+                &[d, f],
+                &[d as i64, f as i64],
+            )?;
+            queue_bf16(&format!("{p}.ff.net.2.bias"), &[d], &[d as i64])?;
+            f32_blocks.push([
+                read_f32(&format!("{p}.norm1.weight"), &[d])?,
+                read_f32(&format!("{p}.scale1"), &[d])?,
+                read_f32(&format!("{p}.norm2.weight"), &[d])?,
+                read_f32(&format!("{p}.scale2"), &[d])?,
+            ]);
         }
-        let norm_out_w = load_f32("decoder.norm_out.weight", &[d])?;
-        let norm_out_b = load_f32("decoder.norm_out.bias", &[d])?;
-        let proj_out_w = load_bf16(
+        queue_bf16(
             "decoder.proj_out.weight",
             &[patch_width, d],
             &[patch_width as i64, d as i64],
         )?;
-        let proj_out_b = load_bf16(
+        queue_bf16(
             "decoder.proj_out.bias",
             &[patch_width],
             &[patch_width as i64],
         )?;
+        drop(queue_bf16);
+        let norm_out_w_host = read_f32("decoder.norm_out.weight", &[d])?;
+        let norm_out_b_host = read_f32("decoder.norm_out.bias", &[d])?;
+
+        for ev in done_events.drain(..) {
+            ev.wait().context("await image VAE weight host release")?;
+        }
+        drop(host_bf16);
+
+        let mut bufs = bf16_bufs.into_iter();
+        let mut next_buf = || bufs.next().context("missing staged image VAE BF16 buffer");
+        let post_quant_w = next_buf()?;
+        let post_quant_b = next_buf()?;
+        let proj_in_w = next_buf()?;
+        let proj_in_b = next_buf()?;
+        let register_tokens = next_buf()?;
+
+        let d_dims = [d as i64];
+        let mut blocks = Vec::with_capacity(spec.layers);
+        for [norm1_h, scale1_h, norm2_h, scale2_h] in f32_blocks {
+            blocks.push(VaeBlockHbmWeights {
+                norm1: dev.upload_f32(&norm1_h, &d_dims, sem)?,
+                wq: next_buf()?,
+                bq: next_buf()?,
+                wk: next_buf()?,
+                bk: next_buf()?,
+                wv: next_buf()?,
+                bv: next_buf()?,
+                wout: next_buf()?,
+                bout: next_buf()?,
+                scale1: dev.upload_f32(&scale1_h, &d_dims, sem)?,
+                norm2: dev.upload_f32(&norm2_h, &d_dims, sem)?,
+                wff0: next_buf()?,
+                bff0: next_buf()?,
+                wff2: next_buf()?,
+                bff2: next_buf()?,
+                scale2: dev.upload_f32(&scale2_h, &d_dims, sem)?,
+            });
+        }
+        let proj_out_w = next_buf()?;
+        let proj_out_b = next_buf()?;
+        let norm_out_w = dev.upload_f32(&norm_out_w_host, &d_dims, sem)?;
+        let norm_out_b = dev.upload_f32(&norm_out_b_host, &d_dims, sem)?;
+
+        for buf in [
+            &post_quant_w,
+            &post_quant_b,
+            &proj_in_w,
+            &proj_in_b,
+            &register_tokens,
+            &proj_out_w,
+            &proj_out_b,
+        ] {
+            buf.await_ready()
+                .context("await image VAE fixed BF16 weight")?;
+        }
+        for (layer, blk) in blocks.iter().enumerate() {
+            for buf in [
+                &blk.wq, &blk.bq, &blk.wk, &blk.bk, &blk.wv, &blk.bv, &blk.wout, &blk.bout,
+                &blk.wff0, &blk.bff0, &blk.wff2, &blk.bff2,
+            ] {
+                buf.await_ready()
+                    .with_context(|| format!("await image VAE block {layer} BF16 weight"))?;
+            }
+        }
         Ok(Self {
             post_quant_w,
             post_quant_b,
@@ -3093,9 +3587,8 @@ fn image_vae_block_workspace_bytes(spec: &ImageVaeSpec, batch: usize, tokens: us
     let d = spec.dim as u64;
     let h = spec.heads as u64;
     let f = spec.ffn as u64;
-    let base = b
-        .saturating_mul(t)
-        .saturating_mul(d * 4 + 3 * d * 2 + 3 * f * 2);
+    let per_tok = d.saturating_mul(10).saturating_add(f.saturating_mul(6));
+    let base = b.saturating_mul(t).saturating_mul(per_tok);
     let attn = b
         .saturating_mul(h)
         .saturating_mul(t)
@@ -3104,11 +3597,38 @@ fn image_vae_block_workspace_bytes(spec: &ImageVaeSpec, batch: usize, tokens: us
     base.saturating_add(attn).saturating_add(128 * 1024 * 1024)
 }
 
+/// Peak live activation buffers in HBM under depth-1 pipelining across `pre_exec`, `block_exec`, and `post_exec`.
+fn image_vae_live_act_hbm_bytes(
+    spec: &ImageVaeSpec,
+    tile_batch: usize,
+    tokens: usize,
+    patches: usize,
+    patch_w: usize,
+) -> u64 {
+    let b = tile_batch as u64;
+    let stream_bytes = b
+        .saturating_mul(tokens as u64)
+        .saturating_mul(spec.dim as u64)
+        .saturating_mul(4);
+    let post_bytes = b
+        .saturating_mul(patches as u64)
+        .saturating_mul(patch_w as u64)
+        .saturating_mul(2);
+    let z_bytes = b
+        .saturating_mul(patches as u64)
+        .saturating_mul(spec.latent_channels as u64)
+        .saturating_mul(2);
+    stream_bytes
+        .saturating_mul(2)
+        .saturating_add(stream_bytes.max(post_bytes).max(z_bytes))
+}
+
 /// Derives Image VAE tile batch size in `1..=tile_count` minimizing decode iterations under sensed `usable_hbm`.
 fn select_image_vae_tile_batch(
     spec: &ImageVaeSpec,
     tile_count: usize,
     tokens: usize,
+    patches: usize,
     patch_w: usize,
     usable_hbm: u64,
 ) -> Result<usize> {
@@ -3118,7 +3638,8 @@ fn select_image_vae_tile_batch(
     let mut best_iters = usize::MAX;
     for b in (1..=tile_count).rev() {
         let ws = image_vae_block_workspace_bytes(spec, b, tokens);
-        if total_weights.saturating_add(ws) <= usable_hbm {
+        let live_act = image_vae_live_act_hbm_bytes(spec, b, tokens, patches, patch_w);
+        if total_weights.saturating_add(ws).saturating_add(live_act) <= usable_hbm {
             let iters = tile_count.div_ceil(b);
             if iters < best_iters || (iters == best_iters && b < best_b) {
                 best_b = b;
@@ -3128,8 +3649,9 @@ fn select_image_vae_tile_batch(
     }
     if best_b == 0 {
         let min_ws = image_vae_block_workspace_bytes(spec, 1, tokens);
+        let min_live = image_vae_live_act_hbm_bytes(spec, 1, tokens, patches, patch_w);
         bail!(
-            "image VAE weights ({total_weights} B) + 1-tile workspace ({min_ws} B) exceed usable HBM ({usable_hbm} B)"
+            "image VAE weights ({total_weights} B) + 1-tile workspace ({min_ws} B) + live activations ({min_live} B) exceed usable HBM ({usable_hbm} B)"
         );
     }
     Ok(best_b)
@@ -3164,7 +3686,11 @@ fn vae_2d_rotary_table_inner(
     #[cfg(test)] transpose_hw: bool,
 ) -> Result<Vec<bf16>> {
     ensure!(
-        spec.rope_dims.is_multiple_of(4) && tile_lh > 0 && tile_lw > 0,
+        spec.rope_dims.is_multiple_of(4)
+            && spec.rope_theta.is_finite()
+            && spec.rope_theta > 0.0
+            && tile_lh > 0
+            && tile_lw > 0,
         "invalid VAE 2D RoPE geometry"
     );
     let per_axis = spec.rope_dims / 4;
@@ -3180,9 +3706,18 @@ fn vae_2d_rotary_table_inner(
         .map(|x| 2.0 * ((x as f32 + 0.5) / tile_lw as f32) - 1.0)
         .collect();
 
-    let suffix = spec.registers + 1;
-    let tokens = tile_lh * tile_lw + suffix;
-    let mut table = Vec::with_capacity(tokens * spec.rope_dims);
+    let suffix = spec
+        .registers
+        .checked_add(1)
+        .context("VAE 2D RoPE suffix overflow")?;
+    let tokens = tile_lh
+        .checked_mul(tile_lw)
+        .and_then(|n| n.checked_add(suffix))
+        .context("VAE 2D RoPE token count overflow")?;
+    let table_elems = tokens
+        .checked_mul(spec.rope_dims)
+        .context("VAE 2D RoPE table size overflow")?;
+    let mut table = Vec::with_capacity(table_elems);
     let mut angles = vec![0.0f32; half];
     for &hy in &h_grid {
         for &wx in &w_grid {
@@ -3232,13 +3767,59 @@ fn unpatchify_vae_tile_bf16(
     }
 }
 
-fn linear_blend_bf16(a: bf16, b: bf16, position: usize, extent: usize) -> bf16 {
-    let p = bf16::from_f32(position as f32).to_f32();
-    let w = bf16::from_f32(p / extent as f32);
-    let inv = bf16::from_f32(1.0f32 - w.to_f32());
-    let ta = bf16::from_f32(a.to_f32() * inv.to_f32());
-    let tb = bf16::from_f32(b.to_f32() * w.to_f32());
-    bf16::from_f32(ta.to_f32() + tb.to_f32())
+pub(super) fn validate_stitch_axis(
+    starts: &[usize],
+    overlaps: &[usize],
+    tile_len: usize,
+    canvas_len: usize,
+    axis: &str,
+) -> Result<()> {
+    ensure!(
+        !starts.is_empty() && tile_len > 0 && canvas_len > 0,
+        "stitch_tiles invalid {axis} extent: tiles={} tile_len={tile_len} canvas_len={canvas_len}",
+        starts.len()
+    );
+    ensure!(
+        overlaps.len() == starts.len() - 1,
+        "stitch_tiles {axis} overlap count {} != {}",
+        overlaps.len(),
+        starts.len() - 1
+    );
+    ensure!(
+        starts[0] == 0,
+        "stitch_tiles {axis} starts[0]={} must be 0",
+        starts[0]
+    );
+    for (i, &overlap) in overlaps.iter().enumerate() {
+        ensure!(
+            overlap < tile_len,
+            "stitch_tiles {axis} overlap[{i}]={overlap} >= tile_len={tile_len}"
+        );
+        let step = tile_len - overlap;
+        let expected_next = starts[i]
+            .checked_add(step)
+            .with_context(|| format!("stitch_tiles {axis} start[{i}] overflow"))?;
+        ensure!(
+            starts[i + 1] == expected_next,
+            "stitch_tiles {axis} start[{}]={} != expected {expected_next}",
+            i + 1,
+            starts[i + 1]
+        );
+        ensure!(
+            starts[i + 1] < canvas_len,
+            "stitch_tiles {axis} start[{}]={} >= canvas_len={canvas_len}",
+            i + 1,
+            starts[i + 1]
+        );
+    }
+    let last_end = starts[starts.len() - 1]
+        .checked_add(tile_len)
+        .with_context(|| format!("stitch_tiles {axis} end overflow"))?;
+    ensure!(
+        last_end >= canvas_len,
+        "stitch_tiles {axis} tiles end at {last_end} < canvas_len={canvas_len}"
+    );
+    Ok(())
 }
 
 /// Stitches raw planar BF16 tiles `[rows * cols, channels, tile_h, tile_w]` onto `[channels, canvas_h, canvas_w]`
@@ -3250,52 +3831,177 @@ pub(crate) fn stitch_tiles_bf16(
     canvas_extent: [usize; 2],
 ) -> Result<Vec<bf16>> {
     let [canvas_h, canvas_w] = canvas_extent;
-    let rows = tiles.rows.0.len();
-    let cols = tiles.cols.0.len();
-    let tile_h = tiles.height;
-    let tile_w = tiles.width;
-    let tile_plane = tile_h * tile_w;
-    let tile_size = channels * tile_plane;
-    ensure!(
-        tiles_data.len() == rows * cols * tile_size,
-        "stitch_tiles_bf16 tile buffer length mismatch"
-    );
-    let canvas_plane = canvas_h * canvas_w;
-    let mut canvas = vec![bf16::ZERO; channels * canvas_plane];
     let row_starts = &tiles.rows.0;
     let row_overlaps = &tiles.rows.1;
     let col_starts = &tiles.cols.0;
     let col_overlaps = &tiles.cols.1;
+    let rows = row_starts.len();
+    let cols = col_starts.len();
+    let tile_h = tiles.height;
+    let tile_w = tiles.width;
 
-    for y_out in 0..canvas_h {
-        let mut r = 0usize;
-        while r + 1 < rows && row_starts[r + 1] <= y_out {
-            r += 1;
-        }
-        let y = y_out - row_starts[r];
-        for x_out in 0..canvas_w {
-            let mut c_tile = 0usize;
-            while c_tile + 1 < cols && col_starts[c_tile + 1] <= x_out {
-                c_tile += 1;
+    ensure!(channels > 0, "stitch_tiles_bf16 channels must be positive");
+    validate_stitch_axis(row_starts, row_overlaps, tile_h, canvas_h, "row")?;
+    validate_stitch_axis(col_starts, col_overlaps, tile_w, canvas_w, "col")?;
+
+    let tile_plane = tile_h
+        .checked_mul(tile_w)
+        .context("stitch_tiles_bf16 tile plane overflow")?;
+    let tile_size = channels
+        .checked_mul(tile_plane)
+        .context("stitch_tiles_bf16 tile size overflow")?;
+    let tile_count = rows
+        .checked_mul(cols)
+        .context("stitch_tiles_bf16 tile count overflow")?;
+    let expected_tiles_len = tile_count
+        .checked_mul(tile_size)
+        .context("stitch_tiles_bf16 total tile length overflow")?;
+    ensure!(
+        tiles_data.len() == expected_tiles_len,
+        "stitch_tiles_bf16 tile buffer length mismatch: got {} expected {expected_tiles_len}",
+        tiles_data.len()
+    );
+    let canvas_plane = canvas_h
+        .checked_mul(canvas_w)
+        .context("stitch_tiles_bf16 canvas plane overflow")?;
+    let canvas_len = channels
+        .checked_mul(canvas_plane)
+        .context("stitch_tiles_bf16 canvas length overflow")?;
+
+    let row_spans: Vec<(usize, usize, usize, usize)> = (0..rows)
+        .map(|r| {
+            let start = row_starts[r];
+            let end = if r + 1 < rows {
+                row_starts[r + 1]
+            } else {
+                canvas_h
+            };
+            let len = end - start;
+            let (ov, above_y0) = if r > 0 {
+                let full_ov = row_overlaps[r - 1];
+                (full_ov.min(len), tile_h - full_ov)
+            } else {
+                (0, 0)
+            };
+            (start, len, ov, above_y0)
+        })
+        .collect();
+    let row_weights: Vec<Vec<super::video_vae::BlendWeights>> = (0..rows)
+        .map(|r| {
+            let ov = row_spans[r].2;
+            if r > 0 && ov > 0 {
+                let full_ov = row_overlaps[r - 1];
+                (0..ov)
+                    .map(|y| super::video_vae::BlendWeights::new(y, full_ov))
+                    .collect()
+            } else {
+                Vec::new()
             }
-            let x = x_out - col_starts[c_tile];
-            let cur_tile = (r * cols + c_tile) * tile_size;
-            for ch in 0..channels {
-                let base = ch * tile_plane;
-                let mut v = tiles_data[cur_tile + base + y * tile_w + x];
-                if r > 0 && y < row_overlaps[r - 1] {
-                    let above_y = y + tile_h - row_overlaps[r - 1];
-                    let above_tile = ((r - 1) * cols + c_tile) * tile_size;
-                    let a = tiles_data[above_tile + base + above_y * tile_w + x];
-                    v = linear_blend_bf16(a, v, y, row_overlaps[r - 1]);
+        })
+        .collect();
+
+    let col_spans: Vec<(usize, usize, usize, usize)> = (0..cols)
+        .map(|c_tile| {
+            let start = col_starts[c_tile];
+            let end = if c_tile + 1 < cols {
+                col_starts[c_tile + 1]
+            } else {
+                canvas_w
+            };
+            let len = end - start;
+            let (ov, left_x0) = if c_tile > 0 {
+                let full_ov = col_overlaps[c_tile - 1];
+                (full_ov.min(len), tile_w - full_ov)
+            } else {
+                (0, 0)
+            };
+            (start, len, ov, left_x0)
+        })
+        .collect();
+    let col_weights: Vec<Vec<super::video_vae::BlendWeights>> = (0..cols)
+        .map(|c_tile| {
+            let ov = col_spans[c_tile].2;
+            if c_tile > 0 && ov > 0 {
+                let full_ov = col_overlaps[c_tile - 1];
+                (0..ov)
+                    .map(|x| super::video_vae::BlendWeights::new(x, full_ov))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    let mut canvas = vec![bf16::ZERO; canvas_len];
+    for (ch, canvas_ch) in canvas.chunks_exact_mut(canvas_plane).enumerate() {
+        let ch_tile_off = ch * tile_plane;
+        for (r, &(row_start, r_len, v_ov, above_y0)) in row_spans.iter().enumerate() {
+            let r_w = &row_weights[r];
+            for (c_tile, &(col_start, c_len, h_ov, left_x0)) in col_spans.iter().enumerate() {
+                let c_w = &col_weights[c_tile];
+                let cur_base = (r * cols + c_tile) * tile_size + ch_tile_off;
+                let above_base = if v_ov > 0 {
+                    ((r - 1) * cols + c_tile) * tile_size + ch_tile_off
+                } else {
+                    0
+                };
+                let left_base = if h_ov > 0 {
+                    (r * cols + c_tile - 1) * tile_size + ch_tile_off
+                } else {
+                    0
+                };
+
+                // Rows `0..v_ov`: vertical blend against tile above, then horizontal blend on `0..h_ov`.
+                for (y, &vy) in r_w.iter().enumerate() {
+                    let dst_off = (row_start + y) * canvas_w + col_start;
+                    let dst_row = &mut canvas_ch[dst_off..dst_off + c_len];
+                    let cur_off = cur_base + y * tile_w;
+                    let cur_row = &tiles_data[cur_off..cur_off + c_len];
+                    let above_off = above_base + (above_y0 + y) * tile_w;
+                    let above_row = &tiles_data[above_off..above_off + c_len];
+                    if h_ov > 0 {
+                        let left_off = left_base + y * tile_w + left_x0;
+                        let left_ov = &tiles_data[left_off..left_off + h_ov];
+                        for ((((dst, &cur), &above), &left), &hx) in dst_row[..h_ov]
+                            .iter_mut()
+                            .zip(&cur_row[..h_ov])
+                            .zip(&above_row[..h_ov])
+                            .zip(left_ov)
+                            .zip(c_w)
+                        {
+                            let vert = vy.apply(above, cur);
+                            *dst = hx.apply(left, vert);
+                        }
+                    }
+                    for ((dst, &cur), &above) in dst_row[h_ov..]
+                        .iter_mut()
+                        .zip(&cur_row[h_ov..])
+                        .zip(&above_row[h_ov..])
+                    {
+                        *dst = vy.apply(above, cur);
+                    }
                 }
-                if c_tile > 0 && x < col_overlaps[c_tile - 1] {
-                    let left_x = x + tile_w - col_overlaps[c_tile - 1];
-                    let left_tile = (r * cols + c_tile - 1) * tile_size;
-                    let a = tiles_data[left_tile + base + y * tile_w + left_x];
-                    v = linear_blend_bf16(a, v, x, col_overlaps[c_tile - 1]);
+
+                // Rows `v_ov..r_len`: horizontal blend on `0..h_ov`, contiguous copy on `h_ov..c_len`.
+                for y in v_ov..r_len {
+                    let dst_off = (row_start + y) * canvas_w + col_start;
+                    let dst_row = &mut canvas_ch[dst_off..dst_off + c_len];
+                    let cur_off = cur_base + y * tile_w;
+                    let cur_row = &tiles_data[cur_off..cur_off + c_len];
+                    if h_ov > 0 {
+                        let left_off = left_base + y * tile_w + left_x0;
+                        let left_ov = &tiles_data[left_off..left_off + h_ov];
+                        for (((dst, &cur), &left), &hx) in dst_row[..h_ov]
+                            .iter_mut()
+                            .zip(&cur_row[..h_ov])
+                            .zip(left_ov)
+                            .zip(c_w)
+                        {
+                            *dst = hx.apply(left, cur);
+                        }
+                    }
+                    dst_row[h_ov..].copy_from_slice(&cur_row[h_ov..]);
                 }
-                canvas[ch * canvas_plane + y_out * canvas_w + x_out] = v;
             }
         }
     }
@@ -3538,36 +4244,579 @@ mod tests {
     fn select_image_vae_tile_batch_scales_with_hbm_and_rejects_overflow() -> Result<()> {
         let spec = test_vae_spec();
         let patch_w = spec.single_frame().patch_width();
-        let tokens = 16 * 16 + spec.registers + 1;
+        let patches = 16 * 16;
+        let tokens = patches + spec.registers + 1;
         let gib = 1024 * 1024 * 1024u64;
         let total_weights = image_vae_total_weight_bytes(&spec, tokens, patch_w);
 
         // 1024x1024 (25 tiles) fits in a single pass on v5e1 (15 GiB) and v6e1 (30 GiB) without a 16-tile cap.
         assert_eq!(
-            select_image_vae_tile_batch(&spec, 25, tokens, patch_w, 15 * gib)?,
+            select_image_vae_tile_batch(&spec, 25, tokens, patches, patch_w, 15 * gib)?,
             25
         );
         assert_eq!(
-            select_image_vae_tile_batch(&spec, 25, tokens, patch_w, 30 * gib)?,
+            select_image_vae_tile_batch(&spec, 25, tokens, patches, patch_w, 30 * gib)?,
             25
         );
 
-        // Tight 1 GiB HBM where hardcoded 16-tile batch overflows (~1.11 GiB) scales down cleanly to 8 tiles (2 passes).
-        let ws16 = image_vae_block_workspace_bytes(&spec, 16, tokens);
-        assert!(total_weights + ws16 > gib);
-        let tight_b = select_image_vae_tile_batch(&spec, 16, tokens, patch_w, gib)?;
-        assert_eq!(tight_b, 8);
-        assert!(total_weights + image_vae_block_workspace_bytes(&spec, tight_b, tokens) <= gib);
+        // Tight 1 GiB HBM accounts for depth-1 live activations and scales down to 6 tiles (3 passes).
+        let ws8 = image_vae_block_workspace_bytes(&spec, 8, tokens);
+        let live8 = image_vae_live_act_hbm_bytes(&spec, 8, tokens, patches, patch_w);
+        assert!(total_weights + ws8 <= gib);
+        assert!(total_weights + ws8 + live8 > gib);
+        let tight_b = select_image_vae_tile_batch(&spec, 16, tokens, patches, patch_w, gib)?;
+        assert_eq!(tight_b, 6);
+        assert!(
+            total_weights
+                + image_vae_block_workspace_bytes(&spec, tight_b, tokens)
+                + image_vae_live_act_hbm_bytes(&spec, tight_b, tokens, patches, patch_w)
+                <= gib
+        );
 
-        // Usable HBM below 1-tile requirement errors explicitly.
-        let min_need = total_weights + image_vae_block_workspace_bytes(&spec, 1, tokens);
-        let err = select_image_vae_tile_batch(&spec, 16, tokens, patch_w, min_need - 1)
-            .expect_err("HBM below 1-tile footprint must error");
+        // Usable HBM below 1-tile weights + workspace + live activations errors explicitly.
+        let min_ws = image_vae_block_workspace_bytes(&spec, 1, tokens);
+        let min_live = image_vae_live_act_hbm_bytes(&spec, 1, tokens, patches, patch_w);
+        let min_need = total_weights + min_ws + min_live;
+        assert_eq!(
+            select_image_vae_tile_batch(&spec, 16, tokens, patches, patch_w, min_need)?,
+            1
+        );
+        let err = select_image_vae_tile_batch(&spec, 16, tokens, patches, patch_w, min_need - 1)
+            .expect_err("HBM below 1-tile footprint including live activations must error");
         assert!(
             err.to_string().contains("exceed usable HBM"),
             "unexpected error: {err:#}"
         );
-        assert!(select_image_vae_tile_batch(&spec, 0, tokens, patch_w, 15 * gib).is_err());
+        assert!(select_image_vae_tile_batch(&spec, 0, tokens, patches, patch_w, 15 * gib).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stitch_tiles_bf16_validates_geometry_and_matches_naive_bit_exact() -> Result<()> {
+        fn stitch_naive(
+            tiles_data: &[bf16],
+            tiles: &VaeTiles,
+            channels: usize,
+            [canvas_h, canvas_w]: [usize; 2],
+        ) -> Vec<bf16> {
+            let rows = tiles.rows.0.len();
+            let cols = tiles.cols.0.len();
+            let tile_h = tiles.height;
+            let tile_w = tiles.width;
+            let tile_plane = tile_h * tile_w;
+            let tile_size = channels * tile_plane;
+            let canvas_plane = canvas_h * canvas_w;
+            let mut canvas = vec![bf16::ZERO; channels * canvas_plane];
+            let blend = |a: bf16, b: bf16, pos: usize, ext: usize| -> bf16 {
+                let p = bf16::from_f32(pos as f32).to_f32();
+                let w = bf16::from_f32(p / ext as f32);
+                let inv = bf16::from_f32(1.0f32 - w.to_f32());
+                let ta = bf16::from_f32(a.to_f32() * inv.to_f32());
+                let tb = bf16::from_f32(b.to_f32() * w.to_f32());
+                bf16::from_f32(ta.to_f32() + tb.to_f32())
+            };
+            for y_out in 0..canvas_h {
+                let mut r = 0usize;
+                while r + 1 < rows && tiles.rows.0[r + 1] <= y_out {
+                    r += 1;
+                }
+                let y = y_out - tiles.rows.0[r];
+                for x_out in 0..canvas_w {
+                    let mut c_tile = 0usize;
+                    while c_tile + 1 < cols && tiles.cols.0[c_tile + 1] <= x_out {
+                        c_tile += 1;
+                    }
+                    let x = x_out - tiles.cols.0[c_tile];
+                    let cur_tile = (r * cols + c_tile) * tile_size;
+                    for ch in 0..channels {
+                        let base = ch * tile_plane;
+                        let mut v = tiles_data[cur_tile + base + y * tile_w + x];
+                        if r > 0 && y < tiles.rows.1[r - 1] {
+                            let above_y = y + tile_h - tiles.rows.1[r - 1];
+                            let above_tile = ((r - 1) * cols + c_tile) * tile_size;
+                            let a = tiles_data[above_tile + base + above_y * tile_w + x];
+                            v = blend(a, v, y, tiles.rows.1[r - 1]);
+                        }
+                        if c_tile > 0 && x < tiles.cols.1[c_tile - 1] {
+                            let left_x = x + tile_w - tiles.cols.1[c_tile - 1];
+                            let left_tile = (r * cols + c_tile - 1) * tile_size;
+                            let a = tiles_data[left_tile + base + y * tile_w + left_x];
+                            v = blend(a, v, x, tiles.cols.1[c_tile - 1]);
+                        }
+                        canvas[ch * canvas_plane + y_out * canvas_w + x_out] = v;
+                    }
+                }
+            }
+            canvas
+        }
+
+        // 3x4 multi-tile coprime layout with varying overlaps across 3 channels.
+        let coprime_tiles = VaeTiles {
+            height: 11,
+            width: 13,
+            rows: (vec![0, 7, 15], vec![4, 3]),
+            cols: (vec![0, 9, 17, 24], vec![4, 5, 6]),
+        };
+        let raw: Vec<bf16> = (0..12 * 3 * 11 * 13)
+            .map(|i| bf16::from_f32(((i * 37 + 19) % 251) as f32 / 64.0 - 2.0))
+            .collect();
+        let got = stitch_tiles_bf16(&raw, &coprime_tiles, 3, [26, 37])?;
+        let want = stitch_naive(&raw, &coprime_tiles, 3, [26, 37]);
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "coprime stitch diverged from naive reference"
+        );
+
+        // Triple-overlap layout where overlap exceeds per-tile owned span (v_ov > r_len).
+        let heavy_tiles = VaeTiles {
+            height: 5,
+            width: 5,
+            rows: (vec![0, 2, 4], vec![3, 3]),
+            cols: (vec![0, 2, 4], vec![3, 3]),
+        };
+        let heavy_raw: Vec<bf16> = (0..9 * 2 * 5 * 5)
+            .map(|i| bf16::from_f32(((i * 29 + 7) % 199) as f32 / 32.0 - 3.0))
+            .collect();
+        let heavy_got = stitch_tiles_bf16(&heavy_raw, &heavy_tiles, 2, [9, 9])?;
+        let heavy_want = stitch_naive(&heavy_raw, &heavy_tiles, 2, [9, 9]);
+        assert!(
+            heavy_got
+                .iter()
+                .zip(&heavy_want)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+
+        // Zero-overlap abutting tiles.
+        let abut_tiles = VaeTiles {
+            height: 4,
+            width: 5,
+            rows: (vec![0, 4], vec![0]),
+            cols: (vec![0, 5], vec![0]),
+        };
+        let abut_raw: Vec<bf16> = (0..4 * 3 * 4 * 5)
+            .map(|i| bf16::from_f32(((i * 17 + 3) % 127) as f32 / 16.0))
+            .collect();
+        let abut_got = stitch_tiles_bf16(&abut_raw, &abut_tiles, 3, [8, 10])?;
+        let abut_want = stitch_naive(&abut_raw, &abut_tiles, 3, [8, 10]);
+        assert!(
+            abut_got
+                .iter()
+                .zip(&abut_want)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+
+        // Malformed geometry, OOB, cross-channel gap, and overflow cases error.
+        let buf_2x2 = [bf16::ONE; 4 * 2 * 16];
+        let bad_cases = [
+            // Non-zero first start.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (vec![1, 3], vec![2]),
+                    cols: (vec![0, 2], vec![2]),
+                },
+                2,
+                [6, 6],
+            ),
+            // Overlap >= tile height.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (vec![0, 2], vec![5]),
+                    cols: (vec![0, 2], vec![2]),
+                },
+                2,
+                [6, 6],
+            ),
+            // Gap between tiles where y >= tile_h.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (vec![0, 5], vec![0]),
+                    cols: (vec![0, 2], vec![2]),
+                },
+                2,
+                [9, 6],
+            ),
+            // Last tile does not cover canvas_h.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (vec![0, 2], vec![2]),
+                    cols: (vec![0, 2], vec![2]),
+                },
+                2,
+                [7, 6],
+            ),
+            // Overlap count mismatch.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (vec![0, 2], Vec::new()),
+                    cols: (vec![0, 2], vec![2]),
+                },
+                2,
+                [6, 6],
+            ),
+            // Empty starts.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (Vec::new(), Vec::new()),
+                    cols: (vec![0], Vec::new()),
+                },
+                2,
+                [4, 4],
+            ),
+            // Zero channels.
+            (
+                VaeTiles {
+                    height: 4,
+                    width: 4,
+                    rows: (vec![0], Vec::new()),
+                    cols: (vec![0], Vec::new()),
+                },
+                0,
+                [4, 4],
+            ),
+            // Tile element multiplication overflow.
+            (
+                VaeTiles {
+                    height: usize::MAX,
+                    width: 2,
+                    rows: (vec![0], Vec::new()),
+                    cols: (vec![0], Vec::new()),
+                },
+                2,
+                [4, 2],
+            ),
+        ];
+        for (tiles, ch, extent) in &bad_cases {
+            assert!(
+                stitch_tiles_bf16(&buf_2x2, tiles, *ch, *extent).is_err(),
+                "malformed VaeTiles {tiles:?} ch={ch} extent={extent:?} must error"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn splice_vision_rows_and_conditioner_inputs_reject_malformed_and_non_finite() -> Result<()> {
+        let mut embeds = [bf16::from_f32(1.0); 5 * 4];
+        let vis = [bf16::from_f32(2.0); 2 * 4];
+        let valid_splices = [crate::vision_input::SpliceRange {
+            chunk_rows: 1..3,
+            feature_rows: 0..2,
+        }];
+
+        // Inverted SpliceRange with both ranges having len() == 0 errors.
+        let (c_hi, c_lo) = (std::hint::black_box(3usize), 1usize);
+        let (f_hi, f_lo) = (std::hint::black_box(2usize), 0usize);
+        let inverted_both = [crate::vision_input::SpliceRange {
+            chunk_rows: c_hi..c_lo,
+            feature_rows: f_hi..f_lo,
+        }];
+        assert!(splice_vision_rows(&mut embeds, &vis, &inverted_both, 4).is_err());
+
+        let inverted_feat = [crate::vision_input::SpliceRange {
+            chunk_rows: 1..3,
+            feature_rows: f_hi..f_lo,
+        }];
+        assert!(splice_vision_rows(&mut embeds, &vis, &inverted_feat, 4).is_err());
+
+        // Non-empty splices with empty merged_vision error.
+        assert!(splice_vision_rows(&mut embeds, &[], &valid_splices, 4).is_err());
+
+        // Non-finite values (NaN and Inf) in merged_vision error.
+        let mut nan_vis = vis;
+        nan_vis[3] = bf16::NAN;
+        assert!(splice_vision_rows(&mut embeds, &nan_vis, &valid_splices, 4).is_err());
+        let mut inf_vis = vis;
+        inf_vis[0] = bf16::INFINITY;
+        assert!(splice_vision_rows(&mut embeds, &inf_vis, &valid_splices, 4).is_err());
+
+        // Conditioner input validation: prompt_rows mismatch, deepstack overflow, and text-only deepstack.
+        let plan_5 = PositionPlan::text(5, 5)?;
+        let mut text_embeds = [bf16::ONE; 3 * 4];
+        assert!(
+            prepare_conditioner_inputs(
+                &MultimodalConditionerInput {
+                    token_ids: &[1, 2, 3],
+                    pos_plan: &plan_5,
+                    merged_vision: &[],
+                    deepstack: &[],
+                },
+                &mut text_embeds,
+                4,
+            )
+            .is_err()
+        );
+        let plan_3 = PositionPlan::text(3, 3)?;
+        let too_many_ds = vec![vec![bf16::ONE; 4]; TEXT_ENCODER_LAYER + 1];
+        assert!(
+            prepare_conditioner_inputs(
+                &MultimodalConditionerInput {
+                    token_ids: &[1, 2, 3],
+                    pos_plan: &plan_3,
+                    merged_vision: &[],
+                    deepstack: &too_many_ds,
+                },
+                &mut text_embeds,
+                4,
+            )
+            .is_err()
+        );
+        let orphan_ds = [vec![bf16::ONE; 4]];
+        assert!(
+            prepare_conditioner_inputs(
+                &MultimodalConditionerInput {
+                    token_ids: &[1, 2, 3],
+                    pos_plan: &plan_3,
+                    merged_vision: &[],
+                    deepstack: &orphan_ds,
+                },
+                &mut text_embeds,
+                4,
+            )
+            .is_err()
+        );
+        let splices = prepare_conditioner_inputs(
+            &MultimodalConditionerInput {
+                token_ids: &[1, 2, 3],
+                pos_plan: &plan_3,
+                merged_vision: &[],
+                deepstack: &[],
+            },
+            &mut text_embeds,
+            4,
+        )?;
+        assert!(splices.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn head_chunk_helpers_enforce_exact_divisibility() {
+        for heads in [1usize, 3, 6, 7, 12, 13, 15, 32, 42, 56, 64] {
+            for rows in [1usize, 128, 129, 256, 512, 513, 2048] {
+                let q_hc = qwen_head_chunk(rows, heads);
+                assert!(
+                    q_hc > 0 && heads.is_multiple_of(q_hc),
+                    "qwen_head_chunk({rows}, {heads}) = {q_hc} does not divide {heads}"
+                );
+                let r_hc = refiner_head_chunk(rows, heads);
+                assert!(
+                    r_hc > 0 && heads.is_multiple_of(r_hc),
+                    "refiner_head_chunk({rows}, {heads}) = {r_hc} does not divide {heads}"
+                );
+            }
+        }
+        assert_eq!(qwen_head_chunk(256, 6), 6);
+        assert_eq!(qwen_head_chunk(1024, 6), 3);
+        assert_eq!(qwen_head_chunk(256, 12), 6);
+        assert_eq!(qwen_head_chunk(1024, 12), 4);
+        assert_eq!(qwen_head_chunk(256, 15), 5);
+        assert_eq!(qwen_head_chunk(1024, 15), 3);
+        assert_eq!(qwen_head_chunk(256, 64), 8);
+        assert_eq!(qwen_head_chunk(1024, 64), 4);
+        assert_eq!(refiner_head_chunk(256, 6), 6);
+        assert_eq!(refiner_head_chunk(1024, 6), 2);
+        assert_eq!(refiner_head_chunk(256, 12), 6);
+        assert_eq!(refiner_head_chunk(1024, 12), 2);
+        assert_eq!(refiner_head_chunk(256, 15), 5);
+        assert_eq!(refiner_head_chunk(1024, 15), 1);
+        assert_eq!(refiner_head_chunk(256, 56), 8);
+        assert_eq!(refiner_head_chunk(1024, 56), 2);
+        assert_eq!(refiner_head_chunk(256, 42), 7);
+    }
+
+    #[test]
+    fn qwen_layer_bytes_widens_u32_and_checks_u64_and_disk_layers_counts_pageable() -> Result<()> {
+        fn make_spec(
+            hidden: u32,
+            q_width: u32,
+            kv_heads: u32,
+            head_dim: u32,
+            intermediate: u32,
+        ) -> ModelSpec {
+            ModelSpec {
+                abi_version: 1,
+                architecture: Architecture::Qwen3Vl,
+                hidden,
+                intermediate,
+                vocab: 1024,
+                q_heads: 64,
+                kv_heads,
+                head_dim,
+                q_width,
+                max_position: 4096,
+                rms_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                rotary_dim: head_dim,
+                linear_format: crate::model_spec::LinearFormat::Bf16,
+                expert_format: None,
+                eos: vec![0],
+                layers: Vec::new(),
+                moe: None,
+                gdn: None,
+                glm5_next: None,
+                deepseek_v41: None,
+                logit_softcap: None,
+                per_layer_input: None,
+                canvas_length: None,
+                diffusion: None,
+                mtp_layers: 0,
+                vision: None,
+                audio: None,
+            }
+        }
+
+        // Production Qwen3-VL-32B layer bytes.
+        let prod = make_spec(5120, 8192, 8, 128, 25600);
+        assert_eq!(qwen_layer_bytes(&prod)?, 975_196_672);
+
+        // kv_heads * head_dim exceeds u32::MAX (10^10 > 2^32 - 1) and fits in u64.
+        let wide_u32 = make_spec(2, 0, 100_000, 100_000, 0);
+        assert_eq!(qwen_layer_bytes(&wide_u32)?, 80_000_400_008);
+
+        // True u64 overflow returns an error.
+        let overflow_u64 = make_spec(u32::MAX, 0, u32::MAX, u32::MAX, 0);
+        assert!(qwen_layer_bytes(&overflow_u64).is_err());
+
+        // When has_pinned_host == false, PageableHostStreamed layers stream from mmap and count in disk_layers.
+        let gib = 1024 * 1024 * 1024u64;
+        let layer_bytes = qwen_layer_bytes(&prod)?;
+        let no_pinned_ample = TpuTopology {
+            chip_kind: "TPU test".into(),
+            hbm_limit_bytes: 32 * gib,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: 160 * gib,
+            has_pinned_host: false,
+            h2d_bytes_per_s: None,
+        };
+        let placements =
+            derive_conditioner_host_placements(&no_pinned_ample, layer_bytes, TEXT_ENCODER_LAYER)?;
+        assert!(
+            placements
+                .iter()
+                .all(|&p| p == BlockPlacement::PageableHostStreamed)
+        );
+        let (pinned, disk) = conditioner_layer_counts(&placements);
+        assert_eq!(pinned, 0);
+        assert_eq!(disk, TEXT_ENCODER_LAYER);
+
+        let no_pinned_tight = TpuTopology {
+            host_available_bytes: 16 * gib,
+            ..no_pinned_ample
+        };
+        let mixed =
+            derive_conditioner_host_placements(&no_pinned_tight, layer_bytes, TEXT_ENCODER_LAYER)?;
+        let (mixed_pinned, mixed_disk) = conditioner_layer_counts(&mixed);
+        assert_eq!(mixed_pinned, 0);
+        assert_eq!(mixed_disk, TEXT_ENCODER_LAYER);
+        Ok(())
+    }
+
+    #[test]
+    fn image_dit_plan_accounts_for_refined_text_and_refiner_staging_slot() -> Result<()> {
+        let spec = ImageSpec {
+            heads: 56,
+            head_dim: 128,
+            hidden: 5376,
+            layers: 50,
+            refiner_layers: 2,
+            ffn: 14336,
+            in_channels: 24,
+            patch: [1, 2, 2],
+            text_dim: 5120,
+            freq_dim: 256,
+            time_hidden: 5376,
+            time_dim: 2688,
+            rope_freq_dim: 16,
+            rope_theta: 10_000.0,
+            norm_eps: 1e-5,
+            qk_norm_eps: 1e-5,
+            final_norm_eps: 1e-5,
+            pdd_heads: 6,
+        };
+        let gib = 1024 * 1024 * 1024u64;
+        let mib = 1024 * 1024u64;
+        let active_block = active_dit_block_bytes(&spec);
+        let non_weight = 512 * mib;
+        let compiled_peak = active_block + non_weight;
+        let (text_rows, total_rows, adaln_pairs) = (1024usize, 4096usize, 14usize);
+        let refined_text_bytes = (text_rows * spec.hidden * 2) as u64;
+        let base_ws = (spec.layers * adaln_pairs * 6 * spec.hidden * 2) as u64
+            + DIT_ACTIVE_BLOCK_BYTES_HEADROOM
+            + (total_rows * spec.hidden * 4) as u64
+            + refined_text_bytes
+            + non_weight;
+
+        // Streamed v5e1 plan includes refined_text_bytes without double-charging refiner staging.
+        let v5e1 = TpuTopology {
+            chip_kind: "TPU v5 lite".into(),
+            hbm_limit_bytes: 16 * gib,
+            hbm_baseline_used_bytes: 0,
+            host_available_bytes: 64 * gib,
+            has_pinned_host: true,
+            h2d_bytes_per_s: None,
+        };
+        let streamed = derive_image_dit_plan(
+            &v5e1,
+            &spec,
+            (text_rows, total_rows, adaln_pairs),
+            active_block,
+            compiled_peak,
+        )?;
+        assert_eq!(streamed.prefetch_depth, 2);
+        assert_eq!(streamed.exec_workspace_bytes, base_ws);
+
+        // Tight all-resident boundary (50 blocks fit without refiner slot, fail with 770.7 MB slot) spills.
+        let target_usable = base_ws + 50 * active_block + 128 * mib;
+        let tight_all_res = TpuTopology {
+            chip_kind: "TPU large".into(),
+            hbm_limit_bytes: 64 * gib,
+            hbm_baseline_used_bytes: 60 * gib - target_usable,
+            host_available_bytes: 64 * gib,
+            has_pinned_host: true,
+            h2d_bytes_per_s: None,
+        };
+        let spilled = derive_image_dit_plan(
+            &tight_all_res,
+            &spec,
+            (text_rows, total_rows, adaln_pairs),
+            active_block,
+            compiled_peak,
+        )?;
+        assert!(spilled.prefetch_depth >= 1);
+        assert!(spilled.count(BlockPlacement::HbmResident) < 50);
+        assert_eq!(spilled.exec_workspace_bytes, base_ws);
+        assert!(spilled.hbm_peak_accounted_bytes() <= spilled.usable_hbm_bytes);
+
+        // Ample 64 GiB HBM keeps all 50 blocks resident with prefetch_depth==0 and accounts for refiner slot.
+        let ample = TpuTopology {
+            hbm_baseline_used_bytes: 0,
+            ..tight_all_res
+        };
+        let all_res = derive_image_dit_plan(
+            &ample,
+            &spec,
+            (text_rows, total_rows, adaln_pairs),
+            active_block,
+            compiled_peak,
+        )?;
+        assert_eq!(all_res.prefetch_depth, 0);
+        assert_eq!(all_res.count(BlockPlacement::HbmResident), 50);
+        assert_eq!(all_res.exec_workspace_bytes, base_ws + active_block);
+        assert!(all_res.hbm_peak_accounted_bytes() <= all_res.usable_hbm_bytes);
         Ok(())
     }
 }
