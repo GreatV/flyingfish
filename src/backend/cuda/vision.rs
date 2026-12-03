@@ -35,6 +35,8 @@ pub(crate) const D: u32 = 72;
 const MT: u32 = 64;
 const KT: u32 = 64;
 const ATTN_THREADS: u32 = 128;
+/// Threads per window-attention CTA, one per (window, head, query row).
+const WINDOW_THREADS: u32 = 128;
 const ROPE_THREADS: u32 = 256;
 const MERGE: u32 = 2;
 const HIDDEN: u32 = 1152;
@@ -113,11 +115,13 @@ pub(crate) struct PatchGrid {
 
 /// Vision attention packing: image `b`'s real rows are `[cu_seqlens[b], cu_seqlens[b + 1])` in `grids` order;
 /// its keys occupy `[k_bases[b], k_bases[b + 1])`, rounded up to a KT tile; every `k_bases[b]` is a multiple of KT.
+/// A window packing holds `merge x merge` windows whose keys are their real rows, unpadded.
 #[derive(Clone, Debug)]
 pub(crate) struct PatchPacking {
     grids: Vec<PatchGrid>,
     cu_seqlens: Vec<i32>,
     k_bases: Vec<i32>,
+    windows: bool,
 }
 
 impl PatchPacking {
@@ -160,6 +164,32 @@ impl PatchPacking {
             grids: grids.to_vec(),
             cu_seqlens: cu,
             k_bases: kb,
+            windows: false,
+        })
+    }
+
+    /// `count` windows of `MERGE x MERGE` consecutive rows; each window's keys are its own rows.
+    pub(crate) fn windows(count: usize) -> Result<Self> {
+        let window = (MERGE * MERGE) as usize;
+        ensure!(
+            count > 0,
+            "vision window attention requires at least one window"
+        );
+        ensure!(
+            count
+                .checked_mul(window)
+                .and_then(|rows| rows.checked_mul(HQ as usize))
+                .is_some_and(|n| n <= i32::MAX as usize),
+            "{count} vision windows exceed the kernel's 32-bit extents"
+        );
+        let bases: Vec<i32> = (0..=count)
+            .map(|w| i32::try_from(w * window))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            grids: vec![PatchGrid { h: MERGE, w: MERGE }; count],
+            cu_seqlens: bases.clone(),
+            k_bases: bases,
+            windows: true,
         })
     }
 
@@ -364,7 +394,7 @@ impl VisionAttnOps {
         let krows = packing.padded_rows();
         let nblocks = u32::try_from(packing.images())?;
         ensure!(
-            nblocks > 0 && nblocks <= u32::from(u16::MAX),
+            nblocks > 0 && (packing.windows || nblocks <= u32::from(u16::MAX)),
             "image count {nblocks} exceeds the grid z limit"
         );
 
@@ -417,7 +447,11 @@ impl VisionAttnOps {
         )?;
 
         let module = cubin::module(&device.ctx, "vision_attn")?;
-        let attn = module.load_function("vision_attn_kernel")?;
+        let attn = module.load_function(if packing.windows {
+            "vision_window_attn_kernel"
+        } else {
+            "vision_attn_kernel"
+        })?;
         let rope =
             cubin::module(&device.ctx, "vision_rope")?.load_function("vision_rope_kernel")?;
 
@@ -430,10 +464,22 @@ impl VisionAttnOps {
             block_dim: (ROPE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let attn_cfg = LaunchConfig {
-            grid_dim: (max_n.div_ceil(u64::from(MT)) as u32, HQ, nblocks),
-            block_dim: (ATTN_THREADS, 1, 1),
-            shared_mem_bytes: 0,
+        let attn_cfg = if packing.windows {
+            LaunchConfig {
+                grid_dim: (
+                    (u64::from(rows) * u64::from(HQ)).div_ceil(u64::from(WINDOW_THREADS)) as u32,
+                    1,
+                    1,
+                ),
+                block_dim: (WINDOW_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        } else {
+            LaunchConfig {
+                grid_dim: (max_n.div_ceil(u64::from(MT)) as u32, HQ, nblocks),
+                block_dim: (ATTN_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            }
         };
         Ok(VisionAttnPlan {
             rope,
@@ -1416,6 +1462,146 @@ mod probe {
         );
 
         eprintln!("Q38_VISION_BINDER_PROBE PASS");
+        Ok(())
+    }
+
+    /// F64 2x2 window attention from the stored 16-bit inputs, token-major `[rows, 16, 72]`; window `w`
+    /// attends to the 4 rows starting at `4 * w + shift` (mod rows).
+    fn window_reference(q: &[f32], k: &[f32], v: &[f32], rows: usize, shift: usize) -> Vec<f64> {
+        let (hq, d) = (HQ as usize, D as usize);
+        let scale = 1.0 / (d as f64).sqrt();
+        let mut out = vec![0f64; rows * hq * d];
+        for h in 0..hq {
+            for row in 0..rows {
+                let base = row - row % 4 + shift;
+                let keys: Vec<usize> = (0..4).map(|j| (base + j) % rows).collect();
+                let s: Vec<f64> = keys
+                    .iter()
+                    .map(|&key| {
+                        (0..d)
+                            .map(|c| {
+                                f64::from(q[(h * rows + row) * d + c])
+                                    * f64::from(k[(h * rows + key) * d + c])
+                            })
+                            .sum::<f64>()
+                            * scale
+                    })
+                    .collect();
+                let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let p: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+                let sum: f64 = p.iter().sum();
+                for c in 0..d {
+                    out[(row * hq + h) * d + c] = keys
+                        .iter()
+                        .zip(&p)
+                        .map(|(&key, &w)| w * f64::from(v[(h * rows + key) * d + c]))
+                        .sum::<f64>()
+                        / sum;
+                }
+            }
+        }
+        out
+    }
+
+    /// Window attention against F64 on 280 windows (1,120 rows): the bar is twice the largest error of
+    /// rounding the F64 result to the stored 16-bit format; windows shifted by one row must exceed it.
+    #[test]
+    #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
+    fn vision_window_attention_matches_f64_within_twice_the_rounding_floor() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window not acknowledged"
+        );
+        let device = Device::new(0)?;
+        let fp16 = device.info.arch.fp16_stored_half();
+        let s = &device.stream;
+        let (hq, d, rows) = (HQ as usize, D as usize, 1120usize);
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut planes = [(); 3].map(|_| vec![bf16::ZERO; hq * rows * d]);
+        for (i, plane) in planes.iter_mut().enumerate() {
+            for x in plane.iter_mut() {
+                *x = bf16::from_f32((0.5 + 0.25 * i as f32) * rng.next());
+            }
+        }
+        let [q, k, v] = &planes;
+        let mut devs = Vec::with_capacity(planes.len());
+        for p in &planes {
+            devs.push(s.clone_htod(&encode_runtime_half(fp16, p)?)?);
+        }
+        let dev_o = s.alloc_zeros::<bf16>(rows * hq * d)?;
+        let head_major = [rows as u64 * d as u64, d as u64, 1];
+        let shape = [HQ, rows as u32, D];
+        let bindings = VisionAttnBindings {
+            q_in: view(&devs[0], s, shape, head_major)?,
+            k_in: view(&devs[1], s, shape, head_major)?,
+            v: view(&devs[2], s, shape, head_major)?,
+            o: TensorMut(view(
+                &dev_o,
+                s,
+                [rows as u32, HQ, D],
+                [hq as u64 * d as u64, d as u64, 1],
+            )?),
+        };
+        let spec = VisionSpec {
+            rope: false,
+            ..VisionSpec::q38()
+        };
+        let packing = PatchPacking::windows(rows / 4)?;
+        let plan = VisionAttnOps::prepare(&device, &spec, &packing, bindings)?;
+        let req = VisionAttnOps::workspace(&spec, &packing)?;
+        let scratch_buf = s.alloc_zeros::<u8>(req.bytes as usize)?;
+        let (sp, _hold) = scratch_buf.device_ptr(s);
+        // The caller writes unrotated K into the attention plane.
+        let k_plane = plan.padded_key_ptr(&Scratch {
+            ptr: sp,
+            bytes: req.bytes,
+        });
+        let (k_ptr, _k_hold) = devs[1].device_ptr(s);
+        unsafe {
+            super::super::copy::dtod_raw(k_plane, k_ptr, hq * rows * d * 2, s)?;
+        }
+        VisionAttnOps::run(
+            &plan,
+            s,
+            Scratch {
+                ptr: sp,
+                bytes: req.bytes,
+            },
+        )?;
+        s.synchronize()?;
+        let got = decode_runtime_half(fp16, &s.clone_dtoh(&dev_o)?);
+        let decode = |p: &[bf16]| decode_runtime_half(fp16, &encode_runtime_half(fp16, p).unwrap());
+        let (qf, kf, vf) = (decode(q), decode(k), decode(v));
+        let reference = window_reference(&qf, &kf, &vf, rows, 0);
+        let shifted = window_reference(&qf, &kf, &vf, rows, 1);
+        let round = |x: f64| -> f64 {
+            if fp16 {
+                half::f16::from_f64(x).to_f64()
+            } else {
+                bf16::from_f64(x).to_f64()
+            }
+        };
+        let floor = reference
+            .iter()
+            .map(|&x| (round(x) - x).abs())
+            .fold(0f64, f64::max);
+        let max_err = |r: &[f64]| {
+            got.iter()
+                .zip(r)
+                .map(|(&g, &x)| (f64::from(g) - x).abs())
+                .fold(0f64, f64::max)
+        };
+        let (err, control) = (max_err(&reference), max_err(&shifted));
+        let bar = 2.0 * floor;
+        let pass = err <= bar && control > bar;
+        println!(
+            "VISION_WINDOW_ATTN fp16={fp16} rows={rows} err={err:.6e} floor={floor:.6e} bar={bar:.6e} shift_control={control:.6e} {}",
+            if pass { "PASS" } else { "FAIL" }
+        );
+        ensure!(
+            pass,
+            "window attention err {err} vs bar {bar}, control {control}"
+        );
         Ok(())
     }
 }
