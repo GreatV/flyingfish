@@ -492,9 +492,8 @@ fn repeat_flags(
     len: usize,
     sms: usize,
 ) -> Result<u32> {
-    use cudarc::driver::{LaunchConfig, PushKernelArg};
-    let blocks = u32::try_from(len.div_ceil(256).min(8 * sms))?;
-    ensure!(blocks > 0, "dense Lt repeat scan has no elements or SMs");
+    use cudarc::driver::PushKernelArg;
+    let blocks = scan_blocks(len, sms)?;
     stream.memset_zeros(flags)?;
     unsafe {
         stream
@@ -503,16 +502,57 @@ fn repeat_flags(
             .arg(&pair[1])
             .arg(&u64::try_from(len)?)
             .arg(&mut *flags)
-            .launch(LaunchConfig {
-                grid_dim: (blocks, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
+            .launch(scan_launch(blocks))?;
     }
     let mut bits = [0u32];
     stream.memcpy_dtoh(flags, &mut bits)?;
     stream.synchronize()?;
     Ok(bits[0])
+}
+
+/// Blocks of 256 threads a scan of `len` elements launches: one per 256 elements, at most 8 per SM.
+fn scan_blocks(len: usize, sms: usize) -> Result<u32> {
+    let blocks = u32::try_from(len.div_ceil(256).min(8 * sms))?;
+    ensure!(blocks > 0, "dense Lt scan has no elements or SMs");
+    Ok(blocks)
+}
+
+fn scan_launch(blocks: u32) -> cudarc::driver::LaunchConfig {
+    cudarc::driver::LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// `bf16_agreement_partials` of `len` BF16 pairs: five F64 a block, `blocks * 5` read back.
+fn agreement_partials(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    kernel: &cudarc::driver::CudaFunction,
+    partials: &mut cudarc::driver::CudaSlice<f64>,
+    pair: [u64; 2],
+    (len, sms): (usize, usize),
+) -> Result<Vec<f64>> {
+    use cudarc::driver::PushKernelArg;
+    let blocks = scan_blocks(len, sms)?;
+    let words = 5 * blocks as usize;
+    ensure!(
+        words <= partials.len(),
+        "dense Lt agreement partials exceed their buffer"
+    );
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(&pair[0])
+            .arg(&pair[1])
+            .arg(&u64::try_from(len)?)
+            .arg(&mut *partials)
+            .launch(scan_launch(blocks))?;
+    }
+    let mut host = vec![0f64; words];
+    stream.memcpy_dtoh(&partials.slice(..words), &mut host)?;
+    stream.synchronize()?;
+    Ok(host)
 }
 
 fn flags_match(bits: u32) -> Result<bool> {
@@ -540,29 +580,23 @@ struct Agreement {
 }
 
 impl Agreement {
-    fn read(&mut self, a: u64, b: u64, len: usize) -> Result<()> {
-        let mut lhs = vec![bf16::ZERO; len.min(1 << 20)];
-        let mut rhs = lhs.clone();
-        for at in (0..len).step_by(lhs.len()) {
-            let count = lhs.len().min(len - at);
-            let offset = u64::try_from(at * 2)?;
-            unsafe {
-                cudarc::driver::result::memcpy_dtoh_sync(&mut lhs[..count], a + offset)?;
-                cudarc::driver::result::memcpy_dtoh_sync(&mut rhs[..count], b + offset)?;
-            }
-            for (&reference, &trial) in lhs[..count].iter().zip(&rhs[..count]) {
-                let (x, y) = (reference.to_f32(), trial.to_f32());
-                ensure!(
-                    x.is_finite() && y.is_finite(),
-                    "nonfinite dense Lt setup output"
-                );
-                self.different |= reference.to_bits() != trial.to_bits();
-                let d = (x - y).abs();
-                self.largest = self.largest.max(d);
-                self.peak = self.peak.max(x.abs());
-                self.residual += f64::from(d).powi(2);
-                self.energy += f64::from(x).powi(2);
-            }
+    /// Folds `bf16_agreement_partials` blocks in index order.
+    fn fold(&mut self, partials: &[f64]) -> Result<()> {
+        let (blocks, rest) = partials.as_chunks::<5>();
+        ensure!(
+            rest.is_empty(),
+            "dense Lt agreement partials are not whole blocks"
+        );
+        for &[flags, largest, peak, residual, energy] in blocks {
+            ensure!(
+                flags == 0.0 || flags == 1.0,
+                "nonfinite dense Lt setup output"
+            );
+            self.different |= flags == 1.0;
+            self.largest = self.largest.max(largest as f32);
+            self.peak = self.peak.max(peak as f32);
+            self.residual += residual;
+            self.energy += energy;
         }
         Ok(())
     }
@@ -648,19 +682,15 @@ impl Blas {
                 agreement: Agreement::default(),
             });
         }
-        let scan = super::cubin::module(self.stream.context(), "q38_common")?
-            .load_function("bf16_repeat_flags")?;
+        let module = super::cubin::module(self.stream.context(), "q38_common")?;
+        let scan = module.load_function("bf16_repeat_flags")?;
+        let partial = module.load_function("bf16_agreement_partials")?;
+        let sms = self.skinny_device.0;
         let mut flags = self.stream.alloc_zeros::<u32>(1)?;
-        let mut compare = |a, b, n| {
-            repeat_flags(
-                &self.stream,
-                &scan,
-                &mut flags,
-                [a, b],
-                n,
-                self.skinny_device.0,
-            )
-        };
+        let mut partials = self.stream.alloc_zeros::<f64>(5 * 8 * sms)?;
+        let mut compare = |a, b, n| repeat_flags(&self.stream, &scan, &mut flags, [a, b], n, sms);
+        let mut agree =
+            |a, b, n| agreement_partials(&self.stream, &partial, &mut partials, [a, b], (n, sms));
         let exact = desc.ffn_tail.is_some_and(|n| n > 0);
         let [reference, first] = copies.map(|c| c.ptr);
         let mut compared = 0;
@@ -687,7 +717,7 @@ impl Blas {
                 if exact {
                     trial.reference |= compare(reference, actual, count)?;
                 } else {
-                    trial.agreement.read(reference, actual, count)?;
+                    trial.agreement.fold(&agree(reference, actual, count)?)?;
                 }
                 if let Some(suffix) = &trial.suffix
                     && end > suffix_offset
@@ -1005,6 +1035,41 @@ impl Blas {
 mod tests {
     use super::*;
 
+    /// The per-element host fold `bf16_agreement_partials` replaces, over `len` BF16 pairs read back from `a`, `b`.
+    fn host_agreement(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        a: u64,
+        b: u64,
+        len: usize,
+    ) -> Result<Agreement> {
+        stream.synchronize()?;
+        let mut lhs = vec![bf16::ZERO; len.min(1 << 20)];
+        let mut rhs = lhs.clone();
+        let mut agreement = Agreement::default();
+        for at in (0..len).step_by(lhs.len()) {
+            let count = lhs.len().min(len - at);
+            let offset = u64::try_from(at * 2)?;
+            unsafe {
+                cudarc::driver::result::memcpy_dtoh_sync(&mut lhs[..count], a + offset)?;
+                cudarc::driver::result::memcpy_dtoh_sync(&mut rhs[..count], b + offset)?;
+            }
+            for (&reference, &trial) in lhs[..count].iter().zip(&rhs[..count]) {
+                let (x, y) = (reference.to_f32(), trial.to_f32());
+                ensure!(
+                    x.is_finite() && y.is_finite(),
+                    "nonfinite dense Lt setup output"
+                );
+                agreement.different |= reference.to_bits() != trial.to_bits();
+                let d = (x - y).abs();
+                agreement.largest = agreement.largest.max(d);
+                agreement.peak = agreement.peak.max(x.abs());
+                agreement.residual += f64::from(d).powi(2);
+                agreement.energy += f64::from(x).powi(2);
+            }
+        }
+        Ok(agreement)
+    }
+
     #[test]
     #[ignore = "CUDA window for production dense Lt repeat extents"]
     fn dense_repeat_matches_host_words() -> Result<()> {
@@ -1057,8 +1122,8 @@ mod tests {
                     )?;
                 }
                 let actual = flags_match(bits);
-                let mut oracle = Agreement::default();
-                let host = oracle.read(ap, bp, len).and_then(|()| oracle.accepts(true));
+                let host =
+                    host_agreement(stream, ap, bp, len).and_then(|oracle| oracle.accepts(true));
                 assert_eq!(
                     host.map_err(|e| e.to_string()),
                     expected.map_err(String::from)
@@ -1078,6 +1143,115 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// `|device - host| <= terms * f64::EPSILON * |host|`: twice the rounding bound of the host's sequential
+    /// F64 sum of `terms` positive values; exact when `host` is zero. 2026-12-03: corrected from `1e-12 * |host|`,
+    /// which was below the host fold's own rounding (4.5e-11 measured over 284,863,488 words).
+    fn within(device: f64, host: f64, terms: usize) -> bool {
+        if host == 0.0 {
+            device == 0.0
+        } else {
+            (device - host).abs() <= terms as f64 * f64::EPSILON * host.abs()
+        }
+    }
+
+    #[test]
+    #[ignore = "CUDA window for production dense Lt agreement extents"]
+    fn agreement_partials_match_the_host_fold_gpu() -> Result<()> {
+        use crate::backend::cuda::Device;
+        use cudarc::driver::DevicePtr;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let stream = &device.stream;
+        let kernel = crate::backend::cuda::cubin::module(&device.ctx, "q38_common")?
+            .load_function("bf16_agreement_partials")?;
+        let sms = device.info.sms;
+        let mut partials = stream.alloc_zeros::<f64>(5 * 8 * sms)?;
+        let len = 39_741 * 7_168;
+        let reference: Vec<bf16> = (0..len)
+            .map(|i| {
+                bf16::from_f32(
+                    ((i % 9_973) as f32 - 4_986.0) / 1_024.0 + (i % 101) as f32 / 4_096.0,
+                )
+            })
+            .collect();
+        let peak = reference
+            .iter()
+            .map(|v| v.to_f32().abs())
+            .fold(0f32, f32::max);
+        let bound = 2f32.powi(peak.log2().floor() as i32 - 7);
+        let planted = reference
+            .iter()
+            .position(|v| v.to_bits() == 0)
+            .context("pattern has no zero word")?;
+        let a = stream.clone_htod(&reference)?;
+        let mut b = stream.alloc_zeros::<bf16>(len)?;
+        let mut mismatches = 0;
+        for (name, expected) in [
+            ("identical", true),
+            ("ulp", true),
+            ("half_bound", true),
+            ("twice_bound", false),
+        ] {
+            let mut trial = reference.clone();
+            match name {
+                "ulp" => {
+                    for (i, value) in trial.iter_mut().enumerate() {
+                        if i % 9_973 == 17 {
+                            *value = bf16::from_bits(value.to_bits() ^ 1);
+                        }
+                    }
+                }
+                "half_bound" => trial[planted] = bf16::from_f32(0.5 * bound),
+                "twice_bound" => trial[planted] = bf16::from_f32(2.0 * bound),
+                _ => {}
+            }
+            stream.memcpy_htod(&trial, &mut b)?;
+            let (ap, _a) = a.device_ptr(stream);
+            let (bp, _b) = b.device_ptr(stream);
+            let host = host_agreement(stream, ap, bp, len)?;
+            let split = len / 2 + 1_009;
+            let whole: Vec<_> = std::iter::once(0..len).collect();
+            for (stripes, parts) in [(1, whole), (2, vec![0..split, split..len])] {
+                let mut gpu = Agreement::default();
+                for part in parts {
+                    let offset = (part.start * 2) as u64;
+                    gpu.fold(&agreement_partials(
+                        stream,
+                        &kernel,
+                        &mut partials,
+                        [ap + offset, bp + offset],
+                        (part.len(), sms),
+                    )?)?;
+                }
+                let (gpu_accepts, host_accepts) = (gpu.accepts(false)?, host.accepts(false)?);
+                let equal = gpu.different == host.different
+                    && gpu.largest.to_bits() == host.largest.to_bits()
+                    && gpu.peak.to_bits() == host.peak.to_bits()
+                    && within(gpu.residual, host.residual, len)
+                    && within(gpu.energy, host.energy, len)
+                    && gpu_accepts == host_accepts
+                    && host_accepts == expected;
+                println!(
+                    "DENSE_LT_AGREEMENT case={name} words={len} stripes={stripes} different={} largest={:?} peak={:?} bound={bound:?} residual_host={:?} residual_gpu={:?} energy_host={:?} energy_gpu={:?} accepts_host={host_accepts} accepts_gpu={gpu_accepts} expected={expected} status={}",
+                    gpu.different,
+                    gpu.largest,
+                    gpu.peak,
+                    host.residual,
+                    gpu.residual,
+                    host.energy,
+                    gpu.energy,
+                    if equal { "PASS" } else { "FAIL" }
+                );
+                mismatches += usize::from(!equal);
+            }
+        }
+        ensure!(mismatches == 0, "{mismatches} agreement cases differ");
         Ok(())
     }
 

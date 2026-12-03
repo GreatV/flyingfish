@@ -22,6 +22,57 @@ extern "C" __global__ void bf16_repeat_flags(const uint16_t* reference, const ui
         flags |= __shfl_down_sync(0xffffffff, flags, offset);
     if ((threadIdx.x & 31) == 0) atomicOr(result, flags);
 }
+
+// Per block of 256 threads, partials[5 * block + {0..4}] = {flags (bit 0 bits differ, bit 1 nonfinite), max |r - t|,
+// max |r|, sum (r - t)^2, sum r^2}; maxima in F32, sums in F64 without contraction, fixed tree order.
+extern "C" __global__ void bf16_agreement_partials(const uint16_t* reference, const uint16_t* trial,
+                                                   uint64_t count, double* partials) {
+    __shared__ double sums[2][256];
+    __shared__ float maxima[2][256];
+    __shared__ unsigned flags[256];
+    if (blockDim.x != 256) { __trap(); return; }
+    unsigned f = 0;
+    float largest = 0.0f, peak = 0.0f;
+    double residual = 0.0, energy = 0.0;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        const unsigned a = reference[i], b = trial[i];
+        const float x = __uint_as_float(a << 16), y = __uint_as_float(b << 16);
+        f |= unsigned(a != b);
+        f |= unsigned(!isfinite(x) || !isfinite(y)) << 1;
+        const float d = fabsf(__fsub_rn(x, y));
+        largest = fmaxf(largest, d);
+        peak = fmaxf(peak, fabsf(x));
+        const double dd = d, xx = x;
+        residual = __dadd_rn(residual, __dmul_rn(dd, dd));
+        energy = __dadd_rn(energy, __dmul_rn(xx, xx));
+    }
+    const unsigned t = threadIdx.x;
+    sums[0][t] = residual;
+    sums[1][t] = energy;
+    maxima[0][t] = largest;
+    maxima[1][t] = peak;
+    flags[t] = f;
+    __syncthreads();
+    for (unsigned half = 128; half; half /= 2) {
+        if (t < half) {
+            sums[0][t] = __dadd_rn(sums[0][t], sums[0][t + half]);
+            sums[1][t] = __dadd_rn(sums[1][t], sums[1][t + half]);
+            maxima[0][t] = fmaxf(maxima[0][t], maxima[0][t + half]);
+            maxima[1][t] = fmaxf(maxima[1][t], maxima[1][t + half]);
+            flags[t] |= flags[t + half];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        double* out = partials + 5 * uint64_t(blockIdx.x);
+        out[0] = double(flags[0]);
+        out[1] = maxima[0][0];
+        out[2] = maxima[1][0];
+        out[3] = sums[0][0];
+        out[4] = sums[1][0];
+    }
+}
 #endif
 
 template<typename T>
