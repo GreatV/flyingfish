@@ -388,6 +388,7 @@ pub(crate) struct AudioDecoder {
     kernels: AudioKernels,
     /// Activations resample around SnakeBeta (the definition); off only for the gate's control.
     alias_free: bool,
+    sm_count: usize,
 }
 
 /// Per-channel scratch rows of one decode, each sized for the widest `[T, C]` of the decoder: `a` holds a level's
@@ -410,6 +411,8 @@ impl AudioDecoder {
         budget: &mut super::H3Budget,
     ) -> Result<Self> {
         let s = &d.stream;
+        let sm_count = d.info.sms;
+        ensure!(sm_count > 0, "audio decoder device has no multiprocessors");
         let device_before = budget.device_remaining;
         let q38 = cubin::module(s.context(), "q38_common")?;
         let vision = cubin::module(s.context(), "vision_ops")?;
@@ -417,7 +420,7 @@ impl AudioDecoder {
             fold: q38.load_function("weight_norm_fold_f32")?,
             implicit: q38.load_function("conv1d_implicit_rows_f32")?,
             transpose: q38.load_function("transpose_f32")?,
-            conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
+            conv_transpose: q38.load_function("conv_transpose_oc_rows_f32")?,
             snake: q38.load_function("snake_beta_rows_f32")?,
             alias_free: q38.load_function("alias_free_activation_rows_f32")?,
             add_scale: q38.load_function("add_scale_f32")?,
@@ -515,6 +518,7 @@ impl AudioDecoder {
             conv_post,
             kernels,
             alias_free: true,
+            sm_count,
         })
     }
 
@@ -584,6 +588,128 @@ impl AudioDecoder {
                 .arg(&1u64)
                 .launch(flat(count))?;
         }
+        Ok(())
+    }
+
+    /// `time_tiles = (4 * sm_count).div_ceil(out).min(out_rows.div_ceil(256)).max(1)`.
+    fn transpose_time_tiles(sm_count: usize, out: usize, out_rows: usize) -> Result<usize> {
+        ensure!(
+            sm_count > 0 && out > 0 && out_rows > 0,
+            "transpose time tiles sm {sm_count} out {out} rows {out_rows}"
+        );
+        Ok(sm_count
+            .checked_mul(4)
+            .context("transpose sm tiles")?
+            .div_ceil(out)
+            .min(out_rows.div_ceil(256))
+            .max(1))
+    }
+
+    /// `y [rows * stride, out]` from `x [rows, input]`, weight `[input, out * kernel]`, trim 0.
+    /// Grid is `(out, time_tiles, 1)`, block `(256, 1, 1)`, dynamic shared `input * kernel * 4`.
+    fn launch_transpose_oc(
+        s: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        up: &ConvTranspose,
+        x: &CudaSlice<f32>,
+        y: &CudaSlice<f32>,
+        (rows, sm_count): (usize, usize),
+    ) -> Result<usize> {
+        ensure!(
+            rows > 0 && up.input > 0 && up.out > 0 && up.kernel > 0 && up.stride > 0,
+            "transpose conv {rows} x {} -> {} kernel {} stride {}",
+            up.input,
+            up.out,
+            up.kernel,
+            up.stride
+        );
+        ensure!(
+            up.kernel >= up.stride && (up.kernel - up.stride).is_multiple_of(2),
+            "transpose conv trim-0 kernel {} stride {}",
+            up.kernel,
+            up.stride
+        );
+        let pad = (up.kernel - up.stride) / 2;
+        ensure!(
+            up.kernel - 2 * pad == up.stride,
+            "transpose conv trim-0 pad {pad}"
+        );
+        let panel = up.input.checked_mul(up.kernel).context("transpose panel")?;
+        ensure!(
+            panel <= 12288,
+            "transpose panel {panel} exceeds 12288 floats"
+        );
+        let shared = u32::try_from(panel.checked_mul(4).context("transpose panel bytes")?)?;
+        let out_rows = rows.checked_mul(up.stride).context("transpose out rows")?;
+        let out_rows_i = i32::try_from(out_rows).context("transpose out rows")?;
+        let pad_i = i32::try_from(pad).context("transpose pad")?;
+        out_rows_i
+            .checked_sub(1)
+            .and_then(|last| last.checked_add(pad_i))
+            .context("transpose t + pad")?;
+        ensure!(
+            !std::ptr::eq(x, y) && !std::ptr::eq(&up.weight, y) && !std::ptr::eq(&up.bias, y),
+            "transpose conv aliases its output"
+        );
+        let x_n = rows
+            .checked_mul(up.input)
+            .context("transpose input extent")?;
+        let y_n = out_rows
+            .checked_mul(up.out)
+            .context("transpose output extent")?;
+        let w_n = up
+            .input
+            .checked_mul(up.out)
+            .and_then(|n| n.checked_mul(up.kernel))
+            .context("transpose weight extent")?;
+        ensure!(
+            x.len() >= x_n && y.len() >= y_n && up.weight.len() >= w_n && up.bias.len() >= up.out,
+            "transpose conv exceeds its buffers"
+        );
+        let tiles = Self::transpose_time_tiles(sm_count, up.out, out_rows)?;
+        let rows_i = i32::try_from(rows)?;
+        let input_i = i32::try_from(up.input)?;
+        let out_i = i32::try_from(up.out)?;
+        let kernel_i = i32::try_from(up.kernel)?;
+        let stride_i = i32::try_from(up.stride)?;
+        unsafe {
+            s.launch_builder(kernel)
+                .arg(&address(x, s)?)
+                .arg(&address(&up.weight, s)?)
+                .arg(&address(&up.bias, s)?)
+                .arg(&address(y, s)?)
+                .arg(&rows_i)
+                .arg(&input_i)
+                .arg(&out_i)
+                .arg(&kernel_i)
+                .arg(&stride_i)
+                .arg(&pad_i)
+                .arg(&0i32)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(up.out)?, u32::try_from(tiles)?, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: shared,
+                })?;
+        }
+        Ok(tiles)
+    }
+
+    fn conv_transpose(
+        &self,
+        s: &Arc<CudaStream>,
+        up: &ConvTranspose,
+        x: &CudaSlice<f32>,
+        y: &CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<()> {
+        Self::launch_transpose_oc(
+            s,
+            &self.kernels.conv_transpose,
+            up,
+            x,
+            y,
+            (rows, self.sm_count),
+        )?;
         Ok(())
     }
 
@@ -808,25 +934,7 @@ impl AudioDecoder {
         self.conv((s, blas), &self.conv_pre, (&w.b, rows), &w.a, None)?;
         for level in &self.levels {
             let up = &level.up;
-            unsafe {
-                s.launch_builder(&self.kernels.conv_transpose)
-                    .arg(&address(&w.a, s)?)
-                    .arg(&address(&up.weight, s)?)
-                    .arg(&address(&up.bias, s)?)
-                    .arg(&address(&w.b, s)?)
-                    .arg(&i32::try_from(rows)?)
-                    .arg(&i32::try_from(up.input)?)
-                    .arg(&i32::try_from(up.out)?)
-                    .arg(&i32::try_from(up.kernel)?)
-                    .arg(&i32::try_from(up.stride)?)
-                    .arg(&i32::try_from((up.kernel - up.stride) / 2)?)
-                    .arg(&0i32)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(rows * up.stride)?, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            }
+            self.conv_transpose(s, up, &w.a, &w.b, rows)?;
             rows *= up.stride;
             let c = up.out;
             let count = rows * c;
@@ -1153,13 +1261,15 @@ mod tests {
             fold: q38.load_function("weight_norm_fold_f32")?,
             implicit: q38.load_function("conv1d_implicit_rows_f32")?,
             transpose: q38.load_function("transpose_f32")?,
-            conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
+            conv_transpose: q38.load_function("conv_transpose_oc_rows_f32")?,
             snake: q38.load_function("snake_beta_rows_f32")?,
             alias_free: q38.load_function("alias_free_activation_rows_f32")?,
             add_scale: q38.load_function("add_scale_f32")?,
             clamp: q38.load_function("clamp_f32")?,
             bias_residual: vision.load_function("bias_residual_f32")?,
         };
+        let sm_count = device.info.sms;
+        ensure!(sm_count > 0, "audio decoder device has no multiprocessors");
         let decoder = AudioDecoder {
             spec: spec.clone(),
             in_proj: center_conv(s, (spec.latent_dim, spec.latent_channels, 1, 1), true)?,
@@ -1172,6 +1282,7 @@ mod tests {
             conv_post: center_conv(s, (1, 1, EDGE_KERNEL, 1), true)?,
             kernels,
             alias_free: true,
+            sm_count,
         };
         ensure!(
             decoder.alias_free
@@ -2115,6 +2226,470 @@ mod tests {
             ensure!(
                 private == 0 && scratch == 0 && group == 4096,
                 "{arch} conv1d_implicit_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
+            );
+        }
+        Ok(())
+    }
+
+    fn live_products(
+        rows: usize,
+        input: usize,
+        out: usize,
+        kernel: usize,
+        stride: usize,
+    ) -> Result<usize> {
+        let pad = (kernel - stride) / 2;
+        let mut taps = 0usize;
+        for t in 0..rows * stride {
+            let mut k = (t + pad) % stride;
+            while k < kernel {
+                let j = (t as isize + pad as isize - k as isize) / stride as isize;
+                if j >= 0 && (j as usize) < rows {
+                    taps = taps.checked_add(1).context("transpose taps")?;
+                }
+                k += stride;
+            }
+        }
+        taps.checked_mul(input)
+            .and_then(|n| n.checked_mul(out))
+            .context("transpose products")
+    }
+
+    fn transpose_signal(
+        rows: usize,
+        input: usize,
+        out: usize,
+        kernel: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut x = vec![0f32; rows * input];
+        for (i, value) in x.iter_mut().enumerate() {
+            let n = (i * 17 + 3) % 97;
+            *value = (n as f32) * 0.015f32 - 0.4f32;
+        }
+        let mut weight = vec![0f32; input * out * kernel];
+        for (i, value) in weight.iter_mut().enumerate() {
+            let n = (i * 13 + 5) % 89;
+            *value = (n as f32) * 0.02f32 - 0.3f32;
+        }
+        let mut bias = vec![0f32; out];
+        for (o, value) in bias.iter_mut().enumerate() {
+            *value = (o as f32) * 0.01f32 - 0.05f32;
+        }
+        (x, weight, bias)
+    }
+
+    /// Host f32 mul then add, k then c, matching `__fmul_rn` then `__fadd_rn`.
+    fn transpose_scalar(
+        x: &[f32],
+        w: &[f32],
+        bias: &[f32],
+        rows: usize,
+        input: usize,
+        out: usize,
+        kernel: usize,
+        stride: usize,
+    ) -> Vec<f32> {
+        let pad = (kernel - stride) / 2;
+        let out_rows = rows * stride;
+        let mut y = vec![0f32; out_rows * out];
+        for t in 0..out_rows {
+            for o in 0..out {
+                let mut acc = 0f32;
+                let tpad = t + pad;
+                let mut k = tpad % stride;
+                while k < kernel {
+                    let j = (t as isize + pad as isize - k as isize) / stride as isize;
+                    if j >= 0 && (j as usize) < rows {
+                        let row = j as usize * input;
+                        for c in 0..input {
+                            acc += x[row + c] * w[(c * out + o) * kernel + k];
+                        }
+                    }
+                    k += stride;
+                }
+                y[t * out + o] = acc + bias[o];
+            }
+        }
+        y
+    }
+
+    fn launch_transpose_rows(
+        s: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        y: &CudaSlice<f32>,
+        (rows, input, out, kernel, stride): (usize, usize, usize, usize, usize),
+    ) -> Result<()> {
+        let pad = i32::try_from((kernel - stride) / 2)?;
+        unsafe {
+            s.launch_builder(kernel)
+                .arg(&address(x, s)?)
+                .arg(&address(w, s)?)
+                .arg(&address(bias, s)?)
+                .arg(&address(y, s)?)
+                .arg(&i32::try_from(rows)?)
+                .arg(&i32::try_from(input)?)
+                .arg(&i32::try_from(out)?)
+                .arg(&i32::try_from(kernel)?)
+                .arg(&i32::try_from(stride)?)
+                .arg(&pad)
+                .arg(&0i32)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows * stride)?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn transpose_device(
+        s: &Arc<CudaStream>,
+        (panel, rows_fn): (&CudaFunction, &CudaFunction),
+        (x_h, w_h, b_h): (&[f32], &[f32], &[f32]),
+        (sms, rows, input, out, kernel, stride): (usize, usize, usize, usize, usize, usize),
+    ) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+        let x = s.clone_htod(x_h)?;
+        let weight = s.clone_htod(w_h)?;
+        let bias = s.clone_htod(b_h)?;
+        let n = rows * stride * out;
+        let y = s.alloc_zeros::<f32>(n)?;
+        let y_rows = s.alloc_zeros::<f32>(n)?;
+        let up = ConvTranspose {
+            weight,
+            bias,
+            input,
+            out,
+            kernel,
+            stride,
+        };
+        let tiles = AudioDecoder::launch_transpose_oc(s, panel, &up, &x, &y, (rows, sms))?;
+        launch_transpose_rows(
+            s,
+            rows_fn,
+            &x,
+            &up.weight,
+            &up.bias,
+            &y_rows,
+            (rows, input, out, kernel, stride),
+        )?;
+        s.synchronize().context("transpose conv")?;
+        Ok((s.clone_dtoh(&y)?, s.clone_dtoh(&y_rows)?, tiles))
+    }
+
+    /// Issued weight bytes are one global load per product. Time tiles follow the sm_count formula.
+    #[test]
+    fn transpose_weight_loads_and_time_tiles() -> Result<()> {
+        let spec = published_audio_spec();
+        ensure!(
+            spec.decoder_dim == 1024
+                && spec.decoder_rates == [5, 5, 2, 2, 2, 2, 2]
+                && spec.decoder_kernels == [9, 9, 4, 4, 4, 4, 4]
+                && spec.hop() == 800,
+            "published audio upsample spec"
+        );
+        let frames = 207usize;
+        ensure!(frames * spec.hop() == 165600, "published latent frames");
+        let frozen = [
+            (
+                207usize,
+                1024usize,
+                512usize,
+                9usize,
+                5usize,
+                1035usize,
+                18874368usize,
+                3898605568usize,
+                36864usize,
+            ),
+            (1035, 512, 256, 9, 5, 5175, 4718592, 4881645568, 18432),
+            (5175, 256, 128, 4, 2, 10350, 524288, 2712928256, 4096),
+            (10350, 128, 64, 4, 2, 20700, 131072, 1356529664, 2048),
+            (20700, 64, 32, 4, 2, 41400, 32768, 678281216, 1024),
+            (41400, 32, 16, 4, 2, 82800, 8192, 339144704, 512),
+            (82800, 16, 8, 4, 2, 165600, 2048, 169573376, 256),
+        ];
+        let mut rows = frames;
+        let mut channels = spec.decoder_dim;
+        let mut unique = 0usize;
+        let mut issued = 0usize;
+        let mut products = 0usize;
+        for (i, (&rate, &kernel)) in spec
+            .decoder_rates
+            .iter()
+            .zip(&spec.decoder_kernels)
+            .enumerate()
+        {
+            let (f_rows, f_in, f_out, f_k, f_stride, f_out_rows, f_uniq, f_iss, f_smem) = frozen[i];
+            let half = channels / 2;
+            ensure!(
+                rows == f_rows
+                    && channels == f_in
+                    && half == f_out
+                    && kernel == f_k
+                    && rate == f_stride,
+                "level {i} geometry"
+            );
+            let out_rows = rows * rate;
+            ensure!(out_rows == f_out_rows, "level {i} out rows");
+            let uniq = channels * half * kernel * 4;
+            let panel = channels * kernel * 4;
+            ensure!(
+                uniq == f_uniq && panel == f_smem && panel <= 49152,
+                "level {i} bytes"
+            );
+            let live = live_products(rows, channels, half, kernel, rate)?;
+            ensure!(
+                live.checked_mul(4).context("issued")? == f_iss,
+                "level {i} issued weight"
+            );
+            unique += uniq;
+            issued += f_iss;
+            products += live;
+            rows = out_rows;
+            channels = half;
+        }
+        ensure!(
+            unique == 24291328 && issued == 14036708352 && products == 3509177088,
+            "transpose weight loads unique {unique} issued {issued} products {products}"
+        );
+        let ladders = [
+            (128usize, [1usize, 2, 4, 8, 16, 32, 64], 32374784usize),
+            (132, [2, 3, 5, 9, 17, 33, 66], 56668160),
+            (40, [1, 1, 2, 3, 5, 10, 20], 25321472),
+            (76, [1, 2, 3, 5, 10, 19, 38], 31100928),
+        ];
+        for (sm, tiles, bytes) in ladders {
+            let mut sum = 0usize;
+            for (level, &expect) in frozen.iter().zip(tiles) {
+                let got = AudioDecoder::transpose_time_tiles(sm, level.2, level.5)?;
+                ensure!(got == expect, "sm {sm} out {} tiles {got}", level.2);
+                sum += level.6 * got;
+            }
+            ensure!(sum == bytes, "sm {sm} reloaded weight bytes {sum}");
+        }
+        ensure!(
+            AudioDecoder::transpose_time_tiles(0, 512, 1035).is_err(),
+            "sm_count 0"
+        );
+        ensure!(
+            AudioDecoder::transpose_time_tiles(128, 0, 1035).is_err(),
+            "out 0"
+        );
+        ensure!(
+            AudioDecoder::transpose_time_tiles(128, 512, 0).is_err(),
+            "out rows 0"
+        );
+        let (x, w, bias) = transpose_signal(1, 4, 3, 9);
+        let base = transpose_scalar(&x, &w, &bias, 1, 4, 3, 9, 5);
+        let mut dead = w.clone();
+        dead[0] += 0.25f32;
+        ensure!(dead[0].is_finite(), "k=0 control weight");
+        let stayed = transpose_scalar(&x, &dead, &bias, 1, 4, 3, 9, 5);
+        ensure!(
+            same_bits(&base, &stayed),
+            "k=0 weight changed the rows=1 sum"
+        );
+        let mut live_w = w;
+        live_w[2] += 0.25f32;
+        ensure!(live_w[2].is_finite(), "k=2 control weight");
+        let moved = transpose_scalar(&x, &live_w, &bias, 1, 4, 3, 9, 5);
+        ensure!(
+            !same_bits(&base, &moved),
+            "k=2 weight left the rows=1 sum unchanged"
+        );
+        Ok(())
+    }
+
+    /// Rows=1 and stride 2 match the host scalar. The 300-row shape uses at least two time tiles.
+    /// The seven published levels match `conv_transpose_rows_f32`.
+    #[test]
+    #[ignore = "requires the GPU"]
+    fn conv_transpose_oc_matches_reference() -> Result<()> {
+        let device = Device::new(0)?;
+        let sms = device.info.sms;
+        ensure!(sms > 0, "audio decoder device has no multiprocessors");
+        let s = &device.stream;
+        let q38 = cubin::module(s.context(), "q38_common")?;
+        let panel = q38.load_function("conv_transpose_oc_rows_f32")?;
+        let rows_fn = q38.load_function("conv_transpose_rows_f32")?;
+        let kernels = (&panel, &rows_fn);
+        let check_scalar =
+            |rows: usize, input: usize, out: usize, kernel: usize, stride: usize| -> Result<()> {
+                let (x, w, bias) = transpose_signal(rows, input, out, kernel);
+                let scalar = transpose_scalar(&x, &w, &bias, rows, input, out, kernel, stride);
+                let (got, reference, tiles) = transpose_device(
+                    s,
+                    kernels,
+                    (&x, &w, &bias),
+                    (sms, rows, input, out, kernel, stride),
+                )?;
+                ensure!(
+                    tiles == AudioDecoder::transpose_time_tiles(sms, out, rows * stride)?
+                        && same_bits(&got, &scalar)
+                        && same_bits(&got, &reference),
+                    "transpose panel at {rows} x {input} -> {out} k{kernel} s{stride} tiles {tiles}"
+                );
+                Ok(())
+            };
+        check_scalar(1, 4, 3, 9, 5)?;
+        check_scalar(2, 3, 5, 4, 2)?;
+        let (x, w, bias) = transpose_signal(1, 4, 3, 9);
+        let base = transpose_scalar(&x, &w, &bias, 1, 4, 3, 9, 5);
+        let mut dead = w.clone();
+        dead[0] += 0.25f32;
+        let (got_dead, ref_dead, _) =
+            transpose_device(s, kernels, (&x, &dead, &bias), (sms, 1, 4, 3, 9, 5))?;
+        ensure!(
+            same_bits(&got_dead, &base) && same_bits(&ref_dead, &base),
+            "k=0 weight changed the rows=1 sum"
+        );
+        let mut live = w;
+        live[2] += 0.25f32;
+        let moved = transpose_scalar(&x, &live, &bias, 1, 4, 3, 9, 5);
+        ensure!(
+            !same_bits(&moved, &base),
+            "k=2 weight left the rows=1 sum unchanged"
+        );
+        let (got_live, ref_live, _) =
+            transpose_device(s, kernels, (&x, &live, &bias), (sms, 1, 4, 3, 9, 5))?;
+        ensure!(
+            same_bits(&got_live, &moved) && same_bits(&ref_live, &moved),
+            "k=2 weight did not match the perturbed scalar"
+        );
+        let (rows, input, out, kernel, stride) = (300usize, 4usize, 2usize, 4usize, 2usize);
+        let (x, w, bias) = transpose_signal(rows, input, out, kernel);
+        let scalar = transpose_scalar(&x, &w, &bias, rows, input, out, kernel, stride);
+        let (got, reference, tiles) = transpose_device(
+            s,
+            kernels,
+            (&x, &w, &bias),
+            (sms, rows, input, out, kernel, stride),
+        )?;
+        ensure!(
+            tiles >= 2
+                && tiles == AudioDecoder::transpose_time_tiles(sms, out, rows * stride)?
+                && same_bits(&got, &scalar)
+                && same_bits(&got, &reference),
+            "multi-tile transpose tiles {tiles}"
+        );
+        let levels = [
+            (207usize, 1024usize, 512usize, 9usize, 5usize),
+            (1035, 512, 256, 9, 5),
+            (5175, 256, 128, 4, 2),
+            (10350, 128, 64, 4, 2),
+            (20700, 64, 32, 4, 2),
+            (41400, 32, 16, 4, 2),
+            (82800, 16, 8, 4, 2),
+        ];
+        for (rows, input, out, kernel, stride) in levels {
+            let (x, w, bias) = transpose_signal(rows, input, out, kernel);
+            let (got, reference, tiles) = transpose_device(
+                s,
+                kernels,
+                (&x, &w, &bias),
+                (sms, rows, input, out, kernel, stride),
+            )?;
+            ensure!(
+                tiles == AudioDecoder::transpose_time_tiles(sms, out, rows * stride)?
+                    && same_bits(&got, &reference),
+                "production transpose {rows} x {input} -> {out} tiles {tiles}"
+            );
+        }
+        Ok(())
+    }
+
+    /// STACK 0, LOCAL 0, and static SHARED 0 on every compiled arch.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn conv_transpose_oc_cubin_is_spill_free() -> Result<()> {
+        let sms = cubin::arches();
+        ensure!(!sms.is_empty(), "transpose panel cubin missing");
+        for &sm in sms {
+            let bytes = cubin::bytes("q38_common", sm)
+                .with_context(|| format!("q38_common cubin sm_{sm}"))?;
+            let path = std::env::temp_dir()
+                .join(format!("transpose-oc-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("transpose panel cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump resources")?;
+            let _ = std::fs::remove_file(&path);
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let usage_err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources sm_{sm} status {} {usage_err}",
+                resources.status
+            );
+            let (reg, stack, shared, local) =
+                function_resources(&usage, "conv_transpose_oc_rows_f32")
+                    .with_context(|| format!("sm_{sm} conv_transpose_oc_rows_f32"))?;
+            ensure!(
+                stack == 0 && local == 0 && shared == 0,
+                "sm_{sm} conv_transpose_oc_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Private segment 0, group segment 0, no scratch loads or stores, on every compiled arch.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn conv_transpose_oc_hsaco_is_spill_free() -> Result<()> {
+        let arches = cubin::rocm_arches();
+        ensure!(!arches.is_empty(), "transpose panel hsaco missing");
+        for arch in arches {
+            let bytes = cubin::rocm_bytes("q38_common", arch)
+                .with_context(|| format!("q38_common hsaco {arch}"))?;
+            let pid = std::process::id();
+            let hsaco = std::env::temp_dir().join(format!("transpose-oc-{pid}-{arch}.hsaco"));
+            let elf = std::env::temp_dir().join(format!("transpose-oc-{pid}-{arch}.elf"));
+            std::fs::write(&hsaco, bytes).context("write transpose panel hsaco")?;
+            let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
+                .arg("--type=o")
+                .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
+                .arg(format!("--input={}", hsaco.display()))
+                .arg(format!("--output={}", elf.display()))
+                .arg("--unbundle")
+                .output()
+                .context("clang-offload-bundler")?;
+            let _ = std::fs::remove_file(&hsaco);
+            ensure!(
+                unbundle.status.success(),
+                "clang-offload-bundler {arch} failed: {}",
+                String::from_utf8_lossy(&unbundle.stderr)
+            );
+            let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
+                .arg("--disassemble")
+                .arg(format!("--mcpu={arch}"))
+                .arg(&elf)
+                .output()
+                .context("llvm-objdump")?;
+            let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
+                .arg("--notes")
+                .arg(&elf)
+                .output()
+                .context("llvm-readelf")?;
+            let _ = std::fs::remove_file(&elf);
+            ensure!(
+                disasm.status.success() && notes.status.success(),
+                "llvm-objdump/llvm-readelf {arch} failed"
+            );
+            let disasm_text = String::from_utf8_lossy(&disasm.stdout);
+            let notes_text = String::from_utf8_lossy(&notes.stdout);
+            let body = rocm_kernel_disasm(&disasm_text, "conv_transpose_oc_rows_f32")
+                .context("conv_transpose_oc_rows_f32 missing from llvm-objdump")?;
+            let scratch =
+                body.matches("scratch_load").count() + body.matches("scratch_store").count();
+            let (private, group) = rocm_segment_sizes(&notes_text, "conv_transpose_oc_rows_f32")?;
+            ensure!(
+                private == 0 && scratch == 0 && group == 0,
+                "{arch} conv_transpose_oc_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
             );
         }
         Ok(())
