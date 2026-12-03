@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn media_feature_trace_decodes_physical_words() {
+    let words = [0x3c00, 0x3f80, 0xbc00].map(bf16::from_bits);
+    assert_eq!(media_feature_values(&words, true), [1.0, 1.875, -1.0]);
+    assert_eq!(
+        media_feature_values(&words, false),
+        [0.0078125, 1.0, -0.0078125]
+    );
+}
+
+#[test]
 fn llama_rejects_unsupported_draft_blocks_before_device_setup() -> Result<()> {
     let root = std::env::temp_dir().join(format!(
         "flyingfish-draft-block-{}-{}",

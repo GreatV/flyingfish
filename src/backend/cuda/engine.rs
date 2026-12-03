@@ -71,6 +71,17 @@ mod recurrent;
 #[path = "engine_vision.rs"]
 pub mod vision_runtime;
 
+fn media_feature_values(words: &[bf16], fp16: bool) -> Vec<f32> {
+    if fp16 {
+        words
+            .iter()
+            .map(|word| half::f16::from_bits(word.to_bits()).to_f32())
+            .collect()
+    } else {
+        words.iter().copied().map(bf16::to_f32).collect()
+    }
+}
+
 fn trace_value(
     trace: &mut Option<Target<'_>>,
     stream: &Arc<CudaStream>,
@@ -2334,7 +2345,7 @@ impl Engine {
         trace.add(
             "media_features".into(),
             vec![values.len() / width, width],
-            values.into_iter().map(bf16::to_f32).collect(),
+            media_feature_values(&values, self.device.info.arch.fp16_stored_half()),
         )
     }
 

@@ -3203,7 +3203,7 @@ impl Engine {
             trace.add(
                 "media_features".into(),
                 vec![plan.feature_rows(), self.model_spec.hidden as usize],
-                values.into_iter().map(bf16::to_f32).collect(),
+                media_feature_values(&values, self.device.info.arch.fp16_stored_half()),
             )?;
         }
         self.device
