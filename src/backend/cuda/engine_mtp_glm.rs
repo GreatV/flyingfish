@@ -1741,7 +1741,7 @@ mod decision_tests {
                 }
                 let reference = &values[selected * vocab..(selected + 1) * vocab];
                 let raw = stream.clone_dtoh(&cache)?;
-                let decoded = Engine::read_glm_cached_logits(stream, &cache.slice(..), &arch)?;
+                let decoded = Engine::read_cached_logits(stream, &cache.slice(..), &arch, None)?;
                 for ((&x, word), &y) in reference.iter().zip(&raw).zip(&decoded) {
                     let expected = if fp16 {
                         half::f16::from_f32(x).to_bits()
@@ -1786,7 +1786,7 @@ mod decision_tests {
                 let (plan, _, _) =
                     op.verify_and_cache(stream, &rows, &mut cache.slice_mut(..), 5, proposal, &[])?;
                 assert_eq!(plan.accepted, selected);
-                let decoded = Engine::read_glm_cached_logits(stream, &cache.slice(..), &arch)?;
+                let decoded = Engine::read_cached_logits(stream, &cache.slice(..), &arch, None)?;
                 assert!(decoded[0].is_finite() && decoded[1].is_finite());
                 assert_eq!(decoded[0], -decoded[1]);
                 let before = stream.clone_dtoh(&cache)?;
