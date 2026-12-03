@@ -1271,6 +1271,28 @@ fn parakeet_prediction_and_joint_match_reference() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires GPU lease and published encoder"]
+fn device_encoder_nonfinite_is_recoverable() -> Result<()> {
+    ensure!(std::env::var("FF_PARAKEET_GPU_WINDOW").as_deref() == Ok("granted"));
+    let model = PathBuf::from(std::env::var_os("FF_PARAKEET_MODEL").context("missing encoder")?);
+    let device = Device::new(0)?;
+    let encoder = ParakeetEncoder::load(&model, &device)?;
+    for value in [
+        f32::MAX,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -f32::MAX,
+    ] {
+        let mut values = [0.0f32; 513];
+        values[511] = value;
+        let buffer = device.stream.clone_htod(&values)?;
+        ensure!(encoder.check_device_encoder(&buffer).is_ok() == value.is_finite());
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires GPU lease and external decode fixtures"]
 fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
     ensure!(
@@ -1571,6 +1593,89 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
     ensure!(recorded_defects == 4, "unexpected decode defect count");
     println!(
         "PASS PARAKEET_DECODE cases=4 steps=460 media_swap=distinct production_pair_readback=8 recorded_defects=4"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive CUDA, published TDT weights and two frozen audio clips"]
+fn tdt_reuses_step_graphs_for_equal_physical_rows_gpu() -> Result<()> {
+    use super::engine_parakeet::TdtTrajectory;
+    ensure!(std::env::var("FF_PARAKEET_GPU_WINDOW").as_deref() == Ok("granted"));
+    let model =
+        PathBuf::from(std::env::var_os("FF_PARAKEET_MODEL").context("missing TDT weights")?);
+    let dir = PathBuf::from(
+        std::env::var_os("FF_PARAKEET_DECODE_FIXTURES").context("missing TDT clips")?,
+    );
+    let read = |name: &str| -> Result<(Vec<f32>, usize)> {
+        let bytes = std::fs::read(dir.join(format!("{name}.safetensors")))?;
+        let data = SafeTensors::deserialize(&bytes)?;
+        let valid = data
+            .tensor("attention_mask")?
+            .data()
+            .iter()
+            .filter(|&&v| v != 0)
+            .count();
+        Ok((f32_values(&data, "input_features")?, valid))
+    };
+    let (first, n1) = read("clip0")?;
+    let (second, n2) = read("clip1")?;
+    ensure!(n1 != n2 && first.len() > second.len());
+    let mut padded = second.clone();
+    padded.resize(first.len(), 0.);
+    let device = Device::new(0)?;
+    let mut tdt = ParakeetTdt::load(&model, &device)?;
+    let same =
+        |a: &(TdtTrajectory, Vec<Vec<f32>>), b: &(TdtTrajectory, Vec<Vec<f32>>)| -> Result<()> {
+            ensure!(
+                a.0.tokens == b.0.tokens
+                    && a.0.durations == b.0.durations
+                    && a.0.frames == b.0.frames
+                    && a.0.capacity == b.0.capacity
+                    && a.1.len() == b.1.len(),
+                "TDT reuse trajectory differs from independent execution"
+            );
+            for (left, right) in a.1.iter().zip(&b.1) {
+                ensure!(
+                    crate::verify::bit_mismatches("tdt graph reuse", left, right)? == 0,
+                    "TDT reuse logit row differs"
+                );
+            }
+            Ok(())
+        };
+    let original = tdt.decode_trace(&first, n1)?;
+    ensure!(tdt.graph_captures() == 2);
+    let reused = tdt.decode_trace(&padded, n2)?;
+    ensure!(
+        tdt.graph_captures() == 2,
+        "equal physical extent recaptured TDT graphs"
+    );
+    ensure!(
+        original.0.tokens != reused.0.tokens
+            && crate::verify::bit_mismatches("stale projection", &original.1[0], &reused.1[0])? > 0,
+        "different audio reused stale projection"
+    );
+    tdt.set_eager_steps(true);
+    same(&reused, &tdt.decode_trace(&padded, n2)?)?;
+    same(&original, &tdt.decode_trace(&first, n1)?)?;
+    ensure!(tdt.graph_captures() == 2);
+    tdt.set_eager_steps(false);
+    let resized = tdt.decode_trace(&second, n2)?;
+    ensure!(
+        tdt.graph_captures() == 4 && resized.0.capacity != reused.0.capacity,
+        "changed geometry retained the old graphs"
+    );
+    tdt.set_eager_steps(true);
+    same(&resized, &tdt.decode_trace(&second, n2)?)?;
+    tdt.reset()?;
+    tdt.set_eager_steps(false);
+    same(&resized, &tdt.decode_trace(&second, n2)?)?;
+    ensure!(
+        tdt.graph_captures() == 6,
+        "explicit reset retained captured TDT graphs"
+    );
+    println!(
+        "PASS TDT_GRAPH_REUSE equal_extent=2 captures+uploads resize=2 reset=2 stale_audio=detected graph_eager_logits=bitwise"
     );
     Ok(())
 }
