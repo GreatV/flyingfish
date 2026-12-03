@@ -1758,7 +1758,11 @@ fn convnext(op: &mut Op<'_>, block: &ConvNext, w: &Work, rows: i32) -> Result<()
     );
     let c = dev(&w.c, op.stream);
     ensure!(a != c, "ConvNeXt residual and output overlap");
-    let count = rows_u.checked_mul(LATENT).context("ConvNeXt output size")?;
+    let grid = LaunchConfig {
+        grid_dim: ((LATENT as u32).div_ceil(256), rows as u32, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
     unsafe {
         op.stream
             .launch_builder(&op.kernels.bias_scale_residual)
@@ -1769,7 +1773,7 @@ fn convnext(op: &mut Op<'_>, block: &ConvNext, w: &Work, rows: i32) -> Result<()
             .arg(&c)
             .arg(&(rows as u32))
             .arg(&(LATENT as u32))
-            .launch(ops::flat(count))?;
+            .launch(grid)?;
     }
     op.tick();
     Ok(())

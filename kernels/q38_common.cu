@@ -1425,16 +1425,23 @@ extern "C" __global__ void channel_scale_residual_f32(
 extern "C" __global__ void bias_scale_residual_f32(
     const float* residual, const float* branch, const float* bias, const float* scale,
     float* output, uint32_t rows, uint32_t width) {
+#if defined(__HIP__)
+#pragma clang fp contract(off)
+#endif
     if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
-        gridDim.y != 1 || gridDim.z != 1 || !residual || !branch || !bias ||
-        !scale || !output || !rows || !width) { __trap(); return; }
-    const uint64_t count = uint64_t(rows) * width;
-    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * 256) {
-        const uint32_t c = uint32_t(i % width);
-        const float biased = __fadd_rn(branch[i], bias[c]);
-        output[i] = __fadd_rn(residual[i], __fmul_rn(biased, scale[c]));
-    }
+        !rows || !width || gridDim.x != 1 + (width - 1) / 256 ||
+        gridDim.y != rows || gridDim.z != 1 || !residual || !branch ||
+        !bias || !scale || !output) { __trap(); return; }
+    const uint32_t c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= width) return;
+    const uint64_t i = uint64_t(blockIdx.y) * width + c;
+#if defined(__HIP__)
+    const float biased = branch[i] + bias[c];
+    output[i] = residual[i] + biased * scale[c];
+#else
+    const float biased = __fadd_rn(branch[i], bias[c]);
+    output[i] = __fadd_rn(residual[i], __fmul_rn(biased, scale[c]));
+#endif
 }
 
 // Condition fusion: out[t, h] = scale * sum_l w[l] * x[t, l*H + h], with x
