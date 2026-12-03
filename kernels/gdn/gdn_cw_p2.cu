@@ -887,6 +887,10 @@ void gdn_cw_p2_stage_h(const float* __restrict__ q,
 }
 
 
+// Stage A, per-channel gates. Off-diagonal 16x16 sub-blocks of the decayed K K^T and Q K^T go
+// through CW_MMA with operands x_r . e^{G_r - G_s} and k_c . e^{G_s - G_c} (s: the row sub-chunk's
+// first row; G is non-increasing, so both factors are in (0, 1]); the diagonal sub-blocks and the
+// triangular solve stay FP32 scalar; W = T (beta k . e^{G}) and U = T (beta v) go through CW_MMA.
 extern "C" __global__ __launch_bounds__(P2_THREADS, 1)
 void gdn_cw_p2_stage_a_per_channel(const AQuery* __restrict__ q,
                                    const float* __restrict__ k,
@@ -902,6 +906,8 @@ void gdn_cw_p2_stage_a_per_channel(const AQuery* __restrict__ q,
 #endif
                                    ) {
     const int head = blockIdx.y, chunk = blockIdx.x, tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int gid = CW_GID(lane), t2 = CW_T2(lane);
     const uintptr_t pointers = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k)
         | reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(beta)
         | reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(ws);
@@ -914,21 +920,96 @@ void gdn_cw_p2_stage_a_per_channel(const AQuery* __restrict__ q,
     const int first = row_base + chunk * P2_C;
     const int live = min(valid - chunk * P2_C, P2_C);
     const size_t stride = P2_HEADS * P2_DK;
+    const size_t base = (size_t)first * stride + head * P2_DK;
+    const AQuery* const qc = q + base;
+    const float* const kc = k + base;
+    const float* const gc = g + base;
+    const float* const bc = beta + (size_t)first * P2_HEADS + head;
+    const __nv_bfloat16* const vc = v + (size_t)first * v_row_stride + head * P2_DV;
     extern __shared__ float key_smem[];
     float* const a = key_smem;
     float* const t = a + P2_C * P2_C;
+    float* const slot = reinterpret_cast<float*>(ws +
+        ((size_t)chunk * P2_HEADS + head) * GDN_CW_P2_KEY_SLOT_BYTES);
+    float* const w = slot;
+    float* const u = w + P2_C * P2_DK;
+    float* const qk = u + P2_C * P2_DV;
+    float* const last_g = qk + P2_C * P2_C;
     for (int index = tid; index < P2_C * P2_C; index += P2_THREADS) {
         const int r = index / P2_C, c = index % P2_C;
-        float dot = 0.0f;
-        if (r < live && c < r) {
-            const size_t ri = (size_t)(first + r) * stride + head * P2_DK;
-            const size_t ci = (size_t)(first + c) * stride + head * P2_DK;
-            for (int d = 0; d < P2_DK; ++d)
-                dot = fmaf(k[ri + d] * __expf(g[ri + d] - g[ci + d]), k[ci + d], dot);
-            dot *= -beta[(size_t)(first + r) * P2_HEADS + head];
-        }
-        a[index] = dot;
+        a[index] = 0.0f;
         t[index] = r == c ? 1.0f : 0.0f;
+        qk[index] = 0.0f;
+    }
+    __syncthreads();
+    // Diagonal sub-blocks, FP32 scalar: c <= r within one 16-row sub-chunk.
+    for (int index = tid; index < P2_MT * 16 * 16; index += P2_THREADS) {
+        const int block = index / 256, rr = (index / 16) % 16, cc = index % 16;
+        const int r = block * 16 + rr, c = block * 16 + cc;
+        if (r < live && c <= r) {
+            float kk = 0.0f, qq = 0.0f;
+            for (int d = 0; d < P2_DK; ++d) {
+                const float e = __expf(gc[(size_t)r * stride + d] - gc[(size_t)c * stride + d]);
+                const float kd = kc[(size_t)c * stride + d];
+                kk = fmaf(kc[(size_t)r * stride + d] * e, kd, kk);
+                qq = fmaf(p1_widen(qc[(size_t)r * stride + d]) * e, kd, qq);
+            }
+            if (c < r) a[r * P2_C + c] = -bc[(size_t)r * P2_HEADS] * kk;
+            qk[r * P2_C + c] = qq;
+        }
+    }
+    // Off-diagonal sub-blocks: row sub-chunk b (rows 16b..16b+15) against columns [0, 16b),
+    // 8-column tiles: b = 1 has 2, b = 2 has 4, b = 3 has 6.
+    for (int tile = warp; tile < 12; tile += P2_WARPS) {
+        const int b = tile < 2 ? 1 : tile < 6 ? 2 : 3;
+        const int nt = tile - (b == 1 ? 0 : b == 2 ? 2 : 6);
+        const int s = 16 * b;
+        if (s >= live) continue;
+        const int r0 = s + gid, r1 = r0 + 8, cn = nt * 8 + gid;
+        // x_r . e^{G_r - G_s}, 0 past live.
+        auto row_k = [&](int r, int d) -> float {
+            return r < live ? kc[(size_t)r * stride + d]
+                * __expf(gc[(size_t)r * stride + d] - gc[(size_t)s * stride + d]) : 0.0f;
+        };
+        auto row_q = [&](int r, int d) -> float {
+            return r < live ? p1_widen(qc[(size_t)r * stride + d])
+                * __expf(gc[(size_t)r * stride + d] - gc[(size_t)s * stride + d]) : 0.0f;
+        };
+        // k_c . e^{G_s - G_c}; c < s < live.
+        auto col_k = [&](int c, int d) -> float {
+            return kc[(size_t)c * stride + d]
+                * __expf(gc[(size_t)s * stride + d] - gc[(size_t)c * stride + d]);
+        };
+        float dk[4] = {0.0f, 0.0f, 0.0f, 0.0f}, dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll 2
+        for (int ks = 0; ks < P2_DK / 16; ++ks) {
+            const int d0 = ks * 16 + t2;
+            AFrag ak, aq;
+            ak.r[0] = p1_pack(row_k(r0, d0), row_k(r0, d0 + 1));
+            ak.r[1] = p1_pack(row_k(r1, d0), row_k(r1, d0 + 1));
+            ak.r[2] = p1_pack(row_k(r0, d0 + 8), row_k(r0, d0 + 9));
+            ak.r[3] = p1_pack(row_k(r1, d0 + 8), row_k(r1, d0 + 9));
+            aq.r[0] = p1_pack(row_q(r0, d0), row_q(r0, d0 + 1));
+            aq.r[1] = p1_pack(row_q(r1, d0), row_q(r1, d0 + 1));
+            aq.r[2] = p1_pack(row_q(r0, d0 + 8), row_q(r0, d0 + 9));
+            aq.r[3] = p1_pack(row_q(r1, d0 + 8), row_q(r1, d0 + 9));
+            const BFrag bk{ {p1_pack(col_k(cn, d0), col_k(cn, d0 + 1)),
+                             p1_pack(col_k(cn, d0 + 8), col_k(cn, d0 + 9))} };
+            CW_MMA(dk, ak, bk);
+            CW_MMA(dq, aq, bk);
+        }
+        const int c0 = nt * 8 + t2;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = h == 0 ? r0 : r1;
+            if (r < live) {
+                const float nb = -bc[(size_t)r * P2_HEADS];
+                a[r * P2_C + c0] = nb * dk[2 * h];
+                a[r * P2_C + c0 + 1] = nb * dk[2 * h + 1];
+                qk[r * P2_C + c0] = dq[2 * h];
+                qk[r * P2_C + c0 + 1] = dq[2 * h + 1];
+            }
+        }
     }
     __syncthreads();
     for (int r = 1; r < live; ++r) {
@@ -940,42 +1021,43 @@ void gdn_cw_p2_stage_a_per_channel(const AQuery* __restrict__ q,
         }
         __syncthreads();
     }
-    float* const slot = reinterpret_cast<float*>(ws +
-        ((size_t)chunk * P2_HEADS + head) * GDN_CW_P2_KEY_SLOT_BYTES);
-    float* const w = slot;
-    float* const u = w + P2_C * P2_DK;
-    float* const qk = u + P2_C * P2_DV;
-    float* const last_g = qk + P2_C * P2_C;
-    for (int index = tid; index < P2_C * P2_DK; index += P2_THREADS) {
-        const int r = index / P2_DK, d = index % P2_DK;
-        float weight = 0.0f, value = 0.0f;
-        if (r < live) {
-            for (int j = 0; j <= r; ++j) {
-                const size_t ji = (size_t)(first + j) * stride + head * P2_DK + d;
-                const float coefficient = t[r * P2_C + j] * beta[(size_t)(first + j) * P2_HEADS + head];
-                weight = fmaf(coefficient, k[ji] * __expf(g[ji]), weight);
-                value = fmaf(coefficient,
-                    __bfloat162float(v[(size_t)(first + j) * v_row_stride + head * P2_DV + d]), value);
+    // W = T (beta k . e^{G}) and U = T (beta v): 4 row tiles x 16 column tiles each.
+    auto kb = [&](int j, int d) -> float {
+        return j < live ? bc[(size_t)j * P2_HEADS] * kc[(size_t)j * stride + d]
+            * __expf(gc[(size_t)j * stride + d]) : 0.0f;
+    };
+    auto vb = [&](int j, int d) -> float {
+        return j < live ? bc[(size_t)j * P2_HEADS]
+            * __bfloat162float(vc[(size_t)j * v_row_stride + d]) : 0.0f;
+    };
+    for (int tile = warp; tile < P2_MT * (P2_DK / 8); tile += P2_WARPS) {
+        const int mt = tile / (P2_DK / 8), nt = tile % (P2_DK / 8);
+        const int n = nt * 8 + gid;
+        float dw[4] = {0.0f, 0.0f, 0.0f, 0.0f}, du[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (mt * 16 < live) {
+            #pragma unroll
+            for (int ks = 0; ks < P2_C / 16; ++ks) {
+                const int j0 = ks * 16 + t2;
+                const AFrag at = p1_a_sf32(t, P2_C, mt * 16, ks * 16, gid, t2);
+                const BFrag bw{ {p1_pack(kb(j0, n), kb(j0 + 1, n)),
+                                 p1_pack(kb(j0 + 8, n), kb(j0 + 9, n))} };
+                const BFrag bu{ {p1_pack(vb(j0, n), vb(j0 + 1, n)),
+                                 p1_pack(vb(j0 + 8, n), vb(j0 + 9, n))} };
+                CW_MMA(dw, at, bw);
+                CW_MMA(du, at, bu);
             }
         }
-        w[index] = weight;
-        u[index] = value;
-    }
-    for (int index = tid; index < P2_C * P2_C; index += P2_THREADS) {
-        const int r = index / P2_C, c = index % P2_C;
-        float dot = 0.0f;
-        if (r < live && c <= r) {
-            const size_t ri = (size_t)(first + r) * stride + head * P2_DK;
-            const size_t ci = (size_t)(first + c) * stride + head * P2_DK;
-            for (int d = 0; d < P2_DK; ++d)
-                dot = fmaf((float)q[ri + d] * __expf(g[ri + d] - g[ci + d]), k[ci + d], dot);
-        }
-        qk[index] = dot;
+        p1_store_f32(w, P2_DK, mt * 16, nt * 8, gid, t2, dw);
+        p1_store_f32(u, P2_DV, mt * 16, nt * 8, gid, t2, du);
     }
     for (int d = tid; d < P2_DK; d += P2_THREADS)
-        last_g[d] = g[(size_t)(first + live - 1) * stride + head * P2_DK + d];
+        last_g[d] = gc[(size_t)(live - 1) * stride + d];
 }
 
+// Stage H, per-channel gates: one CTA per (32-wide value strip, head), the chunk loop in order,
+// S[:, j0:j0+32] in registers, every product through CW_MMA. g is the chunk-relative cumulative
+// gate [rows, HEADS, DK]; each staged factor is e^{G_r,d}, e^{G_last,d - G_r,d} or e^{G_last,d},
+// all in (0, 1].
 extern "C" __global__ __launch_bounds__(P2_THREADS, 1)
 void gdn_cw_p2_stage_h_per_channel(const float* __restrict__ q,
                                    const float* __restrict__ k,
@@ -987,79 +1069,213 @@ void gdn_cw_p2_stage_h_per_channel(const float* __restrict__ q,
                                    char* __restrict__ ws,
                                    const Q38SequenceFields* __restrict__ meta,
                                    int max_rows, int row_base, int group_rows) {
-    const int head = blockIdx.y, tid = threadIdx.x;
-    const int column = blockIdx.x * P2_VW + (tid % P2_VW);
-    const int key_base = (tid / P2_VW) * 16;
+    const int head = blockIdx.y;
+    const int j0 = blockIdx.x * P2_VW;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = CW_GID(lane);
+    const int t2 = CW_T2(lane);
+    constexpr int NT = P2_VW / 8;
     const uintptr_t pointers = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k)
         | reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(S)
         | reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(ws);
     if (blockDim.x != P2_THREADS || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
-        || gridDim.y != P2_HEADS || gridDim.x != P2_DV / P2_VW || pointers % 256 != 0) {
-        __trap(); return;
+        || gridDim.y != P2_HEADS || gridDim.x * P2_VW != P2_DV || pointers % 256 != 0) {
+        __trap();
+        return;
     }
-    const int valid = p2_valid_rows(meta, max_rows, row_base, group_rows);
-    if (valid == 0) return;
-    const size_t stride = P2_HEADS * P2_DK;
-    extern __shared__ float key_smem[];
-    float* const values = key_smem;
-    float* const reduction = values + P2_C * P2_VW;
-    float state[16];
-    #pragma unroll
-    for (int d = 0; d < 16; ++d)
-        state[d] = S[((size_t)head * P2_DK + key_base + d) * P2_DV + column];
-    for (int chunk = 0; chunk < (valid + P2_C - 1) / P2_C; ++chunk) {
-        const int first = row_base + chunk * P2_C;
-        const int live = min(valid - chunk * P2_C, P2_C);
+    const int valid_rows = p2_valid_rows(meta, max_rows, row_base, group_rows);
+    if (valid_rows == 0) return;
+    constexpr size_t rstride = P2_QK_ROW;
+    constexpr size_t gstride = (size_t)P2_HEADS * P2_DK;
+    const float* const qh = q + (size_t)row_base * rstride + (size_t)P2_SOURCE_HEAD(head) * P2_DK;
+    const float* const kh = k + (size_t)row_base * rstride + (size_t)P2_SOURCE_HEAD(head) * P2_DK;
+    const float* const gh = g + (size_t)row_base * gstride + (size_t)head * P2_DK;
+    out += static_cast<size_t>(row_base) * P2_HEADS * P2_DV;
+
+    extern __shared__ __align__(16) char p2_smem[];
+    const P2Arena ar = p2_arena(p2_smem);
+    float* const sA = ar.sA;
+    float* const sQ = reinterpret_cast<float*>(ar.sT);
+    __nv_bfloat16* const sV = ar.sV;
+    float* const sVn = ar.sVn;
+    // G_last per d_k: P2_DK floats over sG and sBeta.
+    float* const sLg = ar.sG;
+
+    float Sr[2][NT][2];
+    {
+        float* srow = S + (size_t)head * P2_DK * P2_DV
+                    + (size_t)warp * 16 * P2_DV + j0 + gid * P2_DV + t2;
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                Sr[0][nt][c] = srow[8 * nt + c];
+                Sr[1][nt][c] = srow[8 * nt + c + 8 * P2_DV];
+            }
+    }
+    const int dk0 = warp * 16 + gid;
+    // (k . e^{G_last - G})^T at d_k row dk and chunk row ci; 0 past valid_rows.
+    auto kdec = [&](int ci, int dk, int row0) -> float {
+        const int gr = row0 + ci;
+        return gr < valid_rows
+            ? kh[(size_t)gr * rstride + dk] * __expf(sLg[dk] - gh[(size_t)gr * gstride + dk])
+            : 0.0f;
+    };
+
+    const int nchunk = (valid_rows + P2_C - 1) / P2_C;
+    for (int c = 0; c < nchunk; ++c) {
+        const int row0 = c * P2_C;
         const float* const slot = reinterpret_cast<const float*>(ws +
-            ((size_t)chunk * P2_HEADS + head) * GDN_CW_P2_KEY_SLOT_BYTES);
+            ((size_t)c * P2_HEADS + head) * GDN_CW_P2_KEY_SLOT_BYTES);
         const float* const w = slot;
         const float* const u = w + P2_C * P2_DK;
         const float* const qk = u + P2_C * P2_DV;
         const float* const last_g = qk + P2_C * P2_C;
-        for (int r = 0; r < live; ++r) {
-            float partial = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < 16; ++d)
-                partial = fmaf(w[r * P2_DK + key_base + d], state[d], partial);
-            reduction[tid] = partial;
-            __syncthreads();
-            if (tid < P2_VW) {
-                float memory = 0.0f;
-                for (int group = 0; group < 8; ++group) memory += reduction[group * P2_VW + tid];
-                values[r * P2_VW + tid] = u[r * P2_DV + column] - memory;
-            }
-            __syncthreads();
-        }
-        for (int r = 0; r < live; ++r) {
-            const size_t ri = (size_t)(first + r) * stride + head * P2_DK + key_base;
-            float partial = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < 16; ++d)
-                partial = fmaf(q[ri + d] * __expf(g[ri + d]), state[d], partial);
-            reduction[tid] = partial;
-            __syncthreads();
-            if (tid < P2_VW) {
-                float result = 0.0f;
-                for (int group = 0; group < 8; ++group) result += reduction[group * P2_VW + tid];
-                for (int j = 0; j <= r; ++j)
-                    result = fmaf(qk[r * P2_C + j], values[j * P2_VW + tid], result);
-                out[((size_t)(first + r) * P2_HEADS + head) * P2_DV + column] = __float2bfloat16_rn(result);
-            }
-            __syncthreads();
-        }
+        for (int d = tid; d < P2_DK; d += P2_THREADS) sLg[d] = last_g[d];
+
+        // ---- WS = W @ S_{t-1}; S staged as BF16 [value][d_k], warp w's d_k slice.
+        __syncthreads();
         #pragma unroll
-        for (int d = 0; d < 16; ++d) {
-            float updated = state[d] * __expf(last_g[key_base + d]);
-            for (int r = 0; r < live; ++r) {
-                const size_t ri = (size_t)(first + r) * stride + head * P2_DK + key_base + d;
-                updated = fmaf(k[ri] * __expf(last_g[key_base + d] - g[ri]),
-                    values[r * P2_VW + tid % P2_VW], updated);
+        for (int nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                sV[(8 * nt + t2 + cc) * P2_VLDK + dk0] = __float2bfloat16_rn(Sr[0][nt][cc]);
+                sV[(8 * nt + t2 + cc) * P2_VLDK + dk0 + 8] = __float2bfloat16_rn(Sr[1][nt][cc]);
             }
-            state[d] = updated;
+        __syncthreads();
+        if (warp < P2_MT) {
+            const int mt = warp;
+            float d[NT][4] = {{0.0f}};
+            #pragma unroll 2
+            for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                const AFrag a = p1_a_sf32(w, P2_DK, mt * 16, ks * 16, gid, t2);
+                #pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const BFrag b = p1_b_sbf(sV, P2_VLDK, nt * 8 + gid, ks * 16, t2);
+                    CW_MMA(d[nt], a, b);
+                }
+            }
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+                p1_store_f32(sA, P2_A_LD, mt * 16, nt * 8, gid, t2, d[nt]);
         }
         __syncthreads();
+
+        // ---- v_new = U - WS (FP32), then BF16 [value][chunk] in sV.
+        for (int idx = tid; idx < P2_C * P2_VW; idx += P2_THREADS) {
+            const int r = idx / P2_VW, cc = idx - r * P2_VW;
+            sVn[r * P2_VW + cc] = u[r * P2_DV + j0 + cc] - sA[r * P2_A_LD + cc];
+        }
+        __syncthreads();
+        for (int idx = tid; idx < P2_C * P2_VW; idx += P2_THREADS) {
+            const int r = idx / P2_VW, cc = idx - r * P2_VW;
+            sV[cc * P2_VL + r] = __float2bfloat16_rn(sVn[r * P2_VW + cc]);
+        }
+        __syncthreads();
+
+        // ---- AD = qk @ v_new into sA; qk is FP32 [chunk][chunk] in the slot, 0 above the diagonal.
+        for (int tile = warp; tile < P2_MT * NT; tile += P2_WARPS) {
+            const int mt = tile / NT, nt = tile - (tile / NT) * NT;
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < P2_C / 16; ++ks) {
+                const AFrag a = p1_a_sf32(qk, P2_C, mt * 16, ks * 16, gid, t2);
+                const BFrag b = p1_b_sbf(sV, P2_VL, nt * 8 + gid, ks * 16, t2);
+                CW_MMA(d, a, b);
+            }
+            p1_store_f32(sA, P2_A_LD, mt * 16, nt * 8, gid, t2, d);
+        }
+        __syncthreads();
+
+        // ---- QS = (q . e^{G}) @ S_{t-1} onto AD; S restaged as BF16 [value][d_k].
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                sV[(8 * nt + t2 + cc) * P2_VLDK + dk0] = __float2bfloat16_rn(Sr[0][nt][cc]);
+                sV[(8 * nt + t2 + cc) * P2_VLDK + dk0 + 8] = __float2bfloat16_rn(Sr[1][nt][cc]);
+            }
+        __syncthreads();
+        for (int mt = 0; mt < P2_MT; ++mt) {
+            for (int i = tid; i < 16 * P2_DK; i += P2_THREADS) {
+                const int r = i / P2_DK, d = i - r * P2_DK;
+                const int gr = row0 + mt * 16 + r;
+                sQ[(size_t)r * P2_PANEL_LD + d] = gr < valid_rows
+                    ? qh[(size_t)gr * rstride + d] * __expf(gh[(size_t)gr * gstride + d])
+                    : 0.0f;
+            }
+            __syncthreads();
+            if (warp < NT) {
+                const int nt = warp;
+                const float* al = sQ + (size_t)gid * P2_PANEL_LD;
+                const float* ah = sQ + (size_t)(gid + 8) * P2_PANEL_LD;
+                float* o = sA + (size_t)(mt * 16 + gid) * P2_A_LD + nt * 8 + t2;
+                float d[4] = {o[0], o[1], o[8 * P2_A_LD], o[8 * P2_A_LD + 1]};
+                #pragma unroll
+                for (int ks = 0; ks < P2_DK / 16; ++ks) {
+                    const AFrag a = p1_a_rows(al, ah, ks * 16, t2, 1.0f, 1.0f, 1.0f);
+                    const BFrag b = p1_b_sbf(sV, P2_VLDK, nt * 8 + gid, ks * 16, t2);
+                    CW_MMA(d, a, b);
+                }
+                o[0] = d[0];
+                o[1] = d[1];
+                o[8 * P2_A_LD] = d[2];
+                o[8 * P2_A_LD + 1] = d[3];
+            }
+            __syncthreads();
+        }
+
+        // ---- out = BF16_RNE(QS + AD)
+        for (int idx = tid; idx < P2_C * P2_VW; idx += P2_THREADS) {
+            const int r = idx / P2_VW, cc = idx - r * P2_VW;
+            if (row0 + r < valid_rows)
+                out[((size_t)(row0 + r) * P2_HEADS + head) * P2_DV + j0 + cc] =
+                    __float2bfloat16_rn(sA[r * P2_A_LD + cc]);
+        }
+        __syncthreads();
+
+        // ---- S = e^{G_last} . S + (k . e^{G_last - G})^T @ v_new, per d_k row.
+        for (int idx = tid; idx < P2_C * P2_VW; idx += P2_THREADS) {
+            const int r = idx / P2_VW, cc = idx - r * P2_VW;
+            sV[cc * P2_VL + r] = __float2bfloat16_rn(sVn[r * P2_VW + cc]);
+        }
+        __syncthreads();
+        {
+            float o[NT][4] = {{0.0f}};
+            #pragma unroll
+            for (int ks = 0; ks < P2_C / 16; ++ks) {
+                const int c0 = ks * 16 + t2;
+                AFrag a;
+                a.r[0] = p1_pack(kdec(c0, dk0, row0), kdec(c0 + 1, dk0, row0));
+                a.r[1] = p1_pack(kdec(c0, dk0 + 8, row0), kdec(c0 + 1, dk0 + 8, row0));
+                a.r[2] = p1_pack(kdec(c0 + 8, dk0, row0), kdec(c0 + 9, dk0, row0));
+                a.r[3] = p1_pack(kdec(c0 + 8, dk0 + 8, row0), kdec(c0 + 9, dk0 + 8, row0));
+                #pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const BFrag b = p1_b_sbf(sV, P2_VL, nt * 8 + gid, ks * 16, t2);
+                    CW_MMA(o[nt], a, b);
+                }
+            }
+            const float decay0 = __expf(sLg[dk0]), decay1 = __expf(sLg[dk0 + 8]);
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+                #pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    Sr[0][nt][cc] = fmaf(decay0, Sr[0][nt][cc], o[nt][cc]);
+                    Sr[1][nt][cc] = fmaf(decay1, Sr[1][nt][cc], o[nt][cc + 2]);
+                }
+        }
+        __syncthreads();   // the next chunk rewrites sLg while slow threads read it
     }
+
+    float* srow = S + (size_t)head * P2_DK * P2_DV + (size_t)dk0 * P2_DV + j0 + t2;
     #pragma unroll
-    for (int d = 0; d < 16; ++d)
-        S[((size_t)head * P2_DK + key_base + d) * P2_DV + column] = state[d];
+    for (int nt = 0; nt < NT; ++nt)
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            srow[8 * nt + c] = Sr[0][nt][c];
+            srow[8 * nt + c + 8 * P2_DV] = Sr[1][nt][c];
+        }
 }
