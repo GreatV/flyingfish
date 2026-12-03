@@ -157,6 +157,14 @@ extern "C" __global__ void speech_residual_f32(
         output[i] = __fadd_rn(residual[i], __fmul_rn(scale, delta[i]));
 }
 
+extern "C" __global__ void speech_add_relu_f32(
+    const float* left, const float* right, float* output, uint64_t count) {
+    if (blockDim.x != 256 || !left || !right || !output || !count) { __trap(); return; }
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256)
+        output[i] = fmaxf(__fadd_rn(left[i], right[i]), 0.0f);
+}
+
 // blockDim.x is 128; head_dim must divide 128 and lanes >= head_dim stay idle.
 // Relative row is rows-1-query+key into a table of length 2*key_rows-1.
 // chunk_size 0 attends every valid key. A positive chunk_size keeps an absolute key when
