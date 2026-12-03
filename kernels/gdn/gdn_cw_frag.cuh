@@ -1,18 +1,27 @@
 // mma.m16n8k16 BF16 fragment loads, packs and D stores shared by the chunkwise GDN kernels.
+// sm75: 16-bit operands and stores are FP16 through gdn_half.cuh.
 #pragma once
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include "gdn_half.cuh"
 
 struct AFrag { uint32_t r[4]; };
 struct BFrag { uint32_t r[2]; };
 
 // C and D alias: the accumulator is both the mma input and its output.
-// sm75: mma.m16n8k16 traps.
+// sm75: m16n8k16 is two mma.m16n8k8.f16 steps, A (r0,r1) with B r0, then A (r2,r3) with B r1.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #define CW_MMA(d, a, b)                                                        \
-    asm volatile("trap;" ::"f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]),         \
-                 "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]),            \
-                 "r"(b.r[0]), "r"(b.r[1]))
+    do {                                                                       \
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "       \
+                     "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"          \
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])          \
+                     : "r"(a.r[0]), "r"(a.r[1]), "r"(b.r[0]));                 \
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "       \
+                     "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"          \
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])          \
+                     : "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[1]));                 \
+    } while (0)
 #else
 #define CW_MMA(d, a, b)                                                        \
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "        \

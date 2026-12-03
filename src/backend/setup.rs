@@ -1116,7 +1116,7 @@ mod long_tests {
             263,
             (5376, 7168)
         ));
-        assert!(!crate::gdn_plan::GdnPolicy::for_device(&info75).cw_p2_for_step(5));
+        assert!(crate::gdn_plan::GdnPolicy::for_device(&info75).cw_p2_for_step(5));
         assert!(crate::gdn_plan::GdnPolicy::for_device(&info89).cw_p2_for_step(5));
     }
 

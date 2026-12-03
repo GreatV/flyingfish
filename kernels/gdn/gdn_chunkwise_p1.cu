@@ -76,6 +76,11 @@ __device__ __forceinline__ void gdn_chunkwise_p1_t(
         __nv_bfloat16* __restrict__ out,  // BF16 [M, HEADS, DV]
         const Q38SequenceFields* __restrict__ meta,
         int valid_rows_in) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    // The chunkwise P1 core traps below sm80.
+    __trap();
+    return;
+#endif
     static_assert(VW == 8 || VW == 16 || VW == 32,
                   "the value strip must be DV/4, DV/8 or DV/16 (protocol §A s = 4/8/16)");
     static_assert(P1_SMEM_BYTES(VW) == (VW == 32 ? GDN_CW_P1_S4_BYTES

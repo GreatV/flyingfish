@@ -90,6 +90,10 @@ static_assert((P2_QPANEL_LD / 2) % 32 == 4, "bf16 panel bank residue");
 
 #include "gdn_cw_frag.cuh"
 
+// A Q/K source element in FP32: F32 as stored, a 16-bit word through __bfloat162float.
+__device__ __forceinline__ float p1_widen(float x) { return x; }
+__device__ __forceinline__ float p1_widen(__nv_bfloat16 x) { return __bfloat162float(x); }
+
 // A from Q/K source rows, one scale per row (beta, and the q liveness mask): register 1 is the
 // +8 row at the low columns and register 2 the base row at the +8 columns. `qscale` is
 // 1.0f for the prepared Q/K sources, applied before the row scale.
@@ -98,14 +102,14 @@ __device__ __forceinline__ AFrag p1_a_rows(const T* lo, const T* hi,
                                            int col0, int t2, float qscale,
                                            float s_lo, float s_hi) {
     AFrag f;
-    f.r[0] = p1_pack<Residual>((float)lo[col0 + t2] * qscale * s_lo,
-                     (float)lo[col0 + t2 + 1] * qscale * s_lo);
-    f.r[1] = p1_pack<Residual>((float)hi[col0 + t2] * qscale * s_hi,
-                     (float)hi[col0 + t2 + 1] * qscale * s_hi);
-    f.r[2] = p1_pack<Residual>((float)lo[col0 + t2 + 8] * qscale * s_lo,
-                     (float)lo[col0 + t2 + 9] * qscale * s_lo);
-    f.r[3] = p1_pack<Residual>((float)hi[col0 + t2 + 8] * qscale * s_hi,
-                     (float)hi[col0 + t2 + 9] * qscale * s_hi);
+    f.r[0] = p1_pack<Residual>(p1_widen(lo[col0 + t2]) * qscale * s_lo,
+                     p1_widen(lo[col0 + t2 + 1]) * qscale * s_lo);
+    f.r[1] = p1_pack<Residual>(p1_widen(hi[col0 + t2]) * qscale * s_hi,
+                     p1_widen(hi[col0 + t2 + 1]) * qscale * s_hi);
+    f.r[2] = p1_pack<Residual>(p1_widen(lo[col0 + t2 + 8]) * qscale * s_lo,
+                     p1_widen(lo[col0 + t2 + 9]) * qscale * s_lo);
+    f.r[3] = p1_pack<Residual>(p1_widen(hi[col0 + t2 + 8]) * qscale * s_hi,
+                     p1_widen(hi[col0 + t2 + 9]) * qscale * s_hi);
     return f;
 }
 
@@ -115,9 +119,9 @@ __device__ __forceinline__ BFrag p1_b_rows(const T* p, int ld, int n, int col0,
                                            int t2, float s0, float s1, float s8, float s9) {
     const T* r = p + (size_t)n * ld;
     BFrag f;
-    f.r[0] = p1_pack((float)r[col0 + t2] * s0, (float)r[col0 + t2 + 1] * s1);
-    f.r[1] = p1_pack((float)r[col0 + t2 + 8] * s8,
-                     (float)r[col0 + t2 + 9] * s9);
+    f.r[0] = p1_pack(p1_widen(r[col0 + t2]) * s0, p1_widen(r[col0 + t2 + 1]) * s1);
+    f.r[1] = p1_pack(p1_widen(r[col0 + t2 + 8]) * s8,
+                     p1_widen(r[col0 + t2 + 9]) * s9);
     return f;
 }
 
@@ -419,8 +423,7 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
             const int al = idx / P2_SUB, bl = idx - al * P2_SUB;
             // memory[n=a][k=a'] holds T11[a'][a]: destination [al][bl], source
             // [b=a'][a=al] of sT.
-            sVnB[512 + al * 32 + bl] = __float2bfloat16_rn(
-                sT[(size_t)(a0 + bl) * P2_T_LD + (a0 + al)]);
+            sVnB[512 + al * 32 + bl] = sT[(size_t)(a0 + bl) * P2_T_LD + (a0 + al)];
         }
         __syncthreads();
         if (warp < 2) {
@@ -455,8 +458,7 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
         __syncthreads();
         for (int idx = tid; idx < 32 * 32; idx += P2_THREADS) {
             const int bl = idx / 32, al = idx - bl * 32;
-            sV[al * 64 + 32 + bl] = __float2bfloat16_rn(
-                sT[(size_t)(bl) * P2_T_LD + al]);
+            sV[al * 64 + 32 + bl] = sT[(size_t)(bl) * P2_T_LD + al];
         }
         __syncthreads();
         float e[4] = {0.0f, 0.0f, 0.0f, 0.0f};
