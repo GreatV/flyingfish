@@ -325,6 +325,226 @@ extern "C" __global__ void silu_mul_scaled(const __nv_bfloat16* gu, __nv_bfloat1
     }
     reinterpret_cast<uint4*>(y)[vec] = yv;
 }
+// BM 64, BN 128, BK 32, 256 threads. Two stages of 16384 B, 32768 B.
+// G[64,32] + U[64,32] + B[128,32]. Mode 3 once per stage element, then two m16n8k8.
+// Video K=8192 N=2048. Image K=4096 N=1024. Smem swizzle is (seg ^ (row & 3)) * 8.
+constexpr int VAE_F16_BM = 64;
+constexpr int VAE_F16_BN = 128;
+constexpr int VAE_F16_BK = 32;
+constexpr int VAE_F16_STAGES = 2;
+constexpr int VAE_F16_STAGE =
+    (VAE_F16_BM * VAE_F16_BK + VAE_F16_BM * VAE_F16_BK + VAE_F16_BN * VAE_F16_BK) * 2;
+constexpr int VAE_F16_SMEM = VAE_F16_STAGE * VAE_F16_STAGES;
+static_assert(VAE_F16_STAGES == 2, "vae f16 stages");
+static_assert(VAE_F16_STAGE == 16384, "vae f16 stage");
+static_assert(VAE_F16_SMEM == 32768, "vae f16 smem");
+
+__device__ __forceinline__ unsigned vae_f16_smem_addr(const void* p) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void vae_f16_st16(__half* dst, const __half* src, int live) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (live) {
+        asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
+                     : "l"(src));
+    }
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(vae_f16_smem_addr(dst)), "r"(a), "r"(b), "r"(c), "r"(d)
+                 : "memory");
+}
+
+__device__ __forceinline__ void vae_f16_ldsm_x4(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(vae_f16_smem_addr(p)));
+}
+
+__device__ __forceinline__ void vae_f16_ldsm_x2(unsigned (&r)[2], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(vae_f16_smem_addr(p)));
+}
+
+__device__ __forceinline__ void vae_f16_mma8(float (&d)[4], unsigned a0, unsigned a1, unsigned b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+
+__device__ __forceinline__ __half vae_f16_mode3(__half g, __half u) {
+    const float v = __half2float(u);
+    const float silu = v / (1.0f + expf(-v));
+    const float silu_r = __half2float(ff_f16_from_f32<__half>(silu));
+    float prod = silu_r * __half2float(g);
+    // An out-of-range mode-3 product sets ff_fp16_store_fault and stores 0.
+    if (!isfinite(prod) || prod > 65504.0f || prod < -65504.0f) {
+        ff_fp16_store_check(prod);
+        prod = 0.0f;
+    }
+    return ff_f16_from_f32<__half>(prod);
+}
+
+__device__ __forceinline__ unsigned vae_f16_mode3_pair(unsigned g_bits, unsigned u_bits) {
+    const __half y0 = vae_f16_mode3(__ushort_as_half(static_cast<unsigned short>(g_bits)),
+                                     __ushort_as_half(static_cast<unsigned short>(u_bits)));
+    const __half y1 = vae_f16_mode3(__ushort_as_half(static_cast<unsigned short>(g_bits >> 16)),
+                                     __ushort_as_half(static_cast<unsigned short>(u_bits >> 16)));
+    return static_cast<unsigned>(__half_as_ushort(y0)) | (static_cast<unsigned>(__half_as_ushort(y1)) << 16);
+}
+
+__device__ __forceinline__ __half* vae_f16_stage(unsigned char* smem, int stage) {
+    return reinterpret_cast<__half*>(smem + stage * VAE_F16_STAGE);
+}
+
+__device__ __forceinline__ int vae_f16_swz(int row, int seg) {
+    return (seg ^ (row & 3)) * 8;
+}
+
+template <int K>
+__device__ __noinline__ void vae_f16_load(unsigned char* smem, const __half* gu, const __half* weight, int rows,
+                                          int m0, int n0, int k0, int stage, int tid) {
+    __half* base = vae_f16_stage(smem, stage);
+    const int row = tid >> 2;
+    const int seg = tid & 3;
+    const int gr = m0 + row;
+    const int gk = k0 + seg * 8;
+    const int off = vae_f16_swz(row, seg);
+    const int live = gr < rows;
+    const __half* gsrc = gu;
+    if (live) gsrc = gu + (static_cast<size_t>(gr) * (2 * K) + gk);
+    vae_f16_st16(base + row * VAE_F16_BK + off, gsrc, live);
+    const __half* usrc = gu;
+    if (live) usrc = gu + (static_cast<size_t>(gr) * (2 * K) + K + gk);
+    vae_f16_st16(base + 2048 + row * VAE_F16_BK + off, usrc, live);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int linear = tid + i * 256;
+        const int brow = linear >> 2;
+        const int bseg = linear & 3;
+        vae_f16_st16(base + 4096 + brow * VAE_F16_BK + vae_f16_swz(brow, bseg),
+                     weight + (static_cast<size_t>(n0 + brow) * K + (k0 + bseg * 8)), 1);
+    }
+}
+
+__device__ __noinline__ void vae_f16_activate(unsigned char* smem, int stage, int tid) {
+    __half* base = vae_f16_stage(smem, stage);
+    const int row = tid >> 2;
+    const int seg = tid & 3;
+    const int off = vae_f16_swz(row, seg);
+    __half* g = base + row * VAE_F16_BK + off;
+    __half* u = base + 2048 + row * VAE_F16_BK + off;
+    unsigned g0, g1, g2, g3, u0, u1, u2, u3;
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(g0), "=r"(g1), "=r"(g2), "=r"(g3)
+                 : "r"(vae_f16_smem_addr(g)));
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(u0), "=r"(u1), "=r"(u2), "=r"(u3)
+                 : "r"(vae_f16_smem_addr(u)));
+    g0 = vae_f16_mode3_pair(g0, u0);
+    g1 = vae_f16_mode3_pair(g1, u1);
+    g2 = vae_f16_mode3_pair(g2, u2);
+    g3 = vae_f16_mode3_pair(g3, u3);
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(vae_f16_smem_addr(g)), "r"(g0), "r"(g1), "r"(g2), "r"(g3)
+                 : "memory");
+}
+
+__device__ __forceinline__ void vae_f16_math(unsigned char* smem, int stage, int warp, int lane, float (&acc)[8][4]) {
+    const int warp_m = warp & 3;
+    const int warp_n = warp >> 2;
+    __half* base = vae_f16_stage(smem, stage);
+    __half* g = base;
+    __half* b = base + 4096;
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+        unsigned a[4];
+        const int arow = warp_m * 16 + (lane & 15);
+        const int aseg = kk * 2 + (lane >> 4);
+        vae_f16_ldsm_x4(a, g + arow * VAE_F16_BK + vae_f16_swz(arow, aseg));
+#pragma unroll
+        for (int n8 = 0; n8 < 8; ++n8) {
+            unsigned frag[2];
+            const int brow = warp_n * 64 + n8 * 8 + (lane & 7);
+            const int bseg = kk * 2 + ((lane >> 3) & 1);
+            vae_f16_ldsm_x2(frag, b + brow * VAE_F16_BK + vae_f16_swz(brow, bseg));
+            vae_f16_mma8(acc[n8], a[0], a[1], frag[0]);
+            vae_f16_mma8(acc[n8], a[2], a[3], frag[1]);
+        }
+    }
+}
+
+// Load writes the idle stage. Math reads the resident stage.
+template <int K, int N>
+__device__ __forceinline__ void vae_f16_run(unsigned char* smem, const __half* __restrict__ gu,
+                                            const __half* __restrict__ weight, const __half* __restrict__ bias,
+                                            __half* __restrict__ y, int rows) {
+    constexpr int tiles = K / VAE_F16_BK;
+    static_assert((K == 8192 && N == 2048) || (K == 4096 && N == 1024), "vae f16 shape");
+    static_assert(tiles == 256 || tiles == 128, "vae f16 tiles");
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.y != N / VAE_F16_BN || gridDim.z != 1 ||
+        rows <= 0 || gridDim.x != (static_cast<unsigned>(rows) + VAE_F16_BM - 1u) / VAE_F16_BM || !gu || !weight ||
+        !bias || !y ||
+        ((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(bias) |
+          reinterpret_cast<uintptr_t>(y)) &
+         15u) != 0u) {
+        __trap();
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = static_cast<int>(blockIdx.x) * VAE_F16_BM;
+    const int n0 = static_cast<int>(blockIdx.y) * VAE_F16_BN;
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    }
+    vae_f16_load<K>(smem, gu, weight, rows, m0, n0, 0, 0, tid);
+    __syncthreads();
+    vae_f16_activate(smem, 0, tid);
+    __syncthreads();
+#pragma unroll 1
+    for (int kt = 0; kt < tiles - 1; ++kt) {
+        vae_f16_load<K>(smem, gu, weight, rows, m0, n0, (kt + 1) * VAE_F16_BK, (kt + 1) % VAE_F16_STAGES, tid);
+        vae_f16_math(smem, kt % VAE_F16_STAGES, warp, lane, acc);
+        __syncthreads();
+        vae_f16_activate(smem, (kt + 1) % VAE_F16_STAGES, tid);
+        __syncthreads();
+    }
+    vae_f16_math(smem, (tiles - 1) % VAE_F16_STAGES, warp, lane, acc);
+    const int warp_m = warp & 3;
+    const int warp_n = warp >> 2;
+#pragma unroll
+    for (int n8 = 0; n8 < 8; ++n8) {
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const int m = m0 + warp_m * 16 + (lane >> 2) + (d >> 1) * 8;
+            const int n = n0 + warp_n * 64 + n8 * 8 + (lane & 3) * 2 + (d & 1);
+            if (m < rows) {
+                y[static_cast<size_t>(m) * N + n] = ff_f16_from_f32<__half>(acc[n8][d] + __half2float(bias[n]));
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) vae_swiglu_down_f16(
+    const __half* __restrict__ gu, const __half* __restrict__ weight, const __half* __restrict__ bias,
+    __half* __restrict__ y, int rows) {
+    extern __shared__ __align__(16) unsigned char vae_f16_smem[];
+    vae_f16_run<8192, 2048>(vae_f16_smem, gu, weight, bias, y, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) vae_swiglu_down_image_f16(
+    const __half* __restrict__ gu, const __half* __restrict__ weight, const __half* __restrict__ bias,
+    __half* __restrict__ y, int rows) {
+    extern __shared__ __align__(16) unsigned char vae_f16_image_smem[];
+    vae_f16_run<4096, 1024>(vae_f16_image_smem, gu, weight, bias, y, rows);
+}
+
+
 #else /* ff-sm80 */
 #include "gpu_compat.cuh"
 #include "q38_contract.cuh"

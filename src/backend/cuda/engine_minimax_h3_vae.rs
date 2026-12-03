@@ -1728,6 +1728,8 @@ const VAE_SWIGLU_DOWN_TAIL_ROWS: usize = 1797;
 enum VaeDownLaunch {
     Sm80Video,
     Sm80Image,
+    Sm75Video,
+    Sm75Image,
     Off,
 }
 
@@ -1740,6 +1742,8 @@ fn vae_down_launch_kind(
     let video = dim == 2048 && ffn == 8192;
     let image = dim == 1024 && ffn == 4096;
     match arch {
+        DeviceArchitecture::Cuda(75) if video => VaeDownLaunch::Sm75Video,
+        DeviceArchitecture::Cuda(75) if image => VaeDownLaunch::Sm75Image,
         DeviceArchitecture::Cuda(sm) if *sm >= 80 && video => VaeDownLaunch::Sm80Video,
         DeviceArchitecture::Cuda(sm) if *sm >= 80 && image => VaeDownLaunch::Sm80Image,
         DeviceArchitecture::Cuda(_) | DeviceArchitecture::Hip(_) | DeviceArchitecture::Tpu(_) => {
@@ -1753,6 +1757,8 @@ fn vae_down_symbol(kind: VaeDownLaunch) -> Option<&'static str> {
     match kind {
         VaeDownLaunch::Sm80Video => Some("vae_swiglu_down"),
         VaeDownLaunch::Sm80Image => Some("vae_swiglu_down_image"),
+        VaeDownLaunch::Sm75Video => Some("vae_swiglu_down_f16"),
+        VaeDownLaunch::Sm75Image => Some("vae_swiglu_down_image_f16"),
         VaeDownLaunch::Off => None,
     }
 }
@@ -1761,6 +1767,7 @@ fn vae_down_symbol(kind: VaeDownLaunch) -> Option<&'static str> {
 fn vae_down_dynamic_smem(kind: VaeDownLaunch) -> u32 {
     match kind {
         VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image => 98_304,
+        VaeDownLaunch::Sm75Video | VaeDownLaunch::Sm75Image => 32_768,
         VaeDownLaunch::Off => 0,
     }
 }
@@ -1768,15 +1775,23 @@ fn vae_down_dynamic_smem(kind: VaeDownLaunch) -> u32 {
 #[cfg(any(test, feature = "cuda"))]
 fn vae_down_block_threads(kind: VaeDownLaunch) -> u32 {
     match kind {
-        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image | VaeDownLaunch::Off => 256,
+        VaeDownLaunch::Sm80Video
+        | VaeDownLaunch::Sm80Image
+        | VaeDownLaunch::Sm75Video
+        | VaeDownLaunch::Sm75Image
+        | VaeDownLaunch::Off => 256,
     }
 }
 
 #[cfg(any(test, feature = "cuda"))]
 fn vae_down_grid(kind: VaeDownLaunch, rows: usize) -> Result<(u32, u32, u32)> {
     Ok(match kind {
-        VaeDownLaunch::Sm80Video => (u32::try_from(rows)?.div_ceil(64), 16, 1),
-        VaeDownLaunch::Sm80Image => (u32::try_from(rows)?.div_ceil(64), 8, 1),
+        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm75Video => {
+            (u32::try_from(rows)?.div_ceil(64), 16, 1)
+        }
+        VaeDownLaunch::Sm80Image | VaeDownLaunch::Sm75Image => {
+            (u32::try_from(rows)?.div_ceil(64), 8, 1)
+        }
         VaeDownLaunch::Off => (0, 0, 0),
     })
 }
@@ -1834,6 +1849,9 @@ struct VaeDownGate {
 #[cfg(all(feature = "cuda", test))]
 // 2026-12-03: max_bf16_ulp <= 1 against the FP64 dot. Heuristic-0 cuBLASLt K order is not bit-stable across sm89.
 const VAE_DOWN_FP64_MAX_BF16_ULP: u32 = 1;
+#[cfg(all(feature = "cuda", test))]
+// 2026-12-03: max_fp16_ulp <= 1 against the FP64 dot of the mode-3 fp16 values.
+const VAE_DOWN_FP64_MAX_FP16_ULP: u32 = 1;
 
 fn load_vae_swiglu_down(
     act: &Arc<CudaModule>,
@@ -1850,16 +1868,17 @@ fn load_vae_swiglu_down(
         };
         use cudarc::driver::sys::CUfunction_attribute as FA;
         let function = act.load_function(name).context(name)?;
+        let smem = vae_down_dynamic_smem(kind);
         let optin = crate::backend::cuda::optin_shared_bytes(stream.context())?;
         ensure!(
-            optin >= usize::try_from(VAE_SWIGLU_DOWN_SMEM)?,
-            "vae swiglu down opt-in shared memory {optin} < {VAE_SWIGLU_DOWN_SMEM}"
+            optin >= usize::try_from(smem)?,
+            "vae swiglu down opt-in shared memory {optin} < {smem}"
         );
-        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, VAE_SWIGLU_DOWN_SMEM)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, smem)?;
         let local = function.get_attribute(FA::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
         let active = function.occupancy_max_active_blocks_per_multiprocessor(
             256,
-            usize::try_from(VAE_SWIGLU_DOWN_SMEM)?,
+            usize::try_from(smem)?,
             None,
         )?;
         ensure!(local == 0, "vae swiglu down local memory {local} bytes");
@@ -1961,16 +1980,66 @@ fn vae_swiglu_down_launch(
 }
 
 #[cfg(feature = "cuda")]
+fn vae_f16_launch(
+    s: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    kind: VaeDownLaunch,
+    function: &CudaFunction,
+    args: &VaeDownSiblingArgs,
+) -> Result<()> {
+    let (dim, ffn) = match kind {
+        VaeDownLaunch::Sm75Video => (2048usize, 8192usize),
+        VaeDownLaunch::Sm75Image => (1024usize, 4096usize),
+        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image | VaeDownLaunch::Off => {
+            anyhow::bail!("vae_swiglu_down_f16 launch")
+        }
+    };
+    ensure!(
+        args.dim == dim
+            && args.ffn == ffn
+            && args.rows > 0
+            && args.rows <= i32::MAX as usize
+            && args.gu != 0
+            && args.weight != 0
+            && args.bias != 0
+            && args.y != 0
+            && ((args.gu | args.weight | args.bias | args.y) & 15) == 0,
+        "vae_swiglu_down_f16 launch"
+    );
+    let rows_i = i32::try_from(args.rows)?;
+    let (grid_x, grid_y, grid_z) = vae_down_grid(kind, args.rows)?;
+    let smem = vae_down_dynamic_smem(kind);
+    let threads = vae_down_block_threads(kind);
+    fp16_store(true, s, module, "vae_swiglu_down", || {
+        unsafe {
+            s.launch_builder(function)
+                .arg(&args.gu)
+                .arg(&args.weight)
+                .arg(&args.bias)
+                .arg(&args.y)
+                .arg(&rows_i)
+                .launch(LaunchConfig {
+                    grid_dim: (grid_x, grid_y, grid_z),
+                    block_dim: (threads, 1, 1),
+                    shared_mem_bytes: smem,
+                })?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "cuda")]
 fn launch_installed_ff_down(
     s: &Arc<CudaStream>,
+    act: &Arc<CudaModule>,
     kind: VaeDownLaunch,
     fused: &CudaFunction,
     w: &TileWork,
     call: VaeDownCall,
 ) -> Result<()> {
     let (expect_dim, expect_ffn) = match kind {
-        VaeDownLaunch::Sm80Video => (2048usize, 8192usize),
-        VaeDownLaunch::Sm80Image => (1024usize, 4096usize),
+        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm75Video => (2048usize, 8192usize),
+        VaeDownLaunch::Sm80Image | VaeDownLaunch::Sm75Image => (1024usize, 4096usize),
         VaeDownLaunch::Off => anyhow::bail!("vae swiglu down launch kind"),
     };
     let dim_u = u32::try_from(expect_dim)?;
@@ -1997,20 +2066,20 @@ fn launch_installed_ff_down(
             call.rows,
         )
     } else {
-        vae_down_sibling_launch(
-            s,
-            kind,
-            fused,
-            VaeDownSiblingArgs {
-                gu: gu.ptr,
-                weight: call.weight.ptr,
-                bias: call.bias.ptr,
-                y: y.ptr,
-                rows: call.rows,
-                dim: call.dim,
-                ffn: call.ffn,
-            },
-        )
+        let args = VaeDownSiblingArgs {
+            gu: gu.ptr,
+            weight: call.weight.ptr,
+            bias: call.bias.ptr,
+            y: y.ptr,
+            rows: call.rows,
+            dim: call.dim,
+            ffn: call.ffn,
+        };
+        if matches!(kind, VaeDownLaunch::Sm75Video | VaeDownLaunch::Sm75Image) {
+            vae_f16_launch(s, act, kind, fused, &args)
+        } else {
+            vae_down_sibling_launch(s, kind, fused, args)
+        }
     }
 }
 
@@ -3183,6 +3252,7 @@ impl VideoDecoder {
             {
                 launch_installed_ff_down(
                     s,
+                    &act,
                     self.kernels.ff_down_kind,
                     fused,
                     w,
@@ -6890,6 +6960,503 @@ pub(crate) mod image_tests {
         cleanup?;
         Ok(())
     }
+
+    // Pattern values are in [-2, 2].
+    fn vae_f16_pattern_bits(i: usize) -> u16 {
+        let mag = (((i.wrapping_mul(17).wrapping_add(5)) % 257) as i32 - 128) as f32 / 64.0;
+        half::f16::from_f32(mag).to_bits()
+    }
+
+    fn vae_f16_out_of_range(v: f32) -> bool {
+        !v.is_finite() || v > 65504.0 || v < -65504.0
+    }
+
+    fn vae_f16_ulp_between(a: u16, b: u16) -> u32 {
+        fn ord(h: u16) -> i32 {
+            let mag = (h & 0x7fff) as i32;
+            if (h & 0x8000) != 0 { -mag } else { mag }
+        }
+        ord(a).abs_diff(ord(b))
+    }
+
+    fn vae_f16_nearest(x: f64) -> u16 {
+        half::f16::from_f64(x).to_bits()
+    }
+
+    fn vae_f16_mode3_bits(g: u16, u: u16) -> u16 {
+        let gv = f32::from(half::f16::from_bits(g));
+        let uv = f32::from(half::f16::from_bits(u));
+        let silu = uv / (1.0 + (-uv).exp());
+        let silu_r = f32::from(half::f16::from_f32(silu));
+        half::f16::from_f32(silu_r * gv).to_bits()
+    }
+
+    fn vae_f16_mode3_single_bits(g: u16, u: u16) -> u16 {
+        let gv = f32::from(half::f16::from_bits(g));
+        let uv = f32::from(half::f16::from_bits(u));
+        let silu = uv / (1.0 + (-uv).exp());
+        half::f16::from_f32(silu * gv).to_bits()
+    }
+
+    fn vae_f16_skip_pair() -> (u16, u16) {
+        (0x3f00, 0x39ea)
+    }
+
+    #[test]
+    fn vae_f16_round_bits_and_skip_pair() {
+        assert_eq!(vae_f16_nearest(1.0), 0x3c00);
+        let a = f64::from(half::f16::from_bits(0x3c00));
+        let b = f64::from(half::f16::from_bits(0x3c01));
+        let c = f64::from(half::f16::from_bits(0x3c02));
+        assert_eq!(vae_f16_nearest((a + b) / 2.0), 0x3c00);
+        assert_eq!(vae_f16_nearest((b + c) / 2.0), 0x3c02);
+        assert_eq!(vae_f16_ulp_between(0x3c00, 0x3c01), 1);
+        assert_eq!(vae_f16_ulp_between(0x8001, 0x0001), 2);
+        assert!(!vae_f16_out_of_range(65504.0));
+        assert!(!vae_f16_out_of_range(-65504.0));
+        assert!(vae_f16_out_of_range(65536.0));
+        assert!(vae_f16_out_of_range(f32::INFINITY));
+        assert!(vae_f16_out_of_range(f32::NEG_INFINITY));
+        assert!(vae_f16_out_of_range(f32::NAN));
+        assert_eq!(half::f16::from_f32(1.0).to_bits(), 0x3c00);
+        assert_eq!(half::f16::from_f32(2.0).to_bits(), 0x4000);
+        assert_eq!(half::f16::from_f32(256.0).to_bits(), 0x5c00);
+        assert_eq!(half::f16::from_f32(-1.0).to_bits(), 0xbc00);
+        assert_eq!(half::f16::from_f32(65504.0).to_bits(), 0x7bff);
+        assert_eq!(half::f16::from_f32(-65504.0).to_bits(), 0xfbff);
+        assert_eq!(vae_f16_mode3_bits(0x3c00, 0x5c00), 0x5c00);
+        assert_eq!(vae_f16_mode3_bits(0x3c00, 0x7bff), 0x7bff);
+        assert_eq!(vae_f16_mode3_bits(0xbc00, 0x7bff), 0xfbff);
+        assert!(!half::f16::from_bits(vae_f16_mode3_bits(0x4000, 0x7bff)).is_finite());
+        let (g, u) = vae_f16_skip_pair();
+        assert_ne!(vae_f16_mode3_bits(g, u), vae_f16_mode3_single_bits(g, u));
+        for i in 0..64 {
+            let v = f32::from(half::f16::from_bits(vae_f16_pattern_bits(i)));
+            assert!((-2.0..=2.0).contains(&v), "{v}");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[derive(Clone, Copy, Default)]
+    struct VaeF16Score {
+        max_ulp: u32,
+        ulp_gt1: usize,
+        nonfinite: usize,
+    }
+
+    #[cfg(feature = "cuda")]
+    impl VaeF16Score {
+        fn observe(&mut self, got: u16, oracle: u16) {
+            let left = half::f16::from_bits(got);
+            let right = half::f16::from_bits(oracle);
+            if !left.is_finite() || !right.is_finite() {
+                self.nonfinite += 1;
+            }
+            let ulp = vae_f16_ulp_between(got, oracle);
+            self.max_ulp = self.max_ulp.max(ulp);
+            if ulp > 1 {
+                self.ulp_gt1 += 1;
+            }
+        }
+
+        fn merge(self, other: Self) -> Self {
+            Self {
+                max_ulp: self.max_ulp.max(other.max_ulp),
+                ulp_gt1: self.ulp_gt1 + other.ulp_gt1,
+                nonfinite: self.nonfinite + other.nonfinite,
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_score(
+        gu: &[bf16],
+        weight: &[bf16],
+        bias: &[bf16],
+        y: &[bf16],
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<VaeF16Score> {
+        ensure!(
+            gu.len() == rows * 2 * k
+                && weight.len() == n * k
+                && bias.len() == n
+                && y.len() == rows * n,
+            "vae f16 fp64 shape"
+        );
+        let threads = std::thread::available_parallelism()
+            .map(|count| count.get().clamp(1, 8))
+            .unwrap_or(1);
+        let mut parts = Vec::with_capacity(threads);
+        std::thread::scope(|scope| {
+            let mut joins = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let r0 = rows * t / threads;
+                let r1 = rows * (t + 1) / threads;
+                joins.push(scope.spawn(move || {
+                    let mut score = VaeF16Score::default();
+                    let mut act = vec![0u16; k];
+                    for row in r0..r1 {
+                        let base = row * 2 * k;
+                        for i in 0..k {
+                            act[i] = vae_f16_mode3_bits(
+                                gu[base + i].to_bits(),
+                                gu[base + k + i].to_bits(),
+                            );
+                        }
+                        for col in 0..n {
+                            let mut acc = f64::from(half::f16::from_bits(bias[col].to_bits()));
+                            let w = &weight[col * k..(col + 1) * k];
+                            for (term, coeff) in act.iter().zip(w) {
+                                acc += f64::from(half::f16::from_bits(*term))
+                                    * f64::from(half::f16::from_bits(coeff.to_bits()));
+                            }
+                            score.observe(
+                                y[row * n + col].to_bits(),
+                                half::f16::from_f64(acc).to_bits(),
+                            );
+                        }
+                    }
+                    score
+                }));
+            }
+            for join in joins {
+                parts.push(join.join().expect("vae f16 fp64 row"));
+            }
+        });
+        Ok(parts
+            .into_iter()
+            .fold(VaeF16Score::default(), VaeF16Score::merge))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_open() -> Result<(Device, std::sync::Arc<CudaModule>)> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let path = std::env::var("FF_VAE_DOWN_F16_PTX").context("FF_VAE_DOWN_F16_PTX")?;
+        let ptx =
+            fs::read_to_string(&path).with_context(|| format!("FF_VAE_DOWN_F16_PTX {path}"))?;
+        let device = Device::new(0)?;
+        let module = device.ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx))?;
+        let optin = crate::backend::cuda::optin_shared_bytes(device.stream.context())?;
+        ensure!(
+            optin >= 32_768,
+            "vae f16 opt-in shared memory {optin} < 32768"
+        );
+        Ok((device, module))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_function(
+        module: &std::sync::Arc<CudaModule>,
+        name: &'static str,
+    ) -> Result<CudaFunction> {
+        let function = module.load_function(name).context(name)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, 32_768)?;
+        Ok(function)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_exec(
+        s: &std::sync::Arc<CudaStream>,
+        module: &std::sync::Arc<CudaModule>,
+        kind: VaeDownLaunch,
+        function: &CudaFunction,
+        rows: usize,
+        n: usize,
+        io: (&[bf16], &[bf16], &[bf16]),
+    ) -> Result<(Result<()>, Vec<bf16>)> {
+        let (gu, weight, bias) = io;
+        let (dim, ffn) = match kind {
+            VaeDownLaunch::Sm75Video => (2048usize, 8192usize),
+            VaeDownLaunch::Sm75Image => (1024usize, 4096usize),
+            VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image | VaeDownLaunch::Off => {
+                anyhow::bail!("vae_swiglu_down_f16 launch")
+            }
+        };
+        ensure!(n == dim, "vae f16 n");
+        let gu_d = s.clone_htod(gu)?;
+        let weight_d = s.clone_htod(weight)?;
+        let bias_d = s.clone_htod(bias)?;
+        let y = s.alloc_zeros::<bf16>(rows * n)?;
+        let launch = vae_f16_launch(
+            s,
+            module,
+            kind,
+            function,
+            &VaeDownSiblingArgs {
+                gu: pointer(&gu_d, s),
+                weight: pointer(&weight_d, s),
+                bias: pointer(&bias_d, s),
+                y: pointer(&y, s),
+                rows,
+                dim,
+                ffn,
+            },
+        );
+        let host = s.clone_dtoh(&y)?;
+        Ok((launch, host))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_accept(score: VaeF16Score, rows: usize, n: usize, k: usize) -> Result<()> {
+        println!(
+            "H3_VAE_SWIGLU_DOWN_F16 rows={rows} n={n} k={k} kernel_max_ulp={} kernel_ulp_gt1={} nonfinite={}",
+            score.max_ulp, score.ulp_gt1, score.nonfinite
+        );
+        ensure!(
+            score.nonfinite == 0
+                && score.max_ulp <= VAE_DOWN_FP64_MAX_FP16_ULP
+                && score.ulp_gt1 == 0,
+            "vae f16 fp64 rows={rows} kernel_max_ulp={} kernel_ulp_gt1={} nonfinite={}",
+            score.max_ulp,
+            score.ulp_gt1,
+            score.nonfinite
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_pattern_case(
+        s: &std::sync::Arc<CudaStream>,
+        module: &std::sync::Arc<CudaModule>,
+        kind: VaeDownLaunch,
+        function: &CudaFunction,
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let gu: Vec<bf16> = (0..rows * 2 * k)
+            .map(|i| bf16::from_bits(vae_f16_pattern_bits(i)))
+            .collect();
+        let weight: Vec<bf16> = (0..n * k)
+            .map(|i| bf16::from_bits(vae_f16_pattern_bits(i.wrapping_add(1))))
+            .collect();
+        let bias: Vec<bf16> = (0..n)
+            .map(|i| bf16::from_bits(vae_f16_pattern_bits(i.wrapping_add(3))))
+            .collect();
+        let (launch, y) = vae_f16_exec(s, module, kind, function, rows, n, (&gu, &weight, &bias))?;
+        launch?;
+        vae_f16_accept(
+            vae_f16_score(&gu, &weight, &bias, &y, rows, n, k)?,
+            rows,
+            n,
+            k,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_filled(count: usize, bits: u16) -> Vec<bf16> {
+        vec![bf16::from_bits(bits); count]
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_pair_gu(k: usize, g: u16, u: u16) -> Vec<bf16> {
+        let mut gu = vae_f16_filled(2 * k, 0);
+        gu[0] = bf16::from_bits(g);
+        gu[k] = bf16::from_bits(u);
+        gu
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_one_weight(n: usize, k: usize, term: u16) -> Vec<bf16> {
+        let mut weight = vae_f16_filled(n * k, 0);
+        weight[0] = bf16::from_bits(term);
+        weight
+    }
+
+    #[cfg(feature = "cuda")]
+    fn vae_f16_expect_fault(launch: Result<()>, site: &str, symbol: &str) -> Result<()> {
+        let err = match launch {
+            Err(err) => err,
+            Ok(()) => anyhow::bail!("vae f16 {site} {symbol} stored without a fault"),
+        };
+        let msg = format!("{err:#}");
+        ensure!(
+            msg.contains("FP16 store of vae_swiglu_down is non-finite or above 65504"),
+            "{msg}"
+        );
+        println!("H3_VAE_SWIGLU_DOWN_F16_OVERFLOW site={site} symbol={symbol} FAIL_AS_REQUIRED");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; FF_VAE_DOWN_F16_PTX"]
+    fn vae_swiglu_down_f16_matches_fp64_gpu() -> Result<()> {
+        let (device, module) = vae_f16_open()?;
+        let s = &device.stream;
+        let function = vae_f16_function(&module, "vae_swiglu_down_f16")?;
+        let (g, u) = vae_f16_skip_pair();
+        let single = vae_f16_mode3_single_bits(g, u);
+        let k = 8192usize;
+        let n = 2048usize;
+        let gu = vae_f16_pair_gu(k, g, u);
+        let weight = vae_f16_one_weight(n, k, 0x3c00);
+        let bias = vae_f16_filled(n, 0);
+        let (launch, y) = vae_f16_exec(
+            s,
+            &module,
+            VaeDownLaunch::Sm75Video,
+            &function,
+            1,
+            n,
+            (&gu, &weight, &bias),
+        )?;
+        launch?;
+        vae_f16_accept(vae_f16_score(&gu, &weight, &bias, &y, 1, n, k)?, 1, n, k)?;
+        let diffs = y
+            .iter()
+            .enumerate()
+            .filter(|(i, got)| {
+                let expect = if *i == 0 { single } else { 0 };
+                got.to_bits() != expect
+            })
+            .count();
+        println!("H3_VAE_SWIGLU_DOWN_F16 control=skip_round rows=1 diffs={diffs} FAIL_AS_REQUIRED");
+        ensure!(
+            diffs > 0,
+            "vae f16 skip-round matched the single-round output"
+        );
+        for rows in [1797usize, 5391usize] {
+            vae_f16_pattern_case(s, &module, VaeDownLaunch::Sm75Video, &function, rows, n, k)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; FF_VAE_DOWN_F16_PTX"]
+    fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
+        let (device, module) = vae_f16_open()?;
+        let function = vae_f16_function(&module, "vae_swiglu_down_image_f16")?;
+        for rows in [64usize, 261usize] {
+            vae_f16_pattern_case(
+                &device.stream,
+                &module,
+                VaeDownLaunch::Sm75Image,
+                &function,
+                rows,
+                1024,
+                4096,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; FF_VAE_DOWN_F16_PTX"]
+    fn vae_swiglu_down_f16_overflow_and_edges_gpu() -> Result<()> {
+        let (device, module) = vae_f16_open()?;
+        let s = &device.stream;
+        for (kind, symbol, k, n) in [
+            (
+                VaeDownLaunch::Sm75Video,
+                "vae_swiglu_down_f16",
+                8192usize,
+                2048usize,
+            ),
+            (
+                VaeDownLaunch::Sm75Image,
+                "vae_swiglu_down_image_f16",
+                4096usize,
+                1024usize,
+            ),
+        ] {
+            let function = vae_f16_function(&module, symbol)?;
+            let zero_w = vae_f16_filled(n * k, 0);
+            let zero_b = vae_f16_filled(n, 0);
+            let (launch, y) = vae_f16_exec(
+                s,
+                &module,
+                kind,
+                &function,
+                1,
+                n,
+                (&vae_f16_pair_gu(k, 0x4000, 0x7bff), &zero_w, &zero_b),
+            )?;
+            vae_f16_expect_fault(launch, "mode3", symbol)?;
+            ensure!(
+                y.iter().all(|v| v.to_bits() == 0),
+                "vae f16 mode3 overflow {symbol}"
+            );
+            let (launch, y) = vae_f16_exec(
+                s,
+                &module,
+                kind,
+                &function,
+                1,
+                n,
+                (
+                    &vae_f16_pair_gu(k, 0x3c00, 0x5c00),
+                    &vae_f16_one_weight(n, k, 0x5c00),
+                    &zero_b,
+                ),
+            )?;
+            vae_f16_expect_fault(launch, "gemm", symbol)?;
+            ensure!(
+                y.iter()
+                    .any(|v| !half::f16::from_bits(v.to_bits()).is_finite()),
+                "vae f16 gemm overflow {symbol}"
+            );
+            for (site, g, u, bias_bits, expect) in [
+                ("mode3", 0x3c00u16, 0x7bffu16, 0u16, 0u16),
+                ("mode3", 0xbc00, 0x7bff, 0, 0),
+                ("gemm", 0, 0, 0x7bff, 0x7bff),
+                ("gemm", 0, 0, 0xfbff, 0xfbff),
+            ] {
+                let (launch, y) = vae_f16_exec(
+                    s,
+                    &module,
+                    kind,
+                    &function,
+                    1,
+                    n,
+                    (
+                        &vae_f16_pair_gu(k, g, u),
+                        &zero_w,
+                        &vae_f16_filled(n, bias_bits),
+                    ),
+                )?;
+                launch?;
+                ensure!(
+                    y.iter().all(|v| v.to_bits() == expect),
+                    "vae f16 edge {site} {symbol} bits={expect:04x}"
+                );
+                println!(
+                    "H3_VAE_SWIGLU_DOWN_F16_EDGE site={site} symbol={symbol} bits={expect:04x} fault=0"
+                );
+            }
+        }
+        let function = vae_f16_function(&module, "vae_swiglu_down_f16")?;
+        let dummy = s.alloc_zeros::<bf16>(8)?;
+        let ptr = pointer(&dummy, s);
+        let err = match vae_f16_launch(
+            s,
+            &module,
+            VaeDownLaunch::Sm75Video,
+            &function,
+            &VaeDownSiblingArgs {
+                gu: ptr,
+                weight: ptr,
+                bias: ptr,
+                y: ptr,
+                rows: 0,
+                dim: 2048,
+                ffn: 8192,
+            },
+        ) {
+            Err(err) => err,
+            Ok(()) => anyhow::bail!("vae f16 rows=0 launched"),
+        };
+        let msg = format!("{err:#}");
+        ensure!(!msg.contains("FP16 store of"), "{msg}");
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -6932,10 +7499,22 @@ mod vae_down_kind {
         );
         assert_eq!(
             vae_down_launch_kind(&cuda75, 2048, 8192),
-            VaeDownLaunch::Off
+            VaeDownLaunch::Sm75Video
         );
         assert_eq!(
             vae_down_launch_kind(&cuda75, 1024, 4096),
+            VaeDownLaunch::Sm75Image
+        );
+        assert_eq!(
+            vae_down_launch_kind(&cuda75, 2048, 4096),
+            VaeDownLaunch::Off
+        );
+        assert_eq!(
+            vae_down_launch_kind(&cuda75, 1024, 8192),
+            VaeDownLaunch::Off
+        );
+        assert_eq!(
+            vae_down_launch_kind(&DeviceArchitecture::Cuda(70), 2048, 8192),
             VaeDownLaunch::Off
         );
         assert_eq!(
@@ -6959,19 +7538,39 @@ mod vae_down_kind {
             vae_down_symbol(VaeDownLaunch::Sm80Image),
             Some("vae_swiglu_down_image")
         );
+        assert_eq!(
+            vae_down_symbol(VaeDownLaunch::Sm75Video),
+            Some("vae_swiglu_down_f16")
+        );
+        assert_eq!(
+            vae_down_symbol(VaeDownLaunch::Sm75Image),
+            Some("vae_swiglu_down_image_f16")
+        );
         assert_eq!(vae_down_symbol(VaeDownLaunch::Off), None);
         assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm80Video), 98_304);
         assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm80Image), 98_304);
+        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm75Video), 32_768);
+        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm75Image), 32_768);
         assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Off), 0);
         assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm80Video), 256);
         assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm80Image), 256);
+        assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm75Video), 256);
+        assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm75Image), 256);
         assert_eq!(vae_down_block_threads(VaeDownLaunch::Off), 256);
         assert_eq!(
             vae_down_grid(VaeDownLaunch::Sm80Video, 1797).expect("grid"),
             (29, 16, 1)
         );
         assert_eq!(
+            vae_down_grid(VaeDownLaunch::Sm75Video, 1797).expect("grid"),
+            (29, 16, 1)
+        );
+        assert_eq!(
             vae_down_grid(VaeDownLaunch::Sm80Image, 261).expect("grid"),
+            (5, 8, 1)
+        );
+        assert_eq!(
+            vae_down_grid(VaeDownLaunch::Sm75Image, 261).expect("grid"),
             (5, 8, 1)
         );
         assert_eq!(
