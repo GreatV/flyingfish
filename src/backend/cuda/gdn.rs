@@ -1037,10 +1037,7 @@ impl GdnOps {
         #[cfg(feature = "cuda")]
         for (function, bytes) in [(&f_recurrent, RECURRENT_SMEM), (&f_chunked, CHUNKED_SMEM)] {
             if bytes > 48 * 1024 {
-                function.set_attribute(
-                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    bytes as i32,
-                )?;
+                super::set_max_dynamic_shared_bytes(function, bytes)?;
             }
         }
 
@@ -3539,10 +3536,7 @@ mod tests {
                             "gdn_chunked_core_snapshot"
                         })?;
                 #[cfg(feature = "cuda")]
-                kernels.core_snapshot.set_attribute(
-                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    CHUNKED_SMEM as i32,
-                )?;
+                super::super::set_max_dynamic_shared_bytes(&kernels.core_snapshot, CHUNKED_SMEM)?;
             }
         }
         if matches!(

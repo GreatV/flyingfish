@@ -545,15 +545,12 @@ impl Flash {
         if head_dim == 512 {
             #[cfg(feature = "cuda")]
             let (resident, units) = {
-                use cudarc::driver::sys::{CUdevice_attribute as A, CUfunction_attribute as F};
+                use cudarc::driver::sys::CUdevice_attribute as A;
                 let ctx = stream.context();
                 let module = super::cubin::module(ctx, "attention_native")?;
                 let partial = module.load_function("attention_partial_d512")?;
                 let partial_shared = d512_dynamic_shared_bytes(super::cubin::capability(ctx)?);
-                partial.set_attribute(
-                    F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    partial_shared as i32,
-                )?;
+                super::set_max_dynamic_shared_bytes(&partial, partial_shared)?;
                 let resident = partial.occupancy_max_active_blocks_per_multiprocessor(
                     128,
                     partial_shared as usize,
@@ -683,10 +680,7 @@ impl Flash {
                     shared + this.shared as i32 <= i32::try_from(super::optin_shared_bytes(ctx)?)?,
                     "single-probability attention shared memory exceeds capacity"
                 );
-                function.set_attribute(
-                    F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    this.shared as i32,
-                )?;
+                super::set_max_dynamic_shared_bytes(&function, this.shared)?;
                 let resident = function.occupancy_max_active_blocks_per_multiprocessor(
                     128,
                     this.shared as usize,

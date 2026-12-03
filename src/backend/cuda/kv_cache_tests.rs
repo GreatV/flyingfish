@@ -2593,7 +2593,7 @@ impl Core<'_> {
         } else {
             "tcmqa_d256_phase1"
         })?;
-        p1.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,68096)?;
+        super::set_max_dynamic_shared_bytes(&p1, 68096)?;
         let p2 = module.load_function("tcmqa_d256_phase2")?;
         let q = self.q.device_ptr(s).0 + (qrow * 6144 * 2) as u64;
         let (k, v) = (self.k.device_ptr(s).0, self.v.device_ptr(s).0);

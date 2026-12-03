@@ -617,7 +617,7 @@ impl FullAttentionOps {
         #[cfg(feature = "rocm")]
         ctx.require_wmma().context("HD256 decode attention")?;
         #[cfg(feature = "cuda")]
-        use cudarc::driver::sys::{CUdevice_attribute as A, CUfunction_attribute_enum as F};
+        use cudarc::driver::sys::CUdevice_attribute as A;
         #[cfg(feature = "cuda")]
         let sms = u64::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?;
         #[cfg(feature = "rocm")]
@@ -636,10 +636,7 @@ impl FullAttentionOps {
             "tcmqa_d256_phase1"
         })?;
         #[cfg(feature = "cuda")]
-        function.set_attribute(
-            F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            phase1_smem as i32,
-        )?;
+        super::set_max_dynamic_shared_bytes(&function, phase1_smem)?;
         let resident = function
             .occupancy_max_active_blocks_per_multiprocessor(
                 phase1_threads,
@@ -752,10 +749,7 @@ impl FullAttentionOps {
             #[cfg(feature = "cuda")]
             for (function, bytes) in [(&phase1, phase1_smem), (&phase2, phase2_smem)] {
                 if bytes > 48 * 1024 {
-                    function.set_attribute(
-                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    bytes as i32,
-                )?;
+                    super::set_max_dynamic_shared_bytes(function, bytes)?;
                 }
             }
             let (rope_q_entry, rope_k_entry) = match &bindings.positions {
@@ -1145,7 +1139,6 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA device"]
     fn haru_hd256_phase_storage_gpu() -> Result<()> {
-        use cudarc::driver::sys::CUfunction_attribute_enum as F;
         let device = Device::new(0)?;
         let s = &device.stream;
         let fp16 = device.info.arch.fp16_stored_half();
@@ -1223,10 +1216,7 @@ mod tests {
             } else {
                 "tcmqa_d256_phase1"
             })?;
-            phase.set_attribute(
-                F::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                smem as i32,
-            )?;
+            super::super::set_max_dynamic_shared_bytes(&phase, smem)?;
             ensure!(
                 phase.occupancy_max_active_blocks_per_multiprocessor(
                     threads,
