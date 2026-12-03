@@ -204,6 +204,10 @@ impl Proof {
         for i in 0..32768 {
             let col = i % 512;
             if col < 448 {
+                for side in 0..2 {
+                    self.defects +=
+                        usize::from(inputs[side][i].to_bits() != outputs[side][i].to_bits());
+                }
                 self.interval(
                     stage,
                     i,
@@ -227,9 +231,9 @@ impl Proof {
             }
             let mut sums = [[0.0; 2]; 2];
             for side in 0..2 {
-                let c = f64::from(coefficients[1][pair * 2]);
+                let c = f64::from(coefficients[side][pair * 2]);
                 let sn =
-                    f64::from(coefficients[1][pair * 2 + 1]) * if inverse { -1.0 } else { 1.0 };
+                    f64::from(coefficients[side][pair * 2 + 1]) * if inverse { -1.0 } else { 1.0 };
                 let x = value(inputs[side][first]);
                 let y = value(inputs[side][first + 1]);
                 let products = if col.is_multiple_of(2) {
@@ -241,11 +245,51 @@ impl Proof {
                     products.iter().sum(),
                     products.iter().map(|v| v.abs()).sum(),
                 ];
+                let [sum, abs] = sums[side];
+                let word = value(outputs[side][i]);
+                self.defects += usize::from(
+                    !word.is_finite()
+                        || !(rounded(sum - gamma(2) * abs)..=rounded(sum + gamma(2) * abs))
+                            .contains(&word),
+                );
             }
             self.store(stage, i, [outputs[0][i], outputs[1][i]], sums, 2);
         }
         Ok(())
     }
+}
+
+#[test]
+fn rotary_certificate_binds_each_side_to_its_operand() -> Result<()> {
+    let mut a = vec![bf16::ZERO; 32768];
+    let mut b = a.clone();
+    a[0] = bf16::ONE;
+    b[0] = bf16::from_f32(2.0);
+    a[448] = bf16::ONE;
+    b[448] = bf16::ONE;
+    let ident = [1.0, 0.0].repeat(32);
+    let quarter = [0.0, 1.0].repeat(32);
+    let mut rb = b.clone();
+    rb[448] = bf16::ZERO;
+    rb[449] = bf16::ONE;
+    let mut proof = Proof {
+        layer: 0,
+        position: 0,
+        defects: 0,
+    };
+    proof.rotary("rotary", [&a, &b], [&a, &rb], [&ident, &quarter], false)?;
+    assert_eq!(proof.defects, 0);
+    let mut broken = a.clone();
+    broken[0] = b[0];
+    proof.rotary(
+        "rotary",
+        [&a, &b],
+        [&broken, &rb],
+        [&ident, &quarter],
+        false,
+    )?;
+    assert!(proof.defects > 0);
+    Ok(())
 }
 
 fn trace(engine: &Engine, layer: usize, position: usize) -> Result<(Vec<f32>, Vec<bf16>)> {

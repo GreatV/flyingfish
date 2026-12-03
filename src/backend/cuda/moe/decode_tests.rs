@@ -1234,7 +1234,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
         };
         let got = gate.run(rows, &rt)?;
         let sample: Vec<usize> = (0..rows as usize).collect();
-        let tol = reference::tolerance(&fx, &sample);
+        let tol = reference::tolerance(&fx, &sample)?;
         let mut worst = 0.0f64;
         for r in 0..rows as usize {
             let want = reference::moe_row_ids(
@@ -1287,7 +1287,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             &keep,
             Combine::Fp32,
         );
-        let tol = reference::tolerance(&fx, &[0]);
+        let tol = reference::tolerance(&fx, &[0])?;
         let (diff, _) = crate::verify::max_abs_rmse("moe.decode.partial", &got[..h], &want)?;
         anyhow::ensure!(
             diff <= f64::from(tol),
@@ -1372,7 +1372,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             &(0..mk).collect::<Vec<_>>(),
             Combine::Fp32,
         );
-        let tol = reference::tolerance(&mixed, &[0]);
+        let tol = reference::tolerance(&mixed, &[0])?;
         let (diff, _) = crate::verify::max_abs_rmse("moe.decode.mixed", &got[..mh], &want)?;
         anyhow::ensure!(
             diff <= f64::from(tol),
@@ -1383,7 +1383,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
         );
     }
 
-    let tol0 = reference::tolerance(&fx, &[0]);
+    let tol0 = reference::tolerance(&fx, &[0])?;
     {
         let routed = reference::route_row(&fx, 0);
         let mut pair = (0usize, 1usize);
@@ -1524,7 +1524,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             &keep_all,
             Combine::Fp32,
         );
-        let tol2 = reference::tolerance(&fx2, &[0]);
+        let tol2 = reference::tolerance(&fx2, &[0])?;
         let (diff, _) = crate::verify::max_abs_rmse("moe.decode.evict", &got[..h], &want)?;
         anyhow::ensure!(
             diff <= f64::from(tol2),
@@ -1878,7 +1878,7 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
         };
         let got = w8.run(rows, &rt, &scratch)?;
         let sample: Vec<usize> = (0..rows as usize).collect();
-        let tol = reference::tolerance(&fxq, &sample);
+        let tol = reference::tolerance(&fxq, &sample)?;
         let mut worst = 0.0f64;
         for r in 0..rows as usize {
             let want = reference::moe_row_ids(
@@ -1959,7 +1959,7 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
             &keep_all,
             Combine::Fp32,
         );
-        let tol0 = reference::tolerance(&fxq, &[0]);
+        let tol0 = reference::tolerance(&fxq, &[0])?;
         let (diff, _) = crate::verify::max_abs_rmse("moe.decode.w8a16.control", &got[..h], &want)?;
         anyhow::ensure!(
             diff > f64::from(tol0),
