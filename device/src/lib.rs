@@ -408,6 +408,22 @@ unsafe fn copy_kv<const D: usize, const L: usize, const MASK: bool>(
             };
         }
         if D == 256 {
+            #[cfg(ff_sm75)]
+            {
+                let mut i = 0u32;
+                while i < 16 {
+                    let bytes: u32 = if (!MASK || row + i * 4 < rows) && col < L as u32 {
+                        16
+                    } else {
+                        0
+                    };
+                    let src_off = i * (4 * L as u32 * 2);
+                    let d = if (i & 1) == 0 { dst[0] } else { dst[1] };
+                    stage16(d, (i >> 1) * 4096, src, src_off, bytes);
+                    asm!("add.u32 {i}, {i}, 1;", i = inout(reg32) i, options(nomem, nostack));
+                }
+            }
+            #[cfg(not(ff_sm75))]
             sixteen!(transfer);
         } else if D == 64 {
             four!(transfer);
@@ -456,17 +472,11 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d128(p: Attention) {
 }
 
 /// # Safety
-/// All keys below `keys` are populated in this sequence; launch uses 128 threads and 98304 shared bytes.
+/// All keys below `keys` are populated; Turing uses FP16 and 65536 shared bytes, BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256_bidirectional(p: Attention, keys: u32) {
-    #[cfg(ff_sm75)]
     unsafe {
-        let _ = (p, keys);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
-    unsafe {
-        attention::<256, 32, 1, 256, false, true, false>(
+        attention::<256, 32, 1, 256, SM75_F16, true, false>(
             resolve_position(p),
             keys,
             0,
@@ -479,7 +489,7 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d256_bidirectional(p: Attent
 }
 
 /// # Safety
-/// Keys with `query - left <= key <= query + right` are visible; launch uses 128 threads and 98304 shared bytes.
+/// Keys with `query - left <= key <= query + right` are visible; Turing uses FP16 and 65536 shared bytes, BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256_symmetric(
     p: Attention,
@@ -488,14 +498,8 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d256_symmetric(
     right: u32,
     scale: f32,
 ) {
-    #[cfg(ff_sm75)]
     unsafe {
-        let _ = (p, keys, left, right, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
-    unsafe {
-        attention::<256, 32, 6, 256, false, true, false>(
+        attention::<256, 32, 6, 256, SM75_F16, true, false>(
             resolve_position(p),
             keys,
             left,
@@ -508,22 +512,16 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d256_symmetric(
 }
 
 /// # Safety
-/// All keys below `keys` are populated in this sequence; launch uses 128 threads and 98304 shared bytes.
+/// All keys below `keys` are populated; Turing uses FP16 and 65536 shared bytes, BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256_bidirectional_scored(
     p: Attention,
     keys: u32,
     scale: f32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, keys, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<256, 32, 1, 256, false, true, false>(
+        attention::<256, 32, 1, 256, SM75_F16, true, false>(
             p,
             keys,
             0,
@@ -536,18 +534,12 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d256_bidirectional_scored(
 }
 
 /// # Safety
-/// Launch uses 128 threads, 98304 shared bytes, disjoint BF16 Q/K/V/output and F32 LSE buffers covering the declared extents.
+/// Launch uses 128 threads and disjoint Q/K/V/output and F32 LSE buffers; Turing uses FP16 and 65536 shared bytes, BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256_scored(p: Attention, scale: f32) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<256, 32, 0, 256, false, true, false>(
+        attention::<256, 32, 0, 256, SM75_F16, true, false>(
             p,
             p.start + p.rows,
             0,
@@ -598,22 +590,24 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d128_bidirectional_single_pv
 }
 
 /// # Safety
-/// All keys below `keys` are populated; launch uses 128 threads and 24576 shared bytes.
+/// All keys below `keys` are populated; launch uses 128 threads and 24576 shared bytes (FP16 on Turing, BF16 on sm80+).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d64_bidirectional(
     p: Attention,
     keys: u32,
     scale: f32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, keys, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<64, 8, 1, 64, false, true, false>(p, keys, 0, 0, scale, core::ptr::null(), 0);
+        attention::<64, 8, 1, 64, SM75_F16, true, false>(
+            p,
+            keys,
+            0,
+            0,
+            scale,
+            core::ptr::null(),
+            0,
+        );
     }
 }
 
@@ -1269,21 +1263,15 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d96_bidirectional_f16_padded
 }
 
 /// # Safety
-/// Global heads have 72 BF16 columns; launch uses 128 threads and 49152 shared bytes.
+/// Global heads have 72 columns; launch uses 128 threads and 49152 shared bytes (FP16 on Turing, BF16 on sm80+).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d72_bidirectional(
     p: Attention,
     keys: u32,
     scale: f32,
 ) {
-    #[cfg(ff_sm75)]
     unsafe {
-        let _ = (p, keys, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
-    unsafe {
-        attention::<128, 16, 1, 72, false, true, false>(
+        attention::<128, 16, 1, 72, SM75_F16, true, false>(
             resolve_position(p),
             keys,
             0,
@@ -1296,7 +1284,7 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d72_bidirectional(
 }
 
 /// # Safety
-/// Blocks cover [origin + start, origin + start + rows, 2]; launch uses 128 threads and 98304 shared bytes.
+/// Blocks cover [origin + start, origin + start + rows, 2]; Turing uses FP16 and 65536 shared bytes, BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256_blocks(
     p: Attention,
@@ -1306,15 +1294,11 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d256_blocks(
     blocks: *const u32,
     origin: u32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, keys, window, scale, blocks, origin);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<256, 32, 5, 256, false, true, false>(p, keys, window, 0, scale, blocks, origin);
+        attention::<256, 32, 5, 256, SM75_F16, true, false>(
+            p, keys, window, 0, scale, blocks, origin,
+        );
     }
 }
 
@@ -1340,18 +1324,12 @@ unsafe fn block_bounds(
 }
 
 /// # Safety
-/// All prefix keys are populated; launch uses 128 threads and 49152 shared bytes.
+/// All prefix keys are populated; launch uses 128 threads and 49152 shared bytes (FP16 on Turing, BF16 on sm80+).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d128_prefix(p: Attention, prefix: u32) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, prefix);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<128, 16, 2, 128, false, true, false>(
+        attention::<128, 16, 2, 128, SM75_F16, true, false>(
             p,
             prefix.max(p.start + p.rows),
             prefix,
@@ -1364,22 +1342,16 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d128_prefix(p: Attention, pr
 }
 
 /// # Safety
-/// Launch uses 128 threads and 98304 shared bytes; window is an inclusive left distance.
+/// Window is an inclusive left distance; Turing uses FP16 and 65536 shared bytes, BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d256_window(
     p: Attention,
     window: u32,
     scale: f32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, window, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
-        attention::<256, 32, 3, 256, false, true, false>(
+        attention::<256, 32, 3, 256, SM75_F16, true, false>(
             p,
             p.start + p.rows,
             window,
@@ -1435,9 +1407,11 @@ unsafe fn attention<
         let warp = tid >> 5;
         let qstart = tile * 64;
         let diagonal = p.start + qstart;
-        let shared_kv = SM75_F16 && D == 256;
         let sk = sm + (128 * D) as u32;
-        let sv = if shared_kv { sk } else { sm + (256 * D) as u32 };
+        #[cfg(ff_sm75)]
+        let sv = if D == 256 { sk } else { sm + (256 * D) as u32 };
+        #[cfg(not(ff_sm75))]
+        let sv = sm + (256 * D) as u32;
         let stop = if MODE == 5 {
             block_bounds(p, (qstart + 63).min(p.rows - 1), prefix, blocks, origin)[1].min(end)
         } else if MODE == 1 {
@@ -1505,6 +1479,30 @@ unsafe fn attention<
             }};
         }
         if D == 256 {
+            #[cfg(ff_sm75)]
+            {
+                let mut i = 0u32;
+                while i < 16 {
+                    let row = copy_row + i * 4;
+                    let d_base = if (i & 1) == 0 {
+                        copy_shared[0]
+                    } else {
+                        copy_shared[1]
+                    };
+                    let d_off = d_base + (i >> 1) * 4096;
+                    copy(
+                        sm + d_off,
+                        p.q.wrapping_add(
+                            (qstart + row) as usize * p.q_stride as usize
+                                + head as usize * L
+                                + copy_col as usize,
+                        ),
+                        qstart + row < p.rows && copy_col < L as u32,
+                    );
+                    asm!("add.u32 {i}, {i}, 1;", i = inout(reg32) i, options(nomem, nostack));
+                }
+            }
+            #[cfg(not(ff_sm75))]
             sixteen!(copy_q);
         } else if D == 64 {
             four!(copy_q);
@@ -1563,21 +1561,46 @@ unsafe fn attention<
         let mut key = first;
         macro_rules! tile_step {
             ($masked:expr) => {{
-                macro_rules! stage_value {
-                    () => {{
-                        copy_kv::<D, L, $masked>(
-                            [sv + copy_shared[0], sv + copy_shared[1]],
-                            vp,
-                            key + copy_row,
-                            end,
-                            copy_col,
-                        );
-                        commit();
-                    }};
+                #[cfg(not(ff_sm75))]
+                {
+                    copy_kv::<D, L, $masked>(
+                        [sv + copy_shared[0], sv + copy_shared[1]],
+                        vp,
+                        key + copy_row,
+                        end,
+                        copy_col,
+                    );
+                    commit();
                 }
-                if !shared_kv {
-                    stage_value!();
+                #[cfg(ff_sm75)]
+                if D != 256 {
+                    copy_kv::<D, L, $masked>(
+                        [sv + copy_shared[0], sv + copy_shared[1]],
+                        vp,
+                        key + copy_row,
+                        end,
+                        copy_col,
+                    );
+                    commit();
                 }
+                #[cfg(ff_sm75)]
+                let (qb0_d256, kb0_d256) = if D == 256 {
+                    let (tid_q, sm_q): (u32, u32);
+                    asm!("mov.u32 {t}, %tid.x; mov.u32 {s}, attention_shared;",
+                        t = out(reg32) tid_q, s = out(reg32) sm_q);
+                    let lq = tid_q & 31;
+                    let wq = tid_q >> 5;
+                    let qrq = wq * 16 + (lq & 15);
+                    let qcq = (lq >> 4) * 8;
+                    let krq = (lq & 7) + (lq >> 4) * 8;
+                    let kcq = ((lq >> 3) & 1) * 8;
+                    (
+                        address(sm_q, qrq, qcq, 256),
+                        address(sm_q + 32768, krq, kcq, 256),
+                    )
+                } else {
+                    (qb[0], kb[0])
+                };
                 let mut scores = [[0.0f32; 4]; 8];
                 macro_rules! qk_step {
                     ($inner:expr) => {{
@@ -1586,12 +1609,24 @@ unsafe fn attention<
                         } else if D == 96 {
                             ld4::<{ ($inner / 2) * 4096 }>(qb[$inner % 2])
                         } else {
-                            ld4::<{ ($inner / 4) * 128 }>(qb[$inner % 4])
+                            #[cfg(ff_sm75)]
+                            let q_addr = if D == 256 {
+                                qb0_d256 ^ ((($inner % 4) as u32) * 32)
+                            } else {
+                                qb[$inner % 4]
+                            };
+                            #[cfg(not(ff_sm75))]
+                            let q_addr = qb[$inner % 4];
+                            ld4::<{ ($inner / 4) * 128 }>(q_addr)
                         };
                         macro_rules! qk_pair {
                             ($pair:expr) => {{
                                 let b = if D == 256 {
-                                    ld4::<{ ($inner / 4) * 128 + $pair * 8192 }>(kb[$inner % 4])
+                                    #[cfg(ff_sm75)]
+                                    let k_addr = kb0_d256 ^ ((($inner % 4) as u32) * 32);
+                                    #[cfg(not(ff_sm75))]
+                                    let k_addr = kb[$inner % 4];
+                                    ld4::<{ ($inner / 4) * 128 + $pair * 8192 }>(k_addr)
                                 } else if D == 64 {
                                     ld4::<{ $pair * 2048 }>(kb[$inner % 4])
                                 } else if D == 96 {
@@ -1672,9 +1707,34 @@ unsafe fn attention<
                 }
                 wait();
                 let next_key = key + 64;
-                kp = kp.wrapping_add(64 * L);
-                macro_rules! stage_next_key {
-                    () => {{
+                #[cfg(not(ff_sm75))]
+                {
+                    kp = kp.wrapping_add(64 * L);
+                }
+                #[cfg(ff_sm75)]
+                if D == 256 {
+                    let (tid_v, head_v, sm_v): (u32, u32, u32);
+                    asm!("mov.u32 {t}, %tid.x; mov.u32 {h}, %ctaid.y; mov.u32 {s}, attention_shared;",
+                        t = out(reg32) tid_v, h = out(reg32) head_v, s = out(reg32) sm_v);
+                    let cr = tid_v >> 5;
+                    let cc = (tid_v & 31) << 3;
+                    let cs0 = address(0, cr, cc, 256);
+                    let cs1 = address(0, cr + 4, cc, 256);
+                    let sv_base = sm_v + 32768;
+                    let kv_v = (head_v / p.group) as usize * p.capacity as usize * L;
+                    let vp_v = p.v.wrapping_add(kv_v + (key + cr) as usize * L + cc as usize);
+                    copy_kv::<D, L, $masked>(
+                        [sv_base + cs0, sv_base + cs1],
+                        vp_v,
+                        key + cr,
+                        end,
+                        cc,
+                    );
+                    commit();
+                    wait();
+                } else {
+                    kp = kp.wrapping_add(64 * L);
+                    if next_key < stop {
                         let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
                         if next_key + 64 <= end {
                             copy_kv::<D, L, false>(
@@ -1694,15 +1754,90 @@ unsafe fn attention<
                             );
                         }
                         commit();
-                    }};
+                    }
                 }
-                if shared_kv {
-                    stage_value!();
-                    wait();
-                } else if next_key < stop {
-                    stage_next_key!();
+                #[cfg(not(ff_sm75))]
+                if next_key < stop {
+                    let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
+                    if next_key + 64 <= end {
+                        copy_kv::<D, L, false>(
+                            destinations,
+                            kp,
+                            next_key + copy_row,
+                            end,
+                            copy_col,
+                        );
+                    } else {
+                        copy_kv::<D, L, true>(destinations, kp, next_key + copy_row, end, copy_col);
+                    }
+                    commit();
                 }
                 let mut next = peak;
+                #[cfg(ff_sm75)]
+                let (lane_m, hi0, hi1, lo0, lo1) = if D == 256 {
+                    let (tid_m, tile_m): (u32, u32);
+                    asm!("mov.u32 {t}, %tid.x; mov.u32 {b}, %ctaid.x;", t = out(reg32) tid_m, b = out(reg32) tile_m);
+                    let lm = tid_m & 31;
+                    let wm = tid_m >> 5;
+                    let r0m = wm * 16 + (lm >> 2);
+                    let r1m = r0m + 8;
+                    let qsm = tile_m * 64;
+                    let diagm = p.start + qsm;
+                    let upper_m = |row: u32| {
+                        if MODE == 5 {
+                            block_bounds(p, qsm + row, prefix, blocks, origin)[1].min(end)
+                        } else if MODE == 1 {
+                            end
+                        } else if MODE == 2 {
+                            prefix.max(diagm + row + 1).min(end)
+                        } else if MODE == 6 {
+                            (diagm + row + 1 + right).min(end)
+                        } else {
+                            (diagm + row + 1).min(end)
+                        }
+                    };
+                    if MODE == 5 {
+                        let [l0, u0] = block_bounds(p, qsm + r0m, prefix, blocks, origin);
+                        let [l1, u1] = block_bounds(p, qsm + r1m, prefix, blocks, origin);
+                        (lm, u0.min(end), u1.min(end), l0, l1)
+                    } else {
+                        (
+                            lm,
+                            upper_m(r0m),
+                            upper_m(r1m),
+                            (diagm + r0m).saturating_sub(prefix),
+                            (diagm + r1m).saturating_sub(prefix),
+                        )
+                    }
+                } else {
+                    let upper = |row: u32| {
+                        if MODE == 5 {
+                            block_bounds(p, qstart + row, prefix, blocks, origin)[1].min(end)
+                        } else if MODE == 1 {
+                            end
+                        } else if MODE == 2 {
+                            prefix.max(diagonal + row + 1).min(end)
+                        } else if MODE == 6 {
+                            (diagonal + row + 1 + right).min(end)
+                        } else {
+                            (diagonal + row + 1).min(end)
+                        }
+                    };
+                    if MODE == 5 {
+                        let [l0, u0] = block_bounds(p, qstart + r0, prefix, blocks, origin);
+                        let [l1, u1] = block_bounds(p, qstart + r1, prefix, blocks, origin);
+                        (lane, u0.min(end), u1.min(end), l0, l1)
+                    } else {
+                        (
+                            lane,
+                            upper(r0),
+                            upper(r1),
+                            (diagonal + r0).saturating_sub(prefix),
+                            (diagonal + r1).saturating_sub(prefix),
+                        )
+                    }
+                };
+                #[cfg(not(ff_sm75))]
                 let upper = |row: u32| {
                     if MODE == 5 {
                         block_bounds(p, qstart + row, prefix, blocks, origin)[1].min(end)
@@ -1719,42 +1854,70 @@ unsafe fn attention<
                 macro_rules! mask_max {
                     ($n:expr) => {{
                         if $masked || MODE == 3 || MODE == 5 {
+                            #[cfg(ff_sm75)]
+                            let col = key + $n * 8 + (lane_m & 3) * 2;
+                            #[cfg(not(ff_sm75))]
                             let col = key + $n * 8 + (lane & 3) * 2;
-                            if col >= upper(r0) {
-                                scores[$n][0] = f32::NEG_INFINITY;
+                            #[cfg(ff_sm75)]
+                            {
+                                if col >= hi0 {
+                                    scores[$n][0] = f32::NEG_INFINITY;
+                                }
+                                if col + 1 >= hi0 {
+                                    scores[$n][1] = f32::NEG_INFINITY;
+                                }
+                                if col >= hi1 {
+                                    scores[$n][2] = f32::NEG_INFINITY;
+                                }
+                                if col + 1 >= hi1 {
+                                    scores[$n][3] = f32::NEG_INFINITY;
+                                }
                             }
-                            if col + 1 >= upper(r0) {
-                                scores[$n][1] = f32::NEG_INFINITY;
-                            }
-                            if col >= upper(r1) {
-                                scores[$n][2] = f32::NEG_INFINITY;
-                            }
-                            if col + 1 >= upper(r1) {
-                                scores[$n][3] = f32::NEG_INFINITY;
+                            #[cfg(not(ff_sm75))]
+                            {
+                                if col >= upper(r0) {
+                                    scores[$n][0] = f32::NEG_INFINITY;
+                                }
+                                if col + 1 >= upper(r0) {
+                                    scores[$n][1] = f32::NEG_INFINITY;
+                                }
+                                if col >= upper(r1) {
+                                    scores[$n][2] = f32::NEG_INFINITY;
+                                }
+                                if col + 1 >= upper(r1) {
+                                    scores[$n][3] = f32::NEG_INFINITY;
+                                }
                             }
                         }
                         if MODE == 3 || MODE == 5 || MODE == 6 {
+                            #[cfg(ff_sm75)]
+                            let col = key + $n * 8 + (lane_m & 3) * 2;
+                            #[cfg(not(ff_sm75))]
                             let col = key + $n * 8 + (lane & 3) * 2;
-                            let lo0 = if MODE == 5 {
+                            #[cfg(ff_sm75)]
+                            let (l0, l1) = (lo0, lo1);
+                            #[cfg(not(ff_sm75))]
+                            let l0 = if MODE == 5 {
                                 block_bounds(p, qstart + r0, prefix, blocks, origin)[0]
                             } else {
                                 (diagonal + r0).saturating_sub(prefix)
                             };
-                            let lo1 = if MODE == 5 {
+                            #[cfg(not(ff_sm75))]
+                            let l1 = if MODE == 5 {
                                 block_bounds(p, qstart + r1, prefix, blocks, origin)[0]
                             } else {
                                 (diagonal + r1).saturating_sub(prefix)
                             };
-                            if col < lo0 {
+                            if col < l0 {
                                 scores[$n][0] = f32::NEG_INFINITY;
                             }
-                            if col + 1 < lo0 {
+                            if col + 1 < l0 {
                                 scores[$n][1] = f32::NEG_INFINITY;
                             }
-                            if col < lo1 {
+                            if col < l1 {
                                 scores[$n][2] = f32::NEG_INFINITY;
                             }
-                            if col + 1 < lo1 {
+                            if col + 1 < l1 {
                                 scores[$n][3] = f32::NEG_INFINITY;
                             }
                         }
@@ -1794,100 +1957,302 @@ unsafe fn attention<
                 }
                 macro_rules! standard_softmax_pv {
                     () => {{
-                        let mut packed = [[0u32; 4]; 4];
-                        let mut residual = [[0u32; 4]; 4];
-                        macro_rules! probabilities {
-                            ($n:expr) => {{
-                                let a =
-                                    probability::<{ D }>(scores[$n][0], negative_peak[0], scale);
-                                let b =
-                                    probability::<{ D }>(scores[$n][1], negative_peak[0], scale);
-                                let c =
-                                    probability::<{ D }>(scores[$n][2], negative_peak[1], scale);
-                                let d =
-                                    probability::<{ D }>(scores[$n][3], negative_peak[1], scale);
-                                sum[0] += a + b;
-                                sum[1] += c + d;
-                                packed[$n / 2][($n % 2) * 2] = pack::<F16>(a, b);
-                                packed[$n / 2][($n % 2) * 2 + 1] = pack::<F16>(c, d);
-                                if D <= 128 && RESIDUAL {
-                                    residual[$n / 2][($n % 2) * 2] =
-                                        pack_residual::<F16>(a, b, packed[$n / 2][($n % 2) * 2]);
-                                    residual[$n / 2][($n % 2) * 2 + 1] = pack_residual::<F16>(
-                                        c,
-                                        d,
-                                        packed[$n / 2][($n % 2) * 2 + 1],
-                                    );
-                                }
-                            }};
-                        }
-                        eight!(probabilities);
-                        denominator[0] = denominator[0] * alpha[0] + sum[0];
-                        denominator[1] = denominator[1] * alpha[1] + sum[1];
-                        peak = next;
+                        #[cfg(ff_sm75)]
                         if D == 256 {
                             thirty_two!(rescale);
-                        } else if D == 64 {
-                            eight!(rescale);
-                        } else if D == 96 {
-                            eight!(rescale);
-                            rescale!(8);
-                            rescale!(9);
-                            rescale!(10);
-                            rescale!(11);
+                            denominator[0] *= alpha[0];
+                            denominator[1] *= alpha[1];
+                            peak = next;
+                            let mut packed = [[0u32; 4]; 4];
+                            macro_rules! probabilities_d256 {
+                                ($n:expr) => {{
+                                    let p0 = {
+                                        let x = probability::<{ D }>(
+                                            scores[$n][0],
+                                            negative_peak[0],
+                                            scale,
+                                        );
+                                        let y = probability::<{ D }>(
+                                            scores[$n][1],
+                                            negative_peak[0],
+                                            scale,
+                                        );
+                                        denominator[0] += x + y;
+                                        pack::<F16>(x, y)
+                                    };
+                                    let p1 = {
+                                        let x = probability::<{ D }>(
+                                            scores[$n][2],
+                                            negative_peak[1],
+                                            scale,
+                                        );
+                                        let y = probability::<{ D }>(
+                                            scores[$n][3],
+                                            negative_peak[1],
+                                            scale,
+                                        );
+                                        denominator[1] += x + y;
+                                        pack::<F16>(x, y)
+                                    };
+                                    packed[$n / 2][($n % 2) * 2] = p0;
+                                    packed[$n / 2][($n % 2) * 2 + 1] = p1;
+                                }};
+                            }
+                            eight!(probabilities_d256);
+                            let (tid_p, sm_p): (u32, u32);
+                            asm!("mov.u32 {t}, %tid.x; mov.u32 {s}, attention_shared;",
+                                t = out(reg32) tid_p, s = out(reg32) sm_p);
+                            let lp = tid_p & 31;
+                            let dep = (packed[0][0]
+                                ^ packed[0][1]
+                                ^ packed[0][2]
+                                ^ packed[0][3]
+                                ^ packed[1][0]
+                                ^ packed[1][1]
+                                ^ packed[1][2]
+                                ^ packed[1][3]
+                                ^ packed[2][0]
+                                ^ packed[2][1]
+                                ^ packed[2][2]
+                                ^ packed[2][3]
+                                ^ packed[3][0]
+                                ^ packed[3][1]
+                                ^ packed[3][2]
+                                ^ packed[3][3]
+                                ^ denominator[0].to_bits()
+                                ^ denominator[1].to_bits())
+                                & (tid_p >> 7);
+                            let vb0_d256 =
+                                address(sm_p + 32768, lp & 15, (lp >> 4) * 8, 256) | dep;
+                            macro_rules! pv_step_sm75_d256 {
+                                ($inner:expr) => {{
+                                    let a = packed[$inner];
+                                    macro_rules! pv_pair_sm75_d256 {
+                                        ($pair:expr) => {{
+                                            let v_addr = vb0_d256 ^ ((($pair % 4) as u32) * 32);
+                                            let b =
+                                                ld4_trans::<{ ($pair / 4) * 128 + $inner * 8192 }>(
+                                                    v_addr,
+                                                );
+                                            output[$pair * 2] =
+                                                mma::<F16>(a, [b[0], b[1]], output[$pair * 2]);
+                                            output[$pair * 2 + 1] =
+                                                mma::<F16>(a, [b[2], b[3]], output[$pair * 2 + 1]);
+                                        }};
+                                    }
+                                    sixteen!(pv_pair_sm75_d256);
+                                }};
+                            }
+                            four!(pv_step_sm75_d256);
                         } else {
-                            sixteen!(rescale);
+                            let mut packed = [[0u32; 4]; 4];
+                            let mut residual = [[0u32; 4]; 4];
+                            macro_rules! probabilities {
+                                ($n:expr) => {{
+                                    let a = probability::<{ D }>(
+                                        scores[$n][0],
+                                        negative_peak[0],
+                                        scale,
+                                    );
+                                    let b = probability::<{ D }>(
+                                        scores[$n][1],
+                                        negative_peak[0],
+                                        scale,
+                                    );
+                                    let c = probability::<{ D }>(
+                                        scores[$n][2],
+                                        negative_peak[1],
+                                        scale,
+                                    );
+                                    let d = probability::<{ D }>(
+                                        scores[$n][3],
+                                        negative_peak[1],
+                                        scale,
+                                    );
+                                    sum[0] += a + b;
+                                    sum[1] += c + d;
+                                    packed[$n / 2][($n % 2) * 2] = pack::<F16>(a, b);
+                                    packed[$n / 2][($n % 2) * 2 + 1] = pack::<F16>(c, d);
+                                    if D <= 128 && RESIDUAL {
+                                        residual[$n / 2][($n % 2) * 2] =
+                                            pack_residual::<F16>(a, b, packed[$n / 2][($n % 2) * 2]);
+                                        residual[$n / 2][($n % 2) * 2 + 1] = pack_residual::<F16>(
+                                            c,
+                                            d,
+                                            packed[$n / 2][($n % 2) * 2 + 1],
+                                        );
+                                    }
+                                }};
+                            }
+                            eight!(probabilities);
+                            denominator[0] = denominator[0] * alpha[0] + sum[0];
+                            denominator[1] = denominator[1] * alpha[1] + sum[1];
+                            peak = next;
+                            if D == 64 {
+                                eight!(rescale);
+                            } else if D == 96 {
+                                eight!(rescale);
+                                rescale!(8);
+                                rescale!(9);
+                                rescale!(10);
+                                rescale!(11);
+                            } else {
+                                sixteen!(rescale);
+                            }
+                            macro_rules! pv_step {
+                                ($inner:expr) => {{
+                                    let a = packed[$inner];
+                                    macro_rules! pv_pair {
+                                        ($pair:expr) => {{
+                                            let b = if D == 64 {
+                                                ld4_trans::<{ $inner * 2048 }>(vb[$pair % 4])
+                                            } else if D == 96 {
+                                                ld4_trans::<{ ($pair / 2) * 4096 + $inner * 1024 }>(
+                                                    vb[$pair % 2],
+                                                )
+                                            } else {
+                                                ld4_trans::<{ ($pair / 4) * 128 + $inner * 4096 }>(
+                                                    vb[$pair % 4],
+                                                )
+                                            };
+                                            output[$pair * 2] =
+                                                mma::<F16>(a, [b[0], b[1]], output[$pair * 2]);
+                                            output[$pair * 2 + 1] =
+                                                mma::<F16>(a, [b[2], b[3]], output[$pair * 2 + 1]);
+                                            if D <= 128 && RESIDUAL {
+                                                output[$pair * 2] = mma::<F16>(
+                                                    residual[$inner],
+                                                    [b[0], b[1]],
+                                                    output[$pair * 2],
+                                                );
+                                                output[$pair * 2 + 1] = mma::<F16>(
+                                                    residual[$inner],
+                                                    [b[2], b[3]],
+                                                    output[$pair * 2 + 1],
+                                                );
+                                            }
+                                        }};
+                                    }
+                                    if D == 64 {
+                                        four!(pv_pair);
+                                    } else if D == 96 {
+                                        six!(pv_pair);
+                                    } else {
+                                        eight!(pv_pair);
+                                    }
+                                }};
+                            }
+                            four!(pv_step);
                         }
-                        macro_rules! pv_step {
-                            ($inner:expr) => {{
-                                let a = packed[$inner];
-                                macro_rules! pv_pair {
-                                    ($pair:expr) => {{
-                                        let b = if D == 256 {
-                                            ld4_trans::<{ ($pair / 4) * 128 + $inner * 8192 }>(
-                                                vb[$pair % 4],
-                                            )
-                                        } else if D == 64 {
-                                            ld4_trans::<{ $inner * 2048 }>(vb[$pair % 4])
-                                        } else if D == 96 {
-                                            ld4_trans::<{ ($pair / 2) * 4096 + $inner * 1024 }>(
-                                                vb[$pair % 2],
-                                            )
-                                        } else {
-                                            ld4_trans::<{ ($pair / 4) * 128 + $inner * 4096 }>(
-                                                vb[$pair % 4],
-                                            )
-                                        };
-                                        output[$pair * 2] =
-                                            mma::<F16>(a, [b[0], b[1]], output[$pair * 2]);
-                                        output[$pair * 2 + 1] =
-                                            mma::<F16>(a, [b[2], b[3]], output[$pair * 2 + 1]);
-                                        if D <= 128 && RESIDUAL {
-                                            output[$pair * 2] = mma::<F16>(
-                                                residual[$inner],
-                                                [b[0], b[1]],
-                                                output[$pair * 2],
-                                            );
-                                            output[$pair * 2 + 1] = mma::<F16>(
-                                                residual[$inner],
-                                                [b[2], b[3]],
-                                                output[$pair * 2 + 1],
-                                            );
-                                        }
-                                    }};
-                                }
-                                if D == 256 {
-                                    sixteen!(pv_pair);
-                                } else if D == 64 {
-                                    four!(pv_pair);
-                                } else if D == 96 {
-                                    six!(pv_pair);
-                                } else {
-                                    eight!(pv_pair);
-                                }
-                            }};
+                        #[cfg(not(ff_sm75))]
+                        {
+                            let mut packed = [[0u32; 4]; 4];
+                            let mut residual = [[0u32; 4]; 4];
+                            macro_rules! probabilities {
+                                ($n:expr) => {{
+                                    let a = probability::<{ D }>(
+                                        scores[$n][0],
+                                        negative_peak[0],
+                                        scale,
+                                    );
+                                    let b = probability::<{ D }>(
+                                        scores[$n][1],
+                                        negative_peak[0],
+                                        scale,
+                                    );
+                                    let c = probability::<{ D }>(
+                                        scores[$n][2],
+                                        negative_peak[1],
+                                        scale,
+                                    );
+                                    let d = probability::<{ D }>(
+                                        scores[$n][3],
+                                        negative_peak[1],
+                                        scale,
+                                    );
+                                    sum[0] += a + b;
+                                    sum[1] += c + d;
+                                    packed[$n / 2][($n % 2) * 2] = pack::<F16>(a, b);
+                                    packed[$n / 2][($n % 2) * 2 + 1] = pack::<F16>(c, d);
+                                    if D <= 128 && RESIDUAL {
+                                        residual[$n / 2][($n % 2) * 2] =
+                                            pack_residual::<F16>(a, b, packed[$n / 2][($n % 2) * 2]);
+                                        residual[$n / 2][($n % 2) * 2 + 1] = pack_residual::<F16>(
+                                            c,
+                                            d,
+                                            packed[$n / 2][($n % 2) * 2 + 1],
+                                        );
+                                    }
+                                }};
+                            }
+                            eight!(probabilities);
+                            denominator[0] = denominator[0] * alpha[0] + sum[0];
+                            denominator[1] = denominator[1] * alpha[1] + sum[1];
+                            peak = next;
+                            if D == 256 {
+                                thirty_two!(rescale);
+                            } else if D == 64 {
+                                eight!(rescale);
+                            } else if D == 96 {
+                                eight!(rescale);
+                                rescale!(8);
+                                rescale!(9);
+                                rescale!(10);
+                                rescale!(11);
+                            } else {
+                                sixteen!(rescale);
+                            }
+                            macro_rules! pv_step {
+                                ($inner:expr) => {{
+                                    let a = packed[$inner];
+                                    macro_rules! pv_pair {
+                                        ($pair:expr) => {{
+                                            let b = if D == 256 {
+                                                ld4_trans::<{ ($pair / 4) * 128 + $inner * 8192 }>(
+                                                    vb[$pair % 4],
+                                                )
+                                            } else if D == 64 {
+                                                ld4_trans::<{ $inner * 2048 }>(vb[$pair % 4])
+                                            } else if D == 96 {
+                                                ld4_trans::<{ ($pair / 2) * 4096 + $inner * 1024 }>(
+                                                    vb[$pair % 2],
+                                                )
+                                            } else {
+                                                ld4_trans::<{ ($pair / 4) * 128 + $inner * 4096 }>(
+                                                    vb[$pair % 4],
+                                                )
+                                            };
+                                            output[$pair * 2] =
+                                                mma::<F16>(a, [b[0], b[1]], output[$pair * 2]);
+                                            output[$pair * 2 + 1] =
+                                                mma::<F16>(a, [b[2], b[3]], output[$pair * 2 + 1]);
+                                            if D <= 128 && RESIDUAL {
+                                                output[$pair * 2] = mma::<F16>(
+                                                    residual[$inner],
+                                                    [b[0], b[1]],
+                                                    output[$pair * 2],
+                                                );
+                                                output[$pair * 2 + 1] = mma::<F16>(
+                                                    residual[$inner],
+                                                    [b[2], b[3]],
+                                                    output[$pair * 2 + 1],
+                                                );
+                                            }
+                                        }};
+                                    }
+                                    if D == 256 {
+                                        sixteen!(pv_pair);
+                                    } else if D == 64 {
+                                        four!(pv_pair);
+                                    } else if D == 96 {
+                                        six!(pv_pair);
+                                    } else {
+                                        eight!(pv_pair);
+                                    }
+                                }};
+                            }
+                            four!(pv_step);
                         }
-                        four!(pv_step);
                     }};
                 }
                 #[cfg(any(ff_sm80, ff_sm120))]
@@ -1983,21 +2348,60 @@ unsafe fn attention<
                 #[cfg(not(any(ff_sm80, ff_sm120)))]
                 standard_softmax_pv!();
                 wait();
-                if shared_kv && next_key < stop {
-                    stage_next_key!();
+                #[cfg(ff_sm75)]
+                if D == 256 && next_key < stop {
+                    let (tid_k, head_k, sm_k): (u32, u32, u32);
+                    asm!("mov.u32 {t}, %tid.x; mov.u32 {h}, %ctaid.y; mov.u32 {s}, attention_shared;",
+                        t = out(reg32) tid_k, h = out(reg32) head_k, s = out(reg32) sm_k);
+                    let cr = tid_k >> 5;
+                    let cc = (tid_k & 31) << 3;
+                    let cs0 = address(0, cr, cc, 256);
+                    let cs1 = address(0, cr + 4, cc, 256);
+                    let sk_base = sm_k + 32768;
+                    let kv_k = (head_k / p.group) as usize * p.capacity as usize * L;
+                    let kp_k = p.k.wrapping_add(kv_k + (next_key + cr) as usize * L + cc as usize);
+                    copy_kv::<D, L, true>(
+                        [sk_base + cs0, sk_base + cs1],
+                        kp_k,
+                        next_key + cr,
+                        end,
+                        cc,
+                    );
+                    commit();
                     wait();
                 }
             }};
         }
-        while key + 64 <= interior {
-            tile_step!(false);
-            key += 64;
-            vp = vp.wrapping_add(64 * L);
+        #[cfg(ff_sm75)]
+        if D == 256 {
+            while key < stop {
+                tile_step!(true);
+                key += 64;
+            }
+        } else {
+            while key + 64 <= interior {
+                tile_step!(false);
+                key += 64;
+                vp = vp.wrapping_add(64 * L);
+            }
+            while key < stop {
+                tile_step!(true);
+                key += 64;
+                vp = vp.wrapping_add(64 * L);
+            }
         }
-        while key < stop {
-            tile_step!(true);
-            key += 64;
-            vp = vp.wrapping_add(64 * L);
+        #[cfg(not(ff_sm75))]
+        {
+            while key + 64 <= interior {
+                tile_step!(false);
+                key += 64;
+                vp = vp.wrapping_add(64 * L);
+            }
+            while key < stop {
+                tile_step!(true);
+                key += 64;
+                vp = vp.wrapping_add(64 * L);
+            }
         }
         let (tid, tile, head, sm): (u32, u32, u32, u32);
         asm!("mov.u32 {t}, %tid.x; mov.u32 {b}, %ctaid.x; mov.u32 {h}, %ctaid.y; mov.u32 {s}, attention_shared;",
@@ -2030,17 +2434,19 @@ unsafe fn attention<
         macro_rules! stage_output {
             ($group:expr) => {{
                 let base = sm + warp * (32 * D) as u32 + $group * 1024 + (lane ^ $group) * 16;
-                if shared_kv {
-                    for slab in 0..4 {
-                        for element in 0..4 {
-                            let half = element / 2;
-                            let row = if half == 0 { r0 } else { r1 };
-                            let value = output[$group * 4 + slab][element] * norm[half];
-                            if qstart + row < p.rows
-                                && (!value.is_finite() || value.abs() > 65504.0)
-                            {
-                                asm!("trap;", options(noreturn));
-                            }
+                #[cfg(ff_sm75)]
+                for slab in 0..4 {
+                    for element in 0..4 {
+                        let col =
+                            $group * 32 + slab * 8 + ((lane & 3) * 2) as usize + (element & 1);
+                        let half = element / 2;
+                        let row = if half == 0 { r0 } else { r1 };
+                        let value = output[$group * 4 + slab][element] * norm[half];
+                        if qstart + row < p.rows
+                            && col < L
+                            && (!value.is_finite() || value.abs() > 65504.0)
+                        {
+                            asm!("trap;", options(noreturn));
                         }
                     }
                 }
@@ -2166,15 +2572,9 @@ unsafe fn attention<
 }
 
 /// # Safety
-/// Launch uses 128 threads, 90112 shared bytes and buffers covering the declared extents.
+/// Launch uses 128 threads and buffers covering the declared extents; Turing uses FP16 and 57344 shared bytes, BF16 targets use 90112 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d512(p: Attention, scale: f32) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
         attention_d512::<false, false>(p, 0, scale, core::ptr::null_mut(), 1, 0)
@@ -2182,19 +2582,13 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d512(p: Attention, scale: f3
 }
 
 /// # Safety
-/// All keys below `keys` are populated in this sequence; launch uses 128 threads and 90112 shared bytes.
+/// All keys below `keys` are populated; Turing uses FP16 and 57344 shared bytes, BF16 targets use 90112 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_prefill_d512_bidirectional(
     p: Attention,
     keys: u32,
     scale: f32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, keys, scale);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
         attention_d512::<false, true>(p, keys, scale, core::ptr::null_mut(), 1, 0)
@@ -2202,7 +2596,7 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d512_bidirectional(
 }
 
 /// # Safety
-/// Partials cover [rows, heads, parts, 514] F32 values; chunk is a multiple of 32.
+/// Partials cover [rows, heads, parts, 514] F32 values; chunk is a multiple of 32; Turing uses FP16 and 57344 shared bytes, BF16 targets use 90112 shared bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_partial_d512(
     p: Attention,
@@ -2211,12 +2605,6 @@ pub unsafe extern "ptx-kernel" fn attention_partial_d512(
     parts: u32,
     chunk: u32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, scale, partials, parts, chunk);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let p = resolve_position(p);
         attention_d512::<true, false>(p, 0, scale, partials, parts, chunk)
@@ -2251,7 +2639,13 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
         })
         .min(if SPLIT { begin + chunk } else { end });
         let sk = sm + 16384;
+        #[cfg(ff_sm75)]
+        let sv = sk;
+        #[cfg(not(ff_sm75))]
         let sv = sm + 49152;
+        #[cfg(ff_sm75)]
+        let partial = sm + 49152;
+        #[cfg(not(ff_sm75))]
         let partial = sm + 81920;
         let kv = (head / p.group) as usize * p.capacity as usize * 512;
         let copy_row = tid / 64;
@@ -2302,8 +2696,11 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
                     );
                 }};
             }
-            sixteen!(v_copy);
-            commit();
+            #[cfg(not(ff_sm75))]
+            {
+                sixteen!(v_copy);
+                commit();
+            }
             let mut scores = [[0.0f32; 4]; 4];
             macro_rules! qk_step {
                 ($i:expr) => {{
@@ -2321,9 +2718,9 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
                                 warp * 128 + $i * 16 + ((lane >> 3) & 1) * 8,
                                 512,
                             ));
-                            scores[$pair * 2] = mma::<false>(a, [b[0], b[1]], scores[$pair * 2]);
+                            scores[$pair * 2] = mma::<SM75_F16>(a, [b[0], b[1]], scores[$pair * 2]);
                             scores[$pair * 2 + 1] =
-                                mma::<false>(a, [b[2], b[3]], scores[$pair * 2 + 1]);
+                                mma::<SM75_F16>(a, [b[2], b[3]], scores[$pair * 2 + 1]);
                         }};
                     }
                     pair!(0);
@@ -2332,6 +2729,8 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
             }
             eight!(qk_step);
             wait();
+            #[cfg(ff_sm75)]
+            sixteen!(v_copy);
             macro_rules! publish {
                 ($i:expr) => {{
                     let col = $i * 8 + (lane & 3) * 2;
@@ -2367,22 +2766,25 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
                 }};
             }
             four!(reduce);
-            barrier();
-            if key + 32 < stop {
-                macro_rules! next_copy {
-                    ($i:expr) => {{
-                        let row = copy_row + $i * 2;
-                        copy(
-                            address(sk, row, copy_col, 512),
-                            p.k.wrapping_add(
-                                kv + (key + 32 + row) as usize * 512 + copy_col as usize,
-                            ),
-                            key + 32 + row < end,
-                        );
-                    }};
+            #[cfg(not(ff_sm75))]
+            {
+                barrier();
+                if key + 32 < stop {
+                    macro_rules! next_copy {
+                        ($i:expr) => {{
+                            let row = copy_row + $i * 2;
+                            copy(
+                                address(sk, row, copy_col, 512),
+                                p.k.wrapping_add(
+                                    kv + (key + 32 + row) as usize * 512 + copy_col as usize,
+                                ),
+                                key + 32 + row < end,
+                            );
+                        }};
+                    }
+                    sixteen!(next_copy);
+                    commit();
                 }
-                sixteen!(next_copy);
-                commit();
             }
             let mut next = peak;
             macro_rules! maxima {
@@ -2414,8 +2816,8 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
                     let d = probability::<512>(scores[$i][3], negative_peak[1], scale);
                     sum[0] += a + b;
                     sum[1] += c + d;
-                    packed[$i / 2][($i % 2) * 2] = pack::<false>(a, b);
-                    packed[$i / 2][($i % 2) * 2 + 1] = pack::<false>(c, d);
+                    packed[$i / 2][($i % 2) * 2] = pack::<SM75_F16>(a, b);
+                    packed[$i / 2][($i % 2) * 2 + 1] = pack::<SM75_F16>(c, d);
                 }};
             }
             four!(probabilities);
@@ -2447,9 +2849,12 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
                                 512,
                             ));
                             output[$pair * 2] =
-                                mma::<false>(packed[$inner], [b[0], b[1]], output[$pair * 2]);
-                            output[$pair * 2 + 1] =
-                                mma::<false>(packed[$inner], [b[2], b[3]], output[$pair * 2 + 1]);
+                                mma::<SM75_F16>(packed[$inner], [b[0], b[1]], output[$pair * 2]);
+                            output[$pair * 2 + 1] = mma::<SM75_F16>(
+                                packed[$inner],
+                                [b[2], b[3]],
+                                output[$pair * 2 + 1],
+                            );
                         }};
                     }
                     eight!(pair);
@@ -2458,6 +2863,23 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
             pv_step!(0);
             pv_step!(1);
             wait();
+            #[cfg(ff_sm75)]
+            if key + 32 < stop {
+                macro_rules! next_copy {
+                    ($i:expr) => {{
+                        let row = copy_row + $i * 2;
+                        copy(
+                            address(sk, row, copy_col, 512),
+                            p.k.wrapping_add(
+                                kv + (key + 32 + row) as usize * 512 + copy_col as usize,
+                            ),
+                            key + 32 + row < end,
+                        );
+                    }};
+                }
+                sixteen!(next_copy);
+                wait();
+            }
             key += 32;
         }
         for i in 0..2 {
@@ -2506,12 +2928,24 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
             ($i:expr) => {{
                 let col = warp * 128 + $i * 8 + (lane & 3) * 2;
                 if qstart + r0 < p.rows {
+                    let v0 = output[$i][0] * inv[0];
+                    let v1 = output[$i][1] * inv[0];
+                    #[cfg(ff_sm75)]
+                    if !(v0.abs() <= 65504.0 && v1.abs() <= 65504.0) {
+                        asm!("trap;", options(noreturn));
+                    }
                     let dst = p.out.wrapping_add(((qstart + r0) as usize * p.q_heads as usize + head as usize)*512 + col as usize);
-                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack::<false>(output[$i][0]*inv[0],output[$i][1]*inv[0]));
+                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack::<SM75_F16>(v0, v1));
                 }
                 if qstart + r1 < p.rows {
+                    let v2 = output[$i][2] * inv[1];
+                    let v3 = output[$i][3] * inv[1];
+                    #[cfg(ff_sm75)]
+                    if !(v2.abs() <= 65504.0 && v3.abs() <= 65504.0) {
+                        asm!("trap;", options(noreturn));
+                    }
                     let dst = p.out.wrapping_add(((qstart + r1) as usize * p.q_heads as usize + head as usize)*512 + col as usize);
-                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack::<false>(output[$i][2]*inv[1],output[$i][3]*inv[1]));
+                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack::<SM75_F16>(v2, v3));
                 }
             }};
         }
@@ -2536,12 +2970,6 @@ pub unsafe extern "ptx-kernel" fn attention_merge_d512(
     partials: *const f32,
     parts: u32,
 ) {
-    #[cfg(ff_sm75)]
-    unsafe {
-        let _ = (p, partials, parts);
-        asm!("trap;", options(noreturn));
-    }
-    #[cfg(not(ff_sm75))]
     unsafe {
         let (tid, row, head): (u32, u32, u32);
         asm!("mov.u32 {t}, %tid.x; mov.u32 {r}, %ctaid.x; mov.u32 {h}, %ctaid.y;",
@@ -2568,8 +2996,20 @@ pub unsafe extern "ptx-kernel" fn attention_merge_d512(
         let dst = p
             .out
             .add((row as usize * p.q_heads as usize + head as usize) * 512 + tid as usize * 4);
-        let a = pack::<false>(output[0] * inv, output[1] * inv);
-        let b = pack::<false>(output[2] * inv, output[3] * inv);
+        let v0 = output[0] * inv;
+        let v1 = output[1] * inv;
+        let v2 = output[2] * inv;
+        let v3 = output[3] * inv;
+        #[cfg(ff_sm75)]
+        if !(v0.abs() <= 65504.0
+            && v1.abs() <= 65504.0
+            && v2.abs() <= 65504.0
+            && v3.abs() <= 65504.0)
+        {
+            asm!("trap;", options(noreturn));
+        }
+        let a = pack::<SM75_F16>(v0, v1);
+        let b = pack::<SM75_F16>(v2, v3);
         asm!("st.global.v2.u32 [{p}], {{{a},{b}}};", p=in(reg64) dst,a=in(reg32) a,b=in(reg32) b);
         if tid == 0 {
             *p.lse.add(head as usize * p.rows as usize + row as usize) = peak + logarithm(sum);
