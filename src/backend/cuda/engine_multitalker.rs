@@ -297,7 +297,11 @@ impl Multitalker {
             let logits = self
                 .rnnt
                 .joint_rows(&self.encoder, dstream, &projected, &offsets)?;
-            out.push(logits[lane * vocab_blank..(lane + 1) * vocab_blank].to_vec());
+            out.push(
+                self.encoder
+                    .stream
+                    .clone_dtoh(&logits.slice(lane * vocab_blank..(lane + 1) * vocab_blank))?,
+            );
             if emits[index] {
                 self.rnnt.predict_lane(
                     &self.encoder,
@@ -1118,7 +1122,7 @@ mod gate_tests {
         let model = Multitalker::load(Path::new(&nemo), &device)?;
         let layout = model.rnnt.decode_stream(&model.encoder)?;
         ensure!(
-            layout.allocated_bytes() == 272400 && layout.joint_bytes() == 16400,
+            layout.allocated_bytes() == 272432 && layout.joint_bytes() == 16400,
             "Multitalker RNNT lane layout bytes {}/{}",
             layout.allocated_bytes(),
             layout.joint_bytes()
