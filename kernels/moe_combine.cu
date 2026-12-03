@@ -48,10 +48,36 @@ extern "C" __global__ void moe_shared_scale(const bf16* __restrict__ x,
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+#define MOE_ORDER_STORAGE __shared__
+#else
+#define MOE_ORDER_STORAGE
+#endif
+
 __device__ __forceinline__ int moe_order_routed_row(
     const int* __restrict__ ids, const unsigned* __restrict__ done,
     const unsigned* __restrict__ final_active, int a0, int top_k,
     int (&order)[32]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+  __shared__ int live_count;
+  if (threadIdx.x < 32) {
+    const int lane = threadIdx.x;
+    const unsigned want = lane < top_k ? final_active[a0 + lane] : 0u;
+    if (lane < top_k && done[a0 + lane] != want) __trap();
+    const unsigned mask = __ballot_sync(FF_WARP_MASK, want != 0u);
+    const int id = want ? ids[a0 + lane] : 0;
+    int rank = 0;
+    for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+      const int choice = __ffs(remaining) - 1;
+      const int other_id = __shfl_sync(FF_WARP_MASK, id, choice);
+      rank += other_id < id || (other_id == id && choice < lane);
+    }
+    if (want) order[rank] = lane;
+    if (lane == 0) live_count = __popc(mask);
+  }
+  __syncthreads();
+  return live_count;
+#else
   int live = 0;
   for (int c = 0; c < top_k; ++c) {
     const unsigned want = final_active[a0 + c];
@@ -66,6 +92,7 @@ __device__ __forceinline__ int moe_order_routed_row(
     ++live;
   }
   return live;
+#endif
 }
 
 extern "C" __global__ void moe_combine(
@@ -78,7 +105,7 @@ extern "C" __global__ void moe_combine(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
@@ -102,7 +129,7 @@ extern "C" __global__ void moe_combine_ungated(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
@@ -182,7 +209,7 @@ extern "C" __global__ void moe_combine_routed(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   bf16* __restrict__ rr = routed_out + (long long)row * hidden;
@@ -204,7 +231,7 @@ extern "C" __global__ void moe_combine_routed_vector(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   bf16* __restrict__ rr = routed_out + (long long)row * hidden;
@@ -260,7 +287,7 @@ __device__ __forceinline__ void moe_combine_residual_prefill_body(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bool gated = seg != nullptr;
@@ -313,7 +340,7 @@ __device__ __forceinline__ void moe_combine_residual_decode_body(
   const int hidden_block = blockIdx.x % hidden_blocks;
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bool gated = seg != nullptr;
@@ -611,7 +638,7 @@ extern "C" __global__ void moe_combine_bf16(
   if (row < 0 || row >= rows) __trap();
   const int tid = threadIdx.x;
   const int a0 = row * top_k;
-  int order[32];
+  MOE_ORDER_STORAGE int order[32];
   const int live =
       moe_order_routed_row(ids, done, final_active, a0, top_k, order);
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;

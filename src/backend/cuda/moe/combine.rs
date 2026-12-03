@@ -1076,4 +1076,125 @@ mod tests {
             }
         }
     }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU, include the sm_86 cubin for the warp-ranked path on Ada"]
+    fn combine_warp_order_gpu() -> Result<()> {
+        use crate::backend::cuda::Device;
+        use anyhow::Context;
+        use cudarc::nvrtc::Ptx;
+
+        let device = Device::new(0)?;
+        let stream = &device.stream;
+        let arch = cubin::capability(&device.ctx)?;
+        let mut arches = vec![arch];
+        if arch == 89 {
+            arches.push(86);
+        }
+        let rows = 3i32;
+        let hidden = 520i64;
+        let null = 0u64;
+        let hidden_blocks = (hidden as i32 + 255) / 256;
+        let shared = stream.alloc_zeros::<bf16>(rows as usize * hidden as usize)?;
+        let x = stream.alloc_zeros::<bf16>(rows as usize * hidden as usize)?;
+        let scale = stream.clone_htod(&vec![bf16::ONE; rows as usize])?;
+        for sm in arches {
+            let bytes = cubin::bytes("moe_combine", sm)
+                .with_context(|| format!("missing sm_{sm} MoE combine cubin"))?;
+            let module = device.ctx.load_module(Ptx::from_binary(bytes.to_vec()))?;
+            for k in [3i32, 8, 32] {
+                let slots = (rows * k) as usize;
+                let last = k as usize - 1;
+                let mut ids = vec![-1i32; slots];
+                let mut mask = vec![0u32; slots];
+                for (row, keys) in [[2, 0, 1], [7, 7, 7]].into_iter().enumerate() {
+                    for (c, key) in [0, 1, last].into_iter().zip(keys) {
+                        ids[row * k as usize + c] = key;
+                        mask[row * k as usize + c] = 1;
+                    }
+                }
+                let ids = stream.clone_htod(&ids)?;
+                let done = stream.clone_htod(&mask)?;
+                let active = stream.clone_htod(&mask)?;
+                for name in [
+                    "moe_combine",
+                    "moe_combine_ungated",
+                    "moe_combine_routed",
+                    "moe_combine_routed_vector",
+                    "moe_combine_residual",
+                    "moe_combine_residual_scalar",
+                    "moe_combine_bf16",
+                ] {
+                    let physical_half = sm < 80 && name == "moe_combine_bf16";
+                    let encode = |value| {
+                        if physical_half {
+                            bf16::from_bits(half::f16::from_f32(value).to_bits())
+                        } else {
+                            bf16::from_f32(value)
+                        }
+                    };
+                    let large = if physical_half {
+                        2048.0
+                    } else if name == "moe_combine_bf16" {
+                        256.0
+                    } else {
+                        16777216.0
+                    };
+                    let mut values = vec![bf16::NAN; slots * hidden as usize];
+                    for row in 0..2 {
+                        for (c, v) in [0, 1, last].into_iter().zip([-large, large, 1.0]) {
+                            let start = (row * k as usize + c) * hidden as usize;
+                            values[start..start + hidden as usize].fill(encode(v));
+                        }
+                    }
+                    let values = stream.clone_htod(&values)?;
+                    let mut output = stream.alloc_zeros::<bf16>(rows as usize * hidden as usize)?;
+                    let function = module.load_function(name)?;
+                    let mut launch = stream.launch_builder(&function);
+                    let residual = name.starts_with("moe_combine_residual");
+                    let scalar = name == "moe_combine_residual_scalar";
+                    launch.arg(&values);
+                    if !name.starts_with("moe_combine_routed") {
+                        launch.arg(&shared);
+                    }
+                    if name == "moe_combine" {
+                        launch.arg(&scale);
+                    }
+                    if residual {
+                        launch.arg(&null).arg(&x).arg(&hidden);
+                    }
+                    launch.arg(&ids).arg(&done).arg(&active).arg(&mut output);
+                    if scalar {
+                        launch.arg(&null);
+                    }
+                    launch.arg(&rows).arg(&k).arg(&hidden);
+                    let blocks = if scalar {
+                        launch.arg(&hidden_blocks);
+                        rows * hidden_blocks
+                    } else {
+                        rows
+                    };
+                    // SAFETY: each input covers three rows and every active choice has a full hidden row.
+                    unsafe {
+                        launch.launch(grid(blocks as usize, 256))?;
+                    }
+                    let actual = stream.clone_dtoh(&output)?;
+                    let expected = [bf16::ZERO, encode(1.0), bf16::ZERO];
+                    for (row, word) in expected.into_iter().enumerate() {
+                        ensure!(
+                            actual[row * hidden as usize..(row + 1) * hidden as usize]
+                                .iter()
+                                .all(|v| v.to_bits() == word.to_bits()),
+                            "{name} sm_{sm} row={row} top_k={k} stable order differs"
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "PASS sm_{sm} seven sorted combines, three top-k extents, stable ties and empty mask"
+            );
+        }
+        Ok(())
+    }
 }
