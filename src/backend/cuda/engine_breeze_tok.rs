@@ -323,7 +323,7 @@ impl Tokenizer {
             causal: kernel("causal_conv_rows_f32")?,
             trans: kernel("conv_transpose_rows_f32")?,
             rope: kernel("rope_cos_sin_f32")?,
-            rotate: kernel("rope_rotate_half_f32")?,
+            rotate: kernel("rope_rotate_qk_half_f32")?,
             add: kernel("add_scale_f32")?,
             snake: kernel("snake_beta_prepared_rows_f32")?,
             norm: kernel("q38_layer_norm_f32")?,
@@ -1359,35 +1359,6 @@ fn rope(
     Ok(())
 }
 
-fn rotate_half(
-    op: &mut Op<'_>,
-    x: &CudaSlice<f32>,
-    cos: &CudaSlice<f32>,
-    sin: &CudaSlice<f32>,
-    rows: i32,
-) -> Result<()> {
-    fits(x, rows as usize, Q_WIDTH)?;
-    fits(cos, rows as usize, HEAD_DIM as usize)?;
-    fits(sin, rows as usize, HEAD_DIM as usize)?;
-    let xp = dev(x, op.stream);
-    let cp = dev(cos, op.stream);
-    let sp = dev(sin, op.stream);
-    let pairs = (rows as usize) * (HEADS as usize);
-    unsafe {
-        op.stream
-            .launch_builder(&op.kernels.rotate)
-            .arg(&xp)
-            .arg(&cp)
-            .arg(&sp)
-            .arg(&rows)
-            .arg(&HEADS)
-            .arg(&HEAD_DIM)
-            .launch(ops::flat(pairs))?;
-    }
-    op.tick();
-    Ok(())
-}
-
 fn attend(
     op: &mut Op<'_>,
     q: &CudaSlice<f32>,
@@ -1402,9 +1373,30 @@ fn attend(
     fits(k, rows as usize, Q_WIDTH)?;
     fits(v, rows as usize, Q_WIDTH)?;
     fits(y, rows as usize, Q_WIDTH)?;
-    rotate_half(op, q, cos, sin, rows)?;
-    rotate_half(op, k, cos, sin, rows)?;
+    fits(cos, rows as usize, HEAD_DIM as usize)?;
+    fits(sin, rows as usize, HEAD_DIM as usize)?;
+    let qp = dev(q, op.stream);
+    let kp = dev(k, op.stream);
+    ensure!(qp != kp, "rotary query and key buffers overlap");
     let queries = u32::try_from(rows)?;
+    let grid = LaunchConfig {
+        grid_dim: ((HEADS as u32).div_ceil(8), queries, 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.rotate)
+            .arg(&qp)
+            .arg(&kp)
+            .arg(&dev(cos, op.stream))
+            .arg(&dev(sin, op.stream))
+            .arg(&rows)
+            .arg(&HEADS)
+            .arg(&HEAD_DIM)
+            .launch(grid)?;
+    }
+    op.tick();
     let shape = [u32::try_from(HEADS)?, queries, u32::try_from(HEAD_DIM)?];
     let stride = [u64::from(HEAD_DIM as u32), u64::try_from(Q_WIDTH)?, 1];
     let qv = view(q, op.stream, 0, shape, stride)?;
