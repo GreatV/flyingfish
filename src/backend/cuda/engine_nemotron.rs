@@ -21,6 +21,14 @@ pub(crate) struct Nemotron {
     rnnt: RnntDecoder,
 }
 
+struct PromptProjection {
+    packed: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    activated: CudaSlice<f32>,
+    conditioned: CudaSlice<f32>,
+    projected: CudaSlice<f32>,
+}
+
 fn load_rnnt(
     checkpoint: &MappedCheckpoint,
     stream: &Arc<CudaStream>,
@@ -150,33 +158,51 @@ impl Nemotron {
         })
     }
 
-    fn pack_rows(&self, rows: &CudaSlice<f32>, count: usize) -> Result<CudaSlice<f32>> {
+    fn packed_len(&self, rows: &CudaSlice<f32>, count: usize) -> Result<usize> {
         let width = self.spec.hidden as usize;
         ensure!(
             count > 0 && rows.len().is_multiple_of(width) && count <= rows.len() / width,
             "Nemotron encoder row extent"
         );
-        let count_u32 = u32::try_from(count)?;
-        let elements = count
+        count
             .checked_mul(width + self.prompt.len())
-            .context("Nemotron prompt extent overflow")?;
+            .context("Nemotron prompt extent overflow")
+    }
+
+    fn pack_rows_into(
+        &self,
+        rows: &CudaSlice<f32>,
+        count: u32,
+        packed: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let elements = self.packed_len(rows, count as usize)?;
+        ensure!(packed.len() == elements, "Nemotron packed row extent");
         let stream = &self.encoder.stream;
-        let mut device_input = stream.alloc_zeros(elements)?;
         unsafe {
             stream
                 .launch_builder(&self.concat_prompt)
                 .arg(rows)
                 .arg(&self.prompt)
-                .arg(&mut device_input)
-                .arg(&count_u32)
+                .arg(packed)
+                .arg(&count)
                 .arg(&self.spec.hidden)
                 .arg(&self.spec.prompts)
                 .launch(super::ops::flat(elements))?;
         }
-        Ok(device_input)
+        Ok(())
     }
 
-    fn project_rows(&self, rows: &CudaSlice<f32>, count: usize) -> Result<CudaSlice<f32>> {
+    fn pack_rows(&self, rows: &CudaSlice<f32>, count: usize) -> Result<CudaSlice<f32>> {
+        let count_u32 = u32::try_from(count)?;
+        let mut packed = self
+            .encoder
+            .stream
+            .alloc_zeros(self.packed_len(rows, count)?)?;
+        self.pack_rows_into(rows, count_u32, &mut packed)?;
+        Ok(packed)
+    }
+
+    fn project_rows(&self, rows: &CudaSlice<f32>, count: usize) -> Result<PromptProjection> {
         let device_input = self.pack_rows(rows, count)?;
         let stream = &self.encoder.stream;
         let up = self
@@ -194,27 +220,62 @@ impl Nemotron {
         let conditioned =
             self.encoder
                 .linear(&activated, u32::try_from(count)?, &self.prompt_down)?;
-        self.encoder.linear(
+        let projected = self.encoder.linear(
             &conditioned,
             u32::try_from(count)?,
             &self.rnnt.enc_projection,
+        )?;
+        Ok(PromptProjection {
+            packed: device_input,
+            up,
+            activated,
+            conditioned,
+            projected,
+        })
+    }
+
+    fn refill_projection(
+        &self,
+        rows: &CudaSlice<f32>,
+        count: u32,
+        buffers: &mut PromptProjection,
+    ) -> Result<()> {
+        self.pack_rows_into(rows, count, &mut buffers.packed)?;
+        self.encoder
+            .linear_into(&buffers.packed, count, &self.prompt_up, &mut buffers.up)?;
+        self.encoder.activate_into(
+            &buffers.up,
+            count,
+            self.spec.prompt_intermediate,
+            0,
+            &mut buffers.activated,
+        )?;
+        self.encoder.linear_into(
+            &buffers.activated,
+            count,
+            &self.prompt_down,
+            &mut buffers.conditioned,
+        )?;
+        self.encoder.linear_into(
+            &buffers.conditioned,
+            count,
+            &self.rnnt.enc_projection,
+            &mut buffers.projected,
         )
     }
 
     fn decode_rows(
         &self,
-        rows: &CudaSlice<f32>,
-        count: usize,
+        projected: &CudaSlice<f32>,
         row_base: usize,
         dstream: &mut RnntDecodeStream,
         hypothesis: &mut RnntHypothesis,
     ) -> Result<()> {
-        let projected = self.project_rows(rows, count)?;
         let row_bases = [row_base, 0, 0, 0];
         self.rnnt.decode_rows(
             &self.encoder,
             dstream,
-            &projected,
+            projected,
             std::slice::from_mut(hypothesis),
             &[0],
             &row_bases,
@@ -230,7 +291,8 @@ impl Nemotron {
         let mel = self.frontend.extract(&[waveform], false, true, false)?;
         let valid = mel.mask.iter().filter(|flag| **flag).count();
         let encoded = self.encoder.encode_device(&mel.features, valid, 0)?;
-        self.decode_rows(&encoded.hidden, encoded.valid, 0, dstream, hypothesis)
+        let projected = self.project_rows(&encoded.hidden, encoded.valid)?.projected;
+        self.decode_rows(&projected, 0, dstream, hypothesis)
     }
 
     fn decode_streaming(
@@ -255,7 +317,8 @@ impl Nemotron {
         let chunk = self
             .encoder
             .encode_chunk_device(&mut session, &mel.features[..25 * 128])?;
-        self.decode_rows(&chunk, 4, 0, dstream, hypothesis)?;
+        let mut buffers = self.project_rows(&chunk, 4)?;
+        self.decode_rows(&buffers.projected, 0, dstream, hypothesis)?;
 
         let mut start = 25 * 160 - 256;
         let mut row_base = 4usize;
@@ -268,7 +331,8 @@ impl Nemotron {
             let mut features = vec![0.0f32; 32 * 128];
             features[..mel.frames * 128].copy_from_slice(&mel.features);
             let chunk = self.encoder.encode_chunk_device(&mut session, &features)?;
-            self.decode_rows(&chunk, 4, row_base, dstream, hypothesis)?;
+            self.refill_projection(&chunk, 4, &mut buffers)?;
+            self.decode_rows(&buffers.projected, row_base, dstream, hypothesis)?;
             if last {
                 break;
             }
@@ -311,6 +375,7 @@ mod tests {
         )?;
         let mut host_stream = model.encoder.stream()?;
         let mut device_stream = model.encoder.stream()?;
+        let mut previous = None;
         for frames in [25, 32] {
             let mel: Vec<f32> = (0..frames * 128)
                 .map(|i| ((i * 17 % 251) as f32 - 125.0) / 31.0)
@@ -346,6 +411,52 @@ mod tests {
                 for (i, &v) in result[1024..].iter().enumerate() {
                     ensure!(v == f32::from(u8::from(i == 101)));
                 }
+            }
+            let stream = &model.encoder.stream;
+            let fresh = model.project_rows(&device, 4)?;
+            let expected = stream.clone_dtoh(&fresh.projected)?;
+            ensure!(expected.len() == 4 * 640 && expected.iter().all(|v| v.is_finite()));
+            if let Some((mut buffers, first)) = previous.take() {
+                let addresses = |buffers: &PromptProjection| {
+                    use cudarc::driver::DevicePtr;
+                    [
+                        &buffers.packed,
+                        &buffers.up,
+                        &buffers.activated,
+                        &buffers.conditioned,
+                        &buffers.projected,
+                    ]
+                    .map(|buffer| buffer.device_ptr(stream).0)
+                };
+                let before = addresses(&buffers);
+                for buffer in [
+                    &mut buffers.packed,
+                    &mut buffers.up,
+                    &mut buffers.activated,
+                    &mut buffers.conditioned,
+                    &mut buffers.projected,
+                ] {
+                    stream.memcpy_htod(&vec![f32::NAN; buffer.len()], buffer)?;
+                }
+                {
+                    let _range = super::super::profile::Range::new(true, c"nemotron.prompt.reuse");
+                    model.refill_projection(&device, 4, &mut buffers)?;
+                }
+                let actual = stream.clone_dtoh(&buffers.projected)?;
+                ensure!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                ensure!(before == addresses(&buffers) && first != expected);
+            } else {
+                let buffers = {
+                    let _range = super::super::profile::Range::new(true, c"nemotron.prompt.first");
+                    model.project_rows(&device, 4)?
+                };
+                ensure!(stream.clone_dtoh(&buffers.projected)? == expected);
+                previous = Some((buffers, expected));
             }
             let trimmed = model.pack_rows(&device, 3)?;
             ensure!(model.encoder.stream.clone_dtoh(&trimmed)? == actual[..3 * 1152]);
