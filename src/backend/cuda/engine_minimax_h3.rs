@@ -3362,7 +3362,7 @@ impl BlockKernels {
             conditioner_qk: norm_module.load_function("rmsnorm_rotary_gqa")?,
             #[cfg(test)]
             rotary: rope_module.load_function("rotary_prefix_kv")?,
-            rotary_q: norm_module.load_function("rmsnorm_rotary_q")?,
+            rotary_q: norm_module.load_function("rmsnorm_rotary_q_rows")?,
             rotary_kv: norm_module.load_function("rmsnorm_rotary_kv")?,
             swiglu: act_module.load_function("silu_mul")?,
             #[cfg(test)]
@@ -4761,6 +4761,21 @@ fn block_forward_tail<const LORA: bool>(
         block_dim: (QK_ROPE_THREADS, 1, 1),
         shared_mem_bytes: 0,
     };
+    ensure!(
+        spec.head_dim > 0 && spec.head_dim <= 256 && spec.head_dim.is_multiple_of(8),
+        "H3 query head_dim {} is not a multiple of 8 within 256",
+        spec.head_dim
+    );
+    // `rmsnorm_rotary_q_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of two.
+    let q_items = 2 * (32 / (spec.head_dim / 8).next_power_of_two());
+    let q_cfg = LaunchConfig {
+        grid_dim: (
+            u32::try_from(head_rows.div_ceil(QK_ROPE_WARPS * q_items))?,
+            1,
+            1,
+        ),
+        ..qk_rope_cfg
+    };
     let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
     let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
     let q_ptr = work.attn_ptr(s, work.q_offset());
@@ -4779,7 +4794,7 @@ fn block_forward_tail<const LORA: bool>(
             .arg(&i32::try_from(rotary_width)?)
             .arg(&rows_i)
             .arg(&spec.qk_norm_eps)
-            .launch(qk_rope_cfg)?;
+            .launch(q_cfg)?;
     }
     kernels.finish_fp16_store(s, &kernels.norm_module, "q")?;
     kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;

@@ -2760,6 +2760,89 @@ fn distance(candidate: &[f64], reference: &[f64]) -> Result<[f64; 3]> {
     Ok([measured.max_abs, measured.rel_rmse, measured.cosine])
 }
 
+/// `rmsnorm_rotary_q_rows` against `rmsnorm_rotary_q` on the H3 video shape (39,741 rows, 56 heads, dim 128, rotary
+/// 96), a dim-96 shape (lanes 16 for 12 groups, rotary 48) and a dim-64 shape (4 items a pass) with row counts that
+/// leave partial item groups: q bit-identical, and q differs from its input.
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn rotary_q_rows_match_the_one_warp_kernel() -> Result<()> {
+    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let mut pass = true;
+    for (label, rows, heads, dim, rotary) in [
+        ("h3_video", 39_741usize, 56usize, 128usize, 96usize),
+        ("dim96", 1_003, 5, 96, 48),
+        ("dim64", 997, 3, 64, 32),
+    ] {
+        let mut state = 0x2f6b_1c3du32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 20) as f32 - 2048.0) / 512.0
+        };
+        let half_bits = |v: f32| {
+            if fp16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                bf16::from_f32(v).to_bits()
+            }
+        };
+        let x: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
+        let w: Vec<u16> = (0..dim).map(|_| half_bits(1.0 + next() / 8.0)).collect();
+        let table: Vec<u16> = (0..rows * rotary)
+            .map(|_| half_bits(next() / 4.0))
+            .collect();
+        let (x_d, w_d, t_d) = (s.clone_htod(&x)?, s.clone_htod(&w)?, s.clone_htod(&table)?);
+        let run = |name: &str, items: usize| -> Result<Vec<u16>> {
+            let function = module.load_function(name)?;
+            let mut q = s.alloc_zeros::<u16>(rows * heads * dim)?;
+            unsafe {
+                s.launch_builder(&function)
+                    .arg(&x_d)
+                    .arg(&w_d)
+                    .arg(&mut q)
+                    .arg(&t_d)
+                    .arg(&0i32)
+                    .arg(&(rows as i32))
+                    .arg(&(heads as i32))
+                    .arg(&(dim as i32))
+                    .arg(&(rotary as i32))
+                    .arg(&(rows as i32))
+                    .arg(&1e-6f32)
+                    .launch(LaunchConfig {
+                        grid_dim: ((rows * heads).div_ceil(8 * items) as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            let values = s.clone_dtoh(&q)?;
+            Ok(values)
+        };
+        let old = run("rmsnorm_rotary_q", 1)?;
+        let new = run(
+            "rmsnorm_rotary_q_rows",
+            2 * (32 / (dim / 8).next_power_of_two()),
+        )?;
+        let differing = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+        let changed = new.iter().zip(&x).any(|(a, b)| a != b);
+        let ok = differing == 0 && changed;
+        pass &= ok;
+        println!(
+            "H3_ROTARY_Q_ROWS shape={label} fp16={fp16} values={} differing={differing} changed={changed} {}",
+            new.len(),
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    ensure!(pass, "a shape differs from rmsnorm_rotary_q");
+    Ok(())
+}
+
 fn within(d: [f64; 3], threshold: &serde_json::Value) -> Result<bool> {
     let get = |key: &str| {
         threshold[key]
