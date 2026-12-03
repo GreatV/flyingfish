@@ -1555,7 +1555,7 @@ impl Fp8Ops {
         let (n, k) = (codes.shape[0] as usize, codes.shape[1] as usize);
         if matches!(layout, Fp8ScaleLayout::PerChannel) && x.shape[0] == 1 {
             let blocks = n.div_ceil(2) as u32;
-            if crate::fp8::gemv_splits(n, k, self.sms) == 4 || self.split_forced() {
+            if self.gemv_split(n, k) == 4 {
                 ensure!(
                     k.is_multiple_of(4),
                     "per-channel FP8 split needs K={k} divisible by 4"
@@ -1602,14 +1602,30 @@ impl Fp8Ops {
             }
             return Ok(());
         }
+        let kernel = &match layout {
+            Fp8ScaleLayout::Block(_) => &self.small[0],
+            Fp8ScaleLayout::PerChannel => &self.small[1],
+        }[x.shape[0] as usize - 1];
+        if let Fp8ScaleLayout::PerChannel = layout {
+            // The per-channel skinny kernel sums as the GEMV does, split included.
+            let splits = self.gemv_split(n, k) as i32;
+            unsafe {
+                stream
+                    .launch_builder(kernel)
+                    .arg(&codes.ptr)
+                    .arg(&scale.ptr)
+                    .arg(&x.ptr)
+                    .arg(&y.0.ptr)
+                    .arg(&(codes.shape[0] as i32))
+                    .arg(&(codes.shape[1] as i32))
+                    .arg(&splits)
+                    .launch(super::ops::grid(codes.shape[0].div_ceil(4) as usize, 128))?;
+            }
+            return Ok(());
+        }
         unsafe {
             stream
-                .launch_builder(
-                    &match layout {
-                        Fp8ScaleLayout::Block(_) => &self.small[0],
-                        Fp8ScaleLayout::PerChannel => &self.small[1],
-                    }[x.shape[0] as usize - 1],
-                )
+                .launch_builder(kernel)
                 .arg(&codes.ptr)
                 .arg(&scale.ptr)
                 .arg(&x.ptr)
@@ -1619,6 +1635,16 @@ impl Fp8Ops {
                 .launch(super::ops::grid(codes.shape[0].div_ceil(4) as usize, 128))?;
         }
         Ok(())
+    }
+    /// The split of a per-channel row at this shape: the GEMV's four-way split where the row count
+    /// leaves the device idle, else one; the per-channel skinny kernel takes the same one.
+    #[cfg(feature = "cuda")]
+    fn gemv_split(&self, n: usize, k: usize) -> usize {
+        if crate::fp8::gemv_splits(n, k, self.sms) == 4 || self.split_forced() {
+            4
+        } else {
+            1
+        }
     }
     #[cfg(feature = "cuda")]
     fn split_forced(&self) -> bool {
@@ -4549,7 +4575,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     fn channel_projection_gpu() -> Result<()> {
         use super::super::moe::testing::view;
-        use crate::fp8::{effective_weight, gemv_reference, gemv_splits, linear_reference};
+        use crate::fp8::{effective_weight, gemv_reference, gemv_splits};
         use cudarc::driver::sys;
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -4673,7 +4699,6 @@ mod tests {
                 .into_iter()
                 .flat_map(|(_, _, f)| f)
                 .collect::<Vec<_>>();
-            let scalar = linear_reference(&host_weight, &host_fake[..5 * k as usize], k as usize)?;
             let codes = stream.clone_htod(code.data())?;
             let scales = stream.clone_htod(&scales)?;
             let host_materialized = stream.clone_htod(&host_weight)?;
@@ -4725,12 +4750,22 @@ mod tests {
             defects += usize::from(weight_bad);
             for m in [1u32, 2, 3, 4, 5, 8, 32] {
                 plan.prepare(&blas, m)?;
-                let expected = if m == 1 {
-                    // One row takes the GEMV's order, in the parts the SM count asks for.
+                let expected = if m <= crate::mtp::MAX_VERIFY_ROWS as u32 {
+                    // Every count the codes serve takes the GEMV's order, in the parts the SM
+                    // count asks for.
                     let (n, k) = (n as usize, k as usize);
-                    gemv_reference(&host_weight, &host_fake[..k], k, gemv_splits(n, k, sms))?
-                } else if m <= 5 {
-                    scalar[..m as usize * n as usize].to_vec()
+                    let splits = gemv_splits(n, k, sms);
+                    (0..m as usize)
+                        .map(|row| {
+                            gemv_reference(
+                                &host_weight,
+                                &host_fake[row * k..(row + 1) * k],
+                                k,
+                                splits,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .concat()
                 } else {
                     let x = stream.clone_htod(&host_fake[..m as usize * k as usize])?;
                     let y = stream.alloc_zeros::<bf16>(m as usize * n as usize)?;
@@ -4854,10 +4889,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     fn channel_stored_half_gpu() -> Result<()> {
         use super::super::moe::testing::view;
-        use crate::fp8::{
-            effective_weight, fake_quant_reference, gemv_reference_f32, gemv_splits,
-            linear_reference_f32,
-        };
+        use crate::fp8::{effective_weight, fake_quant_reference, gemv_reference_f32, gemv_splits};
         use cudarc::driver::sys::CUdevice_attribute;
         ensure!(
             std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -4968,12 +5000,15 @@ mod tests {
                 Ok(stream.clone_dtoh(&y)?)
             };
             for m in 1..=rows {
-                // One row takes the GEMV's order, in the parts the device's SM count asks for.
-                let reference = if m == 1 {
-                    gemv_reference_f32(&weight, &inputs[..k], k, gemv_splits(n, k, sms))?
-                } else {
-                    linear_reference_f32(&weight, &inputs[..m * k], k)?
-                };
+                // Every row count takes the GEMV's order, in the parts the device's SM count asks
+                // for.
+                let splits = gemv_splits(n, k, sms);
+                let reference = (0..m)
+                    .map(|row| {
+                        gemv_reference_f32(&weight, &inputs[row * k..(row + 1) * k], k, splits)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .concat();
                 let (want_bf16, want_f16): (Vec<u32>, Vec<u32>) = reference
                     .iter()
                     .map(|sum| (u32::from(bf16::from_f32(*sum).to_bits()), f16_bits(*sum)))
@@ -4982,9 +5017,8 @@ mod tests {
                 let stored_bad = differing_words(&project(&stored, &x_halves, m)?, &want_f16);
                 let control = differing_words(&project(&published, &x_halves, m)?, &want_bf16);
                 println!(
-                    "FP8_STORED_HALF op={op} rows={m} form={} splits={} published_bits_bad={bad} f16_bits_bad={stored_bad} control_bits_bad={control}",
-                    if m == 1 { "gemv" } else { "skinny" },
-                    if m == 1 { gemv_splits(n, k, sms) } else { 1 }
+                    "FP8_STORED_HALF op={op} rows={m} form={} splits={splits} published_bits_bad={bad} f16_bits_bad={stored_bad} control_bits_bad={control}",
+                    if m == 1 { "gemv" } else { "skinny" }
                 );
                 defects += bad + stored_bad;
                 controls += usize::from(control == 0);

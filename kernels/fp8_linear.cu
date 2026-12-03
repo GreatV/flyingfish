@@ -751,7 +751,53 @@ FP8_CHANNEL_SPLIT_ENTRY(fp8_gemv_f16_per_channel_split4, __half)
 #undef FP8_CHANNEL_GEMV_ENTRY
 #undef FP8_CHANNEL_SPLIT_ENTRY
 
-template<int M, bool PER_CHANNEL, typename Half>
+// The per-channel skinny kernel's sums for the M rows of activations at one weight row: the
+// GEMV's table of the row, its tile loop over the `splits` spans of the row, its warp tree, and
+// ((p0 + p1) + (p2 + p3)) when it splits, so that one row and M rows give the same bits.
+template<int M, typename Half>
+__device__ __forceinline__ void fp8_skinny_channel(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        const Half* __restrict__ x, Half* __restrict__ y, int n, int k, int splits) {
+    if (n <= 0 || k <= 0 || (splits != 1 && splits != 4) || blockDim.x != 128 ||
+        blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1 ||
+        uint64_t(gridDim.x) != (uint64_t(n)+3)/4 || (splits == 4 && (k & 3) != 0) ||
+        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y)) {
+        __trap(); return;
+    }
+    const uint32_t warp = threadIdx.x/32, lane = threadIdx.x%32;
+    const uint64_t row = uint64_t(blockIdx.x)*4 + warp;
+    if (row >= uint64_t(n)) return;
+    __shared__ float tables[4][256];
+    // A warp's reduced sum of each span of each activation row, written by the warp's lane 0.
+    __shared__ float spans[4][M][4];
+    gemv_row_table<Half>(tables[warp], scales + row, lane);
+    const uint8_t* const row_codes = w + row*uint64_t(k);
+    const int span = k / splits;
+    for (int part = 0; part < splits; ++part) {
+        for (int m = 0; m < M; ++m) {
+            float a0, a1, a2, a3;
+            gemv_table_tiles<Half>(tables[warp], row_codes, x + uint64_t(m)*uint64_t(k),
+                    part*span, span, lane, a0, a1, a2, a3);
+            float acc = (a0+a1)+(a2+a3);
+            for (int shift = 16; shift > 0; shift /= 2)
+                acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
+            if (lane == 0) spans[warp][m][part] = acc;
+        }
+    }
+    if (lane == 0) {
+        for (int m = 0; m < M; ++m) {
+            const float* const p = spans[warp][m];
+            float value = p[0];
+            if (splits == 4) value = (p[0] + p[1]) + (p[2] + p[3]);
+            y[uint64_t(m)*uint64_t(n) + row] = Fp8Half<Half>::store(value);
+        }
+    }
+}
+
+// The skinny kernel of the block layout for 2 to 16 rows: a lane holds the 16 codes of its tile
+// of each of two 512-column tiles and the same columns of the M activation rows, in four sums, one
+// a byte of a word.
+template<int M, typename Half>
 __device__ __forceinline__ void fp8_skinny(
         const uint8_t* w, const __nv_bfloat16* scales,
         const Half* x, Half* y, int n, int k) {
@@ -767,24 +813,18 @@ __device__ __forceinline__ void fp8_skinny(
     float sums[M][4] = {};
     if ((k & 1023) == 0) {
         const uint8_t* const codes = w + row*uint64_t(k);
-        const __nv_bfloat16* const row_scales = PER_CHANNEL
-            ? scales + row : scales + (row/128)*stride;
+        const __nv_bfloat16* const row_scales = scales + (row/128)*stride;
         for (int base=0; base<k; base+=1024) {
             const int col = base + int(lane)*16;
             uint4 first, next;
             gemv_load_pair(codes+col, first, next);
             float s0=0.0f,s1=0.0f;
-            if constexpr (PER_CHANNEL) {
-                s0=__bfloat162float(__ldg(row_scales));
-                s1=s0;
-            } else {
             if ((lane&7u)==0) {
                 s0=__bfloat162float(__ldg(row_scales+col/128));
                 s1=__bfloat162float(__ldg(row_scales+(col+512)/128));
             }
             s0=__shfl_sync(FF_WARP_MASK,s0,0,8);
             s1=__shfl_sync(FF_WARP_MASK,s1,0,8);
-            }
             const uint32_t c0[4]={first.x,first.y,first.z,first.w};
             const uint32_t c1[4]={next.x,next.y,next.z,next.w};
             #pragma unroll
@@ -818,7 +858,7 @@ __device__ __forceinline__ void fp8_skinny(
         }
     } else {
         for (uint64_t col=lane; col<uint64_t(k); col+=32) {
-            const float weight=__bfloat162float(weight_at<PER_CHANNEL>(w,scales,row,col,k,stride));
+            const float weight=__bfloat162float(weight_at<false>(w,scales,row,col,k,stride));
             #pragma unroll
             for (int m=0; m<M; ++m)
                 sums[m][0]=fmaf(weight,Fp8Half<Half>::f32(x[uint64_t(m)*uint64_t(k)+col]),sums[m][0]);
@@ -834,33 +874,50 @@ __device__ __forceinline__ void fp8_skinny(
 }
 
 // The skinny kernels for 2 to 16 rows: the block layout, the per-channel layout in BF16, and its
-// F16 form for the device's stored half.
+// F16 form for the device's stored half. A per-channel kernel takes the GEMV's split of the row.
 #define FP8_SKINNY_ENTRY(M) \
 extern "C" __global__ __launch_bounds__(128, 5) void fp8_skinny_bf16_m##M( \
     const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x, \
-    __nv_bfloat16* y, int n, int k) { fp8_skinny<M, false, __nv_bfloat16>(w,scales,x,y,n,k); } \
+    __nv_bfloat16* y, int n, int k) { fp8_skinny<M>(w,scales,x,y,n,k); }
+#define FP8_SKINNY_CHANNEL_ENTRY(M) \
 extern "C" __global__ __launch_bounds__(128, 5) void fp8_skinny_bf16_m##M##_per_channel( \
     const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x, \
-    __nv_bfloat16* y, int n, int k) { fp8_skinny<M, true, __nv_bfloat16>(w,scales,x,y,n,k); } \
+    __nv_bfloat16* y, int n, int k, int splits) { fp8_skinny_channel<M>(w,scales,x,y,n,k,splits); } \
 extern "C" __global__ __launch_bounds__(128, 5) void fp8_skinny_f16_m##M##_per_channel( \
     const uint8_t* w, const __nv_bfloat16* scales, const __half* x, \
-    __half* y, int n, int k) { fp8_skinny<M, true, __half>(w,scales,x,y,n,k); }
+    __half* y, int n, int k, int splits) { fp8_skinny_channel<M, __half>(w,scales,x,y,n,k,splits); }
 FP8_SKINNY_ENTRY(2)
+FP8_SKINNY_CHANNEL_ENTRY(2)
 FP8_SKINNY_ENTRY(3)
+FP8_SKINNY_CHANNEL_ENTRY(3)
 FP8_SKINNY_ENTRY(4)
+FP8_SKINNY_CHANNEL_ENTRY(4)
 FP8_SKINNY_ENTRY(5)
+FP8_SKINNY_CHANNEL_ENTRY(5)
 FP8_SKINNY_ENTRY(6)
+FP8_SKINNY_CHANNEL_ENTRY(6)
 FP8_SKINNY_ENTRY(7)
+FP8_SKINNY_CHANNEL_ENTRY(7)
 FP8_SKINNY_ENTRY(8)
+FP8_SKINNY_CHANNEL_ENTRY(8)
 FP8_SKINNY_ENTRY(9)
+FP8_SKINNY_CHANNEL_ENTRY(9)
 FP8_SKINNY_ENTRY(10)
+FP8_SKINNY_CHANNEL_ENTRY(10)
 FP8_SKINNY_ENTRY(11)
+FP8_SKINNY_CHANNEL_ENTRY(11)
 FP8_SKINNY_ENTRY(12)
+FP8_SKINNY_CHANNEL_ENTRY(12)
 FP8_SKINNY_ENTRY(13)
+FP8_SKINNY_CHANNEL_ENTRY(13)
 FP8_SKINNY_ENTRY(14)
+FP8_SKINNY_CHANNEL_ENTRY(14)
 FP8_SKINNY_ENTRY(15)
+FP8_SKINNY_CHANNEL_ENTRY(15)
 FP8_SKINNY_ENTRY(16)
+FP8_SKINNY_CHANNEL_ENTRY(16)
 #undef FP8_SKINNY_ENTRY
+#undef FP8_SKINNY_CHANNEL_ENTRY
 #else
 template<int M, bool PER_CHANNEL>
 __device__ void fp8_small_hip(
