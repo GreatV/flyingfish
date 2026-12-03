@@ -1,5 +1,4 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
-use crate::backend::cuda::cubin::{finish_fp16_store_at, prepare_fp16_store_at};
 use crate::backend::cuda::disk_read::{block_drive_count, claim_order, dense_supply_workers};
 #[cfg(test)]
 use crate::backend::cuda::disk_read::{plant_reader_calibration, plant_stage_bound};
@@ -4290,7 +4289,8 @@ fn apply_int8(
         }
         ptrs.x
     };
-    c.kernels.prepare_fp16_store(c.s, launch.convrot.module())?;
+    c.kernels
+        .prepare_fp16_store(c.s, launch.convrot.module(), "convrot")?;
     crate::convrot::launch_device(
         c.s,
         &launch.convrot,
@@ -4372,7 +4372,8 @@ fn apply_shared_qkv(
     let group = i32::try_from(q.2)?;
     let rows_i = i32::try_from(rows)?;
     let k_i = i32::try_from(kdim)?;
-    c.kernels.prepare_fp16_store(c.s, launch.convrot.module())?;
+    c.kernels
+        .prepare_fp16_store(c.s, launch.convrot.module(), "convrot")?;
     crate::convrot::launch_rotate_quant(
         c.s,
         &launch.convrot,
@@ -4670,7 +4671,7 @@ fn block_forward_tail<const LORA: bool>(
             }
             return Ok(());
         }
-        kernels.prepare_fp16_store(s, &kernels.modulate_module)?;
+        kernels.prepare_fp16_store(s, &kernels.modulate_module, "modulate")?;
         unsafe {
             s.launch_builder(&kernels.gated_add)
                 .arg(&residual)
@@ -4689,7 +4690,7 @@ fn block_forward_tail<const LORA: bool>(
         if wide.is_some() {
             return kernels.residual_wide(s, residual, update, rows * h);
         }
-        kernels.prepare_fp16_store(s, &kernels.norm_module)?;
+        kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
         unsafe {
             s.launch_builder(&kernels.residual)
                 .arg(&residual)
@@ -4764,7 +4765,7 @@ fn block_forward_tail<const LORA: bool>(
     let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
     let q_ptr = work.attn_ptr(s, work.q_offset());
     let k_ptr = work.attn_ptr(s, work.k_offset());
-    kernels.prepare_fp16_store(s, &kernels.norm_module)?;
+    kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
     unsafe {
         s.launch_builder(&kernels.rotary_q)
             .arg(&q_raw_ptr)
@@ -4781,7 +4782,7 @@ fn block_forward_tail<const LORA: bool>(
             .launch(qk_rope_cfg)?;
     }
     kernels.finish_fp16_store(s, &kernels.norm_module, "q")?;
-    kernels.prepare_fp16_store(s, &kernels.norm_module)?;
+    kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
     unsafe {
         s.launch_builder(&kernels.rotary_kv)
             .arg(&k_raw_ptr)
@@ -5017,7 +5018,8 @@ fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
             continue;
         }
         let cfg = ops::silu_mul_grid(n, f, hidden, gated)?;
-        c.kernels.prepare_fp16_store(s, &c.kernels.act_module)?;
+        c.kernels
+            .prepare_fp16_store(s, &c.kernels.act_module, "act")?;
         unsafe {
             s.launch_builder(&c.kernels.swiglu)
                 .arg(&hidden)
@@ -5182,9 +5184,391 @@ struct ModulateRows {
     entries: u32,
 }
 
+// Only FP16-store targets (CUDA below sm80) define ff_fp16_store_fault in kernels.
+#[derive(Default)]
+struct Fp16StoreTracker {
+    depth: usize,
+    #[cfg(any(feature = "cuda", test))]
+    stream: Option<usize>,
+    #[cfg(any(feature = "cuda", test))]
+    armed: Vec<(usize, &'static str)>,
+}
+
+impl Fp16StoreTracker {
+    #[cfg(any(feature = "cuda", test))]
+    fn begin(&mut self, stream: usize) -> Result<()> {
+        if let Some(bound) = self.stream {
+            ensure!(bound == stream, "FP16 store batch spans multiple streams");
+        } else {
+            self.stream = Some(stream);
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn check_stream(&self, stream: usize) -> Result<()> {
+        ensure!(
+            self.stream == Some(stream),
+            "FP16 store batch used on mismatched stream"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn is_armed(&self, key: usize) -> bool {
+        self.armed.iter().any(|&(existing, _)| existing == key)
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn arm_key(&mut self, key: usize, label: &'static str) -> bool {
+        if self.is_armed(key) {
+            return false;
+        }
+        self.armed.push((key, label));
+        true
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn finish_keys(&mut self, stream: usize) -> Result<Option<Vec<(usize, &'static str)>>> {
+        if self.depth == 0 {
+            return Ok(None);
+        }
+        self.check_stream(stream)?;
+        self.depth -= 1;
+        if self.depth == 0 {
+            self.stream = None;
+            Ok(Some(std::mem::take(&mut self.armed)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn unwind(&mut self) {
+        if self.depth > 0 {
+            self.depth -= 1;
+            #[cfg(any(feature = "cuda", test))]
+            if self.depth == 0 {
+                self.stream = None;
+                self.armed.clear();
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn check_fp16_fault_words(stage: &str, faults: &[(&str, [u8; 4])]) -> Result<()> {
+    for &(label, bytes) in faults {
+        ensure!(
+            bytes == [0u8; 4],
+            "FP16 store of {stage} ({label}) is non-finite or above 65504"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Fp16StoreBatchState {
+    tracker: Fp16StoreTracker,
+    #[cfg(feature = "cuda")]
+    modules: Vec<Arc<CudaModule>>,
+}
+
+thread_local! {
+    static FP16_STORE_BATCH: std::cell::RefCell<Fp16StoreBatchState> =
+        std::cell::RefCell::new(Fp16StoreBatchState::default());
+}
+
+#[cfg(feature = "cuda")]
+fn reset_fp16_fault_latch(s: &Arc<CudaStream>, module: &Arc<CudaModule>) -> Result<()> {
+    cubin::prepare_fp16_store_at(true, s, module)
+}
+
+#[cfg(feature = "cuda")]
+fn read_and_reset_fp16_fault_latch(
+    s: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+) -> Result<[u8; 4]> {
+    cubin::read_and_reset_fp16_store_fault(s, module)
+}
+
+/// Scoped sm75 sticky-fault batch: clears each module's `ff_fp16_store_fault` once and reads once at finish.
+pub(super) struct Fp16StoreBatch {
+    active: bool,
+    stage: &'static str,
+}
+
+impl Fp16StoreBatch {
+    pub(super) fn begin(enabled: bool, s: &Arc<CudaStream>, stage: &'static str) -> Result<Self> {
+        if !enabled {
+            return Ok(Self {
+                active: false,
+                stage,
+            });
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (s, stage);
+            bail!("FP16 store check requires CUDA");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let sid = s.cu_stream() as usize;
+            FP16_STORE_BATCH.with(|cell| cell.borrow_mut().tracker.begin(sid))?;
+            Ok(Self {
+                active: true,
+                stage,
+            })
+        }
+    }
+
+    pub(super) fn arm(
+        &self,
+        s: &Arc<CudaStream>,
+        modules: &[(&Arc<CudaModule>, &'static str)],
+    ) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (s, modules);
+            bail!("FP16 store check requires CUDA");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let sid = s.cu_stream() as usize;
+            for &(module, label) in modules {
+                let key = Arc::as_ptr(module) as usize;
+                let already_armed = FP16_STORE_BATCH.with(|cell| -> Result<bool> {
+                    let state = cell.borrow();
+                    state.tracker.check_stream(sid)?;
+                    Ok(state.tracker.is_armed(key))
+                })?;
+                if already_armed {
+                    continue;
+                }
+                reset_fp16_fault_latch(s, module)?;
+                FP16_STORE_BATCH.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if state.tracker.arm_key(key, label) {
+                        state.modules.push(Arc::clone(module));
+                    }
+                });
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn finish(mut self, s: &Arc<CudaStream>) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.active = false;
+            let _ = (s, self.stage);
+            FP16_STORE_BATCH.with(|cell| cell.borrow_mut().tracker.unwind());
+            bail!("FP16 store check requires CUDA");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let sid = s.cu_stream() as usize;
+            let drained = FP16_STORE_BATCH.with(|cell| -> Result<Option<_>> {
+                let mut state = cell.borrow_mut();
+                let Some(keys) = state.tracker.finish_keys(sid)? else {
+                    return Ok(None);
+                };
+                let modules = std::mem::take(&mut state.modules);
+                Ok(Some((keys, modules)))
+            })?;
+            self.active = false;
+            let Some((keys, modules)) = drained else {
+                return Ok(());
+            };
+            let mut results = Vec::with_capacity(keys.len());
+            let mut read_error = None;
+            for ((_, label), module) in keys.into_iter().zip(modules) {
+                match read_and_reset_fp16_fault_latch(s, &module) {
+                    Ok(word) => results.push((label, word)),
+                    Err(err) if read_error.is_none() => read_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+            if let Some(err) = read_error {
+                return Err(err);
+            }
+            check_fp16_fault_words(self.stage, &results)
+        }
+    }
+}
+
+impl Drop for Fp16StoreBatch {
+    fn drop(&mut self) {
+        if self.active {
+            FP16_STORE_BATCH.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.tracker.unwind();
+                #[cfg(feature = "cuda")]
+                if !state.tracker.is_active() {
+                    state.modules.clear();
+                }
+            });
+        }
+    }
+}
+
+pub(super) fn prepare_fp16_store_at(
+    fp16_store: bool,
+    s: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    label: &'static str,
+) -> Result<()> {
+    if !fp16_store {
+        return Ok(());
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (s, module, label);
+        bail!("FP16 store check requires CUDA");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let key = Arc::as_ptr(module) as usize;
+        let sid = s.cu_stream() as usize;
+        let (batched, already_armed) = FP16_STORE_BATCH.with(|cell| -> Result<(bool, bool)> {
+            let state = cell.borrow();
+            if !state.tracker.is_active() {
+                return Ok((false, false));
+            }
+            state.tracker.check_stream(sid)?;
+            Ok((true, state.tracker.is_armed(key)))
+        })?;
+        if already_armed {
+            return Ok(());
+        }
+        reset_fp16_fault_latch(s, module)?;
+        if batched {
+            FP16_STORE_BATCH.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.tracker.is_active() && state.tracker.arm_key(key, label) {
+                    state.modules.push(Arc::clone(module));
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn finish_fp16_store_at(
+    fp16_store: bool,
+    s: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    tensor: &str,
+) -> Result<()> {
+    if !fp16_store {
+        return Ok(());
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (s, module, tensor);
+        bail!("FP16 store check requires CUDA");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let sid = s.cu_stream() as usize;
+        let batched = FP16_STORE_BATCH.with(|cell| -> Result<bool> {
+            let state = cell.borrow();
+            if !state.tracker.is_active() {
+                return Ok(false);
+            }
+            state.tracker.check_stream(sid)?;
+            ensure!(
+                state.tracker.is_armed(Arc::as_ptr(module) as usize),
+                "FP16 store finished for unarmed module {tensor}"
+            );
+            Ok(true)
+        })?;
+        if batched {
+            return Ok(());
+        }
+        let word = read_and_reset_fp16_fault_latch(s, module)?;
+        ensure!(
+            word == [0u8; 4],
+            "FP16 store of {tensor} is non-finite or above 65504"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sm75_fp16_store_batch_catches_mid_step_sticky_fault_and_unwinds() -> Result<()> {
+    let mut tracker = Fp16StoreTracker::default();
+    assert!(!tracker.is_active());
+    tracker.begin(0x100)?;
+    assert!(tracker.is_active());
+    // Cross-stream begin or check inside an active batch must fail without altering depth.
+    assert!(tracker.begin(0x200).is_err());
+    assert!(tracker.check_stream(0x200).is_err());
+    assert!(tracker.finish_keys(0x200).is_err());
+    assert!(tracker.is_active());
+    // Repeated launches on the same module arm once per step.
+    assert!(tracker.arm_key(1, "norm"));
+    assert!(tracker.arm_key(2, "act"));
+    assert!(tracker.arm_key(3, "modulate"));
+    for _ in 0..400 {
+        assert!(!tracker.arm_key(1, "norm"));
+        assert!(!tracker.arm_key(2, "act"));
+    }
+    // Nested inner scope on the same stream does not flush prematurely.
+    tracker.begin(0x100)?;
+    assert!(tracker.finish_keys(0x100)?.is_none());
+    assert!(tracker.is_active());
+    let drained = tracker
+        .finish_keys(0x100)?
+        .context("outer batch must drain")?;
+    assert_eq!(drained.len(), 3);
+    assert!(!tracker.is_active());
+    // Clean step passes; sticky mid-step fault on `act` is caught at step end.
+    check_fp16_fault_words(
+        "image_step",
+        &[("norm", [0; 4]), ("act", [0; 4]), ("modulate", [0; 4])],
+    )?;
+    let err = check_fp16_fault_words(
+        "image_step",
+        &[
+            ("norm", [0; 4]),
+            ("act", 1u32.to_le_bytes()),
+            ("modulate", [0; 4]),
+        ],
+    )
+    .expect_err("sticky mid-step fault must fail batch check");
+    assert!(err.to_string().contains("image_step (act)"));
+    // Early drop unwind clears active state and stream binding cleanly.
+    tracker.begin(0x100)?;
+    assert!(tracker.arm_key(1, "norm"));
+    tracker.unwind();
+    assert!(!tracker.is_active());
+    assert!(tracker.armed.is_empty());
+    tracker.begin(0x200)?;
+    tracker.unwind();
+    Ok(())
+}
+
 impl BlockKernels {
-    fn prepare_fp16_store(&self, s: &Arc<CudaStream>, module: &Arc<CudaModule>) -> Result<()> {
-        prepare_fp16_store_at(self.fp16_store, s, module)
+    fn prepare_fp16_store(
+        &self,
+        s: &Arc<CudaStream>,
+        module: &Arc<CudaModule>,
+        label: &'static str,
+    ) -> Result<()> {
+        prepare_fp16_store_at(self.fp16_store, s, module, label)
     }
 
     fn finish_fp16_store(
@@ -5260,7 +5644,7 @@ impl BlockKernels {
         n: &NormRows,
         m: &ModulateRows,
     ) -> Result<()> {
-        self.prepare_fp16_store(s, &self.norm_module)?;
+        self.prepare_fp16_store(s, &self.norm_module, "norm")?;
         unsafe {
             s.launch_builder(kernel)
                 .arg(&n.input)
@@ -5301,7 +5685,7 @@ impl BlockKernels {
                 && (!wide || self.fp16_store),
             "terminal norm shape"
         );
-        self.prepare_fp16_store(s, &self.norm_module)?;
+        self.prepare_fp16_store(s, &self.norm_module, "norm")?;
         unsafe {
             s.launch_builder(&self.terminal_norm)
                 .arg(&g.x)
@@ -5378,7 +5762,7 @@ impl BlockKernels {
             .context("norm table extent overflow")?;
         let rows = i32::try_from(g.rows)?;
         let dim = i32::try_from(g.dim)?;
-        self.prepare_fp16_store(s, &self.norm_module)?;
+        self.prepare_fp16_store(s, &self.norm_module, "norm")?;
         unsafe {
             s.launch_builder(kernel)
                 .arg(&g.x)
@@ -5419,7 +5803,7 @@ impl BlockKernels {
             dim > 0 && dim.is_multiple_of(2) && q_heads > 0 && kv_heads > 0,
             "conditioner Q/K shape"
         );
-        self.prepare_fp16_store(s, &self.norm_module)?;
+        self.prepare_fp16_store(s, &self.norm_module, "norm")?;
         unsafe {
             s.launch_builder(&self.conditioner_qk)
                 .arg(&q)
@@ -5459,7 +5843,7 @@ impl BlockKernels {
         kernel: &crate::backend::gpu::CudaFunction,
         n: NormRows,
     ) -> Result<()> {
-        self.prepare_fp16_store(s, &self.norm_module)?;
+        self.prepare_fp16_store(s, &self.norm_module, "norm")?;
         unsafe {
             s.launch_builder(kernel)
                 .arg(&n.input)
@@ -5576,7 +5960,7 @@ impl BlockKernels {
                     shared_mem_bytes: 0,
                 })?;
         }
-        self.prepare_fp16_store(s, &self.act_module)?;
+        self.prepare_fp16_store(s, &self.act_module, "act")?;
         let scaled = self.wide_kernels()?.silu_mul_scaled.clone();
         unsafe {
             s.launch_builder(&scaled)
@@ -5748,7 +6132,7 @@ fn cast_rows(
     if count == 0 {
         return Ok(());
     }
-    prepare_fp16_store_at(fp16_store, s, module)?;
+    prepare_fp16_store_at(fp16_store, s, module, "vision_ops")?;
     unsafe {
         s.launch_builder(kernel)
             .arg(&source)
@@ -5851,7 +6235,7 @@ fn place_projection(
                 .is_some_and(|end| end <= capacity),
         "projection destination spans"
     );
-    prepare_fp16_store_at(store.0, s, store.1)?;
+    prepare_fp16_store_at(store.0, s, store.1, "vision_ops")?;
     unsafe {
         s.launch_builder(kernel)
             .arg(&pointer(source, s))
@@ -8327,6 +8711,9 @@ impl Dit {
         );
         let condition = self.ranges.condition;
         let generated = self.ranges.rows - self.ranges.video_start;
+        validate_step_indices(&plan.row_pairs, &plan.row_timesteps, self.ranges.rows)?;
+        let mut row_pairs = s.alloc_zeros::<u32>(self.ranges.rows)?;
+        let mut row_timesteps = s.alloc_zeros::<u32>(self.ranges.rows)?;
         for k in 0..plan.row_pairs.len() {
             #[cfg(test)]
             if let Some((case, _)) = &self.trace_gate {
@@ -8335,8 +8722,8 @@ impl Dit {
                     pipeline::composition_stamp()?
                 );
             }
-            let row_pairs = s.clone_htod(&plan.row_pairs[k])?;
-            let row_timesteps = s.clone_htod(&plan.row_timesteps[k])?;
+            s.memcpy_htod(&plan.row_pairs[k], &mut row_pairs)?;
+            s.memcpy_htod(&plan.row_timesteps[k], &mut row_timesteps)?;
             self.evaluate(
                 c,
                 table,
@@ -8470,6 +8857,16 @@ impl Dit {
                 && inputs.row_timesteps.len() == r.rows,
             "evaluation inputs differ from the layout"
         );
+        let fp16_batch = Fp16StoreBatch::begin(c.kernels.fp16_store, s, "video_step")?;
+        fp16_batch.arm(
+            s,
+            &[
+                (&c.kernels.norm_module, "norm"),
+                (&c.kernels.act_module, "act"),
+                (&c.kernels.modulate_module, "modulate"),
+                (&self.vision_ops, "vision_ops"),
+            ],
+        )?;
         let count = r.text * h;
         if refine_text {
             self.refine_text(c, inputs.text)?;
@@ -8643,6 +9040,7 @@ impl Dit {
             head_rows.view(r.audio_start, r.audio)?,
             (&self.audio, r.audio),
         )?;
+        fp16_batch.finish(s)?;
         Ok(())
     }
 }
@@ -9210,6 +9608,16 @@ impl ImageDit {
                 && inputs.row_timesteps.len() == rows,
             "image evaluation inputs differ from the layout"
         );
+        let fp16_batch = Fp16StoreBatch::begin(c.kernels.fp16_store, s, "image_step")?;
+        fp16_batch.arm(
+            s,
+            &[
+                (&c.kernels.norm_module, "norm"),
+                (&c.kernels.act_module, "act"),
+                (&c.kernels.modulate_module, "modulate"),
+                (&self.vision_ops, "vision_ops"),
+            ],
+        )?;
         c.blas.linear_biased(
             matrix(&self.context[0], s, h, spec.text_dim)?,
             vector(&self.context[1], s)?,
@@ -9348,6 +9756,7 @@ impl ImageDit {
             (&self.scratch, 0),
             (&self.velocity, image_rows),
         )?;
+        fp16_batch.finish(s)?;
         Ok(())
     }
 
@@ -9378,6 +9787,16 @@ impl ImageDit {
                 && inputs.row_timesteps.len() == rows,
             "image evaluation inputs differ from the layout"
         );
+        let fp16_batch = Fp16StoreBatch::begin(c.kernels.fp16_store, s, "image_step")?;
+        fp16_batch.arm(
+            s,
+            &[
+                (&c.kernels.norm_module, "norm"),
+                (&c.kernels.act_module, "act"),
+                (&c.kernels.modulate_module, "modulate"),
+                (&self.vision_ops, "vision_ops"),
+            ],
+        )?;
         let (text_residual, packed, scale) = {
             let wide = self.wide.as_ref().context("sm75 F32 residual")?;
             (
@@ -9538,6 +9957,7 @@ impl ImageDit {
             (&self.scratch, 0),
             (&self.velocity, image_rows),
         )?;
+        fp16_batch.finish(s)?;
         Ok(())
     }
 
@@ -9583,12 +10003,16 @@ impl ImageDit {
             u32::try_from(plan.pairs.len())?,
             u32::try_from(plan.timesteps.len())?,
         );
+        let rows = self.text_rows + self.image_rows;
+        validate_step_indices(&plan.row_pairs, &plan.row_timesteps, rows)?;
+        let mut row_pairs = s.alloc_zeros::<u32>(rows)?;
+        let mut row_timesteps = s.alloc_zeros::<u32>(rows)?;
         for k in 0..plan.row_pairs.len() {
             if let Some(steps) = entering {
                 s.memcpy_htod(&steps[k], image)?;
             }
-            let row_pairs = s.clone_htod(&plan.row_pairs[k])?;
-            let row_timesteps = s.clone_htod(&plan.row_timesteps[k])?;
+            s.memcpy_htod(&plan.row_pairs[k], &mut row_pairs)?;
+            s.memcpy_htod(&plan.row_timesteps[k], &mut row_timesteps)?;
             self.step(
                 c,
                 table,
@@ -9616,6 +10040,34 @@ impl ImageDit {
         s.synchronize()?;
         Ok(())
     }
+}
+
+fn validate_step_indices(
+    row_pairs: &[Vec<u32>],
+    row_timesteps: &[Vec<u32>],
+    rows: usize,
+) -> Result<()> {
+    ensure!(
+        row_pairs.len() == row_timesteps.len(),
+        "step index table counts differ"
+    );
+    for (step, (pairs, timesteps)) in row_pairs.iter().zip(row_timesteps).enumerate() {
+        ensure!(
+            pairs.len() == rows && timesteps.len() == rows,
+            "step {step} index extent differs from layout rows {rows}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn step_index_validation_rejects_mismatched_extents() -> Result<()> {
+    validate_step_indices(&[vec![0, 1], vec![1, 0]], &[vec![0, 0], vec![1, 1]], 2)?;
+    assert!(validate_step_indices(&[vec![0, 1]], &[vec![0, 0], vec![1, 1]], 2).is_err());
+    assert!(validate_step_indices(&[vec![0]], &[vec![0, 0]], 2).is_err());
+    assert!(validate_step_indices(&[vec![0, 1]], &[vec![0]], 2).is_err());
+    Ok(())
 }
 
 /// Roles of a Qwen3-VL decoder layer's matrices in manifest name order; `mlp.gate_proj` and `mlp.up_proj` are
@@ -10047,7 +10499,7 @@ impl Conditioner {
             )
         };
         let residual = |residual: u64, update: u64, count: usize| -> Result<()> {
-            kernels.prepare_fp16_store(s, &kernels.norm_module)?;
+            kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
             unsafe {
                 s.launch_builder(&kernels.residual)
                     .arg(&residual)
@@ -10058,6 +10510,11 @@ impl Conditioner {
             kernels.finish_fp16_store(s, &kernels.norm_module, "residual")
         };
         let mut tapped = Vec::with_capacity(taps.len());
+        let fp16_batch = Fp16StoreBatch::begin(kernels.fp16_store, s, "text_encoder")?;
+        fp16_batch.arm(
+            s,
+            &[(&kernels.norm_module, "norm"), (&kernels.act_module, "act")],
+        )?;
         let x = pointer(&self.x, s);
         let normed = pointer(&self.normed, s);
         for (index, layer) in self.layers.iter().enumerate() {
@@ -10121,7 +10578,7 @@ impl Conditioner {
             linear(layer.gate_up, &self.normed, h, &self.gate_up, 2 * self.ffn)?;
             let (gate_up, gated) = (pointer(&self.gate_up, s), pointer(&self.gated, s));
             let cfg = ops::silu_mul_grid(rows, self.ffn, gate_up, gated)?;
-            kernels.prepare_fp16_store(s, &kernels.act_module)?;
+            kernels.prepare_fp16_store(s, &kernels.act_module, "act")?;
             unsafe {
                 s.launch_builder(&kernels.swiglu)
                     .arg(&gate_up)
@@ -10161,6 +10618,7 @@ impl Conditioner {
                 tapped.push((index + 1, s.clone_dtoh(&self.x.slice(..rows * h))?));
             }
         }
+        fp16_batch.finish(s)?;
         Ok(taps
             .iter()
             .map(|tap| {

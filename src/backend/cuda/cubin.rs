@@ -122,6 +122,19 @@ pub(super) fn prepare_fp16_store_at(
     }
 }
 
+#[cfg(feature = "cuda")]
+pub(super) fn read_and_reset_fp16_store_fault(
+    s: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+) -> Result<[u8; 4]> {
+    let mut symbol = fp16_store_symbol(s, module)?;
+    let bytes = s.clone_dtoh(&symbol)?;
+    s.memset_zeros(&mut symbol)?;
+    let mut word = [0u8; 4];
+    word.copy_from_slice(&bytes);
+    Ok(word)
+}
+
 pub(super) fn finish_fp16_store_at(
     fp16_store: bool,
     s: &Arc<CudaStream>,
@@ -138,9 +151,7 @@ pub(super) fn finish_fp16_store_at(
     }
     #[cfg(feature = "cuda")]
     {
-        let mut symbol = fp16_store_symbol(s, module)?;
-        let bytes = s.clone_dtoh(&symbol)?;
-        s.memset_zeros(&mut symbol)?;
+        let bytes = read_and_reset_fp16_store_fault(s, module)?;
         ensure!(
             bytes == [0u8; 4],
             "FP16 store of {tensor} is non-finite or above 65504"
