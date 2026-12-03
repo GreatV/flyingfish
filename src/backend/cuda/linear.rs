@@ -954,6 +954,16 @@ fn sm120_fp8_grid_blocks(m: u32, n: u32) -> u64 {
     u64::from(m.div_ceil(SM120_FP8_BM)) * u64::from(n.div_ceil(SM120_FP8_BN))
 }
 
+#[cfg(feature = "cuda")]
+fn fp8_dequant_grid_blocks(n: u32, k: u32, vectorized: bool) -> usize {
+    let items = if vectorized && k.is_multiple_of(16) {
+        u64::from(n) * u64::from(k / 16)
+    } else {
+        u64::from(n) * u64::from(k)
+    };
+    items.div_ceil(256).min(65535) as usize
+}
+
 pub(crate) struct Fp8Ops {
     quant_block_f32: CudaFunction,
     #[cfg(feature = "cuda")]
@@ -969,6 +979,8 @@ pub(crate) struct Fp8Ops {
     sms: usize,
     #[cfg(all(test, feature = "cuda"))]
     split_forced: bool,
+    #[cfg(feature = "cuda")]
+    stored_half: bool,
     #[cfg(feature = "cuda")]
     small: [Vec<CudaFunction>; 2],
     /// The fp8_linear module instance every kernel of this operator was loaded from: the F16 store
@@ -1253,6 +1265,7 @@ impl Fp8Ops {
     fn in_half(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
         let mut ops = Self::published(ctx, rows)?;
         if stored_half {
+            ops.stored_half = true;
             let module = Arc::clone(&ops.module);
             ops.fake_quant = module.load_function("e4m3_fake_quant_f16")?;
             ops.dequant[1] = module.load_function("fp8_dequant_f16_per_channel")?;
@@ -1343,6 +1356,7 @@ impl Fp8Ops {
             #[cfg(all(test, feature = "cuda"))]
             split_forced: false,
             module,
+            stored_half: false,
         })
     }
     #[cfg(feature = "rocm")]
@@ -1506,7 +1520,8 @@ impl Fp8Ops {
         );
         disjoint(&codes, &dst.0)?;
         disjoint(&scale, &dst.0)?;
-        let count = u64::from(codes.shape[0]) * u64::from(codes.shape[1]);
+        let vectorized = !(self.stored_half && matches!(layout, Fp8ScaleLayout::PerChannel));
+        let blocks = fp8_dequant_grid_blocks(codes.shape[0], codes.shape[1], vectorized);
         unsafe {
             stream
                 .launch_builder(match layout {
@@ -1518,10 +1533,7 @@ impl Fp8Ops {
                 .arg(&dst.0.ptr)
                 .arg(&(codes.shape[0] as i32))
                 .arg(&(codes.shape[1] as i32))
-                .launch(super::ops::grid(
-                    count.div_ceil(256).min(65535) as usize,
-                    256,
-                ))?;
+                .launch(super::ops::grid(blocks, 256))?;
         }
         Ok(())
     }
@@ -3138,6 +3150,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fp8_dequant_grid_blocks_scales_vectorized_and_scalar_shapes() {
+        assert_eq!(fp8_dequant_grid_blocks(1, 256, true), 1);
+        assert_eq!(fp8_dequant_grid_blocks(129, 272, true), 9);
+        assert_eq!(fp8_dequant_grid_blocks(129, 257, true), 130);
+        assert_eq!(fp8_dequant_grid_blocks(5120, 5120, true), 6400);
+        assert_eq!(fp8_dequant_grid_blocks(152_064, 5120, true), 65535);
+        assert_eq!(fp8_dequant_grid_blocks(256, 256, false), 256);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; vectorized and scalar FP8 BF16 dequant parity and control"]
+    fn fp8_dequant_vectorized_parity_gpu() -> Result<()> {
+        use super::super::contracts::view;
+        use crate::fp8::effective_weight;
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let fp8 = Fp8Ops::published(&device.ctx, 1)?;
+        let scale_vals = [
+            1.0078125f32,
+            -0.03125,
+            3.140625,
+            -0.50390625,
+            2.015625,
+            -1.5,
+            0.25,
+        ];
+        for layout in [
+            Fp8ScaleLayout::Block(crate::fp8::Fp8BlockScale::new(
+                [128, 128],
+                safetensors::Dtype::BF16,
+            )?),
+            Fp8ScaleLayout::PerChannel,
+        ] {
+            for (n, k) in [(1u32, 256u32), (129, 272), (129, 257), (5120, 5120)] {
+                let codes: Vec<u8> = if n == 1 && k == 256 {
+                    (0..=255u8).collect()
+                } else {
+                    (0..(n as usize * k as usize))
+                        .map(|i| ((i.wrapping_mul(19).wrapping_add(7)) % 251) as u8)
+                        .collect()
+                };
+                let shape = layout.scale_shape(n, k).map(|v| v as u32);
+                let scales: Vec<bf16> = (0..(shape[0] as usize * shape[1] as usize))
+                    .map(|i| bf16::from_f32(scale_vals[i % scale_vals.len()]))
+                    .collect();
+                let wb = s.clone_htod(&codes)?;
+                let mut sb = s.clone_htod(&scales)?;
+                let y = s.alloc_zeros::<bf16>((n as usize) * (k as usize))?;
+                let w = view(&wb, s, 0, [n, k], [u64::from(k), 1])?;
+                let sc = view(&sb, s, 0, shape, [u64::from(shape[1]), 1])?;
+                let mut out = TensorMut(view(&y, s, 0, [n, k], [u64::from(k), 1])?);
+                fp8.materialize(s, w, Fp8ScaleRef::Bf16(sc), layout, &mut out)?;
+                let got = s.clone_dtoh(&y)?;
+                let k_blocks = k.div_ceil(128);
+                for row in 0..n {
+                    for col in 0..k {
+                        let i = (row as usize) * (k as usize) + (col as usize);
+                        let sc_idx = match layout {
+                            Fp8ScaleLayout::Block(_) => {
+                                ((row / 128) * k_blocks + (col / 128)) as usize
+                            }
+                            Fp8ScaleLayout::PerChannel => row as usize,
+                        };
+                        let want = effective_weight(codes[i], scales[sc_idx]);
+                        ensure!(
+                            if want.to_f32().is_nan() {
+                                got[i].to_f32().is_nan()
+                            } else {
+                                got[i].to_bits() == want.to_bits()
+                            },
+                            "dequant mismatch at {n}x{k} ({row},{col}) layout={layout:?}"
+                        );
+                    }
+                }
+                if (n, k) == (129, 272) {
+                    let mut permuted = scales.clone();
+                    permuted.rotate_left(1);
+                    s.memcpy_htod(&permuted, &mut sb)?;
+                    fp8.materialize(s, w, Fp8ScaleRef::Bf16(sc), layout, &mut out)?;
+                    let wrong = s.clone_dtoh(&y)?;
+                    let differences = got
+                        .iter()
+                        .zip(&wrong)
+                        .filter(|(a, b)| {
+                            a.is_finite() && b.is_finite() && a.to_bits() != b.to_bits()
+                        })
+                        .count();
+                    ensure!(
+                        differences > 0,
+                        "FP8 rotated-scale control undetected for {layout:?}"
+                    );
+                }
+            }
+        }
+        println!("PASS fp8_dequant_vectorized_parity_gpu layouts=2 shapes=4 controls=2");
+        Ok(())
     }
 
     #[test]

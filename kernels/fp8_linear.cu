@@ -396,7 +396,7 @@ __device__ __forceinline__ __nv_bfloat16 weight_at(
         : __bfloat162float(scales[(n/128)*scale_stride + k/128]);
     return __float2bfloat16_rn(e4m3_decode(w[n*in+k]) * s);
 }
-// launch: block256; grid ceil(N*K/256), capped to a positive device-valid grid.
+// launch: block256; grid ceil(N*(K/16)/256) for K%16==0 or ceil(N*K/256), capped to positive grid.
 template <bool PER_CHANNEL>
 __device__ __forceinline__ void fp8_dequant(
         const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
@@ -405,11 +405,57 @@ __device__ __forceinline__ void fp8_dequant(
         gridDim.y != 1 || gridDim.z != 1 || !aligned16(w) || !aligned16(scales) || !aligned16(out)) {
         __trap(); return;
     }
-    const uint64_t count = uint64_t(n)*uint64_t(k);
-    const uint64_t scale_stride = (uint64_t(k)+127)/128;
-    for (uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;
-         i<count; i+=uint64_t(gridDim.x)*256) {
-        out[i] = weight_at<PER_CHANNEL>(w,scales,i/uint64_t(k),i%uint64_t(k),k,scale_stride);
+    const uint64_t scale_stride = (uint64_t(k) + 127) / 128;
+    if ((k & 15) == 0) {
+        const uint64_t chunks_per_row = uint64_t(k) >> 4;
+        const uint64_t total_chunks = uint64_t(n) * chunks_per_row;
+        const bool fit_u32 = total_chunks <= 0xffffffffull;
+        const uint32_t chunks_u32 = uint32_t(chunks_per_row);
+        const uint4* const w_vec = reinterpret_cast<const uint4*>(w);
+        uint4* const out_vec = reinterpret_cast<uint4*>(out);
+        for (uint64_t chunk = uint64_t(blockIdx.x) * 256 + threadIdx.x;
+             chunk < total_chunks;
+             chunk += uint64_t(gridDim.x) * 256) {
+            const uint64_t row = fit_u32
+                ? uint64_t(uint32_t(chunk) / chunks_u32)
+                : (chunk / chunks_per_row);
+            const uint64_t col16 = chunk - row * chunks_per_row;
+            const uint64_t scale_idx =
+                PER_CHANNEL ? row : ((row >> 7) * scale_stride + (col16 >> 3));
+            const float s =
+                #if defined(__HIP__)
+                __bfloat162float(scales[scale_idx]);
+                #else
+                __bfloat162float(__ldg(scales + scale_idx));
+                #endif
+            const uint4 raw =
+                #if defined(__HIP__)
+                w_vec[chunk];
+                #else
+                __ldg(w_vec + chunk);
+                #endif
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+            uint32_t packed[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 lo = e4m3_decode_pair(uint16_t(words[j]));
+                const float2 hi = e4m3_decode_pair(uint16_t(words[j] >> 16));
+                packed[2 * j] =
+                    uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(lo.x * s))) |
+                    (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(lo.y * s))) << 16);
+                packed[2 * j + 1] =
+                    uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(hi.x * s))) |
+                    (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(hi.y * s))) << 16);
+            }
+            out_vec[chunk * 2] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+            out_vec[chunk * 2 + 1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+        }
+        return;
+    }
+    const uint64_t count = uint64_t(n) * uint64_t(k);
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x;
+         i < count; i += uint64_t(gridDim.x) * 256) {
+        out[i] = weight_at<PER_CHANNEL>(w, scales, i / uint64_t(k), i % uint64_t(k), k, scale_stride);
     }
 }
 extern "C" __global__ void fp8_dequant_bf16(
