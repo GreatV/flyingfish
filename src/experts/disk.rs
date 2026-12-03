@@ -387,12 +387,16 @@ pub(crate) fn plan_spans(
         alignment.is_power_of_two() && alignment > 0,
         "span alignment {alignment} is not a power of two"
     );
-    let mut ordered: Vec<(u64, u64)> = requests.to_vec();
-    ordered.sort_unstable();
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index < ordered.len() {
-        let (offset, len) = ordered[index];
+    let mut reordered;
+    let ordered = if requests.is_sorted() {
+        requests
+    } else {
+        reordered = requests.to_vec();
+        reordered.sort_unstable();
+        &reordered
+    };
+    let mut spans: Vec<ReadSpan> = Vec::new();
+    for (index, &(offset, len)) in ordered.iter().enumerate() {
         ensure!(len > 0, "zero-length span request at {offset}");
         let finish = offset
             .checked_add(len)
@@ -401,28 +405,21 @@ pub(crate) fn plan_spans(
             finish <= file_len,
             "span request {offset}+{len} exceeds file length {file_len}"
         );
-        let begin = offset & !(alignment - 1);
-        let mut end = finish.div_ceil(alignment) * alignment;
-        let mut last = index + 1;
-        while last < ordered.len() {
-            let (next_offset, next_len) = ordered[last];
-            let next_end = next_offset
-                .checked_add(next_len)
-                .context("span request end overflow")?;
-            let next_aligned = next_end.div_ceil(alignment) * alignment;
-            if next_aligned > end || next_aligned - begin > cap {
-                break;
-            }
-            end = end.max(next_aligned);
-            last += 1;
+        // The final aligned byte is representable even when its exclusive end exceeds u64.
+        let last_byte = (finish - 1) | (alignment - 1);
+        if let Some(span) = spans.last_mut()
+            && finish <= span.end
+            && last_byte - span.begin < cap
+        {
+            span.last = index + 1;
+            continue;
         }
         spans.push(ReadSpan {
-            begin,
-            end: end.min(file_len),
+            begin: offset & !(alignment - 1),
+            end: last_byte.saturating_add(1).min(file_len),
             first: index,
-            last,
+            last: index + 1,
         });
-        index = last;
     }
     Ok(spans)
 }
@@ -679,13 +676,6 @@ impl SpanReader {
         } else {
             chunk_bytes
         };
-        for &(offset, len) in requests {
-            ensure!(
-                len > 0 && offset.checked_add(len).is_some_and(|end| end <= self.len),
-                "invalid native range {offset}+{len} for {} bytes",
-                self.len
-            );
-        }
         let mut order: Vec<usize> = (0..requests.len()).collect();
         order.sort_unstable_by_key(|&i| requests[i]);
         let sorted: Vec<_> = order.iter().map(|&i| requests[i]).collect();
@@ -1769,13 +1759,6 @@ impl DiskReader {
                     .iter()
                     .map(|&index| (parts[index].1.offset, parts[index].1.len))
                     .collect();
-                for &(offset, len) in &requests {
-                    ensure!(
-                        len > 0 && offset.checked_add(len).is_some_and(|end| end <= shard.len),
-                        "invalid native range {offset}+{len} for {} bytes",
-                        shard.len
-                    );
-                }
                 let chunk = if shard.direct {
                     chunk_bytes
                         .checked_add(shard.alignment - 1)
@@ -2963,6 +2946,52 @@ mod tests {
             "PASS native_range_destination bytes={slot_bytes} eligible={eligible} staged={staged} staging_allocations={allocations} byte_mismatches=0 row_control={row_bytes} guards=true"
         );
         Ok((eligible, staged))
+    }
+
+    #[test]
+    fn span_planner_validates_coalesced_requests_before_io() -> Result<()> {
+        let dir = temp_dir("span-followers")?;
+        let path = dir.path().join("rows");
+        let bytes = pattern(300, 13);
+        std::fs::write(&path, &bytes)?;
+        let reader = SpanReader::open(&path, false)?;
+        let mut staging = AlignedBytes::new(4096, 4096)?;
+        let requests = [(256, 32), (0, 16), (256, 32)];
+        let spans = plan_spans(&requests, 4096, 300, 4096)?;
+        assert_eq!(
+            spans,
+            [ReadSpan {
+                begin: 0,
+                end: 300,
+                first: 0,
+                last: 3
+            }]
+        );
+        let mut seen = [0; 3];
+        reader.read_spans(&requests, 4096, &mut staging, |index, data| {
+            let (offset, len) = requests[index];
+            assert_eq!(data, &bytes[offset as usize..(offset + len) as usize]);
+            seen[index] += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, [1; 3]);
+        for invalid in [(128, 0), (256, 64), (u64::MAX, 2)] {
+            let ranges = [(0, 16), invalid];
+            assert!(plan_spans(&ranges, 4096, 300, 4096).is_err());
+            let mut calls = 0;
+            assert!(
+                reader
+                    .read_spans(&ranges, 4096, &mut staging, |_, _| {
+                        calls += 1;
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            assert_eq!(calls, 0);
+        }
+        let end = plan_spans(&[(u64::MAX - 1, 1)], 4096, u64::MAX, 4096)?;
+        assert_eq!((end[0].begin, end[0].end), (u64::MAX - 4095, u64::MAX));
+        Ok(())
     }
 
     #[test]
