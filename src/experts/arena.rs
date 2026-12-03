@@ -28,23 +28,94 @@ unsafe impl Sync for HostBlocks {}
 
 impl Drop for HostBlocks {
     fn drop(&mut self) {
-        // SAFETY: the allocation came from Box::into_raw in `new` and is freed exactly once.
+        // SAFETY: the allocation came from `alloc_zeroed` with `Layout::array::<bf16>(elements)`
+        // in `new` and is freed exactly once.
         drop(unsafe {
             Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.base, self.elements))
         });
     }
 }
 
+/// Read lease storage avoiding heap allocation for contiguous ranges and small decode sets.
+enum LeaseBlocks {
+    Contiguous(Range<u32>),
+    Inline { len: u8, data: [u32; 8] },
+    Spill(Vec<u32>),
+}
+
+impl LeaseBlocks {
+    fn from_blocks(blocks: &[u32]) -> Self {
+        if blocks.is_empty() {
+            return Self::Contiguous(0..0);
+        }
+        let first = blocks[0];
+        let contiguous = u32::try_from(blocks.len())
+            .ok()
+            .and_then(|n| first.checked_add(n))
+            .is_some()
+            && blocks
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == first + i as u32);
+        if contiguous {
+            return Self::Contiguous(first..first + blocks.len() as u32);
+        }
+        if blocks.len() <= 8 {
+            let mut data = [0u32; 8];
+            let n = blocks.len();
+            data[..n].copy_from_slice(blocks);
+            data[..n].sort_unstable();
+            let mut unique = 1usize;
+            for i in 1..n {
+                if data[i] != data[unique - 1] {
+                    data[unique] = data[i];
+                    unique += 1;
+                }
+            }
+            return Self::Inline {
+                len: unique as u8,
+                data,
+            };
+        }
+        let mut unique = blocks.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        Self::Spill(unique)
+    }
+
+    fn contains(&self, block: u32) -> bool {
+        match self {
+            Self::Contiguous(range) => range.contains(&block),
+            Self::Inline { len, data } => data[..*len as usize].binary_search(&block).is_ok(),
+            Self::Spill(blocks) => blocks.binary_search(&block).is_ok(),
+        }
+    }
+}
+
 /// Read lease over a set of host blocks; releasing it lets the owner claim those blocks.
 pub struct BlockLease {
     arena: Arc<HostBlocks>,
-    blocks: Vec<u32>,
+    blocks: LeaseBlocks,
 }
 
 impl Drop for BlockLease {
     fn drop(&mut self) {
-        for &block in &self.blocks {
-            self.arena.words[block as usize].fetch_sub(1, Ordering::AcqRel);
+        match &self.blocks {
+            LeaseBlocks::Contiguous(range) => {
+                for block in range.start..range.end {
+                    self.arena.words[block as usize].fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            LeaseBlocks::Inline { len, data } => {
+                for &block in &data[..*len as usize] {
+                    self.arena.words[block as usize].fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            LeaseBlocks::Spill(blocks) => {
+                for &block in blocks {
+                    self.arena.words[block as usize].fetch_sub(1, Ordering::AcqRel);
+                }
+            }
         }
     }
 }
@@ -57,7 +128,7 @@ impl BlockLease {
     /// Whole leased block; the slice is tied to this guard.
     pub fn read(&self, block: u32) -> Result<&[bf16]> {
         ensure!(
-            self.blocks.binary_search(&block).is_ok(),
+            self.blocks.contains(block),
             "host block {block} is not leased"
         );
         self.arena.block_slice(block)
@@ -98,27 +169,37 @@ impl WriteClaim {
 
 impl HostBlocks {
     pub fn new(blocks: u32, block_elements: usize) -> Result<Arc<Self>> {
+        const _: () = assert!(bf16::ZERO.to_bits() == 0);
         ensure!(blocks > 0, "empty host block arena");
         ensure!(block_elements > 0, "zero host block size");
-        let elements = usize::try_from(blocks)?
+        let block_count = usize::try_from(blocks)?;
+        let elements = block_count
             .checked_mul(block_elements)
             .context("host arena extent overflow")?;
         let bytes = elements
             .checked_mul(std::mem::size_of::<bf16>())
             .filter(|&bytes| bytes <= isize::MAX as usize)
             .context("host arena byte extent overflow")?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(elements).with_context(|| {
-            format!("allocate host expert arena: blocks={blocks} bytes={bytes}")
-        })?;
-        data.resize(elements, bf16::ZERO);
-        let data: Box<[bf16]> = data.into_boxed_slice();
-        let base = Box::into_raw(data) as *mut bf16;
+        let layout =
+            std::alloc::Layout::array::<bf16>(elements).context("host arena layout overflow")?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(block_count)
+            .context("allocate host expert arena claim words")?;
+        words.resize_with(block_count, || AtomicU32::new(0));
+        // SAFETY: `elements > 0` guarantees `layout.size() > 0`; `bf16::ZERO` is all-zero bits,
+        // and `Drop` frees the slice with `Box::from_raw` using the same `Layout::array::<bf16>`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        ensure!(
+            !raw.is_null(),
+            "allocate host expert arena: blocks={blocks} bytes={bytes}"
+        );
+        let base = raw.cast::<bf16>();
         Ok(Arc::new(Self {
             base,
             elements,
             block_elements,
-            words: (0..blocks).map(|_| AtomicU32::new(0)).collect(),
+            words: words.into_boxed_slice(),
             claim: Mutex::new(()),
         }))
     }
@@ -158,30 +239,61 @@ impl HostBlocks {
         for &block in blocks {
             self.block_range(block)?;
         }
-        let mut unique = blocks.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        let lease_blocks = LeaseBlocks::from_blocks(blocks);
         let _guard = self
             .claim
             .lock()
             .map_err(|error| anyhow::anyhow!("host block claim mutex poisoned: {error}"))?;
-        for (index, &block) in unique.iter().enumerate() {
-            let word = &self.words[block as usize];
-            if let Err(current) = word.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1).filter(|&count| count < WRITER)
-            }) {
-                for &held in &unique[..index] {
-                    self.words[held as usize].fetch_sub(1, Ordering::AcqRel);
+        let acquire = |block: u32| -> Result<(), u32> {
+            self.words[block as usize]
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    current.checked_add(1).filter(|&count| count < WRITER)
+                })
+                .map(|_| ())
+        };
+        let fail = |block: u32, current: u32| -> anyhow::Error {
+            if current == WRITER {
+                anyhow::anyhow!("host block {block} is writer-claimed")
+            } else {
+                anyhow::anyhow!("host block {block} reader count overflow: count={current}")
+            }
+        };
+        match &lease_blocks {
+            LeaseBlocks::Contiguous(range) => {
+                for block in range.start..range.end {
+                    if let Err(current) = acquire(block) {
+                        for held in range.start..block {
+                            self.words[held as usize].fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return Err(fail(block, current));
+                    }
                 }
-                if current == WRITER {
-                    anyhow::bail!("host block {block} is writer-claimed");
+            }
+            LeaseBlocks::Inline { len, data } => {
+                let slice = &data[..*len as usize];
+                for (index, &block) in slice.iter().enumerate() {
+                    if let Err(current) = acquire(block) {
+                        for &held in &slice[..index] {
+                            self.words[held as usize].fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return Err(fail(block, current));
+                    }
                 }
-                anyhow::bail!("host block {block} reader count overflow: count={current}");
+            }
+            LeaseBlocks::Spill(unique) => {
+                for (index, &block) in unique.iter().enumerate() {
+                    if let Err(current) = acquire(block) {
+                        for &held in &unique[..index] {
+                            self.words[held as usize].fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return Err(fail(block, current));
+                    }
+                }
             }
         }
         Ok(BlockLease {
             arena: self.clone(),
-            blocks: unique,
+            blocks: lease_blocks,
         })
     }
 
@@ -221,11 +333,37 @@ pub struct SlotLayout {
     geometry: ExpertGeometry,
     gpu0_layers: u32,
     slot_bytes: usize,
-    slots: Vec<Vec<Range<usize>>>,
+    /// Flat physical slot indices grouped by layer in rank order.
+    slot_positions: Vec<u32>,
+    /// Prefix offsets into `slot_positions`, length `layers + 1`.
+    layer_offsets: Vec<u32>,
     peer_resident_bytes: usize,
     resident_bytes: usize,
     staging_slots: u32,
     host_blocks: u32,
+}
+
+fn validate_six_slice_slot(
+    label: &str,
+    slices: [(&str, &Range<u64>, u64); 6],
+    slot_bytes: u64,
+) -> Result<()> {
+    let mut cursor = 0u64;
+    for (name, range, align) in slices {
+        ensure!(
+            range.start == cursor
+                && range.start < range.end
+                && range.end <= slot_bytes
+                && range.start.is_multiple_of(align),
+            "{label} native {name} layout/alignment: range={range:?} expected_start={cursor} align={align}"
+        );
+        cursor = range.end;
+    }
+    ensure!(
+        cursor == slot_bytes,
+        "{label} native slot ends at {cursor}, expected {slot_bytes}"
+    );
+    Ok(())
 }
 
 impl SlotLayout {
@@ -239,7 +377,8 @@ impl SlotLayout {
                 && geometry.top_k <= geometry.experts,
             "invalid slot geometry {geometry:?}"
         );
-        let slot_bytes = usize::try_from(capacity.slot_bytes())?;
+        let slot_bytes_u64 = capacity.slot_bytes();
+        let slot_bytes = usize::try_from(slot_bytes_u64)?;
         ensure!(
             slot_bytes > 0 && slot_bytes.is_multiple_of(16),
             "native slot alignment: slot_bytes={slot_bytes}"
@@ -247,46 +386,63 @@ impl SlotLayout {
         match &capacity.layout {
             crate::experts::catalogue::ExpertLayout::Bf16Fused { gate_up_bytes, .. } => {
                 ensure!(
-                    *gate_up_bytes > 0 && gate_up_bytes.is_multiple_of(16),
+                    *gate_up_bytes > 0
+                        && *gate_up_bytes < slot_bytes_u64
+                        && gate_up_bytes.is_multiple_of(16),
                     "BF16 native gate-up alignment: bytes={gate_up_bytes}"
                 );
             }
             crate::experts::catalogue::ExpertLayout::Bf16Separate { matrix_bytes, .. } => {
                 ensure!(
-                    *matrix_bytes > 0 && matrix_bytes.is_multiple_of(16),
+                    *matrix_bytes > 0
+                        && matrix_bytes.is_multiple_of(16)
+                        && matrix_bytes.checked_mul(3) == Some(slot_bytes_u64),
                     "BF16 native matrix alignment: bytes={matrix_bytes}"
                 );
             }
-            crate::experts::catalogue::ExpertLayout::Fp8W8a16(layout)
-            | crate::experts::catalogue::ExpertLayout::Fp8W8a16Block(layout, _) => {
-                for (name, range) in [
-                    ("gate", &layout.gate),
-                    ("up", &layout.up),
-                    ("down", &layout.down),
-                    ("gate_scale", &layout.gate_scale),
-                    ("up_scale", &layout.up_scale),
-                    ("down_scale", &layout.down_scale),
-                ] {
-                    ensure!(
-                        range.start < range.end && range.start.is_multiple_of(16),
-                        "FP8 native {name} alignment: range={range:?}"
-                    );
-                }
+            crate::experts::catalogue::ExpertLayout::Fp8W8a16(layout) => {
+                validate_six_slice_slot(
+                    "FP8",
+                    [
+                        ("gate", &layout.gate, 16),
+                        ("up", &layout.up, 16),
+                        ("down", &layout.down, 16),
+                        ("gate_scale", &layout.gate_scale, 2),
+                        ("up_scale", &layout.up_scale, 2),
+                        ("down_scale", &layout.down_scale, 2),
+                    ],
+                    slot_bytes_u64,
+                )?;
             }
-            crate::experts::catalogue::ExpertLayout::Fp4E2m1Block(layout, _) => {
-                for (name, range) in [
-                    ("gate", &layout.gate),
-                    ("up", &layout.up),
-                    ("down", &layout.down),
-                    ("gate_scale", &layout.gate_scale),
-                    ("up_scale", &layout.up_scale),
-                    ("down_scale", &layout.down_scale),
-                ] {
-                    ensure!(
-                        range.start < range.end && range.start.is_multiple_of(16),
-                        "E2M1 native {name} alignment: range={range:?}"
-                    );
-                }
+            crate::experts::catalogue::ExpertLayout::Fp8W8a16Block(layout, bs) => {
+                let scale_align = (bs.dtype().bitsize() / 8) as u64;
+                validate_six_slice_slot(
+                    "FP8",
+                    [
+                        ("gate", &layout.gate, 16),
+                        ("up", &layout.up, 16),
+                        ("down", &layout.down, 16),
+                        ("gate_scale", &layout.gate_scale, scale_align),
+                        ("up_scale", &layout.up_scale, scale_align),
+                        ("down_scale", &layout.down_scale, scale_align),
+                    ],
+                    slot_bytes_u64,
+                )?;
+            }
+            crate::experts::catalogue::ExpertLayout::Fp4E2m1Block(layout, bs) => {
+                let scale_align = (bs.dtype().bitsize() / 8) as u64;
+                validate_six_slice_slot(
+                    "E2M1",
+                    [
+                        ("gate", &layout.gate, 16),
+                        ("up", &layout.up, 16),
+                        ("down", &layout.down, 16),
+                        ("gate_scale", &layout.gate_scale, scale_align),
+                        ("up_scale", &layout.up_scale, scale_align),
+                        ("down_scale", &layout.down_scale, scale_align),
+                    ],
+                    slot_bytes_u64,
+                )?;
             }
         }
         ensure!(
@@ -331,8 +487,14 @@ impl SlotLayout {
             "peer resident expert arena bytes={peer_extent} exceed budget={}",
             capacity.peer_expert_bytes
         );
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(geometry.layers as usize)?;
+        let total_slots = gpu0_count
+            .checked_add(peer_count)
+            .and_then(|n| u32::try_from(n).ok())
+            .context("resident slot count exceeds u32")?;
+        let mut layer_offsets = Vec::new();
+        layer_offsets.try_reserve_exact(geometry.layers as usize + 1)?;
+        layer_offsets.push(0u32);
+        let mut running = 0u32;
         for (layer, &count) in capacity.slots_per_layer.iter().enumerate() {
             // Zero-slot layers form a suffix; an empty layout owns no pool.
             ensure!(
@@ -344,11 +506,16 @@ impl SlotLayout {
                 "slot layout layer={layer} slots={count} experts={}",
                 geometry.experts
             );
-            let mut layer_slots = Vec::new();
-            layer_slots.try_reserve_exact(count as usize)?;
-            slots.push(layer_slots);
+            running = running
+                .checked_add(count)
+                .context("resident slot offset overflow")?;
+            layer_offsets.push(running);
         }
+        let mut slot_positions = Vec::new();
+        slot_positions.try_reserve_exact(total_slots as usize)?;
+        slot_positions.resize(total_slots as usize, 0);
         let mut resident_bytes = 0usize;
+        let mut physical_slot = 0u32;
         let gpu0_layers = capacity.gpu0_layers as usize;
         for rank in 0..capacity.slots_per_layer[gpu0_layers..]
             .iter()
@@ -361,7 +528,9 @@ impl SlotLayout {
                     let end = resident_bytes
                         .checked_add(slot_bytes)
                         .context("peer resident expert arena overflow")?;
-                    slots[gpu0_layers + offset].push(resident_bytes..end);
+                    let base = layer_offsets[gpu0_layers + offset] as usize;
+                    slot_positions[base + rank as usize] = physical_slot;
+                    physical_slot += 1;
                     resident_bytes = end;
                 }
             }
@@ -378,7 +547,9 @@ impl SlotLayout {
                     let end = resident_bytes
                         .checked_add(slot_bytes)
                         .context("resident expert arena overflow")?;
-                    slots[layer].push(resident_bytes..end);
+                    let base = layer_offsets[layer] as usize;
+                    slot_positions[base + rank as usize] = physical_slot;
+                    physical_slot += 1;
                     resident_bytes = end;
                 }
             }
@@ -399,7 +570,8 @@ impl SlotLayout {
             geometry,
             gpu0_layers: capacity.gpu0_layers,
             slot_bytes,
-            slots,
+            slot_positions,
+            layer_offsets,
             peer_resident_bytes,
             resident_bytes,
             staging_slots: capacity.prefill_staging_slots,
@@ -443,19 +615,33 @@ impl SlotLayout {
     }
 
     pub fn resident_slot(&self, layer: u32, rank: u32) -> Result<Range<usize>> {
-        self.slots
-            .get(layer as usize)
-            .and_then(|slots| slots.get(rank as usize))
-            .cloned()
-            .with_context(|| format!("native slot outside layout: layer={layer} rank={rank}"))
+        let l = layer as usize;
+        let count = l
+            .checked_add(1)
+            .and_then(|next| self.layer_offsets.get(next))
+            .map(|&end| end - self.layer_offsets[l])
+            .with_context(|| format!("native slot outside layout: layer={layer} rank={rank}"))?;
+        ensure!(
+            rank < count,
+            "native slot outside layout: layer={layer} rank={rank}"
+        );
+        let pos = self.slot_positions[self.layer_offsets[l] as usize + rank as usize] as usize;
+        let start = pos * self.slot_bytes;
+        Ok(start..start + self.slot_bytes)
     }
 
     /// Existing ranks of one layer.
     pub fn slot_count(&self, layer: u32) -> Result<u32> {
-        self.slots
-            .get(layer as usize)
-            .map(|slots| slots.len() as u32)
-            .with_context(|| format!("slot layout layer {layer} outside {}", self.slots.len()))
+        let l = layer as usize;
+        l.checked_add(1)
+            .and_then(|next| self.layer_offsets.get(next))
+            .map(|&end| end - self.layer_offsets[l])
+            .with_context(|| {
+                format!(
+                    "slot layout layer {layer} outside {}",
+                    self.layer_offsets.len().saturating_sub(1)
+                )
+            })
     }
 
     pub fn staging_slot(&self, slot: u32) -> Result<Range<usize>> {
@@ -465,20 +651,37 @@ impl SlotLayout {
             self.staging_slots
         );
         let bytes = self.slot_bytes;
-        let start = self.resident_bytes + slot as usize * bytes;
-        Ok(start..start + bytes)
+        let offset = (slot as usize)
+            .checked_mul(bytes)
+            .context("staging slot byte offset overflow")?;
+        let start = self
+            .resident_bytes
+            .checked_add(offset)
+            .context("staging slot byte start overflow")?;
+        let end = start
+            .checked_add(bytes)
+            .context("staging slot byte end overflow")?;
+        Ok(start..end)
     }
 
     /// Borrowed storage excludes persistent staging and retains the first slot of every layer.
     pub fn borrowed_tail(&self, slots: u32) -> Result<Range<usize>> {
         let bytes = self.slot_bytes;
         let count = (self.resident_bytes - self.peer_resident_bytes) / bytes;
+        let borrowable = count.saturating_sub(self.gpu0_layers as usize);
         ensure!(
-            slots as usize <= count - self.gpu0_layers as usize,
+            slots as usize <= borrowable,
             "borrowed slots={slots} exceed resident count={count} minus layers={}",
             self.gpu0_layers
         );
-        Ok(self.resident_bytes - slots as usize * bytes..self.resident_bytes)
+        let span = (slots as usize)
+            .checked_mul(bytes)
+            .context("borrowed tail byte extent overflow")?;
+        let start = self
+            .resident_bytes
+            .checked_sub(span)
+            .context("borrowed tail start underflow")?;
+        Ok(start..self.resident_bytes)
     }
 }
 
@@ -516,8 +719,7 @@ impl SlotEvents {
             self.index(slot)?;
         }
         for &slot in slots {
-            let index = self.index(slot)?;
-            let lifetime = &mut self.slots[index];
+            let lifetime = &mut self.slots[slot as usize];
             lifetime.copy = Some(event);
             lifetime.reader = None;
         }
@@ -535,8 +737,7 @@ impl SlotEvents {
             );
         }
         for &slot in slots {
-            let index = self.index(slot)?;
-            self.slots[index].reader = Some(event);
+            self.slots[slot as usize].reader = Some(event);
         }
         Ok(())
     }
@@ -869,6 +1070,136 @@ mod tests {
         drop(claim);
         let other = arena.claim(1)?;
         drop(other);
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_tail_rejects_underflow_when_resident_slots_below_gpu0_layers() -> Result<()> {
+        let geometry = ExpertGeometry {
+            first_layer: 0,
+            layers: 6,
+            experts: 8,
+            hidden: 8,
+            intermediate: 4,
+            top_k: 2,
+        };
+        let pool_only = slot_capacity(geometry, vec![0; 6])?;
+        let pool_layout = SlotLayout::new(geometry, &pool_only)?;
+        assert_eq!(pool_layout.borrowed_tail(0)?, 0..0);
+        assert!(pool_layout.borrowed_tail(1).is_err());
+
+        let partial = slot_capacity(geometry, vec![2, 2, 0, 0, 0, 0])?;
+        let partial_layout = SlotLayout::new(geometry, &partial)?;
+        let end = partial_layout.gpu0_resident_bytes();
+        assert_eq!(partial_layout.borrowed_tail(0)?, end..end);
+        assert!(partial_layout.borrowed_tail(1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn slot_layout_rejects_internal_bounds_exceeding_slot_bytes() -> Result<()> {
+        let geometry = ExpertGeometry {
+            first_layer: 0,
+            layers: 2,
+            experts: 4,
+            hidden: 8,
+            intermediate: 4,
+            top_k: 2,
+        };
+        let mut fused = slot_capacity(geometry, vec![2, 2])?;
+        fused.layout = crate::experts::catalogue::ExpertLayout::Bf16Fused {
+            slot_bytes: 192,
+            gate_up_bytes: 192,
+        };
+        assert!(SlotLayout::new(geometry, &fused).is_err());
+
+        let mut sep = slot_capacity(geometry, vec![2, 2])?;
+        sep.layout = crate::experts::catalogue::ExpertLayout::Bf16Separate {
+            slot_bytes: 192,
+            matrix_bytes: 96,
+        };
+        assert!(SlotLayout::new(geometry, &sep).is_err());
+
+        let mut fp8 = slot_capacity(geometry, vec![2, 2])?;
+        fp8.layout =
+            crate::experts::catalogue::ExpertLayout::Fp8W8a16(crate::experts::catalogue::Fp8Slot {
+                gate: 0..256,
+                up: 0..16,
+                down: 16..32,
+                gate_scale: 32..48,
+                up_scale: 48..64,
+                down_scale: 64..80,
+            });
+        assert!(SlotLayout::new(geometry, &fp8).is_err());
+
+        // Overlapping sub-ranges within slot_bytes must be rejected.
+        fp8.layout =
+            crate::experts::catalogue::ExpertLayout::Fp8W8a16(crate::experts::catalogue::Fp8Slot {
+                gate: 0..32,
+                up: 16..48,
+                down: 48..64,
+                gate_scale: 64..80,
+                up_scale: 80..96,
+                down_scale: 96..112,
+            });
+        assert!(SlotLayout::new(geometry, &fp8).is_err());
+
+        // Valid small FP8 geometry (up_scale aligned to 2 B, slot_bytes aligned to 16 B) succeeds.
+        let small_geom = ExpertGeometry {
+            hidden: 8,
+            intermediate: 4,
+            ..geometry
+        };
+        let mut small_fp8 = slot_capacity(small_geom, vec![2, 2])?;
+        small_fp8.layout = crate::experts::catalogue::ExpertLayout::new(
+            crate::model_spec::ExpertFormat::Fp8W8a16,
+            &small_geom,
+        )?;
+        assert!(SlotLayout::new(small_geom, &small_fp8).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn host_blocks_lease_handles_contiguous_inline_and_spill_paths() -> Result<()> {
+        let arena = HostBlocks::new(16, 4)?;
+        let empty = arena.lease(&[])?;
+        assert!(empty.read(0).is_err());
+        drop(empty);
+
+        let contig = arena.lease(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?;
+        for b in 2..12u32 {
+            assert_eq!(arena.lease_count(b)?, 1);
+            assert_eq!(contig.read(b)?, &[bf16::ZERO; 4]);
+        }
+        assert!(contig.read(1).is_err());
+        assert!(contig.read(12).is_err());
+        drop(contig);
+
+        let inline = arena.lease(&[7, 2, 7, 0, 2])?;
+        assert_eq!(arena.lease_count(0)?, 1);
+        assert_eq!(arena.lease_count(2)?, 1);
+        assert_eq!(arena.lease_count(7)?, 1);
+        assert!(inline.read(7).is_ok());
+        assert!(inline.read(3).is_err());
+        drop(inline);
+
+        let claim = arena.claim(14)?;
+        assert!(arena.lease(&[15, 1, 13, 3, 11, 5, 9, 7, 14, 1]).is_err());
+        for b in [15, 1, 13, 3, 11, 5, 9, 7] {
+            assert_eq!(arena.lease_count(b)?, 0);
+        }
+        drop(claim);
+
+        let spill = arena.lease(&[15, 1, 13, 3, 11, 5, 9, 7, 14, 1])?;
+        for b in [1, 3, 5, 7, 9, 11, 13, 14, 15] {
+            assert_eq!(arena.lease_count(b)?, 1);
+            assert!(spill.read(b).is_ok());
+        }
+        assert!(spill.read(2).is_err());
+        drop(spill);
+        for b in 0..16u32 {
+            assert_eq!(arena.lease_count(b)?, 0);
+        }
         Ok(())
     }
 }

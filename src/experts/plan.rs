@@ -24,7 +24,17 @@ pub struct ServiceCell {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceTable {
     isa: String,
+    /// Sorted by `(workers, experts, rows)`.
     cells: Vec<ServiceCell>,
+    /// Sorted by `(workers, rows, experts)`.
+    by_wr: Vec<ServiceCell>,
+    workers: Vec<u32>,
+    /// `(worker, start..end)` index into `expert_knots`.
+    worker_knot_spans: Vec<(u32, usize, usize)>,
+    expert_knots: Vec<u32>,
+    min_rows: u32,
+    max_rows: u32,
+    max_experts: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,13 +42,18 @@ pub struct ParticipantTable {
     max_rows: u32,
     measured_rows: u32,
     max_groups: u32,
+    measured_groups: u32,
     default_participants: u32,
-    mixed: std::collections::BTreeMap<(u32, u32), u32>,
+    /// Row-major `measured_rows * measured_groups` grid (empty when uniform).
+    grid: Vec<u32>,
 }
 
 impl ServiceTable {
-    pub fn new(isa: impl Into<String>, cells: Vec<ServiceCell>) -> Result<Self> {
+    pub fn new(isa: impl Into<String>, mut cells: Vec<ServiceCell>) -> Result<Self> {
         ensure!(!cells.is_empty(), "empty expert service table");
+        let mut min_rows = u32::MAX;
+        let mut max_rows = 0u32;
+        let mut max_experts = 0u32;
         for cell in &cells {
             ensure!(
                 cell.workers > 0 && cell.rows > 0 && cell.experts > 0,
@@ -48,20 +63,50 @@ impl ServiceTable {
                 cell.seconds.is_finite() && cell.seconds > 0.0,
                 "service cell has an invalid time: {cell:?}"
             );
+            min_rows = min_rows.min(cell.rows);
+            max_rows = max_rows.max(cell.rows);
+            max_experts = max_experts.max(cell.experts);
         }
-        for (index, cell) in cells.iter().enumerate() {
+        cells.sort_unstable_by_key(|c| (c.workers, c.experts, c.rows));
+        for pair in cells.windows(2) {
             ensure!(
-                !cells[..index].iter().any(|other| {
-                    other.workers == cell.workers
-                        && other.rows == cell.rows
-                        && other.experts == cell.experts
-                }),
-                "duplicate service cell {cell:?}"
+                (pair[0].workers, pair[0].experts, pair[0].rows)
+                    != (pair[1].workers, pair[1].experts, pair[1].rows),
+                "duplicate service cell {:?}",
+                pair[1]
             );
+        }
+        let mut by_wr = cells.clone();
+        by_wr.sort_unstable_by_key(|c| (c.workers, c.rows, c.experts));
+        let mut workers = Vec::new();
+        let mut worker_knot_spans = Vec::new();
+        let mut expert_knots = Vec::new();
+        let mut idx = 0usize;
+        while idx < cells.len() {
+            let w = cells[idx].workers;
+            workers.push(w);
+            let k_start = expert_knots.len();
+            let mut last_e = 0u32;
+            while idx < cells.len() && cells[idx].workers == w {
+                let e = cells[idx].experts;
+                if e != last_e {
+                    expert_knots.push(e);
+                    last_e = e;
+                }
+                idx += 1;
+            }
+            worker_knot_spans.push((w, k_start, expert_knots.len()));
         }
         Ok(Self {
             isa: isa.into(),
             cells,
+            by_wr,
+            workers,
+            worker_knot_spans,
+            expert_knots,
+            min_rows,
+            max_rows,
+            max_experts,
         })
     }
 
@@ -71,127 +116,122 @@ impl ServiceTable {
 
     /// Worker count with the smallest mean all-miss decode time; ties keep fewer workers.
     pub fn worker_count(&self) -> Result<u32> {
-        let workers: std::collections::BTreeSet<u32> = self
-            .cells
-            .iter()
-            .filter(|cell| cell.rows == 1)
-            .map(|cell| cell.workers)
-            .collect();
-        ensure!(!workers.is_empty(), "service table has no rows=1 cells");
         let mut best: Option<(f64, u32)> = None;
-        for workers in workers {
-            let experts: Vec<u32> = self
-                .cells
-                .iter()
-                .filter(|cell| cell.rows == 1 && cell.workers == workers)
-                .map(|cell| cell.experts)
-                .collect();
+        let mut idx = 0usize;
+        while idx < self.by_wr.len() {
+            let w = self.by_wr[idx].workers;
             let mut total = 0.0;
             let mut count = 0u32;
-            for experts in experts {
-                total += self.seconds(1, experts, workers)?;
-                count += 1;
+            while idx < self.by_wr.len() && self.by_wr[idx].workers == w {
+                if self.by_wr[idx].rows == 1 {
+                    total += self.by_wr[idx].seconds;
+                    count += 1;
+                }
+                idx += 1;
             }
-            ensure!(count > 0, "no rows=1 cells for {workers} workers");
-            let mean = total / f64::from(count);
-            if best.is_none_or(|(time, chosen)| mean < time || (mean == time && workers < chosen)) {
-                best = Some((mean, workers));
+            if count > 0 {
+                let mean = total / f64::from(count);
+                if best.is_none_or(|(time, chosen)| mean < time || (mean == time && w < chosen)) {
+                    best = Some((mean, w));
+                }
             }
         }
-        Ok(best.map(|(_, workers)| workers).expect("best is set"))
+        best.map(|(_, workers)| workers)
+            .context("service table has no rows=1 cells")
+    }
+
+    fn best_worker_for(&self, rows: u32, groups: u32) -> Result<u32> {
+        let mut best: Option<(f64, u32)> = None;
+        for &worker in &self.workers {
+            let seconds = self.estimate_seconds(f64::from(rows), f64::from(groups), worker)?;
+            if best
+                .is_none_or(|(time, chosen)| seconds < time || (seconds == time && worker < chosen))
+            {
+                best = Some((seconds, worker));
+            }
+        }
+        best.map(|(_, workers)| workers)
+            .context("service table has no workers")
     }
 
     pub fn pool_worker_count(&self) -> Result<u32> {
-        let groups = self
-            .cells
-            .iter()
-            .map(|cell| cell.experts)
-            .max()
-            .expect("nonempty service table");
-        Ok(self
-            .participant_table(self.max_rows(), groups)?
-            .worker_count())
+        const MAX_PARTICIPANT_CELLS: usize = 16_777_216;
+        let total_cells = usize::try_from(self.max_rows)?
+            .checked_mul(usize::try_from(self.max_experts)?)
+            .context("service table extent overflow")?;
+        ensure!(
+            total_cells <= MAX_PARTICIPANT_CELLS,
+            "service table cells {total_cells} exceeds limit {MAX_PARTICIPANT_CELLS}"
+        );
+        let mut max_workers = 0u32;
+        for rows in 1..=self.max_rows {
+            for groups in 1..=self.max_experts {
+                max_workers = max_workers.max(self.best_worker_for(rows, groups)?);
+            }
+        }
+        Ok(max_workers.max(self.workers[0]))
     }
 
     pub fn participant_table(&self, max_rows: u32, max_groups: u32) -> Result<ParticipantTable> {
+        const MAX_PARTICIPANT_CELLS: usize = 16_777_216;
         ensure!(max_rows > 0, "zero participant rows");
         ensure!(max_groups > 0, "zero participant groups");
-        let workers: Vec<u32> = self
-            .cells
-            .iter()
-            .map(|cell| cell.workers)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut default_participants = workers[0];
-        let mut mixed = std::collections::BTreeMap::new();
-        let measured_rows = self.max_rows();
+        let measured_rows = max_rows.min(self.max_rows);
+        let measured_groups = max_groups.min(self.max_experts);
+        let total_cells = usize::try_from(measured_rows)?
+            .checked_mul(usize::try_from(measured_groups)?)
+            .context("participant table extent overflow")?;
+        ensure!(
+            total_cells <= MAX_PARTICIPANT_CELLS,
+            "participant table cells {total_cells} exceeds limit {MAX_PARTICIPANT_CELLS}"
+        );
+        let mut grid = Vec::with_capacity(total_cells);
+        let mut default_participants = self.workers[0];
         for rows in 1..=measured_rows {
-            for groups in 1..=max_groups {
-                let mut best: Option<(f64, u32)> = None;
-                for worker in &workers {
-                    let seconds =
-                        self.estimate_seconds(f64::from(rows), f64::from(groups), *worker)?;
-                    if best.is_none_or(|(time, chosen)| {
-                        seconds < time || (seconds == time && *worker < chosen)
-                    }) {
-                        best = Some((seconds, *worker));
-                    }
-                }
-                let participants = best.map(|(_, workers)| workers).expect("best is set");
+            for groups in 1..=measured_groups {
+                let participants = self.best_worker_for(rows, groups)?;
                 if rows == 1 && groups == 1 {
                     default_participants = participants;
                 }
-                if participants != default_participants {
-                    mixed.insert((rows, groups), participants);
-                }
+                grid.push(participants);
             }
         }
         Ok(ParticipantTable {
             max_rows,
             measured_rows,
             max_groups,
+            measured_groups,
             default_participants,
-            mixed,
+            grid,
         })
     }
 
     /// Largest measured row count.
     pub fn max_rows(&self) -> u32 {
-        self.cells.iter().map(|cell| cell.rows).max().unwrap_or(0)
+        self.max_rows
     }
 
     /// Exact cell or linear interpolation along the rows axis; rows outside the measured extent error.
     pub fn rows_time(&self, rows: u32, experts: u32, workers: u32) -> Result<f64> {
         ensure!(rows > 0, "zero service rows");
-        if let Some(cell) = self
+        let start = self
             .cells
-            .iter()
-            .find(|cell| cell.rows == rows && cell.experts == experts && cell.workers == workers)
-        {
-            return Ok(cell.seconds);
-        }
-        let mut lower: Option<(u32, f64)> = None;
-        let mut upper: Option<(u32, f64)> = None;
-        for cell in &self.cells {
-            if cell.experts != experts || cell.workers != workers {
-                continue;
-            }
-            if cell.rows < rows && lower.is_none_or(|(seen, _)| cell.rows > seen) {
-                lower = Some((cell.rows, cell.seconds));
-            }
-            if cell.rows > rows && upper.is_none_or(|(seen, _)| cell.rows < seen) {
-                upper = Some((cell.rows, cell.seconds));
-            }
-        }
-        match (lower, upper) {
-            (Some((lo, lo_s)), Some((hi, hi_s))) => {
+            .partition_point(|cell| (cell.workers, cell.experts) < (workers, experts));
+        let end = start
+            + self.cells[start..]
+                .partition_point(|cell| cell.workers == workers && cell.experts == experts);
+        let slice = &self.cells[start..end];
+        match slice.binary_search_by_key(&rows, |cell| cell.rows) {
+            Ok(pos) => Ok(slice[pos].seconds),
+            Err(pos) if pos > 0 && pos < slice.len() => {
+                let (lo, lo_s) = (slice[pos - 1].rows, slice[pos - 1].seconds);
+                let (hi, hi_s) = (slice[pos].rows, slice[pos].seconds);
                 Ok(lo_s + (hi_s - lo_s) * f64::from(rows - lo) / f64::from(hi - lo))
             }
-            _ => anyhow::bail!(
+            Err(_) => anyhow::bail!(
                 "rows={rows} outside the measured rows extent {}..={} for experts={experts} workers={workers} (isa {})",
-                self.cells.iter().map(|cell| cell.rows).min().unwrap_or(0),
-                self.max_rows(),
+                self.min_rows,
+                self.max_rows,
                 self.isa
             ),
         }
@@ -203,31 +243,21 @@ impl ServiceTable {
             rows > 0 && experts > 0 && workers > 0,
             "zero service extent"
         );
-        if let Some(cell) = self
-            .cells
-            .iter()
-            .find(|cell| cell.rows == rows && cell.experts == experts && cell.workers == workers)
-        {
-            return Ok(cell.seconds);
-        }
-        let mut lower: Option<(u32, f64)> = None;
-        let mut upper: Option<(u32, f64)> = None;
-        for cell in &self.cells {
-            if cell.rows != rows || cell.workers != workers {
-                continue;
-            }
-            if cell.experts < experts && lower.is_none_or(|(seen, _)| cell.experts > seen) {
-                lower = Some((cell.experts, cell.seconds));
-            }
-            if cell.experts > experts && upper.is_none_or(|(seen, _)| cell.experts < seen) {
-                upper = Some((cell.experts, cell.seconds));
-            }
-        }
-        match (lower, upper) {
-            (Some((lo, lo_s)), Some((hi, hi_s))) => {
+        let start = self
+            .by_wr
+            .partition_point(|cell| (cell.workers, cell.rows) < (workers, rows));
+        let end = start
+            + self.by_wr[start..]
+                .partition_point(|cell| cell.workers == workers && cell.rows == rows);
+        let slice = &self.by_wr[start..end];
+        match slice.binary_search_by_key(&experts, |cell| cell.experts) {
+            Ok(pos) => Ok(slice[pos].seconds),
+            Err(pos) if pos > 0 && pos < slice.len() => {
+                let (lo, lo_s) = (slice[pos - 1].experts, slice[pos - 1].seconds);
+                let (hi, hi_s) = (slice[pos].experts, slice[pos].seconds);
                 Ok(lo_s + (hi_s - lo_s) * f64::from(experts - lo) / f64::from(hi - lo))
             }
-            _ => anyhow::bail!(
+            Err(_) => anyhow::bail!(
                 "service table has no bracketing cell for rows={rows} experts={experts} workers={workers} (isa {})",
                 self.isa
             ),
@@ -239,7 +269,7 @@ impl ServiceTable {
         ensure!(
             rows.is_finite()
                 && rows >= 1.0
-                && rows <= f64::from(self.max_rows())
+                && rows <= f64::from(self.max_rows)
                 && experts.is_finite()
                 && experts >= 0.0
                 && workers > 0,
@@ -248,19 +278,17 @@ impl ServiceTable {
         if experts == 0.0 {
             return Ok(0.0);
         }
-        let knots: Vec<u32> = self
-            .cells
-            .iter()
-            .filter(|cell| cell.workers == workers)
-            .map(|cell| cell.experts)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        ensure!(
-            !knots.is_empty(),
-            "service table has no cells for workers={workers} (isa {})",
-            self.isa
-        );
+        let span_pos = self
+            .worker_knot_spans
+            .binary_search_by_key(&workers, |&(w, _, _)| w)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "service table has no cells for workers={workers} (isa {})",
+                    self.isa
+                )
+            })?;
+        let (_, k_start, k_end) = self.worker_knot_spans[span_pos];
+        let knots = &self.expert_knots[k_start..k_end];
         let at_experts = |expert_knot: u32| -> Result<f64> {
             let lo = rows.floor() as u32;
             let hi = rows.ceil() as u32;
@@ -280,24 +308,18 @@ impl ServiceTable {
         if experts >= f64::from(last) {
             return Ok(at_experts(last)? * (experts / f64::from(last)));
         }
-        for window in knots.windows(2) {
-            let (lo, hi) = (window[0], window[1]);
-            if f64::from(lo) <= experts && experts <= f64::from(hi) {
-                let lo_s = at_experts(lo)?;
-                let hi_s = at_experts(hi)?;
-                return Ok(lo_s + (hi_s - lo_s) * (experts - f64::from(lo)) / f64::from(hi - lo));
-            }
-        }
-        anyhow::bail!(
-            "service table failed to bracket continuous experts={experts} for workers={workers}"
-        )
+        let pos = knots.partition_point(|&k| f64::from(k) < experts);
+        let (lo, hi) = (knots[pos - 1], knots[pos]);
+        let lo_s = at_experts(lo)?;
+        let hi_s = at_experts(hi)?;
+        Ok(lo_s + (hi_s - lo_s) * (experts - f64::from(lo)) / f64::from(hi - lo))
     }
 }
 
 impl ParticipantTable {
     pub fn worker_count(&self) -> u32 {
-        self.mixed
-            .values()
+        self.grid
+            .iter()
             .copied()
             .fold(self.default_participants, u32::max)
     }
@@ -311,8 +333,9 @@ impl ParticipantTable {
             max_rows,
             measured_rows: max_rows,
             max_groups,
+            measured_groups: max_groups,
             default_participants: participants,
-            mixed: std::collections::BTreeMap::new(),
+            grid: Vec::new(),
         })
     }
 
@@ -326,12 +349,12 @@ impl ParticipantTable {
             self.max_rows,
             self.max_groups
         );
-        let rows = rows.min(self.measured_rows);
-        Ok(self
-            .mixed
-            .get(&(rows, groups))
-            .copied()
-            .unwrap_or(self.default_participants))
+        if self.grid.is_empty() {
+            return Ok(self.default_participants);
+        }
+        let r = rows.min(self.measured_rows) - 1;
+        let g = groups.min(self.measured_groups) - 1;
+        Ok(self.grid[r as usize * self.measured_groups as usize + g as usize])
     }
 }
 
@@ -412,11 +435,18 @@ pub fn staging_rows(
     device_bytes: u64,
 ) -> Result<u32> {
     ensure!(
-        max_rows > 0 && geometry.layers > 0 && geometry.top_k > 0 && slot_bytes > 0,
+        max_rows > 0
+            && geometry.layers > 0
+            && geometry.experts > 0
+            && geometry.top_k > 0
+            && slot_bytes > 0,
         "zero native staging row extent"
     );
     let per_layer =
         (device_bytes / slot_bytes / u64::from(geometry.layers)).min(u64::from(geometry.experts));
+    if per_layer == u64::from(geometry.experts) {
+        return Ok(max_rows);
+    }
     let rows = u64::from(max_rows).min(per_layer / u64::from(geometry.top_k));
     ensure!(
         rows > 0,
@@ -462,7 +492,7 @@ pub fn staging_capacity_ring(
         device_bytes,
         host_bytes,
         (copy_engines, disk_ring.0, disk_ring.1),
-        (false, 0),
+        (false, 0, false),
     )
 }
 
@@ -481,10 +511,14 @@ pub fn joint_staging_capacity(
         "joint expert tensor geometry differs"
     );
     let slot = layout.slot_bytes();
+    ensure!(slot > 0, "zero joint expert slot bytes");
     let mut live = [0; 2];
     for i in 0..2 {
         ensure!(
-            rows[i] > 0 && geometry[i].layers > 0 && geometry[i].experts > 0,
+            rows[i] > 0
+                && geometry[i].layers > 0
+                && geometry[i].experts > 0
+                && geometry[i].top_k > 0,
             "empty joint geometry"
         );
         live[i] = rows[i]
@@ -494,7 +528,8 @@ pub fn joint_staging_capacity(
     }
     ensure!(live[0] >= live[1], "draft live union exceeds target pool");
     let copies = u64::from(copy_engines.min(2));
-    let mut minimum = [0; 2];
+    let mut minimum = [0u64; 2];
+    let mut host_io = [0u64; 2];
     for i in 0..2 {
         let (depth, ring) = disk_rings[i];
         ensure!(depth > 0, "joint disk ring depth is zero");
@@ -503,9 +538,13 @@ pub fn joint_staging_capacity(
         let ring_bytes = added
             .checked_mul(ring)
             .context("joint disk ring reserve overflow")?;
-        minimum[i] = (u64::from(live[i]) + 1 + 3 * copies)
+        host_io[i] = (3 * copies)
             .checked_mul(slot)
             .and_then(|bytes| bytes.checked_add(ring_bytes))
+            .context("joint native host io overflow")?;
+        minimum[i] = (u64::from(live[i]) + 1)
+            .checked_mul(slot)
+            .and_then(|bytes| bytes.checked_add(host_io[i]))
             .context("joint native host minimum overflow")?;
     }
     let remaining = host_bytes
@@ -513,14 +552,43 @@ pub fn joint_staging_capacity(
         .and_then(|n| n.checked_sub(minimum[1]))
         .context("joint native host budget cannot hold bounded copy and swap stages")?;
     let experts = geometry.map(|g| u64::from(g.layers) * u64::from(g.experts));
-    let extra = remaining
-        .checked_mul(experts[1])
-        .context("joint host share overflow")?
-        / experts[0]
-            .checked_add(experts[1])
-            .context("joint catalogue extent overflow")?;
+    let total_experts = u128::from(experts[0]) + u128::from(experts[1]);
+    let mut extra_draft = ((u128::from(remaining) * u128::from(experts[1])) / total_experts) as u64;
+    let draft_max_host = experts[1]
+        .checked_mul(slot)
+        .and_then(|b| b.checked_add(host_io[1]))
+        .unwrap_or(u64::MAX)
+        .max(minimum[1]);
+    let available = device_bytes / slot;
+    let target_non_gpu = if available >= experts[0].saturating_add(u64::from(live[1]))
+        && staged_waves(geometry[0], live[0], available)? == geometry[0].layers
+    {
+        0
+    } else {
+        let min_banks = (available / u64::from(live[0])).saturating_sub(1);
+        let conservative_target_slots =
+            min_banks.saturating_mul(u64::from(live[0])).min(experts[0]);
+        experts[0] - conservative_target_slots
+    };
+    let target_max_host = if target_non_gpu == 0 {
+        minimum[0]
+    } else {
+        target_non_gpu
+            .checked_add(u64::from(live[0]))
+            .and_then(|b| b.checked_mul(slot))
+            .and_then(|b| b.checked_add(host_io[0]))
+            .unwrap_or(u64::MAX)
+            .max(minimum[0])
+    };
+    let draft_cap = draft_max_host.saturating_sub(minimum[1]);
+    let target_cap = target_max_host.saturating_sub(minimum[0]);
+    if extra_draft > draft_cap {
+        extra_draft = draft_cap;
+    } else if remaining - extra_draft > target_cap {
+        extra_draft = (remaining - target_cap).min(draft_cap);
+    }
     let draft_host = minimum[1]
-        .checked_add(extra)
+        .checked_add(extra_draft)
         .context("joint draft host budget overflow")?;
     let target_plan = native_staging_capacity(
         geometry[0],
@@ -529,20 +597,22 @@ pub fn joint_staging_capacity(
         device_bytes,
         host_bytes - draft_host,
         (copy_engines, disk_rings[0].0, disk_rings[0].1),
-        (false, live[1]),
+        (false, live[1], false),
     )?;
     ensure!(
         target_plan.0.prefill_staging_slots >= live[1],
         "joint target plan has no reusable draft pool"
     );
-    let (mut draft_plan, admission) = staging_capacity_ring(
+    let (mut draft_plan, admission) = native_staging_capacity(
         geometry[1],
         layout,
         rows[1],
-        u64::from(live[1]) * slot,
+        u64::from(live[1])
+            .checked_mul(slot)
+            .context("joint draft device pool overflow")?,
         draft_host,
-        copy_engines,
-        disk_rings[1],
+        (copy_engines, disk_rings[1].0, disk_rings[1].1),
+        (false, 0, true),
     )?;
     ensure!(
         draft_plan.slots_total() == 0 && draft_plan.prefill_staging_slots == live[1],
@@ -564,7 +634,10 @@ pub fn cohort_capacity(
     staging_slots_max: u32,
 ) -> Result<(Capacity, Admission)> {
     let slot = layout.slot_bytes();
-    ensure!(slot > 0 && geometry.layers > 0, "empty cohort geometry");
+    ensure!(
+        slot > 0 && geometry.layers > 0 && geometry.experts > 0,
+        "empty cohort geometry"
+    );
     let available = device_bytes / slot;
     let complete = u64::from(geometry.layers) * u64::from(geometry.experts);
     // Below one slot per layer the plan keeps zero resident experts and
@@ -593,12 +666,16 @@ pub fn cohort_capacity(
         device_bytes - staging * slot,
         host_bytes,
         (copy_engines, copy_engines.min(2), 0),
-        (true, 0),
+        (true, 0, false),
     )?;
     capacity.prefill_staging_slots = u32::try_from(staging)?;
     capacity.device_expert_bytes = device_bytes;
+    let total_device_bytes = u64::from(capacity.slots_total())
+        .checked_add(u64::from(capacity.prefill_staging_slots))
+        .and_then(|n| n.checked_mul(slot))
+        .context("cohort device bytes overflow")?;
     ensure!(
-        u64::from(capacity.slots_total() + capacity.prefill_staging_slots) * slot <= device_bytes,
+        total_device_bytes <= device_bytes,
         "cohort resident and staging slots exceed VRAM"
     );
     Ok((capacity, admission))
@@ -611,12 +688,12 @@ fn native_staging_capacity(
     device_bytes: u64,
     host_bytes: u64,
     copy: (u32, u32, u64),
-    strategy: (bool, u32),
+    strategy: (bool, u32, bool),
 ) -> Result<(Capacity, Admission)> {
     let (copy_engines, disk_depth, ring_slot_bytes) = copy;
-    let (cohorts, minimum_pool) = strategy;
+    let (cohorts, minimum_pool, pool_only) = strategy;
     ensure!(
-        rows > 0 && geometry.layers > 0 && geometry.top_k > 0,
+        rows > 0 && geometry.layers > 0 && geometry.experts > 0 && geometry.top_k > 0,
         "zero native staging extent"
     );
     ensure!(copy_engines > 0, "native staging has no copy engine");
@@ -630,7 +707,16 @@ fn native_staging_capacity(
     let mut slots = (device_bytes / slot).min(total);
     let mut slots_per_layer = equal_slots(slots, geometry.layers)?;
     let mut pool = 0u32;
-    if !cohorts {
+    if pool_only {
+        ensure!(
+            device_bytes / slot >= u64::from(live),
+            "native staging holds {} slots; one wave needs {live}",
+            device_bytes / slot
+        );
+        slots = 0;
+        slots_per_layer = vec![0; geometry.layers as usize];
+        pool = live;
+    } else if !cohorts {
         let waves = staged_waves(geometry, live, device_bytes / slot)?;
         if waves < geometry.layers {
             let resident = waves - 1;
@@ -861,7 +947,10 @@ impl BlockResidency {
             }
         }
         let slot = layout.slot_bytes();
-        let expected_expert_bytes = u64::from(geometry.layers) * u64::from(geometry.experts) * slot;
+        let expected_expert_bytes = u64::from(geometry.layers)
+            .checked_mul(u64::from(geometry.experts))
+            .and_then(|n| n.checked_mul(slot))
+            .context("block expected expert bytes overflow")?;
         ensure!(
             experts == expected_expert_bytes,
             "block manifest expert bytes differ from native geometry: {experts} vs {expected_expert_bytes} (layers {}, experts {}, slot {slot}, routed entries {})",
@@ -899,14 +988,27 @@ impl BlockResidency {
             .host_available_bytes
             .checked_sub(resources.host_work_bytes)
             .context("block host work exceeds available RAM")?;
-        let minimum_slots = u64::from(minimum_cohort) * u64::from(geometry.layers) * slot;
+        let min_staging = if minimum_cohort >= geometry.experts {
+            0
+        } else {
+            u64::from(minimum_cohort)
+                .min(u64::from(resources.rows).saturating_mul(u64::from(geometry.top_k)))
+                .min(u64::from(resources.staging_slots_max))
+        };
+        let minimum_slots = u64::from(minimum_cohort)
+            .checked_mul(u64::from(geometry.layers))
+            .and_then(|n| n.checked_add(min_staging))
+            .and_then(|n| n.checked_mul(slot))
+            .context("block minimum expert slots overflow")?;
         let dense_budget = device
             .checked_sub(minimum_slots)
             .context("block minimum expert cohort exceeds VRAM")?;
         let max_cohort = (device / slot / u64::from(geometry.layers))
             .min(u64::from(resources.rows) * u64::from(geometry.top_k))
             .min(u64::from(geometry.experts));
-        let host_io = 3 * u64::from(resources.copy_engines.min(2)) * slot;
+        let host_io = (3 * u64::from(resources.copy_engines.min(2)))
+            .checked_mul(slot)
+            .context("block host io overflow")?;
         let host_stage = (max_cohort + 1)
             .checked_mul(slot)
             .and_then(|n| n.checked_add(host_io))
@@ -920,8 +1022,9 @@ impl BlockResidency {
             usize::try_from(dense_budget)?,
             usize::try_from(host_dense_budget)?,
         )?;
-        let dense_device = (dense.resident_bytes as u64)
-            .checked_add(2 * dense.slot_bytes as u64)
+        let dense_device = (dense.slot_bytes as u64)
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(dense.resident_bytes as u64))
             .context("block dense device bytes overflow")?;
         let (experts, admission) = cohort_capacity(
             geometry,
@@ -991,19 +1094,26 @@ pub struct Capacity {
 
 impl Capacity {
     pub fn slots_total(&self) -> u32 {
-        self.slots_per_layer.iter().sum()
+        self.slots_per_layer
+            .iter()
+            .copied()
+            .fold(0u32, u32::saturating_add)
     }
 
     pub fn gpu0_slots(&self) -> u32 {
-        self.slots_per_layer[..self.gpu0_layers as usize]
+        let split = (self.gpu0_layers as usize).min(self.slots_per_layer.len());
+        self.slots_per_layer[..split]
             .iter()
-            .sum()
+            .copied()
+            .fold(0u32, u32::saturating_add)
     }
 
     pub fn peer_slots(&self) -> u32 {
-        self.slots_per_layer[self.gpu0_layers as usize..]
+        let split = (self.gpu0_layers as usize).min(self.slots_per_layer.len());
+        self.slots_per_layer[split..]
             .iter()
-            .sum()
+            .copied()
+            .fold(0u32, u32::saturating_add)
     }
 
     pub fn slot_bytes(&self) -> u64 {
@@ -1011,10 +1121,13 @@ impl Capacity {
     }
 
     pub fn host_backed(&self, geometry: &ExpertGeometry) -> bool {
+        let split = (self.gpu0_layers as usize).min(self.slots_per_layer.len());
         u64::from(self.host_blocks) == u64::from(geometry.layers) * u64::from(geometry.experts)
-            || (self.slots_per_layer[self.gpu0_layers as usize..]
-                .iter()
-                .all(|&s| s == geometry.experts)
+            || (self.gpu0_layers <= geometry.layers
+                && self.slots_per_layer.len() == geometry.layers as usize
+                && self.slots_per_layer[split..]
+                    .iter()
+                    .all(|&s| s == geometry.experts)
                 && u64::from(self.host_blocks)
                     == u64::from(self.gpu0_layers) * u64::from(geometry.experts))
     }
@@ -1035,12 +1148,12 @@ pub fn span_borrow_slots(
     prefill_rows: u32,
     span_rows: u32,
 ) -> Result<u32> {
+    ensure!(slot_bytes > 0, "zero expert slot bytes");
     ensure!(span_rows > 0, "zero span rows");
     let rows = prefill_rows.min(span_rows);
     ensure!(rows > 0, "zero prefill rows");
     let bytes = reserves.span_bytes(rows)?;
-    let slot = slot_bytes;
-    u32::try_from(bytes.div_ceil(slot)).context("span borrow exceeds u32 slots")
+    u32::try_from(bytes.div_ceil(slot_bytes)).context("span borrow exceeds u32 slots")
 }
 
 /// Largest span whose borrowed tail slots leave one slot per layer; ties keep fewer borrowed slots.
@@ -1061,6 +1174,7 @@ pub fn select_span_with_peer(
     peer: Option<PeerInputs<'_>>,
 ) -> Result<(usize, Capacity)> {
     ensure!(!candidates.is_empty(), "empty span candidate list");
+    let worker_count = inputs.service.pool_worker_count()?;
     let mut best: Option<(usize, u32, u32, Capacity)> = None;
     let mut failures: Vec<String> = Vec::with_capacity(candidates.len());
     for (index, candidate) in candidates.iter().enumerate() {
@@ -1070,7 +1184,12 @@ pub fn select_span_with_peer(
             reserves: &candidate.reserves,
             ..inputs.clone()
         };
-        let capacity = match capacity_with_peer(&candidate_inputs, admission_cap, peer) {
+        let capacity = match capacity_with_peer_workers(
+            &candidate_inputs,
+            admission_cap,
+            peer,
+            worker_count,
+        ) {
             Ok(capacity) => capacity,
             Err(error) => {
                 failures.push(format!("candidate {index}: {error}"));
@@ -1083,7 +1202,7 @@ pub fn select_span_with_peer(
             prefill_rows,
             candidate.span_rows,
         )?;
-        if borrow > capacity.gpu0_slots() - capacity.gpu0_layers {
+        if borrow > capacity.gpu0_slots().saturating_sub(capacity.gpu0_layers) {
             failures.push(format!(
                 "candidate {index}: borrow {borrow} leaves fewer than {} slots",
                 capacity.gpu0_layers
@@ -1126,13 +1245,23 @@ pub fn initial_residency(
             "layer {layer} requests {slots} slots for {} experts",
             geometry.experts
         );
+        let k = *slots as usize;
+        if k == 0 {
+            initial.push(Vec::new());
+            continue;
+        }
+        let row = &frequency[layer];
+        let cmp = |&a: &u32, &b: &u32| {
+            row[b as usize]
+                .total_cmp(&row[a as usize])
+                .then_with(|| a.cmp(&b))
+        };
         let mut ranked: Vec<u32> = (0..geometry.experts).collect();
-        ranked.sort_by(|&a, &b| {
-            frequency[layer][b as usize]
-                .total_cmp(&frequency[layer][a as usize])
-                .then(a.cmp(&b))
-        });
-        ranked.truncate(*slots as usize);
+        if k < ranked.len() {
+            ranked.select_nth_unstable_by(k - 1, cmp);
+            ranked.truncate(k);
+        }
+        ranked.sort_unstable_by(cmp);
         initial.push(ranked);
     }
     Ok(initial)
@@ -1166,7 +1295,7 @@ pub fn equal_slots(total_slots: u64, layers: u32) -> Result<Vec<u32>> {
     let base = total_slots / u64::from(layers);
     let remainder = total_slots % u64::from(layers);
     ensure!(
-        base <= u64::from(u32::MAX),
+        total_slots.div_ceil(u64::from(layers)) <= u64::from(u32::MAX),
         "slot split exceeds u32 per layer"
     );
     Ok((0..layers)
@@ -1261,7 +1390,21 @@ pub fn capacity_with_peer(
     admission_cap: u32,
     peer: Option<PeerInputs<'_>>,
 ) -> Result<Capacity> {
+    let worker_count = inputs.service.pool_worker_count()?;
+    capacity_with_peer_workers(inputs, admission_cap, peer, worker_count)
+}
+
+fn capacity_with_peer_workers(
+    inputs: &PlanInputs<'_>,
+    admission_cap: u32,
+    peer: Option<PeerInputs<'_>>,
+    worker_count: u32,
+) -> Result<Capacity> {
     let geometry = inputs.geometry;
+    ensure!(
+        geometry.layers > 0 && geometry.experts > 0,
+        "empty expert geometry"
+    );
     ensure!(inputs.span_rows > 0, "zero span rows");
     ensure!(
         inputs.wave_rows > 0 && inputs.wave_rows <= inputs.span_rows,
@@ -1285,6 +1428,7 @@ pub fn capacity_with_peer(
         inputs.copy_engines
     );
     let slot_bytes = inputs.layout.slot_bytes();
+    ensure!(slot_bytes > 0, "zero expert slot bytes");
     let device_reserved = inputs.reserves.persistent_bytes(slot_bytes)?;
     let host_reserved = inputs.reserves.host_bytes(slot_bytes)?;
     ensure!(
@@ -1314,7 +1458,6 @@ pub fn capacity_with_peer(
         inputs.span_rows,
         inputs.span_rows,
     )?;
-    let worker_count = inputs.service.pool_worker_count()?;
     let mut gpu0_layers = geometry.layers;
     let mut peer_expert_bytes = 0u64;
     let mut total_slots = gpu0_max_slots;
@@ -1330,7 +1473,19 @@ pub fn capacity_with_peer(
             .min(u64::from(geometry.layers.saturating_sub(1))) as u32;
         let needed_peer_layers =
             (routed_slots - gpu0_max_slots).div_ceil(u64::from(geometry.experts)) as u32;
-        let peer_layers = needed_peer_layers.min(max_peer_layers);
+        let min_gpu0_layers = if headroom == 0 {
+            1u32
+        } else if geometry.experts <= 1 {
+            geometry.layers.saturating_add(1)
+        } else {
+            u32::try_from(u64::from(headroom).div_ceil(u64::from(geometry.experts - 1)))
+                .unwrap_or(u32::MAX)
+                .max(1)
+        };
+        let max_headroom_peer_layers = geometry.layers.saturating_sub(min_gpu0_layers);
+        let peer_layers = needed_peer_layers
+            .min(max_peer_layers)
+            .min(max_headroom_peer_layers);
         let candidate_gpu0_layers = geometry.layers - peer_layers;
         let gpu0_slots =
             gpu0_max_slots.min(u64::from(candidate_gpu0_layers) * u64::from(geometry.experts));
@@ -1349,14 +1504,18 @@ pub fn capacity_with_peer(
                 * inputs
                     .service
                     .seconds(1, 1, inputs.service.worker_count()?)?;
+            let prefill_0_to_1 = u64::from(inputs.span_rows)
+                .checked_mul(row_0_to_1)
+                .context("peer prefill forward bytes overflow")?;
+            let prefill_1_to_0 = u64::from(inputs.span_rows)
+                .checked_mul(row_1_to_0)
+                .context("peer prefill return bytes overflow")?;
             let prefill_hop_seconds = f64::from(peer_layers)
-                * peer_hop_seconds(
-                    peer.prefill_transfers,
-                    u64::from(inputs.span_rows) * row_0_to_1,
-                    u64::from(inputs.span_rows) * row_1_to_0,
-                )?;
-            let prefill_stream_seconds =
-                (removed_misses * slot_bytes) as f64 / inputs.h2d_bytes_per_second;
+                * peer_hop_seconds(peer.prefill_transfers, prefill_0_to_1, prefill_1_to_0)?;
+            let prefill_stream_bytes = removed_misses
+                .checked_mul(slot_bytes)
+                .context("peer prefill stream bytes overflow")?;
+            let prefill_stream_seconds = prefill_stream_bytes as f64 / inputs.h2d_bytes_per_second;
             if decode_hop_seconds < decode_miss_seconds
                 && prefill_hop_seconds < prefill_stream_seconds
             {
@@ -1368,15 +1527,20 @@ pub fn capacity_with_peer(
             }
         }
     }
+    u32::try_from(total_slots).context("total GPU slots exceed u32")?;
     let host_block_slots = host_expert_bytes / slot_bytes;
     let non_gpu = routed_slots - total_slots;
     ensure!(
         non_gpu == 0 || host_block_slots >= u64::from(admission_cap),
         "host blocks {host_block_slots} cannot hold {admission_cap} reserve blocks"
     );
+    let swappable_slots = u64::from(gpu0_layers)
+        .checked_mul(u64::from(geometry.experts))
+        .context("swappable expert slot count overflow")?;
     let host_target = non_gpu
         .checked_add(u64::from(headroom))
-        .context("host headroom overflow")?;
+        .context("host headroom overflow")?
+        .min(swappable_slots);
     let (host_blocks, reserve) = if non_gpu == 0 {
         (host_block_slots.min(host_target), 0)
     } else {
@@ -1394,9 +1558,6 @@ pub fn capacity_with_peer(
             .checked_add(u64::from(reserve))
             .and_then(|blocks| blocks.checked_mul(slot_bytes))
             .context("partial host arena bytes overflow")?;
-        let swappable_slots = u64::from(gpu0_layers)
-            .checked_mul(u64::from(geometry.experts))
-            .context("swappable expert slot count overflow")?;
         let backed_bytes = swappable_slots
             .checked_mul(slot_bytes)
             .context("complete host arena bytes overflow")?;
@@ -1483,6 +1644,7 @@ const EMPTY_SLOT: u32 = u32::MAX;
 pub struct TierLedger {
     layout: SlotLayout,
     host_blocks: u32,
+    host_used: u32,
     host_backing: bool,
     gpu: Vec<Vec<bool>>,
     host: Vec<Vec<bool>>,
@@ -1490,6 +1652,12 @@ pub struct TierLedger {
     slots: Vec<u32>,
     /// Physical slot id -> layer.
     layer_of: Vec<u32>,
+    /// Flattened `layer * experts + expert` -> physical slot id, or `EMPTY_SLOT`.
+    slot_of: Vec<u32>,
+    /// Physical slot positions grouped by layer in rank order.
+    layer_positions: Vec<u32>,
+    /// Prefix offsets into `layer_positions`, length `layers + 1`.
+    layer_offsets: Vec<usize>,
     /// Positions lent to the span buffers; unavailable to admission until the refill.
     borrowed: Vec<bool>,
 }
@@ -1498,18 +1666,25 @@ impl TierLedger {
     /// Starts with every slot free and the host tier empty.
     pub fn empty(layout: SlotLayout, host_blocks: u32) -> Result<Self> {
         let geometry = layout.geometry();
-        let (layer_of, count) = Self::positions(&layout)?;
+        let (layer_of, layer_positions, layer_offsets, count) = Self::positions(&layout)?;
         let routed = u64::from(geometry.layers) * u64::from(geometry.experts);
         let peer_complete = (layout.gpu0_layers()..geometry.layers)
             .all(|layer| layout.slot_count(layer).ok() == Some(geometry.experts));
         let swappable = u64::from(layout.gpu0_layers()) * u64::from(geometry.experts);
+        let total_experts = (geometry.layers as usize)
+            .checked_mul(geometry.experts as usize)
+            .context("ledger expert index overflow")?;
         let ledger = Self {
             host_backing: u64::from(host_blocks) == routed
                 || (peer_complete && u64::from(host_blocks) == swappable),
+            host_used: 0,
             gpu: vec![vec![false; geometry.experts as usize]; geometry.layers as usize],
             host: vec![vec![false; geometry.experts as usize]; geometry.layers as usize],
             slots: vec![EMPTY_SLOT; count],
             layer_of,
+            slot_of: vec![EMPTY_SLOT; total_experts],
+            layer_positions,
+            layer_offsets,
             borrowed: vec![false; count],
             layout,
             host_blocks,
@@ -1525,14 +1700,16 @@ impl TierLedger {
             initial.len() == geometry.layers as usize,
             "ledger layer count mismatch"
         );
+        let experts = geometry.experts as usize;
         let mut ledger = Self::empty(layout, host_blocks)?;
         for (layer, set) in initial.iter().enumerate() {
             let count = ledger.slot_count(layer as u32)?;
             ensure!(
-                set.len() as u32 == count,
+                set.len() == count as usize,
                 "layer {layer} initial set has {} experts for {count} slots",
                 set.len()
             );
+            let offset = ledger.layer_offsets[layer];
             for (rank, &expert) in set.iter().enumerate() {
                 ensure!(
                     expert < geometry.experts,
@@ -1543,16 +1720,18 @@ impl TierLedger {
                     !ledger.gpu[layer][expert as usize],
                     "duplicate initial expert {expert}"
                 );
-                let position = ledger.position(layer as u32, rank as u32)?;
+                let pos_u32 = ledger.layer_positions[offset + rank];
+                let position = pos_u32 as usize;
                 ledger.gpu[layer][expert as usize] = true;
                 ledger.slots[position] = expert;
+                ledger.slot_of[layer * experts + expert as usize] = pos_u32;
             }
         }
         ledger.check()?;
         Ok(ledger)
     }
 
-    fn positions(layout: &SlotLayout) -> Result<(Vec<u32>, usize)> {
+    fn positions(layout: &SlotLayout) -> Result<SlotPositions> {
         let geometry = layout.geometry();
         let bytes = layout.slot_bytes();
         let mut count = 0usize;
@@ -1562,6 +1741,9 @@ impl TierLedger {
                 .context("slot position count overflow")?;
         }
         let mut layer_of = vec![u32::MAX; count];
+        let mut layer_positions = Vec::with_capacity(count);
+        let mut layer_offsets = Vec::with_capacity(geometry.layers as usize + 1);
+        layer_offsets.push(0);
         for layer in 0..geometry.layers {
             for rank in 0..layout.slot_count(layer)? {
                 let start = layout.resident_slot(layer, rank)?.start;
@@ -1574,18 +1756,17 @@ impl TierLedger {
                     position < count && layer_of[position] == u32::MAX,
                     "slot layout resolves two ranks to position {position}"
                 );
+                let pos_u32 = u32::try_from(position).context("slot position exceeds u32")?;
                 layer_of[position] = layer;
+                layer_positions.push(pos_u32);
             }
+            layer_offsets.push(layer_positions.len());
         }
-        Ok((layer_of, count))
+        Ok((layer_of, layer_positions, layer_offsets, count))
     }
 
     fn slot_count(&self, layer: u32) -> Result<u32> {
         self.layout.slot_count(layer)
-    }
-
-    fn position(&self, layer: u32, rank: u32) -> Result<usize> {
-        Ok(self.layout.resident_slot(layer, rank)?.start / self.layout.slot_bytes())
     }
 
     pub fn tier(&self, layer: u32, expert: u32) -> Result<Tier> {
@@ -1620,13 +1801,7 @@ impl TierLedger {
     }
 
     fn free_host_blocks(&self) -> u32 {
-        let used: u32 = self
-            .host
-            .iter()
-            .flat_map(|layer| layer.iter())
-            .filter(|resident| **resident)
-            .count() as u32;
-        self.host_blocks.saturating_sub(used)
+        self.host_blocks.saturating_sub(self.host_used)
     }
 
     /// Admits a host expert into a GPU slot; complete backing retains both host copies.
@@ -1634,6 +1809,10 @@ impl TierLedger {
         self.check_index(layer, expert)?;
         self.check_index(layer, victim)?;
         let (l, e, v) = (layer as usize, expert as usize, victim as usize);
+        ensure!(
+            !self.gpu[l][e],
+            "expert {expert} of layer {layer} is already GPU resident"
+        );
         ensure!(
             self.host[l][e],
             "expert {expert} of layer {layer} is not host resident"
@@ -1643,16 +1822,31 @@ impl TierLedger {
             "victim {victim} of layer {layer} is not GPU resident"
         );
         ensure!(expert != victim, "candidate {expert} equals its victim");
+        let release_e = !self.host_backing;
+        let add_v = !self.host[l][v];
+        ensure!(
+            !(add_v && !release_e) || self.free_host_blocks() > 0,
+            "no free host block for the victim"
+        );
         let position = self.slot_position(layer, victim)?;
         ensure!(
             !self.borrowed[position],
             "victim slot {position} is borrow-claimed"
         );
-        self.host[l][e] = self.host_backing;
+        if release_e {
+            self.host[l][e] = false;
+            self.host_used -= 1;
+        }
+        if add_v {
+            self.host[l][v] = true;
+            self.host_used += 1;
+        }
         self.gpu[l][e] = true;
         self.gpu[l][v] = false;
-        self.host[l][v] = true;
         self.slots[position] = expert;
+        let stride = self.layout.geometry().experts as usize;
+        self.slot_of[l * stride + v] = EMPTY_SLOT;
+        self.slot_of[l * stride + e] = position as u32;
         debug_assert!(self.check().is_ok());
         Ok(())
     }
@@ -1677,8 +1871,9 @@ impl TierLedger {
             "victim {victim} of layer {layer} is not GPU resident"
         );
         ensure!(expert != victim, "candidate {expert} equals its victim");
+        let add_v = host_block_free && !self.host[l][v];
         ensure!(
-            !host_block_free || self.free_host_blocks() > 0,
+            !add_v || self.free_host_blocks() > 0,
             "no free host block for the victim"
         );
         let position = self.slot_position(layer, victim)?;
@@ -1688,10 +1883,14 @@ impl TierLedger {
         );
         self.gpu[l][e] = true;
         self.gpu[l][v] = false;
-        if host_block_free {
+        if add_v {
             self.host[l][v] = true;
+            self.host_used += 1;
         }
         self.slots[position] = expert;
+        let stride = self.layout.geometry().experts as usize;
+        self.slot_of[l * stride + v] = EMPTY_SLOT;
+        self.slot_of[l * stride + e] = position as u32;
         debug_assert!(self.check().is_ok());
         Ok(())
     }
@@ -1708,6 +1907,8 @@ impl TierLedger {
         let position = self.slot_position(layer, expert)?;
         self.gpu[l][e] = false;
         self.slots[position] = EMPTY_SLOT;
+        let stride = self.layout.geometry().experts as usize;
+        self.slot_of[l * stride + e] = EMPTY_SLOT;
         debug_assert!(self.check().is_ok());
         Ok(())
     }
@@ -1720,25 +1921,30 @@ impl TierLedger {
             !self.gpu[l][e],
             "expert {expert} of layer {layer} is already GPU resident"
         );
-        let position = self
+        let pos_u32 = self
             .empty_slot(layer)?
             .with_context(|| format!("layer {layer} has no empty slot for expert {expert}"))?;
-        let position = usize::try_from(position).context("slot position exceeds usize")?;
-        self.host[l][e] &= self.host_backing;
+        let position = pos_u32 as usize;
+        if self.host[l][e] && !self.host_backing {
+            self.host[l][e] = false;
+            self.host_used -= 1;
+        }
         self.gpu[l][e] = true;
         self.slots[position] = expert;
+        let stride = self.layout.geometry().experts as usize;
+        self.slot_of[l * stride + e] = pos_u32;
         debug_assert!(self.check().is_ok());
-        u32::try_from(position).context("slot position exceeds u32")
+        Ok(pos_u32)
     }
 
     /// Physical position of the first empty, non-borrowed slot of a layer.
     pub fn empty_slot(&self, layer: u32) -> Result<Option<u32>> {
-        for rank in 0..self.slot_count(layer)? {
-            let position = self.position(layer, rank)?;
+        self.slot_count(layer)?;
+        let l = layer as usize;
+        for &pos in &self.layer_positions[self.layer_offsets[l]..self.layer_offsets[l + 1]] {
+            let position = pos as usize;
             if self.slots[position] == EMPTY_SLOT && !self.borrowed[position] {
-                return Ok(Some(
-                    u32::try_from(position).context("slot position exceeds u32")?,
-                ));
+                return Ok(Some(pos));
             }
         }
         Ok(None)
@@ -1750,13 +1956,14 @@ impl TierLedger {
     }
 
     fn slot_position(&self, layer: u32, expert: u32) -> Result<usize> {
-        for rank in 0..self.slot_count(layer)? {
-            let position = self.position(layer, rank)?;
-            if self.slots[position] == expert {
-                return Ok(position);
-            }
-        }
-        anyhow::bail!("expert {expert} of layer {layer} has no slot")
+        self.check_index(layer, expert)?;
+        let stride = self.layout.geometry().experts as usize;
+        let pos = self.slot_of[layer as usize * stride + expert as usize];
+        ensure!(
+            pos != EMPTY_SLOT,
+            "expert {expert} of layer {layer} has no slot"
+        );
+        Ok(pos as usize)
     }
 
     /// Marks a non-GPU expert host-resident within the host block capacity.
@@ -1774,10 +1981,11 @@ impl TierLedger {
         ensure!(
             self.free_host_blocks() > 0,
             "host tier holds {} experts for {} blocks",
-            self.host_blocks - self.free_host_blocks(),
+            self.host_used,
             self.host_blocks
         );
         self.host[l][e] = true;
+        self.host_used += 1;
         debug_assert!(self.check().is_ok());
         Ok(())
     }
@@ -1808,9 +2016,11 @@ impl TierLedger {
 
     /// Physical positions of the layer's empty, non-borrowed slots.
     pub fn empty_slots(&self, layer: u32) -> Result<u32> {
+        self.slot_count(layer)?;
+        let l = layer as usize;
         let mut empty = 0u32;
-        for rank in 0..self.slot_count(layer)? {
-            let position = self.position(layer, rank)?;
+        for &pos in &self.layer_positions[self.layer_offsets[l]..self.layer_offsets[l + 1]] {
+            let position = pos as usize;
             if self.slots[position] == EMPTY_SLOT && !self.borrowed[position] {
                 empty += 1;
             }
@@ -1821,8 +2031,8 @@ impl TierLedger {
     /// Borrows the last `slots` existing physical positions of the resident prefix
     /// (SlotLayout `borrowed_tail`, staging excluded, every layer's first slot retained).
     /// At most `to_host_limit` new host copies are written; existing backing is retained.
-    /// Empty positions are only marked borrowed. The position list is validated before
-    /// mutating. Reached only through `Residency::borrow`.
+    /// Empty positions are only marked borrowed. The position list and host capacity are
+    /// validated before mutating. Reached only through `Residency::borrow`.
     pub(crate) fn borrow_tail(&mut self, slots: u32, to_host_limit: u32) -> Result<Borrow> {
         ensure!(slots > 0, "zero borrowed slots");
         let range = self.layout.borrowed_tail(slots)?;
@@ -1839,21 +2049,32 @@ impl TierLedger {
             "borrowed tail {range:?} exceeds {} positions",
             self.slots.len()
         );
-        for position in first..end {
+        let mut needed_copies = 0u32;
+        for position in (first..end).rev() {
             ensure!(
                 !self.borrowed[position],
                 "slot position {position} is already borrowed"
             );
             let expert = self.slots[position];
             if expert != EMPTY_SLOT {
-                ensure!(
-                    self.gpu[self.layer_of[position] as usize][expert as usize],
-                    "slot owner {expert} is not GPU resident"
-                );
+                let l = self.layer_of[position] as usize;
+                let e = expert as usize;
+                ensure!(self.gpu[l][e], "slot owner {expert} is not GPU resident");
+                if !self.host[l][e] && needed_copies < to_host_limit {
+                    needed_copies += 1;
+                }
             }
         }
+        ensure!(
+            needed_copies <= self.free_host_blocks(),
+            "host tier holds {} experts for {} blocks (borrow needs {needed_copies})",
+            self.host_used,
+            self.host_blocks
+        );
+        let stride = self.layout.geometry().experts as usize;
         let mut positions: Vec<u32> = Vec::with_capacity(slots as usize);
         let mut victims: Vec<(u32, u32)> = Vec::with_capacity(slots as usize);
+        let mut new_copies = 0u32;
         let mut to_host = 0u32;
         let mut to_disk = 0u32;
         let mut write_back = Vec::with_capacity(slots as usize);
@@ -1868,20 +2089,25 @@ impl TierLedger {
             let (l, e) = (layer as usize, expert as usize);
             self.gpu[l][e] = false;
             let backed = self.host[l][e];
-            let copy = !backed && to_host < to_host_limit;
-            if backed || copy {
+            let copy = !backed && new_copies < to_host_limit;
+            if copy {
                 self.host[l][e] = true;
+                self.host_used += 1;
+                new_copies += 1;
+                to_host += 1;
+            } else if backed {
                 to_host += 1;
             } else {
                 to_disk += 1;
             }
             self.slots[position] = EMPTY_SLOT;
+            self.slot_of[l * stride + e] = EMPTY_SLOT;
             victims.push((layer, expert));
             write_back.push(copy);
         }
         self.check()?;
         Ok(Borrow {
-            d2h_bytes: write_back.iter().filter(|&&copy| copy).count() as u64 * slot_bytes,
+            d2h_bytes: u64::from(new_copies) * slot_bytes,
             disk_bytes: u64::from(to_disk) * slot_bytes,
             positions,
             experts: victims,
@@ -1934,6 +2160,7 @@ impl TierLedger {
 
     pub fn check(&self) -> Result<()> {
         let geometry = self.layout.geometry();
+        let experts = geometry.experts as usize;
         ensure!(
             self.layer_of.len() == self.slots.len() && self.borrowed.len() == self.slots.len(),
             "ledger position arrays disagree"
@@ -1942,20 +2169,18 @@ impl TierLedger {
             !self.layer_of.contains(&u32::MAX),
             "slot layout leaves a position unmapped"
         );
+        ensure!(
+            self.slot_of.len() == geometry.layers as usize * experts,
+            "ledger slot_of table size mismatch"
+        );
         let mut host_used = 0u32;
         for layer in 0..geometry.layers {
-            let count = self.slot_count(layer)? as usize;
-            let gpu = self.gpu[layer as usize]
-                .iter()
-                .filter(|resident| **resident)
-                .count();
-            ensure!(
-                gpu <= count,
-                "layer {layer} holds {gpu} GPU experts for {count} slots"
-            );
-            let mut slotted = Vec::with_capacity(count);
-            for rank in 0..count {
-                let position = self.position(layer, rank as u32)?;
+            let l = layer as usize;
+            let positions = &self.layer_positions[self.layer_offsets[l]..self.layer_offsets[l + 1]];
+            let count = positions.len();
+            let mut slotted_count = 0usize;
+            for (rank, &pos_u32) in positions.iter().enumerate() {
+                let position = pos_u32 as usize;
                 ensure!(
                     self.layer_of[position] == layer,
                     "slot {position} does not belong to layer {layer}"
@@ -1969,41 +2194,62 @@ impl TierLedger {
                 let expert = self.slots[position];
                 if expert != EMPTY_SLOT {
                     ensure!(
-                        (expert as usize) < geometry.experts as usize,
+                        (expert as usize) < experts,
                         "slot rank {rank} of layer {layer} holds expert {expert} outside the layer"
                     );
                     ensure!(
-                        self.gpu[layer as usize][expert as usize],
+                        self.gpu[l][expert as usize],
                         "slot rank {rank} of layer {layer} holds non-resident expert {expert}"
                     );
-                    slotted.push(expert);
+                    ensure!(
+                        self.slot_of[l * experts + expert as usize] == pos_u32,
+                        "layer {layer} holds one expert in two slots"
+                    );
+                    slotted_count += 1;
                 }
             }
-            slotted.sort_unstable();
-            let before = slotted.len();
-            slotted.dedup();
-            ensure!(
-                slotted.len() == before,
-                "layer {layer} holds one expert in two slots"
-            );
-            for expert in 0..geometry.experts as usize {
+            let mut gpu_count = 0usize;
+            for expert in 0..experts {
+                let in_gpu = self.gpu[l][expert];
+                let in_host = self.host[l][expert];
                 ensure!(
-                    self.host_backing
-                        || !(self.gpu[layer as usize][expert] && self.host[layer as usize][expert]),
+                    self.host_backing || !(in_gpu && in_host),
                     "expert {expert} of layer {layer} is both GPU and host resident"
                 );
-                if self.gpu[layer as usize][expert] {
+                let pos = self.slot_of[l * experts + expert];
+                if in_gpu {
+                    gpu_count += 1;
                     ensure!(
-                        slotted.binary_search(&(expert as u32)).is_ok(),
+                        pos != EMPTY_SLOT
+                            && (pos as usize) < self.slots.len()
+                            && self.layer_of[pos as usize] == layer
+                            && self.slots[pos as usize] == expert as u32,
                         "GPU expert {expert} of layer {layer} has no slot"
                     );
+                } else {
+                    ensure!(
+                        pos == EMPTY_SLOT,
+                        "non-GPU expert {expert} of layer {layer} retains slot {pos}"
+                    );
+                }
+                if in_host {
+                    host_used += 1;
                 }
             }
-            host_used += self.host[layer as usize]
-                .iter()
-                .filter(|resident| **resident)
-                .count() as u32;
+            ensure!(
+                gpu_count <= count,
+                "layer {layer} holds {gpu_count} GPU experts for {count} slots"
+            );
+            ensure!(
+                slotted_count == gpu_count,
+                "layer {layer} holds one expert in two slots"
+            );
         }
+        ensure!(
+            host_used == self.host_used,
+            "host tier counter drift: {host_used} vs {}",
+            self.host_used
+        );
         ensure!(
             host_used <= self.host_blocks,
             "host tier holds {host_used} experts for {} blocks",
@@ -2031,15 +2277,15 @@ impl Admission {
 /// F seed: 12 copies of the request's normalized prefill frequency.
 pub fn seed_scores(frequency: &[Vec<f64>], geometry: &ExpertGeometry) -> Result<Vec<Vec<f64>>> {
     validate_frequency(frequency, geometry)?;
+    let scale = F_SEED_SCALE * f64::from(geometry.top_k);
     let mut scores = Vec::with_capacity(frequency.len());
     for (layer, row) in frequency.iter().enumerate() {
         let total: f64 = row.iter().sum();
-        ensure!(total > 0.0, "layer {layer} prefill frequency is all zero");
-        scores.push(
-            row.iter()
-                .map(|value| F_SEED_SCALE * value * f64::from(geometry.top_k) / total)
-                .collect(),
+        ensure!(
+            total.is_finite() && total > 0.0,
+            "layer {layer} prefill frequency is all zero or overflowed"
         );
+        scores.push(row.iter().map(|value| (value / total) * scale).collect());
     }
     Ok(scores)
 }
@@ -2053,6 +2299,7 @@ pub fn admission_budget(
     d2h_bytes_per_second: f64,
     copy_engines: u32,
 ) -> Result<u64> {
+    const U64_BOUND: f64 = 18_446_744_073_709_551_616.0;
     ensure!(
         h2d_bytes_per_second.is_finite() && h2d_bytes_per_second > 0.0,
         "invalid H2D rate {h2d_bytes_per_second}"
@@ -2074,11 +2321,13 @@ pub fn admission_budget(
     };
     let bytes = cpu_seconds * bytes_per_second;
     ensure!(
-        bytes.is_finite() && bytes >= 0.0 && bytes <= u64::MAX as f64,
+        bytes.is_finite() && (0.0..U64_BOUND).contains(&bytes),
         "admission budget {bytes} outside the byte range"
     );
     Ok(bytes.floor() as u64)
 }
+
+type SlotPositions = (Vec<u32>, Vec<u32>, Vec<usize>, usize);
 
 /// Host-bounce packet layout for peer-GPU routed-expert decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2370,6 +2619,10 @@ mod tests {
         }
         assert_eq!(staging_rows(geometry, 8, slot, 40 * 6 * slot)?, 1);
         assert!(staging_rows(geometry, 8, slot, 40 * 6 * slot - 1).is_err());
+        let mut zero_experts = geometry;
+        zero_experts.experts = 0;
+        assert!(staging_rows(zero_experts, 8, slot, 0).is_err());
+        assert!(staging_rows(zero_experts, 8, slot, 40 * 6 * slot).is_err());
         let (capacity, admission) =
             staging_capacity(geometry, layout.clone(), 16, 80 << 30, 24 << 30, 2)?;
         assert_eq!(capacity.spare_blocks, 96);
@@ -2475,6 +2728,22 @@ mod tests {
                     layout.clone(),
                     [8, 5],
                     48 * slot - 1,
+                    24 << 30,
+                    2,
+                    rings,
+                )
+                .is_err()
+            );
+            let mut zero_k_target = geometry;
+            zero_k_target.top_k = 0;
+            let mut zero_k_draft = suffix;
+            zero_k_draft.top_k = 0;
+            assert!(
+                joint_staging_capacity(
+                    [zero_k_target, zero_k_draft],
+                    layout.clone(),
+                    [8, 5],
+                    slot,
                     24 << 30,
                     2,
                     rings,
@@ -3384,6 +3653,206 @@ mod tests {
         assert!(ledger.check().is_ok());
         assert!(ledger.admit_host(1, initial[1][1], initial[1][1]).is_err());
     }
+
+    #[test]
+    fn staging_rows_returns_max_rows_when_all_experts_fit() -> Result<()> {
+        let geom = ExpertGeometry {
+            first_layer: 0,
+            layers: 4,
+            experts: 12,
+            hidden: 64,
+            intermediate: 32,
+            top_k: 8,
+        };
+        let slot = 4096u64;
+        assert_eq!(staging_rows(geom, 4, slot, 4 * 12 * slot)?, 4);
+        assert_eq!(staging_rows(geom, 4, slot, 4 * 11 * slot)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn joint_staging_supports_single_layer_draft_and_redistributes_surplus() -> Result<()> {
+        let target = ExpertGeometry {
+            first_layer: 0,
+            layers: 2,
+            experts: 16,
+            hidden: 32,
+            intermediate: 16,
+            top_k: 4,
+        };
+        let draft = ExpertGeometry {
+            layers: 1,
+            experts: 16,
+            top_k: 4,
+            ..target
+        };
+        let layout = crate::experts::catalogue::ExpertLayout::new(
+            crate::model_spec::ExpertFormat::Bf16,
+            &target,
+        )?;
+        let slot = layout.slot_bytes();
+        let [(target_plan, _), (draft_plan, _)] = joint_staging_capacity(
+            [target, draft],
+            layout,
+            [2, 1],
+            (32 + 4) * slot,
+            40 * slot,
+            2,
+            [(2, 0), (2, 0)],
+        )?;
+        assert_eq!(target_plan.slots_total(), 32);
+        assert_eq!(target_plan.disk_bytes, 0);
+        assert_eq!(draft_plan.slots_total(), 0);
+        assert_eq!(draft_plan.prefill_staging_slots, 0);
+        assert_eq!(draft_plan.host_blocks, 16);
+        assert_eq!(draft_plan.disk_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_slots_rejects_u32_remainder_overflow() {
+        assert!(equal_slots(u64::from(u32::MAX) * 2 + 1, 2).is_err());
+        assert_eq!(
+            equal_slots(u64::from(u32::MAX) * 2, 2).unwrap(),
+            vec![u32::MAX, u32::MAX]
+        );
+    }
+
+    #[test]
+    fn peer_capacity_clamps_peer_layers_to_headroom_and_caps_host_target() -> Result<()> {
+        let service = service();
+        let geom = ExpertGeometry {
+            first_layer: 0,
+            layers: 4,
+            experts: 8,
+            hidden: 8,
+            intermediate: 4,
+            top_k: 2,
+        };
+        let layout = crate::experts::catalogue::ExpertLayout::new(
+            crate::model_spec::ExpertFormat::Bf16,
+            &geom,
+        )?;
+        let slot = layout.slot_bytes();
+        let res = Reserves {
+            device_fixed_bytes: 0,
+            host_fixed_bytes: 0,
+            residual_row_bytes: 15 * slot / 4,
+            normalized_row_bytes: 0,
+            contribution_row_bytes: 0,
+            done_row_bytes: 0,
+            route_row_bytes: 0,
+            prefill_staging_slots: 0,
+            disk_ring_slots: 0,
+        };
+        assert_eq!(span_borrow_slots(&res, slot, 4, 4)?, 15);
+        let plan_inputs = PlanInputs {
+            geometry: geom,
+            layout,
+            device_free_bytes: 19 * slot,
+            host_available_bytes: 32 * slot,
+            h2d_bytes_per_second: 1e9,
+            d2h_bytes_per_second: 1e9,
+            copy_engines: 2,
+            disk_readers: 0,
+            host_registration_bytes: u64::MAX,
+            service: &service,
+            reserves: &res,
+            span_rows: 4,
+            wave_rows: 2,
+        };
+        let prefill = [(1024, 1e12, 1e12)];
+        let peer = PeerInputs {
+            device_free_bytes: 24 * slot,
+            device_reserved_bytes: 0,
+            decode_transfer: (4096, 1e9, 1e9),
+            prefill_transfers: &prefill,
+        };
+        let derived = capacity_with_peer(&plan_inputs, 0, Some(peer))?;
+        assert_eq!(derived.gpu0_layers, 3);
+        assert_eq!(derived.gpu0_slots(), 19);
+        assert_eq!(derived.peer_slots(), 8);
+
+        let small_geom = geometry();
+        let small_layout = crate::experts::catalogue::ExpertLayout::new(
+            crate::model_spec::ExpertFormat::Bf16,
+            &small_geom,
+        )?;
+        let small_res = Reserves {
+            residual_row_bytes: 10 * slot / 4,
+            ..res
+        };
+        assert_eq!(span_borrow_slots(&small_res, slot, 4, 4)?, 10);
+        let full_host_inputs = PlanInputs {
+            geometry: small_geom,
+            layout: small_layout,
+            device_free_bytes: 4 * slot,
+            host_available_bytes: 16 * slot,
+            disk_readers: 0,
+            reserves: &small_res,
+            ..plan_inputs
+        };
+        let cap = capacity(&full_host_inputs, 0)?;
+        assert_eq!(cap.host_blocks, 16);
+        assert_eq!(cap.disk_workers, 0);
+        assert!(span_borrow_slots(&small_res, 0, 4, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ledger_admit_host_and_borrow_tail_are_atomic_and_respect_new_copy_limit() -> Result<()> {
+        let geom = geometry();
+        let slot = slot();
+        let initial = vec![vec![0, 1], vec![0, 1]];
+
+        let mut backed = ledger_for(geom, vec![2, 2], 16, &initial);
+        backed.place_host(0, 0)?;
+        backed.place_host(0, 1)?;
+        assert!(backed.admit_host(0, 0, 1).is_err());
+        backed.check()?;
+
+        let mut atomic = ledger_for(geom, vec![2, 2], 2, &initial);
+        atomic.place_host(0, 2)?;
+        assert!(atomic.borrow_tail(2, 2).is_err());
+        atomic.check()?;
+        assert_eq!(atomic.tier(0, 1)?, Tier::Gpu);
+        assert_eq!(atomic.tier(1, 1)?, Tier::Gpu);
+
+        let mut mixed = ledger_for(geom, vec![2, 2], 16, &initial);
+        mixed.place_host(1, 1)?;
+        let borrow = mixed.borrow_tail(2, 1)?;
+        assert_eq!((borrow.to_host, borrow.to_disk), (2, 0));
+        assert_eq!(borrow.d2h_bytes, slot);
+        assert_eq!(borrow.write_back, vec![false, true]);
+        mixed.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn seed_scores_and_admission_budget_guard_f64_overflow() -> Result<()> {
+        let geom = geometry();
+        let large = vec![vec![1e307; 8], vec![1e307; 8]];
+        let scores = seed_scores(&large, &geom)?;
+        for layer in &scores {
+            for &v in layer {
+                assert!(v.is_finite() && (v - 3.0).abs() < 1e-12);
+            }
+        }
+        let overflow = vec![vec![1e308; 8], vec![1.0; 8]];
+        assert!(seed_scores(&overflow, &geom).is_err());
+        let table = ServiceTable::new(
+            "test",
+            vec![ServiceCell {
+                workers: 1,
+                rows: 1,
+                experts: 1,
+                seconds: 1.0,
+            }],
+        )?;
+        let two_pow_63 = 9_223_372_036_854_775_808.0;
+        assert!(admission_budget(&geom, &table, two_pow_63, two_pow_63, 2).is_err());
+        Ok(())
+    }
 }
 
 /// Per-machine E2M1 tier calibration record, in the runtime-dir record convention the
@@ -3435,7 +3904,7 @@ impl TierCalibration {
 
     /// Writes the record.
     pub fn store(&self, path: &std::path::Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let bytes = serde_json::to_vec(self).context("tier calibration encode failed")?;
@@ -3492,31 +3961,36 @@ impl DiskGeometry {
             "disk geometry has no persisted bench_disk measurement"
         );
         ensure!(
-            (0.0..=1.0).contains(&self.efficient_fraction),
-            "disk geometry efficient fraction {} outside (0, 1)",
+            self.efficient_fraction.is_finite()
+                && self.efficient_fraction > 0.0
+                && self.efficient_fraction <= 1.0,
+            "disk geometry efficient fraction {} outside (0, 1]",
             self.efficient_fraction
         );
-        let peak = self
-            .measured
-            .iter()
-            .map(|&(_, rate)| rate)
-            .fold(0.0f64, f64::max);
-        ensure!(
-            peak > 0.0,
-            "disk geometry measured peak rate is not positive"
-        );
-        let target = peak * self.efficient_fraction;
-        let mut chosen = None;
-        for &(chunk, rate) in &self.measured {
+        let mut peak = 0.0f64;
+        for (index, &(chunk, rate)) in self.measured.iter().enumerate() {
             ensure!(
                 chunk > 0 && chunk.is_multiple_of(self.block_bytes),
                 "measured chunk {chunk} is not a block multiple"
             );
-            if rate >= target {
-                chosen = Some(chunk);
-                break;
+            ensure!(
+                index == 0 || chunk > self.measured[index - 1].0,
+                "measured chunks are not strictly ascending at {chunk}"
+            );
+            ensure!(
+                rate.is_finite() && rate > 0.0,
+                "measured chunk {chunk} rate {rate} is not finite positive"
+            );
+            if rate > peak {
+                peak = rate;
             }
         }
+        let target = peak * self.efficient_fraction;
+        let chosen = self
+            .measured
+            .iter()
+            .find(|&&(_, rate)| rate >= target)
+            .map(|&(chunk, _)| chunk);
         let chunk = chosen.context("no measured chunk reaches the efficient fraction")?;
         Ok(chunk)
     }
@@ -3530,6 +4004,7 @@ pub fn admission_from_calibration(
     calibration: &TierCalibration,
     window: u32,
 ) -> Result<TierAdmission> {
+    const U64_BOUND: f64 = 18_446_744_073_709_551_616.0;
     ensure!(slot_bytes > 0, "zero expert slot bytes");
     let hits = calibration
         .hits_by_window
@@ -3541,7 +4016,7 @@ pub fn admission_from_calibration(
         hits.len(),
         geometry.layers
     );
-    let mut budget = 0f64;
+    let mut experts = 0f64;
     for (layer, row) in hits.iter().enumerate() {
         ensure!(
             row.len() == geometry.experts as usize,
@@ -3554,12 +4029,19 @@ pub fn admission_from_calibration(
                 hit.is_finite() && (0.0..=1.0).contains(hit),
                 "tier calibration layer {layer} expert {expert} hit {hit} outside [0, 1]"
             );
-            budget += hit * slot_bytes as f64;
+            experts += *hit;
         }
     }
-    let experts = budget / slot_bytes as f64;
+    let rounded = experts.ceil();
+    ensure!(
+        rounded.is_finite() && (0.0..U64_BOUND).contains(&rounded),
+        "tier calibration admission overflow"
+    );
+    let budget_bytes_per_token = (rounded as u64)
+        .checked_mul(slot_bytes)
+        .context("tier calibration admission budget overflow")?;
     Ok(TierAdmission {
-        budget_bytes_per_token: experts.ceil() as u64 * slot_bytes,
+        budget_bytes_per_token,
         source: AdmissionSource::Calibration,
     })
 }
@@ -3584,8 +4066,11 @@ pub fn admission_capacity_only(
             "slot plan layer {layer} holds {slots} experts, expected at most {}",
             geometry.experts
         );
+        let layer_bytes = slot_bytes
+            .checked_mul(u64::from(slots))
+            .context("capacity-only admission budget overflow")?;
         budget = budget
-            .checked_add(slot_bytes.saturating_mul(u64::from(slots)))
+            .checked_add(layer_bytes)
             .context("capacity-only admission budget overflow")?;
     }
     Ok(TierAdmission {
@@ -3738,6 +4223,36 @@ mod tier_tests {
         };
         let error = bad.chunk_bytes().unwrap_err().to_string();
         assert!(error.contains("efficient fraction"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn disk_geometry_and_admission_reject_malformed_rates_and_overflow() -> Result<()> {
+        let zero_eff = DiskGeometry {
+            efficient_fraction: 0.0,
+            ..disk_geometry(vec![(4096, 1.0)])
+        };
+        assert!(zero_eff.chunk_bytes().is_err());
+        assert!(
+            disk_geometry(vec![(4096, f64::NAN), (8192, 1.0)])
+                .chunk_bytes()
+                .is_err()
+        );
+        assert!(
+            disk_geometry(vec![(8192, 1.0), (4096, 1.0)])
+                .chunk_bytes()
+                .is_err()
+        );
+        assert!(
+            disk_geometry(vec![(4096, 1.0), (5000, 1.0)])
+                .chunk_bytes()
+                .is_err()
+        );
+
+        let geom = geometry();
+        assert!(admission_capacity_only(&geom, u64::MAX / 2 + 1, &[2, 0]).is_err());
+        let cal = calibration(vec![vec![1.0; 4], vec![1.0; 4]]);
+        assert!(admission_from_calibration(&geom, u64::MAX, &cal, 1).is_err());
         Ok(())
     }
 }

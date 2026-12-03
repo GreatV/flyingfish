@@ -3,6 +3,7 @@ use crate::experts::arena::SlotEvents;
 use crate::experts::catalogue::ExpertGeometry;
 use crate::experts::plan::ServiceTable;
 use anyhow::{Context, Result, ensure};
+use std::collections::VecDeque;
 
 /// Measured service rates and the setup-bound CPU row constraint.
 pub struct SpanRates<'a> {
@@ -35,7 +36,6 @@ pub struct SpanPlan {
     resident: Vec<u32>,
     staged: Vec<u32>,
     cpu: Vec<u32>,
-    classes: Vec<SpanClass>,
     expert_cohort: Vec<u16>,
     cohort_offsets: Vec<usize>,
     cohort_cursor: Vec<usize>,
@@ -57,6 +57,7 @@ impl SpanPlan {
         ensure!(staging_slots > 0, "zero prefill staging slots");
         ensure!(workers > 0, "zero service workers");
         ensure!(geometry.experts > 0, "zero span experts");
+        ensure!(geometry.top_k > 0, "zero span top_k");
         let experts = geometry.experts as usize;
         let max_cohorts = experts.div_ceil(staging_slots as usize) + 1;
         Ok(Self {
@@ -72,7 +73,6 @@ impl SpanPlan {
             resident: Vec::with_capacity(experts),
             staged: Vec::with_capacity(experts),
             cpu: Vec::with_capacity(experts),
-            classes: vec![SpanClass::Cpu; experts],
             expert_cohort: vec![u16::MAX; experts],
             cohort_offsets: Vec::with_capacity(max_cohorts + 1),
             cohort_cursor: Vec::with_capacity(max_cohorts),
@@ -102,6 +102,8 @@ impl SpanPlan {
         wave_rows: u32,
         rates: &SpanRates<'_>,
     ) -> Result<()> {
+        const STACK_CLASS_CAP: usize = 512;
+        const ROW_CACHE_CAP: usize = 64;
         let geometry = &self.geometry;
         ensure!(
             counts.len() == geometry.experts as usize,
@@ -129,30 +131,54 @@ impl SpanPlan {
         let copy_seconds = slot_bytes as f64 / rates.h2d_bytes_per_second;
         let workers = self.workers;
         let max_rows = rates.service.max_rows();
+        let mut at_max: Option<f64> = None;
+        let mut row_streamed = [None::<bool>; ROW_CACHE_CAP];
+        let mut stack_classes = [SpanClass::Cpu; STACK_CLASS_CAP];
+        let use_stack = counts.len() <= STACK_CLASS_CAP;
         let mut streamed = 0usize;
         for (expert, &rows) in counts.iter().enumerate() {
-            let class = if rows == 0 {
+            if rows == 0 {
                 continue;
-            } else if resident[expert] {
+            }
+            let class = if resident[expert] {
                 SpanClass::Resident
             } else if rows > rates.cpu_row_limit {
                 SpanClass::Streamed
             } else if rows > max_rows {
-                let at_max = rates.service.rows_time(max_rows, 1, workers)?;
+                let max_time = match at_max {
+                    Some(time) => time,
+                    None => {
+                        let time = rates.service.rows_time(max_rows, 1, workers)?;
+                        at_max = Some(time);
+                        time
+                    }
+                };
                 ensure!(
-                    copy_seconds < at_max,
+                    copy_seconds < max_time,
                     "expert {expert} rows={rows} exceed the measured rows extent ..={max_rows} and the CPU route wins at {max_rows}"
                 );
                 SpanClass::Streamed
             } else {
-                let cpu_seconds = rates.service.rows_time(rows, 1, workers)?;
-                if copy_seconds < cpu_seconds {
+                let is_streamed = if (rows as usize) < ROW_CACHE_CAP {
+                    if let Some(cached) = row_streamed[rows as usize] {
+                        cached
+                    } else {
+                        let flag = copy_seconds < rates.service.rows_time(rows, 1, workers)?;
+                        row_streamed[rows as usize] = Some(flag);
+                        flag
+                    }
+                } else {
+                    copy_seconds < rates.service.rows_time(rows, 1, workers)?
+                };
+                if is_streamed {
                     SpanClass::Streamed
                 } else {
                     SpanClass::Cpu
                 }
             };
-            self.classes[expert] = class;
+            if use_stack {
+                stack_classes[expert] = class;
+            }
             if class == SpanClass::Streamed {
                 streamed += 1;
             }
@@ -167,7 +193,24 @@ impl SpanPlan {
             if rows == 0 {
                 continue;
             }
-            match self.classes[expert] {
+            let class = if use_stack {
+                stack_classes[expert]
+            } else if resident[expert] {
+                SpanClass::Resident
+            } else if rows > rates.cpu_row_limit || rows > max_rows {
+                SpanClass::Streamed
+            } else if let Some(flag) = row_streamed.get(rows as usize).copied().flatten() {
+                if flag {
+                    SpanClass::Streamed
+                } else {
+                    SpanClass::Cpu
+                }
+            } else if copy_seconds < rates.service.rows_time(rows, 1, workers)? {
+                SpanClass::Streamed
+            } else {
+                SpanClass::Cpu
+            };
+            match class {
                 SpanClass::Resident => self.resident.push(expert as u32),
                 SpanClass::Streamed => self.staged.push(expert as u32),
                 SpanClass::Cpu => self.cpu.push(expert as u32),
@@ -210,86 +253,28 @@ impl SpanPlan {
             num_cohorts <= experts.div_ceil(self.staging_slots as usize) + 1,
             "resident/staged cohorts exceed the setup allocation"
         );
+        ensure!(
+            num_cohorts < usize::from(u16::MAX),
+            "cohort count {num_cohorts} exceeds u16 sentinel limit"
+        );
         let weight_row_bytes = top_k * 2;
-        let row_alignment = match weight_row_bytes % 16 {
+        let row_alignment: u32 = match weight_row_bytes % 16 {
             0 => 1,
             8 => 2,
             4 | 12 => 4,
             2 | 6 | 10 | 14 => 8,
             _ => 16,
         };
-        self.expert_cohort.fill(u16::MAX);
-        for (cohort, chunk) in self
-            .resident
-            .chunks(self.resident_group_size as usize)
-            .enumerate()
-        {
-            let tag = u16::try_from(cohort).context("resident cohort index exceeds u16")?;
-            for &expert in chunk {
-                self.expert_cohort[expert as usize] = tag;
-            }
-        }
-        for (cohort, chunk) in self.staged.chunks(self.staging_slots as usize).enumerate() {
-            let tag =
-                u16::try_from(cohort + resident_cohorts).context("cohort index exceeds u16")?;
-            for &expert in chunk {
-                self.expert_cohort[expert as usize] = tag;
-            }
-        }
-        self.cohort_offsets.clear();
-        self.cohort_offsets.push(0);
-        let mut total = 0usize;
-        for chunk in self
-            .resident
-            .chunks(self.resident_group_size as usize)
-            .chain(self.staged.chunks(self.staging_slots as usize))
-        {
-            if self.resident.is_empty() && self.cohort_offsets.len() == 1 {
-                self.cohort_offsets.push(0);
-            }
-            let cohort_total: usize = chunk
-                .iter()
-                .map(|&expert| counts[expert as usize] as usize)
-                .sum();
-            total = total
-                .checked_add(cohort_total)
-                .context("cohort assignment offset overflow")?;
-            self.cohort_offsets.push(total);
-        }
-        if self.resident.is_empty() && self.staged.is_empty() {
-            self.cohort_offsets.push(0);
-        }
-        self.cohort_cursor.clear();
-        self.cohort_cursor
-            .extend_from_slice(&self.cohort_offsets[..num_cohorts]);
-        if self.assignment_rows.len() < total {
-            self.assignment_rows.resize(total, 0);
-        }
-        for (choice, &expert) in ids.iter().enumerate() {
-            let index = usize::try_from(expert)
-                .ok()
-                .filter(|&index| index < experts)
-                .with_context(|| format!("routed expert {expert} outside 0..{experts}"))?;
-            let cohort = self.expert_cohort[index];
-            if cohort != u16::MAX {
-                let c = cohort as usize;
-                let pos = self.cohort_cursor[c];
-                ensure!(
-                    pos < self.cohort_offsets[c + 1],
-                    "cohort {c} assignment count exceeds span count"
-                );
-                self.assignment_rows[pos] = (choice / top_k) as u32;
-                self.cohort_cursor[c] = pos + 1;
-            }
-        }
-        for c in 0..num_cohorts {
-            ensure!(
-                self.cohort_cursor[c] == self.cohort_offsets[c + 1],
-                "cohort {c} bucketed {} of {} assignments",
-                self.cohort_cursor[c] - self.cohort_offsets[c],
-                self.cohort_offsets[c + 1] - self.cohort_offsets[c]
-            );
-        }
+        ensure!(
+            self.wave_rows >= row_alignment || self.wave_rows == self.span_rows,
+            "wave rows {} below row alignment {row_alignment} for span {}",
+            self.wave_rows,
+            self.span_rows
+        );
+        let max_active = (self.wave_rows as usize)
+            .checked_mul(top_k)
+            .context("wave active capacity overflow")?;
+        u32::try_from(max_active).context("wave active capacity exceeds u32")?;
         let active_rows = if self.wave_rows < row_alignment {
             self.wave_rows as usize
         } else {
@@ -300,13 +285,98 @@ impl SpanPlan {
             .context("wave active capacity overflow")?;
         self.packed_waves.clear();
         self.wave_offsets.clear();
+        self.expert_cohort.fill(u16::MAX);
+        for (cohort, chunk) in self
+            .resident
+            .chunks(self.resident_group_size as usize)
+            .enumerate()
+        {
+            let tag = cohort as u16;
+            for &expert in chunk {
+                self.expert_cohort[expert as usize] = tag;
+            }
+        }
+        for (cohort, chunk) in self.staged.chunks(self.staging_slots as usize).enumerate() {
+            let tag = (cohort + resident_cohorts) as u16;
+            for &expert in chunk {
+                self.expert_cohort[expert as usize] = tag;
+            }
+        }
+        self.cohort_offsets.clear();
+        self.cohort_offsets.push(0);
+        let mut total = 0usize;
+        if self.resident.is_empty() {
+            self.cohort_offsets.push(0);
+        } else {
+            for chunk in self.resident.chunks(self.resident_group_size as usize) {
+                let cohort_total = chunk
+                    .iter()
+                    .try_fold(0usize, |acc, &expert| {
+                        acc.checked_add(counts[expert as usize] as usize)
+                    })
+                    .context("cohort assignment offset overflow")?;
+                total = total
+                    .checked_add(cohort_total)
+                    .context("cohort assignment offset overflow")?;
+                self.cohort_offsets.push(total);
+            }
+        }
+        for chunk in self.staged.chunks(self.staging_slots as usize) {
+            let cohort_total = chunk
+                .iter()
+                .try_fold(0usize, |acc, &expert| {
+                    acc.checked_add(counts[expert as usize] as usize)
+                })
+                .context("cohort assignment offset overflow")?;
+            total = total
+                .checked_add(cohort_total)
+                .context("cohort assignment offset overflow")?;
+            self.cohort_offsets.push(total);
+        }
+        self.cohort_cursor.clear();
+        self.cohort_cursor
+            .extend_from_slice(&self.cohort_offsets[..num_cohorts]);
+        if self.assignment_rows.len() < total {
+            self.assignment_rows.resize(total, 0);
+        }
+        for (row, row_ids) in ids.chunks_exact(top_k).enumerate() {
+            let row_u32 = row as u32;
+            for &expert in row_ids {
+                let index = usize::try_from(expert)
+                    .ok()
+                    .filter(|&index| index < experts)
+                    .with_context(|| format!("routed expert {expert} outside 0..{experts}"))?;
+                let cohort = self.expert_cohort[index];
+                if cohort != u16::MAX {
+                    let c = cohort as usize;
+                    let pos = self.cohort_cursor[c];
+                    ensure!(
+                        pos < self.cohort_offsets[c + 1],
+                        "cohort {c} assignment count exceeds span count"
+                    );
+                    self.assignment_rows[pos] = row_u32;
+                    self.cohort_cursor[c] = pos + 1;
+                }
+            }
+        }
+        for c in 0..num_cohorts {
+            ensure!(
+                self.cohort_cursor[c] == self.cohort_offsets[c + 1],
+                "cohort {c} bucketed {} of {} assignments",
+                self.cohort_cursor[c] - self.cohort_offsets[c],
+                self.cohort_offsets[c + 1] - self.cohort_offsets[c]
+            );
+        }
+        let align_mask = !(row_alignment - 1);
+        self.packed_waves.clear();
+        self.wave_offsets.clear();
         self.wave_offsets.push(0);
         for c in 0..num_cohorts {
             let rows = &self.assignment_rows[self.cohort_offsets[c]..self.cohort_offsets[c + 1]];
             let mut idx = 0usize;
             while idx < rows.len() {
                 let raw_base = rows[idx];
-                let base = raw_base - raw_base % row_alignment;
+                let base = raw_base & align_mask;
                 let mut end = (idx + active_limit).min(rows.len());
                 if end < rows.len() {
                     let split_row = rows[end];
@@ -314,19 +384,33 @@ impl SpanPlan {
                         end -= 1;
                     }
                 }
-                ensure!(
-                    end > idx,
-                    "wave packing made no progress at cohort {c} row {base}"
-                );
-                let aligned_end = (rows[end - 1] + 1).div_ceil(row_alignment) * row_alignment;
-                let wave_end = aligned_end.min(self.span_rows);
-                end = rows.partition_point(|&row| row < wave_end);
-                ensure!(
-                    end > idx,
-                    "aligned wave packing made no progress at cohort {c} row {base}"
-                );
+                if end == idx {
+                    self.wave_offsets.clear();
+                    self.packed_waves.clear();
+                    anyhow::bail!("wave packing made no progress at cohort {c} row {base}");
+                }
+                let wave_end = if row_alignment == 1 {
+                    rows[end - 1] + 1
+                } else {
+                    let aligned_end = (u64::from(rows[end - 1]) + 1)
+                        .div_ceil(u64::from(row_alignment))
+                        * u64::from(row_alignment);
+                    let wave_end = aligned_end.min(u64::from(self.span_rows)) as u32;
+                    while end < rows.len() && rows[end] < wave_end {
+                        end += 1;
+                    }
+                    wave_end
+                };
+                if end - idx > max_active {
+                    self.wave_offsets.clear();
+                    self.packed_waves.clear();
+                    anyhow::bail!(
+                        "packed wave at cohort {c} row {base} active {} exceeds capacity {max_active}",
+                        end - idx
+                    );
+                }
                 let wave_rows = wave_end - base;
-                let active = u32::try_from(end - idx)?;
+                let active = (end - idx) as u32;
                 self.packed_waves.push((base, wave_rows, active));
                 idx = end;
             }
@@ -337,7 +421,9 @@ impl SpanPlan {
 
     pub fn cohort_waves(&self, cohort: usize) -> Result<&[(u32, u32, u32)]> {
         ensure!(
-            cohort + 1 < self.wave_offsets.len(),
+            cohort
+                .checked_add(1)
+                .is_some_and(|next| next < self.wave_offsets.len()),
             "cohort {cohort} outside packed wave count {}",
             self.wave_offsets.len().saturating_sub(1)
         );
@@ -442,7 +528,7 @@ impl StagingLeases {
         ensure!(self.waves > 0, "staging waves are not set");
         ensure!(!cohort.is_empty(), "empty staging cohort");
         ensure!(
-            cohort.len() as u32 <= self.slots,
+            cohort.len() <= self.slots as usize,
             "cohort {} exceeds {} staging slots",
             cohort.len(),
             self.slots
@@ -461,6 +547,11 @@ impl StagingLeases {
             slot < self.loaded,
             "staging slot {slot} outside the loaded cohort {}",
             self.loaded
+        );
+        ensure!(
+            self.recorded[slot as usize] < self.waves,
+            "staging slot {slot} already recorded all {} waves",
+            self.waves
         );
         self.events.record_readers(&[slot], event)?;
         self.recorded[slot as usize] += 1;
@@ -514,11 +605,12 @@ pub enum Requested {
     Deferred,
 }
 
-/// Bounded layer-ahead disk prefetch over the ring; demand entries take priority.
+/// Bounded layer-ahead disk prefetch over the ring; demand entries take priority in FIFO order.
 pub struct Prefetch {
     depth: u32,
-    queued: Vec<PrefetchEntry>,
-    deferred: Vec<PrefetchEntry>,
+    demand_queued: VecDeque<PrefetchEntry>,
+    prefetch_queued: VecDeque<PrefetchEntry>,
+    deferred: VecDeque<PrefetchEntry>,
     in_flight: Option<PrefetchEntry>,
     loaded: Vec<(PrefetchEntry, u32)>,
     taken: Vec<(PrefetchEntry, u32)>,
@@ -533,8 +625,9 @@ impl Prefetch {
         );
         Ok(Self {
             depth,
-            queued: Vec::with_capacity(depth as usize),
-            deferred: Vec::with_capacity(depth as usize),
+            demand_queued: VecDeque::with_capacity(depth as usize),
+            prefetch_queued: VecDeque::with_capacity(depth as usize),
+            deferred: VecDeque::with_capacity(depth as usize),
             in_flight: None,
             loaded: Vec::with_capacity(depth as usize),
             taken: Vec::with_capacity(depth as usize),
@@ -545,13 +638,20 @@ impl Prefetch {
     /// Deferred demands hold no entry until they are admitted.
     pub fn entries(&self) -> u32 {
         let in_flight = usize::from(self.in_flight.is_some());
-        u32::try_from(self.queued.len() + in_flight + self.loaded.len() + self.taken.len())
-            .expect("prefetch entry count fits u32")
+        u32::try_from(
+            self.demand_queued.len()
+                + self.prefetch_queued.len()
+                + in_flight
+                + self.loaded.len()
+                + self.taken.len(),
+        )
+        .expect("prefetch entry count fits u32")
     }
 
     fn contains(&self, layer: u32, expert: u32) -> bool {
-        self.queued
+        self.demand_queued
             .iter()
+            .chain(self.prefetch_queued.iter())
             .chain(self.deferred.iter())
             .chain(self.in_flight.iter())
             .chain(self.loaded.iter().map(|(entry, _)| entry))
@@ -559,12 +659,14 @@ impl Prefetch {
             .any(|entry| entry.layer == layer && entry.expert == expert)
     }
 
-    /// Admits deferred demands first whenever an entry frees.
+    /// Admits deferred demands in FIFO order whenever an entry frees.
     fn admit_deferred(&mut self) {
-        while self.entries() < self.depth && !self.deferred.is_empty() {
-            let entry = self.deferred.remove(0);
+        while self.entries() < self.depth {
+            let Some(entry) = self.deferred.pop_front() else {
+                break;
+            };
             if !self.contains(entry.layer, entry.expert) {
-                self.queued.insert(0, entry);
+                self.demand_queued.push_back(entry);
             }
         }
     }
@@ -587,28 +689,60 @@ impl Prefetch {
     }
 
     fn push(&mut self, layer: u32, expert: u32, demand: bool) -> Result<(Requested, Option<u32>)> {
-        if self.contains(layer, expert) {
+        if self
+            .demand_queued
+            .iter()
+            .chain(self.deferred.iter())
+            .any(|entry| entry.layer == layer && entry.expert == expert)
+        {
+            return Ok((Requested::Present, None));
+        }
+        if let Some(index) = self
+            .prefetch_queued
+            .iter()
+            .position(|entry| entry.layer == layer && entry.expert == expert)
+        {
+            if demand && let Some(mut entry) = self.prefetch_queued.remove(index) {
+                entry.demand = true;
+                self.demand_queued.push_back(entry);
+            }
+            return Ok((Requested::Present, None));
+        }
+        if let Some(entry) = &mut self.in_flight
+            && entry.layer == layer
+            && entry.expert == expert
+        {
+            entry.demand |= demand;
+            return Ok((Requested::Present, None));
+        }
+        if let Some((entry, _)) = self
+            .loaded
+            .iter_mut()
+            .chain(self.taken.iter_mut())
+            .find(|(entry, _)| entry.layer == layer && entry.expert == expert)
+        {
+            entry.demand |= demand;
             return Ok((Requested::Present, None));
         }
         let mut evicted_slot = None;
         if self.entries() >= self.depth {
             ensure!(demand, "prefetch queue full at depth {}", self.depth);
-            if let Some(index) = self.queued.iter().position(|entry| !entry.demand) {
-                self.queued.remove(index);
-            } else if let Some(index) = self.loaded.iter().position(|(entry, _)| !entry.demand) {
-                evicted_slot = Some(self.loaded.remove(index).1);
-            } else {
-                ensure!(
-                    self.deferred.len() < self.depth as usize,
-                    "pending demand list full at depth {}",
-                    self.depth
-                );
-                self.deferred.push(PrefetchEntry {
-                    layer,
-                    expert,
-                    demand,
-                });
-                return Ok((Requested::Deferred, None));
+            if self.prefetch_queued.pop_back().is_none() {
+                if let Some(index) = self.loaded.iter().position(|(entry, _)| !entry.demand) {
+                    evicted_slot = Some(self.loaded.remove(index).1);
+                } else {
+                    ensure!(
+                        self.deferred.len() < self.depth as usize,
+                        "pending demand list full at depth {}",
+                        self.depth
+                    );
+                    self.deferred.push_back(PrefetchEntry {
+                        layer,
+                        expert,
+                        demand,
+                    });
+                    return Ok((Requested::Deferred, None));
+                }
             }
         }
         let entry = PrefetchEntry {
@@ -617,15 +751,15 @@ impl Prefetch {
             demand,
         };
         if demand {
-            self.queued.insert(0, entry);
+            self.demand_queued.push_back(entry);
         } else {
-            self.queued.push(entry);
+            self.prefetch_queued.push_back(entry);
         }
         Ok((Requested::Queued, evicted_slot))
     }
 
-    /// Starts the oldest request when a ring slot is free; it stays in flight until `complete`
-    /// and is never evicted.
+    /// Starts the oldest request (demands before prefetches) when a ring slot is free; it stays
+    /// in flight until `complete` and is never evicted.
     pub fn begin_read(&mut self) -> Option<(u32, u32)> {
         self.admit_deferred();
         if self.in_flight.is_some() {
@@ -635,8 +769,10 @@ impl Prefetch {
         if in_use >= self.depth as usize {
             return None;
         }
-        let entry = self.queued.first().copied()?;
-        self.queued.remove(0);
+        let entry = self
+            .demand_queued
+            .pop_front()
+            .or_else(|| self.prefetch_queued.pop_front())?;
         self.in_flight = Some(entry);
         Some((entry.layer, entry.expert))
     }
@@ -648,6 +784,9 @@ impl Prefetch {
             (entry.layer, entry.expert) == (layer, expert),
             "completed request ({layer}, {expert}) is not the read in flight"
         );
+        let slot_in_use = self.loaded.iter().any(|&(_, s)| s == slot)
+            || self.taken.iter().any(|&(_, s)| s == slot);
+        ensure!(!slot_in_use, "prefetch ring slot {slot} is already in use");
         self.in_flight = None;
         self.loaded.push((entry, slot));
         Ok(())
@@ -656,16 +795,20 @@ impl Prefetch {
     /// Retires a non-demand queued or loaded request; a loaded entry's ring slot is returned so
     /// the caller can release it after its copy event. Cancelling a demand names it.
     pub fn cancel(&mut self, layer: u32, expert: u32) -> Result<Retired> {
+        if self
+            .demand_queued
+            .iter()
+            .chain(self.deferred.iter())
+            .any(|entry| entry.layer == layer && entry.expert == expert)
+        {
+            anyhow::bail!("demand {expert} of layer {layer} cannot be cancelled");
+        }
         if let Some(index) = self
-            .queued
+            .prefetch_queued
             .iter()
             .position(|entry| entry.layer == layer && entry.expert == expert)
         {
-            ensure!(
-                !self.queued[index].demand,
-                "demand {expert} of layer {layer} cannot be cancelled"
-            );
-            self.queued.remove(index);
+            self.prefetch_queued.remove(index);
             self.admit_deferred();
             return Ok(Retired::Queued);
         }
@@ -1393,6 +1536,101 @@ mod tests {
             "pack_waves_16k span_rows={span_16k} layers=40 total_us={} per_layer_us={:.2}",
             elapsed.as_micros(),
             elapsed.as_secs_f64() * 1e6 / 40.0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_update_with_earlier_class_change_preserves_plan() -> Result<()> {
+        let geometry = geometry();
+        let fast = SpanRates {
+            cpu_row_limit: u32::MAX,
+            service: &table(),
+            h2d_bytes_per_second: 1e9,
+        };
+        let slow = SpanRates {
+            cpu_row_limit: u32::MAX,
+            service: &table(),
+            h2d_bytes_per_second: 100.0,
+        };
+        let counts = [4u32, 1, 1, 0, 2, 1, 0, 0];
+        let resident = [true, false, false, false, false, false, false, false];
+        let mut plan = planner(&geometry, 2, &fast)?;
+        plan.update(&counts, &resident, 4, 2, &fast)?;
+        let snapshot = plan.clone();
+        let mut wide = counts;
+        wide[1] = 16;
+        let flipped_resident = [false; 8];
+        assert!(plan.update(&wide, &flipped_resident, 4, 2, &slow).is_err());
+        assert_eq!(plan, snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn pack_waves_rejects_wave_rows_below_row_alignment_for_multi_wave_span() -> Result<()> {
+        let mut zero_top_k = geometry();
+        zero_top_k.top_k = 0;
+        assert!(SpanPlan::new(&zero_top_k, 192, 2, 1).is_err());
+
+        let flint = ExpertGeometry {
+            first_layer: 0,
+            layers: 1,
+            experts: 8,
+            hidden: 8,
+            intermediate: 4,
+            top_k: 6,
+        };
+        let rates = SpanRates {
+            cpu_row_limit: u32::MAX,
+            service: &table(),
+            h2d_bytes_per_second: 1e9,
+        };
+        let counts = [48u32, 0, 0, 0, 0, 0, 0, 0];
+        let resident = [true, false, false, false, false, false, false, false];
+        let ids = vec![0i32; 8 * 6];
+        let mut plan = planner(&flint, 2, &rates)?;
+        plan.update(&counts, &resident, 8, 2, &rates)?;
+        let error = plan.pack_waves(&counts, &ids).unwrap_err().to_string();
+        assert!(error.contains("below row alignment"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_leases_rejects_excess_record_wave() -> Result<()> {
+        let mut leases = StagingLeases::new(2)?;
+        leases.reset(1)?;
+        leases.load(&[0], 1)?;
+        leases.record_wave(0, 10)?;
+        assert!(leases.record_wave(0, 11).is_err());
+        assert_eq!(leases.release()?, &[10]);
+        Ok(())
+    }
+
+    #[test]
+    fn prefetch_preserves_demand_fifo_promotes_present_and_rejects_duplicate_slot() -> Result<()> {
+        let mut fifo = Prefetch::new(3, 3)?;
+        assert_eq!(fifo.request(0, 1, true, false)?.0, Requested::Queued);
+        assert_eq!(fifo.request(0, 2, true, false)?.0, Requested::Queued);
+        assert_eq!(fifo.begin_read(), Some((0, 1)));
+        fifo.complete(0, 1, 10)?;
+        assert_eq!(fifo.begin_read(), Some((0, 2)));
+        assert!(fifo.complete(0, 2, 10).is_err());
+        fifo.complete(0, 2, 11)?;
+
+        let mut promo = Prefetch::new(2, 2)?;
+        assert_eq!(promo.request(0, 10, false, false)?.0, Requested::Queued);
+        assert_eq!(promo.request(0, 11, false, false)?.0, Requested::Queued);
+        assert_eq!(promo.request(0, 11, true, false)?.0, Requested::Present);
+        assert!(promo.cancel(0, 11).is_err());
+        assert_eq!(promo.begin_read(), Some((0, 11)));
+        promo.complete(0, 11, 20)?;
+        assert_eq!(promo.begin_read(), Some((0, 10)));
+        promo.complete(0, 10, 21)?;
+        assert_eq!(promo.request(0, 10, true, false)?.0, Requested::Present);
+        assert!(promo.cancel(0, 10).is_err());
+        assert_eq!(
+            promo.request(0, 12, true, false)?,
+            (Requested::Deferred, None)
         );
         Ok(())
     }
