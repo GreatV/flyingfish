@@ -40,8 +40,9 @@ extern "C" __global__ void relative_window_attention_d128(
         !chunk || left < 2 || context > 32 || left - 1 > relative_rows || !(cap > 0.0f) ||
         gridDim.x != rows || gridDim.y != heads || gridDim.z != 1) { __trap(); return; }
     const uint32_t row = blockIdx.x, head = blockIdx.y, d = threadIdx.x, hidden = heads * 128;
+    const uint32_t warp = d >> 5, lane = d & 31;
     const int first = int(row / chunk * chunk) - int(left) + 1;
-    __shared__ float reduction[8], probabilities[32];
+    __shared__ float red_ac[32][5], red_bd[32][5], probabilities[32];
     const float query = __fmul_rn(__fmul_rn(__bfloat162float(q[uint64_t(row)*hidden+head*128+d]), q_scale),
         __bfloat162float(dim_scale[d]));
     for (uint32_t c = 0; c < context; ++c) {
@@ -56,21 +57,33 @@ extern "C" __global__ void relative_window_attention_d128(
             ac += __shfl_down_sync(FF_WARP_MASK, ac, offset);
             bd += __shfl_down_sync(FF_WARP_MASK, bd, offset);
         }
-        if ((d & 31) == 0) { reduction[d/32] = ac; reduction[4+d/32] = bd; }
-        __syncthreads();
-        if (d == 0) {
-            const float content = (reduction[0]+reduction[1])+(reduction[2]+reduction[3]);
-            const float position = (reduction[4]+reduction[5])+(reduction[6]+reduction[7]);
-            probabilities[c] = valid ? cap*tanhf((content+position)/cap) : invalid;
+        if (lane == 0) {
+            red_ac[c][warp] = ac;
+            red_bd[c][warp] = bd;
         }
-        __syncthreads();
     }
-    if (d == 0) {
-        float peak = -INFINITY;
-        for (uint32_t c = 0; c < context; ++c) peak = fmaxf(peak, probabilities[c]);
-        float sum = 0.0f;
-        for (uint32_t c = 0; c < context; ++c) { probabilities[c] = expf(probabilities[c]-peak); sum += probabilities[c]; }
-        for (uint32_t c = 0; c < context; ++c) probabilities[c] /= sum;
+    __syncthreads();
+    if (warp == 0) {
+        float logit = -INFINITY;
+        if (lane < context) {
+            const int key = first + int(lane), lag = int(row) - key;
+            const bool valid = key >= 0 && key < int(rows) && mask[key] && lag >= 0 && lag < int(left)-1;
+            if (valid) {
+                const float content = (red_ac[lane][0] + red_ac[lane][1]) + (red_ac[lane][2] + red_ac[lane][3]);
+                const float position = (red_bd[lane][0] + red_bd[lane][1]) + (red_bd[lane][2] + red_bd[lane][3]);
+                logit = cap * tanhf((content + position) / cap);
+            } else {
+                logit = invalid;
+            }
+        }
+        float peak = logit;
+        for (int offset = 16; offset > 0; offset /= 2)
+            peak = fmaxf(peak, __shfl_xor_sync(FF_WARP_MASK, peak, offset));
+        const float weight = (lane < context) ? expf(logit - peak) : 0.0f;
+        float sum = weight;
+        for (int offset = 16; offset > 0; offset /= 2)
+            sum += __shfl_xor_sync(FF_WARP_MASK, sum, offset);
+        if (lane < context) probabilities[lane] = weight / sum;
     }
     __syncthreads();
     float result = 0.0f;
@@ -153,6 +166,19 @@ __device__ __forceinline__ void st_vec(float* __restrict__ p, const float* v) {
   }
 }
 
+constexpr float FD_LOG2_E = 1.4426950408889634f;
+constexpr float FD_LN2    = 0.6931471805599453f;
+
+__device__ __forceinline__ float fd_exp2f(float x) {
+#if defined(__HIP__)
+  return __builtin_amdgcn_exp2f(x);
+#else
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+#endif
+}
+
 // QP = q heads per block sharing one kv head; U = key positions per lane group per iteration.
 template <int DH, int QP, int U, bool WINDOW>
 __device__ __forceinline__ void fd_phase1_body(
@@ -189,6 +215,8 @@ __device__ __forceinline__ void fd_phase1_body(
   const bf16* __restrict__ Krow = Kc + kv * k_head_stride + dim0;
   const bf16* __restrict__ Vrow = Vc + kv * v_head_stride + dim0;
 
+  // Q is pre-scaled by scale * log2(e) for base-2 exp in the key loop.
+  const float q_scale = scale * FD_LOG2_E;
   float qr[QP][VPR];
   float acc[QP][VPR];
   float mx[QP], ls[QP];
@@ -198,6 +226,8 @@ __device__ __forceinline__ void fd_phase1_body(
       ld_vec<VPR>(reinterpret_cast<bf16*>(fd_sm) + h * DH + dim0, qr[h]);
     else
       ld_vec<VPR>(q + (qh0 + h) * DH + dim0, qr[h]);
+#pragma unroll
+    for (int j = 0; j < VPR; ++j) qr[h][j] *= q_scale;
     mx[h] = -3.0e38f;                              // finite sentinel: never NaN in m - m'
     ls[h] = 0.0f;
 #pragma unroll
@@ -223,7 +253,16 @@ __device__ __forceinline__ void fd_phase1_body(
         cache_pos = first_pos + pos;
         if (cache_pos >= ring_tokens) cache_pos -= ring_tokens;
       }
-      ld_vec<VPR>(Krow + (size_t)(ok[u] ? cache_pos : 0) * k_pos_stride, kf[u]);
+      if constexpr (DH < 256) {
+        if (ok[u]) {
+          ld_vec<VPR>(Krow + (size_t)cache_pos * k_pos_stride, kf[u]);
+        } else {
+#pragma unroll
+          for (int j = 0; j < VPR; ++j) kf[u][j] = 0.0f;
+        }
+      } else {
+        ld_vec<VPR>(Krow + (size_t)(ok[u] ? cache_pos : 0) * k_pos_stride, kf[u]);
+      }
     }
 
 #pragma unroll
@@ -236,6 +275,21 @@ __device__ __forceinline__ void fd_phase1_body(
 #pragma unroll
         for (int h = 0; h < QP; ++h) s[h] = fmaf(qr[h][j], kf[u][j], s[h]);
 
+      // Overlap V load before shuffles only when register pressure keeps baseline occupancy.
+      constexpr bool OVERLAP_V = (DH < 256) && !(QP == 1 || (WINDOW && QP == 2));
+      float vf[VPR];
+      if constexpr (OVERLAP_V) {
+        if (ok[u]) {
+          const int pos = base + u * ngrp;
+          int cache_pos = pos;
+          if constexpr (WINDOW) {
+            cache_pos = first_pos + pos;
+            if (cache_pos >= ring_tokens) cache_pos -= ring_tokens;
+          }
+          ld_vec<VPR>(Vrow + (size_t)cache_pos * v_pos_stride, vf);
+        }
+      }
+
       // Butterfly over the TP lanes of one group; off < TP keeps a warp's two groups independent.
 #pragma unroll
       for (int h = 0; h < QP; ++h)
@@ -243,37 +297,74 @@ __device__ __forceinline__ void fd_phase1_body(
         for (int off = TP / 2; off > 0; off >>= 1)
           s[h] += __shfl_xor_sync(FF_WARP_MASK, s[h], off);
 
-      float cf[QP], pf[QP];
+      if constexpr (DH < 256) {
+        if (ok[u]) {
+          if constexpr (OVERLAP_V) {
 #pragma unroll
-      for (int h = 0; h < QP; ++h) {
-        if constexpr (DH >= 256) { cf[h] = 0.0f; pf[h] = 0.0f; }
-        if (DH < 256 || lane == 0) {
-          const float sp = ok[u] ? s[h] * scale : -INFINITY;
-          const float mn = fmaxf(mx[h], sp);
-          cf[h] = __expf(mx[h] - mn);
-          pf[h] = __expf(sp - mn);
-          mx[h] = mn;
-          ls[h] = ls[h] * cf[h] + pf[h];
+            for (int h = 0; h < QP; ++h) {
+              const float mn = fmaxf(mx[h], s[h]);
+              const float cf = fd_exp2f(mx[h] - mn);
+              const float pf = fd_exp2f(s[h] - mn);
+              mx[h] = mn;
+              ls[h] = ls[h] * cf + pf;
+#pragma unroll
+              for (int j = 0; j < VPR; ++j)
+                acc[h][j] = fmaf(acc[h][j], cf, pf * vf[j]);
+            }
+          } else {
+            float cf[QP], pf[QP];
+#pragma unroll
+            for (int h = 0; h < QP; ++h) {
+              const float mn = fmaxf(mx[h], s[h]);
+              cf[h] = fd_exp2f(mx[h] - mn);
+              pf[h] = fd_exp2f(s[h] - mn);
+              mx[h] = mn;
+              ls[h] = ls[h] * cf[h] + pf[h];
+            }
+            const int pos = base + u * ngrp;
+            int cache_pos = pos;
+            if constexpr (WINDOW) {
+              cache_pos = first_pos + pos;
+              if (cache_pos >= ring_tokens) cache_pos -= ring_tokens;
+            }
+            ld_vec<VPR>(Vrow + (size_t)cache_pos * v_pos_stride, vf);
+#pragma unroll
+            for (int h = 0; h < QP; ++h)
+#pragma unroll
+              for (int j = 0; j < VPR; ++j)
+                acc[h][j] = fmaf(acc[h][j], cf[h], pf[h] * vf[j]);
+          }
         }
-        if constexpr (DH >= 256) {
+      } else {
+        float cf[QP], pf[QP];
+#pragma unroll
+        for (int h = 0; h < QP; ++h) {
+          cf[h] = 0.0f;
+          pf[h] = 0.0f;
+          if (lane == 0) {
+            const float sp = ok[u] ? s[h] : -INFINITY;
+            const float mn = fmaxf(mx[h], sp);
+            cf[h] = fd_exp2f(mx[h] - mn);
+            pf[h] = fd_exp2f(sp - mn);
+            mx[h] = mn;
+            ls[h] = ls[h] * cf[h] + pf[h];
+          }
           cf[h] = __shfl_sync(FF_WARP_MASK, cf[h], 0);
           pf[h] = __shfl_sync(FF_WARP_MASK, pf[h], 0);
         }
-      }
-
-      const int pos = base + u * ngrp;
-      int cache_pos = pos;
-      if constexpr (WINDOW) {
-        cache_pos = first_pos + pos;
-        if (cache_pos >= ring_tokens) cache_pos -= ring_tokens;
-      }
-      float vf[VPR];
-      ld_vec<VPR>(Vrow + (size_t)(ok[u] ? cache_pos : 0) * v_pos_stride, vf);
+        const int pos = base + u * ngrp;
+        int cache_pos = pos;
+        if constexpr (WINDOW) {
+          cache_pos = first_pos + pos;
+          if (cache_pos >= ring_tokens) cache_pos -= ring_tokens;
+        }
+        ld_vec<VPR>(Vrow + (size_t)(ok[u] ? cache_pos : 0) * v_pos_stride, vf);
 #pragma unroll
-      for (int h = 0; h < QP; ++h)
+        for (int h = 0; h < QP; ++h)
 #pragma unroll
-        for (int j = 0; j < VPR; ++j)
-          acc[h][j] = fmaf(acc[h][j], cf[h], pf[h] * vf[j]);
+          for (int j = 0; j < VPR; ++j)
+            acc[h][j] = fmaf(acc[h][j], cf[h], pf[h] * vf[j]);
+      }
     }
   }
 
@@ -285,8 +376,8 @@ __device__ __forceinline__ void fd_phase1_body(
     const float pm = __shfl_xor_sync(FF_WARP_MASK, mx[h], TP);
     const float pl = __shfl_xor_sync(FF_WARP_MASK, ls[h], TP);
     const float M  = fmaxf(mx[h], pm);
-    const float c  = __expf(mx[h] - M);        // 1 when both sentinels
-    const float pc = __expf(pm - M);
+    const float c  = fd_exp2f(mx[h] - M);        // 1 when both sentinels
+    const float pc = fd_exp2f(pm - M);
     float pa[VPR];
 #pragma unroll
     for (int j = 0; j < VPR; ++j) pa[j] = __shfl_xor_sync(FF_WARP_MASK, acc[h][j], TP);
@@ -302,7 +393,7 @@ __device__ __forceinline__ void fd_phase1_body(
       ls[h] = __shfl_sync(FF_WARP_MASK, ls[h], 0);
     }
   }
-  // Level 2: cross-warp merge through dynamic shared memory.
+  // Level 2: cross-warp merge through dynamic shared memory (warp 0 for QP=1; warp-parallel for QP>1).
   const int warp   = tid / 32;
   const int lane32 = tid % 32;
   const int nw     = DH >= 256 ? 4 : blockDim.x / 32;
@@ -318,28 +409,51 @@ __device__ __forceinline__ void fd_phase1_body(
     }
   }
   __syncthreads();
-  // Only lanes 0..TP-1 of warp 0 merge across warps and store the partial.
-  if (warp != 0 || lane32 >= TP) return;
-#pragma unroll
-  for (int h = 0; h < QP; ++h) {
+  if constexpr (QP == 1) {
+    if (warp != 0 || lane32 >= TP) return;
     for (int w = 1; w < nw; ++w) {
-      const float pm = smm[h * nw + w], pl = sll[h * nw + w];
-      const float M  = fmaxf(mx[h], pm);
-      const float c  = __expf(mx[h] - M), pc = __expf(pm - M);
-      ls[h] = ls[h] * c + pl * pc;
+      const float pm = smm[w], pl = sll[w];
+      const float M  = fmaxf(mx[0], pm);
+      const float c  = fd_exp2f(mx[0] - M), pc = fd_exp2f(pm - M);
+      ls[0] = ls[0] * c + pl * pc;
 #pragma unroll
       for (int j = 0; j < VPR; ++j)
-        acc[h][j] = acc[h][j] * c + sa[(h * nw + w) * DH + lane * VPR + j] * pc;
-      mx[h] = M;
+        acc[0][j] = acc[0][j] * c + sa[w * DH + lane32 * VPR + j] * pc;
+      mx[0] = M;
     }
-  }
-
-  // Partials: m, l [n_q_heads][nchunks]; acc [n_q_heads][nchunks][head_dim].
+    // Partials: m, l [n_q_heads][nchunks]; acc [n_q_heads][nchunks][head_dim]; m stored in natural-log units.
+    const size_t part = (size_t)qh0 * nchunks + ch;
+    if (lane32 == 0) {
+      p_m[part] = (ls[0] > 0.0f) ? (mx[0] * FD_LN2) : -3.0e38f;
+      p_l[part] = ls[0];
+    }
+    st_vec<VPR>(p_o + part * DH + lane32 * VPR, acc[0]);
+  } else {
+    if (lane32 >= TP) return;
+    for (int h = warp; h < QP; h += nw) {
+      float m_acc = smm[h * nw];
+      float l_acc = sll[h * nw];
+      float o_acc[VPR];
 #pragma unroll
-  for (int h = 0; h < QP; ++h) {
-    const size_t part = (size_t)(qh0 + h) * nchunks + ch;
-    if (lane == 0) { p_m[part] = mx[h]; p_l[part] = ls[h]; }
-    st_vec<VPR>(p_o + part * DH + dim0, acc[h]);
+      for (int j = 0; j < VPR; ++j) o_acc[j] = sa[(h * nw) * DH + lane32 * VPR + j];
+      for (int w = 1; w < nw; ++w) {
+        const float pm = smm[h * nw + w], pl = sll[h * nw + w];
+        const float M  = fmaxf(m_acc, pm);
+        const float c  = fd_exp2f(m_acc - M), pc = fd_exp2f(pm - M);
+        l_acc = l_acc * c + pl * pc;
+#pragma unroll
+        for (int j = 0; j < VPR; ++j)
+          o_acc[j] = o_acc[j] * c + sa[(h * nw + w) * DH + lane32 * VPR + j] * pc;
+        m_acc = M;
+      }
+      // Partials: m, l [n_q_heads][nchunks]; acc [n_q_heads][nchunks][head_dim]; m stored in natural-log units.
+      const size_t part = (size_t)(qh0 + h) * nchunks + ch;
+      if (lane32 == 0) {
+        p_m[part] = (l_acc > 0.0f) ? (m_acc * FD_LN2) : -3.0e38f;
+        p_l[part] = l_acc;
+      }
+      st_vec<VPR>(p_o + part * DH + lane32 * VPR, o_acc);
+    }
   }
 }
 
@@ -663,12 +777,15 @@ __device__ __forceinline__ void fdmq_phase1_body(
   const bf16* __restrict__ Vrow = Vc + kv * v_head_stride + dim0;
   const bf16* __restrict__ Qrow = q + (size_t)qi * q_tok_stride + dim0;
 
+  constexpr float q_scale = SCALE * FD_LOG2_E;
   float qr[QP][VPR];
   float acc[QP][VPR];
   float mx[QP], ls[QP];
 #pragma unroll
   for (int h = 0; h < QP; ++h) {
     ld_vec<VPR>(Qrow + (qh0 + h) * q_head_stride, qr[h]);
+#pragma unroll
+    for (int j = 0; j < VPR; ++j) qr[h][j] *= q_scale;
     mx[h] = -3.0e38f;                              // finite sentinel: never NaN in m - m'
     ls[h] = 0.0f;
 #pragma unroll
@@ -683,14 +800,21 @@ __device__ __forceinline__ void fdmq_phase1_body(
   for (int it = 0; it < niter; ++it) {
     const int base = pos_beg + grp + it * step;
 
-    // All U K loads issue before the first use.
+    // All U K loads issue before the first use; dead tail lanes skip global reads.
     float kf[U][VPR];
     bool  ok[U];
+    int   cpos[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
       const int pos = base + u * ngrp;
       ok[u] = (pos < pos_end);
-      ld_vec<VPR>(Krow + (size_t)(ok[u] ? pos : 0) * k_pos_stride, kf[u]);
+      cpos[u] = pos;
+      if (ok[u]) {
+        ld_vec<VPR>(Krow + (size_t)pos * k_pos_stride, kf[u]);
+      } else {
+#pragma unroll
+        for (int j = 0; j < VPR; ++j) kf[u][j] = 0.0f;
+      }
     }
 
 #pragma unroll
@@ -703,6 +827,12 @@ __device__ __forceinline__ void fdmq_phase1_body(
 #pragma unroll
         for (int h = 0; h < QP; ++h) s[h] = fmaf(qr[h][j], kf[u][j], s[h]);
 
+      // Load V after QK FMA before the reduction shuffles and rescaling.
+      float vf[VPR];
+      if (ok[u]) {
+        ld_vec<VPR>(Vrow + (size_t)cpos[u] * v_pos_stride, vf);
+      }
+
       // Butterfly over the TP lanes of one group; off < TP keeps a warp's two groups independent.
 #pragma unroll
       for (int h = 0; h < QP; ++h)
@@ -710,25 +840,25 @@ __device__ __forceinline__ void fdmq_phase1_body(
         for (int off = TP / 2; off > 0; off >>= 1)
           s[h] += __shfl_xor_sync(FF_WARP_MASK, s[h], off);
 
-      float cf[QP], pf[QP];
+      if (ok[u]) {
+        float pf[QP];
 #pragma unroll
-      for (int h = 0; h < QP; ++h) {
-        const float sp = ok[u] ? s[h] * SCALE : -INFINITY;   // dead slot -> no-op softmax step
-        const float mn = fmaxf(mx[h], sp);
-        cf[h] = __expf(mx[h] - mn);
-        pf[h] = __expf(sp - mn);
-        mx[h] = mn;
-        ls[h] = ls[h] * cf[h] + pf[h];
+        for (int h = 0; h < QP; ++h) {
+          const float mn = fmaxf(mx[h], s[h]);
+          const float cf = fd_exp2f(mx[h] - mn);
+          const float p  = fd_exp2f(s[h] - mn);
+          mx[h] = mn;
+          ls[h] = ls[h] * cf + p;
+          pf[h] = p;
+#pragma unroll
+          for (int j = 0; j < VPR; ++j) acc[h][j] *= cf;
+        }
+#pragma unroll
+        for (int h = 0; h < QP; ++h)
+#pragma unroll
+          for (int j = 0; j < VPR; ++j)
+            acc[h][j] = fmaf(pf[h], vf[j], acc[h][j]);
       }
-
-      const int pos = base + u * ngrp;
-      float vf[VPR];
-      ld_vec<VPR>(Vrow + (size_t)(ok[u] ? pos : 0) * v_pos_stride, vf);
-#pragma unroll
-      for (int h = 0; h < QP; ++h)
-#pragma unroll
-        for (int j = 0; j < VPR; ++j)
-          acc[h][j] = fmaf(acc[h][j], cf[h], pf[h] * vf[j]);
     }
   }
 
@@ -739,8 +869,8 @@ __device__ __forceinline__ void fdmq_phase1_body(
     const float pm = __shfl_xor_sync(FF_WARP_MASK, mx[h], TP);
     const float pl = __shfl_xor_sync(FF_WARP_MASK, ls[h], TP);
     const float M  = fmaxf(mx[h], pm);
-    const float c  = __expf(mx[h] - M);        // 1 when both sentinels
-    const float pc = __expf(pm - M);
+    const float c  = fd_exp2f(mx[h] - M);        // 1 when both sentinels
+    const float pc = fd_exp2f(pm - M);
     float pa[VPR];
 #pragma unroll
     for (int j = 0; j < VPR; ++j) pa[j] = __shfl_xor_sync(FF_WARP_MASK, acc[h][j], TP);
@@ -749,7 +879,7 @@ __device__ __forceinline__ void fdmq_phase1_body(
     for (int j = 0; j < VPR; ++j) acc[h][j] = acc[h][j] * c + pa[j] * pc;
     mx[h] = M;
   }
-  // Level 2: cross-warp merge through dynamic shared memory.
+  // Level 2: cross-warp merge through dynamic shared memory, parallelized across heads by warp.
   const int warp   = tid / 32;
   const int lane32 = tid % 32;
   const int nw     = blockDim.x / 32;
@@ -766,29 +896,30 @@ __device__ __forceinline__ void fdmq_phase1_body(
     }
   }
   __syncthreads();
-  // Only lanes 0..TP-1 of warp 0 merge across warps and store the partial.
-  if (warp != 0 || lane32 >= TP) return;
+  if (lane32 >= TP) return;
+  for (int h = warp; h < QP; h += nw) {
+    float m_acc = smm[h * nw];
+    float l_acc = sll[h * nw];
+    float o_acc[VPR];
 #pragma unroll
-  for (int h = 0; h < QP; ++h) {
+    for (int j = 0; j < VPR; ++j) o_acc[j] = sa[(h * nw) * DH + lane32 * VPR + j];
     for (int w = 1; w < nw; ++w) {
       const float pm = smm[h * nw + w], pl = sll[h * nw + w];
-      const float M  = fmaxf(mx[h], pm);
-      const float c  = __expf(mx[h] - M), pc = __expf(pm - M);
-      ls[h] = ls[h] * c + pl * pc;
+      const float M  = fmaxf(m_acc, pm);
+      const float c  = fd_exp2f(m_acc - M), pc = fd_exp2f(pm - M);
+      l_acc = l_acc * c + pl * pc;
 #pragma unroll
       for (int j = 0; j < VPR; ++j)
-        acc[h][j] = acc[h][j] * c + sa[(h * nw + w) * DH + lane * VPR + j] * pc;
-      mx[h] = M;
+        o_acc[j] = o_acc[j] * c + sa[(h * nw + w) * DH + lane32 * VPR + j] * pc;
+      m_acc = M;
     }
-  }
-
-  // Partials: m, l [M*n_q_heads][nchunks]; acc [M*n_q_heads][nchunks][head_dim];
-  // row eh = qi*n_q_heads + qh.
-#pragma unroll
-  for (int h = 0; h < QP; ++h) {
+    // Partials: m, l [M*n_q_heads][nchunks]; acc [M*n_q_heads][nchunks][head_dim]; m stored in natural-log units.
     const size_t part = ((size_t)qi * n_q_heads + (qh0 + h)) * nchunks + ch;
-    if (lane == 0) { p_m[part] = mx[h]; p_l[part] = ls[h]; }
-    st_vec<VPR>(p_o + part * DH + dim0, acc[h]);
+    if (lane32 == 0) {
+      p_m[part] = (l_acc > 0.0f) ? (m_acc * FD_LN2) : -3.0e38f;
+      p_l[part] = l_acc;
+    }
+    st_vec<VPR>(p_o + part * DH + lane32 * VPR, o_acc);
   }
 }
 

@@ -2890,6 +2890,143 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    fn flash_decode_phase1_cubin_is_spill_free_and_preserves_occupancy() -> Result<()> {
+        let cuobjdump = std::env::var_os("CUDA_HOME")
+            .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
+        let parse_field = |line: &str, key: &str| -> Option<usize> {
+            let start = line.find(key)? + key.len();
+            let digits: String = line[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse().ok()
+        };
+        let specs: [(&str, usize, usize); 19] = [
+            ("flash_decode_phase1_q1", 64, 56),
+            ("flash_decode_phase1_q2", 72, 64),
+            ("flash_decode_phase1_q4", 128, 128),
+            ("flash_decode_phase1_q8", 255, 255),
+            ("flash_decode_window_phase1_q1", 64, 56),
+            ("flash_decode_window_phase1_q2", 72, 64),
+            ("flash_decode_window_phase1_q4", 128, 128),
+            ("flash_decode_window_phase1_q8", 255, 255),
+            ("flash_decode_ring_d256_q1", 64, 56),
+            ("flash_decode_ring_d256_q2", 64, 64),
+            ("flash_decode_ring_d256_q4", 128, 128),
+            ("flash_decode_ring_d256_q8", 255, 255),
+            ("flash_decode_d512_q1", 72, 72),
+            ("flash_decode_d512_q2", 96, 96),
+            ("flash_decode_d512_q4", 168, 168),
+            ("flash_decode_mq_phase1_q1", 64, 56),
+            ("flash_decode_mq_phase1_q2", 72, 64),
+            ("flash_decode_mq_phase1_q4", 128, 128),
+            ("flash_decode_mq_phase1_q8", 255, 255),
+        ];
+        let mut checked = 0usize;
+        for &sm in super::super::cubin::arches() {
+            let bytes = super::super::cubin::bytes("attention", sm)
+                .with_context(|| format!("missing attention cubin for sm_{sm}"))?;
+            checked += 1;
+            let path = std::env::temp_dir().join(format!(
+                "attention-fd-p1-sm{sm}-{}.cubin",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).with_context(|| format!("write attention sm_{sm}"))?;
+            let sass_out = std::process::Command::new(&cuobjdump)
+                .arg("-sass")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -sass")?;
+            let res_out = std::process::Command::new(&cuobjdump)
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -res-usage")?;
+            let _ = std::fs::remove_file(&path);
+            ensure!(
+                sass_out.status.success(),
+                "cuobjdump -sass sm_{sm} failed: {}",
+                String::from_utf8_lossy(&sass_out.stderr)
+            );
+            ensure!(
+                res_out.status.success(),
+                "cuobjdump -res-usage sm_{sm} failed: {}",
+                String::from_utf8_lossy(&res_out.stderr)
+            );
+            let sass = String::from_utf8_lossy(&sass_out.stdout);
+            let res = String::from_utf8_lossy(&res_out.stdout);
+            for (symbol, max_reg, max_reg_89) in specs {
+                let marker = format!("Function : {symbol}\n");
+                let pos = sass
+                    .find(&marker)
+                    .with_context(|| format!("sm_{sm} missing {symbol}"))?;
+                let rest = &sass[pos + marker.len()..];
+                let end = rest.find("Function :").unwrap_or(rest.len());
+                let body = &rest[..end];
+                let res_marker = format!("Function {symbol}:");
+                let res_line = res
+                    .lines()
+                    .skip_while(|line| !line.contains(&res_marker))
+                    .nth(1)
+                    .with_context(|| format!("sm_{sm} missing res-usage for {symbol}"))?;
+                let reg = parse_field(res_line, "REG:")
+                    .with_context(|| format!("sm_{sm} {symbol} REG missing"))?;
+                let stack = parse_field(res_line, "STACK:")
+                    .with_context(|| format!("sm_{sm} {symbol} STACK missing"))?;
+                let local = parse_field(res_line, "LOCAL:")
+                    .with_context(|| format!("sm_{sm} {symbol} LOCAL missing"))?;
+                let ops: Vec<&str> = body
+                    .split_whitespace()
+                    .map(|w| w.trim_end_matches(';'))
+                    .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    .collect();
+                let ex2 = ops.iter().filter(|op| op.starts_with("MUFU.EX2")).count();
+                // Exclude stackless intra-function CALL.REL.NOINC warp-shuffle thunks emitted by ptxas.
+                let calls = ops
+                    .iter()
+                    .filter(|op| op.starts_with("CALL") && !op.starts_with("CALL.REL.NOINC"))
+                    .count();
+                let spills = ops
+                    .iter()
+                    .filter(|op| {
+                        **op == "STL"
+                            || op.starts_with("STL.")
+                            || **op == "LDL"
+                            || op.starts_with("LDL.")
+                    })
+                    .count();
+                let reg_limit = if sm == 89 {
+                    max_reg_89
+                } else if sm >= 80 {
+                    max_reg
+                } else {
+                    255
+                };
+                println!(
+                    "FD_P1_SASS sm={sm} {symbol} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills} EX2={ex2} CALL={calls}"
+                );
+                ensure!(
+                    stack == 0
+                        && local == 0
+                        && spills == 0
+                        && calls == 0
+                        && ex2 >= 2
+                        && reg <= reg_limit,
+                    "sm_{sm} {symbol} REG={reg} (max {reg_limit}) STACK={stack} LOCAL={local} SPILLS={spills} EX2={ex2} CALL={calls}"
+                );
+            }
+        }
+        ensure!(
+            checked > 0,
+            "no compiled CUDA archs checked for attention cubin"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn sm90_d128_residual_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
         sm90_assert_cubin_kernels(
             "d128-residual",
@@ -3761,6 +3898,734 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; flash_decode phase1 overlap/exp2/merge equivalence"]
+    fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
+        use super::super::contracts::{Scratch, TensorMut, view};
+        use super::super::decode::{
+            CausalDecodeD512, CausalDecodeD512Input, RingDecode, RingDecodeInput,
+        };
+        use crate::backend::gpu::DevicePtr;
+
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let s = ctx.new_stream()?;
+        let module = super::super::cubin::module(&ctx, "attention")?;
+        let p2 = module.load_function("flash_decode_phase2")?;
+        let mq_p2 = module.load_function("flash_decode_mq_phase2")?;
+        let fp16 = super::super::cubin::capability(&ctx)? < 80;
+        let encode = |x: f32| -> bf16 {
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(x).to_bits())
+            } else {
+                bf16::from_f32(x)
+            }
+        };
+        let decode = |x: bf16| -> f64 {
+            if fp16 {
+                f64::from(half::f16::from_bits(x.to_bits()).to_f32())
+            } else {
+                x.to_f64()
+            }
+        };
+        let (max_lim, rms_lim) = (2.5e-2f64, 4.0e-3f64);
+        let pat = |n: usize, seed: usize| -> Vec<bf16> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 37 + seed * 53 + 17) % 1009) as i32 - 504;
+                    encode(v as f32 / 256.0)
+                })
+                .collect()
+        };
+        let eval_ref = |q: &[bf16],
+                        k: &[bf16],
+                        v: &[bf16],
+                        hq: usize,
+                        hkv: usize,
+                        d: usize,
+                        cap: usize,
+                        len: usize,
+                        first_pos: usize,
+                        ring: usize,
+                        scale: f64|
+         -> (Vec<f64>, Vec<f64>) {
+            let gqa = hq / hkv;
+            let mut out = Vec::with_capacity(hq * d);
+            let mut lse_out = Vec::with_capacity(hq);
+            for h in 0..hq {
+                let kv = h / gqa;
+                let mut scores = Vec::with_capacity(len);
+                let mut peak = f64::NEG_INFINITY;
+                for pos in 0..len {
+                    let cpos = (first_pos + pos) % ring;
+                    let mut dot = 0.0f64;
+                    for dim in 0..d {
+                        dot += decode(q[h * d + dim]) * decode(k[(kv * cap + cpos) * d + dim]);
+                    }
+                    let sc = dot * scale;
+                    peak = peak.max(sc);
+                    scores.push(sc);
+                }
+                let w: Vec<f64> = scores.iter().map(|&sc| (sc - peak).exp()).collect();
+                let sum: f64 = w.iter().sum();
+                lse_out.push(peak + sum.ln());
+                for dim in 0..d {
+                    let mut acc = 0.0f64;
+                    for (pos, &wt) in w.iter().enumerate() {
+                        let cpos = (first_pos + pos) % ring;
+                        acc += (wt / sum) * decode(v[(kv * cap + cpos) * d + dim]);
+                    }
+                    out.push(acc);
+                }
+            }
+            (out, lse_out)
+        };
+
+        // 1. D=128 causal across all qpack in {1, 2, 4, 8}, threads in {128, 256}, and partial tail lengths.
+        let (hq, hkv, d, cap, chunk) = (16usize, 2usize, 128usize, 160usize, 64usize);
+        let qh = pat(hq * d, 11);
+        let kh = pat(hkv * cap * d, 23);
+        let vh = pat(hkv * cap * d, 41);
+        let q_dev = s.clone_htod(&qh)?;
+        let k_dev = s.clone_htod(&kh)?;
+        let v_dev = s.clone_htod(&vh)?;
+        let mut out_dev = s.alloc_zeros::<bf16>(hq * d)?;
+        let max_chunks = cap.div_ceil(chunk);
+        let mut scratch = s.alloc_zeros::<f32>(hq * max_chunks * 130)?;
+        for &(qp, threads, len) in &[
+            (1usize, 128u32, 1usize),
+            (2, 128, 7),
+            (4, 128, 137),
+            (8, 128, 137),
+            (8, 256, 137),
+        ] {
+            let p1 = module.load_function(&format!("flash_decode_phase1_q{qp}"))?;
+            let len_dev = s.clone_htod(&[len as i32])?;
+            let nchunks = len.div_ceil(chunk) as u32;
+            let (hq_i, hkv_i, gqa_i, d_i, hs_i, ps_i, ch_i) = (
+                hq as i32,
+                hkv as i32,
+                (hq / hkv) as i32,
+                d as i32,
+                (cap * d) as i32,
+                d as i32,
+                chunk as i32,
+            );
+            unsafe {
+                s.launch_builder(&p1)
+                    .arg(&q_dev)
+                    .arg(&k_dev)
+                    .arg(&v_dev)
+                    .arg(&mut scratch)
+                    .arg(&len_dev)
+                    .arg(&hq_i)
+                    .arg(&hkv_i)
+                    .arg(&gqa_i)
+                    .arg(&d_i)
+                    .arg(&hs_i)
+                    .arg(&ps_i)
+                    .arg(&hs_i)
+                    .arg(&ps_i)
+                    .arg(&ch_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (nchunks, (hq / qp) as u32, 1),
+                        block_dim: (threads, 1, 1),
+                        shared_mem_bytes: (qp * (threads as usize / 32) * 130 * 4) as u32,
+                    })?;
+                s.launch_builder(&p2)
+                    .arg(&mut scratch)
+                    .arg(&mut out_dev)
+                    .arg(&len_dev)
+                    .arg(&hq_i)
+                    .arg(&hkv_i)
+                    .arg(&gqa_i)
+                    .arg(&d_i)
+                    .arg(&ch_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (hq as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: ((2 * nchunks + 256) * 4),
+                    })?;
+            }
+            let got: Vec<f64> = s.clone_dtoh(&out_dev)?.iter().map(|&x| decode(x)).collect();
+            let (want, _) = eval_ref(
+                &qh,
+                &kh,
+                &vh,
+                hq,
+                hkv,
+                d,
+                cap,
+                len,
+                0,
+                cap,
+                1.0 / 128.0f64.sqrt(),
+            );
+            let (m, r) = errors(&got, &want, false)?;
+            println!("FD_P1_GPU d128 qp={qp} threads={threads} len={len} max={m:e} rms={r:e}");
+            ensure!(
+                m <= max_lim && r <= rms_lim,
+                "DEFECT d128 qp={qp} len={len} max={m:e} rms={r:e}"
+            );
+            if qp == 8 && threads == 256 {
+                let mut bad_k = kh.clone();
+                bad_k.rotate_left(cap * d);
+                let bad_k_dev = s.clone_htod(&bad_k)?;
+                unsafe {
+                    s.launch_builder(&p1)
+                        .arg(&q_dev)
+                        .arg(&bad_k_dev)
+                        .arg(&v_dev)
+                        .arg(&mut scratch)
+                        .arg(&len_dev)
+                        .arg(&hq_i)
+                        .arg(&hkv_i)
+                        .arg(&gqa_i)
+                        .arg(&d_i)
+                        .arg(&hs_i)
+                        .arg(&ps_i)
+                        .arg(&hs_i)
+                        .arg(&ps_i)
+                        .arg(&ch_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (nchunks, (hq / qp) as u32, 1),
+                            block_dim: (threads, 1, 1),
+                            shared_mem_bytes: (qp * (threads as usize / 32) * 130 * 4) as u32,
+                        })?;
+                    s.launch_builder(&p2)
+                        .arg(&mut scratch)
+                        .arg(&mut out_dev)
+                        .arg(&len_dev)
+                        .arg(&hq_i)
+                        .arg(&hkv_i)
+                        .arg(&gqa_i)
+                        .arg(&d_i)
+                        .arg(&ch_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (hq as u32, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: ((2 * nchunks + 256) * 4),
+                        })?;
+                }
+                let wrong: Vec<f64> = s.clone_dtoh(&out_dev)?.iter().map(|&x| decode(x)).collect();
+                let (wm, _) = errors(&wrong, &want, false)?;
+                ensure!(
+                    wm > max_lim,
+                    "RUNNER_FAIL d128 K-head control did not fail: wm={wm:e}"
+                );
+            }
+        }
+
+        // 2. D=128 sliding-window wrap-around.
+        {
+            let (ring, pos_val, len, qp) = (96usize, 130i32, 96usize, 4usize);
+            let k_win = pat(hkv * ring * d, 71);
+            let v_win = pat(hkv * ring * d, 73);
+            let kw_dev = s.clone_htod(&k_win)?;
+            let vw_dev = s.clone_htod(&v_win)?;
+            let len_dev = s.clone_htod(&[len as i32])?;
+            let pos_dev = s.clone_htod(&[pos_val])?;
+            let wp1 = module.load_function("flash_decode_window_phase1_q4")?;
+            let nchunks = len.div_ceil(chunk) as u32;
+            let (hq_i, hkv_i, gqa_i, d_i, hs_i, ps_i, ch_i, ring_i) = (
+                hq as i32,
+                hkv as i32,
+                (hq / hkv) as i32,
+                d as i32,
+                (ring * d) as i32,
+                d as i32,
+                chunk as i32,
+                ring as i32,
+            );
+            unsafe {
+                s.launch_builder(&wp1)
+                    .arg(&q_dev)
+                    .arg(&kw_dev)
+                    .arg(&vw_dev)
+                    .arg(&mut scratch)
+                    .arg(&len_dev)
+                    .arg(&hq_i)
+                    .arg(&hkv_i)
+                    .arg(&gqa_i)
+                    .arg(&d_i)
+                    .arg(&hs_i)
+                    .arg(&ps_i)
+                    .arg(&hs_i)
+                    .arg(&ps_i)
+                    .arg(&ch_i)
+                    .arg(&pos_dev)
+                    .arg(&ring_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (nchunks, (hq / qp) as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: (qp * 4 * 130 * 4) as u32,
+                    })?;
+                s.launch_builder(&p2)
+                    .arg(&mut scratch)
+                    .arg(&mut out_dev)
+                    .arg(&len_dev)
+                    .arg(&hq_i)
+                    .arg(&hkv_i)
+                    .arg(&gqa_i)
+                    .arg(&d_i)
+                    .arg(&ch_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (hq as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: ((2 * nchunks + 256) * 4),
+                    })?;
+            }
+            let got: Vec<f64> = s.clone_dtoh(&out_dev)?.iter().map(|&x| decode(x)).collect();
+            let first_pos = ((pos_val as usize + 1) - len) % ring;
+            let (want, _) = eval_ref(
+                &qh,
+                &k_win,
+                &v_win,
+                hq,
+                hkv,
+                d,
+                ring,
+                len,
+                first_pos,
+                ring,
+                1.0 / 128.0f64.sqrt(),
+            );
+            let (m, r) = errors(&got, &want, false)?;
+            println!("FD_P1_GPU d128-window ring={ring} pos={pos_val} max={m:e} rms={r:e}");
+            ensure!(
+                m <= max_lim && r <= rms_lim,
+                "DEFECT d128-window max={m:e} rms={r:e}"
+            );
+        }
+
+        // 3. D=256 RingDecode (pre-wrap partial tail + wrapped).
+        {
+            let (heads, kv, ring, scale) = (8usize, 2usize, 128usize, 0.0625f32);
+            let op = RingDecode::new(&ctx, heads as u32, kv as u32, ring as u32, scale)?;
+            let ws_bytes = RingDecode::workspace(heads, ring)?;
+            let scratch_b = s.alloc_zeros::<u8>(ws_bytes)?;
+            let q256 = pat(heads * 256, 83);
+            let k256 = pat(kv * ring * 256, 89);
+            let v256 = pat(kv * ring * 256, 97);
+            let qd = s.clone_htod(&q256)?;
+            let kd = s.clone_htod(&k256)?;
+            let vd = s.clone_htod(&v256)?;
+            let od = s.alloc_zeros::<bf16>(heads * 256)?;
+            let lse_d = s.alloc_zeros::<f32>(heads)?;
+            for pos_val in [1i32, 73i32, 157i32] {
+                let pd = s.clone_htod(&[pos_val])?;
+                op.run(
+                    &s,
+                    RingDecodeInput {
+                        q: view(
+                            &qd,
+                            &s,
+                            0,
+                            [1, heads as u32, 256],
+                            [heads as u64 * 256, 256, 1],
+                        )?,
+                        k: view(
+                            &kd,
+                            &s,
+                            0,
+                            [kv as u32, ring as u32, 256],
+                            [ring as u64 * 256, 256, 1],
+                        )?,
+                        v: view(
+                            &vd,
+                            &s,
+                            0,
+                            [kv as u32, ring as u32, 256],
+                            [ring as u64 * 256, 256, 1],
+                        )?,
+                        position: view(&pd, &s, 0, [1], [1])?,
+                        out: &mut TensorMut(view(
+                            &od,
+                            &s,
+                            0,
+                            [1, heads as u32, 256],
+                            [heads as u64 * 256, 256, 1],
+                        )?),
+                        lse: &mut TensorMut(view(&lse_d, &s, 0, [heads as u32], [1])?),
+                        scratch: Scratch {
+                            ptr: scratch_b.device_ptr(&s).0,
+                            bytes: ws_bytes as u64,
+                        },
+                    },
+                )?;
+                let got: Vec<f64> = s.clone_dtoh(&od)?.iter().map(|&x| decode(x)).collect();
+                let got_lse: Vec<f64> = s
+                    .clone_dtoh(&lse_d)?
+                    .iter()
+                    .map(|&x| f64::from(x))
+                    .collect();
+                let len = (pos_val as usize + 1).min(ring);
+                let first_pos = (pos_val as usize + 1 - len) % ring;
+                let (want, want_lse) = eval_ref(
+                    &q256,
+                    &k256,
+                    &v256,
+                    heads,
+                    kv,
+                    256,
+                    ring,
+                    len,
+                    first_pos,
+                    ring,
+                    f64::from(scale),
+                );
+                let (m, r) = errors(&got, &want, false)?;
+                let (lse_m, _) = errors(&got_lse, &want_lse, false)?;
+                println!("FD_P1_GPU d256-ring pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}");
+                ensure!(
+                    m <= max_lim && r <= rms_lim && lse_m <= 1.5e-2,
+                    "DEFECT d256-ring pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+            }
+            // Direct flash_decode_ring_d256_q2 launch (covers DH>=256 && QP>1 Level-2 merge live).
+            let p1_q2 = module.load_function("flash_decode_ring_d256_q2")?;
+            let merge_256 = module.load_function("flash_decode_ring_d256_merge")?;
+            let chunk_q2 = 64u32;
+            let parts_q2 = (ring as u32).div_ceil(chunk_q2);
+            let (heads_u, kv_u, ring_u) = (heads as u32, kv as u32, ring as u32);
+            for pos_val in [1i32, 157i32] {
+                let pd = s.clone_htod(&[pos_val])?;
+                let (qp, _qg) = qd.device_ptr(&s);
+                let (kp, _kg) = kd.device_ptr(&s);
+                let (vp, _vg) = vd.device_ptr(&s);
+                let (sp, _sg) = scratch_b.device_ptr(&s);
+                let (pp, _pg) = pd.device_ptr(&s);
+                let (op_ptr, _og) = od.device_ptr(&s);
+                let (lp_ptr, _lg) = lse_d.device_ptr(&s);
+                unsafe {
+                    s.launch_builder(&p1_q2)
+                        .arg(&qp)
+                        .arg(&kp)
+                        .arg(&vp)
+                        .arg(&sp)
+                        .arg(&pp)
+                        .arg(&heads_u)
+                        .arg(&kv_u)
+                        .arg(&ring_u)
+                        .arg(&chunk_q2)
+                        .arg(&scale)
+                        .launch(LaunchConfig {
+                            grid_dim: (parts_q2, heads_u / 2, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 2 * 4640,
+                        })?;
+                    s.launch_builder(&merge_256)
+                        .arg(&sp)
+                        .arg(&op_ptr)
+                        .arg(&lp_ptr)
+                        .arg(&pp)
+                        .arg(&heads_u)
+                        .arg(&ring_u)
+                        .arg(&chunk_q2)
+                        .launch(LaunchConfig {
+                            grid_dim: (heads_u, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: (2 * parts_q2 + 256) * 4,
+                        })?;
+                }
+                s.synchronize()?;
+                let got: Vec<f64> = s.clone_dtoh(&od)?.iter().map(|&x| decode(x)).collect();
+                let got_lse: Vec<f64> = s
+                    .clone_dtoh(&lse_d)?
+                    .iter()
+                    .map(|&x| f64::from(x))
+                    .collect();
+                let len = (pos_val as usize + 1).min(ring);
+                let first_pos = (pos_val as usize + 1 - len) % ring;
+                let (want, want_lse) = eval_ref(
+                    &q256,
+                    &k256,
+                    &v256,
+                    heads,
+                    kv,
+                    256,
+                    ring,
+                    len,
+                    first_pos,
+                    ring,
+                    f64::from(scale),
+                );
+                let (m, r) = errors(&got, &want, false)?;
+                let (lse_m, _) = errors(&got_lse, &want_lse, false)?;
+                println!(
+                    "FD_P1_GPU d256-ring-q2 pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+                ensure!(
+                    m <= max_lim && r <= rms_lim && lse_m <= 1.5e-2,
+                    "DEFECT d256-ring-q2 pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+            }
+        }
+
+        // 4. D=512 CausalDecodeD512 (empty-warp pos=1, single-pass pos=3, multi-chunk partial tail pos=137).
+        {
+            let (heads, kv, cap512, scale) = (8usize, 2usize, 160usize, 1.0 / 512.0f32.sqrt());
+            let op = CausalDecodeD512::new(&ctx, heads as u32, kv as u32, cap512 as u32, scale)?;
+            let ws_bytes = CausalDecodeD512::workspace(heads, cap512)?;
+            let scratch_b = s.alloc_zeros::<u8>(ws_bytes)?;
+            let q512 = pat(heads * 512, 101);
+            let k512 = pat(kv * cap512 * 512, 103);
+            let v512 = pat(kv * cap512 * 512, 107);
+            let qd = s.clone_htod(&q512)?;
+            let kd = s.clone_htod(&k512)?;
+            let vd = s.clone_htod(&v512)?;
+            let od = s.alloc_zeros::<bf16>(heads * 512)?;
+            let lse_d = s.alloc_zeros::<f32>(heads)?;
+            for pos_val in [1i32, 3i32, 137i32] {
+                let pd = s.clone_htod(&[pos_val])?;
+                op.run(
+                    &s,
+                    CausalDecodeD512Input {
+                        q: view(
+                            &qd,
+                            &s,
+                            0,
+                            [1, heads as u32, 512],
+                            [heads as u64 * 512, 512, 1],
+                        )?,
+                        k: view(
+                            &kd,
+                            &s,
+                            0,
+                            [kv as u32, cap512 as u32, 512],
+                            [cap512 as u64 * 512, 512, 1],
+                        )?,
+                        v: view(
+                            &vd,
+                            &s,
+                            0,
+                            [kv as u32, cap512 as u32, 512],
+                            [cap512 as u64 * 512, 512, 1],
+                        )?,
+                        position: view(&pd, &s, 0, [1], [1])?,
+                        out: &mut TensorMut(view(
+                            &od,
+                            &s,
+                            0,
+                            [1, heads as u32, 512],
+                            [heads as u64 * 512, 512, 1],
+                        )?),
+                        lse: &mut TensorMut(view(&lse_d, &s, 0, [heads as u32], [1])?),
+                        scratch: Scratch {
+                            ptr: scratch_b.device_ptr(&s).0,
+                            bytes: ws_bytes as u64,
+                        },
+                    },
+                )?;
+                let got: Vec<f64> = s.clone_dtoh(&od)?.iter().map(|&x| decode(x)).collect();
+                let got_lse: Vec<f64> = s
+                    .clone_dtoh(&lse_d)?
+                    .iter()
+                    .map(|&x| f64::from(x))
+                    .collect();
+                let len = pos_val as usize + 1;
+                let (want, want_lse) = eval_ref(
+                    &q512,
+                    &k512,
+                    &v512,
+                    heads,
+                    kv,
+                    512,
+                    cap512,
+                    len,
+                    0,
+                    cap512,
+                    f64::from(scale),
+                );
+                let (m, r) = errors(&got, &want, false)?;
+                let (lse_m, _) = errors(&got_lse, &want_lse, false)?;
+                println!(
+                    "FD_P1_GPU d512-causal pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+                ensure!(
+                    m <= max_lim && r <= rms_lim && lse_m <= 1.5e-2,
+                    "DEFECT d512-causal pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+            }
+            // Direct flash_decode_d512_q2 launch (covers DH=512 && QP>1 Level-2 merge live).
+            let p1_q2 = module.load_function("flash_decode_d512_q2")?;
+            let merge_512 = module.load_function("flash_decode_d512_merge")?;
+            let chunk_q2 = 64u32;
+            let parts_q2 = (cap512 as u32).div_ceil(chunk_q2);
+            let (heads_u, kv_u, cap_u) = (heads as u32, kv as u32, cap512 as u32);
+            for pos_val in [1i32, 137i32] {
+                let pd = s.clone_htod(&[pos_val])?;
+                let (qp, _qg) = qd.device_ptr(&s);
+                let (kp, _kg) = kd.device_ptr(&s);
+                let (vp, _vg) = vd.device_ptr(&s);
+                let (sp, _sg) = scratch_b.device_ptr(&s);
+                let (pp, _pg) = pd.device_ptr(&s);
+                let (op_ptr, _og) = od.device_ptr(&s);
+                let (lp_ptr, _lg) = lse_d.device_ptr(&s);
+                unsafe {
+                    s.launch_builder(&p1_q2)
+                        .arg(&qp)
+                        .arg(&kp)
+                        .arg(&vp)
+                        .arg(&sp)
+                        .arg(&pp)
+                        .arg(&heads_u)
+                        .arg(&kv_u)
+                        .arg(&cap_u)
+                        .arg(&chunk_q2)
+                        .arg(&scale)
+                        .launch(LaunchConfig {
+                            grid_dim: (parts_q2, heads_u / 2, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 2 * 9248,
+                        })?;
+                    s.launch_builder(&merge_512)
+                        .arg(&sp)
+                        .arg(&op_ptr)
+                        .arg(&lp_ptr)
+                        .arg(&pp)
+                        .arg(&heads_u)
+                        .arg(&cap_u)
+                        .arg(&chunk_q2)
+                        .launch(LaunchConfig {
+                            grid_dim: (heads_u, 1, 1),
+                            block_dim: (512, 1, 1),
+                            shared_mem_bytes: (2 * parts_q2 + 512) * 4,
+                        })?;
+                }
+                s.synchronize()?;
+                let got: Vec<f64> = s.clone_dtoh(&od)?.iter().map(|&x| decode(x)).collect();
+                let got_lse: Vec<f64> = s
+                    .clone_dtoh(&lse_d)?
+                    .iter()
+                    .map(|&x| f64::from(x))
+                    .collect();
+                let len = pos_val as usize + 1;
+                let (want, want_lse) = eval_ref(
+                    &q512,
+                    &k512,
+                    &v512,
+                    heads,
+                    kv,
+                    512,
+                    cap512,
+                    len,
+                    0,
+                    cap512,
+                    f64::from(scale),
+                );
+                let (m, r) = errors(&got, &want, false)?;
+                let (lse_m, _) = errors(&got_lse, &want_lse, false)?;
+                println!(
+                    "FD_P1_GPU d512-causal-q2 pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+                ensure!(
+                    m <= max_lim && r <= rms_lim && lse_m <= 1.5e-2,
+                    "DEFECT d512-causal-q2 pos={pos_val} max={m:e} rms={r:e} lse_max={lse_m:e}"
+                );
+            }
+        }
+
+        // 5. D=128 Multi-query fdmq (M=5 straddling chunk boundary, qpack in {2, 4, 8}).
+        {
+            let (m_tok, l_pref, ch_mq) = (5usize, 61usize, 64usize);
+            let q_mq = pat(m_tok * hq * d, 113);
+            let qm_dev = s.clone_htod(&q_mq)?;
+            let mut om_dev = s.alloc_zeros::<bf16>(m_tok * hq * d)?;
+            let len_dev = s.clone_htod(&[l_pref as i32])?;
+            let nchunks = (l_pref + m_tok).div_ceil(ch_mq);
+            let mut sc_mq = s.alloc_zeros::<f32>(m_tok * hq * nchunks * 130)?;
+            for qp in [2usize, 4, 8] {
+                let mq_p1 = module.load_function(&format!("flash_decode_mq_phase1_q{qp}"))?;
+                let (m_i, hq_i, hkv_i, gqa_i, d_i, qt_i, qh_i, hs_i, ps_i, ch_i) = (
+                    m_tok as i32,
+                    hq as i32,
+                    hkv as i32,
+                    (hq / hkv) as i32,
+                    d as i32,
+                    (hq * d) as i32,
+                    d as i32,
+                    (cap * d) as i32,
+                    d as i32,
+                    ch_mq as i32,
+                );
+                unsafe {
+                    s.launch_builder(&mq_p1)
+                        .arg(&qm_dev)
+                        .arg(&k_dev)
+                        .arg(&v_dev)
+                        .arg(&mut sc_mq)
+                        .arg(&len_dev)
+                        .arg(&m_i)
+                        .arg(&hq_i)
+                        .arg(&hkv_i)
+                        .arg(&gqa_i)
+                        .arg(&d_i)
+                        .arg(&qt_i)
+                        .arg(&qh_i)
+                        .arg(&hs_i)
+                        .arg(&ps_i)
+                        .arg(&hs_i)
+                        .arg(&ps_i)
+                        .arg(&ch_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (nchunks as u32, (hq / qp) as u32, m_tok as u32),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: (qp * 4 * 130 * 4) as u32,
+                        })?;
+                    s.launch_builder(&mq_p2)
+                        .arg(&mut sc_mq)
+                        .arg(&mut om_dev)
+                        .arg(&len_dev)
+                        .arg(&m_i)
+                        .arg(&hq_i)
+                        .arg(&hkv_i)
+                        .arg(&gqa_i)
+                        .arg(&d_i)
+                        .arg(&qt_i)
+                        .arg(&qh_i)
+                        .arg(&ch_i)
+                        .launch(LaunchConfig {
+                            grid_dim: ((hq * m_tok) as u32, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: ((2 * nchunks + 256) * 4) as u32,
+                        })?;
+                }
+                let got_all: Vec<f64> = s.clone_dtoh(&om_dev)?.iter().map(|&x| decode(x)).collect();
+                let mut want_all = Vec::with_capacity(m_tok * hq * d);
+                for qi in 0..m_tok {
+                    let q_slice = &q_mq[qi * hq * d..(qi + 1) * hq * d];
+                    want_all.extend(
+                        eval_ref(
+                            q_slice,
+                            &kh,
+                            &vh,
+                            hq,
+                            hkv,
+                            d,
+                            cap,
+                            l_pref + qi + 1,
+                            0,
+                            cap,
+                            1.0 / 128.0f64.sqrt(),
+                        )
+                        .0,
+                    );
+                }
+                let (m, r) = errors(&got_all, &want_all, false)?;
+                println!("FD_P1_GPU fdmq qp={qp} M={m_tok} L={l_pref} max={m:e} rms={r:e}");
+                ensure!(
+                    m <= max_lim && r <= rms_lim,
+                    "DEFECT fdmq qp={qp} max={m:e} rms={r:e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn symmetric_window_radii_change_boundary_keys() {
         let (left, right) = window_radii(512);
@@ -3778,6 +4643,267 @@ mod tests {
         assert!(!symmetric_visible(300, 45, keys, shift_left, shift_right));
         assert!(symmetric_visible(300, 46, keys, shift_left, shift_right));
         assert!(symmetric_visible(300, 557, keys, shift_left, shift_right));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn relative_window_attention_d128_cubin_has_two_barriers_and_no_spills() -> Result<()> {
+        let cuobjdump = std::env::var_os("CUDA_HOME")
+            .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
+        let parse_field = |line: &str, key: &str| -> Option<usize> {
+            let start = line.find(key)? + key.len();
+            let digits: String = line[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse().ok()
+        };
+        let symbol = "relative_window_attention_d128";
+        let mut checked = 0usize;
+        for &sm in super::super::cubin::arches() {
+            let bytes = super::super::cubin::bytes("attention", sm)
+                .with_context(|| format!("missing attention cubin for sm_{sm}"))?;
+            checked += 1;
+            let path = std::env::temp_dir().join(format!(
+                "attention-rel-win-sm{sm}-{}.cubin",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).with_context(|| format!("write attention sm_{sm}"))?;
+            let sass_out = std::process::Command::new(&cuobjdump)
+                .arg("-sass")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -sass")?;
+            let res_out = std::process::Command::new(&cuobjdump)
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -res-usage")?;
+            let _ = std::fs::remove_file(&path);
+            ensure!(
+                sass_out.status.success(),
+                "cuobjdump -sass sm_{sm} failed: {}",
+                String::from_utf8_lossy(&sass_out.stderr)
+            );
+            ensure!(
+                res_out.status.success(),
+                "cuobjdump -res-usage sm_{sm} failed: {}",
+                String::from_utf8_lossy(&res_out.stderr)
+            );
+            let sass = String::from_utf8_lossy(&sass_out.stdout);
+            let res = String::from_utf8_lossy(&res_out.stdout);
+            let marker = format!("Function : {symbol}\n");
+            let pos = sass
+                .find(&marker)
+                .with_context(|| format!("sm_{sm} missing {symbol}"))?;
+            let rest = &sass[pos + marker.len()..];
+            let end = rest.find("Function :").unwrap_or(rest.len());
+            let body = &rest[..end];
+            let res_marker = format!("Function {symbol}:");
+            let res_line = res
+                .lines()
+                .skip_while(|line| !line.contains(&res_marker))
+                .nth(1)
+                .with_context(|| format!("sm_{sm} missing res-usage for {symbol}"))?;
+            let reg = parse_field(res_line, "REG:")
+                .with_context(|| format!("sm_{sm} {symbol} REG missing"))?;
+            let stack = parse_field(res_line, "STACK:")
+                .with_context(|| format!("sm_{sm} {symbol} STACK missing"))?;
+            let local = parse_field(res_line, "LOCAL:")
+                .with_context(|| format!("sm_{sm} {symbol} LOCAL missing"))?;
+            let ops: Vec<&str> = body
+                .split_whitespace()
+                .map(|w| w.trim_end_matches(';'))
+                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                .collect();
+            let bars = ops
+                .iter()
+                .filter(|op| **op == "BAR.SYNC" || op.starts_with("BAR.SYNC."))
+                .count();
+            let spills = ops
+                .iter()
+                .filter(|op| {
+                    **op == "STL"
+                        || op.starts_with("STL.")
+                        || **op == "LDL"
+                        || op.starts_with("LDL.")
+                })
+                .count();
+            println!(
+                "REL_WIN_SASS sm={sm} {symbol} REG={reg} BAR={bars} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+            ensure!(
+                bars == 2 && stack == 0 && local == 0 && spills == 0 && reg <= 64,
+                "sm_{sm} {symbol} REG={reg} BAR={bars} (exp 2) STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+        }
+        ensure!(
+            checked > 0,
+            "no compiled CUDA archs checked for attention cubin"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU lease; relative_window_attention_d128 equivalence"]
+    fn relative_window_attention_d128_warp_softmax_gpu() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let s = ctx.new_stream()?;
+        let func = super::super::cubin::module(&ctx, "attention")?
+            .load_function("relative_window_attention_d128")?;
+        let (max_lim, rms_lim) = (2.5e-2f64, 4.0e-3f64);
+        let pat = |n: usize, seed: usize| -> Vec<bf16> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 29 + seed * 47 + 13) % 1009) as i32 - 504;
+                    bf16::from_f32(v as f32 / 512.0)
+                })
+                .collect()
+        };
+        for &(rows, heads, chunk, left, invalid) in &[
+            (19u32, 4u32, 12u32, 13u32, -1.0e9f32),
+            (35u32, 4u32, 16u32, 17u32, f32::NEG_INFINITY),
+        ] {
+            let context = chunk + left - 1;
+            let rel_rows = context / 2 + 1;
+            let hidden = (heads * 128) as usize;
+            let (q_scale, k_scale, cap) = (0.125f32, 0.70710677f32, 50.0f32);
+            let qh = pat(rows as usize * hidden, 17 + context as usize);
+            let kh = pat(rows as usize * hidden, 31 + context as usize);
+            let vh = pat(rows as usize * hidden, 59 + context as usize);
+            let rh = pat(rel_rows as usize * hidden, 71 + context as usize);
+            let dh = pat(128, 97);
+            let mh: Vec<u8> = (0..rows as usize).map(|r| u8::from(r % 7 != 5)).collect();
+            let qd = s.clone_htod(&qh)?;
+            let kd = s.clone_htod(&kh)?;
+            let vd = s.clone_htod(&vh)?;
+            let rd = s.clone_htod(&rh)?;
+            let dd = s.clone_htod(&dh)?;
+            let md = s.clone_htod(&mh)?;
+            let mut od = s.alloc_zeros::<bf16>(rows as usize * hidden)?;
+            unsafe {
+                s.launch_builder(&func)
+                    .arg(&qd)
+                    .arg(&kd)
+                    .arg(&vd)
+                    .arg(&rd)
+                    .arg(&dd)
+                    .arg(&md)
+                    .arg(&mut od)
+                    .arg(&rows)
+                    .arg(&heads)
+                    .arg(&chunk)
+                    .arg(&left)
+                    .arg(&q_scale)
+                    .arg(&k_scale)
+                    .arg(&cap)
+                    .arg(&invalid)
+                    .launch(LaunchConfig {
+                        grid_dim: (rows, heads, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            let got: Vec<f64> = s.clone_dtoh(&od)?.iter().map(|x| x.to_f64()).collect();
+            let mut want = vec![0.0f64; rows as usize * hidden];
+            for r in 0..rows as usize {
+                let first = ((r / chunk as usize) * chunk as usize) as isize - left as isize + 1;
+                for h in 0..heads as usize {
+                    let mut logits = Vec::with_capacity(context as usize);
+                    let mut peak = f64::NEG_INFINITY;
+                    for c in 0..context as usize {
+                        let key = first + c as isize;
+                        let lag = r as isize - key;
+                        let valid = key >= 0
+                            && key < rows as isize
+                            && mh[key as usize] != 0
+                            && lag >= 0
+                            && lag < left as isize - 1;
+                        let logit = if valid {
+                            let rel_row = (rel_rows as isize - 1 - lag) as usize;
+                            let mut content = 0.0f64;
+                            let mut position = 0.0f64;
+                            for d in 0..128 {
+                                let qv = qh[r * hidden + h * 128 + d].to_f64()
+                                    * f64::from(q_scale)
+                                    * dh[d].to_f64();
+                                let kv = kh[key as usize * hidden + h * 128 + d].to_f64()
+                                    * f64::from(k_scale);
+                                let rv = rh[rel_row * hidden + h * 128 + d].to_f64();
+                                content += qv * kv;
+                                position += qv * rv;
+                            }
+                            f64::from(cap) * ((content + position) / f64::from(cap)).tanh()
+                        } else {
+                            f64::from(invalid)
+                        };
+                        peak = peak.max(logit);
+                        logits.push(logit);
+                    }
+                    let probs: Vec<f64> = logits.iter().map(|&x| (x - peak).exp()).collect();
+                    let sum: f64 = probs.iter().sum();
+                    for d in 0..128 {
+                        let mut acc = 0.0f64;
+                        for (c, &p) in probs.iter().enumerate() {
+                            let key = first + c as isize;
+                            if key >= 0 && key < rows as isize {
+                                acc += (p / sum) * vh[key as usize * hidden + h * 128 + d].to_f64();
+                            }
+                        }
+                        want[r * hidden + h * 128 + d] = acc;
+                    }
+                }
+            }
+            let (m, r) = errors(&got, &want, false)?;
+            println!("REL_WIN_GPU context={context} rows={rows} max={m:e} rms={r:e}");
+            ensure!(
+                m <= max_lim && r <= rms_lim,
+                "DEFECT rel-window context={context} max={m:e} rms={r:e}"
+            );
+            // Negative control: negate and rotate relative table rows and verify error exceeds tolerance.
+            let mut bad_rel: Vec<bf16> = rh
+                .iter()
+                .map(|x| bf16::from_f32(-x.to_f32() * 4.0))
+                .collect();
+            bad_rel.rotate_left(hidden);
+            let bad_rd = s.clone_htod(&bad_rel)?;
+            unsafe {
+                s.launch_builder(&func)
+                    .arg(&qd)
+                    .arg(&kd)
+                    .arg(&vd)
+                    .arg(&bad_rd)
+                    .arg(&dd)
+                    .arg(&md)
+                    .arg(&mut od)
+                    .arg(&rows)
+                    .arg(&heads)
+                    .arg(&chunk)
+                    .arg(&left)
+                    .arg(&q_scale)
+                    .arg(&k_scale)
+                    .arg(&cap)
+                    .arg(&invalid)
+                    .launch(LaunchConfig {
+                        grid_dim: (rows, heads, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            let wrong: Vec<f64> = s.clone_dtoh(&od)?.iter().map(|x| x.to_f64()).collect();
+            let (wm, _) = errors(&wrong, &want, false)?;
+            ensure!(
+                wm > max_lim,
+                "RUNNER_FAIL rel-window relative-shift control did not fail: wm={wm:e}"
+            );
+        }
+        Ok(())
     }
 
     fn leading_tile_all_masked(query: usize, keys: usize, left: usize, right: usize) -> bool {
