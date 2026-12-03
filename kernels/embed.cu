@@ -60,6 +60,30 @@ extern "C" __global__ void embed_rows_sum(const __nv_bfloat16* table, const int3
     out[i] = __float2bfloat16_rn(sum);
 }
 
+// IDs are [frames, books]. Block x owns one frame of both [frames, width] outputs.
+extern "C" __global__ void embed_codebooks_split_sum_f32(
+    const float* const* tables, const int32_t* ids, float* semantic, float* residual,
+    uint32_t frames, uint32_t books, uint32_t vocab, uint32_t width) {
+    if (!tables || !ids || !semantic || !residual || semantic == residual ||
+        !frames || books < 2 || !vocab || !width) { __trap(); return; }
+    const uint32_t frame = blockIdx.x;
+    if (frame >= frames) return;
+    for (size_t channel = threadIdx.x; channel < width; channel += blockDim.x) {
+        const size_t out = size_t(frame) * width + channel;
+        float sum = 0.0f;
+        for (uint32_t book = 0; book < books; ++book) {
+            const int32_t id = ids[size_t(frame) * books + book];
+            const float* table = tables[book];
+            if (uint32_t(id) >= vocab || !table) { __trap(); return; }
+            const float value = table[size_t(id) * width + channel];
+            if (book == 0) semantic[out] = value;
+            else if (book == 1) sum = value;
+            else sum = __fadd_rn(sum, value);
+        }
+        residual[out] = sum;
+    }
+}
+
 extern "C" __global__ void embed_scale_broadcast(const __nv_bfloat16* w,
     const uint32_t* ids, const __nv_bfloat16* initial,
     __nv_bfloat16* embedded, __nv_bfloat16* broadcast, int rows, int dim, float scale,

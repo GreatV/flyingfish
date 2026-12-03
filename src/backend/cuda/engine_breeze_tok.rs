@@ -60,7 +60,7 @@ fn slide_keeps(q: i32, k: i32, window: i32) -> bool {
 struct Kernels {
     rms: CudaFunction,
     bias: CudaFunction,
-    gather: CudaFunction,
+    split_sum: CudaFunction,
     causal: CudaFunction,
     trans: CudaFunction,
     rope: CudaFunction,
@@ -189,6 +189,7 @@ pub struct Tokenizer {
     kernels: Kernels,
     attention: F32Attention,
     books: Vec<CudaSlice<f32>>,
+    book_ptrs: CudaSlice<u64>,
     quant_first: Causal,
     quant_rest: Causal,
     pre_conv: Causal,
@@ -316,7 +317,8 @@ impl Tokenizer {
         let kernels = Kernels {
             rms: vision_kernel("vision_rms_scale_f32")?,
             bias: vision_kernel("vision_bias_f32")?,
-            gather: vision_kernel("vision_row_gather_f32")?,
+            split_sum: cubin::module(&device.ctx, "embed")?
+                .load_function("embed_codebooks_split_sum_f32")?,
             causal: kernel("causal_conv_rows_f32")?,
             trans: kernel("conv_transpose_rows_f32")?,
             rope: kernel("rope_cos_sin_f32")?,
@@ -350,7 +352,7 @@ impl Tokenizer {
             &mut weight_bytes,
             "decoder.quantizer.rvq_first.vq.layers.0._codebook",
         )?);
-        for layer in 0..15 {
+        for layer in 0..BOOKS - 1 {
             books.push(codebook(
                 &st,
                 &stream,
@@ -358,6 +360,8 @@ impl Tokenizer {
                 &format!("decoder.quantizer.rvq_rest.vq.layers.{layer}._codebook"),
             )?);
         }
+        let addresses: Vec<_> = books.iter().map(|table| dev(table, &stream)).collect();
+        let book_ptrs = stream.clone_htod(&addresses).context("codebook pointers")?;
         let quant_first = causal_conv(
             &st,
             &stream,
@@ -556,6 +560,7 @@ impl Tokenizer {
             kernels,
             attention,
             books,
+            book_ptrs,
             quant_first,
             quant_rest,
             pre_conv,
@@ -585,14 +590,8 @@ impl Tokenizer {
     pub fn decode(&mut self, codes: &[i32]) -> Result<Vec<f32>> {
         let frames_usize = check_codes_for(codes, self.capacity)?;
         let frames = i32::try_from(frames_usize).context("frames")?;
-        let mut packed = vec![0i32; BOOKS * self.capacity];
-        for frame in 0..frames_usize {
-            for book in 0..BOOKS {
-                packed[book * self.capacity + frame] = codes[frame * BOOKS + book];
-            }
-        }
         self.stream
-            .memcpy_htod(&packed, &mut self.work.codes)
+            .memcpy_htod(codes, &mut self.work.codes.slice_mut(..codes.len()))
             .context("upload codes")?;
         let launches = self.replay_forward(frames)?;
         self.launches = launches;
@@ -1149,56 +1148,6 @@ fn rms(
     Ok(())
 }
 
-fn gather(
-    op: &mut Op<'_>,
-    table: &CudaSlice<f32>,
-    codes: u64,
-    y: &CudaSlice<f32>,
-    rows: i32,
-) -> Result<()> {
-    fits(y, rows as usize, CODE_DIM)?;
-    ensure!(table.len() == (VOCAB as usize) * CODE_DIM, "codebook table");
-    let tp = dev(table, op.stream);
-    let yp = dev(y, op.stream);
-    let count = (rows as usize) * CODE_DIM;
-    let n = u32::try_from(rows)?;
-    let vocab = u32::try_from(VOCAB)?;
-    let width = u32::try_from(CODE_DIM)?;
-    unsafe {
-        op.stream
-            .launch_builder(&op.kernels.gather)
-            .arg(&tp)
-            .arg(&codes)
-            .arg(&yp)
-            .arg(&n)
-            .arg(&vocab)
-            .arg(&width)
-            .launch(ops::flat(count))?;
-    }
-    op.tick();
-    Ok(())
-}
-
-fn add_rows(op: &mut Op<'_>, y: &CudaSlice<f32>, x: &CudaSlice<f32>, rows: i32) -> Result<()> {
-    fits(y, rows as usize, CODE_DIM)?;
-    fits(x, rows as usize, CODE_DIM)?;
-    let count = i64::try_from((rows as usize) * CODE_DIM)?;
-    let yp = dev(y, op.stream);
-    let xp = dev(x, op.stream);
-    let scale = 1.0f32;
-    unsafe {
-        op.stream
-            .launch_builder(&op.kernels.add)
-            .arg(&yp)
-            .arg(&xp)
-            .arg(&count)
-            .arg(&scale)
-            .launch(ops::flat(count as usize))?;
-    }
-    op.tick();
-    Ok(())
-}
-
 fn causal(op: &mut Op<'_>, conv: &Causal, x: u64, y: u64, rows: i32, residual: u64) -> Result<()> {
     ensure!(rows > 0, "causal rows");
     if conv.taps {
@@ -1624,10 +1573,6 @@ fn clamp_wave(op: &mut Op<'_>, x: &CudaSlice<f32>, count: i64) -> Result<()> {
     Ok(())
 }
 
-fn code_ptr(codes: &CudaSlice<i32>, stream: &CudaStream, book: usize, capacity: usize) -> u64 {
-    dev(codes, stream) + (book * capacity * 4) as u64
-}
-
 fn forward(tok: &Tokenizer, frames: i32) -> Result<u64> {
     let mut count = 0u64;
     let mut op = Op {
@@ -1644,16 +1589,21 @@ fn forward(tok: &Tokenizer, frames: i32) -> Result<u64> {
     let s0 = dev(&w.s0, op.stream);
     let s1 = dev(&w.s1, op.stream);
     let wide = dev(&w.wide, op.stream);
-    let code0 = code_ptr(&w.codes, op.stream, 0, tok.capacity);
-    gather(&mut op, &tok.books[0], code0, &w.e0, frames)?;
-    causal(&mut op, &tok.quant_first, e0, s0, frames, 0)?;
-    let code1 = code_ptr(&w.codes, op.stream, 1, tok.capacity);
-    gather(&mut op, &tok.books[1], code1, &w.e1, frames)?;
-    for book in 2..BOOKS {
-        let code = code_ptr(&w.codes, op.stream, book, tok.capacity);
-        gather(&mut op, &tok.books[book], code, &w.e0, frames)?;
-        add_rows(&mut op, &w.e1, &w.e0, frames)?;
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.split_sum)
+            .arg(&tok.book_ptrs)
+            .arg(&w.codes)
+            .arg(&e0)
+            .arg(&e1)
+            .arg(&(frames as u32))
+            .arg(&(tok.books.len() as u32))
+            .arg(&(VOCAB as u32))
+            .arg(&(CODE_DIM as u32))
+            .launch(ops::grid(rows, 256))?;
     }
+    op.tick();
+    causal(&mut op, &tok.quant_first, e0, s0, frames, 0)?;
     causal(&mut op, &tok.quant_rest, e1, s1, frames, s0)?;
     causal(&mut op, &tok.pre_conv, s1, wide, frames, 0)?;
     rope(&mut op, &tok.inv, &w.cos, &w.sin, frames)?;
@@ -2093,6 +2043,78 @@ mod gate {
             samples,
             launches: tok.launches(),
         })
+    }
+
+    #[test]
+    #[ignore = "requires an admitted CUDA device"]
+    fn split_codebooks_preserve_fp32_order_and_bounds() -> Result<()> {
+        use super::{CODE_DIM, CODEC_MAX_FRAMES, Device, PushKernelArg, VOCAB, cubin, dev, ops};
+
+        let device = Device::new(0)?;
+        let stream = &device.stream;
+        let kernel =
+            cubin::module(&device.ctx, "embed")?.load_function("embed_codebooks_split_sum_f32")?;
+        let value = |book: usize, id: usize, channel: usize| -> f32 {
+            if channel == 0 && book != 0 {
+                return match book {
+                    1 => 1.0e20,
+                    2 => -1.0e20,
+                    3 => 1.0,
+                    _ => 0.0,
+                };
+            }
+            ((book * 71 + id * 17 + channel * 11) % 65521) as f32
+        };
+        let mut tables = Vec::new();
+        for book in 0..BOOKS {
+            let entries: Vec<_> = (0..VOCAB as usize * CODE_DIM)
+                .map(|i| value(book, i / CODE_DIM, i % CODE_DIM))
+                .collect();
+            tables.push(stream.clone_htod(&entries)?);
+        }
+        let addresses: Vec<_> = tables.iter().map(|t| dev(t, stream)).collect();
+        let pointers = stream.clone_htod(&addresses)?;
+        let mut codes = synthetic(CODEC_MAX_FRAMES);
+        codes[0] = 0;
+        codes[1] = CODE_MAX;
+        let ids = stream.clone_htod(&codes)?;
+        let guard = -12345.0f32;
+        for rows in [CODEC_MAX_FRAMES, 1, 80] {
+            let n = rows * CODE_DIM;
+            let mut first = stream.clone_htod(&vec![guard; n + 2])?;
+            let mut rest = stream.clone_htod(&vec![guard; n + 2])?;
+            unsafe {
+                stream
+                    .launch_builder(&kernel)
+                    .arg(&pointers)
+                    .arg(&ids)
+                    .arg(&mut first.slice_mut(1..=n))
+                    .arg(&mut rest.slice_mut(1..=n))
+                    .arg(&(rows as u32))
+                    .arg(&(BOOKS as u32))
+                    .arg(&(VOCAB as u32))
+                    .arg(&(CODE_DIM as u32))
+                    .launch(ops::grid(rows, 256))?;
+            }
+            let first = stream.clone_dtoh(&first)?;
+            let rest = stream.clone_dtoh(&rest)?;
+            assert_eq!([first[0], first[n + 1], rest[0], rest[n + 1]], [guard; 4]);
+            for (row, frame) in codes.as_chunks::<BOOKS>().0.iter().take(rows).enumerate() {
+                for channel in 0..CODE_DIM {
+                    let i = 1 + row * CODE_DIM + channel;
+                    let semantic = value(0, frame[0] as usize, channel);
+                    let mut sum = value(1, frame[1] as usize, channel);
+                    for (book, &id) in frame.iter().enumerate().skip(2) {
+                        sum += value(book, id as usize, channel);
+                    }
+                    assert_eq!(first[i].to_bits(), semantic.to_bits());
+                    assert_eq!(rest[i].to_bits(), sum.to_bits());
+                }
+            }
+            let reassociated = value(1, 0, 0) + (value(2, 0, 0) + value(3, 0, 0));
+            assert_ne!(rest[1], reassociated);
+        }
+        Ok(())
     }
 
     #[test]
