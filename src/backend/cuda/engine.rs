@@ -2021,6 +2021,7 @@ impl Engine {
         step: crate::backend::Step<'_>,
         trace: Option<Target<'_>>,
     ) -> Result<()> {
+        self.invalidate_tree_verification();
         let previous = self.qwen_device_prefix;
         if self.qwen.is_some()
             && step.head == Head::All
@@ -2824,6 +2825,7 @@ impl Engine {
         step: crate::backend::Step<'_>,
         trace: &mut Option<Target<'_>>,
     ) -> Result<()> {
+        self.invalidate_tree_verification();
         self.prepare_step(step)?;
         ensure!(
             i < self.config.num_hidden_layers,
@@ -3510,6 +3512,7 @@ impl Engine {
 
     pub fn reset(&mut self) -> Result<()> {
         self.check_moe_reset()?;
+        self.invalidate_tree_verification();
         self.poisoned = true;
         {
             if let Some(slots) = self.moe_slots.as_mut()
@@ -4378,6 +4381,7 @@ impl Engine {
         );
         let cursor = i32::try_from(position)?;
         let length = cursor.checked_add(1).context("rewind length overflow")?;
+        self.invalidate_tree_verification();
         self.poisoned = true;
         let stream = &self.device.stream;
         stream.synchronize()?;
@@ -4603,6 +4607,7 @@ impl Engine {
             (token as usize) < self.config.vocab_size,
             "token outside vocabulary"
         );
+        self.invalidate_tree_verification();
         self.device
             .stream
             .memcpy_htod(&[token], &mut self.work.token)?;
@@ -4907,11 +4912,18 @@ impl Engine {
         Ok(())
     }
 
+    fn invalidate_tree_verification(&mut self) {
+        if let Some(state) = self.spec.as_mut().and_then(|spec| spec.tree.as_mut()) {
+            state.verified = false;
+        }
+    }
+
     pub fn verify_tree(
         &mut self,
         tree: &crate::tree::Tree,
         trace: Option<Target<'_>>,
     ) -> Result<Vec<u32>> {
+        self.invalidate_tree_verification();
         ensure!(
             !self.poisoned,
             "tree transaction failed; reset/reload is required"
@@ -4968,6 +4980,11 @@ impl Engine {
             .device
             .stream
             .clone_dtoh(&spec.predictions.slice(..tree.nodes().len()))?;
+        self.spec
+            .as_mut()
+            .and_then(|spec| spec.tree.as_mut())
+            .context("tree state missing")?
+            .verified = true;
         Ok(values)
     }
 
@@ -5184,6 +5201,10 @@ impl Engine {
         eos: &[u32],
     ) -> Result<()> {
         let spec = self.spec.as_ref().context("draft State is not enabled")?;
+        ensure!(
+            tree.nodes().len() <= spec.predictions.len(),
+            "tree prediction extent exceeds workspace"
+        );
         let predictions = self
             .device
             .stream
@@ -5219,11 +5240,19 @@ impl Engine {
             !self.poisoned,
             "tree transaction failed; reset/reload is required"
         );
+        ensure!(
+            self.spec
+                .as_ref()
+                .and_then(|spec| spec.tree.as_ref())
+                .is_some_and(|state| state.verified_for(tree)),
+            "commit requires the last successfully verified tree"
+        );
         let mut cursor = crate::tree::Cursor {
             position: self.position,
             token: self.token()?,
         };
         tree.check_commit(plan, predictions, eos, &cursor)?;
+        self.invalidate_tree_verification();
         let result = (|| -> Result<()> {
             let spec = self.spec.as_mut().context("draft State is not enabled")?;
             spec.tree

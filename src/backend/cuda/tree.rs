@@ -51,6 +51,7 @@ pub(crate) struct State {
     addresses: Vec<(u64, u64)>,
     compact: CudaSlice<bf16>,
     hidden: CudaSlice<bf16>,
+    pub(super) verified: bool,
 }
 
 /// Workspace buffers the fused tree prepare writes.
@@ -184,6 +185,7 @@ impl State {
             v: stream.clone_htod(&values)?,
             compact: stream.alloc_zeros(42 * 512 * COMMIT_ROWS)?,
             hidden: stream.alloc_zeros(COMMIT_ROWS * 10240)?,
+            verified: false,
             stream,
         })
     }
@@ -537,6 +539,10 @@ impl State {
     pub(crate) fn rows(&self) -> usize {
         self.tree.as_ref().map_or(0, |t| t.nodes().len())
     }
+    pub(super) fn verified_for(&self, tree: &Tree) -> bool {
+        self.verified && self.tree.as_ref() == Some(tree)
+    }
+
     pub(crate) fn keep(&self) -> usize {
         self.keep
     }
