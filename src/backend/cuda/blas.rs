@@ -1848,6 +1848,16 @@ impl Blas {
         linear_f32_on(&self.decode, weight, x, y)
     }
 
+    /// `linear_f32` with TF32 tensor-core products (`CUBLAS_COMPUTE_32F_FAST_TF32`), sm80 and newer.
+    pub(crate) fn linear_f32_tf32(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        x: super::contracts::Tensor<f32, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        linear_f32_tf32_on(&self.decode, weight, x, y, false)
+    }
+
     pub(crate) fn linear_f16(
         &self,
         weight: super::contracts::Tensor<half::f16, 2>,
@@ -2310,6 +2320,27 @@ impl Blas {
         x: super::contracts::Tensor<bf16, 2>,
         y: &mut super::contracts::TensorMut<f32, 2>,
     ) -> Result<()> {
+        self.linear_16bit_to_f32(weight, x, y, cuda_bs_dtype(self.half_dtype)?)
+    }
+
+    /// `linear_bf16_to_f32` over FP16 operands.
+    pub(crate) fn linear_f16_to_f32(
+        &self,
+        weight: super::contracts::Tensor<half::f16, 2>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        self.linear_16bit_to_f32(weight, x, y, bs::cudaDataType_t::CUDA_R_16F)
+    }
+
+    /// `y = x @ weight^T`, 16-bit operands of type `operand`, F32 output and accumulation.
+    fn linear_16bit_to_f32<T: Copy>(
+        &self,
+        weight: super::contracts::Tensor<T, 2>,
+        x: super::contracts::Tensor<T, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+        operand: bs::cudaDataType_t,
+    ) -> Result<()> {
         weight.validate()?;
         x.validate()?;
         y.0.validate()?;
@@ -2332,7 +2363,6 @@ impl Blas {
         );
         let alpha = 1f32;
         let beta = 0f32;
-        let half = cuda_bs_dtype(self.half_dtype)?;
         unsafe {
             bs::cublasGemmEx(
                 *self.decode.handle(),
@@ -2343,10 +2373,10 @@ impl Blas {
                 input as i32,
                 (&alpha as *const f32).cast(),
                 weight.ptr as *const core::ffi::c_void,
-                half,
+                operand,
                 input as i32,
                 x.ptr as *const core::ffi::c_void,
-                half,
+                operand,
                 x_pitch as i32,
                 (&beta as *const f32).cast(),
                 y.0.ptr as *mut core::ffi::c_void,

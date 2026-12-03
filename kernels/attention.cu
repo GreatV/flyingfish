@@ -667,8 +667,14 @@ FD_WINDOW_P1_EXPORTS(2)
 FD_WINDOW_P1_EXPORTS(4)
 FD_WINDOW_P1_EXPORTS(8)
 
-extern "C" __global__ void attention_sink_rescale(
-    const float* __restrict__ lse, const bf16* __restrict__ sinks,
+__device__ __forceinline__ float sink_logit(const bf16* sinks, int head) {
+  return __bfloat162float(sinks[head]);
+}
+__device__ __forceinline__ float sink_logit(const float* sinks, int head) { return sinks[head]; }
+
+template <typename SinkT>
+__device__ __forceinline__ void attention_sink_rescale_body(
+    const float* __restrict__ lse, const SinkT* __restrict__ sinks,
     bf16* __restrict__ output, int rows, int heads) {
   if (rows < 1 || heads < 1 || (blockDim.x & 31) != 0) __trap();
   const long long extent = (long long)rows * heads * 128;
@@ -676,10 +682,22 @@ extern "C" __global__ void attention_sink_rescale(
        i += (long long)gridDim.x * blockDim.x) {
     const int row = (int)(i / (heads * 128));
     const int head = (int)(i / 128) % heads;
-    const float logit = __bfloat162float(sinks[head]);
+    const float logit = sink_logit(sinks, head);
     const float denominator = 1.0f + __expf(logit - lse[(long long)head * rows + row]);
     output[i] = decode_round(decode_widen(output[i]) / denominator);
   }
+}
+
+extern "C" __global__ void attention_sink_rescale(
+    const float* __restrict__ lse, const bf16* __restrict__ sinks,
+    bf16* __restrict__ output, int rows, int heads) {
+  attention_sink_rescale_body(lse, sinks, output, rows, heads);
+}
+
+extern "C" __global__ void attention_sink_rescale_f32(
+    const float* __restrict__ lse, const float* __restrict__ sinks,
+    bf16* __restrict__ output, int rows, int heads) {
+  attention_sink_rescale_body(lse, sinks, output, rows, heads);
 }
 
 

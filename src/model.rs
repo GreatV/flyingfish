@@ -299,6 +299,13 @@ impl Model {
         self.backend.embed(input, mask, trace)
     }
 
+    /// Residual rows after decoder layer `last` of one causal text prompt from position zero, before any later
+    /// layer or the final norm.
+    #[cfg(feature = "cuda")]
+    pub fn hidden_after_layer(&mut self, ids: &[u32], last: usize) -> Result<Vec<half::bf16>> {
+        self.backend.hidden_after_layer(ids, last)
+    }
+
     pub fn prefill_multimodal(
         &mut self,
         input: &crate::vision_input::MultimodalInput<'_>,

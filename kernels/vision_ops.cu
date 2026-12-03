@@ -676,7 +676,8 @@ extern "C" __global__ void scaled_residual_f32(
 }
 
 // Token rows [frames * height * width, channels * pt * p * p] -> pixels [channels, frames * pt, height * p, width * p].
-template<typename T>
+// Patch column ((c * pt + t % pt) * p + y % p) * p + x % p; WIDTH_MAJOR swaps the y and x sub-indices.
+template<typename T, bool WIDTH_MAJOR = false>
 __device__ __forceinline__ void unpatchify(
     const T* rows, T* pixels, uint32_t frames, uint32_t height,
     uint32_t width, uint32_t channels, uint32_t pt, uint32_t p) {
@@ -690,7 +691,8 @@ __device__ __forceinline__ void unpatchify(
         const uint64_t x = i % out_w, y = (i / out_w) % out_h, t = (i / (out_w * out_h)) % out_t,
                        c = i / (out_w * out_h * out_t);
         const uint64_t token = ((t / pt) * height + y / p) * width + x / p;
-        const uint64_t column = ((c * pt + t % pt) * p + y % p) * p + x % p;
+        const uint64_t column = WIDTH_MAJOR ? ((c * pt + t % pt) * p + x % p) * p + y % p
+                                            : ((c * pt + t % pt) * p + y % p) * p + x % p;
         pixels[i] = rows[token * (uint64_t(channels) * pt * p * p) + column];
     }
 }
@@ -2765,5 +2767,130 @@ extern "C" __global__ void sparse_grid_world_f32(
         const int32_t c = coordinates[i / 3 * 4 + i % 3 + 1];
         if (c < 0 || uint32_t(c) >= grid || !isfinite(vertices[i])) { __trap(); return; }
         vertices[i] = __fadd_rn(__fadd_rn(float(c), vertices[i]) / float(grid), origin);
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+// The kernels below: sm75 16-bit load is cvt.f32.f16, 16-bit store is cvt.rn.f16.f32.
+#include "ff_sm75_f16.cuh"
+#define __bfloat162float(v) ff_f32_from_f16((v))
+#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#endif
+// Volume im2col with explicit time kernel kt and spatial kernel k (odd), zero padding k / 2 in
+// height and width and kt / 2 in depth; output rows first..first+rows of [depth*height*width],
+// columns in weight [out, channels, kt, k, k] order. BF16.
+extern "C" __global__ void conv3d_im2col_kt_bf16(
+    const __nv_bfloat16* x, __nv_bfloat16* a, uint32_t channels, uint32_t depth, uint32_t height,
+    uint32_t width, uint32_t kt, uint32_t k, uint64_t first, uint32_t rows) {
+    frame_im2col(x,a,channels,height,width,width,kt,k,1,k/2,first,rows,0u,depth,true);
+}
+
+// unpatchify with column ((c * pt + t % pt) * p + x % p) * p + y % p. BF16.
+extern "C" __global__ void unpatchify_width_major_bf16(
+    const __nv_bfloat16* rows, __nv_bfloat16* pixels, uint32_t frames, uint32_t height,
+    uint32_t width, uint32_t channels, uint32_t pt, uint32_t p) {
+    unpatchify<__nv_bfloat16, true>(rows, pixels, frames, height, width, channels, pt, p);
+}
+
+// y [rows, n] BF16 = round(round(x + bias[c]) + residual) in FP32 steps; x [rows, n] FP32, bias
+// [n] BF16, residual [rows, n] BF16 or null (one rounding).
+extern "C" __global__ void bias_residual_f32_to_bf16(
+    const float* x, const __nv_bfloat16* bias, const __nv_bfloat16* residual, __nv_bfloat16* y,
+    uint64_t rows, uint32_t n) {
+    if (!vision_flat_launch() || !x || !bias || !y || !rows || !n) { __trap(); return; }
+    const uint64_t count = rows * n;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const __nv_bfloat16 v = __float2bfloat16_rn(x[i] + __bfloat162float(bias[i % n]));
+        y[i] = residual ? __float2bfloat16_rn(__bfloat162float(v) + __bfloat162float(residual[i])) : v;
+    }
+}
+
+// In-place max(x, 0) on BF16.
+extern "C" __global__ void relu_bf16(__nv_bfloat16* x, uint64_t count) {
+    if (!vision_flat_launch() || !x) { __trap(); return; }
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256)
+        if (__bfloat162float(x[i]) < 0.0f) x[i] = __float2bfloat16_rn(0.0f);
+}
+
+// Channels-last [frames, pixels, 2 * channels] -> [2 * frames - drop, pixels, channels]: output
+// frame f takes channels ((f + drop) % 2) * channels.. of input frame (f + drop) / 2. BF16.
+extern "C" __global__ void time_unfold_bf16(
+    const __nv_bfloat16* x, __nv_bfloat16* y, uint32_t frames, uint64_t pixels, uint32_t channels,
+    uint32_t drop) {
+    if (!vision_flat_launch() || !x || !y || !frames || !pixels || !channels || drop > 1) { __trap(); return; }
+    const uint64_t count = (2ull * frames - drop) * pixels * channels;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint64_t c = i % channels, p = (i / channels) % pixels, f = i / (uint64_t(channels) * pixels) + drop;
+        y[i] = x[((f / 2) * pixels + p) * 2 * channels + (f % 2) * channels + c];
+    }
+}
+
+// Nearest x2 per frame, channels-last [frames, height, width, channels] -> [frames, 2h, 2w, channels]. BF16.
+extern "C" __global__ void upsample_nearest2_bf16(
+    const __nv_bfloat16* x, __nv_bfloat16* y, uint32_t frames, uint32_t height, uint32_t width,
+    uint32_t channels) {
+    if (!vision_flat_launch() || !x || !y || !frames || !height || !width || !channels) { __trap(); return; }
+    const uint64_t out_w = 2ull * width, out_h = 2ull * height;
+    const uint64_t count = uint64_t(frames) * out_h * out_w * channels;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint64_t c = i % channels, ox = (i / channels) % out_w, oy = (i / (channels * out_w)) % out_h,
+                       f = i / (channels * out_w * out_h);
+        y[i] = x[((f * height + oy / 2) * width + ox / 2) * channels + c];
+    }
+}
+
+// 2D im2col over channels-last [height, width, channels] F32: output position p = (oy, ox) with
+// oy = p / out_w, taps (oy * stride + i - pad, ox * stride + j - pad) for i, j < k, zero outside;
+// rows first..first+rows, columns in weight [out, channels, k, k] order.
+extern "C" __global__ void conv2d_im2col_f32(
+    const float* x, float* a, uint32_t channels, uint32_t height, uint32_t width, uint32_t out_w,
+    uint32_t k, uint32_t stride, uint32_t pad, uint64_t first, uint32_t rows) {
+    frame_im2col(x,a,channels,height,width,out_w,1u,k,stride,pad,first,rows,0u,1u,true);
+}
+
+// Single-frame space-to-channel average, channels-last [h, w, cin] -> [h / 2, w / 2, cout]: output
+// channel o is the mean of flat indices [o * g, (o + 1) * g), g = cin * factor_t * 4 / cout, flat
+// index c * factor_t * 4 + ft * 4 + fh * 2 + fw over input (2i + fh, 2j + fw, c); frames before the
+// last (ft < factor_t - 1) are the zero front padding. F32.
+extern "C" __global__ void avg_down_frame_f32(
+    const float* x, float* y, uint32_t height, uint32_t width, uint32_t cin, uint32_t cout,
+    uint32_t factor_t) {
+    const uint32_t f = factor_t * 4;
+    if (!vision_flat_launch() || !x || !y || height % 2 || width % 2 || !cin || !cout || !factor_t ||
+        (uint64_t(cin) * f) % cout) { __trap(); return; }
+    const uint32_t g = cin * f / cout, ow = width / 2;
+    const uint64_t count = uint64_t(height / 2) * ow * cout;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint32_t o = i % cout;
+        const uint64_t pos = i / cout;
+        const uint32_t oy = pos / ow, ox = pos % ow;
+        float sum = 0.0f;
+        for (uint32_t flat = o * g; flat < (o + 1) * g; ++flat) {
+            const uint32_t c = flat / f, rem = flat % f, ft = rem / 4, fh = (rem / 2) % 2, fw = rem % 2;
+            if (ft + 1 == factor_t)
+                sum += x[((uint64_t(2 * oy + fh)) * width + 2 * ox + fw) * cin + c];
+        }
+        y[i] = sum / float(g);
+    }
+}
+
+// Head-major row gather: dst [heads, total, dim] = src [heads, capacity, dim] at rows index[j],
+// 16-bit values copied bit for bit.
+extern "C" __global__ void gather_head_major_b16(
+    const __nv_bfloat16* src, const int* index, __nv_bfloat16* dst, uint32_t heads,
+    uint32_t capacity, uint32_t dim, uint32_t total) {
+    if (!vision_flat_launch() || !src || !index || !dst || !heads || !capacity || !dim || !total) { __trap(); return; }
+    const uint64_t count = uint64_t(heads) * total * dim;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint64_t d = i % dim, j = (i / dim) % total, h = i / (uint64_t(dim) * total);
+        const int row = index[j];
+        if (row < 0 || uint32_t(row) >= capacity) { __trap(); return; }
+        dst[i] = src[(h * capacity + uint64_t(row)) * dim + d];
     }
 }

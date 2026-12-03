@@ -1769,15 +1769,25 @@ struct TextGeometry {
 
 impl TextGeometry {
     fn read(t: &Value, model_type: &str) -> Result<Self> {
-        Self::read_embeddings(t, model_type, false)
+        Self::read_embeddings(t, model_type, false, false)
+    }
+
+    /// [`Self::read`] when the root config already validated `tie_word_embeddings = false`.
+    fn read_inherited_untied(t: &Value, model_type: &str) -> Result<Self> {
+        Self::read_embeddings(t, model_type, false, true)
     }
 
     /// [`Self::read`] for a text model whose output embedding is its input embedding.
     fn read_tied(t: &Value, model_type: &str) -> Result<Self> {
-        Self::read_embeddings(t, model_type, true)
+        Self::read_embeddings(t, model_type, true, false)
     }
 
-    fn read_embeddings(t: &Value, model_type: &str, tied: bool) -> Result<Self> {
+    fn read_embeddings(
+        t: &Value,
+        model_type: &str,
+        tied: bool,
+        allow_absent_tied: bool,
+    ) -> Result<Self> {
         equal(t, "model_type", model_type.into())?;
         if let Some(dtype) = t.get("dtype") {
             ensure!(
@@ -1797,7 +1807,16 @@ impl TextGeometry {
         equal(t, "attention_bias", false.into())?;
         equal(t, "attn_output_gate", true.into())?;
         equal(t, "attention_dropout", 0.0.into())?;
-        equal(t, "tie_word_embeddings", tied.into())?;
+        if allow_absent_tied {
+            if let Some(value) = t.get("tie_word_embeddings") {
+                ensure!(
+                    value == &Value::Bool(tied),
+                    "unsupported tie_word_embeddings: {value:?}"
+                );
+            }
+        } else {
+            equal(t, "tie_word_embeddings", tied.into())?;
+        }
         if let Some(bias) = t.get("mlp_bias") {
             ensure!(
                 bias == &Value::Bool(false),
@@ -2557,7 +2576,7 @@ impl ModelSpec {
         )?;
         equal(root, "tie_word_embeddings", false.into())?;
         let t = root.get("text_config").context("missing text_config")?;
-        let text = TextGeometry::read(t, "qwen3_5_text")?;
+        let text = TextGeometry::read_inherited_untied(t, "qwen3_5_text")?;
         Self::from_text(
             Architecture::Qwen35Text,
             text,
@@ -4644,6 +4663,63 @@ mod diffusion_rope_tests {
         assert_eq!(good.expect("vision missing").output, 4096);
         let bad = VisionConfig::from_root(&tower(5120));
         assert!(bad.is_err(), "mismatching tower accepted");
+    }
+
+    #[test]
+    fn qwen35_text_config_inherits_root_tie_word_embeddings_and_rejects_mismatch() -> Result<()> {
+        let mut root = serde_json::json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "tie_word_embeddings": false,
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "dtype": "bfloat16",
+                "hidden_act": "silu",
+                "mamba_ssm_dtype": "float32",
+                "attention_bias": false,
+                "attn_output_gate": true,
+                "attention_dropout": 0.0,
+                "hidden_size": 5120,
+                "vocab_size": 248320,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "intermediate_size": 17408,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "eos_token_id": 248044,
+                "use_cache": true,
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_value_head_dim": 128,
+                "mlp_only_layers": [],
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_interleaved": true,
+                    "mrope_section": [11, 11, 10]
+                }
+            }
+        });
+        let spec = ModelSpec::qwen(&root, &serde_json::Value::Null)?;
+        ensure!(
+            spec.hidden == 5120 && spec.layers.len() == 4,
+            "inherited root tie_word_embeddings spec mismatch"
+        );
+        root["text_config"]["tie_word_embeddings"] = serde_json::json!(false);
+        ModelSpec::qwen(&root, &serde_json::Value::Null)?;
+        root["text_config"]["tie_word_embeddings"] = serde_json::json!(true);
+        ensure!(
+            ModelSpec::qwen(&root, &serde_json::Value::Null).is_err(),
+            "mismatched text_config.tie_word_embeddings must error"
+        );
+        Ok(())
     }
     use super::*;
 

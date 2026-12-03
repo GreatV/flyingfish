@@ -4732,6 +4732,80 @@ impl Engine {
         result
     }
 
+    /// Residual rows `[ids, hidden]` after decoder layer `last` of one causal prompt from position zero: the
+    /// output of layer `last` before any later layer or the final norm. The sequence is reset afterwards.
+    /// Rows are BF16 values; on devices that store FP16 halves the stored FP16 rows are converted.
+    #[cfg(feature = "cuda")]
+    pub fn hidden_after_layer(&mut self, ids: &[u32], last: usize) -> Result<Vec<bf16>> {
+        ensure!(
+            self.qwen.is_some()
+                && self.model_spec.moe.is_none()
+                && self.images.is_none()
+                && !self.poisoned
+                && self.position == 0,
+            "layer exit requires a healthy, reset dense Qwen sequence"
+        );
+        ensure!(
+            !ids.is_empty() && ids.len() <= self.capacity,
+            "layer exit prompt of {} tokens outside capacity {}",
+            ids.len(),
+            self.capacity
+        );
+        ensure!(
+            last < self.config.num_hidden_layers,
+            "layer exit {last} outside {} layers",
+            self.config.num_hidden_layers
+        );
+        let hidden = self.model_spec.hidden as usize;
+        let result = (|| -> Result<Vec<bf16>> {
+            let stream = self.device.stream.clone();
+            let mut out = Vec::with_capacity(ids.len() * hidden);
+            for start in (0..ids.len()).step_by(self.chunk) {
+                let rows = self.chunk.min(ids.len() - start);
+                self.prepare_prefill_rows(rows)?;
+                self.state.set_sequence(
+                    &stream,
+                    self.position as u32,
+                    rows as u32,
+                    self.workspace_rows as u32,
+                )?;
+                stream.memcpy_htod(
+                    &ids[start..start + rows],
+                    &mut self.work.ids.slice_mut(..rows),
+                )?;
+                stream.memcpy_htod(&[self.position as i32], &mut self.work.position)?;
+                let step = crate::backend::Step {
+                    rows,
+                    input: crate::backend::Input::Ids,
+                    head: Head::None,
+                    mask: crate::backend::Mask::Causal,
+                };
+                self.prepare_step(step)?;
+                let mut trace: Option<Target<'_>> = None;
+                self.run_operator(crate::backend::Operator::Embed, 0, step, &mut trace)?;
+                for layer in 0..=last {
+                    self.run_layer(layer, step, &mut trace)?;
+                }
+                out.extend(stream.clone_dtoh(&self.work.x.slice(..rows * hidden))?);
+                self.position += rows;
+            }
+            if self.device.info.arch.fp16_stored_half() {
+                stored_half_rows_as_bf16(&mut out);
+            }
+            Ok(out)
+        })();
+        match result {
+            Ok(out) => {
+                self.reset()?;
+                Ok(out)
+            }
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
     #[cfg(feature = "cuda")]
     pub(super) fn dense_prefill_chunk(
         &mut self,
@@ -8224,6 +8298,14 @@ impl Engine {
         let mut dev = stream.alloc_zeros::<bf16>(host.len())?;
         stream.memcpy_htod(host, &mut dev)?;
         Ok(std::sync::Arc::new(dev))
+    }
+}
+
+/// Rewrites rows holding FP16 bits as the BF16 values those FP16 bits encode.
+#[cfg(feature = "cuda")]
+pub(super) fn stored_half_rows_as_bf16(rows: &mut [bf16]) {
+    for value in rows.iter_mut() {
+        *value = bf16::from_f32(half::f16::from_bits(value.to_bits()).to_f32());
     }
 }
 

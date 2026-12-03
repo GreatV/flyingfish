@@ -2306,3 +2306,12 @@ fn q38_tail_prefill_after_ready_uses_bound_linear_bucket() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn stored_half_rows_read_as_their_bf16_values() {
+    let values = [1.0f32, -2.5, 0.375];
+    let mut rows = values.map(|v| half::bf16::from_bits(half::f16::from_f32(v).to_bits()));
+    assert_ne!(rows[0].to_f32(), 1.0);
+    super::qwen::stored_half_rows_as_bf16(&mut rows);
+    assert_eq!(rows.map(half::bf16::to_f32), values);
+}

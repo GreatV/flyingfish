@@ -241,6 +241,12 @@ impl MappedCheckpoint {
         Self::open_component_shards(dir, stem, |_| true)
     }
 
+    /// Opens the `key` dictionary of the stored-ZIP training checkpoint `name` (a root that also
+    /// holds optimizer state and counters) as the tensor set.
+    pub fn open_training_state(dir: &Path, name: &str, key: &str) -> Result<Self> {
+        Self::open_stored_zip(dir, name, Some(key))
+    }
+
     /// Opens only the shards containing tensors matching `keep_tensor`, while preserving the full index for key validation.
     pub fn open_component_shards(
         dir: &Path,
@@ -256,7 +262,7 @@ impl MappedCheckpoint {
             "checkpoint stem must be a single path component"
         );
         if Path::new(stem).extension().is_some_and(|s| s == "pth") {
-            return Self::open_stored_zip(dir, stem);
+            return Self::open_stored_zip(dir, stem, None);
         }
         let indexed = dir.join(format!("{stem}.safetensors.index.json"));
         let base = dir.canonicalize()?;
@@ -345,7 +351,7 @@ impl MappedCheckpoint {
             files,
         })
     }
-    fn open_stored_zip(dir: &Path, name: &str) -> Result<Self> {
+    fn open_stored_zip(dir: &Path, name: &str, select: Option<&str>) -> Result<Self> {
         let base = dir.canonicalize()?;
         let path = base.join(name).canonicalize()?;
         ensure!(
@@ -354,7 +360,7 @@ impl MappedCheckpoint {
         );
         let file = File::open(path)?;
         let map = unsafe { MmapOptions::new().map(&file)? };
-        let tensors = stored_zip_tensors(&map)?;
+        let tensors = stored_zip_tensors(&map, select)?;
         let index = Index {
             weight_map: tensors
                 .keys()
@@ -377,7 +383,7 @@ impl MappedCheckpoint {
         let file = File::open(path)?;
         let map = unsafe { MmapOptions::new().map(&file)? };
         let member = tar_member(&map, "model_weights.ckpt")?;
-        let mut tensors = stored_zip_tensors(&map[member.clone()])?;
+        let mut tensors = stored_zip_tensors(&map[member.clone()], None)?;
         for tensor in tensors.values_mut() {
             tensor.range.start += member.start;
             tensor.range.end += member.start;
@@ -434,6 +440,12 @@ impl MappedCheckpoint {
             t.shape.clone(),
             &map[t.range.clone()],
         )?)
+    }
+
+    /// Names of every tensor the index holds.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn tensor_names(&self) -> impl Iterator<Item = &String> {
+        self.index.weight_map.keys()
     }
 
     pub(crate) fn component_tensors(&self) -> Result<BTreeMap<String, PublishedTensor<'_>>> {
@@ -6581,13 +6593,19 @@ fn stored_zip_entries(data: &[u8]) -> Result<BTreeMap<String, std::ops::Range<us
 enum CheckpointValue {
     Mark,
     Integer(usize),
+    Float,
     String(String),
     Global(String),
     Tuple(Vec<std::rc::Rc<CheckpointValue>>),
+    List(Vec<std::rc::Rc<CheckpointValue>>),
     Dictionary(BTreeMap<String, std::rc::Rc<CheckpointValue>>),
     False,
-    Storage(String, usize),
-    Tensor(StoredTensor),
+    True,
+    None,
+    /// Storage key, element count and element bytes (4 for `FloatStorage`, 8 for `LongStorage`).
+    Storage(String, usize, usize),
+    /// A tensor over a `FloatStorage` (`true`) or another storage type.
+    Tensor(StoredTensor, bool),
 }
 
 impl CheckpointValue {
@@ -6619,6 +6637,14 @@ impl CheckpointValue {
             bail!("pickle expected dictionary")
         }
     }
+    /// A dictionary key: a string, or an integer in decimal.
+    fn key(&self) -> Result<String> {
+        match self {
+            Self::String(s) => Ok(s.clone()),
+            Self::Integer(i) => Ok(i.to_string()),
+            _ => bail!("pickle dictionary key is neither string nor integer"),
+        }
+    }
 }
 
 struct CheckpointPickle<'a> {
@@ -6629,6 +6655,8 @@ struct CheckpointPickle<'a> {
     prefix: &'a str,
     /// Storage files referenced by tensors, including storages shared by views.
     consumed: BTreeSet<String>,
+    /// Root key whose dictionary is the state; `None` takes the root itself.
+    select: Option<&'a str>,
 }
 
 impl CheckpointPickle<'_> {
@@ -6661,7 +6689,7 @@ impl CheckpointPickle<'_> {
             tag == "torch._utils._rebuild_tensor_v2" && args.len() == 6,
             "unsupported tensor constructor"
         );
-        let V::Storage(storage, count) = &*args[0] else {
+        let V::Storage(storage, count, width) = &*args[0] else {
             bail!("tensor storage missing")
         };
         ensure!(
@@ -6680,7 +6708,7 @@ impl CheckpointPickle<'_> {
             .map(|v| v.integer())
             .collect::<Result<Vec<_>>>()?;
         ensure!(
-            !shape.is_empty() && shape.len() <= 8 && shape.len() == strides.len(),
+            shape.len() <= 8 && shape.len() == strides.len(),
             "tensor rank mismatch"
         );
         let mut elements = 1usize;
@@ -6701,14 +6729,20 @@ impl CheckpointPickle<'_> {
         self.consumed
             .insert(format!("{}data/{storage}", self.prefix));
         ensure!(
-            range.len() == count.checked_mul(4).context("tensor byte count overflow")?,
+            range.len()
+                == count
+                    .checked_mul(*width)
+                    .context("tensor byte count overflow")?,
             "tensor storage byte count mismatch"
         );
-        let start = range.start + offset * 4;
-        Ok(V::Tensor(StoredTensor {
-            shape,
-            range: start..start + elements * 4,
-        }))
+        let start = range.start + offset * width;
+        Ok(V::Tensor(
+            StoredTensor {
+                shape,
+                range: start..start + elements * width,
+            },
+            *width == 4,
+        ))
     }
     fn persistent(&mut self) -> Result<CheckpointValue> {
         use CheckpointValue as V;
@@ -6718,10 +6752,11 @@ impl CheckpointPickle<'_> {
             fields.len() == 5 && fields[0].text()? == "storage",
             "unsupported persistent ID"
         );
-        ensure!(
-            matches!(&*fields[1], V::Global(s) if s == "torch.FloatStorage"),
-            "unsupported storage type"
-        );
+        let width = match &*fields[1] {
+            V::Global(s) if s == "torch.FloatStorage" => 4,
+            V::Global(s) if s == "torch.LongStorage" => 8,
+            _ => bail!("unsupported storage type"),
+        };
         let name = fields[2].text()?;
         ensure!(
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()),
@@ -6731,7 +6766,7 @@ impl CheckpointPickle<'_> {
             fields[3].text()? == "cpu" || fields[3].text()? == "cuda:0",
             "unsupported stored location tag"
         );
-        Ok(V::Storage(name.to_owned(), fields[4].integer()?))
+        Ok(V::Storage(name.to_owned(), fields[4].integer()?, width))
     }
     fn set_items(&mut self, multiple: bool) -> Result<()> {
         let values = if multiple {
@@ -6744,8 +6779,7 @@ impl CheckpointPickle<'_> {
         let mut map = self.pop()?.dictionary()?.clone();
         for pair in values.as_chunks::<2>().0.iter() {
             ensure!(
-                map.insert(pair[0].text()?.to_owned(), pair[1].clone())
-                    .is_none(),
+                map.insert(pair[0].key()?, pair[1].clone()).is_none(),
                 "duplicate pickle dictionary key"
             );
         }
@@ -6778,6 +6812,26 @@ impl CheckpointPickle<'_> {
                     Some(V::Integer(i))
                 }
                 0x89 => Some(V::False),
+                0x88 => Some(V::True),
+                b'N' => Some(V::None),
+                b'G' => {
+                    self.bytes.take(8)?;
+                    Some(V::Float)
+                }
+                b']' => Some(V::List(Vec::new())),
+                b'a' | b'e' => {
+                    let items = if opcode == b'a' {
+                        vec![self.pop()?]
+                    } else {
+                        self.marked()?
+                    };
+                    let V::List(list) = &*self.pop()? else {
+                        bail!("pickle APPEND target is not a list")
+                    };
+                    let mut list = list.clone();
+                    list.extend(items);
+                    Some(V::List(list))
+                }
                 b'X' => {
                     let len = self.bytes.number(4)?;
                     Some(V::String(
@@ -6798,6 +6852,7 @@ impl CheckpointPickle<'_> {
                         [
                             "collections.OrderedDict",
                             "torch.FloatStorage",
+                            "torch.LongStorage",
                             "torch._utils._rebuild_tensor_v2"
                         ]
                         .contains(&name.as_str()),
@@ -6847,7 +6902,11 @@ impl CheckpointPickle<'_> {
                     ensure!(
                         !matches!(
                             **value,
-                            V::Dictionary(_) | V::Tensor(_) | V::Storage(..) | V::Mark
+                            V::Dictionary(_)
+                                | V::List(_)
+                                | V::Tensor(..)
+                                | V::Storage(..)
+                                | V::Mark
                         ),
                         "mutable pickle alias unsupported"
                     );
@@ -6866,16 +6925,15 @@ impl CheckpointPickle<'_> {
                         .get("_metadata")
                         .context("state metadata missing")?
                         .dictionary()?;
-                    for value in metadata.values() {
+                    for (module, value) in metadata {
                         let value = value.dictionary()?;
+                        let version = value
+                            .get("version")
+                            .with_context(|| format!("module {module} version missing"))?
+                            .integer()?;
                         ensure!(
-                            value.len() == 1
-                                && value
-                                    .get("version")
-                                    .context("module version missing")?
-                                    .integer()?
-                                    == 1,
-                            "unsupported module metadata"
+                            value.len() == 1 && matches!(version, 1 | 2),
+                            "unsupported module metadata for {module}: version {version}"
                         );
                     }
                     self.stack
@@ -6889,13 +6947,22 @@ impl CheckpointPickle<'_> {
                         self.stack.len() == 1 && self.bytes.position == self.bytes.data.len(),
                         "pickle trailing stack/data"
                     );
-                    let result = self.pop()?;
+                    let root = self.pop()?;
+                    let state = match self.select {
+                        Some(key) => root
+                            .dictionary()?
+                            .get(key)
+                            .with_context(|| format!("checkpoint root lacks {key}"))?
+                            .clone(),
+                        None => root,
+                    };
                     let mut tensors = BTreeMap::new();
                     let mut storage_ranges = BTreeSet::new();
-                    for (name, value) in result.dictionary()? {
-                        let V::Tensor(tensor) = &**value else {
+                    for (name, value) in state.dictionary()? {
+                        let V::Tensor(tensor, float) = &**value else {
                             bail!("non-tensor state entry {name}")
                         };
+                        ensure!(*float, "state entry {name} is not a FloatStorage tensor");
                         ensure!(
                             storage_ranges.insert((tensor.range.start, tensor.range.end)),
                             "aliased tensor storage"
@@ -6917,7 +6984,7 @@ impl CheckpointPickle<'_> {
     }
 }
 
-fn stored_zip_tensors(data: &[u8]) -> Result<BTreeMap<String, StoredTensor>> {
+fn stored_zip_tensors(data: &[u8], select: Option<&str>) -> Result<BTreeMap<String, StoredTensor>> {
     let entries = stored_zip_entries(data)?;
     let pickle_names: Vec<_> = entries
         .keys()
@@ -6961,6 +7028,7 @@ fn stored_zip_tensors(data: &[u8]) -> Result<BTreeMap<String, StoredTensor>> {
         entries: &entries,
         consumed: BTreeSet::new(),
         prefix,
+        select,
     };
     let (tensors, consumed) = parser.parse()?;
     let allowed: BTreeSet<_> = [
@@ -7018,6 +7086,7 @@ pub(crate) fn tar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod stored_zip_tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn archive(pickle: &[u8], method: u16) -> Vec<u8> {
         let payload = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
@@ -7107,6 +7176,113 @@ mod stored_zip_tests {
     }
 
     #[test]
+    #[ignore = "weights; FF_MAGI2_PREVIEW (its sibling turbo_vae directory)"]
+    fn magi2_turbo_vae_training_checkpoint_reads_its_ema_state() -> Result<()> {
+        let preview =
+            PathBuf::from(std::env::var_os("FF_MAGI2_PREVIEW").context("FF_MAGI2_PREVIEW")?);
+        let dir = preview
+            .parent()
+            .context("preview parent")?
+            .join("turbo_vae");
+        let checkpoint =
+            MappedCheckpoint::open_training_state(&dir, "checkpoint.ckpt", "ema_state_dict")?;
+        let names: Vec<&String> = checkpoint.index.weight_map.keys().collect();
+        let decoder = names
+            .iter()
+            .filter(|n| n.starts_with("module.decoder."))
+            .count();
+        let heads = names
+            .iter()
+            .filter(|n| n.starts_with("module.aligned_feature_projection_heads."))
+            .count();
+        println!(
+            "MAGI2_TURBO_VAE_EMA tensors={} decoder={decoder} aligned_heads={heads}",
+            names.len()
+        );
+        ensure!(
+            names.len() == 88 && decoder == 80 && heads == 8,
+            "EMA state holds {} tensors: {decoder} decoder, {heads} aligned heads",
+            names.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn training_checkpoint_selects_its_state_dict() -> Result<()> {
+        fn string(data: &mut Vec<u8>, value: &str) {
+            data.push(b'X');
+            data.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            data.extend_from_slice(value.as_bytes());
+        }
+        fn tensor(data: &mut Vec<u8>, storage: &str, key: &str, count: u8, shape: &[u8]) {
+            data.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+            string(data, "storage");
+            data.extend_from_slice(format!("ctorch\n{storage}\n").as_bytes());
+            string(data, key);
+            string(data, "cpu");
+            data.extend_from_slice(&[b'K', count, b't', b'Q', b'K', 0, b'(']);
+            for &dim in shape {
+                data.extend_from_slice(&[b'K', dim]);
+            }
+            data.extend_from_slice(b"t(");
+            if !shape.is_empty() {
+                data.extend_from_slice(&[b'K', 1]);
+            }
+            data.extend_from_slice(b"t\x89ccollections\nOrderedDict\n)RtR");
+        }
+        let mut pkl = b"\x80\x02}(".to_vec();
+        string(&mut pkl, "epoch");
+        pkl.extend_from_slice(b"K\x05");
+        string(&mut pkl, "optimizer_state");
+        pkl.extend_from_slice(b"}(K\x00}(");
+        string(&mut pkl, "step");
+        tensor(&mut pkl, "LongStorage", "1", 1, &[]);
+        string(&mut pkl, "lr");
+        pkl.push(b'G');
+        pkl.extend_from_slice(&1e-4f64.to_be_bytes());
+        string(&mut pkl, "flags");
+        pkl.extend_from_slice(b"](N\x88eu");
+        pkl.extend_from_slice(b"u");
+        string(&mut pkl, "state_dict");
+        pkl.extend_from_slice(b"ccollections\nOrderedDict\n)R(");
+        string(&mut pkl, "weight");
+        tensor(&mut pkl, "FloatStorage", "0", 2, &[2]);
+        pkl.extend_from_slice(b"uu.");
+        let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+        let step = 7i64.to_le_bytes();
+        let data = zip_members(
+            &[
+                ("ckpt/data.pkl", pkl.as_slice()),
+                ("ckpt/data/0", floats.as_slice()),
+                ("ckpt/data/1", step.as_slice()),
+                ("ckpt/byteorder", b"little".as_slice()),
+                ("ckpt/version", b"3\n".as_slice()),
+                ("ckpt/.data/serialization_id", b"1234".as_slice()),
+            ],
+            0,
+        );
+        let tensors = stored_zip_tensors(&data, Some("state_dict"))?;
+        ensure!(
+            tensors.len() == 1 && tensors["weight"].shape == [2],
+            "selected state {:?}",
+            tensors.keys().collect::<Vec<_>>()
+        );
+        ensure!(
+            data[tensors["weight"].range.clone()] == floats,
+            "selected tensor bytes"
+        );
+        ensure!(
+            stored_zip_tensors(&data, None).is_err(),
+            "a training checkpoint root read as a state dict"
+        );
+        ensure!(
+            stored_zip_tensors(&data, Some("optimizer_state")).is_err(),
+            "optimizer state read as a state dict"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stored_zip_without_serialization_id_names_the_member() {
         let payload = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
         let data = zip_members(
@@ -7118,7 +7294,7 @@ mod stored_zip_tests {
             ],
             0,
         );
-        let err = match stored_zip_tensors(&data) {
+        let err = match stored_zip_tensors(&data, None) {
             Ok(_) => panic!("a stored ZIP without a serialization ID must error"),
             Err(err) => err,
         };
@@ -7129,10 +7305,61 @@ mod stored_zip_tests {
     }
 
     #[test]
+    fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result<()> {
+        fn string(data: &mut Vec<u8>, value: &str) {
+            data.push(b'X');
+            data.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            data.extend_from_slice(value.as_bytes());
+        }
+        let make = |version: u8| -> Vec<u8> {
+            let mut pkl = pickle(0);
+            assert_eq!(pkl.pop(), Some(b'.'));
+            pkl.extend_from_slice(b"}(");
+            string(&mut pkl, "_metadata");
+            pkl.extend_from_slice(b"}(");
+            string(&mut pkl, "discriminator.main.12");
+            pkl.extend_from_slice(b"}(");
+            string(&mut pkl, "version");
+            pkl.extend_from_slice(&[b'K', version]);
+            pkl.extend_from_slice(b"uuub.");
+            let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+            zip_members(
+                &[
+                    ("ckpt/data.pkl", pkl.as_slice()),
+                    ("ckpt/data/0", floats.as_slice()),
+                    ("ckpt/byteorder", b"little".as_slice()),
+                    ("ckpt/version", b"3\n".as_slice()),
+                    ("ckpt/.data/serialization_id", b"1234".as_slice()),
+                ],
+                0,
+            )
+        };
+        let v1 = stored_zip_tensors(&make(1), None)?;
+        ensure!(
+            v1.len() == 1 && v1["weight"].shape == [2],
+            "version 1 rejected"
+        );
+        let v2 = stored_zip_tensors(&make(2), None)?;
+        ensure!(
+            v2.len() == 1 && v2["weight"].shape == [2],
+            "version 2 rejected"
+        );
+        let err = match stored_zip_tensors(&make(3), None) {
+            Ok(_) => anyhow::bail!("version 3 accepted"),
+            Err(err) => err,
+        };
+        ensure!(
+            err.to_string().contains("discriminator.main.12"),
+            "version 3 error must name the module: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "CPU published NAF checkpoint; set FF_MODEL to its directory"]
     fn stored_zip_tensor_layout_rejects_invalid_metadata() -> Result<()> {
         let data = archive(&pickle(0), 0);
-        let tensors = stored_zip_tensors(&data)?;
+        let tensors = stored_zip_tensors(&data, None)?;
         ensure!(
             tensors.len() == 1 && tensors["weight"].shape == [2],
             "valid stored tensor layout"
@@ -7143,7 +7370,7 @@ mod stored_zip_tests {
             "valid stored tensor bytes"
         );
         ensure!(
-            stored_zip_tensors(&archive(&pickle(1), 0)).is_err(),
+            stored_zip_tensors(&archive(&pickle(1), 0), None).is_err(),
             "wrong storage offset accepted"
         );
         // A contiguous view at a nonzero offset over a larger storage (the
@@ -7163,7 +7390,7 @@ mod stored_zip_tests {
             ],
             0,
         );
-        let tensors = stored_zip_tensors(&view_data)?;
+        let tensors = stored_zip_tensors(&view_data, None)?;
         let tensor = &tensors["weight"];
         ensure!(
             tensor.shape == [2]
@@ -7172,17 +7399,17 @@ mod stored_zip_tests {
             "viewed stored tensor bytes"
         );
         ensure!(
-            stored_zip_tensors(&archive(&pickle_storage(2, 3), 0)).is_err(),
+            stored_zip_tensors(&archive(&pickle_storage(2, 3), 0), None).is_err(),
             "view past the storage end accepted"
         );
         let mut unknown = pickle(0);
         unknown[2] = 0xff;
         ensure!(
-            stored_zip_tensors(&archive(&unknown, 0)).is_err(),
+            stored_zip_tensors(&archive(&unknown, 0), None).is_err(),
             "unknown opcode accepted"
         );
         ensure!(
-            stored_zip_tensors(&archive(&pickle(0), 8)).is_err(),
+            stored_zip_tensors(&archive(&pickle(0), 8), None).is_err(),
             "compressed member accepted"
         );
         let root =

@@ -98,6 +98,15 @@ impl Score {
     }
 }
 
+/// `attention_sink_rescale` and `attention_sink_rescale_f32` of the attention module.
+fn sink_rescale_entries(stream: &Arc<CudaStream>) -> Result<[CudaFunction; 2]> {
+    let module = super::cubin::module(stream.context(), "attention")?;
+    Ok([
+        module.load_function("attention_sink_rescale")?,
+        module.load_function("attention_sink_rescale_f32")?,
+    ])
+}
+
 /// Inclusive radii for a bidirectional window of `window` tokens: keys `q-left..=q+right`.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn window_radii(window: usize) -> (usize, usize) {
@@ -120,7 +129,8 @@ pub(crate) fn symmetric_visible(
 pub struct Flash {
     stream: Arc<CudaStream>,
     pub(super) lse: CudaSlice<f32>,
-    sink_rescale: CudaFunction,
+    /// `attention_sink_rescale` (BF16 sinks) and `attention_sink_rescale_f32`.
+    sink_rescale: [CudaFunction; 2],
     native: Vec<CudaFunction>,
     #[cfg(feature = "cuda")]
     sm90_prefill: Option<Box<Sm90Prefill>>,
@@ -1240,8 +1250,7 @@ impl Flash {
             None
         };
         let lse = stream.alloc_zeros(elements)?;
-        let sink_rescale = super::cubin::module(stream.context(), "attention")?
-            .load_function("attention_sink_rescale")?;
+        let sink_rescale = sink_rescale_entries(&stream)?;
         Ok(Self {
             stream,
             lse,
@@ -1335,8 +1344,7 @@ impl Flash {
                 vec![function]
             };
             let lse = stream.alloc_zeros(elements)?;
-            let sink_rescale = super::cubin::module(stream.context(), "attention")?
-                .load_function("attention_sink_rescale")?;
+            let sink_rescale = sink_rescale_entries(&stream)?;
             Ok(Self {
                 stream,
                 lse,
@@ -2345,6 +2353,28 @@ impl Flash {
         rows: usize,
         heads: usize,
     ) -> Result<()> {
+        self.rescale_sinks(0, sinks, (output, 0), rows, heads)
+    }
+
+    /// `apply_sinks` with F32 sink logits on the `rows` output rows from `row0`.
+    pub fn apply_sinks_f32(
+        &mut self,
+        sinks: &CudaSlice<f32>,
+        (output, row0): (&mut CudaSlice<bf16>, usize),
+        rows: usize,
+        heads: usize,
+    ) -> Result<()> {
+        self.rescale_sinks(1, sinks, (output, row0), rows, heads)
+    }
+
+    fn rescale_sinks<T: DeviceRepr>(
+        &mut self,
+        entry: usize,
+        sinks: &CudaSlice<T>,
+        (output, row0): (&mut CudaSlice<bf16>, usize),
+        rows: usize,
+        heads: usize,
+    ) -> Result<()> {
         ensure!(
             rows > 0 && heads > 0 && rows <= i32::MAX as usize && heads <= i32::MAX as usize,
             "attention sink rescale dimensions exceed i32"
@@ -2356,13 +2386,14 @@ impl Flash {
             self.lse.len()
         );
         ensure!(
-            output.len() >= rows * heads * 128,
-            "attention sink output extent is below rows*heads*128"
+            output.len() >= (row0 + rows) * heads * 128,
+            "attention sink output extent is below (row0 + rows)*heads*128"
         );
         self.stream.context().bind_to_thread()?;
         let (lse, _lse) = self.lse.device_ptr(&self.stream);
         let (sinks, _sinks) = sinks.device_ptr(&self.stream);
         let (output, _output) = output.device_ptr_mut(&self.stream);
+        let output = output + (row0 * heads * 128 * 2) as u64;
         let elements = rows
             .checked_mul(heads)
             .and_then(|count| count.checked_mul(128))
@@ -2370,7 +2401,7 @@ impl Flash {
         let blocks = elements.div_ceil(256).min(65_535);
         unsafe {
             self.stream
-                .launch_builder(&self.sink_rescale)
+                .launch_builder(&self.sink_rescale[entry])
                 .arg(&lse)
                 .arg(&sinks)
                 .arg(&output)

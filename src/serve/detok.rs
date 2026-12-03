@@ -3,6 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tokenizers::{Tokenizer, decoders::DecoderWrapper};
 
+/// Oniguruma pattern of the MAGI-2-preview text encoder's CJK split, as the publisher passes it.
+const CJK_ISOLATE: &str = r"([ᄀ-ᇿ⺀-꓏ꡀ-힯豈-﫿︰-﹏･-ￜ\U00020000-\U0002FFFF])";
+
 /// One tokenizer shared by all requests.
 pub struct Shared {
     tokenizer: Arc<Tokenizer>,
@@ -199,6 +202,34 @@ impl Shared {
         Ok(Self::new(tokenizer))
     }
 
+    /// `tokenizer.json` with the MAGI-2-preview text encoder's extra pre-tokenizer ahead of its own: a split
+    /// isolating each code point of `CJK_ISOLATE` (the publisher's `Qwen35TextEncoder`, inference/model/qwen35.py).
+    pub fn load_cjk_isolated(dir: &Path) -> Result<Self> {
+        use tokenizers::pre_tokenizers::{
+            PreTokenizerWrapper,
+            sequence::Sequence,
+            split::{Split, SplitPattern},
+        };
+        let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| anyhow::anyhow!("tokenizer load: {e}"))
+            .context("detok init")?;
+        let original = tokenizer
+            .get_pre_tokenizer()
+            .cloned()
+            .context("tokenizer.json has no pre-tokenizer to follow the CJK split")?;
+        let split = Split::new(
+            SplitPattern::Regex(CJK_ISOLATE.into()),
+            tokenizers::SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(|e| anyhow::anyhow!("CJK split pattern: {e}"))?;
+        tokenizer.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
+            PreTokenizerWrapper::Split(split),
+            original,
+        ]))));
+        Ok(Self::new(tokenizer))
+    }
+
     pub(super) fn new(tokenizer: Tokenizer) -> Self {
         let byte_level = tokenizer.get_decoder().is_some_and(has_byte_level);
         let hold_back_fffd = byte_level || tokenizer.get_decoder().is_some_and(has_byte_fallback);
@@ -222,6 +253,14 @@ impl Shared {
     /// bos_token, without adding special tokens.
     pub fn encode_chat(&self, text: &str) -> Result<Vec<u32>> {
         self.encode_with(text, false)
+    }
+
+    /// `(start, end)` character offsets of each token of `text` with special tokens added.
+    pub fn encode_char_offsets(&self, text: &str) -> Result<Vec<(usize, usize)>> {
+        self.tokenizer
+            .encode_char_offsets(text, true)
+            .map(|e| e.get_offsets().to_vec())
+            .map_err(|e| anyhow::anyhow!("tokenize: {e}"))
     }
 
     fn encode_with(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
