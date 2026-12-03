@@ -1363,7 +1363,7 @@ impl RawAudioEmbedder {
                     x,
                     &mut TensorMut(dense(accumulator, stream, shape)?),
                 )?;
-                super::minimax_h3::prepare_fp16_store_at(true, stream, vision)?;
+                crate::backend::cuda::cubin::prepare_fp16_store_at(true, stream, vision)?;
                 let count = u64::from(rows) * u64::from(self.config.output);
                 unsafe {
                     stream
@@ -1375,8 +1375,13 @@ impl RawAudioEmbedder {
                         .arg(&1.0f32)
                         .launch(flat(count as usize))?;
                 }
-                super::minimax_h3::finish_fp16_store_at(true, stream, vision, "audio.features")
-                    .context("audio.features FP16 projection range check")?;
+                crate::backend::cuda::cubin::finish_fp16_store_at(
+                    true,
+                    stream,
+                    vision,
+                    "audio.features",
+                )
+                .context("audio.features FP16 projection range check")?;
             }
             #[cfg(feature = "cuda")]
             _ => anyhow::bail!("raw audio request physical dtype mismatch"),
