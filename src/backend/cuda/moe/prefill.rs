@@ -2,7 +2,7 @@
 //! Grouped GEMMs use opA=T/opB=N over native [2I, H] and [H, I] expert weights.
 //! Count/scan/permute stage one host count read and two pointer-table uploads per cohort.
 //! Finish runs the shared FFN and one combine after every contribution is complete.
-use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut, no_overlap};
+use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut};
 use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::grid;
 #[cfg(feature = "rocm")]
@@ -156,7 +156,56 @@ pub(crate) struct PrefillPlan {
     layout: PrefillLayout,
 }
 
+type NamedSpan = (&'static str, u64, u64);
+
+fn extent<T: Copy, const R: usize>(name: &'static str, t: &Tensor<T, R>) -> NamedSpan {
+    // Tensor validation bounds the last strided element inside the backing allocation.
+    let last: u64 = t
+        .shape
+        .iter()
+        .zip(t.stride)
+        .map(|(&n, stride)| u64::from(n - 1) * stride)
+        .sum();
+    (name, t.ptr, (last + 1) * size_of::<T>() as u64)
+}
+
+fn separate(a: NamedSpan, b: NamedSpan) -> Result<()> {
+    ensure!(
+        crate::backend::cuda::contracts::spans_disjoint(a.1, a.2, b.1, b.2)?,
+        "MoE prefill writable spans overlap: {} and {}",
+        a.0,
+        b.0
+    );
+    Ok(())
+}
+
 impl MoePrefillFinish {
+    fn check_readers(&self, writer: NamedSpan) -> Result<()> {
+        for reader in [
+            extent("x", &self.x),
+            extent("ids", &self.ids),
+            extent("final_active", &self.final_active),
+            extent("done", &self.done),
+            extent("contributions", &self.contributions),
+            extent("shared_gate", &self.shared_gate),
+            extent("shared_up", &self.shared_up),
+            extent("shared_down", &self.shared_down),
+        ] {
+            separate(writer, reader)?;
+        }
+        if let Some(t) = &self.shared_expert_gate {
+            separate(writer, extent("shared_expert_gate", t))?;
+        }
+        Ok(())
+    }
+
+    fn check_scratch(&self, scratch: &Scratch, bytes: u64) -> Result<()> {
+        scratch.validate(bytes)?;
+        let used = ("scratch", scratch.ptr, bytes);
+        self.check_readers(used)?;
+        separate(used, extent("y", &self.y.read()))
+    }
+
     pub(crate) fn validate(&self) -> Result<PrefillPlan> {
         self.x.validate()?;
         let (rows, hidden) = (self.x.shape[0], self.x.shape[1]);
@@ -225,15 +274,7 @@ impl MoePrefillFinish {
             "moe prefill finish y must be a dense [rows, hidden] view (shape {:?})",
             self.y.read().shape
         );
-        no_overlap(&self.x, &self.y.read(), "x", "y")?;
-        no_overlap(&self.ids, &self.y.read(), "ids", "y")?;
-        no_overlap(&self.contributions, &self.y.read(), "contributions", "y")?;
-        no_overlap(&self.shared_gate, &self.y.read(), "shared_gate", "y")?;
-        no_overlap(&self.shared_up, &self.y.read(), "shared_up", "y")?;
-        no_overlap(&self.shared_down, &self.y.read(), "shared_down", "y")?;
-        if let Some(gate) = &self.shared_expert_gate {
-            no_overlap(gate, &self.y.read(), "shared_expert_gate", "y")?;
-        }
+        self.check_readers(extent("y", &self.y.read()))?;
         ensure!(
             (1..=MAX_EXPERTS).contains(&(self.experts as usize)),
             "moe prefill finish experts {} outside [1, {}]",
@@ -263,6 +304,39 @@ impl MoePrefillFinish {
 }
 
 impl<W: Copy + 'static> MoePrefillContribute<'_, W> {
+    fn check_readers(&self, writer: NamedSpan) -> Result<()> {
+        for reader in [
+            extent("x", &self.x),
+            extent("ids", &self.ids),
+            extent("weights", &self.weights),
+            extent("active", &self.active),
+            extent("slots_gate_up", &self.slots_gate_up),
+            extent("slots_down", &self.slots_down),
+            extent("slot_valid", &self.slot_valid),
+            extent("slot_generation", &self.slot_generation),
+            extent("shared_gate", &self.shared_gate),
+            extent("shared_up", &self.shared_up),
+            extent("shared_down", &self.shared_down),
+        ] {
+            separate(writer, reader)?;
+        }
+        if let Some(t) = &self.shared_expert_gate {
+            separate(writer, extent("shared_expert_gate", t))?;
+        }
+        if let Some(t) = &self.assignment_gen {
+            separate(writer, extent("assignment_gen", t))?;
+        }
+        Ok(())
+    }
+
+    fn check_scratch(&self, scratch: &Scratch, bytes: u64) -> Result<()> {
+        scratch.validate(bytes)?;
+        let used = ("scratch", scratch.ptr, bytes);
+        self.check_readers(used)?;
+        separate(used, extent("contributions", &self.contributions))?;
+        separate(used, extent("done", &self.done.read()))
+    }
+
     pub(crate) fn validate(
         &self,
         routed_weight: crate::model_spec::RoutedWeightBoundary,
@@ -404,46 +478,11 @@ impl<W: Copy + 'static> MoePrefillContribute<'_, W> {
             silu_routed <= i32::MAX as u64 && silu_shared <= i32::MAX as u64,
             "moe prefill activation elements assignments*inter {silu_routed} and rows*inter {silu_shared} exceed the silu_mul flat-grid index"
         );
-        no_overlap(&self.x, &self.contributions, "x", "contributions")?;
-        no_overlap(&self.ids, &self.contributions, "ids", "contributions")?;
-        no_overlap(
-            &self.weights,
-            &self.contributions,
-            "weights",
-            "contributions",
-        )?;
-        no_overlap(
-            &self.shared_gate,
-            &self.contributions,
-            "shared_gate",
-            "contributions",
-        )?;
-        no_overlap(
-            &self.shared_up,
-            &self.contributions,
-            "shared_up",
-            "contributions",
-        )?;
-        no_overlap(
-            &self.shared_down,
-            &self.contributions,
-            "shared_down",
-            "contributions",
-        )?;
-        if let Some(gate) = &self.shared_expert_gate {
-            no_overlap(
-                gate,
-                &self.contributions,
-                "shared_expert_gate",
-                "contributions",
-            )?;
-        }
-        no_overlap(&self.ids, &self.done.read(), "ids", "done")?;
-        no_overlap(&self.weights, &self.done.read(), "weights", "done")?;
-        no_overlap(&self.active, &self.done.read(), "active", "done")?;
-        if let Some(generation) = &self.assignment_gen {
-            no_overlap(generation, &self.done.read(), "assignment_gen", "done")?;
-        }
+        let done = extent("done", &self.done.read());
+        let contributions = extent("contributions", &self.contributions);
+        self.check_readers(done)?;
+        self.check_readers(contributions)?;
+        separate(done, contributions)?;
         let active_rows = match self.wave {
             Some((cohort, base, expected_active)) => {
                 ensure!(
@@ -478,9 +517,6 @@ impl<W: Copy + 'static> MoePrefillContribute<'_, W> {
 
 #[cfg(test)]
 impl MoePrefill<'_> {
-    /// The wrapper-only checks: `y` density and its separation from every
-    /// input; every cohort-level check runs in
-    /// `MoePrefillContribute::validate`.
     fn validate_y(&self, plan: &PrefillPlan) -> Result<()> {
         let (rows, hidden) = (plan.rows, plan.hidden);
         self.y.read().validate()?;
@@ -489,15 +525,6 @@ impl MoePrefill<'_> {
             "moe prefill y must be a dense [rows, hidden] view (shape {:?}, hidden {hidden})",
             self.y.read().shape
         );
-        no_overlap(&self.x, &self.y.read(), "x", "y")?;
-        no_overlap(&self.ids, &self.y.read(), "ids", "y")?;
-        no_overlap(&self.weights, &self.y.read(), "weights", "y")?;
-        no_overlap(&self.shared_gate, &self.y.read(), "shared_gate", "y")?;
-        no_overlap(&self.shared_up, &self.y.read(), "shared_up", "y")?;
-        no_overlap(&self.shared_down, &self.y.read(), "shared_down", "y")?;
-        if let Some(gate) = &self.shared_expert_gate {
-            no_overlap(gate, &self.y.read(), "shared_expert_gate", "y")?;
-        }
         Ok(())
     }
 }
@@ -691,9 +718,11 @@ pub(crate) fn prefill_layout_mixed(
     let cursor = region(&mut at, experts, 4)?;
     let pos_of = region(&mut at, contribute_assignments, 4)?;
     let compact_active = region(&mut at, assignments, 4)?;
-    let x_perm = region(&mut at, routed_hidden, 2)?;
-    let h1 = region(&mut at, routed_gate_up, 2)?;
-    let act = region(&mut at, routed_inter, 2)?;
+    let phase_base = at;
+    let x_perm = region(&mut at, routed_hidden.max(routed_inter), 2)?;
+    let act = x_perm;
+    let mut gate_end = at;
+    let h1 = region(&mut gate_end, routed_gate_up, 2)?;
     let y_perm_bytes = if fp8_slot.is_none()
         && routed_weight == crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16
     {
@@ -702,6 +731,8 @@ pub(crate) fn prefill_layout_mixed(
         2
     };
     let y_perm = region(&mut at, routed_hidden, y_perm_bytes)?;
+    let routed_end = at.max(gate_end);
+    at = phase_base;
     let h1s = region(&mut at, shared_gate_up, 2)?;
     let act_s = region(&mut at, shared_inter_extent, 2)?;
     let shared_out = region(&mut at, shared_hidden, 2)?;
@@ -741,7 +772,7 @@ pub(crate) fn prefill_layout_mixed(
         act_s,
         shared_out,
         scale,
-        bytes: at,
+        bytes: at.max(routed_end),
     })
 }
 
@@ -982,6 +1013,10 @@ pub(crate) struct PrefillOps {
     blas: CudaBlas,
     stream: Arc<CudaStream>,
     stage: Mutex<Stage>,
+    #[cfg(test)]
+    pub(super) x_perm_snapshot: Option<CudaSlice<u8>>,
+    #[cfg(test)]
+    pub(crate) gate_up_snapshot: Option<CudaSlice<u8>>,
 }
 
 pub(crate) fn arithmetic_mask(counts: &[u32], mask: &mut [bool]) -> Result<()> {
@@ -1101,6 +1136,10 @@ impl PrefillOps {
             blas,
             stream: stream.clone(),
             stage: Mutex::new(Stage::new(ctx, stream)?),
+            #[cfg(test)]
+            x_perm_snapshot: None,
+            #[cfg(test)]
+            gate_up_snapshot: None,
         })
     }
 
@@ -1120,7 +1159,7 @@ impl PrefillOps {
             input.fp8_slot.is_none() || self.fp8.is_some(),
             "FP8 prefill operators not bound at setup"
         );
-        scratch.validate(plan.layout.bytes)?;
+        input.check_scratch(scratch, plan.layout.bytes)?;
         self.contribute(stream, &input, &plan, scratch)?;
         Ok(())
     }
@@ -1373,6 +1412,24 @@ impl PrefillOps {
             h1_at,
             act_at,
         )?;
+        #[cfg(test)]
+        for (snapshot, source, row_bytes) in [
+            (&self.x_perm_snapshot, x_perm_at, hidden as usize * 2),
+            (&self.gate_up_snapshot, h1_at, inter as usize * 4),
+        ] {
+            if let Some(buffer) = snapshot {
+                let bytes = active_total as usize * row_bytes;
+                ensure!(bytes <= buffer.len(), "prefill stage snapshot is too small");
+                unsafe {
+                    crate::backend::cuda::copy::dtod_raw(
+                        buffer.device_ptr(stream).0,
+                        source,
+                        bytes,
+                        stream,
+                    )?;
+                }
+            }
+        }
         unsafe {
             stream
                 .launch_builder(&self.silu)
@@ -1540,7 +1597,12 @@ impl PrefillOps {
         };
         let plan = cohort.validate(self.routed_weight)?;
         input.validate_y(&plan)?;
-        scratch.validate(plan.layout.bytes)?;
+        cohort.check_scratch(scratch, plan.layout.bytes)?;
+        let y = extent("y", &input.y.read());
+        cohort.check_readers(y)?;
+        separate(y, extent("contributions", &cohort.contributions))?;
+        separate(y, extent("done", &cohort.done.read()))?;
+        separate(y, ("scratch", scratch.ptr, plan.layout.bytes))?;
         unsafe {
             zero_words(stream, cohort.done.0.ptr, plan.assignments as usize)?;
         }
@@ -1579,7 +1641,7 @@ impl PrefillOps {
             "moe prefill stream is not the PrefillOps construction stream (cuBLAS handle bound at construction)"
         );
         let plan = input.validate()?;
-        scratch.validate(plan.layout.bytes)?;
+        input.check_scratch(scratch, plan.layout.bytes)?;
         self.finish_body(stream, input, None, &plan, scratch)?;
         Ok(())
     }
@@ -1603,8 +1665,10 @@ impl PrefillOps {
             "moe prefill finish routed_peer must be dense [rows, hidden] (shape {:?})",
             routed_peer.shape
         );
-        no_overlap(&routed_peer, &input.y.read(), "routed_peer", "y")?;
-        scratch.validate(plan.layout.bytes)?;
+        let source = extent("routed_peer", &routed_peer);
+        separate(source, extent("y", &input.y.read()))?;
+        input.check_scratch(scratch, plan.layout.bytes)?;
+        separate(source, ("scratch", scratch.ptr, plan.layout.bytes))?;
         self.finish_body(stream, input, Some(routed_peer), &plan, scratch)?;
         Ok(())
     }
@@ -1623,7 +1687,7 @@ impl PrefillOps {
             "moe prefill stream is not the PrefillOps construction stream (cuBLAS handle bound at construction)"
         );
         let plan = input.validate()?;
-        scratch.validate(plan.layout.bytes)?;
+        input.check_scratch(scratch, plan.layout.bytes)?;
         self.finish_body_residual(stream, input, None, &plan, scratch, true)?;
         Ok(())
     }
@@ -1650,8 +1714,10 @@ impl PrefillOps {
             "moe prefill finish routed_peer must be dense [rows, hidden] (shape {:?})",
             routed_peer.shape
         );
-        no_overlap(&routed_peer, &input.y.read(), "routed_peer", "y")?;
-        scratch.validate(plan.layout.bytes)?;
+        let source = extent("routed_peer", &routed_peer);
+        separate(source, extent("y", &input.y.read()))?;
+        input.check_scratch(scratch, plan.layout.bytes)?;
+        separate(source, ("scratch", scratch.ptr, plan.layout.bytes))?;
         self.finish_body_residual(stream, input, Some(routed_peer), &plan, scratch, true)?;
         Ok(())
     }

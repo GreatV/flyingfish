@@ -3448,7 +3448,7 @@ mod tests {
                 routed_weight,
                 0.0,
             )?;
-            let ops = PrefillOps::new_with_boundaries(
+            let mut ops = PrefillOps::new_with_boundaries(
                 &device.ctx,
                 stream,
                 crate::model_spec::ExpertFormat::Bf16,
@@ -3534,6 +3534,11 @@ mod tests {
                         "expert arithmetic boundary rows={rows}"
                     );
                 }
+                let inspect_stages =
+                    !weighted && !boundary && rounding == crate::model_spec::SwigluRounding::Twice;
+                ops.gate_up_snapshot = inspect_stages
+                    .then(|| stream.alloc_zeros::<u8>(rows * intermediate * 4))
+                    .transpose()?;
                 let run_gpu = |tables: &testing::SlotTable,
                                host_gate_up: &[u64],
                                host_down: &[u64]|
@@ -3701,7 +3706,12 @@ mod tests {
                     }
                     continue;
                 }
-                if !weighted {
+                if inspect_stages {
+                    let gate_up = stream.clone_dtoh(
+                        ops.gate_up_snapshot
+                            .as_ref()
+                            .context("missing gate/up snapshot")?,
+                    )?;
                     let packed = stream.clone_dtoh(&scratch)?;
                     let mut cpu_stages: [Vec<bf16>; 4] = std::array::from_fn(|_| Vec::new());
                     let mut gpu_stages: [Vec<bf16>; 4] = std::array::from_fn(|_| Vec::new());
@@ -3709,17 +3719,18 @@ mod tests {
                     let mut cpu_scratch = Scratch::new(&shape);
                     let mut cpu_row = vec![bf16::ZERO; hidden];
                     let mut seen = vec![false; rows];
-                    let gpu_values = |offset: u64, count: usize| -> Result<Vec<bf16>> {
-                        let offset = usize::try_from(offset)?;
-                        Ok(packed
-                            .get(offset..offset + count * 2)
-                            .context("expert GPU stage exceeds scratch")?
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|value| bf16::from_bits(u16::from_le_bytes(*value)))
-                            .collect())
-                    };
+                    let gpu_values =
+                        |bytes: &[u8], offset: u64, count: usize| -> Result<Vec<bf16>> {
+                            let offset = usize::try_from(offset)?;
+                            Ok(bytes
+                                .get(offset..offset + count * 2)
+                                .context("expert GPU stage exceeds captured extent")?
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|value| bf16::from_bits(u16::from_le_bytes(*value)))
+                                .collect())
+                        };
                     for row in 0..rows {
                         contribution(
                             Isa::detect(),
@@ -3763,22 +3774,29 @@ mod tests {
                             "expert row permutation invalid: row={row} position={position}"
                         );
                         seen[position] = true;
-                        for (target, (offset, width)) in gpu_stages.iter_mut().zip([
+                        for (target, (source, offset, width)) in gpu_stages.iter_mut().zip([
                             (
-                                layout.h1 + (position * 2 * intermediate * 2) as u64,
+                                &gate_up,
+                                (position * 2 * intermediate * 2) as u64,
                                 intermediate,
                             ),
                             (
-                                layout.h1 + ((position * 2 + 1) * intermediate * 2) as u64,
+                                &gate_up,
+                                ((position * 2 + 1) * intermediate * 2) as u64,
                                 intermediate,
                             ),
                             (
+                                &packed,
                                 layout.act + (position * intermediate * 2) as u64,
                                 intermediate,
                             ),
-                            (layout.y_perm + (position * hidden * 2) as u64, hidden),
+                            (
+                                &packed,
+                                layout.y_perm + (position * hidden * 2) as u64,
+                                hidden,
+                            ),
                         ]) {
-                            target.extend(gpu_values(offset, width)?);
+                            target.extend(gpu_values(source, offset, width)?);
                         }
                     }
                     for (stage, (name, width)) in [

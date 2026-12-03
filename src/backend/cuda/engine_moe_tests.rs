@@ -47,11 +47,13 @@ fn resident_routed_wave_preserves_slots_and_shared_rows() -> Result<()> {
         );
     }
     let resident_bytes = layout.slot_bytes() * 10240;
+    // Each route adds a 4-byte index and two 2,048-word half rows at the live peak.
+    let routed_extra = (2048 - 16) * 8 * (4 + 2 * 2048 + 2 * 2048);
     let mut capacity = Capacity {
         layout,
         span_rows: 16640,
         wave_rows: 16,
-        device_expert_bytes: resident_bytes + 197_741_824,
+        device_expert_bytes: resident_bytes + routed_extra,
         peer_expert_bytes: 0,
         gpu0_layers: 40,
         host_expert_bytes: 1 << 30,
@@ -67,7 +69,7 @@ fn resident_routed_wave_preserves_slots_and_shared_rows() -> Result<()> {
     for (span_rows, workspace_rows) in [(4352, 4096), (16640, 16384)] {
         capacity.span_rows = span_rows;
         let (rows, extra) = routed_wave_rows(geometry, &capacity, workspace_rows, shared)?;
-        assert_eq!((rows, extra), (2048, 197_741_824));
+        assert_eq!((rows, extra), (2048, routed_extra));
         assert_eq!(capacity.device_expert_bytes - extra, resident_bytes);
         assert_eq!(capacity.wave_rows, 16);
         assert_eq!(capacity.slots_per_layer, vec![256; 40]);
@@ -76,26 +78,30 @@ fn resident_routed_wave_preserves_slots_and_shared_rows() -> Result<()> {
         crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
         crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
     ] {
-        let mixed_scratch = |rows| {
-            prefill_scratch_bytes_mixed_with_boundary(
-                rows,
-                16640,
-                8,
-                256,
-                2048,
-                (512, 1024),
-                (capacity.layout.fp8_slot(), boundary),
-            )
-        };
-        let extra = mixed_scratch(2048)? - mixed_scratch(16)?;
-        assert_ne!(extra, 197_741_824);
-        capacity.device_expert_bytes = resident_bytes + extra;
-        assert_eq!(
-            routed_wave_rows(geometry, &capacity, 16384, (1024, boundary))?,
-            (2048, extra),
-        );
+        // The shared phase uses three intermediate half rows, the output row and one scale.
+        let wide_shared_extra = (2048 - 16) * (8 * 4 + 2 * (3 * 16384 + 2048 + 1)) - 224;
+        for (shared_inter, expected) in [(1024, routed_extra), (16384, wide_shared_extra)] {
+            let mixed_scratch = |rows| {
+                prefill_scratch_bytes_mixed_with_boundary(
+                    rows,
+                    16640,
+                    8,
+                    256,
+                    2048,
+                    (512, shared_inter as usize),
+                    (capacity.layout.fp8_slot(), boundary),
+                )
+            };
+            let extra = mixed_scratch(2048)? - mixed_scratch(16)?;
+            assert_eq!(extra, expected);
+            capacity.device_expert_bytes = resident_bytes + extra;
+            assert_eq!(
+                routed_wave_rows(geometry, &capacity, 16384, (shared_inter, boundary))?,
+                (2048, extra),
+            );
+        }
     }
-    capacity.device_expert_bytes = resident_bytes + 197_741_824;
+    capacity.device_expert_bytes = resident_bytes + routed_extra;
     capacity.device_expert_bytes -= 1;
     let (rows, extra) = routed_wave_rows(geometry, &capacity, 16384, shared)?;
     assert_eq!(rows, 2047);
