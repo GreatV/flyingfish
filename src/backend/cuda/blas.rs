@@ -3085,6 +3085,93 @@ fn linear_f32_with(
     Ok(())
 }
 
+/// `y = x weight^T + beta y` over `batches` of `pixels` rows. The activation batch stride
+/// may exceed `pixels * input` (the stride-1 pad gap is `2 * input`).
+/// # Safety
+/// Pointers cover the strided matrices.
+/// Their allocations and ordering remain valid until the stream completes.
+pub(crate) unsafe fn linear_f32_strided_batch_on(
+    blas: &CudaBlas,
+    weight: super::contracts::Tensor<f32, 2>,
+    (x, x_stride): (u64, i64),
+    (y, y_stride): (u64, i64),
+    (batches, pixels): (u32, u32),
+    beta: f32,
+) -> Result<()> {
+    weight.validate()?;
+    let output = weight.shape[0] as usize;
+    let input = weight.shape[1] as usize;
+    let rows = pixels as usize;
+    checked_dims(rows, output, input)?;
+    ensure!(
+        batches > 0
+            && weight.shape == [output as u32, input as u32]
+            && weight.stride == [input as u64, 1]
+            && x != 0
+            && y != 0
+            && x % 4 == 0
+            && y % 4 == 0
+            && x_stride > 0
+            && y_stride > 0
+            && beta.is_finite(),
+        "strided F32 linear layout"
+    );
+    let dense_x = i64::try_from(rows)? * i64::try_from(input)?;
+    let dense_y = i64::try_from(rows)? * i64::try_from(output)?;
+    ensure!(
+        x_stride >= dense_x && y_stride == dense_y,
+        "strided F32 linear batch pitch"
+    );
+    let dense_x_elems = u64::try_from(dense_x)?;
+    let x_bytes = u64::from(batches - 1)
+        .checked_mul(u64::try_from(x_stride)?)
+        .and_then(|lead| lead.checked_add(dense_x_elems))
+        .and_then(|elems| elems.checked_mul(size_of::<f32>() as u64))
+        .context("strided F32 activation span overflow")?;
+    let y_bytes = u64::from(batches)
+        .checked_mul(u64::try_from(y_stride)?)
+        .and_then(|elems| elems.checked_mul(size_of::<f32>() as u64))
+        .context("strided F32 output span overflow")?;
+    ensure!(
+        super::contracts::spans_disjoint(weight.ptr, weight.span_bytes, y, y_bytes)?,
+        "strided F32 weight overlaps output"
+    );
+    ensure!(
+        super::contracts::spans_disjoint(x, x_bytes, y, y_bytes)?,
+        "strided F32 activation overlaps output"
+    );
+    let alpha = 1f32;
+    unsafe {
+        bs::cublasGemmStridedBatchedEx(
+            *blas.handle(),
+            bs::cublasOperation_t::CUBLAS_OP_T,
+            bs::cublasOperation_t::CUBLAS_OP_N,
+            output as i32,
+            pixels as i32,
+            input as i32,
+            (&alpha as *const f32).cast(),
+            weight.ptr as *const core::ffi::c_void,
+            bs::cudaDataType_t::CUDA_R_32F,
+            input as i32,
+            0,
+            x as *const core::ffi::c_void,
+            bs::cudaDataType_t::CUDA_R_32F,
+            input as i32,
+            x_stride,
+            (&beta as *const f32).cast(),
+            y as *mut core::ffi::c_void,
+            bs::cudaDataType_t::CUDA_R_32F,
+            output as i32,
+            y_stride,
+            i32::try_from(batches)?,
+            bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+        )
+        .result()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn batched_f32_on(
     blas: &CudaBlas,
     left: super::contracts::Tensor<f32, 3>,
@@ -3165,6 +3252,22 @@ pub(crate) fn batched_f32_on(
 }
 
 impl Blas {
+    /// `y = x weight^T + beta y` over `batches` of `pixels` rows. The activation batch stride
+    /// may exceed `pixels * input` (the stride-1 pad gap is `2 * input`).
+    /// # Safety
+    /// Pointers cover the strided matrices.
+    /// Their allocations and ordering remain valid until the stream completes.
+    pub(crate) unsafe fn linear_f32_strided_batch(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        x: (u64, i64),
+        y: (u64, i64),
+        tile: (u32, u32),
+        beta: f32,
+    ) -> Result<()> {
+        unsafe { linear_f32_strided_batch_on(&self.decode, weight, x, y, tile, beta) }
+    }
+
     pub(crate) fn batched_f32(
         &self,
         left: super::contracts::Tensor<f32, 3>,

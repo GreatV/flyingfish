@@ -1283,6 +1283,62 @@ extern "C" __global__ void causal_frame_im2col_f32(
     frame_im2col(x,a,channels,height,width,out_w,kt,k,stride,pad,first,rows,layout,1,false);
 }
 
+// Stride 1: dst [rows+2, width+2, channels], source reflect(row0+py-1, height), reflect(px-1, width).
+// Stride 2: four grids [rows+1, width/2+1, channels], p = 2*(y%2)+(x%2). Slot s stores
+// reflect(parity+2*(row0+s)). raw == n reflects to n-2. raw > n is unread and stores 0.
+extern "C" __global__ void encoder_tap_pad_f32(
+    const float* x, float* dst, uint32_t channels, uint32_t height, uint32_t width,
+    uint32_t stride, uint32_t row0, uint32_t rows) {
+    if (!vision_flat_launch() || !x || !dst || !channels || height < 2 || width < 2 || rows == 0 ||
+        (stride != 1 && stride != 2) || height >= (1u << 20) || width >= (1u << 20) ||
+        row0 > (1u << 20) || rows > (1u << 20)) {
+        __trap();
+        return;
+    }
+    if (stride == 1) {
+        if (row0 + rows > height) { __trap(); return; }
+        const uint32_t pw = width + 2, ph = rows + 2;
+        const uint64_t count = uint64_t(ph) * pw * channels;
+        for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+             i += uint64_t(gridDim.x) * 256) {
+            const uint32_t c = uint32_t(i % channels);
+            const uint64_t pixel = i / channels;
+            const uint32_t px = uint32_t(pixel % pw);
+            const uint32_t py = uint32_t(pixel / pw);
+            const int sy = reflect_index(int(row0 + py) - 1, int(height));
+            const int sx = reflect_index(int(px) - 1, int(width));
+            dst[i] = x[(uint64_t(sy) * width + uint64_t(sx)) * channels + c];
+        }
+        return;
+    }
+    if (row0 + rows > height / 2) {
+        __trap();
+        return;
+    }
+    const uint32_t gw = width / 2 + 1, gh = rows + 1;
+    const uint64_t grid = uint64_t(gh) * gw;
+    const uint64_t count = grid * 4 * channels;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint32_t c = uint32_t(i % channels);
+        const uint64_t t = i / channels;
+        const uint32_t p = uint32_t(t / grid);
+        const uint64_t u = t - uint64_t(p) * grid;
+        const uint32_t px = uint32_t(u % gw);
+        const uint32_t py = uint32_t(u / gw);
+        const uint32_t parity_y = p / 2, parity_x = p - parity_y * 2;
+        const int raw_y = int(parity_y + 2 * (row0 + py));
+        const int raw_x = int(parity_x + 2 * px);
+        if (raw_y > int(height) || raw_x > int(width)) {
+            dst[i] = 0.0f;
+            continue;
+        }
+        const int sy = reflect_index(raw_y, int(height));
+        const int sx = reflect_index(raw_x, int(width));
+        dst[i] = x[(uint64_t(sy) * width + uint64_t(sx)) * channels + c];
+    }
+}
+
 // GroupNorm/SiLU: layout 0 NHWC, 1 NCHW; arithmetic 0 two-pass/1024 threads, 1 Welford/512 threads.
 extern "C" __global__ __launch_bounds__(1024) void group_norm_silu_f32(
     const float* x, const float* gamma, const float* beta, float* y, uint64_t pixels,
