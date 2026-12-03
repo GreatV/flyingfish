@@ -333,6 +333,7 @@ pub(crate) enum LinearWeightRef {
         layout: Fp8ScaleLayout,
     },
     NvFp4 {
+        #[cfg(feature = "cuda")]
         codes: Tensor<u8, 2>,
         #[cfg(feature = "cuda")]
         scale: Tensor<u8, 2>,
@@ -1974,6 +1975,7 @@ impl WeightCatalog {
                         "NVFP4 native linear weights require CUDA: {name}"
                     );
                     Ok(LinearWeightRef::NvFp4 {
+                        #[cfg(feature = "cuda")]
                         codes,
                         #[cfg(feature = "cuda")]
                         scale,
@@ -2015,22 +2017,100 @@ struct BoundProjection {
     invariant_rows: usize,
 }
 
+/// Activation codes and scales of one layer's native projections, sized by its widest one.
+struct NativeBuffers {
+    codes: CudaSlice<u8>,
+    scales: CudaSlice<f32>,
+    rows: u32,
+    k: u32,
+}
+
+impl NativeBuffers {
+    fn new(stream: &Arc<CudaStream>, rows: u32, k: u32) -> Result<Self> {
+        let elements = u64::from(rows) * u64::from(k);
+        let cells = u64::from(rows) * u64::from(k.div_ceil(128));
+        ensure!(
+            cells.div_ceil(4) <= i32::MAX as u64,
+            "FP8 quantization grid overflow"
+        );
+        let codes = stream.alloc_zeros(usize::try_from(elements)?)?;
+        let scales = stream.alloc_zeros(usize::try_from(cells)?)?;
+        Ok(Self {
+            codes,
+            scales,
+            rows,
+            k,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn allocation_bytes(&self) -> usize {
+        self.codes.len() + self.scales.len() * std::mem::size_of::<f32>()
+    }
+}
+
 pub(crate) struct NativeProjection {
     weight: LinearWeightRef,
-    shape: [u32; 2],
+    k: u32,
     quant: CudaFunction,
-    _keepalive: (CudaSlice<u8>, CudaSlice<f32>),
+    buffers: Arc<NativeBuffers>,
     codes_view: crate::backend::cuda::contracts::Tensor<u8, 2>,
     scales_view: crate::backend::cuda::contracts::Tensor<f32, 2>,
 }
 
 impl NativeProjection {
+    /// The bytes of the activation buffers. The projections of a layer share one pair, so a sum over
+    /// them counts the pair once per projection that owns its own.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn allocation_bytes(&self) -> usize {
+        self.buffers.allocation_bytes()
+    }
+
     pub(crate) fn new(
         ops: &Fp8Ops,
         stream: &Arc<CudaStream>,
         weight: LinearWeightRef,
         rows: u32,
     ) -> Result<Self> {
+        let k = Self::checked(weight, rows)?;
+        let buffers = Arc::new(NativeBuffers::new(stream, rows, k)?);
+        Self::in_buffers(ops, stream, weight, rows, buffers)
+    }
+
+    /// `buffers` serves every native projection of the layer: they run one after another on one stream.
+    fn in_buffers(
+        ops: &Fp8Ops,
+        stream: &Arc<CudaStream>,
+        weight: LinearWeightRef,
+        rows: u32,
+        buffers: Arc<NativeBuffers>,
+    ) -> Result<Self> {
+        let k = Self::checked(weight, rows)?;
+        ensure!(
+            rows == buffers.rows && k <= buffers.k,
+            "native projection exceeds the layer's activation buffers"
+        );
+        let codes_view =
+            super::contracts::view(&buffers.codes, stream, 0, [rows, k], [u64::from(k), 1])?;
+        let scales_view = super::contracts::view(
+            &buffers.scales,
+            stream,
+            0,
+            [rows, k.div_ceil(128)],
+            [u64::from(k.div_ceil(128)), 1],
+        )?;
+        Ok(Self {
+            weight,
+            k,
+            quant: ops.quant_block_f32.clone(),
+            buffers,
+            codes_view,
+            scales_view,
+        })
+    }
+
+    /// The input width of `weight` for `rows` rows, after the layout checks of a native projection.
+    fn checked(weight: LinearWeightRef, rows: u32) -> Result<u32> {
         let LinearWeightRef::Fp8 {
             codes,
             scale,
@@ -2050,36 +2130,7 @@ impl NativeProjection {
             rows > 0 && rows <= i32::MAX as u32,
             "invalid native projection rows"
         );
-        let k = codes.shape[1];
-        let elements = u64::from(rows) * u64::from(k);
-        let cells = u64::from(rows) * u64::from(k.div_ceil(128));
-        ensure!(
-            cells.div_ceil(4) <= i32::MAX as u64,
-            "FP8 quantization grid overflow"
-        );
-        let codes = stream.alloc_zeros(usize::try_from(elements)?)?;
-        let scales = stream.alloc_zeros(usize::try_from(cells)?)?;
-        let codes_view = super::contracts::view(&codes, stream, 0, [rows, k], [u64::from(k), 1])?;
-        let scales_view = super::contracts::view(
-            &scales,
-            stream,
-            0,
-            [rows, k.div_ceil(128)],
-            [u64::from(k.div_ceil(128)), 1],
-        )?;
-        Ok(Self {
-            weight,
-            shape: [rows, k],
-            quant: ops.quant_block_f32.clone(),
-            _keepalive: (codes, scales),
-            codes_view,
-            scales_view,
-        })
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(crate) fn allocation_bytes(&self) -> usize {
-        self._keepalive.0.len() + self._keepalive.1.len() * std::mem::size_of::<f32>()
+        Ok(codes.shape[1])
     }
 
     pub(crate) fn run(
@@ -2089,13 +2140,11 @@ impl NativeProjection {
         x: Tensor<bf16, 2>,
         y: &TensorMut<bf16, 2>,
     ) -> Result<()> {
-        let shape = match self.weight {
-            LinearWeightRef::Fp8 { codes, .. } => codes.shape,
-            LinearWeightRef::NvFp4 { codes, .. } => [codes.shape[0], codes.shape[1] * 2],
-            LinearWeightRef::Bf16(weight) => weight.shape,
+        let LinearWeightRef::Fp8 { codes: weight, .. } = self.weight else {
+            unreachable!("native projection requires FP8 weights")
         };
-        validate_call(shape, x, &y.0)?;
-        let [capacity, k] = self.shape;
+        validate_call(weight.shape, x, &y.0)?;
+        let (capacity, k) = (self.buffers.rows, self.k);
         let m = x.shape[0];
         ensure!(
             m > 0 && m <= capacity && x.shape[1] == k,
@@ -2427,28 +2476,50 @@ impl LayerLinearPlan {
         Ok(())
     }
     pub fn prepare_native(&self, ops: &Fp8Ops, stream: &Arc<CudaStream>, rows: u32) -> Result<()> {
-        for projection in self.projections.values() {
-            #[cfg(feature = "cuda")]
-            let native = projection.prefill.is_none()
-                && matches!(projection.resident, LinearWeightRef::Fp8 { .. });
-            #[cfg(feature = "rocm")]
-            let native = matches!(
+        #[cfg(feature = "cuda")]
+        let is_native = |projection: &BoundProjection| {
+            projection.prefill.is_none()
+                && matches!(projection.resident, LinearWeightRef::Fp8 { .. })
+        };
+        #[cfg(feature = "rocm")]
+        let is_native = |projection: &BoundProjection| {
+            matches!(
                 projection.resident,
                 LinearWeightRef::Fp8 {
                     scale: Fp8ScaleRef::F32(_),
                     ..
                 }
-            );
-            if native {
-                let mut native = projection.native.borrow_mut();
-                ensure!(native.is_none(), "native projection already bound");
-                *native = Some(NativeProjection::new(
-                    ops,
-                    stream,
-                    projection.resident,
-                    rows,
-                )?);
-            }
+            )
+        };
+        let widest = self
+            .projections
+            .values()
+            .filter(|projection| is_native(projection))
+            .filter_map(|projection| match projection.resident {
+                LinearWeightRef::Fp8 { codes, .. } => Some(codes.shape[1]),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        if widest == 0 {
+            return Ok(());
+        }
+        // One pair of activation buffers serves the layer's native projections.
+        let buffers = Arc::new(NativeBuffers::new(stream, rows, widest)?);
+        for projection in self
+            .projections
+            .values()
+            .filter(|projection| is_native(projection))
+        {
+            let mut native = projection.native.borrow_mut();
+            ensure!(native.is_none(), "native projection already bound");
+            *native = Some(NativeProjection::in_buffers(
+                ops,
+                stream,
+                projection.resident,
+                rows,
+                Arc::clone(&buffers),
+            )?);
         }
         Ok(())
     }
@@ -3630,8 +3701,8 @@ mod tests {
             let x_view = view(&x, s, 0, [m as u32, k as u32], [k as u64, 1])?;
             let projection = NativeProjection::new(&ops, s, weight, m as u32)?;
             projection.run(&ops, s, x_view, &output)?;
-            let codes = s.clone_dtoh(&projection._keepalive.0)?;
-            let scales = s.clone_dtoh(&projection._keepalive.1)?;
+            let codes = s.clone_dtoh(&projection.buffers.codes)?;
+            let scales = s.clone_dtoh(&projection.buffers.scales)?;
             let result = s.clone_dtoh(&y)?;
             for row in 0..m {
                 for g in 0..groups {
@@ -3915,8 +3986,8 @@ mod tests {
                             } else {
                                 run()?;
                             }
-                            let actual_codes = stream.clone_dtoh(&native._keepalive.0)?;
-                            let actual_scales = stream.clone_dtoh(&native._keepalive.1)?;
+                            let actual_codes = stream.clone_dtoh(&native.buffers.codes)?;
+                            let actual_scales = stream.clone_dtoh(&native.buffers.scales)?;
                             ensure!(
                                 actual_codes == codes
                                     && actual_scales
