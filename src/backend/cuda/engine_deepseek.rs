@@ -83,6 +83,44 @@ struct EngramLayer {
     )>,
 }
 
+struct EngramMask {
+    device: CudaSlice<u8>,
+    host: Vec<u8>,
+    known: usize,
+}
+
+impl EngramMask {
+    fn new(s: &Arc<CudaStream>, rows: usize) -> Result<Self> {
+        Ok(Self {
+            device: s.alloc_zeros(rows)?,
+            host: vec![0; rows],
+            known: 0,
+        })
+    }
+
+    fn update(&mut self, s: &Arc<CudaStream>, rows: usize, mask: Option<&[bool]>) -> Result<()> {
+        let known = std::mem::take(&mut self.known);
+        ensure!(
+            rows > 0 && rows <= self.host.len() && mask.is_none_or(|m| m.len() == rows),
+            "Engram mask extent"
+        );
+        let value = |i: usize| u8::from(mask.is_none_or(|m| m[i]));
+        let changed = |i: &usize| *i >= known || self.host[*i] != value(*i);
+        if let Some(start) = (0..rows).find(changed) {
+            let end = (start + 1..rows).rfind(changed).unwrap_or(start) + 1;
+            for (offset, byte) in self.host[start..end].iter_mut().enumerate() {
+                *byte = value(start + offset);
+            }
+            s.memcpy_htod(
+                &self.host[start..end],
+                &mut self.device.slice_mut(start..end),
+            )?;
+        }
+        self.known = known.max(rows);
+        Ok(())
+    }
+}
+
 pub(super) struct DeepseekEngram {
     pub(super) service: crate::engram::EngramService,
     layers: Vec<EngramLayer>,
@@ -91,7 +129,7 @@ pub(super) struct DeepseekEngram {
     projection: CudaSlice<bf16>,
     output: CudaSlice<bf16>,
     gates: CudaSlice<f32>,
-    mask: CudaSlice<u8>,
+    mask: EngramMask,
     rows: usize,
     width: usize,
     hidden: usize,
@@ -100,6 +138,12 @@ pub(super) struct DeepseekEngram {
 }
 
 impl DeepseekEngram {
+    pub(super) fn reset(&mut self) {
+        self.service.reset();
+        self.prepared = None;
+        self.mask.known = 0;
+    }
+
     fn load_weights(&mut self, loader: &mut super::super::weights::Loader) -> Result<()> {
         let n = (self.copies + 1) * self.hidden;
         let k = self.width * crate::engram::ENGRAM_HEAD_DIM;
@@ -187,7 +231,7 @@ impl DeepseekEngram {
             projection: s.alloc_zeros(rows * (copies + 1) * hidden)?,
             output: s.alloc_zeros(rows * copies * hidden)?,
             gates: s.alloc_zeros(rows * copies)?,
-            mask: s.alloc_zeros(rows)?,
+            mask: EngramMask::new(s, rows)?,
             rows,
             width,
             hidden,
@@ -197,6 +241,7 @@ impl DeepseekEngram {
     }
 
     fn bind(&mut self, device: &Device, hc: &HcRuntime, seq: SeqRef, epsilon: f32) -> Result<()> {
+        self.mask.known = 0;
         use super::super::{
             gated_residual::{GatedResidualPlan, GatedResidualViews},
             quantize::{Fp8LookupProjection, Fp8LookupViews},
@@ -268,7 +313,7 @@ impl DeepseekEngram {
                             [self.copies as u32, self.hidden as u32],
                             [self.hidden as u64, 1],
                         )?,
-                        mask: view(&self.mask, s, 0, [r], [1])?,
+                        mask: view(&self.mask.device, s, 0, [r], [1])?,
                         output: view(&self.output, s, 0, shape, stride)?,
                         gates: view(
                             &self.gates,
@@ -296,6 +341,7 @@ impl DeepseekEngram {
         text_mask: Option<&[bool]>,
     ) -> Result<()> {
         self.prepared = None;
+        let known_mask = std::mem::take(&mut self.mask.known);
         ensure!(
             !ids.is_empty() && ids.len() <= self.rows,
             "Engram request exceeds bound rows"
@@ -310,11 +356,8 @@ impl DeepseekEngram {
                 &mut layer.records.slice_mut(..native.records.len()),
             )?;
         }
-        let mask: Vec<u8> = text_mask.map_or_else(
-            || vec![1; ids.len()],
-            |v| v.iter().map(|&v| u8::from(v)).collect(),
-        );
-        stream.memcpy_htod(&mask, &mut self.mask.slice_mut(..ids.len()))?;
+        self.mask.known = known_mask;
+        self.mask.update(stream, ids.len(), text_mask)?;
         self.prepared = Some((position, ids.len()));
         Ok(())
     }
@@ -2000,10 +2043,69 @@ pub struct DeepseekFfn {
     projected_shared: Option<CudaSlice<bf16>>,
     eps: f32,
     tiered: bool,
+    route_readback: Option<RouteReadback>,
     #[cfg(feature = "cuda")]
     pub(super) graphs: Vec<(CudaGraph, CudaGraph)>,
     #[cfg(feature = "cuda")]
     verify_graphs: std::collections::BTreeMap<usize, Vec<(CudaGraph, CudaGraph)>>,
+}
+
+struct RouteReadback {
+    ids: crate::backend::gpu::PinnedHostSlice<i32>,
+    weights: crate::backend::gpu::PinnedHostSlice<f32>,
+    destinations: (*mut i32, *mut f32),
+}
+
+impl RouteReadback {
+    fn new(s: &Arc<CudaStream>, rows: usize, top_k: usize) -> Result<Self> {
+        let choices = rows
+            .checked_mul(top_k)
+            .filter(|&v| v > 0)
+            .context("route receipt capacity")?;
+        let mut ids = copy::pinned_zeros(s.context(), choices)?;
+        let mut weights = copy::pinned_zeros(s.context(), choices)?;
+        let destinations = (ids.as_mut_ptr()?, weights.as_mut_ptr()?);
+        Ok(Self {
+            ids,
+            weights,
+            destinations,
+        })
+    }
+
+    fn read(
+        &mut self,
+        s: &Arc<CudaStream>,
+        ids: &CudaSlice<i32>,
+        weights: &CudaSlice<f32>,
+        count: usize,
+    ) -> Result<(&[i32], &[f32])> {
+        ensure!(
+            count > 0
+                && count <= self.ids.len()
+                && count <= self.weights.len()
+                && count <= ids.len()
+                && count <= weights.len(),
+            "live route choices exceed readback capacity"
+        );
+        let (id_ptr, id_guard) = ids.device_ptr(s);
+        let (weight_ptr, weight_guard) = weights.device_ptr(s);
+        let _source_reads = (id_guard, weight_guard);
+        // The pinned owners move with their addresses. Each call drains both writes before releasing the exclusive borrow.
+        let (id_out, weight_out) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(self.destinations.0, count),
+                std::slice::from_raw_parts_mut(self.destinations.1, count),
+            )
+        };
+        let copied = unsafe {
+            copy::dtoh_async(id_out, id_ptr, s)
+                .and_then(|()| copy::dtoh_async(weight_out, weight_ptr, s))
+        };
+        let drained = s.synchronize();
+        copied?;
+        drained?;
+        Ok((id_out, weight_out))
+    }
 }
 
 struct DeepseekFfnRun<'a> {
@@ -2162,6 +2264,7 @@ impl DeepseekFfn {
                 .max(1),
             )?,
             tiered: false,
+            route_readback: None,
             eps: spec.rms_eps,
         })
     }
@@ -2378,6 +2481,7 @@ impl DeepseekFfn {
             bound.slots = Some(s.alloc_zeros(g.experts * w4a8::W4A8_SLOT_POINTERS)?);
             s.memset_zeros(&mut bound.slot_valid.slice_mut(..))?;
         }
+        self.route_readback = Some(RouteReadback::new(s, self.rows, g.top_k)?);
         self.tiered = true;
         Ok(())
     }
@@ -2460,6 +2564,9 @@ impl DeepseekFfn {
         self.contributions = s.alloc_zeros(rows * g.top_k * g.hidden)?;
         self.prefill = prefill;
         self.shared_out = output;
+        if self.tiered {
+            self.route_readback = Some(RouteReadback::new(s, rows, g.top_k)?);
+        }
         self.rows = rows;
         Ok(())
     }
@@ -2629,6 +2736,28 @@ impl DeepseekFfn {
                 eps: self.eps,
             },
         )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn take_replay_graphs(
+        &mut self,
+        rows: usize,
+        layers: usize,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<(CudaGraph, CudaGraph)>> {
+        let bank = if rows == 1 {
+            &mut self.graphs
+        } else {
+            self.verify_graphs
+                .get_mut(&rows)
+                .context("DeepSeek verify graph shape missing")?
+        };
+        ensure!(
+            layers > 0 && bank.len() == layers,
+            "DeepSeek decode graphs are not captured"
+        );
+        preflight()?;
+        Ok(std::mem::take(bank))
     }
 
     /// One decode step of `rows` rows (model definition MoE.forward over the
@@ -2812,9 +2941,14 @@ impl DeepseekFfn {
         slots: &mut super::moe::Slots,
     ) -> Result<()> {
         ensure!(self.tiered, "DeepSeek tier executor is not bound");
-        let count = rows * self.geometry.top_k;
-        let ids = s.clone_dtoh(&self.ids.slice(..count))?;
-        let weights = s.clone_dtoh(&self.route_weights.slice(..count))?;
+        let count = rows
+            .checked_mul(self.geometry.top_k)
+            .context("live route choices overflow")?;
+        let (ids, weights) = self
+            .route_readback
+            .as_mut()
+            .context("missing tier route receipt")?
+            .read(s, &self.ids, &self.route_weights, count)?;
         #[cfg(test)]
         let tiers = SUPPLY_CENSUS.with(|records| -> Result<Option<Vec<u8>>> {
             if records.borrow().is_none() {
@@ -2833,7 +2967,7 @@ impl DeepseekFfn {
                 .collect::<Result<Vec<_>>>()?;
             Ok(Some(tiers))
         })?;
-        let refills = slots.resolve_native(u32::try_from(layer)?, &ids, &weights)?;
+        let refills = slots.resolve_native(u32::try_from(layer)?, ids, weights)?;
         #[cfg(not(test))]
         let _ = refills;
         #[cfg(test)]
@@ -3268,25 +3402,16 @@ impl Engine {
             .deepseek_ffn
             .as_mut()
             .context("DeepSeek graph FFN missing")?;
-        let graphs = if rows == 1 {
-            std::mem::take(&mut ffn.graphs)
-        } else {
-            ffn.verify_graphs
-                .remove(&rows)
-                .context("DeepSeek verify graph shape missing")?
-        };
-        ensure!(
-            graphs.len() == self.config.num_hidden_layers,
-            "DeepSeek decode graphs are not captured"
-        );
         let slots = self
             .moe_slots
             .as_mut()
             .context("DeepSeek graph tier slots missing")?;
-        if !slots.request_open {
-            slots.begin_staging_request()?;
-        }
-        slots.begin_token()?;
+        let graphs = ffn.take_replay_graphs(rows, self.config.num_hidden_layers, || {
+            if !slots.request_open {
+                slots.begin_staging_request()?;
+            }
+            slots.begin_token()
+        })?;
         let executed = (|| -> Result<()> {
             for (layer, (prefix, suffix)) in graphs.iter().enumerate() {
                 #[cfg(test)]
@@ -4535,7 +4660,7 @@ mod tests {
             floats!(s.clone_dtoh(values)?);
         }
         let engram = engine.deepseek_engram.as_ref().context("Engram missing")?;
-        bytes.extend(s.clone_dtoh(&engram.mask)?);
+        bytes.extend(s.clone_dtoh(&engram.mask.device)?);
         for layer in &engram.layers {
             bytes.extend(s.clone_dtoh(&layer.records)?);
         }
@@ -4616,9 +4741,104 @@ mod tests {
                     == engine.config.num_hidden_layers,
             "successful capture changed state or published an incomplete vector"
         );
+        let ffn = engine.deepseek_ffn.as_mut().context("FFN missing")?;
+        let handles: Vec<_> = ffn
+            .graphs
+            .iter()
+            .map(|(a, b)| (a.cu_graph_exec(), b.cu_graph_exec()))
+            .collect();
+        let slots = engine.moe_slots.as_mut().context("missing slots")?;
+        let opened = !slots.request_open;
+        if opened {
+            slots.begin_staging_request()?;
+        }
+        slots.begin_token()?;
+        let failure =
+            ffn.take_replay_graphs(1, engine.config.num_hidden_layers, || slots.begin_token());
+        ensure!(failure.is_err(), "open token passed graph preflight");
+        ensure!(
+            ffn.graphs
+                .iter()
+                .map(|(a, b)| (a.cu_graph_exec(), b.cu_graph_exec()))
+                .eq(handles),
+            "preflight dropped live graph handles"
+        );
+        slots.finish_token()?;
+        if opened {
+            slots.end_request()?;
+        }
         println!("PASS COMPOSITION_CAPTURE_SUCCESS raw_state_bits=0 complete_vector=true");
         engine.deepseek_ffn.as_mut().context("FFN missing")?.graphs = graphs;
         engine.closure = ready;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA graphs"]
+    fn graph_preflight_preserves_replay_shapes_gpu() -> Result<()> {
+        use cudarc::driver::sys;
+        let config = serde_json::from_str(include_str!(
+            "../../../tests/data/deepseek41-flash-config.json"
+        ))?;
+        let spec = ModelSpec::deepseek_v41(&config, &serde_json::Value::Null)?;
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let mut ffn = DeepseekFfn::new(&device.ctx, s, &spec, 1, 4)?;
+        let mut sentinel = s.clone_htod(&[37u32])?;
+        let sentinel_ptr = sentinel.device_ptr(s).0;
+        s.synchronize()?;
+        let record = || -> Result<CudaGraph> {
+            s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            unsafe { crate::backend::cuda::copy::memset_words(sentinel_ptr, 0, 1, s)? };
+            crate::backend::cuda::skinny_fault::end_capture(
+                s.clone(),
+                sys::CUgraphInstantiate_flags(0),
+            )?
+            .context("empty sentinel capture")
+        };
+        for rows in 1..=4 {
+            let mut bank = Vec::new();
+            for _ in 0..40 {
+                bank.push((record()?, record()?));
+            }
+            if rows == 1 {
+                ffn.graphs = bank;
+            } else {
+                ffn.verify_graphs.insert(rows, bank);
+            }
+        }
+        for rows in 1..=4 {
+            let bank = if rows == 1 {
+                &ffn.graphs
+            } else {
+                &ffn.verify_graphs[&rows]
+            };
+            let original = bank
+                .iter()
+                .map(|(a, b)| (a.cu_graph_exec(), b.cu_graph_exec()))
+                .collect::<Vec<_>>();
+            assert!(
+                ffn.take_replay_graphs(rows, 40, || anyhow::bail!("token already open"))
+                    .is_err()
+            );
+            assert!(
+                ffn.take_replay_graphs(rows, 39, || panic!(
+                    "invalid shape reached token preflight"
+                ))
+                .is_err()
+            );
+            assert_eq!(s.clone_dtoh(&sentinel)?, [37]);
+            let live = ffn.take_replay_graphs(rows, 40, || Ok(()))?;
+            assert!(
+                live.iter()
+                    .map(|(a, b)| (a.cu_graph_exec(), b.cu_graph_exec()))
+                    .eq(original)
+            );
+            live[0].0.launch()?;
+            assert_eq!(s.clone_dtoh(&sentinel)?, [0]);
+            s.memcpy_htod(&[37], &mut sentinel)?;
+        }
         Ok(())
     }
 
@@ -5935,10 +6155,9 @@ mod tests {
                     .records
                     .slice_mut(..record_size * rows),
             )?;
-            s.memcpy_htod(
-                &vec![u8::from(cell.text_mask[p]); rows],
-                &mut runtime.mask.slice_mut(..rows),
-            )?;
+            runtime
+                .mask
+                .update(s, rows, Some(&vec![cell.text_mask[p]; rows]))?;
             for graph in [false, true] {
                 s.memcpy_htod(
                     &input.repeat(rows),
@@ -6029,7 +6248,7 @@ mod tests {
                     if control == 0 { &rotated } else { &records },
                     &mut runtime.layers[index].records.slice_mut(..record_size),
                 )?;
-                s.memcpy_htod(&[u8::from(control != 1)], &mut runtime.mask.slice_mut(..1))?;
+                runtime.mask.update(s, 1, Some(&[control != 1]))?;
                 if control != 2 {
                     runtime.run(s, cell.layer, 1, hc)?;
                 }
@@ -6042,6 +6261,34 @@ mod tests {
             cell.key, controls[0], controls[1], controls[2]
         );
         Ok((defects, controls))
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn engram_mask_tracks_changed_spans_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let mut mask = EngramMask::new(s, 17)?;
+        mask.update(s, 17, None)?;
+        mask.update(s, 17, None)?;
+        assert_eq!(s.clone_dtoh(&mask.device)?, [1; 17]);
+        let mut mixed = [true; 17];
+        mixed[3] = false;
+        mixed[13] = false;
+        mask.update(s, 17, Some(&mixed))?;
+        assert_eq!(s.clone_dtoh(&mask.device)?, mixed.map(u8::from));
+        mask.update(s, 4, None)?;
+        let mut expected = [1; 17];
+        expected[13] = 0;
+        assert_eq!(s.clone_dtoh(&mask.device)?, expected);
+        mask.update(s, 17, None)?;
+        assert_eq!(s.clone_dtoh(&mask.device)?, [1; 17]);
+        assert!(mask.update(s, 17, Some(&[false])).is_err());
+        mask.update(s, 4, None)?;
+        mask.known = 0;
+        mask.update(s, 17, Some(&[false; 17]))?;
+        assert_eq!(s.clone_dtoh(&mask.device)?, [0; 17]);
+        Ok(())
     }
 
     #[test]
@@ -10271,6 +10518,32 @@ mod tests {
             error.contains("SwiGLU limit"),
             "geometry error {error:?} does not name the limit"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn tier_route_receipt_reuses_live_spans_gpu() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let mut receipt = RouteReadback::new(s, 17, 6)?;
+        let addresses = receipt.destinations;
+        let ids = (0..102).map(|i| (i * 37 + 3) % 384).collect::<Vec<i32>>();
+        let mut weights = (0..102).map(|i| (i as f32 + 1.) / 128.).collect::<Vec<_>>();
+        let dev_ids = s.clone_htod(&ids)?;
+        let mut dev_weights = s.clone_htod(&weights)?;
+        for (i, rows) in [1, 4, 17, 1].into_iter().enumerate() {
+            if i == 3 {
+                weights[0] = 0.9375;
+                s.memcpy_htod(&weights, &mut dev_weights)?;
+            }
+            let count = rows * 6;
+            let (actual_ids, actual_weights) = receipt.read(s, &dev_ids, &dev_weights, count)?;
+            assert_eq!(actual_ids, &ids[..count]);
+            assert_eq!(actual_weights, &weights[..count]);
+            assert_eq!(receipt.destinations, addresses);
+        }
+        assert!(receipt.read(s, &dev_ids, &dev_weights, 103).is_err());
+        Ok(())
     }
 
     #[test]
