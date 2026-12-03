@@ -1604,6 +1604,15 @@ impl SparseSites {
         Ok((Self::new(coordinates)?, source))
     }
     pub fn scaled_coordinates(&self, source_grid: u32, target_grid: u32) -> Result<Vec<[f32; 3]>> {
+        self.scale_sites(source_grid, target_grid, |_, point| point)
+    }
+
+    fn scale_sites<T>(
+        &self,
+        source_grid: u32,
+        target_grid: u32,
+        map: impl Fn(i32, [f32; 3]) -> T,
+    ) -> Result<Vec<T>> {
         ensure!(
             source_grid > 0 && target_grid > 1 && target_grid <= i32::MAX as u32,
             "invalid cascade grids"
@@ -1624,26 +1633,28 @@ impl SparseSites {
                 );
                 result[axis - 1] = scaled;
             }
-            coordinates.push(result);
+            coordinates.push(map(p[0], result));
         }
         Ok(coordinates)
     }
     pub fn round_unique(&self, source_grid: u32, target_grid: u32) -> Result<Self> {
-        let scaled = self.scaled_coordinates(source_grid, target_grid)?;
-        let coordinates: Vec<_> = self
-            .coordinates
+        let mut coordinates = self.scale_sites(source_grid, target_grid, |batch, point| {
+            let [x, y, z] = point.map(|v| v.round_ties_even() as i32);
+            [batch, x, y, z]
+        })?;
+        coordinates.sort_unstable();
+        coordinates.dedup();
+        coordinates.shrink_to_fit();
+        let sorted = coordinates
             .iter()
-            .zip(scaled)
-            .map(|(p, v)| {
-                [
-                    p[0],
-                    v[0].round_ties_even() as i32,
-                    v[1].round_ties_even() as i32,
-                    v[2].round_ties_even() as i32,
-                ]
-            })
+            .copied()
+            .enumerate()
+            .map(|(i, p)| (p, i as i32))
             .collect();
-        Ok(Self::deduplicate(coordinates)?.0)
+        Ok(Self {
+            coordinates,
+            sorted,
+        })
     }
 }
 
@@ -1653,6 +1664,59 @@ mod tests {
     use crate::checkpoint::MappedCheckpoint;
     use std::collections::BTreeMap;
     use std::path::Path;
+
+    #[test]
+    #[ignore = "requires published cascade coordinate fixtures; CPU only"]
+    fn sparse_cascade_quantization_matches_published_coordinates() -> Result<()> {
+        for (key, resolution, input_rows, output_rows) in [
+            (
+                "FF_PIXAL_PIPELINE_COTTAGE_1536_REFERENCE",
+                1536,
+                1_106_372,
+                26_702,
+            ),
+            (
+                "FF_PIXAL_PIPELINE_ROBOT_CRAB_1408_REFERENCE",
+                1408,
+                2_040_175,
+                43_632,
+            ),
+            (
+                "FF_PIXAL_PIPELINE_MULTIVIEW_1024_REFERENCE",
+                1024,
+                1_185_392,
+                17_324,
+            ),
+        ] {
+            let dir = std::env::var_os(key).with_context(|| format!("{key} required"))?;
+            let read = |stem: &str, name: &str, rows: usize| -> Result<Vec<[i32; 4]>> {
+                let bank = MappedCheckpoint::open_component(Path::new(&dir), stem)?;
+                ensure!(
+                    bank.tensor(name)?.shape() == [rows, 4],
+                    "invalid cascade coordinate extent"
+                );
+                Ok(integers(&bank, name)?.as_chunks::<4>().0.to_vec())
+            };
+            let input = read(
+                "shape_slat_decoder.blocks.3.4-call0-fixed-input",
+                "output.0.coords",
+                input_rows,
+            )?;
+            let expected = read("shape_slat-1-inputs", "noise.coords", output_rows)?;
+            let actual = SparseSites::new(input)?.round_unique(512, resolution / 16)?;
+            ensure!(
+                actual.coordinates() == expected,
+                "cascade coordinate mismatch for {key}"
+            );
+            for (index, &point) in expected.iter().enumerate() {
+                ensure!(
+                    actual.row(point) == Some(index as i32),
+                    "cascade lookup mismatch for {key}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn full_quadric(q: Quadric) -> [f64; 16] {
         let q = q.0;
@@ -4237,6 +4301,21 @@ mod tests {
             ties.coordinates(),
             &[[0, 0, 2, 2], [0, 2, 2, 2], [1, 0, 2, 2]]
         );
+        for (i, &point) in ties.coordinates().iter().enumerate() {
+            assert_eq!(ties.row(point), Some(i as i32));
+        }
+        let sites = SparseSites::new(vec![
+            [0, 511, 511, 511],
+            [0, 1, 0, 0],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+        ])?;
+        let rounded = sites.round_unique(512, 2)?;
+        assert_eq!(
+            rounded.coordinates(),
+            &[[0, 0, 0, 0], [0, 1, 1, 1], [1, 0, 0, 0]]
+        );
+        assert!(sites.round_unique(511, 2).is_err());
         assert!(SparseSites::new(vec![[0, 1, 2, 3], [0, 1, 2, 3]]).is_err());
         assert!(SparseSites::new(vec![[0, 0, -1, 0]]).is_err());
         assert!(SparseSites::new(vec![[1, 0, 0, 0], [0, 0, 0, 0]]).is_err());
