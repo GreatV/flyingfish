@@ -13,6 +13,34 @@ mod gates {
         Ok(std::path::PathBuf::from(dir))
     }
 
+    /// FP16 stored half (sm75) is refused before the checkpoint is read; sm80 and sm89 pass the
+    /// architecture check and fail on the missing checkpoint instead.
+    #[test]
+    #[ignore = "requires coordinator-granted GPU window"]
+    fn music3_syn_refuses_fp16_stored_half_before_reading_the_checkpoint_gpu() -> anyhow::Result<()>
+    {
+        use crate::backend::setup::DeviceArchitecture;
+        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        let device = Device::new(0)?;
+        let missing =
+            std::env::temp_dir().join(format!("ff-music3-syn-absent-{}", std::process::id()));
+        anyhow::ensure!(!missing.exists(), "{} exists", missing.display());
+        for (sm, refused) in [(75, true), (80, false), (89, false)] {
+            let mut d = device.clone();
+            d.info.arch = DeviceArchitecture::Cuda(sm);
+            let error = match Music3Syn::load(&missing, &d, 86) {
+                Ok(_) => anyhow::bail!("sm{sm} loaded from a missing directory"),
+                Err(error) => format!("{error:#}"),
+            };
+            anyhow::ensure!(
+                error.contains("requires native BF16 support") == refused,
+                "sm{sm}: {error}"
+            );
+        }
+        println!("MUSIC3_SYN_SM75_REFUSAL PASS sm75=refused sm80=passed sm89=passed");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE"]
     fn music3_syn_real_load_gpu() -> anyhow::Result<()> {
