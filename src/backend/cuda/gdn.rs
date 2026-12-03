@@ -2036,11 +2036,11 @@ mod tests {
         }
         let sig = |x: f32| 1. / (1. + (-x).exp());
         // 2026-12-03: chunkwise cells hold the state to 2x the measured BF16 chunkwise-vs-recurrent state floor (hv 32
-        // 3.03e-5, hv 48 1.42e-4); recurrent and fused cells, and hv 64 (per-channel gates; its chunkwise P2 stages
-        // compute in FP32 without 16-bit MMA operands), to 2e-5.
+        // 3.03e-5, hv 48 1.42e-4, hv 64 1.4256e-4 with the per-channel chunkwise stages on tensor-core products);
+        // recurrent and fused cells to 2e-5.
         let state_bound: f32 = match (cw_p2, hv) {
             (true, 32) => 6.06e-5,
-            (true, 48) => 2.85e-4,
+            (true, 48 | 64) => 2.85e-4,
             (_, 32 | 48 | 64) => 2e-5,
             _ => anyhow::bail!("no GDN state bound for hv {hv}"),
         };
@@ -5307,6 +5307,7 @@ mod tests {
                     (127, 127),
                     (129, 129),
                     (512, 509),
+                    (4096, 4096),
                 ][..],
             ),
             (GeometryCore::Selected, &[(5, 5), (65, 63), (512, 509)][..]),
@@ -5352,7 +5353,11 @@ mod tests {
             if !core.covered(&device) {
                 continue;
             }
-            for (rows, valid) in [(65, 63), (129, 129)] {
+            for (rows, valid) in [(65, 63), (129, 129), (4096, 4096)] {
+                // The production length runs on the core under test only.
+                if rows == 4096 && !matches!(core, GeometryCore::P2) {
+                    continue;
+                }
                 for graph in [false, true] {
                     let mut candidate = geometry_run_control(
                         &device,
