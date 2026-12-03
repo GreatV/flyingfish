@@ -313,6 +313,19 @@ extern "C" __global__ void speech_relative_attention_f32(
     }
 }
 
+extern "C" __global__ void speech_indexed_add_relu_f32(
+    const float* table, const int32_t* row, const float* addend, float* output,
+    uint32_t rows, uint32_t width) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 ||
+        gridDim.z != 1 || !table || !row || !addend || !output || !rows || !width) { __trap(); return; }
+    const int32_t index = *row;
+    if (index < 0 || uint32_t(index) >= rows) { __trap(); return; }
+    const float* selected = table + uint64_t(uint32_t(index)) * width;
+    for (uint64_t c = uint64_t(blockIdx.x) * 256 + threadIdx.x; c < width;
+         c += uint64_t(gridDim.x) * 256)
+        output[c] = fmaxf(__fadd_rn(addend[c], selected[c]), 0.0f);
+}
+
 // Rowwise scale for the layer-0 speaker kernels: input/output [lanes*rows, width],
 // scale [lanes*rows] one factor per row. Per-row arithmetic is lane-count invariant.
 extern "C" __global__ void speech_row_scale_f32(

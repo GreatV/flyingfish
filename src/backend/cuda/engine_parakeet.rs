@@ -207,6 +207,7 @@ pub struct ParakeetTdt {
     selection: CudaSlice<u32>,
     step_index: CudaSlice<i32>,
     gather: CudaFunction,
+    indexed_add_relu: CudaFunction,
     step_graphs: Option<(CudaGraph, CudaGraph)>,
     projected: Option<CudaSlice<f32>>,
     initialized: bool,
@@ -2361,6 +2362,8 @@ impl ParakeetTdt {
         let step_index = stream.alloc_zeros::<i32>(2)?;
         let gather =
             cubin::module(&device.ctx, "vision_ops")?.load_function("vision_row_gather_f32")?;
+        let indexed_add_relu = cubin::module(&device.ctx, "speech_ops")?
+            .load_function("speech_indexed_add_relu_f32")?;
         stream.synchronize()?;
         device.finish_upload()?;
         Ok(Self {
@@ -2380,6 +2383,7 @@ impl ParakeetTdt {
             selection,
             step_index,
             gather,
+            indexed_add_relu,
             step_graphs: None,
             projected: None,
             initialized: false,
@@ -2647,32 +2651,32 @@ impl ParakeetTdt {
     fn joint_device(&mut self, physical_rows: usize) -> Result<()> {
         let width = self.spec.decoder_hidden;
         let in_rows = u32::try_from(physical_rows).context("tdt projected rows")?;
-        {
-            let projected = self
-                .projected
-                .as_ref()
-                .context("decode projector missing")?;
-            ensure!(
-                projected.len() == physical_rows * width as usize,
-                "decode projected extent differs from decoder hidden size"
-            );
-            Self::gather_row(
-                &self.encoder.stream,
-                &self.gather,
-                projected,
-                &self.step_index,
-                1,
-                &mut self.joint_frame,
-                in_rows,
-            )?;
+        let projected = self
+            .projected
+            .as_ref()
+            .context("decode projector missing")?;
+        ensure!(
+            in_rows > 0
+                && width > 0
+                && physical_rows.checked_mul(width as usize) == Some(projected.len())
+                && self.cache.len() == width as usize
+                && self.joint_activated.len() == width as usize
+                && self.step_index.len() == 2,
+            "tdt indexed joint shape"
+        );
+        let frame = self.step_index.slice(1..2);
+        unsafe {
+            self.encoder
+                .stream
+                .launch_builder(&self.indexed_add_relu)
+                .arg(projected)
+                .arg(&frame)
+                .arg(&self.cache)
+                .arg(&mut self.joint_activated)
+                .arg(&in_rows)
+                .arg(&width)
+                .launch(flat(width as usize))?;
         }
-        self.encoder
-            .stream
-            .memcpy_dtod(&self.cache, &mut self.joint_sum)?;
-        self.encoder
-            .residual(&mut self.joint_sum, &self.joint_frame, 1.0)?;
-        self.encoder
-            .activate_into(&self.joint_sum, 1, width, 0, &mut self.joint_activated)?;
         self.encoder.linear_into(
             &self.joint_activated,
             1,
