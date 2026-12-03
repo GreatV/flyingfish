@@ -80,10 +80,14 @@ pub(crate) mod sophon_audio;
 mod sparse;
 pub mod state;
 #[cfg(feature = "cuda")]
+pub(crate) mod tcmqa_sm90;
+#[cfg(feature = "cuda")]
 mod top2;
 pub(crate) mod tree;
 pub mod verification;
 pub(crate) mod vision;
+#[cfg(feature = "cuda")]
+pub(crate) mod vision_sm90;
 pub mod weights;
 
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream};

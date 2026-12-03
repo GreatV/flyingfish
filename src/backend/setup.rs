@@ -162,9 +162,33 @@ pub(crate) const VAE_D64_SINGLE_PV_Q128: &str =
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const SM90_D128_SINGLE_PV: &str = "attention_sm90_d128_bidir_single_pv";
 #[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D128_CAUSAL: &str = "attention_sm90_d128_causal";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D128_BIDIR: &str = "attention_sm90_d128_bidir";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D128_PREFIX: &str = "attention_sm90_d128_prefix";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D128_WINDOW: &str = "attention_sm90_d128_window";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D256_CAUSAL: &str = "attention_sm90_d256_causal";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D256_BIDIR: &str = "attention_sm90_d256_bidir";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D256_WINDOW: &str = "attention_sm90_d256_window";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D256_SYMMETRIC: &str = "attention_sm90_d256_symmetric";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D512_CAUSAL: &str = "attention_sm90_d512_causal";
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D512_BIDIR: &str = "attention_sm90_d512_bidir";
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) const SM90_D64_WINDOWS_SINGLE_PV: &str = "attention_sm90_d64_bidir_windows_single_pv";
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const SM90_D128_SMEM_BYTES: u32 = 229_504;
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D256_SMEM_BYTES: u32 = 196_736;
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const SM90_D512_SMEM_BYTES: u32 = 213_120;
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const SM90_D64_SMEM_BYTES: u32 = 147_712;
 
@@ -491,6 +515,16 @@ impl DeviceArchitecture {
     #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn sm90_wgmma_d128_eligible(&self, optin_shared_bytes: usize) -> bool {
         *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D128_SMEM_BYTES as usize
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn sm90_wgmma_d256_eligible(&self, optin_shared_bytes: usize) -> bool {
+        *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D256_SMEM_BYTES as usize
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn sm90_wgmma_d512_eligible(&self, optin_shared_bytes: usize) -> bool {
+        *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D512_SMEM_BYTES as usize
     }
 
     #[cfg(any(test, feature = "cuda"))]
@@ -996,6 +1030,26 @@ mod long_tests {
         assert!(!arch90.sm90_wgmma_d64_eligible(true, 1797, 101_376));
         assert!(!info89.arch.sm90_wgmma_d64_eligible(true, 1797, 232_448));
         assert_eq!(SM90_D128_SINGLE_PV, "attention_sm90_d128_bidir_single_pv");
+        assert_eq!(SM90_D128_CAUSAL, "attention_sm90_d128_causal");
+        assert_eq!(SM90_D128_BIDIR, "attention_sm90_d128_bidir");
+        assert_eq!(SM90_D128_PREFIX, "attention_sm90_d128_prefix");
+        assert_eq!(SM90_D128_WINDOW, "attention_sm90_d128_window");
+        assert!(arch90.sm90_wgmma_d256_eligible(232_448));
+        assert!(arch90.sm90_wgmma_d256_eligible(196_736));
+        assert!(!arch90.sm90_wgmma_d256_eligible(196_735));
+        assert!(!info89.arch.sm90_wgmma_d256_eligible(232_448));
+        assert!(!DeviceArchitecture::Cuda(120).sm90_wgmma_d256_eligible(232_448));
+        assert_eq!(SM90_D256_CAUSAL, "attention_sm90_d256_causal");
+        assert_eq!(SM90_D256_BIDIR, "attention_sm90_d256_bidir");
+        assert_eq!(SM90_D256_WINDOW, "attention_sm90_d256_window");
+        assert_eq!(SM90_D256_SYMMETRIC, "attention_sm90_d256_symmetric");
+        assert!(arch90.sm90_wgmma_d512_eligible(232_448));
+        assert!(arch90.sm90_wgmma_d512_eligible(213_120));
+        assert!(!arch90.sm90_wgmma_d512_eligible(213_119));
+        assert!(!info89.arch.sm90_wgmma_d512_eligible(232_448));
+        assert!(!DeviceArchitecture::Cuda(120).sm90_wgmma_d512_eligible(232_448));
+        assert_eq!(SM90_D512_CAUSAL, "attention_sm90_d512_causal");
+        assert_eq!(SM90_D512_BIDIR, "attention_sm90_d512_bidir");
         assert_eq!(
             SM90_D64_WINDOWS_SINGLE_PV,
             "attention_sm90_d64_bidir_windows_single_pv"
