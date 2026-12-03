@@ -520,7 +520,7 @@ impl Engine {
         );
         if self.model_spec.architecture == Architecture::Glm5Next {
             let verify_rows = options.verify_rows(Some(self.chunk))?;
-            let needed = GlmMtpRuntime::attachment_bytes(
+            let base_needed = GlmMtpRuntime::attachment_bytes(
                 &self.device,
                 &self.model_spec,
                 self.capacity,
@@ -530,22 +530,38 @@ impl Engine {
                 &self.device.ctx,
                 &self.device.stream,
             )?;
-            let total_needed = needed
+            let without_rows = base_needed
                 .checked_add(handle_bytes)
                 .context("GLM MTP handle reservation overflow")?;
             let (free, total) = self.device.ctx.mem_get_info()?;
+            let spare = free
+                .checked_sub(total / 16)
+                .and_then(|n| n.checked_sub(without_rows));
             ensure!(
-                free.checked_sub(total / 16)
-                    .is_some_and(|n| total_needed <= n),
-                "GLM MTP attachment exceeds memory budget: required={total_needed} free={free}"
+                spare.is_some(),
+                "GLM MTP attachment exceeds memory budget: required={without_rows} free={free}"
             );
+            let (prefill_rows, budget_needed) = crate::mtp::glm_prefill_budget(
+                self.chunk,
+                self.capacity,
+                spare.unwrap_or_default(),
+                base_needed,
+                crate::mtp::GLM_PREFILL_ROW_BYTES,
+            )?;
             let dir = self
                 .qwen
                 .as_ref()
                 .context("GLM runtime missing")?
                 .checkpoint_path();
-            let glm_runtime =
-                GlmMtpRuntime::load(dir, &self.device, &self.blas, false, self.capacity)?;
+            let glm_runtime = GlmMtpRuntime::load(
+                dir,
+                &self.device,
+                &self.blas,
+                false,
+                self.capacity,
+                &self.model_spec,
+                prefill_rows,
+            )?;
             let spec = crate::mtp::component_spec(&self.model_spec)?;
             let state = StateStore::new(&spec, self.capacity, &self.device.stream)?;
             let target_checkpoint = StateCheckpoint::new(
@@ -581,16 +597,16 @@ impl Engine {
             let vocab = self.model_spec.vocab as usize;
             let verify_logits = self.device.stream.alloc_zeros(verify_rows * vocab)?;
             let journal = target_checkpoint.bytes() + mtp_checkpoint.bytes();
+            let allocated = glm_runtime.allocation_bytes()
+                + state.bytes()
+                + journal
+                + snapshot_bytes
+                + verify_logits.len() * size_of::<f32>()
+                + (4 * HIDDEN + vocab) * size_of::<bf16>()
+                + 8;
             ensure!(
-                glm_runtime.allocation_bytes()
-                    + state.bytes()
-                    + journal
-                    + snapshot_bytes
-                    + verify_logits.len() * size_of::<f32>()
-                    + (4 * HIDDEN + vocab) * size_of::<bf16>()
-                    + 8
-                    == needed,
-                "GLM MTP attachment allocation/budget mismatch"
+                allocated == budget_needed,
+                "GLM MTP attachment allocation/budget mismatch: allocated={allocated} budget={budget_needed} prefill_rows={prefill_rows}"
             );
             self.device.stream.synchronize()?;
             self.mtp_state = Some(state);
@@ -624,8 +640,11 @@ impl Engine {
                 bootstrap: None,
                 verify_logits: Some(verify_logits),
             });
+            let total_needed = budget_needed
+                .checked_add(handle_bytes)
+                .context("GLM MTP handle reservation overflow")?;
             eprintln!(
-                "GLM_MTP_MEMORY additional_device_bytes={total_needed} snapshot_bytes={snapshot_bytes} checkpoint_bytes={journal}"
+                "GLM_MTP_MEMORY additional_device_bytes={total_needed} snapshot_bytes={snapshot_bytes} checkpoint_bytes={journal} prefill_rows={prefill_rows}"
             );
             return Ok(());
         }
@@ -784,18 +803,19 @@ impl Engine {
                         embedding: engine.weights.embedding(),
                         head: &engine.weights.head,
                     };
-                    for r in 0..chunk.len() {
-                        let pos = chunk_start + r;
-                        if pos + 1 < total_ids {
-                            glm_runtime.commit_kv_device(
-                                ids[pos + 1],
-                                &engine.work.n,
-                                r,
-                                shared,
-                                dsa_state,
-                                pos,
-                            )?;
-                        }
+                    let commits = total_ids.saturating_sub(chunk_start + 1).min(chunk.len());
+                    let mut done = 0;
+                    while done < commits {
+                        let rows = glm_runtime.prefill_rows().min(commits - done);
+                        let pos = chunk_start + done;
+                        glm_runtime.write_kv_rows(
+                            dsa_state,
+                            pos,
+                            &ids[pos + 1..pos + 1 + rows],
+                            &engine.work.n.slice(done * 4096..(done + rows) * 4096),
+                            shared,
+                        )?;
+                        done += rows;
                     }
                     Ok(())
                 })?;

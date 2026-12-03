@@ -3,6 +3,7 @@ use super::*;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::contracts::{Tensor, TensorMut, view};
+use crate::backend::cuda::copy::{Rect, columns};
 use crate::backend::cuda::cubin;
 use crate::backend::cuda::dsa::{
     DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan, DsaState,
@@ -10,8 +11,10 @@ use crate::backend::cuda::dsa::{
 use crate::backend::cuda::linear::{Fp8ScaleRef, LinearWeightRef};
 use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeWeights};
 use crate::backend::cuda::ops::{CommonOpsRef, NormOps};
-use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::{CudaContext, CudaView, DevicePtr};
+use crate::backend::setup::DeviceInfo;
 use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
+use crate::model_spec::ModelSpec;
 use crate::op_contract::{DsaMeta, DsaSpec};
 use anyhow::{Context, Result};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream};
@@ -100,17 +103,18 @@ pub(crate) fn run_linear_bf16_to_f32(
 pub(crate) fn run_rms_norm(
     stream: &CudaStream,
     norm_fn: &CudaFunction,
-    x: &CudaSlice<bf16>,
+    x: &impl DevicePtr<bf16>,
     w: &CudaSlice<bf16>,
     y: &mut CudaSlice<bf16>,
     dims: (i32, i32),
     eps: f32,
 ) -> Result<()> {
     let (rows, dim) = dims;
+    let (x_ptr, _x_drop) = x.device_ptr(stream);
     unsafe {
         stream
             .launch_builder(norm_fn)
-            .arg(x)
+            .arg(&x_ptr)
             .arg(w)
             .arg(y)
             .arg(&rows)
@@ -424,8 +428,86 @@ pub(crate) struct GlmMtpRuntime {
 
     pub(crate) last_route: Option<(Vec<i32>, Vec<f32>)>,
     pub(crate) last_staged_experts: usize,
+    pub(crate) rms_eps: f32,
+    kv_rows: GlmMtpKvRows,
 
     pub(crate) _standalone_dsa: Option<DsaState>,
+}
+
+/// Row buffers of the prefill bootstrap, `rows` rows each: the token ids, the gathered tokens, the
+/// two normed halves, their concatenation, the normed input projection, its latent projection and
+/// its norm, the two index projections and the appended index row; with the rows' DSA plan.
+struct GlmMtpKvRows {
+    rows: usize,
+    ids: CudaSlice<u32>,
+    tokens: CudaSlice<bf16>,
+    enorm: CudaSlice<bf16>,
+    hnorm: CudaSlice<bf16>,
+    eh: CudaSlice<bf16>,
+    x: CudaSlice<bf16>,
+    x_norm: CudaSlice<bf16>,
+    kv_a: CudaSlice<bf16>,
+    latent: CudaSlice<bf16>,
+    index_k: CudaSlice<bf16>,
+    index_g: CudaSlice<bf16>,
+    packed: CudaSlice<bf16>,
+    embed: CudaFunction,
+    plan: DsaPlan,
+}
+
+impl GlmMtpKvRows {
+    const HIDDEN: usize = 4096;
+    const LATENT: usize = 512;
+    const INDEX: usize = 128;
+    const PACKED: usize = 257;
+
+    fn new(
+        ctx: &Arc<CudaContext>,
+        info: &DeviceInfo,
+        capacity: u32,
+        rows: usize,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Self> {
+        ensure!(
+            rows > 0 && rows * Self::HIDDEN <= i32::MAX as usize,
+            "GLM MTP prefill rows {rows}: the embedding gather indexes rows times the hidden width as i32"
+        );
+        let row_count = u32::try_from(rows).context("GLM MTP prefill rows")?;
+        let buffers = Self {
+            rows,
+            ids: stream.alloc_zeros(rows)?,
+            tokens: stream.alloc_zeros(rows * Self::HIDDEN)?,
+            enorm: stream.alloc_zeros(rows * Self::HIDDEN)?,
+            hnorm: stream.alloc_zeros(rows * Self::HIDDEN)?,
+            eh: stream.alloc_zeros(rows * 2 * Self::HIDDEN)?,
+            x: stream.alloc_zeros(rows * Self::HIDDEN)?,
+            x_norm: stream.alloc_zeros(rows * Self::HIDDEN)?,
+            kv_a: stream.alloc_zeros(rows * Self::LATENT)?,
+            latent: stream.alloc_zeros(rows * Self::LATENT)?,
+            index_k: stream.alloc_zeros(rows * Self::INDEX)?,
+            index_g: stream.alloc_zeros(rows * Self::INDEX)?,
+            packed: stream.alloc_zeros(rows * Self::PACKED)?,
+            embed: cubin::module(ctx, "embed")?.load_function("embed")?,
+            plan: DsaPlan::new(ctx, info, DsaSpec::glm53(), capacity, row_count)?,
+        };
+        debug_assert_eq!(buffers.bytes(), rows * crate::mtp::GLM_PREFILL_ROW_BYTES);
+        Ok(buffers)
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<u32>() * self.ids.len()
+            + 2 * (self.tokens.len()
+                + self.enorm.len()
+                + self.hnorm.len()
+                + self.eh.len()
+                + self.x.len()
+                + self.x_norm.len()
+                + self.kv_a.len()
+                + self.latent.len()
+                + self.index_k.len()
+                + self.index_g.len()
+                + self.packed.len())
+    }
 }
 
 impl GlmMtpRuntime {
@@ -435,7 +517,19 @@ impl GlmMtpRuntime {
         _blas: &Blas,
         standalone_weights: bool,
         capacity: usize,
+        spec: &ModelSpec,
+        prefill_rows: usize,
     ) -> Result<Self> {
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "GLM MTP requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
+        ensure!(
+            prefill_rows > 0 && prefill_rows <= capacity,
+            "GLM MTP prefill rows {prefill_rows} outside capacity {capacity}"
+        );
+        let capacity = u32::try_from(capacity).context("GLM MTP capacity")?;
         unsafe {
             device.ctx.disable_event_tracking();
         }
@@ -496,24 +590,16 @@ impl GlmMtpRuntime {
             unsafe { std::slice::from_raw_parts(info.address as *const u8, info.len) }
         };
 
-        let config_str = std::fs::read_to_string(model_dir.join("config.json"))?;
-        let config_val: serde_json::Value = serde_json::from_str(&config_str)?;
-        let routed_scaling_factor = config_val
-            .get("routed_scaling_factor")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(2.5) as f32;
-        let swiglu_limit = config_val
-            .get("swiglu_limit")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(10.0) as f32;
+        let (routed_scaling_factor, swiglu_limit, rms_eps) = spec.glm_mtp_constants()?;
 
         let dsa_spec = DsaSpec::glm53();
-        let dsa_plan = DsaPlan::new(&device.ctx, &device.info, dsa_spec, capacity as u32, 1)?;
+        let dsa_plan = DsaPlan::new(&device.ctx, &device.info, dsa_spec, capacity, 1)?;
         let _standalone_dsa = if standalone_weights {
-            Some(DsaState::new(dsa_spec, capacity as u32, stream)?)
+            Some(DsaState::new(dsa_spec, capacity, stream)?)
         } else {
             None
         };
+        let kv_rows = GlmMtpKvRows::new(&device.ctx, &device.info, capacity, prefill_rows, stream)?;
 
         let enorm_w =
             stream.clone_htod(&get_st_bf16("model.language_model.layers.45.enorm.weight")?)?;
@@ -901,6 +987,8 @@ impl GlmMtpRuntime {
             index_outputs: GlmDsaOutputs::new(1, stream)?,
             last_route: None,
             last_staged_experts: 0,
+            rms_eps,
+            kv_rows,
             _standalone_dsa,
         })
     }
@@ -1013,6 +1101,7 @@ impl GlmMtpRuntime {
                 + self.index_outputs.margins.len())
                 * 4
             + self._standalone_dsa.as_ref().map_or(0, DsaState::bytes)
+            + self.kv_rows.bytes()
     }
 
     fn stage_routed_experts(&mut self, ids: &[i32]) -> Result<usize> {
@@ -1112,7 +1201,7 @@ impl GlmMtpRuntime {
             &self.enorm_w,
             &mut self.enorm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
         run_rms_norm(
             &stream,
@@ -1121,7 +1210,7 @@ impl GlmMtpRuntime {
             &self.hnorm_w,
             &mut self.hnorm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
         run_concat_eh(
             &stream,
@@ -1140,6 +1229,8 @@ impl GlmMtpRuntime {
             &mut self.x_buf,
             (1, 4096, 8192),
         )?;
+        // Two copies below hold stage taps for the tests (read_stage_taps).
+        #[cfg(test)]
         stream.memcpy_dtod(&self.x_buf, &mut self.x_init_buf)?;
         run_rms_norm(
             &stream,
@@ -1148,8 +1239,9 @@ impl GlmMtpRuntime {
             &self.input_norm_w,
             &mut self.x_norm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
+        #[cfg(test)]
         stream.memcpy_dtod(&self.x_norm_buf, &mut self.x_norm1_buf)?;
         run_linear_bf16(
             &stream,
@@ -1166,7 +1258,7 @@ impl GlmMtpRuntime {
             &self.kv_a_norm_w,
             &mut self.kv_latent_buf,
             (1, 512),
-            1e-5,
+            self.rms_eps,
         )?;
 
         let cap = dsa_state.token_ids.len();
@@ -1253,7 +1345,7 @@ impl GlmMtpRuntime {
             &self.q_a_norm_w,
             &mut self.q_a_norm_buf,
             (1, 1536),
-            1e-5,
+            self.rms_eps,
         )?;
         run_linear_bf16(
             &stream,
@@ -1362,7 +1454,7 @@ impl GlmMtpRuntime {
             &self.post_norm_w,
             &mut self.x_norm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
 
         let (x_norm_ptr, _) = self.x_norm_buf.device_ptr(&stream);
@@ -1386,7 +1478,7 @@ impl GlmMtpRuntime {
             &self.head_norm_w,
             &mut self.head_norm_buf,
             (1, 4096),
-            1e-5,
+            self.rms_eps,
         )?;
 
         let target_head = match head_w {
@@ -1621,6 +1713,210 @@ impl GlmMtpRuntime {
         self.write_kv_entry(dsa_state, pos, false, shared.blas)
     }
 
+    pub(crate) fn prefill_rows(&self) -> usize {
+        self.kv_rows.rows
+    }
+
+    /// The keys and index rows of the positions from `pos`, as commit_kv_device writes one
+    /// position: the token rows of `ids` and the hidden rows.
+    pub(crate) fn write_kv_rows(
+        &mut self,
+        dsa_state: &mut DsaState,
+        pos: usize,
+        ids: &[u32],
+        hidden: &CudaView<bf16>,
+        shared: GlmMtpShared<'_>,
+    ) -> Result<()> {
+        let rows = ids.len();
+        let (hidden_dim, latent_dim, index_dim, packed_width) = (
+            GlmMtpKvRows::HIDDEN,
+            GlmMtpKvRows::LATENT,
+            GlmMtpKvRows::INDEX,
+            GlmMtpKvRows::PACKED,
+        );
+        ensure!(
+            rows > 0 && rows <= self.kv_rows.rows && hidden.len() == rows * hidden_dim,
+            "GLM MTP prefill rows {rows} against a binding of {} rows and {} hidden values",
+            self.kv_rows.rows,
+            hidden.len()
+        );
+        let stream = self.stream.clone();
+        ensure!(
+            shared.embedding.len().is_multiple_of(hidden_dim),
+            "the embedding holds {} values, not rows of {hidden_dim}",
+            shared.embedding.len()
+        );
+        let vocab = shared.embedding.len() / hidden_dim;
+        let outside = ids.iter().copied().find(|id| *id as usize >= vocab);
+        ensure!(
+            outside.is_none(),
+            "GLM MTP prefill id {:?} is not a row of the embedding's {vocab}",
+            outside
+        );
+        ensure!(
+            hidden.device_ptr(&stream).0.is_multiple_of(16),
+            "the hidden rows of a GLM MTP prefill batch start at an address that is not a multiple of 16 bytes"
+        );
+        ensure!(
+            Arc::ptr_eq(shared.embedding.context(), stream.context()),
+            "the embedding and the GLM MTP runtime are not in one context"
+        );
+        let rows_i32 = i32::try_from(rows)?;
+        {
+            let kv = &mut self.kv_rows;
+            stream.memcpy_htod(ids, &mut kv.ids.slice_mut(..rows))?;
+            unsafe {
+                stream
+                    .launch_builder(&kv.embed)
+                    .arg(shared.embedding)
+                    .arg(&kv.ids)
+                    .arg(&mut kv.tokens)
+                    .arg(&rows_i32)
+                    .arg(&(hidden_dim as i32))
+                    .launch(crate::backend::cuda::ops::flat(rows * hidden_dim))?;
+            }
+            let rows_dim = |dim: usize| (rows_i32, dim as i32);
+            run_rms_norm(
+                &stream,
+                &self.rms_norm,
+                &kv.tokens,
+                &self.enorm_w,
+                &mut kv.enorm,
+                rows_dim(hidden_dim),
+                self.rms_eps,
+            )?;
+            run_rms_norm(
+                &stream,
+                &self.rms_norm,
+                hidden,
+                &self.hnorm_w,
+                &mut kv.hnorm,
+                rows_dim(hidden_dim),
+                self.rms_eps,
+            )?;
+            let halves = Rect {
+                rows,
+                width: hidden_dim,
+                src_pitch: hidden_dim,
+                src_col: 0,
+                dst_pitch: 2 * hidden_dim,
+                dst_col: 0,
+            };
+            let other_half = Rect {
+                dst_col: hidden_dim,
+                ..halves
+            };
+            columns(&stream, &kv.enorm, &mut kv.eh, halves)?;
+            columns(&stream, &kv.hnorm, &mut kv.eh, other_half)?;
+            run_linear_bf16(
+                &stream,
+                shared.blas,
+                &self.eh_proj_w,
+                &kv.eh,
+                &mut kv.x,
+                (rows, hidden_dim, 2 * hidden_dim),
+            )?;
+            run_rms_norm(
+                &stream,
+                &self.rms_norm,
+                &kv.x,
+                &self.input_norm_w,
+                &mut kv.x_norm,
+                rows_dim(hidden_dim),
+                self.rms_eps,
+            )?;
+            run_linear_bf16(
+                &stream,
+                shared.blas,
+                &self.kv_a_w,
+                &kv.x_norm,
+                &mut kv.kv_a,
+                (rows, latent_dim, hidden_dim),
+            )?;
+            run_rms_norm(
+                &stream,
+                &self.rms_norm,
+                &kv.kv_a,
+                &self.kv_a_norm_w,
+                &mut kv.latent,
+                rows_dim(latent_dim),
+                self.rms_eps,
+            )?;
+            let cap = dsa_state.token_ids.len();
+            let pos_i32 = i32::try_from(pos)?;
+            let cap_i32 = i32::try_from(cap)?;
+            let key_count = i32::try_from(
+                pos.checked_add(rows)
+                    .context("GLM MTP prefill key count overflow")?,
+            )?;
+            ensure!(
+                pos + rows <= cap,
+                "GLM MTP prefill keys {key_count} exceed the DSA state's {cap} rows"
+            );
+            dsa_state.set_meta(
+                &stream,
+                DsaMeta {
+                    prefix: pos_i32,
+                    valid_rows: rows_i32,
+                    key_count,
+                    capacity: cap_i32,
+                    first_key: 0,
+                    reserved: [0, 0, 0],
+                },
+            )?;
+            run_linear_bf16(
+                &stream,
+                shared.blas,
+                &self.index_wk,
+                &kv.x_norm,
+                &mut kv.index_k,
+                (rows, index_dim, hidden_dim),
+            )?;
+            run_linear_bf16(
+                &stream,
+                shared.blas,
+                &self.index_gate,
+                &kv.x_norm,
+                &mut kv.index_g,
+                (rows, index_dim, hidden_dim),
+            )?;
+            self.index_norm.layer_norm(
+                &stream,
+                heads(&kv.index_k, &stream, 0, rows, 1, index_dim as u32)?,
+                view(&self.index_norm_w, &stream, 0, [index_dim as u32], [1])?,
+                view(&self.index_norm_b, &stream, 0, [index_dim as u32], [1])?,
+                &mut TensorMut(heads(&kv.index_k, &stream, 0, rows, 1, index_dim as u32)?),
+                1e-6,
+            )?;
+            let index = Rect {
+                rows,
+                width: index_dim,
+                src_pitch: index_dim,
+                src_col: 0,
+                dst_pitch: packed_width,
+                dst_col: 0,
+            };
+            let index_g = Rect {
+                dst_col: index_dim,
+                ..index
+            };
+            columns(&stream, &kv.index_k, &mut kv.packed, index)?;
+            columns(&stream, &kv.index_g, &mut kv.packed, index_g)?;
+        }
+        let kv = &self.kv_rows;
+        let plan = kv.plan.for_rows(u32::try_from(rows)?)?;
+        plan.append(
+            dsa_state,
+            &DsaAppendInput {
+                latent: matrix(&kv.latent, &stream, 0, rows, latent_dim)?,
+                packed: matrix(&kv.packed, &stream, 0, rows, packed_width)?,
+            },
+            &stream,
+        )?;
+        plan.pool(dsa_state, &self.index_input()?, &stream)?;
+        Ok(())
+    }
+
     pub(crate) fn step_draft_device(
         &mut self,
         anchor_token: u32,
@@ -1831,5 +2127,258 @@ mod decision_tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prefill_rows_tests {
+    use super::*;
+
+    /// A state's five device arrays, read back to the host.
+    struct DsaStateHost {
+        latent: Vec<bf16>,
+        packed: Vec<bf16>,
+        pool_keys: Vec<bf16>,
+        token_ids: Vec<i32>,
+        pool_ids: Vec<i32>,
+    }
+
+    /// A row passes when its difference from the reference row is at most one percent of the
+    /// reference row's norm plus 1e-3.
+    const ROW_TOLERANCE: f64 = 1e-2;
+    const ROW_FLOOR: f64 = 1e-3;
+
+    /// Position of a BF16 value on the ordered scale of BF16 values.
+    fn order(value: bf16) -> u16 {
+        let bits = value.to_bits();
+        if bits & 0x8000 == 0 {
+            bits | 0x8000
+        } else {
+            !bits
+        }
+    }
+
+    #[derive(Default)]
+    struct Rows {
+        differing: usize,
+        non_finite: usize,
+        worst_ratio: f64,
+        farthest: u16,
+    }
+
+    /// The candidate's values against the reference's, row by row: `width` values from `column`
+    /// in every row of `pitch` values.
+    fn compare(
+        candidate: &[bf16],
+        reference: &[bf16],
+        pitch: usize,
+        column: usize,
+        width: usize,
+    ) -> Rows {
+        let mut rows = Rows::default();
+        for (candidate, reference) in candidate
+            .chunks_exact(pitch)
+            .zip(reference.chunks_exact(pitch))
+        {
+            let (candidate, reference) = (
+                &candidate[column..column + width],
+                &reference[column..column + width],
+            );
+            let mut difference2 = 0.0;
+            let mut norm2 = 0.0;
+            for (&candidate, &reference) in candidate.iter().zip(reference) {
+                difference2 += f64::from(candidate.to_f32() - reference.to_f32()).powi(2);
+                norm2 += f64::from(reference.to_f32()).powi(2);
+                rows.farthest = rows
+                    .farthest
+                    .max(order(candidate).abs_diff(order(reference)));
+                rows.differing += usize::from(candidate.to_bits() != reference.to_bits());
+                rows.non_finite += usize::from(!candidate.is_finite());
+            }
+            let ratio = difference2.sqrt() / (ROW_TOLERANCE * norm2.sqrt() + ROW_FLOOR);
+            rows.worst_ratio = rows.worst_ratio.max(ratio);
+        }
+        rows
+    }
+
+    #[test]
+    #[ignore = "GPU GLM Layer 45; FF_Q38_GPU_WINDOW=granted, FF_GLM_MODEL"]
+    fn prefill_rows_match_the_per_token_path_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let model_dir = std::path::PathBuf::from(
+            std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?,
+        );
+        let spec = crate::model_spec::ModelSpec::read(&model_dir)?;
+        let device = Device::new(0)?;
+        unsafe {
+            device.ctx.disable_event_tracking();
+        }
+        let ops = crate::backend::cuda::ops::Ops::new(&device.ctx)?;
+        let closure = std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
+            false,
+            "glm_mtp_rows".into(),
+        ));
+        let blas = Blas::new(&device, &ops, &std::env::temp_dir(), closure)?;
+        const CAPACITY: usize = 512;
+        const ROWS: usize = 64;
+        const POSITIONS: usize = 96;
+        let mut runtime =
+            GlmMtpRuntime::load(&model_dir, &device, &blas, true, CAPACITY, &spec, ROWS)?;
+        let embedding = runtime
+            ._standalone_embed
+            .take()
+            .context("standalone embedding missing")?;
+        let head = runtime
+            .standalone_head
+            .take()
+            .context("standalone head missing")?;
+        let shared = GlmMtpShared {
+            blas: &blas,
+            embedding: &embedding,
+            head: &head,
+        };
+        let hidden_dim = GlmMtpKvRows::HIDDEN;
+        let ids: Vec<u32> = (0..=POSITIONS)
+            .map(|i| ((i * 7919 + 13) % spec.vocab as usize) as u32)
+            .collect();
+        let hidden_host: Vec<bf16> = (0..POSITIONS * hidden_dim)
+            .map(|i| {
+                bf16::from_f32(((i.wrapping_mul(2_654_435_761) >> 7) % 2001) as f32 / 1000.0 - 1.0)
+            })
+            .collect();
+        let hidden = device.stream.clone_htod(&hidden_host)?;
+        let stream = device.stream.clone();
+        let dsa_spec = DsaSpec::glm53();
+        let mut per_token = DsaState::new(dsa_spec, CAPACITY as u32, &stream)?;
+        let mut one_row = DsaState::new(dsa_spec, CAPACITY as u32, &stream)?;
+        let mut batched = DsaState::new(dsa_spec, CAPACITY as u32, &stream)?;
+        for pos in 0..POSITIONS {
+            runtime.commit_kv_device(ids[pos + 1], &hidden, pos, shared, &mut per_token, pos)?;
+        }
+        for (state, rows) in [(&mut one_row, 1), (&mut batched, ROWS)] {
+            let mut done = 0;
+            while done < POSITIONS {
+                let count = rows.min(POSITIONS - done);
+                runtime.write_kv_rows(
+                    state,
+                    done,
+                    &ids[done + 1..done + 1 + count],
+                    &hidden.slice(done * hidden_dim..(done + count) * hidden_dim),
+                    shared,
+                )?;
+                done += count;
+            }
+        }
+        let read = |state: &DsaState| -> Result<DsaStateHost> {
+            Ok(DsaStateHost {
+                latent: stream.clone_dtoh(&state.latent)?,
+                packed: stream.clone_dtoh(&state.packed)?,
+                pool_keys: stream.clone_dtoh(&state.pool_keys)?,
+                token_ids: stream.clone_dtoh(&state.token_ids)?,
+                pool_ids: stream.clone_dtoh(&state.pool_ids)?,
+            })
+        };
+        let reference = read(&per_token)?;
+        let single = read(&one_row)?;
+        let wide = read(&batched)?;
+        let unequal = |candidate: &[bf16], reference: &[bf16]| {
+            candidate
+                .iter()
+                .zip(reference)
+                .filter(|(candidate, reference)| candidate.to_bits() != reference.to_bits())
+                .count()
+        };
+        let single_latent = unequal(&single.latent, &reference.latent);
+        let single_packed = unequal(&single.packed, &reference.packed);
+        let single_pool = unequal(&single.pool_keys, &reference.pool_keys);
+        ensure!(
+            single_latent + single_packed + single_pool == 0
+                && single.token_ids == reference.token_ids
+                && single.pool_ids == reference.pool_ids,
+            "DEFECT a one-row batch differs from the per-token path: latent {single_latent} packed {single_packed} pool keys {single_pool} token ids {} pool ids {}",
+            unequal_i32(&single.token_ids, &reference.token_ids),
+            unequal_i32(&single.pool_ids, &reference.pool_ids)
+        );
+        let (latent_width, index_width, packed_width) = (
+            GlmMtpKvRows::LATENT,
+            GlmMtpKvRows::INDEX,
+            GlmMtpKvRows::PACKED,
+        );
+        let latent = compare(
+            &wide.latent,
+            &reference.latent,
+            latent_width,
+            0,
+            latent_width,
+        );
+        let index_k = compare(
+            &wide.packed,
+            &reference.packed,
+            packed_width,
+            0,
+            index_width,
+        );
+        let index_g = compare(
+            &wide.packed,
+            &reference.packed,
+            packed_width,
+            index_width,
+            index_width,
+        );
+        let pool = compare(
+            &wide.pool_keys,
+            &reference.pool_keys,
+            index_width,
+            0,
+            index_width,
+        );
+        let non_finite =
+            latent.non_finite + index_k.non_finite + index_g.non_finite + pool.non_finite;
+        ensure!(
+            non_finite == 0,
+            "non-finite value in the batched state: {non_finite}"
+        );
+        ensure!(
+            wide.token_ids == reference.token_ids && wide.pool_ids == reference.pool_ids,
+            "DEFECT the batched state's token ids {} and pool ids {} differ from the per-token path",
+            unequal_i32(&wide.token_ids, &reference.token_ids),
+            unequal_i32(&wide.pool_ids, &reference.pool_ids)
+        );
+        let (latent_ratio, index_k_ratio, index_g_ratio, pool_ratio) = (
+            latent.worst_ratio,
+            index_k.worst_ratio,
+            index_g.worst_ratio,
+            pool.worst_ratio,
+        );
+        ensure!(
+            latent_ratio <= 1.0
+                && index_k_ratio <= 1.0
+                && index_g_ratio <= 1.0
+                && pool_ratio <= 1.0,
+            "DEFECT a {ROWS}-row batch against the per-token path, at the row tolerance: latent {latent_ratio:.3} index k {index_k_ratio:.3} index g {index_g_ratio:.3} pool keys {pool_ratio:.3}"
+        );
+        println!(
+            "PASS glm_mtp_prefill_rows positions={POSITIONS} rows={ROWS} one_row_equal=1 ratio latent={latent_ratio:.4} index_k={index_k_ratio:.4} index_g={index_g_ratio:.4} pool_keys={pool_ratio:.4} farthest_ulp latent={} index_k={} index_g={} pool_keys={} differing latent={} index_k={} index_g={} pool_keys={}",
+            latent.farthest,
+            index_k.farthest,
+            index_g.farthest,
+            pool.farthest,
+            latent.differing,
+            index_k.differing,
+            index_g.differing,
+            pool.differing
+        );
+        Ok(())
+    }
+
+    fn unequal_i32(candidate: &[i32], reference: &[i32]) -> usize {
+        candidate
+            .iter()
+            .zip(reference)
+            .filter(|(candidate, reference)| candidate != reference)
+            .count()
     }
 }

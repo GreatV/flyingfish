@@ -3774,7 +3774,8 @@ impl Engine {
                 verify_rows,
             )?
             .checked_add(route_handle_bytes)
-            .context("GLM MTP handle reservation overflow")?
+            .and_then(|bytes| bytes.checked_add(crate::mtp::GLM_PREFILL_ROW_BYTES))
+            .context("GLM MTP attachment reservation overflow")?
         } else {
             0
         };

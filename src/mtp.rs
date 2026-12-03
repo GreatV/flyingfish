@@ -646,6 +646,37 @@ pub(crate) fn glm_attachment_bytes(
     ])
 }
 
+/// Device bytes of one row of the GLM draft layer's prefill buffers: an id and eleven BF16
+/// buffers, five of the hidden width, one of the double, two of the latent's, two of the index's
+/// and the packed index row.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const GLM_PREFILL_ROW_BYTES: usize =
+    std::mem::size_of::<u32>() + 2 * (7 * 4096 + 2 * 512 + 2 * 128 + 257);
+
+/// The budget of the GLM MTP attachment where `spare` device bytes remain beyond its other
+/// bytes and the BLAS handles: the rows of one batch of the draft layer's prefill, the prefill
+/// chunk bounded by the capacity or fewer when the rows of `row_bytes` each must fit the spare
+/// bytes, one row at least; and the bytes the attachment's allocation equals, `base_needed` and
+/// the rows'.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn glm_prefill_budget(
+    chunk: usize,
+    capacity: usize,
+    spare: usize,
+    base_needed: usize,
+    row_bytes: usize,
+) -> Result<(usize, usize)> {
+    ensure!(
+        spare >= row_bytes,
+        "GLM MTP attachment leaves {spare} bytes for the draft layer's prefill rows, fewer than the {row_bytes} of one row"
+    );
+    let rows = chunk.min(capacity).max(1).min(spare / row_bytes);
+    let needed = base_needed
+        .checked_add(rows * row_bytes)
+        .context("GLM MTP attachment byte overflow")?;
+    Ok((rows, needed))
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub(crate) fn batch_bytes(spec: &ModelSpec) -> Result<usize> {
     checkpoint_bytes(spec, 5)?
@@ -768,6 +799,61 @@ mod tests {
             &serde_json::json!({"eos_token_id": [154820, 154827, 154829]}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn glm_prefill_budget_holds_one_row_inside_the_spare_bytes() -> Result<()> {
+        let row = GLM_PREFILL_ROW_BYTES;
+        assert_eq!(row, 60_422);
+        let base = glm_attachment_bytes(&glm_spec(), 4_096, 2)?;
+        // Fewer spare bytes than one row is an error that names them.
+        for spare in [0, row - 1] {
+            let refused = glm_prefill_budget(2_048, 4_096, spare, base, row)
+                .err()
+                .context("rows were derived below the bytes of one row")?;
+            ensure!(
+                refused.to_string().contains(&format!(
+                    "leaves {spare} bytes for the draft layer's prefill rows"
+                )),
+                "{refused}"
+            );
+        }
+        // One row at the bytes of one row, fewer rows inside smaller spare bytes, the chunk when
+        // the spare bytes hold it; the budget is the base and the rows' bytes.
+        for (spare, expect) in [
+            (row, 1),
+            (row + 1, 1),
+            (2 * row, 2),
+            (100 * row - 1, 99),
+            (100 * row, 100),
+            (usize::MAX, 2_048),
+        ] {
+            let (rows, needed) = glm_prefill_budget(2_048, 4_096, spare, base, row)?;
+            assert_eq!(rows, expect, "spare {spare}");
+            assert_eq!(needed, base + expect * row, "spare {spare}");
+        }
+        // The rows stop at the prefill chunk and at the capacity.
+        assert_eq!(
+            glm_prefill_budget(256, 4_096, usize::MAX, base, row)?.0,
+            256
+        );
+        assert_eq!(glm_prefill_budget(256, 128, usize::MAX, base, row)?.0, 128);
+        assert_eq!(glm_prefill_budget(0, 4_096, usize::MAX, base, row)?.0, 1);
+        for (chunk, capacity, spare) in [
+            (5, 3, row),
+            (5, 3, 2 * row),
+            (300, 1_000, 7 * row + 3),
+            (2_048, 512, 900 * row),
+            (2_048, 512, usize::MAX),
+        ] {
+            let (rows, needed) = glm_prefill_budget(chunk, capacity, spare, base, row)?;
+            ensure!(
+                (1..=chunk.min(capacity).max(1)).contains(&rows) && rows * row <= spare,
+                "{chunk} {capacity} {spare}: {rows} rows"
+            );
+            assert_eq!(needed, base + rows * row, "{chunk} {capacity} {spare}");
+        }
+        Ok(())
     }
 
     #[test]
