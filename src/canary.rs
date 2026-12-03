@@ -412,6 +412,22 @@ pub fn canary_prompt(
     target_language: &str,
     punctuation: bool,
 ) -> Result<Vec<u32>> {
+    prompt_from_tokenizer(
+        directory,
+        &crate::tokenizer::load(directory)?,
+        source_language,
+        target_language,
+        punctuation,
+    )
+}
+
+fn prompt_from_tokenizer(
+    directory: &Path,
+    tokenizer: &tokenizers::Tokenizer,
+    source_language: &str,
+    target_language: &str,
+    punctuation: bool,
+) -> Result<Vec<u32>> {
     let generation: Value =
         serde_json::from_slice(&std::fs::read(directory.join("generation_config.json"))?)?;
     ensure!(
@@ -434,7 +450,11 @@ pub fn canary_prompt(
         );
     }
     canary_prompt_with(source_language, target_language, punctuation, |text| {
-        crate::tokenizer::encode(directory, text)
+        Ok(tokenizer
+            .encode(text, true)
+            .map_err(|err| anyhow::anyhow!("tokenizer encode: {err}"))?
+            .get_ids()
+            .to_vec())
     })
 }
 
@@ -448,19 +468,43 @@ pub fn transcribe(
     options: crate::RunOptions,
 ) -> Result<crate::media::Transcription> {
     let spec = CanarySpec::read(directory)?;
-    let prompt = canary_prompt(directory, source_language, target_language, punctuation)?;
+    let tokenizer = crate::tokenizer::load(directory)?;
+    let prompt = prompt_from_tokenizer(
+        directory,
+        &tokenizer,
+        source_language,
+        target_language,
+        punctuation,
+    )?;
     let device = crate::backend::cuda::Device::new(options.device)?;
     let model = Canary::load(directory, &device)?;
     let mel = crate::audio::LogMel::new(spec.mel)?.extract(&[waveform], true, true, false)?;
     let valid = mel.mask.iter().filter(|flag| **flag).count();
     let (output, _) = model.transcribe(&mel.features, valid, &prompt)?;
-    let text = crate::tokenizer::decode(directory, &output)?;
+    let text = crate::tokenizer::decode_with(&tokenizer, &output)?;
     crate::media::Transcription::whole_clip(text, waveform.len() as f64 / 16000.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the published Canary tokenizer"]
+    fn canary_request_uses_published_prompt_ids() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("FF_CANARY_MODEL")?);
+        let tokenizer = crate::tokenizer::load(&dir)?;
+        for (target, punctuation, expected) in [
+            ("en", true, [7, 4, 16, 64, 64, 5, 9, 11, 13]),
+            ("de", false, [7, 4, 16, 64, 78, 6, 9, 11, 13]),
+        ] {
+            assert_eq!(
+                prompt_from_tokenizer(&dir, &tokenizer, "en", target, punctuation)?,
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn canary_prompt_maps_languages_and_punctuation() -> Result<()> {
