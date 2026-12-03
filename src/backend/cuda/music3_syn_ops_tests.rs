@@ -2,6 +2,97 @@
 //! a coordinator-granted window with `FF_MUSIC3_MODEL` naming the official
 //! weights directory and `FF_MUSIC3_FROZEN*` the frozen bound files.
 
+#[test]
+#[ignore = "requires a CUDA or HIP device"]
+fn transpose_word_tile_gpu() -> anyhow::Result<()> {
+    use crate::backend::gpu::{CudaContext, DevicePtr, PushKernelArg};
+    use anyhow::ensure;
+    const CHANNELS: usize = 64;
+    const PAD: usize = 16;
+    const GUARD: u16 = 0xa55a;
+    let ctx = CudaContext::new(0)?;
+    let s = ctx.new_stream()?;
+    let module = super::cubin::module(&ctx, "q38_common")?;
+    let flat = module.load_function("transpose_bf16")?;
+    let tiled = module.load_function("transpose_bf16_tile16")?;
+    let mut controls = 0;
+    for length in [1usize, 15, 16, 17, 86] {
+        let count = CHANNELS * length;
+        let mut input = vec![GUARD; PAD + 2 * count + PAD];
+        let mut expected = input.clone();
+        for half in 0..2 {
+            let start = PAD + half * count;
+            for c in 0..CHANNELS {
+                for t in 0..length {
+                    let index = c * length + t;
+                    let raw = match index {
+                        0 => 0,
+                        1 => 0x8000,
+                        2 => 0x7fc1,
+                        3 => 0xffd5,
+                        _ => ((half * count + index) as u16)
+                            .wrapping_mul(251)
+                            .wrapping_add(4093),
+                    };
+                    input[start + index] = raw;
+                    expected[start + t * CHANNELS + c] = raw;
+                }
+            }
+        }
+        let source = s.clone_htod(&input)?;
+        let mut dest = s.clone_htod(&vec![GUARD; input.len()])?;
+        let base_in = source.device_ptr(&s).0;
+        let base_out = dest.device_ptr(&s).0;
+        let launch = |kernel, reversed| -> anyhow::Result<()> {
+            let (c, t) = if reversed {
+                (length, CHANNELS)
+            } else {
+                (CHANNELS, length)
+            };
+            for half in 0..2 {
+                let bytes = ((PAD + half * count) * 2) as u64;
+                unsafe {
+                    s.launch_builder(kernel)
+                        .arg(&(base_in + bytes))
+                        .arg(&(base_out + bytes))
+                        .arg(&(c as i64))
+                        .arg(&(t as i64))
+                        .launch(super::ops::flat(count))?;
+                }
+            }
+            Ok(())
+        };
+        for kernel in [&flat, &tiled] {
+            for graph in [false, true] {
+                s.memcpy_htod(&vec![GUARD; input.len()], &mut dest)?;
+                if graph {
+                    super::moe::testing::capture(&s, || launch(kernel, false))?.launch()?;
+                } else {
+                    launch(kernel, false)?;
+                }
+                ensure!(
+                    s.clone_dtoh(&dest)? == expected,
+                    "raw transpose mismatch length={length} graph={graph}"
+                );
+            }
+        }
+        if length > 1 {
+            launch(&flat, true)?;
+            ensure!(
+                s.clone_dtoh(&dest)? != expected,
+                "swapped-axis control escaped length={length}"
+            );
+            controls += 1;
+        }
+        ensure!(s.clone_dtoh(&source)? == input, "input guard changed");
+    }
+    ensure!(controls == 4, "transpose control coverage");
+    println!(
+        "PASS TRANSPOSE_WORD_TILE lengths=5 stereo=true cases=20 bit_diffs=0 swapped_axes=4 guards=true"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 mod gates {
     use super::super::Device;
