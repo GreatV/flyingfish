@@ -4350,29 +4350,45 @@ impl Engine {
     }
 
     pub fn rewind(&mut self, position: usize, token: u32) -> Result<()> {
+        let moved = position != self.position;
+        self.rewind_cursor(position, token)?;
+        if moved {
+            self.logits_cache.invalidate();
+        }
+        Ok(())
+    }
+
+    fn rewind_cursor(&mut self, position: usize, token: u32) -> Result<()> {
+        ensure!(!self.poisoned, "cannot rewind a poisoned engine");
         ensure!(
-            self.recurrent.is_none(),
-            "LoopVL rewind requires rebuilding the bidirectional prefix"
-        );
-        ensure!(
-            self.qwen.is_none(),
-            "Q38 rewind requires a committed GDN checkpoint; scalar rewind is unsupported"
+            matches!(
+                self.model_spec.architecture,
+                crate::model_spec::Architecture::Llama | crate::model_spec::Architecture::Qwen3
+            ) && self.recurrent.is_none()
+                && self.qwen.is_none(),
+            "scalar rewind requires a dense causal KV cache"
         );
         ensure!(
             position <= self.position,
             "rewind position exceeds current cache length"
         );
-        self.device.stream.synchronize()?;
-        self.device
-            .stream
-            .memcpy_htod(&[position as i32], &mut self.work.position)?;
-        self.device
-            .stream
-            .memcpy_htod(&[(position + 1) as i32], &mut self.work.length)?;
+        ensure!(
+            (token as usize) < self.config.vocab_size,
+            "rewind token outside vocabulary"
+        );
+        let cursor = i32::try_from(position)?;
+        let length = cursor.checked_add(1).context("rewind length overflow")?;
+        self.poisoned = true;
+        let stream = &self.device.stream;
+        stream.synchronize()?;
+        stream.memcpy_htod(&[cursor], &mut self.work.position)?;
+        stream.memcpy_htod(&[length], &mut self.work.length)?;
+        stream.memcpy_htod(&[token], &mut self.work.token)?;
+        stream.synchronize()?;
         self.committed_prefix_ids.truncate(position);
-        self.set_token(token)?;
+        self.pending_token = Some(token);
         self.position = position;
-        self.device.stream.synchronize()?;
+        self.poisoned = false;
         Ok(())
     }
 
@@ -5821,13 +5837,8 @@ impl Engine {
             let mut output = proposals[..accepted.proposals].to_vec();
             output.push(accepted.bonus);
             output.truncate(limit);
-            if transaction
-                && let Some(index) = output.iter().position(|token| {
-                    self.spec
-                        .as_ref()
-                        .is_some_and(|spec| spec.eos.contains(token))
-                })
-            {
+            let eos = &self.spec.as_ref().context("draft is not enabled")?.eos;
+            if let Some(index) = output.iter().position(|token| eos.contains(token)) {
                 output.truncate(index + 1);
             }
             let committed = output.len();
@@ -5891,7 +5902,7 @@ impl Engine {
                     self.device.stream.synchronize()?;
                 }
             } else {
-                self.rewind(start + committed, bonus)?;
+                self.rewind_cursor(start + committed, bonus)?;
             }
             if let Some(t) = trace {
                 t.add(

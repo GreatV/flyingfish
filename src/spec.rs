@@ -289,34 +289,17 @@ pub enum Step<'a> {
     Round(&'a Round),
 }
 
-fn truncate_round_at_eos(round: &mut Round, eos_ids: &[u32]) -> Result<Option<(usize, u32)>> {
-    let Some(index) = round.output.iter().position(|v| eos_ids.contains(v)) else {
-        return Ok(None);
-    };
-    let new_committed = index + 1;
-    if new_committed >= round.output.len() {
-        return Ok(None);
-    }
+fn check_committed_round(round: &Round, eos: &[u32]) -> Result<()> {
+    let (_, prefix) = round.output.split_last().context("empty committed round")?;
     ensure!(
-        round.committed == round.output.len(),
-        "round committed count {} differs from output length {}",
-        round.committed,
-        round.output.len()
+        round.committed == round.output.len() && round.position >= round.committed,
+        "invalid committed round boundary"
     );
-    let dropped = round.committed - new_committed;
-    let position = round
-        .position
-        .checked_sub(dropped)
-        .context("round position underflow on EOS truncation")?;
-    round.output.truncate(new_committed);
-    round.committed = new_committed;
-    round.accepted = round.accepted.min(new_committed - 1);
-    round.logits_rows.truncate(new_committed);
-    round.position = position;
-    Ok(Some((
-        position,
-        *round.output.last().expect("nonempty EOS prefix"),
-    )))
+    ensure!(
+        !prefix.iter().any(|token| eos.contains(token)),
+        "backend committed tokens after EOS"
+    );
+    Ok(())
 }
 
 fn rate_tok_s(tokens: usize, ms: f64) -> Option<f64> {
@@ -381,14 +364,8 @@ pub fn produce_events(
         } else {
             String::new()
         };
-        let mut round =
-            m.spec_round(options.count - output.len(), trace.as_deref_mut(), &prefix)?;
-        if !options.ignore_eos
-            && let Some((position, last)) =
-                truncate_round_at_eos(&mut round, &m.config.eos_token_id)?
-        {
-            m.rewind(position, last)?;
-        }
+        let round = m.spec_round(options.count - output.len(), trace.as_deref_mut(), &prefix)?;
+        check_committed_round(&round, &eos)?;
         output.extend(&round.output);
         let stop = !on_step(Step::Round(&round));
         rounds.push(round);
@@ -524,51 +501,75 @@ mod tests {
     }
 
     #[test]
-    fn eos_truncation_keeps_accepted_and_logits_rows_consistent() -> Result<()> {
+    fn committed_round_requires_a_valid_eos_boundary() -> Result<()> {
         let mut round = Round {
-            proposals: vec![10, 11, 12],
+            proposals: vec![10, 2, 12],
             predictions: vec![10, 2, 13, 14],
-            accepted: 3,
-            committed: 4,
-            output: vec![10, 2, 13, 14],
-            position: 104,
-            logits_rows: vec![0, 1, 2, 3],
+            accepted: 1,
+            committed: 2,
+            output: vec![10, 2],
+            position: 102,
+            logits_rows: vec![0, 1],
             draft_ms: 0.0,
             verify_ms: 0.0,
             inject_ms: 0.0,
             tree: None,
         };
-        let rewound = truncate_round_at_eos(&mut round, &[2])?;
-        assert_eq!(rewound, Some((102, 2)));
-        assert_eq!(round.output, vec![10, 2]);
-        assert_eq!(round.committed, 2);
-        assert_eq!(round.accepted, 1);
-        assert_eq!(round.logits_rows, vec![0, 1]);
-        assert_eq!(round.position, 102);
-        assert_eq!(truncate_round_at_eos(&mut round, &[2])?, None);
+        check_committed_round(&round, &[2])?;
+        assert!(check_committed_round(&round, &[10]).is_err());
+        round.position = 1;
+        assert!(check_committed_round(&round, &[2]).is_err());
+        round.position = 102;
+        round.committed = 3;
+        assert!(check_committed_round(&round, &[2]).is_err());
+        Ok(())
+    }
 
-        // Corrupted committed count or underflowing position must error without mutating round.
-        for (bad_committed, bad_position) in [(1usize, 104usize), (5, 104), (4, 1)] {
-            let mut bad = Round {
-                proposals: vec![10, 11, 12],
-                predictions: vec![10, 2, 13, 14],
-                accepted: 3,
-                committed: bad_committed,
-                output: vec![10, 2, 13, 14],
-                position: bad_position,
-                logits_rows: vec![0, 1, 2, 3],
-                draft_ms: 0.0,
-                verify_ms: 0.0,
-                inject_ms: 0.0,
-                tree: None,
-            };
-            assert!(truncate_round_at_eos(&mut bad, &[2]).is_err());
-            assert_eq!(bad.output, vec![10, 2, 13, 14]);
-            assert_eq!(bad.committed, bad_committed);
-            assert_eq!(bad.accepted, 3);
-            assert_eq!(bad.logits_rows, vec![0, 1, 2, 3]);
-            assert_eq!(bad.position, bad_position);
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a GPU and published MiniCPM5 target and DSpark draft"]
+    fn dense_chain_events_commit_the_eos_logits_row() -> Result<()> {
+        use std::path::PathBuf;
+
+        let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
+        let draft = PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?);
+        let mut opts = options(SpecBudget::Chain, 96);
+        opts.count = 24;
+        opts.chunk = Some(16);
+        opts.backend.draft_model = Some(draft);
+        opts.backend.runtime_dir = Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?));
+        let ids = tokenizer::encode(&target, "The days of the week are Monday, Tuesday,")?;
+        Model::calibrate(&target, 0, opts.capacity, opts.chunk, opts.backend.clone())?;
+        let mut model = Model::load(&target, 0, opts.capacity, opts.chunk, opts.backend.clone())?;
+        let full = produce_events(&mut model, &ids, None, &opts, None, &mut |_| true)?;
+        let mut offset = 1;
+        let mut boundary = None;
+        for round in &full.rounds {
+            let prefix = &round.output[..round.committed - 1];
+            if let Some(row) = prefix
+                .iter()
+                .enumerate()
+                .find_map(|(row, token)| (!full.ids[..offset + row].contains(token)).then_some(row))
+            {
+                boundary = Some((offset + row, row));
+                break;
+            }
+            offset += round.committed;
         }
+        let (end, row) = boundary.context("reference has no distinct mid-round EOS control")?;
+        model.config.eos_token_id = vec![full.ids[end]];
+        opts.ignore_eos = false;
+        let got = produce_events(&mut model, &ids, None, &opts, None, &mut |_| true)?;
+        assert_eq!(got.ids, full.ids[..=end]);
+        assert_eq!(
+            got.rounds.last().context("missing EOS round")?.committed,
+            row + 1
+        );
+        assert_eq!(model.position(), ids.len() + end);
+        model.check_logits()?;
+        let logits = model.decode_logits()?;
+        assert_eq!(logits, model.verification_logits(row)?);
+        assert_ne!(logits, model.verification_logits(row + 1)?);
         Ok(())
     }
 
