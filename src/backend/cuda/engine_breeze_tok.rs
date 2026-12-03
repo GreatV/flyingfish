@@ -2,7 +2,7 @@
 use super::{
     Device,
     blas::{linear_f32_on, linear_f32_tf32_on},
-    contracts::{Tensor, TensorMut, view},
+    contracts::{Tensor, TensorMut, spans_disjoint, view},
     cubin,
     flash::{F32Attention, F32Mask},
     ops,
@@ -65,7 +65,7 @@ struct Kernels {
     trans: CudaFunction,
     rope: CudaFunction,
     rotate: CudaFunction,
-    add: CudaFunction,
+    bias_residual: CudaFunction,
     snake: CudaFunction,
     norm: CudaFunction,
     bias_gelu: CudaFunction,
@@ -324,7 +324,7 @@ impl Tokenizer {
             trans: kernel("conv_transpose_rows_f32")?,
             rope: kernel("rope_cos_sin_f32")?,
             rotate: kernel("rope_rotate_qk_half_f32")?,
-            add: kernel("add_scale_f32")?,
+            bias_residual: vision_kernel("bias_residual_f32")?,
             snake: kernel("snake_beta_prepared_rows_f32")?,
             norm: kernel("q38_layer_norm_f32")?,
             bias_gelu: vision_kernel("vision_bias_gelu_f32")?,
@@ -1231,6 +1231,18 @@ fn causal_taps(
     let output = usize::try_from(conv.out_dim)?;
     let kernel = usize::try_from(conv.kernel)?;
     let dilation = usize::try_from(conv.dilation)?;
+    let width = u32::try_from(output)?;
+    let count = u32::try_from(rows)?
+        .checked_mul(width)
+        .context("causal output extent")?;
+    ensure!(conv.bias.len() >= output, "causal bias width");
+    if residual != 0 {
+        let bytes = u64::from(count) * size_of::<f32>() as u64;
+        ensure!(
+            spans_disjoint(y, bytes, residual, bytes)?,
+            "causal output overlaps residual"
+        );
+    }
     for k in (0..kernel).rev() {
         let shift = (kernel - 1 - k) * dilation;
         if shift >= rows {
@@ -1249,21 +1261,21 @@ fn causal_taps(
         linear_f32_tf32_on(op.blas, weight, source, &mut target, shift > 0)?;
         op.tick();
     }
-    bias_at(op, &op.kernels.bias, &conv.bias, y, rows, output)?;
-    if residual != 0 {
-        let count = i64::try_from(rows * output)?;
-        let scale = 1.0f32;
-        unsafe {
-            op.stream
-                .launch_builder(&op.kernels.add)
-                .arg(&y)
-                .arg(&residual)
-                .arg(&count)
-                .arg(&scale)
-                .launch(ops::flat(rows * output))?;
-        }
-        op.tick();
+    if residual == 0 {
+        return bias_at(op, &op.kernels.bias, &conv.bias, y, rows, output);
     }
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.bias_residual)
+            .arg(&y)
+            .arg(&conv.bias)
+            .arg(&residual)
+            .arg(&u64::from(count))
+            .arg(&width)
+            .arg(&1u64)
+            .launch(ops::flat(count as usize))?;
+    }
+    op.tick();
     Ok(())
 }
 
