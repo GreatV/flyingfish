@@ -957,7 +957,7 @@ fn expert_host_profile_treats_the_cgroup2_hierarchy_root_as_unlimited() -> Resul
     result
 }
 
-fn native_fixture(
+pub(super) fn native_fixture(
     fixture: &MoeFixture,
     directory: &Path,
     format: crate::model_spec::ExpertFormat,

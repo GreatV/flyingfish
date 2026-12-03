@@ -197,8 +197,9 @@ impl Reader {
                 false
             };
             if complete {
-                let completed = event.take().context("expert ring event disappeared")?;
+                let completed = event.as_ref().context("expert ring event disappeared")?;
                 self.disk.reclaim(slot as u32, completed.id)?;
+                *event = None;
             }
         }
         Ok(())
@@ -213,10 +214,11 @@ impl Reader {
             .min_by_key(|(_, event)| event.as_ref().map(|ticket| ticket.id))
             .context("expert disk ring has no slots")?;
         let event = self.copied[slot]
-            .take()
+            .as_ref()
             .context("expert disk ring event missing")?;
         event.event.synchronize()?;
         self.disk.reclaim(slot as u32, event.id)?;
+        self.copied[slot] = None;
         Ok(())
     }
 

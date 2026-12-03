@@ -1,5 +1,5 @@
 //! Disk tier: bounded aligned native-range reads with per-slot completion leases.
-use crate::experts::catalogue::{ExpertCatalogue, ExpertLayout, ExpertRange, NativeRange};
+use crate::experts::catalogue::{ExpertCatalogue, ExpertLayout, ExpertRange, Fp8Slot, NativeRange};
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -116,6 +116,41 @@ pub struct SlotLease<'a> {
 }
 
 impl SlotLease<'_> {
+    fn fp8_view(&self, logical: &Fp8Slot) -> Result<(&[u8], Fp8Slot)> {
+        let ring = &self.reader.ring[self.slot];
+        // SAFETY: this guard owns the initialized slot until the borrow ends.
+        let bytes = unsafe { std::slice::from_raw_parts(ring.bytes.as_ptr(), ring.bytes.len()) };
+        let mut physical = logical.clone();
+        if let Some(plan) = &self.reader.plan {
+            // SAFETY: only a new fill can change the residues.
+            let residues = unsafe { &*ring.residues.get() };
+            let ranges = [
+                &mut physical.gate,
+                &mut physical.up,
+                &mut physical.down,
+                &mut physical.gate_scale,
+                &mut physical.up_scale,
+                &mut physical.down_scale,
+            ];
+            ensure!(
+                plan.places.len() == ranges.len() && residues.len() == ranges.len(),
+                "incomplete FP8 ring ranges"
+            );
+            for ((range, &place), &residue) in ranges.into_iter().zip(&plan.places).zip(residues) {
+                ensure!(
+                    range.start == u64::from(place.packed)
+                        && range.end == range.start + u64::from(place.len),
+                    "FP8 ring placement differs from slot layout"
+                );
+                let start = DiskReader::slice_offset(place, residue) as u64;
+                let end = start + u64::from(place.len);
+                ensure!(end <= bytes.len() as u64, "FP8 slice exceeds guarded ring");
+                *range = start..end;
+            }
+        }
+        Ok((bytes, physical))
+    }
+
     pub fn values(&self) -> &[bf16] {
         let ptr = self.reader.packed_bytes(self.slot);
         // SAFETY: `packed_bytes` returns `per_expert` initialized bf16 values owned by this slot.
@@ -2198,7 +2233,7 @@ fn disk_contributions<const FP8: bool>(
     isa: crate::cpu::expert_ffn::Isa,
 ) -> Result<()> {
     use crate::cpu::expert_ffn::{
-        Contribution, Fp8Contribution, Shape, contribution, fp8_contribution, native_bytes,
+        Contribution, Fp8Contribution, Shape, contribution, fp8_contribution,
     };
     let geometry = catalogue.geometry();
     let shape = Shape::new(geometry.hidden as usize, geometry.intermediate as usize)?;
@@ -2208,18 +2243,27 @@ fn disk_contributions<const FP8: bool>(
         }
         let slot = reader.read_expert(work.layer, expert, catalogue, catalogue.slot_bytes())?;
         let values = reader.values(slot)?;
+        let fp8 = if FP8 {
+            Some(
+                values.fp8_view(
+                    catalogue
+                        .layout()
+                        .fp8_slot()
+                        .context("FP8 disk slot missing")?,
+                )?,
+            )
+        } else {
+            None
+        };
         for route in work.routes.iter().filter(|route| route.expert == expert) {
             let first = route.row as usize * shape.hidden;
-            if FP8 {
+            if let Some((bytes, layout)) = &fp8 {
                 fp8_contribution(
                     isa,
                     Fp8Contribution {
                         shape: &shape,
-                        slot: native_bytes(&values),
-                        slot_layout: catalogue
-                            .layout()
-                            .fp8_slot()
-                            .context("FP8 disk slot missing")?,
+                        slot: bytes,
+                        slot_layout: layout,
                         hidden: &work.hidden[first..first + shape.hidden],
                         routing: route.weight,
                         rounding: work.swiglu_rounding,
@@ -3358,9 +3402,10 @@ mod tests {
         use crate::experts::runtime::Route;
         use std::sync::Arc;
         let dir = temp_dir("fp8-workers")?;
+        let alignment = filesystem_alignment(&File::open(dir.path())?)?;
         let geometry = ExpertGeometry {
-            hidden: 16,
-            intermediate: 8,
+            hidden: u32::try_from(alignment / 32)?,
+            intermediate: 32,
             ..geometry()
         };
         let manifest = fp8_manifest(geometry);
@@ -3396,7 +3441,16 @@ mod tests {
         )?);
         let mut pool = DiskExperts::new(catalogue.clone(), dir.path(), 2, 3)?;
         let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-        let shape = Shape::new(16, 8)?;
+        let direct = DiskReader::open(&catalogue, dir.path(), 1)?;
+        let shape = Shape::new(geometry.hidden as usize, geometry.intermediate as usize)?;
+        let native = crate::cpu::expert_ffn::ExpertWeights::from_slot(
+            shape,
+            0..usize::try_from(catalogue.slot_bytes() / 2)?,
+            catalogue.layout(),
+        )?;
+        let layout = catalogue.layout().fp8_slot().context("FP8 fixture slot")?;
+        let mut swapped = layout.clone();
+        std::mem::swap(&mut swapped.gate_scale, &mut swapped.up_scale);
         let mut scratch = Scratch::new(&shape);
         let hidden = (0..3 * shape.hidden)
             .map(|k| bf16::from_f32(((k * 11 % 29) as f32 - 13.0) / 32.0))
@@ -3416,26 +3470,59 @@ mod tests {
             );
             let mut actual = vec![bf16::from_f32(-99.0); 6 * shape.hidden];
             let mut expected = actual.clone();
+            let mut shifted = actual.clone();
             for route in routes {
                 let slot =
                     reader.read_expert(layer, route.expert, &catalogue, catalogue.slot_bytes())?;
                 let values = reader.values(slot)?;
-                fp8_contribution(
-                    Isa::Scalar,
-                    Fp8Contribution {
-                        form,
-                        shape: &shape,
-                        slot: native_bytes(&values),
-                        slot_layout: catalogue.layout().fp8_slot().context("FP8 fixture slot")?,
-                        hidden: &hidden[route.row as usize * shape.hidden..][..shape.hidden],
-                        routing: route.weight,
-                        rounding: crate::model_spec::SwigluRounding::Twice,
-                        limit: 0.0,
-                        routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
-                    },
-                    &mut expected[route.choice as usize * shape.hidden..][..shape.hidden],
-                    &mut scratch,
-                )?;
+                for (layout, result) in [(layout, &mut expected), (&swapped, &mut shifted)] {
+                    fp8_contribution(
+                        Isa::Scalar,
+                        Fp8Contribution {
+                            form,
+                            shape: &shape,
+                            slot: native_bytes(&values),
+                            slot_layout: layout,
+                            hidden: &hidden[route.row as usize * shape.hidden..][..shape.hidden],
+                            routing: route.weight,
+                            rounding: crate::model_spec::SwigluRounding::Twice,
+                            limit: 0.0,
+                            routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                        },
+                        &mut result[route.choice as usize * shape.hidden..][..shape.hidden],
+                        &mut scratch,
+                    )?;
+                }
+            }
+            assert_ne!(expected, shifted);
+            let mut work = Work {
+                layer,
+                hidden: hidden.clone(),
+                routes: routes.to_vec(),
+                form,
+                output: actual.clone(),
+                swiglu_rounding: crate::model_spec::SwigluRounding::Twice,
+                swiglu_limit: 0.0,
+                routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+            };
+            disk_contributions::<true>(
+                &direct,
+                &catalogue,
+                &mut work,
+                &native,
+                &mut scratch,
+                &mut vec![bf16::ZERO; shape.hidden],
+                Isa::Scalar,
+            )?;
+            assert_eq!(work.output, expected);
+            // SAFETY: these single-slot readers have completed all work and hold no lease.
+            unsafe {
+                let borrowed = &*direct.ring[0].packed_view.get();
+                let packed = &*reader.ring[0].packed_view.get();
+                let residues = &*direct.ring[0].residues.get();
+                assert_eq!(borrowed.capacity(), 0);
+                assert!(packed.capacity() >= catalogue.slot_bytes() as usize);
+                assert!(residues.iter().any(|&r| r != 0));
             }
             pool.start(Job {
                 layer,
@@ -3846,6 +3933,19 @@ mod e2m1_tests {
 
     #[test]
     fn published_direct_rings_match_the_counted_slots() -> Result<()> {
+        let minicpm = ExpertLayout::new(
+            ExpertFormat::Fp8W8a16,
+            &ExpertGeometry {
+                first_layer: 0,
+                layers: 1,
+                experts: 256,
+                hidden: 2048,
+                intermediate: 512,
+                top_k: 8,
+            },
+        )?;
+        assert_eq!(minicpm.slot_bytes(), 3_151_872);
+        assert_eq!(super::plan_slot(&minicpm, 4096)?.places.len(), 6);
         let g1 = ExpertLayout::new(
             ExpertFormat::Fp8W8a16Block {
                 block: [128, 128],

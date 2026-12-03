@@ -529,6 +529,7 @@ fn compute(arm: &Arm, input: Contribution<'_>, out: &mut [bf16], scratch: &mut S
 /// channel, the BF16 arm's rounding boundaries and accumulation order.
 pub struct Fp8Contribution<'a> {
     pub shape: &'a Shape,
+    /// The six layout ranges address this borrowed buffer, including any ring padding.
     pub slot: &'a [u8],
     pub slot_layout: &'a crate::experts::catalogue::Fp8Slot,
     pub hidden: &'a [bf16],
