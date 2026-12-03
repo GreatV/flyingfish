@@ -42,9 +42,7 @@ const REGION: u64 = 256;
 /// cuBLAS BF16 pointer rule: (k*2)%16==0 needs 16B, (k*2)%4==0 needs 4B.
 const ALIGN_BYTES: u64 = 16;
 const ALIGN_MIN_BYTES: u64 = 4;
-/// i32 words of the pinned D2H window at full capacity: counts[E], the
-/// active-assignment total and offsets[E+1] with the scratch region paddings.
-const D2H_WINDOW_WORDS: usize = 2113;
+const D2H_WINDOW_WORDS: usize = d2h_window_words(MAX_EXPERTS);
 /// A/B/C pointers and row counts, one problem per active expert plus shared entries.
 pub(crate) const GEMM1_PTR_WORDS: usize = 4 * (MAX_EXPERTS + 2);
 pub(crate) const GEMM2_PTR_WORDS: usize = 4 * (MAX_EXPERTS + 1);
@@ -681,8 +679,6 @@ pub(crate) fn prefill_layout_mixed(
         .checked_mul(hidden)
         .context("moe prefill shared hidden overflow")?;
     let mut at = 0u64;
-    let counts = region(&mut at, experts, 4)?;
-    let active_total = region(&mut at, 1, 4)?;
     let offsets = region(
         &mut at,
         experts
@@ -690,6 +686,8 @@ pub(crate) fn prefill_layout_mixed(
             .context("moe prefill expert extent overflow")?,
         4,
     )?;
+    let counts = region(&mut at, experts, 4)?;
+    let active_total = region(&mut at, 1, 4)?;
     let cursor = region(&mut at, experts, 4)?;
     let pos_of = region(&mut at, contribute_assignments, 4)?;
     let compact_active = region(&mut at, assignments, 4)?;
@@ -747,17 +745,28 @@ pub(crate) fn prefill_layout_mixed(
     })
 }
 
-/// Word offset of the active-assignment total inside the D2H window: the
-/// counts region is padded to the 256-byte scratch alignment.
-pub(crate) fn d2h_active_total_word(experts: usize) -> usize {
-    (REGION as usize / 4) * ((experts * 4).div_ceil(REGION as usize))
+/// Word distance from offsets[E] to the aligned counts region.
+const fn counts_word(experts: usize) -> usize {
+    (experts + 1).next_multiple_of(REGION as usize / 4) - experts
 }
 
-/// i32 words of the D2H window for an experts count: counts[E], the
-/// region-padded active total and offsets[E+1]. The last word is the scan
-/// total offsets[E].
-pub(crate) fn d2h_window_words(experts: usize) -> usize {
-    d2h_active_total_word(experts) + REGION as usize / 4 + experts + 1
+pub(super) const fn d2h_window_words(experts: usize) -> usize {
+    counts_word(experts) + experts.next_multiple_of(REGION as usize / 4) + 1
+}
+
+pub(super) fn read_count_window(words: &[i32], experts: usize) -> Result<(&[i32], u64)> {
+    ensure!(
+        words.len() == d2h_window_words(experts),
+        "invalid MoE count window extent"
+    );
+    let active_total = words[words.len() - 1];
+    ensure!(
+        words[0] == active_total && active_total >= 0,
+        "moe prefill scan total {} disagrees with active total {active_total}",
+        words[0]
+    );
+    let first = counts_word(experts);
+    Ok((&words[first..first + experts], active_total as u64))
 }
 
 /// Tensor-core problems precede CPU-form problems, each ordered by count then id.
@@ -1214,20 +1223,14 @@ impl PrefillOps {
         // cuBLAS, so one pinned D2H moves counts, the active total and the
         // scan total to the host and the stream synchronizes once per call.
         let d2h_words = d2h_window_words(experts);
-        unsafe { dtoh_window(stream, counts_at, &mut stage.d2h, d2h_words)? };
+        let scan_total_at = offsets_at + experts as u64 * 4;
+        unsafe { dtoh_window(stream, scan_total_at, &mut stage.d2h, d2h_words)? };
         stream.synchronize()?;
         if let Some(half) = half {
             cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE input permutation")?;
         }
         let window = stage.d2h.as_slice()?;
-        let active_total_word = d2h_active_total_word(experts);
-        let counts = &window[..experts];
-        let active_total = window[active_total_word] as u64;
-        ensure!(
-            window[d2h_words - 1] as u64 == active_total,
-            "moe prefill scan total {} != {active_total} active assignments",
-            window[d2h_words - 1]
-        );
+        let (counts, active_total) = read_count_window(&window[..d2h_words], experts)?;
         if let Some((cohort, base, expected_active)) = input.wave {
             ensure!(
                 active_total == u64::from(expected_active),

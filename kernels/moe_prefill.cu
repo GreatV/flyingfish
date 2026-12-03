@@ -448,6 +448,17 @@ __device__ __forceinline__ bool moe_assignment_active(
   return mask_from_slots ? valid[e] != 0u : true;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+__device__ __forceinline__ int moe_warp_prefix(int value, int lane) {
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int prior = __shfl_up_sync(FF_WARP_MASK, value, d);
+    if (lane >= d) value += prior;
+  }
+  return value;
+}
+#endif
+
 // state[0..1024] accumulates counts; state[1024] retires CTAs; state[1025] reserves compact indices.
 extern "C" __global__ void moe_count_scan(
     const int* __restrict__ ids, const unsigned* __restrict__ active,
@@ -524,6 +535,35 @@ extern "C" __global__ void moe_count_scan(
     state[e] = 0u;
   }
   __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+  __shared__ int totals[32];
+  const int lane = tid & 31, warp = tid >> 5;
+  const int groups = (experts + 31) / 32;
+  int prefixes[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (j * 256 >= experts) break;
+    const int e = tid + j * 256;
+    const int sum = moe_warp_prefix(e < experts ? sc[e] : 0, lane);
+    prefixes[j] = sum;
+    if (lane == 31) totals[warp + j * 8] = sum;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const int sum = moe_warp_prefix(lane < groups ? totals[lane] : 0, lane);
+    totals[lane] = sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int e = tid + j * 256;
+    if (e >= experts) break;
+    const int g = e >> 5;
+    const int offset = (g == 0 ? 0 : totals[g - 1]) + (prefixes[j] - sc[e]);
+    offsets[e] = offset;
+    cursor[e] = offset;
+  }
+#else
   for (int d = 1; d < experts; d <<= 1) {
     int values[4];
 #pragma unroll
@@ -543,8 +583,13 @@ extern "C" __global__ void moe_count_scan(
     offsets[e] = e == 0 ? 0 : sc[e - 1];
     cursor[e] = offsets[e];
   }
+#endif
   if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890 && !defined(__HIP__)
+    const int total = totals[groups - 1];
+#else
     const int total = sc[experts - 1];
+#endif
     if ((unsigned)total != state[1025] || total > capacity ||
         (expected_active >= 0 && total != expected_active)) __trap();
     *active_total = total;
