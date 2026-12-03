@@ -17,7 +17,11 @@ const LANE_GEMM_ALGO: cublas_sys::cublasGemmAlgo_t =
     cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_ALGO0;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 #[cfg(test)]
 static ENCODE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -112,6 +116,49 @@ pub(crate) struct Ops {
     row_scale: CudaFunction,
 }
 
+struct PositionSlot {
+    key_rows: u32,
+    layers: Mutex<Option<Arc<[CudaSlice<f32>]>>>,
+}
+
+impl PositionSlot {
+    fn within_budget(key_rows: &[u32], width: usize, layers: usize, mut bytes: usize) -> Vec<Self> {
+        let mut slots = Vec::new();
+        for &k in key_rows {
+            let extent = (2 * k as usize - 1) * width * layers * size_of::<f32>();
+            if extent <= bytes {
+                bytes -= extent;
+                slots.push(Self {
+                    key_rows: k,
+                    layers: Mutex::new(None),
+                });
+            }
+        }
+        slots
+    }
+}
+
+enum PositionRows<'a> {
+    Raw(Cow<'a, CudaSlice<f32>>),
+    Projected(Arc<[CudaSlice<f32>]>),
+}
+
+impl PositionRows<'_> {
+    fn for_layer(
+        &self,
+        encoder: &ParakeetEncoder,
+        index: usize,
+        key_rows: u32,
+    ) -> Result<Cow<'_, CudaSlice<f32>>> {
+        match self {
+            Self::Raw(raw) => Ok(Cow::Owned(encoder.project_position(raw, index, key_rows)?)),
+            Self::Projected(layers) => Ok(Cow::Borrowed(
+                layers.get(index).context("position projection layer")?,
+            )),
+        }
+    }
+}
+
 pub struct ParakeetEncoder {
     conformer: FastConformer,
     pub(crate) stream: Arc<CudaStream>,
@@ -119,6 +166,7 @@ pub struct ParakeetEncoder {
     subsample_linear: Linear,
     blas: CudaBlas,
     blocks: Vec<Block>,
+    position_slots: OnceLock<Vec<PositionSlot>>,
     pub(crate) ops: Ops,
     #[cfg(test)]
     encode_calls: AtomicU64,
@@ -367,6 +415,7 @@ pub enum StreamOmit {
     Conv,
 }
 
+#[derive(Default)]
 pub struct StreamChunk {
     pub subsample: Vec<f32>,
     pub layer0: Vec<f32>,
@@ -828,6 +877,7 @@ impl ParakeetEncoder {
             subsample_linear,
             blas,
             blocks,
+            position_slots: OnceLock::new(),
             ops,
             #[cfg(test)]
             encode_calls: AtomicU64::new(0),
@@ -1411,7 +1461,6 @@ impl ParakeetEncoder {
         ensure!(sum == 0.0, "non-finite encoder state");
         Ok(())
     }
-
     pub(super) fn encode_device(
         &self,
         input: &[f32],
@@ -1567,6 +1616,73 @@ impl ParakeetEncoder {
         Ok(output)
     }
 
+    fn prepare_position_slots(&self, key_rows: &[u32], stream_bytes: usize) -> Result<()> {
+        if self.position_slots.get().is_some() {
+            return Ok(());
+        }
+        let (free, total) = self.stream.context().mem_get_info()?;
+        let available = free
+            .saturating_sub(crate::prefill::device_reserve(total))
+            .saturating_sub(stream_bytes);
+        self.position_slots.get_or_init(|| {
+            PositionSlot::within_budget(
+                key_rows,
+                self.conformer.hidden as usize,
+                self.blocks.len(),
+                available,
+            )
+        });
+        Ok(())
+    }
+
+    fn project_position(
+        &self,
+        raw: &CudaSlice<f32>,
+        layer: usize,
+        key_rows: u32,
+    ) -> Result<CudaSlice<f32>> {
+        #[cfg(test)]
+        let _range = super::profile::Range::new(true, c"speech.position.project");
+        self.linear(
+            raw,
+            2 * key_rows - 1,
+            &self
+                .blocks
+                .get(layer)
+                .context("position layer outside encoder")?
+                .attention
+                .relative,
+        )
+    }
+
+    fn position_rows<'a>(
+        &self,
+        key_rows: u32,
+        raw: impl FnOnce() -> Result<Cow<'a, CudaSlice<f32>>>,
+    ) -> Result<PositionRows<'a>> {
+        let slots = self
+            .position_slots
+            .get()
+            .context("streaming position cache was not sized")?;
+        let Some(slot) = slots.iter().find(|s| s.key_rows == key_rows) else {
+            return Ok(PositionRows::Raw(raw()?));
+        };
+        let mut entry = slot
+            .layers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("position projection cache poisoned"))?;
+        if let Some(layers) = entry.as_ref() {
+            return Ok(PositionRows::Projected(Arc::clone(layers)));
+        }
+        let table = raw()?;
+        let layers = (0..self.blocks.len())
+            .map(|i| self.project_position(&table, i, key_rows))
+            .collect::<Result<Vec<_>>>()?;
+        let layers = Arc::<[CudaSlice<f32>]>::from(layers);
+        *entry = Some(Arc::clone(&layers));
+        Ok(PositionRows::Projected(layers))
+    }
+
     /// Fifteen relative tables, L = 4, 8, ..., 60. `945 * 1024 * 4 = 3_870_720` bytes, uploaded once.
     pub fn stream(&self) -> Result<NemotronStream> {
         let conformer = &self.conformer;
@@ -1585,6 +1701,11 @@ impl ParakeetEncoder {
                 && self.blocks.len() == 24,
             "streaming session requires the published Nemotron encoder"
         );
+        // Two cache generations, 56 key/value rows and eight convolution rows per layer.
+        self.prepare_position_slots(
+            &[60],
+            2 * self.blocks.len() * (2 * 56 + 8) * 1024 * size_of::<f32>() + 3_870_720,
+        )?;
         let mut tables = Vec::with_capacity(15);
         let mut bytes = 0usize;
         for step in 1..=15 {
@@ -1621,16 +1742,12 @@ impl ParakeetEncoder {
     }
 
     pub fn encode_chunk(&self, session: &mut NemotronStream, mel: &[f32]) -> Result<StreamChunk> {
-        #[cfg(test)]
-        {
-            self.encode_chunk_omitting(session, mel, StreamOmit::None)
-        }
-        #[cfg(not(test))]
-        {
-            let (output, caches) = self.run_chunk(session, mel)?;
-            self.commit_chunk(session, caches)?;
-            Ok(output)
-        }
+        self.read_chunk(
+            session,
+            mel,
+            #[cfg(test)]
+            StreamOmit::None,
+        )
     }
 
     #[cfg(test)]
@@ -1640,13 +1757,46 @@ impl ParakeetEncoder {
         mel: &[f32],
         omit: StreamOmit,
     ) -> Result<StreamChunk> {
-        ENCODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ATTENTION_QUERY_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let (output, caches) = self.run_chunk(session, mel, omit)?;
-        if omit == StreamOmit::None {
-            self.commit_chunk(session, caches)?;
+        self.read_chunk(session, mel, omit)
+    }
+
+    fn read_chunk(
+        &self,
+        session: &mut NemotronStream,
+        mel: &[f32],
+        #[cfg(test)] omit: StreamOmit,
+    ) -> Result<StreamChunk> {
+        let mut output = StreamChunk::default();
+        let (hidden, caches) = self.run_chunk(
+            session,
+            mel,
+            Some(&mut output),
+            #[cfg(test)]
+            omit,
+        )?;
+        output.encoder = self.stream.clone_dtoh(&hidden)?;
+        #[cfg(test)]
+        if omit != StreamOmit::None {
+            return Ok(output);
         }
+        self.commit_chunk(session, caches)?;
         Ok(output)
+    }
+
+    pub(super) fn encode_chunk_device(
+        &self,
+        session: &mut NemotronStream,
+        mel: &[f32],
+    ) -> Result<CudaSlice<f32>> {
+        let (hidden, caches) = self.run_chunk(
+            session,
+            mel,
+            None,
+            #[cfg(test)]
+            StreamOmit::None,
+        )?;
+        self.commit_chunk(session, caches)?;
+        Ok(hidden)
     }
 
     fn commit_chunk(&self, session: &mut NemotronStream, caches: ChunkCaches) -> Result<()> {
@@ -1687,8 +1837,14 @@ impl ParakeetEncoder {
         &self,
         session: &NemotronStream,
         mel: &[f32],
+        mut taps: Option<&mut StreamChunk>,
         #[cfg(test)] omit: StreamOmit,
-    ) -> Result<(StreamChunk, ChunkCaches)> {
+    ) -> Result<(CudaSlice<f32>, ChunkCaches)> {
+        #[cfg(test)]
+        {
+            ENCODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ATTENTION_QUERY_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         ensure!(
             mel.len().is_multiple_of(128) && mel.iter().all(|value| value.is_finite()),
             "streaming mel is misaligned or non-finite"
@@ -1726,35 +1882,39 @@ impl ParakeetEncoder {
                 "omit conv requires a stored frame"
             );
         }
+        let (attend_rows, _) = attend_span(&window, 4);
+        let table = session
+            .tables
+            .get(table_index(attend_rows)?)
+            .context("streaming position table")?;
+        let positions = if taps.is_some() {
+            PositionRows::Raw(Cow::Borrowed(table))
+        } else {
+            self.position_rows(attend_rows, || Ok(Cow::Borrowed(table)))?
+        };
         let (mut hidden, conv) = self.subsample_stream(mel, session, &window)?;
-        let subsample = self.stream.clone_dtoh(&hidden)?;
+        ensure!(hidden.len() == 4 * 1024, "streaming subsample rows");
+        if let Some(taps) = &mut taps {
+            taps.subsample = self.stream.clone_dtoh(&hidden)?;
+        }
         let mut keys = Vec::with_capacity(24);
         let mut values = Vec::with_capacity(24);
         let mut depthwise = Vec::with_capacity(24);
-        let mut layer0 = None;
         for index in 0..self.blocks.len() {
-            let step = self.layer_stream(index, &hidden, session, &window)?;
+            let step = self.layer_stream(index, &hidden, session, &window, &positions)?;
             hidden = step.hidden;
-            if index == 0 {
-                layer0 = Some(self.stream.clone_dtoh(&hidden)?);
+            if index == 0
+                && let Some(taps) = &mut taps
+            {
+                taps.layer0 = self.stream.clone_dtoh(&hidden)?;
             }
             keys.push(step.key);
             values.push(step.value);
             depthwise.push(step.depthwise);
         }
-        let layer0 = layer0.context("streaming layer 0 missing")?;
-        ensure!(
-            subsample.len() == 4 * 1024 && layer0.len() == subsample.len(),
-            "streaming chunk rows"
-        );
-        let encoder = self.stream.clone_dtoh(&hidden)?;
-        ensure!(encoder.len() == subsample.len(), "streaming encoder rows");
+        ensure!(hidden.len() == 4 * 1024, "streaming encoder rows");
         Ok((
-            StreamChunk {
-                subsample,
-                layer0,
-                encoder,
-            },
+            hidden,
             ChunkCaches {
                 conv,
                 keys,
@@ -1901,6 +2061,7 @@ impl ParakeetEncoder {
         input: &CudaSlice<f32>,
         session: &NemotronStream,
         window: &StreamWindow,
+        positions: &PositionRows<'_>,
     ) -> Result<LayerStep> {
         let block = self
             .blocks
@@ -1927,12 +2088,7 @@ impl ParakeetEncoder {
         let k = self.linear(&normalized, rows, &block.attention.k)?;
         let v = self.linear(&normalized, rows, &block.attention.v)?;
         let (attend_rows, attend_offset) = attend_span(window, rows);
-        let table = session
-            .tables
-            .get(table_index(attend_rows)?)
-            .context("streaming position table")?;
-        let relative_rows = 2 * attend_rows - 1;
-        let relative = self.linear(table, relative_rows, &block.attention.relative)?;
+        let relative = positions.for_layer(self, index, attend_rows)?;
         let cached = window.cached as usize;
         ensure!(
             session.keys[index].len() == cached * width
@@ -3058,6 +3214,11 @@ impl ParakeetEncoder {
             "multitalker streaming session requires the published encoder and 1..=4 lanes"
         );
         let width = conformer.hidden as usize;
+        // Main and detached sessions each hold up to two four-lane cache generations.
+        self.prepare_position_slots(
+            &[86, 88, 90, 92, 94, 96, 98],
+            4 * 4 * self.blocks.len() * (2 * 98 + 8) * width * size_of::<f32>(),
+        )?;
         // Cache tensors use the fixed 98-row stride per lane: lanes pause and
         // rejoin at different row counts, so per-lane extents are host-side.
         let stride = lanes as usize * 98 * width;
@@ -3230,8 +3391,10 @@ impl ParakeetEncoder {
         }
         let mut span = self.multitalker_span(session.cumulative, rows as u32)?;
         span.right_chunks = u32::from(keep_all);
-        let table = relative_positions(span.key_rows as usize, width)?;
-        let table_dev = self.stream.clone_htod(&table)?;
+        let positions = self.position_rows(span.key_rows, || {
+            let table = relative_positions(span.key_rows as usize, width)?;
+            Ok(Cow::Owned(self.stream.clone_htod(&table)?))
+        })?;
         let mut step = hidden;
         let mut caches = Vec::with_capacity(self.blocks.len());
         #[cfg(test)]
@@ -3240,7 +3403,7 @@ impl ParakeetEncoder {
         traced.push(self.stream.clone_dtoh(&step)?);
         for index in 0..self.blocks.len() {
             let (next, cache) =
-                self.multitalker_layer_step(index, &step, session, &table_dev, &span, &main)?;
+                self.multitalker_layer_step(index, &step, session, &positions, &span, &main)?;
             step = next;
             #[cfg(test)]
             traced.push(self.stream.clone_dtoh(&step)?);
@@ -3484,7 +3647,7 @@ impl ParakeetEncoder {
         index: usize,
         input: &CudaSlice<f32>,
         session: &mut MultitalkerStream,
-        table_dev: &CudaSlice<f32>,
+        positions: &PositionRows<'_>,
         span: &MultitalkerWindow,
         live: &[bool; 4],
     ) -> Result<(CudaSlice<f32>, MultitalkerLayerStep)> {
@@ -3500,7 +3663,7 @@ impl ParakeetEncoder {
         let canonical = (4 * rows_us) as u32;
         let table_rows = 2 * span.key_rows - 1;
         // The kernel consumes the layer's linear_pos-projected table.
-        let projected = self.linear(table_dev, table_rows, &block.attention.relative)?;
+        let projected = positions.for_layer(self, index, span.key_rows)?;
         let mut relative = self
             .stream
             .alloc_zeros(lanes * table_rows as usize * width)?;
@@ -3895,7 +4058,7 @@ impl ParakeetEncoder {
             index,
             input,
             session,
-            &table_dev,
+            &PositionRows::Raw(Cow::Borrowed(&table_dev)),
             &span,
             &[true, true, true, true],
         )?;
@@ -4049,6 +4212,92 @@ impl ParakeetEncoder {
 #[cfg(test)]
 mod position_tests {
     use super::*;
+
+    #[test]
+    fn position_slots_fit_exact_device_budget() {
+        let keys = [86, 88, 90, 92, 94, 96, 98];
+        let choose = |keys: &[u32], bytes| {
+            PositionSlot::within_budget(keys, 1024, 24, bytes)
+                .into_iter()
+                .map(|s| s.key_rows)
+                .collect::<Vec<_>>()
+        };
+        assert!(choose(&[60], 11_698_175).is_empty());
+        assert_eq!(choose(&[60], 11_698_176), [60]);
+        assert_eq!(choose(&keys, 16_809_984), [86]);
+        assert_eq!(choose(&keys, 125_927_423), keys[..6]);
+        assert_eq!(choose(&keys, 125_927_424), keys);
+    }
+
+    #[test]
+    #[ignore = "GPU and published Nemotron model"]
+    fn nemotron_steady_position_projections_match_uncached_chunks() -> Result<()> {
+        let engine = ParakeetEncoder::load_nemotron(
+            Path::new(&std::env::var("FF_NEMOTRON_MODEL")?),
+            &Device::new(0)?,
+        )?;
+        let mut host = engine.stream()?;
+        let mut candidate = engine.stream()?;
+        for index in 0..16 {
+            let frames = if index == 0 { 25 } else { 32 };
+            let mel: Vec<f32> = (0..frames * 128)
+                .map(|i| ((i * 17 + index * 23) % 251) as f32 / 73.0 - 1.5)
+                .collect();
+            let expected = engine.encode_chunk(&mut host, &mel)?;
+            let encoded = {
+                let tag = if index == 14 {
+                    c"speech.positions.cold"
+                } else if index == 15 {
+                    c"speech.positions.hit"
+                } else {
+                    c"speech.positions.ramp"
+                };
+                let _r = super::super::profile::Range::new(true, tag);
+                engine.encode_chunk_device(&mut candidate, &mel)?
+            };
+            ensure!(engine.stream.clone_dtoh(&encoded)? == expected.encoder);
+        }
+        println!("PASS NEMOTRON_POSITIONS exact_chunks=16 cold_K=60 warm_K=60");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GPU and published Multitalker archive"]
+    fn multitalker_position_projections_match_each_layer_at_two_spans() -> Result<()> {
+        let engine = ParakeetEncoder::load_multitalker(
+            Path::new(&std::env::var("FF_MULTITALKER_NEMO")?),
+            &Device::new(0)?,
+        )?;
+        let _stream = engine.multitalker_stream(4)?;
+        for (i, k) in [86u32, 98, 86, 98].into_iter().enumerate() {
+            let raw = relative_positions(k as usize, 1024)?;
+            let tables = {
+                let tag = if i < 2 {
+                    c"speech.positions.cold"
+                } else {
+                    c"speech.positions.hit"
+                };
+                let _r = super::super::profile::Range::new(true, tag);
+                engine.position_rows(k, || Ok(Cow::Owned(engine.stream.clone_htod(&raw)?)))?
+            };
+            ensure!(matches!(tables, PositionRows::Projected(_)));
+            let reference = engine.stream.clone_htod(&raw)?;
+            let mut first = Vec::new();
+            for layer in 0..engine.blocks.len() {
+                let expected = engine.project_position(&reference, layer, k)?;
+                let actual = tables.for_layer(&engine, layer, k)?;
+                let values = engine.stream.clone_dtoh(&*actual)?;
+                ensure!(engine.stream.clone_dtoh(&expected)? == values);
+                if layer == 0 {
+                    first = values;
+                } else {
+                    ensure!(values != first, "wrong-layer control lacks signal");
+                }
+            }
+        }
+        println!("PASS MULTITALKER_POSITIONS spans=86,98 layers=24 cold_warm_exact=true");
+        Ok(())
+    }
 
     #[test]
     fn relative_positions_are_signed_and_interleaved() -> Result<()> {

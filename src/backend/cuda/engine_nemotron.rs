@@ -1,18 +1,21 @@
 //! Nemotron 3.5 ASR prompt conditioning and RNNT transcription.
 
 use crate::{audio::LogMel, checkpoint::MappedCheckpoint, nemotron::NemotronSpec};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::PushKernelArg;
 use std::{path::Path, sync::Arc};
 
 use super::Device;
 use super::engine_parakeet::{Linear, ParakeetEncoder, linear, tensor};
 use super::engine_rnnt::{RnntConfig, RnntDecodeStream, RnntDecoder, RnntHypothesis, RnntLayer};
-use crate::backend::gpu::{CudaSlice, CudaStream};
+use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream};
 
 pub(crate) struct Nemotron {
     encoder: ParakeetEncoder,
     frontend: LogMel,
     spec: NemotronSpec,
+    prompt: CudaSlice<f32>,
+    concat_prompt: CudaFunction,
     prompt_up: Linear,
     prompt_down: Linear,
     rnnt: RnntDecoder,
@@ -126,35 +129,56 @@ impl Nemotron {
             spec.prompt_intermediate,
             true,
         )?;
+        let mut one_hot = vec![0.0f32; spec.prompts as usize];
+        *one_hot
+            .get_mut(spec.default_prompt as usize)
+            .context("Nemotron prompt index")? = 1.0;
+        let prompt = stream.clone_htod(&one_hot)?;
+        let concat_prompt = super::cubin::module(&device.ctx, "vision_ops")?
+            .load_function("concat_rows_broadcast_f32")?;
         let rnnt = load_rnnt(&checkpoint, &stream, &spec)?;
         stream.synchronize()?;
         Ok(Self {
             encoder,
             frontend,
             spec,
+            prompt,
+            concat_prompt,
             prompt_up,
             prompt_down,
             rnnt,
         })
     }
 
-    fn project_rows(&self, rows: &[f32]) -> Result<CudaSlice<f32>> {
+    fn pack_rows(&self, rows: &CudaSlice<f32>, count: usize) -> Result<CudaSlice<f32>> {
         let width = self.spec.hidden as usize;
         ensure!(
-            !rows.is_empty() && rows.len().is_multiple_of(width),
-            "Nemotron encoder rows are misaligned"
+            count > 0 && rows.len().is_multiple_of(width) && count <= rows.len() / width,
+            "Nemotron encoder row extent"
         );
-        let count = rows.len() / width;
-        let prompts = self.spec.prompts as usize;
-        let input_width = width + prompts;
-        let mut input = vec![0.0f32; count * input_width];
-        for (index, row) in rows.chunks_exact(width).enumerate() {
-            let start = index * input_width;
-            input[start..start + width].copy_from_slice(row);
-            input[start + width + self.spec.default_prompt as usize] = 1.0;
-        }
+        let count_u32 = u32::try_from(count)?;
+        let elements = count
+            .checked_mul(width + self.prompt.len())
+            .context("Nemotron prompt extent overflow")?;
         let stream = &self.encoder.stream;
-        let device_input = stream.clone_htod(&input)?;
+        let mut device_input = stream.alloc_zeros(elements)?;
+        unsafe {
+            stream
+                .launch_builder(&self.concat_prompt)
+                .arg(rows)
+                .arg(&self.prompt)
+                .arg(&mut device_input)
+                .arg(&count_u32)
+                .arg(&self.spec.hidden)
+                .arg(&self.spec.prompts)
+                .launch(super::ops::flat(elements))?;
+        }
+        Ok(device_input)
+    }
+
+    fn project_rows(&self, rows: &CudaSlice<f32>, count: usize) -> Result<CudaSlice<f32>> {
+        let device_input = self.pack_rows(rows, count)?;
+        let stream = &self.encoder.stream;
         let up = self
             .encoder
             .linear(&device_input, u32::try_from(count)?, &self.prompt_up)?;
@@ -179,12 +203,13 @@ impl Nemotron {
 
     fn decode_rows(
         &self,
-        rows: &[f32],
+        rows: &CudaSlice<f32>,
+        count: usize,
         row_base: usize,
         dstream: &mut RnntDecodeStream,
         hypothesis: &mut RnntHypothesis,
     ) -> Result<()> {
-        let projected = self.project_rows(rows)?;
+        let projected = self.project_rows(rows, count)?;
         let row_bases = [row_base, 0, 0, 0];
         self.rnnt.decode_rows(
             &self.encoder,
@@ -204,13 +229,8 @@ impl Nemotron {
     ) -> Result<()> {
         let mel = self.frontend.extract(&[waveform], false, true, false)?;
         let valid = mel.mask.iter().filter(|flag| **flag).count();
-        let (rows, _, count) = self.encoder.encode(&mel.features, valid)?;
-        let width = self.spec.hidden as usize;
-        ensure!(
-            rows.len() >= count * width,
-            "Nemotron full-clip encoder extent"
-        );
-        self.decode_rows(&rows[..count * width], 0, dstream, hypothesis)
+        let encoded = self.encoder.encode_device(&mel.features, valid, 0)?;
+        self.decode_rows(&encoded.hidden, encoded.valid, 0, dstream, hypothesis)
     }
 
     fn decode_streaming(
@@ -234,8 +254,8 @@ impl Nemotron {
         let mut session = self.encoder.stream()?;
         let chunk = self
             .encoder
-            .encode_chunk(&mut session, &mel.features[..25 * 128])?;
-        self.decode_rows(&chunk.encoder, 0, dstream, hypothesis)?;
+            .encode_chunk_device(&mut session, &mel.features[..25 * 128])?;
+        self.decode_rows(&chunk, 4, 0, dstream, hypothesis)?;
 
         let mut start = 25 * 160 - 256;
         let mut row_base = 4usize;
@@ -247,8 +267,8 @@ impl Nemotron {
             ensure!(mel.frames <= 32, "Nemotron stream chunk extent");
             let mut features = vec![0.0f32; 32 * 128];
             features[..mel.frames * 128].copy_from_slice(&mel.features);
-            let chunk = self.encoder.encode_chunk(&mut session, &features)?;
-            self.decode_rows(&chunk.encoder, row_base, dstream, hypothesis)?;
+            let chunk = self.encoder.encode_chunk_device(&mut session, &features)?;
+            self.decode_rows(&chunk, 4, row_base, dstream, hypothesis)?;
             if last {
                 break;
             }
@@ -281,6 +301,59 @@ mod tests {
     use anyhow::Context;
     use serde_json::Value;
     use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "GPU and published Nemotron model"]
+    fn nemotron_device_chunk_and_prompt_match_diagnostic_rows() -> Result<()> {
+        let model = Nemotron::load(
+            Path::new(&std::env::var("FF_NEMOTRON_MODEL")?),
+            &Device::new(0)?,
+        )?;
+        let mut host_stream = model.encoder.stream()?;
+        let mut device_stream = model.encoder.stream()?;
+        for frames in [25, 32] {
+            let mel: Vec<f32> = (0..frames * 128)
+                .map(|i| ((i * 17 % 251) as f32 - 125.0) / 31.0)
+                .collect();
+            let host = {
+                let _range =
+                    super::super::profile::Range::new(true, c"nemotron.boundary.diagnostic");
+                model.encoder.encode_chunk(&mut host_stream, &mel)?
+            };
+            ensure!(
+                host.layer0.len() == 4096
+                    && host.subsample.len() == 4096
+                    && host.layer0 != host.subsample
+            );
+            let (device, packed) = {
+                let _range = super::super::profile::Range::new(true, c"nemotron.boundary.resident");
+                let device = model
+                    .encoder
+                    .encode_chunk_device(&mut device_stream, &mel)?;
+                let packed = model.pack_rows(&device, 4)?;
+                (device, packed)
+            };
+            ensure!(host.encoder == model.encoder.stream.clone_dtoh(&device)?);
+            let actual = model.encoder.stream.clone_dtoh(&packed)?;
+            for (source, result) in host
+                .encoder
+                .as_chunks::<1024>()
+                .0
+                .iter()
+                .zip(actual.as_chunks::<1152>().0)
+            {
+                ensure!(source == &result[..1024]);
+                for (i, &v) in result[1024..].iter().enumerate() {
+                    ensure!(v == f32::from(u8::from(i == 101)));
+                }
+            }
+            let trimmed = model.pack_rows(&device, 3)?;
+            ensure!(model.encoder.stream.clone_dtoh(&trimmed)? == actual[..3 * 1152]);
+            ensure!(model.pack_rows(&device, 5).is_err());
+        }
+        println!("PASS NEMOTRON_DEVICE_BOUNDARY chunks=2 rows=exact prompt=101 valid_prefix=3");
+        Ok(())
+    }
 
     fn fixture_pcm(path: &Path) -> Result<Vec<f32>> {
         let pcm = crate::media::read_wav(std::fs::read(path)?.as_slice(), 16000)?;
