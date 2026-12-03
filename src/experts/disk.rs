@@ -176,6 +176,10 @@ impl SlotLease<'_> {
     /// Marks the slot's data copied to the device; the slot is reusable only through `reclaim`
     /// with this event.
     pub fn copied(mut self, event: u64) -> Result<()> {
+        self.mark_copied(event)
+    }
+
+    pub(crate) fn mark_copied(&mut self, event: u64) -> Result<()> {
         ensure!(
             self.reader.ring[self.slot].state.get() == RingState::Guarded,
             "disk ring slot {} is not guarded",
@@ -1619,9 +1623,7 @@ impl DiskReader {
         let filled = self.fill_assigned(layer, &assigned, catalogue);
         if let Err(error) = filled {
             for &(_, slot) in &assigned {
-                if self.ring[slot].state.get() == RingState::Filled {
-                    self.ring[slot].state.set(RingState::Free);
-                }
+                self.discard_if_filled(slot);
             }
             return Err(error);
         }
@@ -1714,6 +1716,16 @@ impl DiskReader {
             return Err(error);
         }
         Ok(())
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn release_registered_ring(&mut self, mut released: impl FnMut(usize, u64) -> bool) {
+        for (index, slot) in std::mem::take(&mut self.ring).into_iter().enumerate() {
+            if !released(index, slot.bytes.as_ptr() as u64) {
+                // The driver may still read these registered pages until process teardown.
+                std::mem::forget(slot.bytes);
+            }
+        }
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -1863,6 +1875,13 @@ impl DiskReader {
             slot: index,
             release: true,
         })
+    }
+
+    pub(crate) fn discard_if_filled(&self, slot: usize) {
+        let state = &self.ring[slot].state;
+        if state.get() == RingState::Filled {
+            state.set(RingState::Free);
+        }
     }
 
     /// Discards unconsumed prefetched bytes.

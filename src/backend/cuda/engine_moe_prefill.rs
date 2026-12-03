@@ -2769,11 +2769,13 @@ impl Gpu {
     ) -> Result<()> {
         let pointer = slots.storage.staging(position)?.0;
         let bytes = usize::try_from(slots.catalogue.slot_bytes())?;
-        let (source, host) = match slots.policy.ledger().tier(layer, expert)? {
+        let (source, block, stage, copied) = match slots.policy.ledger().tier(layer, expert)? {
             Tier::Host => {
                 let block = slots.policy.host_block(layer, expert)?;
+                let copied = slots.events.claim()?;
                 let (source, stage) = slots.transfers.source_host(block)?;
-                (source, Some((block, stage)))
+                slots.transfers.arm(block, stage, &slots.transfers.h2d)?;
+                (source, block, stage, copied)
             }
             Tier::Disk => {
                 let ring = self.read_ahead.demand(slots, layer, expert)?;
@@ -2781,11 +2783,13 @@ impl Gpu {
                     .disk
                     .as_mut()
                     .context("prefill disk DMA has no reader owner")?;
-                let guard = disk.disk.values(ring)?;
-                super::submit_disk_copies(&guard, pointer, slots.transfers.h2d.as_ref())?;
-                let copied = slots.events.record(&slots.transfers.h2d)?;
-                guard.copied(copied.id)?;
-                disk.copied[ring as usize] = Some(copied);
+                let ticket = slots.events.claim()?;
+                let stream = &slots.transfers.h2d;
+                disk.guarded_copy(ring, stream, ticket, |guard, ticket| {
+                    super::submit_disk_copies(guard, pointer, stream)?;
+                    ticket.event.record(stream)?;
+                    Ok(())
+                })?;
                 return Ok(());
             }
             Tier::Gpu => anyhow::bail!(
@@ -2801,10 +2805,8 @@ impl Gpu {
                 slots.transfers.h2d.as_ref(),
             )?;
         }
-        if let Some((block, stage)) = host {
-            let copied = slots.events.record(&slots.transfers.h2d)?;
-            slots.transfers.copied_host(block, stage, &copied);
-        }
+        copied.event.record(&slots.transfers.h2d)?;
+        slots.transfers.copied_host(block, stage, &copied);
         Ok(())
     }
 

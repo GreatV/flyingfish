@@ -893,46 +893,33 @@ impl ExpertStorage {
     }
 }
 
-#[cfg(feature = "cuda")]
 impl Drop for ExpertStorage {
     fn drop(&mut self) {
-        self.context.record_err(self.context.synchronize());
-        if let Some(peer_ctx) = &self.peer_context {
-            peer_ctx.record_err(peer_ctx.synchronize());
-        }
-        if self.registered {
-            self.context.record_err(self.context.bind_to_thread());
-            if let Some(host) = &self.host {
-                let (address, _) = host.host_span();
-                // SAFETY: the host allocation remains owned and context uses have been synchronized.
-                self.context.record_err(unsafe {
-                    sys::cuMemHostUnregister(address as *mut std::ffi::c_void).result()
-                });
+        let completion = (|| {
+            self.context.synchronize()?;
+            if let Some(peer) = &self.peer_context {
+                peer.synchronize()?;
             }
+            if self.registered
+                && let Some(host) = &self.host
+            {
+                self.context.bind_to_thread()?;
+                let (address, _) = host.host_span();
+                #[cfg(feature = "cuda")]
+                unsafe {
+                    sys::cuMemHostUnregister(address as *mut std::ffi::c_void).result()?;
+                }
+                #[cfg(feature = "rocm")]
+                unsafe {
+                    self.context.unregister_host(address)?;
+                }
+            }
+            Ok(())
+        })();
+        if completion.is_err() && self.registered {
+            std::mem::forget(self.host.take());
         }
-    }
-}
-
-#[cfg(feature = "rocm")]
-impl Drop for ExpertStorage {
-    fn drop(&mut self) {
-        crate::backend::hip::drop_result(
-            self.context.synchronize().context("finish expert storage"),
-        );
-        if let Some(peer) = &self.peer_context {
-            crate::backend::hip::drop_result(
-                peer.synchronize().context("finish peer expert storage"),
-            );
-        }
-        if self.registered
-            && let Some(host) = &self.host
-        {
-            let (address, _) = host.host_span();
-            crate::backend::hip::drop_result(
-                unsafe { self.context.unregister_host(address) }
-                    .context("unregister expert host storage"),
-            );
-        }
+        self.context.record_err(completion);
     }
 }
 
