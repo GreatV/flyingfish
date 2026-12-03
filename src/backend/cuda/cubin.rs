@@ -2,7 +2,7 @@ use crate::backend::gpu::{CudaContext, CudaModule, CudaStream};
 use anyhow::{Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::nvrtc::Ptx;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 mod binaries {
     include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -52,6 +52,71 @@ pub fn capability(ctx: &CudaContext) -> Result<u32> {
     Ok((major * 10 + minor) as u32)
 }
 
+/// One loaded module of one context. Both handles are weak: the entry keeps neither the
+/// context nor the module alive, and a context's address is not reused while its entry exists.
+struct Loaded {
+    context: Weak<CudaContext>,
+    name: String,
+    module: Weak<CudaModule>,
+}
+
+static LOADED: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
+
+/// The module `name` of `ctx` that a holder still keeps, else the one `load` returns now. An entry
+/// whose context or module is gone stays until a load takes its place: that of the same context
+/// and name first, else the first one.
+fn shared(
+    ctx: &Arc<CudaContext>,
+    name: &str,
+    load: impl FnOnce() -> Result<Arc<CudaModule>>,
+) -> Result<Arc<CudaModule>> {
+    let context = Arc::downgrade(ctx);
+    let mut loaded = LOADED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("kernel module table mutex poisoned"))?;
+    let mut place_of_name = None;
+    let mut place_first = None;
+    for (index, held) in loaded.iter().enumerate() {
+        let of_this_name = Weak::ptr_eq(&held.context, &context) && held.name == name;
+        if of_this_name && let Some(module) = held.module.upgrade() {
+            return Ok(module);
+        }
+        if held.context.strong_count() == 0 || held.module.strong_count() == 0 {
+            if of_this_name && place_of_name.is_none() {
+                place_of_name = Some(index);
+            } else if place_first.is_none() {
+                place_first = Some(index);
+            }
+        }
+    }
+    let module = load()?;
+    let entry = Loaded {
+        context,
+        name: name.to_owned(),
+        module: Arc::downgrade(&module),
+    };
+    match place_of_name.or(place_first) {
+        Some(index) => loaded[index] = entry,
+        None => loaded.push(entry),
+    }
+    Ok(module)
+}
+
+/// Strong handles of the live module `name` cached for `ctx`; None when no entry of it is live.
+#[cfg(all(test, feature = "cuda"))]
+fn holders(ctx: &Arc<CudaContext>, name: &str) -> Option<usize> {
+    let loaded = LOADED.lock().ok()?;
+    let context = Arc::downgrade(ctx);
+    loaded
+        .iter()
+        .find(|held| {
+            Weak::ptr_eq(&held.context, &context)
+                && held.name == name
+                && held.module.strong_count() > 0
+        })
+        .map(|held| held.module.strong_count())
+}
+
 #[cfg(feature = "cuda")]
 pub fn module(ctx: &Arc<CudaContext>, name: &str) -> Result<Arc<CudaModule>> {
     let sm = capability(ctx)?;
@@ -61,23 +126,31 @@ pub fn module(ctx: &Arc<CudaContext>, name: &str) -> Result<Arc<CudaModule>> {
             binaries::ARCHES
         )
     })?;
-    Ok(ctx.load_module(Ptx::from_binary(bytes.to_vec()))?)
+    let load = || Ok(ctx.load_module(Ptx::from_binary(bytes.to_vec()))?);
+    // Below sm_80 a kernel module holds the FP16 store fault word, which its holders clear and
+    // read in windows of their own: every call loads a module of its own there.
+    if sm < 80 {
+        return load();
+    }
+    shared(ctx, name, load)
 }
 
 #[cfg(feature = "rocm")]
 pub fn module(ctx: &Arc<CudaContext>, name: &str) -> Result<Arc<CudaModule>> {
-    let architecture = ctx.architecture();
-    ensure!(
-        binaries::ARCHES.contains(&architecture),
-        "missing native HIP code objects for {architecture}"
-    );
-    let bytes = binaries::hsaco(name, architecture).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unsupported HIP kernel module {name} for {architecture}: no compiled implementation"
-        )
-    })?;
-    ctx.require_simt(name)?;
-    ctx.load_binary(bytes)
+    shared(ctx, name, || {
+        let architecture = ctx.architecture();
+        ensure!(
+            binaries::ARCHES.contains(&architecture),
+            "missing native HIP code objects for {architecture}"
+        );
+        let bytes = binaries::hsaco(name, architecture).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported HIP kernel module {name} for {architecture}: no compiled implementation"
+            )
+        })?;
+        ctx.require_simt(name)?;
+        ctx.load_binary(bytes)
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -162,7 +235,45 @@ pub(super) fn finish_fp16_store_at(
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
-    use super::{binaries, check};
+    use super::{CudaContext, binaries, capability, check, holders, module};
+    use anyhow::Result;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_module_is_loaded_once_per_context_and_kept_by_its_holders() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        let first = module(&ctx, "norm")?;
+        let again = module(&ctx, "norm")?;
+        if capability(&ctx)? < 80 {
+            assert!(
+                !Arc::ptr_eq(&first, &again),
+                "below sm_80 a module is loaded for each call"
+            );
+            assert_eq!(holders(&ctx, "norm"), None, "below sm_80 no module is kept");
+            return Ok(());
+        }
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "one module per context and name"
+        );
+        assert_eq!(holders(&ctx, "norm"), Some(2));
+        drop(again);
+        assert_eq!(holders(&ctx, "norm"), Some(1));
+        let other = module(&ctx, "act")?;
+        assert!(!Arc::ptr_eq(&first, &other), "one module per name");
+        drop((first, other));
+        assert_eq!(holders(&ctx, "norm"), None, "released with its last holder");
+        let reloaded = module(&ctx, "norm")?;
+        assert_eq!(holders(&ctx, "norm"), Some(1));
+        let other_context = CudaContext::new(0)?;
+        assert!(
+            !Arc::ptr_eq(&reloaded, &module(&other_context, "norm")?),
+            "one module a context"
+        );
+        drop((reloaded, ctx));
+        Ok(())
+    }
 
     #[test]
     fn exact_architecture_and_elf_only() {

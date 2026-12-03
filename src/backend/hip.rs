@@ -490,6 +490,7 @@ impl Context {
         Ok(Arc::new(Module {
             handle: handle as usize,
             context: self.clone(),
+            dynamic_shared_limits: Mutex::new(BTreeMap::new()),
         }))
     }
     pub fn require_simt(&self, operation: &str) -> Result<()> {
@@ -1351,6 +1352,8 @@ impl<T> Drop for PinnedHostSlice<T> {
 pub struct Module {
     handle: usize,
     context: Arc<Context>,
+    /// The dynamic shared memory limit each function handle was last given.
+    dynamic_shared_limits: Mutex<BTreeMap<usize, usize>>,
 }
 impl Module {
     pub fn load_function(self: &Arc<Self>, name: &str) -> Result<Function> {
@@ -1433,7 +1436,19 @@ impl Function {
         }
         Ok(value)
     }
+    /// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
     pub fn set_max_dynamic_shared_bytes(&self, bytes: usize) -> Result<()> {
+        let mut limits = self
+            .module
+            .dynamic_shared_limits
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HIP dynamic shared memory limits mutex poisoned"))?;
+        if limits
+            .get(&self.handle)
+            .is_some_and(|limit| *limit >= bytes)
+        {
+            return Ok(());
+        }
         let static_shared = usize::try_from(self.shared_size_bytes()?)?;
         let optin = usize::try_from(self.module.context.properties.optin_shared_bytes)?;
         ensure!(optin > 0, "HIP device sharedMemPerBlockOptin returned 0");
@@ -1453,8 +1468,10 @@ impl Function {
                     i32::try_from(bytes)?,
                 ),
                 "hipFuncSetAttribute(maxDynamicSharedMemorySize)",
-            )
+            )?
         }
+        limits.insert(self.handle, bytes);
+        Ok(())
     }
     pub fn occupancy_max_active_blocks_per_multiprocessor(
         &self,

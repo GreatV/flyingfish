@@ -97,10 +97,7 @@ pub fn phase1_residency(ctx: &Arc<CudaContext>, native_half: bool) -> Result<[us
         let smem = implementation.phase1_smem_bytes();
         if smem > 48 * 1024 {
             check_optin_smem(ctx, smem)?;
-            first.set_attribute(
-                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                smem as i32,
-            )?;
+            super::set_max_dynamic_shared_bytes(&first, u32::try_from(smem)?)?;
         }
         residency[implementation as usize] =
             first.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)? as usize;
@@ -263,9 +260,9 @@ impl Verification {
         #[cfg(feature = "cuda")]
         if matches!(phase1, MultiImpl::TcmqaW | MultiImpl::TcmqaWs) {
             check_optin_smem(ctx, implementation.phase1_smem_bytes())?;
-            first.set_attribute(
-                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                implementation.phase1_smem_bytes() as i32,
+            super::set_max_dynamic_shared_bytes(
+                &first,
+                u32::try_from(implementation.phase1_smem_bytes())?,
             )?;
         }
         #[cfg(feature = "cuda")]
