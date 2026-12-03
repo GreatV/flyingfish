@@ -8,8 +8,8 @@ use crate::backend::cuda::ops::grid;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::blas::Blas as CudaBlas;
 use crate::backend::gpu::{
-    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice,
-    PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
+    PinnedHostSlice, PushKernelArg,
 };
 use crate::experts::catalogue::{ExpertGeometry, ExpertLayout, Fp8Slot};
 use crate::model_spec::ExpertFormat;
@@ -516,7 +516,7 @@ pub(crate) struct PrefillLayout {
     pub(crate) pos_of: u64,
     pub(crate) compact_active: u64,
     compact_capacity: usize,
-    x_perm: u64,
+    pub(super) x_perm: u64,
     pub(crate) h1: u64,
     pub(crate) act: u64,
     pub(crate) y_perm: u64,
@@ -944,9 +944,18 @@ impl FourRows {
     }
 }
 
+struct Fp16Prefill {
+    shared_projection: CudaFunction,
+    permute: CudaFunction,
+    scatter: CudaFunction,
+    projections: Arc<CudaModule>,
+    activation: Arc<CudaModule>,
+}
+
 pub(crate) struct PrefillOps {
     #[cfg(feature = "cuda")]
     four_rows: Option<FourRows>,
+    fp16: Option<Fp16Prefill>,
     fp8: Option<(CudaFunction, CudaFunction)>,
     count_scan: CudaFunction,
     count_state: CudaSlice<u32>,
@@ -1034,7 +1043,23 @@ impl PrefillOps {
             count_blocks > 0,
             "moe count kernel has no resident CTA capacity"
         );
+        #[cfg(feature = "cuda")]
+        let fp16 = if format == ExpertFormat::Fp8W8a16 && cubin::capability(ctx)? == 75 {
+            Some(Fp16Prefill {
+                shared_projection: module.load_function("moe_shared_projection_fp16")?,
+                permute: module.load_function("moe_permute_w8a16")?,
+                scatter: module.load_function("moe_scatter_w8a16")?,
+                projections: module.clone(),
+                activation: act.clone(),
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "rocm")]
+        let fp16 = None;
+        let combine = CombineOps::for_decode(ctx, fp16.is_some())?;
         Ok(Self {
+            fp16,
             fp8: (format == ExpertFormat::Fp8W8a16)
                 .then(|| -> Result<_> {
                     Ok((
@@ -1063,7 +1088,7 @@ impl PrefillOps {
             silu: act.load_function("silu_mul")?,
             swiglu_rounding,
             routed_weight,
-            combine: CombineOps::new(ctx)?,
+            combine,
             blas,
             stream: stream.clone(),
             stage: Mutex::new(Stage::new(ctx, stream)?),
@@ -1130,6 +1155,16 @@ impl PrefillOps {
             .wave
             .map_or(plan.assignments as usize, |(_, _, count)| count as usize)
             .max(1);
+        let mut guard = self
+            .stage
+            .lock()
+            .map_err(|_| anyhow::anyhow!("moe prefill stage mutex is poisoned"))?;
+        let stage: &mut Stage = &mut guard;
+        let half = input.fp8_slot.and(self.fp16.as_ref());
+        if let Some(half) = half {
+            cubin::prepare_fp16_store_at(true, stream, &half.projections)?;
+            cubin::prepare_fp16_store_at(true, stream, &half.activation)?;
+        }
         let (count_state, _state) = self.count_state.device_ptr(stream);
         unsafe {
             stream
@@ -1154,7 +1189,7 @@ impl PrefillOps {
                 .arg(&mask_from_slots)
                 .launch(grid(count_blocks, BLOCK_THREADS))?;
             stream
-                .launch_builder(&self.permute)
+                .launch_builder(half.map_or(&self.permute, |half| &half.permute))
                 .arg(&input.ids.ptr)
                 .arg(&input.x.ptr)
                 .arg(&offsets_at)
@@ -1178,14 +1213,12 @@ impl PrefillOps {
         // Count sync: the grouped-GEMM m/n/k/ld arrays are host-side in
         // cuBLAS, so one pinned D2H moves counts, the active total and the
         // scan total to the host and the stream synchronizes once per call.
-        let mut guard = self
-            .stage
-            .lock()
-            .map_err(|_| anyhow::anyhow!("moe prefill stage mutex is poisoned"))?;
-        let stage: &mut Stage = &mut guard;
         let d2h_words = d2h_window_words(experts);
         unsafe { dtoh_window(stream, counts_at, &mut stage.d2h, d2h_words)? };
         stream.synchronize()?;
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE input permutation")?;
+        }
         let window = stage.d2h.as_slice()?;
         let active_total_word = d2h_active_total_word(experts);
         let counts = &window[..experts];
@@ -1328,6 +1361,9 @@ impl PrefillOps {
             )?;
         }
 
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE gate/up")?;
+        }
         let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(
             active_total as usize,
             inter as usize,
@@ -1343,6 +1379,10 @@ impl PrefillOps {
                 .arg(&(inter as i32))
                 .arg(&fused_act_mode(self.swiglu_rounding)?)
                 .launch(silu_cfg)?;
+        }
+
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.activation, "MoE SiLU product")?;
         }
 
         // GEMM2: one problem per active expert over the expert's whole
@@ -1410,6 +1450,9 @@ impl PrefillOps {
                 None,
             )?;
         }
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE down")?;
+        }
         if let Some(reader) = input.reader_event {
             reader.record(stream)?;
         }
@@ -1433,7 +1476,7 @@ impl PrefillOps {
                     .launch(grid(active_total as usize, BLOCK_THREADS))?;
             } else {
                 stream
-                    .launch_builder(&self.scatter)
+                    .launch_builder(half.map_or(&self.scatter, |half| &half.scatter))
                     .arg(&y_perm_at)
                     .arg(&input.weights.ptr)
                     .arg(&pos_of_at)
@@ -1444,6 +1487,9 @@ impl PrefillOps {
                     .arg(&(active_total as i32))
                     .launch(grid(active_total as usize, BLOCK_THREADS))?;
             }
+        }
+        if let Some(half) = half {
+            cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE weighted scatter")?;
         }
         Ok(())
     }
@@ -1575,7 +1621,7 @@ impl PrefillOps {
         );
         let plan = input.validate()?;
         scratch.validate(plan.layout.bytes)?;
-        self.finish_body_residual(stream, input, None, &plan, scratch)?;
+        self.finish_body_residual(stream, input, None, &plan, scratch, true)?;
         Ok(())
     }
 
@@ -1603,7 +1649,7 @@ impl PrefillOps {
         );
         no_overlap(&routed_peer, &input.y.read(), "routed_peer", "y")?;
         scratch.validate(plan.layout.bytes)?;
-        self.finish_body_residual(stream, input, Some(routed_peer), &plan, scratch)?;
+        self.finish_body_residual(stream, input, Some(routed_peer), &plan, scratch, true)?;
         Ok(())
     }
 
@@ -1619,6 +1665,9 @@ impl PrefillOps {
         plan: &PrefillPlan,
         scratch: &Scratch,
     ) -> Result<()> {
+        if self.fp16.is_some() {
+            return self.finish_body_residual(stream, input, routed_peer, plan, scratch, false);
+        }
         let shared_out = self.shared_ffn(stream, &input, plan, scratch)?;
         // moe_combine's scale column over the same [rows] words; the nonzero
         // stride keeps Tensor::validate satisfied.
@@ -1676,7 +1725,76 @@ impl PrefillOps {
         let h1s_at = scratch.ptr + plan.layout.h1s;
         let act_s_at = scratch.ptr + plan.layout.act_s;
         let shared_out_at = scratch.ptr + plan.layout.shared_out;
-        {
+        let activate = || -> Result<()> {
+            let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(
+                rows as usize,
+                inter as usize,
+                h1s_at,
+                act_s_at,
+            )?;
+            unsafe {
+                stream
+                    .launch_builder(&self.silu)
+                    .arg(&h1s_at)
+                    .arg(&act_s_at)
+                    .arg(&(rows as i32))
+                    .arg(&(inter as i32))
+                    .arg(&fused_act_mode(self.swiglu_rounding)?)
+                    .launch(silu_cfg)?;
+            }
+            Ok(())
+        };
+        if let Some(half) = &self.fp16 {
+            let project =
+                |first: u64, second: u64, x: u64, y: u64, columns: u32, inner: u32| -> Result<()> {
+                    cubin::prepare_fp16_store_at(true, stream, &half.projections)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&half.shared_projection)
+                            .arg(&first)
+                            .arg(&second)
+                            .arg(&x)
+                            .arg(&y)
+                            .arg(&(rows as i32))
+                            .arg(&(columns as i32))
+                            .arg(&(inner as i32))
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (
+                                    columns.div_ceil(32),
+                                    rows.div_ceil(32),
+                                    if second == 0 { 1 } else { 2 },
+                                ),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                    cubin::finish_fp16_store_at(
+                        true,
+                        stream,
+                        &half.projections,
+                        "MoE shared projection",
+                    )
+                };
+            project(
+                input.shared_gate.ptr,
+                input.shared_up.ptr,
+                input.x.ptr,
+                h1s_at,
+                inter,
+                hidden,
+            )?;
+            cubin::prepare_fp16_store_at(true, stream, &half.activation)?;
+            activate()?;
+            cubin::finish_fp16_store_at(true, stream, &half.activation, "MoE shared SiLU product")?;
+            project(
+                input.shared_down.ptr,
+                0,
+                act_s_at,
+                shared_out_at,
+                hidden,
+                inter,
+            )?;
+        } else {
             let mut guard = self
                 .stage
                 .lock()
@@ -1717,22 +1835,7 @@ impl PrefillOps {
                 self.grouped_gemm(stage, base, 2)
                     .context("moe prefill shared gate/up GEMM")?;
             }
-            let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(
-                rows as usize,
-                inter as usize,
-                h1s_at,
-                act_s_at,
-            )?;
-            unsafe {
-                stream
-                    .launch_builder(&self.silu)
-                    .arg(&h1s_at)
-                    .arg(&act_s_at)
-                    .arg(&(rows as i32))
-                    .arg(&(inter as i32))
-                    .arg(&fused_act_mode(self.swiglu_rounding)?)
-                    .launch(silu_cfg)?;
-            }
+            activate()?;
             stage.arrays.clear();
             stage.arrays.push(GemmShape {
                 m: hidden,
@@ -1768,8 +1871,14 @@ impl PrefillOps {
         routed_peer: Option<Tensor<bf16, 2>>,
         plan: &PrefillPlan,
         scratch: &Scratch,
+        add_residual: bool,
     ) -> Result<()> {
         let shared_out = self.shared_ffn(stream, &input, plan, scratch)?;
+        let (residual, y_out) = if add_residual {
+            (Some(input.y), None)
+        } else {
+            (None, Some(input.y))
+        };
         if let Some(routed_in) = routed_peer {
             self.combine.join_routed_residual(
                 stream,
@@ -1778,8 +1887,8 @@ impl PrefillOps {
                     shared_out,
                     x: input.x,
                     shared_expert_gate: input.shared_expert_gate,
-                    residual: Some(input.y),
-                    y_out: None,
+                    residual,
+                    y_out,
                 },
                 1,
             )?;
@@ -1794,8 +1903,8 @@ impl PrefillOps {
                     shared_out,
                     x: input.x,
                     shared_expert_gate: input.shared_expert_gate,
-                    residual: Some(input.y),
-                    y_out: None,
+                    residual,
+                    y_out,
                 },
                 1,
             )?;

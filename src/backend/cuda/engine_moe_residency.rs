@@ -681,6 +681,58 @@ pub(in crate::backend::cuda) struct Slots {
     pub(in crate::backend::cuda::engine) pool_control: PoolControl,
 }
 
+#[cfg(feature = "cuda")]
+fn validate_fp16_expert_weights(
+    reader: &DiskReader,
+    catalogue: &ExpertCatalogue,
+    layers: std::ops::Range<u32>,
+    layout: &crate::experts::catalogue::Fp8Slot,
+) -> Result<()> {
+    let geometry = catalogue.geometry();
+    for layer in layers {
+        let checkpoint_layer = geometry
+            .first_layer
+            .checked_add(layer)
+            .context("expert layer overflows")?;
+        for expert in 0..geometry.experts {
+            let index = reader.read_expert(layer, expert, catalogue, catalogue.slot_bytes())?;
+            let guard = reader.values(index)?;
+            let words = guard.values();
+            // The guarded logical slot contains all native E4M3 codes and BF16 scales.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    words.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(words),
+                )
+            };
+            let part = |r: &std::ops::Range<u64>| -> Result<&[u8]> {
+                bytes
+                    .get(usize::try_from(r.start)?..usize::try_from(r.end)?)
+                    .context("expert projection range outside native slot")
+            };
+            for (role, codes, scales, cols) in [
+                (
+                    "gate_proj",
+                    &layout.gate,
+                    &layout.gate_scale,
+                    geometry.hidden,
+                ),
+                ("up_proj", &layout.up, &layout.up_scale, geometry.hidden),
+                (
+                    "down_proj",
+                    &layout.down,
+                    &layout.down_scale,
+                    geometry.intermediate,
+                ),
+            ] {
+                let name = format!("layers.{checkpoint_layer}.mlp.experts.{expert}.{role}.weight");
+                crate::fp8::validate_fp16_rows(&name, part(codes)?, part(scales)?, cols as usize)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_publish(
     experts: u32,
     incoming: u32,
@@ -1086,13 +1138,19 @@ impl Slots {
         );
         ensure!(input.disk_depth > 0, "disk ring depth is zero");
         let phase_started = std::time::Instant::now();
-        let has_peer = input.capacity.gpu0_layers < geometry.layers;
-        let peer_streams = if has_peer {
-            let peer = peer_device.context("multi-GPU expert capacity requires peer device")?;
-            Some((&peer.stream, &peer.upload))
+        let split = input.capacity.gpu0_layers;
+        ensure!(
+            split <= geometry.layers,
+            "primary expert layer split {split} exceeds {}",
+            geometry.layers
+        );
+        let has_peer = split < geometry.layers;
+        let peer = if has_peer {
+            Some(peer_device.context("multi-GPU expert capacity requires peer device")?)
         } else {
             None
         };
+        let peer_streams = peer.map(|device| (&device.stream, &device.upload));
         let mut storage = super::super::super::weights::ExpertStorage::new(
             &device.stream,
             &device.upload,
@@ -1114,6 +1172,21 @@ impl Slots {
             &input.catalogue,
         )?;
         let reader_open_ms = phase_started.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(feature = "cuda")]
+        if let crate::experts::catalogue::ExpertLayout::Fp8W8a16(layout) = input.catalogue.layout()
+        {
+            let first = if device.info.arch.fp16_stored_half() {
+                0
+            } else {
+                split
+            };
+            let end = if peer.is_some_and(|d| d.info.arch.fp16_stored_half()) {
+                geometry.layers
+            } else {
+                split
+            };
+            validate_fp16_expert_weights(&disk.disk, &input.catalogue, first..end, layout)?;
+        }
         let (policy, host_load) = Residency::load(crate::experts::runtime::LoadInputs {
             geometry,
             capacity: input.capacity.clone(),
