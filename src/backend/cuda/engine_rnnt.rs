@@ -5,6 +5,7 @@ use cudarc::driver::PushKernelArg;
 
 use super::engine_parakeet::{Linear, ParakeetEncoder};
 use super::ops::flat;
+use super::top2::Top2Rows;
 use crate::backend::gpu::CudaSlice;
 
 pub(crate) struct RnntConfig {
@@ -48,6 +49,7 @@ pub struct RnntDecodeStream {
     joint_sum: CudaSlice<f32>,
     joint_activated: CudaSlice<f32>,
     joint_logits: CudaSlice<f32>,
+    top2: Top2Rows,
 }
 
 #[cfg(test)]
@@ -69,7 +71,7 @@ impl RnntDecodeStream {
                 + layer.input_gates.len()
                 + layer.recurrent_gates.len();
         }
-        elements * 4
+        elements * 4 + self.top2.slots() * size_of::<[u32; 2]>()
     }
 }
 
@@ -115,6 +117,7 @@ impl RnntDecoder {
             joint_sum: stream.alloc_zeros(stride * hidden)?,
             joint_activated: stream.alloc_zeros(stride * hidden)?,
             joint_logits: stream.alloc_zeros(stride * self.config.vocab)?,
+            top2: Top2Rows::new(stream, stride, self.config.vocab)?,
         })
     }
 
@@ -203,13 +206,13 @@ impl RnntDecoder {
         Ok(())
     }
 
-    pub(crate) fn joint_rows(
+    pub(crate) fn joint_rows<'a>(
         &self,
         encoder: &ParakeetEncoder,
-        dstream: &mut RnntDecodeStream,
+        dstream: &'a mut RnntDecodeStream,
         projected: &CudaSlice<f32>,
         row_offsets: &[usize; 4],
-    ) -> Result<Vec<f32>> {
+    ) -> Result<&'a CudaSlice<f32>> {
         let stream = &encoder.stream;
         let stride = self.config.stride;
         let hidden = self.config.prediction_hidden;
@@ -237,7 +240,7 @@ impl RnntDecoder {
             &self.joint_head,
             &mut dstream.joint_logits,
         )?;
-        Ok(stream.clone_dtoh(&dstream.joint_logits)?)
+        Ok(&dstream.joint_logits)
     }
 
     pub(crate) fn decode_rows(
@@ -280,31 +283,30 @@ impl RnntDecoder {
                 let row = cursor[lane].min(out_rows - 1);
                 row_offsets[lane] = (lane * out_rows + row) * hidden;
             }
-            let logits = self.joint_rows(encoder, dstream, projected, &row_offsets)?;
+            self.joint_rows(encoder, dstream, projected, &row_offsets)?;
+            let mut choices = [[0u32; 2]; 4];
+            dstream.top2.read(
+                &encoder.stream,
+                &dstream.joint_logits,
+                f32::MAX,
+                &mut choices[..stride],
+            )?;
+            for &lane in active {
+                ensure!(
+                    !live[lane] || (choices[lane][0] as usize) < self.config.vocab,
+                    "nonfinite RNN-T joint logits in lane {lane}"
+                );
+            }
             for &lane in active {
                 if !live[lane] {
                     continue;
                 }
-                let slice = &logits[lane * self.config.vocab..(lane + 1) * self.config.vocab];
-                let (mut best, mut next) = (0usize, 1usize);
-                if slice[1] > slice[0] {
-                    best = 1;
-                    next = 0;
-                }
-                for (index, value) in slice.iter().enumerate().skip(2) {
-                    if *value > slice[best] {
-                        next = best;
-                        best = index;
-                    } else if *value > slice[next] {
-                        next = index;
-                    }
-                }
-                let margin = slice[best] - slice[next];
-                let label = best as u32;
+                let [label, margin] = choices[lane];
+                let margin = f32::from_bits(margin);
                 let hypothesis = &mut hypotheses[lane];
                 hypothesis.margins.push(margin);
-                hypothesis.emitted.push(best != self.config.blank);
-                if best == self.config.blank {
+                hypothesis.emitted.push(label != self.blank());
+                if label == self.blank() {
                     cursor[lane] += 1;
                     symbols[lane] = 0;
                 } else {

@@ -368,7 +368,7 @@ mod tests {
         let mut model = Nemotron::load(&directory, &device)?;
         let layout = model.rnnt.decode_stream(&model.encoder)?;
         ensure!(
-            layout.allocated_bytes() == 116352 && layout.joint_bytes() == 52352,
+            layout.allocated_bytes() == 116424 && layout.joint_bytes() == 52352,
             "Nemotron RNNT lane layout bytes {}/{}",
             layout.allocated_bytes(),
             layout.joint_bytes()
