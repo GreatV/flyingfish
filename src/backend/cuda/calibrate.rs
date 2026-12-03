@@ -60,9 +60,29 @@ struct Occupancy {
 
 #[cfg(feature = "cuda")]
 impl Occupancy {
+    #[cfg(test)]
     fn fits(&self, sms: usize) -> bool {
-        self.blocks <= sms * self.active_per_sm
+        self.blocks <= sms.saturating_mul(self.active_per_sm)
     }
+
+    fn waves(&self, sms: usize) -> usize {
+        let capacity = sms.saturating_mul(self.active_per_sm);
+        if capacity == 0 {
+            usize::MAX
+        } else {
+            self.blocks.div_ceil(capacity)
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn eligible_wave_limit(records: &[Occupancy], sms: usize) -> usize {
+    records
+        .iter()
+        .map(|record| record.waves(sms))
+        .min()
+        .unwrap_or(1)
+        .max(1)
 }
 
 // Decode phase 1 packs q_heads_per_block query heads onto one KV head; qpack must
@@ -155,7 +175,7 @@ fn driver_release(text: &str) -> Result<String> {
         .and_then(|line| {
             line.split_whitespace().find(|part| {
                 let pieces: Vec<_> = part.split('.').collect();
-                pieces.len() == 3
+                matches!(pieces.len(), 2 | 3)
                     && pieces
                         .iter()
                         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
@@ -168,12 +188,32 @@ fn driver_release(text: &str) -> Result<String> {
 #[cfg(feature = "cuda")]
 pub(super) fn key(ctx: &cudarc::driver::CudaContext) -> Result<CacheKey> {
     static DRIVER: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+    static BINARY: OnceLock<std::result::Result<String, String>> = OnceLock::new();
     let version = DRIVER
         .get_or_init(|| {
             std::fs::read_to_string("/proc/driver/nvidia/version")
                 .context("read NVIDIA kernel-module release")
                 .and_then(|text| driver_release(&text))
                 .map_err(|error| format!("{error:#}"))
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let binary_version = BINARY
+        .get_or_init(|| {
+            (|| -> Result<String> {
+                let mut file = File::open(std::env::current_exe()?)?;
+                let mut hash = DefaultHasher::new();
+                let mut buffer = [0u8; 65536];
+                loop {
+                    let count = file.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    hash.write(&buffer[..count]);
+                }
+                Ok(format!("hash64-{:016x}", hash.finish()))
+            })()
+            .map_err(|error| format!("{error:#}"))
         })
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -187,16 +227,6 @@ pub(super) fn key(ctx: &cudarc::driver::CudaContext) -> Result<CacheKey> {
         hex[8..10].concat(),
         hex[10..16].concat()
     );
-    let mut file = File::open(std::env::current_exe()?)?;
-    let mut hash = DefaultHasher::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.write(&buffer[..count]);
-    }
     let cublaslt_version = unsafe { cudarc::cublaslt::sys::cublasLtGetVersion() };
     ensure!(
         cublaslt_version > 0,
@@ -205,18 +235,25 @@ pub(super) fn key(ctx: &cudarc::driver::CudaContext) -> Result<CacheKey> {
     Ok(CacheKey {
         device_uuid: uuid,
         driver_version: version.clone(),
-        binary_version: format!("hash64-{:016x}", hash.finish()),
+        binary_version: binary_version.clone(),
         cublaslt_version,
     })
 }
 
 #[cfg(feature = "cuda")]
-fn rank(t: &Trial) -> (f64, f64, usize) {
-    (t.median_us, t.p90_us, usize::MAX - t.plan.chunk)
+fn cmp_trial(a: &Trial, b: &Trial) -> std::cmp::Ordering {
+    a.median_us
+        .total_cmp(&b.median_us)
+        .then_with(|| a.p90_us.total_cmp(&b.p90_us))
+        .then_with(|| (usize::MAX - a.plan.chunk).cmp(&(usize::MAX - b.plan.chunk)))
 }
 
 #[cfg(feature = "cuda")]
 fn check(cache: &Cache, key: &CacheKey, capacity: usize, gqa: usize, q_heads: usize) -> Result<()> {
+    ensure!(
+        gqa > 0 && q_heads > 0 && q_heads.is_multiple_of(gqa),
+        "invalid attention calibration head geometry q_heads={q_heads} gqa={gqa}"
+    );
     let bucket = attention_bucket(capacity)?;
     let evaluation_lengths = attention_lengths(capacity, 0)?;
     let expected = plans(bucket, gqa);
@@ -245,9 +282,8 @@ fn check(cache: &Cache, key: &CacheKey, capacity: usize, gqa: usize, q_heads: us
         trials.len() == cache.trials.len(),
         "cache contains another length bucket"
     );
-    let mut timed = 0;
-    for plan in &expected {
-        let eligible = if filtered {
+    if filtered {
+        for plan in &expected {
             let records: Vec<_> = cache.phase1.iter().filter(|o| o.plan == *plan).collect();
             ensure!(records.len() == 1, "missing or duplicate phase1 occupancy");
             let o = records[0];
@@ -256,7 +292,22 @@ fn check(cache: &Cache, key: &CacheKey, capacity: usize, gqa: usize, q_heads: us
                     && o.active_per_sm > 0,
                 "invalid phase1 occupancy record"
             );
-            o.fits(cache.sms)
+        }
+    }
+    let wave_limit = if filtered {
+        eligible_wave_limit(&cache.phase1, cache.sms)
+    } else {
+        1
+    };
+    let mut timed = 0;
+    for plan in &expected {
+        let eligible = if filtered {
+            let o = cache
+                .phase1
+                .iter()
+                .find(|o| o.plan == *plan)
+                .context("missing or duplicate phase1 occupancy")?;
+            o.waves(cache.sms) <= wave_limit
         } else {
             true
         };
@@ -274,16 +325,16 @@ fn check(cache: &Cache, key: &CacheKey, capacity: usize, gqa: usize, q_heads: us
         trials.iter().all(|t| t.samples > 0
             && t.median_us.is_finite()
             && t.median_us > 0.0
+            && t.p10_us.is_finite()
+            && t.p10_us > 0.0
+            && t.p90_us.is_finite()
+            && t.p90_us > 0.0
             && t.evaluation_lengths == evaluation_lengths),
         "invalid calibration sample"
     );
     let best = trials
         .into_iter()
-        .min_by(|a, b| {
-            rank(a)
-                .partial_cmp(&rank(b))
-                .expect("finite calibration ranks")
-        })
+        .min_by(|a, b| cmp_trial(a, b))
         .context("empty calibration bucket")?;
     ensure!(
         cache.winner == best.plan,
@@ -310,7 +361,7 @@ pub(super) fn load(
     closure: &super::closure::Closure,
 ) -> Result<Calibrated> {
     let bucket = attention_bucket(capacity)?;
-    let gqa = c.num_attention_heads / c.num_key_value_heads;
+    let gqa = crate::backend::setup::check_decode_attention_shape(c, 1)?;
     let q_heads = c.num_attention_heads;
     let key = d.key.clone();
     let path = cache_path(dir, &key, bucket, capacity);
@@ -358,6 +409,28 @@ pub(super) fn load_recorded(
 
 pub(super) use crate::verify::percentile;
 
+#[cfg(feature = "cuda")]
+fn sorted_percentile(cell: &str, sorted: &[f64], q: f64) -> Result<f64> {
+    ensure!(!sorted.is_empty(), "Runner FAIL {cell}: empty percentile");
+    ensure!(
+        q.is_finite() && (0.0..=1.0).contains(&q),
+        "Runner FAIL {cell}: invalid percentile q={q}"
+    );
+    let index = q * (sorted.len() - 1) as f64;
+    let lo = sorted[index.floor() as usize];
+    let hi = sorted[index.ceil() as usize];
+    let value = if lo == hi {
+        lo
+    } else {
+        lo + (hi - lo) * (index - index.floor())
+    };
+    ensure!(
+        value.is_finite(),
+        "Runner FAIL {cell}: non-finite percentile result"
+    );
+    Ok(value)
+}
+
 /// Uniform-attention max |actual − expected| and max error / bound over elements.
 /// Bound: a + half_ulp_bf16(|expected| + a), a = γ_{chunk + ⌈keys/chunk⌉}(2^-23)·max|V| for the
 /// split-KV sums of at most `chunk` and ⌈keys/chunk⌉ FP32 terms, the reciprocal and the product.
@@ -400,6 +473,7 @@ fn measure(
     capacity: usize,
     closure: &super::closure::Closure,
 ) -> Result<Cache> {
+    let gqa = crate::backend::setup::check_decode_attention_shape(c, 1)?;
     let selected = attention_bucket(capacity)?;
     let evaluation_lengths = attention_lengths(capacity, 0)?;
     closure.measurement()?;
@@ -423,12 +497,27 @@ fn measure(
     let mut flush = s.alloc_zeros::<bf16>(flush_count)?;
     let zeros = s.alloc_zeros::<bf16>(flush_count)?;
     let flush_tile = random(512 * 1024, 3);
-    for offset in (0..flush_count).step_by(flush_tile.len()) {
-        let count = flush_tile.len().min(flush_count - offset);
-        s.memcpy_htod(
-            &flush_tile[..count],
-            &mut flush.slice_mut(offset..offset + count),
-        )?;
+    let first = flush_tile.len().min(flush_count);
+    s.memcpy_htod(&flush_tile[..first], &mut flush.slice_mut(0..first))?;
+    if first < flush_count {
+        use cudarc::driver::DevicePtrMut;
+        d.ctx.bind_to_thread()?;
+        let (base, _guard) = flush.device_ptr_mut(s);
+        let mut filled = first;
+        while filled < flush_count {
+            let copy = filled.min(flush_count - filled);
+            unsafe {
+                sys::cuMemcpyDtoDAsync_v2(
+                    base + (filled * std::mem::size_of::<bf16>()) as u64,
+                    base,
+                    copy * std::mem::size_of::<bf16>(),
+                    s.cu_stream(),
+                )
+                .result()
+                .context("replicate calibration L2 flush buffer")?;
+            }
+            filled += copy;
+        }
     }
     let pairs: Vec<_> = (0..8)
         .map(|_| {
@@ -447,7 +536,6 @@ fn measure(
     let bucket = selected;
     let l = evaluation_lengths[0];
     {
-        s.memcpy_htod(&[l as i32], &mut length)?;
         let mut expected = vec![0f64; c.kv_dim()];
         for kv_head in 0..c.num_key_value_heads {
             let mut sum = vec![0f64; c.head_dim];
@@ -462,31 +550,43 @@ fn measure(
             }
         }
         let mut best = (f64::INFINITY, f64::INFINITY, usize::MAX);
-        let gqa = c.num_attention_heads / c.num_key_value_heads;
-        for plan in plans(bucket, gqa) {
-            let chunk = plan.chunk;
-            let mut attention = Attention::candidate(&d.ctx, s, c, capacity, plan, false)?;
-            if bucket >= 3 {
+        let candidate_plans = plans(bucket, gqa);
+        if bucket >= 3 {
+            for &plan in &candidate_plans {
+                let attention = Attention::candidate(&d.ctx, s, c, capacity, plan, false)?;
                 let record = Occupancy {
                     plan,
-                    blocks: capacity.div_ceil(chunk) * (c.num_attention_heads / plan.qpack),
+                    blocks: capacity.div_ceil(plan.chunk) * (c.num_attention_heads / plan.qpack),
                     active_per_sm: attention
                         .phase1_blocks_per_sm()
                         .context("query decode phase1 occupancy")?,
                 };
                 ensure!(record.active_per_sm > 0, "decode phase1 has zero occupancy");
-                let fits = record.fits(d.info.sms);
+                phase1.push(record);
+            }
+        }
+        let wave_limit = if bucket >= 3 {
+            eligible_wave_limit(&phase1, d.info.sms)
+        } else {
+            1
+        };
+        for (plan_index, plan) in candidate_plans.into_iter().enumerate() {
+            let chunk = plan.chunk;
+            if bucket >= 3 {
+                let record = &phase1[plan_index];
+                let waves = record.waves(d.info.sms);
+                let timed = waves <= wave_limit;
                 eprintln!(
                     "{}",
-                    serde_json::json!({"phase1_calibration_filter":{"length":l,"plan":plan,"sms":d.info.sms,"blocks":record.blocks,"active_per_sm":record.active_per_sm,"timed":fits}})
+                    serde_json::json!({"phase1_calibration_filter":{"length":l,"plan":plan,"sms":d.info.sms,"blocks":record.blocks,"active_per_sm":record.active_per_sm,"waves":waves,"wave_limit":wave_limit,"timed":timed}})
                 );
-                phase1.push(record);
-                if !fits {
+                if !timed {
                     continue;
                 }
             }
+            let mut attention = Attention::candidate(&d.ctx, s, c, capacity, plan, false)?;
             s.memcpy_htod(&zero_q, &mut q)?;
-            s.memcpy_htod(&[l as i32], &mut length)?;
+            attention.set_length(s, i32::try_from(l)?, &mut length)?;
             attention
                 .run(s, &q, &k, &v, &mut out, &length)
                 .context("warm attention candidate")?;
@@ -519,10 +619,10 @@ fn measure(
             s.synchronize()?;
             let timer = Instant::now();
             let mut samples = Vec::new();
-            while timer.elapsed() < Duration::from_millis(trial_ms) {
+            while samples.is_empty() || timer.elapsed() < Duration::from_millis(trial_ms) {
                 for (index, (begin, end)) in pairs.iter().enumerate() {
                     let measured_length = evaluation_lengths[index % 4];
-                    s.memcpy_htod(&[measured_length as i32], &mut length)?;
+                    attention.set_length(s, i32::try_from(measured_length)?, &mut length)?;
                     unsafe {
                         s.launch_builder(&ops.residual)
                             .arg(&mut flush)
@@ -536,22 +636,27 @@ fn measure(
                 }
                 s.synchronize()?;
                 for (begin, end) in &pairs {
-                    samples.push(
-                        begin
-                            .elapsed_ms(end)
-                            .context("calibration elapsed event time")?
-                            as f64
-                            * 1000.0,
+                    let us = begin
+                        .elapsed_ms(end)
+                        .context("calibration elapsed event time")?
+                        as f64
+                        * 1000.0;
+                    ensure!(
+                        us.is_finite() && us > 0.0,
+                        "invalid calibration elapsed time us={us}"
                     );
+                    samples.push(us);
                 }
             }
             let wall_ms = timer.elapsed().as_secs_f64() * 1000.0;
-            let median_us = percentile("calibrate.samples.median", &samples, 0.5)?;
+            samples.sort_by(f64::total_cmp);
+            let p10_us = sorted_percentile("calibrate.samples.p10", &samples, 0.1)?;
+            let median_us = sorted_percentile("calibrate.samples.median", &samples, 0.5)?;
+            let p90_us = sorted_percentile("calibrate.samples.p90", &samples, 0.9)?;
             ensure!(
                 s.clone_dtoh(&out)?.iter().all(|v| v.is_finite()),
                 "nonfinite calibration output"
             );
-            let p90_us = percentile("calibrate.samples.p90", &samples, 0.9)?;
             let score = (median_us, p90_us, usize::MAX - chunk);
             if score < best {
                 best = score;
@@ -562,8 +667,8 @@ fn measure(
                 plan,
                 samples: samples.len(),
                 median_us,
-                p10_us: percentile("calibrate.samples.p10", &samples, 0.1)?,
-                p90_us: percentile("calibrate.samples.p90", &samples, 0.9)?,
+                p10_us,
+                p90_us,
                 wall_ms,
                 max_abs_error: max_error,
                 evaluation_lengths,
@@ -592,6 +697,22 @@ struct ExpertHost {
     affinity: String,
     threads: u32,
     llc_bytes: u64,
+}
+
+fn parse_cpu_list(text: &str) -> Result<std::collections::BTreeSet<u32>> {
+    let mut cpus = std::collections::BTreeSet::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(cpus);
+    }
+    for range in trimmed.split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let first: u32 = first.trim().parse().context("invalid CPU affinity start")?;
+        let last: u32 = last.trim().parse().context("invalid CPU affinity end")?;
+        ensure!(first <= last, "reversed CPU affinity range {range}");
+        cpus.extend(first..=last);
+    }
+    Ok(cpus)
 }
 
 impl ExpertHost {
@@ -625,49 +746,75 @@ impl ExpertHost {
             .context("missing Cpus_allowed_list")?
             .trim()
             .to_owned();
+        let mut cpus = parse_cpu_list(&affinity)?;
+        let online = parse_cpu_list(
+            &std::fs::read_to_string("/sys/devices/system/cpu/online")
+                .context("read online host CPUs")?,
+        )?;
+        cpus.retain(|cpu| online.contains(cpu));
+        ensure!(!cpus.is_empty(), "no online CPUs in affinity {affinity}");
         let mut caches = std::collections::BTreeMap::new();
-        for range in affinity.split(',') {
-            let (first, last) = range.split_once('-').unwrap_or((range, range));
-            let first: u32 = first.parse().context("invalid CPU affinity start")?;
-            let last: u32 = last.parse().context("invalid CPU affinity end")?;
-            ensure!(first <= last, "reversed CPU affinity range {range}");
-            for cpu in first..=last {
-                let directory = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/cache"));
-                for entry in std::fs::read_dir(&directory)
-                    .with_context(|| format!("read cache topology {}", directory.display()))?
+        let mut max_level = 0u32;
+        let mut covered_llc = std::collections::BTreeSet::new();
+        for cpu in cpus {
+            if covered_llc.contains(&cpu) {
+                continue;
+            }
+            let directory = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/cache"));
+            let mut cpu_max: Option<(u32, String)> = None;
+            for entry in std::fs::read_dir(&directory)
+                .with_context(|| format!("read cache topology {}", directory.display()))?
+            {
+                let entry = entry?.path();
+                if !entry.is_dir()
+                    || !entry
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("index"))
                 {
-                    let entry = entry?.path();
-                    if !entry.is_dir() {
-                        continue;
-                    }
-                    let read = |field| {
-                        std::fs::read_to_string(entry.join(field)).with_context(|| {
-                            format!("read host cache {field} at {}", entry.display())
-                        })
-                    };
-                    let kind = read("type")?;
-                    if !matches!(kind.trim(), "Data" | "Unified") {
-                        continue;
-                    }
-                    let level: u32 = read("level")?.trim().parse().with_context(|| {
-                        format!("parse host cache level at {}", entry.display())
-                    })?;
-                    let shared = read("shared_cpu_list")?;
-                    let size = read("size")?;
-                    let size = size.trim();
-                    let digits = size.chars().take_while(char::is_ascii_digit).count();
-                    let number: u64 = size[..digits].parse().context("invalid host cache size")?;
-                    let multiplier = match &size[digits..] {
-                        "" => 1,
-                        "K" => 1 << 10,
-                        "M" => 1 << 20,
-                        "G" => 1 << 30,
-                        unit => anyhow::bail!("invalid host cache size unit {unit}"),
-                    };
-                    let bytes = number
-                        .checked_mul(multiplier)
-                        .context("host cache size overflow")?;
-                    caches.insert((level, shared), bytes);
+                    continue;
+                }
+                let read = |field| {
+                    std::fs::read_to_string(entry.join(field))
+                        .with_context(|| format!("read host cache {field} at {}", entry.display()))
+                };
+                let kind = read("type")?;
+                if !matches!(kind.trim(), "Data" | "Unified") {
+                    continue;
+                }
+                let level: u32 = read("level")?
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("parse host cache level at {}", entry.display()))?;
+                let shared = read("shared_cpu_list")?;
+                let size = read("size")?;
+                let size = size.trim();
+                let digits = size.chars().take_while(char::is_ascii_digit).count();
+                let number: u64 = size[..digits].parse().context("invalid host cache size")?;
+                let multiplier = match &size[digits..] {
+                    "" => 1,
+                    "K" => 1 << 10,
+                    "M" => 1 << 20,
+                    "G" => 1 << 30,
+                    unit => anyhow::bail!("invalid host cache size unit {unit}"),
+                };
+                let bytes = number
+                    .checked_mul(multiplier)
+                    .context("host cache size overflow")?;
+                if cpu_max.as_ref().is_none_or(|(best, _)| level > *best) {
+                    cpu_max = Some((level, shared.clone()));
+                }
+                caches.insert((level, shared), bytes);
+            }
+            if let Some((level, shared)) = cpu_max {
+                if level > max_level {
+                    max_level = level;
+                    covered_llc.clear();
+                }
+                if level == max_level
+                    && let Ok(siblings) = parse_cpu_list(&shared)
+                {
+                    covered_llc.extend(siblings);
                 }
             }
         }
@@ -767,7 +914,7 @@ impl ExpertCache {
         peer_key: Option<&CacheKey>,
         host: &ExpertHost,
         geometry: &crate::experts::catalogue::ExpertGeometry,
-        slot_bytes: u64,
+        expert_format: crate::model_spec::ExpertFormat,
         form: Form,
     ) -> Result<ExpertCalibration> {
         ensure!(
@@ -780,12 +927,11 @@ impl ExpertCache {
             "expert calibration form {:?} expected {form:?}",
             self.form
         );
+        let slot_bytes =
+            crate::experts::catalogue::ExpertLayout::new(expert_format, geometry)?.slot_bytes();
         ensure!(
-            self.slot_bytes == slot_bytes
-                && crate::experts::catalogue::ExpertLayout::new(self.expert_format, geometry)?
-                    .slot_bytes()
-                    == slot_bytes,
-            "expert calibration format={:?} slot_bytes={} expected={slot_bytes}",
+            self.expert_format == expert_format && self.slot_bytes == slot_bytes,
+            "expert calibration format={:?} expected={expert_format:?} slot_bytes={} expected={slot_bytes}",
             self.expert_format,
             self.slot_bytes
         );
@@ -958,19 +1104,51 @@ impl ExpertCache {
     }
 }
 
+const fn expert_transfer_tile() -> [u8; 251] {
+    let mut tile = [0u8; 251];
+    let mut index = 0;
+    while index < tile.len() {
+        tile[index] = index as u8;
+        index += 1;
+    }
+    tile
+}
+
+const EXPERT_TRANSFER_TILE: [u8; 251] = expert_transfer_tile();
+
+fn fill_expert_transfer_pattern(bytes: &mut [u8]) {
+    for chunk in bytes.chunks_mut(EXPERT_TRANSFER_TILE.len()) {
+        chunk.copy_from_slice(&EXPERT_TRANSFER_TILE[..chunk.len()]);
+    }
+}
+
 fn check_expert_transfer(bytes: &[u8]) -> Result<()> {
-    if let Some((index, &actual)) = bytes
-        .iter()
-        .enumerate()
-        .find(|(index, actual)| **actual != (index % 251) as u8)
-    {
-        anyhow::bail!(
-            "expert transfer byte {index}: actual={actual} expected={} bytes={}",
-            index % 251,
-            bytes.len()
-        );
+    for (chunk_idx, chunk) in bytes.chunks(EXPERT_TRANSFER_TILE.len()).enumerate() {
+        let expected = &EXPERT_TRANSFER_TILE[..chunk.len()];
+        if chunk != expected {
+            let offset = chunk
+                .iter()
+                .zip(expected)
+                .position(|(actual, expected)| actual != expected)
+                .unwrap_or(0);
+            let index = chunk_idx * EXPERT_TRANSFER_TILE.len() + offset;
+            anyhow::bail!(
+                "expert transfer byte {index}: actual={} expected={} bytes={}",
+                chunk[offset],
+                expected[offset],
+                bytes.len()
+            );
+        }
     }
     Ok(())
+}
+
+struct UploadSyncGuard<'a>(&'a crate::backend::gpu::CudaStream);
+
+impl Drop for UploadSyncGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.synchronize();
+    }
 }
 
 fn expert_key(device: &Device) -> Result<CacheKey> {
@@ -980,14 +1158,31 @@ fn expert_key(device: &Device) -> Result<CacheKey> {
     }
     #[cfg(feature = "rocm")]
     {
+        static KEYS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<[u8; 16], CacheKey>>,
+        > = std::sync::OnceLock::new();
+        let uuid = device.ctx.properties.uuid;
+        let cache = KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Some(key) = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ROCm expert key cache poisoned"))?
+            .get(&uuid)
+        {
+            return Ok(key.clone());
+        }
         let blas = super::blas::Blas::new(device.stream.clone())?;
         let identity = blas.identity();
-        Ok(CacheKey {
+        let key = CacheKey {
             device_uuid: identity.device_uuid.clone(),
             driver_version: serde_json::to_string(identity)?,
             binary_version: identity.binary.clone(),
             cublaslt_version: usize::try_from(identity.library)?,
-        })
+        };
+        cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ROCm expert key cache poisoned"))?
+            .insert(uuid, key.clone());
+        Ok(key)
     }
 }
 
@@ -1025,21 +1220,35 @@ fn copy_expert_transfer(
     allocation: &mut crate::backend::gpu::CudaSlice<u8>,
     download: bool,
 ) -> Result<()> {
+    ensure!(
+        host.len() == allocation.len(),
+        "expert transfer extent mismatch"
+    );
     #[cfg(feature = "cuda")]
     {
+        use cudarc::driver::DevicePtrMut;
+        device.ctx.bind_to_thread()?;
         if download {
-            device.upload.memcpy_dtoh(allocation, host)?;
+            let (gpu, _guard) = allocation.device_ptr(&device.upload);
+            let cpu = host.as_mut_ptr()?.cast::<std::ffi::c_void>();
+            // Both owners outlive UploadSyncGuard synchronization.
+            unsafe {
+                sys::cuMemcpyDtoHAsync_v2(cpu, gpu, host.len(), device.upload.cu_stream())
+                    .result()?;
+            }
         } else {
-            device.upload.memcpy_htod(host, allocation)?;
+            let (gpu, _guard) = allocation.device_ptr_mut(&device.upload);
+            let cpu = host.as_ptr()?.cast::<std::ffi::c_void>();
+            // Both owners outlive UploadSyncGuard synchronization.
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(gpu, cpu, host.len(), device.upload.cu_stream())
+                    .result()?;
+            }
         }
         Ok(())
     }
     #[cfg(feature = "rocm")]
     {
-        ensure!(
-            host.len() == allocation.len(),
-            "expert transfer extent mismatch"
-        );
         let (gpu, _guard) = allocation.device_ptr(&device.upload);
         let cpu = host.as_mut_ptr()? as u64;
         let (dst, src, kind) = if download {
@@ -1047,7 +1256,7 @@ fn copy_expert_transfer(
         } else {
             (gpu, cpu, 1)
         };
-        // Both owners outlive the upload stream's final synchronization.
+        // Both owners outlive UploadSyncGuard synchronization.
         unsafe { device.upload.copy_raw(dst, src, host.len(), kind) }
     }
 }
@@ -1062,27 +1271,36 @@ fn measure_peer_transfer(
 }
 
 pub(super) fn pinned_h2d_rate(device: &Device) -> Result<f64> {
-    let transfer = measure_expert_transfer(device, usize::try_from(PEER_TRANSFER_BYTES[2])?)?;
+    let transfer =
+        measure_expert_transfer_mode(device, usize::try_from(PEER_TRANSFER_BYTES[2])?, false)?;
     let mut seconds = transfer.h2d_seconds;
     seconds.sort_by(f64::total_cmp);
     Ok(transfer.bytes as f64 / seconds[seconds.len() / 2])
 }
 
 fn measure_expert_transfer(d: &Device, bytes: usize) -> Result<ExpertTransfer> {
+    measure_expert_transfer_mode(d, bytes, true)
+}
+
+fn measure_expert_transfer_mode(
+    d: &Device,
+    bytes: usize,
+    measure_d2h: bool,
+) -> Result<ExpertTransfer> {
     let mut host = unsafe { d.ctx.alloc_pinned_with_flags::<u8>(bytes, 0) }
         .with_context(|| format!("allocate expert transfer pinned bytes={bytes}"))?;
-    unsafe {
-        std::ptr::write_bytes(host.as_mut_ptr()?, 0, bytes);
-    }
-    for (index, value) in host.as_mut_slice()?.iter_mut().enumerate() {
-        *value = (index % 251) as u8;
-    }
+    fill_expert_transfer_pattern(host.as_mut_slice()?);
     let mut device = d
         .upload
         .alloc_zeros::<u8>(bytes)
         .with_context(|| format!("allocate expert transfer device bytes={bytes}"))?;
+    let _sync = UploadSyncGuard(&d.upload);
     copy_expert_transfer(d, &mut host, &mut device, false)
         .with_context(|| format!("expert transfer roundtrip H2D bytes={bytes}"))?;
+    d.upload
+        .synchronize()
+        .with_context(|| format!("synchronize expert transfer roundtrip H2D bytes={bytes}"))?;
+    host.as_mut_slice()?.fill(0);
     copy_expert_transfer(d, &mut host, &mut device, true)
         .with_context(|| format!("expert transfer roundtrip D2H bytes={bytes}"))?;
     d.upload
@@ -1098,7 +1316,12 @@ fn measure_expert_transfer(d: &Device, bytes: usize) -> Result<ExpertTransfer> {
         h2d_seconds: [0.0; 5],
         d2h_seconds: [0.0; 5],
     };
-    for download in [false, true] {
+    let directions: &[bool] = if measure_d2h {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &download in directions {
         for trial in 0..6 {
             let begin = d.upload.record_event(Some(event_flags)).with_context(|| {
                 format!("record expert transfer begin bytes={bytes} d2h={download} trial={trial}")
@@ -1143,22 +1366,21 @@ fn measure_expert_transfer(d: &Device, bytes: usize) -> Result<ExpertTransfer> {
 
 #[cfg(feature = "cuda")]
 fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<ExpertTransfer> {
-    struct PortableBuf(*mut std::ffi::c_void);
+    struct PortableBuf {
+        ctx: std::sync::Arc<cudarc::driver::CudaContext>,
+        ptr: *mut std::ffi::c_void,
+    }
     impl Drop for PortableBuf {
         fn drop(&mut self) {
+            let _ = self.ctx.bind_to_thread();
             unsafe {
-                let _ = sys::cuMemFreeHost(self.0);
+                let _ = sys::cuMemFreeHost(self.ptr);
             }
         }
     }
     let mut host = unsafe { d.ctx.alloc_pinned_with_flags::<u8>(bytes, 0) }
         .with_context(|| format!("allocate peer transfer pinned bytes={bytes}"))?;
-    unsafe {
-        std::ptr::write_bytes(host.as_mut_ptr()?, 0, bytes);
-    }
-    for (index, value) in host.as_mut_slice()?.iter_mut().enumerate() {
-        *value = (index % 251) as u8;
-    }
+    fill_expert_transfer_pattern(host.as_mut_slice()?);
     let mut dev0 = d
         .upload
         .alloc_zeros::<u8>(bytes)
@@ -1167,6 +1389,25 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
         .upload
         .alloc_zeros::<u8>(bytes)
         .with_context(|| format!("allocate peer transfer device 1 bytes={bytes}"))?;
+    let portable_bounce = if bytes == 4_096 {
+        d.ctx.bind_to_thread()?;
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            sys::cuMemHostAlloc(&mut raw, bytes, sys::CU_MEMHOSTALLOC_PORTABLE)
+                .result()
+                .with_context(|| format!("allocate portable bounce bytes={bytes}"))?;
+            std::ptr::write_bytes(raw.cast::<u8>(), 0, bytes);
+        }
+        Some(PortableBuf {
+            ctx: d.ctx.clone(),
+            ptr: raw,
+        })
+    } else {
+        None
+    };
+    let mut bounce_graphs: Option<(cudarc::driver::CudaGraph, cudarc::driver::CudaGraph)> = None;
+    let _sync_d = UploadSyncGuard(&d.upload);
+    let _sync_peer = UploadSyncGuard(&peer.upload);
     peer.upload.synchronize()?;
     d.ctx.bind_to_thread()?;
     d.upload
@@ -1175,15 +1416,8 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
     d.upload.synchronize()?;
     let (ptr0, _g0) = dev0.device_ptr(&d.upload);
     let (ptr1, _g1) = dev1.device_ptr(&peer.upload);
-    let captured_bounce = if bytes == 4_096 {
-        let mut raw = std::ptr::null_mut();
-        unsafe {
-            sys::cuMemHostAlloc(&mut raw, bytes, sys::CU_MEMHOSTALLOC_PORTABLE)
-                .result()
-                .with_context(|| format!("allocate portable bounce bytes={bytes}"))?;
-            std::ptr::write_bytes(raw.cast::<u8>(), 0, bytes);
-        }
-        let buf = PortableBuf(raw);
+    if let Some(buf) = &portable_bounce {
+        let buf_ptr = buf.ptr;
         let ev0 = d
             .ctx
             .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))?;
@@ -1195,7 +1429,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             .context("begin peer bounce 0->1 capture")?;
         let launched = (|| -> Result<()> {
             unsafe {
-                sys::cuMemcpyDtoHAsync_v2(buf.0, ptr0, bytes, d.upload.cu_stream())
+                sys::cuMemcpyDtoHAsync_v2(buf_ptr, ptr0, bytes, d.upload.cu_stream())
                     .result()
                     .context("peer bounce capture D2H 0")?;
             }
@@ -1203,7 +1437,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             peer.ctx.bind_to_thread()?;
             peer.upload.wait(&ev0)?;
             unsafe {
-                sys::cuMemcpyHtoDAsync_v2(ptr1, buf.0, bytes, peer.upload.cu_stream())
+                sys::cuMemcpyHtoDAsync_v2(ptr1, buf_ptr, bytes, peer.upload.cu_stream())
                     .result()
                     .context("peer bounce capture H2D 1")?;
             }
@@ -1212,10 +1446,19 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             d.upload.wait(&ev1)?;
             Ok(())
         })();
+        let _ = d.ctx.bind_to_thread();
         let captured = d
             .upload
             .end_capture(sys::CUgraphInstantiate_flags(0))
             .context("end peer bounce 0->1 capture");
+        let _ = peer.ctx.bind_to_thread();
+        if peer
+            .upload
+            .capture_status()
+            .is_ok_and(|status| status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        {
+            let _ = peer.upload.end_capture(sys::CUgraphInstantiate_flags(0));
+        }
         let _ = d.ctx.bind_to_thread();
         launched?;
         let graph_0_to_1 = captured?.context("empty peer bounce 0->1 graph")?;
@@ -1230,7 +1473,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             peer.ctx.bind_to_thread()?;
             peer.upload.wait(&ev0)?;
             unsafe {
-                sys::cuMemcpyDtoHAsync_v2(buf.0, ptr1, bytes, peer.upload.cu_stream())
+                sys::cuMemcpyDtoHAsync_v2(buf_ptr, ptr1, bytes, peer.upload.cu_stream())
                     .result()
                     .context("peer bounce capture D2H 1")?;
             }
@@ -1238,16 +1481,25 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             d.ctx.bind_to_thread()?;
             d.upload.wait(&ev1)?;
             unsafe {
-                sys::cuMemcpyHtoDAsync_v2(ptr0, buf.0, bytes, d.upload.cu_stream())
+                sys::cuMemcpyHtoDAsync_v2(ptr0, buf_ptr, bytes, d.upload.cu_stream())
                     .result()
                     .context("peer bounce capture H2D 0")?;
             }
             Ok(())
         })();
+        let _ = d.ctx.bind_to_thread();
         let captured = d
             .upload
             .end_capture(sys::CUgraphInstantiate_flags(0))
             .context("end peer bounce 1->0 capture");
+        let _ = peer.ctx.bind_to_thread();
+        if peer
+            .upload
+            .capture_status()
+            .is_ok_and(|status| status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        {
+            let _ = peer.upload.end_capture(sys::CUgraphInstantiate_flags(0));
+        }
         let _ = d.ctx.bind_to_thread();
         launched?;
         let graph_1_to_0 = captured?.context("empty peer bounce 1->0 graph")?;
@@ -1259,9 +1511,9 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             .launch()
             .context("peer bounce roundtrip launch 0->1")?;
         d.upload.synchronize()?;
+        host.as_mut_slice()?.fill(0);
         unsafe {
-            std::ptr::write_bytes(host.as_mut_ptr()?, 0, bytes);
-            std::ptr::write_bytes(buf.0.cast::<u8>(), 0, bytes);
+            std::ptr::write_bytes(buf_ptr.cast::<u8>(), 0, bytes);
             sys::cuMemsetD8Async(ptr0, 0, bytes, d.upload.cu_stream())
                 .result()
                 .context("peer bounce zero dev0")?;
@@ -1270,7 +1522,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
         graph_1_to_0
             .launch()
             .context("peer bounce roundtrip launch 1->0")?;
-        Some((graph_0_to_1, graph_1_to_0, buf))
+        bounce_graphs = Some((graph_0_to_1, graph_1_to_0));
     } else {
         unsafe {
             sys::cuMemcpyPeerAsync(
@@ -1284,7 +1536,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             .result()
             .with_context(|| format!("peer transfer roundtrip 0->1 bytes={bytes}"))?;
             d.upload.synchronize()?;
-            std::ptr::write_bytes(host.as_mut_ptr()?, 0, bytes);
+            host.as_mut_slice()?.fill(0);
             sys::cuMemsetD8Async(ptr0, 0, bytes, d.upload.cu_stream())
                 .result()
                 .with_context(|| format!("peer transfer roundtrip zero device 0 bytes={bytes}"))?;
@@ -1299,8 +1551,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
             .result()
             .with_context(|| format!("peer transfer roundtrip 1->0 bytes={bytes}"))?;
         }
-        None
-    };
+    }
     drop((_g0, _g1));
     d.upload
         .memcpy_dtoh(&dev0, &mut host)
@@ -1326,7 +1577,7 @@ fn measure_peer_transfer(d: &Device, peer: &Device, bytes: usize) -> Result<Expe
                         "record peer transfer begin bytes={bytes} reverse={reverse} trial={trial}"
                     )
                 })?;
-            if let Some((graph_0_to_1, graph_1_to_0, _buf)) = &captured_bounce {
+            if let Some((graph_0_to_1, graph_1_to_0)) = &bounce_graphs {
                 let graph = if reverse { graph_1_to_0 } else { graph_0_to_1 };
                 for _ in 0..16 {
                     graph.launch().with_context(|| {
@@ -1513,11 +1764,12 @@ pub(super) fn load_experts(
         ))?)
     };
     let path = expert_cache_path(dir, &key, &identity);
-    let (cache, hit) = if closure.access(&path)? {
+    let (cache, hit, measured) = if closure.access(&path)? {
         (
             serde_json::from_slice::<ExpertCache>(&std::fs::read(&path)?)
                 .with_context(|| format!("read expert calibration {}", path.display()))?,
             true,
+            None,
         )
     } else {
         closure.measurement()?;
@@ -1593,9 +1845,16 @@ pub(super) fn load_experts(
             peer_transfers,
             service,
         };
-        cache.check(&key, peer_key.as_ref(), &host, &geometry, slot_bytes, form)?;
+        let measured = cache.check(
+            &key,
+            peer_key.as_ref(),
+            &host,
+            &geometry,
+            expert_format,
+            form,
+        )?;
         super::closure::write_cache(&path, &cache)?;
-        (cache, false)
+        (cache, false, Some(measured))
     };
     let measured_engines = copy_engines(d)?;
     ensure!(
@@ -1609,7 +1868,17 @@ pub(super) fn load_experts(
         "expert host registration profile differs from driver support={registration_supported} bytes={}",
         cache.host_registration_bytes
     );
-    let measured = cache.check(&key, peer_key.as_ref(), &host, &geometry, slot_bytes, form)?;
+    let measured = match measured {
+        Some(measured) => measured,
+        None => cache.check(
+            &key,
+            peer_key.as_ref(),
+            &host,
+            &geometry,
+            expert_format,
+            form,
+        )?,
+    };
     eprintln!(
         "{}",
         serde_json::json!({"expert_calibration":{"path":path,"cached":hit,"cells":cache,"h2d_bytes_per_second":measured.h2d_bytes_per_second,"d2h_bytes_per_second":measured.d2h_bytes_per_second,"peer_transfers":measured.peer_transfers}})
@@ -1780,17 +2049,18 @@ mod long_tests {
         let serialized = serde_json::to_vec(&cache)?;
         let decoded: ExpertCache = serde_json::from_slice(&serialized)?;
         assert_eq!(decoded.form, Form::Lane16);
+        let bf16 = crate::model_spec::ExpertFormat::Bf16;
         let mismatch = decoded
-            .check(&key, None, &host, &geometry, slot_bytes, Form::Lane8)
+            .check(&key, None, &host, &geometry, bf16, Form::Lane8)
             .err()
             .context("mismatched expert calibration form accepted")?;
         assert!(format!("{mismatch:#}").contains("expert calibration form"));
-        let measured = cache.check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)?;
+        let measured = cache.check(&key, None, &host, &geometry, bf16, Form::Lane16)?;
         cache.host_registration_bytes = 0;
         cache.host_registration_seconds = [0.001, 0.0, 0.0];
         assert_eq!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)?
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)?
                 .host_registration_bytes,
             0
         );
@@ -1801,7 +2071,7 @@ mod long_tests {
         let invalid_registration: ExpertCache = serde_json::from_value(invalid_registration)?;
         assert!(
             invalid_registration
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         assert_eq!(measured.host_registration_bytes, 16 * slot_bytes);
@@ -1809,7 +2079,7 @@ mod long_tests {
             cache.host_registration_seconds = seconds;
             assert!(
                 cache
-                    .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                    .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                     .is_err()
             );
         }
@@ -1817,14 +2087,14 @@ mod long_tests {
         cache.expert_format = crate::model_spec::ExpertFormat::Fp8W8a16;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.expert_format = crate::model_spec::ExpertFormat::Bf16;
         cache.slot_bytes += 16;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.slot_bytes = slot_bytes;
@@ -1837,69 +2107,69 @@ mod long_tests {
         let cell = cache.service.remove(large);
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.service.insert(large, cell);
         cache.transfers[0].d2h_seconds[0] = f64::NAN;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.transfers[0].d2h_seconds[0] = 0.0;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.transfers[0].d2h_seconds[0] = 0.002;
         cache.service[0].experts = 2;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.service[0].experts = 1;
         cache.copy_engines = 0;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.copy_engines = 2;
         cache.host.affinity = "2-3".into();
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.host = host.clone();
         cache.geometry.hidden += 4;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.geometry = geometry;
         cache.key.binary_version = "changed".into();
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.key = key.clone();
         cache.transfers[0].bytes -= 1;
         assert!(
             cache
-                .check(&key, None, &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.transfers[0].bytes += 1;
         cache.peer_key = Some(key.clone());
         assert!(
             cache
-                .check(&key, Some(&key), &host, &geometry, slot_bytes, Form::Lane16)
+                .check(&key, Some(&key), &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
         cache.peer_transfers = PEER_TRANSFER_BYTES
@@ -1909,8 +2179,7 @@ mod long_tests {
                 d2h_seconds: [0.002; 5],
             })
             .into();
-        let peer_measured =
-            cache.check(&key, Some(&key), &host, &geometry, slot_bytes, Form::Lane16)?;
+        let peer_measured = cache.check(&key, Some(&key), &host, &geometry, bf16, Form::Lane16)?;
         assert_eq!(peer_measured.peer_transfers.len(), 3);
         Ok(())
     }
@@ -2011,7 +2280,7 @@ mod long_tests {
             peer.as_ref().map(|p| &p.key),
             &ExpertHost::read()?,
             &geometry,
-            slot_bytes,
+            spec.expert_format.context("MoE expert_format missing")?,
             Form::Lane8,
         )?;
         let reader = super::super::closure::Closure::new(false, "calibrate".into());
@@ -2325,10 +2594,10 @@ mod long_tests {
                 "DEFECT selected calibration attention error={error} error/bound={ratio} C={capacity} R={rows} tree={tree}"
             );
             s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            launch(&mut out)?;
-            let graph = s
-                .end_capture(sys::CUgraphInstantiate_flags(0))?
-                .context("selected attention graph missing")?;
+            let launch_result = launch(&mut out);
+            let graph = s.end_capture(sys::CUgraphInstantiate_flags(0));
+            launch_result?;
+            let graph = graph?.context("selected attention graph missing")?;
             graph.launch()?;
             let actual = s.clone_dtoh(&out)?;
             ensure!(
@@ -2547,6 +2816,291 @@ mod long_tests {
             cache.trials.pop();
             assert!(check(&cache, &cache.key, capacity, gqa, q_heads).is_err());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn driver_release_accepts_two_and_three_component_versions() -> Result<()> {
+        assert_eq!(
+            driver_release(
+                "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.67  Tue Mar 12 23:54:15 UTC 2024"
+            )?,
+            "550.67"
+        );
+        assert_eq!(
+            driver_release(
+                "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64 570.133 Release Build"
+            )?,
+            "570.133"
+        );
+        assert_eq!(
+            driver_release(
+                "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64 595.99.02 Release Build"
+            )?,
+            "595.99.02"
+        );
+        assert!(driver_release("NVRM version: 550 Release").is_err());
+        assert!(driver_release("NVRM version: 550.67.1.2 Release").is_err());
+        assert!(driver_release("NVRM version: 550..67 Release").is_err());
+        assert!(driver_release("NVRM version: 550.67a Release").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn multiwave_occupancy_preserves_4090_and_enables_t4_a4000() -> Result<()> {
+        let key = CacheKey {
+            device_uuid: "test".into(),
+            driver_version: "550.67".into(),
+            binary_version: "hash64-0000000000000001".into(),
+            cublaslt_version: 130201,
+        };
+        let overflow_probe = Occupancy {
+            plan: AttentionPlan {
+                chunk: 256,
+                qpack: 1,
+                threads: 128,
+                merge_threads: 256,
+            },
+            blocks: 1024,
+            active_per_sm: usize::MAX,
+        };
+        assert!(overflow_probe.fits(2));
+        assert_eq!(overflow_probe.waves(2), 1);
+
+        // T4 (40 SMs, Qwen GQA=7, q_heads=28) and A4000 (48 SMs, GQA=4, q_heads=32) at bucket >= 3
+        // where no candidate fits in 1 wave at active_per_sm=2.
+        for (sms, q_heads, gqa, bucket, active_per_sm, expected_min_waves) in [
+            (40usize, 28usize, 7usize, 3usize, 2usize, true),
+            (48usize, 32usize, 4usize, 4usize, 2usize, true),
+            (128usize, 16usize, 8usize, 3usize, 8usize, false),
+        ] {
+            let capacity = crate::backend::setup::ATTENTION_CAPACITIES[bucket];
+            let lengths = attention_lengths(capacity, 0)?;
+            let length = lengths[0];
+            let all_plans = plans(bucket, gqa);
+            let phase1: Vec<_> = all_plans
+                .iter()
+                .map(|&plan| Occupancy {
+                    plan,
+                    blocks: capacity.div_ceil(plan.chunk) * (q_heads / plan.qpack),
+                    active_per_sm,
+                })
+                .collect();
+            let wave_limit = eligible_wave_limit(&phase1, sms);
+            if expected_min_waves {
+                assert!(
+                    wave_limit > 1,
+                    "expected multi-wave tier for sms={sms} q_heads={q_heads} bucket={bucket}"
+                );
+                assert!(phase1.iter().all(|o| !o.fits(sms)));
+            } else {
+                assert_eq!(wave_limit, 1, "4090 must stay strictly 1-wave");
+            }
+            let mut trials = Vec::new();
+            for o in &phase1 {
+                if o.waves(sms) <= wave_limit {
+                    let median_us = (trials.len() + 1) as f64;
+                    trials.push(Trial {
+                        length,
+                        plan: o.plan,
+                        samples: 8,
+                        median_us,
+                        p10_us: median_us * 0.9,
+                        p90_us: median_us * 1.1,
+                        wall_ms: 1.0,
+                        max_abs_error: 0.0,
+                        evaluation_lengths: lengths,
+                    });
+                }
+            }
+            assert!(!trials.is_empty());
+            let mut cache = Cache {
+                schema: 3,
+                key: key.clone(),
+                winner: trials[0].plan,
+                bucket,
+                capacity,
+                lengths: LENGTHS,
+                trials,
+                sms,
+                phase1,
+                wall_ms: 1.0,
+            };
+            check(&cache, &key, capacity, gqa, q_heads)?;
+            assert!(check(&cache, &key, capacity, 0, q_heads).is_err());
+            assert!(check(&cache, &key, capacity, gqa, 0).is_err());
+            assert!(check(&cache, &key, capacity, gqa, q_heads + 1).is_err());
+
+            let orig_p90 = cache.trials[0].p90_us;
+            cache.trials[0].p90_us = f64::NAN;
+            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            cache.trials[0].p90_us = 0.0;
+            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            cache.trials[0].p90_us = orig_p90;
+
+            let orig_p10 = cache.trials[0].p10_us;
+            cache.trials[0].p10_us = f64::NAN;
+            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            cache.trials[0].p10_us = 0.0;
+            assert!(check(&cache, &key, capacity, gqa, q_heads).is_err());
+            cache.trials[0].p10_us = orig_p10;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn sorted_percentile_matches_verify_percentile() -> Result<()> {
+        for raw in [
+            vec![42.5],
+            vec![12.0, 3.0, 9.5, 1.25, 18.75],
+            vec![7.0, 2.0, 10.0, 4.0, 8.0, 1.0, 6.0, 5.0],
+        ] {
+            let mut sorted = raw.clone();
+            sorted.sort_by(f64::total_cmp);
+            for q in [0.1, 0.5, 0.9] {
+                let expected = percentile("p9.ref", &raw, q)?;
+                let actual = sorted_percentile("p9.sorted", &sorted, q)?;
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expert_cache_rejects_same_slot_bytes_different_format() -> Result<()> {
+        use crate::experts::{catalogue::ExpertGeometry, plan::ServiceCell};
+        use crate::model_spec::ExpertFormat;
+        let key = CacheKey {
+            device_uuid: "fixture".into(),
+            driver_version: "fixture".into(),
+            binary_version: "fixture".into(),
+            cublaslt_version: 130201,
+        };
+        let host = ExpertHost {
+            cpu: "fixture".into(),
+            isa: "fixture".into(),
+            affinity: "0-1".into(),
+            threads: 2,
+            llc_bytes: 128,
+        };
+        let geometry = ExpertGeometry {
+            first_layer: 0,
+            layers: 2,
+            experts: 8,
+            hidden: 16,
+            intermediate: 8,
+            top_k: 2,
+        };
+        let bf16_slot =
+            crate::experts::catalogue::ExpertLayout::new(ExpertFormat::Bf16, &geometry)?
+                .slot_bytes();
+        let sep_slot =
+            crate::experts::catalogue::ExpertLayout::new(ExpertFormat::Bf16Separate, &geometry)?
+                .slot_bytes();
+        assert_eq!(bf16_slot, sep_slot);
+        let cache = ExpertCache {
+            schema: 4,
+            form: Form::Lane16,
+            expert_format: ExpertFormat::Bf16Separate,
+            slot_bytes: sep_slot,
+            key: key.clone(),
+            peer_key: None,
+            host: host.clone(),
+            geometry,
+            copy_engines: 2,
+            ring_experts: host.ring_experts(&geometry, sep_slot)?,
+            host_registration_bytes: 0,
+            host_registration_seconds: [0.001, 0.0, 0.0],
+            transfers: [bf16_slot, 2 * bf16_slot]
+                .map(|bytes| ExpertTransfer {
+                    bytes,
+                    h2d_seconds: [0.001; 5],
+                    d2h_seconds: [0.002; 5],
+                })
+                .into(),
+            peer_transfers: Vec::new(),
+            service: [1, 2]
+                .into_iter()
+                .flat_map(|workers| {
+                    EXPERT_SERVICE_ROWS.into_iter().flat_map(move |rows| {
+                        [1, 2].into_iter().map(move |experts| ServiceCell {
+                            workers,
+                            rows,
+                            experts,
+                            seconds: 0.001,
+                        })
+                    })
+                })
+                .collect(),
+        };
+        cache.check(
+            &key,
+            None,
+            &host,
+            &geometry,
+            ExpertFormat::Bf16Separate,
+            Form::Lane16,
+        )?;
+        let err = cache
+            .check(
+                &key,
+                None,
+                &host,
+                &geometry,
+                ExpertFormat::Bf16,
+                Form::Lane16,
+            )
+            .err()
+            .context("Bf16Separate cache accepted for Bf16 request")?;
+        assert!(format!("{err:#}").contains("expert calibration format"));
+        Ok(())
+    }
+
+    #[test]
+    fn expert_transfer_tile_fill_and_check_match_mod251() -> Result<()> {
+        for len in [0usize, 1, 250, 251, 252, 502, 4096] {
+            let mut buf = vec![0xA5u8; len];
+            fill_expert_transfer_pattern(&mut buf);
+            for (i, &b) in buf.iter().enumerate() {
+                assert_eq!(b, (i % 251) as u8);
+            }
+            check_expert_transfer(&buf)?;
+            if len > 0 {
+                for idx in [0, len / 2, len - 1] {
+                    buf[idx] ^= 1;
+                    let err = check_expert_transfer(&buf)
+                        .err()
+                        .context("corrupted transfer accepted")?;
+                    assert!(
+                        format!("{err:#}").contains(&format!("expert transfer byte {idx}:")),
+                        "unexpected mismatch message: {err:#}"
+                    );
+                    buf[idx] ^= 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cpu_list_handles_ranges_singles_and_rejects_reversed() -> Result<()> {
+        let mut allowed = parse_cpu_list("0-3,8,10-12")?;
+        let online = parse_cpu_list("0-1,8,11-15")?;
+        allowed.retain(|cpu| online.contains(cpu));
+        assert_eq!(
+            allowed.into_iter().collect::<Vec<_>>(),
+            vec![0, 1, 8, 11, 12]
+        );
+        assert!(parse_cpu_list("4-2").is_err());
+        assert!(parse_cpu_list("x").is_err());
         Ok(())
     }
 }

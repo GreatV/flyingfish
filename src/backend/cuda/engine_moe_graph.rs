@@ -150,17 +150,7 @@ impl Engine {
     }
 
     pub(super) fn moe_slot_layer(&self, layer: usize) -> Result<usize> {
-        let first = self
-            .model_spec
-            .layers
-            .iter()
-            .position(|plan| plan.ffn == crate::model_spec::FfnKind::Moe)
-            .context("model has no MoE layer")?;
-        ensure!(
-            layer >= first,
-            "dense model layer={layer} has no expert slot"
-        );
-        Ok(layer - first)
+        slot_layer_for_ffn(&self.model_spec.layers, layer)
     }
 
     fn moe_join_segment(
@@ -364,7 +354,9 @@ impl Engine {
     pub(in crate::backend::cuda::engine) fn capture_moe(&mut self) -> Result<()> {
         let verify = self.spec.is_some();
         let widths = match &self.spec {
-            Some(spec) => crate::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows,
+            Some(spec) => {
+                verify_row_range(spec.max_verify_rows).context("empty MoE verify row range")?
+            }
             None => 1..=1,
         };
         let max_rows = *widths.end();
@@ -412,9 +404,12 @@ impl Engine {
         };
         let mut decode = self.moe.take().context("MoE capture executor missing")?;
         let slots = self.moe_slots.take().context("MoE capture slots missing")?;
+        let saved_active_rows = self.spec.as_ref().map(|spec| spec.active_rows);
         let previous_prefix = self.qwen_device_prefix;
         self.qwen_device_prefix = verify;
         let mut resident_graphs = std::collections::BTreeMap::new();
+        let mut checkpoint_saved = false;
+        let mut dirty_after_run = false;
         let result = (|| -> Result<()> {
             stream.wait(&slots.refill)?;
             checkpoint.save_rows(
@@ -425,6 +420,7 @@ impl Engine {
                 &stream,
                 None,
             )?;
+            checkpoint_saved = true;
             for rows in widths {
                 let step = crate::backend::Step {
                     rows,
@@ -436,6 +432,7 @@ impl Engine {
                     mask: crate::backend::Mask::Causal,
                     head: if verify { Head::All } else { Head::Last },
                 };
+                dirty_after_run = true;
                 self.state.set_sequence(
                     &stream,
                     self.position as u32,
@@ -536,11 +533,12 @@ impl Engine {
                         decode.peer_tail = peer_tail;
                     }
                 }
+                let fp16_stored = self.device.info.arch.fp16_stored_half();
                 let logits = if let Some(spec) = &self.spec {
                     stream
                         .clone_dtoh(&spec.logits.slice(..rows * self.config.vocab_size))?
                         .into_iter()
-                        .map(bf16::to_f32)
+                        .map(|value| decode_capture_logit(value, fp16_stored))
                         .collect::<Vec<_>>()
                 } else if let Some(logits) = &self.logits_f32 {
                     stream.clone_dtoh(logits)?
@@ -548,7 +546,7 @@ impl Engine {
                     stream
                         .clone_dtoh(&self.work.logits.slice(..self.config.vocab_size))?
                         .into_iter()
-                        .map(bf16::to_f32)
+                        .map(|value| decode_capture_logit(value, fp16_stored))
                         .collect::<Vec<_>>()
                 };
                 let nonfinite = logits.iter().filter(|value| !value.is_finite()).count();
@@ -566,16 +564,24 @@ impl Engine {
                 stream.memcpy_htod(&saved_position, &mut self.work.position)?;
                 stream.memcpy_htod(&saved_length, &mut self.work.length)?;
                 stream.synchronize()?;
+                dirty_after_run = false;
             }
             Ok(())
         })();
-        let restored = (|| -> Result<()> {
-            checkpoint.restore(&mut self.state, &mut self.work.token, &stream)?;
-            stream.memcpy_htod(&saved_position, &mut self.work.position)?;
-            stream.memcpy_htod(&saved_length, &mut self.work.length)?;
-            stream.synchronize()?;
+        let restored = if capture_needs_rollback(checkpoint_saved, dirty_after_run) {
+            (|| -> Result<()> {
+                if let Some(peer) = &decode.peer {
+                    peer.device.stream.synchronize()?;
+                }
+                checkpoint.restore(&mut self.state, &mut self.work.token, &stream)?;
+                stream.memcpy_htod(&saved_position, &mut self.work.position)?;
+                stream.memcpy_htod(&saved_length, &mut self.work.length)?;
+                stream.synchronize()?;
+                Ok(())
+            })()
+        } else {
             Ok(())
-        })();
+        };
         if result.is_err() || restored.is_err() {
             decode.segments.clear();
             decode.verify_segments.clear();
@@ -587,7 +593,12 @@ impl Engine {
         } else {
             self.capture_checkpoint = Some(checkpoint);
         }
-        self.qwen_device_prefix = previous_prefix;
+        restore_capture_host_state(
+            &mut self.qwen_device_prefix,
+            previous_prefix,
+            self.spec.as_mut().map(|spec| &mut spec.active_rows),
+            saved_active_rows,
+        );
         self.moe = Some(decode);
         self.moe_slots = Some(slots);
         if let Err(error) = restored {
@@ -621,7 +632,10 @@ impl Engine {
             return false;
         };
         if let Some(spec) = &self.spec {
-            (crate::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows).all(|rows| {
+            let Some(mut widths) = verify_row_range(spec.max_verify_rows) else {
+                return false;
+            };
+            widths.all(|rows| {
                 decode
                     .verify_peer_tails
                     .get(&rows)
@@ -640,10 +654,15 @@ impl Engine {
         let Some(decode) = &self.moe else {
             return false;
         };
-        let tail_start = self.moe_peer_tail_start().ok().flatten();
+        let Ok(tail_start) = self.moe_peer_tail_start() else {
+            return false;
+        };
         let seg_end = tail_start.unwrap_or(layers);
         let segments_ok = if let Some(spec) = &self.spec {
-            (crate::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows).all(|rows| {
+            let Some(mut widths) = verify_row_range(spec.max_verify_rows) else {
+                return false;
+            };
+            widths.all(|rows| {
                 decode
                     .verify_segments
                     .get(&rows)
@@ -659,11 +678,14 @@ impl Engine {
         let Some(spec) = &self.spec else {
             return false;
         };
-        (crate::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows)
-            .all(|rows| spec.moe_verify_graphs.contains_key(&rows))
+        let Some(mut widths) = verify_row_range(spec.max_verify_rows) else {
+            return false;
+        };
+        widths.all(|rows| spec.moe_verify_graphs.contains_key(&rows))
     }
 
     pub(in crate::backend::cuda::engine) fn run_moe_graph(&mut self, rows: usize) -> Result<()> {
+        let tail_start = self.moe_peer_tail_start()?;
         let mut decode = self.moe.take().context("MoE graph executor missing")?;
         let mut slots = self.moe_slots.take().context("MoE graph slots missing")?;
         let mut token_open = false;
@@ -677,39 +699,35 @@ impl Engine {
                         .with_context(|| format!("MoE resident verify graph rows={rows} missing"))?
                         .launch()?;
                 } else {
+                    ensure!(
+                        rows == 1,
+                        "MoE resident decode graph requires rows=1, got {rows}"
+                    );
                     self.graph
                         .as_ref()
                         .context("MoE resident graph missing")?
                         .launch()?;
                 }
                 slots.record_all_readers(&self.device.stream)?;
-                let layers = self.model_spec.layers.len() as u64 * rows as u64;
-                decode.stats[0] += layers;
-                decode.stats[1] += layers
-                    * u64::from(
-                        self.model_spec
-                            .moe
-                            .as_ref()
-                            .context("MoE geometry missing")?
-                            .experts_per_tok,
-                    );
-                decode.stats[4] += layers;
+                let moe_layers = self
+                    .model_spec
+                    .layers
+                    .iter()
+                    .filter(|plan| plan.ffn == crate::model_spec::FfnKind::Moe)
+                    .count() as u64;
+                let top_k = self
+                    .model_spec
+                    .moe
+                    .as_ref()
+                    .context("MoE geometry missing")?
+                    .experts_per_tok;
+                let (routed, expert_calls, finished) =
+                    resident_moe_stats_delta(moe_layers, rows, top_k);
+                decode.stats[0] += routed;
+                decode.stats[1] += expert_calls;
+                decode.stats[4] += finished;
             } else {
-                let expected_seg_end = match &decode.peer {
-                    Some(peer) => {
-                        let mut first = None;
-                        for layer in 0..self.model_spec.layers.len() {
-                            if self.model_spec.layers[layer].ffn == crate::model_spec::FfnKind::Moe
-                                && self.moe_slot_layer(layer)? >= peer.gpu0_layers as usize
-                            {
-                                first = Some(layer);
-                                break;
-                            }
-                        }
-                        first.unwrap_or(self.model_spec.layers.len())
-                    }
-                    None => self.model_spec.layers.len(),
-                };
+                let expected_seg_end = tail_start.unwrap_or(self.model_spec.layers.len());
                 let segments = if rows == 1 {
                     &decode.segments
                 } else {
@@ -808,5 +826,140 @@ impl Engine {
             self.poisoned = true;
         }
         result
+    }
+}
+
+fn decode_capture_logit(value: bf16, fp16_stored: bool) -> f32 {
+    if fp16_stored {
+        half::f16::from_bits(value.to_bits()).to_f32()
+    } else {
+        value.to_f32()
+    }
+}
+
+fn verify_row_range(max_verify_rows: usize) -> Option<std::ops::RangeInclusive<usize>> {
+    (max_verify_rows >= crate::dspark::MIN_MOE_VERIFY_ROWS)
+        .then_some(crate::dspark::MIN_MOE_VERIFY_ROWS..=max_verify_rows)
+}
+
+fn slot_layer_for_ffn(layers: &[crate::model_spec::LayerPlan], layer: usize) -> Result<usize> {
+    let plan = layers.get(layer).with_context(|| {
+        format!(
+            "model layer={layer} out of bounds (layers={})",
+            layers.len()
+        )
+    })?;
+    ensure!(
+        plan.ffn == crate::model_spec::FfnKind::Moe,
+        "dense model layer={layer} has no expert slot"
+    );
+    let first = layers
+        .iter()
+        .position(|entry| entry.ffn == crate::model_spec::FfnKind::Moe)
+        .context("model has no MoE layer")?;
+    ensure!(
+        layers[first..=layer]
+            .iter()
+            .all(|entry| entry.ffn == crate::model_spec::FfnKind::Moe),
+        "non-contiguous MoE suffix before model layer={layer}"
+    );
+    Ok(layer - first)
+}
+
+fn resident_moe_stats_delta(moe_layers: u64, rows: usize, top_k: u32) -> (u64, u64, u64) {
+    (
+        moe_layers,
+        moe_layers * rows as u64 * u64::from(top_k),
+        moe_layers,
+    )
+}
+
+fn capture_needs_rollback(checkpoint_saved: bool, dirty_after_run: bool) -> bool {
+    checkpoint_saved && dirty_after_run
+}
+
+fn restore_capture_host_state(
+    qwen_device_prefix: &mut bool,
+    previous_prefix: bool,
+    spec_active_rows: Option<&mut usize>,
+    saved_active_rows: Option<usize>,
+) {
+    *qwen_device_prefix = previous_prefix;
+    if let Some(active_rows) = spec_active_rows {
+        *active_rows = saved_active_rows.unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_spec::{FfnKind, LayerPlan, Mixer};
+
+    fn layer(ffn: FfnKind) -> LayerPlan {
+        LayerPlan {
+            mixer: Mixer::FullAttention,
+            state_index: 0,
+            rope: true,
+            sliding_window: None,
+            ffn,
+            geometry: None,
+        }
+    }
+
+    #[test]
+    fn decode_capture_logit_catches_sm75_fp16_inf_and_nan() {
+        for bits in [0x7C00u16, 0xFC00, 0x7E00, 0x7C01, 0xFE00] {
+            let raw = bf16::from_bits(bits);
+            assert!(raw.to_f32().is_finite());
+            assert!(!decode_capture_logit(raw, true).is_finite());
+        }
+        assert_eq!(
+            decode_capture_logit(bf16::from_bits(half::f16::from_f32(1.5).to_bits()), true),
+            1.5
+        );
+        assert_eq!(decode_capture_logit(bf16::from_f32(1.5), false), 1.5);
+    }
+
+    #[test]
+    fn verify_row_range_and_slot_layer_for_ffn_reject_invalid_inputs() -> Result<()> {
+        assert!(verify_row_range(0).is_none());
+        assert!(verify_row_range(1).is_none());
+        assert_eq!(verify_row_range(2), Some(2..=2));
+        assert_eq!(verify_row_range(5), Some(2..=5));
+
+        let hybrid = [
+            layer(FfnKind::Dense),
+            layer(FfnKind::Moe),
+            layer(FfnKind::Moe),
+        ];
+        assert!(slot_layer_for_ffn(&hybrid, 0).is_err());
+        assert_eq!(slot_layer_for_ffn(&hybrid, 1)?, 0);
+        assert_eq!(slot_layer_for_ffn(&hybrid, 2)?, 1);
+        assert!(slot_layer_for_ffn(&hybrid, 3).is_err());
+
+        let split = [
+            layer(FfnKind::Dense),
+            layer(FfnKind::Moe),
+            layer(FfnKind::Dense),
+            layer(FfnKind::Moe),
+        ];
+        assert!(slot_layer_for_ffn(&split, 2).is_err());
+        assert!(slot_layer_for_ffn(&split, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resident_stats_rollback_and_host_state_restore_match_contract() {
+        assert_eq!(resident_moe_stats_delta(5, 4, 8), (5, 160, 5));
+        assert!(!capture_needs_rollback(false, false));
+        assert!(!capture_needs_rollback(false, true));
+        assert!(capture_needs_rollback(true, true));
+        assert!(!capture_needs_rollback(true, false));
+
+        let mut prefix = true;
+        let mut active_rows = 5usize;
+        restore_capture_host_state(&mut prefix, false, Some(&mut active_rows), Some(0));
+        assert!(!prefix);
+        assert_eq!(active_rows, 0);
     }
 }
