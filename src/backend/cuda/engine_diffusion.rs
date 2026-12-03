@@ -833,7 +833,12 @@ impl Engine {
             .map(|n| n << 30)
             .unwrap_or(free as u64)
             .min(free as u64)
-            .checked_sub(work.bytes() as u64 + (4 << 20))
+            .checked_sub(
+                work.bytes() as u64
+                    + crate::backend::cuda::blas::Blas::initial_lt_workspace_bytes(
+                        &device.info.arch,
+                    ) as u64,
+            )
             .context("Clover base workspace exceeds device budget")?;
         let policy = crate::model_spec::BlockGeneration::read(dir)?;
         let forward = crate::backend::cuda::block::BlockForward::load(
@@ -1293,7 +1298,14 @@ impl Engine {
             .workspace_bytes()?
             .checked_add(state.bytes() as u64)
             .and_then(|n| n.checked_add(work.bytes() as u64))
-            .and_then(|n| n.checked_add(48 << 20))
+            .and_then(|n| {
+                n.checked_add(
+                    (44 << 20)
+                        + crate::backend::cuda::blas::Blas::initial_lt_workspace_bytes(
+                            &device.info.arch,
+                        ) as u64,
+                )
+            })
             .context("canvas fixed workspace bytes overflow")?;
         // Shared model-tier planner: per-expert GPU slots, a cgroup-bounded
         // host tier and the disk remainder, from the counted budget.
