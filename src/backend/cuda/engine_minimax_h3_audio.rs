@@ -2597,7 +2597,8 @@ mod tests {
         Ok(())
     }
 
-    /// STACK 0, LOCAL 0, and static SHARED 0 on every compiled arch.
+    /// STACK 0 and LOCAL 0. Static shared is 0 below sm_90.
+    /// 2026-12-03 sm_90 cuobjdump SHARED is 1024. sm_90 and above reserve that 1024.
     #[cfg(feature = "cuda")]
     #[test]
     fn conv_transpose_oc_cubin_is_spill_free() -> Result<()> {
@@ -2625,8 +2626,10 @@ mod tests {
             let (reg, stack, shared, local) =
                 function_resources(&usage, "conv_transpose_oc_rows_f32")
                     .with_context(|| format!("sm_{sm} conv_transpose_oc_rows_f32"))?;
+            // sm_90 cuobjdump SHARED is 1024 with STACK 0 and LOCAL 0. sm >= 90 reserves 1024.
+            let shared_expect = if sm >= 90 { 1024 } else { 0 };
             ensure!(
-                stack == 0 && local == 0 && shared == 0,
+                stack == 0 && local == 0 && shared == shared_expect,
                 "sm_{sm} conv_transpose_oc_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
             );
         }
