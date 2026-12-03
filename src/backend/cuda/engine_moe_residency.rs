@@ -665,7 +665,6 @@ pub(in crate::backend::cuda) struct Slots {
     leased_namespace: Option<(Arc<ExpertCatalogue>, u32)>,
     publish: CudaFunction,
     routes: Vec<crate::experts::runtime::Route>,
-    host_experts: Vec<u32>,
     host_weights: Vec<ExpertWeights>,
     moves: Vec<PromptMove>,
     readers: Vec<u32>,
@@ -1308,7 +1307,6 @@ impl Slots {
             publish: super::super::super::cubin::module(&device.ctx, "moe_route")?
                 .load_function("moe_slot_publish")?,
             routes: Vec::with_capacity(input.max_rows as usize * geometry.top_k as usize),
-            host_experts: Vec::with_capacity(geometry.experts as usize),
             host_weights: Vec::with_capacity(geometry.experts as usize),
             moves: Vec::with_capacity(physical_count),
             readers: Vec::with_capacity(
@@ -2233,7 +2231,6 @@ impl Slots {
         let (ids, weights) = decode.routed()?;
         self.routes.clear();
         self.readers.clear();
-        self.host_experts.clear();
         self.host_weights.clear();
         for (choice, (&id, &weight)) in ids.iter().zip(weights).enumerate() {
             ensure!(
@@ -2277,29 +2274,6 @@ impl Slots {
                     self.readers.push(slot);
                 }
             }
-        }
-        for expert in 0..geometry.experts {
-            if !self.routes.iter().any(|route| route.expert == expert)
-                || self.policy.ledger().tier(layer, expert)? != Tier::Host
-            {
-                continue;
-            }
-            let block = self.policy.host_block(layer, expert)?;
-            let range = self
-                .transfers
-                .host
-                .as_ref()
-                .context("host tier has no arena")?
-                .block_range(block)?;
-            self.host_experts.push(expert);
-            self.host_weights.push(ExpertWeights::from_slot(
-                Shape {
-                    hidden: geometry.hidden as usize,
-                    intermediate: geometry.intermediate as usize,
-                },
-                range,
-                self.catalogue.layout(),
-            )?);
         }
         Ok(())
     }
@@ -2430,11 +2404,25 @@ impl Slots {
     ) -> Result<()> {
         self.prepare_routes(device, layer, decode)?;
         let bindings = self.bindings(layer as usize, decode.slot_stream(device, layer as usize))?;
-        let dispatch = self.policy.dispatch(layer, &self.routes)?;
-        ensure!(
-            dispatch.host_experts == self.host_experts,
-            "host expert compact order differs from residency at layer={layer}"
-        );
+        let geometry = self.catalogue.geometry();
+        let (dispatch, blocks) = self.policy.dispatch_with_host_blocks(layer, &self.routes)?;
+        for &expert in &dispatch.host_experts {
+            let block = blocks[expert as usize];
+            let range = self
+                .transfers
+                .host
+                .as_ref()
+                .context("host tier has no arena")?
+                .block_range(block)?;
+            self.host_weights.push(ExpertWeights::from_slot(
+                Shape {
+                    hidden: geometry.hidden as usize,
+                    intermediate: geometry.intermediate as usize,
+                },
+                range,
+                self.catalogue.layout(),
+            )?);
+        }
         if dispatch.host.is_empty() {
             decode.pool.stop_prewake()?;
         }

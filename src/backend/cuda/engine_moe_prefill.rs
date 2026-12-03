@@ -452,6 +452,7 @@ struct Cpu {
     choices: Vec<u32>,
     rows: Vec<u32>,
     row_map: Vec<u32>,
+    choice_ends: Vec<u32>,
     experts: Vec<ExpertWeights>,
     assignments: Vec<Assignment>,
     disk: Vec<crate::experts::runtime::Route>,
@@ -909,6 +910,7 @@ impl Prefill {
                 choices: Vec::with_capacity(cpu.1),
                 rows: Vec::with_capacity(cpu.0),
                 row_map: vec![u32::MAX; capacity.span_rows as usize],
+                choice_ends: vec![u32::MAX; geometry.experts as usize],
                 experts: Vec::with_capacity(geometry.experts as usize),
                 assignments: Vec::with_capacity(cpu.1),
                 disk: Vec::with_capacity(cpu.1),
@@ -1282,8 +1284,14 @@ impl Prefill {
             );
         }
         self.gpu.read_ahead.begin_layer(slots, layer, plan)?;
-        self.cpu
-            .prepare(&self.gpu, span, slots, layer, plan, decode.physical_half)?;
+        self.cpu.prepare(
+            &self.gpu,
+            span,
+            slots,
+            layer,
+            (plan, &self.counts),
+            decode.physical_half,
+        )?;
         self.gpu
             .prepare_tables(&device.stream, slots, layer, plan)?;
         if !self.cpu.experts.is_empty() {
@@ -2474,19 +2482,41 @@ impl Cpu {
         span: &Span,
         slots: &Slots,
         layer: u32,
-        plan: &SpanPlan,
+        (plan, counts): (&SpanPlan, &[u32]),
         physical_half: bool,
     ) -> Result<()> {
         self.choices.clear();
         self.rows.clear();
-        self.row_map.fill(u32::MAX);
         self.experts.clear();
         self.assignments.clear();
         self.disk.clear();
+        if plan.cpu().is_empty() {
+            return Ok(());
+        }
+        self.row_map.fill(u32::MAX);
         let geometry = span.geometry;
         let choices = plan.span_rows() as usize * geometry.top_k as usize;
         let ids = &gpu.host_ids.as_slice()?[..choices];
         let weights = &gpu.host_weights.as_slice()?[..choices];
+        self.choice_ends.fill(u32::MAX);
+        let mut assigned = 0usize;
+        for &expert in plan.cpu() {
+            self.choice_ends[expert as usize] = u32::try_from(assigned)?;
+            assigned += counts[expert as usize] as usize;
+        }
+        ensure!(
+            assigned <= self.done.len(),
+            "prefill CPU assignments exceed bound={}",
+            self.done.len()
+        );
+        self.choices.resize(assigned, 0);
+        for (choice, &id) in ids.iter().enumerate() {
+            let next = &mut self.choice_ends[id as usize];
+            if *next != u32::MAX {
+                self.choices[*next as usize] = u32::try_from(choice)?;
+                *next += 1;
+            }
+        }
         for &expert in plan.cpu() {
             let compact = self.experts.len() as u32;
             let tier = slots.policy.ledger().tier(layer, expert)?;
@@ -2511,18 +2541,9 @@ impl Cpu {
                 tier != Tier::Gpu,
                 "prefill CPU expert={expert} is GPU-resident"
             );
-            for (choice, _) in ids
-                .iter()
-                .enumerate()
-                .filter(|(_, id)| **id == expert as i32)
-            {
-                let index = self.choices.len();
-                ensure!(
-                    index < self.done.len(),
-                    "prefill CPU assignments exceed bound={}",
-                    self.done.len()
-                );
-                self.choices.push(choice as u32);
+            let end = self.choice_ends[expert as usize] as usize;
+            for index in end - counts[expert as usize] as usize..end {
+                let choice = self.choices[index] as usize;
                 let row = choice / geometry.top_k as usize;
                 if self.row_map[row] == u32::MAX {
                     let compact_row = self.rows.len();
@@ -4850,6 +4871,30 @@ mod tests {
                                 rows,
                                 ffn.clone(),
                             )?;
+                            let receipt = &prefill.gpu.host_ids.as_slice()?
+                                [..rows as usize * geometry.top_k as usize];
+                            let expected_choices: Vec<_> = expected_plan
+                                .cpu()
+                                .iter()
+                                .flat_map(|&expert| {
+                                    receipt.iter().enumerate().filter_map(move |(i, &id)| {
+                                        (id == expert as i32).then_some(i as u32)
+                                    })
+                                })
+                                .collect();
+                            ensure!(
+                                prefill.cpu.choices == expected_choices,
+                                "CPU contribution slot order differs from route receipt"
+                            );
+                            if expected_choices.is_empty() {
+                                ensure!(
+                                    prefill.cpu.rows.is_empty()
+                                        && prefill.cpu.experts.is_empty()
+                                        && prefill.cpu.assignments.is_empty()
+                                        && prefill.cpu.disk.is_empty(),
+                                    "empty CPU span retained assignments"
+                                );
+                            }
                             if let Err(error) =
                                 check_resident_reader_tickets(&slots, layer as u32, &prefill.plan)
                             {
@@ -5212,6 +5257,16 @@ mod tests {
             qwen::matrix(&input, &engine.device.stream, 0, rows, 128)?,
             span.hidden(&span.layout.normalized, 0, rows as u32)?,
         )?;
+        let lengths = |cpu: &Cpu| {
+            [
+                cpu.choices.len(),
+                cpu.rows.len(),
+                cpu.experts.len(),
+                cpu.assignments.len(),
+                cpu.disk.len(),
+            ]
+        };
+        let mut populated = [false; 5];
         let mut disk_choices = 0;
         for layer in 0..geometry.layers {
             prefill.ffn(
@@ -5256,7 +5311,52 @@ mod tests {
                     );
                 }
             }
+            let previous = lengths(&prefill.cpu);
+            for (seen, size) in populated.iter_mut().zip(previous) {
+                *seen |= size != 0;
+            }
+            let resident = (0..geometry.experts)
+                .map(|expert| Ok(slots.policy.ledger().tier(layer, expert)? == Tier::Gpu))
+                .collect::<Result<Vec<_>>>()?;
+            let mut gpu_only = SpanPlan::new(
+                &geometry,
+                slots.catalogue.slot_bytes(),
+                capacity.prefill_staging_slots,
+                prefill.workers,
+            )?;
+            gpu_only.update(
+                &prefill.counts,
+                &resident,
+                rows as u32,
+                rows as u32,
+                &SpanRates {
+                    service: &prefill.service,
+                    h2d_bytes_per_second: prefill.h2d_bytes_per_second,
+                    cpu_row_limit: 0,
+                },
+            )?;
+            ensure!(gpu_only.cpu().is_empty(), "second span retained CPU routes");
+            prefill.cpu.prepare(
+                &prefill.gpu,
+                span,
+                &slots,
+                layer,
+                (&gpu_only, &prefill.counts),
+                decode.physical_half,
+            )?;
+            ensure!(
+                lengths(&prefill.cpu) == [0; 5],
+                "empty span after {previous:?} retained {:?}",
+                lengths(&prefill.cpu)
+            );
         }
+        ensure!(
+            populated == [true; 5],
+            "missing live CPU state {populated:?}"
+        );
+        println!(
+            "PASS prefill CPU cohort transition choices/rows/experts/assignments/disk cleared"
+        );
         ensure!(
             disk_choices > 0,
             "fixture selected no borrowed disk CPU expert"
