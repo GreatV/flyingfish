@@ -5,6 +5,9 @@
 #include "ff_sm75_f16.cuh"
 #include <type_traits>
 #endif
+#if !defined(__HIP__)
+#include "rotary.cuh"
+#endif
 #include <math.h>
 #if !defined(__HIP__)
 // Flags: bit 0 differs, bit 1 nonfinite, bit 2 nonzero reference magnitude.
@@ -1919,29 +1922,33 @@ extern "C" __global__ void rope_cos_sin_f32(
     sinv[(long long)t * dim + half + k] = s;
 }
 
-// In-place rotate_half on [rows, heads, dim]. cos/sin are [rows, dim] with both halves equal.
-// out[:half] = x1 * cos - x2 * sin. out[half:] = x2 * cos + x1 * sin. dim is 64.
-extern "C" __global__ void rope_rotate_half_f32(
-    float* __restrict__ x, const float* __restrict__ cosv, const float* __restrict__ sinv,
+// Q/K are [rows, heads, 64]. The tables duplicate each row's 32 coefficients.
+extern "C" __global__ void rope_rotate_qk_half_f32(
+    float* __restrict__ q, float* __restrict__ k,
+    const float* __restrict__ cosv, const float* __restrict__ sinv,
     int rows, int heads, int dim) {
-    if (!x || !cosv || !sinv || rows <= 0 || heads <= 0 || dim != 64) {
-        __trap();
-        return;
-    }
-    const int pair = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (pair >= rows * heads) return;
-    const int t = pair / heads;
-    const int h = pair - t * heads;
-    const int half = dim >> 1;
-    float* xh = x + ((long long)t * heads + h) * dim;
-    const float* ct = cosv + (long long)t * dim;
-    const float* st = sinv + (long long)t * dim;
-    for (int d = 0; d < half; ++d) {
-        const float x1 = xh[d];
-        const float x2 = xh[half + d];
-        const float c = ct[d];
-        const float s = st[d];
-        xh[d] = __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s));
-        xh[half + d] = __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
+#if defined(__HIP__)
+#pragma clang fp contract(off)
+#endif
+    if (!q || !k || q == k || !cosv || !sinv || rows <= 0 || heads <= 0 || dim != 64 ||
+        blockDim.x != 32 || blockDim.y != 8 || blockDim.z != 1 ||
+        gridDim.x != 1u + (uint32_t(heads) - 1u) / 8u ||
+        gridDim.y != uint32_t(rows) || gridDim.z != 1) { __trap(); return; }
+    const uint32_t head = blockIdx.x * 8 + threadIdx.y;
+    if (head >= uint32_t(heads)) return;
+    const uint64_t row = blockIdx.y;
+    const uint64_t i = (row * heads + head) * 64 + threadIdx.x;
+    const uint64_t d = row * 64 + threadIdx.x;
+    const float c = cosv[d], s = sinv[d];
+    #pragma unroll
+    for (int plane = 0; plane < 2; ++plane) {
+        float* x = plane == 0 ? q : k;
+        const float a = x[i], b = x[i + 32];
+#if defined(__HIP__)
+        x[i] = a * c - b * s;
+        x[i + 32] = b * c + a * s;
+#else
+        rotary_pair(a, b, c, s, x + i, x + i + 32);
+#endif
     }
 }
