@@ -316,6 +316,8 @@ template <> struct Fp8Half<__nv_bfloat16> {
     }
     static __device__ __forceinline__ __nv_bfloat16 store(float v) { return __float2bfloat16_rn(v); }
     static __device__ __forceinline__ __nv_bfloat16 stored(__nv_bfloat16 v) { return v; }
+    // An entry of a row table: the weight as this half stores it.
+    static __device__ __forceinline__ float table_entry(__nv_bfloat16 v) { return __bfloat162float(v); }
 };
 
 template <bool PER_CHANNEL>
@@ -376,6 +378,13 @@ __device__ __forceinline__ float2 gemv_decode_pair(uint16_t packed) {
 }
 
 #include "ff_sm75_f16.cuh"
+// The F16 word of a BF16 weight for a table entry: the quiet NaN 0x7e00 where F16 has no finite value
+// for it (a NaN weight, or a magnitude above 65504). Nothing latches here.
+__device__ __forceinline__ unsigned short f16_table_word(__nv_bfloat16 v) {
+    const float value = __bfloat162float(v);
+    const bool finite = (__float_as_uint(value) & 0x7fffffffu) <= 0x477fe000u;
+    return finite ? __half_as_ushort(__float2half_rn(value)) : 0x7e00u;
+}
 template <> struct Fp8Half<__half> {
     static __device__ __forceinline__ float f32(__half v) { return __half2float(v); }
     static __device__ __forceinline__ float bits(uint16_t v) {
@@ -387,6 +396,11 @@ template <> struct Fp8Half<__half> {
     }
     static __device__ __forceinline__ __half stored(__nv_bfloat16 v) {
         return store(__bfloat162float(v));
+    }
+    // An entry of a row table: its f16_table_word as F32; the build latches nothing, and a weight that
+    // reads such an entry makes its output NaN, whose store latches.
+    static __device__ __forceinline__ float table_entry(__nv_bfloat16 v) {
+        return __half2float(__ushort_as_half(f16_table_word(v)));
     }
 };
 
@@ -416,9 +430,8 @@ __device__ __forceinline__ void gemv_load_pair(const uint8_t* first,
         : "l"(first), "l"(first + 512));
 }
 
-template <typename Half>
 __device__ __forceinline__ void gemv_accumulate_tiles(
-        uint4 first, uint4 next, const Half* x,
+        uint4 first, uint4 next, const __nv_bfloat16* x,
         float scale0, float scale1, float& a0, float& a1, float& a2, float& a3) {
     const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(x));
     const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
@@ -440,67 +453,194 @@ __device__ __forceinline__ void gemv_accumulate_tiles(
             const float w1 = __bfloat162float(__float2bfloat16_rn(values.y * scale1));
             const uint32_t in0 = inputs0[2*j+byte/2] >> ((byte&1)*16);
             const uint32_t in1 = inputs1[2*j+byte/2] >> ((byte&1)*16);
-            accum[byte] = fmaf(w0, Fp8Half<Half>::bits(uint16_t(in0)), accum[byte]);
-            accum[(byte+2)&3] = fmaf(w1, Fp8Half<Half>::bits(uint16_t(in1)), accum[(byte+2)&3]);
+            accum[byte] = fmaf(w0, __bfloat162float(__ushort_as_bfloat16(uint16_t(in0))), accum[byte]);
+            accum[(byte+2)&3] = fmaf(w1, __bfloat162float(__ushort_as_bfloat16(uint16_t(in1))), accum[(byte+2)&3]);
         }
     }
     a0=accum[0]; a1=accum[1]; a2=accum[2]; a3=accum[3];
 }
 
 // launch: grid ceil(N/4), block 128. K % 1024 == 0 takes the vectorized path.
-#define FP8_GEMV_ENTRY(NAME, PER_CHANNEL, HALF) \
+extern "C" __global__ void fp8_gemv_bf16(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+        int n, int k) {
+    if (n <= 0 || k <= 0 || blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || uint64_t(gridDim.x) != (uint64_t(n)+3)/4 ||
+        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y)) {
+        __trap(); return;
+    }
+    const uint64_t row = uint64_t(blockIdx.x)*4 + threadIdx.x/32;
+    const uint32_t lane = threadIdx.x%32;
+    if (row >= uint64_t(n)) return;
+    const uint64_t scale_stride = (uint64_t(k)+127)/128;
+    float acc=0.0f;
+    if ((k & 1023) == 0) {
+        float a0=0.0f, a1=0.0f, a2=0.0f, a3=0.0f;
+        const uint8_t* const row_codes = w + row * uint64_t(k);
+        const __nv_bfloat16* const row_scales = scales + (row / 128) * scale_stride;
+        for (int base=0; base<k; base+=1024) {
+            const int col = base + int(lane) * 16;
+            uint4 first, next;
+            gemv_load_pair(row_codes + col, first, next);
+            float scale0=0.0f, scale1=0.0f;
+            if ((lane & 7u) == 0) {
+                scale0 = __bfloat162float(__ldg(row_scales + col / 128));
+                scale1 = __bfloat162float(__ldg(row_scales + (col + 512) / 128));
+            }
+            scale0 = __shfl_sync(FF_WARP_MASK, scale0, 0, 8);
+            scale1 = __shfl_sync(FF_WARP_MASK, scale1, 0, 8);
+            gemv_accumulate_tiles(first, next, x + col, scale0, scale1, a0, a1, a2, a3);
+        }
+        acc = (a0+a1)+(a2+a3);
+    } else {
+        for (uint64_t col=lane; col<uint64_t(k); col+=32) {
+            const float weight = __bfloat162float(weight_at<false>(w,scales,row,col,k,scale_stride));
+            acc = fmaf(weight,__bfloat162float(x[col]),acc);
+        }
+    }
+    for (int shift=16; shift>0; shift/=2) acc += __shfl_down_sync(FF_WARP_MASK,acc,shift);
+    if (lane==0) y[row]=__float2bfloat16_rn(acc);
+}
+
+// The 16 codes of a lane in a tile of 512 columns.
+__device__ __forceinline__ uint4 gemv_codes16(const uint8_t* first) {
+    uint4 codes;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(codes.x), "=r"(codes.y), "=r"(codes.z), "=r"(codes.w) : "l"(first));
+    return codes;
+}
+
+// The 256 weights of a per-channel row in shared memory, one table a warp: each the BF16 rounding
+// of its E4M3 value times the row's scale, in the device's stored half, as `weight_at` rounds it; an
+// entry the stored half cannot hold finite is its quiet NaN.
+template <typename Half>
+__device__ __forceinline__ void gemv_row_table(
+        float* __restrict__ table, const __nv_bfloat16* __restrict__ scale, uint32_t lane) {
+    const float value = __bfloat162float(__ldg(scale));
+    #pragma unroll
+    for (int pair=0; pair<4; ++pair) {
+        const int code = 2 * (lane + 32 * pair);
+        const float2 weights = gemv_decode_pair(uint16_t(code) | (uint16_t(code + 1) << 8));
+        table[code] = Fp8Half<Half>::table_entry(__float2bfloat16_rn(weights.x * value));
+        table[code + 1] = Fp8Half<Half>::table_entry(__float2bfloat16_rn(weights.y * value));
+    }
+    __syncwarp();
+}
+
+// One warp's part of a row, the columns [first, first + span), from the row's table: a lane holds
+// the 16 codes of its tile and the same 16 columns of the activation row, in four sums, one a byte
+// of a word. A span of whole tiles of 512 columns takes the vectorized path.
+template <typename Half>
+__device__ __forceinline__ void gemv_table_tiles(
+        const float (&table)[256], const uint8_t* __restrict__ row_codes, const Half* __restrict__ x,
+        int first, int span, uint32_t lane, float& a0, float& a1, float& a2, float& a3) {
+    a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+    if ((span & 511) == 0) {
+        for (int base=first; base<first+span; base+=512) {
+            const uint4 codes = gemv_codes16(row_codes + base + int(lane) * 16);
+            const uint4 values = __ldg(reinterpret_cast<const uint4*>(x + base + int(lane) * 16));
+            const uint4 further = __ldg(reinterpret_cast<const uint4*>(x + base + int(lane) * 16 + 8));
+            const uint32_t words[4] = {codes.x, codes.y, codes.z, codes.w};
+            const uint32_t inputs[8] = {values.x, values.y, values.z, values.w,
+                                        further.x, further.y, further.z, further.w};
+            #pragma unroll
+            for (int word=0; word<4; ++word) {
+                const uint32_t code = words[word];
+                const uint32_t low = inputs[2*word], high = inputs[2*word+1];
+                const float v0 = Fp8Half<Half>::bits(uint16_t(low));
+                const float v1 = Fp8Half<Half>::bits(uint16_t(low >> 16));
+                const float v2 = Fp8Half<Half>::bits(uint16_t(high));
+                const float v3 = Fp8Half<Half>::bits(uint16_t(high >> 16));
+                a0 = fmaf(table[code & 255u], v0, a0);
+                a1 = fmaf(table[(code >> 8) & 255u], v1, a1);
+                a2 = fmaf(table[(code >> 16) & 255u], v2, a2);
+                a3 = fmaf(table[code >> 24], v3, a3);
+            }
+        }
+    } else {
+        for (uint64_t col=first+lane; col<uint64_t(first+span); col+=32) {
+            a0 = fmaf(table[row_codes[col]], Fp8Half<Half>::f32(x[col]), a0);
+        }
+    }
+}
+
+// Per-channel GEMV with the row table: a warp a row, two rows a CTA, tiles of 512 columns.
+// SPLIT 1 (grid ceil(N/2)) sums the whole row into `y`. SPLIT 4 (grid ceil(N/2) by 4) sums the columns
+// [y * K / 4, (y + 1) * K / 4) into `partial`, four floats a row; the last of a row's four parts to
+// arrive takes ((p0 + p1) + (p2 + p3)) into `y` and clears the row's count in `counts`, zero before the
+// call. SPLIT 4 traps on a K that is not a multiple of 4; a span of whole tiles of 512 columns takes the
+// vectorized path.
+template <int SPLIT, typename Half>
+__device__ __forceinline__ void fp8_gemv_channel(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        const Half* __restrict__ x, Half* __restrict__ y, float* __restrict__ partial,
+        unsigned int* __restrict__ counts, int n, int k) {
+    bool bad = n <= 0 || k <= 0 || blockDim.x != 64 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.z != 1 || gridDim.y != (SPLIT == 1 ? 1u : 4u) ||
+        uint64_t(gridDim.x) != ((uint64_t(n)+1)/2) ||
+        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y);
+    if constexpr (SPLIT != 1) bad = bad || ((k & 3) != 0) || !aligned16(partial) || !aligned16(counts);
+    if (bad) {
+        __trap(); return;
+    }
+    const uint32_t warp = threadIdx.x/32, lane = threadIdx.x%32;
+    const uint64_t row = uint64_t(blockIdx.x)*2 + warp;
+    if (row >= uint64_t(n)) return;
+    __shared__ float tables[2][256];
+    gemv_row_table<Half>(tables[warp], scales + row, lane);
+    const uint8_t* const row_codes = w + row * uint64_t(k);
+    const int span = k / SPLIT;
+    const int first = int(blockIdx.y) * span;
+    float a0, a1, a2, a3;
+    // The warp's table at a fixed shared address: each weight is one shared read.
+    if (warp == 0) gemv_table_tiles<Half>(tables[0], row_codes, x, first, span, lane, a0, a1, a2, a3);
+    else gemv_table_tiles<Half>(tables[1], row_codes, x, first, span, lane, a0, a1, a2, a3);
+    float acc = (a0+a1)+(a2+a3);
+    for (int shift=16; shift>0; shift/=2) acc += __shfl_down_sync(FF_WARP_MASK,acc,shift);
+    if (lane==0) {
+        if constexpr (SPLIT == 1) {
+            y[row] = Fp8Half<Half>::store(acc);
+        } else {
+            __stcg(partial + uint64_t(blockIdx.y) * uint64_t(n) + row, acc);
+            __threadfence();
+            const unsigned int arrived = atomicAdd(counts + row, 1u);
+            __threadfence();
+            if (arrived == 3u) {
+                const float p0 = __ldcg(partial + row);
+                const float p1 = __ldcg(partial + uint64_t(n) + row);
+                const float p2 = __ldcg(partial + 2 * uint64_t(n) + row);
+                const float p3 = __ldcg(partial + 3 * uint64_t(n) + row);
+                y[row] = Fp8Half<Half>::store((p0 + p1) + (p2 + p3));
+                counts[row] = 0u;
+            }
+        }
+    }
+}
+
+// launch: grid ceil(N/2), block 64.
+#define FP8_CHANNEL_GEMV_ENTRY(NAME, HALF) \
 extern "C" __global__ void NAME( \
         const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales, \
         const HALF* __restrict__ x, HALF* __restrict__ y, \
         int n, int k) { \
-    if (n <= 0 || k <= 0 || blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 || \
-        gridDim.y != 1 || gridDim.z != 1 || uint64_t(gridDim.x) != (uint64_t(n)+3)/4 || \
-        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y)) { \
-        __trap(); return; \
-    } \
-    const uint64_t row = uint64_t(blockIdx.x)*4 + threadIdx.x/32; \
-    const uint32_t lane = threadIdx.x%32; \
-    if (row >= uint64_t(n)) return; \
-    const uint64_t scale_stride = (uint64_t(k)+127)/128; \
-    float acc=0.0f; \
-    if ((k & 1023) == 0) { \
-        float a0=0.0f, a1=0.0f, a2=0.0f, a3=0.0f; \
-        const uint8_t* const row_codes = w + row * uint64_t(k); \
-        const __nv_bfloat16* const row_scales = PER_CHANNEL \
-            ? scales + row \
-            : scales + (row / 128) * scale_stride; \
-        for (int base=0; base<k; base+=1024) { \
-            const int col = base + int(lane) * 16; \
-            uint4 first, next; \
-            gemv_load_pair(row_codes + col, first, next); \
-            float scale0=0.0f, scale1=0.0f; \
-            if constexpr (PER_CHANNEL) { \
-                scale0 = __bfloat162float(__ldg(row_scales)); \
-                scale1 = scale0; \
-            } else { \
-                if ((lane & 7u) == 0) { \
-                    scale0 = __bfloat162float(__ldg(row_scales + col / 128)); \
-                    scale1 = __bfloat162float(__ldg(row_scales + (col + 512) / 128)); \
-                } \
-                scale0 = __shfl_sync(FF_WARP_MASK, scale0, 0, 8); \
-                scale1 = __shfl_sync(FF_WARP_MASK, scale1, 0, 8); \
-            } \
-            gemv_accumulate_tiles(first, next, x + col, scale0, scale1, a0, a1, a2, a3); \
-        } \
-        acc = (a0+a1)+(a2+a3); \
-    } else { \
-        for (uint64_t col=lane; col<uint64_t(k); col+=32) { \
-            const float weight = __bfloat162float(weight_at<PER_CHANNEL>(w,scales,row,col,k,scale_stride)); \
-            acc = fmaf(weight,Fp8Half<HALF>::f32(x[col]),acc); \
-        } \
-    } \
-    for (int shift=16; shift>0; shift/=2) acc += __shfl_down_sync(FF_WARP_MASK,acc,shift); \
-    if (lane==0) y[row]=Fp8Half<HALF>::store(acc); \
+    fp8_gemv_channel<1>(w, scales, x, y, nullptr, nullptr, n, k); \
 }
-FP8_GEMV_ENTRY(fp8_gemv_bf16, false, __nv_bfloat16)
-FP8_GEMV_ENTRY(fp8_gemv_bf16_per_channel, true, __nv_bfloat16)
-FP8_GEMV_ENTRY(fp8_gemv_f16_per_channel, true, __half)
-#undef FP8_GEMV_ENTRY
+// launch: grid ceil(N/2) by 4, block 64.
+#define FP8_CHANNEL_SPLIT_ENTRY(NAME, HALF) \
+extern "C" __global__ void NAME( \
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales, \
+        const HALF* __restrict__ x, HALF* __restrict__ y, \
+        float* __restrict__ partial, unsigned int* __restrict__ counts, \
+        int n, int k) { \
+    fp8_gemv_channel<4>(w, scales, x, y, partial, counts, n, k); \
+}
+FP8_CHANNEL_GEMV_ENTRY(fp8_gemv_bf16_per_channel, __nv_bfloat16)
+FP8_CHANNEL_GEMV_ENTRY(fp8_gemv_f16_per_channel, __half)
+FP8_CHANNEL_SPLIT_ENTRY(fp8_gemv_bf16_per_channel_split4, __nv_bfloat16)
+FP8_CHANNEL_SPLIT_ENTRY(fp8_gemv_f16_per_channel_split4, __half)
+#undef FP8_CHANNEL_GEMV_ENTRY
+#undef FP8_CHANNEL_SPLIT_ENTRY
 
 template<int M, bool PER_CHANNEL, typename Half>
 __device__ __forceinline__ void fp8_skinny(
