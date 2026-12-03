@@ -584,13 +584,13 @@ impl ParakeetSpec {
     }
 }
 
-#[cfg(feature = "cuda")]
-fn tokenizer_boundary_vocabulary(tokenizer: &tokenizers::Tokenizer) -> BTreeMap<u32, String> {
+#[cfg(any(feature = "cuda", test))]
+fn token_starts_word(tokenizer: &tokenizers::Tokenizer, token: u32) -> bool {
+    use tokenizers::Model;
     tokenizer
-        .get_vocab(false)
-        .into_iter()
-        .map(|(piece, id)| (id, piece))
-        .collect()
+        .get_model()
+        .id_to_token(token)
+        .is_some_and(|piece| piece.starts_with('▁'))
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -675,13 +675,14 @@ fn tdt_cues_with(
         }
         let start = frame as f64 * 0.08;
         let end = (frame + duration as usize) as f64 * 0.08;
+        let marked = boundary(token);
         if ["?", "'", "¡", "¿", "-", ":", ",", "%", "/", ".", "!"].contains(&chunk.as_str())
-            && !boundary(token)
+            && !marked
             && !cues.is_empty()
         {
             let previous_end = cues.last().expect("nonempty cues").1.end;
             cues.push((
-                boundary(token),
+                marked,
                 crate::media::TextSegment {
                     start: previous_end,
                     end: previous_end,
@@ -690,7 +691,7 @@ fn tdt_cues_with(
             ));
         } else {
             cues.push((
-                boundary(token),
+                marked,
                 crate::media::TextSegment {
                     start,
                     end,
@@ -715,18 +716,13 @@ pub fn tdt_transcription(
     blank: u32,
 ) -> Result<crate::media::Transcription> {
     let tokenizer = crate::tokenizer::load(directory)?;
-    let vocabulary = tokenizer_boundary_vocabulary(&tokenizer);
     tdt_cues_with(
         directory,
         &trajectory.tokens,
         &trajectory.durations,
         blank,
         |_, ids| crate::tokenizer::decode_with(&tokenizer, ids),
-        |token| {
-            vocabulary
-                .get(&token)
-                .is_some_and(|piece| piece.starts_with('▁'))
-        },
+        |token| token_starts_word(&tokenizer, token),
     )
 }
 
@@ -940,6 +936,26 @@ mod tests {
         explicit_matches(32, 128, 1, 1, 0, Some(&cache))?;
         let wide = fill(1, 65, 256, 11);
         explicit_matches(16, 65, 256, 256, 0, Some(&wide))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the published Parakeet tokenizer"]
+    fn tdt_boundary_uses_only_base_model_pieces() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("FF_PARAKEET_MODEL")?);
+        let mut tokenizer = crate::tokenizer::load(&dir)?;
+        let vocabulary = tokenizer.get_vocab(false);
+        assert_eq!(vocabulary.len(), 8192);
+        for (piece, id) in vocabulary {
+            assert_eq!(token_starts_word(&tokenizer, id), piece.starts_with('▁'));
+        }
+        let added = "▁boundary-control-only";
+        tokenizer.add_tokens(&[tokenizers::AddedToken::from(added, false)]);
+        assert!(!token_starts_word(
+            &tokenizer,
+            tokenizer.token_to_id(added).unwrap()
+        ));
+        assert!(!token_starts_word(&tokenizer, u32::MAX));
         Ok(())
     }
 
