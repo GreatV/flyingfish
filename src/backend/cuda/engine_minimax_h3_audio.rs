@@ -231,9 +231,7 @@ fn publish_decoder(
 ) -> Result<()> {
     publish_slice(src, s)?;
     publish_slice(pcm, s)?;
-    for buffer in [
-        &w.a, &w.b, &w.c, &w.t, &w.acc, &w.act, &w.padded, &w.columns,
-    ] {
+    for buffer in [&w.a, &w.b, &w.c, &w.t, &w.acc, &w.act] {
         publish_slice(buffer, s)?;
     }
     for conv in [&decoder.in_proj, &decoder.conv_pre, &decoder.conv_post] {
@@ -299,8 +297,7 @@ struct Level {
 
 struct AudioKernels {
     fold: CudaFunction,
-    pad: CudaFunction,
-    im2col: CudaFunction,
+    implicit: CudaFunction,
     transpose: CudaFunction,
     conv_transpose: CudaFunction,
     snake: CudaFunction,
@@ -393,8 +390,8 @@ pub(crate) struct AudioDecoder {
     alias_free: bool,
 }
 
-/// Per-channel scratch rows of one decode, each sized for the widest `[T, C]` (or im2col) extent of the decoder: `a`
-/// holds a level's input, `b` / `c` an AMP block's running state, `t` a dilated conv's output, `acc` the block sum.
+/// Per-channel scratch rows of one decode, each sized for the widest `[T, C]` of the decoder: `a` holds a level's
+/// input, `b` / `c` an AMP block's running state, `t` a dilated conv's output, `acc` the block sum.
 struct AudioWork {
     a: CudaSlice<f32>,
     b: CudaSlice<f32>,
@@ -402,8 +399,6 @@ struct AudioWork {
     t: CudaSlice<f32>,
     acc: CudaSlice<f32>,
     act: CudaSlice<f32>,
-    padded: CudaSlice<f32>,
-    columns: CudaSlice<f32>,
 }
 
 impl AudioDecoder {
@@ -420,8 +415,7 @@ impl AudioDecoder {
         let vision = cubin::module(s.context(), "vision_ops")?;
         let kernels = AudioKernels {
             fold: q38.load_function("weight_norm_fold_f32")?,
-            pad: q38.load_function("pad_rows_n_f32")?,
-            im2col: q38.load_function("conv_im2col_f32")?,
+            implicit: q38.load_function("conv1d_implicit_rows_f32")?,
             transpose: q38.load_function("transpose_f32")?,
             conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
             snake: q38.load_function("snake_beta_rows_f32")?,
@@ -531,50 +525,33 @@ impl AudioDecoder {
         self
     }
 
-    /// Widest activation `[T, C]`, im2col and zero-padded extents (elements) of a decode of `frames` latent frames.
-    fn extents(spec: &AudioVaeSpec, frames: usize) -> Result<(usize, usize, usize)> {
+    /// Widest activation `[T, C]` of a decode of `frames` latent frames.
+    fn widest(spec: &AudioVaeSpec, frames: usize) -> usize {
         let mut rows = frames;
         let mut widest = rows * spec.latent_dim.max(spec.latent_channels);
-        let mut columns = rows * spec.latent_dim * EDGE_KERNEL;
-        let mut padded = (rows + EDGE_KERNEL) * spec.latent_dim;
         let mut channels = spec.decoder_dim;
-        let dilation = spec
-            .resblock_dilations
-            .iter()
-            .flatten()
-            .copied()
-            .max()
-            .context("audio decoder without resblock dilations")?;
         for &rate in &spec.decoder_rates {
             rows *= rate;
             channels /= 2;
             widest = widest.max(rows * channels);
-            for &k in &spec.resblock_kernels {
-                columns = columns.max(rows * channels * k);
-                padded = padded.max((rows + dilation * (k - 1)) * channels);
-            }
         }
-        columns = columns.max(rows * channels * EDGE_KERNEL);
-        padded = padded.max((rows + EDGE_KERNEL) * channels);
-        Ok((widest, columns, padded))
+        widest
     }
 
-    /// Device bytes of a decode of `frames` latent frames: the scratch rows of `work` and the PCM output, F32.
+    /// Device bytes of a decode of `frames` latent frames: six scratch rows, the channel latent, and both PCM buffers, F32.
     pub(crate) fn work_bytes(
         spec: &AudioVaeSpec,
         (channels, frames): (usize, usize),
     ) -> Result<usize> {
-        let (widest, columns, padded) = Self::extents(spec, frames)?;
+        let widest = Self::widest(spec, frames);
         Ok(4 * (6 * widest
-            + columns
-            + padded
             + channels * frames * spec.hop()
             + spec.latent_channels * frames
             + frames * spec.hop()))
     }
 
     fn work(&self, s: &Arc<CudaStream>, frames: usize) -> Result<AudioWork> {
-        let (widest, columns, padded) = Self::extents(&self.spec, frames)?;
+        let widest = Self::widest(&self.spec, frames);
         let buffer = |n: usize| s.alloc_zeros::<f32>(n);
         Ok(AudioWork {
             a: buffer(widest)?,
@@ -583,8 +560,6 @@ impl AudioDecoder {
             t: buffer(widest)?,
             acc: buffer(widest)?,
             act: buffer(widest)?,
-            padded: buffer(padded)?,
-            columns: buffer(columns)?,
         })
     }
 
@@ -612,65 +587,121 @@ impl AudioDecoder {
         Ok(())
     }
 
-    /// `y [rows, out] = conv(x [rows, input]) + bias (+ residual)`: zero pad, im2col, one F32 GEMM against the folded
-    /// `[out, input * kernel]` weight.
+    /// `y [rows, out] = conv1d_implicit_rows_f32(x [rows, input], weight [out, input * kernel])`.
+    fn conv_implicit(
+        &self,
+        s: &Arc<CudaStream>,
+        c: &Conv,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        y: &CudaSlice<f32>,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0
+                && c.kernel > 1
+                && !c.kernel.is_multiple_of(2)
+                && c.dilation > 0
+                && c.input > 0
+                && c.out > 0,
+            "implicit conv1d {rows} x {} kernel {} dilation {}",
+            c.input,
+            c.kernel,
+            c.dilation
+        );
+        ensure!(
+            !std::ptr::eq(x, y) && !std::ptr::eq(&c.weight, y),
+            "implicit conv1d aliases its output"
+        );
+        let rows_i = i32::try_from(rows)?;
+        let input_i = i32::try_from(c.input)?;
+        let out_i = i32::try_from(c.out)?;
+        let kernel_i = i32::try_from(c.kernel)?;
+        let dilation_i = i32::try_from(c.dilation)?;
+        let span = dilation_i
+            .checked_mul(kernel_i - 1)
+            .context("conv1d halo span")?;
+        let _ = rows_i.checked_add(span).context("conv1d halo rows")?;
+        ensure!(
+            rows_i <= i32::MAX - 31 && out_i <= i32::MAX - 31,
+            "implicit conv1d tile {rows} x {}",
+            c.out
+        );
+        let k_total = input_i
+            .checked_mul(kernel_i)
+            .context("conv1d reduced length")?;
+        ensure!(
+            f64::from(k_total) * 2f64.powi(-23) < 0.5,
+            "implicit conv1d reduced length {k_total}"
+        );
+        let x_n = rows.checked_mul(c.input).context("conv1d input extent")?;
+        let y_n = rows.checked_mul(c.out).context("conv1d output extent")?;
+        let w_n = c
+            .out
+            .checked_mul(c.input)
+            .and_then(|n| n.checked_mul(c.kernel))
+            .context("conv1d weight extent")?;
+        ensure!(
+            x.len() >= x_n && y.len() >= y_n && c.weight.len() >= w_n,
+            "implicit conv1d {rows} x {} -> {} kernel {} exceeds its buffers",
+            c.input,
+            c.out,
+            c.kernel
+        );
+        unsafe {
+            s.launch_builder(&self.kernels.implicit)
+                .arg(&address(x, s)?)
+                .arg(&address(&c.weight, s)?)
+                .arg(&address(y, s)?)
+                .arg(&rows_i)
+                .arg(&input_i)
+                .arg(&out_i)
+                .arg(&kernel_i)
+                .arg(&dilation_i)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(32))?,
+                        u32::try_from(c.out.div_ceil(32))?,
+                        1,
+                    ),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// `y [rows, out] = conv(x [rows, input]) + bias (+ residual)`. Kernel 1 is one F32 GEMM. A larger odd kernel is
+    /// one implicit-pad conv against the folded `[out, input * kernel]` weight.
     fn conv(
         &self,
-        (s, blas, w): (&Arc<CudaStream>, &Blas, &AudioWork),
+        (s, blas): (&Arc<CudaStream>, &Blas),
         c: &Conv,
         (x, rows): (&CudaSlice<f32>, usize),
         y: &CudaSlice<f32>,
         residual: Option<&CudaSlice<f32>>,
     ) -> Result<()> {
-        let k = c.input * c.kernel;
-        let rows_u = u32::try_from(rows)?;
-        let weight = f32_view(
-            &c.weight,
-            s,
-            [u32::try_from(c.out)?, u32::try_from(k)?],
-            [k as u64, 1],
-        )?;
-        let a = if c.kernel == 1 {
-            x
-        } else {
-            let pad = c.dilation * (c.kernel - 1) / 2;
-            let padded = (rows + 2 * pad) * c.input;
-            ensure!(
-                padded <= w.padded.len() && rows * k <= w.columns.len(),
-                "conv1d {rows}x{} k{} d{} exceeds its workspace",
-                c.input,
-                c.kernel,
-                c.dilation
-            );
-            unsafe {
-                s.launch_builder(&self.kernels.pad)
-                    .arg(&address(x, s)?)
-                    .arg(&address(&w.padded, s)?)
-                    .arg(&(rows as i64))
-                    .arg(&(pad as i64))
-                    .arg(&(c.input as i64))
-                    .launch(flat(padded))?;
-                s.launch_builder(&self.kernels.im2col)
-                    .arg(&address(&w.padded, s)?)
-                    .arg(&address(&w.columns, s)?)
-                    .arg(&(rows as i64))
-                    .arg(&i32::try_from(c.input)?)
-                    .arg(&i32::try_from(c.kernel)?)
-                    .arg(&i32::try_from(c.dilation)?)
-                    .launch(flat(rows * k))?;
-            }
-            &w.columns
-        };
-        blas.linear_f32(
-            weight,
-            f32_view(a, s, [rows_u, u32::try_from(k)?], [k as u64, 1])?,
-            &mut TensorMut(f32_view(
-                y,
+        if c.kernel == 1 {
+            let k = c.input * c.kernel;
+            let rows_u = u32::try_from(rows)?;
+            let weight = f32_view(
+                &c.weight,
                 s,
-                [rows_u, u32::try_from(c.out)?],
-                [c.out as u64, 1],
-            )?),
-        )?;
+                [u32::try_from(c.out)?, u32::try_from(k)?],
+                [k as u64, 1],
+            )?;
+            blas.linear_f32(
+                weight,
+                f32_view(x, s, [rows_u, u32::try_from(k)?], [k as u64, 1])?,
+                &mut TensorMut(f32_view(
+                    y,
+                    s,
+                    [rows_u, u32::try_from(c.out)?],
+                    [c.out as u64, 1],
+                )?),
+            )?;
+        } else {
+            self.conv_implicit(s, c, x, rows, y)?;
+        }
         match &c.bias {
             Some(bias) => self.bias(s, y, (bias, residual), (rows * c.out, c.out)),
             None => {
@@ -773,8 +804,8 @@ impl AudioDecoder {
                 .launch(flat(lc * frames))?;
         }
         let mut rows = frames;
-        self.conv((s, blas, &*w), &self.in_proj, (&w.t, rows), &w.b, None)?;
-        self.conv((s, blas, &*w), &self.conv_pre, (&w.b, rows), &w.a, None)?;
+        self.conv((s, blas), &self.in_proj, (&w.t, rows), &w.b, None)?;
+        self.conv((s, blas), &self.conv_pre, (&w.b, rows), &w.a, None)?;
         for level in &self.levels {
             let up = &level.up;
             unsafe {
@@ -806,14 +837,14 @@ impl AudioDecoder {
                 let mut current = &w.a;
                 for ((c1, c2), (a1, a2)) in block.convs.iter().zip(&block.activations) {
                     self.activation(s, a1, (current, rows, c), &w.act)?;
-                    self.conv((s, blas, &*w), c1, (&w.act, rows), &w.t, None)?;
+                    self.conv((s, blas), c1, (&w.act, rows), &w.t, None)?;
                     self.activation(s, a2, (&w.t, rows, c), &w.act)?;
                     let target = if std::ptr::eq(current, &w.b) {
                         &w.c
                     } else {
                         &w.b
                     };
-                    self.conv((s, blas, &*w), c2, (&w.act, rows), target, Some(current))?;
+                    self.conv((s, blas), c2, (&w.act, rows), target, Some(current))?;
                     current = target;
                 }
                 if j == 0 {
@@ -854,7 +885,7 @@ impl AudioDecoder {
             rows == samples,
             "decoded {rows} samples, expected {samples}"
         );
-        self.conv((s, blas, &*w), &self.conv_post, (&w.act, rows), &w.b, None)?;
+        self.conv((s, blas), &self.conv_post, (&w.act, rows), &w.b, None)?;
         unsafe {
             s.launch_builder(&self.kernels.clamp)
                 .arg(&address(&w.b, s)?)
@@ -970,10 +1001,11 @@ impl AudioDecoder {
 mod tests {
     use super::{
         Activation, AmpBlock, AudioDecoder, AudioKernels, AudioVaeSpec, Conv, ConvTranspose,
-        EDGE_KERNEL, GRAPH_CAPTURES, Level, address,
+        EDGE_KERNEL, GRAPH_CAPTURES, Level, address, f32_view,
     };
     use crate::backend::cuda::Device;
     use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::contracts::TensorMut;
     use crate::backend::cuda::cubin;
     use crate::backend::cuda::ops::{Ops, flat};
     use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -1119,8 +1151,7 @@ mod tests {
         let vision = cubin::module(s.context(), "vision_ops")?;
         let kernels = AudioKernels {
             fold: q38.load_function("weight_norm_fold_f32")?,
-            pad: q38.load_function("pad_rows_n_f32")?,
-            im2col: q38.load_function("conv_im2col_f32")?,
+            implicit: q38.load_function("conv1d_implicit_rows_f32")?,
             transpose: q38.load_function("transpose_f32")?,
             conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
             snake: q38.load_function("snake_beta_rows_f32")?,
@@ -1225,7 +1256,51 @@ mod tests {
         }
     }
 
-    /// 207 latent frames, 2 channels: 127 activations, 153941760 inputs, work_bytes 97450496.
+    /// Kernel>1 convs at `frames`: count, im2col elements, and pad elements.
+    fn published_kernel_conv_counts(
+        spec: &AudioVaeSpec,
+        frames: usize,
+    ) -> Result<(usize, usize, usize)> {
+        let mut convs = 0usize;
+        let mut im2col = 0usize;
+        let mut pad = 0usize;
+        let mut note = |rows: usize, input: usize, kernel: usize, dilation: usize| -> Result<()> {
+            ensure!(
+                kernel > 1 && !kernel.is_multiple_of(2) && dilation > 0 && input > 0,
+                "kernel {kernel} dilation {dilation} input {input}"
+            );
+            let extra = dilation.checked_mul(kernel - 1).context("pad rows")?;
+            let cols = rows
+                .checked_mul(input)
+                .and_then(|v| v.checked_mul(kernel))
+                .context("im2col")?;
+            let padded = rows
+                .checked_add(extra)
+                .and_then(|v| v.checked_mul(input))
+                .context("pad")?;
+            convs += 1;
+            im2col = im2col.checked_add(cols).context("im2col sum")?;
+            pad = pad.checked_add(padded).context("pad sum")?;
+            Ok(())
+        };
+        let mut rows = frames;
+        note(rows, spec.latent_dim, EDGE_KERNEL, 1)?;
+        let mut channels = spec.decoder_dim;
+        for &rate in &spec.decoder_rates {
+            rows = rows.checked_mul(rate).context("rows")?;
+            channels /= 2;
+            for (&kernel, dilations) in spec.resblock_kernels.iter().zip(&spec.resblock_dilations) {
+                for &dilation in dilations {
+                    note(rows, channels, kernel, dilation)?;
+                    note(rows, channels, kernel, 1)?;
+                }
+            }
+        }
+        note(rows, channels, EDGE_KERNEL, 1)?;
+        Ok((convs, im2col, pad))
+    }
+
+    /// 207 latent frames, 2 channels: 127 activations, 153941760 inputs, 128 kernel>1 convs, 1080559872 im2col elements, 154597488 pad elements, work_bytes 33808896.
     #[test]
     fn alias_free_work_bytes_drops_the_upsample_buffer() -> Result<()> {
         let spec = published_audio_spec();
@@ -1273,8 +1348,13 @@ mod tests {
             "post grid {}",
             rows.div_ceil(256)
         );
+        let (convs, im2col, pad) = published_kernel_conv_counts(&spec, frames)?;
         ensure!(
-            AudioDecoder::work_bytes(&spec, (2, frames))? == 97_450_496,
+            convs == 128 && im2col == 1_080_559_872 && pad == 154_597_488,
+            "convs {convs} im2col {im2col} pad {pad}"
+        );
+        ensure!(
+            AudioDecoder::work_bytes(&spec, (2, frames))? == 33_808_896,
             "work_bytes"
         );
         Ok(())
@@ -1703,6 +1783,338 @@ mod tests {
             ensure!(
                 private == 0 && scratch == 0 && group == 2096,
                 "{arch} alias_free_activation_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
+            );
+        }
+        Ok(())
+    }
+
+    fn implicit_conv_products(
+        x: &[f32],
+        weight: &[f32],
+        rows: usize,
+        input: usize,
+        out: usize,
+        kernel: usize,
+        dilation: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n = input * kernel;
+        let pad = dilation * (kernel - 1) / 2;
+        let mut acc = vec![0f64; rows * out];
+        let mut abs = vec![0f64; rows * out];
+        for o in 0..out {
+            for c in 0..input {
+                for tap in 0..kernel {
+                    let wv = f64::from(weight[o * n + c * kernel + tap]);
+                    for t in 0..rows {
+                        let src = t as isize + tap as isize * dilation as isize - pad as isize;
+                        if src < 0 || src as usize >= rows {
+                            continue;
+                        }
+                        let prod = f64::from(x[src as usize * input + c]) * wv;
+                        let i = t * out + o;
+                        acc[i] += prod;
+                        abs[i] += prod.abs();
+                    }
+                }
+            }
+        }
+        (acc, abs)
+    }
+
+    fn contraction_holds(y: &[f32], acc: &[f64], abs: &[f64], n: usize) -> Result<bool> {
+        let nd = n as f64;
+        let eps = 2f64.powi(-23);
+        let gamma = (nd * eps) / (1.0 - nd * eps);
+        ensure!(
+            y.len() == acc.len() && y.len() == abs.len() && nd * eps < 0.5,
+            "contraction lengths"
+        );
+        let mut holds = true;
+        for i in 0..y.len() {
+            ensure!(y[i].is_finite(), "non-finite output {i}");
+            let inside = if abs[i] == 0.0 {
+                acc[i] == 0.0 && y[i] == 0.0
+            } else {
+                (f64::from(y[i]) - acc[i]).abs() <= gamma * abs[i]
+            };
+            if !inside {
+                holds = false;
+            }
+        }
+        Ok(holds)
+    }
+
+    fn implicit_signal(
+        rows: usize,
+        input: usize,
+        out: usize,
+        kernel: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut x = vec![0f32; rows * input];
+        for (t, row) in x.chunks_mut(input).enumerate() {
+            for (c, value) in row.iter_mut().enumerate() {
+                let n = (t * 17 + c * 13 + 3) % 97;
+                *value = (n as f32) * 0.015f32 - 0.4f32;
+            }
+        }
+        let n = input * kernel;
+        let mut weight = vec![0f32; out * n];
+        for (o, row) in weight.chunks_mut(n).enumerate() {
+            for (r, value) in row.iter_mut().enumerate() {
+                let m = (o * 19 + r * 11 + 5) % 89;
+                *value = (m as f32) * 0.02f32 - 0.3f32;
+            }
+        }
+        (x, weight)
+    }
+
+    fn launch_implicit(
+        s: &Arc<CudaStream>,
+        kernel_fn: &CudaFunction,
+        x: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        y: &CudaSlice<f32>,
+        (rows, input, out, kernel, dilation): (usize, usize, usize, usize, usize),
+    ) -> Result<()> {
+        unsafe {
+            s.launch_builder(kernel_fn)
+                .arg(&address(x, s)?)
+                .arg(&address(weight, s)?)
+                .arg(&address(y, s)?)
+                .arg(&i32::try_from(rows)?)
+                .arg(&i32::try_from(input)?)
+                .arg(&i32::try_from(out)?)
+                .arg(&i32::try_from(kernel)?)
+                .arg(&i32::try_from(dilation)?)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(32))?,
+                        u32::try_from(out.div_ceil(32))?,
+                        1,
+                    ),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// F64 product sum in ascending r. The rows=1 shape reads only the center tap. The 32/33 pair crosses the tile.
+    #[test]
+    #[ignore = "requires the GPU"]
+    fn conv1d_implicit_matches_f64_products() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let q38 = cubin::module(s.context(), "q38_common")?;
+        let implicit = q38.load_function("conv1d_implicit_rows_f32")?;
+        let shapes = [
+            (1usize, 1usize, 1usize, 3usize, 1usize),
+            (2, 5, 4, 7, 3),
+            (13, 8, 8, 11, 5),
+            (32, 5, 64, 7, 1),
+            (33, 5, 64, 7, 1),
+            (207, 2048, 1024, 7, 1),
+            (5175, 256, 256, 11, 5),
+            (165600, 8, 1, 7, 1),
+        ];
+        for (rows, input, out, kernel, dilation) in shapes {
+            let n = input * kernel;
+            ensure!((n as f64) * 2f64.powi(-23) < 0.5, "reduced length {n}");
+            let (x_h, w_h) = implicit_signal(rows, input, out, kernel);
+            let x = s.clone_htod(&x_h)?;
+            let weight = s.clone_htod(&w_h)?;
+            let y = s.alloc_zeros::<f32>(rows * out)?;
+            launch_implicit(
+                s,
+                &implicit,
+                &x,
+                &weight,
+                &y,
+                (rows, input, out, kernel, dilation),
+            )?;
+            s.synchronize().context("implicit conv")?;
+            let got = s.clone_dtoh(&y)?;
+            let (acc, abs) = implicit_conv_products(&x_h, &w_h, rows, input, out, kernel, dilation);
+            if rows == 1 && input == 1 && out == 1 && kernel == 3 && dilation == 1 {
+                let only = f64::from(x_h[0]) * f64::from(w_h[1]);
+                ensure!(acc[0] == only && abs[0] == only.abs(), "rows=1 halo oracle");
+            }
+            ensure!(
+                acc.iter().any(|v| *v != 0.0) && contraction_holds(&got, &acc, &abs, n)?,
+                "implicit conv outside the contraction at {rows} x {input} -> {out} k{kernel} d{dilation}"
+            );
+            if rows == 32 && input == 5 && out == 64 && kernel == 7 && dilation == 1 {
+                let mut w_bad = w_h.clone();
+                w_bad[0] += 0.25f32;
+                ensure!(w_bad[0].is_finite(), "control weight");
+                let weight_bad = s.clone_htod(&w_bad)?;
+                let y_bad = s.alloc_zeros::<f32>(rows * out)?;
+                launch_implicit(
+                    s,
+                    &implicit,
+                    &x,
+                    &weight_bad,
+                    &y_bad,
+                    (rows, input, out, kernel, dilation),
+                )?;
+                s.synchronize().context("implicit conv control")?;
+                let bad = s.clone_dtoh(&y_bad)?;
+                ensure!(
+                    !contraction_holds(&bad, &acc, &abs, n)?,
+                    "weight element 0 stayed inside the contraction"
+                );
+            }
+        }
+        let (rows, input, out, kernel, dilation) = (2usize, 5usize, 4usize, 7usize, 3usize);
+        let n = input * kernel;
+        let pad = dilation * (kernel - 1) / 2;
+        let (x_h, w_h) = implicit_signal(rows, input, out, kernel);
+        let x = s.clone_htod(&x_h)?;
+        let weight = s.clone_htod(&w_h)?;
+        let y = s.alloc_zeros::<f32>(rows * out)?;
+        let padded_n = (rows + 2 * pad) * input;
+        let padded = s.alloc_zeros::<f32>(padded_n)?;
+        let columns = s.alloc_zeros::<f32>(rows * n)?;
+        let pad_fn = q38.load_function("pad_rows_n_f32")?;
+        let im2col = q38.load_function("conv_im2col_f32")?;
+        unsafe {
+            s.launch_builder(&pad_fn)
+                .arg(&address(&x, s)?)
+                .arg(&address(&padded, s)?)
+                .arg(&(rows as i64))
+                .arg(&(pad as i64))
+                .arg(&(input as i64))
+                .launch(flat(padded_n))?;
+            s.launch_builder(&im2col)
+                .arg(&address(&padded, s)?)
+                .arg(&address(&columns, s)?)
+                .arg(&(rows as i64))
+                .arg(&i32::try_from(input)?)
+                .arg(&i32::try_from(kernel)?)
+                .arg(&i32::try_from(dilation)?)
+                .launch(flat(rows * n))?;
+        }
+        let runtime = std::env::temp_dir().join(format!("ff-h3-audio-conv-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime)?;
+        let _remove = RemoveDir(runtime.clone());
+        let ops = Ops::new(&device.ctx)?;
+        let blas = super::super::open_blas(
+            &device,
+            &ops,
+            &runtime,
+            Rc::new(Closure::new(false, "h3 audio conv".into())),
+        )?;
+        ensure!(
+            Arc::ptr_eq(s, blas.stream()),
+            "conv stream is not the cuBLAS stream"
+        );
+        let rows_u = u32::try_from(rows)?;
+        blas.linear_f32(
+            f32_view(&weight, s, [out as u32, n as u32], [n as u64, 1])?,
+            f32_view(&columns, s, [rows_u, n as u32], [n as u64, 1])?,
+            &mut TensorMut(f32_view(&y, s, [rows_u, out as u32], [out as u64, 1])?),
+        )?;
+        s.synchronize().context("im2col gemm")?;
+        let gemm = s.clone_dtoh(&y)?;
+        let (acc, abs) = implicit_conv_products(&x_h, &w_h, rows, input, out, kernel, dilation);
+        ensure!(
+            contraction_holds(&gemm, &acc, &abs, n)?,
+            "pad im2col gemm outside the contraction"
+        );
+        Ok(())
+    }
+
+    /// STACK 0 and LOCAL 0. SHARED is 4096 below sm_90 and 5120 at sm_90 and above.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn conv1d_implicit_cubin_is_spill_free() -> Result<()> {
+        let sms = cubin::arches();
+        ensure!(!sms.is_empty(), "implicit conv cubin missing");
+        for &sm in sms {
+            let bytes = cubin::bytes("q38_common", sm)
+                .with_context(|| format!("q38_common cubin sm_{sm}"))?;
+            let path = std::env::temp_dir()
+                .join(format!("conv1d-implicit-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("implicit conv cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump resources")?;
+            let _ = std::fs::remove_file(&path);
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let usage_err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources sm_{sm} status {} {usage_err}",
+                resources.status
+            );
+            let (reg, stack, shared, local) =
+                function_resources(&usage, "conv1d_implicit_rows_f32")
+                    .with_context(|| format!("sm_{sm} conv1d_implicit_rows_f32"))?;
+            // sm_90 and sm_120 cuobjdump SHARED is 4096 + 1024.
+            let shared_expect = if sm >= 90 { 5120 } else { 4096 };
+            ensure!(
+                stack == 0 && local == 0 && shared == shared_expect,
+                "sm_{sm} conv1d_implicit_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Private segment 0, no scratch loads or stores, group segment 4096.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn conv1d_implicit_hsaco_is_spill_free() -> Result<()> {
+        let arches = cubin::rocm_arches();
+        ensure!(!arches.is_empty(), "implicit conv hsaco missing");
+        for arch in arches {
+            let bytes = cubin::rocm_bytes("q38_common", arch)
+                .with_context(|| format!("q38_common hsaco {arch}"))?;
+            let pid = std::process::id();
+            let hsaco = std::env::temp_dir().join(format!("conv1d-implicit-{pid}-{arch}.hsaco"));
+            let elf = std::env::temp_dir().join(format!("conv1d-implicit-{pid}-{arch}.elf"));
+            std::fs::write(&hsaco, bytes).context("write implicit conv hsaco")?;
+            let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
+                .arg("--type=o")
+                .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
+                .arg(format!("--input={}", hsaco.display()))
+                .arg(format!("--output={}", elf.display()))
+                .arg("--unbundle")
+                .output()
+                .context("clang-offload-bundler")?;
+            let _ = std::fs::remove_file(&hsaco);
+            ensure!(
+                unbundle.status.success(),
+                "clang-offload-bundler {arch} failed: {}",
+                String::from_utf8_lossy(&unbundle.stderr)
+            );
+            let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
+                .arg("--disassemble")
+                .arg(format!("--mcpu={arch}"))
+                .arg(&elf)
+                .output()
+                .context("llvm-objdump")?;
+            let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
+                .arg("--notes")
+                .arg(&elf)
+                .output()
+                .context("llvm-readelf")?;
+            let _ = std::fs::remove_file(&elf);
+            ensure!(
+                disasm.status.success() && notes.status.success(),
+                "llvm-objdump/llvm-readelf {arch} failed"
+            );
+            let disasm_text = String::from_utf8_lossy(&disasm.stdout);
+            let notes_text = String::from_utf8_lossy(&notes.stdout);
+            let body = rocm_kernel_disasm(&disasm_text, "conv1d_implicit_rows_f32")
+                .context("conv1d_implicit_rows_f32 missing from llvm-objdump")?;
+            let scratch =
+                body.matches("scratch_load").count() + body.matches("scratch_store").count();
+            let (private, group) = rocm_segment_sizes(&notes_text, "conv1d_implicit_rows_f32")?;
+            ensure!(
+                private == 0 && scratch == 0 && group == 4096,
+                "{arch} conv1d_implicit_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
             );
         }
         Ok(())
