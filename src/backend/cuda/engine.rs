@@ -1524,7 +1524,7 @@ impl Engine {
                 mixer.grow(&self.device.stream, rows)?;
             }
             if let Some(ffn) = &mut self.deepseek_ffn {
-                ffn.grow(&self.device.stream, rows)?;
+                ffn.grow(&self.device.stream, rows, Some(self.blas.fp8_ops()?))?;
             }
             if let Some(spec) = &mut self.spec {
                 spec.draft.grow(rows)?;

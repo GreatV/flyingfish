@@ -417,6 +417,19 @@ fn validate_group_project(
     Ok(())
 }
 
+pub(crate) struct CausalWindow {
+    pub q: Tensor<bf16, 3>,
+    pub kv: Tensor<bf16, 2>,
+    pub rotary: Tensor<f32, 2>,
+    pub sink: Tensor<f32, 1>,
+    pub ring: TensorMut<u8, 2>,
+    pub ring_scales: TensorMut<u8, 2>,
+    pub chunk: TensorMut<u8, 2>,
+    pub scales: TensorMut<u8, 2>,
+    pub out: TensorMut<bf16, 3>,
+    pub seq: crate::backend::cuda::contracts::SeqRef,
+}
+
 /// Latent window attention over a ring of FP8 latent K rows.
 pub struct LatentWindowAttention {
     pub(crate) indexed: CudaFunction,
@@ -424,6 +437,8 @@ pub struct LatentWindowAttention {
     kernel_mma: CudaFunction,
     ring_write: CudaFunction,
     act_quant: CudaFunction,
+    causal_prefill: CudaFunction,
+    commit_prefill: CudaFunction,
     window_slots: CudaFunction,
     block_slots: CudaFunction,
     group_project: CudaFunction,
@@ -439,6 +454,8 @@ impl LatentWindowAttention {
             kernel_mma: module.load_function("latent_window_attention_mma")?,
             ring_write: module.load_function("latent_ring_write")?,
             act_quant: module.load_function("latent_act_quant")?,
+            causal_prefill: module.load_function("latent_window_causal_prefill")?,
+            commit_prefill: module.load_function("latent_window_commit_prefill")?,
             window_slots: module.load_function("latent_window_slots")?,
             block_slots: module.load_function("latent_block_slots")?,
             group_project: module.load_function("latent_group_project")?,
@@ -600,6 +617,117 @@ impl LatentWindowAttention {
                 .arg(&i32::try_from(width)?)
                 .launch(LaunchConfig {
                     grid_dim: (u32::try_from(warps.div_ceil(8))?, 1, 1),
+                    block_dim: (LWA_THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn causal_window(&self, s: &Arc<CudaStream>, mut call: CausalWindow) -> Result<()> {
+        let [rows, heads, dim] = call.q.shape;
+        let [window, _] = call.ring.0.shape;
+        let tail = call.rotary.shape[1];
+        ensure!(
+            (2..=65535).contains(&rows)
+                && heads > 0
+                && dim > 0
+                && dim.is_multiple_of(32)
+                && window > 0
+                && tail <= dim
+                && tail.is_multiple_of(2)
+                && call.kv.shape == [rows, dim]
+                && call.ring.0.shape == [window, dim]
+                && call.ring_scales.0.shape == [window, dim / 32]
+                && call.chunk.0.shape == [rows, dim]
+                && call.scales.0.shape == [rows, dim / 32]
+                && call.rotary.shape == [rows, tail]
+                && call.sink.shape == [heads]
+                && call.out.0.shape == call.q.shape,
+            "causal window extent mismatch"
+        );
+        call.seq.validate()?;
+        require_dense(&call.q, "queries")?;
+        require_dense(&call.kv, "keys")?;
+        require_dense(&call.rotary, "inverse rotary")?;
+        require_dense(&call.sink, "attention sink")?;
+        require_dense(&call.out.0, "output")?;
+        for t in [
+            &call.ring.0,
+            &call.ring_scales.0,
+            &call.chunk.0,
+            &call.scales.0,
+        ] {
+            require_dense(t, "quantized KV")?;
+        }
+        ensure!(
+            (call.ring.0.ptr | call.chunk.0.ptr).is_multiple_of(4),
+            "unaligned causal ring copy"
+        );
+        let writes = [
+            (call.ring.0.ptr, call.ring.0.span_bytes),
+            (call.ring_scales.0.ptr, call.ring_scales.0.span_bytes),
+            (call.chunk.0.ptr, call.chunk.0.span_bytes),
+            (call.scales.0.ptr, call.scales.0.span_bytes),
+            (call.out.0.ptr, call.out.0.span_bytes),
+        ];
+        let reads = [
+            (call.q.ptr, call.q.span_bytes),
+            (call.kv.ptr, call.kv.span_bytes),
+            (call.rotary.ptr, call.rotary.span_bytes),
+            (call.sink.ptr, call.sink.span_bytes),
+            (call.seq.ptr, 32),
+        ];
+        for (i, &(addr, bytes)) in writes.iter().enumerate() {
+            for &(other, count) in reads.iter().chain(&writes[..i]) {
+                ensure!(
+                    crate::backend::cuda::contracts::spans_disjoint(addr, bytes, other, count)?,
+                    "causal window operands overlap"
+                );
+            }
+        }
+        let shared = (2 * u64::from(dim) + u64::from(window) + u64::from(rows)) * 4;
+        ensure!(
+            shared <= LWA_SHARED_LIMIT && u64::from(rows) * u64::from(dim / 32) <= i32::MAX as u64,
+            "causal window launch bounds"
+        );
+        let h = i32::try_from(heads)?;
+        let d = i32::try_from(dim)?;
+        let w = i32::try_from(window)?;
+        let t = i32::try_from(tail)?;
+        let scale = 1.0 / (dim as f32).sqrt();
+        self.act_quant(s, call.kv, &mut call.chunk, &mut call.scales)?;
+        unsafe {
+            s.launch_builder(&self.causal_prefill)
+                .arg(&call.q.ptr)
+                .arg(&call.ring.0.ptr)
+                .arg(&call.ring_scales.0.ptr)
+                .arg(&call.chunk.0.ptr)
+                .arg(&call.scales.0.ptr)
+                .arg(&call.sink.ptr)
+                .arg(&call.rotary.ptr)
+                .arg(&call.out.0.ptr)
+                .arg(&call.seq.ptr)
+                .arg(&h)
+                .arg(&d)
+                .arg(&w)
+                .arg(&t)
+                .arg(&scale)
+                .launch(LaunchConfig {
+                    grid_dim: (heads, rows, 1),
+                    block_dim: (LWA_THREADS, 1, 1),
+                    shared_mem_bytes: shared as u32,
+                })?;
+            s.launch_builder(&self.commit_prefill)
+                .arg(&call.chunk.0.ptr)
+                .arg(&call.scales.0.ptr)
+                .arg(&call.ring.0.ptr)
+                .arg(&call.ring_scales.0.ptr)
+                .arg(&call.seq.ptr)
+                .arg(&d)
+                .arg(&w)
+                .launch(LaunchConfig {
+                    grid_dim: (rows, 1, 1),
                     block_dim: (LWA_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
@@ -1257,6 +1385,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires an admitted GPU"]
+    fn causal_prefill_matches_chronological_decode() -> Result<()> {
+        use crate::backend::cuda::contracts::{SeqRef, view};
+        use crate::backend::gpu::CudaSlice;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let ops = LatentWindowAttention::new(&device.ctx)?;
+        let (h, d, w, t) = (HEADS, HEAD_DIM, WINDOW, ROPE_TAIL);
+        let fx = fixture(h, d, w, w, 419);
+        let sink = s.clone_htod(&fx.sink)?;
+        for (prefix, rows) in [(0, 3), (127, 16), (128, 3), (129, 7)] {
+            let meta = s.clone_htod(&[
+                prefix as i32,
+                rows as i32,
+                (prefix + rows) as i32,
+                640,
+                1,
+                0,
+                0,
+                0,
+            ])?;
+            let seq = SeqRef {
+                ptr: view(&meta, s, 0, [8], [1])?.ptr,
+            };
+            let q = s.clone_htod(
+                &(0..rows * h * d)
+                    .map(|i| bf16::from_f64(pattern(i + 97, 0.4)))
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut kv_data = (0..rows * d)
+                .map(|i| bf16::from_f64(pattern(i + 741, 0.3)))
+                .collect::<Vec<_>>();
+            let mut kv = s.clone_htod(&kv_data)?;
+            let rot = s.clone_htod(
+                &(0..rows * t)
+                    .map(|i| {
+                        let a = (i / 2 + 11) as f32 * 0.03;
+                        if i % 2 == 0 { a.cos() } else { a.sin() }
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut ring = s.clone_htod(&fx.codes)?;
+            let mut rs = s.clone_htod(&fx.scales)?;
+            let chunk = testing::zeros::<u8>(s, rows * d)?;
+            let scales = testing::zeros::<u8>(s, rows * d / 32)?;
+            let slots = testing::zeros::<i32>(s, w)?;
+            let out = testing::zeros::<bf16>(s, rows * h * d)?;
+            let bank = |buf: &CudaSlice<u8>, n: usize, width: usize| -> Result<_> {
+                Ok(TensorMut(view(
+                    buf,
+                    s,
+                    0,
+                    [n as u32, width as u32],
+                    [width as u64, 1],
+                )?))
+            };
+            let sk = view(&sink, s, 0, [h as u32], [1])?;
+            for r in 0..rows {
+                let pos = Position::Sequence {
+                    meta: seq,
+                    row: r as u32,
+                };
+                ops.ring_write(
+                    s,
+                    view(&kv, s, r * d, [1, d as u32], [d as u64, 1])?,
+                    pos,
+                    &mut bank(&ring, w, d)?,
+                    &mut bank(&rs, w, d / 32)?,
+                )?;
+                let mut ids = TensorMut(view(&slots, s, 0, [w as u32], [1])?);
+                ops.window_slots(s, &mut ids, pos)?;
+                ops.run::<false>(
+                    s,
+                    LwaInputs {
+                        q: view(&q, s, r * h * d, [h as u32, d as u32], [d as u64, 1])?,
+                        k_codes: bank(&ring, w, d)?.0,
+                        k_scales: bank(&rs, w, d / 32)?.0,
+                        slot_ids: ids.0,
+                        sink: sk,
+                        inv_rotary: view(&rot, s, r * t, [t as u32], [1])?,
+                    },
+                    &mut TensorMut(view(
+                        &out,
+                        s,
+                        r * h * d,
+                        [h as u32, d as u32],
+                        [d as u64, 1],
+                    )?),
+                    0,
+                    pos,
+                )?;
+            }
+            let reference = s.clone_dtoh(&out)?;
+            ensure!(
+                reference.iter().all(|v| v.is_finite()),
+                "nonfinite scalar reference"
+            );
+            let bits = |v: Vec<bf16>| v.into_iter().map(|word| word.to_bits()).collect::<Vec<_>>();
+            let reference = bits(reference);
+            let final_codes = s.clone_dtoh(&ring)?;
+            let final_scales = s.clone_dtoh(&rs)?;
+            let shape = [rows as u32, h as u32, d as u32];
+            let stride = [(h * d) as u64, d as u64, 1];
+            let call = || -> Result<CausalWindow> {
+                Ok(CausalWindow {
+                    q: view(&q, s, 0, shape, stride)?,
+                    kv: view(&kv, s, 0, [rows as u32, d as u32], [d as u64, 1])?,
+                    rotary: view(&rot, s, 0, [rows as u32, t as u32], [t as u64, 1])?,
+                    sink: sk,
+                    ring: bank(&ring, w, d)?,
+                    ring_scales: bank(&rs, w, d / 32)?,
+                    chunk: bank(&chunk, rows, d)?,
+                    scales: bank(&scales, rows, d / 32)?,
+                    out: TensorMut(view(&out, s, 0, shape, stride)?),
+                    seq,
+                })
+            };
+            let eager = call()?;
+            let captured = call()?;
+            s.memcpy_htod(&fx.codes, &mut ring)?;
+            s.memcpy_htod(&fx.scales, &mut rs)?;
+            {
+                #[cfg(feature = "cuda")]
+                let _range =
+                    crate::backend::cuda::profile::Range::new(true, c"window_prefill_three");
+                ops.causal_window(s, eager)?;
+            }
+            ensure!(
+                bits(s.clone_dtoh(&out)?) == reference
+                    && s.clone_dtoh(&ring)? == final_codes
+                    && s.clone_dtoh(&rs)? == final_scales,
+                "causal eager output/ring differs at {prefix}"
+            );
+            let graph = testing::capture(s, || ops.causal_window(s, captured))?;
+            for mutant in [false, true] {
+                s.memcpy_htod(&fx.codes, &mut ring)?;
+                s.memcpy_htod(&fx.scales, &mut rs)?;
+                if mutant {
+                    kv_data[(rows - 1) * d..].fill(bf16::from_f32(4.0));
+                    s.memcpy_htod(&kv_data, &mut kv)?;
+                }
+                graph.launch()?;
+                let got = bits(s.clone_dtoh(&out)?);
+                let last = (rows - 1) * h * d;
+                ensure!(
+                    got[..last] == reference[..last]
+                        && (got[last..] != reference[last..]) == mutant,
+                    "causal replay/future control differs at {prefix}"
+                );
+                if !mutant {
+                    ensure!(
+                        s.clone_dtoh(&ring)? == final_codes && s.clone_dtoh(&rs)? == final_scales,
+                        "replayed ring differs"
+                    );
+                }
+            }
+        }
+        println!(
+            "CAUSAL_PREFILL_PASS prefixes=0,127,128,129 output_ring_word_diffs=0 future_control=4"
+        );
+        Ok(())
     }
 
     fn live_position_replay(device: &Device, latent: &LatentWindowAttention) -> Result<()> {

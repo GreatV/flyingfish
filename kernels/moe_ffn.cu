@@ -508,6 +508,59 @@ extern "C" __global__ __launch_bounds__(W4A8_THREADS) void moe_act_quant_e4m0(
   moe_act_quant(x, codes, scales, k);
 }
 
+__device__ __forceinline__ float moe_prefill_value(bf16 word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
+#else
+  return __bfloat162float(word);
+#endif
+}
+
+// One warp owns one contiguous K32 group of one token.
+template <bool ACTIVATE>
+__device__ __forceinline__ void moe_prefill_quant32(
+    const bf16* first, const bf16* up, unsigned char* codes,
+    unsigned char* scales, unsigned long long groups, float limit) {
+  const unsigned long long group = (unsigned long long)blockIdx.x * 8 + threadIdx.x / 32;
+  if (group >= groups) return;
+  const unsigned lane = threadIdx.x & 31;
+  const unsigned long long i = group * 32 + lane;
+  float value = moe_prefill_value(first[i]);
+  if (!isfinite(value)) __trap();
+  if constexpr (ACTIVATE) {
+    const float u = moe_prefill_value(up[i]);
+    if (!isfinite(u)) __trap();
+    const float g = fminf(value, limit);
+    value = (g / (1.0f + expf(-g))) * fminf(limit, fmaxf(-limit, u));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    if (!(fabsf(value) <= 65504.0f)) __trap();
+    value = __half2float(__float2half_rn(value));
+#else
+    value = __bfloat162float(__float2bfloat16_rn(value));
+#endif
+    if (!isfinite(value)) __trap();
+  }
+  unsigned char code, scale;
+  act_quant32(value, &code, &scale);
+  codes[i] = code;
+  if (lane == 0) scales[group] = scale;
+}
+
+extern "C" __global__ __launch_bounds__(256) void moe_act_quant_e4m0_rows(
+    const bf16* x, unsigned char* codes, unsigned char* scales, unsigned long long groups) {
+  if (!groups || blockDim.x != 256 || blockDim.y != 1 ||
+      blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1) __trap();
+  moe_prefill_quant32<false>(x, nullptr, codes, scales, groups, 0.0f);
+}
+
+extern "C" __global__ __launch_bounds__(256) void moe_swiglu_quant_e4m0_rows(
+    const bf16* gate, const bf16* up, unsigned char* codes, unsigned char* scales,
+    unsigned long long groups, float limit) {
+  if (!groups || !(limit > 0.0f) || !isfinite(limit) || blockDim.x != 256 || blockDim.y != 1 ||
+      blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1) __trap();
+  moe_prefill_quant32<true>(gate, up, codes, scales, groups, limit);
+}
+
 // One warp per output row: the row of packed E2M1 weights is read in 4-byte
 // chunks, the activation chunk is read from shared memory, and the block
 // scales multiply the chunk sums.

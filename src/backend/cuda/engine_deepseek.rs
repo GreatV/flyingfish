@@ -1527,6 +1527,44 @@ impl DeepseekMixer {
                     },
                 )?;
             }
+        } else if !ACCURATE && indexed.is_none() && rows > 1 {
+            let shape = [rows as u32, g.heads as u32, g.head_dim as u32];
+            let stride = [q_width as u64, g.head_dim as u64, 1];
+            let codes = |data: &CudaSlice<u8>, n: usize, width: usize| -> Result<_> {
+                Ok(TensorMut(view(
+                    data,
+                    s,
+                    0,
+                    [n as u32, width as u32],
+                    [width as u64, 1],
+                )?))
+            };
+            self.ops.causal_window(
+                s,
+                crate::backend::cuda::latent_window_attention::CausalWindow {
+                    q: view(qkv, s, 0, shape, stride)?,
+                    kv,
+                    seq,
+                    sink: weight_view::<f32, 1>(
+                        &weights.attn_sink,
+                        s,
+                        [g.heads as u32],
+                        "attn_sink",
+                    )?,
+                    rotary: view(
+                        &self.rotary_inv,
+                        s,
+                        0,
+                        [rows as u32, g.rotary as u32],
+                        [g.rotary as u64, 1],
+                    )?,
+                    ring: codes(&ring.codes, g.window, g.head_dim)?,
+                    ring_scales: codes(&ring.scales, g.window, g.head_dim / 32)?,
+                    chunk: codes(&self.o_codes, rows, g.head_dim)?,
+                    scales: codes(&self.o_scales, rows, g.head_dim / 32)?,
+                    out: TensorMut(view(&self.o, s, 0, shape, stride)?),
+                },
+            )?;
         } else {
             // Per row: write the ring slot, list the visible slots oldest first,
             // attend. Later rows see earlier rows' writes and never the reverse.
@@ -1872,12 +1910,76 @@ struct LayerFfn {
     slot_valid: CudaSlice<u32>,
 }
 
+impl FfnWeights {
+    fn shared_views(
+        &self,
+        s: &Arc<CudaStream>,
+        g: &FfnGeometry,
+    ) -> Result<w8a8::W8A8SharedWeights> {
+        let sinter = u32::try_from(g.shared_intermediate)?;
+        let shared_hidden = u32::try_from(g.hidden)?;
+        Ok(w8a8::W8A8SharedWeights {
+            gate_codes: weight_view::<u8, 2>(
+                &self.shared_gate_codes,
+                s,
+                [sinter, shared_hidden],
+                "shared gate_codes",
+            )?,
+            gate_scales: weight_view::<u8, 2>(
+                &self.shared_gate_scales,
+                s,
+                [
+                    sinter.div_ceil(w8a8::W8A8_SCALE_BLOCK),
+                    shared_hidden / w8a8::W8A8_SCALE_BLOCK,
+                ],
+                "shared gate_scales",
+            )?,
+            up_codes: weight_view::<u8, 2>(
+                &self.shared_up_codes,
+                s,
+                [sinter, shared_hidden],
+                "shared up_codes",
+            )?,
+            up_scales: weight_view::<u8, 2>(
+                &self.shared_up_scales,
+                s,
+                [
+                    sinter.div_ceil(w8a8::W8A8_SCALE_BLOCK),
+                    shared_hidden / w8a8::W8A8_SCALE_BLOCK,
+                ],
+                "shared up_scales",
+            )?,
+            down_codes: weight_view::<u8, 2>(
+                &self.shared_down_codes,
+                s,
+                [shared_hidden, sinter],
+                "shared down_codes",
+            )?,
+            down_scales: weight_view::<u8, 2>(
+                &self.shared_down_scales,
+                s,
+                [
+                    shared_hidden.div_ceil(w8a8::W8A8_SCALE_BLOCK),
+                    sinter / w8a8::W8A8_SCALE_BLOCK,
+                ],
+                "shared down_scales",
+            )?,
+        })
+    }
+}
+
+struct SharedPrefill {
+    layers: Vec<Vec<w8a8::SharedPrefillPlan>>,
+    _workspace: w8a8::SharedPrefillWorkspace,
+}
+
 /// Native W4A8 routed experts, W8A8 shared expert and FP32 combine.
 /// Routing IDs and weights cross to host at each tier-service boundary.
 pub struct DeepseekFfn {
     route: RouteOps,
     experts: w4a8::MoeExpertW4A8,
     shared: w8a8::MoeSharedW8A8,
+    prefill: Option<SharedPrefill>,
     combine: CombineOps,
     common: CommonOpsRef,
     geometry: FfnGeometry,
@@ -1905,6 +2007,7 @@ pub struct DeepseekFfn {
 }
 
 struct DeepseekFfnRun<'a> {
+    prefill: bool,
     s: &'a Arc<CudaStream>,
     rows: usize,
     route_rows: usize,
@@ -2023,6 +2126,7 @@ impl DeepseekFfn {
             route,
             experts: w4a8::MoeExpertW4A8::new(ctx)?,
             shared: w8a8::MoeSharedW8A8::new(ctx)?,
+            prefill: None,
             combine: CombineOps::new(ctx)?,
             common: CommonOpsRef::new_with_swiglu_rounding(
                 ctx,
@@ -2060,6 +2164,50 @@ impl DeepseekFfn {
             tiered: false,
             eps: spec.rms_eps,
         })
+    }
+
+    fn prefill_plans(
+        &self,
+        s: &Arc<CudaStream>,
+        fp8: &super::super::linear::Fp8Ops,
+        output: &CudaSlice<bf16>,
+        capacity: usize,
+    ) -> Result<Option<SharedPrefill>> {
+        if capacity == 1 {
+            return Ok(None);
+        }
+        let g = &self.geometry;
+        let workspace =
+            w8a8::SharedPrefillWorkspace::new(s, capacity, g.hidden, g.shared_intermediate)?;
+        let hidden = u32::try_from(g.hidden)?;
+        let layers = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(layer, bound)| {
+                let weights = bound
+                    .as_ref()
+                    .with_context(|| format!("missing shared prefill weights at layer {layer}"))?
+                    .weights
+                    .shared_views(s, g)?;
+                (2..=capacity)
+                    .map(|r| {
+                        let out = view(
+                            output,
+                            s,
+                            0,
+                            [u32::try_from(r)?, hidden],
+                            [u64::from(hidden), 1],
+                        )?;
+                        workspace.bind(s, fp8, weights, out)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(SharedPrefill {
+            layers,
+            _workspace: workspace,
+        }))
     }
 
     fn expand_bias(
@@ -2116,6 +2264,7 @@ impl DeepseekFfn {
             "DeepSeek-V4.1 FFN gate_bias holds a non-finite entry"
         );
         let bias_expanded = Self::expand_bias(s, &gate_bias, g.experts, self.rows)?;
+        self.prefill = None;
         self.layers[layer] = Some(LayerFfn {
             weights,
             routed: (0..g.experts).map(|_| None).collect(),
@@ -2274,7 +2423,12 @@ impl DeepseekFfn {
 
     /// Reallocates the per-row scratch for a larger workspace; the weights
     /// are retained and the router bias expansion is rebuilt per layer.
-    pub fn grow(&mut self, s: &Arc<CudaStream>, rows: usize) -> Result<()> {
+    pub(super) fn grow(
+        &mut self,
+        s: &Arc<CudaStream>,
+        rows: usize,
+        fp8: Option<&super::super::linear::Fp8Ops>,
+    ) -> Result<()> {
         ensure!(rows >= self.rows, "DeepSeek-V4.1 FFN rows cannot shrink");
         if rows == self.rows {
             return Ok(());
@@ -2284,7 +2438,19 @@ impl DeepseekFfn {
             self.graphs.is_empty() && self.verify_graphs.is_empty(),
             "DeepSeek graph workspace growth requires setup rebinding"
         );
+        ensure!(
+            self.prefill.is_none() || fp8.is_some(),
+            "shared prefill growth requires its projection binding"
+        );
         let g = &self.geometry;
+        let output = s.alloc_zeros(
+            rows.checked_mul(g.hidden)
+                .context("shared output size overflow")?,
+        )?;
+        let prefill = match fp8 {
+            Some(ops) => self.prefill_plans(s, ops, &output, rows)?,
+            None => None,
+        };
         for layer in self.layers.iter_mut().flatten() {
             layer.bias_expanded = Self::expand_bias(s, &layer.gate_bias, g.experts, rows)?;
         }
@@ -2292,7 +2458,8 @@ impl DeepseekFfn {
         self.ids = s.alloc_zeros(rows * g.top_k)?;
         self.route_weights = s.alloc_zeros(rows * g.top_k)?;
         self.contributions = s.alloc_zeros(rows * g.top_k * g.hidden)?;
-        self.shared_out = s.alloc_zeros(rows * g.hidden)?;
+        self.prefill = prefill;
+        self.shared_out = output;
         self.rows = rows;
         Ok(())
     }
@@ -2560,6 +2727,7 @@ impl DeepseekFfn {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn run(
         &mut self,
         s: &Arc<CudaStream>,
@@ -2570,6 +2738,7 @@ impl DeepseekFfn {
         accumulator: Accumulator,
     ) -> Result<()> {
         self.run_with_tier(DeepseekFfnRun {
+            prefill: false,
             s,
             rows,
             route_rows: rows,
@@ -2585,6 +2754,7 @@ impl DeepseekFfn {
 
     fn run_with_tier(&mut self, run: DeepseekFfnRun<'_>) -> Result<()> {
         let DeepseekFfnRun {
+            prefill,
             s,
             rows,
             route_rows,
@@ -2627,7 +2797,11 @@ impl DeepseekFfn {
         }
         #[cfg(test)]
         drop(service_range);
-        self.contribute::<false>(s, rows, (x, out), layer, accumulator, tier)
+        if prefill && rows > 1 {
+            self.contribute::<false, true>(s, rows, (x, out), layer, accumulator, tier)
+        } else {
+            self.contribute::<false, false>(s, rows, (x, out), layer, accumulator, tier)
+        }
     }
 
     fn service_tier(
@@ -2674,7 +2848,7 @@ impl DeepseekFfn {
         self.sync_tier(s, layer, slots)
     }
 
-    fn contribute<const ACCURATE: bool>(
+    fn contribute<const ACCURATE: bool, const PREFILL: bool>(
         &self,
         s: &Arc<CudaStream>,
         rows: usize,
@@ -2703,6 +2877,24 @@ impl DeepseekFfn {
             .with_context(|| format!("DeepSeek-V4.1 FFN layer {layer} has no bound weights"))?
             .as_ref()
             .with_context(|| format!("DeepSeek-V4.1 FFN layer {layer} has no bound weights"))?;
+        enum SharedInput<'a> {
+            Prefill(&'a w8a8::SharedPrefillPlan),
+            Row(&'a w8a8::W8A8SharedWeights),
+        }
+        let weights;
+        let shared_input = if PREFILL {
+            SharedInput::Prefill(
+                self.prefill
+                    .as_ref()
+                    .and_then(|p| p.layers.get(layer))
+                    .and_then(|plans| rows.checked_sub(2).and_then(|i| plans.get(i)))
+                    .context("shared expert prefill row plan is unbound")?,
+            )
+        } else {
+            weights = bound.weights.shared_views(s, g)?;
+            SharedInput::Row(&weights)
+        };
+        let shared_hidden = g.hidden as u32;
         let ids = TensorMut(view(
             &self.ids,
             s,
@@ -2796,82 +2988,48 @@ impl DeepseekFfn {
         {
             slots.record_all_readers(s)?;
         }
-        for row in 0..rows {
-            let sinter = g.shared_intermediate as u32;
-            let hidden = g.hidden as u32;
-            let shared_weights = w8a8::W8A8SharedWeights {
-                gate_codes: weight_view::<u8, 2>(
-                    &bound.weights.shared_gate_codes,
-                    s,
-                    [sinter, hidden],
-                    "shared gate_codes",
-                )?,
-                gate_scales: weight_view::<u8, 2>(
-                    &bound.weights.shared_gate_scales,
-                    s,
-                    [
-                        sinter.div_ceil(w8a8::W8A8_SCALE_BLOCK),
-                        hidden / w8a8::W8A8_SCALE_BLOCK,
-                    ],
-                    "shared gate_scales",
-                )?,
-                up_codes: weight_view::<u8, 2>(
-                    &bound.weights.shared_up_codes,
-                    s,
-                    [sinter, hidden],
-                    "shared up_codes",
-                )?,
-                up_scales: weight_view::<u8, 2>(
-                    &bound.weights.shared_up_scales,
-                    s,
-                    [
-                        sinter.div_ceil(w8a8::W8A8_SCALE_BLOCK),
-                        hidden / w8a8::W8A8_SCALE_BLOCK,
-                    ],
-                    "shared up_scales",
-                )?,
-                down_codes: weight_view::<u8, 2>(
-                    &bound.weights.shared_down_codes,
-                    s,
-                    [hidden, sinter],
-                    "shared down_codes",
-                )?,
-                down_scales: weight_view::<u8, 2>(
-                    &bound.weights.shared_down_scales,
-                    s,
-                    [
-                        hidden.div_ceil(w8a8::W8A8_SCALE_BLOCK),
-                        sinter / w8a8::W8A8_SCALE_BLOCK,
-                    ],
-                    "shared down_scales",
-                )?,
-            };
-            let input = w8a8::W8A8Inputs {
-                x: view(x, s, row * g.hidden, [hidden], [1])?,
-                weights: &shared_weights,
-                swiglu_limit: g.limit,
-                routed: routed_activation.as_ref(),
-                #[cfg(test)]
-                projection_capture: self
-                    .projected_shared
-                    .as_ref()
-                    .filter(|_| self.capture_projections)
-                    .map(|data| {
-                        view(
-                            data,
-                            s,
-                            row * 3 * g.shared_intermediate,
-                            [3, sinter],
-                            [u64::from(sinter), 1],
-                        )
-                    })
-                    .transpose()?,
-            };
-            let mut shared_row =
-                TensorMut(view(&self.shared_out, s, row * g.hidden, [hidden], [1])?);
-            self.shared
-                .run::<ACCURATE>(s, input, &shared_scratch.0, &mut shared_row)?;
+        match shared_input {
+            SharedInput::Prefill(plan) => plan.run(&self.shared, s, x2, g.limit)?,
+            SharedInput::Row(shared_weights) => {
+                for row in 0..rows {
+                    let input = w8a8::W8A8Inputs {
+                        x: view(x, s, row * g.hidden, [shared_hidden], [1])?,
+                        weights: shared_weights,
+                        swiglu_limit: g.limit,
+                        routed: routed_activation.as_ref(),
+                        #[cfg(test)]
+                        projection_capture: self
+                            .projected_shared
+                            .as_ref()
+                            .filter(|_| self.capture_projections)
+                            .map(|data| {
+                                view(
+                                    data,
+                                    s,
+                                    row * 3 * g.shared_intermediate,
+                                    [3, u32::try_from(g.shared_intermediate)?],
+                                    [g.shared_intermediate as u64, 1],
+                                )
+                            })
+                            .transpose()?,
+                    };
+                    let mut shared_row = TensorMut(view(
+                        &self.shared_out,
+                        s,
+                        row * g.hidden,
+                        [shared_hidden],
+                        [1],
+                    )?);
+                    self.shared
+                        .run::<ACCURATE>(s, input, &shared_scratch.0, &mut shared_row)?;
+                }
+            }
         }
+        let accumulator = if PREFILL && matches!(accumulator, Accumulator::Fp32) {
+            Accumulator::SharedPrefill(w4a8::MoeExpertW4A8::OUTPUT_DTYPE)
+        } else {
+            accumulator
+        };
         self.combine.combine_accum(
             s,
             &MoeCombineAccum {
@@ -3041,7 +3199,7 @@ impl Engine {
             self.deepseek_ffn
                 .as_ref()
                 .context("DeepSeek graph FFN missing")?
-                .contribute::<false>(
+                .contribute::<false, false>(
                     &self.device.stream,
                     rows,
                     (&self.work.n, &mut self.work.out),
@@ -3385,32 +3543,28 @@ impl Engine {
         let ffn = deepseek_ffn
             .as_mut()
             .context("DeepSeek-V4.1 FFN runtime is not bound")?;
-        if ffn.tiered {
-            let slots = moe_slots
-                .as_mut()
-                .context("DeepSeek-V4.1 expert tier slots are not bound")?;
-            ffn.run_with_tier(DeepseekFfnRun {
-                s: &device.stream,
-                rows: step.rows,
-                route_rows,
-                x: &work.n,
-                out: &mut work.out,
-                layer,
-                accumulator: Accumulator::Fp32,
-                tier: Some(slots),
-                #[cfg(test)]
-                fixed_routes: None,
-            })
-        } else {
-            ffn.run(
-                &device.stream,
-                step.rows,
-                &work.n,
-                &mut work.out,
-                layer,
-                Accumulator::Fp32,
+        let tier = if ffn.tiered {
+            Some(
+                moe_slots
+                    .as_mut()
+                    .context("DeepSeek-V4.1 expert tier slots are not bound")?,
             )
-        }
+        } else {
+            None
+        };
+        ffn.run_with_tier(DeepseekFfnRun {
+            prefill: step.input == crate::backend::Input::Ids && step.head != Head::All,
+            s: &device.stream,
+            rows: step.rows,
+            route_rows,
+            x: &work.n,
+            out: &mut work.out,
+            layer,
+            accumulator: Accumulator::Fp32,
+            tier,
+            #[cfg(test)]
+            fixed_routes: None,
+        })
     }
 
     /// DeepSeek-V4.1 Mixer stage (stage 2 of the nine-stage program,
@@ -3484,17 +3638,18 @@ fn expert_index(name: &str) -> Option<(usize, usize)> {
 }
 
 /// Whole expert slots of `slot_bytes` admitted from `(free, total)` device bytes read after the
-/// state is allocated: free less `total / 16`, the dense resident bytes, the workspace, the DSA
+/// state is allocated: free less `total / 16`, the dense resident bytes, both workspaces, the DSA
 /// scratch and a 512 MiB margin.
 fn admitted_expert_slots(
     (free, total): (usize, usize),
-    (dense, workspace, scratch): (usize, usize, usize),
+    (dense, workspace, shared_prefill, scratch): (usize, usize, usize, usize),
     slot_bytes: usize,
 ) -> Result<usize> {
     ensure!(slot_bytes > 0, "DeepSeek-V4.1 expert slot holds no bytes");
     let held = (total / 16)
         .checked_add(dense)
         .and_then(|n| n.checked_add(workspace))
+        .and_then(|n| n.checked_add(shared_prefill))
         .and_then(|n| n.checked_add(scratch))
         .and_then(|n| n.checked_add(512 * 1024 * 1024))
         .context("DeepSeek-V4.1 fixed residency overflow")?;
@@ -3633,11 +3788,23 @@ impl Engine {
             .as_ref()
             .context("DSA geometry missing")?
             .selection;
+        let prefill_bytes = w8a8::SharedPrefillWorkspace::bytes(
+            workspace_rows,
+            model_spec.hidden as usize,
+            model_spec
+                .moe
+                .as_ref()
+                .context("shared expert geometry missing")?
+                .shared_intermediate as usize,
+        )?;
         let admitted_total = admitted_expert_slots(
             device.ctx.mem_get_info()?,
             (
                 dense_bytes,
-                workspace_rows * row_bytes,
+                workspace_rows
+                    .checked_mul(row_bytes)
+                    .context("DeepSeek-V4.1 workspace byte extent overflow")?,
+                prefill_bytes,
                 dsa::scratch_bytes(workspace_rows, capacity, &dsa_shape),
             ),
             slot_bytes,
@@ -3844,6 +4011,7 @@ impl Engine {
         #[cfg(feature = "rocm")]
         let mut blas = Blas::new(device.stream.clone())?;
         blas.enable_fp8(&device.ctx)?;
+        ffn.prefill = ffn.prefill_plans(s, blas.fp8_ops()?, &ffn.shared_out, workspace_rows)?;
         let mut work = Work::new(s, &model_spec, workspace_rows)?;
         mixer.dsa = Some(dsa::Runtime::new(
             (&device, &blas, &model_spec, &state, &mixer, &work),
@@ -4188,13 +4356,22 @@ mod tests {
         // Free read after the state's 700 MiB were allocated.
         let free = 23 * gib - state;
         let held = total / 16 + dense + workspace + scratch + 512 * mib;
-        let admitted = admitted_expert_slots((free, total), (dense, workspace, scratch), slot)?;
+        let admitted = admitted_expert_slots((free, total), (dense, workspace, 0, scratch), slot)?;
         assert_eq!(admitted, (free - held) / slot);
         // Planted mutant: the state charged again lowers admission by 39 whole slots.
         let charged_twice = (free - held - state) / slot;
         assert_eq!((admitted, admitted - charged_twice), (795, 39));
+        let shared_prefill = w8a8::SharedPrefillWorkspace::bytes(4096, 5120, 2304)?;
+        let batched = admitted_expert_slots(
+            (free, total),
+            (dense, workspace, shared_prefill, scratch),
+            slot,
+        )?;
+        assert_eq!(shared_prefill, 4096 * 7656);
+        assert_eq!(batched, (free - held - shared_prefill) / slot);
+        assert!(batched < admitted);
         assert!(
-            admitted_expert_slots((held - 1, total), (dense, workspace, scratch), slot).is_err()
+            admitted_expert_slots((held - 1, total), (dense, workspace, 0, scratch), slot).is_err()
         );
         Ok(())
     }
@@ -7869,6 +8046,7 @@ mod tests {
             slots.begin_token()?;
             s.memcpy_htod(&input, &mut work.n.slice_mut(..5120))?;
             ffn.run_with_tier(DeepseekFfnRun {
+                prefill: false,
                 s,
                 rows: 1,
                 route_rows: 1,
@@ -7885,7 +8063,7 @@ mod tests {
                 return Ok(expected);
             }
             let graph = crate::backend::cuda::moe::testing::capture(s, || {
-                ffn.contribute::<false>(
+                ffn.contribute::<false, false>(
                     s,
                     1,
                     (&work.n, &mut work.out),
@@ -8197,6 +8375,7 @@ mod tests {
             slots.begin_token()?;
             s.memcpy_htod(&input, &mut work.n.slice_mut(..5120))?;
             ffn.run_with_tier(DeepseekFfnRun {
+                prefill: false,
                 s,
                 rows: 1,
                 route_rows: 1,
@@ -10457,7 +10636,7 @@ mod tests {
             "../../../tests/data/deepseek41-flash-config.json"
         ))?;
         let spec = crate::model_spec::ModelSpec::deepseek_v41(&root, &serde_json::Value::Null)?;
-        let limit = spec.swiglu_limit() as f64;
+        let limit = spec.swiglu_limit();
         let routed_scaling = f64::from(
             spec.deepseek_v41
                 .as_ref()
@@ -10480,9 +10659,10 @@ mod tests {
             std::env::temp_dir().join(format!("flyingfish-deepseek-ffn-{}", std::process::id()));
         std::fs::create_dir_all(&runtime_dir)?;
         #[cfg(feature = "cuda")]
-        let blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
+        let mut blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
         #[cfg(feature = "rocm")]
-        let blas = Blas::new(device.stream.clone())?;
+        let mut blas = Blas::new(device.stream.clone())?;
+        blas.enable_fp8(&device.ctx)?;
         let state = crate::backend::cuda::state::StateStore::new(&spec, FF_ROWS + 8, s)?;
         let work = Work::new(s, &spec, FF_ROWS)?;
         let mut ffn = DeepseekFfn::new(&device.ctx, s, &spec, 1, FF_ROWS)?;
@@ -10526,6 +10706,7 @@ mod tests {
             )?;
         }
         ffn.finish_routed(s)?;
+        ffn.prefill = ffn.prefill_plans(s, blas.fp8_ops()?, &ffn.shared_out, FF_ROWS)?;
         let mut engine = Engine {
             capture_fail_after_layer: None,
             capture_fail_stage: None,
@@ -10652,7 +10833,10 @@ mod tests {
                 "two bound routed experts share one dispatch slot address"
             );
         }
-        let silu = |x: f64| x / (1.0 + (-x).exp());
+        let swiglu = |gate: f32, up: f32| {
+            let g = gate.min(limit);
+            (g / (1.0 + (-g).exp())) * up.clamp(-limit, limit)
+        };
         let score_fn = |logit: f64| (logit.max(0.0) + (-logit.abs()).exp().ln_1p()).sqrt();
         let mut flip_sq_total = 0.0f64;
         let mut main_sq_total = 0.0f64;
@@ -10667,6 +10851,7 @@ mod tests {
                 head: Head::None,
                 mask: Mask::Causal,
             };
+            engine.check_step(step)?;
             engine
                 .state
                 .set_sequence(s, 0, rows as u32, FF_ROWS as u32)?;
@@ -10674,7 +10859,7 @@ mod tests {
             s.memcpy_htod(&x_res, &mut engine.work.x.slice_mut(..rows * FF_HIDDEN))?;
             // Norm arm (checked on the first pass): plain RMS on x.
             if pass == 0 {
-                engine.run_operator(Operator::Norm, 0, step, &mut None)?;
+                engine.deepseek_operator(Operator::Norm, 0, step)?;
                 let n: Vec<bf16> = s.clone_dtoh(&engine.work.n.slice(..rows * FF_HIDDEN))?;
                 let lora: Vec<f64> = x_res.iter().map(|v| f64::from(v.to_f32())).collect();
                 let sumsq: f64 = lora.iter().map(|v| v * v).sum();
@@ -10708,7 +10893,7 @@ mod tests {
                 }
             }
             // PostNorm: plain RMS on x into the FFN input.
-            engine.run_operator(Operator::PostNorm, 0, step, &mut None)?;
+            engine.deepseek_operator(Operator::PostNorm, 0, step)?;
             let n_dev: Vec<bf16> = s.clone_dtoh(&engine.work.n.slice(..rows * FF_HIDDEN))?;
             let mut max_n = 0.0f64;
             let mut oracle_post: Vec<Vec<bf16>> = Vec::with_capacity(rows);
@@ -10865,8 +11050,8 @@ mod tests {
             }
             // Experts and shared expert against the FP64 oracle, from the
             // device's own route outputs and normed rows.
-            let mut max_gate = 0.0f64;
-            let mut max_state = 0.0f64;
+            let mut max_gate = 0.0f32;
+            let mut max_state = 0.0f32;
             let mut max_b_down = 0.0f64;
             let mut max_contribution = 0.0f64;
             let mut oracle_final: Vec<Vec<f64>> = Vec::with_capacity(rows);
@@ -10884,7 +11069,7 @@ mod tests {
                     let slot = FF_BOUND.iter().position(|&b| b == id).unwrap();
                     let (gc, gs, uc, us, dc, ds) = &fixture.routed[slot];
                     // Gate/up dots in code units, then clamped SwiGLU.
-                    let mut state = vec![0.0f64; FF_INTER];
+                    let mut state = vec![0.0f32; FF_INTER];
                     for j in 0..FF_INTER {
                         let mut gate = 0.0f64;
                         let mut up = 0.0f64;
@@ -10903,19 +11088,16 @@ mod tests {
                             gate += gate_block * act * wscale;
                             up += up_block * act * uscale;
                         }
-                        let g = f64::from(bf16::from_f64(gate).to_f32());
-                        let u = f64::from(bf16::from_f64(up).to_f32());
+                        let g = bf16::from_f64(gate).to_f32();
+                        let u = bf16::from_f64(up).to_f32();
                         max_gate = max_gate.max(g.abs()).max(u.abs());
-                        let silu_bf16 = bf16::from_f64(silu(g.min(limit)));
-                        let product =
-                            bf16::from_f32(silu_bf16.to_f32() * u.clamp(-limit, limit) as f32);
-                        state[j] = f64::from(product.to_f32());
+                        state[j] = swiglu(g, u);
                     }
-                    max_state = max_state.max(state.iter().map(|v| v.abs()).fold(0.0f64, f64::max));
+                    max_state = max_state.max(state.iter().map(|v| v.abs()).fold(0.0f32, f32::max));
                     // Routed weight BEFORE the down-input quantization.
                     let scaled: Vec<f32> = state
                         .iter()
-                        .map(|&v| bf16::from_f32((v * f64::from(rw)) as f32).to_f32())
+                        .map(|&v| bf16::from_f32(v * rw).to_f32())
                         .collect();
                     let (bc, bs) = ffn_quant32(&scaled)?;
                     let mut out = vec![0.0f64; FF_HIDDEN];
@@ -10941,8 +11123,9 @@ mod tests {
                         max_contribution.max(out.iter().map(|v| v.abs()).fold(0.0f64, f64::max));
                     // Control: the same expert with the routed weight applied
                     // AFTER the down-input quantization.
-                    let (ac, asx) =
-                        ffn_quant32(&state.iter().map(|&v| v as f32).collect::<Vec<_>>())?;
+                    let unweighted: Vec<_> =
+                        state.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+                    let (ac, asx) = ffn_quant32(&unweighted)?;
                     let mut out_after = vec![0.0f64; FF_HIDDEN];
                     for d in 0..FF_HIDDEN {
                         let mut acc = 0.0f64;
@@ -11001,7 +11184,7 @@ mod tests {
                 // Shared expert (E4M3 codes, 32x32 E8M0 weight blocks), no
                 // routed weight: before and after coincide.
                 let (sg, sgs, ug, ugs, dg, dgs) = &fixture.shared;
-                let mut state = vec![0.0f64; FF_INTER];
+                let mut state = vec![0.0f32; FF_INTER];
                 for j in 0..FF_INTER {
                     let mut gate = 0.0f64;
                     let mut up = 0.0f64;
@@ -11022,15 +11205,12 @@ mod tests {
                         gate += gate_block * act * wscale;
                         up += up_block * act * uscale;
                     }
-                    let g = f64::from(bf16::from_f64(gate).to_f32());
-                    let u = f64::from(bf16::from_f64(up).to_f32());
+                    let g = bf16::from_f64(gate).to_f32();
+                    let u = bf16::from_f64(up).to_f32();
                     max_gate = max_gate.max(g.abs()).max(u.abs());
-                    let silu_bf16 = bf16::from_f64(silu(g.min(limit)));
-                    state[j] = f64::from(
-                        bf16::from_f32(silu_bf16.to_f32() * u.clamp(-limit, limit) as f32).to_f32(),
-                    );
+                    state[j] = bf16::from_f32(swiglu(g, u)).to_f32();
                 }
-                let (bc, bs) = ffn_quant32(&state.iter().map(|&v| v as f32).collect::<Vec<_>>())?;
+                let (bc, bs) = ffn_quant32(&state)?;
                 let mut out = vec![0.0f64; FF_HIDDEN];
                 for d in 0..FF_HIDDEN {
                     let mut acc = 0.0f64;
@@ -11170,7 +11350,8 @@ mod tests {
             head: Head::None,
             mask: Mask::Causal,
         };
-        engine.run_operator(crate::backend::Operator::Norm, 0, step, &mut None)?;
+        engine.check_step(step)?;
+        engine.deepseek_operator(crate::backend::Operator::Norm, 0, step)?;
         let Engine {
             deepseek_ffn,
             device,
@@ -11209,6 +11390,7 @@ mod tests {
             "routed-weight boundary control escaped: the after-quant oracle sits {flip_rms} RMS from the device, only {:.2}x the main residual RMS {main_rms}",
             flip_rms / main_rms.max(1e-9)
         );
+        eprintln!("ROUTED_WEIGHT_BOUNDARY_PASS after_quant_rms={flip_rms} main_rms={main_rms}");
         // Both accumulator boundaries are live: the BF16-routed-sum mode
         // rounds the routed sum once more before the shared join, so every
         // element sits within two BF16 roundings of the FP32 mode. The arm
@@ -11253,6 +11435,32 @@ mod tests {
         ensure!(
             boundary_rms <= 0.1 * output_rms,
             "BF16 accumulator boundary diverges: RMS {boundary_rms} vs output RMS {output_rms}"
+        );
+        let ffn = engine.deepseek_ffn.as_mut().context("missing FFN")?;
+        ffn.layers[0]
+            .as_mut()
+            .context("missing layer")?
+            .weights
+            .shared_down_scales = s.alloc_zeros(1)?;
+        let sentinel = bf16::from_f32(-157.);
+        s.memcpy_htod(&[sentinel], &mut ffn.contributions.slice_mut(..1))?;
+        let err = ffn
+            .contribute::<true, false>(
+                s,
+                FF_ROWS,
+                (&engine.work.n, &mut engine.work.out),
+                0,
+                Accumulator::Bf16,
+                None,
+            )
+            .unwrap_err();
+        ensure!(
+            err.to_string().contains("shared down_scales"),
+            "wrong extent rejected: {err}"
+        );
+        ensure!(
+            s.clone_dtoh(&ffn.contributions.slice(..1))? == [sentinel],
+            "routed dispatch preceded shared extent validation"
         );
         drop(engine);
         let _ = std::fs::remove_dir_all(&runtime_dir);

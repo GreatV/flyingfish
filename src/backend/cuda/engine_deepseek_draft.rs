@@ -1085,7 +1085,7 @@ impl StagedDraft {
     ) -> Result<CudaGraph> {
         let stream = self.stream.clone();
         super::super::moe::graphs::record_stream(&stream, || {
-            self.ffn.contribute::<true>(
+            self.ffn.contribute::<true, false>(
                 &stream,
                 self.config.block_size,
                 (&self.n, &mut self.out),
@@ -1766,7 +1766,7 @@ impl StagedDraft {
             if let Some(tier) = tier.as_deref_mut() {
                 self.ffn.service_tier(&self.stream, b, stage, tier)?;
             }
-            self.ffn.contribute::<true>(
+            self.ffn.contribute::<true, false>(
                 &self.stream,
                 b,
                 (&self.n, &mut self.out),
@@ -2470,7 +2470,7 @@ impl StagedDraft {
             self.config.capture_width(),
         );
         self.mixer.grow(&self.stream, rows)?;
-        self.ffn.grow(&self.stream, rows)?;
+        self.ffn.grow(&self.stream, rows, None)?;
         self.main = self.stream.alloc_zeros(rows * h)?;
         self.main_codes = self.stream.alloc_zeros(rows * capture)?;
         self.main_scales = self.stream.alloc_zeros(rows * capture / 32)?;

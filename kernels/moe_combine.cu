@@ -714,6 +714,28 @@ extern "C" __global__ void moe_combine_accum(
   }
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+extern "C" __global__ void moe_combine_prefill_fp16(
+    const unsigned short* contributions, const __half* shared, __half* y,
+    int rows, int top_k, long long hidden, int routed_fp16) {
+  const int row = blockIdx.x;
+  if (row >= rows || top_k < 1 || top_k > 32 || hidden < 1 ||
+      blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.y != 1 || gridDim.z != 1 || (unsigned)routed_fp16 > 1u) __trap();
+  for (long long d = threadIdx.x; d < hidden; d += blockDim.x) {
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      const unsigned short w = contributions[((long long)row * top_k + k) * hidden + d];
+      sum += routed_fp16 ? __half2float(__ushort_as_half(w)) : __uint_as_float(unsigned(w) << 16);
+    }
+    const long long i = (long long)row * hidden + d;
+    sum += __half2float(shared[i]);
+    if (!(fabsf(sum) <= 65504.0f)) __trap();
+    y[i] = __float2half_rn(sum);
+  }
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 __device__ __forceinline__ bf16 moe_ordered_half_add(bf16 a, bf16 b) {
   const float sum = __half2float(__ushort_as_half(__bfloat16_as_ushort(a)))
                   + __half2float(__ushort_as_half(__bfloat16_as_ushort(b)));
