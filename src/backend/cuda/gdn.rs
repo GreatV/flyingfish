@@ -3116,6 +3116,8 @@ mod tests {
     }
 
     struct GeometryBuffers {
+        /// 16-bit activation storage is FP16 (CUDA below sm80); weights stay BF16 words.
+        fp16: bool,
         qkv: crate::backend::gpu::CudaSlice<bf16>,
         a: crate::backend::gpu::CudaSlice<bf16>,
         b: crate::backend::gpu::CudaSlice<bf16>,
@@ -3128,6 +3130,24 @@ mod tests {
             crate::backend::gpu::CudaSlice<f32>,
             crate::backend::gpu::CudaSlice<f32>,
         )>,
+    }
+
+    /// The 16-bit storage word of `v`: FP16 bits when `fp16`, else BF16.
+    fn storage_word(fp16: bool, v: f32) -> bf16 {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    }
+
+    /// The value of a 16-bit storage word.
+    fn storage_value(fp16: bool, w: bf16) -> f32 {
+        if fp16 {
+            half::f16::from_bits(w.to_bits()).to_f32()
+        } else {
+            w.to_f32()
+        }
     }
 
     fn geometry_state(heads: usize) -> Vec<f32> {
@@ -3162,6 +3182,12 @@ mod tests {
 
     impl GeometryBuffers {
         fn new(stream: &Arc<CudaStream>, spec: GdnSpec, rows: u32, valid: u32) -> Result<Self> {
+            #[cfg(feature = "cuda")]
+            let fp16 = cubin::capability(stream.context())? < 80;
+            #[cfg(not(feature = "cuda"))]
+            let fp16 = false;
+            // The pattern words are multiples of 1/512 within 0.25 (or NaN): exact in both formats.
+            let store = |w: bf16| storage_word(fp16, w.to_f32());
             let hv = spec.hv as usize;
             let cd = spec.conv_dim()? as usize;
             let pattern = |i: usize, period: usize| {
@@ -3232,9 +3258,10 @@ mod tests {
                 })
                 .collect();
             Ok(Self {
-                qkv: stream.clone_htod(&qkv)?,
-                a: stream.clone_htod(&a)?,
-                b: stream.clone_htod(&gates(19, 257))?,
+                fp16,
+                qkv: stream.clone_htod(&qkv.iter().map(|&w| store(w)).collect::<Vec<_>>())?,
+                a: stream.clone_htod(&a.iter().map(|&w| store(w)).collect::<Vec<_>>())?,
+                b: stream.clone_htod(&gates(19, 257).into_iter().map(store).collect::<Vec<_>>())?,
                 conv: stream.clone_htod(&conv)?,
                 decay: if per_channel {
                     GeometryDecay::F32(
@@ -3484,6 +3511,7 @@ mod tests {
         b: &'a [bf16],
         a_log: &'a [f32],
         dt: &'a [f32],
+        fp16: bool,
     }
 
     fn per_channel_gate_reference(
@@ -3493,7 +3521,13 @@ mod tests {
         valid: usize,
         lower_bound: Option<f32>,
     ) -> (Vec<f32>, Vec<bf16>) {
-        let PerChannelGateFixture { a, b, a_log, dt } = fixture;
+        let PerChannelGateFixture {
+            a,
+            b,
+            a_log,
+            dt,
+            fp16,
+        } = fixture;
         let sigmoid = |x: f32| {
             if x >= 0.0 {
                 1.0 / (1.0 + (-x).exp())
@@ -3510,7 +3544,7 @@ mod tests {
                 for head in 0..hv {
                     let rate = a_log[head].exp();
                     beta[row * hv + head] = if row < valid {
-                        bf16::from_f32(sigmoid(b[row * hv + head].to_f32()))
+                        storage_word(fp16, sigmoid(storage_value(fp16, b[row * hv + head])))
                     } else {
                         bf16::ZERO
                     };
@@ -3518,7 +3552,7 @@ mod tests {
                         let index = (row * hv + head) * 128 + channel;
                         let local = head * 128 + channel;
                         let value = if row < valid {
-                            let t = a[index].to_f32() + dt[local];
+                            let t = storage_value(fp16, a[index]) + dt[local];
                             if let Some(bound) = lower_bound {
                                 bound * sigmoid(rate * t)
                             } else {
@@ -3759,7 +3793,7 @@ mod tests {
             let mut qkv = stream.clone_dtoh(&buffers.qkv)?;
             let conv_dim = spec.conv_dim()? as usize;
             let index = 59 * conv_dim + 2 * spec.hk as usize * 128 + 4 * 128 + 91;
-            qkv[index] = bf16::from_f32(qkv[index].to_f32() + 8.0);
+            qkv[index] = storage_word(buffers.fp16, storage_value(buffers.fp16, qkv[index]) + 8.0);
             buffers.qkv = stream.clone_htod(&qkv)?;
         }
         if matches!(control, GeometryControl::KeyDecay) {
@@ -3781,16 +3815,19 @@ mod tests {
             state[(3 * 128 + 17) * 128 + 91] = 1.0;
             buffers.state = stream.clone_htod(&state)?;
             let mut a = vec![bf16::ZERO; rows as usize * 64 * 128];
-            a[3 * 128 + 17] = bf16::from_f32(-1.828125);
-            a[3 * 128 + 91] = bf16::from_f32(-0.95703125);
+            a[3 * 128 + 17] = storage_word(buffers.fp16, -1.828125);
+            a[3 * 128 + 91] = storage_word(buffers.fp16, -0.95703125);
             buffers.a = stream.clone_htod(&a)?;
-            buffers.b = stream.clone_htod(&vec![bf16::from_f32(-100.0); rows as usize * 64])?;
+            buffers.b = stream.clone_htod(&vec![
+                storage_word(buffers.fp16, -100.0);
+                rows as usize * 64
+            ])?;
             buffers.decay = GeometryDecay::F32(stream.alloc_zeros(64)?, stream.alloc_zeros(8192)?);
         }
         if matches!(control, GeometryControl::StrongDecay) {
             ensure!(per_channel, "strong decay requires per-channel gates");
             let a: Vec<_> = (0..rows as usize * 8192)
-                .map(|index| bf16::from_f32(if index % 7 < 4 { 128.0 } else { -128.0 }))
+                .map(|index| storage_word(buffers.fp16, if index % 7 < 4 { 128.0 } else { -128.0 }))
                 .collect();
             buffers.a = stream.clone_htod(&a)?;
             buffers.decay = GeometryDecay::F32(stream.alloc_zeros(64)?, stream.alloc_zeros(8192)?);
@@ -3947,7 +3984,7 @@ mod tests {
         };
         let data = stream.clone_dtoh(&workspace.slice(..data_bytes))?;
         let checked_rows = if sequential { 1 } else { valid };
-        let norm_ratio = geometry_qk_norm(&data, plan, checked_rows)?;
+        let norm_ratio = geometry_qk_norm(&data, plan, checked_rows, buffers.fp16)?;
         if !sequential && valid < rows {
             for (region, element_bytes) in [
                 (plan.ws.q_fp32, 4),
@@ -3989,8 +4026,8 @@ mod tests {
                 .map(|(qkv, _)| qkv[59 * conv_dim + channel]);
             println!(
                 "GDN_PER_CHANNEL_CONTROL_PROBE raw={raw:?} prepared={} out={}",
-                prepared.to_f32(),
-                out[(59 * 64 + 4) * 128 + 91].to_f32()
+                storage_value(buffers.fp16, prepared),
+                storage_value(buffers.fp16, out[(59 * 64 + 4) * 128 + 91])
             );
         }
         if let Some((index, value)) = out[..valid as usize * spec.hv as usize * 128]
@@ -4049,9 +4086,12 @@ mod tests {
                                 prepared.extend_from_slice(&data[offset..offset + 2]);
                             } else {
                                 prepared.extend_from_slice(
-                                    &bf16::from_f32(f32::from_ne_bytes(bits.try_into()?))
-                                        .to_bits()
-                                        .to_ne_bytes(),
+                                    &storage_word(
+                                        buffers.fp16,
+                                        f32::from_ne_bytes(bits.try_into()?),
+                                    )
+                                    .to_bits()
+                                    .to_ne_bytes(),
                                 );
                             }
                         }
@@ -4135,7 +4175,7 @@ mod tests {
                     let expected = if source < 3 {
                         initial[channel * 3 + source]
                     } else {
-                        qkv[(source - 3) * conv_dim + channel].to_f32()
+                        storage_value(buffers.fp16, qkv[(source - 3) * conv_dim + channel])
                     };
                     oracle_history +=
                         usize::from(history[channel * 3 + tap].to_bits() != expected.to_bits());
@@ -4143,7 +4183,15 @@ mod tests {
             }
         }
         let (oracle_out, oracle_state) = if per_channel && !sequential {
-            per_channel_oracle(&data, plan, valid, &out, &state, &initial_state)?
+            per_channel_oracle(
+                &data,
+                plan,
+                valid,
+                &out,
+                &state,
+                &initial_state,
+                buffers.fp16,
+            )?
         } else {
             (0.0, 0.0)
         };
@@ -4275,12 +4323,13 @@ mod tests {
         Ok(defects)
     }
 
-    fn geometry_qk_norm(data: &[u8], plan: &GdnPlan, rows: u32) -> Result<f64> {
+    fn geometry_qk_norm(data: &[u8], plan: &GdnPlan, rows: u32, fp16: bool) -> Result<f64> {
         let spec = plan.spec;
         let read_bf16 = |offset: usize| {
-            f64::from(
-                bf16::from_bits(u16::from_ne_bytes([data[offset], data[offset + 1]])).to_f32(),
-            )
+            f64::from(storage_value(
+                fp16,
+                bf16::from_bits(u16::from_ne_bytes([data[offset], data[offset + 1]])),
+            ))
         };
         let read_f32 = |offset: usize| {
             f64::from(f32::from_ne_bytes(
@@ -4387,6 +4436,7 @@ mod tests {
         out: &[bf16],
         state: &[f32],
         initial_state: &[f32],
+        fp16: bool,
     ) -> Result<(f64, f64)> {
         let spec = plan.spec;
         ensure!(
@@ -4398,9 +4448,10 @@ mod tests {
         );
         let hv = spec.hv as usize;
         let read_bf16 = |offset: usize| {
-            f64::from(
-                bf16::from_bits(u16::from_ne_bytes([data[offset], data[offset + 1]])).to_f32(),
-            )
+            f64::from(storage_value(
+                fp16,
+                bf16::from_bits(u16::from_ne_bytes([data[offset], data[offset + 1]])),
+            ))
         };
         let read_f32 = |offset: usize| {
             f64::from(f32::from_ne_bytes(
@@ -4441,7 +4492,8 @@ mod tests {
                             + (row * conv_dim + v_offset + head * 128 + channel) * 2,
                     );
                     let expected_out = key_axis_column_step(&mut expected, &q, &k, &gate, v, beta);
-                    let actual = out[(row * hv + head) * 128 + channel].to_f32() as f64;
+                    let actual =
+                        f64::from(storage_value(fp16, out[(row * hv + head) * 128 + channel]));
                     let ratio = (actual - expected_out).abs() / (1e-4 + expected_out.abs());
                     if ratio > worst_out {
                         worst_out = ratio;
@@ -4653,7 +4705,9 @@ mod tests {
                     )?;
                     let z = stream.clone_htod(
                         &(0..rows * spec.hv * 128)
-                            .map(|i| bf16::from_f32(((i * 17 % 263) as f32 - 131.0) / 64.0))
+                            .map(|i| {
+                                storage_word(buffers.fp16, ((i * 17 % 263) as f32 - 131.0) / 64.0)
+                            })
                             .collect::<Vec<_>>(),
                     )?;
                     let plan = GdnOps::prepare(
@@ -4927,8 +4981,12 @@ mod tests {
         let spec = GdnSpec::from_model(&model)?;
         let device = crate::backend::cuda::Device::new(0)?;
         let expected_state = (-5.0 / (1.0 + 1.828125f64.exp())).exp();
+        let fp16 = device.info.arch.fp16_stored_half();
         let value_axis_state = (-5.0 / (1.0 + 0.95703125f64.exp())).exp();
-        let q = f64::from(bf16::from_f32(1.0 / (1.0 + (-1.0f32).exp())).to_f32());
+        let q = f64::from(storage_value(
+            fp16,
+            storage_word(fp16, 1.0 / (1.0 + (-1.0f32).exp())),
+        ));
         let scaled_q = q / (q * q + 1e-6).sqrt() / 128.0f64.sqrt();
         let expected_out = expected_state * scaled_q;
         let mut defects = 0;
@@ -4954,7 +5012,7 @@ mod tests {
                     GeometryControl::KeyDecay,
                 )?;
                 let state = f64::from(actual.state[(3 * 128 + 17) * 128 + 91]);
-                let out = f64::from(actual.out[3 * 128 + 91].to_f32());
+                let out = f64::from(storage_value(fp16, actual.out[3 * 128 + 91]));
                 ensure!(
                     state.is_finite() && out.is_finite(),
                     "Runner FAIL nonfinite key-axis control"
@@ -5112,6 +5170,7 @@ mod tests {
                 PerChannelGateFixture {
                     a: &a,
                     b: &b,
+                    fp16: buffers.fp16,
                     a_log: &a_log,
                     dt: &dt,
                 },
@@ -5147,7 +5206,10 @@ mod tests {
         }
         let mut perturbed = a.clone();
         let index = (17 * hv + 3) * 128 + 91;
-        perturbed[index] = bf16::from_f32(perturbed[index].to_f32() + 0.25);
+        perturbed[index] = storage_word(
+            buffers.fp16,
+            storage_value(buffers.fp16, perturbed[index]) + 0.25,
+        );
         buffers.a = stream.clone_htod(&perturbed)?;
         let control = per_channel_gate_run(&device, spec, rows, valid, &buffers, Some(-5.0))?;
         let mut changed = 0;
@@ -5190,6 +5252,7 @@ mod tests {
             "GPU window required"
         );
         let device = crate::backend::cuda::Device::new(0)?;
+        let fp16 = device.info.arch.fp16_stored_half();
         let spec = GdnSpec {
             hk: 64,
             hv: 64,
@@ -5206,8 +5269,8 @@ mod tests {
         let diagnostic = (7 * 64 + 63) * 128 + 127;
         println!(
             "GDN_PER_CHANNEL_CROSS_CORE row=7 head=63 channel=127 recurrent={} chunked={} oracle_scaled={}",
-            sequential.out[diagnostic].to_f32(),
-            chunked.out[diagnostic].to_f32(),
+            storage_value(fp16, sequential.out[diagnostic]),
+            storage_value(fp16, chunked.out[diagnostic]),
             chunked.oracle_out
         );
         for (core, row_cases) in [
@@ -5311,14 +5374,17 @@ mod tests {
                             GeometryControl::StrongDecay,
                         )?;
                         let extent = valid as usize * 8192;
-                        let out = &candidate.out[..extent];
-                        let reference_out = &reference.out[..extent];
+                        let decode = |words: &[bf16]| -> Vec<f32> {
+                            words.iter().map(|&w| storage_value(fp16, w)).collect()
+                        };
+                        let out = &decode(&candidate.out[..extent]);
+                        let reference_out = &decode(&reference.out[..extent]);
                         crate::verify::max_abs_rmse("gdn.key_decay.out", out, reference_out)?;
                         candidate.oracle_out = reference.oracle_out.max(
                             out.iter()
                                 .zip(reference_out)
                                 .map(|(a, b)| {
-                                    let (a, b) = (f64::from(a.to_f32()), f64::from(b.to_f32()));
+                                    let (a, b) = (f64::from(*a), f64::from(*b));
                                     (a - b).abs() / (1e-4 + b.abs())
                                 })
                                 .fold(0.0, f64::max),
