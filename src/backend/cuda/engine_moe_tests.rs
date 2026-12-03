@@ -2225,7 +2225,7 @@ impl TierOracle {
                 fp8_contribution(
                     Isa::detect(),
                     Fp8Contribution {
-                        form: crate::cpu::expert_ffn::Form::Lane16,
+                        form: crate::cpu::expert_ffn::Form::Lane8,
                         shape: &shape,
                         slot: native_bytes(&values),
                         slot_layout,
@@ -2243,7 +2243,7 @@ impl TierOracle {
                 contribution(
                     Isa::detect(),
                     Contribution {
-                        form: crate::cpu::expert_ffn::Form::Lane16,
+                        form: crate::cpu::expert_ffn::Form::Lane8,
                         shape: &shape,
                         arena: &values,
                         weights: &native,
@@ -2808,6 +2808,11 @@ fn tier_gate(
                 engines,
                 8,
             )?;
+            ensure!(
+                engine.moe.as_ref().context("tier decode absent")?.form
+                    == crate::cpu::expert_ffn::Form::Lane8,
+                "tier residency fixture requires lane-eight decode"
+            );
             engine
                 .moe_slots
                 .as_mut()

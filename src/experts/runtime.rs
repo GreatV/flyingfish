@@ -410,22 +410,26 @@ impl Residency {
             peer_complete,
             capacity.host_blocks,
         );
-        let mut host_bytes = 0u64;
-        for (index, &(layer, expert)) in order.iter().enumerate() {
-            let block = u32::try_from(index).context("host block id exceeds u32")?;
+        if !order.is_empty() {
             let arena = host.context("host arena missing for the host fill")?;
-            let slot = reader.read_expert(layer, expert, catalogue, catalogue.slot_bytes())?;
-            let guard = reader.values(slot)?;
-            let mut claim = arena.claim(block)?;
-            guard.copy_logical(claim.slice()?)?;
-            drop(claim);
-            drop(guard);
-            ledger.place_host(layer, expert)?;
-            host_block[layer as usize][expert as usize] = block;
-            host_bytes = host_bytes
-                .checked_add(slot_bytes)
-                .context("host load bytes overflow")?;
+            let mut by_layer = vec![Vec::new(); layers];
+            for (index, &(layer, expert)) in order.iter().enumerate() {
+                let block = u32::try_from(index).context("host block id exceeds u32")?;
+                host_block[layer as usize][expert as usize] = block;
+                ledger.place_host(layer, expert)?;
+                by_layer[layer as usize].push(expert);
+            }
+            for (layer, experts) in by_layer.iter().enumerate() {
+                reader.fill_host_layer(layer as u32, experts, catalogue, |expert, lease| {
+                    let block = host_block[layer][expert as usize];
+                    let mut claim = arena.claim(block)?;
+                    lease.copy_logical(claim.slice()?)
+                })?;
+            }
         }
+        let host_bytes = u64::try_from(order.len())?
+            .checked_mul(slot_bytes)
+            .context("host load bytes overflow")?;
         let free_blocks: VecDeque<FreeBlock> = (order.len() as u32..host_blocks)
             .map(|id| FreeBlock { id, wait: None })
             .collect();
@@ -1956,7 +1960,7 @@ struct FrozenAdmit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
     use crate::experts::plan::{PlanInputs, Reserves, ServiceCell, ServiceTable, capacity};
@@ -2088,10 +2092,10 @@ mod tests {
             .collect()
     }
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -2115,7 +2119,7 @@ mod tests {
         Ok(TempDir(dir))
     }
 
-    fn staged(geometry: ExpertGeometry) -> Result<(TempDir, ExpertCatalogue)> {
+    pub(crate) fn staged(geometry: ExpertGeometry) -> Result<(TempDir, ExpertCatalogue)> {
         let dir = temp_dir("ranges")?;
         let manifest = manifest(geometry);
         let mut bytes = 0usize;
@@ -2814,6 +2818,123 @@ mod tests {
         Ok(())
     }
 
+    fn cohort_fixture_geometry() -> ExpertGeometry {
+        ExpertGeometry {
+            layers: 40,
+            experts: 48,
+            top_k: 8,
+            ..geometry()
+        }
+    }
+
+    #[test]
+    fn disk_backed_cohort_reserves_every_writable_host_slot() -> Result<()> {
+        let geometry = cohort_fixture_geometry();
+        let (dir, catalogue) = staged(geometry)?;
+        let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
+        let size = catalogue.slot_bytes();
+        for (device, ram, resident, backing, writable, width) in [
+            (39, 80, 0, 35, 39, 39),
+            (40, 80, 0, 34, 40, 40),
+            (41, 80, 40, 73, 1, 1),
+            (40, 47, 0, 1, 40, 40),
+            (40, 46, 0, 1, 39, 39),
+            (40, 7, 0, 0, 1, 1),
+            (40, 1926, 0, 1920, 0, 40),
+        ] {
+            let (plan, admission) = crate::experts::plan::cohort_capacity(
+                geometry,
+                catalogue.layout().clone(),
+                5,
+                device * size,
+                ram * size,
+                2,
+                48,
+            )?;
+            assert_eq!(
+                (
+                    plan.slots_total(),
+                    plan.host_blocks,
+                    plan.spare_blocks,
+                    plan.prefill_staging_slots
+                ),
+                (resident, backing, writable, width)
+            );
+            assert_eq!(admission.hard_cap(size)?, writable);
+            assert_eq!(
+                u64::from(resident + backing) * size + plan.disk_bytes,
+                1920 * size
+            );
+            assert!(u64::from(6 + backing + writable) <= ram);
+            let arena = HostBlocks::new(backing + writable, usize::try_from(size / 2)?)?;
+            let initial: Vec<Vec<u32>> = plan
+                .slots_per_layer
+                .iter()
+                .map(|&n| (0..n).collect())
+                .collect();
+            let (policy, loaded) = Residency::load(LoadInputs {
+                geometry,
+                capacity: plan,
+                admission,
+                max_rows: 5,
+                initial: &initial,
+                host: Some(&arena),
+                catalogue: &catalogue,
+                reader: &reader,
+            })?;
+            assert_eq!(loaded.host_bytes, u64::from(backing) * size);
+            if writable > 0 {
+                let id = backing + width - 1;
+                let mut last = arena.claim(id)?;
+                let slot = reader.read_expert(0, 47, &catalogue, size)?;
+                reader.values(slot)?.copy_logical(last.slice()?)?;
+                assert!(arena.claim(id).is_err());
+                assert_eq!(policy.ledger().tier(0, 47)?, Tier::Disk);
+            } else {
+                assert_eq!(policy.ledger().tier(0, 47)?, Tier::Host);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn zero_resident_cohort_uploads_the_last_disk_slot_gpu() -> Result<()> {
+        use crate::backend::cuda::{Device, copy, weights::CohortStorage};
+        let geometry = cohort_fixture_geometry();
+        let (dir, catalogue) = staged(geometry)?;
+        let size = catalogue.slot_bytes();
+        let (plan, admission) = crate::experts::plan::cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            5,
+            40 * size,
+            80 * size,
+            2,
+            48,
+        )?;
+        let device = Device::new(0)?;
+        let mut store = CohortStorage::load(&device, dir.path(), catalogue, &plan, admission)?;
+        let wave: Vec<u32> = (0..40).collect();
+        assert_eq!(store.stage(&device.stream, 0, &wave)?, [size, 39 * size]);
+        let archive = std::fs::read(dir.path().join("shard-0.safetensors"))?;
+        let mut observed = vec![0u8; size as usize];
+        for expert in wave {
+            let (address, _) = store.staged(expert)?;
+            unsafe { copy::dtoh_async(&mut observed, address, &device.stream)? };
+            device.stream.synchronize()?;
+            let e = expert as usize;
+            assert_eq!(&observed[..128], &archive[e * 128..(e + 1) * 128]);
+            assert_eq!(
+                &observed[128..],
+                &archive[48 * 128 + e * 64..48 * 128 + (e + 1) * 64]
+            );
+        }
+        println!("PASS zero_resident_cohort host=1 disk=39 final_slot=39 byte_mismatches=0");
+        Ok(())
+    }
+
     #[test]
     fn zero_cap_all_resident_loads_without_a_host_tier() -> Result<()> {
         let geometry = geometry();
@@ -3367,6 +3488,136 @@ mod tests {
         })?;
         residency.begin_request(&frequency)?;
         Ok((residency, dir))
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn cold_resident_read_precedes_pin_reuse_gpu() -> Result<()> {
+        use crate::backend::cuda::{
+            Device, copy,
+            weights::{CohortStorage, ExpertStorage},
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        type Hold = (mpsc::Receiver<()>, Arc<AtomicBool>);
+        unsafe extern "C" fn hold(ptr: *mut std::ffi::c_void) {
+            let hold = unsafe { Box::from_raw(ptr.cast::<Hold>()) };
+            if hold
+                .0
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_err()
+            {
+                hold.1.store(true, Ordering::Release);
+            }
+        }
+        let geometry = geometry();
+        let (dir, catalogue) = staged(geometry)?;
+        let disk = DiskReader::open(&catalogue, dir.path(), 2)?;
+        let size = catalogue.slot_bytes();
+        let (capacity, _) = crate::experts::plan::cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * size,
+            11 * size,
+            2,
+            2,
+        )?;
+        let device = Device::new(0)?;
+        let storage =
+            ExpertStorage::new(&device.stream, &device.upload, None, geometry, &capacity)?;
+        let path = dir.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let initial: Vec<Vec<u32>> = capacity
+            .slots_per_layer
+            .iter()
+            .map(|&n| (0..n).collect())
+            .collect();
+        for fail in [false, true] {
+            let expired = Arc::new(AtomicBool::new(false));
+            let (release, wait) = mpsc::channel();
+            let mut hold_data = Some((wait, expired.clone()));
+            let mut marker = None;
+            let result = CohortStorage::upload_residents(
+                &device,
+                &storage,
+                &initial,
+                size,
+                |layer, expert| {
+                    if (layer, expert) == (0, 0) {
+                        let data = Box::into_raw(Box::new(
+                            hold_data.take().context("duplicate initial read")?,
+                        ));
+                        if let Err(error) = unsafe {
+                            crate::backend::cuda::launch_host_func(
+                                &device.upload,
+                                hold,
+                                data.cast(),
+                            )
+                        } {
+                            drop(unsafe { Box::from_raw(data) });
+                            return Err(error);
+                        }
+                    }
+                    if (layer, expert) == (0, 1) && fail {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)?
+                            .set_len(0)?;
+                    }
+                    let slot = disk.read_expert(layer, expert, &catalogue, size);
+                    if (layer, expert) == (0, 1) {
+                        marker = Some(device.upload.record_event(None)?);
+                        release.send(())?;
+                    }
+                    disk.values(slot?)
+                },
+            );
+            assert!(
+                !expired.load(Ordering::Acquire),
+                "pin retired before the second disk read"
+            );
+            assert!(marker.context("second disk read missing")?.is_complete());
+            if fail {
+                let error = result.expect_err("truncated expert admitted");
+                assert!(format!("{error:#}").contains("expert 1"), "{error:#}");
+            } else {
+                result?;
+            }
+            let mut bytes = vec![0u8; size as usize];
+            for (layer, experts) in initial.iter().enumerate() {
+                for &expert in experts {
+                    if fail && (layer, expert) != (0, 0) {
+                        continue;
+                    }
+                    unsafe {
+                        copy::dtoh_async(
+                            &mut bytes,
+                            storage.slot(layer as u32, expert)?.0,
+                            &device.stream,
+                        )?
+                    };
+                    device.stream.synchronize()?;
+                    let start = 1536 * layer;
+                    let e = expert as usize;
+                    assert_eq!(
+                        &bytes[..128],
+                        &archive[start + 128 * e..start + 128 * (e + 1)]
+                    );
+                    assert_eq!(
+                        &bytes[128..],
+                        &archive[start + 1024 + 64 * e..start + 1024 + 64 * (e + 1)]
+                    );
+                }
+            }
+        }
+        println!(
+            "PASS cold_resident_overlap read_before_pin_retire=true generations=6 last_exact=true failed_prefix_retired=true"
+        );
+        Ok(())
     }
 
     #[test]

@@ -678,6 +678,30 @@ pub fn cohort_capacity(
         total_device_bytes <= device_bytes,
         "cohort resident and staging slots exceed VRAM"
     );
+    let admission = if capacity.slots_total() == 0 && capacity.disk_bytes > 0 {
+        // Disk slots use the absolute index within a wave, including preceding host hits.
+        let writable = capacity
+            .prefill_staging_slots
+            .min(capacity.host_blocks.saturating_sub(1).max(1));
+        let bytes = u64::from(writable)
+            .checked_mul(slot)
+            .context("cohort write reserve overflow")?;
+        capacity.host_blocks = capacity
+            .host_blocks
+            .checked_sub(writable)
+            .context("cohort wave exceeds host blocks")?;
+        capacity.spare_blocks = writable;
+        capacity.prefill_staging_slots = writable;
+        capacity.disk_bytes = capacity
+            .disk_bytes
+            .checked_add(bytes)
+            .context("cohort disk extent overflow")?;
+        Admission {
+            budget_bytes_per_token: bytes,
+        }
+    } else {
+        admission
+    };
     Ok((capacity, admission))
 }
 
