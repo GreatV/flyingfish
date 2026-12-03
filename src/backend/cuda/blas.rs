@@ -628,12 +628,15 @@ pub(crate) struct F32Workspace<'a> {
 
 impl Drop for F32Workspace<'_> {
     fn drop(&mut self) {
-        let _ = self.blas.clear_f32_workspace();
+        drop_result(
+            "clear cuBLAS F32 workspace",
+            self.blas.clear_f32_workspace(),
+        );
     }
 }
 
 impl Blas {
-    /// `cublasGemmEx` uses the 4194304-byte workspace until the guard drops.
+    /// Binds self.workspace to the cuBLAS decode handle until the guard drops.
     pub(crate) fn bind_f32_workspace(&self) -> Result<F32Workspace<'_>> {
         let workspace = self.workspace.borrow();
         let (ptr, _read) = workspace.device_ptr(&self.stream);
