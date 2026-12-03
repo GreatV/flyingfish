@@ -100,8 +100,9 @@ __device__ __forceinline__ void store_bf16x2(bf16* p, float lo, float hi) {
 }
 
 // Device-side geometry: a block's grid must describe exactly its rows.
+template <bool Padded>
 __device__ __forceinline__ void guard_blocks(const int* block_rows, const int* grid_h,
-                                             const int* grid_w, int nblocks) {
+                                             const int* grid_w, int nblocks, const int* key_bases) {
   if (nblocks <= 0) __trap();
   if (block_rows[0] != 0) __trap();
   for (int b = 0; b < nblocks; ++b) {
@@ -109,14 +110,21 @@ __device__ __forceinline__ void guard_blocks(const int* block_rows, const int* g
     if (rows <= 0) __trap();
     if (grid_h[b] % MERGE != 0 || grid_w[b] % MERGE != 0) __trap();
     if (grid_h[b] * grid_w[b] != rows) __trap();
+    if constexpr (Padded) {
+      constexpr int64_t key_tile = 64;
+      const int64_t span = (int64_t)key_bases[b + 1] - key_bases[b];
+      if (span != (((int64_t)rows + key_tile - 1) / key_tile) * key_tile) __trap();
+    }
   }
 }
 
+template <bool Padded>
 __device__ __forceinline__ void rope_body(const bf16* __restrict__ q, const bf16* __restrict__ k,
                                           bf16* __restrict__ q_out, bf16* __restrict__ k_out,
                                           const int* __restrict__ block_rows,
                                           const int* __restrict__ grid_h,
-                                          const int* __restrict__ grid_w, int nblocks, int rows) {
+                                          const int* __restrict__ grid_w, int nblocks, int rows,
+                                          const int* key_bases, int padded_rows) {
   __shared__ float s_inv[NFREQ];
   if (threadIdx.x < NFREQ)
     s_inv[threadIdx.x] = 1.0f / powf(THETA, (float)threadIdx.x / (float)NFREQ);
@@ -130,6 +138,12 @@ __device__ __forceinline__ void rope_body(const bf16* __restrict__ q, const bf16
   int b = 0;
   while (b + 1 < nblocks && block_rows[b + 1] <= row) ++b;
   const int p = row - block_rows[b];
+  size_t key_base = 0;
+  if constexpr (Padded) {
+    const int64_t key_row = (int64_t)key_bases[b] + p;
+    if (p < 0 || key_row < 0 || key_row >= padded_rows || key_row >= key_bases[b + 1]) __trap();
+    key_base = ((size_t)head * padded_rows + (size_t)key_row) * D;
+  }
   const int nblk_w = grid_w[b] / MERGE;
 
   // Merge-block packing order: blocks row-major, then the m x m patch inside a block row-major.
@@ -154,13 +168,14 @@ __device__ __forceinline__ void rope_body(const bf16* __restrict__ q, const bf16
   for (int pass = 0; pass < 2; ++pass) {
     const bf16* src = pass ? k : q;
     bf16* dst = pass ? k_out : q_out;
+    const size_t dst_base = Padded && pass ? key_base : base;
 #pragma unroll
     for (int i = 0; i < HALF; i += 2) {
       const float2 xa = load_bf16x2(src + base + i);          // dims i, i+1
       const float2 xb = load_bf16x2(src + base + i + HALF);   // dims i+36, i+37
       // i and i+1 share an axis: the (17,53) pair lands in the i == 16 step.
-      store_bf16x2(dst + base + i, xa.x * c[i] - xb.x * s[i], xa.y * c[i + 1] - xb.y * s[i + 1]);
-      store_bf16x2(dst + base + i + HALF, xb.x * c[i] + xa.x * s[i], xb.y * c[i + 1] + xa.y * s[i + 1]);
+      store_bf16x2(dst + dst_base + i, xa.x * c[i] - xb.x * s[i], xa.y * c[i + 1] - xb.y * s[i + 1]);
+      store_bf16x2(dst + dst_base + i + HALF, xb.x * c[i] + xa.x * s[i], xb.y * c[i + 1] + xa.y * s[i + 1]);
     }
   }
 }
@@ -174,6 +189,20 @@ extern "C" __global__ void __launch_bounds__(256) vision_rope_kernel(
     const int* __restrict__ grid_w, int nblocks, int rows) {
   using namespace vision_rope;
   if (rows <= 0) __trap();
-  guard_blocks(block_rows, grid_h, grid_w, nblocks);
-  rope_body(q, k, q_out, k_out, block_rows, grid_h, grid_w, nblocks, rows);
+  guard_blocks<false>(block_rows, grid_h, grid_w, nblocks, nullptr);
+  rope_body<false>(q, k, q_out, k_out, block_rows, grid_h, grid_w, nblocks, rows, nullptr, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256) vision_rope_padded_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ k_out,
+    const int* __restrict__ block_rows, const int* __restrict__ grid_h,
+    const int* __restrict__ grid_w, int nblocks, int rows, const int* __restrict__ key_bases,
+    int padded_rows) {
+  using namespace vision_rope;
+  if (rows <= 0 || nblocks <= 0 || padded_rows <= rows || key_bases[0] != 0 ||
+      block_rows[nblocks] != rows || key_bases[nblocks] != padded_rows) __trap();
+  guard_blocks<true>(block_rows, grid_h, grid_w, nblocks, key_bases);
+  rope_body<true>(q, k, q_out, k_out, block_rows, grid_h, grid_w, nblocks, rows,
+                  key_bases, padded_rows);
 }
