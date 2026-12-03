@@ -3257,7 +3257,7 @@ impl ParakeetEncoder {
     pub(crate) fn multitanker_encode_step(
         &self,
         session: &mut MultitalkerStream,
-        windows: &[Vec<f32>],
+        windows: &[Cow<'_, [f32]>],
         masks: &MultitalkerMasks<'_>,
         kernels: &MultitalkerKernels<'_>,
         active: &[usize],
@@ -3485,9 +3485,13 @@ impl ParakeetEncoder {
             let mut group_spk = Vec::with_capacity(group.len() * 14);
             let mut group_bg = Vec::with_capacity(rows * group.len());
             for lane in group {
-                group_windows.push(windows[*lane].clone());
+                group_windows.push(Cow::Borrowed(windows[*lane].as_ref()));
                 group_spk.extend_from_slice(&masks.spk[*lane * 14..(*lane + 1) * 14]);
                 group_bg.extend_from_slice(&masks.bg[*lane * rows..(*lane + 1) * rows]);
+            }
+            #[cfg(test)]
+            for (window, &lane) in group_windows.iter().zip(group) {
+                assert!(std::ptr::eq(window.as_ref(), windows[lane].as_ref()));
             }
             let group_masks = MultitalkerMasks {
                 spk: &group_spk,
