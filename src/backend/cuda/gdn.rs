@@ -977,6 +977,12 @@ impl GdnOps {
             matches!(spec.hv, 32 | 48 | 64) && !cw_p2,
             "HIP GDN requires hv32/hv48/hv64 and the FP32 chunked/recurrent policy"
         );
+        // The chunkwise stages use mma.m16n8k16, which traps below sm80.
+        #[cfg(feature = "cuda")]
+        ensure!(
+            !cw_p2 || cubin::capability(ctx)? >= 80,
+            "GDN chunkwise P2 requires an sm80 or later CUDA device"
+        );
 
         #[cfg(feature = "cuda")]
         use cudarc::driver::sys::CUdevice_attribute as Attribute;
