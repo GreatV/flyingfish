@@ -765,6 +765,29 @@ fn build_rocm(repo_root: &Path, out: &Path) {
         .parent()
         .and_then(|p| p.parent())
         .expect("hipcc installation prefix missing");
+    println!("cargo:rerun-if-changed={bridge}");
+    let preprocessed = Command::new(&hipcc)
+        .env("TMPDIR", &temp)
+        .args(["-I"])
+        .arg(prefix.join("include"))
+        .args([
+            "-D__HIP_PLATFORM_AMD__",
+            "-x",
+            "c++",
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-E",
+            "-P",
+            bridge,
+        ])
+        .output()
+        .expect("cannot preprocess HIP properties/Lt ABI bridge");
+    assert!(
+        preprocessed.status.success(),
+        "HIP ABI bridge preprocessing failed: {}",
+        String::from_utf8_lossy(&preprocessed.stderr)
+    );
     let mut abi_hasher = build_cache::Hasher::new();
     abi_hasher.update_str(build_cache::CACHE_SCHEMA);
     abi_hasher.update_str("hip_abi");
@@ -775,12 +798,7 @@ fn build_rocm(repo_root: &Path, out: &Path) {
     for flag in HIP_ABI_FLAGS {
         abi_hasher.update_str(flag);
     }
-    let bridge_deps =
-        build_cache::hash_translation_unit(&mut abi_hasher, repo_root, Path::new(bridge), &[])
-            .expect("cannot hash HIP ABI bridge");
-    for dep in bridge_deps {
-        println!("cargo:rerun-if-changed={dep}");
-    }
+    abi_hasher.update_framed(&preprocessed.stdout);
     let abi_key = abi_hasher.finish_hex();
     let archive = out.join("libff_hip_abi.a");
     let abi_hit = cache_dir
