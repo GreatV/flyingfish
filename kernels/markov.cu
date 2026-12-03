@@ -915,6 +915,10 @@ __device__ __forceinline__ void markov2_p2_body(
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "ff_sm75_f16.cuh"
+#endif
+
 extern "C" __global__ void __launch_bounds__(MK2_NT) markov2_top4_phase2(
     const float* __restrict__ scratch_top4, const float* __restrict__ scratch_lse,
     unsigned* __restrict__ top4, float* __restrict__ logp, float* __restrict__ lse,
@@ -926,8 +930,15 @@ extern "C" __global__ void __launch_bounds__(MK2_NT) markov2_top4_phase2(
 template <typename T>
 __device__ __forceinline__ void sum_argmax_body(const T* base, const T* bias,
                                                void* scores, unsigned* token,
-                                               int vocab, int rounding) {
+                                               int vocab, int rounding, unsigned* fault = nullptr, unsigned row = 0) {
   if (blockDim.x != 1024 || vocab < 4 || rounding < 0 || rounding > 1) __trap();
+  bool invalid = false;
+  if constexpr (sizeof(T) == 4) {
+    if (*fault != 0) {
+      if (threadIdx.x == 0) *token = 0;
+      return;
+    }
+  }
   __shared__ float values[32];
   __shared__ unsigned ids[32];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -950,7 +961,10 @@ __device__ __forceinline__ void sum_argmax_body(const T* base, const T* bias,
         const unsigned token_id = unsigned(i) * unsigned(count) + unsigned(j);
         float score;
         if constexpr (sizeof(T) == 2) score = markov_score(__bfloat162float(b.values[j]), a.values[j], rounding);
-        else score = a.values[j] + b.values[j];
+        else {
+          score = a.values[j] + b.values[j];
+          invalid |= !isfinite(score);
+        }
         combined[j] = score;
         if constexpr (sizeof(T) == 2) rounded.values[j] = __float2bfloat16(score);
         if (score > best || (score == best && token_id < id)) { best = score; id = token_id; }
@@ -970,10 +984,19 @@ __device__ __forceinline__ void sum_argmax_body(const T* base, const T* bias,
   for (size_t v = scalar_begin + tid; v < size_t(vocab); v += 1024) {
     float score;
     if constexpr (sizeof(T) == 2) score = markov_score(__bfloat162float(bias[v]), base[v], rounding);
-    else score = base[v] + bias[v];
+    else {
+      score = base[v] + bias[v];
+      invalid |= !isfinite(score);
+    }
     if (scores && rounding == 0) static_cast<bf16*>(scores)[v] = __float2bfloat16(score);
     else if (scores) static_cast<float*>(scores)[v] = score;
     if (score > best || (score == best && (unsigned)v < id)) { best = score; id = unsigned(v); }
+  }
+  if constexpr (sizeof(T) == 4) {
+    if (__syncthreads_or(invalid)) {
+      if (tid == 0) { *fault = row + 2; *token = 0; }
+      return;
+    }
   }
   for (int offset = 16; offset; offset >>= 1) {
     const float other = __shfl_down_sync(FF_WARP_MASK,best,offset);
@@ -1000,8 +1023,26 @@ extern "C" __global__ void sum_argmax(const bf16* base, const bf16* bias,
 }
 
 extern "C" __global__ void sum_argmax_f32(const float* base, const float* bias,
-                                         float* scores, unsigned* token, int vocab) {
-  sum_argmax_body(base, bias, scores, token, vocab, 1);
+                                         float* scores, unsigned* token, int vocab,
+                                         unsigned* fault, unsigned row) {
+  sum_argmax_body(base, bias, scores, token, vocab, 1, fault, row);
+}
+
+extern "C" __global__ void validate_draft_anchor(unsigned* ids, unsigned* anchor,
+                                                 unsigned* fault, unsigned vocab) {
+  if (blockDim.x != 1 || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.x != 1 || gridDim.y != 1 || gridDim.z != 1 ||
+      ids == nullptr || anchor == nullptr || fault == nullptr || vocab == 0) __trap();
+  const unsigned id = *ids;
+  *fault = id >= vocab;
+  *ids = *anchor = id < vocab ? id : 0;
+}
+
+extern "C" __global__ void guarded_parent_embedding(const unsigned short* table,
+                                                    const unsigned* parent, const unsigned* fault,
+                                                    unsigned short* out, int width) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col < width) out[col] = *fault ? 0 : table[(size_t)*parent * width + col];
 }
 
 template <bool Raw>
@@ -1019,6 +1060,10 @@ __device__ __forceinline__ void concat_dot_body(const bf16* hidden, const bf16* 
   for (int i = tid; i < width + rank; i += 256) {
     const bf16 value = i < width ? hidden[(size_t)row * width + i]
                                  : embeddings[(size_t)parent * rank + i - width];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    if constexpr (Raw) sum += ff_f32_from_f16(value) * ff_f32_from_f16(weight[i]);
+    else
+#endif
     sum += __bfloat162float(value) * __bfloat162float(weight[i]);
   }
   for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(FF_WARP_MASK,sum,offset);
@@ -1050,7 +1095,15 @@ extern "C" __global__ void concat_dot_sigmoid(const bf16* hidden, const bf16* em
 extern "C" __global__ void concat_dot(const bf16* hidden, const bf16* embeddings,
                                       const unsigned* anchor, const unsigned* previous,
                                       const bf16* weight, float* output,
-                                      int rows, int width, int rank, int vocab) {
+                                      int rows, int width, int rank, int vocab, const unsigned* fault) {
+  if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.y != 1 || gridDim.z != 1 || rows < 1 || rows > 64 ||
+      width < 1 || rank < 1 || vocab < 1 || fault == nullptr) __trap();
+  if (blockIdx.x >= (unsigned)rows) return;
+  if (*fault) {
+    if (threadIdx.x == 0) output[blockIdx.x] = __int_as_float(0x7fc00000);
+    return;
+  }
   concat_dot_body<true>(hidden, embeddings, anchor, previous, weight, nullptr,
                         output, rows, width, rank, vocab);
 }

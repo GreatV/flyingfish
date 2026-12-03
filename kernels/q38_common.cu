@@ -43,6 +43,23 @@ extern "C" __global__ void q38_copy_finite_bf16(const __nv_bfloat16* source,
                                                uint64_t count) {
     copy_finite(source, destination, count);
 }
+#if !defined(__HIP__)
+extern "C" __global__ void checked_bf16_to_f16_words(
+    const uint16_t* src, uint16_t* dst, uint64_t count, unsigned* fault) {
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < count; i += (uint64_t)gridDim.x * blockDim.x) {
+        const unsigned word = src[i];
+        const unsigned exponent = (word >> 7) & 255u;
+        if (exponent >= 143u) {
+            atomicOr(fault, 1u);
+            dst[i] = 0;
+        } else {
+            dst[i] = __half_as_ushort(__float2half_rn(__uint_as_float(word << 16)));
+        }
+    }
+}
+#endif
+
 extern "C" __global__ void copy_finite_f32(const float* source, float* destination, uint64_t count) {
     copy_finite(source, destination, count);
 }

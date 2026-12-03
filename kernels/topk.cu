@@ -67,3 +67,57 @@ void dsa_bounded_topk2048(const float* scores, const int* ids, int candidates,
                           int keep, int* selected, float* values, float* margins) {
     dsa_select_scores<2048>(scores, ids, candidates, keep, selected, values, margins);
 }
+
+namespace {
+struct TopTwo {
+    unsigned long long first, second;
+
+    __device__ void merge(unsigned long long a, unsigned long long b) {
+        if (a > first) {
+            second = first > b ? first : b;
+            first = a;
+        } else if (a > second) {
+            second = a;
+        }
+    }
+
+    __device__ void reduce_warp() {
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const auto a = __shfl_down_sync(FF_WARP_MASK, first, offset);
+            const auto b = __shfl_down_sync(FF_WARP_MASK, second, offset);
+            merge(a, b);
+        }
+    }
+};
+}
+
+// Result words are the winning ID and the two original F32 scores. Bit 31 of the ID marks a nonfinite input.
+extern "C" __global__ __launch_bounds__(256)
+void finite_top_two_f32(const float* scores, unsigned* result, int count) {
+    if (!scores || !result || count < 2 || blockDim.x != 256 || blockDim.y != 1 ||
+        blockDim.z != 1 || gridDim.x != 1 || gridDim.y != 1 || gridDim.z != 1) {
+        __trap(); return;
+    }
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    TopTwo best = {};
+    for (unsigned i = threadIdx.x; i < unsigned(count); i += 256) {
+        const float score = scores[i];
+        const unsigned bits = score == 0.0f ? 0u : __float_as_uint(score);
+        const unsigned order = !isfinite(score) ? ~0u :
+            (bits & 0x80000000u ? ~bits : bits ^ 0x80000000u);
+        best.merge((static_cast<unsigned long long>(order) << 32) | ~i, 0);
+    }
+    best.reduce_warp();
+    __shared__ TopTwo winners[8];
+    if (lane == 0) winners[warp] = best;
+    __syncthreads();
+    if (warp != 0) return;
+    best = lane < 8 ? winners[lane] : TopTwo{};
+    best.reduce_warp();
+    if (lane == 0) {
+        const unsigned first = ~unsigned(best.first), second = ~unsigned(best.second);
+        result[0] = first | (best.first >> 32 == ~0u ? 0x80000000u : 0u);
+        result[1] = __float_as_uint(scores[first]);
+        result[2] = __float_as_uint(scores[second]);
+    }
+}
