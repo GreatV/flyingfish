@@ -966,7 +966,9 @@ __device__ __forceinline__ void sum_argmax_body(const T* base, const T* bias,
           invalid |= !isfinite(score);
         }
         combined[j] = score;
-        if constexpr (sizeof(T) == 2) rounded.values[j] = __float2bfloat16(score);
+        if constexpr (sizeof(T) == 2) {
+          if (scores && rounding == 0) rounded.values[j] = __float2bfloat16(score);
+        }
         if (score > best || (score == best && token_id < id)) { best = score; id = token_id; }
       }
       if constexpr (sizeof(T) == 2) {

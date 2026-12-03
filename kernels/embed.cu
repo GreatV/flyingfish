@@ -176,6 +176,35 @@ extern "C" __global__ void per_layer_projection(const __nv_bfloat16* context,
     const __nv_bfloat16 cs = __float2bfloat16_rn(context_scale);
     __shared__ float partial[4];
     float sum = 0.0f;
+    if (width <= 256) {
+        const int d0 = threadIdx.x;
+        const int d1 = threadIdx.x + 128;
+        float x0 = 0.0f;
+        float x1 = 0.0f;
+        if (d0 < width) {
+            x0 = __bfloat162float(__hmul(context[context_base + d0], cs));
+            sum += x0 * x0;
+        }
+        if (d1 < width) {
+            x1 = __bfloat162float(__hmul(context[context_base + d1], cs));
+            sum += x1 * x1;
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(FF_WARP_MASK, sum, offset);
+        if ((threadIdx.x & 31) == 0) partial[threadIdx.x >> 5] = sum;
+        __syncthreads();
+        if (threadIdx.x < 4) {
+            float x = partial[threadIdx.x];
+            for (int offset = 2; offset > 0; offset >>= 1)
+                x += __shfl_xor_sync(FF_WARP_MASK & 0xf, x, offset);
+            if (threadIdx.x == 0) partial[0] = x;
+        }
+        __syncthreads();
+        const float rstd = rsqrtf(partial[0] / width + eps);
+        if (d0 < width) out[out_base + d0] = __float2bfloat16_rn(x0 * rstd * __bfloat162float(wn[d0]));
+        if (d1 < width) out[out_base + d1] = __float2bfloat16_rn(x1 * rstd * __bfloat162float(wn[d1]));
+        return;
+    }
     for (int d = threadIdx.x; d < width; d += blockDim.x) {
         const float x = __bfloat162float(__hmul(context[context_base + d], cs));
         sum += x * x;

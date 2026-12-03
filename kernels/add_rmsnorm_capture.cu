@@ -132,10 +132,8 @@ __device__ __forceinline__ void add_rmsnorm_capture_row(const bf16* __restrict__
                 ld_vec<VEC>(res + idx, b);
                 bf16 s[VEC];
 #pragma unroll
-                for (int j = 0; j < VEC; ++j) {
-                    s[j] = __float2bfloat16(b[j] + a[j]);
-                    res_out[idx + j] = s[j];
-                }
+                for (int j = 0; j < VEC; ++j) s[j] = __float2bfloat16(b[j] + a[j]);
+                st_vec_bf16<VEC>(res_out + idx, s);
                 st_vec_bf16<VEC>(cap + idx, s);
 #pragma unroll
                 for (int j = 0; j < VEC; ++j) {
@@ -152,10 +150,8 @@ __device__ __forceinline__ void add_rmsnorm_capture_row(const bf16* __restrict__
             ld_vec<VEC>(res + idx, b);
             bf16 s[VEC];
 #pragma unroll
-            for (int j = 0; j < VEC; ++j) {
-                s[j] = __float2bfloat16(b[j] + a[j]);
-                res_out[idx + j] = s[j];
-            }
+            for (int j = 0; j < VEC; ++j) s[j] = __float2bfloat16(b[j] + a[j]);
+            st_vec_bf16<VEC>(res_out + idx, s);
             st_vec_bf16<VEC>(cap + idx, s);
 #pragma unroll
             for (int j = 0; j < VEC; ++j) {
