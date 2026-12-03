@@ -505,7 +505,7 @@ pub(crate) enum FillCast {
 }
 
 fn weight_fill_cast(fp16: bool, entry: &TensorEntry) -> FillCast {
-    if fp16 && entry.quant.is_none() && entry.dtype == Dtype::BF16 {
+    if fp16 && matches!(entry.quant, None | Some(GgmlType::Bf16)) && entry.dtype == Dtype::BF16 {
         FillCast::Bf16ToFp16
     } else {
         FillCast::Raw
@@ -1346,7 +1346,7 @@ fn check_filled_tier(
     checks: &[FillCheck],
 ) -> Result<()> {
     for check in checks {
-        if check.quant.is_some() {
+        if matches!(check.quant, Some(GgmlType::F16 | GgmlType::Q4_0)) {
             continue;
         }
         ensure!(
@@ -1548,10 +1548,12 @@ impl EntryReader {
         stream: &Arc<CudaStream>,
         name: &str,
         entry: &TensorEntry,
+        fp16: bool,
     ) -> Result<CudaSlice<u8>> {
         let bytes = self.read(name, entry)?;
-        quant_source_finite(name, entry, bytes)?;
-        let mut buffer = stream.alloc_zeros::<u8>(entry.bytes)?;
+        quant_source_finite(name, entry, bytes, fp16)?;
+        // SAFETY: the full allocation receives the validated source bytes on this stream.
+        let mut buffer = unsafe { stream.alloc::<u8>(bytes.len())? };
         {
             let (pointer, _record) = buffer.device_ptr_mut(stream);
             unsafe {
@@ -1734,7 +1736,7 @@ impl EntryReader {
             FillCast::Bf16ToFp16 => {
                 ensure!(
                     entry.dtype == Dtype::BF16
-                        && entry.quant.is_none()
+                        && matches!(entry.quant, None | Some(GgmlType::Bf16))
                         && src_offset.is_multiple_of(2)
                         && src_len.is_multiple_of(2),
                     "{name}: BF16 to FP16 fill source"
@@ -1871,6 +1873,7 @@ impl AdalnTable {
         let width = 6 * spec.hidden;
         let modulation = width * MODALITIES as usize;
         let mut source = Source::new(transformer_dir, manifest, d.info.arch.fp16_stored_half());
+        let check = GgufFp16Check::for_source(s, &source)?;
         let hyperflow = spec.is_hyperflow()?;
         let time = AdalnTimeEmbedder {
             linear_1_weight: source.host_f32(
@@ -1993,13 +1996,18 @@ impl AdalnTable {
                     )?;
                 }
             }
+            let input = matrix(&x, s, timesteps, spec.time_dim)?;
+            let output = matrix(&y, s, timesteps, compact)?;
             blas.linear_biased(
                 matrix(&weight, s, compact, spec.time_dim)?,
                 vector(&bias, s)?,
-                matrix(&x, s, timesteps, spec.time_dim)?,
-                &mut TensorMut(matrix(&y, s, timesteps, compact)?),
+                input,
+                &mut TensorMut(output),
                 mode,
             )?;
+            if let Some(check) = &check {
+                check.scan(s, check.register([weight_name])?, input, output)?;
+            }
             for (pair, &(t, tag)) in plan.pairs.iter().enumerate() {
                 let source = adaln_pair_offset(&tags, width, t, tag)?;
                 let target = (layer * plan.pairs.len() + pair) * width;
@@ -2024,13 +2032,24 @@ impl AdalnTable {
             vector(&norm_bias, s)?,
             mode,
         )?;
+        let input = matrix(&x, s, timesteps, spec.time_dim)?;
+        let output = matrix(&norm_out, s, timesteps, norm)?;
         blas.linear_biased(
             matrix(&norm_weight, s, norm, spec.time_dim)?,
             vector(&norm_bias, s)?,
-            matrix(&x, s, timesteps, spec.time_dim)?,
-            &mut TensorMut(matrix(&norm_out, s, timesteps, norm)?),
+            input,
+            &mut TensorMut(output),
             mode,
         )?;
+        if let Some(check) = &check {
+            check.scan(
+                s,
+                check.register(["norm_out.linear.weight".to_owned()])?,
+                input,
+                output,
+            )?;
+            check.finish(s)?;
+        }
         s.synchronize()?;
         for (name, table) in [("adaln.blocks", &blocks), ("adaln.norm_out", &norm_out)] {
             ensure!(
@@ -2523,6 +2542,7 @@ pub(crate) struct BlockWeights {
     norm_q: VectorWeight<bf16>,
     norm_k: VectorWeight<bf16>,
     linears: [BlockLinear; 6],
+    gguf_check: Option<(Rc<GgufFp16Check>, u32)>,
     storage: Option<CudaSlice<bf16>>,
     dropped: bool,
     qkv_a: CudaSlice<bf16>,
@@ -2539,6 +2559,21 @@ pub(crate) struct BlockWeights {
 }
 
 impl BlockWeights {
+    fn apply_projection(
+        &self,
+        c: &BlockContext<'_>,
+        index: usize,
+        x: Tensor<bf16, 2>,
+        y: Tensor<bf16, 2>,
+        scratch: Option<StoredPtrs>,
+    ) -> Result<()> {
+        apply_linear(c, &self.linears[index], x, y, scratch)?;
+        if let Some((check, first)) = &self.gguf_check {
+            check.scan(c.s, first + u32::try_from(index)?, x, y)?;
+        }
+        Ok(())
+    }
+
     fn device_bytes(&self) -> usize {
         let norms = self.norm1.owned_bytes()
             + self.norm2.owned_bytes()
@@ -2561,11 +2596,85 @@ impl BlockWeights {
     }
 }
 
+/// One GGUF execution's first failing FP16 projection. Zero is the clean state.
+struct GgufFp16Check {
+    scan: CudaFunction,
+    fault: std::cell::RefCell<CudaSlice<u32>>,
+    names: std::cell::RefCell<Vec<String>>,
+}
+
+impl GgufFp16Check {
+    fn for_source(s: &Arc<CudaStream>, source: &Source<'_>) -> Result<Option<Rc<Self>>> {
+        if !source.fp16_weights || !source.manifest.entries.values().any(|e| e.quant.is_some()) {
+            return Ok(None);
+        }
+        Ok(Some(Rc::new(Self {
+            scan: cubin::module(s.context(), "q4_0_linear")?.load_function("gguf_check_fp16_io")?,
+            fault: std::cell::RefCell::new(s.alloc_zeros::<u32>(1)?),
+            names: std::cell::RefCell::new(Vec::new()),
+        })))
+    }
+
+    fn register(&self, names: impl IntoIterator<Item = String>) -> Result<u32> {
+        let mut registered = self.names.borrow_mut();
+        let first = u32::try_from(registered.len())?
+            .checked_add(1)
+            .context("GGUF projection tag")?;
+        registered.extend(names);
+        u32::try_from(registered.len())?;
+        Ok(first)
+    }
+
+    fn scan(
+        &self,
+        s: &Arc<CudaStream>,
+        tag: u32,
+        x: Tensor<bf16, 2>,
+        y: Tensor<bf16, 2>,
+    ) -> Result<()> {
+        let [rows, k] = x.shape;
+        let n = y.shape[1];
+        ensure!(
+            y.shape[0] == rows && x.stride[1] == 1 && y.stride[1] == 1,
+            "GGUF projection I/O shape or stride"
+        );
+        let count = usize::try_from(u64::from(rows) * u64::from(k.max(n)))?;
+        let mut fault = self.fault.borrow_mut();
+        unsafe {
+            s.launch_builder(&self.scan)
+                .arg(&x.ptr)
+                .arg(&y.ptr)
+                .arg(&rows)
+                .arg(&k)
+                .arg(&n)
+                .arg(&x.stride[0])
+                .arg(&y.stride[0])
+                .arg(&tag)
+                .arg(&mut *fault)
+                .launch(flat(count))?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, s: &Arc<CudaStream>) -> Result<()> {
+        let tag = s.clone_dtoh(&*self.fault.borrow())?[0];
+        if tag != 0 {
+            let names = self.names.borrow();
+            let name = names
+                .get(tag as usize - 1)
+                .context("unknown GGUF projection tag")?;
+            bail!("{name}: nonfinite FP16 projection input or output");
+        }
+        Ok(())
+    }
+}
+
 /// A checkpoint directory read through its manifest.
 pub(crate) struct Source<'a> {
     reader: EntryReader,
     manifest: &'a TensorManifest,
     fp16_weights: bool,
+    gguf_check: Option<Rc<GgufFp16Check>>,
     quant: OnceLock<QuantKernels>,
     vectors: Option<(VectorArenaLayout, Arc<CudaSlice<u8>>)>,
     #[cfg(test)]
@@ -2578,6 +2687,7 @@ impl<'a> Source<'a> {
             reader: EntryReader::new(dir),
             manifest,
             fp16_weights,
+            gguf_check: None,
             quant: OnceLock::new(),
             vectors: None,
             #[cfg(test)]
@@ -2618,8 +2728,24 @@ impl<'a> Source<'a> {
                 self.reader
                     .upload(s, name, entry, destination, self.fp16_weights)
             }
+            GgmlType::F16 if self.fp16_weights => {
+                ensure!(
+                    T::DTYPE == Dtype::BF16
+                        && entry.dtype == T::DTYPE
+                        && destination.len().checked_mul(2) == Some(entry.bytes),
+                    "{name}: F16 source does not fill its runtime half destination"
+                );
+                let bytes = self.reader.read(name, entry)?;
+                quant_source_finite(name, entry, bytes, true)?;
+                let (pointer, _record) = destination.device_ptr_mut(s);
+                unsafe { super::copy::htod_async(pointer, bytes, s) }
+            }
             GgmlType::F16 | GgmlType::Q4_0 => {
-                let src = self.reader.read_device(s, name, entry)?;
+                ensure!(
+                    entry.dtype == T::DTYPE,
+                    "{name}: mismatched dequantized destination"
+                );
+                let src = self.reader.read_device(s, name, entry, self.fp16_weights)?;
                 let kernels = self.quant_kernels(s)?;
                 let elements = destination.len();
                 let (pointer, _record) = destination.device_ptr_mut(s);
@@ -2992,7 +3118,16 @@ impl BlockWeights {
         for linear in &linears {
             linear.retain_resident(s)?;
         }
+        let gguf_check = base
+            .gguf_check
+            .as_ref()
+            .map(|check| -> Result<_> {
+                let first = check.register(LINEAR_ROLES.map(|role| format!("{block}.{role}")))?;
+                Ok((Rc::clone(check), first))
+            })
+            .transpose()?;
         Ok(Self {
+            gguf_check,
             q_b,
             k_b,
             v_b,
@@ -3036,6 +3171,7 @@ impl BlockWeights {
             norm_k: base.vector(s, &format!("{block}.attn.norm_k.weight"), spec.head_dim)?,
             linears,
             storage: None,
+            gguf_check: None,
             dropped: true,
             qkv_a: empty()?,
             q_b: empty()?,
@@ -4707,7 +4843,7 @@ fn block_forward_tail<const LORA: bool>(
             ptrs.rotate = work.rotate[index];
             ptrs
         });
-        apply_linear(c, &w.linears[index], x, y, scratch)
+        w.apply_projection(c, index, x, y, scratch)
     };
     if skip_norm1 {
         ensure!(
@@ -4957,7 +5093,7 @@ fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
                 .blas
                 .linear_row_family(*weight, x, &mut TensorMut(y), 1.0, 0.0);
         }
-        apply_linear(c, &w.linears[index], x, y, scratch)
+        w.apply_projection(c, index, x, y, scratch)
     };
     for start in (0..rows).step_by(chunk) {
         let n = chunk.min(rows - start);
@@ -6265,7 +6401,7 @@ pub(super) struct DenseSizing {
 
 /// Sizing of a manifest's dense linears: a dequantized entry's device slot holds its BF16 tile, a pass-through
 /// entry's holds its stored bytes, and a stored type with no device path is an error.
-fn dense_sizing(manifest: &TensorManifest, layers: usize) -> Result<DenseSizing> {
+fn dense_sizing(manifest: &TensorManifest, layers: usize, fp16: bool) -> Result<DenseSizing> {
     let mut device_layers = vec![0usize; layers];
     let mut source_layers = vec![0usize; layers];
     let mut fill_largest = vec![0usize; layers];
@@ -6286,7 +6422,7 @@ fn dense_sizing(manifest: &TensorManifest, layers: usize) -> Result<DenseSizing>
             shards.insert(entry.shard.as_str());
             tensors += 1;
             largest = largest.max(device_bytes);
-            if dequantizes(entry.quant) {
+            if dequantizes(entry.quant, fp16) {
                 dequant_layer[index] = true;
             }
         }
@@ -6305,7 +6441,7 @@ fn dense_sizing(manifest: &TensorManifest, layers: usize) -> Result<DenseSizing>
     let transient = manifest
         .entries
         .iter()
-        .filter(|(_, entry)| entry.load && dequantizes(entry.quant))
+        .filter(|(_, entry)| entry.load && dequantizes(entry.quant, fp16))
         .map(|(_, entry)| entry.bytes)
         .max()
         .unwrap_or(0);
@@ -7351,6 +7487,7 @@ struct SampleTrace {
 /// VRAM and host budgets (resident, or device slots fed from pinned host memory or the disk tier).
 /// A HyperFlow kept block loads its stored int8, low-rank, or dense factor. A dropped block is identity.
 pub(crate) struct Dit {
+    context_check: Option<(Rc<GgufFp16Check>, u32)>,
     ranges: Ranges,
     proj_in: [CudaSlice<f32>; 2],
     audio_proj_in: [CudaSlice<f32>; 2],
@@ -8203,6 +8340,17 @@ impl Dit {
         );
         let s = &d.stream;
         let runtime = blas.runtime().map(Path::to_path_buf);
+        base.gguf_check = GgufFp16Check::for_source(s, &base)?;
+        let context_check = base
+            .gguf_check
+            .as_ref()
+            .map(|check| -> Result<_> {
+                Ok((
+                    Rc::clone(check),
+                    check.register(["context_embedder.weight".to_owned()])?,
+                ))
+            })
+            .transpose()?;
         let ranges = Ranges::of(layout)?;
         let (h, r) = (spec.hidden, rank);
         let patch = spec.video_row_width();
@@ -8352,11 +8500,12 @@ impl Dit {
             + text_work.device_bytes()
             + flash.allocated_bytes()
             + text_flash.allocated_bytes()
-            + ws_growth;
+            + ws_growth
+            + usize::from(context_check.is_some()) * size_of::<u32>();
         budget.charge_device("dit_fixed", fixed_non_ffn)?;
         budget.charge_device("dit_initial_ffn", work.ffn_device_bytes())?;
 
-        let sizing = dense_sizing(base.manifest, spec.layers)?;
+        let sizing = dense_sizing(base.manifest, spec.layers, base.fp16_weights)?;
         let lora_bytes = if hyperflow {
             0
         } else {
@@ -8610,6 +8759,7 @@ impl Dit {
         require_resident_norms(s, &blocks, &norm_out, h)?;
         let dit = Self {
             ranges,
+            context_check,
             proj_in,
             audio_proj_in,
             proj_out,
@@ -8780,13 +8930,18 @@ impl Dit {
     fn refine_text(&mut self, c: &BlockContext<'_>, text: &CudaSlice<bf16>) -> Result<()> {
         let (s, spec, r) = (c.s, c.spec, self.ranges);
         let h = spec.hidden;
+        let x = matrix(text, s, r.text, spec.text_dim)?;
+        let y = matrix(&self.text, s, r.text, h)?;
         c.blas.linear_biased(
             matrix(&self.context[0], s, h, spec.text_dim)?,
             vector(&self.context[1], s)?,
-            matrix(text, s, r.text, spec.text_dim)?,
-            &mut TensorMut(matrix(&self.text, s, r.text, h)?),
+            x,
+            &mut TensorMut(y),
             LinearBiasMode::BeforeOutputRound,
         )?;
+        if let Some((check, tag)) = &self.context_check {
+            check.scan(s, *tag, x, y)?;
+        }
         for refiner in &self.refiners {
             if spec.is_hyperflow()? {
                 forward_block::<false>(
@@ -8835,6 +8990,24 @@ impl Dit {
     }
 
     fn evaluate(
+        &mut self,
+        c: &BlockContext<'_>,
+        adaln: &AdalnTable,
+        (pairs, timesteps): (u32, u32),
+        inputs: &StepInputs<'_>,
+        refine_text: bool,
+    ) -> Result<()> {
+        if let Some((check, _)) = &self.context_check {
+            c.s.memset_zeros(&mut *check.fault.borrow_mut())?;
+        }
+        let result = self.evaluate_layers(c, adaln, (pairs, timesteps), inputs, refine_text);
+        if let Some((check, _)) = &self.context_check {
+            check.finish(c.s)?;
+        }
+        result
+    }
+
+    fn evaluate_layers(
         &mut self,
         c: &BlockContext<'_>,
         adaln: &AdalnTable,
@@ -9383,7 +9556,7 @@ impl ImageDit {
             + ws_growth;
         budget.charge_device("image_dit_fixed", fixed_non_ffn)?;
         budget.charge_device("image_dit_initial_ffn", work.ffn_device_bytes())?;
-        let sizing = dense_sizing(manifest, spec.layers)?;
+        let sizing = dense_sizing(manifest, spec.layers, base.fp16_weights)?;
         let owned =
             spec.layers * 2 * (2 * h + 2 * spec.head_dim) + sizing.staging + sizing.transient;
         let name = |layer| format!("transformer_blocks.{layer}");

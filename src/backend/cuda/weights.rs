@@ -1850,7 +1850,7 @@ impl QuantKernels {
         match entry.quant.context("quantized entry")? {
             GgmlType::F16 => {
                 ensure!(
-                    dtype == Dtype::BF16,
+                    dtype == Dtype::BF16 && elements.checked_mul(2) == Some(entry.bytes),
                     "{name}: F16 GGUF source cannot fill a {dtype:?} buffer"
                 );
                 let n = elements as u64;
@@ -1865,7 +1865,7 @@ impl QuantKernels {
             GgmlType::Q4_0 => {
                 let blocks = entry.bytes / 18;
                 ensure!(
-                    blocks * 18 == entry.bytes && blocks * 32 == elements,
+                    entry.bytes.is_multiple_of(18) && blocks.checked_mul(32) == Some(elements),
                     "{name}: {} source bytes do not fill a {elements}-element buffer",
                     entry.bytes
                 );
@@ -1875,6 +1875,14 @@ impl QuantKernels {
                         "{name}: swap_halves needs a 2-D BF16 tensor"
                     );
                     let (rows, cols) = (entry.shape[0] as u64, entry.shape[1] as u64);
+                    ensure!(
+                        rows > 0
+                            && rows.is_multiple_of(2)
+                            && cols > 0
+                            && cols.is_multiple_of(32)
+                            && entry.shape[0].checked_mul(entry.shape[1]) == Some(elements),
+                        "{name}: invalid Q4_0 swap dimensions"
+                    );
                     unsafe {
                         s.launch_builder(&self.swap_halves)
                             .arg(&source)
@@ -1910,16 +1918,40 @@ impl QuantKernels {
 }
 
 /// Whether a stored GGUF type dequantizes into its device slot; the other accepted types pass through.
-pub(crate) fn dequantizes(quant: Option<GgmlType>) -> bool {
-    matches!(quant, Some(GgmlType::Q4_0 | GgmlType::F16))
+pub(crate) fn dequantizes(quant: Option<GgmlType>, fp16: bool) -> bool {
+    matches!(quant, Some(GgmlType::Q4_0)) || (!fp16 && quant == Some(GgmlType::F16))
 }
 
 /// Device slot bytes of a streamed linear: the BF16 tile for a dequantized entry, the stored bytes otherwise.
 pub(crate) fn device_slot_bytes(name: &str, entry: &TensorEntry) -> Result<usize> {
     match entry.quant {
-        Some(quant) if dequantizes(Some(quant)) => {
+        Some(GgmlType::F16 | GgmlType::Q4_0) => {
             ensure!(entry.shape.len() == 2, "{name}: quantized entry is not 2-D");
-            Ok(2 * entry.shape[0] * entry.shape[1])
+            let elements = entry.shape[0]
+                .checked_mul(entry.shape[1])
+                .context("GGUF element count")?;
+            let width = match (entry.quant, entry.dtype) {
+                (Some(GgmlType::F16), Dtype::BF16) => {
+                    ensure!(
+                        elements.checked_mul(2) == Some(entry.bytes),
+                        "{name}: invalid F16 source extent"
+                    );
+                    2
+                }
+                (Some(GgmlType::Q4_0), Dtype::BF16 | Dtype::F32) => {
+                    ensure!(
+                        entry.bytes.is_multiple_of(18)
+                            && elements.is_multiple_of(32)
+                            && entry.bytes / 18 == elements / 32,
+                        "{name}: invalid Q4_0 source extent"
+                    );
+                    if entry.dtype == Dtype::F32 { 4 } else { 2 }
+                }
+                _ => bail!("{name}: unsupported GGUF slot dtype {:?}", entry.dtype),
+            };
+            elements
+                .checked_mul(width)
+                .with_context(|| format!("{name}: GGUF slot size overflow"))
         }
         Some(GgmlType::F32 | GgmlType::Bf16) => Ok(entry.bytes),
         Some(other) => bail!("{name}: quantized entry type {other:?} has no device path"),
@@ -1927,10 +1959,19 @@ pub(crate) fn device_slot_bytes(name: &str, entry: &TensorEntry) -> Result<usize
     }
 }
 
-/// Finiteness of a quantized entry's stored source: every F16 value for F16, each 18-byte Q4_0 block's scale.
-pub(crate) fn quant_source_finite(name: &str, entry: &TensorEntry, bytes: &[u8]) -> Result<()> {
+/// The immutable source is finite and Q4_0 products fit the physical destination.
+pub(crate) fn quant_source_finite(
+    name: &str,
+    entry: &TensorEntry,
+    bytes: &[u8],
+    fp16: bool,
+) -> Result<()> {
+    ensure!(
+        entry.bytes == bytes.len(),
+        "{name}: incomplete stored tensor"
+    );
     match entry.quant {
-        None if entry.dtype == safetensors::Dtype::F32 => {
+        None | Some(GgmlType::F32) if entry.dtype == Dtype::F32 => {
             let (words, rest) = bytes.as_chunks::<4>();
             ensure!(
                 rest.is_empty() && words.iter().all(|v| f32::from_le_bytes(*v).is_finite()),
@@ -1957,24 +1998,43 @@ pub(crate) fn quant_source_finite(name: &str, entry: &TensorEntry, bytes: &[u8])
                 rest.is_empty(),
                 "{name}: Q4_0 source is not a whole number of blocks"
             );
-            ensure!(
-                blocks
+            if !fp16 || entry.dtype == Dtype::F32 {
+                if let Some(i) = blocks
                     .iter()
-                    .all(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).is_finite()),
-                "{name}: nonfinite Q4_0 scale"
-            );
+                    .position(|b| (u16::from_le_bytes([b[0], b[1]]) & 0x7c00) == 0x7c00)
+                {
+                    bail!("{name}: nonfinite Q4_0 scale in block {i}");
+                }
+                return Ok(());
+            }
+            for (i, block) in blocks.iter().enumerate() {
+                let bits = u16::from_le_bytes([block[0], block[1]]);
+                if bits & 0x7fff > half::f16::from_f32_const(8188.0).to_bits() {
+                    let scale = half::f16::from_bits(bits).to_f32();
+                    ensure!(
+                        scale.is_finite(),
+                        "{name}: nonfinite Q4_0 scale in block {i}"
+                    );
+                    for (j, &packed) in block[2..].iter().enumerate() {
+                        for (lane, code) in [(j, packed & 15), (j + 16, packed >> 4)] {
+                            let value = scale * (i32::from(code) - 8) as f32;
+                            ensure!(
+                                half::f16::from_f32(value).is_finite(),
+                                "{name}: Q4_0 block {i} lane {lane} exceeds FP16 range"
+                            );
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
     Ok(())
 }
 
-/// Rewrites BF16 entries in a disk-tier layer. F32, I8, U8, and quantized entries stay.
+/// Rewrites stored BF16 entries to the disk tier’s physical FP16 format.
 fn rewrite_fp16_weights(layer: &DenseLayer, bytes: &mut [u8], report: bool) -> Result<()> {
-    for entry in &layer.entries {
-        if entry.narrow_f32 || entry.entry.quant.is_some() || entry.entry.dtype != Dtype::BF16 {
-            continue;
-        }
+    for entry in layer.entries.iter().filter(|entry| entry.stores_bf16()) {
         let end = entry
             .source_offset
             .checked_add(entry.entry.bytes)
@@ -1990,10 +2050,28 @@ fn rewrite_fp16_weights(layer: &DenseLayer, bytes: &mut [u8], report: bool) -> R
 }
 
 /// Finiteness of a streamed layer's quantized source, over every entry's stored bytes.
-fn check_layer_source(layer: &DenseLayer, source: &[u8]) -> Result<()> {
+fn check_layer_source(layer: &DenseLayer, source: &[u8], fp16: bool) -> Result<()> {
     for entry in &layer.entries {
-        let bytes = &source[entry.source_offset..entry.source_offset + entry.entry.bytes];
-        quant_source_finite(&entry.name, &entry.entry, bytes)?;
+        let end = entry
+            .source_offset
+            .checked_add(entry.entry.bytes)
+            .context("GGUF source offset overflow")?;
+        let bytes = source
+            .get(entry.source_offset..end)
+            .with_context(|| format!("{}: source exceeds streamed layer", entry.name))?;
+        quant_source_finite(&entry.name, &entry.entry, bytes, fp16)?;
+        if entry.entry.quant == Some(GgmlType::Bf16) && !fp16 {
+            ensure!(
+                bytes.len().is_multiple_of(2)
+                    && bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|v| bf16::from_le_bytes(*v).is_finite()),
+                "{}: nonfinite BF16 source",
+                entry.name
+            );
+        }
     }
     Ok(())
 }
@@ -2006,7 +2084,16 @@ struct DenseEntry {
     narrow_f32: bool,
 }
 
+impl DenseEntry {
+    fn stores_bf16(&self) -> bool {
+        !self.narrow_f32
+            && self.entry.dtype == Dtype::BF16
+            && matches!(self.entry.quant, None | Some(GgmlType::Bf16))
+    }
+}
+
 struct DenseLayer {
+    rewrite_fp16: bool,
     slot: Option<usize>,
     next: Option<usize>,
     next_disk: Option<usize>,
@@ -2754,6 +2841,7 @@ impl DenseStreaming {
             .slots
             .iter()
             .map(|&slot| DenseLayer {
+                rewrite_fp16: false,
                 slot,
                 next: None,
                 next_disk: None,
@@ -2785,7 +2873,7 @@ impl DenseStreaming {
             } else {
                 device_slot_bytes(name, entry)?
             };
-            layer.needs_staging |= narrow_f32 || dequantizes(entry.quant);
+            layer.needs_staging |= narrow_f32 || dequantizes(entry.quant, fp16_weights);
             layer.bytes = layer
                 .bytes
                 .checked_add(device_bytes)
@@ -2873,6 +2961,9 @@ impl DenseStreaming {
         let mut next = None;
         let mut next_disk = first_disk;
         for (index, layer) in layers.iter_mut().enumerate().rev() {
+            layer.rewrite_fp16 = fp16_weights
+                && !plan.host[index]
+                && layer.entries.iter().any(DenseEntry::stores_bf16);
             layer.next = next;
             layer.next_disk = next_disk;
             if layer.slot.is_some() {
@@ -2989,7 +3080,7 @@ impl DenseStreaming {
             .transpose()?;
         let entries = || layers.iter().flat_map(|layer| &layer.entries);
         let quant = entries()
-            .any(|entry| dequantizes(entry.entry.quant))
+            .any(|entry| dequantizes(entry.entry.quant, fp16_weights))
             .then(|| QuantKernels::new(&d.ctx))
             .transpose()?;
         let narrow_f32 = if entries().any(|entry| entry.narrow_f32) {
@@ -3185,6 +3276,11 @@ impl DenseStreaming {
         })
     }
 
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn disk_rewrite_bytes(&self) -> usize {
+        self.fp16_scratch.len()
+    }
+
     /// Worker count of the disk supply; 0 for a tier without disk layers.
     pub(crate) fn supply_workers(&self) -> usize {
         self.supply
@@ -3241,7 +3337,7 @@ impl DenseStreaming {
         if let Some(host) = &self.layers[index].host {
             let source = &host.as_slice()?[..source_bytes];
             if check_source {
-                check_layer_source(&self.layers[index], source)?;
+                check_layer_source(&self.layers[index], source, self.fp16_weights)?;
             }
             unsafe {
                 super::copy::htod_async(source_pointer, source, &self.upload)?;
@@ -3256,43 +3352,28 @@ impl DenseStreaming {
             // SAFETY: the slot holds `source_bytes` initialized bytes until the retire.
             let raw = unsafe { std::slice::from_raw_parts(base, source_bytes) };
             if check_source {
-                check_layer_source(&self.layers[index], raw)?;
+                check_layer_source(&self.layers[index], raw, self.fp16_weights)?;
             }
-            let fp16 = self.fp16_weights;
-            if fp16 {
-                // The previous HtoD from fp16_scratch has finished before that buffer is reused.
+            let payload = if self.layers[index].rewrite_fp16 {
+                // The previous transfer from scratch completes before the host writes it again.
                 self.upload.synchronize()?;
-            }
-            let mut scratch = if fp16 {
-                std::mem::take(&mut self.fp16_scratch)
-            } else {
-                Vec::new()
-            };
-            if fp16 {
-                if scratch.len() < source_bytes {
-                    scratch.resize(source_bytes, 0);
+                if self.fp16_scratch.len() < source_bytes {
+                    self.fp16_scratch.resize(source_bytes, 0);
                 }
-                scratch[..source_bytes].copy_from_slice(raw);
-                rewrite_fp16_weights(
-                    &self.layers[index],
-                    &mut scratch[..source_bytes],
-                    check_source,
-                )?;
-            }
-            let payload = if fp16 { &scratch[..source_bytes] } else { raw };
+                let scratch = &mut self.fp16_scratch[..source_bytes];
+                scratch.copy_from_slice(raw);
+                rewrite_fp16_weights(&self.layers[index], scratch, check_source)?;
+                &*scratch
+            } else {
+                raw
+            };
             unsafe {
                 super::copy::htod_async(source_pointer, payload, &self.upload)?;
-            }
-            if fp16 {
-                self.fp16_scratch = scratch;
             }
             self.supply
                 .as_ref()
                 .context("dense disk supply missing after demand")?
                 .retire(index, slot, &self.upload)?;
-        }
-        if check_source {
-            self.layers[index].checked = true;
         }
         if needs_staging {
             for entry in &self.layers[index].entries {
@@ -3311,7 +3392,7 @@ impl DenseStreaming {
                             .arg(&count)
                             .launch(super::ops::flat(count as usize))?;
                     }
-                } else if dequantizes(entry.entry.quant) {
+                } else if dequantizes(entry.entry.quant, self.fp16_weights) {
                     let quant = self.quant.as_ref().context("missing dequant kernels")?;
                     let elements = entry.entry.shape[0] * entry.entry.shape[1];
                     quant.dequant(
@@ -3338,6 +3419,7 @@ impl DenseStreaming {
             }
         }
         self.slots[slot_index].ready.record(&self.upload)?;
+        self.layers[index].checked = true;
         if let Some(previous) = self.slots[slot_index].loaded
             && self.layers[previous].host.is_none()
         {
@@ -6060,22 +6142,26 @@ mod tests {
             }
             stream.synchronize()?;
             q_dense.end(0, stream)?;
-            let exp_q4: Vec<u16> = q4_f32
-                .iter()
-                .map(|&v| bf16::from_f32(v).to_bits())
-                .collect();
+            let word = |v| {
+                if device.info.arch.fp16_stored_half() {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    bf16::from_f32(v).to_bits()
+                }
+            };
+            let exp_q4: Vec<u16> = q4_f32.iter().copied().map(word).collect();
             ensure!(got_q4 == exp_q4, "Q4_0 -> BF16 dequant bits differ");
             let mut exp_swap = vec![0u16; 128];
             for row in 0..4usize {
                 let dst_row = if row < 2 { row + 2 } else { row - 2 };
                 for c in 0..32usize {
-                    exp_swap[dst_row * 32 + c] = bf16::from_f32(swap_f32[row * 32 + c]).to_bits();
+                    exp_swap[dst_row * 32 + c] = word(swap_f32[row * 32 + c]);
                 }
             }
             ensure!(got_swap == exp_swap, "Q4_0 swap_halves dequant bits differ");
             let exp_f16: Vec<u16> = f16_bits
                 .iter()
-                .map(|&b| bf16::from_f32(half::f16::from_bits(b).to_f32()).to_bits())
+                .map(|&b| word(half::f16::from_bits(b).to_f32()))
                 .collect();
             ensure!(got_f16 == exp_f16, "F16 -> BF16 dequant bits differ");
 
@@ -6625,8 +6711,12 @@ mod tests {
         let shape = vec![64usize, 32];
         let elements = 64 * 32;
         for quant in [Some(GgmlType::Q4_0), Some(GgmlType::F16)] {
-            let slot =
-                device_slot_bytes("t", &entry(shape.clone(), 18 * elements / 32, quant)).unwrap();
+            let bytes = if quant == Some(GgmlType::F16) {
+                2 * elements
+            } else {
+                18 * elements / 32
+            };
+            let slot = device_slot_bytes("t", &entry(shape.clone(), bytes, quant)).unwrap();
             assert_eq!(slot, 2 * elements, "{quant:?} slot");
         }
         for quant in [None, Some(GgmlType::F32), Some(GgmlType::Bf16)] {
@@ -6649,33 +6739,76 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
-        assert!(quant_source_finite("f32", &native, &finite).is_ok());
+        assert!(quant_source_finite("f32", &native, &finite, false).is_ok());
         let invalid: Vec<_> = [1.0f32, f32::NAN]
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
-        assert!(quant_source_finite("f32", &native, &invalid).is_err());
-        assert!(quant_source_finite("f32", &native, &finite[..7]).is_err());
+        assert!(quant_source_finite("f32", &native, &invalid, false).is_err());
+        assert!(quant_source_finite("f32", &native, &finite[..7], false).is_err());
         let nan = 0x7e00u16.to_le_bytes();
         let mut f16 = vec![0u8; 8];
         f16[2..4].copy_from_slice(&nan);
         assert!(
-            quant_source_finite("t", &entry(vec![], 8, Some(GgmlType::F16)), &f16).is_err(),
+            quant_source_finite("t", &entry(vec![], 8, Some(GgmlType::F16)), &f16, false).is_err(),
             "NaN F16 value accepted"
         );
         let mut q4 = vec![0u8; 18 * 2];
         q4[18..20].copy_from_slice(&nan);
         assert!(
-            quant_source_finite("t", &entry(vec![], 18 * 2, Some(GgmlType::Q4_0)), &q4).is_err(),
+            quant_source_finite(
+                "t",
+                &entry(vec![], 18 * 2, Some(GgmlType::Q4_0)),
+                &q4,
+                false
+            )
+            .is_err(),
             "NaN Q4_0 scale accepted"
         );
+        let tensor = entry(vec![2, 32], q4.len(), Some(GgmlType::Q4_0));
+        for bits in [0x7c00u16, 0xfc00, 0x7e01, 0xfe01] {
+            f16.fill(0);
+            f16[..2].copy_from_slice(&bits.to_le_bytes());
+            assert!(
+                quant_source_finite("half", &entry(vec![4], 8, Some(GgmlType::F16)), &f16, true)
+                    .is_err()
+            );
+            q4[18..20].copy_from_slice(&bits.to_le_bytes());
+            assert!(
+                quant_source_finite("bad.scale", &tensor, &q4, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("block 1")
+            );
+        }
+        q4[18..20].copy_from_slice(&half::f16::from_f32(8192.0).to_le_bytes());
+        q4[20..].fill(0xf8);
+        assert!(quant_source_finite("large.safe", &tensor, &q4, true).is_ok());
+        for (byte, lane) in [(0xf0, 0), (0x08, 16)] {
+            q4[20] = byte;
+            let error = quant_source_finite("large.weight", &tensor, &q4, true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("large.weight: Q4_0 block 1 lane {lane}")));
+            assert!(quant_source_finite("modern", &tensor, &q4, false).is_ok());
+            let mut wide = tensor.clone();
+            wide.dtype = Dtype::F32;
+            assert!(quant_source_finite("wide", &wide, &q4, true).is_ok());
+            assert_eq!(device_slot_bytes("wide", &wide).unwrap(), 4 * 64);
+        }
         q4[18..20].copy_from_slice(&0x3c00u16.to_le_bytes());
         assert!(
-            quant_source_finite("t", &entry(vec![], 18 * 2, Some(GgmlType::Q4_0)), &q4).is_ok(),
+            quant_source_finite(
+                "t",
+                &entry(vec![], 18 * 2, Some(GgmlType::Q4_0)),
+                &q4,
+                false
+            )
+            .is_ok(),
             "finite Q4_0 scale rejected"
         );
         assert!(
-            quant_source_finite("t", &entry(vec![], 8, None), &f16).is_ok(),
+            quant_source_finite("t", &entry(vec![], 8, None), &f16, false).is_ok(),
             "unquantized source checked"
         );
     }
