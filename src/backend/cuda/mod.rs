@@ -46,6 +46,8 @@ pub mod flash;
 pub mod gated_residual;
 pub(crate) mod gdn;
 #[cfg(all(test, feature = "cuda"))]
+mod haru_audio;
+#[cfg(all(test, feature = "cuda"))]
 mod haru_codec;
 #[cfg(all(test, feature = "cuda"))]
 mod haru_ops_tests;

@@ -26,6 +26,21 @@ pub struct HeadConfig {
     pub hidden: u32,
     pub layers: u32,
     pub ffn: u32,
+    /// The scalar the publisher feeds its interval embedding.
+    pub interval_embed: f32,
+    /// The epsilon of the head's RMS norms.
+    pub norm_eps: f32,
+}
+
+/// The sinusoidal features a scalar's embedding takes: half cosines, half sines.
+pub const SCALAR_FEATURES: usize = 256;
+
+/// The frequencies of the scalar features, `exp(-ln(10000) * i / 128)` in F32 for `i` below half
+/// the feature count.
+pub fn scalar_frequencies() -> Vec<f32> {
+    (0..SCALAR_FEATURES / 2)
+        .map(|i| (-9.2103405_f32 * i as f32 / (SCALAR_FEATURES / 2) as f32).exp())
+        .collect()
 }
 
 /// Haru: a Qwen3.5 text backbone with a tied output embedding, two audio projectors of a
@@ -372,10 +387,23 @@ impl HeadConfig {
             bound(0)? <= guidance && guidance <= bound(1)?,
             "Haru head guidance {guidance} lies outside its range"
         );
+        let scalar = |key: &str| -> Result<f64> {
+            let value = head
+                .get(key)
+                .and_then(Value::as_f64)
+                .with_context(|| format!("Haru head {key}"))?;
+            ensure!(
+                value.is_finite() && value > 0.0,
+                "Haru head {key} is {value}"
+            );
+            Ok(value)
+        };
         Ok(Self {
             hidden,
             layers: positive(head, "num_layers")?,
             ffn: width as u32,
+            interval_embed: scalar("interval_embed")? as f32,
+            norm_eps: scalar("norm_eps")? as f32,
         })
     }
 }
@@ -846,6 +874,22 @@ mod tests {
         assert_eq!(transpose_taps(0, 3), [(0, 0), (3, -1)]);
         assert_eq!(transpose_taps(3, 3), [(0, 1), (3, 0)]);
         assert_eq!(transpose_taps(rows as u64 * 3 + 1, 3), [(1, 2), (4, 1)]);
+    }
+
+    /// The frequencies against `10000^(-i / 128)` in F32: one at index 0, decreasing.
+    #[test]
+    fn the_scalar_frequencies_span_four_decades() {
+        let frequencies = scalar_frequencies();
+        assert_eq!(frequencies.len(), SCALAR_FEATURES / 2);
+        assert_eq!(frequencies[0], 1.0);
+        for (index, &frequency) in frequencies.iter().enumerate() {
+            let expected = 10_000f32.powf(-(index as f32) / (SCALAR_FEATURES / 2) as f32);
+            assert!(
+                (frequency - expected).abs() <= expected * 1e-6,
+                "frequency {index}: {frequency} against {expected}"
+            );
+        }
+        assert!(frequencies.windows(2).all(|pair| pair[0] > pair[1]));
     }
 
     #[test]

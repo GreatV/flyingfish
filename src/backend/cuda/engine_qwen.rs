@@ -712,7 +712,7 @@ pub(super) struct Runtime {
     pub(super) scratch: CudaSlice<u8>,
     kv_scratch: Option<(CudaSlice<bf16>, CudaSlice<bf16>)>,
     pub(super) prompt: Option<CudaSlice<bf16>>,
-    added_embeddings: Option<AddedEmbeddings>,
+    added_embeddings: Vec<AddedEmbeddings>,
     mask: CudaSlice<u64>,
     layers: Vec<Layer>,
     head: Option<LinearWeightRef>,
@@ -726,9 +726,9 @@ pub(super) struct Runtime {
     verify_rows: usize,
 }
 
-/// Embeddings added to the token embeddings of the rows the embed operators gather: `rows × hidden`
-/// BF16. Each embed takes the rows it gathers, in order; the embed that takes the last row drops
-/// the buffer.
+/// One stream of embeddings added to the token embeddings of the rows the embed operators gather:
+/// `rows × hidden` BF16. Each embed takes the rows it gathers from every stream held, in the order
+/// the streams were held; the embed that takes a stream's last row drops it.
 struct AddedEmbeddings {
     values: CudaSlice<bf16>,
     rows: usize,
@@ -2271,7 +2271,7 @@ impl Runtime {
             scratch: scratch_buffer,
             kv_scratch,
             prompt: None,
-            added_embeddings: None,
+            added_embeddings: Vec::new(),
             mask,
             layers,
             head,
@@ -2540,8 +2540,8 @@ impl Runtime {
         Ok(bound)
     }
 
-    /// Holds `values`, `rows × hidden` BF16, as the embeddings the embed operators add to the
-    /// token embeddings of the next `rows` rows they gather.
+    /// Holds `values`, `rows × hidden` BF16, as one more stream the embed operators add to the
+    /// token embeddings of the next `rows` rows they gather, after the streams held before it.
     pub(super) fn set_added_embeddings(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -2558,7 +2558,7 @@ impl Runtime {
         );
         let mut values_on_device = stream.alloc_zeros::<bf16>(values.len())?;
         stream.memcpy_htod(values, &mut values_on_device)?;
-        self.added_embeddings = Some(AddedEmbeddings {
+        self.added_embeddings.push(AddedEmbeddings {
             values: values_on_device,
             rows: values.len() / hidden,
             taken: 0,
@@ -7273,7 +7273,7 @@ impl Engine {
                     }
                 }
                 // The added embeddings meet the token embeddings before another operator reads the rows.
-                if let Some(added) = &q.added_embeddings {
+                for added in &q.added_embeddings {
                     ensure!(
                         added.rows - added.taken >= rows,
                         "added embeddings hold {} rows for {rows} embedded rows",
@@ -7288,12 +7288,10 @@ impl Engine {
                             .launch(flat(rows * h))?;
                     }
                 }
-                if let Some(added) = q.added_embeddings.as_mut() {
+                for added in &mut q.added_embeddings {
                     added.taken += rows;
-                    if added.taken == added.rows {
-                        q.added_embeddings = None;
-                    }
                 }
+                q.added_embeddings.retain(|added| added.taken < added.rows);
                 if step.input == crate::backend::Input::Ids
                     && let Some(images) = &self.images
                 {

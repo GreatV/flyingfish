@@ -8,6 +8,8 @@ mod gates {
     use super::super::blas::Blas;
     use super::super::closure::Closure;
     use super::super::cubin;
+    use super::super::engine::Engine;
+    use super::super::haru_audio::{HaruAudio, Projector};
     use super::super::haru_codec::HaruCodec;
     use super::super::ops::{Ops, flat};
     use anyhow::{Context, Result, ensure};
@@ -95,7 +97,7 @@ mod gates {
         let (max, rmse) = crate::verify::max_abs_rmse(tap, got, want)?;
         let bound = floor(frozen, tap)?;
         println!(
-            "HARU_CODEC {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
+            "HARU_CELL {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
             bound.0, bound.1
         );
         if !(max <= bound.0 && rmse <= bound.1) {
@@ -583,6 +585,562 @@ mod gates {
             "PASS haru_codec signals={} cells={cells} modules={} control=distinct",
             signals.len(),
             encoder.len() + decoder.len()
+        );
+        Ok(())
+    }
+
+    /// The engine's settings for a gate: a runtime directory of its own.
+    fn settings(runtime: PathBuf) -> crate::backend::Settings {
+        crate::backend::Settings {
+            tree_builder: crate::backend::TreeBuilder::Waves,
+            spec_budget: crate::backend::SpecBudget::Chain,
+            spec_graph: true,
+            draft_model: None,
+            runtime_dir: Some(runtime),
+            prefix_cache: false,
+            device_budget_gib: None,
+            kv_format: crate::kv::KvFormat::Bf16,
+        }
+    }
+
+    /// The one trace tensor named `suffix` or ending in `.{suffix}`: the points of a prefill chunk
+    /// carry the chunk's prefix, the points of a step the step's prefix.
+    fn trace_suffix(trace: &crate::trace::Trace, suffix: &str) -> Result<String> {
+        let names: Vec<&str> = trace
+            .names()
+            .into_iter()
+            .filter(|name| *name == suffix || name.ends_with(&format!(".{suffix}")))
+            .collect();
+        ensure!(
+            names.len() == 1,
+            "the trace holds {} tensors named {suffix}: {names:?}",
+            names.len()
+        );
+        Ok(names[0].to_owned())
+    }
+
+    /// The rows an engine embedded in a prefill: its `embed` tensors, the chunks in order.
+    fn embedded_rows(trace: &crate::trace::Trace) -> Result<Vec<f32>> {
+        let mut chunks: Vec<(usize, &str)> = Vec::new();
+        for name in trace.names() {
+            if let Some(index) = name
+                .strip_suffix(".embed")
+                .and_then(|rest| rest.strip_prefix("prefill."))
+            {
+                chunks.push((
+                    index
+                        .parse()
+                        .with_context(|| format!("prefill chunk of {name}"))?,
+                    name,
+                ));
+            }
+        }
+        ensure!(!chunks.is_empty(), "the trace holds no embedded rows");
+        chunks.sort();
+        let mut rows = Vec::new();
+        for (_, name) in chunks {
+            rows.extend(trace.values(name)?);
+        }
+        Ok(rows)
+    }
+
+    fn input_f32(view: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
+        let tensor = view.tensor(name).with_context(|| format!("input {name}"))?;
+        ensure!(
+            tensor.dtype() == safetensors::Dtype::F32,
+            "input {name} has dtype {:?}",
+            tensor.dtype()
+        );
+        Ok(tensor
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// An input of token ids or of a 0-or-1 mask, as i32.
+    fn input_i32(view: &SafeTensors<'_>, name: &str) -> Result<Vec<i32>> {
+        let tensor = view.tensor(name).with_context(|| format!("input {name}"))?;
+        let value = |bytes: &[u8]| -> Result<i32> {
+            Ok(match tensor.dtype() {
+                safetensors::Dtype::I64 => i32::try_from(i64::from_le_bytes(bytes.try_into()?))?,
+                safetensors::Dtype::I32 => i32::from_le_bytes(bytes.try_into()?),
+                other => anyhow::bail!("input {name} has dtype {other:?}"),
+            })
+        };
+        let width = tensor.dtype().bitsize() / 8;
+        ensure!(
+            tensor.data().len() % width == 0,
+            "input {name} holds {} bytes",
+            tensor.data().len()
+        );
+        tensor.data().chunks_exact(width).map(value).collect()
+    }
+
+    /// The reference's inputs, read for the rest of the test.
+    fn inputs() -> Result<SafeTensors<'static>> {
+        let path = PathBuf::from(std::env::var("FF_HARU_M1_ARM").context("FF_HARU_M1_ARM")?)
+            .join("inputs.safetensors");
+        let bytes: &'static [u8] = Box::leak(std::fs::read(path)?.into_boxed_slice());
+        Ok(SafeTensors::deserialize(bytes)?)
+    }
+
+    /// A stream under its mask, as the publisher leaves it: a row of mask 0 holds zeros, a row of
+    /// mask 1 the projector's own row.
+    fn masked_as_published(
+        stream: &[bf16],
+        output: &[bf16],
+        mask: &[i32],
+        hidden: usize,
+        name: &str,
+    ) -> Result<()> {
+        ensure!(
+            stream.len() == output.len() && mask.len() * hidden == stream.len(),
+            "{name}: {} stream values over {} masked rows of {hidden}",
+            stream.len(),
+            mask.len()
+        );
+        let wrong = stream
+            .iter()
+            .zip(output)
+            .enumerate()
+            .find(|(index, (value, projected))| {
+                if mask[index / hidden] == 0 {
+                    value.to_bits() & 0x7fff != 0
+                } else {
+                    value.to_bits() != projected.to_bits()
+                }
+            });
+        if let Some((index, (value, _))) = wrong {
+            anyhow::bail!(
+                "{name}: value {index} of a row of mask {} is {value}",
+                mask[index / hidden]
+            );
+        }
+        Ok(())
+    }
+
+    /// G3, the projectors and the three-stream sum: the three forms of the reference's sum
+    /// against the engine's embedded rows, the projector outputs before their masks, each stream
+    /// exactly under its mask, then the backbone's prefill and steps over the sum with both audio
+    /// streams. The control masks the scaled latents instead of the projector's output: the
+    /// stream's exact check must then fail.
+    #[test]
+    #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_M1_ARM, FF_HARU_M1_FROZEN"]
+    fn haru_embed_sum() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window not acknowledged"
+        );
+        let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
+        let arm = arm()?;
+        let frozen = frozen()?;
+        let config = crate::haru::HaruConfig::read(&dir)?;
+        let inputs = inputs()?;
+        let tokens: Vec<u32> = input_i32(&inputs, "tokens_a")?
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<std::result::Result<Vec<_>, std::num::TryFromIntError>>()?;
+        let steps: Vec<u32> = input_i32(&inputs, "step_tokens")?
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<std::result::Result<Vec<_>, std::num::TryFromIntError>>()?;
+        let (model_mask, user_mask) = (
+            input_i32(&inputs, "mask_model")?,
+            input_i32(&inputs, "mask_user")?,
+        );
+        let (reference, grid_model, grid_user) = (
+            input_f32(&inputs, "lat_p2_model")?,
+            input_f32(&inputs, "lat_p3_model")?,
+            input_f32(&inputs, "lat_p3_user")?,
+        );
+        let (step_model, step_user) = (
+            input_f32(&inputs, "lat_step_model")?,
+            input_f32(&inputs, "lat_step_user")?,
+        );
+        let (rows, layers) = (tokens.len(), config.lm.layers.len());
+        let (hidden, latent) = (
+            usize::try_from(config.lm.hidden)?,
+            usize::try_from(config.latent_dim)?,
+        );
+        ensure!(
+            reference.len() == rows * latent
+                && grid_model.len() == rows * latent
+                && grid_user.len() == rows * latent
+                && step_model.len() == steps.len() * latent
+                && step_user.len() == steps.len() * latent
+                && model_mask.len() == rows
+                && user_mask.len() == rows
+                && [&model_mask, &user_mask]
+                    .into_iter()
+                    .all(|mask| mask.iter().all(|&value| value == 0 || value == 1)),
+            "the inputs' extents or masks differ from the reference's form"
+        );
+        let device = Device::new(0)?;
+        let ops = Ops::new(&device.ctx)?;
+        let runtime = std::env::temp_dir().join(format!("haru-m1-embed-{}", std::process::id()));
+        std::fs::create_dir_all(runtime.join("audio"))?;
+        let audio_of = |count: usize| -> Result<HaruAudio> {
+            let closure = Rc::new(Closure::new(
+                false,
+                format!("haru embed gate of {count} rows"),
+            ));
+            let blas = Blas::new(&device, &ops, &runtime.join("audio"), closure)?;
+            HaruAudio::load(&dir, &config, &device, blas, count)
+        };
+        Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
+        let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime.clone()))?;
+        let f32s =
+            |values: &[bf16]| -> Vec<f32> { values.iter().map(|value| value.to_f32()).collect() };
+        let mut defects = Vec::new();
+        let mut cells = 0usize;
+        // The card: the token embeddings alone.
+        let mut trace = crate::trace::Trace::all_layers();
+        engine.prefill(&tokens, Some(&mut trace))?;
+        cell(
+            &arm,
+            &frozen,
+            "e.card.out",
+            &embedded_rows(&trace)?,
+            &mut defects,
+        )?;
+        cells += 1;
+        engine.reset()?;
+        // The reference form: the model's stream under its mask.
+        let mut audio = audio_of(rows)?;
+        let reference_stream = audio.stream(Projector::Model, &reference, Some(&model_mask))?;
+        masked_as_published(
+            &reference_stream,
+            audio.projector_output(),
+            &model_mask,
+            hidden,
+            "the reference form's model stream",
+        )?;
+        cell(
+            &arm,
+            &frozen,
+            "e.reference.model_y",
+            &f32s(audio.projector_output()),
+            &mut defects,
+        )?;
+        cells += 1;
+        engine.set_added_embeddings(&reference_stream)?;
+        let mut trace = crate::trace::Trace::all_layers();
+        engine.prefill(&tokens, Some(&mut trace))?;
+        cell(
+            &arm,
+            &frozen,
+            "e.reference.out",
+            &embedded_rows(&trace)?,
+            &mut defects,
+        )?;
+        cells += 1;
+        engine.reset()?;
+        // The grid form: both streams, the model's first, as the publisher adds them.
+        let model_stream = audio.stream(Projector::Model, &grid_model, Some(&model_mask))?;
+        masked_as_published(
+            &model_stream,
+            audio.projector_output(),
+            &model_mask,
+            hidden,
+            "the grid form's model stream",
+        )?;
+        cell(
+            &arm,
+            &frozen,
+            "e.grid.model_y",
+            &f32s(audio.projector_output()),
+            &mut defects,
+        )?;
+        cells += 1;
+        let user_stream = audio.stream(Projector::User, &grid_user, Some(&user_mask))?;
+        masked_as_published(
+            &user_stream,
+            audio.projector_output(),
+            &user_mask,
+            hidden,
+            "the grid form's user stream",
+        )?;
+        cell(
+            &arm,
+            &frozen,
+            "e.grid.user_y",
+            &f32s(audio.projector_output()),
+            &mut defects,
+        )?;
+        cells += 1;
+        engine.set_added_embeddings(&model_stream)?;
+        engine.set_added_embeddings(&user_stream)?;
+        let mut trace = crate::trace::Trace::all_layers();
+        engine.prefill(&tokens, Some(&mut trace))?;
+        cell(
+            &arm,
+            &frozen,
+            "e.grid.out",
+            &embedded_rows(&trace)?,
+            &mut defects,
+        )?;
+        cells += 1;
+        // The chain over the sum: the prefill's layers, then the steps with both streams.
+        for layer in 0..layers {
+            let name = trace_suffix(&trace, &format!("{layer}.debug.layer_out"))?;
+            cell(
+                &arm,
+                &frozen,
+                &format!("p.l{layer}.out"),
+                &trace.values(&name)?,
+                &mut defects,
+            )?;
+            cells += 1;
+        }
+        drop(audio);
+        let mut audio = audio_of(1)?;
+        for (step, token) in steps.iter().enumerate() {
+            let span = step * latent..(step + 1) * latent;
+            let model_stream = audio.stream(Projector::Model, &step_model[span.clone()], None)?;
+            let user_stream = audio.stream(Projector::User, &step_user[span], None)?;
+            engine.set_added_embeddings(&model_stream)?;
+            engine.set_added_embeddings(&user_stream)?;
+            engine.set_token(*token)?;
+            let mut step_trace = crate::trace::Trace::all_layers();
+            let prefix = format!("s{step}");
+            engine.decode(false, Some((&mut step_trace, &prefix)))?;
+            for layer in 0..layers {
+                let name = trace_suffix(&step_trace, &format!("{layer}.debug.layer_out"))?;
+                cell(
+                    &arm,
+                    &frozen,
+                    &format!("s{step}.l{layer}.out"),
+                    &step_trace.values(&name)?,
+                    &mut defects,
+                )?;
+                cells += 1;
+            }
+        }
+        drop(audio);
+        drop(engine);
+        // The control: the model's stream masked on its scaled latents.
+        let mut planted = audio_of(rows)?;
+        planted.plant_mask_on_latents();
+        let stream = planted.stream(Projector::Model, &reference, Some(&model_mask))?;
+        let error = masked_as_published(
+            &stream,
+            planted.projector_output(),
+            &model_mask,
+            hidden,
+            "the planted model stream",
+        )
+        .expect_err("the mask on the latents leaves every masked row as the publisher leaves it");
+        println!("HARU_EMBED_CONTROL {error:#}");
+        let _ = std::fs::remove_dir_all(&runtime);
+        ensure!(
+            defects.is_empty(),
+            "{} of {cells} cells beyond their floors: {:?}",
+            defects.len(),
+            defects
+        );
+        println!(
+            "PASS haru_embed_sum cells={cells} layers={layers} steps={} masked=exact control=distinct",
+            steps.len()
+        );
+        Ok(())
+    }
+
+    /// G5, the head: every stage of the velocity at the three guidances of the reference over
+    /// the arm's hidden rows. The control changes the shift and the scale of the first layer's
+    /// ada: that ada must stand beyond ten times its floor.
+    #[test]
+    #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_M1_ARM, FF_HARU_M1_FROZEN"]
+    fn haru_head() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window not acknowledged"
+        );
+        let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
+        let arm = arm()?;
+        let frozen = frozen()?;
+        let config = crate::haru::HaruConfig::read(&dir)?;
+        let inputs = inputs()?;
+        let list = |key: &str| -> Result<Vec<usize>> {
+            arm.manifest[key]
+                .as_array()
+                .with_context(|| format!("the arm's {key}"))?
+                .iter()
+                .map(|value| {
+                    Ok(usize::try_from(
+                        value.as_u64().with_context(|| format!("the arm's {key}"))?,
+                    )?)
+                })
+                .collect()
+        };
+        let head_rows = list("head_rows")?;
+        let steps = usize::try_from(arm.manifest["steps"].as_u64().context("the arm's steps")?)?;
+        let latent_scalar = |key: &str| -> Result<f32> {
+            Ok(arm.manifest[key]
+                .as_f64()
+                .with_context(|| format!("the arm's {key}"))? as f32)
+        };
+        let (latent_scale, latent_bias) = (
+            latent_scalar("latent_scale")?,
+            latent_scalar("latent_bias")?,
+        );
+        let hidden = usize::try_from(config.head.hidden)?;
+        let latent = usize::try_from(config.latent_dim)?;
+        let guidances: Vec<f64> = arm.manifest["guidance"]
+            .as_array()
+            .context("the arm's guidances")?
+            .iter()
+            .map(|value| value.as_f64().context("a guidance"))
+            .collect::<Result<_>>()?;
+        // The head's rows: the prefill's hidden rows at the head rows, then each step's.
+        let prefill = arm
+            .taps
+            .get("p.norm")
+            .context("the prefill's normalized rows are missing")?;
+        let mut rows: Vec<bf16> = Vec::new();
+        for &row in &head_rows {
+            ensure!(
+                (row + 1) * hidden <= prefill.len(),
+                "head row {row} lies outside the prefill's {} rows",
+                prefill.len() / hidden
+            );
+            rows.extend(
+                prefill[row * hidden..(row + 1) * hidden]
+                    .iter()
+                    .map(|value| bf16::from_f32(*value)),
+            );
+        }
+        for step in 0..steps {
+            rows.extend(
+                arm.taps
+                    .get(&format!("s{step}.norm"))
+                    .with_context(|| format!("step {step}'s normalized rows"))?
+                    .iter()
+                    .map(|value| bf16::from_f32(*value)),
+            );
+        }
+        let count = steps + head_rows.len();
+        ensure!(
+            rows.len() == count * hidden,
+            "the head's rows hold {} values, not {count} rows of {hidden}",
+            rows.len()
+        );
+        let noise: Vec<bf16> = input_f32(&inputs, "noise")?[..count * latent]
+            .iter()
+            .map(|value| bf16::from_f32(*value))
+            .collect();
+        let device = Device::new(0)?;
+        let ops = Ops::new(&device.ctx)?;
+        let runtime = std::env::temp_dir().join(format!("haru-m1-head-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime)?;
+        let closure = Rc::new(Closure::new(
+            false,
+            format!("haru head gate of {count} rows"),
+        ));
+        let blas = Blas::new(&device, &ops, &runtime, closure)?;
+        let mut audio = HaruAudio::load(&dir, &config, &device, blas, count)?;
+        // The taps of one sample, in the order the head writes them.
+        let names = |label: &str| -> Vec<String> {
+            let mut names = ["cond", "t_embed", "dt_embed", "h_embed", "omega_embed"]
+                .map(|stage| format!("{label}.{stage}"))
+                .to_vec();
+            for layer in 0..config.head.layers {
+                names.extend(
+                    ["ada", "ffn_in", "ffn", "out"]
+                        .map(|stage| format!("{label}.layer{layer}.{stage}")),
+                );
+            }
+            names.extend(
+                ["final.ada", "final.in", "velocity"].map(|stage| format!("{label}.{stage}")),
+            );
+            names
+        };
+        let f32s =
+            |values: &[bf16]| -> Vec<f32> { values.iter().map(|value| value.to_f32()).collect() };
+        // The reference's label is Python's `%g` of the guidance.
+        let label_of = |guidance: f64| -> String {
+            if guidance.fract() == 0.0 {
+                format!("h.g{}", guidance as u32)
+            } else {
+                format!("h.g{guidance}")
+            }
+        };
+        let mut defects = Vec::new();
+        let mut cells = 0usize;
+        for &guidance in &guidances {
+            let label = label_of(guidance);
+            let per_row = vec![guidance as f32; count];
+            let mut taps = Vec::new();
+            let sample = audio.sample(&rows, &noise, &per_row, Some(&mut taps))?;
+            let stages = names(&label);
+            ensure!(
+                taps.len() == stages.len(),
+                "the head wrote {} stages, the reference names {}",
+                taps.len(),
+                stages.len()
+            );
+            for (stage, tap) in stages.iter().zip(&taps) {
+                cell(&arm, &frozen, stage, &f32s(tap), &mut defects)?;
+                cells += 1;
+            }
+            cell(
+                &arm,
+                &frozen,
+                &format!("{label}.sample"),
+                &f32s(&sample),
+                &mut defects,
+            )?;
+            cells += 1;
+            // The unscale is the publisher's two F32 operations: the host form, bit for bit.
+            let unscaled = audio.unscale(&sample)?;
+            let wrong = unscaled.iter().zip(&sample).position(|(got, value)| {
+                got.to_bits() != (value.to_f32() / latent_scale - latent_bias).to_bits()
+            });
+            ensure!(
+                wrong.is_none(),
+                "{label}.sample's unscale differs from its host form at value {}",
+                wrong.unwrap_or(0)
+            );
+        }
+        // The control: the first layer's ada with its shift and its scale changed places.
+        audio.swap_ada_thirds(0)?;
+        let first = *guidances.first().context("the arm holds no guidance")?;
+        let label = label_of(first);
+        let mut taps = Vec::new();
+        audio.sample(&rows, &noise, &vec![first as f32; count], Some(&mut taps))?;
+        let tap = format!("{label}.layer0.ada");
+        let got = f32s(
+            taps.get(5)
+                .with_context(|| format!("the first layer's ada after {tap}"))?,
+        );
+        let want = arm
+            .taps
+            .get(&tap)
+            .with_context(|| format!("reference tap {tap}"))?;
+        let (max, rmse) = crate::verify::max_abs_rmse(&format!("{tap} (control)"), &got, want)?;
+        let bound = floor(&frozen, &tap)?;
+        println!(
+            "HARU_HEAD_CONTROL {tap} max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
+            10.0 * bound.0,
+            10.0 * bound.1
+        );
+        ensure!(
+            max >= 10.0 * bound.0 && rmse >= 10.0 * bound.1,
+            "the swapped ada stays under ten times its floor"
+        );
+        drop(audio);
+        let _ = std::fs::remove_dir_all(&runtime);
+        ensure!(
+            defects.is_empty(),
+            "{} of {cells} cells beyond their floors: {:?}",
+            defects.len(),
+            defects
+        );
+        println!(
+            "PASS haru_head cells={cells} rows={count} guidances={} unscaled=exact control=distinct",
+            guidances.len()
         );
         Ok(())
     }

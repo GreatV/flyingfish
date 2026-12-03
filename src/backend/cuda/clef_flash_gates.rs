@@ -1457,29 +1457,34 @@ mod gates {
         Ok(rows)
     }
 
-    /// Every embedded row is its token embedding plus its added row, one BF16 rounding.
-    fn haru_added_rows(got: &[f32], embeddings: &[f32], added: &[bf16], name: &str) -> Result<()> {
+    /// Every embedded row is its token embedding plus each stream held, in their order: one BF16
+    /// rounding a stream.
+    fn haru_added_rows(
+        got: &[f32],
+        embeddings: &[f32],
+        streams: &[&[bf16]],
+        name: &str,
+    ) -> Result<()> {
+        let width = got.len();
         ensure!(
-            got.len() == embeddings.len() && added.len() == got.len(),
-            "{name}: {} embedded, {} reference and {} added values",
-            got.len(),
+            embeddings.len() == width && streams.iter().all(|stream| stream.len() == width),
+            "{name}: {width} embedded, {} reference and {} streams of other widths",
             embeddings.len(),
-            added.len()
+            streams.len()
         );
-        let first =
-            got.iter()
-                .zip(embeddings)
-                .zip(added)
-                .position(|((&got, &embedding), &added)| {
-                    got.to_bits()
-                        != bf16::from_f32(embedding + added.to_f32())
-                            .to_f32()
-                            .to_bits()
-                });
+        let wrong = |index: usize| {
+            let mut value = bf16::from_f32(embeddings[index]);
+            for stream in streams {
+                value = bf16::from_f32(value.to_f32() + stream[index].to_f32());
+            }
+            got[index].to_bits() != value.to_f32().to_bits()
+        };
+        let first = (0..width).find(|&index| wrong(index));
         ensure!(
             first.is_none(),
-            "{name}: value {} is not the token embedding plus the added row",
-            first.unwrap_or(0)
+            "{name}: value {} is not the token embedding plus its {} streams",
+            first.unwrap_or(0),
+            streams.len()
         );
         Ok(())
     }
@@ -1490,9 +1495,10 @@ mod gates {
         haru_embedded_rows(&trace)
     }
 
-    /// The added-embeddings buffer of the dense runtime: a prefill's embedded rows are its token
-    /// embeddings plus the held rows, a step's row is likewise, the embed that takes the last row
-    /// drops the buffer, and a buffer shorter than the rows of a prefill is an error.
+    /// The added-embedding streams of the dense runtime: a prefill's embedded rows are its token
+    /// embeddings plus the streams held, each after the ones held before it, a step's row is
+    /// likewise, the embed that takes a stream's last row drops it, and a stream shorter than the
+    /// rows of a prefill is an error.
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL"]
     fn haru_m1_added_embeddings() -> Result<()> {
@@ -1531,7 +1537,7 @@ mod gates {
         haru_added_rows(
             &haru_prefill_embeddings(&mut engine, &ids)?,
             &embeddings,
-            &added,
+            &[&added],
             "the prefill's rows",
         )?;
         let row: Vec<bf16> = (0..hidden)
@@ -1544,10 +1550,10 @@ mod gates {
         haru_added_rows(
             &trace.values(&haru_trace_name(&trace, "embed")?)?,
             &step_embeddings[0],
-            &row,
+            &[&row],
             "the step's row",
         )?;
-        // The step's embed took the buffer's last row: the next step embeds its token alone.
+        // The step's embed took the stream's last row: the next step embeds its token alone.
         engine.set_token(12 % vocab)?;
         let mut trace = Trace::all_layers();
         engine.decode(false, Some((&mut trace, "step")))?;
@@ -1560,6 +1566,19 @@ mod gates {
                     .all(|(got, plain)| got.to_bits() == plain.to_bits()),
             "the step after the added row differs from its token embedding"
         );
+        // Two streams: each row is its token embedding, then the first stream, then the second.
+        engine.reset()?;
+        let second: Vec<bf16> = (0..512 * hidden)
+            .map(|e| bf16::from_f32(((e * 5 + 1) % 17) as f32 / 16.0 - 0.5))
+            .collect();
+        engine.set_added_embeddings(&added)?;
+        engine.set_added_embeddings(&second)?;
+        haru_added_rows(
+            &haru_prefill_embeddings(&mut engine, &ids)?,
+            &embeddings,
+            &[&added, &second],
+            "the prefill's rows over two streams",
+        )?;
         drop(engine);
 
         let mut short = load("short")?;
@@ -1575,7 +1594,7 @@ mod gates {
         );
         drop(short);
         println!(
-            "PASS haru_m1_added_embeddings rows=512 hidden={hidden} steps=exact dropped=exact short=error"
+            "PASS haru_m1_added_embeddings rows=512 hidden={hidden} steps=exact dropped=exact two_streams=exact short=error"
         );
         Ok(())
     }

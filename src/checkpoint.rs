@@ -4431,9 +4431,6 @@ fn tensor_bytes(dtype: Dtype, shape: &[usize]) -> Result<usize> {
     Ok(bits / 8)
 }
 
-/// Width of the sinusoidal features that feed the four scalar embeddings of the Haru head.
-const HARU_SCALAR_FEATURES: usize = 256;
-
 /// Kernel of the Haru codec's stem, head and depthwise convolutions.
 const HARU_CODEC_KERNEL: usize = 7;
 
@@ -4457,7 +4454,7 @@ fn haru_head_entries(
     }
     for embed in ["t_embed", "dt_embed", "h_embed", "omega_embed"] {
         for (name, n, k) in [
-            ("fc1.weight", hidden, HARU_SCALAR_FEATURES),
+            ("fc1.weight", hidden, crate::haru::SCALAR_FEATURES),
             ("fc2.weight", hidden, hidden),
         ] {
             put_audio(format!("head.{embed}.{name}"), vec![n, k]);

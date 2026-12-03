@@ -1879,6 +1879,107 @@ extern "C" __global__ void conv_transpose_overlap_f16(
     conv_transpose_overlap_impl(x, w, bias, state_in, out, state_out, rows, in_dim, out_dim, stride);
 }
 
+// Haru audio, in the published precision.
+
+// y = T((x + bias) * scale) over `count` values: x is F32, the bias and the scale are F32 scalars.
+template <typename T>
+__device__ __forceinline__ void latent_scale_impl(
+    const float* __restrict__ x, float bias, float scale, T* __restrict__ y, long long count) {
+    if (!x || !y || count < 1) { __trap(); return; }
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)gridDim.x * blockDim.x) {
+        y[i] = q38_from_f32<T>(__fmul_rn(__fadd_rn(x[i], bias), scale));
+    }
+}
+
+extern "C" __global__ void haru_latent_scale_f32(
+    const float* __restrict__ x, float bias, float scale, __nv_bfloat16* __restrict__ y,
+    long long count) {
+    latent_scale_impl(x, bias, scale, y, count);
+}
+
+extern "C" __global__ void haru_latent_scale_f32_f16(
+    const float* __restrict__ x, float bias, float scale, __half* __restrict__ y,
+    long long count) {
+    latent_scale_impl(x, bias, scale, y, count);
+}
+
+// y = x / scale - bias over `count` values: x is T, the scale and the bias are F32 scalars, y F32.
+template <typename T>
+__device__ __forceinline__ void latent_unscale_impl(
+    const T* __restrict__ x, float scale, float bias, float* __restrict__ y, long long count) {
+    if (!x || !y || count < 1 || scale == 0.0f) { __trap(); return; }
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)gridDim.x * blockDim.x) {
+        y[i] = __fsub_rn(__fdiv_rn(q38_to_f32(x[i]), scale), bias);
+    }
+}
+
+extern "C" __global__ void haru_latent_unscale_bf16(
+    const __nv_bfloat16* __restrict__ x, float scale, float bias, float* __restrict__ y,
+    long long count) {
+    latent_unscale_impl(x, scale, bias, y, count);
+}
+
+extern "C" __global__ void haru_latent_unscale_f16(
+    const __half* __restrict__ x, float scale, float bias, float* __restrict__ y,
+    long long count) {
+    latent_unscale_impl(x, scale, bias, y, count);
+}
+
+// y[r, c] = T(y[r, c] * m[r]) in place: a mask of 0 or 1 a row.
+template <typename T>
+__device__ __forceinline__ void mask_rows_impl(
+    T* __restrict__ y, const int* __restrict__ mask, long long rows, int width) {
+    if (!y || !mask || rows < 1 || width < 1) { __trap(); return; }
+    const long long total = rows * width;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long row = i / width;
+        const float value = q38_to_f32(y[i]);
+        y[i] = q38_from_f32<T>(mask[row] ? value : __fmul_rn(value, 0.0f));
+    }
+}
+
+extern "C" __global__ void haru_mask_rows_bf16(
+    __nv_bfloat16* __restrict__ y, const int* __restrict__ mask, long long rows, int width) {
+    mask_rows_impl(y, mask, rows, width);
+}
+
+extern "C" __global__ void haru_mask_rows_f16(
+    __half* __restrict__ y, const int* __restrict__ mask, long long rows, int width) {
+    mask_rows_impl(y, mask, rows, width);
+}
+
+// out[r, i] = T(cos(value[r] * freqs[i])) below 128 and T(sin(value[r] * freqs[i - 128])) from
+// 128 on, a row of 256 features; the argument is F32.
+template <typename T>
+__device__ __forceinline__ void scalar_features_impl(
+    const T* __restrict__ value, const float* __restrict__ freqs, T* __restrict__ out,
+    long long rows) {
+    if (!value || !freqs || !out || rows < 1) { __trap(); return; }
+    const long long total = rows * 256;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long row = i / 256;
+        const int column = (int)(i - row * 256);
+        const float argument = __fmul_rn(q38_to_f32(value[row]), freqs[column & 127]);
+        out[i] = q38_from_f32<T>(column < 128 ? cosf(argument) : sinf(argument));
+    }
+}
+
+extern "C" __global__ void haru_scalar_features_bf16(
+    const __nv_bfloat16* __restrict__ value, const float* __restrict__ freqs,
+    __nv_bfloat16* __restrict__ out, long long rows) {
+    scalar_features_impl(value, freqs, out, rows);
+}
+
+extern "C" __global__ void haru_scalar_features_f16(
+    const __half* __restrict__ value, const float* __restrict__ freqs,
+    __half* __restrict__ out, long long rows) {
+    scalar_features_impl(value, freqs, out, rows);
+}
+
 extern "C" __global__ void pad_rows_n_bf16(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ out, long long rows, long long pad, long long width) {
     const long long total = (rows + 2 * pad) * width;

@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// The publisher adds a Conv1d's or a Linear's bias before the BF16 output round.
-const BIAS_MODE: LinearBiasMode = LinearBiasMode::BeforeOutputRound;
+pub(super) const BIAS_MODE: LinearBiasMode = LinearBiasMode::BeforeOutputRound;
 
 /// Rows `[rows, channels]` of a stack's slot `buffer`, from element `first`.
 #[derive(Clone, Copy, Debug)]
@@ -145,7 +145,7 @@ struct Stack {
 
 /// The published BF16 tensors of the checkpoint in `dir`, on the device, each checked against
 /// its shape.
-fn upload(
+pub(super) fn upload(
     dir: &Path,
     stream: &Arc<CudaStream>,
     tensors: &[(String, Vec<usize>)],
@@ -178,7 +178,7 @@ fn upload(
 }
 
 /// A `[rows, columns]` matrix over a row-major tensor of that shape.
-fn matrix(
+pub(super) fn matrix(
     values: &CudaSlice<bf16>,
     stream: &Arc<CudaStream>,
     rows: usize,
@@ -195,7 +195,7 @@ fn matrix(
     }
 }
 
-fn vector(
+pub(super) fn vector(
     values: &CudaSlice<bf16>,
     stream: &Arc<CudaStream>,
     length: usize,

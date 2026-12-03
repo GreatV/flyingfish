@@ -4614,9 +4614,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Holds `values`, `rows × hidden` BF16, as the embeddings added to the token embeddings of
-    /// the next `rows` rows the embed operators gather. A captured decode step has no path for
-    /// an added row: an error.
+    /// Holds `values`, `rows × hidden` BF16, as one more stream of embeddings added to the token
+    /// embeddings of the next `rows` rows the embed operators gather, after the streams held
+    /// before it. A captured decode step has no path for an added row: an error.
     pub fn set_added_embeddings(&mut self, values: &[bf16]) -> Result<()> {
         ensure!(
             !self.has_graph(Graph::Decode),
