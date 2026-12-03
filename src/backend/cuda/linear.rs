@@ -1765,12 +1765,36 @@ impl WeightCatalog {
             #[cfg(feature = "cuda")]
             super::weights::StoredTensor::Slot { pointer, bytes } => {
                 ensure!(
-                    entry.dtype == safetensors::Dtype::BF16 && *bytes == entry.bytes,
-                    "dense BF16 slot extent mismatch"
+                    *bytes == entry.bytes,
+                    "dense slot extent {bytes} differs from {name}'s {} bytes",
+                    entry.bytes
                 );
-                Ok(LinearWeightRef::Bf16(unsafe {
-                    Tensor::new(*pointer, shape, stride, *bytes as u64)?
-                }))
+                match entry.dtype {
+                    safetensors::Dtype::BF16 => Ok(LinearWeightRef::Bf16(unsafe {
+                        Tensor::new(*pointer, shape, stride, *bytes as u64)?
+                    })),
+                    safetensors::Dtype::F8_E4M3 => {
+                        let scale_name = entry
+                            .scale_name
+                            .as_ref()
+                            .context("FP8 scale descriptor missing")?;
+                        let layout = self
+                            .linear_format
+                            .fp8_layout()
+                            .context("FP8 tensor declared as non-FP8")?;
+                        let scale = self.fp8_scale_ref(scale_name, stream)?;
+                        let codes = unsafe { Tensor::new(*pointer, shape, stride, *bytes as u64)? };
+                        scale.validate(&codes, layout)?;
+                        Ok(LinearWeightRef::Fp8 {
+                            layout,
+                            codes,
+                            scale,
+                        })
+                    }
+                    other => {
+                        anyhow::bail!("dense slot holds unsupported {other:?} matrix {name}")
+                    }
+                }
             }
             super::weights::StoredTensor::Bf16(w) => {
                 let (p, _r) = w.device_ptr(stream);

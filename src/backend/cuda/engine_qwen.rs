@@ -3626,8 +3626,15 @@ impl Engine {
         let early_blas = gemma.then(setup_blas).transpose()?;
         let prefix_cache = settings.prefix_cache;
         #[cfg(feature = "cuda")]
+        let block_fp8 = matches!(
+            model_spec.linear_format,
+            crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+        );
+        // Block-FP8 below sm80 keeps the resident catalog: dense streaming stores BF16 entries as FP16 there.
+        #[cfg(feature = "cuda")]
         let mut catalog = if model_spec.moe.is_none()
-            && model_spec.linear_format == crate::model_spec::LinearFormat::Bf16
+            && (model_spec.linear_format == crate::model_spec::LinearFormat::Bf16
+                || (block_fp8 && !device.info.arch.fp16_stored_half()))
         {
             let rows = requested_chunk.unwrap_or(capacity.min(1024));
             let fixed = Runtime::fixed_bytes(&model_spec, capacity)?;
@@ -4878,7 +4885,7 @@ impl Engine {
                 &mut prompt.slice_mut(normalized + start * hidden..normalized + next * hidden),
             )?;
         }
-        Ok(())
+        self.dense_layer_end(layer)
     }
 
     #[cfg(feature = "cuda")]
@@ -8281,6 +8288,140 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A 4-layer synthetic block-FP8 Q38 checkpoint (16 query and 2 KV heads, 16 key and 32 value GDN heads) prefilled layer-major with a
+    /// 300-token prompt in 128-row chunks, once resident and once with a dense budget of three layers: the streamed
+    /// prefill begins and ends every layer once, and its first token and logits equal the resident run's bits.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+    fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Result<()> {
+        use super::super::{Engine, SetupMode};
+        use crate::backend::cuda::weights::{
+            DENSE_BUDGET, synthetic_block_fp8_q38, write_synthetic_q38,
+        };
+        use crate::backend::{Settings, SpecBudget, TreeBuilder};
+        use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
+        use anyhow::{Context, ensure};
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window not acknowledged"
+        );
+        let (root, spec, expected, data) = synthetic_block_fp8_q38((16, 2), (16, 32))?;
+        let scratch =
+            std::env::temp_dir().join(format!("ff-block-fp8-prefill-{}", std::process::id()));
+        ensure!(!scratch.exists(), "{} exists", scratch.display());
+        let result = (|| -> anyhow::Result<()> {
+            let (dir, runtime) = (scratch.join("model"), scratch.join("runtime"));
+            write_synthetic_q38(&dir, &root, &expected, &data)?;
+            std::fs::create_dir_all(&runtime)?;
+            let manifest = MappedCheckpoint::open(&dir)?.manifest(&spec, LoadPolicy::TextOnly)?;
+            let mut layers = vec![0usize; spec.layers.len()];
+            for entry in manifest.entries.values() {
+                if entry.load
+                    && entry.is_linear_projection()
+                    && let Some(layer) = entry.layer
+                {
+                    layers[layer as usize] += entry.bytes;
+                }
+            }
+            let largest = *layers.iter().max().context("no layers")?;
+            let settings = Settings {
+                tree_builder: TreeBuilder::Waves,
+                spec_budget: SpecBudget::Chain,
+                spec_graph: false,
+                draft_model: None,
+                runtime_dir: Some(runtime.clone()),
+                prefix_cache: false,
+                kv_format: crate::kv::KvFormat::Bf16,
+                device_budget_gib: None,
+            };
+            let ids: Vec<u32> = (0..300u32).map(|i| 10 + (i * 7919) % 1000).collect();
+            // `(first token, logits, streamed layers, begins and ends during the prefill)`.
+            let run = |mode: SetupMode, budget: Option<usize>| {
+                DENSE_BUDGET.with(|replaced| replaced.set(budget));
+                let loaded = Engine::load_kind_for(&dir, 0, 512, Some(128), settings.clone(), mode);
+                DENSE_BUDGET.with(|replaced| replaced.set(None));
+                let mut engine = loaded?;
+                let q = engine.qwen.as_ref().context("Q38 runtime missing")?;
+                ensure!(
+                    q.prompt.is_some(),
+                    "RUNNER_FAIL layer-major prefill is not planned"
+                );
+                let counts = |engine: &Engine| {
+                    engine
+                        .qwen
+                        .as_ref()
+                        .and_then(|q| q.catalog.dense.as_ref())
+                        .map_or((0, 0, 0), |d| {
+                            (d.plan.slots.iter().flatten().count(), d.begins, d.ends)
+                        })
+                };
+                let (streamed, begins, ends) = counts(&engine);
+                let token = engine.prefill(&ids, None)?;
+                let logits = engine.decode_logits()?;
+                let (_, begins_after, ends_after) = counts(&engine);
+                ensure!(
+                    logits.iter().all(|v| v.is_finite()),
+                    "RUNNER_FAIL nonfinite logits"
+                );
+                anyhow::Ok((
+                    token,
+                    logits,
+                    streamed,
+                    begins_after - begins,
+                    ends_after - ends,
+                ))
+            };
+            // Calibration for both placements; a Prepare engine is not Ready to run.
+            for budget in [None, Some(3 * largest)] {
+                DENSE_BUDGET.with(|replaced| replaced.set(budget));
+                let prepared = Engine::load_kind_for(
+                    &dir,
+                    0,
+                    512,
+                    Some(128),
+                    settings.clone(),
+                    SetupMode::Prepare,
+                );
+                DENSE_BUDGET.with(|replaced| replaced.set(None));
+                drop(prepared?);
+            }
+            let (token, logits, resident_streamed, ..) = run(SetupMode::Ready, None)?;
+            ensure!(
+                resident_streamed == 0,
+                "RUNNER_FAIL the resident run streams"
+            );
+            let (streamed_token, streamed_logits, streamed, begins, ends) =
+                run(SetupMode::Ready, Some(3 * largest))?;
+            ensure!(
+                streamed > 0,
+                "RUNNER_FAIL the three-layer budget streams no layer"
+            );
+            let differing = logits
+                .iter()
+                .zip(&streamed_logits)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let pass = begins == spec.layers.len()
+                && ends == spec.layers.len()
+                && token == streamed_token
+                && differing == 0;
+            println!(
+                "BLOCK_FP8_LAYER_MAJOR_STREAM streamed={streamed} begins={begins} ends={ends} layers={} token={token} streamed_token={streamed_token} logits={} differing={differing} {}",
+                spec.layers.len(),
+                logits.len(),
+                if pass { "PASS" } else { "FAIL" }
+            );
+            ensure!(
+                pass,
+                "streamed layer-major prefill leaves layers open or differs from the resident run"
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&scratch)?;
+        result
     }
 
     #[cfg(feature = "cuda")]

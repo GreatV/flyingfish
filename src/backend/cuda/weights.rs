@@ -119,7 +119,9 @@ fn classic_order(
     dir: &Path,
     spec: &crate::model_spec::ModelSpec,
 ) -> Result<Option<Vec<Vec<String>>>> {
-    if spec.architecture != crate::model_spec::Architecture::Llama {
+    if spec.architecture != crate::model_spec::Architecture::Llama
+        || spec.linear_format != crate::model_spec::LinearFormat::Bf16
+    {
         return Ok(None);
     }
     let c = Config::read(dir)?;
@@ -1676,6 +1678,40 @@ impl Music3SynWeights {
     }
 }
 
+/// Whether `chunk` of a published `dtype` tensor holds only finite values: E4M3 excludes the NaN codes
+/// 0x7f and 0xff, E8M0 excludes 0xff, BF16 and F32 chunks hold whole elements, I8 and U8 are all valid.
+fn published_chunk_finite(name: &str, dtype: Dtype, chunk: &[u8]) -> Result<bool> {
+    Ok(match dtype {
+        Dtype::F8_E4M3 => chunk.iter().all(|c| c & 0x7f != 0x7f),
+        Dtype::F8_E8M0 => chunk.iter().all(|c| *c != 0xff),
+        Dtype::BF16 => {
+            ensure!(
+                chunk.len().is_multiple_of(2),
+                "unaligned BF16 chunk in {name}"
+            );
+            chunk
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|c| bf16::from_bits(u16::from_le_bytes(*c)).is_finite())
+        }
+        Dtype::F32 => {
+            ensure!(
+                chunk.len().is_multiple_of(4),
+                "unaligned F32 chunk in {name}"
+            );
+            chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|c| f32::from_le_bytes(*c).is_finite())
+        }
+        // Packed E2M1 nibble pairs; every byte is a valid code pair.
+        Dtype::I8 | Dtype::U8 => true,
+        _ => anyhow::bail!("unsupported native byte dtype {dtype:?} for {name}"),
+    })
+}
+
 impl Loader<'_> {
     #[cfg(feature = "cuda")]
     fn check_nvfp4_f16(&self, stem: &str) -> Result<()> {
@@ -1745,29 +1781,7 @@ impl Loader<'_> {
             if let Some(hasher) = self.upload_hashers.get(file) {
                 hasher.bytes(&staging.as_slice()?[..len])?;
             }
-            let valid = match dtype {
-                Dtype::F8_E4M3 => staging.as_slice()?[..len].iter().all(|c| c & 0x7f != 0x7f),
-                Dtype::F8_E8M0 => staging.as_slice()?[..len].iter().all(|c| *c != 0xff),
-                Dtype::BF16 => {
-                    ensure!(len % 2 == 0, "unaligned BF16 chunk in {name}");
-                    staging.as_slice()?[..len]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|c| bf16::from_bits(u16::from_le_bytes(*c)).is_finite())
-                }
-                Dtype::F32 => {
-                    ensure!(len % 4 == 0, "unaligned F32 chunk in {name}");
-                    staging.as_slice()?[..len]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .all(|c| f32::from_le_bytes(*c).is_finite())
-                }
-                // Packed E2M1 nibble pairs; every byte is a valid code pair.
-                Dtype::I8 | Dtype::U8 => true,
-                _ => anyhow::bail!("unsupported native byte dtype {dtype:?} for {name}"),
-            };
+            let valid = published_chunk_finite(name, dtype, &staging.as_slice()?[..len])?;
             ensure!(valid, "nonfinite native value in {name}");
             let start = i * staging.len();
             let mut view = dst.slice_mut(start..start + len);
@@ -2653,6 +2667,11 @@ pub(crate) struct DenseStreaming {
     /// sm below 80. Disk reads of BF16 weights are rewritten to FP16 before the copy.
     fp16_weights: bool,
     fp16_scratch: Vec<u8>,
+    /// `begin` and `end` calls.
+    #[cfg(test)]
+    pub(crate) begins: usize,
+    #[cfg(test)]
+    pub(crate) ends: usize,
 }
 
 impl Drop for DenseStreaming {
@@ -3012,6 +3031,10 @@ impl DenseStreaming {
             plan,
             fp16_weights,
             fp16_scratch: Vec::new(),
+            #[cfg(test)]
+            begins: 0,
+            #[cfg(test)]
+            ends: 0,
         })
     }
 
@@ -3026,8 +3049,10 @@ impl DenseStreaming {
     ) -> Result<()> {
         loader.defer(name)?;
         ensure!(
-            entry.quant.is_none(),
-            "tensor {name}: the loader dense path holds BF16 only, not a quantized entry"
+            entry.quant.is_none() && matches!(entry.dtype, Dtype::BF16 | Dtype::F8_E4M3),
+            "tensor {name}: the loader dense path holds BF16 or F8_E4M3, not {:?} {:?}",
+            entry.dtype,
+            entry.quant
         );
         let binding = self
             .layers
@@ -3044,8 +3069,9 @@ impl DenseStreaming {
             .with_context(|| format!("missing tensor {name}"))?;
         let t = loader.tensors[file].tensor(name)?;
         ensure!(
-            t.dtype() == Dtype::BF16,
-            "tensor {name}: expected BF16, found {:?}",
+            t.dtype() == entry.dtype,
+            "tensor {name}: expected {:?}, found {:?}",
+            entry.dtype,
             t.dtype()
         );
         ensure!(
@@ -3073,17 +3099,28 @@ impl DenseStreaming {
             } else {
                 mapped_chunk
             };
-            let destination = binding
-                .host
-                .as_mut()
-                .map(|host| host.as_mut_slice())
-                .transpose()?;
-            stage_dense_bf16(
-                name,
-                chunk,
-                destination.map(|buf| &mut buf[cursor..cursor + len]),
-                self.fp16_weights,
-            )?;
+            if entry.dtype == Dtype::BF16 {
+                let destination = binding
+                    .host
+                    .as_mut()
+                    .map(|host| host.as_mut_slice())
+                    .transpose()?;
+                stage_dense_bf16(
+                    name,
+                    chunk,
+                    destination.map(|buf| &mut buf[cursor..cursor + len]),
+                    self.fp16_weights,
+                )?;
+            } else {
+                ensure!(
+                    published_chunk_finite(name, entry.dtype, chunk)?,
+                    "nonfinite {:?} tensor {name}",
+                    entry.dtype
+                );
+                if let Some(host) = binding.host.as_mut() {
+                    host.as_mut_slice()?[cursor..cursor + len].copy_from_slice(chunk);
+                }
+            }
             cursor += len;
         }
         Ok(())
@@ -3353,6 +3390,10 @@ impl DenseStreaming {
     }
 
     pub(crate) fn begin(&mut self, layer: usize, stream: &Arc<CudaStream>) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.begins += 1;
+        }
         // One visit of a disk layer is reported before it is demanded or found.
         if self.layers[layer].host.is_none()
             && let Some(supply) = self.supply.as_ref()
@@ -3370,6 +3411,10 @@ impl DenseStreaming {
     }
 
     pub(crate) fn end(&mut self, layer: usize, stream: &Arc<CudaStream>) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.ends += 1;
+        }
         if let Some(slot) = self.layers[layer].slot {
             self.slots[slot].retired.record(stream)?;
             self.slots[slot].retired_valid = true;
@@ -3582,6 +3627,19 @@ pub(crate) struct WeightCatalog {
     pub upload_hashed_bytes: Option<usize>,
     pub load_wall_ms: f64,
 }
+
+/// The stored dtypes of a streamed dense projection matrix under `format`: BF16, or published FP8
+/// E4M3 codes with resident block scales beside the BF16 projections a block-FP8 checkpoint
+/// publishes (GDN `in_proj_a` and `in_proj_b`).
+#[cfg(feature = "cuda")]
+fn streamed_matrix_dtypes(format: crate::model_spec::LinearFormat) -> Result<&'static [Dtype]> {
+    match format {
+        crate::model_spec::LinearFormat::Bf16 => Ok(&[Dtype::BF16]),
+        crate::model_spec::LinearFormat::Fp8E4m3Block { .. } => Ok(&[Dtype::F8_E4M3, Dtype::BF16]),
+        other => bail!("dense layer streaming does not implement linear_format={other:?}"),
+    }
+}
+
 impl WeightCatalog {
     #[cfg(any(feature = "cuda", test))]
     fn dense_host_fixed(
@@ -3721,23 +3779,73 @@ impl WeightCatalog {
         prefix_cache: bool,
         host_bytes: usize,
     ) -> Result<Self> {
+        let (free, total) = d.ctx.mem_get_info()?;
+        let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        Self::load_dense_measured(
+            (dir, runtime),
+            spec,
+            d,
+            (transient_bytes, media_bytes, host_bytes),
+            prefix_cache,
+            (free, total, host),
+        )
+    }
+
+    /// `load_dense` from measured device free and total bytes and available host bytes.
+    #[cfg(feature = "cuda")]
+    fn load_dense_measured(
+        (dir, runtime): (&Path, &Path),
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+        (transient_bytes, media_bytes, host_bytes): (usize, usize, usize),
+        prefix_cache: bool,
+        (free, total, available_host): (usize, usize, usize),
+    ) -> Result<Self> {
         use crate::prefill::DensePlacement;
         ensure!(
-            spec.moe.is_none() && spec.linear_format == crate::model_spec::LinearFormat::Bf16,
-            "dense layer streaming requires BF16 dense weights"
+            spec.moe.is_none(),
+            "dense layer streaming requires a dense model"
+        );
+        let matrix_dtypes = streamed_matrix_dtypes(spec.linear_format)?;
+        ensure!(
+            !matches!(
+                spec.linear_format,
+                crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+            ) || !d.info.arch.fp16_stored_half(),
+            "block-FP8 dense layer streaming requires BF16 storage; {} stores FP16 halves",
+            d.info.arch
         );
         let mapped = MappedCheckpoint::open(dir)?;
         let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        // Block-FP8: the largest layer's dequant arena, which the engine allocates beside the placed weights.
+        let arena = if matches!(
+            spec.linear_format,
+            crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+        ) {
+            (0..spec.layers.len()).try_fold(0u64, |largest, layer| {
+                crate::linear_plan::LayerDequantPlan::from_model(&manifest, layer as u32, spec)
+                    .map(|plan| largest.max(plan.bytes))
+            })?
+        } else {
+            0
+        };
+        let transient_bytes = transient_bytes
+            .checked_add(usize::try_from(arena)?)
+            .context("dense transient and dequant arena overflow")?;
         let order = classic_order(dir, spec)?;
         let mut layers = vec![0usize; spec.layers.len()];
         let mut shard_alignments = BTreeMap::new();
         let mut ranges = Vec::new();
         let fixed = Self::dense_fixed_bytes(&manifest)?;
-        for entry in manifest.entries.values().filter(|e| e.load) {
+        for (name, entry) in manifest.entries.iter().filter(|(_, e)| e.load) {
             if entry.is_linear_projection()
                 && let Some(layer) = entry.layer
             {
-                ensure!(entry.dtype == Dtype::BF16, "dense layer matrix is not BF16");
+                ensure!(
+                    matrix_dtypes.contains(&entry.dtype),
+                    "dense layer matrix {name} is {:?}, not one of {matrix_dtypes:?}",
+                    entry.dtype
+                );
                 let layer = layer as usize;
                 layers[layer] = layers[layer]
                     .checked_add(entry.bytes)
@@ -3758,9 +3866,12 @@ impl WeightCatalog {
                 ranges.push((layer, offset, entry.bytes as u64, alignment));
             }
         }
-        let (free, total) = d.ctx.mem_get_info()?;
         let budget =
             DensePlacement::device_budget(free, total, fixed, transient_bytes, media_bytes)?;
+        #[cfg(test)]
+        let budget = DENSE_BUDGET
+            .with(|replaced| replaced.get())
+            .unwrap_or(budget);
         let preliminary = DensePlacement::new(&layers, None, budget, 0)?;
         if preliminary.slot_bytes == 0 {
             return Self::load_inner(
@@ -3775,7 +3886,6 @@ impl WeightCatalog {
             !prefix_cache,
             "prefix-cache identity for streamed dense weights is not bound"
         );
-        let available_host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         let available_host = available_host
             .checked_sub(host_bytes)
             .context("dense host feature reservation exceeds available RAM")?;
@@ -3856,6 +3966,10 @@ impl WeightCatalog {
                     {
                         let layer = layer as usize;
                         let offset = offsets[layer];
+                        ensure!(
+                            entry.dtype != Dtype::F8_E4M3 || offset.is_multiple_of(16),
+                            "FP8 {name} at slot offset {offset} is not 16-byte aligned"
+                        );
                         let pointer = dense.pointer(layer, offset, entry.bytes)?;
                         offsets[layer] += entry.bytes;
                         dense.defer(loader, name, entry, layer, offset)?;
@@ -4381,6 +4495,109 @@ impl WeightCatalog {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// A dense device budget that replaces the measured one in `load_dense_measured`.
+    pub(crate) static DENSE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// A synthetic checkpoint's config, spec, expected tensors and tensor bytes.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) type SyntheticQ38 = (
+    serde_json::Value,
+    crate::model_spec::ModelSpec,
+    BTreeMap<String, crate::checkpoint::ExpectedTensor>,
+    BTreeMap<String, Vec<u8>>,
+);
+
+/// A synthetic block-FP8 Q38-family checkpoint's config, spec, expected tensors and bytes: 4 layers
+/// (3 linear-attention, 1 full), hidden 256, intermediate 512, `attention` query and KV heads, no vision
+/// tower, `linear` key and value heads. F8_E4M3 codes stay below 0x7f; BF16 scales are 1/512 to 7/512.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn synthetic_block_fp8_q38(
+    attention: (u64, u64),
+    linear: (u64, u64),
+) -> Result<SyntheticQ38> {
+    let mut root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?;
+    root.as_object_mut()
+        .context("q38 config is not an object")?
+        .remove("vision_config");
+    let text = root.get_mut("text_config").context("text_config")?;
+    for (key, value) in [
+        ("num_hidden_layers", 4),
+        ("hidden_size", 256),
+        ("intermediate_size", 512),
+        ("num_attention_heads", attention.0),
+        ("num_key_value_heads", attention.1),
+        ("linear_num_key_heads", linear.0),
+        ("linear_num_value_heads", linear.1),
+    ] {
+        text[key] = value.into();
+    }
+    text["layer_types"] = serde_json::json!([
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention"
+    ]);
+    let spec = crate::model_spec::ModelSpec::qwen(&root, &serde_json::json!({}))?;
+    ensure!(
+        spec.vision.is_none()
+            && matches!(
+                spec.linear_format,
+                crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+            ),
+        "q38 config is not text-only block FP8: {:?}",
+        spec.linear_format
+    );
+    let expected = crate::checkpoint::MappedCheckpoint::qwen35_expected(&spec)?;
+    let mut data = BTreeMap::new();
+    for (k, (name, (dtype, shape, _))) in expected.iter().enumerate() {
+        let count: usize = shape.iter().product();
+        let bytes: Vec<u8> = match dtype {
+            Dtype::F8_E4M3 => (0..count)
+                .map(|i| ((i * 37 + k * 11) % 0x7f) as u8)
+                .collect(),
+            Dtype::BF16 if name.ends_with("weight_scale_inv") => (0..count)
+                .flat_map(|i| bf16::from_f32((1 + (i + k) % 7) as f32 / 512.0).to_le_bytes())
+                .collect(),
+            Dtype::BF16 => (0..count)
+                .flat_map(|i| {
+                    bf16::from_f32(((i * 13 + k) % 17) as f32 / 64.0 - 0.125).to_le_bytes()
+                })
+                .collect(),
+            Dtype::F32 => (0..count)
+                .flat_map(|i| (((i + k) % 11) as f32 / 32.0 - 0.125).to_le_bytes())
+                .collect(),
+            other => bail!("no synthetic values for {other:?} tensor {name}"),
+        };
+        data.insert(name.clone(), bytes);
+    }
+    Ok((root, spec, expected, data))
+}
+
+/// Writes `root` as `config.json` and `data` as `model.safetensors` in `dir`.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn write_synthetic_q38(
+    dir: &Path,
+    root: &serde_json::Value,
+    expected: &BTreeMap<String, crate::checkpoint::ExpectedTensor>,
+    data: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(root)?)?;
+    let mut views = Vec::with_capacity(expected.len());
+    for (name, (dtype, shape, _)) in expected {
+        views.push((
+            name.clone(),
+            safetensors::tensor::TensorView::new(*dtype, shape.clone(), &data[name])?,
+        ));
+    }
+    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors"))?;
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use half::bf16;
@@ -4539,6 +4756,247 @@ mod tests {
         })();
         std::fs::remove_dir_all(root)?;
         result
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fp8_dense_layers_stream_as_published_bytes() -> Result<()> {
+        use crate::model_spec::LinearFormat;
+        use crate::prefill::DensePlacement;
+        assert_eq!(streamed_matrix_dtypes(LinearFormat::Bf16)?, [Dtype::BF16]);
+        assert_eq!(
+            streamed_matrix_dtypes(LinearFormat::fp8_block([128, 128], Dtype::BF16)?)?,
+            [Dtype::F8_E4M3, Dtype::BF16]
+        );
+        assert!(streamed_matrix_dtypes(LinearFormat::Fp8E4m3Channel).is_err());
+        assert!(streamed_matrix_dtypes(LinearFormat::NvFp4).is_err());
+        // 64 layers of 380,000,000 FP8 codes (one byte each) on a 17 GB layer budget.
+        let elements = 380_000_000usize;
+        let resident = |plan: &DensePlacement| plan.slots.iter().filter(|s| s.is_none()).count();
+        let fp8 = DensePlacement::new(&[elements; 64], None, 17_000_000_000, 0)?;
+        // Planted mutant: FP8 slots sized at two bytes an element.
+        let mutant = DensePlacement::new(&[2 * elements; 64], None, 17_000_000_000, 0)?;
+        assert_eq!((resident(&fp8), resident(&mutant)), (42, 20));
+        assert_eq!(fp8.slot_bytes, elements);
+        Ok(())
+    }
+
+    /// E4M3 chunks reject only the NaN codes 0x7f and 0xff, which a BF16 scan of the same bytes
+    /// accepts; BF16 chunks reject odd lengths and non-finite values.
+    #[test]
+    fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
+        let codes: Vec<u8> = (0u8..=255).filter(|c| c & 0x7f != 0x7f).collect();
+        assert!(published_chunk_finite("w", Dtype::F8_E4M3, &codes)?);
+        for nan in [0x7f, 0xff] {
+            let planted = [0x38, nan, 0x38, 0x38];
+            assert!(!published_chunk_finite("w", Dtype::F8_E4M3, &planted)?);
+            assert!(published_chunk_finite("w", Dtype::BF16, &planted)?);
+        }
+        assert!(published_chunk_finite("w", Dtype::BF16, &[0x80, 0x3f, 0x00]).is_err());
+        assert!(!published_chunk_finite("w", Dtype::BF16, &[0x80, 0x7f])?);
+        Ok(())
+    }
+
+    /// A 4-layer block-FP8 Q38-family checkpoint (F8_E4M3 projections, BF16 `[n/128, k/128]` scales,
+    /// BF16 `linear_attn.in_proj_a`/`in_proj_b`) measured on a device with room for its fixed tensors
+    /// and three layers: each streamed layer binds FP8 block and BF16 slot references whose bytes after
+    /// `begin` equal the published ones. Control: one streamed FP8 code set to 0x7f fails the load. The
+    /// largest layer's dequant arena counts against the device: room for the fixed tensors, every layer and
+    /// the arena keeps every layer resident, and one byte less streams.
+    /// With an sm75 architecture the streamed load is refused; sm80 and sm89 stream.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+    fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
+        use super::super::linear::LinearWeightRef;
+        use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window not acknowledged"
+        );
+        let (root, spec, expected, data) = super::synthetic_block_fp8_q38((2, 1), (1, 2))?;
+        let scratch =
+            std::env::temp_dir().join(format!("ff-block-fp8-stream-{}", std::process::id()));
+        ensure!(!scratch.exists(), "{} exists", scratch.display());
+        let write = |dir: &Path, data: &BTreeMap<String, Vec<u8>>| {
+            super::write_synthetic_q38(dir, &root, &expected, data)
+        };
+        let result = (|| -> Result<()> {
+            let (dir, runtime) = (scratch.join("model"), scratch.join("runtime"));
+            write(&dir, &data)?;
+            std::fs::create_dir_all(&runtime)?;
+            let device = crate::backend::cuda::Device::new(0)?;
+            let s = device.stream.clone();
+            let mapped = MappedCheckpoint::open(&dir)?;
+            let manifest = mapped.manifest(&spec, LoadPolicy::TextOnly)?;
+            let fixed = WeightCatalog::dense_fixed_bytes(&manifest)?;
+            let mut layers = vec![0usize; spec.layers.len()];
+            for entry in manifest.entries.values() {
+                if entry.load
+                    && entry.is_linear_projection()
+                    && let Some(layer) = entry.layer
+                {
+                    layers[layer as usize] += entry.bytes;
+                }
+            }
+            let largest = *layers.iter().max().context("no layers")?;
+            let arena =
+                (0..spec.layers.len()).try_fold(0usize, |most, layer| -> Result<usize> {
+                    let plan = crate::linear_plan::LayerDequantPlan::from_model(
+                        &manifest,
+                        layer as u32,
+                        &spec,
+                    )?;
+                    Ok(most.max(usize::try_from(plan.bytes)?))
+                })?;
+            ensure!(arena > 0, "RUNNER_FAIL block-FP8 layers dequantize nothing");
+            let (_, total) = device.ctx.mem_get_info()?;
+            let reserve = crate::prefill::device_reserve(total);
+            let free = reserve + fixed + arena + 3 * largest;
+            let load = |dir: &Path, free: usize| {
+                WeightCatalog::load_dense_measured(
+                    (dir, &runtime),
+                    &spec,
+                    &device,
+                    (0, 0, 0),
+                    false,
+                    (free, total, 64 << 30),
+                )
+            };
+            for (sm, refused) in [(75, true), (80, false), (89, false)] {
+                let mut d = device.clone();
+                d.info.arch = crate::backend::setup::DeviceArchitecture::Cuda(sm);
+                let outcome = WeightCatalog::load_dense_measured(
+                    (&dir, &runtime),
+                    &spec,
+                    &d,
+                    (0, 0, 0),
+                    false,
+                    (free, total, 64 << 30),
+                );
+                let refusal = outcome
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| format!("{e:#}").contains("requires BF16 storage"));
+                ensure!(
+                    refusal == refused && (refused || outcome.is_ok()),
+                    "sm{sm} block-FP8 streaming: {:?}",
+                    outcome.err()
+                );
+            }
+            println!("BLOCK_FP8_DENSE_SM75_REFUSAL sm75=refused sm80=streamed sm89=streamed PASS");
+            let all: usize = layers.iter().sum();
+            let resident = load(&dir, reserve + fixed + all + arena)?.dense.is_none();
+            let streams_one_short = load(&dir, reserve + fixed + all + arena - 1)?
+                .dense
+                .is_some();
+            println!(
+                "BLOCK_FP8_DENSE_ARENA arena={arena} resident={resident} streams_one_short={streams_one_short} {}",
+                if resident && streams_one_short {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+            );
+            ensure!(
+                resident && streams_one_short,
+                "the dense placement does not count the {arena}-byte dequant arena"
+            );
+            let mut catalog = load(&dir, free)?;
+            let slots = catalog
+                .dense
+                .as_ref()
+                .context("no layer streamed")?
+                .plan
+                .slots
+                .clone();
+            let (mut fp8, mut half, mut planted) = (0usize, 0usize, None);
+            for (layer, slot) in slots.iter().enumerate() {
+                catalog.dense.as_mut().context("dense")?.begin(layer, &s)?;
+                s.synchronize()?;
+                if slot.is_some() {
+                    for (name, entry) in &catalog.manifest.entries {
+                        if entry.layer != Some(layer as u32) || !entry.is_linear_projection() {
+                            continue;
+                        }
+                        let Some(StoredTensor::Slot { pointer, bytes }) = catalog.tensors.get(name)
+                        else {
+                            bail!("streamed {name} is not a slot reference");
+                        };
+                        let mut host = vec![0u8; *bytes];
+                        unsafe {
+                            super::super::copy::dtoh_raw(
+                                host.as_mut_ptr().cast(),
+                                *pointer,
+                                *bytes,
+                                &s,
+                            )?;
+                        }
+                        s.synchronize()?;
+                        ensure!(
+                            host == data[name],
+                            "slot bytes of {name} differ from the file"
+                        );
+                        match (entry.dtype, catalog.linear_ref(name, &s)?) {
+                            (
+                                Dtype::F8_E4M3,
+                                LinearWeightRef::Fp8 {
+                                    layout: crate::fp8::Fp8ScaleLayout::Block(_),
+                                    ..
+                                },
+                            ) => {
+                                fp8 += 1;
+                                planted.get_or_insert_with(|| name.clone());
+                            }
+                            (Dtype::BF16, LinearWeightRef::Bf16(_)) => half += 1,
+                            (dtype, _) => bail!("{name} ({dtype:?}) bound to the wrong reference"),
+                        }
+                    }
+                }
+                catalog.dense.as_mut().context("dense")?.end(layer, &s)?;
+            }
+            s.synchronize()?;
+            ensure!(fp8 > 0 && half > 0, "streamed FP8 {fp8}, BF16 {half}");
+            println!("BLOCK_FP8_DENSE_STREAM streamed_fp8={fp8} streamed_bf16={half} PASS");
+            drop(catalog);
+            let name = planted.context("no streamed FP8 matrix")?;
+            let mut poisoned = data.clone();
+            poisoned.get_mut(&name).context("planted tensor")?[5] = 0x7f;
+            let control = scratch.join("control");
+            write(&control, &poisoned)?;
+            let error = match load(&control, free) {
+                Ok(_) => bail!("a 0x7f code in streamed {name} loaded"),
+                Err(error) => format!("{error:#}"),
+            };
+            ensure!(
+                error.contains(&format!("nonfinite F8_E4M3 tensor {name}")),
+                "control failed for another reason: {error}"
+            );
+            println!("BLOCK_FP8_DENSE_STREAM_CONTROL {name} rejected PASS");
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&scratch)?;
+        result
+    }
+
+    /// FP8 Llama projections take no BF16 classic fusion order; BF16 Llama reads its config for one.
+    #[test]
+    fn classic_order_is_bf16_llama_only() -> Result<()> {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "model_type":"llama", "hidden_size":2048,"intermediate_size":6144,
+            "num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":2,
+            "head_dim":128,"vocab_size":130560,"max_position_embeddings":131072,
+            "rms_norm_eps":1e-6,"rope_theta":5000000.0,"hidden_act":"silu",
+            "tie_word_embeddings":false,"torch_dtype":"bfloat16","eos_token_id":[1]
+        }))?;
+        let mut spec = crate::model_spec::ModelSpec::from_llama(&config)?;
+        let missing =
+            std::env::temp_dir().join(format!("ff-classic-absent-{}", std::process::id()));
+        ensure!(!missing.exists(), "{} exists", missing.display());
+        assert!(classic_order(&missing, &spec).is_err());
+        spec.linear_format = crate::model_spec::LinearFormat::fp8_block([128, 128], Dtype::BF16)?;
+        assert!(classic_order(&missing, &spec)?.is_none());
+        Ok(())
     }
 
     /// The supply's published reads that no upload retired and that wait in no slot.
