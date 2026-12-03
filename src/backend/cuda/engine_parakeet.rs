@@ -946,6 +946,11 @@ impl ParakeetEncoder {
             self.linear_into_algo(input, rows, weight, output, LANE_GEMM_ALGO)?;
             return Ok(());
         }
+        ensure!(
+            input.len() == rows as usize * weight.input as usize
+                && output.len() == rows as usize * weight.output as usize,
+            "lane GEMM buffer shape mismatch before padding"
+        );
         let mut padded_in = self
             .stream
             .alloc_zeros(canonical as usize * weight.input as usize)?;
@@ -3240,6 +3245,9 @@ impl ParakeetEncoder {
             lane_cumulative: [0; 4],
             cold_conv_pad: false,
             steps: 0,
+            failed: false,
+            #[cfg(test)]
+            trace_layers: true,
             #[cfg(test)]
             trace: Vec::new(),
             #[cfg(test)]
@@ -3261,12 +3269,17 @@ impl ParakeetEncoder {
         masks: &MultitalkerMasks<'_>,
         kernels: &MultitalkerKernels<'_>,
         active: &[usize],
-        mode: MultitalkerStepMode,
-    ) -> Result<MultitalkerStep> {
+        mode: MultitalkerStepMode<'_>,
+    ) -> Result<CudaSlice<f32>> {
         let MultitalkerStepMode {
             keep_all,
             shared_pre_encode,
+            mut taps,
         } = mode;
+        #[cfg(test)]
+        {
+            session.trace_layers = taps.is_some();
+        }
         let width = self.conformer.hidden as usize;
         let lanes = session.lanes as usize;
         ensure!(
@@ -3328,7 +3341,11 @@ impl ParakeetEncoder {
                 )?;
             }
         }
-        let layer0_in = self.stream.clone_dtoh(&hidden)?;
+        if let Some(taps) = &mut taps {
+            #[cfg(test)]
+            let _range = super::profile::Range::new(true, c"multitalker.rows.tap");
+            taps.layer0_in = self.stream.clone_dtoh(&hidden)?;
+        }
         let spk_rows = Self::align_masks(masks.spk, lanes, rows, 1.0);
         ensure!(
             masks.bg.len() == lanes * rows,
@@ -3344,7 +3361,11 @@ impl ParakeetEncoder {
             &bg_rows,
             kernels,
         )?;
-        let layer0_post = self.stream.clone_dtoh(&hidden)?;
+        if let Some(taps) = &mut taps {
+            #[cfg(test)]
+            let _range = super::profile::Range::new(true, c"multitalker.rows.tap");
+            taps.layer0_post = self.stream.clone_dtoh(&hidden)?;
+        }
 
         // One attention call per outer step over all its rows (the reference's
         // captured form: N queries over [cache | new N]); the sliding window
@@ -3400,13 +3421,17 @@ impl ParakeetEncoder {
         #[cfg(test)]
         let mut traced: Vec<Vec<f32>> = Vec::with_capacity(self.blocks.len() + 1);
         #[cfg(test)]
-        traced.push(self.stream.clone_dtoh(&step)?);
+        if session.trace_layers {
+            traced.push(self.stream.clone_dtoh(&step)?);
+        }
         for index in 0..self.blocks.len() {
             let (next, cache) =
                 self.multitalker_layer_step(index, &step, session, &positions, &span, &main)?;
             step = next;
             #[cfg(test)]
-            traced.push(self.stream.clone_dtoh(&step)?);
+            if session.trace_layers {
+                traced.push(self.stream.clone_dtoh(&step)?);
+            }
             caches.push(cache);
         }
         #[cfg(test)]
@@ -3435,15 +3460,11 @@ impl ParakeetEncoder {
                 out_rows * width,
             )?;
         }
-        let rows_out = self.stream.clone_dtoh(&output)?;
         session.steps += 1;
         // Detached lanes (late starts and young histories) run through a
         // sub-session over their own row grid — a fresh cold start for seed 0,
         // or a seeded continuation carrying their existing rows — and their
         // caches and outputs merge back into this step's result.
-        let mut merged_rows = rows_out.clone();
-        let mut merged_in = layer0_in.clone();
-        let mut merged_post = layer0_post.clone();
         let stride = 98usize;
         for (seed, group) in &detached {
             let mut fresh = self.multitalker_stream(group.len() as u32)?;
@@ -3500,7 +3521,8 @@ impl ParakeetEncoder {
                 background_down: kernels.background_down,
             };
             let slots: Vec<usize> = (0..group.len()).collect();
-            let group_step = self.multitanker_encode_step(
+            let mut group_taps = taps.as_ref().map(|_| MultitalkerStep::default());
+            let group_output = self.multitanker_encode_step(
                 &mut fresh,
                 &group_windows,
                 &group_masks,
@@ -3509,6 +3531,7 @@ impl ParakeetEncoder {
                 MultitalkerStepMode {
                     keep_all,
                     shared_pre_encode,
+                    taps: group_taps.as_mut(),
                 },
             )?;
             #[cfg(test)]
@@ -3543,23 +3566,22 @@ impl ParakeetEncoder {
             }
             for (slot, lane) in group.iter().enumerate() {
                 session.lane_cumulative[*lane] += rows as u32;
-                merged_rows[*lane * out_rows * width..(*lane + 1) * out_rows * width]
-                    .copy_from_slice(
-                        &group_step.rows[slot * out_rows * width..(slot + 1) * out_rows * width],
-                    );
-                merged_in[*lane * rows * width..(*lane + 1) * rows * width].copy_from_slice(
-                    &group_step.layer0_in[slot * rows * width..(slot + 1) * rows * width],
-                );
-                merged_post[*lane * rows * width..(*lane + 1) * rows * width].copy_from_slice(
-                    &group_step.layer0_post[slot * rows * width..(slot + 1) * rows * width],
-                );
+                self.copy_device(
+                    &group_output,
+                    slot * out_rows * width,
+                    &mut output,
+                    lane * out_rows * width,
+                    out_rows * width,
+                )?;
+                if let (Some(all), Some(group)) = (&mut taps, &group_taps) {
+                    let src = slot * rows * width..(slot + 1) * rows * width;
+                    let dst = lane * rows * width..(lane + 1) * rows * width;
+                    all.layer0_in[dst.clone()].copy_from_slice(&group.layer0_in[src.clone()]);
+                    all.layer0_post[dst].copy_from_slice(&group.layer0_post[src]);
+                }
             }
         }
-        Ok(MultitalkerStep {
-            rows: merged_rows,
-            layer0_in: merged_in,
-            layer0_post: merged_post,
-        })
+        Ok(output)
     }
 
     /// Diar masks cover the chunk's last rows: steps with more rows than the 14
@@ -3691,7 +3713,9 @@ impl ParakeetEncoder {
         let mut hidden = input.try_clone()?;
         feed_forward(&mut hidden, &block.ff1, 0.5)?;
         #[cfg(test)]
-        session.block_trace.push(self.stream.clone_dtoh(&hidden)?);
+        if session.trace_layers {
+            session.block_trace.push(self.stream.clone_dtoh(&hidden)?);
+        }
         let normalized = self.normalize(&hidden, stacked, &block.attention_norm)?;
         let q = self.lane_linear(&normalized, stacked, canonical, &block.attention.q)?;
         let k = self.lane_linear(&normalized, stacked, canonical, &block.attention.k)?;
@@ -3777,7 +3801,9 @@ impl ParakeetEncoder {
         let delta = self.lane_linear(&core, stacked, canonical, &block.attention.o)?;
         self.residual(&mut hidden, &delta, 1.0)?;
         #[cfg(test)]
-        session.block_trace.push(self.stream.clone_dtoh(&hidden)?);
+        if session.trace_layers {
+            session.block_trace.push(self.stream.clone_dtoh(&hidden)?);
+        }
         let normalized = self.normalize(&hidden, stacked, &block.convolution.norm)?;
         let expanded = self.lane_linear(
             &normalized,
@@ -3885,7 +3911,9 @@ impl ParakeetEncoder {
         )?;
         self.residual(&mut hidden, &delta, 1.0)?;
         #[cfg(test)]
-        session.block_trace.push(self.stream.clone_dtoh(&hidden)?);
+        if session.trace_layers {
+            session.block_trace.push(self.stream.clone_dtoh(&hidden)?);
+        }
         feed_forward(&mut hidden, &block.ff2, 0.5)?;
         let output = self.normalize(&hidden, stacked, &block.output_norm)?;
         let stride = 98usize;
@@ -3969,6 +3997,9 @@ pub struct MultitalkerStream {
     /// 8-row left cache the reference initializes every lane with.
     cold_conv_pad: bool,
     steps: u32,
+    pub(super) failed: bool,
+    #[cfg(test)]
+    trace_layers: bool,
     #[cfg(test)]
     pub(crate) trace: Vec<Vec<f32>>,
     #[cfg(test)]
@@ -4011,7 +4042,8 @@ struct MultitalkerLayerStep {
 /// Per-call mode flags for the multitalker encode step: keep-all rows
 /// (kernel mode) versus the 14-row emission window, and whether the
 /// pre-encode input is shared across the lane stack.
-pub(crate) struct MultitalkerStepMode {
+pub(crate) struct MultitalkerStepMode<'a> {
+    pub(crate) taps: Option<&'a mut MultitalkerStep>,
     pub(crate) keep_all: bool,
     pub(crate) shared_pre_encode: bool,
 }
@@ -4031,6 +4063,7 @@ pub(crate) struct MultitalkerKernels<'a> {
 }
 
 /// One multitalker streaming step's outputs.
+#[derive(Default)]
 pub struct MultitalkerStep {
     /// Valid output rows `[lanes, out_rows, hidden]`.
     pub rows: Vec<f32>,
