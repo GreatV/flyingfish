@@ -3,7 +3,7 @@
 //! `run` order: split Q/gate -> common Q/K norm -> partial RoPE and KV scatter -> segmented attention.
 //! The segment count `ceil(max_rows / segment_rows)` is fixed by the plan, independent of device `valid_rows`.
 
-use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut};
+use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut, spans_disjoint};
 use super::cubin;
 use super::ops::{CommonOpsRef, RmsMode, RmsOptions};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
@@ -42,12 +42,7 @@ fn rotary_query_extent(spec: &FullAttentionSpec, rows: u32) -> Result<u32> {
         .checked_mul(spec.rotary_dim)
         .context("Q rotary extent overflow")?
         / 2;
-    let keys = spec
-        .hkv
-        .checked_mul(D)
-        .context("KV rotary extent overflow")?;
-    rows.checked_mul(queries.max(keys))
-        .context("Q rotary grid overflow")
+    rows.checked_mul(queries).context("Q rotary grid overflow")
 }
 
 /// RoPE coordinate source: `Linear` = physical `prefix + row`; `Axes` = per-row (T, H, W) from a
@@ -86,6 +81,7 @@ pub(crate) struct AttentionBindings {
 }
 
 struct Kernels {
+    ctx: Arc<CudaContext>,
     write_ring: Option<CudaFunction>,
     qg_split: CudaFunction,
     rope_q: CudaFunction,
@@ -112,12 +108,32 @@ pub(crate) struct FullAttentionPlan {
     phase2_cfg: LaunchConfig,
 }
 
+fn single_row_workspace(
+    spec: &FullAttentionSpec,
+    limits: AttentionLimits,
+    ws: AttentionWorkspace,
+) -> Result<AttentionWorkspace> {
+    let single = AttentionWorkspace::new(spec, 1, limits.capacity, limits.key_chunk)?;
+    let k_norm_bytes = ws
+        .bytes
+        .checked_sub(ws.k_norm)
+        .context("attention workspace k_norm extent underflow")?;
+    Ok(AttentionWorkspace {
+        bytes: single
+            .k_norm
+            .checked_add(k_norm_bytes)
+            .context("single-row attention workspace overflow")?,
+        ..single
+    })
+}
+
 impl FullAttentionPlan {
     pub(crate) fn with_single_row_segments(mut self) -> Result<Self> {
         ensure!(
             self.limits.causal == 1,
             "single-row query segments require causal attention"
         );
+        self.ws = single_row_workspace(&self.spec, self.limits, self.ws)?;
         self.segment_rows = 1;
         self.segments = self.limits.max_rows;
         self.phase1_cfg.grid_dim.2 =
@@ -182,7 +198,7 @@ impl FullAttentionPlan {
             ((self.spec.hq / self.spec.hkv) * segment_rows).div_ceil(phase1_cfg.block_dim.0 / 2);
         let mut phase2_cfg = self.phase2_cfg;
         phase2_cfg.grid_dim.0 = self.spec.hq * segment_rows;
-        Ok(Self {
+        let plan = Self {
             spec: self.spec,
             kernels: self.kernels.clone(),
             bindings,
@@ -197,7 +213,12 @@ impl FullAttentionPlan {
             scatter_cfg,
             phase1_cfg,
             phase2_cfg,
-        })
+        };
+        if self.segment_rows == 1 && self.limits.max_rows > 1 {
+            plan.with_single_row_segments()
+        } else {
+            Ok(plan)
+        }
     }
 }
 
@@ -230,6 +251,11 @@ fn check_limits(spec: &FullAttentionSpec, limits: AttentionLimits) -> Result<()>
     ensure!(
         u64::from(limits.capacity) * u64::from(D) <= i32::MAX as u64,
         "KV cache head stride exceeds the kernel's 32-bit stride"
+    );
+    ensure!(
+        limits.causal == 1 || limits.max_rows <= SEG_MAX,
+        "bidirectional attention supports at most {SEG_MAX} rows per plan, got {}",
+        limits.max_rows
     );
     Ok(())
 }
@@ -331,7 +357,226 @@ fn check_bindings(
             "positions must be a dense [max_rows, 3] (T, H, W) table"
         );
     }
+    check_binding_aliasing(b, limits, spec)?;
     Ok(())
+}
+
+fn exact_tensor_alias(a: Tensor<bf16, 3>, b: Tensor<bf16, 3>) -> bool {
+    a.ptr == b.ptr && a.stride == b.stride && a.span_bytes == b.span_bytes
+}
+
+fn compact_backing_spans(
+    cache: super::state::CacheView,
+    limits: AttentionLimits,
+    spec: &FullAttentionSpec,
+) -> Result<[(&'static str, u64, u64); 5]> {
+    let layout = crate::kv::KvFormat::Affine8.layout(
+        limits.capacity as usize,
+        spec.hkv as usize,
+        D as usize,
+    )?;
+    let k_stats_bytes = (layout.k_stats as u64)
+        .checked_mul(4)
+        .context("compact k_stats byte extent overflow")?;
+    let v_stats_bytes = (layout.v_stats as u64)
+        .checked_mul(4)
+        .context("compact v_stats byte extent overflow")?;
+    Ok([
+        ("compact.k_code", cache.k_code, layout.codes as u64),
+        ("compact.v_code", cache.v_code, layout.codes as u64),
+        ("compact.k_stats", cache.k_stats, k_stats_bytes),
+        ("compact.v_stats", cache.v_stats, v_stats_bytes),
+        ("compact.cursor", cache.cursor, 16),
+    ])
+}
+
+fn check_binding_aliasing(
+    b: &AttentionBindings,
+    limits: AttentionLimits,
+    spec: &FullAttentionSpec,
+) -> Result<()> {
+    let q = b.q.read();
+    let core_out = b.core_out.read();
+    let q_out_exact = exact_tensor_alias(q, core_out);
+    let q_gate_exact = b.gate.is_none() && exact_tensor_alias(b.q_gate, q);
+
+    let mut outputs = [
+        ("q", q.ptr, q.span_bytes),
+        ("core_out", core_out.ptr, core_out.span_bytes),
+        ("k_cache", b.k_cache.0.ptr, b.k_cache.0.span_bytes),
+        ("v_cache", b.v_cache.0.ptr, b.v_cache.0.span_bytes),
+        ("gate", 0, 0),
+    ];
+    let out_count = if let Some(gate) = &b.gate {
+        outputs[4] = ("gate", gate.0.ptr, gate.0.span_bytes);
+        5
+    } else {
+        4
+    };
+    let active_outputs = &outputs[..out_count];
+    for (i, &(n1, p1, s1)) in active_outputs.iter().enumerate() {
+        for (j, &(n2, p2, s2)) in active_outputs.iter().enumerate().skip(i + 1) {
+            if i == 0 && j == 1 && q_out_exact {
+                continue;
+            }
+            ensure!(
+                spans_disjoint(p1, s1, p2, s2)?,
+                "attention writable outputs {n1} and {n2} overlap"
+            );
+        }
+    }
+
+    let mut inputs = [
+        ("q_gate", b.q_gate.ptr, b.q_gate.span_bytes),
+        ("k", b.k.ptr, b.k.span_bytes),
+        ("v", b.v.ptr, b.v.span_bytes),
+        ("q_norm", b.q_norm.ptr, b.q_norm.span_bytes),
+        ("k_norm", b.k_norm.ptr, b.k_norm.span_bytes),
+        ("causal_mask", b.causal_mask.ptr, b.causal_mask.span_bytes),
+        ("positions", 0, 0),
+    ];
+    let in_count = if let PositionBindings::Axes(table) = &b.positions {
+        inputs[6] = ("positions", table.ptr, table.span_bytes);
+        7
+    } else {
+        6
+    };
+    for (oi, &(oname, optr, ospan)) in active_outputs.iter().enumerate() {
+        for (ii, &(iname, iptr, ispan)) in inputs[..in_count].iter().enumerate() {
+            if ii == 0 && q_gate_exact && (oi == 0 || (oi == 1 && q_out_exact)) {
+                continue;
+            }
+            ensure!(
+                spans_disjoint(optr, ospan, iptr, ispan)?,
+                "attention output {oname} overlaps input {iname}"
+            );
+        }
+    }
+
+    if let Some(cache) = b.compact {
+        let compact = compact_backing_spans(cache, limits, spec)?;
+        for (i, &(c1, p1, s1)) in compact.iter().enumerate() {
+            for &(c2, p2, s2) in &compact[i + 1..] {
+                ensure!(
+                    spans_disjoint(p1, s1, p2, s2)?,
+                    "attention compact buffers {c1} and {c2} overlap"
+                );
+            }
+            for &(oname, optr, ospan) in active_outputs {
+                ensure!(
+                    spans_disjoint(p1, s1, optr, ospan)?,
+                    "attention compact buffer {c1} overlaps output {oname}"
+                );
+            }
+            for &(iname, iptr, ispan) in &inputs[..in_count] {
+                ensure!(
+                    spans_disjoint(p1, s1, iptr, ispan)?,
+                    "attention compact buffer {c1} overlaps input {iname}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_runtime_aliasing(
+    b: &AttentionBindings,
+    limits: AttentionLimits,
+    spec: &FullAttentionSpec,
+    meta_ptr: u64,
+    scratch_ptr: u64,
+    scratch_bytes: u64,
+) -> Result<()> {
+    ensure!(
+        spans_disjoint(meta_ptr, 32, scratch_ptr, scratch_bytes)?,
+        "attention meta overlaps scratch workspace"
+    );
+    let mut binding_spans = [
+        ("q_gate", b.q_gate.ptr, b.q_gate.span_bytes),
+        ("k", b.k.ptr, b.k.span_bytes),
+        ("v", b.v.ptr, b.v.span_bytes),
+        ("q", b.q.0.ptr, b.q.0.span_bytes),
+        ("core_out", b.core_out.0.ptr, b.core_out.0.span_bytes),
+        ("k_cache", b.k_cache.0.ptr, b.k_cache.0.span_bytes),
+        ("v_cache", b.v_cache.0.ptr, b.v_cache.0.span_bytes),
+        ("q_norm", b.q_norm.ptr, b.q_norm.span_bytes),
+        ("k_norm", b.k_norm.ptr, b.k_norm.span_bytes),
+        ("causal_mask", b.causal_mask.ptr, b.causal_mask.span_bytes),
+        ("gate", 0, 0),
+        ("positions", 0, 0),
+    ];
+    let mut count = 10usize;
+    if let Some(gate) = &b.gate {
+        binding_spans[count] = ("gate", gate.0.ptr, gate.0.span_bytes);
+        count += 1;
+    }
+    if let PositionBindings::Axes(table) = &b.positions {
+        binding_spans[count] = ("positions", table.ptr, table.span_bytes);
+        count += 1;
+    }
+    for &(name, ptr, span) in &binding_spans[..count] {
+        ensure!(
+            spans_disjoint(meta_ptr, 32, ptr, span)?,
+            "attention meta overlaps {name}"
+        );
+        ensure!(
+            spans_disjoint(scratch_ptr, scratch_bytes, ptr, span)?,
+            "attention scratch overlaps {name}"
+        );
+    }
+    if let Some(cache) = b.compact {
+        for (name, ptr, span) in compact_backing_spans(cache, limits, spec)? {
+            ensure!(
+                spans_disjoint(meta_ptr, 32, ptr, span)?,
+                "attention meta overlaps {name}"
+            );
+            ensure!(
+                spans_disjoint(scratch_ptr, scratch_bytes, ptr, span)?,
+                "attention scratch overlaps {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn select_decode_key_chunk(capacity: u32, wave: u64, optin: u64) -> Result<u32> {
+    ensure!(capacity >= KT, "decode attention capacity is below KT=32");
+    ensure!(
+        u64::from(capacity) * u64::from(D) <= i32::MAX as u64,
+        "KV cache head stride exceeds the kernel's 32-bit stride"
+    );
+    ensure!(wave > 0, "invalid decode occupancy wave");
+    let max_parts_limit = (optin / 4)
+        .checked_sub(u64::from(PHASE2_THREADS))
+        .context("device opt-in shared memory cannot fit phase2 reduction")?
+        / 2;
+    ensure!(
+        max_parts_limit > 0,
+        "device opt-in shared memory cannot fit phase2 partials"
+    );
+    let max_chunk = capacity / KT * KT;
+    let old = 256.min(max_chunk);
+    let min_smem_chunk = u32::try_from(
+        u64::from(capacity)
+            .div_ceil(max_parts_limit)
+            .next_multiple_of(u64::from(KT)),
+    )
+    .context("phase2-feasible key_chunk exceeds u32")?;
+    ensure!(
+        min_smem_chunk <= max_chunk,
+        "capacity {capacity} cannot fit phase2 shared memory within opt-in limit {optin} B"
+    );
+    let upper = old.max(min_smem_chunk);
+    let lower = old.min(128).max(min_smem_chunk);
+    let raw = u32::try_from(
+        u64::from(capacity).div_ceil(u64::from(KT).saturating_mul(wave)) * u64::from(KT),
+    )
+    .unwrap_or(upper);
+    Ok(raw.clamp(lower, upper))
+}
+
+fn can_bypass_qg_split(b: &AttentionBindings) -> bool {
+    b.gate.is_none() && (b.q_gate.ptr & 15) == 0 && (b.q_gate.stride[0] & 7) == 0
 }
 
 impl FullAttentionOps {
@@ -360,6 +605,15 @@ impl FullAttentionOps {
     ) -> Result<u32> {
         spec.validate()?;
         ensure!(capacity >= KT, "decode attention capacity is below KT=32");
+        ensure!(
+            u64::from(capacity) * u64::from(D) <= i32::MAX as u64,
+            "KV cache head stride exceeds the kernel's 32-bit stride"
+        );
+        ensure!(
+            !compact || spec.hkv == 4,
+            "compact attention requires hkv=4, got hkv={}",
+            spec.hkv
+        );
         #[cfg(feature = "rocm")]
         ctx.require_wmma().context("HD256 decode attention")?;
         #[cfg(feature = "cuda")]
@@ -400,11 +654,7 @@ impl FullAttentionOps {
             .context("decode attention resident grid overflow")?
             / u64::from(spec.hkv))
         .max(1);
-        let old = 256.min(capacity / KT * KT);
-        let chunk =
-            u32::try_from(u64::from(capacity).div_ceil(u64::from(KT) * wave) * u64::from(KT))?
-                .max(old.min(128))
-                .min(old);
+        let chunk = select_decode_key_chunk(capacity, wave, u64::try_from(optin)?)?;
         eprintln!(
             "{}",
             serde_json::json!({"decode_attention_split":{
@@ -480,7 +730,8 @@ impl FullAttentionOps {
 
         let kernels = if let Some(template) = template {
             ensure!(
-                template.spec == *spec
+                Arc::ptr_eq(&template.kernels.ctx, ctx)
+                    && template.spec == *spec
                     && template.limits.capacity == limits.capacity
                     && template.bindings.compact.is_some() == bindings.compact.is_some()
                     && template.max_parts == max_parts
@@ -514,6 +765,7 @@ impl FullAttentionOps {
                 }
             };
             Arc::new(Kernels {
+                ctx: ctx.clone(),
                 write_ring: bindings
                     .compact
                     .map(|_| module.load_function("tcmqa_d256_write_ring"))
@@ -597,10 +849,16 @@ impl FullAttentionOps {
         meta: SeqRef,
         scratch: Scratch,
     ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&plan.kernels.ctx, stream.context()),
+            "attention preprocess stream belongs to a different device context"
+        );
         meta.validate()?;
-        scratch.validate(plan.ws.bytes - plan.ws.k_norm)?;
+        let k_norm_bytes = plan.ws.bytes - plan.ws.k_norm;
+        scratch.validate(k_norm_bytes)?;
         let b = &plan.bindings;
         let limits = plan.limits;
+        check_runtime_aliasing(b, limits, &plan.spec, meta.ptr, scratch.ptr, k_norm_bytes)?;
         let rows = limits.max_rows;
         let q_tok = b.q.0.stride[0] as i32;
         let k_norm_stride = (plan.spec.hkv * D) as i32;
@@ -611,20 +869,25 @@ impl FullAttentionOps {
         let k_tmp = scratch.ptr;
         let k_tmp_span = u64::from(rows) * u64::from(plan.spec.hkv) * u64::from(D) * elem;
 
-        unsafe {
-            stream
-                .launch_builder(&plan.kernels.qg_split)
-                .arg(&b.q_gate.ptr)
-                .arg(&b.q.0.ptr)
-                .arg(&b.gate.as_ref().map_or(0, |v| v.0.ptr))
-                .arg(&meta.ptr)
-                .arg(&(b.q_gate.stride[0] as i32))
-                .arg(&q_tok)
-                .arg(&b.gate.as_ref().map_or(0, |v| v.0.stride[0] as i32))
-                .launch(plan.split_cfg)?;
-        }
+        let q_in = if can_bypass_qg_split(b) {
+            b.q_gate
+        } else {
+            unsafe {
+                stream
+                    .launch_builder(&plan.kernels.qg_split)
+                    .arg(&b.q_gate.ptr)
+                    .arg(&b.q.0.ptr)
+                    .arg(&b.gate.as_ref().map_or(0, |v| v.0.ptr))
+                    .arg(&meta.ptr)
+                    .arg(&(b.q_gate.stride[0] as i32))
+                    .arg(&q_tok)
+                    .arg(&b.gate.as_ref().map_or(0, |v| v.0.stride[0] as i32))
+                    .launch(plan.split_cfg)?;
+            }
+            b.q.read()
+        };
 
-        // Q norm in place; K norm out of place into the workspace temp.
+        // Q norm into b.q; K norm out of place into the workspace temp.
         let domain = RowDomain {
             meta,
             row_base: 0,
@@ -634,7 +897,7 @@ impl FullAttentionOps {
         plan.common.norm.rms_with(
             stream,
             domain,
-            b.q.read(),
+            q_in,
             b.q_norm,
             &mut q_out,
             RmsOptions {
@@ -756,10 +1019,15 @@ impl FullAttentionOps {
         meta: SeqRef,
         scratch: Scratch,
     ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&plan.kernels.ctx, stream.context()),
+            "attention run stream belongs to a different device context"
+        );
         meta.validate()?;
         scratch.validate(plan.ws.bytes)?;
         let b = &plan.bindings;
         let limits = plan.limits;
+        check_runtime_aliasing(b, limits, &plan.spec, meta.ptr, scratch.ptr, plan.ws.bytes)?;
         let seg = plan.segment_rows;
         let key_chunk = limits.key_chunk as i32;
         let pmax = plan.max_parts as i32;
@@ -1162,8 +1430,12 @@ mod tests {
             key_chunk: 256,
             causal: 1,
         };
-        let view =
-            |shape, stride| unsafe { Tensor::<bf16, 3>::new(0x1000, shape, stride, 1 << 30) };
+        let mut next = 1u64 << 40;
+        let mut view = |shape, stride| {
+            let ptr = next;
+            next += 1u64 << 32;
+            unsafe { Tensor::<bf16, 3>::new(ptr, shape, stride, 1 << 30) }
+        };
         let mut bindings = AttentionBindings {
             compact: None,
             q_gate: view([37, 16, 512], [8192, 512, 1])?,
@@ -1175,9 +1447,9 @@ mod tests {
             core_out: TensorMut(view([37, 16, 256], [4096, 256, 1])?),
             k_cache: TensorMut(view([2, 8192, 256], [8192 * 256, 256, 1])?),
             v_cache: TensorMut(view([2, 8192, 256], [8192 * 256, 256, 1])?),
-            q_norm: unsafe { Tensor::new(0x1000, [256], [1], 512)? },
-            k_norm: unsafe { Tensor::new(0x1000, [256], [1], 512)? },
-            causal_mask: unsafe { Tensor::new(0x1000, [64], [1], 512)? },
+            q_norm: unsafe { Tensor::new((1u64 << 39) + 0x1000, [256], [1], 512)? },
+            k_norm: unsafe { Tensor::new((1u64 << 39) + 0x2000, [256], [1], 512)? },
+            causal_mask: unsafe { Tensor::new((1u64 << 39) + 0x3000, [64], [1], 512)? },
             positions: PositionBindings::Linear,
         };
         check_bindings(&bindings, limits, &spec)?;
@@ -1198,7 +1470,7 @@ mod tests {
         assert_eq!(rotary_query_extent(&spec, 37)?, 37 * 512);
         assert_eq!(
             rotary_query_extent(&FullAttentionSpec::q38(), 37)?,
-            37 * 1024
+            37 * 768
         );
         assert_eq!(rotary_query_extent(&draft_spec, 37)?, 37 * 1024);
         assert!(rotary_query_extent(&draft_spec, u32::MAX).is_err());
@@ -2665,6 +2937,216 @@ mod tests {
         eprintln!(
             "P1D_BINDER_PROBE ok=true shapes=2 axes=degenerate+control norm=common_rms ordinal={ordinal}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_rejects_multi_segment_rows() -> Result<()> {
+        let spec = FullAttentionSpec::q38();
+        let ok_64 = AttentionLimits {
+            max_rows: 64,
+            capacity: 256,
+            key_chunk: 32,
+            causal: 0,
+        };
+        FullAttentionOps::workspace(&spec, ok_64)?;
+        FullAttentionOps::preprocess_workspace(&spec, ok_64)?;
+        let bad_65 = AttentionLimits {
+            max_rows: 65,
+            ..ok_64
+        };
+        assert!(FullAttentionOps::workspace(&spec, bad_65).is_err());
+        assert!(FullAttentionOps::preprocess_workspace(&spec, bad_65).is_err());
+        let bad_128 = AttentionLimits {
+            max_rows: 128,
+            ..ok_64
+        };
+        assert!(FullAttentionOps::workspace(&spec, bad_128).is_err());
+        let causal_65 = AttentionLimits {
+            causal: 1,
+            ..bad_65
+        };
+        FullAttentionOps::workspace(&spec, causal_65)?;
+        Ok(())
+    }
+
+    #[test]
+    fn select_decode_key_chunk_respects_phase2_smem_across_architectures() -> Result<()> {
+        for (optin, sms, resident, hkv) in [
+            (65_536u64, 96u64, 1u64, 4u64),
+            (101_376, 48, 1, 4),
+            (101_376, 128, 1, 4),
+            (101_376, 170, 1, 4),
+            (166_912, 108, 2, 4),
+            (232_448, 132, 3, 4),
+        ] {
+            let wave = (sms * resident / hkv).max(1);
+            for cap in [4_096u32, 32_768, 131_072, 2_097_152, 4_194_304, 8_388_607] {
+                let chunk = select_decode_key_chunk(cap, wave, optin)?;
+                assert!(chunk >= KT && chunk.is_multiple_of(KT) && chunk <= cap);
+                let max_parts = u64::from(cap.div_ceil(chunk));
+                let phase2_smem = (2 * max_parts + u64::from(PHASE2_THREADS)) * 4;
+                assert!(
+                    phase2_smem <= optin,
+                    "cap={cap} optin={optin} chunk={chunk} phase2_smem={phase2_smem}"
+                );
+                let spec = FullAttentionSpec::q38();
+                let ws_chunk = FullAttentionOps::workspace(
+                    &spec,
+                    AttentionLimits {
+                        max_rows: 1,
+                        capacity: cap,
+                        key_chunk: chunk,
+                        causal: 1,
+                    },
+                )?;
+                let ws_decode = FullAttentionOps::decode_workspace(&spec, 1, cap)?;
+                assert!(ws_chunk.bytes <= ws_decode.bytes);
+            }
+        }
+        assert!(select_decode_key_chunk(31, 32, 101_376).is_err());
+        assert!(select_decode_key_chunk(8_388_608, 32, 101_376).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn aliasing_guards_reject_overlaps_and_allow_packed_qkv_and_exact_q_out() -> Result<()> {
+        let spec = FullAttentionSpec {
+            hq: 8,
+            hkv: 2,
+            rotary_dim: 256,
+            ..FullAttentionSpec::q38()
+        };
+        let limits = AttentionLimits {
+            max_rows: 16,
+            capacity: 256,
+            key_chunk: 64,
+            causal: 1,
+        };
+        let packed_base = 0x1_0000_0000u64;
+        let q_ptr = 0x2_0000_0000u64;
+        let mk = |ptr: u64, shape: [u32; 3], stride: [u64; 3], span: u64| unsafe {
+            Tensor::<bf16, 3>::new(ptr, shape, stride, span)
+        };
+        let base_bindings = || -> Result<AttentionBindings> {
+            let q_view = mk(q_ptr, [16, 8, 256], [2048, 256, 1], 1 << 20)?;
+            Ok(AttentionBindings {
+                compact: None,
+                q_gate: mk(packed_base, [16, 8, 256], [3072, 256, 1], 1 << 20)?,
+                k: mk(
+                    packed_base + 2048 * 2,
+                    [16, 2, 256],
+                    [3072, 256, 1],
+                    1 << 20,
+                )?,
+                v: mk(
+                    packed_base + 2560 * 2,
+                    [16, 2, 256],
+                    [3072, 256, 1],
+                    1 << 20,
+                )?,
+                q: TensorMut(q_view),
+                gate: None,
+                norm_mode: RmsMode::Standard,
+                core_out: TensorMut(q_view),
+                k_cache: TensorMut(mk(
+                    0x3_0000_0000,
+                    [2, 256, 256],
+                    [256 * 256, 256, 1],
+                    1 << 20,
+                )?),
+                v_cache: TensorMut(mk(
+                    0x4_0000_0000,
+                    [2, 256, 256],
+                    [256 * 256, 256, 1],
+                    1 << 20,
+                )?),
+                q_norm: unsafe { Tensor::new(0x5_0000_0000, [256], [1], 512)? },
+                k_norm: unsafe { Tensor::new(0x5_0000_1000, [256], [1], 512)? },
+                causal_mask: unsafe { Tensor::new(0x5_0000_2000, [64], [1], 512)? },
+                positions: PositionBindings::Axes(unsafe {
+                    Tensor::new(0x5_0000_3000, [16, 3], [3, 1], 512)?
+                }),
+            })
+        };
+        let valid = base_bindings()?;
+        check_bindings(&valid, limits, &spec)?;
+        assert!(can_bypass_qg_split(&valid));
+        check_runtime_aliasing(&valid, limits, &spec, 0x6_0000_0000, 0x7_0000_0000, 1 << 20)?;
+
+        // Partial overlap between q and core_out must be rejected.
+        let mut partial = base_bindings()?;
+        partial.core_out = TensorMut(mk(q_ptr + 256, [16, 8, 256], [2048, 256, 1], 1 << 20)?);
+        assert!(check_bindings(&partial, limits, &spec).is_err());
+
+        // k_cache overlapping v_cache must be rejected.
+        let mut kv_alias = base_bindings()?;
+        kv_alias.v_cache = TensorMut(kv_alias.k_cache.read());
+        assert!(check_bindings(&kv_alias, limits, &spec).is_err());
+
+        // q overlapping positions table must be rejected.
+        let mut pos_overlap = base_bindings()?;
+        pos_overlap.positions =
+            PositionBindings::Axes(unsafe { Tensor::new(q_ptr, [16, 3], [3, 1], 512)? });
+        assert!(check_bindings(&pos_overlap, limits, &spec).is_err());
+
+        // Runtime meta/scratch overlap mutants must be rejected.
+        assert!(
+            check_runtime_aliasing(&valid, limits, &spec, 0x7_0000_0000, 0x7_0000_0000, 1 << 20)
+                .is_err()
+        );
+        assert!(
+            check_runtime_aliasing(&valid, limits, &spec, q_ptr, 0x7_0000_0000, 1 << 20).is_err()
+        );
+        assert!(
+            check_runtime_aliasing(&valid, limits, &spec, 0x6_0000_0000, 0x3_0000_0000, 1 << 20)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_row_workspace_compaction_matches_one_row_partials() -> Result<()> {
+        let spec = FullAttentionSpec::q38();
+        let limits = AttentionLimits {
+            max_rows: 16,
+            capacity: 32_768,
+            key_chunk: 128,
+            causal: 1,
+        };
+        let multi = AttentionWorkspace::new(&spec, 16, limits.capacity, limits.key_chunk)?;
+        let compact = single_row_workspace(&spec, limits, multi)?;
+        let prep = FullAttentionOps::preprocess_workspace(&spec, limits)?;
+        assert_eq!(compact.segment_rows, 1);
+        assert_eq!(multi.bytes, 101_482_496);
+        assert_eq!(compact.bytes, 6_373_376);
+        assert_eq!(compact.bytes - compact.k_norm, prep.bytes);
+        assert_eq!(compact.p_sum % 256, 0);
+        assert_eq!(compact.p_out % 256, 0);
+        assert_eq!(compact.k_norm % 256, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rotary_query_extent_matches_exact_q_rotary_pairs() -> Result<()> {
+        assert_eq!(
+            rotary_query_extent(&FullAttentionSpec::q38(), 16)?,
+            16 * 768
+        );
+        let q16_kv4 = FullAttentionSpec {
+            hq: 16,
+            hkv: 4,
+            ..FullAttentionSpec::q38()
+        };
+        assert_eq!(rotary_query_extent(&q16_kv4, 64)?, 64 * 512);
+        let draft = FullAttentionSpec {
+            hq: 8,
+            hkv: 2,
+            rotary_dim: 256,
+            ..FullAttentionSpec::q38()
+        };
+        assert_eq!(rotary_query_extent(&draft, 15)?, 15 * 1024);
+        assert!(rotary_query_extent(&draft, u32::MAX).is_err());
         Ok(())
     }
 }

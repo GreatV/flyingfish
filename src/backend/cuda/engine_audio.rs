@@ -12,12 +12,14 @@ use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
 use crate::{
-    model_spec::{AudioConfig, ModelSpec},
-    vision_input::{AudioClip, MultimodalInput, PositionPlan, SpliceRange},
+    model_spec::{AudioConfig, AudioEncoderConfig, ModelSpec},
+    vision_input::{AudioClip, AudioSlot, MultimodalInput, PositionPlan, SpliceRange},
 };
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
+
+const MAX_AUDIO_MASK_FRAMES: usize = 3000;
 
 fn active_frames(clip: &AudioClip<'_>) -> Result<usize> {
     clip.mask
@@ -27,28 +29,114 @@ fn active_frames(clip: &AudioClip<'_>) -> Result<usize> {
         .context("audio clip has no valid frames")
 }
 
+fn ensure_supported_encoder_arch(arch: &crate::backend::setup::DeviceArchitecture) -> Result<()> {
+    ensure!(
+        !arch.fp16_stored_half(),
+        "Gemma4 audio encoder requires native BF16 support; device architecture {arch} uses FP16 stored half"
+    );
+    Ok(())
+}
+
+fn validate_encoder_config(a: &AudioEncoderConfig, model_hidden: u32) -> Result<(u32, u32)> {
+    ensure!(
+        a.heads > 0 && a.heads <= 65_535,
+        "audio encoder heads {} outside valid grid range 1..=65535",
+        a.heads
+    );
+    ensure!(
+        a.heads.checked_mul(128) == Some(a.hidden),
+        "audio encoder hidden {} must equal heads ({}) * 128",
+        a.hidden,
+        a.heads
+    );
+    ensure!(
+        a.hidden.checked_mul(4).is_some(),
+        "audio encoder expanded hidden overflow"
+    );
+    ensure!(
+        a.output > 0 && model_hidden > 0 && a.conv_kernel > 0,
+        "audio encoder dimensions must be positive"
+    );
+    ensure!(
+        a.subsample_channels[0] > 0 && a.subsample_channels[1] > 0,
+        "audio encoder subsample channels must be positive"
+    );
+    ensure!(
+        a.subsample_channels[0].checked_mul(9).is_some(),
+        "audio encoder subsample0 patch width overflow"
+    );
+    let input_width = a.subsample_channels[1]
+        .checked_mul(32)
+        .context("audio encoder input projection width overflow")?;
+    ensure!(
+        a.chunk > 0 && a.context_left >= 2 && a.context_right == 0,
+        "audio encoder requires chunk > 0, context_left >= 2, context_right == 0"
+    );
+    let context = a
+        .chunk
+        .checked_add(a.context_left)
+        .and_then(|n| n.checked_sub(1))
+        .context("audio encoder attention context overflow")?;
+    let relative_rows = context / 2 + 1;
+    ensure!(
+        context <= 32 && a.context_left - 1 <= relative_rows,
+        "audio encoder attention context={context} exceeds kernel limit 32 or relative_rows={relative_rows}"
+    );
+    ensure!(
+        a.rms_eps.is_finite() && a.rms_eps > 0.0,
+        "audio encoder rms_eps must be finite and positive"
+    );
+    ensure!(
+        a.logit_cap.is_finite() && a.logit_cap > 0.0,
+        "audio encoder logit_cap must be finite and positive"
+    );
+    ensure!(
+        a.invalid_logit.is_finite(),
+        "audio encoder invalid_logit must be finite"
+    );
+    ensure!(
+        a.gradient_clip.is_finite()
+            && a.gradient_clip > 0.0
+            && bf16::from_f32(a.gradient_clip).is_finite(),
+        "audio encoder gradient_clip must be finite and positive in BF16"
+    );
+    ensure!(
+        a.residual_weight.is_finite(),
+        "audio encoder residual_weight must be finite"
+    );
+    Ok((relative_rows, input_width))
+}
+
 pub(crate) fn relative_positions(rows: u32, width: u32) -> Result<Vec<bf16>> {
     ensure!(
         rows > 0 && width >= 4 && width.is_multiple_of(2),
         "relative position shape invalid"
     );
+    let half = (width / 2) as usize;
+    let total = (rows as usize)
+        .checked_mul(width as usize)
+        .context("relative position table overflow")?;
     let increment = -(10000_f64.ln() / f64::from(width / 2 - 1)) as f32;
-    Ok((0..rows)
-        .flat_map(|row| {
-            (0..width).map(move |d| {
-                let index = bf16::from_f32((d % (width / 2)) as f32).to_f32();
-                let exponent = bf16::from_f32(index * increment).to_f32();
-                let inverse = bf16::from_f32(exponent.exp()).to_f32();
-                let position = bf16::from_f32((rows - 1 - row) as f32).to_f32();
-                let phase = bf16::from_f32(position * inverse).to_f32();
-                bf16::from_f32(if d < width / 2 {
-                    phase.sin()
-                } else {
-                    phase.cos()
-                })
-            })
+    let inverse: Vec<f32> = (0..half)
+        .map(|d| {
+            let index = bf16::from_f32(d as f32).to_f32();
+            let exponent = bf16::from_f32(index * increment).to_f32();
+            bf16::from_f32(exponent.exp()).to_f32()
         })
-        .collect())
+        .collect();
+    let mut out = Vec::with_capacity(total);
+    for row in 0..rows {
+        let position = bf16::from_f32((rows - 1 - row) as f32).to_f32();
+        for &inv in &inverse {
+            let phase = bf16::from_f32(position * inv).to_f32();
+            out.push(bf16::from_f32(phase.sin()));
+        }
+        for &inv in &inverse {
+            let phase = bf16::from_f32(position * inv).to_f32();
+            out.push(bf16::from_f32(phase.cos()));
+        }
+    }
+    Ok(out)
 }
 
 struct FeedForward {
@@ -81,7 +169,6 @@ struct AudioOps {
     branch: CudaFunction,
     residual: CudaFunction,
     clamp: CudaFunction,
-    layer_norm: CudaFunction,
     gather: CudaFunction,
 }
 
@@ -202,29 +289,233 @@ pub(super) struct EncoderAudioRuntime {
 
 struct Clip {
     input: CudaSlice<bf16>,
-    masks: [CudaSlice<u8>; 3],
-    indices: CudaSlice<i32>,
-    meta: CudaSlice<i32>,
+    masks: CudaSlice<u8>,
+    mask_offsets: [usize; 3],
+    mask_lens: [usize; 3],
+    meta_indices: CudaSlice<i32>,
     frames: u32,
     feature_start: usize,
     valid: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkspaceLayout {
+    patch: usize,
+    sub: usize,
+    hidden: usize,
+    norm: usize,
+    delta: usize,
+    expanded: usize,
+    qkv: [usize; 3],
+    core: usize,
+    clipped: usize,
+    projected: usize,
+    features: usize,
+    total_elems: usize,
+}
+
+impl WorkspaceLayout {
+    fn compute(a: &AudioEncoderConfig, model_hidden: u32, max_frames: usize) -> Result<Self> {
+        ensure!(max_frames > 0, "audio workspace requires positive frames");
+        let align8 = |n: usize| -> Result<usize> {
+            n.checked_next_multiple_of(8)
+                .context("audio workspace alignment overflow")
+        };
+        let mul = |x: usize, y: usize| -> Result<usize> {
+            x.checked_mul(y).context("audio workspace extent overflow")
+        };
+        let t1 = max_frames.div_ceil(2);
+        let rows = t1.div_ceil(2);
+        let h = a.hidden as usize;
+        let output = a.output as usize;
+        let width = model_hidden as usize;
+        let c0 = a.subsample_channels[0] as usize;
+        let c1 = a.subsample_channels[1] as usize;
+
+        let patch0 = mul(mul(t1, 64)?, 9)?;
+        let patch1 = mul(mul(mul(rows, 32)?, c0)?, 9)?;
+        let patch_a = align8(patch0.max(patch1))?;
+        let sub0_a = align8(mul(mul(t1, 64)?, c0)?)?;
+        let sub1_a = align8(mul(mul(rows, 32)?, c1)?)?;
+        let h_a = align8(mul(rows, h)?)?;
+        let h4_a = align8(mul(mul(rows, 4)?, h)?)?;
+        let out_a = align8(mul(rows, output)?)?;
+        let feat_a = align8(mul(rows, width)?)?;
+
+        let sub = patch_a.max(h_a);
+        let phase_a_end = sub
+            .checked_add(sub0_a.max(sub1_a))
+            .context("audio phase-A workspace overflow")?;
+
+        let hidden = 0usize;
+        let norm = h_a;
+        let delta = mul(2, h_a)?;
+        let expanded = mul(3, h_a)?;
+        let qkv = [mul(3, h_a)?, mul(4, h_a)?, mul(5, h_a)?];
+        let core = mul(6, h_a)?;
+        let clipped = mul(7, h_a)?;
+        let phase_b_end = clipped
+            .checked_add(h4_a)
+            .context("audio phase-B workspace overflow")?;
+
+        let projected = h_a;
+        let features = projected
+            .checked_add(out_a)
+            .context("audio phase-C projected overflow")?;
+        let phase_c_end = features
+            .checked_add(feat_a)
+            .context("audio phase-C workspace overflow")?;
+
+        Ok(Self {
+            patch: 0,
+            sub,
+            hidden,
+            norm,
+            delta,
+            expanded,
+            qkv,
+            core,
+            clipped,
+            projected,
+            features,
+            total_elems: phase_a_end.max(phase_b_end).max(phase_c_end),
+        })
+    }
+
+    fn total_bytes(self) -> Result<usize> {
+        self.total_elems
+            .checked_mul(size_of::<bf16>())
+            .context("audio workspace byte overflow")
+    }
+}
+
+#[derive(Default)]
+struct ClipHostBuffers {
+    input: Vec<bf16>,
+    masks: Vec<u8>,
+    meta_indices: Vec<i32>,
+}
+
+struct ClipHostMeta {
+    frames: u32,
+    rows: u32,
+    valid: u32,
+    mask_offsets: [usize; 3],
+    mask_lens: [usize; 3],
+}
+
+fn prepare_clip_host(
+    clip: &AudioClip<'_>,
+    slot: &AudioSlot,
+    feature_rows: usize,
+    bufs: &mut ClipHostBuffers,
+) -> Result<ClipHostMeta> {
+    ensure!(
+        clip.mask.len() <= MAX_AUDIO_MASK_FRAMES,
+        "audio clip mask length {} exceeds limit {MAX_AUDIO_MASK_FRAMES}",
+        clip.mask.len()
+    );
+    let expected_features = clip
+        .mask
+        .len()
+        .checked_mul(128)
+        .context("audio clip feature length overflow")?;
+    ensure!(
+        clip.features.len() == expected_features,
+        "audio clip features length {} does not match mask length {} * 128",
+        clip.features.len(),
+        clip.mask.len()
+    );
+    let frames_usize = active_frames(clip)?;
+    let frames = u32::try_from(frames_usize).context("audio clip frames exceed u32")?;
+    let rows = frames.div_ceil(4);
+    let rows_i32 = i32::try_from(rows).context("audio clip rows exceed i32")?;
+
+    let feat_elems = frames_usize
+        .checked_mul(128)
+        .context("audio clip active features overflow")?;
+    bufs.input.clear();
+    bufs.input.reserve(feat_elems);
+    for &v in &clip.features[..feat_elems] {
+        let h = bf16::from_f32(v);
+        ensure!(
+            v.is_finite() && h.is_finite(),
+            "audio clip contains non-finite feature"
+        );
+        bufs.input.push(h);
+    }
+
+    bufs.masks.clear();
+    let mut mask_offsets = [0usize; 3];
+    let mut mask_lens = [0usize; 3];
+    for (idx, stride) in [1usize, 2, 4].into_iter().enumerate() {
+        mask_offsets[idx] = bufs.masks.len();
+        bufs.masks.extend(
+            clip.mask[..frames_usize]
+                .iter()
+                .step_by(stride)
+                .map(|&v| u8::from(v)),
+        );
+        mask_lens[idx] = bufs.masks.len() - mask_offsets[idx];
+    }
+
+    bufs.meta_indices.clear();
+    bufs.meta_indices
+        .extend_from_slice(&[0, rows_i32, rows_i32, rows_i32, 0, 0, 0, 0]);
+    let m2_start = mask_offsets[2];
+    let m2_end = m2_start + mask_lens[2];
+    for (i, &v) in bufs.masks[m2_start..m2_end].iter().enumerate() {
+        if v != 0 {
+            bufs.meta_indices
+                .push(i32::try_from(i).context("audio valid row index exceeds i32")?);
+        }
+    }
+    let valid_usize = bufs.meta_indices.len() - 8;
+    ensure!(valid_usize > 0, "audio clip has zero valid output rows");
+    ensure!(
+        slot.features.len() == valid_usize && slot.features.end <= feature_rows,
+        "audio slot extent mismatch"
+    );
+    let valid = u32::try_from(valid_usize).context("audio valid rows exceed u32")?;
+    Ok(ClipHostMeta {
+        frames,
+        rows,
+        valid,
+        mask_offsets,
+        mask_lens,
+    })
+}
+
+struct PendingUploadDrop<'a> {
+    stream: &'a Arc<CudaStream>,
+    buffers: Vec<CudaSlice<bf16>>,
+}
+
+impl Drop for PendingUploadDrop<'_> {
+    fn drop(&mut self) {
+        if !self.buffers.is_empty() {
+            let _ = self.stream.synchronize();
+        }
+    }
+}
+
+struct StreamSyncGuard<'a> {
+    stream: &'a Arc<CudaStream>,
+    armed: bool,
+}
+
+impl Drop for StreamSyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stream.synchronize();
+        }
+    }
+}
+
 pub(super) struct EncoderAudioRequest {
     clips: Vec<Clip>,
-    patch: CudaSlice<bf16>,
-    subsample: [CudaSlice<bf16>; 2],
-    hidden: CudaSlice<bf16>,
-    norm: CudaSlice<bf16>,
-    delta: CudaSlice<bf16>,
-    qkv: [CudaSlice<bf16>; 3],
-    core: CudaSlice<bf16>,
-    expanded: CudaSlice<bf16>,
-    activation: CudaSlice<bf16>,
-    clipped: CudaSlice<bf16>,
-    projected: CudaSlice<bf16>,
-    embed_norm: CudaSlice<bf16>,
-    features: CudaSlice<bf16>,
+    slab: CudaSlice<bf16>,
+    layout: WorkspaceLayout,
 }
 
 impl EncoderAudioRuntime {
@@ -235,16 +526,18 @@ impl EncoderAudioRuntime {
         blas: &mut Blas,
         common: CommonOpsRef,
     ) -> Result<Self> {
+        ensure_supported_encoder_arch(&device.info.arch)?;
+        ensure!(
+            Arc::ptr_eq(&device.stream, blas.stream()),
+            "audio stream differs from BLAS stream"
+        );
         let AudioConfig::Encoder(a) = model.audio.clone().context("audio configuration missing")?
         else {
             anyhow::bail!("encoder audio configuration required");
         };
-        ensure!(
-            !device.info.arch.fp16_stored_half(),
-            "Gemma4 audio encoder requires native BF16 support; device architecture {} uses FP16 stored half",
-            device.info.arch
-        );
+        let (relative_rows, input_width) = validate_encoder_config(&a, model.hidden)?;
         let h = a.hidden;
+        let head_dim = h / a.heads;
         let s = &device.stream;
         let module = cubin::module(&device.ctx, "vision_ops")?;
         let common_module = cubin::module(&device.ctx, "q38_common")?;
@@ -258,7 +551,6 @@ impl EncoderAudioRuntime {
             residual: cubin::module(&device.ctx, "q38_vision_io")?
                 .load_function("q38_vision_residual")?,
             clamp: module.load_function("vision_clamp_bf16")?,
-            layer_norm: common_module.load_function("q38_layer_norm")?,
             gather: module.load_function("vision_row_gather")?,
         };
         let p = if model.architecture == crate::model_spec::Architecture::EmbeddingGemma2 {
@@ -284,11 +576,16 @@ impl EncoderAudioRuntime {
                 catalog.take_bf16(&format!("{name}.norm.weight"), &[output as usize])?,
             ));
         }
-        let relative_rows = (a.chunk + a.context_left - 1) / 2 + 1;
         let relative_input = relative_positions(relative_rows, h)?;
         let relative_input = s.clone_htod(&relative_input)?;
-        let scratch = s.alloc_zeros(relative_rows as usize * h as usize)?;
-        let mut blocks = Vec::new();
+        let mut blocks = Vec::with_capacity(a.layers as usize);
+        let mut pending = PendingUploadDrop {
+            stream: s,
+            buffers: Vec::with_capacity((a.layers as usize).saturating_mul(2)),
+        };
+        let rel_elems = (relative_rows as usize)
+            .checked_mul(h as usize)
+            .context("audio relative position extent overflow")?;
         for index in 0..a.layers {
             let prefix = format!("{p}.layers.{index}");
             let norm = |catalog: &mut WeightCatalog, name: &str| {
@@ -318,30 +615,39 @@ impl EncoderAudioRuntime {
                 [h, h],
                 None,
             )?;
-            relative_weight.prepare(blas, relative_rows)?;
-            let relative = s.alloc_zeros(relative_rows as usize * h as usize)?;
+            if index == 0 {
+                relative_weight.prepare(blas, relative_rows)?;
+            }
+            let scale_parameter = catalog.take_bf16(
+                &format!("{prefix}.self_attn.per_dim_scale"),
+                &[head_dim as usize],
+            )?;
+            let relative = unsafe { s.alloc::<bf16>(rel_elems)? };
+            let scale = unsafe { s.alloc::<bf16>(head_dim as usize)? };
+            let mut layer_sync = StreamSyncGuard {
+                stream: s,
+                armed: true,
+            };
+            let rel_view = stage_view(&relative, s, [relative_rows, h])?;
             relative_weight.run(
                 s,
                 blas,
                 &ops.clamp,
                 stage_view(&relative_input, s, [relative_rows, h])?,
-                TensorMut(stage_view(&scratch, s, [relative_rows, h])?),
-                &mut TensorMut(stage_view(&relative, s, [relative_rows, h])?),
+                TensorMut(rel_view),
+                &mut TensorMut(rel_view),
             )?;
-            let scale_parameter = catalog.take_bf16(
-                &format!("{prefix}.self_attn.per_dim_scale"),
-                &[(h / a.heads) as usize],
-            )?;
-            let scale = s.alloc_zeros((h / a.heads) as usize)?;
+            pending.buffers.push(relative_weight.weight);
             unsafe {
                 s.launch_builder(&ops.activation)
                     .arg(&scale_parameter)
                     .arg(&scale)
                     .arg(&1u32)
-                    .arg(&(h / a.heads))
+                    .arg(&head_dim)
                     .arg(&3i32)
-                    .launch(flat((h / a.heads) as usize))?;
+                    .launch(flat(head_dim as usize))?;
             }
+            pending.buffers.push(scale_parameter);
             blocks.push(Block {
                 ff: ff
                     .try_into()
@@ -366,14 +672,18 @@ impl EncoderAudioRuntime {
                     &[h as usize, 1, a.conv_kernel as usize],
                 )?,
             });
+            layer_sync.armed = false;
+        }
+        if !pending.buffers.is_empty() {
             s.synchronize()?;
+            pending.buffers.clear();
         }
         let output = a.output;
         Ok(Self {
             input: ClippedLinear::take(
                 catalog,
                 &format!("{p}.subsample_conv_projection.input_proj_linear.weight"),
-                [h, h],
+                [h, input_width],
                 None,
             )?,
             output: ClippedLinear::take(
@@ -424,6 +734,7 @@ impl EncoderAudioRuntime {
         else {
             anyhow::bail!("encoder audio configuration required");
         };
+        validate_encoder_config(a, model.hidden)?;
         let frames = input
             .audio
             .iter()
@@ -432,24 +743,22 @@ impl EncoderAudioRuntime {
             .into_iter()
             .max()
             .context("audio request has no clips")?;
-        let t1 = frames.div_ceil(2);
-        let rows = t1.div_ceil(2);
-        let c0 = a.subsample_channels[0] as usize;
-        let c1 = a.subsample_channels[1] as usize;
-        let patch = (t1 * 64 * 9).max(rows * 32 * c0 * 9);
-        let working = patch
-            + t1 * 64 * c0
-            + rows * 32 * c1
-            + rows
-                * (11 * a.hidden as usize
-                    + 8 * a.hidden as usize
-                    + 2 * a.output as usize
-                    + model.hidden as usize);
-        let mut bytes = working.checked_mul(2).context("audio workspace overflow")?;
+        let mut bytes = WorkspaceLayout::compute(a, model.hidden, frames)?.total_bytes()?;
         for clip in input.audio {
             let frames = active_frames(clip)?;
-            let resident =
-                frames * 128 * 2 + frames + frames.div_ceil(2) + frames.div_ceil(4) * 5 + 32;
+            let feat_bytes = frames
+                .checked_mul(256)
+                .context("audio clip feature byte overflow")?;
+            let meta_bytes = frames
+                .div_ceil(4)
+                .checked_mul(5)
+                .and_then(|n| n.checked_add(32))
+                .context("audio clip metadata byte overflow")?;
+            let resident = feat_bytes
+                .checked_add(frames)
+                .and_then(|n| n.checked_add(frames.div_ceil(2)))
+                .and_then(|n| n.checked_add(meta_bytes))
+                .context("audio clip resident byte overflow")?;
             bytes = bytes
                 .checked_add(resident)
                 .context("audio request overflow")?;
@@ -478,71 +787,63 @@ impl EncoderAudioRuntime {
         input: &MultimodalInput<'_>,
         positions: &PositionPlan,
     ) -> Result<EncoderAudioRequest> {
+        ensure!(
+            Arc::ptr_eq(&device.stream, blas.stream()),
+            "audio prepare stream differs from BLAS stream"
+        );
+        let slots = positions.audio_slots();
+        ensure!(
+            !input.audio.is_empty() && input.audio.len() == slots.len(),
+            "audio clip/slot count mismatch: clips={} slots={}",
+            input.audio.len(),
+            slots.len()
+        );
         let s = &device.stream;
-        let mut clips = Vec::new();
-        for (clip, slot) in input.audio.iter().zip(positions.audio_slots()) {
-            let frames = u32::try_from(active_frames(clip)?)?;
-            let rows = frames.div_ceil(4);
-            let masks = [1, 2, 4].map(|stride| {
-                clip.mask
-                    .iter()
-                    .take(frames as usize)
-                    .step_by(stride)
-                    .map(|&v| u8::from(v))
-                    .collect::<Vec<_>>()
-            });
-            let indices = masks[2]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &v)| (v != 0).then_some(i as i32))
-                .collect::<Vec<_>>();
-            let valid = indices.len() as u32;
-            ensure!(
-                slot.features.len() == valid as usize,
-                "audio slot extent mismatch"
-            );
+        let feature_rows = positions.feature_rows();
+        let mut clips = Vec::with_capacity(input.audio.len());
+        let mut host_bufs = ClipHostBuffers::default();
+        let mut prepared_shapes: Vec<(u32, u32)> = Vec::new();
+        for (clip, slot) in input.audio.iter().zip(slots) {
+            let meta = prepare_clip_host(clip, slot, feature_rows, &mut host_bufs)?;
             clips.push(Clip {
-                input: s.clone_htod(
-                    &clip
-                        .features
-                        .iter()
-                        .take(frames as usize * 128)
-                        .copied()
-                        .map(bf16::from_f32)
-                        .collect::<Vec<_>>(),
-                )?,
-                masks: [
-                    s.clone_htod(&masks[0])?,
-                    s.clone_htod(&masks[1])?,
-                    s.clone_htod(&masks[2])?,
-                ],
-                indices: s.clone_htod(&indices)?,
-                meta: s.clone_htod(&[0, rows as i32, rows as i32, rows as i32, 0, 0, 0, 0])?,
-                frames,
+                input: s.clone_htod(&host_bufs.input)?,
+                masks: s.clone_htod(&host_bufs.masks)?,
+                mask_offsets: meta.mask_offsets,
+                mask_lens: meta.mask_lens,
+                meta_indices: s.clone_htod(&host_bufs.meta_indices)?,
+                frames: meta.frames,
                 feature_start: slot.features.start,
-                valid,
+                valid: meta.valid,
             });
-            self.subsample[0].0.prepare(blas, frames.div_ceil(2) * 64)?;
-            self.subsample[1].0.prepare(blas, rows * 32)?;
-            self.input.prepare(blas, rows)?;
-            self.projection.prepare(blas, rows)?;
-            blas.prepare_biased(
-                rows,
-                self.config.output,
-                self.config.hidden,
-                stage_view(&self.output_bias, s, [self.config.output])?,
-                LinearBiasMode::BeforeOutputRound,
-            )?;
-            for block in &self.blocks {
-                for ff in &block.ff {
-                    ff.up.prepare(blas, rows)?;
-                    ff.down.prepare(blas, rows)?;
+            let shape_key = (meta.frames, meta.rows);
+            if !prepared_shapes.contains(&shape_key) {
+                prepared_shapes.push(shape_key);
+                let sub0_rows = meta
+                    .frames
+                    .div_ceil(2)
+                    .checked_mul(64)
+                    .context("audio subsample0 rows overflow")?;
+                let sub1_rows = meta
+                    .rows
+                    .checked_mul(32)
+                    .context("audio subsample1 rows overflow")?;
+                self.subsample[0].0.prepare(blas, sub0_rows)?;
+                self.subsample[1].0.prepare(blas, sub1_rows)?;
+                self.input.prepare(blas, meta.rows)?;
+                self.projection.prepare(blas, meta.rows)?;
+                blas.prepare_biased(
+                    meta.rows,
+                    self.config.output,
+                    self.config.hidden,
+                    stage_view(&self.output_bias, s, [self.config.output])?,
+                    LinearBiasMode::BeforeOutputRound,
+                )?;
+                if let Some(block) = self.blocks.first() {
+                    block.ff[0].up.prepare(blas, meta.rows)?;
+                    block.ff[0].down.prepare(blas, meta.rows)?;
+                    block.projections[0].prepare(blas, meta.rows)?;
+                    block.conv_start.prepare(blas, meta.rows)?;
                 }
-                for projection in &block.projections {
-                    projection.prepare(blas, rows)?;
-                }
-                block.conv_start.prepare(blas, rows)?;
-                block.conv_end.prepare(blas, rows)?;
             }
         }
         let frames = clips
@@ -550,51 +851,54 @@ impl EncoderAudioRuntime {
             .map(|c| c.frames as usize)
             .max()
             .context("no audio clips")?;
-        let t1 = frames.div_ceil(2);
-        let rows = t1.div_ceil(2);
-        let h = self.config.hidden as usize;
-        let output = self.config.output as usize;
-        let c0 = self.config.subsample_channels[0] as usize;
-        let c1 = self.config.subsample_channels[1] as usize;
+        let layout = WorkspaceLayout::compute(&self.config, self.width, frames)?;
+        let slab = unsafe { s.alloc::<bf16>(layout.total_elems)? };
         Ok(EncoderAudioRequest {
             clips,
-            patch: s.alloc_zeros((t1 * 64 * 9).max(rows * 32 * c0 * 9))?,
-            subsample: [s.alloc_zeros(t1 * 64 * c0)?, s.alloc_zeros(rows * 32 * c1)?],
-            hidden: s.alloc_zeros(rows * h)?,
-            norm: s.alloc_zeros(rows * h)?,
-            delta: s.alloc_zeros(rows * h)?,
-            qkv: [
-                s.alloc_zeros(rows * h)?,
-                s.alloc_zeros(rows * h)?,
-                s.alloc_zeros(rows * h)?,
-            ],
-            core: s.alloc_zeros(rows * h)?,
-            expanded: s.alloc_zeros(rows * 4 * h)?,
-            activation: s.alloc_zeros(rows * 4 * h)?,
-            clipped: s.alloc_zeros(rows * 4 * h)?,
-            projected: s.alloc_zeros(rows * output)?,
-            embed_norm: s.alloc_zeros(rows * output)?,
-            features: s.alloc_zeros(rows * self.width as usize)?,
+            slab,
+            layout,
         })
     }
 
     fn activate(
         &self,
         s: &Arc<CudaStream>,
-        input: &CudaSlice<bf16>,
-        output: &CudaSlice<bf16>,
-        rows: u32,
-        width: u32,
+        slab: &CudaSlice<bf16>,
+        offsets: (usize, usize),
+        dims: (u32, u32),
         mode: i32,
     ) -> Result<()> {
+        let (rows, width) = dims;
+        let out_elems = (rows as usize)
+            .checked_mul(width as usize)
+            .context("audio activation output extent overflow")?;
+        let in_elems = if mode == 2 {
+            out_elems
+                .checked_mul(2)
+                .context("audio GLU input extent overflow")?
+        } else {
+            out_elems
+        };
+        let in_end = offsets
+            .0
+            .checked_add(in_elems)
+            .context("audio activation input offset overflow")?;
+        let out_end = offsets
+            .1
+            .checked_add(out_elems)
+            .context("audio activation output offset overflow")?;
+        ensure!(
+            in_end <= slab.len() && out_end <= slab.len(),
+            "audio activation slice exceeds workspace slab"
+        );
         unsafe {
             s.launch_builder(&self.ops.activation)
-                .arg(input)
-                .arg(output)
+                .arg(&slab.slice(offsets.0..in_end))
+                .arg(&slab.slice(offsets.1..out_end))
                 .arg(&rows)
                 .arg(&width)
                 .arg(&mode)
-                .launch(flat(rows as usize * width as usize))?;
+                .launch(flat(out_elems))?;
         }
         Ok(())
     }
@@ -602,19 +906,32 @@ impl EncoderAudioRuntime {
     fn clamp(
         &self,
         s: &Arc<CudaStream>,
-        input: &CudaSlice<bf16>,
-        output: &CudaSlice<bf16>,
+        slab: &CudaSlice<bf16>,
+        offsets: (usize, usize),
         rows: u32,
     ) -> Result<()> {
         let count = u64::from(rows) * u64::from(self.config.hidden);
+        let elems = usize::try_from(count).context("audio clamp extent overflow")?;
+        let in_end = offsets
+            .0
+            .checked_add(elems)
+            .context("audio clamp input offset overflow")?;
+        let out_end = offsets
+            .1
+            .checked_add(elems)
+            .context("audio clamp output offset overflow")?;
+        ensure!(
+            in_end <= slab.len() && out_end <= slab.len(),
+            "audio clamp slice exceeds workspace slab"
+        );
         unsafe {
             s.launch_builder(&self.ops.clamp)
-                .arg(input)
-                .arg(output)
+                .arg(&slab.slice(offsets.0..in_end))
+                .arg(&slab.slice(offsets.1..out_end))
                 .arg(&count)
                 .arg(&self.clip[0])
                 .arg(&self.clip[1])
-                .launch(flat(count as usize))?;
+                .launch(flat(elems))?;
         }
         Ok(())
     }
@@ -623,8 +940,8 @@ impl EncoderAudioRuntime {
         &self,
         s: &Arc<CudaStream>,
         domain: RowDomain,
-        input: &CudaSlice<bf16>,
-        output: &CudaSlice<bf16>,
+        slab: &CudaSlice<bf16>,
+        offsets: (usize, usize),
         weight: &CudaSlice<bf16>,
         width: u32,
     ) -> Result<()> {
@@ -632,9 +949,9 @@ impl EncoderAudioRuntime {
         self.common.norm.rms_with(
             s,
             domain,
-            stage_view(input, s, [rows, 1, width])?,
+            dense_at(slab, s, [rows, 1, width], offsets.0)?,
             stage_view(weight, s, [width])?,
-            &mut TensorMut(stage_view(output, s, [rows, 1, width])?),
+            &mut TensorMut(dense_at(slab, s, [rows, 1, width], offsets.1)?),
             RmsOptions {
                 mode: RmsMode::Unrounded,
                 eps: self.config.rms_eps,
@@ -650,10 +967,27 @@ impl EncoderAudioRuntime {
         rows: u32,
         scale: f32,
     ) -> Result<()> {
+        let elems = (rows as usize)
+            .checked_mul(self.config.hidden as usize)
+            .context("audio branch extent overflow")?;
+        let h_end = work
+            .layout
+            .hidden
+            .checked_add(elems)
+            .context("audio branch hidden offset overflow")?;
+        let d_end = work
+            .layout
+            .delta
+            .checked_add(elems)
+            .context("audio branch delta offset overflow")?;
+        ensure!(
+            h_end <= work.slab.len() && d_end <= work.slab.len(),
+            "audio branch slice exceeds workspace slab"
+        );
         unsafe {
             s.launch_builder(&self.ops.branch)
-                .arg(&work.hidden)
-                .arg(&work.delta)
+                .arg(&work.slab.slice(work.layout.hidden..h_end))
+                .arg(&work.slab.slice(work.layout.delta..d_end))
                 .arg(weight)
                 .arg(&self.config.hidden)
                 .arg(&self.config.rms_eps)
@@ -675,56 +1009,50 @@ impl EncoderAudioRuntime {
     ) -> Result<()> {
         let rows = domain.row_capacity;
         let h = self.config.hidden;
-        self.clamp(s, &work.hidden, &work.delta, rows)?;
-        self.norm(s, domain, &work.delta, &work.norm, &ff.pre, h)?;
+        let l = work.layout;
+        self.clamp(s, &work.slab, (l.hidden, l.delta), rows)?;
+        self.norm(s, domain, &work.slab, (l.delta, l.norm), &ff.pre, h)?;
         if let Some((trace, prefix)) = trace.as_mut() {
-            Self::trace(
+            Self::trace_slab(
                 s,
                 &mut Some(trace),
-                &format!("{prefix}.pre"),
-                &work.norm,
-                rows,
-                h,
+                || format!("{prefix}.pre"),
+                &work.slab,
+                l.norm,
+                (rows, h),
             )?;
         }
-        self.linear(s, blas, work, &ff.up, (&work.norm, &work.expanded), rows)?;
+        self.linear(s, blas, work, &ff.up, (l.norm, l.expanded), rows)?;
         if let Some((trace, prefix)) = trace.as_mut() {
-            Self::trace(
+            Self::trace_slab(
                 s,
                 &mut Some(trace),
-                &format!("{prefix}.up"),
-                &work.expanded,
-                rows,
-                h * 4,
+                || format!("{prefix}.up"),
+                &work.slab,
+                l.expanded,
+                (rows, h * 4),
             )?;
         }
-        self.activate(s, &work.expanded, &work.activation, rows, h * 4, 1)?;
+        self.activate(s, &work.slab, (l.expanded, l.expanded), (rows, h * 4), 1)?;
         if let Some((trace, prefix)) = trace.as_mut() {
-            Self::trace(
+            Self::trace_slab(
                 s,
                 &mut Some(trace),
-                &format!("{prefix}.act"),
-                &work.activation,
-                rows,
-                h * 4,
+                || format!("{prefix}.act"),
+                &work.slab,
+                l.expanded,
+                (rows, h * 4),
             )?;
         }
-        self.linear(
-            s,
-            blas,
-            work,
-            &ff.down,
-            (&work.activation, &work.delta),
-            rows,
-        )?;
+        self.linear(s, blas, work, &ff.down, (l.expanded, l.delta), rows)?;
         if let Some((trace, prefix)) = trace.as_mut() {
-            Self::trace(
+            Self::trace_slab(
                 s,
                 &mut Some(trace),
-                &format!("{prefix}.down"),
-                &work.delta,
-                rows,
-                h,
+                || format!("{prefix}.down"),
+                &work.slab,
+                l.delta,
+                (rows, h),
             )?;
         }
         self.branch(s, work, &ff.post, rows, self.config.residual_weight)
@@ -736,17 +1064,22 @@ impl EncoderAudioRuntime {
         blas: &Blas,
         work: &EncoderAudioRequest,
         weight: &ClippedLinear,
-        buffers: (&CudaSlice<bf16>, &CudaSlice<bf16>),
+        offsets: (usize, usize),
         rows: u32,
     ) -> Result<()> {
-        let (input, output) = buffers;
+        let input_view = dense_at(&work.slab, s, [rows, weight.shape[1]], offsets.0)?;
+        let scratch_view = if weight.bounds.is_some() {
+            dense_at(&work.slab, s, [rows, weight.shape[1]], work.layout.clipped)?
+        } else {
+            input_view
+        };
         weight.run(
             s,
             blas,
             &self.ops.clamp,
-            stage_view(input, s, [rows, weight.shape[1]])?,
-            TensorMut(stage_view(&work.clipped, s, [rows, weight.shape[1]])?),
-            &mut TensorMut(stage_view(output, s, [rows, weight.shape[0]])?),
+            input_view,
+            TensorMut(scratch_view),
+            &mut TensorMut(dense_at(&work.slab, s, [rows, weight.shape[0]], offsets.1)?),
         )
     }
 
@@ -758,36 +1091,62 @@ impl EncoderAudioRuntime {
         features: &CudaSlice<bf16>,
         mut trace: Option<&mut crate::trace::Trace>,
     ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(s, blas.stream()),
+            "audio encode stream differs from BLAS stream"
+        );
+        let mut sync_guard = StreamSyncGuard {
+            stream: s,
+            armed: true,
+        };
         let a = &self.config;
         let h = a.hidden;
+        let l = work.layout;
         for (clip_index, clip) in work.clips.iter().enumerate() {
             let rows = clip.frames.div_ceil(4);
             let domain = RowDomain {
                 meta: SeqRef {
-                    ptr: clip.meta.device_ptr(s).0,
+                    ptr: clip.meta_indices.device_ptr(s).0,
                 },
                 row_base: 0,
                 row_capacity: rows,
             };
             for i in 0..2 {
                 let (time, frequency, channels, input) = if i == 0 {
-                    (clip.frames, 128u32, 1, &clip.input)
+                    (clip.frames, 128u32, 1, clip.input.slice(..))
                 } else {
+                    let t1 = clip.frames.div_ceil(2);
+                    let sub0_elems = (t1 as usize)
+                        .checked_mul(64)
+                        .and_then(|n| n.checked_mul(a.subsample_channels[0] as usize))
+                        .context("audio subsample0 extent overflow")?;
+                    let sub0_end = l
+                        .sub
+                        .checked_add(sub0_elems)
+                        .context("audio subsample0 offset overflow")?;
                     (
-                        clip.frames.div_ceil(2),
+                        t1,
                         64,
                         a.subsample_channels[0],
-                        &work.subsample[0],
+                        work.slab.slice(l.sub..sub0_end),
                     )
                 };
                 let out_h = time.div_ceil(2);
-                let out_rows = out_h * frequency.div_ceil(2);
+                let out_rows = out_h
+                    .checked_mul(frequency.div_ceil(2))
+                    .context("audio subsample output rows overflow")?;
                 let width = a.subsample_channels[i];
+                let patch_elems = (out_rows as usize)
+                    .checked_mul(channels as usize)
+                    .and_then(|n| n.checked_mul(9))
+                    .context("audio patch extent overflow")?;
+                let mask_start = clip.mask_offsets[i];
+                let mask_end = mask_start + clip.mask_lens[i];
                 unsafe {
                     s.launch_builder(&self.ops.patch)
-                        .arg(input)
-                        .arg(&clip.masks[i])
-                        .arg(&work.patch)
+                        .arg(&input)
+                        .arg(&clip.masks.slice(mask_start..mask_end))
+                        .arg(&work.slab.slice(l.patch..l.patch + patch_elems))
                         .arg(&time)
                         .arg(&frequency)
                         .arg(&channels)
@@ -801,107 +1160,97 @@ impl EncoderAudioRuntime {
                         .arg(&1u32)
                         .arg(&0u32)
                         .arg(&out_h)
-                        .launch(flat(out_rows as usize * channels as usize * 9))?;
+                        .launch(flat(patch_elems))?;
                 }
+                let patch_view = dense_at(&work.slab, s, [out_rows, channels * 9], l.patch)?;
                 self.subsample[i].0.run(
                     s,
                     blas,
                     &self.ops.clamp,
-                    stage_view(&work.patch, s, [out_rows, channels * 9])?,
-                    TensorMut(stage_view(&work.patch, s, [out_rows, channels * 9])?),
-                    &mut TensorMut(stage_view(&work.subsample[i], s, [out_rows, width])?),
+                    patch_view,
+                    TensorMut(patch_view),
+                    &mut TensorMut(dense_at(&work.slab, s, [out_rows, width], l.sub)?),
                 )?;
-                unsafe {
-                    s.launch_builder(&self.ops.layer_norm)
-                        .arg(&work.subsample[i])
-                        .arg(&self.subsample[i].1)
-                        .arg(&self.zeros)
-                        .arg(&work.subsample[i])
-                        .arg(&out_rows)
-                        .arg(&1u32)
-                        .arg(&width)
-                        .arg(&u64::from(width))
-                        .arg(&u64::from(width))
-                        .arg(&1u64)
-                        .arg(&u64::from(width))
-                        .arg(&u64::from(width))
-                        .arg(&1u64)
-                        .arg(&a.rms_eps)
-                        .launch(grid(out_rows as usize, 256))?;
-                }
-                self.activate(
+                let sub_view = dense_at(&work.slab, s, [out_rows, 1, width], l.sub)?;
+                self.common.norm.layer_norm(
                     s,
-                    &work.subsample[i],
-                    &work.subsample[i],
-                    out_rows,
-                    width,
-                    0,
+                    sub_view,
+                    stage_view(&self.subsample[i].1, s, [width])?,
+                    stage_view(&self.zeros, s, [width])?,
+                    &mut TensorMut(sub_view),
+                    a.rms_eps,
                 )?;
-                Self::trace(
+                self.activate(s, &work.slab, (l.sub, l.sub), (out_rows, width), 0)?;
+                Self::trace_slab(
                     s,
                     &mut trace,
-                    &format!("audio.{clip_index}.subsample{i}"),
-                    &work.subsample[i],
-                    out_rows,
-                    width,
+                    || format!("audio.{clip_index}.subsample{i}"),
+                    &work.slab,
+                    l.sub,
+                    (out_rows, width),
                 )?;
             }
-            self.linear(
-                s,
-                blas,
-                &work,
-                &self.input,
-                (&work.subsample[1], &work.hidden),
-                rows,
-            )?;
-            Self::trace(
+            self.linear(s, blas, &work, &self.input, (l.sub, l.hidden), rows)?;
+            Self::trace_slab(
                 s,
                 &mut trace,
-                &format!("audio.{clip_index}.input"),
-                &work.hidden,
-                rows,
-                h,
+                || format!("audio.{clip_index}.input"),
+                &work.slab,
+                l.hidden,
+                (rows, h),
             )?;
+            let row_h_elems = (rows as usize)
+                .checked_mul(h as usize)
+                .context("audio hidden extent overflow")?;
+            let m2_start = clip.mask_offsets[2];
+            let m2_end = m2_start + clip.mask_lens[2];
             for (index, block) in self.blocks.iter().enumerate() {
-                let prefix = format!("audio.{clip_index}.ff1");
+                let prefix = if index == 0 && trace.is_some() {
+                    Some(format!("audio.{clip_index}.ff1"))
+                } else {
+                    None
+                };
                 self.feed_forward(
                     s,
                     blas,
                     &work,
                     &block.ff[0],
                     domain,
-                    if index == 0 {
-                        trace.as_deref_mut().map(|trace| (trace, prefix.as_str()))
-                    } else {
-                        None
-                    },
+                    trace.as_deref_mut().zip(prefix.as_deref()),
                 )?;
                 if index == 0 {
-                    Self::trace(
+                    Self::trace_slab(
                         s,
                         &mut trace,
-                        &format!("audio.{clip_index}.ff1"),
-                        &work.hidden,
-                        rows,
-                        h,
+                        || format!("audio.{clip_index}.ff1"),
+                        &work.slab,
+                        l.hidden,
+                        (rows, h),
                     )?;
                 }
-                self.clamp(s, &work.hidden, &work.delta, rows)?;
-                self.norm(s, domain, &work.delta, &work.norm, &block.pre_attention, h)?;
-                for (projection, output) in block.projections[..3].iter().zip(&work.qkv) {
-                    self.linear(s, blas, &work, projection, (&work.norm, output), rows)?;
+                self.clamp(s, &work.slab, (l.hidden, l.delta), rows)?;
+                self.norm(
+                    s,
+                    domain,
+                    &work.slab,
+                    (l.delta, l.norm),
+                    &block.pre_attention,
+                    h,
+                )?;
+                for (projection, out_off) in block.projections[..3].iter().zip(l.qkv) {
+                    self.linear(s, blas, &work, projection, (l.norm, out_off), rows)?;
                 }
                 let q_scale = (128_f64.powf(-0.5) / std::f64::consts::LN_2) as f32;
                 let k_scale = (1_f64.exp().ln_1p() / std::f64::consts::LN_2) as f32;
                 unsafe {
                     s.launch_builder(&self.ops.attention)
-                        .arg(&work.qkv[0])
-                        .arg(&work.qkv[1])
-                        .arg(&work.qkv[2])
+                        .arg(&work.slab.slice(l.qkv[0]..l.qkv[0] + row_h_elems))
+                        .arg(&work.slab.slice(l.qkv[1]..l.qkv[1] + row_h_elems))
+                        .arg(&work.slab.slice(l.qkv[2]..l.qkv[2] + row_h_elems))
                         .arg(&block.relative)
                         .arg(&block.scale)
-                        .arg(&clip.masks[2])
-                        .arg(&work.core)
+                        .arg(&clip.masks.slice(m2_start..m2_end))
+                        .arg(&work.slab.slice(l.core..l.core + row_h_elems))
                         .arg(&rows)
                         .arg(&a.heads)
                         .arg(&a.chunk)
@@ -921,100 +1270,114 @@ impl EncoderAudioRuntime {
                     blas,
                     &work,
                     &block.projections[3],
-                    (&work.core, &work.delta),
+                    (l.core, l.delta),
                     rows,
                 )?;
                 self.branch(s, &work, &block.post_attention, rows, 1.0)?;
                 if index == 0 {
-                    Self::trace(
+                    Self::trace_slab(
                         s,
                         &mut trace,
-                        &format!("audio.{clip_index}.attention"),
-                        &work.hidden,
-                        rows,
-                        h,
+                        || format!("audio.{clip_index}.attention"),
+                        &work.slab,
+                        l.hidden,
+                        (rows, h),
                     )?;
                 }
-                self.norm(s, domain, &work.hidden, &work.norm, &block.conv_pre, h)?;
+                self.norm(
+                    s,
+                    domain,
+                    &work.slab,
+                    (l.hidden, l.norm),
+                    &block.conv_pre,
+                    h,
+                )?;
                 self.linear(
                     s,
                     blas,
                     &work,
                     &block.conv_start,
-                    (&work.norm, &work.expanded),
+                    (l.norm, l.expanded),
                     rows,
                 )?;
-                self.activate(s, &work.expanded, &work.activation, rows, h, 2)?;
+                self.activate(s, &work.slab, (l.expanded, l.norm), (rows, h), 2)?;
                 unsafe {
                     s.launch_builder(&self.ops.depthwise)
-                        .arg(&work.activation)
+                        .arg(&work.slab.slice(l.norm..l.norm + row_h_elems))
                         .arg(&block.depthwise)
-                        .arg(&work.core)
+                        .arg(&work.slab.slice(l.core..l.core + row_h_elems))
                         .arg(&rows)
                         .arg(&h)
                         .arg(&a.conv_kernel)
-                        .launch(flat(rows as usize * h as usize))?;
+                        .launch(flat(row_h_elems))?;
                 }
-                self.clamp(s, &work.core, &work.delta, rows)?;
-                self.norm(s, domain, &work.delta, &work.norm, &block.conv_norm, h)?;
-                self.activate(s, &work.norm, &work.activation, rows, h, 1)?;
-                self.linear(
+                self.clamp(s, &work.slab, (l.core, l.delta), rows)?;
+                self.norm(
                     s,
-                    blas,
-                    &work,
-                    &block.conv_end,
-                    (&work.activation, &work.delta),
-                    rows,
+                    domain,
+                    &work.slab,
+                    (l.delta, l.norm),
+                    &block.conv_norm,
+                    h,
                 )?;
+                self.activate(s, &work.slab, (l.norm, l.norm), (rows, h), 1)?;
+                self.linear(s, blas, &work, &block.conv_end, (l.norm, l.delta), rows)?;
                 unsafe {
                     s.launch_builder(&self.ops.residual)
-                        .arg(&work.hidden)
-                        .arg(&work.delta)
+                        .arg(&work.slab.slice(l.hidden..l.hidden + row_h_elems))
+                        .arg(&work.slab.slice(l.delta..l.delta + row_h_elems))
                         .arg(&(u64::from(rows) * u64::from(h)))
-                        .launch(flat(rows as usize * h as usize))?;
+                        .launch(flat(row_h_elems))?;
                 }
                 self.feed_forward(s, blas, &work, &block.ff[1], domain, None)?;
                 if index == 0 {
-                    Self::trace(
+                    Self::trace_slab(
                         s,
                         &mut trace,
-                        &format!("audio.{clip_index}.ff2"),
-                        &work.hidden,
-                        rows,
-                        h,
+                        || format!("audio.{clip_index}.ff2"),
+                        &work.slab,
+                        l.hidden,
+                        (rows, h),
                     )?;
                 }
-                self.clamp(s, &work.hidden, &work.delta, rows)?;
-                self.norm(s, domain, &work.delta, &work.hidden, &block.final_norm, h)?;
-                Self::trace(
+                self.clamp(s, &work.slab, (l.hidden, l.delta), rows)?;
+                self.norm(
+                    s,
+                    domain,
+                    &work.slab,
+                    (l.delta, l.hidden),
+                    &block.final_norm,
+                    h,
+                )?;
+                Self::trace_slab(
                     s,
                     &mut trace,
-                    &format!("audio.{clip_index}.layer{index}"),
-                    &work.hidden,
-                    rows,
-                    h,
+                    || format!("audio.{clip_index}.layer{index}"),
+                    &work.slab,
+                    l.hidden,
+                    (rows, h),
                 )?;
             }
             blas.linear_biased(
                 stage_view(&self.output.weight, s, self.output.shape)?,
                 stage_view(&self.output_bias, s, [a.output])?,
-                stage_view(&work.hidden, s, [rows, h])?,
-                &mut TensorMut(stage_view(&work.projected, s, [rows, a.output])?),
+                dense_at(&work.slab, s, [rows, h], l.hidden)?,
+                &mut TensorMut(dense_at(&work.slab, s, [rows, a.output], l.projected)?),
                 LinearBiasMode::BeforeOutputRound,
             )?;
-            Self::trace(
+            Self::trace_slab(
                 s,
                 &mut trace,
-                &format!("audio.{clip_index}.tower"),
-                &work.projected,
-                rows,
-                a.output,
+                || format!("audio.{clip_index}.tower"),
+                &work.slab,
+                l.projected,
+                (rows, a.output),
             )?;
             self.norm(
                 s,
                 domain,
-                &work.projected,
-                &work.embed_norm,
+                &work.slab,
+                (l.projected, l.projected),
                 &self.ones,
                 a.output,
             )?;
@@ -1023,55 +1386,73 @@ impl EncoderAudioRuntime {
                 blas,
                 &work,
                 &self.projection,
-                (&work.embed_norm, &work.features),
+                (l.projected, l.features),
                 rows,
             )?;
-            Self::trace(
+            Self::trace_slab(
                 s,
                 &mut trace,
-                &format!("audio.{clip_index}.features"),
-                &work.features,
-                rows,
-                self.width,
+                || format!("audio.{clip_index}.features"),
+                &work.slab,
+                l.features,
+                (rows, self.width),
             )?;
             let start = clip
                 .feature_start
                 .checked_mul(self.width as usize)
                 .context("audio feature offset overflow")?;
+            let valid_elems = (clip.valid as usize)
+                .checked_mul(self.width as usize)
+                .context("audio valid feature extent overflow")?;
             let end = start
-                .checked_add(clip.valid as usize * self.width as usize)
+                .checked_add(valid_elems)
                 .context("audio feature extent overflow")?;
             ensure!(
                 end <= features.len(),
                 "audio feature output exceeds allocation"
             );
+            let feat_elems = (rows as usize)
+                .checked_mul(self.width as usize)
+                .context("audio gather input extent overflow")?;
             unsafe {
                 s.launch_builder(&self.ops.gather)
-                    .arg(&work.features)
-                    .arg(&clip.indices)
+                    .arg(&work.slab.slice(l.features..l.features + feat_elems))
+                    .arg(&clip.meta_indices.slice(8..8 + clip.valid as usize))
                     .arg(&features.slice(start..end))
                     .arg(&clip.valid)
                     .arg(&rows)
                     .arg(&self.width)
-                    .launch(flat(clip.valid as usize * self.width as usize))?;
+                    .launch(flat(valid_elems))?;
             }
         }
         s.synchronize()?;
+        sync_guard.armed = false;
         Ok(())
     }
 
-    fn trace(
+    fn trace_slab(
         s: &Arc<CudaStream>,
         trace: &mut Option<&mut crate::trace::Trace>,
-        name: &str,
-        data: &CudaSlice<bf16>,
-        rows: u32,
-        width: u32,
+        name: impl FnOnce() -> String,
+        slab: &CudaSlice<bf16>,
+        offset: usize,
+        dims: (u32, u32),
     ) -> Result<()> {
         if let Some(trace) = trace.as_mut() {
-            let values = s.clone_dtoh(&data.slice(..rows as usize * width as usize))?;
+            let (rows, width) = dims;
+            let count = (rows as usize)
+                .checked_mul(width as usize)
+                .context("audio trace extent overflow")?;
+            let end = offset
+                .checked_add(count)
+                .context("audio trace offset overflow")?;
+            ensure!(
+                end <= slab.len(),
+                "audio trace slice exceeds workspace slab"
+            );
+            let values = s.clone_dtoh(&slab.slice(offset..end))?;
             trace.add(
-                name.into(),
+                name(),
                 vec![rows as usize, width as usize],
                 values.into_iter().map(bf16::to_f32).collect(),
             )?;
@@ -1696,6 +2077,286 @@ mod raw_tests {
             );
         }
         println!("PASS ENCODER_AUDIO_SM75_REFUSAL sm75=refused sm80=passed sm89=passed");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::setup::DeviceArchitecture;
+
+    fn gemma4_audio_config() -> AudioEncoderConfig {
+        AudioEncoderConfig {
+            hidden: 1024,
+            layers: 12,
+            heads: 8,
+            output: 1536,
+            chunk: 12,
+            context_left: 13,
+            context_right: 0,
+            conv_kernel: 5,
+            subsample_channels: [128, 32],
+            rms_eps: 1e-6,
+            logit_cap: 50.0,
+            invalid_logit: -1e9,
+            gradient_clip: 1e10,
+            residual_weight: 0.5,
+            token: 0,
+            start_token: 0,
+            end_token: 0,
+        }
+    }
+
+    #[test]
+    fn sm75_encoder_arch_guard_rejects_fp16_stored_half_and_accepts_bf16_targets() -> Result<()> {
+        assert!(ensure_supported_encoder_arch(&DeviceArchitecture::Cuda(75)).is_err());
+        assert!(ensure_supported_encoder_arch(&DeviceArchitecture::Cuda(70)).is_err());
+        for arch in [
+            DeviceArchitecture::Cuda(80),
+            DeviceArchitecture::Cuda(86),
+            DeviceArchitecture::Cuda(89),
+            DeviceArchitecture::Cuda(90),
+            DeviceArchitecture::Cuda(120),
+            DeviceArchitecture::Hip("gfx1100".to_owned()),
+        ] {
+            ensure_supported_encoder_arch(&arch)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_encoder_config_accepts_gemma4_and_rejects_every_mutant() -> Result<()> {
+        let base = gemma4_audio_config();
+        assert_eq!(validate_encoder_config(&base, 4096)?, (13, 1024));
+        let mut custom_c1 = base.clone();
+        custom_c1.subsample_channels = [128, 16];
+        assert_eq!(validate_encoder_config(&custom_c1, 4096)?, (13, 512));
+
+        let mutants: [fn(&mut AudioEncoderConfig); 16] = [
+            |c| c.heads = 0,
+            |c| c.heads = 16,
+            |c| c.heads = 65_536,
+            |c| c.chunk = 0,
+            |c| c.context_left = 1,
+            |c| {
+                c.chunk = 20;
+                c.context_left = 14;
+            },
+            |c| c.context_right = 1,
+            |c| c.subsample_channels = [0, 32],
+            |c| c.subsample_channels = [128, 0],
+            |c| c.conv_kernel = 0,
+            |c| c.output = 0,
+            |c| c.rms_eps = 0.0,
+            |c| c.logit_cap = -1.0,
+            |c| c.invalid_logit = f32::NAN,
+            |c| c.gradient_clip = f32::MAX,
+            |c| c.residual_weight = f32::NAN,
+        ];
+        for mutate in mutants {
+            let mut m = base.clone();
+            mutate(&mut m);
+            assert!(validate_encoder_config(&m, 4096).is_err());
+        }
+        assert!(validate_encoder_config(&base, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_layout_proves_16b_alignment_phase_disjointness_and_vram_savings() -> Result<()> {
+        let cfg = gemma4_audio_config();
+        let disjoint = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+        for model_hidden in [1537u32, 2048, 4096, 5376] {
+            for frames in [1usize, 2, 3, 4, 5, 100, 3000] {
+                let lay = WorkspaceLayout::compute(&cfg, model_hidden, frames)?;
+                for off in [
+                    lay.patch,
+                    lay.sub,
+                    lay.hidden,
+                    lay.norm,
+                    lay.delta,
+                    lay.expanded,
+                    lay.qkv[0],
+                    lay.qkv[1],
+                    lay.qkv[2],
+                    lay.core,
+                    lay.clipped,
+                    lay.projected,
+                    lay.features,
+                ] {
+                    assert_eq!(off % 8, 0, "offset {off} not 16-byte aligned");
+                }
+                let t1 = frames.div_ceil(2);
+                let rows = t1.div_ceil(2);
+                let h = cfg.hidden as usize;
+                let patch_rng = (
+                    lay.patch,
+                    lay.patch + (t1 * 64 * 9).max(rows * 32 * 128 * 9),
+                );
+                let sub0_rng = (lay.sub, lay.sub + t1 * 64 * 128);
+                let sub1_rng = (lay.sub, lay.sub + rows * 32 * 32);
+                let hidden_rng = (lay.hidden, lay.hidden + rows * h);
+                let norm_rng = (lay.norm, lay.norm + rows * h);
+                let delta_rng = (lay.delta, lay.delta + rows * h);
+                let exp_rng = (lay.expanded, lay.expanded + rows * 4 * h);
+                let q_rng = (lay.qkv[0], lay.qkv[0] + rows * h);
+                let k_rng = (lay.qkv[1], lay.qkv[1] + rows * h);
+                let v_rng = (lay.qkv[2], lay.qkv[2] + rows * h);
+                let core_rng = (lay.core, lay.core + rows * h);
+                let clip_rng = (lay.clipped, lay.clipped + rows * 4 * h);
+                let proj_rng = (lay.projected, lay.projected + rows * cfg.output as usize);
+                let feat_rng = (lay.features, lay.features + rows * model_hidden as usize);
+                for rng in [
+                    patch_rng, sub0_rng, sub1_rng, hidden_rng, norm_rng, delta_rng, exp_rng, q_rng,
+                    k_rng, v_rng, core_rng, clip_rng, proj_rng, feat_rng,
+                ] {
+                    assert!(rng.1 <= lay.total_elems);
+                }
+                assert!(disjoint(patch_rng, sub0_rng));
+                assert!(disjoint(patch_rng, sub1_rng));
+                assert!(disjoint(sub1_rng, hidden_rng));
+                assert!(disjoint(hidden_rng, norm_rng));
+                assert!(disjoint(hidden_rng, delta_rng));
+                assert!(disjoint(norm_rng, exp_rng));
+                assert!(disjoint(exp_rng, clip_rng));
+                assert!(disjoint(q_rng, k_rng));
+                assert!(disjoint(k_rng, v_rng));
+                assert!(disjoint(v_rng, core_rng));
+                assert!(disjoint(hidden_rng, proj_rng));
+                assert!(disjoint(proj_rng, feat_rng));
+            }
+        }
+        let max_lay = WorkspaceLayout::compute(&cfg, 4096, 3000)?;
+        assert_eq!(max_lay.total_bytes()?, 79_872_000);
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_clip_host_packs_masks_indices_and_rejects_mutants() -> Result<()> {
+        let mut mask = vec![false; 9];
+        mask[0] = true;
+        mask[8] = true;
+        let features = vec![0.25f32; 9 * 128];
+        let clip = AudioClip {
+            features: &features,
+            mask: &mask,
+        };
+        let slot = AudioSlot {
+            tokens: 0..2,
+            features: 1..3,
+        };
+        let mut bufs = ClipHostBuffers::default();
+        let meta = prepare_clip_host(&clip, &slot, 4, &mut bufs)?;
+        assert_eq!(meta.frames, 9);
+        assert_eq!(meta.rows, 3);
+        assert_eq!(meta.valid, 2);
+        assert_eq!(meta.mask_lens, [9, 5, 3]);
+        assert_eq!(&bufs.meta_indices[..8], &[0, 3, 3, 3, 0, 0, 0, 0]);
+        assert_eq!(&bufs.meta_indices[8..], &[0, 2]);
+
+        // Short feature slice rejected.
+        let short = AudioClip {
+            features: &features[..9 * 128 - 1],
+            mask: &mask,
+        };
+        assert!(prepare_clip_host(&short, &slot, 4, &mut bufs).is_err());
+
+        // Non-finite and BF16-overflowing features rejected.
+        let mut nan_feat = features.clone();
+        nan_feat[7] = f32::NAN;
+        assert!(
+            prepare_clip_host(
+                &AudioClip {
+                    features: &nan_feat,
+                    mask: &mask
+                },
+                &slot,
+                4,
+                &mut bufs
+            )
+            .is_err()
+        );
+        let mut ovf_feat = features.clone();
+        ovf_feat[7] = f32::MAX;
+        assert!(
+            prepare_clip_host(
+                &AudioClip {
+                    features: &ovf_feat,
+                    mask: &mask
+                },
+                &slot,
+                4,
+                &mut bufs
+            )
+            .is_err()
+        );
+
+        // Zero valid rows (mask = [false, true] => step_by(4) is [false]) rejected.
+        let zero_valid = AudioClip {
+            features: &features[..2 * 128],
+            mask: &[false, true],
+        };
+        let zero_slot = AudioSlot {
+            tokens: 0..0,
+            features: 0..0,
+        };
+        assert!(prepare_clip_host(&zero_valid, &zero_slot, 4, &mut bufs).is_err());
+
+        // Slot length / out-of-range feature_rows rejected.
+        assert!(prepare_clip_host(&clip, &slot, 2, &mut bufs).is_err());
+        let bad_slot = AudioSlot {
+            tokens: 0..1,
+            features: 0..1,
+        };
+        assert!(prepare_clip_host(&clip, &bad_slot, 4, &mut bufs).is_err());
+
+        // Mask > 3000 rejected.
+        let long_mask = vec![true; 3001];
+        assert!(
+            prepare_clip_host(
+                &AudioClip {
+                    features: &[],
+                    mask: &long_mask
+                },
+                &slot,
+                4,
+                &mut bufs
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relative_positions_precomputed_matches_naive_formula_bit_for_bit() -> Result<()> {
+        for (rows, width) in [(13u32, 1024u32), (1, 4), (5, 6)] {
+            let fast = relative_positions(rows, width)?;
+            let increment = -(10000_f64.ln() / f64::from(width / 2 - 1)) as f32;
+            let naive: Vec<bf16> = (0..rows)
+                .flat_map(|row| {
+                    (0..width).map(move |d| {
+                        let index = bf16::from_f32((d % (width / 2)) as f32).to_f32();
+                        let exponent = bf16::from_f32(index * increment).to_f32();
+                        let inverse = bf16::from_f32(exponent.exp()).to_f32();
+                        let position = bf16::from_f32((rows - 1 - row) as f32).to_f32();
+                        let phase = bf16::from_f32(position * inverse).to_f32();
+                        bf16::from_f32(if d < width / 2 {
+                            phase.sin()
+                        } else {
+                            phase.cos()
+                        })
+                    })
+                })
+                .collect();
+            assert_eq!(fast.len(), naive.len());
+            for (a, b) in fast.iter().zip(&naive) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        assert!(relative_positions(0, 1024).is_err());
+        assert!(relative_positions(13, 2).is_err());
+        assert!(relative_positions(13, 5).is_err());
         Ok(())
     }
 }
