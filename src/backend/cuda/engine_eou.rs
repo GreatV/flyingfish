@@ -597,42 +597,15 @@ impl Eou {
         let mut utterances: Vec<EouUtterance> = Vec::new();
         let mut min_margin = f32::INFINITY;
         let mut current: Vec<u32> = Vec::new();
-        let mut window = vec![0f32; 25 * mel_bins];
+        let mut scratch = vec![0f32; 25 * mel_bins];
         for step in 0..steps {
-            // CacheAwareStreamingAudioBuffer cadence: step 0 consumes 9 frames
-            // and shifts 1; step 1 carries a zero-padded 9-frame pre-encode cache;
-            // later steps shift 8 with the window starting 16 frames before the row.
-            if step == 0 {
-                let stop = 9.min(frames);
-                window[..stop * mel_bins].copy_from_slice(&features[..stop * mel_bins]);
-                window[stop * mel_bins..].fill(0.0);
-            } else if step == 1 {
-                window[..8 * mel_bins].fill(0.0);
-                let stop = 17.min(frames);
-                window[8 * mel_bins..(8 + stop) * mel_bins]
-                    .copy_from_slice(&features[..stop * mel_bins]);
-                window[(8 + stop) * mel_bins..].fill(0.0);
-            } else {
-                let start = 8 * step - 16;
-                for (index, value) in window.iter_mut().enumerate() {
-                    let frame = start + index / mel_bins;
-                    let bin = index % mel_bins;
-                    *value = if frame < frames {
-                        features[frame * mel_bins + bin]
-                    } else {
-                        0.0
-                    };
-                }
-            }
-            let length = if step == 0 { 9 } else { 25 };
             let total_rows = (frames - 1) / 8 + 1;
             let valid = usize::from(step < total_rows) + usize::from(step + 1 < total_rows);
             if valid == 0 && session.cache_len == 0 {
                 continue;
             }
-            let step_rows =
-                self.encoder
-                    .eou_encode_step(&mut session, &window[..length * mel_bins], valid)?;
+            let window = stream_window(features, mel_bins, step, &mut scratch);
+            let step_rows = self.encoder.eou_encode_step(&mut session, window, valid)?;
             let hidden = self.spec.d_model as usize;
             let row: Vec<f32> = step_rows.rows[..hidden].to_vec();
             let device_row = self.encoder.stream.clone_htod(&row)?;
@@ -653,7 +626,6 @@ impl Eou {
                     break;
                 }
             }
-            let _ = length;
             if step_closes_utterance(&current, eou_token) {
                 utterances.push(EouUtterance {
                     tokens: std::mem::take(&mut current),
@@ -672,6 +644,31 @@ impl Eou {
         }
         Ok((utterances, min_margin))
     }
+}
+
+fn stream_window<'a>(
+    features: &'a [f32],
+    bins: usize,
+    step: usize,
+    scratch: &'a mut [f32],
+) -> &'a [f32] {
+    // The first step consumes nine rows. The second has eight leading zero rows.
+    let (source, window, left) = match step {
+        0 => (features, &mut scratch[..9 * bins], 0),
+        1 => (features, scratch, 8 * bins),
+        _ => {
+            let source = &features[(step - 2) * 8 * bins..];
+            if let Some(full) = source.get(..scratch.len()) {
+                return full;
+            }
+            (source, scratch, 0)
+        }
+    };
+    let count = source.len().min(window.len() - left);
+    window[..left].fill(0.0);
+    window[left..left + count].copy_from_slice(&source[..count]);
+    window[left + count..].fill(0.0);
+    window
 }
 
 /// An utterance closes when the reference's step tokens contain the EOU
@@ -814,6 +811,43 @@ mod stream_tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn streaming_windows_match_frame_indices_and_borrow_full_spans() {
+        let bins = 128;
+        for frames in [1, 8, 9, 16, 17, 24, 25, 32, 33, 2_001] {
+            let features: Vec<_> = (0..frames * bins)
+                .map(|i| if i % 251 == 0 { -0.0 } else { i as f32 })
+                .collect();
+            let mut scratch = vec![f32::NAN; 25 * bins];
+            for step in 0..=frames / 8 {
+                let window = stream_window(&features, bins, step, &mut scratch);
+                let rows = if step == 0 { 9 } else { 25 };
+                assert_eq!(window.len(), rows * bins);
+                for (i, value) in window.iter().enumerate() {
+                    let row = (i / bins) as isize;
+                    let frame = match step {
+                        0 => row,
+                        1 => row - 8,
+                        _ => 8 * step as isize - 16 + row,
+                    };
+                    let expected = if (0..frames as isize).contains(&frame) {
+                        features[frame as usize * bins + i % bins]
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+                if step >= 2 {
+                    let start = (8 * step - 16) * bins;
+                    if start + window.len() <= features.len() {
+                        assert_eq!(window.as_ptr(), features[start..].as_ptr());
+                        assert_ne!(window[0].to_bits(), features[start + bins].to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
