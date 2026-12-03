@@ -122,6 +122,23 @@ impl VisionGeometry {
         })
     }
 
+    fn projection_words(self, rows: usize) -> Result<usize> {
+        ensure!(
+            rows > 0
+                && self.hidden() != 0
+                && self.mlp != 0
+                && self.hidden().is_multiple_of(8)
+                && self.mlp.is_multiple_of(8),
+            "vision projections require nonempty, 16-byte aligned rows"
+        );
+        let qkv = self
+            .hidden()
+            .checked_mul(3)
+            .context("vision QKV width overflow")?;
+        rows.checked_mul(qkv.max(self.mlp) as usize)
+            .context("vision projection extent overflow")
+    }
+
     fn hidden(self) -> u32 {
         self.spec.hidden
     }
@@ -177,7 +194,31 @@ pub(super) fn dense_at<T: crate::backend::gpu::DeviceRepr + Copy, const R: usize
     let offset_bytes = u64::try_from(offset)?
         .checked_mul(size_of::<T>() as u64)
         .context("vision view offset overflow")?;
-    unsafe { Tensor::new(ptr + offset_bytes, shape, stride, bytes) }
+    let start = ptr
+        .checked_add(offset_bytes)
+        .context("vision view address overflow")?;
+    unsafe { Tensor::new(start, shape, stride, bytes) }
+}
+
+fn split_projection_views(
+    buffer: &CudaSlice<bf16>,
+    stream: &Arc<CudaStream>,
+    rows: u32,
+    width: u32,
+) -> Result<[Tensor<bf16, 2>; 3]> {
+    ensure!(
+        width.is_multiple_of(8),
+        "split projection row is not 16-byte aligned"
+    );
+    let shape = [rows, width];
+    let (_, words) = dense_layout(shape)?;
+    let plane = usize::try_from(words)?;
+    let third = plane.checked_mul(2).context("split V offset overflow")?;
+    Ok([
+        dense_at(buffer, stream, shape, 0)?,
+        dense_at(buffer, stream, shape, plane)?,
+        dense_at(buffer, stream, shape, third)?,
+    ])
 }
 
 /// Stage view: exact-length `dense` when the extent covers the whole allocation, otherwise the
@@ -1702,13 +1743,12 @@ pub(super) struct LayerNormRequest {
     prefix: VisionPrefix,
     packing: PatchPacking,
     norm: CudaSlice<bf16>,
-    qkv: CudaSlice<bf16>,
+    projections: CudaSlice<bf16>,
     q: CudaSlice<bf16>,
     k: CudaSlice<bf16>,
     v: CudaSlice<bf16>,
     core: CudaSlice<bf16>,
     delta: CudaSlice<bf16>,
-    mlp: CudaSlice<bf16>,
     features: CudaSlice<bf16>,
     scratch: CudaSlice<u8>,
     attention: VisionAttnPlan,
@@ -1859,7 +1899,11 @@ fn tower_bytes(
     let work_slots = 4 + usize::from(geometry.spec.rope) + gathered;
     let payload = [
         prefix_bytes(rows, geometry, trace)?,
-        rows.checked_mul((work_slots * hidden + 3 * hidden + geometry.mlp as usize) * 2)
+        geometry
+            .projection_words(rows)?
+            .checked_mul(size_of::<bf16>())
+            .context("vision projection byte overflow")?,
+        rows.checked_mul(work_slots * hidden * 2)
             .context("tower work overflow")?,
         (packings.v_rows() as usize)
             .checked_mul(hidden * 2)
@@ -1935,7 +1979,7 @@ fn prefix_bytes(rows: usize, geometry: &VisionGeometry, trace: bool) -> Result<u
 
 /// One stage's split-QKV pack: the projection planes, the head-major destinations and the packing.
 struct SplitStage<'a> {
-    qkv: &'a CudaSlice<bf16>,
+    inputs: [Tensor<bf16, 2>; 3],
     packing: &'a PatchPacking,
     rows: u32,
     padded: u32,
@@ -1957,12 +2001,27 @@ struct BlockStage<'a> {
 struct BlockBuffers<'a> {
     norm: &'a CudaSlice<bf16>,
     qkv: &'a CudaSlice<bf16>,
+    mlp: &'a CudaSlice<bf16>,
     q: &'a CudaSlice<bf16>,
     k: &'a CudaSlice<bf16>,
     v: &'a CudaSlice<bf16>,
     core: &'a CudaSlice<bf16>,
     delta: &'a CudaSlice<bf16>,
-    mlp: &'a CudaSlice<bf16>,
+}
+
+impl LayerNormRequest {
+    fn block_buffers(&self) -> BlockBuffers<'_> {
+        BlockBuffers {
+            norm: &self.norm,
+            qkv: &self.projections,
+            mlp: &self.projections,
+            q: &self.q,
+            k: &self.k,
+            v: &self.v,
+            core: &self.core,
+            delta: &self.delta,
+        }
+    }
 }
 
 struct BlockRun<'a> {
@@ -2028,7 +2087,7 @@ impl LayerNormTower {
         let prefix = self.prepare_prefix(device, blas, input, positions, reserve, trace)?;
         let vrows = packings.v_rows();
         let norm = s.alloc_zeros(rows as usize * hidden as usize)?;
-        let qkv = s.alloc_zeros(rows as usize * 3 * hidden as usize)?;
+        let projections = s.alloc_zeros(geometry.projection_words(rows as usize)?)?;
         let q = s.alloc_zeros(rows as usize * hidden as usize)?;
         let k = s.alloc_zeros(if spec.rope {
             rows as usize * hidden as usize
@@ -2039,7 +2098,6 @@ impl LayerNormTower {
         let v = s.alloc_zeros(vrows as usize * hidden as usize)?;
         let core = s.alloc_zeros(rows as usize * hidden as usize)?;
         let delta = s.alloc_zeros(rows as usize * hidden as usize)?;
-        let mlp = s.alloc_zeros(rows as usize * geometry.mlp as usize)?;
         let features =
             s.alloc_zeros(tower_rows as usize / (merge * merge) as usize * output as usize)?;
         let scratch = s.alloc_zeros(scratch_bytes)?;
@@ -2229,13 +2287,12 @@ impl LayerNormTower {
             prefix,
             packing,
             norm,
-            qkv,
+            projections,
             q,
             k,
             v,
             core,
             delta,
-            mlp,
             features,
             scratch,
             attention,
@@ -2290,16 +2347,7 @@ impl LayerNormTower {
                 ptr: scratch_ptr,
                 bytes: request.scratch.len() as u64,
             };
-            let buffers = BlockBuffers {
-                norm: &request.norm,
-                qkv: &request.qkv,
-                q: &request.q,
-                k: &request.k,
-                v: &request.v,
-                core: &request.core,
-                delta: &request.delta,
-                mlp: &request.mlp,
-            };
+            let buffers = request.block_buffers();
             let mut stage = BlockStage {
                 rows,
                 padded: request.packing.padded_rows(),
@@ -2359,7 +2407,7 @@ impl LayerNormTower {
                         width,
                         rows,
                     )?;
-                    self.run_insert(stream, blas, &request, scratch())?;
+                    self.run_insert(stream, blas, &request, &buffers, scratch())?;
                     record(
                         &mut trace,
                         stream,
@@ -2476,9 +2524,9 @@ impl LayerNormTower {
                         stream,
                         blas,
                         normed,
-                        &mut TensorMut(stage_view(buffers.qkv, stream, [rows, 3 * width])?),
+                        &mut TensorMut(stage_view(buffers.qkv, stream, [rows, weight.shape[0]])?),
                     )?;
-                    let input = stage_view(buffers.qkv, stream, [rows, 3 * width])?;
+                    let input = stage_view(buffers.qkv, stream, [rows, weight.shape[0]])?;
                     let images = (0..stage.packing.images()).map(|image| {
                         let first = stage.packing.cu_seqlens()[image] as u32;
                         let n = stage.packing.cu_seqlens()[image + 1] as u32 - first;
@@ -2487,17 +2535,15 @@ impl LayerNormTower {
                     self.io.pack_fused(stream, &input, [&q, &k, &v], images)?;
                 }
                 QkvWeights::Split(split) => {
-                    let plane = rows as usize * width as usize;
-                    let q_out = dense_at(buffers.qkv, stream, [rows, width], 0)?;
+                    let [q_out, k_out, v_out] =
+                        split_projection_views(buffers.qkv, stream, rows, width)?;
                     split.q.run(stream, blas, normed, &mut TensorMut(q_out))?;
-                    let k_out = dense_at(buffers.qkv, stream, [rows, width], plane)?;
                     split.k.run(stream, blas, normed, &mut TensorMut(k_out))?;
-                    let v_out = dense_at(buffers.qkv, stream, [rows, width], 2 * plane)?;
                     split.v.run(stream, blas, normed, &mut TensorMut(v_out))?;
                     self.pack_split_stage(
                         stream,
                         SplitStage {
-                            qkv: buffers.qkv,
+                            inputs: [q_out, k_out, v_out],
                             packing: stage.packing,
                             rows,
                             padded: stage.padded,
@@ -2584,8 +2630,7 @@ impl LayerNormTower {
         stage: SplitStage<'_>,
         spec: &VisionSpec,
     ) -> Result<()> {
-        let width = spec.hidden;
-        let plane = stage.rows as usize * width as usize;
+        let [q_in, k_in, v_in] = &stage.inputs;
         for segment in 0..stage.packing.images() {
             let first = stage.packing.cu_seqlens()[segment] as u32;
             let n = stage.packing.cu_seqlens()[segment + 1] as u32 - first;
@@ -2593,9 +2638,9 @@ impl LayerNormTower {
             self.io.pack_split(
                 stream,
                 SegmentPack {
-                    q_in: &dense_at(stage.qkv, stream, [stage.rows, width], 0)?,
-                    k_in: &dense_at(stage.qkv, stream, [stage.rows, width], plane)?,
-                    v_in: &dense_at(stage.qkv, stream, [stage.rows, width], 2 * plane)?,
+                    q_in,
+                    k_in,
+                    v_in,
                     q: stage.q,
                     k: stage.k_out,
                     v: stage.v,
@@ -2618,6 +2663,7 @@ impl LayerNormTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         request: &LayerNormRequest,
+        buffers: &BlockBuffers<'_>,
         scratch: Scratch,
     ) -> Result<()> {
         let tower = request.down.as_ref().context("insert stage missing")?;
@@ -2645,27 +2691,24 @@ impl LayerNormTower {
             dense(&tower.gathered, stream, [rows, 1, width])?,
             dense(&window.norm1.weight, stream, [width])?,
             dense(&window.norm1.bias, stream, [width])?,
-            &mut TensorMut(dense(&request.norm, stream, [rows, 1, width])?),
+            &mut TensorMut(dense(buffers.norm, stream, [rows, 1, width])?),
             spec.ln_eps,
         )?;
-        let normed = dense(&request.norm, stream, [rows, width])?;
-        let plane = rows as usize * width as usize;
-        let q_out = dense_at(&request.qkv, stream, [rows, width], 0)?;
+        let normed = dense(buffers.norm, stream, [rows, width])?;
+        let [q_out, k_out, v_out] = split_projection_views(buffers.qkv, stream, rows, width)?;
         window.q.run(stream, blas, normed, &mut TensorMut(q_out))?;
-        let k_out = dense_at(&request.qkv, stream, [rows, width], plane)?;
         window.k.run(stream, blas, normed, &mut TensorMut(k_out))?;
-        let v_out = dense_at(&request.qkv, stream, [rows, width], 2 * plane)?;
         window.v.run(stream, blas, normed, &mut TensorMut(v_out))?;
-        let q = dense(&request.q, stream, [spec.hq, rows, spec.d])?;
+        let q = dense(buffers.q, stream, [spec.hq, rows, spec.d])?;
         let v = stage_view(
-            &request.v,
+            buffers.v,
             stream,
             [spec.hq, tower.window_packing.padded_rows(), spec.d],
         )?;
         self.pack_split_stage(
             stream,
             SplitStage {
-                qkv: &request.qkv,
+                inputs: [q_out, k_out, v_out],
                 packing: &tower.window_packing,
                 rows,
                 padded: tower.window_packing.padded_rows(),
@@ -2679,13 +2722,13 @@ impl LayerNormTower {
         window.projection.run(
             stream,
             blas,
-            dense(&request.core, stream, [rows, width])?,
-            &mut TensorMut(dense(&request.delta, stream, [rows, width])?),
+            dense(buffers.core, stream, [rows, width])?,
+            &mut TensorMut(dense(buffers.delta, stream, [rows, width])?),
         )?;
         self.add_residual(
             stream,
             &tower.gathered,
-            &request.delta,
+            buffers.delta,
             u64::from(rows) * u64::from(width),
         )?;
         self.io.row_mean(
@@ -2706,38 +2749,34 @@ impl LayerNormTower {
             dense(&window.pre_norm.weight, stream, [merge * merge * width])?,
             dense(&window.pre_norm.bias, stream, [merge * merge * width])?,
             &mut TensorMut(dense(
-                &request.norm,
+                buffers.norm,
                 stream,
                 [tower_rows, 1, merge * merge * width],
             )?),
             spec.ln_eps,
         )?;
+        let grouped_mlp = geometry
+            .mlp
+            .checked_mul(geometry.insert_scale)
+            .context("grouped vision MLP width overflow")?;
+        let mlp = stage_view(buffers.mlp, stream, [tower_rows, grouped_mlp])?;
         window.fc1.run(
             stream,
             blas,
-            dense(&request.norm, stream, [tower_rows, merge * merge * width])?,
-            &mut TensorMut(dense(
-                &request.mlp,
-                stream,
-                [tower_rows, geometry.mlp * merge * merge],
-            )?),
+            dense(buffers.norm, stream, [tower_rows, merge * merge * width])?,
+            &mut TensorMut(mlp),
         )?;
-        let mlp = dense(
-            &request.mlp,
+        let activations = stage_view(buffers.mlp, stream, [tower_rows, 1, grouped_mlp])?;
+        self.common.gate.gelu(
             stream,
-            [tower_rows, 1, geometry.mlp * merge * merge],
+            activations,
+            &mut TensorMut(activations),
+            GeluMode::Tanh,
         )?;
-        self.common
-            .gate
-            .gelu(stream, mlp, &mut TensorMut(mlp), GeluMode::Tanh)?;
         window.fc2.run(
             stream,
             blas,
-            dense(
-                &request.mlp,
-                stream,
-                [tower_rows, geometry.mlp * merge * merge],
-            )?,
+            mlp,
             &mut TensorMut(dense(&tower.hidden, stream, [tower_rows, width])?),
         )?;
         self.add_residual(
@@ -11898,7 +11937,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     use crate::backend::cuda::{env_path, fixture_reference};
 
-    fn test_blas(
+    pub(super) fn test_blas(
         device: &Device,
         output: &std::path::Path,
         closure: std::rc::Rc<crate::backend::cuda::closure::Closure>,
@@ -12617,13 +12656,13 @@ mod tests {
         let prefix = if cfg!(feature = "rocm") { 5_160_960 } else { 0 };
         assert_eq!(
             tower_bytes(&geometry, &packings, true)?.0,
-            52_124_440 + prefix
+            44_383_000 + prefix
         );
         // Planted mutant: the windows padded to the key tile, the recorded request bytes.
         packings.window = Some(PatchPacking::build(&[PatchGrid { h: 2, w: 2 }; 280])?);
         assert_eq!(
             tower_bytes(&geometry, &packings, true)?.0,
-            129_391_384 + prefix
+            121_649_944 + prefix
         );
         Ok(())
     }
@@ -12640,7 +12679,7 @@ mod tests {
         let (bytes, scratch) = tower_bytes(&q38_geometry(), &packings, true)?;
         let row_bytes = if cfg!(feature = "rocm") { 23072 } else { 18464 };
         let expected = 12 * row_bytes
-            + 12 * (1152 * 5 + 3456 + 4304) * 2
+            + 12 * (1152 * 5 + 4304) * 2
             + 128 * 1152 * 2
             + 3 * 5120 * 2
             + 40
@@ -16833,6 +16872,34 @@ mod tests {
     }
 
     #[test]
+    fn tower_projection_extent_covers_each_phase() -> Result<()> {
+        let geometry = q38_geometry();
+        for (rows, saving) in [(1120, 7_741_440), (7104, 49_102_848)] {
+            let shared = geometry.projection_words(rows)? * size_of::<bf16>();
+            assert_eq!(shared, rows * 4304 * 2);
+            assert_eq!(rows * (3456 + 4304) * 2 - shared, saving);
+        }
+        assert_eq!(
+            VisionGeometry {
+                mlp: 1024,
+                ..geometry
+            }
+            .projection_words(3)?,
+            3 * 3456
+        );
+        assert!(geometry.projection_words(usize::MAX).is_err());
+        assert!(
+            VisionGeometry {
+                mlp: 4303,
+                ..geometry
+            }
+            .projection_words(3)
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn tower_bytes_omits_k_buffer_when_rope_disabled() -> Result<()> {
         let packing = PatchPacking::build(&[PatchGrid { h: 2, w: 2 }, PatchGrid { h: 2, w: 4 }])?;
         let packings = VisionPackings {
@@ -17100,3 +17167,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[path = "engine_vision_workspace_tests.rs"]
+mod workspace_tests;
