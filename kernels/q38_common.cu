@@ -76,8 +76,22 @@ extern "C" __global__ void q38_bias_add(__nv_bfloat16* y,const __nv_bfloat16* bi
 #endif
 template <bool overwrite>
 __device__ __forceinline__ void q38_bias_f16_impl(__half* y,const __half* bias,uint64_t count,uint32_t width) {
-    for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*blockDim.x)
-        y[i]=overwrite ? bias[i%width] : __float2half_rn(__fadd_rn(__half2float(y[i]),__half2float(bias[i%width])));
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += uint64_t(gridDim.x) * blockDim.x) {
+        if constexpr (overwrite) {
+            y[i] = bias[i % width];
+        } else {
+            const float sum = __fadd_rn(__half2float(y[i]), __half2float(bias[i % width]));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+            if (!isfinite(sum) || fabsf(sum) > 65504.0f) {
+                __assert_fail("q38_bias_add_f16: nonfinite or outside FP16 range",
+                              __FILE__, __LINE__, __func__);
+                return;
+            }
+#endif
+            y[i] = __float2half_rn(sum);
+        }
+    }
 }
 extern "C" __global__ void q38_bias_add_f16(__half* y,const __half* bias,uint64_t count,uint32_t width) {
     q38_bias_f16_impl<false>(y,bias,count,width);
