@@ -3268,6 +3268,14 @@ impl Engine {
     }
 
     fn prepare_audio_weights(&mut self, request_bytes: usize) -> Result<()> {
+        ensure!(
+            !(matches!(
+                self.model_spec.audio,
+                Some(crate::model_spec::AudioConfig::Encoder(_))
+            ) && self.device.info.arch.fp16_stored_half()),
+            "Gemma4 audio encoder requires native BF16 support; device architecture {} uses FP16 stored half",
+            self.device.info.arch
+        );
         let q = self.qwen.as_mut().context("audio text runtime missing")?;
         q.check_media_reservation(true, false, request_bytes)?;
         if q.audio.is_some() {
