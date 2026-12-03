@@ -131,13 +131,18 @@ extern "C" __global__ void q38_vision_pack(
     uint32_t rows, uint32_t padded, uint32_t first, uint32_t key_first, uint32_t n) {
     if (!flat_launch() || !qkv || !q || !k || !v || !n ||
         uint64_t(first)+n>rows || uint64_t(key_first)+n>padded) { __trap(); return; }
-    for (uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x; i<uint64_t(n)*1152;
-         i+=uint64_t(gridDim.x)*256) {
-        uint32_t r=i/1152, h=(i%1152)/72, d=i%72;
-        uint64_t src=uint64_t(first+r)*3456+h*72+d;
-        uint64_t dst=(uint64_t(h)*rows+first+r)*72+d;
-        q[dst]=qkv[src]; k[dst]=qkv[src+1152];
-        v[(uint64_t(h)*padded+key_first+r)*72+d]=qkv[src+2304];
+    const uint4* src = reinterpret_cast<const uint4*>(qkv);
+    uint4* queries = reinterpret_cast<uint4*>(q);
+    uint4* keys = reinterpret_cast<uint4*>(k);
+    uint4* values = reinterpret_cast<uint4*>(v);
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < uint64_t(n) * 144;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint32_t row = i / 144, head = (i % 144) / 9, group = i % 9;
+        const uint64_t from = uint64_t(first + row) * 432 + head * 9 + group;
+        const uint64_t to = (uint64_t(head) * rows + first + row) * 9 + group;
+        queries[to] = src[from];
+        keys[to] = src[from + 144];
+        values[(uint64_t(head) * padded + key_first + row) * 9 + group] = src[from + 288];
     }
 }
 

@@ -315,6 +315,52 @@ impl VisionIo {
         })
     }
 
+    fn pack_fused(
+        &self,
+        stream: &Arc<CudaStream>,
+        input: &Tensor<bf16, 2>,
+        [q, k, v]: [&Tensor<bf16, 3>; 3],
+        images: impl IntoIterator<Item = [u32; 3]>,
+    ) -> Result<()> {
+        matrix(input, 3456)?;
+        let rows = input.shape[0];
+        let padded = v.shape[1];
+        for (output, extent) in [(q, rows), (k, rows), (v, padded)] {
+            output.validate()?;
+            ensure!(
+                output.shape == [16, extent, 72]
+                    && output.stride == [u64::from(extent) * 72, 72, 1],
+                "fused vision QKV requires aligned dense 72-word head rows"
+            );
+        }
+        for [first, key_first, n] in images {
+            ensure!(
+                n > 0
+                    && first.checked_add(n).is_some_and(|end| end <= rows)
+                    && key_first.checked_add(n).is_some_and(|end| end <= padded),
+                "fused vision QKV image range"
+            );
+            unsafe {
+                stream
+                    .launch_builder(&self.pack)
+                    .arg(&input.ptr)
+                    .arg(&q.ptr)
+                    .arg(&k.ptr)
+                    .arg(&v.ptr)
+                    .arg(&rows)
+                    .arg(&padded)
+                    .arg(&first)
+                    .arg(&key_first)
+                    .arg(&n)
+                    .launch(grid(
+                        (u64::from(n) * 144).div_ceil(256).min(65535) as usize,
+                        256,
+                    ))?;
+            }
+        }
+        Ok(())
+    }
+
     fn cast_patches(
         &self,
         stream: &Arc<CudaStream>,
@@ -2377,29 +2423,12 @@ impl LayerNormTower {
                         &mut TensorMut(stage_view(buffers.qkv, stream, [rows, 3 * width])?),
                     )?;
                     let input = stage_view(buffers.qkv, stream, [rows, 3 * width])?;
-                    for image in 0..stage.packing.images() {
+                    let images = (0..stage.packing.images()).map(|image| {
                         let first = stage.packing.cu_seqlens()[image] as u32;
                         let n = stage.packing.cu_seqlens()[image + 1] as u32 - first;
-                        let key_first = stage.packing.k_bases()[image] as u32;
-                        unsafe {
-                            stream
-                                .launch_builder(&self.io.pack)
-                                .arg(&input.ptr)
-                                .arg(&q.ptr)
-                                .arg(&k.ptr)
-                                .arg(&v.ptr)
-                                .arg(&rows)
-                                .arg(&stage.padded)
-                                .arg(&first)
-                                .arg(&key_first)
-                                .arg(&n)
-                                .launch(grid(
-                                    (u64::from(n) * u64::from(width)).div_ceil(256).min(65535)
-                                        as usize,
-                                    256,
-                                ))?;
-                        }
-                    }
+                        [first, stage.packing.k_bases()[image] as u32, n]
+                    });
+                    self.io.pack_fused(stream, &input, [&q, &k, &v], images)?;
                 }
                 QkvWeights::Split(split) => {
                     let plane = rows as usize * width as usize;
@@ -12617,43 +12646,51 @@ mod tests {
         let device = Device::new(0)?;
         let s = &device.stream;
         let io = VisionIo::new(&device, OUTPUT)?;
-        let packing = PatchPacking::build(&[PatchGrid { h: 2, w: 2 }, PatchGrid { h: 2, w: 4 }])?;
+        let packing = PatchPacking::build(&[PatchGrid { h: 2, w: 2 }, PatchGrid { h: 14, w: 20 }])?;
         let rows = packing.real_rows();
         let padded = packing.padded_rows();
         let host: Vec<_> = (0..rows as usize * 3456)
-            .map(|i| bf16::from_bits((0x2000 + i % 0x4000) as u16))
+            .map(|i| bf16::from_bits((i as u16).wrapping_mul(40503)))
             .collect();
         let raw = s.clone_htod(&host)?;
-        let q = s.alloc_zeros::<bf16>(rows as usize * 1152)?;
-        let k = s.alloc_zeros::<bf16>(rows as usize * 1152)?;
-        let sentinel = bf16::NEG_INFINITY;
-        let v = s.clone_htod(&vec![sentinel; padded as usize * 1152])?;
+        let guard = bf16::from_bits(0xa55a);
+        let guard_words = 8;
+        let guarded = |n| s.clone_htod(&vec![guard; n + 2 * guard_words]);
+        let q = guarded(rows as usize * 1152)?;
+        let k = guarded(rows as usize * 1152)?;
+        let v = guarded(padded as usize * 1152)?;
         let input = dense(&raw, s, [rows, 3456])?;
-        let qv = dense(&q, s, [16, rows, 72])?;
-        let kv = dense(&k, s, [16, rows, 72])?;
-        let vv = dense(&v, s, [16, padded, 72])?;
+        let qv = dense_at(&q, s, [16, rows, 72], guard_words)?;
+        let kv = dense_at(&k, s, [16, rows, 72], guard_words)?;
+        let vv = dense_at(&v, s, [16, padded, 72], guard_words)?;
+        let mut misaligned = qv;
+        misaligned.ptr += 2;
+        assert!(
+            io.pack_fused(s, &input, [&misaligned, &kv, &vv], [[0, 0, 1]])
+                .is_err()
+        );
+        let wrong_shape = dense_at(&q, s, [16, rows, 71], guard_words)?;
+        assert!(
+            io.pack_fused(s, &input, [&wrong_shape, &kv, &vv], [[0, 0, 1]])
+                .is_err()
+        );
         for image in 0..packing.images() {
             let first = packing.cu_seqlens()[image] as u32;
             let n = packing.cu_seqlens()[image + 1] as u32 - first;
             let key_first = packing.k_bases()[image] as u32;
-            unsafe {
-                s.launch_builder(&io.pack)
-                    .arg(&input.ptr)
-                    .arg(&qv.ptr)
-                    .arg(&kv.ptr)
-                    .arg(&vv.ptr)
-                    .arg(&rows)
-                    .arg(&padded)
-                    .arg(&first)
-                    .arg(&key_first)
-                    .arg(&n)
-                    .launch(grid((n as usize * 1152).div_ceil(256), 256))?;
+            for (offset, count) in [(0, n - 1), (n - 1, 1)] {
+                io.pack_fused(
+                    s,
+                    &input,
+                    [&qv, &kv, &vv],
+                    [[first + offset, key_first + offset, count]],
+                )?;
             }
         }
         let q = s.clone_dtoh(&q)?;
         let k = s.clone_dtoh(&k)?;
         let v = s.clone_dtoh(&v)?;
-        let mut expected_v = vec![sentinel; v.len()];
+        let mut expected_v = vec![guard.to_bits(); v.len()];
         for image in 0..packing.images() {
             let first = packing.cu_seqlens()[image] as usize;
             let end = packing.cu_seqlens()[image + 1] as usize;
@@ -12661,16 +12698,34 @@ mod tests {
                 for h in 0..16usize {
                     for d in 0..72 {
                         let src = row * 3456 + h * 72 + d;
-                        let dst = (h * rows as usize + row) * 72 + d;
-                        assert_eq!(q[dst], host[src]);
-                        assert_eq!(k[dst], host[src + 1152]);
+                        let dst = guard_words + (h * rows as usize + row) * 72 + d;
+                        assert_eq!(q[dst].to_bits(), host[src].to_bits());
+                        assert_eq!(k[dst].to_bits(), host[src + 1152].to_bits());
                         let vr = packing.k_bases()[image] as usize + row - first;
-                        expected_v[(h * padded as usize + vr) * 72 + d] = host[src + 2304];
+                        expected_v[guard_words + (h * padded as usize + vr) * 72 + d] =
+                            host[src + 2304].to_bits();
                     }
                 }
             }
         }
-        assert_eq!(v, expected_v, "V packing changed an image or its padding");
+        let bits: Vec<_> = v.into_iter().map(bf16::to_bits).collect();
+        assert_eq!(
+            bits, expected_v,
+            "V packing changed an image or its padding"
+        );
+        let wrong_base = packing.cu_seqlens()[1] as usize;
+        assert_ne!(
+            bits[guard_words + wrong_base * 72],
+            host[wrong_base * 3456 + 2304].to_bits()
+        );
+        for plane in [&q, &k] {
+            assert!(
+                plane[..guard_words]
+                    .iter()
+                    .chain(&plane[plane.len() - guard_words..])
+                    .all(|word| word.to_bits() == guard.to_bits())
+            );
+        }
 
         let gather =
             cubin::module(&device.ctx, "q38_vision_io")?.load_function("q38_text_positions")?;
