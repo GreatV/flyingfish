@@ -294,6 +294,15 @@ impl ImageDecoder {
         let tiles = w.tiles.count();
         let vision = Arc::clone(&self.core.kernels.vision);
         let fp16 = self.core.kernels.fp16_store;
+        let fp16_batch = super::Fp16StoreBatch::begin(fp16, s, "image_vae_decode")?;
+        fp16_batch.arm(
+            s,
+            &[
+                (&self.core.kernels.vision, "vision"),
+                (&self.core.kernels.common, "common"),
+                (&self.core.kernels.act, "act"),
+            ],
+        )?;
         for first in (0..tiles).step_by(w.core.batch) {
             let active = (tiles - first).min(w.core.batch);
             fp16_store(fp16, s, &vision, "gather", || {
@@ -354,6 +363,7 @@ impl ImageDecoder {
                 .arg(&((height * width) as u64))
                 .launch(flat(w.rgb.len()))?;
         }
+        fp16_batch.finish(s)?;
         Ok(())
     }
 }
@@ -958,10 +968,10 @@ fn fp16_store(
     enabled: bool,
     s: &Arc<CudaStream>,
     module: &Arc<CudaModule>,
-    tensor: &str,
+    tensor: &'static str,
     body: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    super::prepare_fp16_store_at(enabled, s, module)?;
+    super::prepare_fp16_store_at(enabled, s, module, tensor)?;
     body()?;
     super::finish_fp16_store_at(enabled, s, module, tensor)
 }
@@ -2396,6 +2406,16 @@ impl VideoDecoder {
             .flat_map(|&row| cols.0.iter().map(move |&col| (row / r, col / r)))
             .collect();
         for i in 0..plan.chunks {
+            let fp16_batch =
+                super::Fp16StoreBatch::begin(self.kernels.fp16_store, s, "video_vae_decode")?;
+            fp16_batch.arm(
+                s,
+                &[
+                    (&self.kernels.vision, "vision"),
+                    (&self.kernels.common, "common"),
+                    (&self.kernels.act, "act"),
+                ],
+            )?;
             for (group, origins) in origins.chunks(w.batch).enumerate() {
                 self.tile(
                     s,
@@ -2426,6 +2446,7 @@ impl VideoDecoder {
                 }
                 Ok(())
             })?;
+            fp16_batch.finish(s)?;
             observe("canvas", i, &canvas)?;
             let dst = i * kept;
             if i > 0 && fade > 0 {
