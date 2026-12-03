@@ -288,7 +288,6 @@ pub(crate) fn prefer_hyperflow_bf16(
     )
 }
 
-#[cfg(test)]
 pub(super) fn capture_graph(
     stream: &Arc<CudaStream>,
     auto_free: bool,

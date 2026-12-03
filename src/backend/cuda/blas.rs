@@ -622,7 +622,45 @@ fn algorithm_index(candidates: &[LinearImpl], implementation: &LinearImpl) -> Re
     Ok(matches[0] as u32)
 }
 
+pub(crate) struct F32Workspace<'a> {
+    blas: &'a Blas,
+}
+
+impl Drop for F32Workspace<'_> {
+    fn drop(&mut self) {
+        drop_result(
+            "clear cuBLAS F32 workspace",
+            self.blas.clear_f32_workspace(),
+        );
+    }
+}
+
 impl Blas {
+    /// Binds self.workspace to the cuBLAS decode handle until the guard drops.
+    pub(crate) fn bind_f32_workspace(&self) -> Result<F32Workspace<'_>> {
+        let workspace = self.workspace.borrow();
+        let (ptr, _read) = workspace.device_ptr(&self.stream);
+        unsafe {
+            bs::cublasSetWorkspace_v2(
+                *self.decode.handle(),
+                ptr as *mut core::ffi::c_void,
+                workspace.len(),
+            )
+            .result()
+            .context("cublasSetWorkspace")?;
+        }
+        Ok(F32Workspace { blas: self })
+    }
+
+    fn clear_f32_workspace(&self) -> Result<()> {
+        unsafe {
+            bs::cublasSetWorkspace_v2(*self.decode.handle(), core::ptr::null_mut(), 0)
+                .result()
+                .context("cublasSetWorkspace clear")?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn calibration_identity_gate(
         device: &Device,

@@ -1,6 +1,6 @@
 //! MiniMax-H3 audio VAE decoder: dec_in_proj and the BigVGAN decoder, F32, on time-major rows `[T, C]` per stereo
 //! channel.
-use super::{Source, pointer};
+use super::Source;
 use crate::backend::cuda::{
     Device,
     blas::Blas,
@@ -8,14 +8,254 @@ use crate::backend::cuda::{
     cubin,
     ops::flat,
 };
-use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::gpu::{
+    CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use crate::checkpoint::TensorManifest;
 use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS, AudioVaeSpec};
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{path::Path, sync::Arc};
 
 /// Kernel of `conv_pre` and `conv_post` (model definition `MiniMaxH3AudioBigVGANDecoder`).
 const EDGE_KERNEL: usize = 7;
+
+/// Successful `capture_graph` calls made by `decode`. One decode records one channel body.
+#[cfg(test)]
+static GRAPH_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
+// Field address -> device pointer, filled before `cuStreamBeginCapture` and swapped with the buffers.
+#[cfg(feature = "cuda")]
+std::thread_local! {
+    static PUBLISHED: std::cell::RefCell<std::collections::HashMap<usize, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(feature = "cuda")]
+struct PublishedAddresses;
+
+#[cfg(feature = "cuda")]
+impl Drop for PublishedAddresses {
+    fn drop(&mut self) {
+        PUBLISHED.with(|map| map.borrow_mut().clear());
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn slice_key<T>(b: &CudaSlice<T>) -> usize {
+    std::ptr::from_ref(b) as usize
+}
+
+fn require_slice_stream<T>(b: &CudaSlice<T>, s: &Arc<CudaStream>) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    ensure!(
+        b.context() == s.context(),
+        "audio capture slice belongs to a different CUDA context"
+    );
+    #[cfg(feature = "rocm")]
+    b.check_stream(s)?;
+    Ok(())
+}
+
+fn address<T>(b: &CudaSlice<T>, s: &Arc<CudaStream>) -> Result<u64> {
+    require_slice_stream(b, s)?;
+    #[cfg(feature = "cuda")]
+    {
+        let key = slice_key(b);
+        let published = PUBLISHED.with(|map| {
+            let map = map.borrow();
+            if map.is_empty() {
+                None
+            } else {
+                Some(map.get(&key).copied())
+            }
+        });
+        if let Some(ptr) = published {
+            return ptr.context("audio capture address was not published");
+        }
+    }
+    Ok(b.device_ptr(s).0)
+}
+
+fn f32_view(
+    b: &CudaSlice<f32>,
+    s: &Arc<CudaStream>,
+    shape: [u32; 2],
+    stride: [u64; 2],
+) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
+    require_slice_stream(b, s)?;
+    #[cfg(feature = "cuda")]
+    {
+        let key = slice_key(b);
+        let published = PUBLISHED.with(|map| {
+            let map = map.borrow();
+            if map.is_empty() {
+                None
+            } else {
+                Some(map.get(&key).copied())
+            }
+        });
+        if let Some(ptr) = published {
+            let base = ptr.context("audio capture address was not published")?;
+            let elements = shape
+                .iter()
+                .zip(&stride)
+                .try_fold(1u64, |extent, (&n, &step)| {
+                    ensure!(n > 0, "zero view dimension");
+                    extent
+                        .checked_add(
+                            u64::from(n - 1)
+                                .checked_mul(step)
+                                .context("view stride overflow")?,
+                        )
+                        .context("view extent overflow")
+                })?;
+            ensure!(
+                !b.is_empty() && elements <= b.len() as u64,
+                "audio view exceeds allocation"
+            );
+            let bytes = elements.checked_mul(4).context("view byte overflow")?;
+            return unsafe {
+                crate::backend::cuda::contracts::Tensor::new(base, shape, stride, bytes)
+            };
+        }
+    }
+    view(b, s, 0, shape, stride)
+}
+
+fn copy_prefix(
+    s: &Arc<CudaStream>,
+    src: &CudaSlice<f32>,
+    dst: &mut CudaSlice<f32>,
+    n: usize,
+) -> Result<()> {
+    require_slice_stream(src, s)?;
+    require_slice_stream(dst, s)?;
+    #[cfg(feature = "cuda")]
+    {
+        let src_key = slice_key(src);
+        let dst_key = slice_key(dst);
+        let published = PUBLISHED.with(|map| {
+            let map = map.borrow();
+            if map.is_empty() {
+                return Ok(None);
+            }
+            match (map.get(&src_key).copied(), map.get(&dst_key).copied()) {
+                (Some(src_ptr), Some(dst_ptr)) => Ok(Some((src_ptr, dst_ptr))),
+                _ => Err(anyhow::anyhow!(
+                    "audio capture copy missing a published address"
+                )),
+            }
+        })?;
+        if let Some((src_ptr, dst_ptr)) = published {
+            ensure!(
+                n <= src.len() && n <= dst.len(),
+                "audio copy length {n} exceeds the buffers"
+            );
+            let bytes = n.checked_mul(4).context("audio copy byte overflow")?;
+            s.context().bind_to_thread()?;
+            unsafe {
+                crate::backend::cuda::copy::dtod_raw(dst_ptr, src_ptr, bytes, s)?;
+            }
+            return Ok(());
+        }
+    }
+    s.memcpy_dtod(&src.slice(..n), &mut dst.slice_mut(..n))?;
+    Ok(())
+}
+
+fn note_swap<T>(x: &CudaSlice<T>, y: &CudaSlice<T>) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        let x_key = slice_key(x);
+        let y_key = slice_key(y);
+        PUBLISHED.with(|map| {
+            let mut map = map.borrow_mut();
+            if map.is_empty() {
+                return Ok(());
+            }
+            match (map.get(&x_key).copied(), map.get(&y_key).copied()) {
+                (Some(x_ptr), Some(y_ptr)) => {
+                    map.insert(x_key, y_ptr);
+                    map.insert(y_key, x_ptr);
+                    Ok(())
+                }
+                _ => Err(anyhow::anyhow!(
+                    "audio capture swap missing a published address"
+                )),
+            }
+        })?;
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, y);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn publish_slice<T>(b: &CudaSlice<T>, s: &Arc<CudaStream>) -> Result<()> {
+    require_slice_stream(b, s)?;
+    let ptr = b.device_ptr(s).0;
+    let key = slice_key(b);
+    PUBLISHED.with(|map| map.borrow_mut().insert(key, ptr));
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn publish_conv(c: &Conv, s: &Arc<CudaStream>) -> Result<()> {
+    publish_slice(&c.weight, s)?;
+    if let Some(bias) = &c.bias {
+        publish_slice(bias, s)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn publish_activation(a: &Activation, s: &Arc<CudaStream>) -> Result<()> {
+    publish_slice(&a.alpha, s)?;
+    publish_slice(&a.beta, s)?;
+    publish_slice(&a.up, s)?;
+    publish_slice(&a.down, s)?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn publish_decoder(
+    decoder: &AudioDecoder,
+    s: &Arc<CudaStream>,
+    w: &AudioWork,
+    src: &CudaSlice<f32>,
+    pcm: &CudaSlice<f32>,
+) -> Result<()> {
+    publish_slice(src, s)?;
+    publish_slice(pcm, s)?;
+    for buffer in [
+        &w.a, &w.b, &w.c, &w.t, &w.acc, &w.act, &w.up, &w.padded, &w.columns,
+    ] {
+        publish_slice(buffer, s)?;
+    }
+    for conv in [&decoder.in_proj, &decoder.conv_pre, &decoder.conv_post] {
+        publish_conv(conv, s)?;
+    }
+    publish_activation(&decoder.post, s)?;
+    for level in &decoder.levels {
+        publish_slice(&level.up.weight, s)?;
+        publish_slice(&level.up.bias, s)?;
+        for block in &level.blocks {
+            for (first, second) in &block.convs {
+                publish_conv(first, s)?;
+                publish_conv(second, s)?;
+            }
+            for (first, second) in &block.activations {
+                publish_activation(first, s)?;
+                publish_activation(second, s)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// A 1D convolution `[out, input, kernel]` at `dilation` with zero padding `dilation * (kernel - 1) / 2`; the weight
 /// is the published one (weight-norm folded at load when the module is weight-normed).
@@ -94,9 +334,9 @@ impl Loader<'_, '_> {
         unsafe {
             self.s
                 .launch_builder(self.fold)
-                .arg(&pointer(&g, self.s))
-                .arg(&pointer(&v, self.s))
-                .arg(&pointer(&out, self.s))
+                .arg(&address(&g, self.s)?)
+                .arg(&address(&v, self.s)?)
+                .arg(&address(&out, self.s)?)
                 .arg(&(rows as i64))
                 .arg(&(rest as i64))
                 .launch(LaunchConfig {
@@ -266,8 +506,8 @@ impl AudioDecoder {
         let conv_post = load.conv("decoder.conv_post", (1, channels, EDGE_KERNEL, 1), false)?;
         let bytes = load.bytes;
         drop(load);
-        budget.charge_device("audio_decoder", bytes)?;
         s.synchronize()?;
+        budget.charge_device("audio_decoder", bytes)?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
@@ -331,7 +571,9 @@ impl AudioDecoder {
         Ok(4 * ((6 + AUDIO_RESAMPLE_RATIO) * widest
             + columns
             + padded
-            + channels * frames * spec.hop()))
+            + channels * frames * spec.hop()
+            + spec.latent_channels * frames
+            + frames * spec.hop()))
     }
 
     fn work(&self, s: &Arc<CudaStream>, frames: usize) -> Result<AudioWork> {
@@ -357,11 +599,14 @@ impl AudioDecoder {
         (bias, residual): (&CudaSlice<f32>, Option<&CudaSlice<f32>>),
         (count, channels): (usize, usize),
     ) -> Result<()> {
-        let residual = residual.map_or(0, |r| pointer(r, s));
+        let residual = match residual {
+            Some(r) => address(r, s)?,
+            None => 0,
+        };
         unsafe {
             s.launch_builder(&self.kernels.bias_residual)
-                .arg(&pointer(y, s))
-                .arg(&pointer(bias, s))
+                .arg(&address(y, s)?)
+                .arg(&address(bias, s)?)
                 .arg(&residual)
                 .arg(&(count as u64))
                 .arg(&u32::try_from(channels)?)
@@ -383,10 +628,9 @@ impl AudioDecoder {
     ) -> Result<()> {
         let k = c.input * c.kernel;
         let rows_u = u32::try_from(rows)?;
-        let weight = view(
+        let weight = f32_view(
             &c.weight,
             s,
-            0,
             [u32::try_from(c.out)?, u32::try_from(k)?],
             [k as u64, 1],
         )?;
@@ -404,15 +648,15 @@ impl AudioDecoder {
             );
             unsafe {
                 s.launch_builder(&self.kernels.pad)
-                    .arg(&pointer(x, s))
-                    .arg(&pointer(&w.padded, s))
+                    .arg(&address(x, s)?)
+                    .arg(&address(&w.padded, s)?)
                     .arg(&(rows as i64))
                     .arg(&(pad as i64))
                     .arg(&(c.input as i64))
                     .launch(flat(padded))?;
                 s.launch_builder(&self.kernels.im2col)
-                    .arg(&pointer(&w.padded, s))
-                    .arg(&pointer(&w.columns, s))
+                    .arg(&address(&w.padded, s)?)
+                    .arg(&address(&w.columns, s)?)
                     .arg(&(rows as i64))
                     .arg(&i32::try_from(c.input)?)
                     .arg(&i32::try_from(c.kernel)?)
@@ -423,11 +667,10 @@ impl AudioDecoder {
         };
         blas.linear_f32(
             weight,
-            view(a, s, 0, [rows_u, u32::try_from(k)?], [k as u64, 1])?,
-            &mut TensorMut(view(
+            f32_view(a, s, [rows_u, u32::try_from(k)?], [k as u64, 1])?,
+            &mut TensorMut(f32_view(
                 y,
                 s,
-                0,
                 [rows_u, u32::try_from(c.out)?],
                 [c.out as u64, 1],
             )?),
@@ -453,10 +696,10 @@ impl AudioDecoder {
         let snake = |x: &CudaSlice<f32>, y: &CudaSlice<f32>, count: usize| -> Result<()> {
             unsafe {
                 s.launch_builder(&self.kernels.snake)
-                    .arg(&pointer(x, s))
-                    .arg(&pointer(&a.alpha, s))
-                    .arg(&pointer(&a.beta, s))
-                    .arg(&pointer(y, s))
+                    .arg(&address(x, s)?)
+                    .arg(&address(&a.alpha, s)?)
+                    .arg(&address(&a.beta, s)?)
+                    .arg(&address(y, s)?)
                     .arg(&(count as i64))
                     .arg(&i32::try_from(channels)?)
                     .launch(flat(count))?;
@@ -483,9 +726,9 @@ impl AudioDecoder {
         );
         unsafe {
             s.launch_builder(&self.kernels.up)
-                .arg(&pointer(x, s))
-                .arg(&pointer(&a.up, s))
-                .arg(&pointer(&w.up, s))
+                .arg(&address(x, s)?)
+                .arg(&address(&a.up, s)?)
+                .arg(&address(&w.up, s)?)
                 .arg(&i32::try_from(rows)?)
                 .arg(&i32::try_from(channels)?)
                 .arg(&i32::try_from(taps)?)
@@ -498,9 +741,9 @@ impl AudioDecoder {
         snake(&w.up, &w.up, up_rows * channels)?;
         unsafe {
             s.launch_builder(&self.kernels.down)
-                .arg(&pointer(&w.up, s))
-                .arg(&pointer(&a.down, s))
-                .arg(&pointer(y, s))
+                .arg(&address(&w.up, s)?)
+                .arg(&address(&a.down, s)?)
+                .arg(&address(y, s)?)
                 .arg(&i32::try_from(up_rows)?)
                 .arg(&i32::try_from(channels)?)
                 .arg(&i32::try_from(taps)?)
@@ -512,23 +755,165 @@ impl AudioDecoder {
         Ok(())
     }
 
+    /// One channel: `src` is `[latent_channels, frames]`, `pcm` is `[frames * hop]`.
+    fn channel(
+        &self,
+        (s, blas, w): (&Arc<CudaStream>, &Blas, &mut AudioWork),
+        src: &CudaSlice<f32>,
+        pcm: &mut CudaSlice<f32>,
+        frames: usize,
+    ) -> Result<()> {
+        let lc = self.spec.latent_channels;
+        let samples = frames * self.spec.hop();
+        unsafe {
+            s.launch_builder(&self.kernels.transpose)
+                .arg(&address(src, s)?)
+                .arg(&address(&w.t, s)?)
+                .arg(&(lc as i64))
+                .arg(&(frames as i64))
+                .launch(flat(lc * frames))?;
+        }
+        let mut rows = frames;
+        self.conv((s, blas, &*w), &self.in_proj, (&w.t, rows), &w.b, None)?;
+        self.conv((s, blas, &*w), &self.conv_pre, (&w.b, rows), &w.a, None)?;
+        for level in &self.levels {
+            let up = &level.up;
+            unsafe {
+                s.launch_builder(&self.kernels.conv_transpose)
+                    .arg(&address(&w.a, s)?)
+                    .arg(&address(&up.weight, s)?)
+                    .arg(&address(&up.bias, s)?)
+                    .arg(&address(&w.b, s)?)
+                    .arg(&i32::try_from(rows)?)
+                    .arg(&i32::try_from(up.input)?)
+                    .arg(&i32::try_from(up.out)?)
+                    .arg(&i32::try_from(up.kernel)?)
+                    .arg(&i32::try_from(up.stride)?)
+                    .arg(&i32::try_from((up.kernel - up.stride) / 2)?)
+                    .arg(&0i32)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows * up.stride)?, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            rows *= up.stride;
+            let c = up.out;
+            let count = rows * c;
+            std::mem::swap(&mut w.a, &mut w.b);
+            note_swap(&w.a, &w.b)?;
+            let scale = (level.blocks.len() as f32).recip();
+            for (j, block) in level.blocks.iter().enumerate() {
+                let mut current = &w.a;
+                for ((c1, c2), (a1, a2)) in block.convs.iter().zip(&block.activations) {
+                    self.activation((s, &*w), a1, (current, rows, c), &w.act)?;
+                    self.conv((s, blas, &*w), c1, (&w.act, rows), &w.t, None)?;
+                    self.activation((s, &*w), a2, (&w.t, rows, c), &w.act)?;
+                    let target = if std::ptr::eq(current, &w.b) {
+                        &w.c
+                    } else {
+                        &w.b
+                    };
+                    self.conv((s, blas, &*w), c2, (&w.act, rows), target, Some(current))?;
+                    current = target;
+                }
+                if j == 0 {
+                    if std::ptr::eq(current, &w.a) {
+                        copy_prefix(s, &w.a, &mut w.acc, count)?;
+                    } else if std::ptr::eq(current, &w.b) {
+                        copy_prefix(s, &w.b, &mut w.acc, count)?;
+                    } else {
+                        copy_prefix(s, &w.c, &mut w.acc, count)?;
+                    }
+                } else {
+                    let factor = if j + 1 == level.blocks.len() {
+                        scale
+                    } else {
+                        1.0
+                    };
+                    unsafe {
+                        s.launch_builder(&self.kernels.add_scale)
+                            .arg(&address(&w.acc, s)?)
+                            .arg(&address(current, s)?)
+                            .arg(&(count as i64))
+                            .arg(&factor)
+                            .launch(flat(count))?;
+                    }
+                }
+            }
+            std::mem::swap(&mut w.a, &mut w.acc);
+            note_swap(&w.a, &w.acc)?;
+        }
+        let c = self
+            .levels
+            .last()
+            .context("audio decoder without levels")?
+            .up
+            .out;
+        self.activation((s, &*w), &self.post, (&w.a, rows, c), &w.act)?;
+        ensure!(
+            rows == samples,
+            "decoded {rows} samples, expected {samples}"
+        );
+        self.conv((s, blas, &*w), &self.conv_post, (&w.act, rows), &w.b, None)?;
+        unsafe {
+            s.launch_builder(&self.kernels.clamp)
+                .arg(&address(&w.b, s)?)
+                .arg(&(samples as i64))
+                .arg(&-1.0f32)
+                .arg(&1.0f32)
+                .launch(flat(samples))?;
+        }
+        copy_prefix(s, &w.b, pcm, samples)?;
+        Ok(())
+    }
+
     /// Decodes `latents` (`[channels, latent_channels, frames]` F32, the definition's denormalised decoder input; the
     /// stereo channels decode independently) into `[channels, 1, frames * hop]` F32 clamped to [-1, 1].
     pub(crate) fn decode(
         &self,
         (s, blas): (&Arc<CudaStream>, &Blas),
         latents: &CudaSlice<f32>,
+        shape: (usize, usize),
+    ) -> Result<CudaSlice<f32>> {
+        self.decode_with((s, blas), latents, shape, true)
+    }
+
+    #[cfg(test)]
+    fn decode_eager(
+        &self,
+        (s, blas): (&Arc<CudaStream>, &Blas),
+        latents: &CudaSlice<f32>,
+        shape: (usize, usize),
+    ) -> Result<CudaSlice<f32>> {
+        self.decode_with((s, blas), latents, shape, false)
+    }
+
+    /// `capture` records `channel` once, then replays that graph on each channel's latents.
+    fn decode_with(
+        &self,
+        (s, blas): (&Arc<CudaStream>, &Blas),
+        latents: &CudaSlice<f32>,
         (channels, frames): (usize, usize),
+        capture: bool,
     ) -> Result<CudaSlice<f32>> {
         let lc = self.spec.latent_channels;
         ensure!(
-            latents.len() == channels * lc * frames && frames > 0,
+            channels > 0 && frames > 0 && latents.len() == channels * lc * frames,
             "audio latents hold {} values, not {channels} x {lc} x {frames}",
             latents.len()
         );
+        ensure!(
+            Arc::ptr_eq(s, blas.stream()),
+            "audio decode stream is not the cuBLAS stream"
+        );
         let samples = frames * self.spec.hop();
+        #[cfg(feature = "cuda")]
+        let _f32_workspace = capture.then(|| blas.bind_f32_workspace()).transpose()?;
         let mut out = s.alloc_zeros::<f32>(channels * samples)?;
         let mut w = self.work(s, frames)?;
+        let mut src = s.alloc_zeros::<f32>(lc * frames)?;
+        let mut pcm = s.alloc_zeros::<f32>(samples)?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
@@ -536,105 +921,290 @@ impl AudioDecoder {
                     "alias_free": self.alias_free, "work_bytes": Self::work_bytes(&self.spec, (channels, frames))?}})
             );
         }
-        for b in 0..channels {
-            let source =
-                pointer(latents, s) + (b * lc * frames * std::mem::size_of::<f32>()) as u64;
-            unsafe {
-                s.launch_builder(&self.kernels.transpose)
-                    .arg(&source)
-                    .arg(&pointer(&w.t, s))
-                    .arg(&(lc as i64))
-                    .arg(&(frames as i64))
-                    .launch(flat(lc * frames))?;
+        let graph = if capture {
+            #[cfg(feature = "cuda")]
+            let _published = PublishedAddresses;
+            #[cfg(feature = "cuda")]
+            publish_decoder(self, s, &w, &src, &pcm)?;
+            let graph = super::capture_graph(s, false, || {
+                self.channel((s, blas, &mut w), &src, &mut pcm, frames)
+            })?;
+            #[cfg(test)]
+            {
+                let _ = GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
             }
-            let mut rows = frames;
-            self.conv((s, blas, &w), &self.in_proj, (&w.t, rows), &w.b, None)?;
-            self.conv((s, blas, &w), &self.conv_pre, (&w.b, rows), &w.a, None)?;
-            for level in &self.levels {
-                let up = &level.up;
-                unsafe {
-                    s.launch_builder(&self.kernels.conv_transpose)
-                        .arg(&pointer(&w.a, s))
-                        .arg(&pointer(&up.weight, s))
-                        .arg(&pointer(&up.bias, s))
-                        .arg(&pointer(&w.b, s))
-                        .arg(&i32::try_from(rows)?)
-                        .arg(&i32::try_from(up.input)?)
-                        .arg(&i32::try_from(up.out)?)
-                        .arg(&i32::try_from(up.kernel)?)
-                        .arg(&i32::try_from(up.stride)?)
-                        .arg(&i32::try_from((up.kernel - up.stride) / 2)?)
-                        .arg(&0i32)
-                        .launch(LaunchConfig {
-                            grid_dim: (u32::try_from(rows * up.stride)?, 1, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
+            Some(graph)
+        } else {
+            None
+        };
+        let replay = (|| -> Result<()> {
+            for b in 0..channels {
+                let start = b * lc * frames;
+                s.memcpy_dtod(
+                    &latents.slice(start..start + lc * frames),
+                    &mut src.slice_mut(..lc * frames),
+                )?;
+                if let Some(graph) = &graph {
+                    graph.launch()?;
+                } else {
+                    self.channel((s, blas, &mut w), &src, &mut pcm, frames)?;
                 }
-                rows *= up.stride;
-                let c = up.out;
-                let count = rows * c;
-                std::mem::swap(&mut w.a, &mut w.b);
-                let scale = (level.blocks.len() as f32).recip();
-                for (j, block) in level.blocks.iter().enumerate() {
-                    let mut current = &w.a;
-                    for ((c1, c2), (a1, a2)) in block.convs.iter().zip(&block.activations) {
-                        self.activation((s, &w), a1, (current, rows, c), &w.act)?;
-                        self.conv((s, blas, &w), c1, (&w.act, rows), &w.t, None)?;
-                        self.activation((s, &w), a2, (&w.t, rows, c), &w.act)?;
-                        let target = if std::ptr::eq(current, &w.b) {
-                            &w.c
-                        } else {
-                            &w.b
-                        };
-                        self.conv((s, blas, &w), c2, (&w.act, rows), target, Some(current))?;
-                        current = target;
-                    }
-                    if j == 0 {
-                        s.memcpy_dtod(&current.slice(..count), &mut w.acc.slice_mut(..count))?;
-                    } else {
-                        let factor = if j + 1 == level.blocks.len() {
-                            scale
-                        } else {
-                            1.0
-                        };
-                        unsafe {
-                            s.launch_builder(&self.kernels.add_scale)
-                                .arg(&pointer(&w.acc, s))
-                                .arg(&pointer(current, s))
-                                .arg(&(count as i64))
-                                .arg(&factor)
-                                .launch(flat(count))?;
-                        }
-                    }
-                }
-                std::mem::swap(&mut w.a, &mut w.acc);
+                let base = b * samples;
+                s.memcpy_dtod(
+                    &pcm.slice(..samples),
+                    &mut out.slice_mut(base..base + samples),
+                )?;
             }
-            let c = self
-                .levels
-                .last()
-                .context("audio decoder without levels")?
-                .up
-                .out;
-            self.activation((s, &w), &self.post, (&w.a, rows, c), &w.act)?;
-            ensure!(
-                rows == samples,
-                "decoded {rows} samples, expected {samples}"
-            );
-            self.conv((s, blas, &w), &self.conv_post, (&w.act, rows), &w.b, None)?;
-            unsafe {
-                s.launch_builder(&self.kernels.clamp)
-                    .arg(&pointer(&w.b, s))
-                    .arg(&(samples as i64))
-                    .arg(&-1.0f32)
-                    .arg(&1.0f32)
-                    .launch(flat(samples))?;
-            }
-            s.memcpy_dtod(
-                &w.b.slice(..samples),
-                &mut out.slice_mut(b * samples..(b + 1) * samples),
-            )?;
-        }
+            Ok(())
+        })();
+        let synced = if graph.is_some() {
+            s.synchronize().context("synchronize audio graph replay")
+        } else {
+            Ok(())
+        };
+        replay.and(synced)?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Activation, AmpBlock, AudioDecoder, AudioKernels, AudioVaeSpec, Conv, ConvTranspose,
+        EDGE_KERNEL, GRAPH_CAPTURES, Level,
+    };
+    use crate::backend::cuda::Device;
+    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::cubin;
+    use crate::backend::cuda::ops::Ops;
+    use crate::minimax_h3::AUDIO_RESAMPLE_TAPS;
+    use anyhow::{Result, ensure};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    struct RemoveDir(std::path::PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn center_conv(
+        s: &Arc<crate::backend::gpu::CudaStream>,
+        (out, input, kernel, dilation): (usize, usize, usize, usize),
+        bias: bool,
+    ) -> Result<Conv> {
+        let mut weight = vec![0f32; out * input * kernel];
+        let tap = (kernel - 1) / 2;
+        for o in 0..out.min(input) {
+            weight[(o * input + o) * kernel + tap] = 1.0;
+        }
+        Ok(Conv {
+            weight: s.clone_htod(&weight)?,
+            bias: if bias {
+                Some(s.clone_htod(&vec![0.01f32; out])?)
+            } else {
+                None
+            },
+            out,
+            input,
+            kernel,
+            dilation,
+        })
+    }
+
+    fn activation(s: &Arc<crate::backend::gpu::CudaStream>, channels: usize) -> Result<Activation> {
+        let mut up = vec![0f32; AUDIO_RESAMPLE_TAPS];
+        let mut down = vec![0f32; AUDIO_RESAMPLE_TAPS];
+        up[0] = 0.01f32;
+        up[AUDIO_RESAMPLE_TAPS / 2] = 0.5f32;
+        down[0] = 0.01f32;
+        down[AUDIO_RESAMPLE_TAPS / 2] = 1.0f32;
+        Ok(Activation {
+            alpha: s.clone_htod(&vec![0.1f32; channels])?,
+            beta: s.clone_htod(&vec![0.25f32; channels])?,
+            up: s.clone_htod(&up)?,
+            down: s.clone_htod(&down)?,
+        })
+    }
+
+    fn pair_block(
+        s: &Arc<crate::backend::gpu::CudaStream>,
+        channels: usize,
+        dilations: [usize; 2],
+    ) -> Result<AmpBlock> {
+        let mut convs = Vec::with_capacity(dilations.len());
+        let mut activations = Vec::with_capacity(dilations.len());
+        for dilation in dilations {
+            convs.push((
+                center_conv(s, (channels, channels, 3, dilation), true)?,
+                center_conv(s, (channels, channels, 3, 1), true)?,
+            ));
+            activations.push((activation(s, channels)?, activation(s, channels)?));
+        }
+        Ok(AmpBlock { convs, activations })
+    }
+
+    fn level(
+        s: &Arc<crate::backend::gpu::CudaStream>,
+        (input, out, stride, channels): (usize, usize, usize, usize),
+    ) -> Result<Level> {
+        let kernel = 4usize;
+        Ok(Level {
+            up: ConvTranspose {
+                weight: s.clone_htod(&vec![0.05f32; input * out * kernel])?,
+                bias: s.clone_htod(&vec![0.01f32; out])?,
+                input,
+                out,
+                kernel,
+                stride,
+            },
+            blocks: vec![
+                pair_block(s, channels, [1, 3])?,
+                pair_block(s, channels, [1, 1])?,
+            ],
+        })
+    }
+
+    fn halves_differ(values: &[f32]) -> bool {
+        let n = values.len() / 2;
+        values[..n] != values[n..]
+    }
+
+    fn same_bits(left: &[f32], right: &[f32]) -> bool {
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    fn stereo_latents(latent_channels: usize, frames: usize) -> Vec<f32> {
+        let n = latent_channels * frames;
+        let mut host = vec![0f32; 2 * n];
+        for (i, value) in host.iter_mut().enumerate() {
+            let lane = i % n;
+            *value = if i < n {
+                (lane + 1) as f32 * 0.05
+            } else {
+                -((lane + 1) as f32) * 0.07
+            };
+        }
+        host
+    }
+
+    /// Cold capture, eager replay, and a second capture at `frames + 1` match bit for bit.
+    #[test]
+    #[ignore = "requires the GPU"]
+    fn audio_decoder_graph_matches_eager() -> Result<()> {
+        let spec = AudioVaeSpec {
+            encoder_dim: 4,
+            encoder_rates: vec![2, 2],
+            latent_dim: 2,
+            latent_channels: 2,
+            heads: 1,
+            decoder_dim: 4,
+            decoder_rates: vec![2, 2],
+            decoder_kernels: vec![4, 4],
+            resblock_kernels: vec![3, 3],
+            resblock_dilations: vec![vec![1, 3], vec![1, 1]],
+            sampling_rate: 8,
+            latents_mean: vec![0.0, 0.0],
+            latents_std: vec![1.0, 1.0],
+        };
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let q38 = cubin::module(s.context(), "q38_common")?;
+        let vision = cubin::module(s.context(), "vision_ops")?;
+        let kernels = AudioKernels {
+            fold: q38.load_function("weight_norm_fold_f32")?,
+            pad: q38.load_function("pad_rows_n_f32")?,
+            im2col: q38.load_function("conv_im2col_f32")?,
+            transpose: q38.load_function("transpose_f32")?,
+            conv_transpose: q38.load_function("conv_transpose_rows_f32")?,
+            snake: q38.load_function("snake_beta_rows_f32")?,
+            up: q38.load_function("fir_upsample_rows_f32")?,
+            down: q38.load_function("fir_downsample_rows_f32")?,
+            add_scale: q38.load_function("add_scale_f32")?,
+            clamp: q38.load_function("clamp_f32")?,
+            bias_residual: vision.load_function("bias_residual_f32")?,
+        };
+        let decoder = AudioDecoder {
+            spec: spec.clone(),
+            in_proj: center_conv(s, (spec.latent_dim, spec.latent_channels, 1, 1), true)?,
+            conv_pre: center_conv(s, (spec.decoder_dim, spec.latent_dim, EDGE_KERNEL, 1), true)?,
+            levels: vec![
+                level(s, (spec.decoder_dim, 2, 2, 2))?,
+                level(s, (2, 1, 2, 1))?,
+            ],
+            post: activation(s, 1)?,
+            conv_post: center_conv(s, (1, 1, EDGE_KERNEL, 1), true)?,
+            kernels,
+            alias_free: true,
+        };
+        ensure!(
+            decoder.alias_free
+                && decoder.levels.len() >= 2
+                && decoder.levels.iter().all(|level| {
+                    level.blocks.len() >= 2
+                        && level.blocks.iter().all(|block| block.convs.len() >= 2)
+                }),
+            "graph fixture does not reach the FIR and swap paths"
+        );
+        let frames = 2usize;
+        let latents = s.clone_htod(&stereo_latents(spec.latent_channels, frames))?;
+        let latents_next = s.clone_htod(&stereo_latents(spec.latent_channels, frames + 1))?;
+        let runtime =
+            std::env::temp_dir().join(format!("ff-h3-audio-graph-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime)?;
+        let _remove = RemoveDir(runtime.clone());
+        let ops = Ops::new(&device.ctx)?;
+        let blas = super::super::open_blas(
+            &device,
+            &ops,
+            &runtime,
+            Rc::new(Closure::new(false, "h3 audio graph".into())),
+        )?;
+        GRAPH_CAPTURES.store(0, Ordering::Relaxed);
+        let graphed = decoder.decode((s, &blas), &latents, (2, frames))?;
+        ensure!(
+            GRAPH_CAPTURES.load(Ordering::Relaxed) == 1,
+            "cold decode captured {} graphs",
+            GRAPH_CAPTURES.load(Ordering::Relaxed)
+        );
+        let eager = decoder.decode_eager((s, &blas), &latents, (2, frames))?;
+        ensure!(
+            GRAPH_CAPTURES.load(Ordering::Relaxed) == 1,
+            "eager decode captured a graph"
+        );
+        let graphed_next = decoder.decode((s, &blas), &latents_next, (2, frames + 1))?;
+        ensure!(
+            GRAPH_CAPTURES.load(Ordering::Relaxed) == 2,
+            "second decode captured {} graphs",
+            GRAPH_CAPTURES.load(Ordering::Relaxed)
+        );
+        let eager_next = decoder.decode_eager((s, &blas), &latents_next, (2, frames + 1))?;
+        ensure!(
+            GRAPH_CAPTURES.load(Ordering::Relaxed) == 2,
+            "eager decode captured a graph"
+        );
+        let graph_h = s.clone_dtoh(&graphed)?;
+        let eager_h = s.clone_dtoh(&eager)?;
+        let graph_next_h = s.clone_dtoh(&graphed_next)?;
+        let eager_next_h = s.clone_dtoh(&eager_next)?;
+        ensure!(
+            same_bits(&graph_h, &eager_h) && same_bits(&graph_next_h, &eager_next_h),
+            "graph replay differs from eager"
+        );
+        ensure!(
+            graph_h.len() != graph_next_h.len()
+                && graph_h.iter().all(|v| v.is_finite())
+                && graph_next_h.iter().all(|v| v.is_finite())
+                && halves_differ(&graph_h)
+                && halves_differ(&graph_next_h),
+            "stereo channels collapsed"
+        );
+        Ok(())
     }
 }
