@@ -3,7 +3,8 @@ use crate::{
     backend::{
         cuda::{Device, cubin},
         gpu::{
-            CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+            CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
+            PushKernelArg,
         },
     },
     checkpoint::MappedCheckpoint,
@@ -890,9 +891,13 @@ impl ParakeetEncoder {
         rows: u32,
         weight: &Linear,
     ) -> Result<CudaSlice<f32>> {
-        let mut output = self
-            .stream
-            .alloc_zeros(rows as usize * weight.output as usize)?;
+        ensure!(rows > 0 && weight.output > 0, "empty linear output");
+        let count = (rows as usize)
+            .checked_mul(weight.output as usize)
+            .context("linear output extent overflow")?;
+        std::alloc::Layout::array::<f32>(count).context("linear output byte extent overflow")?;
+        // The beta-zero GEMM initializes the entire dense output on this stream.
+        let mut output = unsafe { self.stream.alloc(count)? };
         self.linear_into(input, rows, weight, &mut output)?;
         Ok(output)
     }
@@ -991,6 +996,8 @@ impl ParakeetEncoder {
         );
         let alpha = 1.0f32;
         let beta = 0.0f32;
+        let count = output.len();
+        let (destination, _write) = output.device_ptr_mut(&self.stream);
         unsafe {
             cublas_sys::cublasGemmEx(
                 *self.blas.handle(),
@@ -1007,7 +1014,7 @@ impl ParakeetEncoder {
                 cublas_sys::cudaDataType_t::CUDA_R_32F,
                 weight.input as i32,
                 (&beta as *const f32).cast(),
-                output.device_ptr(&self.stream).0 as *mut core::ffi::c_void,
+                destination as *mut core::ffi::c_void,
                 cublas_sys::cudaDataType_t::CUDA_R_32F,
                 weight.output as i32,
                 cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
@@ -1020,12 +1027,12 @@ impl ParakeetEncoder {
             unsafe {
                 self.stream
                     .launch_builder(&self.ops.bias)
-                    .arg(&*output)
+                    .arg(&destination)
                     .arg(bias)
-                    .arg(&*output)
+                    .arg(&destination)
                     .arg(&rows)
                     .arg(&weight.output)
-                    .launch(flat(output.len()))?;
+                    .launch(flat(count))?;
             }
             note_launch!();
         }
