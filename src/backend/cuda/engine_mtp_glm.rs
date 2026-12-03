@@ -468,6 +468,11 @@ impl GlmMtpKvRows {
         rows: usize,
         stream: &Arc<CudaStream>,
     ) -> Result<Self> {
+        ensure!(
+            rows > 0 && rows * Self::HIDDEN <= i32::MAX as usize,
+            "GLM MTP prefill rows {rows}: the embedding gather indexes rows times the hidden width as i32"
+        );
+        let row_count = u32::try_from(rows).context("GLM MTP prefill rows")?;
         let buffers = Self {
             rows,
             ids: stream.alloc_zeros(rows)?,
@@ -483,7 +488,7 @@ impl GlmMtpKvRows {
             index_g: stream.alloc_zeros(rows * Self::INDEX)?,
             packed: stream.alloc_zeros(rows * Self::PACKED)?,
             embed: cubin::module(ctx, "embed")?.load_function("embed")?,
-            plan: DsaPlan::new(ctx, info, DsaSpec::glm53(), capacity, rows as u32)?,
+            plan: DsaPlan::new(ctx, info, DsaSpec::glm53(), capacity, row_count)?,
         };
         debug_assert_eq!(buffers.bytes(), rows * crate::mtp::GLM_PREFILL_ROW_BYTES);
         Ok(buffers)
@@ -515,13 +520,19 @@ impl GlmMtpRuntime {
         spec: &ModelSpec,
         prefill_rows: usize,
     ) -> Result<Self> {
-        unsafe {
-            device.ctx.disable_event_tracking();
-        }
+        ensure!(
+            !device.info.arch.fp16_stored_half(),
+            "GLM MTP requires native BF16 support; device architecture {} uses FP16 stored half",
+            device.info.arch
+        );
         ensure!(
             prefill_rows > 0 && prefill_rows <= capacity,
             "GLM MTP prefill rows {prefill_rows} outside capacity {capacity}"
         );
+        let capacity = u32::try_from(capacity).context("GLM MTP capacity")?;
+        unsafe {
+            device.ctx.disable_event_tracking();
+        }
         let stream = &device.stream;
 
         let norm_mod = cubin::module(&device.ctx, "norm")?;
@@ -582,19 +593,13 @@ impl GlmMtpRuntime {
         let (routed_scaling_factor, swiglu_limit, rms_eps) = spec.glm_mtp_constants()?;
 
         let dsa_spec = DsaSpec::glm53();
-        let dsa_plan = DsaPlan::new(&device.ctx, &device.info, dsa_spec, capacity as u32, 1)?;
+        let dsa_plan = DsaPlan::new(&device.ctx, &device.info, dsa_spec, capacity, 1)?;
         let _standalone_dsa = if standalone_weights {
-            Some(DsaState::new(dsa_spec, capacity as u32, stream)?)
+            Some(DsaState::new(dsa_spec, capacity, stream)?)
         } else {
             None
         };
-        let kv_rows = GlmMtpKvRows::new(
-            &device.ctx,
-            &device.info,
-            capacity as u32,
-            prefill_rows,
-            stream,
-        )?;
+        let kv_rows = GlmMtpKvRows::new(&device.ctx, &device.info, capacity, prefill_rows, stream)?;
 
         let enorm_w =
             stream.clone_htod(&get_st_bf16("model.language_model.layers.45.enorm.weight")?)?;
@@ -1735,8 +1740,28 @@ impl GlmMtpRuntime {
             self.kv_rows.rows,
             hidden.len()
         );
-        let rows_i32 = i32::try_from(rows)?;
         let stream = self.stream.clone();
+        ensure!(
+            shared.embedding.len().is_multiple_of(hidden_dim),
+            "the embedding holds {} values, not rows of {hidden_dim}",
+            shared.embedding.len()
+        );
+        let vocab = shared.embedding.len() / hidden_dim;
+        let outside = ids.iter().copied().find(|id| *id as usize >= vocab);
+        ensure!(
+            outside.is_none(),
+            "GLM MTP prefill id {:?} is not a row of the embedding's {vocab}",
+            outside
+        );
+        ensure!(
+            hidden.device_ptr(&stream).0.is_multiple_of(16),
+            "the hidden rows of a GLM MTP prefill batch start at an address that is not a multiple of 16 bytes"
+        );
+        ensure!(
+            Arc::ptr_eq(shared.embedding.context(), stream.context()),
+            "the embedding and the GLM MTP runtime are not in one context"
+        );
+        let rows_i32 = i32::try_from(rows)?;
         {
             let kv = &mut self.kv_rows;
             stream.memcpy_htod(ids, &mut kv.ids.slice_mut(..rows))?;
@@ -1818,13 +1843,23 @@ impl GlmMtpRuntime {
                 self.rms_eps,
             )?;
             let cap = dsa_state.token_ids.len();
+            let pos_i32 = i32::try_from(pos)?;
+            let cap_i32 = i32::try_from(cap)?;
+            let key_count = i32::try_from(
+                pos.checked_add(rows)
+                    .context("GLM MTP prefill key count overflow")?,
+            )?;
+            ensure!(
+                pos + rows <= cap,
+                "GLM MTP prefill keys {key_count} exceed the DSA state's {cap} rows"
+            );
             dsa_state.set_meta(
                 &stream,
                 DsaMeta {
-                    prefix: pos as i32,
+                    prefix: pos_i32,
                     valid_rows: rows_i32,
-                    key_count: (pos + rows) as i32,
-                    capacity: cap as i32,
+                    key_count,
+                    capacity: cap_i32,
                     first_key: 0,
                     reserved: [0, 0, 0],
                 },
@@ -1869,7 +1904,7 @@ impl GlmMtpRuntime {
             columns(&stream, &kv.index_g, &mut kv.packed, index_g)?;
         }
         let kv = &self.kv_rows;
-        let plan = kv.plan.for_rows(rows as u32)?;
+        let plan = kv.plan.for_rows(u32::try_from(rows)?)?;
         plan.append(
             dsa_state,
             &DsaAppendInput {
