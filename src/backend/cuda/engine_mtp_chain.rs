@@ -520,8 +520,12 @@ impl Engine {
         );
         if self.model_spec.architecture == Architecture::Glm5Next {
             let verify_rows = options.verify_rows(Some(self.chunk))?;
-            let needed =
-                crate::mtp::glm_attachment_bytes(&self.model_spec, self.capacity, verify_rows)?;
+            let needed = GlmMtpRuntime::attachment_bytes(
+                &self.device,
+                &self.model_spec,
+                self.capacity,
+                verify_rows,
+            )?;
             let handle_bytes = crate::backend::cuda::moe::route::blas_handle_bytes(
                 &self.device.ctx,
                 &self.device.stream,
@@ -856,27 +860,15 @@ impl Engine {
         result
     }
 
-    pub(crate) fn glm_mtp_round(&mut self, force_eager_draft: bool) -> Result<GlmMtpRoundOutput> {
+    pub(crate) fn glm_mtp_round(&mut self, diagnostic: bool) -> Result<GlmMtpRoundOutput> {
         ensure!(
             self.model_spec.architecture == Architecture::Glm5Next,
             "GLM MTP round requires GLM architecture"
         );
-        let mut chain = self.mtp.take().context("MTP not configured")?;
-        let result = self.glm_mtp_round_inner(&mut chain, force_eager_draft);
-        self.mtp = Some(chain);
-        result
-    }
-
-    fn glm_mtp_round_inner(
-        &mut self,
-        chain: &mut Chain,
-        _force_eager_draft: bool,
-    ) -> Result<GlmMtpRoundOutput> {
-        let stream = self.device.stream.clone();
-        let vocab = self.model_spec.vocab as usize;
+        ensure!(!self.poisoned, "GLM MTP state requires reset");
         let start_pos = self.position;
         ensure!(
-            start_pos + 2 <= self.capacity,
+            self.capacity.saturating_sub(start_pos) >= 2,
             "GLM MTP 2-row verify exceeds KV capacity"
         );
         let step_cfg =
@@ -885,6 +877,26 @@ impl Engine {
             Some(t) => t,
             None => self.token()?,
         };
+        let mut chain = self.mtp.take().context("MTP not configured")?;
+        let result = self.glm_mtp_round_inner(&mut chain, step_cfg, anchor_token, diagnostic);
+        if result.is_err() {
+            self.logits_cache.invalidate();
+            self.poisoned = true;
+        }
+        self.mtp = Some(chain);
+        result
+    }
+
+    fn glm_mtp_round_inner(
+        &mut self,
+        chain: &mut Chain,
+        step_cfg: GlmMtpDraftStepConfig,
+        anchor_token: u32,
+        _diagnostic: bool,
+    ) -> Result<GlmMtpRoundOutput> {
+        let stream = self.device.stream.clone();
+        let vocab = self.model_spec.vocab as usize;
+        let start_pos = self.position;
 
         chain.target_checkpoint.save_rows(
             &self.state,
@@ -921,7 +933,7 @@ impl Engine {
         }
         let dsa_state = mtp_state.dsa.get_mut(0).context("MTP DSA state missing")?;
 
-        let (draft_token, _draft_logits, draft_staged_experts) = glm_runtime.step_draft_device(
+        let (draft_token, draft_staged_experts) = glm_runtime.step_draft_device(
             anchor_token,
             draft_hidden,
             step_cfg.committed_row,
@@ -1005,37 +1017,30 @@ impl Engine {
             (2, vocab, 4096),
         )?;
 
-        let verify_logits_raw = stream.clone_dtoh(verify_logits_buf)?;
-        let row0_logits = verify_logits_raw[..vocab].to_vec();
-        let row1_logits = verify_logits_raw[vocab..2 * vocab].to_vec();
-
-        #[cfg(test)]
-        let (v0, v0_margin_exact) = crate::verify::top_two("glm.mtp.verify.row0", &row0_logits)?;
-        #[cfg(test)]
-        let v0_margin = v0_margin_exact as f32;
-        #[cfg(test)]
-        let (v1, v1_margin_exact) = crate::verify::top_two("glm.mtp.verify.row1", &row1_logits)?;
-        #[cfg(test)]
-        let v1_margin = v1_margin_exact as f32;
-        #[cfg(not(test))]
-        let (v0, _) = crate::verify::top_two("glm.mtp.verify.row0", &row0_logits)?;
-        #[cfg(not(test))]
-        let (v1, _) = crate::verify::top_two("glm.mtp.verify.row1", &row1_logits)?;
-
-        #[cfg(test)]
-        let expert_union_count = self
-            .qwen
-            .as_ref()
-            .context("GLM runtime missing")?
-            .count_expert_unions_for_rows2(&stream)?;
-
-        let plan = crate::mtp::glm_mtp_commit_plan(
+        let (plan, [v0, v1], _margins) = glm_runtime.decisions.verify_and_cache(
+            &stream,
+            verify_logits_buf,
+            &mut self.work.logits.slice_mut(..vocab),
             start_pos,
             draft_token,
-            v0,
-            v1,
-            self.model_spec.eos.contains(&v0),
-        );
+            &self.model_spec.eos,
+        )?;
+
+        #[cfg(test)]
+        let (row0_logits, row1_logits) =
+            glm_runtime
+                .decisions
+                .diagnostic_rows(&stream, verify_logits_buf, _diagnostic)?;
+        #[cfg(test)]
+        let expert_union_count = if _diagnostic {
+            self.qwen
+                .as_ref()
+                .context("GLM runtime missing")?
+                .count_expert_unions_for_rows2(&stream)?
+        } else {
+            0
+        };
+
         debug_assert_eq!(plan.replay_target_passes, 0);
         if let Some(prefix_rows) = plan.select_prefix_rows {
             let snapshots = chain
@@ -1095,17 +1100,6 @@ impl Engine {
         }
         self.resident_ids_len = 1;
         self.last_input_kind = Some(crate::prefix_state::PrefixLastInputKind::DecodeToken);
-        let committed_logits = if plan.accepted > 0 {
-            &row1_logits
-        } else {
-            &row0_logits
-        };
-        let logits_bf16: Vec<bf16> = committed_logits
-            .iter()
-            .copied()
-            .map(bf16::from_f32)
-            .collect();
-        stream.memcpy_htod(&logits_bf16, &mut self.work.logits.slice_mut(..vocab))?;
         self.logits_cache.mark_valid();
         let tokens = if plan.accepted > 0 {
             vec![v0, v1]
@@ -1135,9 +1129,9 @@ impl Engine {
             #[cfg(test)]
             draft_staged_experts,
             #[cfg(test)]
-            v0_margin,
+            v0_margin: _margins[0],
             #[cfg(test)]
-            v1_margin,
+            v1_margin: _margins[1],
         })
     }
 

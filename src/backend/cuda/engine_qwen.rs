@@ -3759,9 +3759,14 @@ impl Engine {
         };
         #[cfg(feature = "cuda")]
         let glm_mtp_bytes = if reserve_mtp && glm {
-            crate::mtp::glm_attachment_bytes(&model_spec, capacity, verify_rows)?
-                .checked_add(route_handle_bytes)
-                .context("GLM MTP handle reservation overflow")?
+            super::mtp::GlmMtpRuntime::attachment_bytes(
+                &device,
+                &model_spec,
+                capacity,
+                verify_rows,
+            )?
+            .checked_add(route_handle_bytes)
+            .context("GLM MTP handle reservation overflow")?
         } else {
             0
         };
@@ -7851,11 +7856,11 @@ impl Engine {
                     }
                 }
                 if let Some(t) = trace.as_mut() {
-                    let values = self.read_decode_logits_bf16()?;
+                    let values = self.read_decode_logits_f32()?;
                     t.trace.add(
                         format!("{}.logits", t.prefix),
                         vec![1, 1, self.model_spec.vocab as usize],
-                        values.into_iter().map(bf16::to_f32).collect(),
+                        values,
                     )?;
                 }
             }
@@ -7864,10 +7869,29 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn read_decode_logits_bf16(&self) -> Result<Vec<bf16>> {
+    pub(super) fn read_glm_cached_logits(
+        stream: &Arc<CudaStream>,
+        words: &crate::backend::gpu::CudaView<'_, bf16>,
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) -> Result<Vec<f32>> {
+        let words = stream.clone_dtoh(words)?;
+        Ok(if arch.fp16_stored_half() {
+            words
+                .into_iter()
+                .map(|word| half::f16::from_bits(word.to_bits()).to_f32())
+                .collect()
+        } else {
+            words.into_iter().map(bf16::to_f32).collect()
+        })
+    }
+
+    pub(super) fn read_decode_logits_f32(&self) -> Result<Vec<f32>> {
         let s = &self.device.stream;
         let vocab = self.model_spec.vocab as usize;
         let slice = self.work.logits.slice(..vocab);
+        if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
+            return Self::read_glm_cached_logits(s, &slice, &self.device.info.arch);
+        }
         if let Some(ops) = self.qwen.as_ref().and_then(|q| q.gemma.as_ref()) {
             let cap = self.model_spec.logit_softcap.context("softcap missing")?;
             let mut staged = s.clone_dtod(&slice)?;
@@ -7878,11 +7902,16 @@ impl Engine {
                     .arg(&cap)
                     .launch(flat(vocab))?;
             }
-            let out = s.clone_dtoh(&staged)?;
-            return Ok(out);
+            return Ok(s
+                .clone_dtoh(&staged)?
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect());
         }
-        let out = s.clone_dtoh(&slice)?;
-        Ok(out)
+        Ok(s.clone_dtoh(&slice)?
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect())
     }
 
     #[cfg(all(test, feature = "cuda"))]
@@ -9808,11 +9837,7 @@ mod tests {
             };
             engine.qwen_operator(Operator::Head, 0, step, &mut None)?;
             s.synchronize()?;
-            let last_got: Vec<f32> = engine
-                .read_decode_logits_bf16()?
-                .into_iter()
-                .map(bf16::to_f32)
-                .collect();
+            let last_got = engine.read_decode_logits_f32()?;
             let last_ref = &l_ref[(m - 1) * vocab..m * vocab];
             defects += nvfp4_score_cell(&format!("head_last_m{m}"), &last_got, last_ref, tau)?;
 

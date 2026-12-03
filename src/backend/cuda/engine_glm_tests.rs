@@ -2966,7 +2966,7 @@ fn glm_mtp_rollback_transaction_gpu() -> Result<()> {
         if let Some(chain) = engine.mtp.as_mut() {
             chain.force_proposals = Some(vec![p1]);
         }
-        let out1 = engine.glm_mtp_round(false)?;
+        let out1 = engine.glm_mtp_round(true)?;
         ensure!(
             out1.round.accepted == 0 && out1.replay_row0_logits.is_none(),
             "DEFECT round 1 expected prefix-1 rejection without replay"
@@ -2995,7 +2995,7 @@ fn glm_mtp_rollback_transaction_gpu() -> Result<()> {
         if let Some(chain) = engine.mtp.as_mut() {
             chain.force_proposals = Some(vec![p2]);
         }
-        let out2 = engine.glm_mtp_round(false)?;
+        let out2 = engine.glm_mtp_round(true)?;
         ensure!(
             out2.round.accepted == 0 && out2.replay_row0_logits.is_none(),
             "DEFECT round 2 expected prefix-1 rejection without replay"
@@ -3252,21 +3252,18 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
         && !eos_ids.contains(emitted_tokens.last().context("emitted tokens empty")?)
     {
         let is_round0 = total_rounds == 0;
-        let out = if is_round0 {
-            let out_eager = engine.glm_mtp_round(true)?;
+        let out = engine.glm_mtp_round(true)?;
+        if is_round0 {
             check_verify_row0(
-                out_eager.start_pos,
-                &out_eager.verify_row0_logits,
+                out.start_pos,
+                &out.verify_row0_logits,
                 &ref_row0_logits,
                 "verify row0",
                 &mut defects,
                 &mut verify_compared_count,
                 &mut verify_gated_count,
             )?;
-            out_eager
-        } else {
-            engine.glm_mtp_round(false)?
-        };
+        }
 
         total_rounds += 1;
         let tokens_in_round = out.round.tokens.len();
@@ -3514,6 +3511,7 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
     let mut accepted = 0usize;
     let mut commit_defects = 0usize;
     let mut wrong_commit_detected = false;
+    let mut checked_cache = [false; 2];
     while speculative.len() < 256 {
         let out = engine.glm_mtp_round(true)?;
         let verify = [&out.verify_row0_logits[..], &out.verify_row1_logits[..]];
@@ -3525,6 +3523,29 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
                     .all(|v| v.len() == 154880 && v.iter().all(|value| value.is_finite())),
             "Runner FAIL GLM verify round extent or nonfinite values"
         );
+        let selected = out.round.accepted;
+        if let Some(checked) = checked_cache.get_mut(selected)
+            && !*checked
+        {
+            let decoded = engine.decode_logits()?;
+            let fp16 = engine.device.info.arch.fp16_stored_half();
+            let mismatch = decoded.len() != verify[selected].len()
+                || decoded.iter().zip(verify[selected]).any(|(&got, &source)| {
+                    let expected = if fp16 {
+                        half::f16::from_f32(source).to_f32()
+                    } else {
+                        bf16::from_f32(source).to_f32()
+                    };
+                    got.to_bits() != expected.to_bits()
+                });
+            if mismatch {
+                commit_defects += 1;
+                eprintln!(
+                    "DEFECT GLM public decode logits differ from committed verify row {selected}"
+                );
+            }
+            *checked = true;
+        }
         rounds += 1;
         accepted += out.round.accepted;
         let proposal = out.round.proposals[0];
@@ -3734,8 +3755,9 @@ fn eval_draft_localization_cell(
         } else {
             &env.h_pre[step.hidden_idx]
         };
-        let (draft_id, draft_logits, _) =
+        let (draft_id, _) =
             runtime.step_draft_device(step.token, hidden, 0, shared, &mut dsa, step.dsa_pos)?;
+        let draft_logits = runtime.stream.clone_dtoh(&runtime.logits_buf)?;
         let (top_id, margin) =
             crate::verify::top_two(&format!("glm.mtp.draft.p{}", step.dsa_pos), &draft_logits)?;
         let margin = margin as f32;
