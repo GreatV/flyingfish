@@ -2970,7 +2970,7 @@ impl ParakeetEncoder {
         index: usize,
         input: &CudaSlice<f32>,
         session: &EouStream,
-        hidden_cache: &CudaSlice<f32>,
+        position_table: &CudaSlice<f32>,
         valid: usize,
     ) -> Result<(CudaSlice<f32>, CudaSlice<f32>, CudaSlice<f32>)> {
         let block = self.blocks.get(index).context("EOU layer outside range")?;
@@ -2993,12 +2993,15 @@ impl ParakeetEncoder {
         let attention_input = self.normalize(&hidden, rows, &block.attention_norm)?;
         let cached = session.cache_len;
         let key_rows = (cached + rows as usize) as u32;
-        let table = self
-            .stream
-            .clone_htod(&relative_positions(key_rows as usize, width)?)?;
-        let relative = self.linear(&table, 2 * key_rows - 1, &block.attention.relative)?;
+        let relative = self.linear(position_table, 2 * key_rows - 1, &block.attention.relative)?;
         let mut keys_input = self.stream.alloc_zeros(key_rows as usize * width)?;
-        self.copy_device(hidden_cache, 0, &mut keys_input, 0, cached * width)?;
+        self.copy_device(
+            &session.hidden_rows[index],
+            0,
+            &mut keys_input,
+            0,
+            cached * width,
+        )?;
         self.copy_device(
             &attention_input,
             0,
@@ -3130,12 +3133,15 @@ impl ParakeetEncoder {
         );
         let mut query = self.stream.alloc_zeros(2 * width)?;
         self.copy_device(&subsampled.hidden, drop * width, &mut query, 0, 2 * width)?;
+        let position_table = self
+            .stream
+            .clone_htod(&relative_positions(session.cache_len + 2, width)?)?;
         let mut hidden = query;
         let mut next_attention_rows = Vec::with_capacity(17);
         let mut next_conv_rows = Vec::with_capacity(17);
         for index in 0..self.blocks.len() {
             let (output, attention_input, conv_input) =
-                self.eou_layer_step(index, &hidden, session, &session.hidden_rows[index], valid)?;
+                self.eou_layer_step(index, &hidden, session, &position_table, valid)?;
             hidden = output;
             next_attention_rows.push(attention_input);
             next_conv_rows.push(conv_input);
