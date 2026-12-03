@@ -3559,8 +3559,7 @@ impl Engine {
             slots.begin_staging_request()?;
         }
         if let Some(engram) = &mut self.deepseek_engram {
-            engram.service.reset();
-            engram.prepared = None;
+            engram.reset();
         }
         #[cfg(test)]
         if let Some(calls) = self.qwen.as_ref().and_then(|q| q.glm_calls.as_ref()) {
