@@ -173,6 +173,75 @@ extern "C" __global__ void nvfp4_gemv_bf16(
     if (lane == 0) y[row] = nvfp4_round_word(acc);
 }
 
+#if __CUDA_ARCH__ == 890
+extern "C" __global__ void nvfp4_gemv_ada_stripe(
+        const uint8_t* __restrict__ w,
+        const uint8_t* __restrict__ scales,
+        const float* __restrict__ ws2,
+        const __nv_bfloat16* __restrict__ x,
+        __nv_bfloat16* __restrict__ y,
+        int n,
+        int k) {
+    if (n <= 0 || (n & 3) != 0 || k <= 0 || (k & 1023) != 0 ||
+        blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || gridDim.x != uint32_t(n / 4) ||
+        !aligned16(w) || !aligned16(scales) || !aligned16(ws2) || !aligned16(x) || !aligned16(y)) {
+        __trap();
+        return;
+    }
+    const float global_scale = __ldg(ws2);
+    if (!isfinite(global_scale)) {
+        __trap();
+        return;
+    }
+    const uint64_t row = uint64_t(blockIdx.x) * 4 + threadIdx.x / 32;
+    const uint32_t lane = threadIdx.x & 31u;
+    __shared__ uint4 stripe[128];
+    float accum[4] = {};
+    const uint8_t* const row_codes = w + row * uint64_t(k / 2);
+    const uint8_t* const row_scales = scales + row * uint64_t(k / 16);
+    for (int base = 0; base < k; base += 1024) {
+        const unsigned slot = threadIdx.x;
+        stripe[slot ^ ((slot >> 3) & 7)] = __ldg(reinterpret_cast<const uint4*>(x + base) + slot);
+        __syncthreads();
+        const int col = base + int(lane) * 32;
+        const uint4 packed = __ldg(reinterpret_cast<const uint4*>(row_codes + col / 2));
+        const uint16_t raw_scales =
+            __ldg(reinterpret_cast<const uint16_t*>(row_scales + col / 16));
+        const float2 bs = e4m3_decode_pair(raw_scales);
+        const float s0 = bs.x * global_scale;
+        const float s1 = bs.y * global_scale;
+        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            const float s = word < 2 ? s0 : s1;
+            const unsigned v = 4 * lane + word;
+            const uint4 xv = stripe[v ^ ((v >> 3) & 7)];
+            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+            #pragma unroll
+            for (int byte = 0; byte < 4; ++byte) {
+                const uint8_t b = uint8_t(words[word] >> (8 * byte));
+                const float w_lo =
+                    __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+                const float w_hi =
+                    __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+                const float x_lo =
+                    __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte])));
+                const float x_hi =
+                    __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
+                accum[byte] = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, accum[byte]));
+            }
+        }
+        __syncthreads();
+    }
+    float acc = (accum[0] + accum[1]) + (accum[2] + accum[3]);
+    #pragma unroll
+    for (int shift = 16; shift > 0; shift >>= 1)
+        acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
+    if (lane == 0) y[row] = __float2bfloat16_rn(acc);
+}
+#endif
+
 template <int M>
 __device__ __forceinline__ void nvfp4_skinny(
         const uint8_t* __restrict__ w,
@@ -306,7 +375,7 @@ __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
     return lo | (hi << 16);
 }
 
-template <int BM, int WARP_M, int WARP_N>
+template <int BM, int WARP_M, int WARP_N, int STAGES = 2>
 __device__ __forceinline__ void nvfp4_mma_bf16_impl(
         const uint8_t* __restrict__ w,
         const uint8_t* __restrict__ scales,
@@ -350,15 +419,23 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
     const int n_valid = (n - n0 < BN) ? (n - n0) : BN;
 
     struct StageStorage {
-        __nv_bfloat16 x[2][BM][72];
-        uint8_t w_codes[2][BN][32];
-        uint32_t w_scales[2][BN];
+        __nv_bfloat16 x[STAGES][BM][72];
+        uint8_t w_codes[STAGES][BN][32];
+        uint32_t w_scales[STAGES][BN];
     };
     union SharedStorage {
         StageStorage pipe;
         uint16_t epilogue[BM][136];
     };
-    __shared__ __align__(16) SharedStorage smem;
+    SharedStorage& smem = []() -> SharedStorage& {
+        if constexpr (STAGES == 3) {
+            extern __shared__ __align__(16) uint8_t triple[];
+            return *reinterpret_cast<SharedStorage*>(triple);
+        } else {
+            __shared__ __align__(16) SharedStorage pair;
+            return pair;
+        }
+    }();
 
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
@@ -395,8 +472,12 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                     *reinterpret_cast<const uint2*>(&smem.pipe.w_codes[stage][r0][swz0]);
                 const uint2 c1 =
                     *reinterpret_cast<const uint2*>(&smem.pipe.w_codes[stage][r1][swz1]);
-                const uint8_t sc0 = uint8_t(s_pack[ns][0] >> (8 * step_k));
-                const uint8_t sc1 = uint8_t(s_pack[ns][1] >> (8 * step_k));
+                const uint8_t sc0 = STAGES == 3
+                    ? reinterpret_cast<volatile const uint8_t*>(&smem.pipe.w_scales[stage][r0])[step_k]
+                    : uint8_t(s_pack[ns][0] >> (8 * step_k));
+                const uint8_t sc1 = STAGES == 3
+                    ? reinterpret_cast<volatile const uint8_t*>(&smem.pipe.w_scales[stage][r1])[step_k]
+                    : uint8_t(s_pack[ns][1] >> (8 * step_k));
                 const float s0 = (n0 + r0 < n) ? (e4m3_decode(sc0) * global_scale) : 0.0f;
                 const float s1 = (n0 + r1 < n) ? (e4m3_decode(sc1) * global_scale) : 0.0f;
                 a[ns][0] = nvfp4_unpack_bf16x2(uint8_t(c0.x >> (8 * tig)), s0);
@@ -541,25 +622,46 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
             asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
         };
-        stage_tile(0, 0);
-        for (int k0 = 0, stage = 0; k0 < k; k0 += BK, stage ^= 1) {
-            if (k0 + BK < k) {
-                stage_tile(stage ^ 1, k0 + BK);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        if constexpr (STAGES == 3) {
+#if __CUDA_ARCH__ == 800
+            const int panels = k / BK;
+            stage_tile(0,0);
+            if (panels > 1) stage_tile(1,BK);
+            for (int panel=0; panel<panels; ++panel) {
+                if (panel+2 < panels) {
+                    stage_tile((panel+2)%3,(panel+2)*BK);
+                    asm volatile("cp.async.wait_group 2;" ::: "memory");
+                } else if (panel+1 < panels) {
+                    asm volatile("cp.async.wait_group 1;" ::: "memory");
+                } else {
+                    asm volatile("cp.async.wait_group 0;" ::: "memory");
+                }
                 __syncthreads();
-#else
-                asm volatile("cp.async.wait_group 1;" ::: "memory");
-#endif
-            } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+                consume_stage(panel%3,4);
                 __syncthreads();
-#else
-                asm volatile("cp.async.wait_group 0;" ::: "memory");
-#endif
             }
-            __syncthreads();
-            consume_stage(stage, 4);
-            __syncthreads();
+#endif
+        } else {
+            stage_tile(0, 0);
+            for (int k0 = 0, stage = 0; k0 < k; k0 += BK, stage ^= 1) {
+                if (k0 + BK < k) {
+                    stage_tile(stage ^ 1, k0 + BK);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+                    __syncthreads();
+#else
+                    asm volatile("cp.async.wait_group 1;" ::: "memory");
+#endif
+                } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+                    __syncthreads();
+#else
+                    asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+                }
+                __syncthreads();
+                consume_stage(stage, 4);
+                __syncthreads();
+            }
         }
     } else {
         for (int panel = 0; panel <= (k - 1) / BK; ++panel) {
@@ -666,4 +768,32 @@ extern "C" __global__ __launch_bounds__(256, NVFP4_M128_CTAS) void nvfp4_mma_bf1
         int k) {
     nvfp4_mma_bf16_impl<128, 2, 4>(w, scales, ws2, x, y, m, n, k);
 }
+
+#if __CUDA_ARCH__ == 800
+// launch: block 256, grid ceil(M/64)*ceil(N/128); 3 CTAs/SM (24 warps/SM).
+extern "C" __global__ __launch_bounds__(256, 3) void nvfp4_mma_bf16_m64_three(
+        const uint8_t* w,
+        const uint8_t* scales,
+        const float* ws2,
+        const __nv_bfloat16* x,
+        __nv_bfloat16* y,
+        int m,
+        int n,
+        int k) {
+    nvfp4_mma_bf16_impl<64, 1, 8, 3>(w, scales, ws2, x, y, m, n, k);
+}
+
+// launch: block 256, grid ceil(M/128)*ceil(N/128); 2 CTAs/SM (16 warps/SM).
+extern "C" __global__ __launch_bounds__(256, 2) void nvfp4_mma_bf16_m128_three(
+        const uint8_t* w,
+        const uint8_t* scales,
+        const float* ws2,
+        const __nv_bfloat16* x,
+        __nv_bfloat16* y,
+        int m,
+        int n,
+        int k) {
+    nvfp4_mma_bf16_impl<128, 2, 4, 3>(w, scales, ws2, x, y, m, n, k);
+}
+#endif
 #endif
