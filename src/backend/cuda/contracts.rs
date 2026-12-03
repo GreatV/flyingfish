@@ -32,8 +32,21 @@ pub fn view<T: crate::backend::gpu::DeviceRepr + Copy, const R: usize>(
     let bytes = elements
         .checked_mul(size_of::<T>() as u64)
         .context("view byte overflow")?;
+    #[cfg(feature = "cuda")]
+    ensure!(
+        b.context() == s.context(),
+        "tensor view belongs to a different CUDA context"
+    );
+    #[cfg(feature = "rocm")]
+    b.check_stream(s)?;
+    let byte_offset = u64::try_from(offset)?
+        .checked_mul(size_of::<T>() as u64)
+        .context("view offset overflow")?;
     let (ptr, _read) = b.device_ptr(s);
-    unsafe { Tensor::new(ptr + (offset * size_of::<T>()) as u64, shape, stride, bytes) }
+    let address = ptr
+        .checked_add(byte_offset)
+        .context("view address overflow")?;
+    unsafe { Tensor::new(address, shape, stride, bytes) }
 }
 
 pub fn dense_layout<const R: usize>(shape: [u32; R]) -> Result<([u64; R], u64)> {
@@ -255,6 +268,54 @@ impl Scratch {
 mod tests {
     use super::*;
     use half::bf16;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an exclusive CUDA correctness window"]
+    fn view_requires_the_allocations_cuda_context() -> Result<()> {
+        std::env::var("FF_Q38_GPU_WINDOW")?;
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let upload = ctx.new_stream()?;
+        let stream = ctx.new_stream()?;
+        let values = upload.clone_htod(&[11u32, 22, 33, 44, 55, 66, 77, 88])?;
+        stream.wait(&upload.record_event(None)?)?;
+        let valid = view(&values, &stream, 4, [4], [1])?;
+        ensure!(
+            valid.ptr == values.device_ptr(&upload).0 + 16 && valid.span_bytes == 16,
+            "ordered CUDA alias"
+        );
+        let mut raw = std::ptr::null_mut();
+        let mut params = cudarc::driver::sys::CUctxCreateParams {
+            execAffinityParams: std::ptr::null_mut(),
+            numExecAffinityParams: 0,
+            cigParams: std::ptr::null_mut(),
+        };
+        let other = unsafe {
+            cudarc::driver::sys::cuCtxCreate_v4(&mut raw, &mut params, 0, ctx.cu_device())
+                .result()?;
+            crate::backend::gpu::CudaContext::from_raw_context(0, ctx.cu_device(), raw)?
+        };
+        assert!(view(&values, &other.new_stream()?, 0, [8], [1]).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    #[test]
+    #[ignore = "requires a gfx1100 correctness window"]
+    fn view_requires_hip_stream_handoff() -> Result<()> {
+        let ctx = crate::backend::gpu::CudaContext::new(0)?;
+        let upload = ctx.new_stream()?;
+        let stream = ctx.new_stream()?;
+        let mut values = upload.clone_htod(&[11u32, 22, 33, 44, 55, 66, 77, 88])?;
+        assert!(view(&values, &stream, 4, [4], [1]).is_err());
+        values.handoff(&stream)?;
+        assert_eq!(view(&values, &stream, 4, [4], [1])?.span_bytes, 16);
+        assert_eq!(
+            stream.clone_dtoh(&values)?,
+            [11, 22, 33, 44, 55, 66, 77, 88]
+        );
+        Ok(())
+    }
 
     #[test]
     fn scalar_word_offsets_preserve_aligned_tensor_storage() -> Result<()> {
