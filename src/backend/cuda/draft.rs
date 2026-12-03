@@ -564,6 +564,8 @@ impl Draft {
 }
 
 struct Dense {
+    #[cfg(feature = "cuda")]
+    fp16_stimulus: bool,
     markov: Option<super::markov::Markov>,
     score_rounding: super::markov::ScoreRounding,
     pub config: DraftConfig,
@@ -632,6 +634,16 @@ fn norm(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+fn dense_stimulus_word(index: usize, fp16: bool) -> bf16 {
+    let value = ((index % 257) as f32 - 128.0) / 128.0;
+    if fp16 {
+        bf16::from_bits(half::f16::from_f32(value).to_bits())
+    } else {
+        bf16::from_f32(value)
+    }
+}
+
 impl Dense {
     #[cfg(feature = "cuda")]
     pub(super) fn prepare_linears(
@@ -661,7 +673,7 @@ impl Dense {
         let mut scratch = None;
         for &shape in &profile.linear {
             let values: Vec<_> = (0..shape.rows * shape.input)
-                .map(|i| bf16::from_f32(((i % 257) as f32 - 128.0) / 128.0))
+                .map(|i| dense_stimulus_word(i, self.fp16_stimulus))
                 .collect();
             let input = self.stream.clone_htod(&values)?;
             if shape.output == self.config.vocab_size && shape.input == self.config.hidden_size {
@@ -826,6 +838,8 @@ impl Dense {
                 ("rms_norm", "add_rmsnorm", "rope_float")
             };
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            fp16_stimulus: d.info.arch.fp16_stored_half(),
             markov: None,
             score_rounding,
             config,
@@ -1826,6 +1840,19 @@ impl Dense {
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
+    #[test]
+    fn dense_calibration_stimulus_formats() {
+        for i in 0..514 {
+            let want = ((i % 257) as f32 - 128.0) / 128.0;
+            assert_eq!(super::dense_stimulus_word(i, false).to_f32(), want);
+            assert_eq!(
+                half::f16::from_bits(super::dense_stimulus_word(i, true).to_bits()).to_f32(),
+                want
+            );
+        }
+        assert_eq!(super::dense_stimulus_word(256, false).to_bits(), 0x3f80);
+        assert_eq!(super::dense_stimulus_word(256, true).to_bits(), 0x3c00);
+    }
     use super::*;
     use anyhow::Context;
     use safetensors::{Dtype, SafeTensors};
