@@ -353,7 +353,7 @@ impl CanarySpec {
                 &[h],
             );
         }
-        let count = parakeet::require_checkpoint(checkpoint, &expected, "Canary")?;
+        let count = parakeet::require_checkpoint(checkpoint, expected, "Canary")?;
         let embed = checkpoint.tensor("model.decoder.embed_tokens.weight")?;
         let projection = checkpoint.tensor("proj_out.weight")?;
         ensure!(
