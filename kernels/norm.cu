@@ -858,6 +858,99 @@ __device__ __forceinline__ void qk_rope_norm_head(
 
 }  // namespace
 
+// rmsnorm_rotary_q with every lane busy and loads issued ahead: an item takes L lanes (dim / 8 rounded up to a power
+// of two), each holding the same 8 elements as in qk_rope_norm_head; a warp runs 32 / L items a pass and loads two
+// passes before computing. An item's sum of squares is its lanes' partials reduced by the xor steps below L, which
+// equals warp_reduce_sum over qk_rope_norm_head's zero-padded lanes, and every element operation is the same, so q
+// is identical to rmsnorm_rotary_q. Grid ceil(rows * q_heads / (kQkRopeWarps * 2 * (32 / L))).
+extern "C" __global__ __launch_bounds__(kQkRopeThreads, 6) void rmsnorm_rotary_q_rows(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* q,
+    const __nv_bfloat16* table, int start, int rows, int q_heads, int dim,
+    int rotary, int capacity, float eps) {
+  if (!qk_rope_aligned(x) || !qk_rope_aligned(q) || !qk_rope_aligned(w) ||
+      blockDim.x != kQkRopeThreads || rows <= 0 || q_heads <= 0 || dim <= 0 ||
+      dim > kQkRopeMaxDim || (dim & 7) != 0 || rotary < 0 || rotary > dim || (rotary & 1) != 0 ||
+      (size_t)rows * q_heads > 0xffffffffu) {
+    __trap();
+    return;
+  }
+  __shared__ alignas(16) __nv_bfloat16 s_w[kQkRopeMaxDim];
+  __shared__ alignas(16) __nv_bfloat16 s_buf[kQkRopeWarps][kQkRopeMaxDim];
+  const int tid = threadIdx.x;
+  const int nv = dim >> 3;
+  if (tid < nv) {
+    *reinterpret_cast<uint4*>(&s_w[tid * 8]) = *reinterpret_cast<const uint4*>(&w[tid * 8]);
+  }
+  __syncthreads();
+  int lanes = 1;
+  while (lanes < nv) lanes <<= 1;
+  const int per = 32 / lanes;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int sub = lane & (lanes - 1), slot = lane / lanes;
+  const int half = rotary >> 1;
+  const size_t total = (size_t)rows * q_heads;
+  __nv_bfloat16* const buf = s_buf[warp] + slot * dim;
+  for (size_t base = ((size_t)blockIdx.x * kQkRopeWarps + warp) * 2 * per; base < total;
+       base += (size_t)gridDim.x * kQkRopeWarps * 2 * per) {
+    // Each pass's 8 values stay packed BF16 words until its normalisation.
+    union Row { float4 v; __nv_bfloat162 h[4]; } raw[2];
+    float ssq[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const size_t hr = base + (size_t)p * per + slot;
+      if (sub < nv && hr < total) {
+        raw[p].v = *reinterpret_cast<const float4*>(x + hr * dim + sub * 8);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 t = __bfloat1622float2(raw[p].h[k]);
+          ssq[p] += t.x * t.x;
+          ssq[p] += t.y * t.y;
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const size_t hr = base + (size_t)p * per + slot;
+      float v = ssq[p];
+      for (int o = lanes >> 1; o > 0; o >>= 1) v += __shfl_xor_sync(FF_WARP_MASK, v, o);
+      const bool item = hr < total;
+      const int pos = item ? start + (int)((unsigned)hr / (unsigned)q_heads) : 0;
+      if (item && (pos < 0 || pos >= capacity)) {
+        __trap();
+        return;
+      }
+      const float rstd = rsqrtf(v / (float)dim + eps);
+      if (item && sub < nv) {
+        float ww[8];
+        ld_vec<8>(&s_w[sub * 8], ww);
+        float r[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 t = __bfloat1622float2(raw[p].h[k]);
+          r[2 * k] = norm_scale<false>(t.x, rstd, ww[2 * k]);
+          r[2 * k + 1] = norm_scale<false>(t.y, rstd, ww[2 * k + 1]);
+        }
+        st_vec<8>(&buf[sub * 8], r);
+      }
+      __syncwarp();
+      if (item) {
+        const __nv_bfloat16* const t_row = table + (size_t)pos * rotary;
+        for (int d = sub; d < half; d += lanes) {
+          __nv_bfloat16 lo, hi;
+          rotary_pair(buf[d], buf[d + half], t_row[d], t_row[d + half], &lo, &hi);
+          buf[d] = lo;
+          buf[d + half] = hi;
+        }
+      }
+      __syncwarp();
+      if (item && sub < nv) {
+        *reinterpret_cast<uint4*>(q + hr * dim + sub * 8) = *reinterpret_cast<const uint4*>(&buf[sub * 8]);
+      }
+      __syncwarp();
+    }
+  }
+}
+
 extern "C" __global__ __launch_bounds__(kQkRopeThreads, 6) void rmsnorm_rotary_q(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* q,
     const __nv_bfloat16* table, int start, int rows, int q_heads, int dim,
@@ -1983,6 +2076,99 @@ __device__ __forceinline__ void qk_rope_norm_head(
 }  // namespace
 
 #include "terminal_norm.cuh"
+
+// rmsnorm_rotary_q with every lane busy and loads issued ahead: an item takes L lanes (dim / 8 rounded up to a power
+// of two), each holding the same 8 elements as in qk_rope_norm_head; a warp runs 32 / L items a pass and loads two
+// passes before computing. An item's sum of squares is its lanes' partials reduced by the xor steps below L, which
+// equals warp_reduce_sum over qk_rope_norm_head's zero-padded lanes, and every element operation is the same, so q
+// is identical to rmsnorm_rotary_q. Grid ceil(rows * q_heads / (kQkRopeWarps * 2 * (32 / L))).
+extern "C" __global__ __launch_bounds__(kQkRopeThreads, 6) void rmsnorm_rotary_q_rows(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* q,
+    const __nv_bfloat16* table, int start, int rows, int q_heads, int dim,
+    int rotary, int capacity, float eps) {
+  if (!qk_rope_aligned(x) || !qk_rope_aligned(q) || !qk_rope_aligned(w) ||
+      blockDim.x != kQkRopeThreads || rows <= 0 || q_heads <= 0 || dim <= 0 ||
+      dim > kQkRopeMaxDim || (dim & 7) != 0 || rotary < 0 || rotary > dim || (rotary & 1) != 0 ||
+      (size_t)rows * q_heads > 0xffffffffu) {
+    __trap();
+    return;
+  }
+  __shared__ alignas(16) __nv_bfloat16 s_w[kQkRopeMaxDim];
+  __shared__ alignas(16) __nv_bfloat16 s_buf[kQkRopeWarps][kQkRopeMaxDim];
+  const int tid = threadIdx.x;
+  const int nv = dim >> 3;
+  if (tid < nv) {
+    *reinterpret_cast<uint4*>(&s_w[tid * 8]) = *reinterpret_cast<const uint4*>(&w[tid * 8]);
+  }
+  __syncthreads();
+  int lanes = 1;
+  while (lanes < nv) lanes <<= 1;
+  const int per = 32 / lanes;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int sub = lane & (lanes - 1), slot = lane / lanes;
+  const int half = rotary >> 1;
+  const size_t total = (size_t)rows * q_heads;
+  __nv_bfloat16* const buf = s_buf[warp] + slot * dim;
+  for (size_t base = ((size_t)blockIdx.x * kQkRopeWarps + warp) * 2 * per; base < total;
+       base += (size_t)gridDim.x * kQkRopeWarps * 2 * per) {
+    // Each pass's 8 values stay packed BF16 words until its normalisation.
+    union Row { float4 v; __nv_bfloat162 h[4]; } raw[2];
+    float ssq[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const size_t hr = base + (size_t)p * per + slot;
+      if (sub < nv && hr < total) {
+        raw[p].v = *reinterpret_cast<const float4*>(x + hr * dim + sub * 8);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 t = __bfloat1622float2(raw[p].h[k]);
+          ssq[p] += t.x * t.x;
+          ssq[p] += t.y * t.y;
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const size_t hr = base + (size_t)p * per + slot;
+      float v = ssq[p];
+      for (int o = lanes >> 1; o > 0; o >>= 1) v += __shfl_xor_sync(FF_WARP_MASK, v, o);
+      const bool item = hr < total;
+      const int pos = item ? start + (int)((unsigned)hr / (unsigned)q_heads) : 0;
+      if (item && (pos < 0 || pos >= capacity)) {
+        __trap();
+        return;
+      }
+      const float rstd = rsqrtf(v / (float)dim + eps);
+      if (item && sub < nv) {
+        float ww[8];
+        ld_vec<8>(&s_w[sub * 8], ww);
+        float r[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 t = __bfloat1622float2(raw[p].h[k]);
+          r[2 * k] = norm_scale<false>(t.x, rstd, ww[2 * k]);
+          r[2 * k + 1] = norm_scale<false>(t.y, rstd, ww[2 * k + 1]);
+        }
+        st_vec<8>(&buf[sub * 8], r);
+      }
+      __syncwarp();
+      if (item) {
+        const __nv_bfloat16* const t_row = table + (size_t)pos * rotary;
+        for (int d = sub; d < half; d += lanes) {
+          __nv_bfloat16 lo, hi;
+          rotary_pair(buf[d], buf[d + half], t_row[d], t_row[d + half], &lo, &hi);
+          buf[d] = lo;
+          buf[d + half] = hi;
+        }
+      }
+      __syncwarp();
+      if (item && sub < nv) {
+        *reinterpret_cast<uint4*>(q + hr * dim + sub * 8) = *reinterpret_cast<const uint4*>(&buf[sub * 8]);
+      }
+      __syncwarp();
+    }
+  }
+}
 
 extern "C" __global__ __launch_bounds__(kQkRopeThreads, 6) void rmsnorm_rotary_q(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* q,
