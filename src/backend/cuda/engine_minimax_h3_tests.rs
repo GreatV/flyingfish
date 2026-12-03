@@ -2843,6 +2843,101 @@ fn rotary_q_rows_match_the_one_warp_kernel() -> Result<()> {
     Ok(())
 }
 
+/// `rmsnorm_rotary_kv_rows` against `rmsnorm_rotary_kv` on the shapes of `rotary_q_rows_match_the_one_warp_kernel`,
+/// writing at cache positions start 7 of capacity rows + 13 over a sentinel-filled cache: the whole K and V caches
+/// bit-identical, and K differs from its input.
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
+    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+    ensure!(
+        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        "GPU window required"
+    );
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let mut pass = true;
+    for (label, rows, heads, dim, rotary) in [
+        ("h3_video", 39_741usize, 56usize, 128usize, 96usize),
+        ("dim96", 1_003, 5, 96, 48),
+        ("dim64", 997, 3, 64, 32),
+    ] {
+        let (start, capacity) = (7usize, rows + 13);
+        let mut state = 0x5d1e_93a7u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 20) as f32 - 2048.0) / 512.0
+        };
+        let half_bits = |v: f32| {
+            if fp16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                bf16::from_f32(v).to_bits()
+            }
+        };
+        let x: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
+        let value: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
+        let w: Vec<u16> = (0..dim).map(|_| half_bits(1.0 + next() / 8.0)).collect();
+        let table: Vec<u16> = (0..capacity * rotary)
+            .map(|_| half_bits(next() / 4.0))
+            .collect();
+        let (x_d, v_d, w_d, t_d) = (
+            s.clone_htod(&x)?,
+            s.clone_htod(&value)?,
+            s.clone_htod(&w)?,
+            s.clone_htod(&table)?,
+        );
+        let sentinel = vec![0x7fc5u16; heads * capacity * dim];
+        let run = |name: &str, items: usize| -> Result<(Vec<u16>, Vec<u16>)> {
+            let function = module.load_function(name)?;
+            let mut k = s.clone_htod(&sentinel)?;
+            let mut v = s.clone_htod(&sentinel)?;
+            unsafe {
+                s.launch_builder(&function)
+                    .arg(&x_d)
+                    .arg(&w_d)
+                    .arg(&v_d)
+                    .arg(&mut k)
+                    .arg(&mut v)
+                    .arg(&t_d)
+                    .arg(&(start as i32))
+                    .arg(&(rows as i32))
+                    .arg(&(heads as i32))
+                    .arg(&(dim as i32))
+                    .arg(&(rotary as i32))
+                    .arg(&(capacity as i32))
+                    .arg(&1e-6f32)
+                    .launch(LaunchConfig {
+                        grid_dim: ((rows * heads).div_ceil(8 * items) as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            Ok((s.clone_dtoh(&k)?, s.clone_dtoh(&v)?))
+        };
+        let (old_k, old_v) = run("rmsnorm_rotary_kv", 1)?;
+        let (new_k, new_v) = run(
+            "rmsnorm_rotary_kv_rows",
+            2 * (32 / (dim / 8).next_power_of_two()),
+        )?;
+        let differing = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        let (k_diff, v_diff) = (differing(&old_k, &new_k), differing(&old_v, &new_v));
+        let first = (start * dim, start * dim + dim);
+        let changed = new_k[first.0..first.1] != x[..dim];
+        let ok = k_diff == 0 && v_diff == 0 && changed;
+        pass &= ok;
+        println!(
+            "H3_ROTARY_KV_ROWS shape={label} fp16={fp16} start={start} capacity={capacity} values={} k_differing={k_diff} v_differing={v_diff} changed={changed} {}",
+            new_k.len(),
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    ensure!(pass, "a shape differs from rmsnorm_rotary_kv");
+    Ok(())
+}
+
 fn within(d: [f64; 3], threshold: &serde_json::Value) -> Result<bool> {
     let get = |key: &str| {
         threshold[key]
