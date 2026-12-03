@@ -1102,7 +1102,7 @@ fn decode<const SETUP_ONLY: bool, const SERIAL: bool>(
     let pixels = request.height * request.width;
     let weights = decoder_bytes(&vae_manifest, &audio_manifest);
     let work_bytes = TileWork::bytes(vae, tile)
-        + decode_bytes(vae, &tiles, (request.height, request.width))
+        + decode_bytes(vae, &tiles)?
         + 2 * vae.out_channels * total_frames * pixels
         + 2 * video_latents.len()
         + 4 * audio_latents.len()
@@ -1604,7 +1604,7 @@ impl VideoDecodeGeometry {
         let decoded = 2 * spec.out_channels * total_frames * pixels;
         let latent = 2 * spec.latent_channels * geometry.latent_frames * (h / r) * (w / r);
         let grid = 4 * (2 * (tiles.rows.0.len() + tiles.cols.0.len()) - 2);
-        let tile_scratch = decode_bytes(spec, &tiles, (h, w)) + latent + grid;
+        let tile_scratch = decode_bytes(spec, &tiles)? + latent + grid;
         let rgb_bytes = plan
             .frames
             .checked_mul(pixels)

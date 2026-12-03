@@ -1063,12 +1063,20 @@ __device__ __forceinline__ __nv_bfloat16 linear_blend(
 // Raw tiles [rows * cols, planes, tile_h, tile_w] -> canvas [planes, canvas_h, canvas_w]. grid holds the row starts,
 // row overlaps, column starts and column overlaps (rows, rows - 1, cols, cols - 1 values). A tile blends its first
 // overlap rows with the raw tile above, then its first overlap columns with the raw tile to its left.
-template <typename T>
+template <typename T, bool Video = false>
 __device__ __forceinline__ void tile_stitch(
     const T* tiles, T* canvas, const uint32_t* grid, uint32_t rows, uint32_t cols, uint32_t planes,
-    uint32_t tile_h, uint32_t tile_w, uint32_t canvas_h, uint32_t canvas_w) {
+    uint32_t tile_h, uint32_t tile_w, uint32_t canvas_h, uint32_t canvas_w,
+    uint32_t clip = 0, uint32_t pre = 0, uint32_t kept = 0, uint32_t tail = 0,
+    uint32_t dst = 0, uint32_t frames = 0) {
     if (!vision_flat_launch() || !tiles || !canvas || !grid || !rows || !cols || !planes ||
         !tile_h || !tile_w || !canvas_h || !canvas_w) { __trap(); return; }
+    if constexpr (Video) {
+        if (!clip || planes % clip || !kept || tail > kept ||
+            uint64_t(pre) + kept > clip ||
+            (tail && uint64_t(pre) * 2 + kept + tail != clip) ||
+            uint64_t(dst) + kept + tail > frames) { __trap(); return; }
+    }
     const uint32_t* row_start = grid;
     const uint32_t* row_overlap = grid + rows;
     const uint32_t* col_start = row_overlap + rows - 1;
@@ -1079,6 +1087,19 @@ __device__ __forceinline__ void tile_stitch(
          i += uint64_t(gridDim.x) * 256) {
         const uint32_t X = uint32_t(i % canvas_w), Y = uint32_t((i / canvas_w) % canvas_h);
         const uint64_t plane = i / (uint64_t(canvas_w) * canvas_h);
+        uint32_t local = 0;
+        bool emitted = true;
+        if constexpr (Video) {
+            const uint32_t f = plane % clip;
+            const uint64_t tail_start = uint64_t(pre) * 2 + kept;
+            const bool body = f >= pre && f - pre < kept;
+            const bool carry = f >= tail_start && f - tail_start < tail;
+            emitted = body || carry;
+            local = body ? f - pre : (carry ? kept + uint32_t(f - tail_start) : 0);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || defined(__HIP__)
+            if (!emitted) continue;
+#endif
+        }
         uint32_t r = 0, c = 0;
         while (r + 1 < rows && row_start[r + 1] <= Y) ++r;
         while (c + 1 < cols && col_start[c + 1] <= X) ++c;
@@ -1096,7 +1117,18 @@ __device__ __forceinline__ void tile_stitch(
             const T a = tiles[uint64_t(r * cols + c - 1) * tile_size + base + uint64_t(y) * tile_w + left_x];
             v = linear_blend(a, v, x, col_overlap[c - 1]);
         }
-        canvas[i] = v;
+        if constexpr (Video) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+            ff_fp16_store_check(ff_f32_from_f16(v));
+            if (!emitted) continue;
+#endif
+            const uint64_t pixels = uint64_t(canvas_h) * canvas_w;
+            const uint64_t output = ((plane / clip) * frames + dst + local) * pixels + i % pixels;
+            if (dst && local < tail) v = linear_blend(canvas[output], v, local, tail);
+            canvas[output] = v;
+        } else {
+            canvas[i] = v;
+        }
     }
 }
 
@@ -1111,6 +1143,16 @@ extern "C" __global__ void tile_stitch_bf16(
     const __nv_bfloat16* tiles, __nv_bfloat16* canvas, const uint32_t* grid, uint32_t rows,
     uint32_t cols, uint32_t planes, uint32_t tile_h, uint32_t tile_w, uint32_t canvas_h, uint32_t canvas_w) {
     tile_stitch(tiles, canvas, grid, rows, cols, planes, tile_h, tile_w, canvas_h, canvas_w);
+}
+
+// The previous clip's tail occupies the first overlap frames at dst.
+extern "C" __global__ void video_tile_stitch_bf16(
+    const __nv_bfloat16* tiles, __nv_bfloat16* out, const uint32_t* grid, uint32_t rows,
+    uint32_t cols, uint32_t planes, uint32_t tile_h, uint32_t tile_w, uint32_t canvas_h,
+    uint32_t canvas_w, uint32_t clip, uint32_t pre, uint32_t kept, uint32_t tail,
+    uint32_t dst, uint32_t frames) {
+    tile_stitch<__nv_bfloat16, true>(tiles, out, grid, rows, cols, planes, tile_h, tile_w,
+                                    canvas_h, canvas_w, clip, pre, kept, tail, dst, frames);
 }
 
 // out[c, out_first + k, :] = linear blend of a[c, a_first + k, :] and b[c, b_first + k, :] at position k of extent
