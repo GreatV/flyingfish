@@ -126,7 +126,7 @@ fn q38_primitives_gpu() -> Result<()> {
         ),
         Fp8ScaleLayout::PerChannel,
     ] {
-        for (n, k) in [(1u32, 256u32), (129, 257)] {
+        for (n, k) in [(1u32, 256u32), (129, 272), (129, 257)] {
             let codes: Vec<u8> = (0..n * k).map(|i| i as u8).collect();
             let shape = layout.scale_shape(n, k).map(|v| v as u32);
             let scales: Vec<bf16> = (0..shape[0] * shape[1])
