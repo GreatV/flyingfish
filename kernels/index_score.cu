@@ -32,6 +32,51 @@ __device__ __forceinline__ void score_positions(
         if (lane == 0) { scores[output] = -INFINITY; positions[output] = -1; }
         return;
     }
+#if !defined(__HIP__)
+    auto fast_e8m0 = [](uint8_t code) -> float {
+        const uint32_t bits = code == 0xffu ? 0x7fc00000u
+                            : code == 0u    ? 0x00400000u
+                                            : (uint32_t(code) << 23);
+        return __uint_as_float(bits);
+    };
+    float key[4];
+    {
+        const uint8_t ks_lane = lane < 4 ? key_scales[int64_t(position) * 4 + lane] : 0u;
+#pragma unroll
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t kb = lane < 16 ? keys[int64_t(position) * 64 + group * 16 + lane] : 0u;
+            const uint8_t packed = uint8_t(__shfl_sync(FF_WARP_MASK, int(kb), lane >> 1));
+            const uint8_t nibble = (lane & 1) ? (packed >> 4) : (packed & 15u);
+            const uint8_t ksc = uint8_t(__shfl_sync(FF_WARP_MASK, int(ks_lane), group));
+            key[group] = bround(__fmul_rn(e2m1_decode(nibble), fast_e8m0(ksc)));
+            if (!isfinite(key[group])) __trap();
+        }
+    }
+    float total = 0.0f;
+    for (int head = 0; head < heads; ++head) {
+        const int64_t qrow = int64_t(row) * heads + head;
+        const uint8_t qs_lane = lane < 4 ? query_scales[qrow * 4 + lane] : 0u;
+        float dot = 0.0f;
+#pragma unroll
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t qb = lane < 16 ? query[qrow * 64 + group * 16 + lane] : 0u;
+            const uint8_t packed = uint8_t(__shfl_sync(FF_WARP_MASK, int(qb), lane >> 1));
+            const uint8_t nibble = (lane & 1) ? (packed >> 4) : (packed & 15u);
+            const uint8_t qsc = uint8_t(__shfl_sync(FF_WARP_MASK, int(qs_lane), group));
+            const float value = bround(__fmul_rn(e2m1_decode(nibble), fast_e8m0(qsc)));
+            if (!isfinite(value)) __trap();
+            dot = fmaf(value, key[group], dot);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            dot = __fadd_rn(dot, __shfl_down_sync(FF_WARP_MASK, dot, offset));
+        if (lane == 0) {
+            const float weight = bround(__fmul_rn(__bfloat162float(weights[qrow]), weight_scale));
+            const float product = bround(__fmul_rn(fmaxf(bround(dot), 0.0f), weight));
+            total = __fadd_rn(total, product);
+        }
+    }
+#else
     float key[4];
 #pragma unroll
     for (int group = 0; group < 4; ++group) {
@@ -65,6 +110,7 @@ __device__ __forceinline__ void score_positions(
             total = __fadd_rn(total, product);
         }
     }
+#endif
     if (lane == 0) {
         if (!isfinite(total)) __trap();
         scores[output] = bround(total);

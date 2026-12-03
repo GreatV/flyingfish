@@ -51,8 +51,15 @@ template<bool ACCURATE, bool BF16_COPY>
 __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
     __nv_bfloat16* probs_bf16, long long vocab) {
     using Sum = std::conditional_t<ACCURATE, double, float>;
+    const bool vec_in = (vocab >= 4) && ((reinterpret_cast<uintptr_t>(row) & 15) == 0);
+    const long long vec_end = vec_in ? (vocab & ~3LL) : 0LL;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
     float m = -INFINITY;
-    for (long long c = threadIdx.x; c < vocab; c += blockDim.x)
+    for (long long i = threadIdx.x; i < (vec_end >> 2); i += blockDim.x) {
+        const float4 r = row4[i];
+        m = fmaxf(m, fmaxf(fmaxf(r.x, r.y), fmaxf(r.z, r.w)));
+    }
+    for (long long c = vec_end + threadIdx.x; c < vocab; c += blockDim.x)
         m = fmaxf(m, row[c]);
     __shared__ float s_m[32];
     __shared__ Sum s_s[32];
@@ -69,13 +76,16 @@ __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
     __syncthreads();
     m = s_m[0];
     Sum s = 0;
-    for (long long c = threadIdx.x; c < vocab; c += blockDim.x) {
-        if constexpr (ACCURATE) {
-            if (row[c] != -INFINITY) s += exp(double(row[c]) - double(m));
-        } else {
-            s += expf(row[c] - m);
-        }
+    auto exp_acc = [&](float v) -> Sum {
+        if constexpr (ACCURATE) return v != -INFINITY ? exp(double(v) - double(m)) : 0.0;
+        else return expf(v - m);
+    };
+    for (long long i = threadIdx.x; i < (vec_end >> 2); i += blockDim.x) {
+        const float4 r = row4[i];
+        s += exp_acc(r.x) + exp_acc(r.y) + exp_acc(r.z) + exp_acc(r.w);
     }
+    for (long long c = vec_end + threadIdx.x; c < vocab; c += blockDim.x)
+        s += exp_acc(row[c]);
     for (int off = 16; off > 0; off >>= 1)
         s += __shfl_xor_sync(FF_WARP_MASK, s, off);
     if ((threadIdx.x & 31) == 0) s_s[threadIdx.x >> 5] = s;
@@ -88,13 +98,34 @@ __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
     }
     __syncthreads();
     const Sum inv = Sum(1) / s_s[0];
-    for (long long c = threadIdx.x; c < vocab; c += blockDim.x) {
-        float e;
-        if constexpr (ACCURATE) {
-            e = row[c] == -INFINITY ? 0.0f : float(exp(double(row[c]) - double(m)) * inv);
-        } else {
-            e = expf(row[c] - m) * inv;
+    auto eval_prob = [&](float v) -> float {
+        if constexpr (ACCURATE) return v == -INFINITY ? 0.0f : float(exp(double(v) - double(m)) * inv);
+        else return expf(v - m) * inv;
+    };
+    const bool vec_out = vec_in && ((reinterpret_cast<uintptr_t>(probs) & 15) == 0) &&
+                         (!BF16_COPY || ((reinterpret_cast<uintptr_t>(probs_bf16) & 7) == 0));
+    const long long out_vec_end = vec_out ? (vocab & ~3LL) : 0LL;
+    float4* probs4 = reinterpret_cast<float4*>(probs);
+    for (long long i = threadIdx.x; i < (out_vec_end >> 2); i += blockDim.x) {
+        const float4 r = row4[i];
+        const float4 o = make_float4(eval_prob(r.x), eval_prob(r.y), eval_prob(r.z), eval_prob(r.w));
+        probs4[i] = o;
+        if constexpr (BF16_COPY) {
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP__)
+            union { uint2 u; __nv_bfloat162 h[2]; } packed;
+            packed.h[0] = __floats2bfloat162_rn(o.x, o.y);
+            packed.h[1] = __floats2bfloat162_rn(o.z, o.w);
+            reinterpret_cast<uint2*>(probs_bf16)[i] = packed.u;
+#else
+            probs_bf16[i * 4] = __float2bfloat16_rn(o.x);
+            probs_bf16[i * 4 + 1] = __float2bfloat16_rn(o.y);
+            probs_bf16[i * 4 + 2] = __float2bfloat16_rn(o.z);
+            probs_bf16[i * 4 + 3] = __float2bfloat16_rn(o.w);
+#endif
         }
+    }
+    for (long long c = out_vec_end + threadIdx.x; c < vocab; c += blockDim.x) {
+        const float e = eval_prob(row[c]);
         probs[c] = e;
         if constexpr (BF16_COPY) probs_bf16[c] = __float2bfloat16_rn(e);
     }
@@ -228,8 +259,34 @@ extern "C" __global__ void lm_head_f32(const __nv_bfloat16* __restrict__ x,
   const __nv_bfloat16* xr = x;
   const __nv_bfloat16* wr = weight + (size_t)row * hidden;
   float part = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__)
+  const bool vec_ok = (hidden >= 8) && ((hidden & 7) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(xr) & 15) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(wr) & 15) == 0);
+  if (vec_ok) {
+    const int nv = hidden >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(xr);
+    const uint4* wv = reinterpret_cast<const uint4*>(wr);
+    for (int i = tid; i < nv; i += blockDim.x) {
+      union { uint4 v; __nv_bfloat162 h[4]; } ux, uw;
+      ux.v = xv[i];
+      uw.v = wv[i];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 fx = __bfloat1622float2(ux.h[j]);
+        const float2 fw = __bfloat1622float2(uw.h[j]);
+        part = fmaf(fx.x, fw.x, part);
+        part = fmaf(fx.y, fw.y, part);
+      }
+    }
+  } else {
+    for (int c = tid; c < hidden; c += blockDim.x)
+      part = fmaf(__bfloat162float(xr[c]), __bfloat162float(wr[c]), part);
+  }
+#else
   for (int c = tid; c < hidden; c += blockDim.x)
     part = fmaf(__bfloat162float(xr[c]), __bfloat162float(wr[c]), part);
+#endif
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
     part += __shfl_down_sync(FF_WARP_MASK, part, off);
@@ -467,9 +524,21 @@ extern "C" __global__ void row_entropy_f32(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const float* l = logits + (long long)row * vocab;
+  const bool vec_ok = ((reinterpret_cast<uintptr_t>(l) & 15) == 0);
   float mx = -INFINITY;
-  for (long long c = tid; c < vocab; c += vocab_threads)
-    mx = fmaxf(mx, l[c]);
+  if (tid < vocab_threads) {
+    if (vec_ok) {
+#pragma unroll 1
+      for (long long c = (long long)tid * 4; c < vocab;
+           c += (long long)vocab_threads * 4) {
+        const float4 v = *reinterpret_cast<const float4*>(l + c);
+        mx = fmaxf(mx, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+      }
+    } else {
+      for (long long c = tid; c < vocab; c += vocab_threads)
+        mx = fmaxf(mx, l[c]);
+    }
+  }
   __shared__ float s_red[32];
   for (int off = 16; off > 0; off >>= 1)
     mx = fmaxf(mx, __shfl_down_sync(FF_WARP_MASK, mx, off));
@@ -478,17 +547,43 @@ extern "C" __global__ void row_entropy_f32(
   mx = warp == 0 && lane < ((int)blockDim.x >> 5) ? s_red[lane] : -INFINITY;
   for (int off = 16; off > 0; off >>= 1)
     mx = fmaxf(mx, __shfl_down_sync(FF_WARP_MASK, mx, off));
-  // Broadcast the block max to every warp (see moe_route_topk_softmax_scale_f32).
   if (warp == 0 && lane == 0) s_red[0] = mx;
   __syncthreads();
   mx = s_red[0];
-  __syncthreads();  // s_red is reused for the sum stage below
+  __syncthreads();
   float acc = 0.0f;
   float dev = 0.0f;
-  for (long long c = tid; c < vocab; c += vocab_threads) {
-    const float e = expf(l[c] - mx);
-    acc += e;
-    dev += e * (l[c] - mx);
+  if (tid < vocab_threads) {
+    if (vec_ok) {
+#pragma unroll 1
+      for (long long c = (long long)tid * 4; c < vocab;
+           c += (long long)vocab_threads * 4) {
+        const float4 v = *reinterpret_cast<const float4*>(l + c);
+        float d = v.x - mx;
+        float e = expf(d);
+        acc += e;
+        dev += e * d;
+        d = v.y - mx;
+        e = expf(d);
+        acc += e;
+        dev += e * d;
+        d = v.z - mx;
+        e = expf(d);
+        acc += e;
+        dev += e * d;
+        d = v.w - mx;
+        e = expf(d);
+        acc += e;
+        dev += e * d;
+      }
+    } else {
+      for (long long c = tid; c < vocab; c += vocab_threads) {
+        const float d = l[c] - mx;
+        const float e = expf(d);
+        acc += e;
+        dev += e * d;
+      }
+    }
   }
   for (int off = 16; off > 0; off >>= 1) {
     acc += __shfl_down_sync(FF_WARP_MASK, acc, off);
@@ -885,8 +980,8 @@ extern "C" __global__ void canvas_stability_stop(
 }
 
 // Per-row argmax over FP32 logits: strictly greater wins, ties to the lower
-// index (torch.argmax semantics). Grid = rows, block = vocab_threads. Two
-// passes: block max of the row, then the lowest index holding exactly it.
+// index (torch.argmax semantics). Grid = rows, block = vocab_threads. Single
+// pass: tracks (max, lowest index) per thread, warp, and block.
 extern "C" __global__ void argmax_rows_f32(
     const float* __restrict__ logits, int* __restrict__ out, int rows,
     long long vocab, int vocab_threads) {
@@ -898,44 +993,54 @@ extern "C" __global__ void argmax_rows_f32(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const float* l = logits + (long long)row * vocab;
-  const long long chunk = (vocab + vocab_threads - 1) / vocab_threads;
-  const long long lo = (long long)tid * chunk;
-  const long long hi = lo + chunk < vocab ? lo + chunk : vocab;
-
   float best = -INFINITY;
-  for (long long c = lo; c < hi; ++c) best = fmaxf(best, l[c]);
-  __shared__ float s_v[32];
-  for (int off = 16; off > 0; off >>= 1)
-    best = fmaxf(best, __shfl_down_sync(FF_WARP_MASK, best, off));
-  if (lane == 0) s_v[warp] = best;
-  __syncthreads();
-  __shared__ float s_best;
-  if (tid == 0) {
-    const int nw = (int)blockDim.x >> 5;
-    float m = -INFINITY;
-    for (int w = 0; w < nw; ++w) m = fmaxf(m, s_v[w]);
-    s_best = m;
-  }
-  __syncthreads();  // every warp reads s_best in the second pass
-  __syncthreads();
-
   int mine = 0x7fffffff;
-  for (long long c = lo; c < hi; ++c) {
-    if (l[c] == s_best) { mine = (int)c; break; }
+  auto offer = [&](float v, int idx) {
+    if (v > best || (v == best && idx < mine)) {
+      best = v;
+      mine = idx;
+    }
+  };
+  const long long vec_end =
+      ((reinterpret_cast<uintptr_t>(l) & 15) == 0) ? (vocab & ~3LL) : 0LL;
+#pragma unroll 1
+  for (long long c = (long long)tid * 4; c < vec_end;
+       c += (long long)vocab_threads * 4) {
+    const float4 v = *reinterpret_cast<const float4*>(l + c);
+    const int base = (int)c;
+    offer(v.x, base);
+    offer(v.y, base + 1);
+    offer(v.z, base + 2);
+    offer(v.w, base + 3);
   }
-  __shared__ int s_pick[32];
-  const int nw = (int)blockDim.x >> 5;
+  for (long long c = vec_end + tid; c < vocab; c += vocab_threads)
+    offer(l[c], (int)c);
   for (int off = 16; off > 0; off >>= 1) {
-    const int other = __shfl_down_sync(FF_WARP_MASK, mine, off);
-    if (other < mine) mine = other;
+    const float ob = __shfl_down_sync(FF_WARP_MASK, best, off);
+    const int oi = __shfl_down_sync(FF_WARP_MASK, mine, off);
+    if (ob > best || (ob == best && oi < mine)) {
+      best = ob;
+      mine = oi;
+    }
   }
-  if (lane == 0) s_pick[warp] = mine;
+  __shared__ float s_v[32];
+  __shared__ int s_pick[32];
+  if (lane == 0) {
+    s_v[warp] = best;
+    s_pick[warp] = mine;
+  }
   __syncthreads();
   if (warp == 0) {
+    const int nw = (int)blockDim.x >> 5;
+    best = lane < nw ? s_v[lane] : -INFINITY;
     mine = lane < nw ? s_pick[lane] : 0x7fffffff;
     for (int off = 16; off > 0; off >>= 1) {
-      const int other = __shfl_down_sync(FF_WARP_MASK, mine, off);
-      if (other < mine) mine = other;
+      const float ob = __shfl_down_sync(FF_WARP_MASK, best, off);
+      const int oi = __shfl_down_sync(FF_WARP_MASK, mine, off);
+      if (ob > best || (ob == best && oi < mine)) {
+        best = ob;
+        mine = oi;
+      }
     }
     if (lane == 0) {
       if (mine == 0x7fffffff) { __trap(); return; }

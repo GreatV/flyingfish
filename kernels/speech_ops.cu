@@ -225,50 +225,91 @@ extern "C" __global__ void speech_relative_attention_f32(
             key_end = 0;
         }
     }
-    for (uint32_t key = 0; key < key_rows; ++key) {
-        float content = 0.0f, position = 0.0f;
-        const bool in_window = key >= key_begin && key < key_end;
-        if (query_valid && mask[key] && in_window) {
-            const uint32_t relative_row = rows - 1 - query + key;
-            if (active) {
-                const float qu = __fadd_rn(q[uint64_t(query) * hidden + head * head_dim + d], bias_u[head * head_dim + d]);
-                const float qv = __fadd_rn(q[uint64_t(query) * hidden + head * head_dim + d], bias_v[head * head_dim + d]);
-                content = __fmul_rn(qu, k[uint64_t(key) * hidden + head * head_dim + d]);
-                position = __fmul_rn(qv, relative[uint64_t(relative_row) * hidden + head * head_dim + d]);
+    const uint32_t warp = d >> 5;
+    const uint32_t lane = d & 31u;
+    const uint64_t head_off = uint64_t(head) * head_dim;
+    if (query_valid) {
+        float qu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint32_t idx = c * 32u + lane;
+            if (idx < head_dim) {
+                const float qv_in = q[uint64_t(query) * hidden + head_off + idx];
+                qu[c] = __fadd_rn(qv_in, bias_u[head_off + idx]);
+                qv[c] = __fadd_rn(qv_in, bias_v[head_off + idx]);
             }
         }
-        for (int offset = 16; offset > 0; offset /= 2) {
-            content += __shfl_down_sync(FF_WARP_MASK, content, offset);
-            position += __shfl_down_sync(FF_WARP_MASK, position, offset);
+        for (uint32_t key = warp; key < key_rows; key += 4u) {
+            if (key < key_begin || key >= key_end || !mask[key]) {
+                if (lane == 0u) probabilities[key] = -INFINITY;
+                continue;
+            }
+            const uint32_t relative_row = rows - 1u - query + key;
+            const float* k_row = k + uint64_t(key) * hidden + head_off;
+            const float* rel_row = relative + uint64_t(relative_row) * hidden + head_off;
+            auto warp_dot_chunk = [&](uint32_t c_idx, float& c_out, float& p_out) {
+                const uint32_t idx = c_idx * 32u + lane;
+                float c = 0.0f, p = 0.0f;
+                if (idx < head_dim) {
+                    c = __fmul_rn(qu[c_idx], k_row[idx]);
+                    p = __fmul_rn(qv[c_idx], rel_row[idx]);
+                }
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    c += __shfl_down_sync(FF_WARP_MASK, c, offset);
+                    p += __shfl_down_sync(FF_WARP_MASK, p, offset);
+                }
+                c_out = c;
+                p_out = p;
+            };
+            float rc0 = 0.0f, rc1 = 0.0f, rc2 = 0.0f, rc3 = 0.0f;
+            float rp0 = 0.0f, rp1 = 0.0f, rp2 = 0.0f, rp3 = 0.0f;
+            warp_dot_chunk(0u, rc0, rp0);
+            if (head_dim > 32u) warp_dot_chunk(1u, rc1, rp1);
+            if (head_dim > 64u) {
+                warp_dot_chunk(2u, rc2, rp2);
+                warp_dot_chunk(3u, rc3, rp3);
+            }
+            if (lane == 0u) {
+                const float ac = (rc0 + rc1) + (rc2 + rc3);
+                const float bd = (rp0 + rp1) + (rp2 + rp3);
+                probabilities[key] = __fmul_rn(ac + bd, scaling);
+            }
         }
-        if ((d & 31) == 0) {
-            reduction[d / 32] = content;
-            reduction[4 + d / 32] = position;
-        }
-        __syncthreads();
-        if (d == 0) {
-            const float ac = (reduction[0] + reduction[1]) + (reduction[2] + reduction[3]);
-            const float bd = (reduction[4] + reduction[5]) + (reduction[6] + reduction[7]);
-            probabilities[key] = !query_valid ? 0.0f
-                : (mask[key] && in_window) ? __fmul_rn(ac + bd, scaling) : -INFINITY;
-        }
-        __syncthreads();
+    } else {
+        for (uint32_t key = d; key < key_rows; key += 128u) probabilities[key] = 0.0f;
     }
-    if (d == 0) {
-        float maximum = -INFINITY, sum = 0.0f;
-        for (uint32_t key = 0; key < key_rows; ++key) maximum = fmaxf(maximum, probabilities[key]);
-        for (uint32_t key = 0; key < key_rows; ++key) {
-            probabilities[key] = expf(probabilities[key] - maximum);
-            sum += probabilities[key];
-        }
-        for (uint32_t key = 0; key < key_rows; ++key) probabilities[key] /= sum;
+    __syncthreads();
+    float local_max = -INFINITY;
+    for (uint32_t key = d; key < key_rows; key += 128u)
+        local_max = fmaxf(local_max, probabilities[key]);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        local_max = fmaxf(local_max, __shfl_down_sync(FF_WARP_MASK, local_max, offset));
+    if (lane == 0u) reduction[warp] = local_max;
+    __syncthreads();
+    const float maximum = fmaxf(fmaxf(reduction[0], reduction[1]), fmaxf(reduction[2], reduction[3]));
+    float local_sum = 0.0f;
+    for (uint32_t key = d; key < key_rows; key += 128u) {
+        const float p = expf(probabilities[key] - maximum);
+        probabilities[key] = p;
+        local_sum += p;
     }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        local_sum += __shfl_down_sync(FF_WARP_MASK, local_sum, offset);
+    if (lane == 0u) reduction[4u + warp] = local_sum;
+    __syncthreads();
+    const float sum = (reduction[4] + reduction[5]) + (reduction[6] + reduction[7]);
+    for (uint32_t key = d; key < key_rows; key += 128u) probabilities[key] /= sum;
     __syncthreads();
     float result = 0.0f;
     if (active) {
+        const float* v_head = v + head_off + d;
         for (uint32_t key = 0; key < key_rows; ++key)
-            result = __fmaf_rn(probabilities[key], v[uint64_t(key) * hidden + head * head_dim + d], result);
-        output[uint64_t(query) * hidden + head * head_dim + d] = result;
+            result = __fmaf_rn(probabilities[key], v_head[uint64_t(key) * hidden], result);
+        output[uint64_t(query) * hidden + head_off + d] = result;
     }
 }
 

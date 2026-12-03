@@ -78,10 +78,30 @@ __device__ __forceinline__ float lookup_round(float scaled) {
 }
 
 __device__ __forceinline__ float lookup_value(const uint8_t* records, int64_t index, int width) {
-    const int64_t base = (index / width) * (width + width / 32);
-    const int column = index % width;
-    return lookup_round(__fmul_rn(e4m3_decode(records[base + column]),
-                                  e8m0_decode(records[base + width + column / 32])));
+    const int64_t rec = index / width;
+    const int column = int(index - rec * width);
+    const int64_t base = rec * (width + (width >> 5));
+    const uint8_t code = records[base + column];
+    uint8_t sc;
+#if !defined(__HIP__)
+    if ((width & 31) == 0 && (blockDim.x & 31) == 0 && __activemask() == FF_WARP_MASK) {
+        sc = (threadIdx.x & 31) == 0 ? records[base + width + (column >> 5)] : 0u;
+        sc = uint8_t(__shfl_sync(FF_WARP_MASK, int(sc), 0));
+    } else {
+        sc = records[base + width + (column >> 5)];
+    }
+#else
+    sc = records[base + width + (column >> 5)];
+#endif
+    const uint32_t sbits = sc == 0xffu ? 0x7fc00000u
+                         : sc == 0u    ? 0x00400000u
+                                       : (uint32_t(sc) << 23);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(__HIP__)
+    const float val_f = e4m3_decode_pair(uint16_t(code)).x;
+#else
+    const float val_f = e4m3_decode(code);
+#endif
+    return lookup_round(__fmul_rn(val_f, __uint_as_float(sbits)));
 }
 
 extern "C" __global__ void fp8_lookup_prepare(
