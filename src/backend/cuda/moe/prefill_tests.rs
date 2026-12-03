@@ -25,6 +25,103 @@ fn up256(n: u64) -> u64 {
     n.div_ceil(256) * 256
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "CUDA sm_80+, include the sm_86 cubin for the live-band path on Ada"]
+fn w8a16_live_bands_gpu() -> Result<()> {
+    use crate::backend::gpu::{DevicePtrMut, LaunchConfig};
+    use cudarc::nvrtc::Ptx;
+
+    let d = crate::backend::cuda::Device::new(0)?;
+    let s = &d.stream;
+    let arch = cubin::capability(&d.ctx)?;
+    anyhow::ensure!(arch >= 80, "BF16 W8A16 tensor-core gate requires sm_80+");
+    let mut arches = vec![arch];
+    if arch == 89 {
+        arches.push(86);
+    }
+    let guard = bf16::from_bits(0x7fc1);
+    for sm in arches {
+        let bytes = cubin::bytes("moe_prefill", sm)
+            .with_context(|| format!("missing sm_{sm} prefill cubin"))?;
+        let module = d.ctx.load_module(Ptx::from_binary(bytes.to_vec()))?;
+        let kernel = module.load_function("moe_gemm_w8a16")?;
+        for (columns, inner) in [(1024usize, 2048usize), (2048, 512)] {
+            let weight_bytes = columns * inner;
+            let mut codes = vec![0u8; weight_bytes];
+            let coordinate = |c: usize| (17 * c + 13) % inner;
+            for c in 0..columns {
+                codes[c * inner + coordinate(c)] = 0x38;
+            }
+            for _ in 0..columns {
+                codes.extend_from_slice(&bf16::ONE.to_bits().to_ne_bytes());
+            }
+            let weights = s.clone_htod(&codes)?;
+            for rows in [16usize, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65] {
+                let value = |r: usize, k: usize| {
+                    let v = if r + 1 == rows {
+                        1 + (k % 13) as i32
+                    } else {
+                        ((r * 3 + k * 5) % 29) as i32 - 14
+                    };
+                    bf16::from_f32(v as f32)
+                };
+                let input: Vec<_> = (0..rows * inner)
+                    .map(|i| value(i / inner, i % inner))
+                    .collect();
+                let x = s.clone_htod(&input)?;
+                let extent = rows * columns;
+                let padded = rows.next_multiple_of(64) * columns;
+                let mut output = s.clone_htod(&vec![guard; padded + 32])?;
+                {
+                    let (output_ptr, _output_use) = output.device_ptr_mut(s);
+                    let (weight_ptr, _weight_use) = weights.device_ptr(s);
+                    let (x_ptr, _x_use) = x.device_ptr(s);
+                    let ptrs = s.clone_htod(&[weight_ptr, x_ptr, output_ptr + 32, rows as u64])?;
+                    // SAFETY: each problem spans its declared dense shape and its guarded output is 16-byte aligned.
+                    unsafe {
+                        s.launch_builder(&kernel)
+                            .arg(&ptrs)
+                            .arg(&1i32)
+                            .arg(&1i32)
+                            .arg(&(columns as i32))
+                            .arg(&(inner as i32))
+                            .arg(&(weight_bytes as u64))
+                            .launch(LaunchConfig {
+                                grid_dim: (
+                                    columns.div_ceil(128) as u32,
+                                    rows.div_ceil(64) as u32,
+                                    1,
+                                ),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                }
+                let observed = s.clone_dtoh(&output)?;
+                anyhow::ensure!(
+                    observed[..16]
+                        .iter()
+                        .chain(&observed[16 + extent..])
+                        .all(|v| v.to_bits() == guard.to_bits()),
+                    "sm_{sm} rows={rows} {columns}x{inner} guard changed"
+                );
+                for (i, v) in observed[16..16 + extent].iter().enumerate() {
+                    let expected = value(i / columns, coordinate(i % columns));
+                    anyhow::ensure!(
+                        v.to_bits() == expected.to_bits(),
+                        "sm_{sm} rows={rows} {columns}x{inner} element={i} observed={v} expected={expected}"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "PASS sm_{sm} W8A16 both projections at fourteen live-row boundaries with last-row signal and output guards"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn scratch_sizing_matches_region_math() {
     for (rows, contribute_rows, top_k, experts, hidden, inter) in [
