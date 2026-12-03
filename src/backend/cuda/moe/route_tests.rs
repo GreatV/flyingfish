@@ -65,6 +65,89 @@ fn route_row_layout_matches_reference() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn route_output_spans() -> Result<()> {
+    use crate::backend::cuda::contracts::Tensor;
+    let x = unsafe { Tensor::<bf16, 2>::new(0x1000, [1, 8], [8, 1], 16)? };
+    let router = unsafe { Tensor::<bf16, 2>::new(0x1100, [32, 8], [8, 1], 512)? };
+    let ids = unsafe { Tensor::<i32, 2>::new(0x1300, [1, 2], [2, 1], 16)? };
+    let weights = unsafe { Tensor::<bf16, 2>::new(0x1310, [1, 2], [2, 1], 4)? };
+    super::route::validate(&x, &router, &ids, &weights)?;
+    for ptr in [x.ptr, router.ptr, ids.ptr] {
+        let mut aliased = weights;
+        aliased.ptr = ptr;
+        assert!(super::route::validate(&x, &router, &ids, &aliased).is_err());
+    }
+    for ptr in [x.ptr, router.ptr] {
+        let mut aliased = ids;
+        aliased.ptr = ptr;
+        assert!(super::route::validate(&x, &router, &aliased, &weights).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU window"]
+fn sigmoid_store_contract_gpu() -> Result<()> {
+    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    let device = Device::new(0)?;
+    let stream = &device.stream;
+    let ops = RouteOps::new(&device.ctx, stream, 32, 1)?;
+    let input = stream.alloc_zeros::<bf16>(32)?;
+    let logits = testing::dense(&input, stream, 1, 32)?;
+    let ib = stream.clone_htod(&[-1i32; 2])?;
+    let wb = stream.alloc_zeros::<bf16>(2)?;
+    let poison = f32::from_bits(0x4a251789);
+    let fp = stream.clone_htod(&[poison; 2])?;
+    let mut ids = testing::dense_mut(&ib, stream, 1, 2)?;
+    let mut weights = testing::dense_mut(&wb, stream, 1, 2)?;
+    let score = crate::model_spec::RouterScore::Sigmoid;
+    let mut wrong = testing::dense_mut(&fp, stream, 1, 2)?;
+    ensure!(
+        ops.topk_noaux_f32::<_, false>(logits, None, &mut ids, &mut wrong, score, 1.0)
+            .is_err()
+    );
+    ensure!(stream.clone_dtoh(&fp)? == [poison; 2]);
+    let mut bad = TensorMut(weights.0);
+    bad.0.span_bytes = 2;
+    ensure!(
+        ops.topk_noaux(logits, None, &mut ids, &mut bad, score, 1.0)
+            .is_err()
+    );
+    bad.0 = weights.0;
+    bad.0.ptr = logits.ptr;
+    ensure!(
+        ops.topk_noaux(logits, None, &mut ids, &mut bad, score, 1.0)
+            .is_err()
+    );
+    bad.0.ptr = ids.0.ptr;
+    ensure!(
+        ops.topk_noaux(logits, None, &mut ids, &mut bad, score, 1.0)
+            .is_err()
+    );
+    let mut bad_ids = TensorMut(ids.0);
+    bad_ids.0.ptr = logits.ptr;
+    ensure!(
+        ops.topk_noaux(logits, None, &mut bad_ids, &mut weights, score, 1.0)
+            .is_err()
+    );
+    let mut launch = || ops.topk_noaux(logits, None, &mut ids, &mut weights, score, 1.0);
+    launch()?;
+    for graph in [false, true] {
+        if graph {
+            testing::capture(stream, &mut launch)?.launch()?;
+        }
+        ensure!(stream.clone_dtoh(&ib)? == [0, 1]);
+        ensure!(
+            stream
+                .clone_dtoh(&wb)?
+                .iter()
+                .all(|w| w.to_bits() == 0x3f00)
+        );
+    }
+    Ok(())
+}
+
 struct CaseOutputs<'a> {
     dims: MoeDims,
     ids: &'a [i32],
@@ -1497,6 +1580,209 @@ fn moe_route_prefill_gpu() -> Result<()> {
         )?;
     }
 
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn diffusion_route_geometry() -> Result<()> {
+    use super::route::diffusion_route_counts as counts;
+    assert_eq!(
+        counts(256, 2816, 128, 8, 1e-6, 256)?,
+        [720896, 360448, 32768, 2048]
+    );
+    for (r, h, e, k, eps) in [
+        (0, 8, 33, 8, 0.0),
+        (2, 8, 33, 8, 0.0),
+        (1, 7, 33, 8, 0.0),
+        (1, 8, 32, 32, 0.0),
+        (1, 8, 64, 33, 0.0),
+        (1, 8, 33, 8, f32::INFINITY),
+        (1, 8, 33, 8, -1.0),
+        (1, usize::MAX, 33, 8, 0.0),
+    ] {
+        assert!(counts(r, h, e, k, eps, 1).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn diffusion_route_expert_tail_gpu() -> Result<()> {
+    use super::route::DiffusionRoute;
+    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    for (e, h) in [(31, 8), (32, 8), (33, 8), (128, 2816)] {
+        let ops = RouteOps::new(&device.ctx, s, e as u32, 1)?;
+        let x = s.clone_htod(&vec![bf16::ONE; h])?;
+        let mut router = vec![bf16::ZERO; e * h];
+        router[(e - 1) * h..].fill(bf16::ONE);
+        let proj = s.clone_htod(&router)?;
+        let per = s.clone_htod(&vec![bf16::ONE; e])?;
+        let mut pre = s.clone_htod(&vec![bf16::NEG_INFINITY; h])?;
+        let mut logits = s.clone_htod(&vec![bf16::NEG_INFINITY; e + 8])?;
+        let mut ids = s.clone_htod(&[-1i32; 8])?;
+        let mut weights = s.alloc_zeros::<f32>(8)?;
+        let mut run = |eps| {
+            ops.diffusion_topk(
+                s,
+                DiffusionRoute {
+                    x: &x,
+                    scale: &x,
+                    proj: &proj,
+                    per_expert: &per,
+                    prescaled: &mut pre,
+                    logits: &mut logits,
+                    ids: &mut ids,
+                    weights: &mut weights,
+                    rows: 1,
+                    hidden: h,
+                    top_k: 8,
+                    eps,
+                },
+            )
+        };
+        ensure!(run(f32::NAN).is_err());
+        run(1e-6)?;
+        let values = s.clone_dtoh(&logits)?;
+        ensure!(
+            values[..e - 1].iter().all(|v| *v == bf16::ZERO)
+                && values[e - 1] > bf16::ONE
+                && values[e..].iter().all(|v| *v == bf16::NEG_INFINITY)
+        );
+        ensure!(
+            s.clone_dtoh(&ids)?[0] == e as i32 - 1
+                && s.clone_dtoh(&weights)?.iter().all(|w| w.is_finite())
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn diffusion_four_row_logits_gpu() -> Result<()> {
+    use super::route::DiffusionRoute;
+    use crate::backend::gpu::DevicePtr;
+    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = cubin::module(&device.ctx, "moe_route")?;
+    let direct = module.load_function("moe_route_logits_bf16")?;
+    let topk = module.load_function("moe_route_topk_softmax_scale_f32")?;
+    for (rows, h, e) in [
+        (256usize, 2816usize, 128usize),
+        (1025, 520, 33),
+        (1, 40, 31),
+    ] {
+        let k = 8usize;
+        let ops = RouteOps::new(&device.ctx, s, e as u32, rows)?;
+        let x = s.clone_htod(
+            &(0..rows * h)
+                .map(|j| {
+                    if j < h {
+                        bf16::ZERO
+                    } else {
+                        bf16::from_f32(((j * 17 % 257) as f32 - 128.0) / 128.0)
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        let proj = s.clone_htod(
+            &(0..e * h)
+                .map(|j| bf16::from_f32(((j * 11 % 251) as f32 - 125.0) / 128.0))
+                .collect::<Vec<_>>(),
+        )?;
+        let scale = s.clone_htod(&vec![bf16::ONE; h])?;
+        let per = s.clone_htod(&vec![bf16::ONE; e])?;
+        let mut pre = s.alloc_zeros::<bf16>(rows * h)?;
+        let mut scores = s.clone_htod(&vec![bf16::NEG_INFINITY; rows * e + 8])?;
+        let mut ids = s.alloc_zeros::<i32>(rows * k)?;
+        let mut weights = s.alloc_zeros::<f32>(rows * k)?;
+        let refs = s.alloc_zeros::<bf16>(rows * e)?;
+        let ri = s.alloc_zeros::<i32>(rows * k)?;
+        let rw = s.alloc_zeros::<f32>(rows * k)?;
+        device.finish_upload()?;
+        for graph in [false, true] {
+            let mut call = || {
+                ops.diffusion_topk(
+                    s,
+                    DiffusionRoute {
+                        x: &x,
+                        scale: &scale,
+                        proj: &proj,
+                        per_expert: &per,
+                        prescaled: &mut pre,
+                        logits: &mut scores,
+                        ids: &mut ids,
+                        weights: &mut weights,
+                        rows,
+                        hidden: h,
+                        top_k: k,
+                        eps: 1e-6,
+                    },
+                )
+            };
+            if graph {
+                testing::capture(s, call)?.launch()?;
+            } else {
+                call()?;
+            }
+            let ptrs = [
+                pre.device_ptr(s).0,
+                proj.device_ptr(s).0,
+                refs.device_ptr(s).0,
+                per.device_ptr(s).0,
+                ri.device_ptr(s).0,
+                rw.device_ptr(s).0,
+            ];
+            unsafe {
+                s.launch_builder(&direct)
+                    .arg(&ptrs[0])
+                    .arg(&ptrs[1])
+                    .arg(&ptrs[2])
+                    .arg(&(rows as i32))
+                    .arg(&(e as i32))
+                    .arg(&(h as i32))
+                    .launch(LaunchConfig {
+                        grid_dim: ((e as u32).div_ceil(32), rows as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                s.launch_builder(&topk)
+                    .arg(&ptrs[2])
+                    .arg(&ptrs[3])
+                    .arg(&ptrs[4])
+                    .arg(&ptrs[5])
+                    .arg(&(rows as i32))
+                    .arg(&(e as i32))
+                    .arg(&(k as i32))
+                    .launch(LaunchConfig {
+                        grid_dim: (rows as u32, 1, 1),
+                        block_dim: ((e as u32).div_ceil(32) * 32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            let got = s.clone_dtoh(&scores)?;
+            ensure!(
+                got[..rows * e]
+                    .iter()
+                    .zip(s.clone_dtoh(&refs)?)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            ensure!(got[rows * e..].iter().all(|v| *v == bf16::NEG_INFINITY));
+            let choices = s.clone_dtoh(&ids)?;
+            ensure!(choices == s.clone_dtoh(&ri)? && choices[..k] == [0, 1, 2, 3, 4, 5, 6, 7]);
+            ensure!(
+                s.clone_dtoh(&weights)?
+                    .iter()
+                    .zip(s.clone_dtoh(&rw)?)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
     Ok(())
 }
 

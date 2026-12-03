@@ -458,6 +458,47 @@ extern "C" __global__ __launch_bounds__(MOE_ROUTE_THREADS) void moe_route_logits
   if (owner) logits[(size_t)row * experts + e0 + tid] = __float2bfloat16(acc);
 }
 
+extern "C" __global__ __launch_bounds__(MOE_ROUTE_THREADS) void moe_route_logits_bf16_rows4(
+    const bf16* __restrict__ x, const bf16* __restrict__ router,
+    bf16* __restrict__ logits, int rows, int experts, int hidden) {
+  constexpr int row_count = MOE_ROUTE_THREADS / MOE_ROUTE_EPB;
+  if (rows < 1 || experts < 1 || experts > 1024 || hidden < 8 || (hidden & 7) ||
+      gridDim.x != (unsigned)(experts + MOE_ROUTE_EPB - 1) / MOE_ROUTE_EPB ||
+      gridDim.y != ((unsigned)rows + row_count - 1) / row_count ||
+      blockDim.x != MOE_ROUTE_THREADS ||
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(router)) & 15))
+    __trap();
+
+  __shared__ uint4 weights[MOE_ROUTE_EPB][MOE_ROUTE_WORDS + 1];
+  __shared__ uint4 activations[row_count][MOE_ROUTE_WORDS];
+  const int tid = threadIdx.x, member = tid / MOE_ROUTE_EPB, lane = tid % MOE_ROUTE_EPB;
+  const int first_row = blockIdx.y * row_count, first_expert = blockIdx.x * MOE_ROUTE_EPB;
+  const int row = first_row + member, expert = first_expert + lane, words = hidden / 8;
+  const uint4* input = reinterpret_cast<const uint4*>(x);
+  const uint4* projection = reinterpret_cast<const uint4*>(router);
+  float sum = 0.0f;
+  for (int column = 0; column < words; column += MOE_ROUTE_WORDS) {
+    const int width = min(MOE_ROUTE_WORDS, words - column);
+    for (int j = tid; j < MOE_ROUTE_EPB * MOE_ROUTE_WORDS; j += MOE_ROUTE_THREADS) {
+      const int e = j / MOE_ROUTE_WORDS, w = j % MOE_ROUTE_WORDS;
+      if (first_expert + e < experts && w < width)
+        weights[e][w] = projection[(size_t)(first_expert + e) * words + column + w];
+    }
+    for (int j = tid; j < row_count * MOE_ROUTE_WORDS; j += MOE_ROUTE_THREADS) {
+      const int r = j / MOE_ROUTE_WORDS, w = j % MOE_ROUTE_WORDS;
+      if (first_row + r < rows && w < width)
+        activations[r][w] = input[(size_t)(first_row + r) * words + column + w];
+    }
+    __syncthreads();
+    if (row < rows && expert < experts)
+      for (int w = 0; w < width; ++w)
+        sum = moe_route_dot8(activations[member][w], weights[lane][w], sum);
+    __syncthreads();
+  }
+  if (row < rows && expert < experts)
+    logits[(size_t)row * experts + expert] = __float2bfloat16(sum);
+}
+
 extern "C" __global__ void moe_route_topk(
     const bf16* __restrict__ logits, int* __restrict__ ids,
     bf16* __restrict__ weights, int rows, int experts, int top_k) {
