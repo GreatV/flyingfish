@@ -68,7 +68,8 @@ struct Kernels {
     add: CudaFunction,
     snake: CudaFunction,
     norm: CudaFunction,
-    gelu: CudaFunction,
+    bias_gelu: CudaFunction,
+    bias_scale_residual: CudaFunction,
     scale: CudaFunction,
     silu: CudaFunction,
     clamp: CudaFunction,
@@ -324,7 +325,8 @@ impl Tokenizer {
             add: kernel("add_scale_f32")?,
             snake: kernel("snake_beta_rows_f32")?,
             norm: kernel("q38_layer_norm_f32")?,
-            gelu: kernel("q38_gelu_f32")?,
+            bias_gelu: vision_kernel("vision_bias_gelu_f32")?,
+            bias_scale_residual: kernel("bias_scale_residual_f32")?,
             scale: kernel("channel_scale_residual_f32")?,
             silu: act
                 .load_function("silu_mul_split_f32")
@@ -1072,12 +1074,12 @@ fn row_bias(
     width: usize,
 ) -> Result<()> {
     fits(y, rows, width)?;
-    bias_at(op, bias, dev(y, op.stream), rows, width)
+    bias_at(op, &op.kernels.bias, bias, dev(y, op.stream), rows, width)
 }
 
-/// `y[r, c] += bias[c]` over `rows` dense rows of `width` at `yp`.
 fn bias_at(
     op: &mut Op<'_>,
+    kernel: &CudaFunction,
     bias: &CudaSlice<f32>,
     yp: u64,
     rows: usize,
@@ -1090,7 +1092,7 @@ fn bias_at(
     let bp = dev(bias, op.stream);
     unsafe {
         op.stream
-            .launch_builder(&op.kernels.bias)
+            .launch_builder(kernel)
             .arg(&yp)
             .arg(&bp)
             .arg(&yp)
@@ -1278,7 +1280,7 @@ fn causal_taps(
         linear_f32_tf32_on(op.blas, weight, source, &mut target, shift > 0)?;
         op.tick();
     }
-    bias_at(op, &conv.bias, y, rows, output)?;
+    bias_at(op, &op.kernels.bias, &conv.bias, y, rows, output)?;
     if residual != 0 {
         let count = i64::try_from(rows * output)?;
         let scale = 1.0f32;
@@ -1322,7 +1324,7 @@ fn transpose_taps(op: &mut Op<'_>, conv: &Trans, x: u64, y: u64, rows: usize) ->
         linear_f32_tf32_on(op.blas, weight, source, &mut target, accumulate)?;
         op.tick();
     }
-    bias_at(op, &conv.bias, y, rows * stride, output)
+    bias_at(op, &op.kernels.bias, &conv.bias, y, rows * stride, output)
 }
 
 fn transpose(op: &mut Op<'_>, conv: &Trans, x: u64, y: u64, rows: i32) -> Result<()> {
@@ -1507,34 +1509,6 @@ fn layernorm(
             .arg(&1u64)
             .arg(&LN_EPS)
             .launch(ops::grid(rows as usize, 256))?;
-    }
-    op.tick();
-    Ok(())
-}
-
-fn gelu(op: &mut Op<'_>, x: &CudaSlice<f32>, rows: usize, width: usize) -> Result<()> {
-    fits(x, rows, width)?;
-    let xp = dev(x, op.stream);
-    let rows_u = u32::try_from(rows)?;
-    let width_u = u32::try_from(width)?;
-    let stride = u64::from(width_u);
-    let mode = 0i32;
-    unsafe {
-        op.stream
-            .launch_builder(&op.kernels.gelu)
-            .arg(&xp)
-            .arg(&xp)
-            .arg(&rows_u)
-            .arg(&1u32)
-            .arg(&width_u)
-            .arg(&stride)
-            .arg(&stride)
-            .arg(&1u64)
-            .arg(&stride)
-            .arg(&stride)
-            .arg(&1u64)
-            .arg(&mode)
-            .launch(ops::flat(rows * width))?;
     }
     op.tick();
     Ok(())
@@ -1766,26 +1740,38 @@ fn convnext(op: &mut Op<'_>, block: &ConvNext, w: &Work, rows: i32) -> Result<()
         rows as u32,
         LATENT as u32,
     )?;
-    gemm_bias(
+    gemm(op, &block.pw1, &w.c, &w.d, rows_u, LATENT * 4, LATENT)?;
+    bias_at(
         op,
-        &block.pw1,
+        &op.kernels.bias_gelu,
         &block.pw1_b,
-        &w.c,
-        &w.d,
+        dev(&w.d, op.stream),
         rows_u,
-        (LATENT * 4, LATENT),
+        LATENT * 4,
     )?;
-    gelu(op, &w.d, rows_u, LATENT * 4)?;
-    gemm_bias(
-        op,
-        &block.pw2,
-        &block.pw2_b,
-        &w.d,
-        &w.b,
-        rows_u,
-        (LATENT, LATENT * 4),
-    )?;
-    scale_residual(op, &w.a, &w.b, &block.gamma, &w.c, rows_u, LATENT)?;
+    gemm(op, &block.pw2, &w.d, &w.b, rows_u, LATENT, LATENT * 4)?;
+    fits(&w.a, rows_u, LATENT)?;
+    fits(&w.c, rows_u, LATENT)?;
+    ensure!(
+        block.pw2_b.len() == LATENT && block.gamma.len() == LATENT,
+        "ConvNeXt bias and scale width"
+    );
+    let c = dev(&w.c, op.stream);
+    ensure!(a != c, "ConvNeXt residual and output overlap");
+    let count = rows_u.checked_mul(LATENT).context("ConvNeXt output size")?;
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.bias_scale_residual)
+            .arg(&a)
+            .arg(&b)
+            .arg(&dev(&block.pw2_b, op.stream))
+            .arg(&dev(&block.gamma, op.stream))
+            .arg(&c)
+            .arg(&(rows as u32))
+            .arg(&(LATENT as u32))
+            .launch(ops::flat(count))?;
+    }
+    op.tick();
     Ok(())
 }
 

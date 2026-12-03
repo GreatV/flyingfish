@@ -1422,6 +1422,21 @@ extern "C" __global__ void channel_scale_residual_f32(
     channel_scale_residual(residual, branch, scale, y, rows, width);
 }
 
+extern "C" __global__ void bias_scale_residual_f32(
+    const float* residual, const float* branch, const float* bias, const float* scale,
+    float* output, uint32_t rows, uint32_t width) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !residual || !branch || !bias ||
+        !scale || !output || !rows || !width) { __trap(); return; }
+    const uint64_t count = uint64_t(rows) * width;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint32_t c = uint32_t(i % width);
+        const float biased = __fadd_rn(branch[i], bias[c]);
+        output[i] = __fadd_rn(residual[i], __fmul_rn(biased, scale[c]));
+    }
+}
+
 // Condition fusion: out[t, h] = scale * sum_l w[l] * x[t, l*H + h], with x
 // [frames, layers*H] row-major and w the softmax over the 8 layers.
 extern "C" __global__ void weighted_layer_sum_f32(const float* __restrict__ x,
