@@ -445,7 +445,8 @@ fn add_request(
     images: Option<super::image::PreparedInput>,
     admission: Option<super::Admission>,
 ) -> Result<tokio_mpsc::Receiver<EngineEvent>, Box<Response>> {
-    let (event_tx, event_rx) = tokio_mpsc::channel::<EngineEvent>(64);
+    // Each token event carries 1..=remaining tokens, so one request sends at most max_tokens token events and one terminal event.
+    let (event_tx, event_rx) = tokio_mpsc::channel::<EngineEvent>(max_tokens + 1);
     let request = Request {
         ids,
         max_new_tokens: max_tokens,
@@ -1308,6 +1309,40 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn unread_stream_never_blocks_the_engine_for_a_full_request() {
+        let (state, commands) = test_state(128, Slot::Idle);
+        let request =
+            serde_json::from_value(json!({"prompt": [1], "max_tokens": 100, "stream": true}))
+                .expect("request");
+        let response = completions(State(state), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let EngineCommand { events, .. } = commands.try_recv().expect("generate");
+        let (finished, done) = mpsc::channel();
+        let engine = std::thread::spawn(move || {
+            for id in 0..100 {
+                events
+                    .blocking_send(EngineEvent::Tokens {
+                        ids: vec![id],
+                        accepted: 0,
+                    })
+                    .expect("token event");
+            }
+            events
+                .blocking_send(EngineEvent::Done {
+                    ids: (0..100).collect(),
+                    rounds: 0,
+                    length_reached: true,
+                })
+                .expect("terminal event");
+            finished.send(()).expect("finished");
+        });
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("engine blocked on an unread stream");
+        engine.join().expect("engine thread");
+        drop(response);
     }
 
     #[tokio::test]
