@@ -159,7 +159,7 @@ pub fn stream_frontend_step(
         "streaming waveform extent"
     );
     let last = end >= wave.len();
-    let batch = engine.audio_features(
+    let mut batch = engine.audio_features(
         &wave[start..end],
         step == 0,
         streaming_final_right_pad(step, last),
@@ -169,11 +169,9 @@ pub fn stream_frontend_step(
         valid * mel_bins <= batch.features.len() && valid <= batch.mask.len(),
         "streaming frontend extent"
     );
-    Ok((
-        batch.features[..valid * mel_bins].to_vec(),
-        batch.mask[..valid].to_vec(),
-        last,
-    ))
+    batch.features.truncate(valid * mel_bins);
+    batch.mask.truncate(valid);
+    Ok((batch.features, batch.mask, last))
 }
 
 #[cfg(any(feature = "cuda", test))]
