@@ -1455,7 +1455,32 @@ fn batch_group_norm_constant_features_stay_finite() -> Result<()> {
         ],
         &mut TensorMut(matrix(ptr(&output, &d), 32, 1024)?),
     )?;
+    let affine = [
+        view(&ones, &d.stream, 0, [1024], [1])?,
+        view(&zeros, &d.stream, 0, [1024], [1])?,
+    ];
+    let output_ptr = ptr(&output, &d);
+    for start in [output_ptr, output_ptr + 16] {
+        let mut dest = TensorMut(matrix::<f32>(output_ptr, 32, 1024)?);
+        assert!(
+            plan.run(matrix::<f16>(start, 32, 1024)?, affine, &mut dest)
+                .is_err()
+        );
+    }
     let values = d.stream.clone_dtoh(&output)?;
+    let halves = d.stream.clone_htod(&vec![f16::ONE; 32 * 1024])?;
+    let half_matrix = matrix::<f16>(ptr(&halves, &d), 32, 1024)?;
+    let float_matrix = matrix::<f32>(output_ptr, 32, 1024)?;
+    plan.run(half_matrix, affine, &mut TensorMut(float_matrix))?;
+    assert!(d.stream.clone_dtoh(&output)?.iter().all(|&v| v == 0.0));
+    plan.run(half_matrix, affine, &mut TensorMut(half_matrix))?;
+    assert!(
+        d.stream
+            .clone_dtoh(&halves)?
+            .iter()
+            .all(|&v| v == f16::ZERO)
+    );
+    plan.run(float_matrix, affine, &mut TensorMut(float_matrix))?;
     ensure!(
         values.iter().all(|v| v.is_finite()),
         "constant features produced non-finite normalized values"
@@ -3960,6 +3985,35 @@ fn hi3d_cascade_geometry_1536_robot_gpu() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires admitted CUDA"]
+fn adaptive_mesh_reuses_faces_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    let mesh = crate::sparse::SparseMesh {
+        vertices: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+        faces: vec![0, 1, 2, 2, 1, 3],
+    };
+    let (free, _) = device.ctx.mem_get_info()?;
+    let budget = [free, 64 << 20];
+    assert!(adaptive_mesh_support(&device, &mesh, 32, 1, usize::MAX, [free, 23]).is_err());
+    let first = triangle_voxels(&device, &mesh, 32, 3, usize::MAX, budget)?;
+    let (grid, adaptive) = adaptive_mesh_support(
+        &device,
+        &mesh,
+        32,
+        first.sites.coordinates().len() - 1,
+        usize::MAX,
+        budget,
+    )?;
+    assert!(grid < 32);
+    let expected = triangle_voxels(&device, &mesh, grid, 3, usize::MAX, budget)?;
+    assert_eq!(expected.sites.coordinates(), adaptive.sites.coordinates());
+    assert_eq!(expected.face_counts, adaptive.face_counts);
+    assert_eq!(expected.voxel_offsets, adaptive.voxel_offsets);
+    assert_eq!(expected.voxel_faces, adaptive.voxel_faces);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires admitted CUDA and frozen mesh/support/triangle-incidence records"]
 fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
     let device = Device::new(0)?;
@@ -4026,6 +4080,20 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
                 defects += usize::from(!exact);
                 let baseline: BTreeSet<_> = voxels.sites.coordinates().iter().copied().collect();
                 let emissions = voxels.voxel_faces.len();
+                if case == "open_loop" {
+                    let largest = *voxels.face_counts.iter().max().context("no mesh faces")?;
+                    let tile = usize::try_from(largest)?;
+                    ensure!(tile < emissions, "mesh fixture fits in one tile");
+                    let tiled =
+                        triangle_voxels(&device, &mesh, grid, 3, emissions, [0, 12 * tile])?;
+                    ensure!(
+                        tiled.face_counts == voxels.face_counts
+                            && tiled.voxel_offsets == voxels.voxel_offsets
+                            && tiled.voxel_faces == voxels.voxel_faces
+                            && tiled.sites.coordinates() == voxels.sites.coordinates(),
+                        "tiling changed triangle incidence"
+                    );
+                }
                 drop(voxels);
                 let control = triangle_voxels(&device, &mesh, grid, 0, usize::MAX, budget)?;
                 let wrong: BTreeSet<_> = control.sites.coordinates().iter().copied().collect();

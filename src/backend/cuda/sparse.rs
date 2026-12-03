@@ -21,6 +21,87 @@ pub struct TriangleVoxels {
     pub voxel_faces: Vec<u32>,
 }
 
+fn largest_face(offsets: &[u64]) -> Result<usize> {
+    ensure!(
+        offsets.len() >= 2 && offsets[0] == 0,
+        "triangle scan needs a zero origin and a total"
+    );
+    let mut largest = 0;
+    for pair in offsets.windows(2) {
+        let count = pair[1]
+            .checked_sub(pair[0])
+            .context("decreasing triangle scan offsets")?;
+        largest = largest.max(count);
+    }
+    Ok(usize::try_from(largest)?)
+}
+
+fn face_counts_from_offsets(mut offsets: Vec<u64>) -> Vec<u64> {
+    let faces = offsets.len() - 1;
+    for face in 0..faces {
+        offsets[face] = offsets[face + 1] - offsets[face];
+    }
+    offsets.truncate(faces);
+    offsets
+}
+
+struct VoxelMesh<'a> {
+    vertices: &'a [f32],
+    faces: CudaSlice<i32>,
+    center: [f32; 3],
+    extent: f32,
+    face_count: u32,
+    work_bytes: usize,
+}
+
+impl<'a> VoxelMesh<'a> {
+    fn upload(d: &Device, mesh: &'a SparseMesh, budget: [usize; 2]) -> Result<Self> {
+        ensure!(
+            !mesh.vertices.is_empty()
+                && mesh.vertices.len().is_multiple_of(3)
+                && !mesh.faces.is_empty()
+                && mesh.faces.len().is_multiple_of(3)
+                && mesh.vertices.iter().all(|v| v.is_finite())
+                && mesh
+                    .faces
+                    .iter()
+                    .all(|&v| v >= 0 && (v as usize) < mesh.vertices.len() / 3),
+            "invalid triangle voxelization geometry"
+        );
+        let faces = mesh.faces.len() / 3;
+        let face_count = u32::try_from(faces)?;
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in mesh.vertices.as_chunks::<3>().0 {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        let lo = lo.map(|v| v - 1e-6);
+        let hi = hi.map(|v| v + 1e-6);
+        let center: [f32; 3] = std::array::from_fn(|a| (lo[a] + hi[a]) / 2.0);
+        let extent = (0..3).map(|a| hi[a] - lo[a]).fold(0f32, f32::max);
+
+        let work_bytes = mesh
+            .vertices
+            .len()
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(faces.checked_mul(16)?))
+            .and_then(|v| v.checked_add(8))
+            .context("triangle workspace overflow")?;
+        d.workspace_budget(budget[0], budget[1], size_of_val(mesh.faces.as_slice()))?;
+        Ok(Self {
+            vertices: &mesh.vertices,
+            faces: d.stream.clone_htod(&mesh.faces)?,
+            center,
+            extent,
+            face_count,
+            work_bytes,
+        })
+    }
+}
+
 pub fn triangle_voxels(
     d: &Device,
     mesh: &SparseMesh,
@@ -30,34 +111,25 @@ pub fn triangle_voxels(
     budget: [usize; 2],
 ) -> Result<TriangleVoxels> {
     ensure!(
-        resolution > 0
-            && resolution <= 2048
-            && pad < resolution.div_ceil(2)
-            && !mesh.vertices.is_empty()
-            && mesh.vertices.len().is_multiple_of(3)
-            && !mesh.faces.is_empty()
-            && mesh.faces.len().is_multiple_of(3)
-            && mesh.vertices.iter().all(|v| v.is_finite())
-            && mesh
-                .faces
-                .iter()
-                .all(|&v| v >= 0 && (v as usize) < mesh.vertices.len() / 3),
-        "invalid triangle voxelization geometry"
+        resolution > 0 && resolution <= 2048 && pad < resolution.div_ceil(2),
+        "invalid triangle voxel grid"
     );
-    let faces = mesh.faces.len() / 3;
-    let face_count = u32::try_from(faces)?;
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    for p in mesh.vertices.as_chunks::<3>().0 {
-        for a in 0..3 {
-            lo[a] = lo[a].min(p[a]);
-            hi[a] = hi[a].max(p[a]);
-        }
-    }
-    let lo = lo.map(|v| v - 1e-6);
-    let hi = hi.map(|v| v + 1e-6);
-    let center: [f32; 3] = std::array::from_fn(|a| (lo[a] + hi[a]) / 2.0);
-    let extent = (0..3).map(|a| hi[a] - lo[a]).fold(0f32, f32::max);
+    let mesh = VoxelMesh::upload(d, mesh, budget)?;
+    voxelize(d, &mesh, resolution, pad, capacity, budget)
+}
+
+fn voxelize(
+    d: &Device,
+    mesh: &VoxelMesh<'_>,
+    resolution: u32,
+    pad: u32,
+    capacity: usize,
+    budget: [usize; 2],
+) -> Result<TriangleVoxels> {
+    let face_count = mesh.face_count;
+    let faces = face_count as usize;
+    let center = mesh.center;
+    let extent = mesh.extent;
     let scale = extent.recip() * (resolution as f32 - (2 * pad) as f32 - 2e-6);
     ensure!(
         scale.is_finite() && scale > 0.0,
@@ -69,29 +141,28 @@ pub fn triangle_voxels(
         .enumerate()
         .map(|(i, &v)| (v - center[i % 3]) * scale + resolution as f32 / 2.0)
         .collect::<Vec<_>>();
-    let fixed = (mesh.vertices.len() + mesh.faces.len())
-        .checked_mul(4)
-        .and_then(|v| v.checked_add(faces.checked_mul(16)? + 8))
+    let fixed = mesh
+        .work_bytes
+        .checked_add(mesh.faces.len() * 4)
         .context("triangle workspace overflow")?;
-    d.workspace_budget(budget[0], budget[1], fixed)?;
+    d.workspace_budget(budget[0], budget[1], mesh.work_bytes)?;
     let vertices = d.stream.clone_htod(&normalized)?;
     drop(normalized);
-    let triangles = d.stream.clone_htod(&mesh.faces)?;
     let counts = d.stream.alloc_zeros::<u64>(faces)?;
     let module = cubin::module(&d.ctx, "vision_ops")?;
     unsafe {
         d.stream
             .launch_builder(&module.load_function("triangle_box_count")?)
             .arg(&vertices)
-            .arg(&triangles)
+            .arg(&mesh.faces)
             .arg(&face_count)
             .arg(&resolution)
             .arg(&counts)
             .launch(flat(faces))?;
     }
     let offsets = exclusive_scan(d, &counts)?;
-    let face_counts = d.stream.clone_dtoh(&counts)?;
     let host_offsets = d.stream.clone_dtoh(&offsets)?;
+    let max_face = largest_face(&host_offsets)?;
     let total = usize::try_from(*host_offsets.last().context("triangle scan missing total")?)?;
     ensure!(
         total > 0 && total <= capacity,
@@ -101,7 +172,7 @@ pub fn triangle_voxels(
     let host_bytes = total
         .checked_mul(32)
         .and_then(|v| v.checked_add(unique_bound.checked_mul(68)?))
-        .and_then(|v| v.checked_add(faces.checked_mul(16)?))
+        .and_then(|v| v.checked_add(host_offsets.len().checked_mul(size_of::<u64>())?))
         .context("triangle host workspace overflow")?;
     let host_available = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
     ensure!(
@@ -109,13 +180,6 @@ pub fn triangle_voxels(
         "triangle emission host workspace {host_bytes} exceeds available {host_available}"
     );
     let available = d.workspace_budget(budget[0], budget[1], 0)?;
-    let max_face = usize::try_from(
-        face_counts
-            .iter()
-            .copied()
-            .max()
-            .context("no triangle counts")?,
-    )?;
     let tile = (available / 12).min(total);
     ensure!(
         tile >= max_face && tile > 0,
@@ -137,7 +201,7 @@ pub fn triangle_voxels(
             d.stream
                 .launch_builder(&emit)
                 .arg(&vertices)
-                .arg(&triangles)
+                .arg(&mesh.faces)
                 .arg(&u32::try_from(first)?)
                 .arg(&u32::try_from(end - first)?)
                 .arg(&resolution)
@@ -185,10 +249,24 @@ pub fn triangle_voxels(
     );
     Ok(TriangleVoxels {
         sites: SparseSites::new(coordinates)?,
-        face_counts,
+        face_counts: face_counts_from_offsets(host_offsets),
         voxel_offsets,
         voxel_faces,
     })
+}
+
+#[test]
+fn face_counts_preserve_empty_faces_and_reject_invalid_scans() -> Result<()> {
+    let offsets = vec![0, 0, 3, 3, 11, 12, 12];
+    let allocation = offsets.as_ptr();
+    assert_eq!(largest_face(&offsets)?, 8);
+    let counts = face_counts_from_offsets(offsets);
+    assert_eq!(counts, [0, 3, 0, 8, 1, 0]);
+    assert_eq!(counts.as_ptr(), allocation);
+    for invalid in [&[][..], &[0], &[1, 2], &[0, 5, 4]] {
+        assert!(largest_face(invalid).is_err());
+    }
+    Ok(())
 }
 
 pub fn adaptive_mesh_support(
@@ -200,9 +278,10 @@ pub fn adaptive_mesh_support(
     budget: [usize; 2],
 ) -> Result<(u32, TriangleVoxels)> {
     ensure!(
-        nominal >= 7 && limit > 0,
+        (7..=2048).contains(&nominal) && limit > 0,
         "invalid adaptive surface grid/budget"
     );
+    let mesh = VoxelMesh::upload(d, mesh, budget)?;
     let mut scale = 1.0f64;
     let mut attempt = 0;
     loop {
@@ -212,7 +291,7 @@ pub fn adaptive_mesh_support(
             "adaptive surface grid exhausted {attempt} attempts from {nominal} for {limit} sites"
         );
         attempt += 1;
-        let voxels = triangle_voxels(d, mesh, resolution, 3, capacity, budget)?;
+        let voxels = voxelize(d, &mesh, resolution, 3, capacity, budget)?;
         let rows = voxels.sites.coordinates().len();
         println!(
             "ADAPTIVE_SURFACE_GRID attempt={attempt} nominal={nominal} resolution={resolution} rows={rows} limit={limit}"
@@ -371,15 +450,12 @@ impl BatchGroupNorm {
         let sms = device
             .ctx
             .attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let [max_grid, max_grid_y, max_grid_z] = super::max_grid_dim(&device.ctx)?;
+        let [max_grid, max_grid_y, _] = super::max_grid_dim(&device.ctx)?;
         let bg = batches
             .checked_mul(groups)
             .context("group norm group count overflow")?;
         ensure!(
-            resident > 0
-                && sms > 0
-                && batches <= max_grid_z as usize
-                && groups <= max_grid_y as usize,
+            resident > 0 && sms > 0 && batches <= max_grid_y as usize && bg <= max_grid as usize,
             "group norm grid or occupancy exceeds device limits"
         );
         let group_tile = groups.min(8);
@@ -466,7 +542,7 @@ impl BatchGroupNorm {
                 && output.0.stride == input.stride,
             "batch group norm feature extent mismatch"
         );
-        if input.ptr != output.0.ptr {
+        if input.ptr != output.0.ptr || half != output_half {
             no_overlap(&input, &output.0, "group norm input", "group norm output")?;
         }
         for tensor in &affine {
