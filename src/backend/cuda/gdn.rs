@@ -4652,6 +4652,8 @@ mod tests {
         Ok(())
     }
 
+    /// The fused GDN step against the unfused one on MiniCPM's spec: the fused kernel serves 32
+    /// value heads.
     #[test]
     #[ignore = "requires an exclusive GPU window"]
     fn gdn_fused_identity_gpu() -> Result<()> {
@@ -4660,23 +4662,15 @@ mod tests {
             "GPU window required"
         );
         let device = crate::backend::cuda::Device::new(0)?;
-        let minicpm_root = serde_json::from_str(include_str!(concat!(
+        let root = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/data/minicpm-config.json"
         )))?;
         let minicpm = crate::model_spec::ModelSpec::minicpm(
-            &minicpm_root,
+            &root,
             &serde_json::json!({"eos_token_id": [248044, 248046]}),
         )?;
-        let qwen_root = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/q38-config.json"
-        )))?;
-        let qwen = crate::model_spec::ModelSpec::qwen(&qwen_root, &serde_json::Value::Null)?;
-        for spec in [GdnSpec::from_model(&minicpm)?, GdnSpec::from_model(&qwen)?] {
-            fused_step_identity(&device, spec)?;
-        }
-        Ok(())
+        fused_step_identity(&device, GdnSpec::from_model(&minicpm)?)
     }
 
     #[test]
