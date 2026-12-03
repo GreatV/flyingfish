@@ -47,7 +47,7 @@ extern "C" __global__ void q38_vision_position_add(
 #pragma clang fp contract(off)
 #endif
     if (!flat_launch() || !table || !indices || !weights || !patches ||
-        !hidden || !interpolated || !rows || (trace_patches && !bias)) { __trap(); return; }
+        !hidden || !rows || (trace_patches && !bias)) { __trap(); return; }
     uint64_t count = uint64_t(rows) * 1152;
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x;
          i < count; i += uint64_t(gridDim.x) * 256) {
@@ -67,7 +67,7 @@ extern "C" __global__ void q38_vision_position_add(
 #endif
         }
         if (!isfinite(sum)) { __trap(); return; }
-        interpolated[i] = sum;
+        if (interpolated) interpolated[i] = sum;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         const __nv_bfloat16 patch = bias
             ? vision_io_store_act(vision_io_load_act(patches[i]) + __bfloat162float(bias[d]))
