@@ -991,8 +991,9 @@ impl ParakeetEncoder {
         );
         let alpha = 1.0f32;
         let beta = 0.0f32;
+        let count = output.len();
+        let (destination, _write) = output.device_ptr_mut(&self.stream);
         unsafe {
-            let (destination, _write) = output.device_ptr_mut(&self.stream);
             cublas_sys::cublasGemmEx(
                 *self.blas.handle(),
                 cublas_sys::cublasOperation_t::CUBLAS_OP_T,
@@ -1019,7 +1020,6 @@ impl ParakeetEncoder {
         note_launch!();
         if let Some(bias) = &weight.bias {
             unsafe {
-                let (destination, _write) = output.device_ptr_mut(&self.stream);
                 self.stream
                     .launch_builder(&self.ops.bias)
                     .arg(&destination)
@@ -1027,7 +1027,7 @@ impl ParakeetEncoder {
                     .arg(&destination)
                     .arg(&rows)
                     .arg(&weight.output)
-                    .launch(flat(output.len()))?;
+                    .launch(flat(count))?;
             }
             note_launch!();
         }
