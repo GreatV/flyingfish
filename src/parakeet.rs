@@ -295,6 +295,21 @@ pub(crate) fn require_checkpoint(
     Ok(count)
 }
 
+pub(crate) fn read_speech_spec<S>(
+    directory: &Path,
+    from_json: fn(&Value, &Value, &Value) -> Result<S>,
+    validate_checkpoint: fn(&S, &MappedCheckpoint) -> Result<usize>,
+) -> Result<S> {
+    let root = serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
+    let processor =
+        serde_json::from_slice(&std::fs::read(directory.join("processor_config.json"))?)?;
+    let generation =
+        serde_json::from_slice(&std::fs::read(directory.join("generation_config.json"))?)?;
+    let spec = from_json(&root, &processor, &generation)?;
+    validate_checkpoint(&spec, &MappedCheckpoint::open(directory)?)?;
+    Ok(spec)
+}
+
 pub struct ParakeetSpec {
     pub hidden: u32,
     pub intermediate: u32,
@@ -317,14 +332,7 @@ pub struct ParakeetSpec {
 
 impl ParakeetSpec {
     pub fn read(directory: &Path) -> Result<Self> {
-        let root = serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
-        let processor =
-            serde_json::from_slice(&std::fs::read(directory.join("processor_config.json"))?)?;
-        let generation =
-            serde_json::from_slice(&std::fs::read(directory.join("generation_config.json"))?)?;
-        let spec = Self::from_json(&root, &processor, &generation)?;
-        spec.validate_checkpoint(&MappedCheckpoint::open(directory)?)?;
-        Ok(spec)
+        read_speech_spec(directory, Self::from_json, Self::validate_checkpoint)
     }
 
     pub fn from_json(root: &Value, processor: &Value, generation: &Value) -> Result<Self> {

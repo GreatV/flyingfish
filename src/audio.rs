@@ -120,6 +120,27 @@ pub struct LogMelConfig {
     pub norm_eps: f32,
 }
 
+impl LogMelConfig {
+    pub(crate) fn from_nemo_windows(
+        sampling_rate: u32,
+        n_fft: u32,
+        window_size: f64,
+        window_stride: f64,
+        mel_bins: u32,
+    ) -> Self {
+        Self {
+            sampling_rate,
+            n_fft,
+            win_length: (window_size * f64::from(sampling_rate)) as u32,
+            hop_length: (window_stride * f64::from(sampling_rate)) as u32,
+            mel_bins,
+            preemphasis: 0.97,
+            log_guard: 2.0f32.powi(-24),
+            norm_eps: 1e-5,
+        }
+    }
+}
+
 pub struct LogMel {
     config: LogMelConfig,
     fft: Radix2Fft,

@@ -37,14 +37,7 @@ pub fn subsample_rows(valid: usize) -> Result<usize> {
 
 impl NemotronSpec {
     pub fn read(directory: &Path) -> Result<Self> {
-        let root = serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
-        let processor =
-            serde_json::from_slice(&std::fs::read(directory.join("processor_config.json"))?)?;
-        let generation =
-            serde_json::from_slice(&std::fs::read(directory.join("generation_config.json"))?)?;
-        let spec = Self::from_json(&root, &processor, &generation)?;
-        spec.validate_checkpoint(&MappedCheckpoint::open(directory)?)?;
-        Ok(spec)
+        parakeet::read_speech_spec(directory, Self::from_json, Self::validate_checkpoint)
     }
 
     pub fn from_json(root: &Value, processor: &Value, generation: &Value) -> Result<Self> {
