@@ -1,10 +1,5 @@
 #[cfg(test)]
 use super::deepseek;
-#[cfg(feature = "cuda")]
-use super::{
-    super::flash::Flash,
-    engine_state::{HiddenCapture, Spec, Work},
-};
 use super::{
     Engine,
     capture::Graph,
@@ -12,10 +7,7 @@ use super::{
     qwen,
 };
 #[cfg(feature = "cuda")]
-use crate::{
-    backend::cuda::{Device, blas::Blas, ops::Ops, weights::WeightCatalog},
-    prefix_state::PrefixLogitsCache,
-};
+use crate::backend::cuda::Device;
 use crate::{
     backend::{
         Event, Head, Logits, Settings, SpecBudget, Target, TreeBuilder,
@@ -31,35 +23,21 @@ use crate::{
     trace::Trace,
 };
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "cuda")]
-use cudarc::driver::sys;
 use half::bf16;
-#[cfg(feature = "cuda")]
-use std::rc::Rc;
 use std::{path::Path, sync::Arc, time::Instant};
 
-#[cfg(feature = "cuda")]
-fn classic_linear(
-    blas: &Blas,
-    stream: &Arc<CudaStream>,
-    resident: Option<&CudaSlice<bf16>>,
-    streamed: Option<super::super::linear::LinearWeightRef>,
-    x: &crate::backend::gpu::CudaView<'_, bf16>,
-    y: &mut crate::backend::gpu::CudaViewMut<'_, bf16>,
-    shape: crate::backend::setup::LinearShape,
-) -> Result<()> {
-    let crate::backend::setup::LinearShape {
-        rows,
-        output,
-        input,
-    } = shape;
-    if let Some(weight) = streamed {
-        let weight = super::super::weights::SlotWeight::new(weight, stream)?;
-        blas.linear(&weight, x, y, rows, output, input)
-    } else {
-        let weight = resident.context("classic layer weight missing")?;
-        blas.linear(weight, x, y, rows, output, input)
-    }
+#[derive(Clone, Copy)]
+pub(super) enum ClassicProjection {
+    Qkv,
+    Output,
+    GateUp,
+    Down,
+}
+
+pub(super) enum ClassicNorm {
+    Input,
+    Post,
+    NextInput,
 }
 
 pub(super) fn media_feature_values(words: &[bf16], fp16: bool) -> Vec<f32> {
@@ -188,11 +166,7 @@ impl Engine {
                 && spec.linear_format == crate::model_spec::LinearFormat::Bf16,
             "media-aware dense placement requires a BF16 dense Qwen-family runtime"
         );
-        #[cfg(feature = "rocm")]
-        ensure!(
-            spec.architecture != crate::model_spec::Architecture::Gemma4,
-            "Gemma 4 media attention kernels are not built for HIP"
-        );
+        Self::check_media_architecture(spec.architecture)?;
         let plan = input.validate(&spec, capacity)?;
         if let Some(chunk) = requested_chunk
             && spec.architecture == crate::model_spec::Architecture::Gemma4
@@ -321,30 +295,8 @@ impl Engine {
         Ok(Some(engine))
     }
 
-    pub(super) fn finish_flint_calibration(&mut self, _dir: &Path, started: Instant) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        {
-            let profile = super::super::closure::Profile::new(
-                &self.config,
-                self.capacity,
-                self.chunk,
-                None,
-                _dir,
-                None,
-                None,
-            )?;
-            let bucket = crate::backend::setup::attention_bucket(self.capacity)?;
-            let path = super::super::calibrate::cache_path(
-                &self.runtime,
-                &self.device.key,
-                bucket,
-                self.capacity,
-                super::super::calibrate::head_geometry(&self.config),
-            );
-            self.closure.preflight(&[path])?;
-            self.closure
-                .finish(profile, &self.runtime, self.device.key.clone())?;
-        }
+    pub(super) fn finish_flint_calibration(&mut self, dir: &Path, started: Instant) -> Result<()> {
+        self.finish_flint_profile(dir)?;
         self.reset()?;
         self.prepare_graphs()?;
         self.closure.expect_captures(self.graphs.len())?;
@@ -373,403 +325,6 @@ impl Engine {
                 SetupMode::Ready
             },
         )
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(super) fn load_kind_for(
-        dir: &Path,
-        ordinal: usize,
-        capacity: usize,
-        requested_chunk: Option<usize>,
-        settings: Settings,
-        mode: SetupMode,
-    ) -> Result<Self> {
-        let write = mode.writes();
-        let started = Instant::now();
-        let model_spec = crate::model_spec::ModelSpec::read(dir)?;
-        match load_dispatch(model_spec.architecture)? {
-            LoadDispatch::Canvas => {
-                #[cfg(feature = "cuda")]
-                return Self::load_diffusion(
-                    dir,
-                    ordinal,
-                    capacity,
-                    requested_chunk,
-                    settings,
-                    model_spec,
-                );
-                #[cfg(feature = "rocm")]
-                {
-                    let _ = (
-                        dir,
-                        ordinal,
-                        capacity,
-                        requested_chunk,
-                        settings,
-                        model_spec,
-                    );
-                    anyhow::bail!("canvas diffusion requires CUDA backend");
-                }
-            }
-            LoadDispatch::Recurrent => {
-                return Self::load_recurrent(
-                    dir,
-                    ordinal,
-                    capacity,
-                    requested_chunk,
-                    settings,
-                    model_spec,
-                );
-            }
-            LoadDispatch::Deepseek => {
-                #[cfg(not(feature = "cuda"))]
-                anyhow::bail!("DeepSeek native operators require CUDA");
-                #[cfg(feature = "cuda")]
-                return Self::load_deepseek(
-                    dir,
-                    ordinal,
-                    capacity,
-                    requested_chunk,
-                    settings,
-                    model_spec,
-                    mode,
-                );
-            }
-            LoadDispatch::Qwen => {
-                return Self::load_qwen(
-                    dir,
-                    ordinal,
-                    capacity,
-                    requested_chunk,
-                    settings,
-                    mode,
-                    model_spec,
-                );
-            }
-            LoadDispatch::Llama => {}
-        }
-        ensure!(
-            settings.kv_format == crate::kv::KvFormat::Bf16,
-            "8-bit KV requires the Qwen3.8 text runtime"
-        );
-        let draft_path = settings.draft_model.clone();
-        let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\"'\"'"));
-        let runtime_arg = settings
-            .runtime_dir
-            .as_deref()
-            .context("CUDA setup requires --runtime-dir or FLYINGFISH_RUNTIME_DIR")?;
-        let mut command = format!(
-            "{} --model {} --device {ordinal} --capacity {capacity} --runtime-dir {}",
-            quote(&std::env::current_exe()?),
-            quote(dir),
-            quote(runtime_arg)
-        );
-        if let Some(path) = &draft_path {
-            command.push_str(&format!(
-                " --draft-model {} --spec-budget {}",
-                quote(path),
-                match settings.spec_budget {
-                    SpecBudget::Chain => "chain",
-                    SpecBudget::Tree16 => "tree16",
-                    SpecBudget::Tree32 => "tree32",
-                    SpecBudget::Tree64 => "tree64",
-                }
-            ));
-        }
-        if let Some(chunk) = requested_chunk {
-            command.push_str(&format!(" --chunk {chunk}"));
-        }
-        command.push_str(" calibrate");
-        let closure = Rc::new(super::super::closure::Closure::new(write, command));
-        let config = Config::read(dir)?;
-        let draft_config = draft_path
-            .as_deref()
-            .map(|path| crate::dspark::DraftConfig::read(path, &config))
-            .transpose()?;
-        if let Some(draft) = &draft_config {
-            ensure!(
-                draft.block_size == 7,
-                "unsupported Llama DSpark block_size={}; requires block_size=7",
-                draft.block_size
-            );
-            let rows = draft.verify_rows()?;
-            ensure!(
-                rows <= crate::linear_plan::MAX_SKINNY_ROWS,
-                "DSpark block_size={} verify_rows={rows} exceeds skinny bound={}",
-                draft.block_size,
-                crate::linear_plan::MAX_SKINNY_ROWS
-            );
-            ensure!(
-                !settings.spec_budget.is_tree() || rows == SpecBudget::Chain.rows(),
-                "tree draft block_size={} requires the declared chain rows={}",
-                draft.block_size,
-                SpecBudget::Chain.rows()
-            );
-            ensure!(
-                rows < capacity,
-                "DSpark block_size={} verify_rows={rows} exceeds capacity={capacity}",
-                draft.block_size
-            );
-        }
-        let model_spec = crate::model_spec::ModelSpec::from_llama(&config)?;
-        ensure!(
-            capacity > 0
-                && capacity <= config.max_position_embeddings
-                && capacity < i32::MAX as usize,
-            "invalid KV capacity {capacity}"
-        );
-        ensure!(
-            !settings.spec_budget.is_tree() || capacity >= settings.spec_budget.rows(),
-            "tree budget {} exceeds KV capacity {capacity}",
-            settings.spec_budget.rows()
-        );
-        let runtime = super::super::calibrate::runtime_dir(
-            settings.runtime_dir.as_deref().context(
-                "CUDA attention calibration requires --runtime-dir or FLYINGFISH_RUNTIME_DIR",
-            )?,
-            dir,
-            write,
-        )?;
-        let device = Device::new(ordinal)?;
-        let (free, total) = device.ctx.mem_get_info()?;
-        let kv_bytes = capacity
-            .checked_mul(config.num_hidden_layers * config.kv_dim() * 4)
-            .context("classic dense KV reservation overflow")?;
-        let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
-        let manifest = checkpoint.manifest(&model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
-        let fixed_weight_bytes = WeightCatalog::dense_fixed_bytes(&manifest)?;
-        let fixed_transient_bytes = fixed_weight_bytes
-            .checked_add(kv_bytes)
-            .context("classic dense fixed reservation overflow")?;
-        let draft_row_bytes = draft_config
-            .as_ref()
-            .map(|draft| draft.workspace_row_bytes())
-            .transpose()?
-            .unwrap_or(0);
-        let plan = crate::prefill::Plan::new(crate::prefill::WorkspaceRequest {
-            capacity,
-            requested: requested_chunk,
-            free_after_resident: free,
-            total,
-            alignment: Flash::tile(config.head_dim)?,
-            row_bytes: crate::prefill::Plan::classic_row_bytes(&config, draft_row_bytes),
-            fixed_transient_bytes,
-        })?;
-        let verify_rows = draft_config
-            .as_ref()
-            .map(|draft| draft.verify_rows())
-            .transpose()?
-            .unwrap_or(1);
-        let rows = spec_workspace_rows(plan.chunk, Some(settings.spec_budget), verify_rows);
-        let transient_bytes = plan
-            .row_bytes
-            .checked_mul(rows)
-            .and_then(|n| n.checked_add(kv_bytes))
-            .context("classic dense transient reservation overflow")?;
-        let mut catalog = WeightCatalog::load_dense(
-            (dir, &runtime),
-            &model_spec,
-            &device,
-            transient_bytes,
-            0,
-            settings.prefix_cache,
-            0,
-        )
-        .context("load streamed target weights")?;
-        ensure!(
-            !(catalog.dense.is_some() && draft_path.is_some()),
-            "streamed dense decode graphs are not bound for draft-enabled engines"
-        );
-        let weights = catalog.take_globals()?;
-        let s = &device.stream;
-        let state = super::super::state::StateStore::new(&model_spec, capacity, s)?;
-        let capture_checkpoint = Some(super::super::state::StateCheckpoint::new(
-            &state,
-            &model_spec,
-            1,
-            s,
-        )?);
-        let ops = Ops::new_with_swiglu_rounding(&device.ctx, model_spec.swiglu_rounding())
-            .context("load CUDA operator modules")?;
-        eprintln!("{}", serde_json::json!({"backend_device":device.info}));
-        let blas = Blas::new(&device, &ops, &runtime, closure.clone())?;
-        let workspace_rows = if let Some(draft) = &draft_config {
-            if settings.spec_budget.is_tree() {
-                settings.spec_budget.rows()
-            } else {
-                draft.verify_rows()?
-            }
-        } else {
-            settings.spec_budget.rows().min(capacity)
-        };
-        let chunk = workspace_rows;
-        let mut work = Work::new(s, &model_spec, workspace_rows)?;
-        s.memcpy_htod(&[1i32], &mut work.length)?;
-        let flash = if model_spec.architecture == crate::model_spec::Architecture::Gemma4 {
-            None
-        } else {
-            Some(Flash::new(
-                s.clone(),
-                workspace_rows,
-                config.num_attention_heads,
-                config.num_key_value_heads,
-                config.head_dim,
-            )?)
-        };
-        s.synchronize()?;
-        let mut engine = Self {
-            #[cfg(test)]
-            #[cfg(feature = "cuda")]
-            capture_fail_after_layer: None,
-            #[cfg(test)]
-            #[cfg(feature = "cuda")]
-            capture_fail_stage: None,
-            #[cfg(test)]
-            flint_window_capture: None,
-            qwen: None,
-            deepseek_mixer: None,
-            deepseek_ffn: None,
-            deepseek_engram: None,
-            recurrent: None,
-            #[cfg(feature = "cuda")]
-            diffusion: None,
-            hc: None,
-            glm_dsa: None,
-            moe: None,
-            moe_slots: None,
-            moe_prefill: None,
-            #[cfg(test)]
-            moe_test_ffn: None,
-            #[cfg(test)]
-            flint_legacy_overflow_prefill: false,
-            flint_frozen_decode_length: false,
-            #[cfg(feature = "cuda")]
-            mtp: None,
-            #[cfg(feature = "cuda")]
-            mtp_state: None,
-            #[cfg(feature = "cuda")]
-            mtp_epoch: 0,
-            images: None,
-            qwen_device_prefix: false,
-            forward_rows: std::collections::BTreeSet::new(),
-            #[cfg(feature = "cuda")]
-            graphs: Vec::new(),
-            closure,
-            poisoned: false,
-            spec_budget: settings.spec_budget,
-            #[cfg(feature = "cuda")]
-            spec_graph: settings.spec_graph,
-            #[cfg(feature = "cuda")]
-            tree_builder: settings.tree_builder,
-            #[cfg(feature = "cuda")]
-            compare_builders: false,
-            #[cfg(feature = "cuda")]
-            profile_rounds: false,
-            runtime,
-            #[cfg(feature = "cuda")]
-            spec: None,
-            #[cfg(feature = "cuda")]
-            hidden_capture: None,
-            #[cfg(feature = "cuda")]
-            graph: None,
-            weights,
-            catalog: Some(catalog),
-            #[cfg(feature = "cuda")]
-            dense_graphs: Vec::new(),
-            state,
-            #[cfg(feature = "cuda")]
-            capture_checkpoint,
-            work,
-            ops,
-            blas,
-            #[cfg(feature = "cuda")]
-            flash,
-            decode: None,
-            logits_f32: None,
-            device,
-            config,
-            model_spec,
-            capacity,
-            chunk,
-            workspace_rows,
-            trace_layer: 0,
-            position: 0,
-            #[cfg(feature = "cuda")]
-            prefix_identity: None,
-            #[cfg(feature = "cuda")]
-            prefix_identity_load_ms: 0.0,
-            logits_cache: PrefixLogitsCache::default(),
-            committed_prefix_ids: Vec::new(),
-            pending_token: None,
-            resident_ids_len: 0,
-            last_input_kind: None,
-            #[cfg(all(test, feature = "cuda"))]
-            diffusion_single_step: false,
-            #[cfg(all(test, feature = "cuda"))]
-            diffusion_forced_draws: None,
-        };
-        if let Some(path) = settings.draft_model {
-            let path = path.canonicalize()?;
-            let draft = super::super::draft::Draft::new(
-                &path,
-                &engine.device,
-                &engine.config,
-                engine.capacity,
-                engine.workspace_rows,
-                &mut engine.blas,
-                super::super::markov::ScoreRounding::Bf16,
-            )?;
-            engine.hidden_capture = Some(HiddenCapture::new(
-                &draft.config.target_layer_ids,
-                &engine.config,
-                engine.workspace_rows,
-                &engine.device.stream,
-            )?);
-            let verify_rows = draft.config.verify_rows()?;
-            engine.prepare(verify_rows)?;
-            engine.blas.prepare(
-                verify_rows,
-                engine.config.vocab_size,
-                engine.config.hidden_size,
-            )?;
-            let rows = if engine.spec_budget.is_tree() {
-                engine.spec_budget.rows()
-            } else {
-                verify_rows
-            };
-            if engine.spec_budget.is_tree() {
-                engine.prepare(rows)?;
-                engine
-                    .blas
-                    .prepare(rows, engine.config.vocab_size, engine.config.hidden_size)?;
-            }
-            engine.spec = Some(Spec::new(draft, &engine)?);
-        }
-        engine.size_workspace(requested_chunk)?;
-        engine.declare_graphs()?;
-        if let Some(spec) = &engine.spec {
-            eprintln!(
-                "{}",
-                serde_json::json!({"spec_execution":{"graph":engine.spec_graph,"budget":engine.spec_budget,"draft_rows":spec.draft.config.block_size,"verify_rows":spec.draft.config.verify_rows()?,"workspace_rows":engine.workspace_rows,"inject_rows":spec.inject_graphs.len(),"acceptance":"host greedy prefix"}})
-            );
-        }
-        engine.device.stream.synchronize()?;
-        let (free, total) = engine.device.ctx.mem_get_info()?;
-        let kv_bytes: usize = engine
-            .state
-            .kv
-            .iter()
-            .map(|kv| (kv.k.len() + kv.v.len()) * size_of::<bf16>())
-            .sum();
-        eprintln!(
-            "weights_bytes={} kv_bytes={} device_used_bytes={} device_total_bytes={}",
-            engine.weights.bytes,
-            kv_bytes,
-            total - free,
-            total
-        );
-        engine.initialize(dir, draft_path.as_deref(), write, started)?;
-        Ok(engine)
     }
 
     pub(super) fn prepare_prefill_plans(&mut self) -> Result<()> {
@@ -823,7 +378,6 @@ impl Engine {
             self.capacity,
             |_info, capacity| calibrated.choose(capacity),
         )?;
-        #[cfg(feature = "cuda")]
         eprintln!(
             "{}",
             serde_json::json!({"backend_setup":{"rows":1,"device":setup.device,"selection":setup.selection,"attention":setup.attention,"calibration":calibrated}})
@@ -1008,9 +562,7 @@ impl Engine {
         // HIP Gemma prefill heads execute at the bucket bound by prepare_prefill_rows.
         if step.head == Head::All
             && self.deepseek_ffn.is_none()
-            && !(cfg!(feature = "rocm")
-                && step.input == crate::backend::Input::Ids
-                && self.model_spec.architecture == crate::model_spec::Architecture::Gemma4)
+            && !self.uses_bucketed_prefill_head(step.input)
         {
             self.blas
                 .prepare(rows, self.config.vocab_size, self.config.hidden_size)?;
@@ -1033,7 +585,7 @@ impl Engine {
         }
         let result = self.run_step_inner(step, trace);
         self.qwen_device_prefix = previous;
-        if (cfg!(feature = "rocm") || self.qwen.is_some()) && result.is_err() {
+        if result.is_err() && self.poison_on_step_error() {
             self.poisoned = true;
         }
         result
@@ -1845,10 +1397,7 @@ impl Engine {
         } else {
             step.rows
         };
-        #[cfg(feature = "cuda")]
-        let linear_rows = rows;
-        #[cfg(feature = "rocm")]
-        let linear_rows = bucketed_prefill_rows(rows as u32, self.workspace_rows as u32)? as usize;
+        let linear_rows = self.classic_linear_rows(rows)?;
         let trace_rows = step.rows;
         let use_token = matches!(step.input, crate::backend::Input::Token);
         let head = step.head == Head::Last;
@@ -1867,26 +1416,17 @@ impl Engine {
         let resident = self.weights.layers.get(i);
         match op {
             crate::backend::Operator::Embed => {
-                #[cfg(feature = "cuda")]
-                let refs = match self.catalog.as_ref() {
-                    Some(catalog) if catalog.classic_layers() > 0 => {
-                        Some(catalog.classic_layer(i)?)
-                    }
-                    _ => None,
-                };
-                #[cfg(feature = "cuda")]
-                let input_norm = match &refs {
-                    Some(refs) => Some(refs.input_norm),
+                let input_norm = match super::platform::classic_norm(
+                    self.catalog.as_ref(),
+                    i,
+                    ClassicNorm::Input,
+                )? {
+                    Some(norm) => Some(norm),
                     None => resident
                         .and_then(|layer| layer.input_norm.as_ref())
                         .map(|weight| super::super::contracts::view(weight, s, 0, [h as u32], [1]))
                         .transpose()?,
                 };
-                #[cfg(not(feature = "cuda"))]
-                let input_norm = resident
-                    .and_then(|layer| layer.input_norm.as_ref())
-                    .map(|weight| super::super::contracts::view(weight, s, 0, [h as u32], [1]))
-                    .transpose()?;
                 let input_norm = input_norm.context("weighted input norm missing")?;
                 // Fused gather + layer-0 RMSNorm; Embed immediately precedes layer 0's Norm.
                 if is_tree {
@@ -1931,19 +1471,14 @@ impl Engine {
                 // The layer-0 norm runs in Embed; Norm has no work on other layers.
             }
             crate::backend::Operator::Qkv => {
-                #[cfg(feature = "cuda")]
-                let refs = match self.catalog.as_ref() {
-                    Some(catalog) if catalog.classic_layers() > 0 => {
-                        Some(catalog.classic_layer(i)?)
-                    }
-                    _ => None,
-                };
-                #[cfg(feature = "cuda")]
-                classic_linear(
+                let weight = super::platform::classic_weight(
+                    (self.catalog.as_ref(), i, ClassicProjection::Qkv),
+                    resident.map(|layer| &layer.qkv),
+                )?;
+                super::platform::classic_linear(
                     &self.blas,
                     s,
-                    resident.map(|layer| &layer.qkv),
-                    refs.as_ref().map(|refs| refs.qkv),
+                    weight,
                     &w.n.slice(..linear_rows * h),
                     &mut w.qkv.slice_mut(..linear_rows * c.qkv_dim()),
                     crate::backend::setup::LinearShape {
@@ -1953,17 +1488,6 @@ impl Engine {
                     },
                 )
                 .with_context(|| format!("layer {i} qkv"))?;
-                #[cfg(not(feature = "cuda"))]
-                self.blas
-                    .linear(
-                        &resident.context("classic layer weight missing")?.qkv,
-                        &w.n.slice(..linear_rows * h),
-                        &mut w.qkv.slice_mut(..linear_rows * c.qkv_dim()),
-                        linear_rows,
-                        c.qkv_dim(),
-                        h,
-                    )
-                    .with_context(|| format!("layer {i} qkv"))?;
                 if i == self.trace_layer {
                     trace_value(trace, s, "debug.norm1", &w.n, trace_rows, h)?;
                     trace_value(trace, s, "debug.qkv", &w.qkv, trace_rows, c.qkv_dim())?;
@@ -1994,19 +1518,14 @@ impl Engine {
                 self.run_attention(i, step)?;
             }
             crate::backend::Operator::Output => {
-                #[cfg(feature = "cuda")]
-                let refs = match self.catalog.as_ref() {
-                    Some(catalog) if catalog.classic_layers() > 0 => {
-                        Some(catalog.classic_layer(i)?)
-                    }
-                    _ => None,
-                };
-                #[cfg(feature = "cuda")]
-                classic_linear(
+                let weight = super::platform::classic_weight(
+                    (self.catalog.as_ref(), i, ClassicProjection::Output),
+                    resident.map(|layer| &layer.o),
+                )?;
+                super::platform::classic_linear(
                     &self.blas,
                     s,
-                    resident.map(|layer| &layer.o),
-                    refs.as_ref().map(|refs| refs.o),
+                    weight,
                     &w.attn.slice(..linear_rows * h),
                     &mut w.out.slice_mut(..linear_rows * h),
                     crate::backend::setup::LinearShape {
@@ -2016,17 +1535,6 @@ impl Engine {
                     },
                 )
                 .with_context(|| format!("layer {i} output projection"))?;
-                #[cfg(not(feature = "cuda"))]
-                self.blas
-                    .linear(
-                        &resident.context("classic layer weight missing")?.o,
-                        &w.attn.slice(..linear_rows * h),
-                        &mut w.out.slice_mut(..linear_rows * h),
-                        linear_rows,
-                        h,
-                        h,
-                    )
-                    .with_context(|| format!("layer {i} output projection"))?;
                 if i == self.trace_layer {
                     trace_value(trace, s, "debug.rope", &w.qkv, trace_rows, c.qkv_dim())?;
                     trace_value(trace, s, "debug.attention", &w.attn, trace_rows, h)?;
@@ -2034,43 +1542,29 @@ impl Engine {
                 }
             }
             crate::backend::Operator::PostNorm => {
-                #[cfg(feature = "cuda")]
-                let refs = match self.catalog.as_ref() {
-                    Some(catalog) if catalog.classic_layers() > 0 => {
-                        Some(catalog.classic_layer(i)?)
-                    }
-                    _ => None,
-                };
-                #[cfg(feature = "cuda")]
-                let post_norm = match &refs {
-                    Some(refs) => Some(refs.post_norm),
+                let post_norm = match super::platform::classic_norm(
+                    self.catalog.as_ref(),
+                    i,
+                    ClassicNorm::Post,
+                )? {
+                    Some(norm) => Some(norm),
                     None => resident
                         .and_then(|layer| layer.post_norm.as_ref())
                         .map(|weight| super::super::contracts::view(weight, s, 0, [h as u32], [1]))
                         .transpose()?,
                 };
-                #[cfg(not(feature = "cuda"))]
-                let post_norm = resident
-                    .and_then(|layer| layer.post_norm.as_ref())
-                    .map(|weight| super::super::contracts::view(weight, s, 0, [h as u32], [1]))
-                    .transpose()?;
                 let post_norm = post_norm.context("weighted post norm missing")?;
                 w.add_norm(&self.ops, s, &post_norm, rows, c)?;
             }
             crate::backend::Operator::GateUp => {
-                #[cfg(feature = "cuda")]
-                let refs = match self.catalog.as_ref() {
-                    Some(catalog) if catalog.classic_layers() > 0 => {
-                        Some(catalog.classic_layer(i)?)
-                    }
-                    _ => None,
-                };
-                #[cfg(feature = "cuda")]
-                classic_linear(
+                let weight = super::platform::classic_weight(
+                    (self.catalog.as_ref(), i, ClassicProjection::GateUp),
+                    resident.map(|layer| &layer.gu),
+                )?;
+                super::platform::classic_linear(
                     &self.blas,
                     s,
-                    resident.map(|layer| &layer.gu),
-                    refs.as_ref().map(|refs| refs.gu),
+                    weight,
                     &w.n.slice(..linear_rows * h),
                     &mut w.gu.slice_mut(..linear_rows * 2 * f),
                     crate::backend::setup::LinearShape {
@@ -2080,17 +1574,6 @@ impl Engine {
                     },
                 )
                 .with_context(|| format!("layer {i} gate/up"))?;
-                #[cfg(not(feature = "cuda"))]
-                self.blas
-                    .linear(
-                        &resident.context("classic layer weight missing")?.gu,
-                        &w.n.slice(..linear_rows * h),
-                        &mut w.gu.slice_mut(..linear_rows * 2 * f),
-                        linear_rows,
-                        2 * f,
-                        h,
-                    )
-                    .with_context(|| format!("layer {i} gate/up"))?;
                 if i == self.trace_layer {
                     trace_value(trace, s, "debug.norm2", &w.n, trace_rows, h)?;
                     trace_value(trace, s, "debug.gu", &w.gu, trace_rows, 2 * f)?;
@@ -2114,19 +1597,14 @@ impl Engine {
                 }
             }
             crate::backend::Operator::Down => {
-                #[cfg(feature = "cuda")]
-                let refs = match self.catalog.as_ref() {
-                    Some(catalog) if catalog.classic_layers() > 0 => {
-                        Some(catalog.classic_layer(i)?)
-                    }
-                    _ => None,
-                };
-                #[cfg(feature = "cuda")]
-                classic_linear(
+                let weight = super::platform::classic_weight(
+                    (self.catalog.as_ref(), i, ClassicProjection::Down),
+                    resident.map(|layer| &layer.down),
+                )?;
+                super::platform::classic_linear(
                     &self.blas,
                     s,
-                    resident.map(|layer| &layer.down),
-                    refs.as_ref().map(|refs| refs.down),
+                    weight,
                     &w.act.slice(..linear_rows * f),
                     &mut w.out.slice_mut(..linear_rows * h),
                     crate::backend::setup::LinearShape {
@@ -2136,29 +1614,19 @@ impl Engine {
                     },
                 )
                 .with_context(|| format!("layer {i} down"))?;
-                #[cfg(not(feature = "cuda"))]
-                self.blas
-                    .linear(
-                        &resident.context("classic layer weight missing")?.down,
-                        &w.act.slice(..linear_rows * f),
-                        &mut w.out.slice_mut(..linear_rows * h),
-                        linear_rows,
-                        h,
-                        f,
-                    )
-                    .with_context(|| format!("layer {i} down"))?;
                 if i == self.trace_layer {
                     trace_value(trace, s, "debug.act", &w.act, trace_rows, f)?;
                     trace_value(trace, s, "debug.down", &w.out, trace_rows, h)?;
                 }
             }
             crate::backend::Operator::NextNorm => {
-                #[cfg(feature = "cuda")]
-                let next_norm = match self.catalog.as_ref() {
-                    Some(catalog) if i + 1 < catalog.classic_layers() => {
-                        Some(catalog.classic_layer(i + 1)?.input_norm)
-                    }
-                    _ => self
+                let next_norm = match super::platform::classic_norm(
+                    self.catalog.as_ref(),
+                    i + 1,
+                    ClassicNorm::NextInput,
+                )? {
+                    Some(norm) => Some(norm),
+                    None => self
                         .weights
                         .layers
                         .get(i + 1)
@@ -2166,14 +1634,6 @@ impl Engine {
                         .map(|weight| super::super::contracts::view(weight, s, 0, [h as u32], [1]))
                         .transpose()?,
                 };
-                #[cfg(not(feature = "cuda"))]
-                let next_norm = self
-                    .weights
-                    .layers
-                    .get(i + 1)
-                    .and_then(|layer| layer.input_norm.as_ref())
-                    .map(|weight| super::super::contracts::view(weight, s, 0, [h as u32], [1]))
-                    .transpose()?;
                 let weight = match next_norm {
                     Some(weight) => weight,
                     None => super::super::contracts::view(
@@ -2516,16 +1976,14 @@ impl Engine {
     pub(super) fn prefill_inner(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut Trace>,
+        mut trace: Option<&mut Trace>,
         keep: usize,
     ) -> Result<u32> {
         if self.recurrent.is_some() {
             return self.prefill_recurrent(ids, ids.len(), trace, keep);
         }
-        #[cfg(feature = "cuda")]
-        if self.diffusion.is_some() {
-            ensure!(keep == ids.len(), "Clover trace tail is not bound");
-            return self.prefill_diffusion(ids, trace);
+        if let Some(token) = self.diffusion_prefill(ids, trace.as_deref_mut(), keep)? {
+            return Ok(token);
         }
         self.prefill_chunks(ids, trace, keep, |_, _| Ok(()))
     }
@@ -2569,12 +2027,10 @@ impl Engine {
         {
             return self.prefill_moe_chunks(ids, trace, keep, &mut after_chunk);
         }
-        #[cfg(feature = "cuda")]
-        if ids.len() > self.chunk
-            && self.images.is_none()
-            && self.qwen.as_ref().is_some_and(|q| q.prompt.is_some())
+        if let Some(token) =
+            self.dense_chunk_prefill(ids, trace.as_deref_mut(), keep, &mut after_chunk)?
         {
-            return self.prefill_dense_layers(ids, trace, keep, &mut after_chunk);
+            return Ok(token);
         }
         let trace_start = self.position + ids.len() - keep;
         let end = self.position + ids.len();
@@ -2680,11 +2136,7 @@ impl Engine {
     }
 
     pub(super) fn advance(&mut self, graph: bool, trace: Option<(&mut Trace, &str)>) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        ensure!(
-            !graph || self.spec.is_none(),
-            "graph decode is not declared for draft-enabled engines"
-        );
+        self.check_draft_decode_graph(graph)?;
 
         self.closure.assert_ready()?;
         ensure!(
@@ -2712,29 +2164,20 @@ impl Engine {
         };
         if graph {
             {
-                let result = if self.model_spec.architecture
-                    == crate::model_spec::Architecture::Glm5Next
-                {
-                    #[cfg(feature = "cuda")]
-                    let launched = self.run_glm_graph();
-                    #[cfg(feature = "rocm")]
-                    let launched = Err(anyhow::anyhow!("GLM HIP graph decode is not bound"));
-                    launched
-                } else if self.deepseek_mixer.is_some() {
-                    #[cfg(feature = "cuda")]
-                    let launched = self.run_deepseek_graph();
-                    #[cfg(feature = "rocm")]
-                    let launched = Err(anyhow::anyhow!("DeepSeek HIP graph decode is not bound"));
-                    launched
-                } else if self.moe.is_some() {
-                    self.run_moe_graph(1)
-                } else if let Some(graph) = &self.graph {
-                    graph.launch()
-                } else if self.dense_streaming() {
-                    self.run_dense_graph()
-                } else {
-                    anyhow::bail!("decode graph is not captured");
-                };
+                let result =
+                    if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
+                        self.run_glm_graph()
+                    } else if self.deepseek_mixer.is_some() {
+                        self.run_deepseek_graph()
+                    } else if self.moe.is_some() {
+                        self.run_moe_graph(1)
+                    } else if let Some(graph) = &self.graph {
+                        graph.launch()
+                    } else if self.dense_streaming() {
+                        self.run_dense_graph()
+                    } else {
+                        anyhow::bail!("decode graph is not captured");
+                    };
                 if let Err(error) = result {
                     self.poisoned = true;
                     return Err(error);
@@ -2758,10 +2201,8 @@ impl Engine {
     }
 
     pub fn decode(&mut self, graph: bool, trace: Option<(&mut Trace, &str)>) -> Result<u32> {
-        #[cfg(feature = "cuda")]
-        if self.diffusion.is_some() {
-            ensure!(trace.is_none(), "Clover decode trace is not bound");
-            return self.decode_diffusion(graph);
+        if let Some(token) = self.diffusion_decode(graph, trace.is_some())? {
+            return Ok(token);
         }
         self.advance(graph, trace)?;
         let pending_next_token = self.token()?;
@@ -2802,14 +2243,6 @@ impl Engine {
         Ok(())
     }
 
-    pub fn event(&self) -> Result<Event> {
-        #[cfg(feature = "cuda")]
-        let flags = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
-        #[cfg(feature = "rocm")]
-        let flags = Some(0);
-        Ok(Event(self.device.ctx.new_event(flags)?))
-    }
-
     pub fn record(&self, event: &Event) -> Result<()> {
         event
             .0
@@ -2841,14 +2274,7 @@ impl Engine {
                 .is_some_and(|n| n <= dst.0.len()),
             "logit sample destination size mismatch"
         );
-        #[cfg(feature = "cuda")]
-        let source = if self.diffusion.is_some() {
-            self.canvas_logits()?
-        } else {
-            self.work.logits.slice(..width)
-        };
-        #[cfg(feature = "rocm")]
-        let source = self.work.logits.slice(..width);
+        let source = self.logit_view(width)?;
         self.device.stream.memcpy_dtod(
             &source,
             &mut dst.0.slice_mut(step * width..(step + 1) * width),
@@ -2946,46 +2372,11 @@ impl Engine {
             return Ok(());
         }
         let rows = spec.draft.config.verify_rows()?;
-        #[cfg(feature = "cuda")]
-        let calibrated = super::super::multi_calibrate::load(
-            &self.device,
-            &self.ops,
-            &self.config,
-            &self.runtime,
-            crate::backend::setup::MultiShape {
-                rows,
-                causal: true,
-                capacity: self.capacity,
-            },
-            &self.closure,
-        )
-        .context("MQ verification setup calibration")?;
-        #[cfg(feature = "cuda")]
-        let (attention, selection) = calibrated.choose(self.capacity)?;
-        #[cfg(feature = "rocm")]
-        let attention = {
-            self.closure.bind_fixed()?;
-            super::super::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
-        };
-        #[cfg(feature = "cuda")]
-        eprintln!(
-            "{}",
-            serde_json::json!({"backend_setup":{
-                "rows":rows,"attention":attention,"selection":selection,"calibration":calibrated,
-                "length":"device position counts prefix KV before the query block"
-            }})
-        );
-        spec.verification = Some(super::super::verification::Verification::with_plan(
-            &self.device.ctx,
-            &self.device.stream,
-            &self.config,
-            crate::backend::setup::MultiShape {
-                capacity: self.capacity,
-                rows,
-                causal: true,
-            },
-            attention,
-        )?);
+        let attention = self.bind_chain_attention(rows)?;
+        self.spec
+            .as_mut()
+            .context("draft state is not enabled")?
+            .verification = Some(attention);
         Ok(())
     }
 
@@ -3004,39 +2395,7 @@ impl Engine {
             return Ok(());
         }
         let rows = self.spec_budget.rows();
-        #[cfg(feature = "cuda")]
-        let measured = super::super::multi_calibrate::load_tree(
-            &self.device,
-            &self.ops,
-            &self.config,
-            &self.runtime,
-            rows,
-            self.capacity,
-            &self.closure,
-        )?;
-        #[cfg(feature = "cuda")]
-        let (plan, selection) = measured.choose(self.capacity)?;
-        #[cfg(feature = "rocm")]
-        let plan = {
-            self.closure.bind_fixed()?;
-            super::super::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
-        };
-        let attention = super::super::verification::Verification::with_plan(
-            &self.device.ctx,
-            &self.device.stream,
-            &self.config,
-            crate::backend::setup::MultiShape {
-                capacity: self.capacity,
-                rows,
-                causal: false,
-            },
-            plan,
-        )?;
-        #[cfg(feature = "cuda")]
-        eprintln!(
-            "{}",
-            serde_json::json!({"backend_setup":{"role":"tree","rows":rows,"attention":plan,"selection":selection,"calibration":measured}})
-        );
+        let attention = self.bind_tree_attention(rows)?;
         let spec = self.spec.as_mut().context("tree requires draft State")?;
         spec.tree_attention = Some(attention);
         Ok(())
@@ -3101,11 +2460,7 @@ impl Engine {
             self.run_step(step, trace)?;
         }
         let spec = self.spec.as_ref().context("draft State is not enabled")?;
-        #[cfg(feature = "cuda")]
-        spec.tree
-            .as_ref()
-            .context("tree state missing")?
-            .check_rope()?;
+        Self::check_tree_rope(spec)?;
         let values = self
             .device
             .stream
@@ -3457,12 +2812,7 @@ impl Engine {
         mut trace: Option<&mut Trace>,
         prefix: &str,
     ) -> Result<crate::dspark::Round> {
-        #[cfg(feature = "cuda")]
-        ensure!(
-            self.qwen.is_none() || self.model_spec.moe.is_some(),
-            "DSpark verification is not bound for {:?}",
-            self.model_spec.architecture
-        );
+        self.check_dspark_verification()?;
         let transaction = self.model_spec.moe.is_some();
         let origin = self.position;
         let pending = self.pending_token;
@@ -4132,11 +3482,7 @@ impl Engine {
         prefix: &str,
         forced: Option<&[u32]>,
     ) -> Result<Vec<u32>> {
-        #[cfg(feature = "cuda")]
-        ensure!(
-            self.qwen.is_none(),
-            "Qwen DSpark proposal execution is not bound"
-        );
+        self.check_dspark_proposal()?;
         let spec = self.spec.as_mut().context("draft is not enabled")?;
         spec.draft.setup_attention(
             &self.device,
@@ -4164,236 +3510,6 @@ impl Engine {
             .context("draft is not enabled")?
             .draft
             .snapshot_kv(trace, start, rows)
-    }
-}
-
-impl Engine {
-    #[cfg(feature = "cuda")]
-    fn initialize(
-        &mut self,
-        model: &Path,
-        draft: Option<&Path>,
-        write: bool,
-        started: Instant,
-    ) -> Result<()> {
-        let timer = Instant::now();
-        let budget = self.spec.as_ref().map(|_| self.spec_budget);
-        self.forward_rows = super::super::closure::forward_rows(
-            super::super::closure::small_rows(self.chunk, self.capacity),
-            budget,
-            self.spec.as_ref().map(|spec| &spec.draft.config),
-        )?;
-        let profile = super::super::closure::Profile::new(
-            &self.config,
-            self.capacity,
-            self.chunk,
-            budget,
-            model,
-            draft,
-            self.spec.as_ref().map(|s| &s.draft.config),
-        )?;
-        self.blas.declare(self.workspace_rows, &profile.pairs);
-        let key = self.device.key.clone();
-        let bucket = crate::backend::setup::attention_bucket(self.capacity)?;
-        let mut paths: Vec<_> = profile
-            .linear
-            .iter()
-            .map(|&shape| self.blas.choice_path(shape))
-            .collect();
-        use super::super::closure::Attention as Kind;
-        for &kind in &profile.attention {
-            paths.push(match kind {
-                Kind::Decode => super::super::calibrate::cache_path(
-                    &self.runtime,
-                    &key,
-                    bucket,
-                    self.capacity,
-                    super::super::calibrate::head_geometry(&self.config),
-                ),
-                Kind::Draft | Kind::Verify | Kind::Tree => {
-                    let spec = self
-                        .spec
-                        .as_ref()
-                        .context("attention calibration requires draft geometry")?;
-                    let rows = match kind {
-                        Kind::Draft => SpecPhase::Draft.rows(spec)?,
-                        Kind::Verify => spec.max_verify_rows,
-                        Kind::Tree => self.spec_budget.rows(),
-                        Kind::Decode => anyhow::bail!("decode attention has no multirow cache"),
-                    };
-                    let draft = &spec.draft.config;
-                    let heads = if kind == Kind::Draft {
-                        [
-                            draft.num_attention_heads,
-                            draft.num_key_value_heads,
-                            draft.kv_dim(),
-                        ]
-                    } else {
-                        super::super::calibrate::head_geometry(&self.config)
-                    };
-                    super::super::multi_calibrate::cache_path(
-                        &self.runtime,
-                        &key,
-                        bucket,
-                        crate::backend::setup::MultiShape {
-                            rows,
-                            causal: kind == Kind::Verify,
-                            capacity: self.capacity,
-                        },
-                        kind == Kind::Tree,
-                        heads,
-                    )
-                }
-            });
-        }
-        if budget.is_some_and(SpecBudget::is_tree) {
-            paths.push(super::super::markov_calibrate::cache_path(
-                &self.runtime,
-                &key,
-                self.spec
-                    .as_ref()
-                    .context("tree draft missing")?
-                    .draft
-                    .markov_shape(),
-            ));
-        }
-        paths.push(profile.path(&self.runtime, &key)?);
-        self.closure.preflight(&paths)?;
-        if write {
-            let mut scratch = None;
-            let c = &self.config;
-            if let Some(dense) = self
-                .catalog
-                .as_mut()
-                .and_then(|catalog| catalog.dense.as_mut())
-            {
-                dense.begin(0, &self.device.stream)?;
-            }
-            let refs = self
-                .catalog
-                .as_ref()
-                .filter(|catalog| catalog.classic_layers() > 0)
-                .map(|catalog| catalog.classic_layer(0))
-                .transpose()?;
-            let fp16 = self.device.info.arch.fp16_stored_half();
-            for &shape in &profile.linear {
-                let values =
-                    super::super::linear_calibrate::stimulus(shape.rows * shape.input, 1, fp16);
-                let input = self.device.stream.clone_htod(&values)?;
-                if shape.output == c.vocab_size && shape.input == c.hidden_size {
-                    self.blas.calibrate_shape(
-                        &self.weights.head,
-                        &input.slice(..),
-                        shape,
-                        &mut scratch,
-                    )?;
-                    continue;
-                }
-                if let Some(refs) = &refs {
-                    let found = [
-                        (refs.qkv, c.qkv_dim(), c.hidden_size),
-                        (refs.o, c.hidden_size, c.hidden_size),
-                        (refs.gu, 2 * c.intermediate_size, c.hidden_size),
-                        (refs.down, c.hidden_size, c.intermediate_size),
-                    ]
-                    .into_iter()
-                    .find(|(_, o, i)| *o == shape.output && *i == shape.input);
-                    if let Some((weight, _, _)) = found {
-                        let weight =
-                            super::super::weights::SlotWeight::new(weight, &self.device.stream)?;
-                        self.blas.calibrate_shape(
-                            &weight,
-                            &input.slice(..),
-                            shape,
-                            &mut scratch,
-                        )?;
-                    } else {
-                        self.spec
-                            .as_ref()
-                            .context("draft shape without draft")?
-                            .draft
-                            .calibrate_shape(
-                                &mut self.blas,
-                                &input.slice(..),
-                                shape,
-                                &mut scratch,
-                            )?;
-                    }
-                    continue;
-                }
-                let layer = self
-                    .weights
-                    .layers
-                    .first()
-                    .context("classic layer weights missing")?;
-                let weight = [
-                    (&layer.qkv, c.qkv_dim(), c.hidden_size),
-                    (&layer.o, c.hidden_size, c.hidden_size),
-                    (&layer.gu, 2 * c.intermediate_size, c.hidden_size),
-                    (&layer.down, c.hidden_size, c.intermediate_size),
-                ]
-                .into_iter()
-                .find(|(_, o, i)| *o == shape.output && *i == shape.input)
-                .map(|(w, _, _)| w);
-                if let Some(weight) = weight {
-                    self.blas
-                        .calibrate_shape(weight, &input.slice(..), shape, &mut scratch)?;
-                } else {
-                    self.spec
-                        .as_ref()
-                        .context("draft shape without draft")?
-                        .draft
-                        .calibrate_shape(&mut self.blas, &input.slice(..), shape, &mut scratch)?;
-                }
-            }
-        } else {
-            self.blas.load_choices(&profile.linear)?;
-        }
-        for &kind in &profile.attention {
-            match kind {
-                Kind::Decode => self.ensure_decode()?,
-                Kind::Draft => self
-                    .spec
-                    .as_mut()
-                    .context("draft state missing")?
-                    .draft
-                    .setup_attention(
-                        &self.device,
-                        &self.ops,
-                        &self.config,
-                        &self.runtime,
-                        &self.closure,
-                    )?,
-                Kind::Verify => self.ensure_verification()?,
-                Kind::Tree => self.ensure_tree_attention()?,
-            }
-        }
-        if budget.is_some_and(SpecBudget::is_tree) {
-            self.spec
-                .as_mut()
-                .context("draft state missing")?
-                .draft
-                .setup_markov(&self.device, &self.ops, &self.runtime, &self.closure)?;
-        }
-        self.device.stream.synchronize()?;
-        self.closure.finish(profile, &self.runtime, key)?;
-        let choices_ms = timer.elapsed().as_secs_f64() * 1000.0;
-        if write {
-            return Ok(());
-        }
-        let capture = Instant::now();
-        self.prepare_graphs()?;
-        self.closure.expect_captures(self.graphs.len())?;
-        self.check_graphs()?;
-        self.capture_haru_frames()?;
-        let capture_ms = capture.elapsed().as_secs_f64() * 1000.0;
-        let restore = Instant::now();
-        self.restore_setup()?;
-        eprintln!(
-            "{}",
-            serde_json::json!({"backend_setup_times":{"choices_ms":choices_ms,"graphs_ms":capture_ms,"restore_ms":restore.elapsed().as_secs_f64()*1000.0}})
-        );
-        self.closure.ready(started)
     }
 }
 

@@ -161,10 +161,7 @@ impl Work {
         let shape = W::new(spec)?;
         let ids = stream.alloc_zeros(rows)?;
         let x = stream.alloc_zeros(W::elements(rows, shape.hidden)?)?;
-        #[cfg(feature = "cuda")]
-        let peer_tail = self.peer_tail_elems;
-        #[cfg(feature = "rocm")]
-        let peer_tail = 0;
+        let peer_tail = self.peer_tail_elements();
         let n_elems = W::elements(rows, shape.hidden)?
             .checked_add(peer_tail)
             .context("peer send workspace overflow")?;
@@ -580,11 +577,7 @@ impl Engine {
         })?;
         let rows = spec_workspace_rows(
             plan.chunk,
-            if cfg!(feature = "cuda") || self.spec.is_some() {
-                Some(self.spec_budget)
-            } else {
-                None
-            },
+            self.workspace_spec_budget(),
             self.spec
                 .as_ref()
                 .map(|spec| spec.draft.config.verify_rows())
@@ -608,9 +601,7 @@ impl Engine {
         self.grow_rows(rows, plan.chunk).with_context(|| {
             format!("allocate prefill workspace: required={required} available={available}")
         })?;
-        if cfg!(feature = "cuda") || self.qwen.is_some() {
-            self.prepare_prefill_plans()?;
-        }
+        self.prepare_workspace_prefill()?;
         self.poisoned = false;
         Ok(())
     }
@@ -643,17 +634,7 @@ impl Engine {
             {
                 slots.end_request()?;
             }
-            #[cfg(feature = "cuda")]
-            if let Some(chain) = self.mtp.as_mut() {
-                chain.invalidate_verify();
-            }
-            #[cfg(feature = "cuda")]
-            {
-                self.mtp_epoch = self
-                    .mtp_epoch
-                    .checked_add(1)
-                    .context("MTP state epoch exhausted")?;
-            }
+            self.reset_mtp_epoch()?;
             self.device.stream.synchronize()?;
             if let Some(decode) = self.moe.as_mut() {
                 decode.reset()?;
@@ -662,20 +643,11 @@ impl Engine {
             if let Some(recurrent) = self.recurrent.as_mut() {
                 recurrent.reset(&self.device.stream, self.capacity)?;
             }
-            #[cfg(feature = "cuda")]
-            if let Some(diffusion) = self.diffusion.as_mut() {
-                diffusion.reset(&self.device)?;
-            }
+            self.reset_diffusion()?;
             self.reset_qwen_positions()?;
         }
         self.state.reset(&self.device.stream)?;
-        #[cfg(feature = "cuda")]
-        if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next
-            && let Some(state) = self.mtp_state.as_mut()
-        {
-            state.reset(&self.device.stream)?;
-            state.clear_dsa(&self.device.stream)?;
-        }
+        self.reset_glm_mtp_state()?;
         if self.deepseek_ffn.is_some()
             && let Some(slots) = self.moe_slots.as_mut()
         {
@@ -754,7 +726,6 @@ impl Engine {
 
     pub fn weight_bytes(&self) -> usize {
         let extra = self.qwen.as_ref().map_or(0, qwen::Runtime::vision_bytes);
-        #[cfg(feature = "cuda")]
         if let Some(bytes) = self.dense_checkpoint_bytes() {
             return bytes + extra;
         }
@@ -762,7 +733,6 @@ impl Engine {
     }
 
     pub fn decode_weight_bytes(&self) -> usize {
-        #[cfg(feature = "cuda")]
         if let Some(bytes) = self.dense_checkpoint_bytes() {
             return bytes
                 - self
@@ -821,9 +791,8 @@ impl Engine {
 
     pub fn decode_logits(&self) -> Result<Vec<f32>> {
         self.logits_cache.read()?;
-        #[cfg(feature = "cuda")]
-        if self.diffusion.is_some() {
-            return self.canvas_logits_f32();
+        if let Some(values) = self.diffusion_logit_values() {
+            return values;
         }
         if let Some(logits) = &self.logits_f32 {
             return self

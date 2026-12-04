@@ -6,8 +6,6 @@ use super::{
     },
     engine_state::{HiddenCapture, Spec, Work},
 };
-#[cfg(feature = "cuda")]
-use super::{diffusion, mtp};
 use crate::{
     backend::{
         Settings,
@@ -20,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{path::Path, rc::Rc, time::Instant};
 
-#[cfg(feature = "rocm")]
 impl Engine {
     pub(crate) fn load_mtp(
         _: &std::path::Path,
@@ -75,7 +72,6 @@ impl Engine {
     }
 }
 
-#[cfg(feature = "rocm")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HipSetup {
     identity: super::super::blas::Identity,
@@ -85,7 +81,6 @@ struct HipSetup {
     prefill: usize,
 }
 
-#[cfg(feature = "rocm")]
 impl Engine {
     pub fn calibrate(
         dir: &Path,
@@ -126,8 +121,7 @@ impl Engine {
                 );
             }
             LoadDispatch::Canvas => {
-                #[cfg(feature = "cuda")]
-                return Self::load_diffusion(
+                let _ = (
                     dir,
                     ordinal,
                     capacity,
@@ -135,18 +129,7 @@ impl Engine {
                     settings,
                     model_spec,
                 );
-                #[cfg(feature = "rocm")]
-                {
-                    let _ = (
-                        dir,
-                        ordinal,
-                        capacity,
-                        requested_chunk,
-                        settings,
-                        model_spec,
-                    );
-                    anyhow::bail!("canvas diffusion requires CUDA backend");
-                }
+                anyhow::bail!("canvas diffusion requires CUDA backend");
             }
             LoadDispatch::Recurrent => {
                 return Self::load_recurrent(
@@ -246,8 +229,6 @@ impl Engine {
             deepseek_engram: None,
             qwen: None,
             recurrent: None,
-            #[cfg(feature = "cuda")]
-            diffusion: None,
             hc: None,
             glm_dsa: None,
             moe: None,
@@ -281,8 +262,6 @@ impl Engine {
             runtime,
             weights,
             catalog: None,
-            #[cfg(feature = "cuda")]
-            dense_graphs: Vec::new(),
             state,
             work,
             ops,
@@ -301,10 +280,6 @@ impl Engine {
             pending_token: None,
             resident_ids_len: 0,
             last_input_kind: None,
-            #[cfg(all(test, feature = "cuda"))]
-            diffusion_single_step: false,
-            #[cfg(all(test, feature = "cuda"))]
-            diffusion_forced_draws: None,
             flash: None,
         };
         if let Some(path) = &settings.draft_model {
@@ -523,6 +498,237 @@ impl Engine {
             self.decode.is_some(),
             "HIP decode was not bound during setup"
         );
+        Ok(())
+    }
+}
+
+pub(super) fn begin_capture(
+    stream: &std::sync::Arc<crate::backend::gpu::CudaStream>,
+) -> Result<impl FnOnce() -> Result<Option<crate::backend::gpu::CudaGraph>>> {
+    let capture = stream.begin_capture()?;
+    Ok(move || capture.finish().map(Some))
+}
+
+impl Work {
+    pub(super) fn peer_tail_elements(&self) -> usize {
+        0
+    }
+}
+
+impl Engine {
+    pub(super) fn peer_tail_graph_ready(&self, _: usize) -> bool {
+        false
+    }
+
+    pub fn graph_decode(&self) -> bool {
+        !matches!(
+            self.model_spec.architecture,
+            crate::model_spec::Architecture::Glm5Next
+                | crate::model_spec::Architecture::Clover
+                | crate::model_spec::Architecture::DiffusionGemma
+        ) && self.deepseek_ffn.is_none()
+    }
+
+    pub(super) fn capture_model_graph(&mut self) -> Option<Result<()>> {
+        (self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next).then(|| {
+            Err(anyhow::anyhow!(
+                "GLM storage-only expert graph segments are not bound"
+            ))
+        })
+    }
+
+    pub(super) fn invalidate_mtp_verify(&mut self) {}
+
+    pub fn event(&self) -> Result<crate::backend::Event> {
+        Ok(crate::backend::Event(self.device.ctx.new_event(Some(0))?))
+    }
+
+    pub(super) fn logit_view(
+        &self,
+        width: usize,
+    ) -> Result<crate::backend::gpu::CudaView<'_, half::bf16>> {
+        Ok(self.work.logits.slice(..width))
+    }
+
+    pub(super) fn run_glm_graph(&mut self) -> Result<()> {
+        anyhow::bail!("GLM HIP graph decode is not bound")
+    }
+
+    pub(super) fn run_deepseek_graph(&mut self) -> Result<()> {
+        anyhow::bail!("DeepSeek HIP graph decode is not bound")
+    }
+
+    pub(super) fn classic_linear_rows(&self, rows: usize) -> Result<usize> {
+        Ok(bucketed_prefill_rows(rows as u32, self.workspace_rows as u32)? as usize)
+    }
+
+    pub(super) fn reset_mtp_epoch(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn reset_diffusion(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn reset_glm_mtp_state(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+use super::dispatch::ClassicProjection;
+use crate::backend::cuda::weights::WeightCatalog;
+use crate::backend::gpu::{CudaSlice, CudaStream};
+use std::sync::Arc;
+pub(super) fn classic_linear(
+    blas: &Blas,
+    _: &Arc<CudaStream>,
+    resident: &CudaSlice<bf16>,
+    x: &crate::backend::gpu::CudaView<'_, bf16>,
+    y: &mut crate::backend::gpu::CudaViewMut<'_, bf16>,
+    shape: crate::backend::setup::LinearShape,
+) -> Result<()> {
+    blas.linear(resident, x, y, shape.rows, shape.output, shape.input)
+}
+
+pub(super) fn classic_weight<'a>(
+    _: (Option<&WeightCatalog>, usize, ClassicProjection),
+    resident: Option<&'a CudaSlice<bf16>>,
+) -> Result<&'a CudaSlice<bf16>> {
+    resident.context("classic layer weight missing")
+}
+
+pub(super) fn classic_norm(
+    _: Option<&WeightCatalog>,
+    _: usize,
+    _: super::dispatch::ClassicNorm,
+) -> Result<Option<super::super::contracts::Tensor<bf16, 1>>> {
+    Ok(None)
+}
+
+impl Engine {
+    pub(super) fn bind_chain_attention(
+        &self,
+        rows: usize,
+    ) -> Result<super::super::verification::Verification> {
+        let attention = {
+            self.closure.bind_fixed()?;
+            super::super::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
+        };
+        super::super::verification::Verification::with_plan(
+            &self.device.ctx,
+            &self.device.stream,
+            &self.config,
+            crate::backend::setup::MultiShape {
+                capacity: self.capacity,
+                rows,
+                causal: true,
+            },
+            attention,
+        )
+    }
+}
+
+impl Engine {
+    pub(super) fn bind_tree_attention(
+        &self,
+        rows: usize,
+    ) -> Result<super::super::verification::Verification> {
+        let plan = {
+            self.closure.bind_fixed()?;
+            super::super::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
+        };
+        let attention = super::super::verification::Verification::with_plan(
+            &self.device.ctx,
+            &self.device.stream,
+            &self.config,
+            crate::backend::setup::MultiShape {
+                capacity: self.capacity,
+                rows,
+                causal: false,
+            },
+            plan,
+        )?;
+        Ok(attention)
+    }
+}
+
+impl Engine {
+    pub(super) fn finish_flint_profile(&self, _dir: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_media_architecture(arch: crate::model_spec::Architecture) -> Result<()> {
+        ensure!(
+            arch != crate::model_spec::Architecture::Gemma4,
+            "Gemma 4 media attention kernels are not built for HIP"
+        );
+        Ok(())
+    }
+
+    pub(super) fn uses_bucketed_prefill_head(&self, input: crate::backend::Input) -> bool {
+        input == crate::backend::Input::Ids
+            && self.model_spec.architecture == crate::model_spec::Architecture::Gemma4
+    }
+
+    pub(super) fn poison_on_step_error(&self) -> bool {
+        true
+    }
+
+    pub(super) fn workspace_spec_budget(&self) -> Option<crate::backend::SpecBudget> {
+        self.spec.as_ref().map(|_| self.spec_budget)
+    }
+
+    pub(super) fn prepare_workspace_prefill(&mut self) -> Result<()> {
+        if self.qwen.is_some() {
+            self.prepare_prefill_plans()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dense_checkpoint_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {
+        None
+    }
+
+    pub(super) fn diffusion_prefill(
+        &mut self,
+        _ids: &[u32],
+        _trace: Option<&mut crate::trace::Trace>,
+        _keep: usize,
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub(super) fn dense_chunk_prefill(
+        &mut self,
+        _ids: &[u32],
+        _trace: Option<&mut crate::trace::Trace>,
+        _keep: usize,
+        _after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub(super) fn diffusion_decode(&mut self, _graph: bool, _traced: bool) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub(super) fn check_draft_decode_graph(&self, _graph: bool) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_tree_rope(_spec: &super::engine_state::Spec) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_dspark_verification(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_dspark_proposal(&self) -> Result<()> {
         Ok(())
     }
 }
