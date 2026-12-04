@@ -722,6 +722,7 @@ mod tests {
         negative_inf_group: bool,
         scale_cancellation: bool,
         scale_underflow: bool,
+        nonadjacent_cancellation: bool,
         masked_query_poison: bool,
         dispatch: bool,
         repeats: usize,
@@ -745,6 +746,7 @@ mod tests {
             negative_inf_group,
             scale_cancellation,
             scale_underflow,
+            nonadjacent_cancellation,
             masked_query_poison,
             dispatch,
             repeats,
@@ -805,6 +807,16 @@ mod tests {
                 k[key * 64 + 16..key * 64 + 32].fill(0x22);
             }
         }
+        if nonadjacent_cancellation {
+            qs.copy_from_slice(&[147, 127, 147, 127]);
+            ks.copy_from_slice(&qs);
+            q.fill(0);
+            q[..8].fill(0x22);
+            q[24..32].fill(0x22);
+            q[32..40].fill(0x22);
+            k.copy_from_slice(&q);
+            k[32..40].fill(0xaa);
+        }
         if masked_query_poison {
             qs.fill(0xff);
         }
@@ -812,9 +824,13 @@ mod tests {
         let query_scales = stream.clone_htod(&qs)?;
         let keys = stream.clone_htod(&k)?;
         let key_scales = stream.clone_htod(&ks)?;
-        let weights: Vec<_> = (0..rows * heads)
-            .map(|i| bf16::from_f32((((i * 13 + 5) % 47) as i32 - 23) as f32 / 32.0))
-            .collect();
+        let weights = if nonadjacent_cancellation {
+            vec![bf16::ONE]
+        } else {
+            (0..rows * heads)
+                .map(|i| bf16::from_f32((((i * 13 + 5) % 47) as i32 - 23) as f32 / 32.0))
+                .collect()
+        };
         let weights = stream.clone_htod(&weights)?;
         let committed_device = stream.clone_htod(&[committed as u32])?;
         let (prefix, key_count) = if masked_query_poison {
@@ -1062,6 +1078,13 @@ mod tests {
             maximum <= SCORE_LIMIT,
             "index tensor score DEFECT max={maximum}"
         );
+        if nonadjacent_cancellation {
+            ensure!(
+                baseline_scores_host[0] == 1.4140625 && maximum == 0.0,
+                "index nonadjacent cancellation reference={} error={maximum}",
+                baseline_scores_host[0]
+            );
+        }
         ensure!(
             actual_scores_host[rows * columns..]
                 .iter()
@@ -1104,6 +1127,7 @@ mod tests {
                 negative_inf_group: false,
                 scale_cancellation: false,
                 scale_underflow: false,
+                nonadjacent_cancellation: false,
                 masked_query_poison: false,
                 dispatch: false,
                 repeats: 1,
@@ -1245,6 +1269,7 @@ mod tests {
             negative_inf_group: false,
             scale_cancellation: false,
             scale_underflow: false,
+            nonadjacent_cancellation: false,
             masked_query_poison: false,
             dispatch: false,
             repeats: 1,
@@ -1304,6 +1329,22 @@ mod tests {
                 committed: 1,
                 valid_rows: 1,
                 scale_underflow: true,
+                ..tensor_score_base()
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    fn nonadjacent_cancellation_case(ctx: &Arc<CudaContext>) -> Result<()> {
+        tensor_score_case(
+            ctx,
+            TensorScoreCase {
+                rows: 1,
+                heads: 1,
+                capacity: 1,
+                committed: 1,
+                valid_rows: 1,
+                nonadjacent_cancellation: true,
                 ..tensor_score_base()
             },
         )
@@ -1441,8 +1482,9 @@ mod tests {
         masked_tile_cases(&ctx)?;
         scale_cancellation_case(&ctx)?;
         scale_underflow_case(&ctx)?;
+        nonadjacent_cancellation_case(&ctx)?;
         println!(
-            "PASS INDEX_TENSOR cases=31 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
+            "PASS INDEX_TENSOR cases=32 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
         );
         Ok(())
     }
@@ -1466,6 +1508,13 @@ mod tests {
     #[ignore = "requires GPU lease; scale-group underflow regression gate"]
     fn index_score_scale_underflow_gpu() -> Result<()> {
         scale_underflow_case(&CudaContext::new(0)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; nonadjacent scale-group cancellation regression gate"]
+    fn index_score_nonadjacent_cancellation_gpu() -> Result<()> {
+        nonadjacent_cancellation_case(&CudaContext::new(0)?)
     }
 
     #[test]

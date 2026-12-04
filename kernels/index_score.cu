@@ -334,9 +334,10 @@ __device__ __forceinline__ void score_positions_tensor(
         }
         __syncthreads();
 
-        // Nonzero groups more than 150 exponents apart are below F32 resolution of the larger group.
+        // The running sum and its Neumaier correction share the same scale exponent.
         int max_exponent[4] = {0, 0, 0, 0};
-        float total_dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float total_dot[4] = {};
+        float correction[4] = {};
         for (int scale_group = 0; scale_group < 4; ++scale_group) {
             float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             if constexpr (BF16) {
@@ -366,17 +367,25 @@ __device__ __forceinline__ void score_positions_tensor(
                 const int key = warp * 16 + group + (c >= 2 ? 8 : 0);
                 const int exponent = int(q_scale_tile[n * 4 + scale_group])
                     + int(k_scale_tile[key * 4 + scale_group]) - 254;
-                if (total_dot[c] == 0.0f || exponent > max_exponent[c]) {
-                    total_dot[c] = ldexpf(total_dot[c], max_exponent[c] - exponent);
+                if ((total_dot[c] == 0.0f && correction[c] == 0.0f) || exponent > max_exponent[c]) {
+                    const int shift = max_exponent[c] - exponent;
+                    total_dot[c] = ldexpf(total_dot[c], shift);
+                    correction[c] = ldexpf(correction[c], shift);
                     max_exponent[c] = exponent;
                 }
-                total_dot[c] = __fadd_rn(
-                    total_dot[c], ldexpf(dot[c], exponent - max_exponent[c]));
+                const float a = total_dot[c];
+                const float b = ldexpf(dot[c], exponent - max_exponent[c]);
+                const float sum = __fadd_rn(a, b);
+                const float error = fabsf(a) >= fabsf(b)
+                    ? __fadd_rn(__fsub_rn(a, sum), b)
+                    : __fadd_rn(__fsub_rn(b, sum), a);
+                correction[c] = __fadd_rn(correction[c], error);
+                total_dot[c] = sum;
             }
         }
         float dot[4];
         for (int c = 0; c < 4; ++c) {
-            dot[c] = ldexpf(total_dot[c], max_exponent[c]);
+            dot[c] = ldexpf(__fadd_rn(total_dot[c], correction[c]), max_exponent[c]);
         }
 
         float contribution[4];
