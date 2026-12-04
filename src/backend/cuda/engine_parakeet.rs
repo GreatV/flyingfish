@@ -3165,7 +3165,8 @@ impl ParakeetEncoder {
         let rows = self.stream.clone_dtoh(&hidden)?;
         let keep = (session.cache_len + 1).min(70);
         for index in 0..self.blocks.len() {
-            let mut cache = self.stream.alloc_zeros(keep * width)?;
+            // The retained prefix and the new final row cover the allocation.
+            let mut cache = unsafe { self.stream.alloc(keep * width)? };
             let combined = session.cache_len + 1;
             let skip = combined - keep;
             self.copy_device(
@@ -3173,7 +3174,7 @@ impl ParakeetEncoder {
                 skip * width,
                 &mut cache,
                 0,
-                (session.cache_len - skip) * width,
+                (keep - 1) * width,
             )?;
             self.copy_device(
                 &next_attention_rows[index],
@@ -3183,19 +3184,15 @@ impl ParakeetEncoder {
                 width,
             )?;
             session.hidden_rows[index] = cache;
-            let mut depthwise = self.stream.alloc_zeros(8 * width)?;
-            if session.cache_len == 0 {
-                self.copy_device(&next_conv_rows[index], 0, &mut depthwise, 7 * width, width)?;
+            let mut depthwise = if session.cache_len == 0 {
+                self.stream.alloc_zeros(8 * width)?
             } else {
-                self.copy_device(
-                    &session.depthwise[index],
-                    width,
-                    &mut depthwise,
-                    0,
-                    7 * width,
-                )?;
-                self.copy_device(&next_conv_rows[index], 0, &mut depthwise, 7 * width, width)?;
-            }
+                // Seven retained rows and the new final row cover the warm cache.
+                let mut history = unsafe { self.stream.alloc(8 * width)? };
+                self.copy_device(&session.depthwise[index], width, &mut history, 0, 7 * width)?;
+                history
+            };
+            self.copy_device(&next_conv_rows[index], 0, &mut depthwise, 7 * width, width)?;
             session.depthwise[index] = depthwise;
         }
         session.cache_len = keep;
