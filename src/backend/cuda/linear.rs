@@ -1,5 +1,12 @@
 //! Typed Linear views; all BF16 plans execute through the shared Blas handle.
 //! Typed linear views with explicit native input and output formats.
+#[cfg(feature = "cuda")]
+#[path = "linear_cuda.rs"]
+mod backend_ops;
+#[cfg(feature = "rocm")]
+#[path = "linear_hip.rs"]
+mod backend_ops;
+
 use super::{
     contracts::{RowDomain, Scratch, Tensor, TensorMut},
     weights::WeightCatalog,
@@ -161,13 +168,7 @@ fn bf16_f32_shape(
 }
 
 pub(super) const fn skinny_stage_bytes(rows: usize) -> u32 {
-    if cfg!(feature = "rocm") {
-        0
-    } else if rows <= 8 {
-        27_648
-    } else {
-        36_864
-    }
+    backend_ops::skinny_stage_bytes(rows)
 }
 
 impl Bf16F32Plan {
@@ -333,12 +334,10 @@ pub(crate) enum LinearWeightRef {
         scale: Fp8ScaleRef,
         layout: Fp8ScaleLayout,
     },
+    #[cfg(feature = "cuda")]
     NvFp4 {
-        #[cfg(feature = "cuda")]
         codes: Tensor<u8, 2>,
-        #[cfg(feature = "cuda")]
         scale: Tensor<u8, 2>,
-        #[cfg(feature = "cuda")]
         global_scale: Tensor<f32, 1>,
     },
 }
@@ -685,7 +684,7 @@ const SM90_FP8_SYMBOLS: [&str; 2] = [
 #[cfg(feature = "cuda")]
 use crate::backend::setup::{DeviceArchitecture, Hopper};
 #[cfg(feature = "cuda")]
-use crate::backend::tma::{TensorMapArg, TensorMapElement, encode_u8_matrix};
+use crate::backend::tma::{TensorMapArg, TensorMapElement};
 
 #[cfg(feature = "cuda")]
 fn sm90_fp8_wgmma_eligible(
@@ -1049,21 +1048,7 @@ pub(crate) struct Fp8BlockPlan {
 
 impl Fp8BlockPlan {
     pub(crate) fn run(&self, stream: &Arc<CudaStream>) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        if let Some([tmap_x, tmap_w]) = &self.sm90_tmaps {
-            unsafe {
-                stream
-                    .launch_builder(&self.kernel)
-                    .arg(tmap_x)
-                    .arg(tmap_w)
-                    .arg(&self.pointers[1])
-                    .arg(&self.pointers[3])
-                    .arg(&self.pointers[4])
-                    .arg(&self.shape[0])
-                    .arg(&self.shape[1])
-                    .arg(&self.shape[2])
-                    .launch(self.grid)?;
-            }
+        if backend_ops::try_run_fp8_block_plan(self, stream)? {
             return Ok(());
         }
         unsafe {
@@ -1163,82 +1148,40 @@ impl Fp8Ops {
         disjoint(&codes, &output.0)?;
         weight_scale.disjoint(&output.0)?;
         scale.disjoint(&output.0)?;
-        #[cfg(feature = "cuda")]
-        if let Some(sm120_kernels) = &self.sm120_block
-            && !WARP_MMA
-            && (!prefill || m >= SM120_FP8_BM / 2)
-            && sm120_fp8_eligible(m, k, weight.ptr, codes.ptr)
-        {
-            let blocks = sm120_fp8_grid_blocks(m, n);
-            ensure!(blocks <= i32::MAX as u64, "native FP8 grid extent overflow");
-            return Ok(Fp8BlockPlan {
-                kernel: sm120_kernels[family].clone(),
-                grid: super::ops::grid(blocks as usize, SM120_FP8_THREADS),
-                pointers: [
-                    weight.ptr,
-                    weight_scale.ptr(),
-                    codes.ptr,
-                    scale.ptr(),
-                    output.0.ptr,
-                ],
-                shape: [m as i32, n as i32, k as i32],
-                sm90_tmaps: None,
-            });
+        if let Some(plan) = backend_ops::try_bind_accelerated_block::<WARP_MMA>(
+            self,
+            family,
+            prefill,
+            (&weight, weight_scale),
+            (&codes, scale),
+            output,
+        )? {
+            return Ok(plan);
         }
         let tiled = prefill || m > 8;
-        #[cfg(feature = "cuda")]
-        if let Some((hopper, sm90)) = self.sm90_block.as_ref()
-            && !WARP_MMA
-            && (!prefill || m >= 64)
-            && sm90_fp8_wgmma_eligible(*hopper, m, k, weight.ptr, codes.ptr)
-        {
-            let tmap_x = encode_u8_matrix(codes.ptr, k as usize, m as usize, 128)?;
-            let tmap_w = encode_u8_matrix(weight.ptr, k as usize, n as usize, 128)?;
-            return Ok(Fp8BlockPlan {
-                kernel: sm90[family].clone(),
-                grid: crate::backend::gpu::LaunchConfig {
-                    grid_dim: (n.div_ceil(128), m.div_ceil(128), 1),
-                    block_dim: (384, 1, 1),
-                    shared_mem_bytes: SM90_FP8_SMEM_BYTES,
-                },
-                pointers: [
-                    weight.ptr,
-                    weight_scale.ptr(),
-                    codes.ptr,
-                    scale.ptr(),
-                    output.0.ptr,
-                ],
-                shape: [m as i32, n as i32, k as i32],
-                sm90_tmaps: Some([tmap_x, tmap_w]),
-            });
-        }
         let blocks = if tiled {
             u64::from(m.div_ceil(16)) * u64::from(n.div_ceil(32))
         } else {
             u64::from(m) * u64::from(n.div_ceil(8))
         };
         ensure!(blocks <= i32::MAX as u64, "native FP8 grid extent overflow");
-        let kernel = &self.native_block[family][usize::from(tiled)];
-        #[cfg(feature = "cuda")]
-        let kernel = if prefill {
-            self.shared_prefill_half.as_ref().unwrap_or(kernel)
-        } else {
-            kernel
-        };
-        Ok(Fp8BlockPlan {
-            kernel: kernel.clone(),
-            grid: super::ops::grid(blocks as usize, if tiled { 128 } else { 256 }),
-            pointers: [
+        let kernel = backend_ops::select_block_kernel(
+            self,
+            prefill,
+            &self.native_block[family][usize::from(tiled)],
+        );
+        Ok(backend_ops::build_fp8_block_plan(
+            kernel.clone(),
+            super::ops::grid(blocks as usize, if tiled { 128 } else { 256 }),
+            [
                 weight.ptr,
                 weight_scale.ptr(),
                 codes.ptr,
                 scale.ptr(),
                 output.0.ptr,
             ],
-            shape: [m as i32, n as i32, k as i32],
-            #[cfg(feature = "cuda")]
-            sm90_tmaps: None,
-        })
+            [m as i32, n as i32, k as i32],
+        ))
     }
 
     pub(crate) fn bind_accurate_block(
@@ -1262,10 +1205,7 @@ impl Fp8Ops {
         ensure!(blocks <= i32::MAX as u64, "accurate FP8 grid overflow");
         plan.kernel = self.accurate_block.clone();
         plan.grid = super::ops::grid(blocks as usize, 256);
-        #[cfg(feature = "cuda")]
-        {
-            plan.sm90_tmaps = None;
-        }
+        backend_ops::clear_fp8_block_plan_accel(&mut plan);
         Ok(plan)
     }
     /// The rows a per-channel weight serves on its codes: the rows of its skinny table, and up to the
@@ -1820,9 +1760,18 @@ pub(crate) fn validate_call<T: Copy>(
     );
     disjoint(&x, y)
 }
+enum StoredKind<'a> {
+    Bf16(&'a CudaSlice<bf16>),
+    Bf16Pair {
+        buffer: &'a Arc<CudaSlice<bf16>>,
+        offset: usize,
+        len: usize,
+    },
+    Bytes(&'a CudaSlice<u8>),
+}
+
 impl WeightCatalog {
     fn fp8_scale_ref(&self, name: &str, stream: &Arc<CudaStream>) -> Result<Fp8ScaleRef> {
-        use super::weights::StoredTensor;
         use safetensors::Dtype;
         let entry = self
             .manifest
@@ -1833,13 +1782,14 @@ impl WeightCatalog {
             entry.load && entry.shape.len() == 2,
             "FP8 scale must be a loaded matrix: {name}"
         );
-        let (ptr, bytes) = match self.tensors.get(name).context("FP8 scale not uploaded")? {
-            #[cfg(feature = "cuda")]
-            StoredTensor::Slot { .. } => anyhow::bail!("FP8 scale cannot use a dense BF16 slot"),
-            StoredTensor::Bf16Pair { .. } => {
+        let (ptr, bytes) = match backend_ops::classify_stored(
+            self.tensors.get(name).context("FP8 scale not uploaded")?,
+        ) {
+            None => anyhow::bail!("FP8 scale cannot use a dense BF16 slot"),
+            Some(StoredKind::Bf16Pair { .. }) => {
                 anyhow::bail!("FP8 scale cannot use a paired BF16 projection slice")
             }
-            StoredTensor::Bf16(buffer) => {
+            Some(StoredKind::Bf16(buffer)) => {
                 ensure!(
                     entry.dtype == Dtype::BF16,
                     "FP8 scale native storage mismatch: {name}"
@@ -1849,7 +1799,7 @@ impl WeightCatalog {
                     buffer.len().checked_mul(2).context("scale byte overflow")?,
                 )
             }
-            StoredTensor::Bytes(buffer) => {
+            Some(StoredKind::Bytes(buffer)) => {
                 ensure!(
                     matches!(entry.dtype, Dtype::F32 | Dtype::F8_E8M0),
                     "FP8 scale native storage mismatch: {name}"
@@ -1886,65 +1836,36 @@ impl WeightCatalog {
             u32::try_from(entry.shape[1])?,
         ];
         let stride = [u64::from(shape[1]), 1];
-        match self
+        let stored = self
             .tensors
             .get(name)
-            .context("linear tensor not uploaded")?
+            .context("linear tensor not uploaded")?;
+        if let Some(weight) =
+            backend_ops::resolve_slot_linear(self, stored, name, entry, shape, stream)?
         {
-            #[cfg(feature = "cuda")]
-            super::weights::StoredTensor::Slot { pointer, bytes } => {
-                ensure!(
-                    *bytes == entry.bytes,
-                    "dense slot extent {bytes} differs from {name}'s {} bytes",
-                    entry.bytes
-                );
-                match entry.dtype {
-                    safetensors::Dtype::BF16 => Ok(LinearWeightRef::Bf16(unsafe {
-                        Tensor::new(*pointer, shape, stride, *bytes as u64)?
-                    })),
-                    safetensors::Dtype::F8_E4M3 => {
-                        let scale_name = entry
-                            .scale_name
-                            .as_ref()
-                            .context("FP8 scale descriptor missing")?;
-                        let layout = self
-                            .linear_format
-                            .fp8_layout()
-                            .context("FP8 tensor declared as non-FP8")?;
-                        let scale = self.fp8_scale_ref(scale_name, stream)?;
-                        let codes = unsafe { Tensor::new(*pointer, shape, stride, *bytes as u64)? };
-                        scale.validate(&codes, layout)?;
-                        Ok(LinearWeightRef::Fp8 {
-                            layout,
-                            codes,
-                            scale,
-                        })
-                    }
-                    other => {
-                        anyhow::bail!("dense slot holds unsupported {other:?} matrix {name}")
-                    }
-                }
-            }
-            super::weights::StoredTensor::Bf16(w) => {
+            return Ok(weight);
+        }
+        match backend_ops::classify_stored(stored).context("linear tensor slot already handled")? {
+            StoredKind::Bf16(w) => {
                 let (p, _r) = w.device_ptr(stream);
                 Ok(LinearWeightRef::Bf16(unsafe {
                     Tensor::new(p, shape, stride, entry.bytes as u64)?
                 }))
             }
-            super::weights::StoredTensor::Bf16Pair {
+            StoredKind::Bf16Pair {
                 buffer,
                 offset,
                 len,
             } => {
                 ensure!(
-                    entry.dtype == safetensors::Dtype::BF16 && *len * 2 == entry.bytes,
+                    entry.dtype == safetensors::Dtype::BF16 && len * 2 == entry.bytes,
                     "BF16 paired slice extent mismatch: {name}"
                 );
                 Ok(LinearWeightRef::Bf16(super::contracts::view(
-                    buffer, stream, *offset, shape, stride,
+                    buffer, stream, offset, shape, stride,
                 )?))
             }
-            super::weights::StoredTensor::Bytes(w) => match entry.dtype {
+            StoredKind::Bytes(w) => match entry.dtype {
                 safetensors::Dtype::F8_E4M3 => {
                     let scale_name = entry
                         .scale_name
@@ -2072,18 +1993,7 @@ impl WeightCatalog {
                     let global_scale =
                         unsafe { Tensor::new(gp, [1], [1], size_of::<f32>() as u64)? };
                     validate_nvfp4(&codes, &scale, &global_scale)?;
-                    ensure!(
-                        cfg!(feature = "cuda"),
-                        "NVFP4 native linear weights require CUDA: {name}"
-                    );
-                    Ok(LinearWeightRef::NvFp4 {
-                        #[cfg(feature = "cuda")]
-                        codes,
-                        #[cfg(feature = "cuda")]
-                        scale,
-                        #[cfg(feature = "cuda")]
-                        global_scale,
-                    })
+                    backend_ops::nvfp4_weight_ref(name, codes, scale, global_scale)
                 }
                 other => anyhow::bail!("unsupported native linear weight dtype {other:?}: {name}"),
             },
@@ -2463,57 +2373,14 @@ impl LayerLinearPlan {
         arena: Option<&Scratch>,
         stream: &Arc<CudaStream>,
     ) -> Result<Self> {
-        #[cfg(feature = "cuda")]
-        let needs_arena = plan.bytes > 0
-            && (!matches!(
-                catalog.linear_format,
-                crate::model_spec::LinearFormat::NvFp4
-                    | crate::model_spec::LinearFormat::Fp8E4m3Channel
-            ) || arena.is_some());
-        #[cfg(feature = "cuda")]
-        if needs_arena {
-            arena
-                .context("FP8 layer has no materialization arena")?
-                .validate(plan.bytes)?;
-        }
-        #[cfg(feature = "rocm")]
-        ensure!(
-            arena.is_none(),
-            "HIP native FP8 layers do not use a dequantization arena"
-        );
+        let mut state = backend_ops::BindState::begin(plan, catalog, arena)?;
         let prefix = &plan.prefix;
         let mut projections = std::collections::BTreeMap::new();
-        #[cfg(feature = "cuda")]
-        let mut materialize = Vec::new();
         for (name, entry) in &catalog.manifest.entries {
             if !entry.is_linear_projection() || !name.starts_with(prefix) {
                 continue;
             }
             let resident = catalog.linear_ref(name, stream)?;
-            #[cfg(feature = "cuda")]
-            let prefill = match &resident {
-                LinearWeightRef::Bf16(w) => Some(*w),
-                LinearWeightRef::Fp8 {
-                    scale: Fp8ScaleRef::F32(_),
-                    ..
-                } => None,
-                LinearWeightRef::NvFp4 { .. }
-                | LinearWeightRef::Fp8 {
-                    layout: Fp8ScaleLayout::PerChannel,
-                    ..
-                } if arena.is_none() => None,
-                LinearWeightRef::Fp8 { .. } | LinearWeightRef::NvFp4 { .. } => {
-                    let LinearWeightRef::Bf16(w) = plan.weight(
-                        name,
-                        arena.context("quantized layer has no materialization arena")?,
-                    )?
-                    else {
-                        unreachable!()
-                    };
-                    materialize.push((resident, TensorMut(w)));
-                    Some(w)
-                }
-            };
             let role = &name[prefix.len()..];
             let invariant_rows = if matches!(
                 role,
@@ -2527,33 +2394,10 @@ impl LayerLinearPlan {
             } else {
                 0
             };
-            projections.insert(
-                role.to_owned(),
-                BoundProjection {
-                    resident,
-                    #[cfg(feature = "cuda")]
-                    prefill,
-                    native: Default::default(),
-                    #[cfg(feature = "rocm")]
-                    calls: std::cell::RefCell::new(std::collections::BTreeMap::new()),
-                    invariant_rows,
-                },
-            );
+            let bound = state.bind_projection(plan, arena, name, resident, invariant_rows)?;
+            projections.insert(role.to_owned(), bound);
         }
-        #[cfg(feature = "cuda")]
-        ensure!(
-            if needs_arena {
-                materialize.len() == plan.slots.len()
-            } else {
-                materialize.is_empty()
-            },
-            "layer linear plan does not cover materialization slots"
-        );
-        Ok(Self {
-            projections,
-            #[cfg(feature = "cuda")]
-            materialize,
-        })
+        state.finish(plan, projections)
     }
     pub(crate) fn fuse_pair(
         &mut self,
@@ -2599,18 +2443,8 @@ impl LayerLinearPlan {
             plan.layer
         );
         let weight = unsafe { Tensor::new(ta.ptr, shape, [u64::from(shape[1]), 1], span_bytes)? };
-        self.projections.insert(
-            fused.to_owned(),
-            BoundProjection {
-                resident: LinearWeightRef::Bf16(weight),
-                #[cfg(feature = "cuda")]
-                prefill: Some(weight),
-                native: Default::default(),
-                #[cfg(feature = "rocm")]
-                calls: std::cell::RefCell::new(std::collections::BTreeMap::new()),
-                invariant_rows: 0,
-            },
-        );
+        self.projections
+            .insert(fused.to_owned(), backend_ops::bound_bf16_projection(weight));
         Ok(())
     }
     pub fn prepare_native(&self, ops: &Fp8Ops, stream: &Arc<CudaStream>, rows: u32) -> Result<()> {
@@ -2657,23 +2491,7 @@ impl LayerLinearPlan {
     }
     pub fn prepare(&self, blas: &super::blas::Blas, rows: u32) -> Result<()> {
         for p in self.projections.values() {
-            #[cfg(feature = "cuda")]
-            let Some(weight) = p.prefill else {
-                ensure!(
-                    p.native.borrow().is_some()
-                        || !matches!(
-                            p.resident,
-                            LinearWeightRef::Fp8 {
-                                scale: Fp8ScaleRef::F32(_),
-                                ..
-                            }
-                        ),
-                    "F32-scale FP8 weights need their native projection before the linear plans"
-                );
-                continue;
-            };
-            #[cfg(feature = "rocm")]
-            let LinearWeightRef::Bf16(weight) = p.resident else {
+            let Some(weight) = backend_ops::prepare_weight(p)? else {
                 continue;
             };
             if p.invariant_rows > 0 {
@@ -2683,20 +2501,7 @@ impl LayerLinearPlan {
                     input: weight.shape[1] as usize,
                 })?;
             }
-            #[cfg(feature = "cuda")]
-            let direct_bound = direct_plan_bound(
-                p.resident,
-                p.invariant_rows,
-                *direct_rows(p.resident, blas)?.end(),
-                *blas.direct_quant_rows().end(),
-            );
-            #[cfg(feature = "rocm")]
-            let direct_bound = direct_plan_bound(
-                p.resident,
-                p.invariant_rows,
-                0,
-                crate::linear_plan::MAX_SKINNY_ROWS,
-            );
+            let direct_bound = backend_ops::prepare_direct_bound(p, blas)?;
             if rows as usize > direct_bound {
                 blas.prepare_fixed(rows, weight.shape[0], weight.shape[1])?;
             }
@@ -2772,61 +2577,10 @@ impl LayerLinearPlan {
             .projections
             .get(role)
             .with_context(|| format!("layer projection not bound: {role}"))?;
-        #[cfg(feature = "cuda")]
         if let Some(native) = p.native.borrow().as_ref() {
             return native.run(blas.fp8_ops()?, blas.stream(), x, y);
         }
-        #[cfg(feature = "cuda")]
-        ensure!(
-            !matches!(
-                p.resident,
-                LinearWeightRef::Fp8 {
-                    scale: Fp8ScaleRef::F32(_),
-                    ..
-                }
-            ),
-            "native projection setup missing"
-        );
-        #[cfg(feature = "rocm")]
-        if let Some(native) = p.native.borrow().as_ref() {
-            return native.run(blas.fp8_ops()?, blas.stream(), x, y);
-        }
-        #[cfg(feature = "rocm")]
-        if let LinearWeightRef::Fp8 { codes, .. } = p.resident {
-            validate_call(codes.shape, x, &y.0)?;
-            ensure!(
-                phase != crate::op_contract::ExecutionPhase::Decode || x.shape[0] == 1,
-                "Decode requires M1"
-            );
-            let calls = p.calls.borrow();
-            let call = calls
-                .get(&(x.shape[0], x.ptr, y.0.ptr))
-                .context("HIP native layer projection is outside the frozen setup closure")?;
-            return call.run(blas.stream());
-        }
-        #[cfg(feature = "rocm")]
-        let weight = p.resident;
-        #[cfg(feature = "cuda")]
-        let direct = direct_rows(p.resident, blas)?;
-        #[cfg(feature = "cuda")]
-        let weight = if phase == crate::op_contract::ExecutionPhase::Prefill
-            && !direct.contains(&(x.shape[0] as usize))
-        {
-            LinearWeightRef::Bf16(p.prefill.context(
-                "quantized projection has no materialization arena for rows >= direct bound",
-            )?)
-        } else {
-            p.resident
-        };
-        blas.linear_typed_bound(phase, weight, x, y, p.invariant_rows)?;
-        #[cfg(feature = "cuda")]
-        if matches!(
-            (p.resident, weight),
-            (LinearWeightRef::NvFp4 { .. }, LinearWeightRef::Bf16(_))
-        ) {
-            blas.nvfp4_ops()?.check_f16_io(blas.stream(), x, y.0)?;
-        }
-        Ok(())
+        backend_ops::run_projection(p, blas, phase, x, y)
     }
 }
 
@@ -2856,21 +2610,8 @@ pub(crate) fn lower_wave_index(waves: &[f64]) -> Result<usize> {
     Ok(best)
 }
 
-/// The last row count a projection runs on its own kernels before its Lt plans: an NVFP4 weight
-/// up to `quant_rows`, an FP8 weight up to `fp8_rows` and at least `invariant_rows`.
-#[cfg(any(feature = "cuda", feature = "rocm", test))]
-fn direct_plan_bound(
-    resident: LinearWeightRef,
-    invariant_rows: usize,
-    fp8_rows: usize,
-    quant_rows: usize,
-) -> usize {
-    match resident {
-        LinearWeightRef::NvFp4 { .. } => quant_rows,
-        LinearWeightRef::Fp8 { .. } => fp8_rows.max(invariant_rows),
-        LinearWeightRef::Bf16(_) => invariant_rows,
-    }
-}
+#[cfg(test)]
+use backend_ops::direct_plan_bound;
 
 #[cfg(test)]
 #[test]
