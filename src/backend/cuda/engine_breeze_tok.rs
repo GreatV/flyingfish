@@ -67,6 +67,7 @@ struct Kernels {
     rotate: CudaFunction,
     bias_residual: CudaFunction,
     snake: CudaFunction,
+    bias_snake: CudaFunction,
     norm: CudaFunction,
     bias_gelu: CudaFunction,
     bias_scale_residual: CudaFunction,
@@ -326,6 +327,7 @@ impl Tokenizer {
             rotate: kernel("rope_rotate_qk_half_f32")?,
             bias_residual: vision_kernel("bias_residual_f32")?,
             snake: kernel("snake_beta_prepared_rows_f32")?,
+            bias_snake: kernel("bias_snake_beta_prepared_rows_f32")?,
             norm: kernel("q38_layer_norm_f32")?,
             bias_gelu: vision_kernel("vision_bias_gelu_f32")?,
             bias_scale_residual: kernel("bias_scale_residual_f32")?,
@@ -1219,30 +1221,30 @@ fn rows_view(ptr: u64, rows: usize, width: usize, pitch: usize) -> Result<Tensor
     }
 }
 
-/// Tap `k` at row shift `(kernel - 1 - k) * dilation` as one TF32 GEMM over the rows it reaches, the
-/// shift-0 tap first with `beta = 0`, then bias, then `residual` when non-null.
-fn causal_taps(
+fn causal_output_extent(conv: &Causal, rows: usize) -> Result<(u32, u32)> {
+    let width = u32::try_from(conv.out_dim)?;
+    let count = u32::try_from(rows)?
+        .checked_mul(width)
+        .context("causal output extent")?;
+    ensure!(
+        count > 0 && conv.bias.len() >= width as usize,
+        "causal bias extent"
+    );
+    Ok((width, count))
+}
+
+/// The shift-zero tap overwrites the destination. Later taps accumulate in descending tap order.
+fn accumulate_causal_taps(
     op: &mut Op<'_>,
     conv: &Causal,
-    (x, y, residual): (u64, u64, u64),
+    x: u64,
+    y: u64,
     rows: usize,
 ) -> Result<()> {
     let input = usize::try_from(conv.in_dim)?;
     let output = usize::try_from(conv.out_dim)?;
     let kernel = usize::try_from(conv.kernel)?;
     let dilation = usize::try_from(conv.dilation)?;
-    let width = u32::try_from(output)?;
-    let count = u32::try_from(rows)?
-        .checked_mul(width)
-        .context("causal output extent")?;
-    ensure!(conv.bias.len() >= output, "causal bias width");
-    if residual != 0 {
-        let bytes = u64::from(count) * size_of::<f32>() as u64;
-        ensure!(
-            spans_disjoint(y, bytes, residual, bytes)?,
-            "causal output overlaps residual"
-        );
-    }
     for k in (0..kernel).rev() {
         let shift = (kernel - 1 - k) * dilation;
         if shift >= rows {
@@ -1261,8 +1263,26 @@ fn causal_taps(
         linear_f32_tf32_on(op.blas, weight, source, &mut target, shift > 0)?;
         op.tick();
     }
+    Ok(())
+}
+
+fn causal_taps(
+    op: &mut Op<'_>,
+    conv: &Causal,
+    (x, y, residual): (u64, u64, u64),
+    rows: usize,
+) -> Result<()> {
+    let (width, count) = causal_output_extent(conv, rows)?;
+    if residual != 0 {
+        let bytes = u64::from(count) * size_of::<f32>() as u64;
+        ensure!(
+            spans_disjoint(y, bytes, residual, bytes)?,
+            "causal output overlaps residual"
+        );
+    }
+    accumulate_causal_taps(op, conv, x, y, rows)?;
     if residual == 0 {
-        return bias_at(op, &op.kernels.bias, &conv.bias, y, rows, output);
+        return bias_at(op, &op.kernels.bias, &conv.bias, y, rows, width as usize);
     }
     unsafe {
         op.stream
@@ -1429,22 +1449,41 @@ fn attend(
 }
 
 fn snake_act(op: &mut Op<'_>, act: &Snake, x: u64, y: u64, rows: i32) -> Result<()> {
+    snake_act_with_bias(op, act, x, y, rows, None)
+}
+
+fn snake_act_with_bias(
+    op: &mut Op<'_>,
+    act: &Snake,
+    x: u64,
+    y: u64,
+    rows: i32,
+    bias: Option<&CudaSlice<f32>>,
+) -> Result<()> {
     let rows = u32::try_from(rows)?;
     let grid = LaunchConfig {
         grid_dim: (rows.div_ceil(8), act.channels.div_ceil(32), 1),
         block_dim: (32, 8, 1),
         shared_mem_bytes: 0,
     };
+    let kernel = if bias.is_some() {
+        &op.kernels.bias_snake
+    } else {
+        &op.kernels.snake
+    };
     unsafe {
-        op.stream
-            .launch_builder(&op.kernels.snake)
+        let mut launch = op.stream.launch_builder(kernel);
+        launch
             .arg(&x)
             .arg(&act.frequency)
             .arg(&act.inv_beta)
             .arg(&y)
             .arg(&rows)
-            .arg(&act.channels)
-            .launch(grid)?;
+            .arg(&act.channels);
+        if let Some(bias) = bias {
+            launch.arg(bias);
+        }
+        launch.launch(grid)?;
     }
     op.tick();
     Ok(())
@@ -1705,9 +1744,9 @@ fn forward(tok: &Tokenizer, frames: i32) -> Result<u64> {
         let c = dev(&w.c, &tok.stream);
         snake_act(&mut op, &block.act, a, b, cur)?;
         transpose(&mut op, &block.up, b, c, cur)?;
-        unit(&mut op, &block.units[0], c, b, a, out_rows)?;
-        unit(&mut op, &block.units[1], a, b, c, out_rows)?;
-        unit(&mut op, &block.units[2], c, b, a, out_rows)?;
+        unit(&mut op, &block.units[0], &w.c, &w.b, &w.a, out_rows)?;
+        unit(&mut op, &block.units[1], &w.a, &w.b, &w.c, out_rows)?;
+        unit(&mut op, &block.units[2], &w.c, &w.b, &w.a, out_rows)?;
         cur = out_rows;
     }
     ensure!(
@@ -1777,15 +1816,50 @@ fn convnext(op: &mut Op<'_>, block: &ConvNext, w: &Work, rows: i32) -> Result<()
 fn unit(
     op: &mut Op<'_>,
     unit: &Unit,
-    input: u64,
-    scratch: u64,
-    output: u64,
+    input: &CudaSlice<f32>,
+    scratch: &CudaSlice<f32>,
+    output: &CudaSlice<f32>,
     rows: i32,
 ) -> Result<()> {
-    snake_act(op, &unit.act1, input, scratch, rows)?;
-    causal(op, &unit.conv7, scratch, output, rows, 0)?;
-    snake_act(op, &unit.act2, output, scratch, rows)?;
-    causal(op, &unit.conv1, scratch, output, rows, input)?;
+    let (input_ptr, scratch_ptr, output_ptr) = (
+        dev(input, op.stream),
+        dev(scratch, op.stream),
+        dev(output, op.stream),
+    );
+    let conv = &unit.conv7;
+    let act = &unit.act2;
+    if conv.taps {
+        let n = usize::try_from(rows)?;
+        let (width, count) = causal_output_extent(conv, n)?;
+        ensure!(
+            conv.in_dim == conv.out_dim
+                && unit.act1.channels == width
+                && unit.act1.frequency.len() == width as usize
+                && unit.act1.inv_beta.len() == width as usize
+                && act.channels == width
+                && act.frequency.len() == width as usize
+                && act.inv_beta.len() == width as usize,
+            "causal SnakeBeta channel extent"
+        );
+        fits(input, n, width as usize)?;
+        fits(scratch, n, width as usize)?;
+        fits(output, n, width as usize)?;
+        let bytes = u64::from(count) * size_of::<f32>() as u64;
+        ensure!(
+            spans_disjoint(input_ptr, bytes, scratch_ptr, bytes)?
+                && spans_disjoint(scratch_ptr, bytes, output_ptr, bytes)?
+                && spans_disjoint(output_ptr, bytes, input_ptr, bytes)?,
+            "causal SnakeBeta buffers overlap"
+        );
+        snake_act(op, &unit.act1, input_ptr, scratch_ptr, rows)?;
+        accumulate_causal_taps(op, conv, scratch_ptr, output_ptr, n)?;
+        snake_act_with_bias(op, act, output_ptr, scratch_ptr, rows, Some(&conv.bias))?;
+    } else {
+        snake_act(op, &unit.act1, input_ptr, scratch_ptr, rows)?;
+        causal(op, conv, scratch_ptr, output_ptr, rows, 0)?;
+        snake_act(op, act, output_ptr, scratch_ptr, rows)?;
+    }
+    causal(op, &unit.conv1, scratch_ptr, output_ptr, rows, input_ptr)?;
     Ok(())
 }
 
