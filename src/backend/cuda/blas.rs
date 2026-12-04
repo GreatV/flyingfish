@@ -1,6 +1,7 @@
 mod dense;
 
 use super::{Device, cubin, linear_calibrate, ops::Ops};
+use crate::backend::gpu::linear::Fp8Ops;
 
 /// cuBLASLt heuristic candidates trialled per linear shape, alongside Skinny.
 pub const LT_CANDIDATES: u32 = 2;
@@ -625,7 +626,7 @@ pub struct Blas {
     choices: RefCell<BTreeMap<LinearShape, (LinearChoice, u32)>>,
     coverage: Option<(usize, std::collections::BTreeSet<(usize, usize)>)>,
     calibration: linear_calibrate::Environment,
-    fp8: Option<super::linear::Fp8Ops>,
+    fp8: Option<Fp8Ops>,
     nvfp4: Option<super::linear::NvFp4Ops>,
     skinny: CudaFunction,
     skinny_fault: Option<Arc<super::skinny_fault::StoreFault>>,
@@ -1388,7 +1389,7 @@ impl Blas {
             crate::linear_plan::MAX_SKINNY_ROWS
         );
         if self.fp8.is_some() {
-            let fp8 = super::linear::Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
+            let fp8 = Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
             fp8.require_rows(rows)?;
             self.fp8 = Some(fp8);
         }
@@ -1401,8 +1402,8 @@ impl Blas {
     pub(crate) fn enable_fp8(&mut self, ctx: &Arc<cudarc::driver::CudaContext>) -> Result<()> {
         ensure!(self.fp8.is_none(), "FP8 operators already bound");
         let rows = *self.direct_fp8_rows().end();
-        let fp8 = super::linear::Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
-        fp8.require_rows(*self.direct_fp8_rows().end())?;
+        let fp8 = Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
+        fp8.require_rows(rows)?;
         self.fp8 = Some(fp8);
         Ok(())
     }
@@ -1438,7 +1439,7 @@ impl Blas {
             serde_json::json!({"lt":plans,"fp8_small_bound":self.fp8.is_some(),"biased_plans":self.biased_plans.borrow().len(),"measured_choices":self.choices.borrow().len()}),
         )
     }
-    pub(crate) fn fp8_ops(&self) -> Result<&super::linear::Fp8Ops> {
+    pub(crate) fn fp8_ops(&self) -> Result<&Fp8Ops> {
         self.fp8.as_ref().context("FP8 operators not bound")
     }
     pub(crate) fn nvfp4_ops(&self) -> Result<&super::linear::NvFp4Ops> {
