@@ -3,9 +3,23 @@ use super::{
     cubin,
 };
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
+
+pub(crate) fn gated_residual_symbol(
+    arch: &DeviceArchitecture,
+    dtype: safetensors::Dtype,
+) -> Result<&'static str> {
+    match dtype {
+        safetensors::Dtype::BF16 => Ok("normalized_gate_residual"),
+        safetensors::Dtype::F16 if arch.fp16_stored_half() => Ok("normalized_gate_residual_fp16"),
+        _ => {
+            anyhow::bail!("unsupported gated residual activation storage {dtype:?} on this device")
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct GatedResidualViews {
@@ -96,16 +110,11 @@ impl GatedResidualPlan {
         clamp: f32,
         dtype: safetensors::Dtype,
     ) -> Result<Self> {
-        let symbol = match dtype {
-            safetensors::Dtype::BF16 => "normalized_gate_residual",
-            #[cfg(feature = "cuda")]
-            safetensors::Dtype::F16 if cubin::capability(ctx)? < 80 => {
-                "normalized_gate_residual_fp16"
-            }
-            _ => anyhow::bail!(
-                "unsupported gated residual activation storage {dtype:?} on this device"
-            ),
-        };
+        #[cfg(feature = "cuda")]
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+        #[cfg(feature = "rocm")]
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
+        let symbol = gated_residual_symbol(&arch, dtype)?;
         let (shape, blocks) = geometry(views)?;
         ensure!(
             epsilon.is_finite() && epsilon > 0.0 && clamp.is_finite() && clamp > 0.0,

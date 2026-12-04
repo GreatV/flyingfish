@@ -4,10 +4,39 @@ use super::{
     linear::{Fp8BlockPlan, Fp8Ops, Fp8ScaleRef, LinearWeightRef},
 };
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};
 use half::bf16;
 use safetensors::Dtype;
 use std::sync::Arc;
+
+pub(crate) fn fp8_lookup_vector_eligible(arch: &DeviceArchitecture) -> bool {
+    match arch {
+        DeviceArchitecture::Cuda(75 | 80 | 86 | 90 | 120) => true,
+        DeviceArchitecture::Hip(gfx) => gfx == "gfx1100",
+        _ => false,
+    }
+}
+
+pub(crate) fn fp4_pack_default_bf16_supported(arch: &DeviceArchitecture) -> bool {
+    !arch.fp16_stored_half()
+}
+
+pub(crate) fn fp4_pack_symbol(
+    arch: &DeviceArchitecture,
+    storage: Dtype,
+    block: u32,
+) -> Result<&'static str> {
+    match (storage, block) {
+        (Dtype::BF16, 16) => Ok("fp4_pack_e4m3_16"),
+        (Dtype::BF16, 32) => Ok("fp4_pack_e8m0_32"),
+        (Dtype::F16, 16) if arch.is_sm75() => Ok("fp4_pack_e4m3_16_f16"),
+        (Dtype::F16, 32) if arch.is_sm75() => Ok("fp4_pack_e8m0_32_f16"),
+        _ => anyhow::bail!(
+            "unsupported FP4 block {block} and input storage {storage:?} on this device"
+        ),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Fp4PackViews {
@@ -143,10 +172,10 @@ pub struct Fp8LookupPlan {
 impl Fp8LookupPlan {
     pub fn new(ctx: &Arc<CudaContext>, views: Fp8LookupViews) -> Result<Self> {
         #[cfg(feature = "cuda")]
-        let vector = matches!(cubin::capability(ctx)?, 75 | 80 | 86 | 90 | 120);
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
         #[cfg(feature = "rocm")]
-        let vector = ctx.architecture() == "gfx1100";
-        Self::bind(ctx, views, vector)
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
+        Self::bind(ctx, views, fp8_lookup_vector_eligible(&arch))
     }
 
     fn bind(ctx: &Arc<CudaContext>, views: Fp8LookupViews, vector: bool) -> Result<Self> {
@@ -250,8 +279,11 @@ impl Fp4PackPlan {
         group_rows: u32,
     ) -> Result<Self> {
         #[cfg(feature = "cuda")]
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+        #[cfg(feature = "rocm")]
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
         ensure!(
-            cubin::capability(ctx)? >= 80,
+            fp4_pack_default_bf16_supported(&arch),
             "DSA FP4 input requires verified FP16 projection, norm and rotary storage on sm_75"
         );
         Self::with_input_storage(ctx, views, block, group_rows, Dtype::BF16)
@@ -266,17 +298,11 @@ impl Fp4PackPlan {
         storage: Dtype,
     ) -> Result<Self> {
         let (rows, width, blocks) = geometry(views, block, group_rows)?;
-        let symbol = match (storage, block) {
-            (Dtype::BF16, 16) => "fp4_pack_e4m3_16",
-            (Dtype::BF16, 32) => "fp4_pack_e8m0_32",
-            #[cfg(feature = "cuda")]
-            (Dtype::F16, 16) if cubin::capability(ctx)? == 75 => "fp4_pack_e4m3_16_f16",
-            #[cfg(feature = "cuda")]
-            (Dtype::F16, 32) if cubin::capability(ctx)? == 75 => "fp4_pack_e8m0_32_f16",
-            _ => anyhow::bail!(
-                "unsupported FP4 block {block} and input storage {storage:?} on this device"
-            ),
-        };
+        #[cfg(feature = "cuda")]
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+        #[cfg(feature = "rocm")]
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
+        let symbol = fp4_pack_symbol(&arch, storage, block)?;
         Ok(Self {
             kernel: cubin::module(ctx, "quantize")?.load_function(symbol)?,
             views,

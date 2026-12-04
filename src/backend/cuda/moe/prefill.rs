@@ -11,6 +11,8 @@ use crate::backend::gpu::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
     PinnedHostSlice, PushKernelArg,
 };
+#[cfg(any(test, feature = "cuda"))]
+use crate::backend::setup::DeviceArchitecture;
 use crate::experts::catalogue::{ExpertGeometry, ExpertLayout, Fp8Slot};
 use crate::model_spec::ExpertFormat;
 use anyhow::{Context, Result, ensure};
@@ -984,6 +986,17 @@ impl FourRows {
     }
 }
 
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn prefill_fp16_eligible(arch: &DeviceArchitecture, format: ExpertFormat) -> bool {
+    format == ExpertFormat::Fp8W8a16 && arch.is_sm75()
+}
+
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn prefill_four_rows_eligible(arch: &DeviceArchitecture, format: ExpertFormat) -> bool {
+    matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
+        && matches!(arch, DeviceArchitecture::Cuda(80 | 86))
+}
+
 struct Fp16Prefill {
     shared_projection: CudaFunction,
     permute: CudaFunction,
@@ -1088,7 +1101,9 @@ impl PrefillOps {
             "moe count kernel has no resident CTA capacity"
         );
         #[cfg(feature = "cuda")]
-        let fp16 = if format == ExpertFormat::Fp8W8a16 && cubin::capability(ctx)? == 75 {
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+        #[cfg(feature = "cuda")]
+        let fp16 = if prefill_fp16_eligible(&arch, format) {
             Some(Fp16Prefill {
                 shared_projection: module.load_function("moe_shared_projection_fp16")?,
                 permute: module.load_function("moe_permute_w8a16")?,
@@ -1120,9 +1135,7 @@ impl PrefillOps {
             scatter_f32: module.load_function("moe_scatter_f32")?,
             scatter_route_f32: module.load_function("moe_scatter_route_f32")?,
             #[cfg(feature = "cuda")]
-            four_rows: if matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
-                && matches!(cubin::capability(ctx)?, 80 | 86)
-            {
+            four_rows: if prefill_four_rows_eligible(&arch, format) {
                 Some(FourRows::bind(ctx)?)
             } else {
                 None

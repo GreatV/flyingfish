@@ -1188,3 +1188,183 @@ fn compressed_state_codec_publisher_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn synthetic_arch_selectors_match_parent_matrix() {
+    use super::super::{
+        gated_residual::gated_residual_symbol,
+        index_score::{score_symbol, tensor_selected},
+        moe::{
+            combine::combine_prefill_half_symbol,
+            decode::{
+                decode_checked_half, decode_shared_w8a16_lane16, native_fp8_quant_symbol,
+                native_moe_bf16_supported,
+            },
+            prefill::{prefill_four_rows_eligible, prefill_fp16_eligible},
+        },
+    };
+    use crate::model_spec::ExpertFormat;
+    use std::fmt::Write as _;
+
+    let arches = [
+        DeviceArchitecture::Cuda(70),
+        DeviceArchitecture::Cuda(75),
+        DeviceArchitecture::Cuda(80),
+        DeviceArchitecture::Cuda(86),
+        DeviceArchitecture::Cuda(89),
+        DeviceArchitecture::Cuda(90),
+        DeviceArchitecture::Cuda(120),
+        DeviceArchitecture::Hip("gfx1100".into()),
+        DeviceArchitecture::Hip("gfx1200".into()),
+    ];
+    let formats = [
+        ExpertFormat::Bf16,
+        ExpertFormat::Bf16Separate,
+        ExpertFormat::Fp8W8a16,
+    ];
+    let mut actual = String::new();
+    let mut expected = String::new();
+
+    for arch in &arches {
+        let _ = writeln!(
+            actual,
+            "arch={arch} decode_checked_half={} decode_shared_w8a16={} native_bf16={} native_quant={} combine_prefill_half={:?} fp8_lookup_vec={} fp4_default_bf16={}",
+            decode_checked_half(arch),
+            decode_shared_w8a16_lane16(arch),
+            native_moe_bf16_supported(arch),
+            native_fp8_quant_symbol(arch),
+            combine_prefill_half_symbol(arch),
+            fp8_lookup_vector_eligible(arch),
+            fp4_pack_default_bf16_supported(arch),
+        );
+        let (exp_checked, exp_w8a16, exp_bf16, exp_quant, exp_combine, exp_vec, exp_fp4_default) =
+            match arch {
+                DeviceArchitecture::Cuda(sm) => (
+                    *sm == 75,
+                    *sm == 75,
+                    *sm >= 80,
+                    if *sm < 80 {
+                        "fp8_quant_f32_128_fp16"
+                    } else {
+                        "fp8_quant_f32_128"
+                    },
+                    (*sm == 75).then_some("moe_combine_prefill_fp16"),
+                    matches!(sm, 75 | 80 | 86 | 90 | 120),
+                    *sm >= 80,
+                ),
+                DeviceArchitecture::Hip(gfx) => (
+                    false,
+                    false,
+                    true,
+                    "fp8_quant_f32_128",
+                    None,
+                    gfx == "gfx1100",
+                    true,
+                ),
+                DeviceArchitecture::Tpu(_) => unreachable!(),
+            };
+        let _ = writeln!(
+            expected,
+            "arch={arch} decode_checked_half={exp_checked} decode_shared_w8a16={exp_w8a16} native_bf16={exp_bf16} native_quant={exp_quant} combine_prefill_half={exp_combine:?} fp8_lookup_vec={exp_vec} fp4_default_bf16={exp_fp4_default}",
+        );
+
+        for format in formats {
+            let _ = writeln!(
+                actual,
+                "arch={arch} format={format:?} prefill_fp16={} prefill_four_rows={}",
+                prefill_fp16_eligible(arch, format),
+                prefill_four_rows_eligible(arch, format),
+            );
+            let (exp_p16, exp_four) = match arch {
+                DeviceArchitecture::Cuda(sm) => (
+                    format == ExpertFormat::Fp8W8a16 && *sm == 75,
+                    matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
+                        && matches!(sm, 80 | 86),
+                ),
+                _ => (false, false),
+            };
+            let _ = writeln!(
+                expected,
+                "arch={arch} format={format:?} prefill_fp16={exp_p16} prefill_four_rows={exp_four}",
+            );
+        }
+
+        for dtype in [Dtype::BF16, Dtype::F16, Dtype::F32] {
+            let _ = writeln!(
+                actual,
+                "arch={arch} gated_residual dtype={dtype:?} sym={:?}",
+                gated_residual_symbol(arch, dtype).ok(),
+            );
+            let exp_gr = match (arch, dtype) {
+                (_, Dtype::BF16) => Some("normalized_gate_residual"),
+                (DeviceArchitecture::Cuda(sm), Dtype::F16) if *sm < 80 => {
+                    Some("normalized_gate_residual_fp16")
+                }
+                _ => None,
+            };
+            let _ = writeln!(
+                expected,
+                "arch={arch} gated_residual dtype={dtype:?} sym={exp_gr:?}",
+            );
+
+            for block in [16u32, 32] {
+                let _ = writeln!(
+                    actual,
+                    "arch={arch} fp4_pack dtype={dtype:?} block={block} sym={:?}",
+                    fp4_pack_symbol(arch, dtype, block).ok(),
+                );
+                let exp_fp4 = match (arch, dtype, block) {
+                    (_, Dtype::BF16, 16) => Some("fp4_pack_e4m3_16"),
+                    (_, Dtype::BF16, 32) => Some("fp4_pack_e8m0_32"),
+                    (DeviceArchitecture::Cuda(75), Dtype::F16, 16) => Some("fp4_pack_e4m3_16_f16"),
+                    (DeviceArchitecture::Cuda(75), Dtype::F16, 32) => Some("fp4_pack_e8m0_32_f16"),
+                    _ => None,
+                };
+                let _ = writeln!(
+                    expected,
+                    "arch={arch} fp4_pack dtype={dtype:?} block={block} sym={exp_fp4:?}",
+                );
+            }
+        }
+
+        for (sm_count, grid) in [(40u32, 159u32), (40, 160), (128, 512)] {
+            let tensor = tensor_selected(arch, sm_count, grid);
+            let exp_tensor = match arch {
+                DeviceArchitecture::Cuda(sm) => {
+                    (*sm == 75 || (80..=90).contains(sm)) && grid >= sm_count.saturating_mul(4)
+                }
+                _ => false,
+            };
+            for candidates in [false, true] {
+                let _ = writeln!(
+                    actual,
+                    "arch={arch} index_score sm={sm_count} grid={grid} cand={candidates} tensor={tensor} sym={}",
+                    score_symbol(arch, tensor, candidates),
+                );
+                let exp_sym = if !exp_tensor {
+                    if candidates {
+                        "index_score_fp4_128_candidates"
+                    } else {
+                        "index_score_fp4_128"
+                    }
+                } else if matches!(arch, DeviceArchitecture::Cuda(75)) {
+                    if candidates {
+                        "index_score_fp4_128_candidates_tensor_fp16"
+                    } else {
+                        "index_score_fp4_128_tensor_fp16"
+                    }
+                } else if candidates {
+                    "index_score_fp4_128_candidates_tensor_bf16"
+                } else {
+                    "index_score_fp4_128_tensor_bf16"
+                };
+                let _ = writeln!(
+                    expected,
+                    "arch={arch} index_score sm={sm_count} grid={grid} cand={candidates} tensor={exp_tensor} sym={exp_sym}",
+                );
+            }
+        }
+    }
+
+    assert_eq!(actual.as_bytes(), expected.as_bytes());
+}

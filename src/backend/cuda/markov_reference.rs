@@ -1,7 +1,4 @@
-use crate::backend::{
-    Top4,
-    cuda::{Device, cubin},
-};
+use crate::backend::{Top4, cuda::Device, setup::DeviceArchitecture};
 use anyhow::{Context, Result, ensure};
 use cudarc::{
     driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
@@ -24,7 +21,12 @@ pub struct Reference {
 impl Reference {
     pub fn new(d: &Device) -> Result<Self> {
         let directory = std::env::var("FF_MARKOV_V1_DIR").context("FF_MARKOV_V1_DIR missing")?;
-        let sm = cubin::capability(&d.ctx)?;
+        let DeviceArchitecture::Cuda(sm) = d.info.arch else {
+            anyhow::bail!(
+                "markov v1 reference requires a CUDA device, got {}",
+                d.info.arch
+            );
+        };
         let path = Path::new(&directory).join(format!("markov_sm{sm}.cubin"));
         let bytes = std::fs::read(&path)
             .with_context(|| format!("read v1 reference cubin {}", path.display()))?;
