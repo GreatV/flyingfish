@@ -1,0 +1,902 @@
+use super::{
+    super::Device, ClassicCatalog, Loader, UPLOAD_CHUNK_BYTES, Weights, checkpoint_mapped,
+    classic_order, elapsed_ms, emit_classic_resident, upload_entry,
+};
+#[cfg(all(test, feature = "cuda"))]
+use super::{DENSE_BUDGET, tests};
+#[cfg(feature = "cuda")]
+use super::{DenseStreaming, emit_classic_streamed};
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::CudaStream;
+use crate::{
+    backend::gpu::CudaSlice,
+    checkpoint::{MappedCheckpoint, TensorEntry, TensorManifest, glm5_next},
+};
+#[cfg(feature = "cuda")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
+#[cfg(feature = "cuda")]
+use cudarc::driver::sys;
+use half::bf16;
+use safetensors::Dtype;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
+
+pub(crate) enum StoredTensor {
+    Bf16(CudaSlice<bf16>),
+    Bf16Pair {
+        buffer: Arc<CudaSlice<bf16>>,
+        offset: usize,
+        len: usize,
+    },
+    Bytes(CudaSlice<u8>),
+    #[cfg(feature = "cuda")]
+    Slot {
+        pointer: u64,
+        bytes: usize,
+    },
+}
+
+impl StoredTensor {
+    fn contiguous_projection_pair(a: &TensorEntry, b: &TensorEntry) -> bool {
+        a.load
+            && b.load
+            && upload_entry(a)
+            && upload_entry(b)
+            && !a.native_byte_storage()
+            && !b.native_byte_storage()
+            && a.dtype == Dtype::BF16
+            && b.dtype == Dtype::BF16
+            && a.layer.is_some()
+            && a.layer == b.layer
+            && a.shard == b.shard
+            && a.data_start == b.data_start
+            && a.data_offsets[1] == b.data_offsets[0]
+            && a.shape.len() == 2
+            && b.shape.len() == 2
+            && a.shape[1] == b.shape[1]
+            && matches!(
+                (a.role.as_str(), b.role.as_str()),
+                (glm5_next::GLM_MLP_GATE_PROJ, glm5_next::GLM_MLP_UP_PROJ)
+                    | (glm5_next::GLM_ATTN_Q_PROJ, glm5_next::GLM_ATTN_V_PROJ)
+            )
+    }
+
+    fn load_pair(
+        loader: &mut Loader<'_>,
+        first: (&String, &TensorEntry),
+        second: (&String, &TensorEntry),
+    ) -> Result<(Self, Self)> {
+        let len_a = first.1.shape.iter().product::<usize>();
+        let len_b = second.1.shape.iter().product::<usize>();
+        let buffer = Arc::new(loader.load(&[
+            (first.0.clone(), first.1.shape.clone()),
+            (second.0.clone(), second.1.shape.clone()),
+        ])?);
+        Ok((
+            Self::Bf16Pair {
+                buffer: Arc::clone(&buffer),
+                offset: 0,
+                len: len_a,
+            },
+            Self::Bf16Pair {
+                buffer,
+                offset: len_a,
+                len: len_b,
+            },
+        ))
+    }
+
+    pub(super) fn load(
+        loader: &mut Loader<'_>,
+        name: &str,
+        entry: &TensorEntry,
+        q38: bool,
+    ) -> Result<Self> {
+        if q38
+            && entry.dtype == Dtype::F32
+            && matches!(
+                entry.role.as_str(),
+                "linear_attn.A_log" | "linear_attn.norm.weight"
+            )
+        {
+            Ok(Self::Bf16(
+                loader.load_bytes_bf16_from_f32(name, &entry.shape)?,
+            ))
+        } else if entry.native_byte_storage() {
+            Ok(Self::Bytes(loader.load_bytes(
+                name,
+                &entry.shape,
+                entry.dtype,
+            )?))
+        } else {
+            ensure!(
+                entry.dtype == Dtype::BF16,
+                "unsupported loaded dtype for {name}"
+            );
+            Ok(Self::Bf16(
+                loader.load(&[(name.to_owned(), entry.shape.clone())])?,
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) struct PcieLink {
+    pub width: usize,
+    pub max_speed: String,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn sense_pcie(d: &Device) -> Result<PcieLink> {
+    let mut pci_name = [0i8; 32];
+    unsafe {
+        sys::cuDeviceGetPCIBusId(
+            pci_name.as_mut_ptr(),
+            pci_name.len() as i32,
+            d.ctx.cu_device(),
+        )
+        .result()?;
+    }
+    let pci_name = unsafe { std::ffi::CStr::from_ptr(pci_name.as_ptr()) }.to_str()?;
+    let pci = Path::new("/sys/bus/pci/devices").join(pci_name);
+    let link_speed = std::fs::read_to_string(pci.join("max_link_speed"))
+        .context("probe dense PCIe link speed")?;
+    let width: usize = std::fs::read_to_string(pci.join("current_link_width"))
+        .context("probe dense PCIe link width")?
+        .trim()
+        .parse()?;
+    let max_speed = link_speed.trim().to_owned();
+    ensure!(
+        width > 0 && !max_speed.is_empty(),
+        "invalid dense PCIe capability"
+    );
+    crate::prefill::pcie_payload_bytes_per_second(&max_speed, width)?;
+    Ok(PcieLink { width, max_speed })
+}
+
+pub(crate) struct WeightCatalog {
+    #[cfg(feature = "cuda")]
+    pub dense: Option<DenseStreaming>,
+    pub classic: Option<ClassicCatalog>,
+    pub linear_format: crate::model_spec::LinearFormat,
+    pub tensors: BTreeMap<String, StoredTensor>,
+    pub manifest: TensorManifest,
+    pub bytes: usize,
+    #[cfg(feature = "cuda")]
+    pub upload_content_sha256: Option<String>,
+    pub upload_hashed_bytes: Option<usize>,
+    pub load_wall_ms: f64,
+}
+
+/// The stored dtypes of a streamed dense projection matrix under `format`: BF16, or published FP8
+/// E4M3 codes with resident block scales beside the BF16 projections a block-FP8 checkpoint
+/// publishes (GDN `in_proj_a` and `in_proj_b`).
+#[cfg(feature = "cuda")]
+pub(super) fn streamed_matrix_dtypes(
+    format: crate::model_spec::LinearFormat,
+) -> Result<&'static [Dtype]> {
+    match format {
+        crate::model_spec::LinearFormat::Bf16 => Ok(&[Dtype::BF16]),
+        crate::model_spec::LinearFormat::Fp8E4m3Block { .. } => Ok(&[Dtype::F8_E4M3, Dtype::BF16]),
+        other => bail!("dense layer streaming does not implement linear_format={other:?}"),
+    }
+}
+
+impl WeightCatalog {
+    #[cfg(any(feature = "cuda", test))]
+    pub(super) fn dense_host_fixed(
+        layers: &[usize],
+        ranges: &[(usize, u64, u64, u64)],
+        budget: usize,
+        available_host: usize,
+        supply_workers: usize,
+    ) -> Result<(usize, crate::prefill::DensePlacement)> {
+        use crate::prefill::DensePlacement;
+        let mut layer_staging = vec![0usize; layers.len()];
+        for &(layer, offset, len, alignment) in ranges {
+            let staging =
+                crate::experts::disk::DiskReader::aligned_staging_bytes(offset, len, alignment)?;
+            let slot = layer_staging
+                .get_mut(layer)
+                .context("dense staging layer out of bounds")?;
+            *slot = (*slot).max(staging);
+        }
+        ensure!(
+            !layers.is_empty() && layer_staging.iter().all(|&n| n > 0),
+            "invalid dense layer staging extent"
+        );
+        let base_reserve = crate::prefill::host_reserve(available_host);
+        if available_host >= base_reserve {
+            let host_only =
+                DensePlacement::new(layers, None, budget, available_host - base_reserve)?;
+            if host_only.disk_bytes == 0 {
+                return Ok((base_reserve, host_only));
+            }
+        }
+        // The charge assumed never falls below the charge the plan needs: one slot and one
+        // largest aligned extent per worker the plan's disk layers spawn.
+        let mut host_fixed = base_reserve;
+        let passes = (layers.len() + 1)
+            .checked_mul(supply_workers + 1)
+            .context("dense host staging overflow")?;
+        for _ in 0..=passes {
+            ensure!(
+                available_host >= host_fixed,
+                "dense pinned staging and host reserve exceed available RAM: need={host_fixed} available={available_host}"
+            );
+            let plan = DensePlacement::new(layers, None, budget, available_host - host_fixed)?;
+            let disk: Vec<usize> = (0..layers.len())
+                .filter(|&i| plan.slots[i].is_some() && !plan.host[i])
+                .collect();
+            let required = crate::prefill::supply_reserve((
+                disk.iter().map(|&layer| layers[layer]).max().unwrap_or(0),
+                disk.iter()
+                    .map(|&layer| layer_staging[layer])
+                    .max()
+                    .unwrap_or(0),
+                disk.len(),
+                supply_workers,
+            ))?
+            .checked_add(base_reserve)
+            .context("dense host staging overflow")?;
+            if required <= host_fixed {
+                return Ok((host_fixed, plan));
+            }
+            host_fixed = required;
+        }
+        anyhow::bail!("dense disk staging extent did not converge")
+    }
+
+    pub(super) fn qwen_backbone_half(layer: Option<u32>, role: &str) -> bool {
+        if layer.is_some() {
+            matches!(
+                role,
+                "input_layernorm.weight"
+                    | "post_attention_layernorm.weight"
+                    | "self_attn.q_norm.weight"
+                    | "self_attn.k_norm.weight"
+            )
+        } else {
+            matches!(
+                role,
+                "model.embed_tokens.weight"
+                    | "model.norm.weight"
+                    | "lm_head.weight"
+                    | "model.language_model.embed_tokens.weight"
+                    | "model.language_model.norm.weight"
+                    | "language_model.embed_tokens.weight"
+                    | "language_model.norm.weight"
+                    | "lm.embed_tokens.weight"
+                    | "lm.norm.weight"
+            )
+        }
+    }
+
+    pub(super) fn select_dense_half(
+        loader: &mut Loader<'_>,
+        manifest: &TensorManifest,
+        spec: &crate::model_spec::ModelSpec,
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) {
+        if arch.fp16_stored_half()
+            && spec.moe.is_none()
+            && spec.linear_format == crate::model_spec::LinearFormat::Bf16
+        {
+            use crate::model_spec::Architecture;
+            let qwen = matches!(
+                spec.architecture,
+                Architecture::Qwen3 | Architecture::Qwen35Text
+            );
+            loader.select_fp16(manifest, |e| {
+                e.scope == crate::checkpoint::TensorScope::Text
+                    && ((e.layer.is_some() && e.is_linear_projection())
+                        || (qwen && Self::qwen_backbone_half(e.layer, &e.role)))
+            });
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn dense_fixed_bytes(manifest: &crate::checkpoint::TensorManifest) -> Result<usize> {
+        manifest
+            .entries
+            .values()
+            .filter(|entry| entry.load)
+            .filter(|entry| !(entry.is_linear_projection() && entry.layer.is_some()))
+            .try_fold(0usize, |bytes, entry| {
+                bytes
+                    .checked_add(entry.bytes)
+                    .context("dense fixed weights overflow")
+            })
+    }
+
+    /// Streams the layers of `dir` that do not fit the device budget. `runtime` is the
+    /// directory the disk supply's worker count is seeded from.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn load_dense(
+        (dir, runtime): (&Path, &Path),
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+        transient_bytes: usize,
+        media_bytes: usize,
+        prefix_cache: bool,
+        host_bytes: usize,
+    ) -> Result<Self> {
+        let (free, total) = d.ctx.mem_get_info()?;
+        let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        Self::load_dense_measured(
+            (dir, runtime),
+            spec,
+            d,
+            (transient_bytes, media_bytes, host_bytes),
+            prefix_cache,
+            (free, total, host),
+        )
+    }
+
+    /// `load_dense` from measured device free and total bytes and available host bytes.
+    #[cfg(feature = "cuda")]
+    pub(super) fn load_dense_measured(
+        (dir, runtime): (&Path, &Path),
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+        (transient_bytes, media_bytes, host_bytes): (usize, usize, usize),
+        prefix_cache: bool,
+        (free, total, available_host): (usize, usize, usize),
+    ) -> Result<Self> {
+        use crate::prefill::DensePlacement;
+        ensure!(
+            spec.moe.is_none(),
+            "dense layer streaming requires a dense model"
+        );
+        let matrix_dtypes = streamed_matrix_dtypes(spec.linear_format)?;
+        ensure!(
+            !matches!(
+                spec.linear_format,
+                crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+            ) || !d.info.arch.fp16_stored_half(),
+            "block-FP8 dense layer streaming requires BF16 storage; {} stores FP16 halves",
+            d.info.arch
+        );
+        let mapped = MappedCheckpoint::open(dir)?;
+        let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        // Block-FP8: the largest layer's dequant arena, which the engine allocates beside the placed weights.
+        let arena = if matches!(
+            spec.linear_format,
+            crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+        ) {
+            (0..spec.layers.len()).try_fold(0u64, |largest, layer| {
+                crate::linear_plan::LayerDequantPlan::from_model(&manifest, layer as u32, spec)
+                    .map(|plan| largest.max(plan.bytes))
+            })?
+        } else {
+            0
+        };
+        let transient_bytes = transient_bytes
+            .checked_add(usize::try_from(arena)?)
+            .context("dense transient and dequant arena overflow")?;
+        let order = classic_order(dir, spec)?;
+        let mut layers = vec![0usize; spec.layers.len()];
+        let fixed = Self::dense_fixed_bytes(&manifest)?;
+        for (name, entry) in manifest.entries.iter().filter(|(_, e)| e.load) {
+            if entry.is_linear_projection()
+                && let Some(layer) = entry.layer
+            {
+                ensure!(
+                    matrix_dtypes.contains(&entry.dtype),
+                    "dense layer matrix {name} is {:?}, not one of {matrix_dtypes:?}",
+                    entry.dtype
+                );
+                let layer = layer as usize;
+                layers[layer] = layers[layer]
+                    .checked_add(entry.bytes)
+                    .context("dense layer size overflow")?;
+            }
+        }
+        let budget =
+            DensePlacement::device_budget(free, total, fixed, transient_bytes, media_bytes)?;
+        #[cfg(test)]
+        let budget = DENSE_BUDGET
+            .with(|replaced| replaced.get())
+            .unwrap_or(budget);
+        let preliminary = DensePlacement::new(&layers, None, budget, 0)?;
+        if preliminary.slot_bytes == 0 {
+            return Self::load_inner(
+                dir,
+                spec,
+                d,
+                crate::checkpoint::LoadPolicy::TextOnly,
+                prefix_cache,
+            );
+        }
+        let mut shard_alignments = BTreeMap::new();
+        let mut ranges = Vec::new();
+        for entry in manifest
+            .entries
+            .values()
+            .filter(|entry| entry.is_linear_projection())
+        {
+            let Some(layer) = entry.layer else { continue };
+            let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
+                align
+            } else {
+                #[cfg(test)]
+                if tests::DENY_DENSE_DIRECT.get() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                        .with_context(|| format!("open native shard {} direct=true", entry.shard));
+                }
+                let align = crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
+                    .alignment;
+                shard_alignments.insert(entry.shard.clone(), align);
+                align
+            };
+            let offset = entry
+                .data_start
+                .checked_add(entry.data_offsets[0])
+                .context("dense source offset overflow")?;
+            ranges.push((layer as usize, offset, entry.bytes as u64, alignment));
+        }
+        ensure!(
+            !prefix_cache,
+            "prefix-cache identity for streamed dense weights is not bound"
+        );
+        let available_host = available_host
+            .checked_sub(host_bytes)
+            .context("dense host feature reservation exceeds available RAM")?;
+        let supply_workers =
+            super::super::disk_read::dense_supply_workers(dir, &manifest, Some(runtime))?.workers;
+        let (_, plan) =
+            Self::dense_host_fixed(&layers, &ranges, budget, available_host, supply_workers)?;
+        let memory_bus_bits = d
+            .ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
+        let copy_engines = d
+            .ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT)?;
+        let pcie = sense_pcie(d)?;
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"dense_placement": &plan, "fixed_bytes": fixed, "transient_bytes": transient_bytes, "host_available_bytes": available_host, "copy_engines": copy_engines, "memory_bus_bits": memory_bus_bits, "sms": d.info.sms, "pcie_link_width": pcie.width, "pcie_max_link_speed": pcie.max_speed})
+            );
+        }
+        let started = Instant::now();
+        let mut dense = DenseStreaming::new(
+            dir,
+            &manifest,
+            plan,
+            d,
+            order.as_deref(),
+            None,
+            supply_workers,
+        )?;
+        let mut offsets = vec![0; layers.len()];
+        let gemma = matches!(
+            spec.architecture,
+            crate::model_spec::Architecture::Gemma4
+                | crate::model_spec::Architecture::EmbeddingGemma2
+        );
+        let q38 = spec.architecture == crate::model_spec::Architecture::Qwen35Text;
+        let ((tensors, uploaded), _) =
+            checkpoint_mapped(&mapped, d, Some(&manifest), false, |loader| {
+                let mut tensors = BTreeMap::new();
+                let mut processed = BTreeSet::new();
+                let mut iter = manifest.entries.iter().peekable();
+                Self::select_dense_half(loader, &manifest, spec, &d.info.arch);
+                while let Some((name, entry)) = iter.next() {
+                    if !entry.load {
+                        continue;
+                    }
+                    if let Some(order) = &order
+                        && entry.is_linear_projection()
+                        && let Some(layer) = entry.layer
+                    {
+                        let layer = layer as usize;
+                        if processed.insert(layer) {
+                            if dense.plan.slots[layer].is_some() {
+                                emit_classic_streamed(
+                                    loader,
+                                    &mut tensors,
+                                    &mut dense,
+                                    &manifest,
+                                    &order[layer],
+                                    &mut offsets,
+                                    layer,
+                                )?;
+                            } else {
+                                emit_classic_resident(
+                                    loader,
+                                    &mut tensors,
+                                    &manifest,
+                                    &order[layer],
+                                    layer,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
+                    if entry.is_linear_projection()
+                        && let Some(layer) = entry.layer
+                        && dense.plan.slots[layer as usize].is_some()
+                    {
+                        let layer = layer as usize;
+                        let offset = offsets[layer];
+                        ensure!(
+                            entry.dtype != Dtype::F8_E4M3 || offset.is_multiple_of(16),
+                            "FP8 {name} at slot offset {offset} is not 16-byte aligned"
+                        );
+                        let pointer = dense.pointer(layer, offset, entry.bytes)?;
+                        offsets[layer] += entry.bytes;
+                        dense.defer(loader, name, entry, layer, offset)?;
+                        tensors.insert(
+                            name.clone(),
+                            StoredTensor::Slot {
+                                pointer,
+                                bytes: entry.bytes,
+                            },
+                        );
+                        continue;
+                    }
+                    if gemma
+                        && let Some(&(next_name, next_entry)) = iter.peek()
+                        && StoredTensor::contiguous_projection_pair(entry, next_entry)
+                        && next_entry
+                            .layer
+                            .is_none_or(|layer| dense.plan.slots[layer as usize].is_none())
+                    {
+                        iter.next();
+                        let (first, second) = StoredTensor::load_pair(
+                            loader,
+                            (name, entry),
+                            (next_name, next_entry),
+                        )?;
+                        tensors.insert(name.clone(), first);
+                        tensors.insert(next_name.clone(), second);
+                        continue;
+                    }
+                    tensors.insert(name.clone(), StoredTensor::load(loader, name, entry, q38)?);
+                }
+                Ok((tensors, loader.bytes))
+            })?;
+        dense.prime()?;
+        ensure!(
+            uploaded == fixed + dense.plan.resident_bytes,
+            "dense resident byte count mismatch"
+        );
+        let bytes = uploaded
+            .checked_add(2 * dense.plan.slot_bytes)
+            .context("dense device extent overflow")?;
+        Self {
+            dense: Some(dense),
+            classic: order.map(|order| ClassicCatalog {
+                order,
+                bindings: Vec::new(),
+            }),
+            linear_format: spec.linear_format,
+            tensors,
+            manifest,
+            bytes,
+            upload_content_sha256: None,
+            upload_hashed_bytes: None,
+            load_wall_ms: elapsed_ms(started),
+        }
+        .bind_classic(&d.stream)
+    }
+
+    pub fn take_bf16(&mut self, name: &str, shape: &[usize]) -> Result<CudaSlice<bf16>> {
+        let entry = self
+            .manifest
+            .entries
+            .get(name)
+            .context("BF16 manifest entry missing")?;
+        anyhow::ensure!(
+            entry.load && entry.dtype == safetensors::Dtype::BF16 && entry.shape == shape,
+            "invalid BF16 tensor {name}"
+        );
+        match self.tensors.remove(name) {
+            Some(StoredTensor::Bf16(buffer)) => Ok(buffer),
+            _ => anyhow::bail!("tensor not uploaded as BF16: {name}"),
+        }
+    }
+
+    /// Move shared global tensors into the existing Engine weight owner.
+    pub fn take_globals(&mut self) -> Result<Weights> {
+        let embed_name = if self.tensors.contains_key(glm5_next::GLM_EMBED_TOKENS) {
+            glm5_next::GLM_EMBED_TOKENS
+        } else if self.tensors.contains_key("model.embed_tokens.weight") {
+            "model.embed_tokens.weight"
+        } else if self.tensors.contains_key("lm.embed_tokens.weight") {
+            "lm.embed_tokens.weight"
+        } else {
+            "language_model.embed_tokens.weight"
+        };
+        let norm_name = if self.tensors.contains_key(glm5_next::GLM_LANGUAGE_NORM) {
+            glm5_next::GLM_LANGUAGE_NORM
+        } else if self.tensors.contains_key("model.norm.weight") {
+            "model.norm.weight"
+        } else if self.tensors.contains_key("lm.norm.weight") {
+            "lm.norm.weight"
+        } else {
+            "language_model.norm.weight"
+        };
+        let head_entry = self.tensors.get(glm5_next::GLM_LM_HEAD);
+        let native_head = matches!(head_entry, Some(StoredTensor::Bytes(_)));
+        let has_head = head_entry.is_some();
+        let mut take = |name: &str| match self.tensors.remove(name) {
+            Some(StoredTensor::Bf16(v)) => Ok(v),
+            _ => anyhow::bail!("missing/non-BF16 global tensor {name}"),
+        };
+        let (embed, head) = if native_head {
+            let embed = take(embed_name)?;
+            let empty = embed.stream().alloc_zeros::<bf16>(0)?;
+            (Some(embed), empty)
+        } else if has_head {
+            (Some(take(embed_name)?), take(glm5_next::GLM_LM_HEAD)?)
+        } else {
+            (None, take(embed_name)?)
+        };
+        Ok(Weights {
+            embed,
+            norm: Some(take(norm_name)?),
+            head,
+            layers: Vec::new(),
+            bytes: self.bytes,
+        })
+    }
+
+    pub fn load(dir: &Path, spec: &crate::model_spec::ModelSpec, d: &Device) -> Result<Self> {
+        Self::load_inner(dir, spec, d, crate::checkpoint::LoadPolicy::TextOnly, false)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn load_for_prefix_cache(
+        dir: &Path,
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+    ) -> Result<Self> {
+        Self::load_inner(dir, spec, d, crate::checkpoint::LoadPolicy::TextOnly, true)
+    }
+
+    pub fn load_with_policy(
+        dir: &Path,
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+        policy: crate::checkpoint::LoadPolicy,
+    ) -> Result<Self> {
+        Self::load_inner(dir, spec, d, policy, false)
+    }
+
+    fn load_inner(
+        dir: &Path,
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+        policy: crate::checkpoint::LoadPolicy,
+        hash_uploads: bool,
+    ) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let phase = Instant::now();
+        let mapped = MappedCheckpoint::open(dir)?;
+        let mapped_open_ms = elapsed_ms(phase);
+        let phase = Instant::now();
+        let manifest = mapped.manifest(spec, policy)?;
+        let manifest_ms = elapsed_ms(phase);
+        let upload_bytes = manifest
+            .entries
+            .values()
+            .filter(|entry| upload_entry(entry))
+            .try_fold(0usize, |sum, entry| {
+                sum.checked_add(entry.bytes)
+                    .context("resident upload byte count overflow")
+            })?;
+        ensure!(
+            !hash_uploads || upload_bytes == manifest.resident_bytes,
+            "prefix-cache identity does not cover deferred expert bytes: uploaded={upload_bytes} selected={}",
+            manifest.resident_bytes
+        );
+        let gemma = matches!(
+            spec.architecture,
+            crate::model_spec::Architecture::Gemma4
+                | crate::model_spec::Architecture::EmbeddingGemma2
+        );
+        let q38 = spec.architecture == crate::model_spec::Architecture::Qwen35Text;
+        let classic = classic_order(dir, spec)?;
+        let phase = Instant::now();
+        let ((tensors, bytes, upload_timings), upload_digest) =
+            checkpoint_mapped(&mapped, d, Some(&manifest), hash_uploads, |loader| {
+                #[cfg(feature = "cuda")]
+                if spec.linear_format == crate::model_spec::LinearFormat::NvFp4
+                    && d.info.arch.fp16_stored_half()
+                {
+                    for (name, entry) in &manifest.entries {
+                        if entry.load
+                            && let Some(stem) = name.strip_suffix(".weight_scale_2")
+                        {
+                            loader.check_nvfp4_f16(stem)?;
+                        }
+                    }
+                }
+                let mut tensors = BTreeMap::new();
+                let mut processed = BTreeSet::new();
+                let mut iter = manifest.entries.iter().peekable();
+                Self::select_dense_half(loader, &manifest, spec, &d.info.arch);
+                while let Some((name, entry)) = iter.next() {
+                    if !entry.load {
+                        continue;
+                    }
+                    if !upload_entry(entry) {
+                        ensure!(
+                            loader.seen.insert(name.clone()),
+                            "expert tensor delegated twice: name={name}"
+                        );
+                        continue;
+                    }
+                    if let Some(order) = &classic
+                        && entry.is_linear_projection()
+                        && let Some(layer) = entry.layer
+                    {
+                        let layer = layer as usize;
+                        if processed.insert(layer) {
+                            emit_classic_resident(
+                                loader,
+                                &mut tensors,
+                                &manifest,
+                                &order[layer],
+                                layer,
+                            )?;
+                        }
+                        continue;
+                    }
+                    if gemma
+                        && let Some(&(next_name, next_entry)) = iter.peek()
+                        && StoredTensor::contiguous_projection_pair(entry, next_entry)
+                    {
+                        iter.next();
+                        let (first, second) = StoredTensor::load_pair(
+                            loader,
+                            (name, entry),
+                            (next_name, next_entry),
+                        )?;
+                        tensors.insert(name.clone(), first);
+                        tensors.insert(next_name.clone(), second);
+                        continue;
+                    }
+                    let value = StoredTensor::load(loader, name, entry, q38)?;
+                    tensors.insert(name.clone(), value);
+                }
+                Ok((tensors, loader.bytes, loader.timings))
+            })?;
+        let checkpoint_wall_ms = elapsed_ms(phase);
+        ensure!(
+            bytes == upload_bytes,
+            "resident/upload byte count mismatch: uploaded={bytes} planned={upload_bytes} selected={}",
+            manifest.resident_bytes
+        );
+        let load_wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"weight_load_phase": {
+                    "bytes": bytes,
+                    "tensors": tensors.len(),
+                    "load_wall_ms": load_wall_ms,
+                    "mapped_open_ms": mapped_open_ms,
+                    "manifest_ms": manifest_ms,
+                    "checkpoint_wall_ms": checkpoint_wall_ms,
+                    "chunk_bytes": UPLOAD_CHUNK_BYTES,
+                    "timings": upload_timings
+                }})
+            );
+        }
+        #[cfg(feature = "cuda")]
+        let catalog = Self {
+            dense: None,
+            classic: classic.map(|order| ClassicCatalog {
+                order,
+                bindings: Vec::new(),
+            }),
+            linear_format: spec.linear_format,
+            tensors,
+            manifest,
+            bytes,
+            upload_content_sha256: upload_digest.as_ref().map(|x| x.1.clone()),
+            upload_hashed_bytes: upload_digest.map(|x| x.0),
+            load_wall_ms,
+        };
+        #[cfg(feature = "cuda")]
+        return catalog.bind_classic(&d.stream);
+        #[cfg(not(feature = "cuda"))]
+        Ok(Self {
+            classic: classic.map(|order| ClassicCatalog { order }),
+            linear_format: spec.linear_format,
+            tensors,
+            manifest,
+            bytes,
+            upload_hashed_bytes: upload_digest.map(|x| x.0),
+            load_wall_ms,
+        })
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn bf16_mut(&mut self, name: &str) -> Result<&mut CudaSlice<bf16>> {
+        match self.tensors.get_mut(name) {
+            Some(StoredTensor::Bf16(v)) => Ok(v),
+            _ => anyhow::bail!("missing/non-BF16 tensor {name}"),
+        }
+    }
+
+    pub fn bf16(&self, name: &str) -> Result<&CudaSlice<bf16>> {
+        match self.tensors.get(name) {
+            Some(StoredTensor::Bf16(v)) => Ok(v),
+            _ => anyhow::bail!("missing/non-BF16 tensor {name}"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn matrix(
+        &self,
+        stream: &Arc<CudaStream>,
+        name: &str,
+    ) -> Result<super::super::contracts::Tensor<bf16, 2>> {
+        let entry = self
+            .manifest
+            .entries
+            .get(name)
+            .context("matrix manifest entry missing")?;
+        ensure!(
+            entry.shape.len() >= 2,
+            "matrix manifest rank differs: {name}"
+        );
+        let rows = u32::try_from(entry.shape[0])?;
+        let width = u32::try_from(entry.shape[1..].iter().product::<usize>())?;
+        match self.tensors.get(name) {
+            Some(StoredTensor::Bf16(values)) => super::super::contracts::view(
+                values,
+                stream,
+                0,
+                [rows, width],
+                [u64::from(width), 1],
+            ),
+            Some(StoredTensor::Bf16Pair {
+                buffer,
+                offset,
+                len,
+            }) => {
+                ensure!(
+                    *len == (rows as usize) * (width as usize),
+                    "paired matrix slice extent differs: {name}"
+                );
+                super::super::contracts::view(
+                    buffer,
+                    stream,
+                    *offset,
+                    [rows, width],
+                    [u64::from(width), 1],
+                )
+            }
+            #[cfg(feature = "cuda")]
+            Some(StoredTensor::Slot { pointer, bytes }) => unsafe {
+                super::super::contracts::Tensor::new(
+                    *pointer,
+                    [rows, width],
+                    [u64::from(width), 1],
+                    *bytes as u64,
+                )
+            },
+            _ => anyhow::bail!("missing/non-BF16 tensor {name}"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn vector(
+        &self,
+        stream: &Arc<CudaStream>,
+        name: &str,
+    ) -> Result<super::super::contracts::Tensor<bf16, 1>> {
+        let values = self.bf16(name)?;
+        super::super::contracts::view(values, stream, 0, [u32::try_from(values.len())?], [1])
+    }
+}
