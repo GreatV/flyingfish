@@ -2336,124 +2336,16 @@ const POST_ABS_TOL: f64 = 1e-5;
 const COMB_ABS_TOL: f64 = 1e-4;
 const OUTPUT_ULP_TOL: u32 = 1;
 
-fn pattern(seed: usize, phase: f64) -> f64 {
-    (seed as f64 * 0.6180339887498949 + phase).sin() * 0.75
+use crate::test_support::mhc::pattern_075 as pattern;
+
+use crate::test_support::mhc::MhcOracle as Oracle;
+
+trait OracleUpdate {
+    fn update(&self, sublayer: &[bf16], residual: &[bf16], post: &[f64], comb: &[f64])
+    -> Vec<bf16>;
 }
 
-fn sigmoid(value: f64) -> f64 {
-    1.0 / (1.0 + (-value).exp())
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Mixes {
-    pre: Vec<f64>,
-    post: Vec<f64>,
-    comb: Vec<f64>,
-}
-
-/// FP64 reference of the Fp32-rounding mode (the DeepSeek-V4.1 mode).
-struct Oracle {
-    mult: usize,
-    hidden: usize,
-    iters: usize,
-    eps: f64,
-    norm_eps: f64,
-}
-
-impl Oracle {
-    fn normalize_rows(matrix: &mut [Vec<f64>], eps: f64) {
-        for row in matrix.iter_mut() {
-            let sum: f64 = row.iter().sum();
-            for value in row.iter_mut() {
-                *value /= sum + eps;
-            }
-        }
-    }
-
-    fn normalize_columns(matrix: &mut [Vec<f64>], eps: f64) {
-        let mut columns: Vec<Vec<f64>> = (0..matrix.len())
-            .map(|k| matrix.iter().map(|row| row[k]).collect())
-            .collect();
-        for column in &mut columns {
-            let sum: f64 = column.iter().sum();
-            for value in column.iter_mut() {
-                *value /= sum + eps;
-            }
-        }
-        for (j, row) in matrix.iter_mut().enumerate() {
-            for (k, value) in row.iter_mut().enumerate() {
-                *value = columns[k][j];
-            }
-        }
-    }
-
-    fn mixes(&self, stream: &[bf16], fn_w: &[f32], base: &[f32], scale: &[f32]) -> Mixes {
-        let n = self.mult * self.hidden;
-        let x: Vec<f64> = stream.iter().map(|v| f64::from(v.to_f32())).collect();
-        let sumsq: f64 = x.iter().map(|v| v * v).sum();
-        let rsqrt = 1.0 / (sumsq / n as f64 + self.norm_eps).sqrt();
-        let rows = (2 + self.mult) * self.mult;
-        let mut m = vec![0.0f64; rows];
-        for (c, value) in m.iter_mut().enumerate() {
-            let row = &fn_w[c * n..(c + 1) * n];
-            let acc: f64 = row.iter().zip(&x).map(|(w, v)| f64::from(*w) * v).sum();
-            *value = acc * rsqrt;
-        }
-        let pre: Vec<f64> = (0..self.mult)
-            .map(|j| sigmoid(m[j] * f64::from(scale[0]) + f64::from(base[j])) + self.eps)
-            .collect();
-        let post: Vec<f64> = (0..self.mult)
-            .map(|j| {
-                2.0 * sigmoid(
-                    m[self.mult + j] * f64::from(scale[1]) + f64::from(base[self.mult + j]),
-                )
-            })
-            .collect();
-        let mut matrix: Vec<Vec<f64>> = (0..self.mult)
-            .map(|j| {
-                (0..self.mult)
-                    .map(|k| {
-                        let c = 2 * self.mult + j * self.mult + k;
-                        m[c] * f64::from(scale[2]) + f64::from(base[c])
-                    })
-                    .collect()
-            })
-            .collect();
-        for row in &mut matrix {
-            let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum = 0.0f64;
-            for value in row.iter_mut() {
-                *value = (*value - max).exp();
-                sum += *value;
-            }
-            for value in row.iter_mut() {
-                *value = *value / sum + self.eps;
-            }
-        }
-        Self::normalize_columns(&mut matrix, self.eps);
-        for _ in 1..self.iters {
-            Self::normalize_rows(&mut matrix, self.eps);
-            Self::normalize_columns(&mut matrix, self.eps);
-        }
-        Mixes {
-            pre,
-            post,
-            comb: matrix.into_iter().flatten().collect(),
-        }
-    }
-
-    fn collapse(&self, stream: &[bf16], pre: &[f64]) -> Vec<bf16> {
-        let mut out = vec![bf16::ZERO; self.hidden];
-        for (h, value) in out.iter_mut().enumerate() {
-            let mut acc = 0.0f64;
-            for (j, p) in pre.iter().enumerate() {
-                acc += p * f64::from(stream[j * self.hidden + h].to_f32());
-            }
-            *value = bf16::from_f32(acc as f32);
-        }
-        out
-    }
-
+impl OracleUpdate for Oracle {
     fn update(
         &self,
         sublayer: &[bf16],
@@ -9790,28 +9682,9 @@ fn admit_d1_engine() -> Result<Engine> {
     Ok(engine)
 }
 
-fn admit_logit_bits(engine: &Engine) -> Result<Vec<u32>> {
-    let row = engine.decode_logits()?;
-    ensure!(
-        row.iter().all(|value| value.is_finite()),
-        "Runner FAIL non-finite logits"
-    );
-    Ok(row.into_iter().map(f32::to_bits).collect())
-}
+use crate::test_support::admit_logit_bits;
 
-fn admit_same_bits(step: usize, left: &[u32], right: &[u32]) -> Result<()> {
-    let mismatch = left
-        .iter()
-        .zip(right)
-        .position(|(left, right)| left != right);
-    ensure!(
-        left.len() == right.len() && mismatch.is_none(),
-        "DEFECT admit logits differ at step {step} len {}/{} index {mismatch:?}",
-        left.len(),
-        right.len()
-    );
-    Ok(())
-}
+use crate::test_support::admit_same_bits;
 
 fn admit_d1_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result<()> {
     let geometry = crate::experts::catalogue::ExpertGeometry::from_model(&engine.model_spec)?;

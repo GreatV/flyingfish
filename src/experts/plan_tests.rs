@@ -358,16 +358,7 @@ fn native_staging_capacity_bounds_real_expert_geometry() -> Result<()> {
 
 use super::*;
 
-fn geometry() -> ExpertGeometry {
-    ExpertGeometry {
-        first_layer: 0,
-        layers: 2,
-        experts: 8,
-        hidden: 8,
-        intermediate: 4,
-        top_k: 2,
-    }
-}
+use crate::test_support::expert_geometry_8 as geometry;
 
 fn service() -> ServiceTable {
     let mut cells = Vec::new();

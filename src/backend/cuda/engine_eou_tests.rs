@@ -126,43 +126,11 @@ pub(crate) fn read_wave(path: &std::path::Path) -> Result<Vec<f32>> {
     crate::media::read_wav(std::fs::File::open(path)?, 16000)
 }
 
-fn read_f32(st: &SafeTensors, key: &str) -> Result<Vec<f32>> {
-    let tensor = st.tensor(key)?;
-    ensure!(
-        tensor.dtype() == safetensors::Dtype::F32,
-        "tensor {key} dtype"
-    );
-    let bytes = tensor.data();
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect())
-}
+use crate::test_support::read_f32;
 
-fn read_i64(st: &SafeTensors, key: &str) -> Result<Vec<i64>> {
-    let tensor = st.tensor(key)?;
-    ensure!(
-        tensor.dtype() == safetensors::Dtype::I64,
-        "tensor {key} dtype"
-    );
-    let bytes = tensor.data();
-    Ok(bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| {
-            i64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ])
-        })
-        .collect())
-}
+use crate::test_support::read_i64;
 
-fn metrics(candidate: &[f32], reference: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("eou.metrics", candidate, reference)
-}
+use crate::test_support::eou_metrics as metrics;
 
 #[test]
 #[ignore = "requires GPU lease; set FF_EOU_NEMO, FF_EOU_FROZEN, FF_EOU_ARM"]

@@ -3,16 +3,7 @@ use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
 use crate::experts::plan::{PlanInputs, Reserves, ServiceCell, ServiceTable, capacity};
 use std::path::{Path, PathBuf};
 
-fn geometry() -> ExpertGeometry {
-    ExpertGeometry {
-        first_layer: 0,
-        layers: 2,
-        experts: 8,
-        hidden: 8,
-        intermediate: 4,
-        top_k: 2,
-    }
-}
+use crate::test_support::expert_geometry_8 as geometry;
 
 fn three_layers() -> ExpertGeometry {
     ExpertGeometry {

@@ -227,37 +227,11 @@ fn cuobjdump_bin() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"))
 }
 
-fn function_sass<'a>(dump: &'a str, name: &str) -> Option<&'a str> {
-    let marker = format!("Function : {name}\n");
-    let start = dump.find(&marker)? + marker.len();
-    let rest = &dump[start..];
-    let end = rest.find("Function :").unwrap_or(rest.len());
-    Some(&rest[..end])
-}
+use crate::test_support::sass::function_sass;
 
-fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
-    let marker = format!("Function {function}:");
-    let rest = dump
-        .find(&marker)
-        .map(|start| &dump[start + marker.len()..])
-        .with_context(|| format!("{function} resources"))?;
-    let end = rest.find("Function ").unwrap_or(rest.len());
-    let block = &rest[..end];
-    let field = |name: &str| -> Result<u32> {
-        block
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name)?.parse().ok())
-            .with_context(|| format!("missing {name}"))
-    };
-    Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
-}
+use crate::test_support::sass::function_resources;
 
-fn sass_ops(body: &str) -> Vec<&str> {
-    body.split_whitespace()
-        .map(|word| word.trim_end_matches(';'))
-        .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-        .collect()
-}
+use crate::test_support::sass::sass_ops;
 
 fn spill_count(ops: &[&str]) -> usize {
     ops.iter()

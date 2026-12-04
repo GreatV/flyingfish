@@ -62,23 +62,9 @@ fn reference_vision_attn_f64(
     out
 }
 
-fn cuobjdump_bin() -> std::path::PathBuf {
-    if let Some(home) = std::env::var_os("CUDA_HOME") {
-        let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    std::path::PathBuf::from("cuobjdump")
-}
+use crate::test_support::sass::cuobjdump_bin;
 
-fn function_sass<'a>(dump: &'a str, name: &str) -> Option<&'a str> {
-    let marker = format!("Function : {name}\n");
-    let start = dump.find(&marker)? + marker.len();
-    let rest = &dump[start..];
-    let end = rest.find("Function :").unwrap_or(rest.len());
-    Some(&rest[..end])
-}
+use crate::test_support::sass::function_sass;
 
 fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
     let marker = format!("Function {function}:");

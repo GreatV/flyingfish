@@ -130,42 +130,13 @@ fn sm90_tile_bounds_cover_causal_prefix_and_window() {
 }
 
 #[cfg(feature = "cuda")]
-fn sm90_cuobjdump_bin() -> std::path::PathBuf {
-    if let Some(home) = std::env::var_os("CUDA_HOME") {
-        let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    std::path::PathBuf::from("cuobjdump")
-}
+use crate::test_support::sass::cuobjdump_bin as sm90_cuobjdump_bin;
 
 #[cfg(feature = "cuda")]
-fn sm90_function_sass<'a>(dump: &'a str, name: &str) -> Option<&'a str> {
-    let marker = format!("Function : {name}\n");
-    let start = dump.find(&marker)? + marker.len();
-    let rest = &dump[start..];
-    let end = rest.find("Function :").unwrap_or(rest.len());
-    Some(&rest[..end])
-}
+use crate::test_support::sass::function_sass as sm90_function_sass;
 
 #[cfg(feature = "cuda")]
-fn sm90_function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
-    let marker = format!("Function {function}:");
-    let rest = dump
-        .find(&marker)
-        .map(|start| &dump[start + marker.len()..])
-        .with_context(|| format!("{function} resources missing"))?;
-    let end = rest.find("Function ").unwrap_or(rest.len());
-    let block = &rest[..end];
-    let field = |name: &str| -> Result<u32> {
-        block
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name)?.parse().ok())
-            .with_context(|| format!("{function} missing {name}"))
-    };
-    Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
-}
+use crate::test_support::sass::sm90_function_resources;
 
 #[cfg(feature = "cuda")]
 fn sm90_assert_cubin_kernels(tag: &str, specs: &[(&str, usize, usize)]) -> Result<()> {

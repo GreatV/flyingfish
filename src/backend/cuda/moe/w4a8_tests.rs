@@ -3,7 +3,6 @@ use crate::backend::cuda::Device;
 use crate::backend::cuda::moe::testing;
 use crate::fp8::{decode_e4m3, encode_e4m3};
 use anyhow::{Result, ensure};
-use std::mem::size_of;
 
 /// DeepSeek-V4.1-Flash layer-0 expert shapes: 5120 hidden, 2304 intermediate.
 const HIDDEN: usize = 5120;
@@ -27,26 +26,11 @@ const E2M1: [f64; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-/// Golden-ratio stride: the phase sequence never repeats.
-fn pattern(seed: usize, phase: f64) -> f64 {
-    (seed as f64 * 0.6180339887498949 + phase).sin()
-}
+use crate::test_support::w4a8::pattern;
 
-/// E8M0 scale value 2^(code - 127); 0xff is NaN.
-fn e8m0_value(code: u8) -> f64 {
-    if code == 0xff {
-        return f64::NAN;
-    }
-    let exponent = i64::from(code) - 127;
-    f64::from_bits(((exponent + 1023) as u64) << 52)
-}
+use crate::test_support::w4a8::e8m0_value_nan as e8m0_value;
 
-/// ceil(log2(v)) of a positive normal float, from its bit pattern.
-fn log2_ceil(value: f32) -> i32 {
-    let bits = value.to_bits();
-    let exponent = ((bits >> 23) & 0xFF) as i32 - 127;
-    exponent + i32::from((bits & 0x7FFFFF) != 0)
-}
+use crate::test_support::w4a8::log2_ceil;
 
 /// One routed expert's fixture.
 struct Fixture {
@@ -294,18 +278,9 @@ impl Oracle {
     }
 }
 
-/// Tensor view over host-side storage, for the validation test.
-fn fake<T: Copy, const R: usize>(shape: [u32; R], ptr: u64) -> Tensor<T, R> {
-    let (stride, count) = dense_layout(shape).expect("dense layout");
-    unsafe { Tensor::new(ptr, shape, stride, count * size_of::<T>() as u64).expect("fake tensor") }
-}
+use crate::test_support::w4a8::fake;
 
-fn fake_mut<T: Copy, const R: usize>(shape: [u32; R], ptr: u64) -> TensorMut<T, R> {
-    let (stride, count) = dense_layout(shape).expect("dense layout");
-    unsafe {
-        TensorMut::new(ptr, shape, stride, count * size_of::<T>() as u64).expect("fake tensor")
-    }
-}
+use crate::test_support::w4a8::fake_mut;
 
 #[test]
 fn w4a8_e2m1_nibble_order_matches_the_published_table() {

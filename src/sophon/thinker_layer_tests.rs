@@ -86,26 +86,8 @@ fn sophon_thinker_layer0_matches_publisher_bf16() {
     );
 }
 
-fn fill(len: usize) -> Vec<bf16> {
-    (0..len)
-        .map(|i| bf16::from_f32(((i % 17) as i32 - 8) as f32 / 16.0))
-        .collect()
-}
+use crate::test_support::fill_bf16 as fill;
 
-fn max_abs(a: &[bf16], b: &[bf16]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
-        .fold(0.0, f32::max)
-}
+use crate::test_support::max_abs_bf16 as max_abs;
 
-fn bf16_tensor(file: &safetensors::SafeTensors<'_>, name: &str) -> Vec<bf16> {
-    let view = file.tensor(name).unwrap();
-    assert_eq!(view.dtype(), safetensors::Dtype::BF16, "{name}");
-    view.data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect()
-}
+use crate::test_support::bf16_tensor;

@@ -10,12 +10,7 @@ fn bf(values: &[f32]) -> Vec<bf16> {
     values.iter().copied().map(bf16::from_f32).collect()
 }
 
-fn max_abs(a: &[bf16], b: &[bf16]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
-        .fold(0.0, f32::max)
-}
+use crate::test_support::max_abs_bf16 as max_abs;
 
 fn zeros(n: usize) -> Vec<bf16> {
     vec![bf16::ZERO; n]
@@ -121,11 +116,7 @@ fn swapped_swiglu_halves_change_the_projector() {
     assert!(max_abs(&got, &swapped) > PROJECTOR_BF16_F32_MAX_ABS);
 }
 
-fn fill(len: usize) -> Vec<bf16> {
-    (0..len)
-        .map(|i| bf16::from_f32(((i % 17) as i32 - 8) as f32 / 16.0))
-        .collect()
-}
+use crate::test_support::fill_bf16 as fill;
 
 #[test]
 #[ignore = "requires FF_SOPHON_M1_REF"]

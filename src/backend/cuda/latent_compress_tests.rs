@@ -2,10 +2,7 @@ use super::*;
 use crate::backend::cuda::contracts::view;
 use crate::backend::gpu::DevicePtr;
 
-fn tensor<T: Copy, const R: usize>(ptr: u64, shape: [u32; R]) -> Result<Tensor<T, R>> {
-    let (stride, count) = dense_layout(shape)?;
-    unsafe { Tensor::new(ptr, shape, stride, count * std::mem::size_of::<T>() as u64) }
-}
+use crate::test_support::tensor;
 
 #[test]
 fn compression_bounds_preserve_partial_groups() -> Result<()> {

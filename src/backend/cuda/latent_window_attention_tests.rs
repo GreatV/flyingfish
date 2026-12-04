@@ -4,7 +4,6 @@ use crate::backend::cuda::moe::testing;
 use crate::fp8::decode_e4m3;
 use anyhow::ensure;
 use half::bf16;
-use std::mem::size_of;
 
 const HEADS: usize = 64;
 const HEAD_DIM: usize = 512;
@@ -19,10 +18,7 @@ const OUTPUT_ULP_TOL: u32 = 1;
 /// plus the 128-term weighted sum 3.8e-6: 1.6e-5 < 3e-5.
 const OUTPUT_ABS_TOL: f64 = 3e-5;
 
-/// Golden-ratio stride: the phase sequence never repeats.
-fn pattern(seed: usize, phase: f64) -> f64 {
-    (seed as f64 * 0.6180339887498949 + phase).sin() * 0.75
-}
+use crate::test_support::mhc::pattern_075 as pattern;
 
 /// E4M3 codes of the fixture, including the subnormal range.
 const CODES: [u8; 23] = [
@@ -30,14 +26,7 @@ const CODES: [u8; 23] = [
     0x04, 0x10, 0x20, 0x30, 0x48, 0x58, 0x6c,
 ];
 
-/// E8M0FN scale: the value is 2^(code - 127); 0xff is NaN.
-fn e8m0_value(code: u8) -> f64 {
-    if code == 0xff {
-        return f64::NAN;
-    }
-    let exponent = i64::from(code) - 127;
-    f64::from_bits(((exponent + 1023) as u64) << 52)
-}
+use crate::test_support::w4a8::e8m0_value_nan as e8m0_value;
 
 /// One call of the op.
 #[derive(Clone, Debug)]
@@ -206,11 +195,7 @@ impl Oracle {
     }
 }
 
-/// Tensor view over host-side storage, for the validation test.
-fn fake<T: Copy, const R: usize>(shape: [u32; R], ptr: u64) -> Tensor<T, R> {
-    let (stride, count) = dense_layout(shape).expect("dense layout");
-    unsafe { Tensor::new(ptr, shape, stride, count * size_of::<T>() as u64).expect("fake tensor") }
-}
+use crate::test_support::w4a8::fake;
 
 #[test]
 fn lwa_codec_decodes_e4m3_times_e8m0() {

@@ -35,16 +35,7 @@ fn typed(
     }
 }
 
-fn geometry() -> ExpertGeometry {
-    ExpertGeometry {
-        first_layer: 0,
-        layers: 2,
-        experts: 4,
-        hidden: 8,
-        intermediate: 4,
-        top_k: 2,
-    }
-}
+use crate::test_support::expert_geometry_4 as geometry;
 
 fn manifest() -> TensorManifest {
     let gate = (4 * 8 * 8 * 2) as u64;
