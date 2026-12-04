@@ -320,7 +320,7 @@ impl Device {
         );
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("CUDA backend unavailable: initialize device {ordinal}"))?;
-        let sm = cubin::capability(&ctx)?;
+        let sm = cubin::record_capability(&ctx)?;
         cubin::check(sm)?;
         eprintln!("cuda_sm={sm} native cubins selected");
         use cudarc::driver::sys::CUdevice_attribute as A;

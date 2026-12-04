@@ -40,16 +40,83 @@ pub fn check(sm: u32) -> Result<()> {
     Ok(())
 }
 
+/// The compute capability of `ctx`'s device, recorded by `record_capability` at device setup.
 #[cfg(feature = "cuda")]
 pub fn capability(ctx: &CudaContext) -> Result<u32> {
+    let context = std::ptr::from_ref(ctx).cast_mut();
+    let recorded = RECORDED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("device capability table mutex poisoned"))?;
+    recorded
+        .iter()
+        .find(|held| std::ptr::eq(held.context.as_ptr(), context))
+        .filter(|held| held.context.strong_count() > 0)
+        .map(|held| held.sm)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no recorded compute capability for CUDA context {context:p}; device setup records it"
+            )
+        })
+}
+
+/// Driver queries of the compute capability since the process started; test builds only.
+#[cfg(all(test, feature = "cuda"))]
+pub fn capability_queries() -> usize {
+    CAPABILITY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+static CAPABILITY_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One recorded compute capability of one context. The handle is weak: the entry keeps no context
+/// alive, and an entry whose context is gone is never read.
+#[cfg(feature = "cuda")]
+struct Recorded {
+    context: Weak<CudaContext>,
+    sm: u32,
+}
+
+#[cfg(feature = "cuda")]
+static RECORDED: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
+
+/// Queries the compute capability of `ctx`'s device once and records it for `ctx`; every later
+/// `capability` of that context reads the record.
+#[cfg(feature = "cuda")]
+pub fn record_capability(ctx: &Arc<CudaContext>) -> Result<u32> {
     use cudarc::driver::sys::CUdevice_attribute as A;
     let major = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
     let minor = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+    #[cfg(test)]
+    CAPABILITY_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ensure!(
         major > 0 && (0..=9).contains(&minor),
         "invalid CUDA compute capability {major}.{minor}"
     );
-    Ok((major * 10 + minor) as u32)
+    let sm = (major * 10 + minor) as u32;
+    let context = Arc::downgrade(ctx);
+    let mut recorded = RECORDED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("device capability table mutex poisoned"))?;
+    // An entry whose context is gone takes the new one's place.
+    if let Some(place) = recorded
+        .iter_mut()
+        .find(|held| held.context.strong_count() == 0)
+    {
+        *place = Recorded { context, sm };
+    } else {
+        recorded.push(Recorded { context, sm });
+    }
+    Ok(sm)
+}
+
+/// A context of device `ordinal` for a test that builds one without a device setup: its compute
+/// capability is recorded, as device setup records it.
+#[cfg(test)]
+pub fn test_context(ordinal: usize) -> Result<Arc<CudaContext>> {
+    let ctx = CudaContext::new(ordinal)?;
+    #[cfg(feature = "cuda")]
+    record_capability(&ctx)?;
+    Ok(ctx)
 }
 
 /// One loaded module of one context. Both handles are weak: the entry keeps neither the

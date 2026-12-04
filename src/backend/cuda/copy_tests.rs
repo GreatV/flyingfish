@@ -7,7 +7,7 @@ use anyhow::Context;
 #[ignore = "GPU lease; ring-copy allocation event ordering"]
 fn ring_copy_cross_stream_order_gpu() -> Result<()> {
     use cudarc::driver::sys;
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let write = ctx.new_stream()?;
     let read = ctx.new_stream()?;
     ensure!(

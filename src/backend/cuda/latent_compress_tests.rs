@@ -298,7 +298,7 @@ fn latent_compression_gpu() -> Result<()> {
         }
     }
     let threshold = 3.0 * floor;
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut cases = 0;
     let mut maximum = 0.0f64;
     for seed in [11, 29] {
@@ -409,7 +409,7 @@ fn compressor_publisher_operands_gpu() -> Result<()> {
             "compressor reference dimensions/bound"
         );
     }
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let (mut defects, mut cases, mut controls) = (0, 0, 0);
     for cell in record.compressions.iter().filter(|v| v.ratio == 2) {
         let baseline = trace_operands(&ctx, &cell.values, &cell.scores, 1, [false, false])?;

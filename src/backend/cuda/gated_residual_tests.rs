@@ -357,7 +357,7 @@ fn normalized_gate_residual_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "gated residual frozen reference matrix"
     );
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut controls = 0;
     for cell in &fixture.cells {
         for graph in [false, true] {

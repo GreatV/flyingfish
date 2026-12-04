@@ -520,7 +520,7 @@ fn sm90_verify_case_gpu(
 #[test]
 #[ignore = "GPU lease; H100 sm_90a D128 causal/bidir/prefix/window equivalence"]
 fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let sm = super::super::cubin::capability(&ctx)?;
     ensure!(
         sm == 90,
@@ -748,7 +748,7 @@ fn sm90_d256_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; H100 sm_90a D256 causal/bidir/window/symmetric equivalence"]
 fn sm90_d256_all_modes_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let sm = super::super::cubin::capability(&ctx)?;
     ensure!(
         sm == 90,
@@ -1054,7 +1054,7 @@ fn sm90_d512_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; H100 sm_90a D512 causal/bidir/device-position equivalence"]
 fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let sm = super::super::cubin::capability(&ctx)?;
     ensure!(
         sm == 90,
@@ -1268,7 +1268,7 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
     };
     use crate::backend::gpu::DevicePtr;
 
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
@@ -2103,7 +2103,7 @@ fn relative_window_attention_d128_cubin_has_two_barriers_and_no_spills() -> Resu
 #[test]
 #[ignore = "GPU lease; relative_window_attention_d128 equivalence"]
 fn relative_window_attention_d128_warp_softmax_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
@@ -2496,7 +2496,7 @@ fn d128_res_and_d256_sm80_sm120_pipelined_sass_and_occupancy() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; D128 residual and D256 pipelined equivalence"]
 fn d128_res_and_d256_pipelined_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
@@ -2934,7 +2934,7 @@ fn d512_sm75_all_kernels_are_hmma1688_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn d512_sm75_prefill_bidir_and_split_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let sm = super::super::cubin::capability(&ctx)?;
     let fp16 = sm < 80;
@@ -3451,7 +3451,7 @@ fn d64_d72_d128_prefix_sm75_are_hmma1688_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn d64_d72_d128_prefix_sm75_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let fp16 = super::super::cubin::capability(&ctx)? < 80;
     let encode = |x: f32| {
@@ -3688,7 +3688,7 @@ fn native_prefill_parameter_layout() {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let sm = super::super::cubin::capability(&ctx)?;
     let optin = super::super::optin_shared_bytes(&ctx)?;
@@ -3904,7 +3904,7 @@ fn d256_sm75_all_prefill_modes_are_hmma1688_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let sm = super::super::cubin::capability(&ctx)?;
     let fp16 = sm < 80;
@@ -4347,7 +4347,7 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; shared window and explicit score dispatch"]
 fn score_window_binding_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     unsafe {
         ctx.disable_event_tracking();
@@ -5162,7 +5162,7 @@ fn f16_prefill_reference_gpu() -> Result<()> {
     let reference_bytes = std::fs::read(root.join("reference.safetensors"))?;
     let inputs_file = safetensors::SafeTensors::deserialize(&inputs_bytes)?;
     let reference_file = safetensors::SafeTensors::deserialize(&reference_bytes)?;
-    let context = crate::backend::gpu::CudaContext::new(0)?;
+    let context = crate::backend::cuda::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     unsafe {
         context.disable_event_tracking();
@@ -5452,7 +5452,7 @@ fn f16_q_reuse_cells(stream: &Arc<CudaStream>, defects: &mut usize) -> Result<()
 #[cfg(feature = "cuda")]
 #[ignore = "GPU lease; F16 D96 Q reuse synthetic identity"]
 fn f16_d96_q_reuse_identity_gpu() -> Result<()> {
-    let context = crate::backend::gpu::CudaContext::new(0)?;
+    let context = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         context.disable_event_tracking();
     }
@@ -6165,7 +6165,7 @@ fn mask_controls(stream: &Arc<CudaStream>, limits: &serde_json::Value) -> Result
 #[test]
 #[ignore = "GPU lease; DG1 encoder scored-prefill per-band FP64 reference"]
 fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     unsafe {
         ctx.disable_event_tracking();
@@ -6679,7 +6679,7 @@ fn video_d64_windows_matches_publisher_floor() -> Result<()> {
         cases: std::collections::BTreeMap<String, VideoWindowCell>,
     }
     let frozen: Freeze = serde_json::from_slice(&std::fs::read(root.join("freeze.json"))?)?;
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ensure!(
         super::super::cubin::capability(&ctx)? == frozen.sm && ctx.name()? == frozen.device,
         "uncalibrated video attention device"
@@ -6741,7 +6741,7 @@ fn native_prefill_reference_gpu() -> Result<()> {
         "../../../tests/fixtures/attention_reference.json"
     ))?;
     ensure!(!cases.is_empty(), "attention fixtures empty");
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     // SAFETY: every allocation, launch and copy uses the single test stream.
     unsafe {
@@ -6795,7 +6795,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
     let limits: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/attention_reference.json"
     ))?;
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let mut defects = bf16_disjoint_windows(&stream, &limits)?;
     let cases = [
@@ -7446,7 +7446,7 @@ fn sm80_164k_plan_and_cubin() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; Ampere sm_80 164-KiB D512/D256 F64 oracle & negative control"]
 fn sm80_164k_attention_matches_oracle_gpu() -> Result<()> {
-    let ctx = crate::backend::gpu::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let sm = super::super::cubin::capability(&ctx)?;
     let optin = super::super::optin_shared_bytes(&ctx)?;
     ensure!(

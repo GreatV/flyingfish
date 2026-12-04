@@ -577,7 +577,7 @@ fn spec_derived_kernel_widths_launch_gpu() -> Result<()> {
         std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
         "GPU window not acknowledged"
     );
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let ops = ops::Ops::new(&ctx)?;
     let rows = 2usize;
@@ -677,7 +677,7 @@ fn dense_runtime_gpu() -> Result<()> {
         std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
         "GPU window not acknowledged"
     );
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let ops = ops::Ops::new(&ctx)?;
     let mut gate = Gate::default();
@@ -996,7 +996,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
     );
     let mapped = crate::checkpoint::MappedCheckpoint::open(&path)?;
     let views = mapped.views()?;
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ctx.require_wmma()?;
     let s = ctx.new_stream()?;
     let module = cubin::module(&ctx, "fp8_linear")?;
