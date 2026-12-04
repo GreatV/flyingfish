@@ -804,9 +804,13 @@ impl Engine {
         ordinal: usize,
         capacity: usize,
         requested_chunk: Option<usize>,
-        settings: Settings,
+        mut settings: Settings,
         model_spec: crate::model_spec::ModelSpec,
     ) -> Result<Self> {
+        let runtime_dir = settings
+            .runtime_dir
+            .take()
+            .context("Clover setup requires Settings.runtime_dir")?;
         let started = std::time::Instant::now();
         ensure!(
             requested_chunk.is_none_or(|n| n == 32),
@@ -844,10 +848,7 @@ impl Engine {
         let forward = crate::backend::cuda::block::BlockForward::load(
             &device,
             dir,
-            settings
-                .runtime_dir
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new("")),
+            &runtime_dir,
             u32::try_from(capacity)?,
             Some(budget),
         )?;
@@ -885,7 +886,7 @@ impl Engine {
             device,
             model_spec,
             settings,
-            (capacity, started),
+            (capacity, started, runtime_dir),
             runtime,
             state,
             work,
@@ -896,12 +897,12 @@ impl Engine {
         device: Device,
         model_spec: crate::model_spec::ModelSpec,
         settings: Settings,
-        setup: (usize, std::time::Instant),
+        setup: (usize, std::time::Instant, std::path::PathBuf),
         runtime: Runtime,
         state: super::super::state::StateStore,
         work: super::Work,
     ) -> Result<Self> {
-        let (capacity, started) = setup;
+        let (capacity, started, runtime_dir) = setup;
         let canvas = runtime.canvas;
         let config = model_spec.config();
         let s = &device.stream;
@@ -913,7 +914,6 @@ impl Engine {
             false,
             "Canvas setup".into(),
         ));
-        let runtime_dir = settings.runtime_dir.clone().unwrap_or_default();
         #[cfg(feature = "cuda")]
         let mut blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
         #[cfg(feature = "rocm")]
@@ -1013,7 +1013,7 @@ impl Engine {
         ordinal: usize,
         capacity: usize,
         requested_chunk: Option<usize>,
-        settings: Settings,
+        mut settings: Settings,
         model_spec: crate::model_spec::ModelSpec,
     ) -> Result<Self> {
         if model_spec.architecture == crate::model_spec::Architecture::Clover {
@@ -1026,6 +1026,10 @@ impl Engine {
                 model_spec,
             );
         }
+        let runtime_dir = settings
+            .runtime_dir
+            .take()
+            .context("DiffusionGemma setup requires Settings.runtime_dir")?;
         let started = std::time::Instant::now();
         let canvas = model_spec
             .canvas_length
@@ -1471,7 +1475,7 @@ impl Engine {
             device,
             model_spec,
             settings,
-            (capacity, started),
+            (capacity, started, runtime_dir),
             runtime,
             state,
             work,

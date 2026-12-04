@@ -4040,6 +4040,10 @@ impl Engine {
         model_spec: crate::model_spec::ModelSpec,
         mode: SetupMode,
     ) -> Result<Self> {
+        let runtime = settings
+            .runtime_dir
+            .clone()
+            .context("DeepSeek-V4.1 setup requires Settings.runtime_dir")?;
         #[cfg(feature = "cuda")]
         let staged_depth = match mode {
             SetupMode::Mtp { verify_rows } => {
@@ -4407,7 +4411,6 @@ impl Engine {
             false,
             "DeepSeek-V4.1 fixed setup".into(),
         ));
-        let runtime = settings.runtime_dir.clone().unwrap_or_default();
         #[cfg(feature = "cuda")]
         let mut blas = Blas::new(&device, &ops, &runtime, closure.clone())?;
         #[cfg(feature = "rocm")]

@@ -772,3 +772,82 @@ fn dense_model_reference_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+fn check_required_runtime_dir(
+    family: &str,
+    config: &str,
+    generation: &str,
+    capacity_error: &str,
+) -> Result<()> {
+    let model = std::env::temp_dir().join(format!(
+        "flyingfish-runtime-dir-{family}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&model)?;
+    let result = (|| -> Result<()> {
+        std::fs::write(model.join("config.json"), config)?;
+        std::fs::write(model.join("generation_config.json"), generation)?;
+        let explicit = reference_settings(&model.join("runtime"));
+        let missing = Settings {
+            runtime_dir: None,
+            ..explicit.clone()
+        };
+        for (settings, expected) in [
+            (missing, "Settings.runtime_dir"),
+            (explicit, capacity_error),
+        ] {
+            let error = Model::load(&model, 0, 0, None, settings)
+                .err()
+                .context("zero capacity was accepted")?;
+            ensure!(
+                error.to_string().contains(expected),
+                "{family}: expected {expected}, got {error}"
+            );
+        }
+        Ok(())
+    })();
+    std::fs::remove_dir_all(model)?;
+    result
+}
+
+#[test]
+fn deepseek_requires_runtime_dir_before_device_setup() -> Result<()> {
+    check_required_runtime_dir(
+        "deepseek",
+        include_str!("data/deepseek41-flash-config.json"),
+        "{}",
+        "DeepSeek-V4.1 capacity outside",
+    )
+}
+
+#[test]
+fn loopvl_requires_runtime_dir_before_device_setup() -> Result<()> {
+    check_required_runtime_dir(
+        "loopvl",
+        include_str!("data/loopvl-config.json"),
+        "{}",
+        "LoopVL KV capacity outside",
+    )
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn diffusion_gemma_requires_runtime_dir_before_device_setup() -> Result<()> {
+    check_required_runtime_dir(
+        "diffusion-gemma",
+        include_str!("data/diffusiongemma-26b-a4b-config.json"),
+        r#"{"max_denoising_steps":48,"t_min":0.4,"t_max":0.8,"confidence_threshold":0.005,"sampler_config":{"entropy_bound":0.1},"pad_token_id":0}"#,
+        "DiffusionGemma capacity must cover one canvas",
+    )
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn clover_requires_runtime_dir_before_device_setup() -> Result<()> {
+    check_required_runtime_dir(
+        "clover",
+        include_str!("fixtures/clover_config.json"),
+        include_str!("fixtures/clover_generation_config.json"),
+        "Clover capacity outside",
+    )
+}
