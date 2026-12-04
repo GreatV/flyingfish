@@ -4570,10 +4570,9 @@ fn vae_f16_unfused(
     rows: usize,
     n: usize,
     k: usize,
-    gu: &[bf16],
-    weight: &[bf16],
-    bias: &[bf16],
+    parts: (&[bf16], &[bf16], &[bf16]),
 ) -> Result<Vec<bf16>> {
+    let (gu, weight, bias) = parts;
     let gate = k.checked_mul(2).context("vae f16 gate")?;
     ensure!(
         rows > 0 && gu.len() == rows * gate && weight.len() == n * k && bias.len() == n,
@@ -7022,7 +7021,7 @@ pub(crate) mod image_tests {
         let bias: Vec<bf16> = (0..n)
             .map(|i| bf16::from_bits(vae_f16_pattern_bits(i.wrapping_add(3))))
             .collect();
-        let y = super::vae_f16_unfused(blas, swiglu, rows, n, k, &gu, &weight, &bias)?;
+        let y = super::vae_f16_unfused(blas, swiglu, rows, n, k, (&gu, &weight, &bias))?;
         vae_f16_accept(
             vae_f16_score(&gu, &weight, &bias, &y, rows, n, k)?,
             rows,
@@ -7090,7 +7089,7 @@ pub(crate) mod image_tests {
             let gu = vae_f16_pair_gu(k, g, u);
             let weight = vae_f16_one_weight(n, k, 0x3c00);
             let bias = vae_f16_filled(n, 0);
-            let y = super::vae_f16_unfused(&mut blas, &swiglu, 1, n, k, &gu, &weight, &bias)?;
+            let y = super::vae_f16_unfused(&mut blas, &swiglu, 1, n, k, (&gu, &weight, &bias))?;
             vae_f16_accept(vae_f16_score(&gu, &weight, &bias, &y, 1, n, k)?, 1, n, k)?;
             let diffs = y
                 .iter()
