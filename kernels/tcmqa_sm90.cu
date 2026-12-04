@@ -9,6 +9,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "sm90_tensor.cuh"
+
 namespace tcmqa_sm90 {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -34,83 +36,21 @@ constexpr int smem_bytes_for() {
 static_assert(smem_bytes_for<128>() == 82688, "D=128 SMEM layout");
 static_assert(smem_bytes_for<256>() == 164608, "D=256 SMEM layout");
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-
-template <int N>
-__device__ __forceinline__ void reg_dec() {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(N));
-}
-
-template <int N>
-__device__ __forceinline__ void reg_inc() {
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N));
-}
-
-__device__ __forceinline__ void mbar_init(uint64_t* mbar, uint32_t count) {
-    const uint32_t addr = smem_u32(mbar);
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(addr), "r"(count) : "memory");
-}
-
-__device__ __forceinline__ void mbar_fence_init() {
-    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void fence_proxy_async() {
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* mbar, uint32_t bytes) {
-    const uint32_t addr = smem_u32(mbar);
-    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n"
-                 :: "r"(addr), "r"(bytes) : "memory");
-}
-
-__device__ __forceinline__ void mbar_arrive(uint64_t* mbar) {
-    const uint32_t addr = smem_u32(mbar);
-    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];\n" :: "r"(addr) : "memory");
-}
-
-__device__ __forceinline__ void mbar_wait(uint64_t* mbar, uint32_t phase) {
-    const uint32_t addr = smem_u32(mbar);
-    asm volatile(
-        "{\n"
-        ".reg .pred P1;\n"
-        "TCMQA_SM90_WAIT_%=:\n"
-        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n"
-        "@!P1 bra TCMQA_SM90_WAIT_%=;\n"
-        "}\n"
-        :: "r"(addr), "r"(phase) : "memory");
-}
-
-__device__ __forceinline__ void tma_load_3d(
-    void* dst, const CUtensorMap* tmap, uint64_t* mbar, int c0, int c1, int c2) {
-    const uint32_t dst_addr = smem_u32(dst);
-    const uint32_t mbar_addr = smem_u32(mbar);
-    asm volatile(
-        "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes"
-        " [%0], [%1, {%2, %3, %4}], [%5];\n"
-        :: "r"(dst_addr), "l"(tmap), "r"(c0), "r"(c1), "r"(c2), "r"(mbar_addr) : "memory");
-}
-
-__device__ __forceinline__ void wgmma_fence() {
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void wgmma_commit() {
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void wgmma_wait0() {
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-}
-
-// 128B swizzle descriptor: mode=1 (bits 62..63), SBO=1024B>>4=64 (bits 32..45), LBO=16B>>4=1 (bits 16..29).
-__device__ __forceinline__ uint64_t make_desc_128b(uint32_t smem_addr) {
-    const uint64_t start = static_cast<uint64_t>((smem_addr & 0x3FFFFu) >> 4);
-    return start | (1ULL << 16) | (64ULL << 32) | (1ULL << 62);
-}
+using sm90_tensor::fence_proxy_async;
+using sm90_tensor::make_desc_128b;
+using sm90_tensor::mbar_arrive;
+using sm90_tensor::mbar_arrive_expect_tx;
+using sm90_tensor::mbar_fence_init;
+using sm90_tensor::mbar_init;
+using sm90_tensor::mbar_wait;
+using sm90_tensor::pack_bf16x2;
+using sm90_tensor::reg_dec;
+using sm90_tensor::reg_inc;
+using sm90_tensor::smem_u32;
+using sm90_tensor::tma_load_3d;
+using sm90_tensor::wgmma_commit;
+using sm90_tensor::wgmma_fence;
+using sm90_tensor::wgmma_wait0;
 
 template <int SCALE_D>
 __device__ __forceinline__ void wgmma_m64n64k16_ss(float (&d)[32], uint64_t da, uint64_t db) {
@@ -152,12 +92,6 @@ __device__ __forceinline__ float ex2_approx(float x) {
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
-    uint32_t out;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
-    return out;
 }
 
 __device__ __forceinline__ float shfl_bfly_f32(float v, int mask) {

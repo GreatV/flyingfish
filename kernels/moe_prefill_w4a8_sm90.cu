@@ -1,5 +1,6 @@
 // Hopper sm_90a grouped W4A8 (exact E2M1->E4M3 bridge, WGMMA m64n64k32 FP8, UE8M0 block-32) MoE prefill.
 #include "q38_contract.cuh"
+#include "sm90_tensor.cuh"
 
 namespace {
 
@@ -49,9 +50,14 @@ static_assert((64 * SM90_BK) % 512 == 0, "64B WGMMA swizzle requires 512B-aligne
 static_assert(sizeof(GateUpSmemSm90) <= 49152, "gate_up sm90 fits static 48 KiB SMEM");
 static_assert(sizeof(DownSmemSm90) <= 49152, "down sm90 fits static 48 KiB SMEM");
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
+using ff_async_ldm::cp_async_cg_16;
+using ff_async_ldm::cp_async_commit;
+using ff_async_ldm::cp_async_wait_group;
+using sm90_tensor::fence_proxy_async;
+using sm90_tensor::smem_u32;
+using sm90_tensor::wgmma_commit;
+using sm90_tensor::wgmma_fence;
+using sm90_tensor::wgmma_wait0;
 
 // 64B swizzle: phys_c16 = c16 ^ ((row >> 1) & 3), repeat period 512 B (8 rows x 64 B).
 __device__ __forceinline__ int swizzle_64b_c16(int row, int c16) {
@@ -105,40 +111,11 @@ __device__ __forceinline__ void act_quant32_strict(
     *scale_code = static_cast<unsigned char>(exponent + 127);
 }
 
-__device__ __forceinline__ void cp_async_cg_16(uint32_t dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src));
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait_group() {
-    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
-}
-
-__device__ __forceinline__ void fence_proxy_async_shared_cta() {
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-}
-
 __device__ __forceinline__ void wgmma_fence_operand(float (&d)[32]) {
     #pragma unroll
     for (int i = 0; i < 32; ++i) {
         asm volatile("" : "+f"(d[i]) :: "memory");
     }
-}
-
-__device__ __forceinline__ void wgmma_fence() {
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void wgmma_commit() {
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void wgmma_wait0() {
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
 }
 
 template <int SCALE_D>
@@ -605,7 +582,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_w4a8_sm90_gate_up_m64(
         store_unpacked_b_sm90(smem.u.pipe.b_up[0], pu0, tid);
     }
     cp_async_wait_group<0>();
-    fence_proxy_async_shared_cta();
+    fence_proxy_async();
     __syncthreads();
 
     float gate_acc[32];
@@ -686,7 +663,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_w4a8_sm90_gate_up_m64(
 
         if (has_next) {
             cp_async_wait_group<0>();
-            fence_proxy_async_shared_cta();
+            fence_proxy_async();
             __syncthreads();
         }
     }
@@ -817,7 +794,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a8_sm90_down_m64(
         store_unpacked_b_sm90(smem.pipe.b[0], p0, tid);
     }
     cp_async_wait_group<0>();
-    fence_proxy_async_shared_cta();
+    fence_proxy_async();
     __syncthreads();
 
     float acc[32];
@@ -872,7 +849,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a8_sm90_down_m64(
 
         if (has_next) {
             cp_async_wait_group<0>();
-            fence_proxy_async_shared_cta();
+            fence_proxy_async();
             __syncthreads();
         }
     }

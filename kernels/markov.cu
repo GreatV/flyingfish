@@ -54,6 +54,7 @@
 // buffers are pointers fixed per capture whose contents change between
 // replays. No device scalars are read; no global state.
 #include "gpu_compat.cuh"
+#include "async_copy_ldmatrix.cuh"
 
 constexpr int MK2_DIM   = 256;
 constexpr int MK2_VT    = 256;                  // vocab rows per phase-1 block
@@ -75,18 +76,14 @@ __device__ __forceinline__ float markov_score(float dot, bf16 base, int rounding
 namespace mk2p1 {
 #if !defined(__HIP__)
 
-__device__ __forceinline__ unsigned smem_u32(const void* p) {
-  return (unsigned)__cvta_generic_to_shared(p);
-}
-__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
+using ff_async_ldm::cp16;
+using ff_async_ldm::cp_commit;
+using ff_async_ldm::cp_wait;
+using ff_async_ldm::cp_wait0;
+using ff_async_ldm::ldsm_x2;
+using ff_async_ldm::ldsm_x4;
+using ff_async_ldm::smem_u32;
+
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
@@ -100,38 +97,6 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
 }
-__device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  unsigned x = 0u, y = 0u, z = 0u, w = 0u;
-  if (sz == 16) {
-    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
-                 : "l"(src));
-  }
-  asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_u32(dst)), "r"(x), "r"(y),
-               "r"(z), "r"(w));
-#else
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-               :: "r"(smem_u32(dst)), "l"(src), "r"(sz));
-#endif
-}
-__device__ __forceinline__ void cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  asm volatile("" ::: "memory");
-#else
-  asm volatile("cp.async.commit_group;\n");
-#endif
-}
-template <int N>
-__device__ __forceinline__ void cp_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  asm volatile("" ::"n"(N));
-  __syncthreads();
-#else
-  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
-#endif
-}
-__device__ __forceinline__ void cp_wait0() { cp_wait<0>(); }
 
 #endif
 

@@ -1,4 +1,5 @@
 // Ada sm_89 grouped W4A8 (exact E2M1->E4M3 bridge, m16n8k32 FP8 MMA, UE8M0 block-32) MoE prefill.
+#include "async_copy_ldmatrix.cuh"
 #include "q38_contract.cuh"
 
 namespace {
@@ -49,9 +50,12 @@ static_assert(sizeof(DownSmem<32>) == 19456, "down m32 SMEM size");
 static_assert(sizeof(DownSmem<64>) == 25728, "down m64 SMEM size");
 static_assert(sizeof(GateUpSmem<32, 128>) <= 49152 && sizeof(DownSmem<64>) <= 49152, "fits static 48 KiB SMEM");
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
+using ff_async_ldm::cp_async_cg_16;
+using ff_async_ldm::cp_async_commit;
+using ff_async_ldm::cp_async_wait_group;
+using ff_async_ldm::ldmatrix_x2;
+using ff_async_ldm::ldmatrix_x4;
+using ff_async_ldm::smem_u32;
 
 __device__ __forceinline__ int swizzle_a_c16(int row, int c16) {
     return c16 ^ ((row >> 1) & 3);
@@ -100,34 +104,6 @@ __device__ __forceinline__ void act_quant32_strict(
     const float scale = act_quant_pow2(exponent);
     *code = e4m3_encode_finite(fminf(448.0f, fmaxf(-448.0f, value / scale)));
     *scale_code = static_cast<unsigned char>(exponent + 127);
-}
-
-__device__ __forceinline__ void cp_async_cg_16(uint32_t dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src));
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait_group() {
-    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
-}
-
-__device__ __forceinline__ void ldmatrix_x4(
-        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
-}
-
-__device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t addr) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-        : "=r"(r0), "=r"(r1)
-        : "r"(addr));
 }
 
 // Exact bit-for-bit conversion of 4 packed E2M1 nibbles -> 4 FP8 E4M3 bytes via PRMT.
