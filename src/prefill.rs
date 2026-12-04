@@ -3,16 +3,22 @@ use crate::config::Config;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+/// The rows a prefill chunk of a dense model runs on the codes of its quantized projections:
+/// NVFP4's bound, a per-channel FP8 model's fused bound and a block FP8 model's bound of the
+/// block-scaled kernels.
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub(crate) fn prompt_direct_max_rows(
     format: &crate::model_spec::LinearFormat,
     #[cfg(feature = "cuda")] fp8_direct_rows: std::ops::RangeInclusive<usize>,
+    #[cfg(feature = "cuda")] fp8_channel_direct_rows: impl FnOnce() -> Result<usize>,
     #[cfg(feature = "cuda")] nvfp4_direct_max_rows: impl FnOnce() -> Result<usize>,
 ) -> Result<usize> {
     #[cfg(feature = "cuda")]
     {
         if *format == crate::model_spec::LinearFormat::NvFp4 {
             nvfp4_direct_max_rows()
+        } else if *format == crate::model_spec::LinearFormat::Fp8E4m3Channel {
+            fp8_channel_direct_rows()
         } else {
             Ok(*fp8_direct_rows.end())
         }
@@ -22,6 +28,26 @@ pub(crate) fn prompt_direct_max_rows(
         let _ = format;
         Ok(crate::mtp::MAX_VERIFY_ROWS)
     }
+}
+
+/// The row count passed to quantized linear projections and FP8 activation fake-quant:
+/// unbucketed `rows` when the format serves `rows` directly on its codes, otherwise `linear_rows`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn quant_linear_rows(
+    format: &crate::model_spec::LinearFormat,
+    rows: usize,
+    linear_rows: usize,
+    direct_quant_rows: std::ops::RangeInclusive<usize>,
+    fp8_channel_direct_rows: impl FnOnce() -> Result<usize>,
+) -> Result<usize> {
+    let direct = match format {
+        crate::model_spec::LinearFormat::NvFp4 => direct_quant_rows.contains(&rows),
+        crate::model_spec::LinearFormat::Fp8E4m3Channel => {
+            (1..=fp8_channel_direct_rows()?).contains(&rows)
+        }
+        _ => false,
+    };
+    Ok(if direct { rows } else { linear_rows })
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
@@ -40,6 +66,7 @@ pub(crate) fn dense_prompt_bytes(
         || !matches!(
             spec.linear_format,
             crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+                | crate::model_spec::LinearFormat::Fp8E4m3Channel
                 | crate::model_spec::LinearFormat::NvFp4
         )
         || kv != crate::kv::KvFormat::Bf16
@@ -2352,6 +2379,7 @@ mod tests {
     use super::{
         Plan, WorkspaceBudget, WorkspaceRequest, chunk_end, dense_prompt_bytes,
         dense_workspace_budget, pcie_payload_bytes_per_second, prompt_direct_max_rows,
+        quant_linear_rows,
     };
 
     #[test]
@@ -2626,6 +2654,8 @@ mod tests {
             #[cfg(feature = "cuda")]
             crate::backend::cuda::blas::Blas::fp8_direct_rows(0),
             #[cfg(feature = "cuda")]
+            || anyhow::bail!("FP8 block format must not query the per-channel bound"),
+            #[cfg(feature = "cuda")]
             || anyhow::bail!("FP8 format must not query NVFP4 direct bound"),
         )?;
         for chunk in 1..=crate::mtp::MAX_VERIFY_ROWS {
@@ -2640,6 +2670,19 @@ mod tests {
                 20_971_520
             );
         }
+        model.linear_format = LinearFormat::Fp8E4m3Channel;
+        for chunk in [8, 6, crate::linear_plan::MAX_SKINNY_ROWS] {
+            assert_eq!(
+                dense_prompt_bytes(&model, 1024, chunk, KvFormat::Bf16, direct_fp8)?,
+                20_971_520,
+                "per-channel FP8 takes the prompt plan"
+            );
+        }
+        assert_eq!(
+            dense_prompt_bytes(&model, 1024, 5, KvFormat::Bf16, direct_fp8)?,
+            0
+        );
+        model.linear_format = LinearFormat::fp8_block([128, 128], safetensors::Dtype::BF16)?;
         for (capacity, expected) in [(1024, 20_971_520), (4096, 83_886_080), (16384, 335_544_320)] {
             let chunk = capacity / 2;
             let bytes = dense_prompt_bytes(&model, capacity, chunk, KvFormat::Bf16, direct_fp8)?;
@@ -2703,12 +2746,21 @@ mod tests {
                 crate::backend::cuda::blas::Blas::fp8_direct_rows(
                     crate::linear_plan::MAX_SKINNY_ROWS,
                 ),
+                || anyhow::bail!("FP8 block format must not query the per-channel bound"),
                 || anyhow::bail!("FP8 format must not query NVFP4 direct bound"),
             )?;
             assert_eq!(fp8_invariant, crate::linear_plan::MAX_SKINNY_ROWS);
+            let fp8_channel = prompt_direct_max_rows(
+                &LinearFormat::Fp8E4m3Channel,
+                crate::backend::cuda::blas::Blas::fp8_direct_rows(0),
+                || Ok(128),
+                || anyhow::bail!("FP8 format must not query NVFP4 direct bound"),
+            )?;
+            assert_eq!(fp8_channel, 128);
             let nvfp4_sm89 = prompt_direct_max_rows(
                 &model.linear_format,
                 crate::backend::cuda::blas::Blas::fp8_direct_rows(0),
+                || anyhow::bail!("NVFP4 format must not query the per-channel bound"),
                 || Ok(384),
             )?;
             assert_eq!(nvfp4_sm89, 384);
@@ -2743,6 +2795,52 @@ mod tests {
                 0
             );
         }
+        // Per-channel FP8 keeps rows unbucketed up to channel_direct_rows, including non-power-of-two
+        // bounds (150 on A100, 152 on T4) where bucketing to 256 would outrun direct_rows.
+        for direct in [128usize, 150, 152] {
+            for rows in [1usize, 16, 17, 65, 127, 128, 129, direct] {
+                if rows > direct {
+                    continue;
+                }
+                let bucketed = rows.next_power_of_two().min(256);
+                assert_eq!(
+                    quant_linear_rows(
+                        &LinearFormat::Fp8E4m3Channel,
+                        rows,
+                        bucketed,
+                        1..=5,
+                        || Ok(direct),
+                    )?,
+                    rows,
+                    "per-channel rows={rows} direct={direct} must stay unbucketed"
+                );
+            }
+            let above = direct + 1;
+            let bucketed = above.next_power_of_two().min(256);
+            assert_eq!(
+                quant_linear_rows(
+                    &LinearFormat::Fp8E4m3Channel,
+                    above,
+                    bucketed,
+                    1..=5,
+                    || Ok(direct),
+                )?,
+                bucketed,
+                "per-channel rows={above} above direct={direct} takes bucketed rows"
+            );
+        }
+        assert_eq!(
+            quant_linear_rows(&LinearFormat::NvFp4, 140, 256, 1..=147, || anyhow::bail!(
+                "NVFP4 must not query per-channel direct bound"
+            ),)?,
+            140
+        );
+        assert_eq!(
+            quant_linear_rows(&LinearFormat::Bf16, 140, 256, 1..=147, || anyhow::bail!(
+                "BF16 must not query per-channel direct bound"
+            ),)?,
+            256
+        );
         Ok(())
     }
 

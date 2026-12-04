@@ -75,6 +75,88 @@ impl NvFp4MMaxPlan {
     }
 }
 
+/// The row counts a per-channel FP8 weight serves on its codes: a fused MMA kernel decodes each
+/// weight in registers in place of a materialization followed by Lt over the materialized BF16.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct Fp8ChannelMMaxPlan {
+    pub sm: u32,
+    pub sms: usize,
+    pub clock_khz: i32,
+    pub memory_bytes_per_second: f64,
+    pub tc_flops_per_sm_clock: u32,
+    pub peak_tc_flops_per_second: f64,
+    pub ridge_flops_per_byte: f64,
+    pub efficiency: f64,
+    pub m_max: usize,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl Fp8ChannelMMaxPlan {
+    /// The share of the device's Tensor Core rate the fused kernel is credited with.
+    pub(crate) const EFFICIENCY: f64 = 0.5;
+
+    /// `m_max` is the first row count whose fused pass costs more than the bytes it saves: rows
+    /// rise from `MAX_SKINNY_ROWS + 1`, the first row above the per-channel skinny kernels, while
+    /// `2 * m` FLOP a weight at `EFFICIENCY` of the peak rate cost less than the
+    /// `3 + 2 * Lt passes - fused passes` bytes a weight does not move. The rate is the detected
+    /// dense BF16 rate of the device `name` at F32 accumulation; on sm_90 the warp-level
+    /// `mma.sync` runs at 2,048 FLOPs an SM clock.
+    pub(crate) fn derive(
+        sm: u32,
+        name: &str,
+        sms: usize,
+        clock_khz: i32,
+        memory_bytes_per_second: f64,
+    ) -> Result<Self> {
+        let detected = crate::backend::setup::cuda_dense_fp32_accumulate_ops(sm, name)?;
+        ensure!(
+            sms > 0
+                && clock_khz > 0
+                && memory_bytes_per_second.is_finite()
+                && memory_bytes_per_second >= 1.0e9,
+            "invalid device topology for FP8 channel m_max: sms={sms} clock_khz={clock_khz} bw={memory_bytes_per_second}"
+        );
+        let rate = if sm == 90 {
+            detected.min(2048)
+        } else {
+            detected
+        };
+        let peak_tc_flops_per_second =
+            f64::from(rate) * (sms as f64) * (f64::from(clock_khz) * 1000.0);
+        let ridge_flops_per_byte = peak_tc_flops_per_second / memory_bytes_per_second;
+        let mut m = MAX_SKINNY_ROWS + 1;
+        loop {
+            let bm_fused = if m <= 64 { 64usize } else { 128usize };
+            let saved_bytes_per_weight =
+                3.0 + 2.0 * m.div_ceil(256) as f64 - m.div_ceil(bm_fused) as f64;
+            if saved_bytes_per_weight <= 0.0
+                || (2.0 * m as f64) / saved_bytes_per_weight
+                    > ridge_flops_per_byte * Self::EFFICIENCY
+            {
+                break;
+            }
+            m = m.checked_add(1).context("FP8 channel m_max overflow")?;
+        }
+        Ok(Self {
+            sm,
+            sms,
+            clock_khz,
+            memory_bytes_per_second,
+            tc_flops_per_sm_clock: rate,
+            peak_tc_flops_per_second,
+            ridge_flops_per_byte,
+            efficiency: Self::EFFICIENCY,
+            m_max: m,
+        })
+    }
+
+    /// The last row count that takes the fused pass.
+    pub(crate) fn direct_rows(&self) -> usize {
+        self.m_max - 1
+    }
+}
+
 #[derive(Debug)]
 pub struct DequantSlot {
     pub offset_bytes: u64,
@@ -696,6 +778,90 @@ mod tests {
         info.clock_khz = 1_830_000;
         info.sms = 0;
         assert!(NvFp4MMaxPlan::derive(&info).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_channel_m_max_derivation() -> Result<()> {
+        for (name, sm, device, sms, clock_khz, bandwidth, want_m_max) in [
+            (
+                "RTX 4090",
+                89,
+                "NVIDIA GeForce RTX 4090",
+                128,
+                2_520_000,
+                1_008_096_000_000.0,
+                129,
+            ),
+            (
+                "A100",
+                80,
+                "NVIDIA A100-SXM4-40GB",
+                108,
+                1_410_000,
+                1_555_200_000_000.0,
+                151,
+            ),
+            (
+                "H100",
+                90,
+                "NVIDIA H100 80GB HBM3",
+                132,
+                1_755_000,
+                3_350_000_000_000.0,
+                129,
+            ),
+            (
+                "A4000",
+                86,
+                "NVIDIA RTX A4000",
+                48,
+                1_560_000,
+                448_064_000_000.0,
+                129,
+            ),
+            ("T4", 75, "Tesla T4", 40, 1_590_000, 320_000_000_000.0, 153),
+        ] {
+            let plan = Fp8ChannelMMaxPlan::derive(sm, device, sms, clock_khz, bandwidth)?;
+            assert_eq!(plan.m_max, want_m_max, "{name}");
+            assert_eq!(plan.direct_rows(), want_m_max - 1, "{name}");
+            assert_eq!(plan.efficiency, 0.5, "{name}");
+            // The rows rise with the ratio of the Tensor Core rate to the memory rate.
+            let half_bus = Fp8ChannelMMaxPlan::derive(sm, device, sms, clock_khz, bandwidth / 2.0)?;
+            assert!(
+                half_bus.direct_rows() > plan.direct_rows(),
+                "{name}: half the memory rate serves {} rows, not more than {}",
+                half_bus.direct_rows(),
+                plan.direct_rows()
+            );
+        }
+        assert!(
+            Fp8ChannelMMaxPlan::derive(70, "Tesla V100-SXM2-16GB", 80, 1_530_000, 9.0e11).is_err()
+        );
+        assert!(
+            Fp8ChannelMMaxPlan::derive(89, "NVIDIA GeForce RTX 4090", 0, 2_520_000, 1.0e12)
+                .is_err()
+        );
+        assert!(Fp8ChannelMMaxPlan::derive(89, "NVIDIA GeForce RTX 4090", 128, 0, 1.0e12).is_err());
+        assert!(
+            Fp8ChannelMMaxPlan::derive(89, "NVIDIA GeForce RTX 4090", 128, 2_520_000, 0.0).is_err()
+        );
+        assert!(
+            Fp8ChannelMMaxPlan::derive(89, "NVIDIA GeForce RTX 4090", 128, 2_520_000, f64::NAN)
+                .is_err()
+        );
+        assert!(
+            Fp8ChannelMMaxPlan::derive(89, "NVIDIA GeForce RTX 4090", 128, 2_520_000, 1.0e6)
+                .is_err()
+        );
+        // A GeForce Turing card runs F32 accumulation at half the rate of a T4: the same topology
+        // serves fewer rows.
+        let t4 = Fp8ChannelMMaxPlan::derive(75, "Tesla T4", 40, 1_590_000, 3.2e11)?;
+        let geforce =
+            Fp8ChannelMMaxPlan::derive(75, "NVIDIA GeForce RTX 2080", 40, 1_590_000, 3.2e11)?;
+        assert_eq!(t4.tc_flops_per_sm_clock, 1024);
+        assert_eq!(geforce.tc_flops_per_sm_clock, 512);
+        assert!(geforce.direct_rows() < t4.direct_rows());
         Ok(())
     }
 }

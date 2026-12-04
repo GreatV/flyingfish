@@ -988,6 +988,10 @@ pub(crate) struct Fp8Ops {
     /// fault is latched in it.
     #[cfg(feature = "cuda")]
     module: Arc<crate::backend::gpu::CudaModule>,
+    /// The fused per-channel MMA kernels and the plan that bounds their rows: from sm_80 on for
+    /// published BF16 (`!stored_half`), on sm_75 for stored F16 (`stored_half`) alone.
+    #[cfg(feature = "cuda")]
+    channel_mma: Option<Fp8ChannelMma>,
     #[cfg(feature = "cuda")]
     sm90_block: Option<[CudaFunction; 2]>,
     #[cfg(feature = "cuda")]
@@ -1003,6 +1007,123 @@ pub(crate) struct Fp8Ops {
     fake_quant: CudaFunction,
     native_block: [[CudaFunction; 2]; 2],
     accurate_block: CudaFunction,
+}
+
+/// A fused per-channel MMA kernel: its tile of activation rows by output channels, and the dynamic
+/// shared memory a block takes.
+#[cfg(feature = "cuda")]
+struct Fp8ChannelKernel {
+    function: CudaFunction,
+    rows: u32,
+    columns: u32,
+    shared_bytes: u32,
+}
+
+/// The fused per-channel MMA kernels by rising tile and the plan that bounds their rows.
+#[cfg(feature = "cuda")]
+struct Fp8ChannelMma {
+    kernels: Vec<Fp8ChannelKernel>,
+    plan: crate::linear_plan::Fp8ChannelMMaxPlan,
+}
+
+#[cfg(feature = "cuda")]
+impl Fp8ChannelMma {
+    /// The kernel of the first tile that holds `rows`, or that of the largest.
+    fn kernel_for(&self, rows: usize) -> &Fp8ChannelKernel {
+        self.kernels
+            .iter()
+            .find(|kernel| rows <= kernel.rows as usize)
+            .unwrap_or(&self.kernels[self.kernels.len() - 1])
+    }
+}
+
+/// The dynamic shared memory of `fp8_channel_mma_f16_m128` a block: the tables of its 64 output rows
+/// (32,768 bytes) and its two stages (24,576). The kernel traps on a launch that gives it less.
+#[cfg(feature = "cuda")]
+const FP8_CHANNEL_MMA_F16_SHARED_BYTES: u32 = 57_344;
+
+/// The fused per-channel MMA kernels and the plan that bounds their rows, loaded from the module
+/// instance the operator's other kernels come from, where the F16 kernel's store fault latches. The plan
+/// is derived here, once, from the device's SM count, clock and memory rate. From sm_80 on the BF16
+/// kernels of 64 and 128 rows serve published BF16 (`!stored_half`) alone; on sm_75 the F16 kernel of
+/// 128 rows serves stored F16 (`stored_half`) alone, with its dynamic shared memory set to the opt-in
+/// limit the device is checked for; below sm_75 or for the mismatched half there is none.
+#[cfg(feature = "cuda")]
+fn load_fp8_channel_mma(
+    ctx: &Arc<CudaContext>,
+    module: &Arc<crate::backend::gpu::CudaModule>,
+    stored_half: bool,
+) -> Result<Option<Fp8ChannelMma>> {
+    use cudarc::driver::sys::{CUdevice_attribute as A, CUfunction_attribute as F};
+    let sm = super::cubin::capability(ctx)?;
+    if sm < 75 || (sm < 80) != stored_half {
+        return Ok(None);
+    }
+    let sms = usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)
+        .context("invalid CUDA SM count")?;
+    let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
+    let memory_clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
+    let memory_bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
+    ensure!(
+        memory_clock_khz > 0 && memory_bus_bits > 0,
+        "invalid CUDA memory clock={memory_clock_khz} kHz bus={memory_bus_bits} bits"
+    );
+    let memory_bytes_per_second =
+        2.0 * (f64::from(memory_clock_khz) * 1000.0) * (f64::from(memory_bus_bits) / 8.0);
+    let plan = crate::linear_plan::Fp8ChannelMMaxPlan::derive(
+        sm,
+        &ctx.name()?,
+        sms,
+        clock_khz,
+        memory_bytes_per_second,
+    )?;
+    // A form: its export, its tile of activation rows by output channels, the dynamic shared memory a
+    // block takes, and the active blocks an SM its tile is sized for.
+    let forms: Vec<(&str, u32, u32, u32, u32)> = if sm >= 80 {
+        vec![
+            ("fp8_channel_mma_bf16_m64", 64, 128, 0, 3),
+            ("fp8_channel_mma_bf16_m128", 128, 128, 0, 2),
+        ]
+    } else {
+        vec![(
+            "fp8_channel_mma_f16_m128",
+            128,
+            64,
+            FP8_CHANNEL_MMA_F16_SHARED_BYTES,
+            1,
+        )]
+    };
+    let mut kernels = Vec::with_capacity(forms.len());
+    for (name, rows, columns, shared_bytes, resident) in forms {
+        let function = module.load_function(name)?;
+        if shared_bytes > 0 {
+            let optin = super::optin_shared_bytes(ctx)?;
+            ensure!(
+                optin >= shared_bytes as usize,
+                "{name} needs {shared_bytes} bytes of shared memory a block and the device allows {optin}"
+            );
+            super::set_max_dynamic_shared_bytes(&function, shared_bytes)?;
+        }
+        let active = function.occupancy_max_active_blocks_per_multiprocessor(
+            256,
+            shared_bytes as usize,
+            None,
+        )?;
+        ensure!(
+            function.max_threads_per_block()? >= 256
+                && function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
+                && active >= resident,
+            "{name} failed its 256-thread zero-spill residency check: {active} active blocks a SM of {resident}"
+        );
+        kernels.push(Fp8ChannelKernel {
+            function,
+            rows,
+            columns,
+            shared_bytes,
+        });
+    }
+    eprintln!("{}", serde_json::json!({"fp8_channel_prefill_plan": &plan}));
+    Ok(Some(Fp8ChannelMma { kernels, plan }))
 }
 
 /// Bound native codes/scales and prepared activations; storage remains caller-owned.
@@ -1243,6 +1364,14 @@ impl Fp8Ops {
         }
         Ok(plan)
     }
+    /// The rows a per-channel weight serves on its codes: the rows of its skinny table, and up to the
+    /// fused kernel's plan where that kernel is loaded.
+    #[cfg(feature = "cuda")]
+    pub(super) fn channel_direct_rows(&self) -> usize {
+        self.channel_mma
+            .as_ref()
+            .map_or(self.small[1].len(), |mma| mma.plan.direct_rows())
+    }
     #[cfg(feature = "cuda")]
     pub(super) fn require_rows(&self, rows: usize) -> Result<()> {
         ensure!(
@@ -1261,10 +1390,13 @@ impl Fp8Ops {
         Self::in_half(ctx, rows, super::cubin::capability(ctx)? < 80)
     }
     /// `stored_half` selects the per-channel kernels of the device's stored half: F16 below sm80,
-    /// where they read their activations and write their outputs as F16.
+    /// where they read their activations and write their outputs as F16. The fused MMA kernel comes
+    /// with them for the device's matching half: from sm80 on in published BF16 (`!stored_half`), on
+    /// sm75 in stored F16 (`stored_half`) alone.
     #[cfg(feature = "cuda")]
     fn in_half(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
         let mut ops = Self::published(ctx, rows)?;
+        ops.channel_mma = load_fp8_channel_mma(ctx, &ops.module, stored_half)?;
         if stored_half {
             ops.stored_half = true;
             let module = Arc::clone(&ops.module);
@@ -1333,6 +1465,7 @@ impl Fp8Ops {
                 module.load_function("fp8_dequant_bf16_per_channel")?,
             ],
             small: [load("")?, load("_per_channel")?],
+            channel_mma: None,
             sm90_block,
             sm120_block,
             shared_prefill_half: if super::cubin::capability(ctx)? == 75 {
@@ -1550,11 +1683,55 @@ impl Fp8Ops {
     ) -> Result<()> {
         let scale = Self::check(&codes, scale, layout)?;
         validate_call(codes.shape, x, &y.0)?;
-        self.require_rows(x.shape[0] as usize)?;
+        let (n, k) = (codes.shape[0] as usize, codes.shape[1] as usize);
+        let rows = x.shape[0] as usize;
+        let per_channel = matches!(layout, Fp8ScaleLayout::PerChannel);
+        if per_channel {
+            ensure!(
+                rows <= self.channel_direct_rows(),
+                "per-channel FP8 rows={rows} exceed the direct bound {} and need the materialized BF16 weight",
+                self.channel_direct_rows()
+            );
+        } else {
+            self.require_rows(rows)?;
+        }
         disjoint(&codes, &y.0)?;
         disjoint(&scale, &y.0)?;
-        let (n, k) = (codes.shape[0] as usize, codes.shape[1] as usize);
-        if matches!(layout, Fp8ScaleLayout::PerChannel) && x.shape[0] == 1 {
+        if per_channel && rows > self.small[1].len() {
+            let mma = self
+                .channel_mma
+                .as_ref()
+                .context("the fused per-channel MMA kernels are not loaded")?;
+            let kernel = mma.kernel_for(rows);
+            ensure!(
+                k.is_multiple_of(16),
+                "per-channel FP8 MMA requires K={k} divisible by 16"
+            );
+            let blocks = u64::from(x.shape[0].div_ceil(kernel.rows))
+                * u64::from(codes.shape[0].div_ceil(kernel.columns));
+            ensure!(
+                blocks <= i32::MAX as u64,
+                "FP8 channel MMA grid={blocks} exceeds i32::MAX"
+            );
+            unsafe {
+                stream
+                    .launch_builder(&kernel.function)
+                    .arg(&codes.ptr)
+                    .arg(&scale.ptr)
+                    .arg(&x.ptr)
+                    .arg(&y.0.ptr)
+                    .arg(&(x.shape[0] as i32))
+                    .arg(&(codes.shape[0] as i32))
+                    .arg(&(codes.shape[1] as i32))
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (blocks as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: kernel.shared_bytes,
+                    })?;
+            }
+            return Ok(());
+        }
+        if per_channel && x.shape[0] == 1 {
             let blocks = n.div_ceil(2) as u32;
             if self.gemv_split(n, k) == 4 {
                 ensure!(
@@ -2288,7 +2465,36 @@ impl BoundFfn {
     }
 }
 
+/// The rows a prefill batch runs on a weight's codes: NVFP4's bound, a per-channel FP8 weight's
+/// fused bound and otherwise the bound of the block-scaled kernels.
+#[cfg(feature = "cuda")]
+fn direct_rows(
+    weight: LinearWeightRef,
+    blas: &super::blas::Blas,
+) -> Result<std::ops::RangeInclusive<usize>> {
+    Ok(match weight {
+        LinearWeightRef::NvFp4 { .. } => blas.direct_quant_rows(),
+        LinearWeightRef::Fp8 {
+            layout: Fp8ScaleLayout::PerChannel,
+            ..
+        } => 1..=blas.fp8_ops()?.channel_direct_rows(),
+        _ => blas.direct_fp8_rows(),
+    })
+}
+
 impl LayerLinearPlan {
+    /// Whether a prefill batch of `rows` rows runs one of the layer's quantized projections on
+    /// its materialized weight.
+    #[cfg(feature = "cuda")]
+    pub fn materializes_at(&self, blas: &super::blas::Blas, rows: usize) -> Result<bool> {
+        for (weight, _) in &self.materialize {
+            if !direct_rows(*weight, blas)?.contains(&rows) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[cfg(feature = "rocm")]
     pub fn library_shapes(
         &self,
@@ -2335,7 +2541,11 @@ impl LayerLinearPlan {
     ) -> Result<Self> {
         #[cfg(feature = "cuda")]
         let needs_arena = plan.bytes > 0
-            && (catalog.linear_format != crate::model_spec::LinearFormat::NvFp4 || arena.is_some());
+            && (!matches!(
+                catalog.linear_format,
+                crate::model_spec::LinearFormat::NvFp4
+                    | crate::model_spec::LinearFormat::Fp8E4m3Channel
+            ) || arena.is_some());
         #[cfg(feature = "cuda")]
         if needs_arena {
             arena
@@ -2363,7 +2573,11 @@ impl LayerLinearPlan {
                     scale: Fp8ScaleRef::F32(_),
                     ..
                 } => None,
-                LinearWeightRef::NvFp4 { .. } if arena.is_none() => None,
+                LinearWeightRef::NvFp4 { .. }
+                | LinearWeightRef::Fp8 {
+                    layout: Fp8ScaleLayout::PerChannel,
+                    ..
+                } if arena.is_none() => None,
                 LinearWeightRef::Fp8 { .. } | LinearWeightRef::NvFp4 { .. } => {
                     let LinearWeightRef::Bf16(w) = plan.weight(
                         name,
@@ -2476,12 +2690,6 @@ impl LayerLinearPlan {
         Ok(())
     }
     pub fn prepare_native(&self, ops: &Fp8Ops, stream: &Arc<CudaStream>, rows: u32) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        let is_native = |projection: &BoundProjection| {
-            projection.prefill.is_none()
-                && matches!(projection.resident, LinearWeightRef::Fp8 { .. })
-        };
-        #[cfg(feature = "rocm")]
         let is_native = |projection: &BoundProjection| {
             matches!(
                 projection.resident,
@@ -2555,7 +2763,7 @@ impl LayerLinearPlan {
             let direct_bound = direct_plan_bound(
                 p.resident,
                 p.invariant_rows,
-                *blas.direct_fp8_rows().end(),
+                *direct_rows(p.resident, blas)?.end(),
                 *blas.direct_quant_rows().end(),
             );
             #[cfg(feature = "rocm")]
@@ -2675,14 +2883,10 @@ impl LayerLinearPlan {
         #[cfg(feature = "rocm")]
         let weight = p.resident;
         #[cfg(feature = "cuda")]
-        let direct_rows = if matches!(p.resident, LinearWeightRef::NvFp4 { .. }) {
-            blas.direct_quant_rows()
-        } else {
-            blas.direct_fp8_rows()
-        };
+        let direct = direct_rows(p.resident, blas)?;
         #[cfg(feature = "cuda")]
         let weight = if phase == crate::op_contract::ExecutionPhase::Prefill
-            && !direct_rows.contains(&(x.shape[0] as usize))
+            && !direct.contains(&(x.shape[0] as usize))
         {
             LinearWeightRef::Bf16(p.prefill.context(
                 "quantized projection has no materialization arena for rows >= direct bound",
@@ -4861,7 +5065,6 @@ mod tests {
                 .collect::<Vec<_>>();
             let codes = stream.clone_htod(code.data())?;
             let scales = stream.clone_htod(&scales)?;
-            let host_materialized = stream.clone_htod(&host_weight)?;
             let dequant = stream.alloc_zeros::<u8>(host_weight.len() * 2)?;
             let bytes = entry.bytes + scale_entry.bytes;
             let entries = [(name.clone(), entry), (scale_name.clone(), scale_entry)].into();
@@ -4910,7 +5113,23 @@ mod tests {
             defects += usize::from(weight_bad);
             for m in [1u32, 2, 3, 4, 5, 8, 32] {
                 plan.prepare(&blas, m)?;
-                let expected = if m <= crate::mtp::MAX_VERIFY_ROWS as u32 {
+                // The rows above the skinny kernels run the fused MMA kernel: their cells stand
+                // against an F64 oracle of the stored half, as in the fused kernel's own gate.
+                let stored = device.info.arch.fp16_stored_half();
+                let oracle = (m as usize > blas.fp8_ops()?.small[1].len()).then(|| {
+                    let weight: Vec<bf16> = host_weight
+                        .iter()
+                        .map(|&value| stored_half_word(value, stored))
+                        .collect();
+                    let fake: Vec<bf16> = host_fake
+                        .iter()
+                        .map(|&value| stored_half_word(value, stored))
+                        .collect();
+                    channel_mma_oracle(&weight, &fake, m as usize, k as usize, stored)
+                });
+                let expected = if oracle.is_some() {
+                    Vec::new()
+                } else {
                     // Every count the codes serve takes the GEMV's order, in the parts the SM
                     // count asks for.
                     let (n, k) = (n as usize, k as usize);
@@ -4926,21 +5145,6 @@ mod tests {
                         })
                         .collect::<Result<Vec<_>>>()?
                         .concat()
-                } else {
-                    let x = stream.clone_htod(&host_fake[..m as usize * k as usize])?;
-                    let y = stream.alloc_zeros::<bf16>(m as usize * n as usize)?;
-                    blas.linear_typed(
-                        ExecutionPhase::Prefill,
-                        LinearWeightRef::Bf16(view(
-                            &host_materialized,
-                            stream,
-                            [n, k],
-                            [u64::from(k), 1],
-                        )?),
-                        view(&x, stream, [m, k], [u64::from(k), 1])?,
-                        &mut TensorMut(view(&y, stream, [m, n], [u64::from(n), 1])?),
-                    )?;
-                    stream.clone_dtoh(&y)?
                 };
                 let torch = references.tensor(&format!("{op}_bf16_rows{m}"))?;
                 ensure!(
@@ -4989,11 +5193,36 @@ mod tests {
                     }
                     stream.synchronize()?;
                     let got = stream.clone_dtoh(&y)?;
-                    let bit_bad =
-                        crate::verify::bit_mismatches(&format!("fp8.{op}.bits"), &got, &expected)?;
+                    let (bit_bad, cells_out_of_bound) = match &oracle {
+                        Some(oracle) => {
+                            let mut out_of_bound = 0usize;
+                            let output_unit = stored_half_unit(stored);
+                            for (r, row) in got.chunks_exact(n as usize).enumerate() {
+                                for (c, &value) in row.iter().enumerate() {
+                                    let (sum, abs_sum) = oracle[c * m as usize + r];
+                                    out_of_bound += usize::from(fused_cell_out_of_bound(
+                                        stored_half_value(value, stored),
+                                        sum,
+                                        abs_sum,
+                                        output_unit,
+                                    ));
+                                }
+                            }
+                            (0, out_of_bound)
+                        }
+                        None => (
+                            crate::verify::bit_mismatches(
+                                &format!("fp8.{op}.bits"),
+                                &got,
+                                &expected,
+                            )?,
+                            0,
+                        ),
+                    };
                     let (max_abs, _) =
                         crate::verify::max_abs_rmse(&format!("fp8.{op}.torch"), &got, &torch)?;
-                    let mut bad = bit_bad > 0 || max_abs > f64::from(limit);
+                    let mut bad =
+                        bit_bad > 0 || cells_out_of_bound > 0 || max_abs > f64::from(limit);
                     if op == "o" {
                         let tap = taps.tensor("layer_03_mixer_out")?;
                         ensure!(
@@ -5016,7 +5245,7 @@ mod tests {
                         );
                     }
                     println!(
-                        "FP8_PROJECTION op={op} stored_weight=[{n},{k}] scale=[{n},1] rows={m} graph={graph} bit_mismatches={bit_bad} torch_max_abs={max_abs} limit={limit} {}",
+                        "FP8_PROJECTION op={op} stored_weight=[{n},{k}] scale=[{n},1] rows={m} graph={graph} bit_mismatches={bit_bad} cells_out_of_bound={cells_out_of_bound} torch_max_abs={max_abs} limit={limit} {}",
                         if bad { "DEFECT" } else { "PASS" }
                     );
                     defects += usize::from(bad);
@@ -5036,6 +5265,23 @@ mod tests {
             .zip(want)
             .filter(|(got, want)| u32::from(got.to_bits()) != **want)
             .count()
+    }
+
+    /// The F16 store fault of an fp8_linear module instance: its four bytes, cleared when `clear` is set.
+    #[cfg(feature = "cuda")]
+    fn stored_half_fault(
+        stream: &Arc<CudaStream>,
+        module: &Arc<crate::backend::gpu::CudaModule>,
+        clear: bool,
+    ) -> Result<[u8; 4]> {
+        let mut symbol = module.get_global("ff_fp16_store_fault", stream)?;
+        let bytes = stream.clone_dtoh(&symbol)?;
+        if clear {
+            stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
+        }
+        bytes.try_into().map_err(|bytes: Vec<u8>| {
+            anyhow::anyhow!("the fault symbol holds {} bytes, not 4", bytes.len())
+        })
     }
 
     /// The bits of `value` stored as F16.
@@ -5297,17 +5543,6 @@ mod tests {
         }
         // A stored value outside the F16 range latches the store fault of the module instance the F16
         // kernels were loaded from; each read clears it.
-        let module = &stored.module;
-        let read_fault = |clear: bool| -> Result<[u8; 4]> {
-            let mut symbol = module.get_global("ff_fp16_store_fault", stream)?;
-            let bytes = stream.clone_dtoh(&symbol)?;
-            if clear {
-                stream.memcpy_htod(&[0u8; 4], &mut symbol)?;
-            }
-            bytes.try_into().map_err(|bytes: Vec<u8>| {
-                anyhow::anyhow!("the fault symbol holds {} bytes, not 4", bytes.len())
-            })
-        };
         let (n, k) = (512usize, 2048usize);
         let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
         let one = bf16::from_bits(half::f16::from_f32(1.0).to_bits());
@@ -5345,7 +5580,7 @@ mod tests {
                     &mut TensorMut(view(&y, stream, [count as u32, n as u32], [n as u64, 1])?),
                 )?;
             }
-            let fault = read_fault(true)?;
+            let fault = stored_half_fault(stream, &stored.module, true)?;
             let set = fault != [0u8; 4];
             println!("FP8_STORED_HALF op=fault form={form} scale={scale} latched={set}");
             defects += usize::from(set != latched);
@@ -5385,6 +5620,747 @@ mod tests {
             "DEFECT stored-half forms: {defects} words differ from the F32 reference or faults not latched, {controls} controls failed"
         );
         Ok(())
+    }
+
+    /// An engine of 16 rows loads the block list and the per-channel skinny list whole. A per-channel
+    /// weight takes the GEMV for one row, a skinny kernel up to the rows of the operator's table, the
+    /// fused kernel above them up to its plan's last row, and is refused by name one row past it.
+    #[test]
+    #[ignore = "GPU window required; the per-channel direct bound"]
+    #[cfg(feature = "cuda")]
+    fn per_channel_rows_stop_at_the_direct_bound() -> Result<()> {
+        use super::super::moe::testing::view;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        unsafe {
+            device.ctx.disable_event_tracking();
+        }
+        let stream = &device.stream;
+        let ops = Fp8Ops::for_rows(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+        let (block_rows, channel_rows) = (ops.small[0].len(), ops.small[1].len());
+        ops.require_rows(crate::linear_plan::MAX_SKINNY_ROWS)?;
+        let direct = ops.channel_direct_rows();
+        let (n, k) = (512usize, 2048usize);
+        let past = direct + 1;
+        let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
+        let scales = stream.clone_htod(&vec![bf16::from_f32(1.0); n])?;
+        let inputs = stream.clone_htod(&vec![bf16::from_f32(0.5); past * k])?;
+        let project = |rows: usize| -> Result<()> {
+            let y = stream.alloc_zeros::<bf16>(rows * n)?;
+            ops.small_gemm(
+                stream,
+                view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?,
+                Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?),
+                Fp8ScaleLayout::PerChannel,
+                view(&inputs, stream, [rows as u32, k as u32], [k as u64, 1])?,
+                &mut TensorMut(view(&y, stream, [rows as u32, n as u32], [n as u64, 1])?),
+            )
+        };
+        let one = project(1).is_ok();
+        let bound = project(crate::linear_plan::MAX_SKINNY_ROWS).is_ok();
+        let fused_rows_launched = (crate::linear_plan::MAX_SKINNY_ROWS + 1..=direct)
+            .filter(|rows| project(*rows).is_err())
+            .count();
+        let refused = project(past).err().map(|error| error.to_string());
+        stream.synchronize()?;
+        // A layer of one per-channel projection with sixteen invariant rows bound: no row within
+        // the direct bound materializes, the first row above it does.
+        let cuda_ops = Ops::new(&device.ctx)?;
+        let mut blas = Blas::new(
+            &device,
+            &cuda_ops,
+            &std::env::temp_dir(),
+            Rc::new(Closure::new(false, "per-channel direct bound".into())),
+        )?;
+        blas.enable_fp8(&device.ctx)?;
+        blas.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+        let arena = stream.alloc_zeros::<bf16>(n * k)?;
+        let weight = LinearWeightRef::Fp8 {
+            codes: view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?,
+            scale: Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?),
+            layout: Fp8ScaleLayout::PerChannel,
+        };
+        let layer = LayerLinearPlan {
+            projections: [(
+                "projection.weight".to_owned(),
+                BoundProjection {
+                    resident: weight,
+                    prefill: Some(view(&arena, stream, [n as u32, k as u32], [k as u64, 1])?),
+                    native: Default::default(),
+                    invariant_rows: crate::linear_plan::MAX_SKINNY_ROWS,
+                },
+            )]
+            .into(),
+            materialize: vec![(
+                weight,
+                TensorMut(view(&arena, stream, [n as u32, k as u32], [k as u64, 1])?),
+            )],
+        };
+        let materialized_within = (1..=direct)
+            .filter(|rows| layer.materializes_at(&blas, *rows).unwrap_or(true))
+            .count();
+        let materialized_above = layer.materializes_at(&blas, past)?;
+        println!(
+            "FP8_CHANNEL_BOUND block_rows={block_rows} channel_rows={channel_rows} direct_rows={direct} one_row_launched={one} bound_rows_launched={bound} fused_rows_failed={fused_rows_launched} refused={refused:?} materialized_within={materialized_within} materialized_above={materialized_above}"
+        );
+        ensure!(
+            block_rows == crate::linear_plan::MAX_SKINNY_ROWS,
+            "the block list holds {block_rows} rows"
+        );
+        ensure!(
+            channel_rows == crate::linear_plan::MAX_SKINNY_ROWS,
+            "the per-channel list holds {channel_rows} rows"
+        );
+        ensure!(
+            one && bound && fused_rows_launched == 0,
+            "the per-channel rows within the bound did not launch: one={one} bound={bound} fused rows failed={fused_rows_launched}"
+        );
+        ensure!(
+            refused
+                .as_deref()
+                .is_some_and(|message| message.contains(&format!(
+                    "per-channel FP8 rows={past} exceed the direct bound {direct}"
+                ))),
+            "{past} rows were not refused by name: {refused:?}"
+        );
+        ensure!(
+            materialized_within == 0 && materialized_above,
+            "rows within the direct bound that materialize: {materialized_within}; the first row above it materializes: {materialized_above}"
+        );
+        // A per-channel FP8 layer bound without a materialization arena serves rows up to the
+        // direct bound on its codes and refuses direct + 1 by name.
+        let role = "self_attn.q_proj.weight";
+        let name = format!("model.layers.0.{role}");
+        let scale_name = format!("model.layers.0.{role}_scale");
+        let code_bytes = n * k;
+        let scale_bytes = n * std::mem::size_of::<bf16>();
+        let manifest = TensorManifest {
+            entries: [
+                (
+                    name.clone(),
+                    TensorEntry {
+                        dtype: safetensors::Dtype::F8_E4M3,
+                        shape: vec![n, k],
+                        shard: "synthetic.safetensors".into(),
+                        bytes: code_bytes,
+                        load: true,
+                        data_start: 0,
+                        data_offsets: [0, code_bytes as u64],
+                        scope: TensorScope::Text,
+                        layer: Some(0),
+                        role: role.into(),
+                        scale_name: Some(scale_name.clone()),
+                        quant: None,
+                        swap_halves: false,
+                    },
+                ),
+                (
+                    scale_name.clone(),
+                    TensorEntry {
+                        dtype: safetensors::Dtype::BF16,
+                        shape: vec![n, 1],
+                        shard: "synthetic.safetensors".into(),
+                        bytes: scale_bytes,
+                        load: true,
+                        data_start: 0,
+                        data_offsets: [0, scale_bytes as u64],
+                        scope: TensorScope::Text,
+                        layer: Some(0),
+                        role: format!("{role}_scale"),
+                        scale_name: None,
+                        quant: None,
+                        swap_halves: false,
+                    },
+                ),
+            ]
+            .into(),
+            resident_bytes: code_bytes + scale_bytes,
+        };
+        let dequant_plan = crate::linear_plan::LayerDequantPlan::from_manifest(
+            &manifest,
+            0,
+            crate::model_spec::LinearFormat::Fp8E4m3Channel,
+        )?;
+        let catalog = WeightCatalog {
+            #[cfg(feature = "cuda")]
+            dense: None,
+            linear_format: crate::model_spec::LinearFormat::Fp8E4m3Channel,
+            tensors: [
+                (name, StoredTensor::Bytes(codes)),
+                (scale_name, StoredTensor::Bf16(scales)),
+            ]
+            .into(),
+            manifest,
+            bytes: code_bytes + scale_bytes,
+            upload_content_sha256: None,
+            upload_hashed_bytes: None,
+            load_wall_ms: 0.0,
+            classic: None,
+        };
+        let elided = LayerLinearPlan::bind(&dequant_plan, &catalog, None, stream)?;
+        ensure!(
+            elided.materialize.is_empty()
+                && !elided.materializes_at(&blas, direct)?
+                && !elided.materializes_at(&blas, past)?,
+            "arena-elided per-channel layer must carry no materialization entries"
+        );
+        elided.prepare_native(blas.fp8_ops()?, stream, direct as u32)?;
+        elided.prepare(&blas, direct as u32)?;
+        for rows in [1usize, direct] {
+            let y = stream.alloc_zeros::<bf16>(rows * n)?;
+            elided.run(
+                &blas,
+                role,
+                ExecutionPhase::Prefill,
+                view(&inputs, stream, [rows as u32, k as u32], [k as u64, 1])?,
+                &mut TensorMut(view(&y, stream, [rows as u32, n as u32], [n as u64, 1])?),
+            )?;
+        }
+        let y_past = stream.alloc_zeros::<bf16>(past * n)?;
+        let elided_refused = elided
+            .run(
+                &blas,
+                role,
+                ExecutionPhase::Prefill,
+                view(&inputs, stream, [past as u32, k as u32], [k as u64, 1])?,
+                &mut TensorMut(view(
+                    &y_past,
+                    stream,
+                    [past as u32, n as u32],
+                    [n as u64, 1],
+                )?),
+            )
+            .err()
+            .map(|error| error.to_string());
+        ensure!(
+            elided_refused
+                .as_deref()
+                .is_some_and(|message| message.contains("no materialization arena")),
+            "arena-elided per-channel layer did not refuse {past} rows: {elided_refused:?}"
+        );
+        // Fused per-channel MMA loads only for the device's matching half: BF16 on sm_80+, F16 on sm_75.
+        let sm = super::super::cubin::capability(&device.ctx)?;
+        let published_ops = Fp8Ops::in_half(&device.ctx, 5, false)?;
+        let stored_ops = Fp8Ops::in_half(&device.ctx, 5, true)?;
+        ensure!(
+            published_ops.channel_mma.is_some() == (sm >= 80)
+                && stored_ops.channel_mma.is_some() == (sm == 75),
+            "fused per-channel MMA mismatch on sm={sm}: published={} stored={}",
+            published_ops.channel_mma.is_some(),
+            stored_ops.channel_mma.is_some()
+        );
+        if sm >= 80 {
+            ensure!(
+                stored_ops.channel_direct_rows() == 5,
+                "stored-half ops on sm={sm} reported direct bound {}",
+                stored_ops.channel_direct_rows()
+            );
+        } else if sm == 75 {
+            ensure!(
+                published_ops.channel_direct_rows() == 5,
+                "published ops on sm={sm} reported direct bound {}",
+                published_ops.channel_direct_rows()
+            );
+        }
+        Ok(())
+    }
+
+    /// The rounding of the device's stored half: 2^-11 in F16, 2^-8 in BF16.
+    #[cfg(feature = "cuda")]
+    fn stored_half_unit(stored: bool) -> f64 {
+        if stored {
+            2f64.powi(-11)
+        } else {
+            2f64.powi(-8)
+        }
+    }
+
+    /// `value` as a word of the device's stored half: F16 below sm_80, where `stored` is set, and
+    /// BF16 from sm_80 on.
+    #[cfg(feature = "cuda")]
+    fn stored_half_word(value: bf16, stored: bool) -> bf16 {
+        if stored {
+            bf16::from_bits(half::f16::from_f32(value.to_f32()).to_bits())
+        } else {
+            value
+        }
+    }
+
+    /// `word` of the device's stored half as F64.
+    #[cfg(feature = "cuda")]
+    fn stored_half_value(word: bf16, stored: bool) -> f64 {
+        if stored {
+            f64::from(half::f16::from_bits(word.to_bits()).to_f32())
+        } else {
+            f64::from(word.to_f32())
+        }
+    }
+
+    /// Whether a cell of the fused kernel lies outside its bound: an error beyond the absolute sum
+    /// of its products times 2^-14 and the sum's magnitude times `output_unit`, the rounding of the
+    /// stored half.
+    #[cfg(feature = "cuda")]
+    fn fused_cell_out_of_bound(value: f64, sum: f64, abs_sum: f64, output_unit: f64) -> bool {
+        let error = (value - sum).abs();
+        !error.is_finite() || error > abs_sum * 2f64.powi(-14) + sum.abs() * output_unit
+    }
+
+    /// F64 sums of `rows` activation rows with the weights `[n, k]`, each beside the absolute sum of
+    /// its products: `[(sum, abs_sum)]` in `[n, rows]` order. Every word is a BF16, or an F16 when
+    /// `stored` is set.
+    #[cfg(feature = "cuda")]
+    fn channel_mma_oracle(
+        weight: &[bf16],
+        x: &[bf16],
+        rows: usize,
+        k: usize,
+        stored: bool,
+    ) -> Vec<(f64, f64)> {
+        let word = |value: bf16| -> f32 {
+            if stored {
+                half::f16::from_bits(value.to_bits()).to_f32()
+            } else {
+                value.to_f32()
+            }
+        };
+        let lanes = std::thread::available_parallelism().map_or(1, usize::from);
+        let per = (weight.len() / k).div_ceil(lanes);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = weight
+                .chunks(per * k)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.chunks_exact(k)
+                            .flat_map(|row| {
+                                (0..rows).map(move |r| {
+                                    let input = &x[r * k..r * k + k];
+                                    let mut sum = 0.0f64;
+                                    let mut abs_sum = 0.0f64;
+                                    for (column, &value) in row.iter().enumerate() {
+                                        let product =
+                                            f64::from(word(value)) * f64::from(word(input[column]));
+                                        sum += product;
+                                        abs_sum += product.abs();
+                                    }
+                                    (sum, abs_sum)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().expect("an oracle thread panicked"))
+                .collect()
+        })
+    }
+
+    /// The per-channel rows of `Fp8Ops::small_gemm` against an F64 oracle: one row on the GEMV, the rows
+    /// of the operator's skinny table on the skinny kernels, the rows above them up to the plan's last row
+    /// on the fused MMA kernel, eager and captured, and the Blas dispatcher on the first row above the
+    /// table, 65 and the last row. The stored half of the device holds the
+    /// activations, the weights and the output: BF16 from sm80 on, F16 below. A cell's error is bounded by
+    /// `abs_sum * 2^-14 + |sum| * 2^-8`, or `2^-11` in the F16 form: at most 512 k16 steps of F32
+    /// accumulation, then the rounding of the stored output. On sm75, where the fused kernel reads its
+    /// weights from a table a row, a scale that overflows the unused codes of a row latches no fault,
+    /// and a NaN code or an overflowing code in a weight stores NaN and latches it.
+    #[test]
+    #[ignore = "GPU window required; the fused per-channel MMA kernels"]
+    #[cfg(feature = "cuda")]
+    fn channel_mma_gpu() -> Result<()> {
+        use super::super::moe::testing::view;
+        use crate::fp8::effective_weight;
+        use cudarc::driver::sys;
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let root = std::env::temp_dir().join(format!("ff-fp8-channel-mma-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        let result = (|| -> Result<()> {
+            let device = Device::new(0)?;
+            unsafe {
+                device.ctx.disable_event_tracking();
+            }
+            let stream = &device.stream;
+            let ops = Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &root,
+                Rc::new(Closure::new(false, "fused per-channel MMA gate".into())),
+            )?;
+            blas.enable_fp8(&device.ctx)?;
+            let fp8 = blas.fp8_ops()?;
+            let plan = &fp8
+                .channel_mma
+                .as_ref()
+                .context("the fused per-channel MMA kernels are not loaded")?
+                .plan;
+            let direct = fp8.channel_direct_rows();
+            ensure!(
+                direct == plan.direct_rows() && direct > crate::linear_plan::MAX_SKINNY_ROWS,
+                "the per-channel direct bound {direct} does not come from a loaded fused kernel"
+            );
+            // The stored half of the device holds the activations, the weights and the output: BF16 on
+            // sm80 and later, F16 below. `output_unit` is its rounding.
+            let stored = device.info.arch.fp16_stored_half();
+            let output_unit = stored_half_unit(stored);
+            let stored_half = |value: bf16| stored_half_word(value, stored);
+            let output_value = |word: bf16| stored_half_value(word, stored);
+            let out_of_bound = |value: f64, sum: f64, abs_sum: f64| {
+                fused_cell_out_of_bound(value, sum, abs_sum, output_unit)
+            };
+            println!(
+                "PASS FP8_CHANNEL_MMA_PLAN sm={} sms={} clock_khz={} memory_bytes_per_second={} ridge_flops_per_byte={} efficiency={} m_max={} direct_rows={}",
+                plan.sm,
+                plan.sms,
+                plan.clock_khz,
+                plan.memory_bytes_per_second,
+                plan.ridge_flops_per_byte,
+                plan.efficiency,
+                plan.m_max,
+                direct
+            );
+            let mut bits = 0x243f_6a88_85a3_08d3u64;
+            let mut next = move || {
+                bits ^= bits << 13;
+                bits ^= bits >> 7;
+                bits ^= bits << 17;
+                bits
+            };
+            let mut defects = 0usize;
+            let mut cells = 0usize;
+            let mut worst = 0.0f64;
+            // The four production projections; then a tail of N, a tail of K (16 modulo 32), and both
+            // tails on the smallest extents.
+            for (name, n, k) in [
+                ("q", 8192usize, 2048usize),
+                ("k", 512, 2048),
+                ("o", 2048, 4096),
+                ("down", 2048, 512),
+                ("n_tail", 1000, 2048),
+                ("k_tail", 512, 2064),
+                ("both_tails", 100, 16),
+            ] {
+                let codes: Vec<u8> = (0..n * k)
+                    .map(|_| (next() % 127) as u8 | ((next() & 1) as u8) << 7)
+                    .collect();
+                // A scale has eight significant bits, so a code times its scale does round in BF16, and
+                // neighbouring rows differ by at least a third.
+                let scales: Vec<bf16> = (0..n)
+                    .map(|row| {
+                        bf16::from_f32(
+                            (128 + 56 * (row % 2) + (row % 61) % 8) as f32 * 2f32.powi(-15),
+                        )
+                    })
+                    .collect();
+                let inputs: Vec<bf16> = (0..direct * k)
+                    .map(|_| stored_half(bf16::from_f32((next() % 2001) as f32 / 250.0 - 4.0)))
+                    .collect();
+                let weight: Vec<bf16> = codes
+                    .chunks(k)
+                    .zip(&scales)
+                    .flat_map(|(row, scale)| {
+                        row.iter()
+                            .map(move |&code| stored_half(effective_weight(code, *scale)))
+                    })
+                    .collect();
+                let oracle = channel_mma_oracle(&weight, &inputs, direct, k, stored);
+                let codes = stream.clone_htod(&codes)?;
+                let scales = stream.clone_htod(&scales)?;
+                let inputs = stream.clone_htod(&inputs)?;
+                let codes_view = || view(&codes, stream, [n as u32, k as u32], [k as u64, 1]);
+                let scale_view = || -> Result<Fp8ScaleRef> {
+                    Ok(Fp8ScaleRef::Bf16(view(
+                        &scales,
+                        stream,
+                        [n as u32, 1],
+                        [1, 1],
+                    )?))
+                };
+                let mut rows_list: Vec<usize> = [
+                    1,
+                    3,
+                    5,
+                    6,
+                    7,
+                    15,
+                    16,
+                    17,
+                    31,
+                    32,
+                    63,
+                    64,
+                    65,
+                    66,
+                    100,
+                    127,
+                    128,
+                    129,
+                    130,
+                    direct - 1,
+                    direct,
+                ]
+                .into_iter()
+                .filter(|&rows| rows <= direct)
+                .collect();
+                rows_list.sort_unstable();
+                rows_list.dedup();
+                for &rows in &rows_list {
+                    let kernel = if rows == 1 {
+                        "gemv"
+                    } else if rows <= fp8.small[1].len() {
+                        "skinny"
+                    } else if stored {
+                        "mma_f16_m128"
+                    } else if rows <= 64 {
+                        "mma_m64"
+                    } else {
+                        "mma_m128"
+                    };
+                    let canary = bf16::from_bits(0x7fc1);
+                    let y = stream.clone_htod(&vec![canary; rows * n])?;
+                    let x_view = view(&inputs, stream, [rows as u32, k as u32], [k as u64, 1])?;
+                    let y_view = || -> Result<TensorMut<bf16, 2>> {
+                        Ok(TensorMut(view(
+                            &y,
+                            stream,
+                            [rows as u32, n as u32],
+                            [n as u64, 1],
+                        )?))
+                    };
+                    let mut paths = vec![(false, false), (false, true)];
+                    if [crate::linear_plan::MAX_SKINNY_ROWS + 1, 65, direct].contains(&rows) {
+                        paths.push((true, false));
+                    }
+                    for (dispatcher, graph) in paths {
+                        let execute = || -> Result<()> {
+                            if dispatcher {
+                                blas.linear_typed_bound(
+                                    ExecutionPhase::Prefill,
+                                    LinearWeightRef::Fp8 {
+                                        codes: codes_view()?,
+                                        scale: scale_view()?,
+                                        layout: Fp8ScaleLayout::PerChannel,
+                                    },
+                                    x_view,
+                                    &mut y_view()?,
+                                    0,
+                                )
+                            } else {
+                                fp8.small_gemm(
+                                    stream,
+                                    codes_view()?,
+                                    scale_view()?,
+                                    Fp8ScaleLayout::PerChannel,
+                                    x_view,
+                                    &mut y_view()?,
+                                )
+                            }
+                        };
+                        if graph {
+                            stream.begin_capture(
+                                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                            )?;
+                            let run = execute();
+                            let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+                            run?;
+                            captured?
+                                .context("empty fused per-channel MMA graph")?
+                                .launch()?;
+                        } else {
+                            execute()?;
+                        }
+                        stream.synchronize()?;
+                        let got = stream.clone_dtoh(&y)?;
+                        let mut bad = 0usize;
+                        for r in 0..rows {
+                            for c in 0..n {
+                                let (sum, abs_sum) = oracle[c * direct + r];
+                                let value = output_value(got[r * n + c]);
+                                let error = (value - sum).abs();
+                                if out_of_bound(value, sum, abs_sum) {
+                                    bad += 1;
+                                } else if abs_sum > 0.0 {
+                                    worst = worst.max(error / abs_sum);
+                                }
+                            }
+                        }
+                        println!(
+                            "FP8_CHANNEL_MMA op={name} weight=[{n},{k}] scale=[{n},1] rows={rows} kernel={kernel} dispatcher={dispatcher} graph={graph} cells_out_of_bound={bad} {}",
+                            if bad > 0 { "DEFECT" } else { "PASS" }
+                        );
+                        defects += bad;
+                        cells += 1;
+                    }
+                }
+            }
+            // The row table of the sm75 kernel: an entry is the quiet NaN where its code is NaN or
+            // overflows the row's scale in F16. Building the table latches no fault; such a weight
+            // stores NaN in every output of its row and latches the fault there.
+            if stored {
+                let (n, k, rows) = (256usize, 2048usize, direct.min(64));
+                // Every third row has a scale of 256, with which a code of magnitude 256 or more
+                // overflows F16: those rows hold codes of magnitude below 0.06, so that their outputs
+                // stay inside F16 as well.
+                let scales: Vec<bf16> = (0..n)
+                    .map(|row| bf16::from_f32(if row % 3 == 0 { 256.0 } else { 2f32.powi(-7) }))
+                    .collect();
+                let codes: Vec<u8> = (0..n * k)
+                    .map(|index| {
+                        let code = (next() % 127) as u8 | ((next() & 1) as u8) << 7;
+                        if (index / k) % 3 == 0 {
+                            code & 0x9f
+                        } else {
+                            code
+                        }
+                    })
+                    .collect();
+                let inputs: Vec<bf16> = (0..rows * k)
+                    .map(|_| stored_half(bf16::from_f32((next() % 2001) as f32 / 250.0 - 4.0)))
+                    .collect();
+                let weight: Vec<bf16> = codes
+                    .chunks(k)
+                    .zip(&scales)
+                    .flat_map(|(row, scale)| {
+                        row.iter()
+                            .map(move |&code| stored_half(effective_weight(code, *scale)))
+                    })
+                    .collect();
+                let oracle = channel_mma_oracle(&weight, &inputs, rows, k, true);
+                let scales = stream.clone_htod(&scales)?;
+                let inputs = stream.clone_htod(&inputs)?;
+                let x_view = view(&inputs, stream, [rows as u32, k as u32], [k as u64, 1])?;
+                let project = |codes: &CudaSlice<u8>| -> Result<Vec<bf16>> {
+                    let y = stream.alloc_zeros::<bf16>(rows * n)?;
+                    fp8.small_gemm(
+                        stream,
+                        view(codes, stream, [n as u32, k as u32], [k as u64, 1])?,
+                        Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?),
+                        Fp8ScaleLayout::PerChannel,
+                        x_view,
+                        &mut TensorMut(view(&y, stream, [rows as u32, n as u32], [n as u64, 1])?),
+                    )?;
+                    stream.synchronize()?;
+                    Ok(stream.clone_dtoh(&y)?)
+                };
+                stored_half_fault(stream, &fp8.module, true)?;
+                let got = project(&stream.clone_htod(&codes)?)?;
+                let mut bad = 0usize;
+                for r in 0..rows {
+                    for c in 0..n {
+                        let (sum, abs_sum) = oracle[c * rows + r];
+                        bad +=
+                            usize::from(out_of_bound(output_value(got[r * n + c]), sum, abs_sum));
+                    }
+                }
+                let latched = stored_half_fault(stream, &fp8.module, true)? != [0u8; 4];
+                println!(
+                    "FP8_CHANNEL_MMA_TABLE case=nan_and_overflow_codes_unused rows={rows} cells_out_of_bound={bad} fault_latched={latched} {}",
+                    if bad == 0 && !latched {
+                        "PASS"
+                    } else {
+                        "DEFECT"
+                    }
+                );
+                defects += bad + usize::from(latched);
+                // An F16 word that is not a number.
+                let is_nan = |word: bf16| {
+                    let bits = u32::from(word.to_bits());
+                    (bits & 0x7c00) == 0x7c00 && (bits & 0x03ff) != 0
+                };
+                for (case, row, code) in [
+                    ("nan_code_in_a_weight", 1usize, 0x7fu8),
+                    ("overflowing_code_in_a_weight", 3, 0x7eu8),
+                ] {
+                    let mut poisoned = codes.clone();
+                    poisoned[row * k + 7] = code;
+                    let got = project(&stream.clone_htod(&poisoned)?)?;
+                    let nan_outputs = (0..rows).filter(|&r| is_nan(got[r * n + row])).count();
+                    let latched = stored_half_fault(stream, &fp8.module, true)? != [0u8; 4];
+                    println!(
+                        "FP8_CHANNEL_MMA_TABLE case={case} output_row={row} nan_outputs={nan_outputs} of {rows} fault_latched={latched} {}",
+                        if nan_outputs == rows && latched {
+                            "PASS"
+                        } else {
+                            "DEFECT"
+                        }
+                    );
+                    defects += rows - nan_outputs + usize::from(!latched);
+                }
+            }
+            let past = direct + 1;
+            let (n, k) = (256usize, 64usize);
+            let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
+            let scales = stream.clone_htod(&vec![bf16::from_f32(1.0); n])?;
+            let inputs = stream.clone_htod(&vec![bf16::from_f32(0.5); past * k])?;
+            let codes = view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?;
+            let scale = Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?);
+            let inputs = view(&inputs, stream, [past as u32, k as u32], [k as u64, 1])?;
+            let y = stream.alloc_zeros::<bf16>(past * n)?;
+            let mut output = TensorMut(view(&y, stream, [past as u32, n as u32], [n as u64, 1])?);
+            let weight = LinearWeightRef::Fp8 {
+                codes,
+                scale,
+                layout: Fp8ScaleLayout::PerChannel,
+            };
+            let refused = [
+                (
+                    fp8.small_gemm(
+                        stream,
+                        codes,
+                        scale,
+                        Fp8ScaleLayout::PerChannel,
+                        inputs,
+                        &mut output,
+                    )
+                    .err()
+                    .map(|error| error.to_string()),
+                    format!("per-channel FP8 rows={past} exceed the direct bound {direct}"),
+                ),
+                (
+                    blas.linear_typed_bound(
+                        ExecutionPhase::Prefill,
+                        weight,
+                        inputs,
+                        &mut output,
+                        0,
+                    )
+                    .err()
+                    .map(|error| error.to_string()),
+                    format!("direct FP8 rows={past} exceeds the bound={direct}"),
+                ),
+            ];
+            println!(
+                "FP8_CHANNEL_MMA_REFUSED direct_rows={direct} small_gemm={:?} dispatcher={:?}",
+                refused[0].0, refused[1].0
+            );
+            ensure!(
+                refused
+                    .iter()
+                    .all(|(message, text)| message.as_deref().is_some_and(|m| m.contains(text))),
+                "one row past the direct bound was not refused by name: {:?}",
+                refused.each_ref().map(|(message, _)| message)
+            );
+            println!(
+                "{} FP8_CHANNEL_MMA direct_rows={} cells={cells} defects={defects} worst_error_over_abs_sum={worst:e}",
+                if defects == 0 { "PASS" } else { "DEFECT" },
+                direct
+            );
+            ensure!(
+                defects == 0,
+                "fused per-channel MMA DEFECT cells={defects} of {cells}"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 
     #[test]

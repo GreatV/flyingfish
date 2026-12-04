@@ -3733,6 +3733,8 @@ impl Engine {
         let max_dequant_bytes = 0u64;
         #[cfg(feature = "cuda")]
         let mut arena_bytes = if model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4
+            || (model_spec.linear_format == crate::model_spec::LinearFormat::Fp8E4m3Channel
+                && model_spec.moe.is_none())
         {
             0u64
         } else {
@@ -3930,6 +3932,8 @@ impl Engine {
                 #[cfg(feature = "cuda")]
                 blas.direct_fp8_rows(),
                 #[cfg(feature = "cuda")]
+                || Ok(blas.fp8_ops()?.channel_direct_rows()),
+                #[cfg(feature = "cuda")]
                 || Ok(blas.nvfp4_ops()?.direct_max_rows()),
             )?;
             let solve_dense = |req: crate::prefill::WorkspaceRequest| {
@@ -3950,13 +3954,17 @@ impl Engine {
                 )
             };
             #[cfg(feature = "cuda")]
-            if model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4 {
+            if matches!(
+                model_spec.linear_format,
+                crate::model_spec::LinearFormat::NvFp4
+                    | crate::model_spec::LinearFormat::Fp8E4m3Channel
+            ) {
                 let dequant_bytes = usize::try_from(max_dequant_bytes)?;
                 let req_with_arena = crate::prefill::WorkspaceRequest {
                     fixed_transient_bytes: request
                         .fixed_transient_bytes
                         .checked_add(dequant_bytes)
-                        .context("NVFP4 arena reservation overflow")?,
+                        .context("materialization arena reservation overflow")?,
                     ..request
                 };
                 if capacity <= prompt_direct_max_rows
@@ -4960,11 +4968,15 @@ impl Engine {
             "HIP layer begin has invalid layer/rows"
         );
         #[cfg(feature = "cuda")]
-        if self.qwen.is_some()
-            && step.input == crate::backend::Input::Ids
-            && !self.blas.direct_quant_rows().contains(&step.rows)
+        if let Some(qwen) = self
+            .qwen
+            .as_mut()
+            .filter(|_| step.input == crate::backend::Input::Ids)
+            && qwen.layers[i]
+                .linear
+                .materializes_at(&self.blas, step.rows)?
         {
-            self.qwen.as_mut().context("Q38 runtime missing")?.layers[i]
+            qwen.layers[i]
                 .linear
                 .materialize(&self.blas, &self.device.stream)?;
         }
@@ -5474,13 +5486,13 @@ impl Engine {
         };
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         #[cfg(feature = "cuda")]
-        let quant_rows = if self.model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4
-            && self.blas.direct_quant_rows().contains(&rows)
-        {
-            rows
-        } else {
-            linear_rows
-        };
+        let quant_rows = crate::prefill::quant_linear_rows(
+            &self.model_spec.linear_format,
+            rows,
+            linear_rows,
+            self.blas.direct_quant_rows(),
+            || Ok(self.blas.fp8_ops()?.channel_direct_rows()),
+        )?;
         #[cfg(feature = "rocm")]
         let quant_rows = linear_rows;
         if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next
@@ -6160,7 +6172,7 @@ impl Engine {
                 {
                     self.blas.fp8_ops()?.fake_quant(
                         s,
-                        &mut TensorMut(matrix(&w.n, s, 0, linear_rows, hidden)?),
+                        &mut TensorMut(matrix(&w.n, s, 0, quant_rows, hidden)?),
                         Some(domain),
                     )?;
                 }
@@ -6347,7 +6359,7 @@ impl Engine {
                 {
                     self.blas.fp8_ops()?.fake_quant(
                         s,
-                        &mut TensorMut(matrix(&w.attn, s, 0, linear_rows, q_width as usize)?),
+                        &mut TensorMut(matrix(&w.attn, s, 0, quant_rows, q_width as usize)?),
                         Some(domain),
                     )?;
                 }
@@ -7168,13 +7180,13 @@ impl Engine {
         };
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         #[cfg(feature = "cuda")]
-        let quant_rows = if self.model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4
-            && self.blas.direct_quant_rows().contains(&rows)
-        {
-            rows
-        } else {
-            linear_rows
-        };
+        let quant_rows = crate::prefill::quant_linear_rows(
+            &self.model_spec.linear_format,
+            rows,
+            linear_rows,
+            self.blas.direct_quant_rows(),
+            || Ok(self.blas.fp8_ops()?.channel_direct_rows()),
+        )?;
         #[cfg(feature = "rocm")]
         let quant_rows = linear_rows;
         let domain = RowDomain {
