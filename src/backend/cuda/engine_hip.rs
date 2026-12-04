@@ -651,3 +651,84 @@ impl Engine {
         Ok(attention)
     }
 }
+
+impl Engine {
+    pub(super) fn finish_flint_profile(&self, _dir: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_media_architecture(arch: crate::model_spec::Architecture) -> Result<()> {
+        ensure!(
+            arch != crate::model_spec::Architecture::Gemma4,
+            "Gemma 4 media attention kernels are not built for HIP"
+        );
+        Ok(())
+    }
+
+    pub(super) fn uses_bucketed_prefill_head(&self, input: crate::backend::Input) -> bool {
+        input == crate::backend::Input::Ids
+            && self.model_spec.architecture == crate::model_spec::Architecture::Gemma4
+    }
+
+    pub(super) fn poison_on_step_error(&self) -> bool {
+        true
+    }
+
+    pub(super) fn workspace_spec_budget(&self) -> Option<crate::backend::SpecBudget> {
+        self.spec.as_ref().map(|_| self.spec_budget)
+    }
+
+    pub(super) fn prepare_workspace_prefill(&mut self) -> Result<()> {
+        if self.qwen.is_some() {
+            self.prepare_prefill_plans()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dense_checkpoint_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {
+        None
+    }
+
+    pub(super) fn diffusion_prefill(
+        &mut self,
+        _ids: &[u32],
+        _trace: Option<&mut crate::_trace::Trace>,
+        _keep: usize,
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub(super) fn dense_chunk_prefill(
+        &mut self,
+        _ids: &[u32],
+        _trace: Option<&mut crate::_trace::Trace>,
+        _keep: usize,
+        _after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub(super) fn diffusion_decode(&mut self, _graph: bool, _traced: bool) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub(super) fn check_draft_decode_graph(&self, _graph: bool) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_tree_rope(_spec: &super::engine_state::Spec) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_dspark_verification(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_dspark_proposal(&self) -> Result<()> {
+        Ok(())
+    }
+}

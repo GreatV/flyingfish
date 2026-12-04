@@ -1,7 +1,7 @@
 use super::{
     Engine, Work,
     dispatch::{LoadDispatch, SetupMode, load_dispatch, spec_workspace_rows},
-    engine_state::{HiddenCapture, Spec},
+    engine_state::{HiddenCapture, Spec, SpecPhase},
 };
 use crate::backend::{
     Event,
@@ -15,7 +15,7 @@ use crate::{
     config::Config,
     prefix_state::PrefixLogitsCache,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys;
 use half::bf16;
 use std::sync::Arc;
@@ -722,36 +722,35 @@ impl Engine {
 
 use super::dispatch::ClassicProjection;
 use crate::backend::gpu::CudaSlice;
+pub(super) enum ProjectionWeight<'a> {
+    Streamed(super::super::linear::LinearWeightRef),
+    Resident(Option<&'a CudaSlice<bf16>>),
+}
 pub(super) fn classic_weight<'a>(
     binding: (Option<&WeightCatalog>, usize, ClassicProjection),
     resident: Option<&'a CudaSlice<bf16>>,
-) -> Result<(
-    Option<super::super::linear::LinearWeightRef>,
-    Option<&'a CudaSlice<bf16>>,
-)> {
+) -> Result<ProjectionWeight<'a>> {
     let (catalog, layer, projection) = binding;
-    Ok((
-        catalog
-            .filter(|catalog| catalog.classic_layers() > 0)
-            .map(|catalog| catalog.classic_layer(layer))
-            .transpose()?
-            .map(|weights| match projection {
-                ClassicProjection::Qkv => weights.qkv,
-                ClassicProjection::Output => weights.o,
-                ClassicProjection::GateUp => weights.gu,
-                ClassicProjection::Down => weights.down,
-            }),
-        resident,
-    ))
+    let weight = catalog
+        .filter(|catalog| catalog.classic_layers() > 0)
+        .map(|catalog| catalog.classic_layer(layer))
+        .transpose()?
+        .map(|weights| match projection {
+            ClassicProjection::Qkv => weights.qkv,
+            ClassicProjection::Output => weights.o,
+            ClassicProjection::GateUp => weights.gu,
+            ClassicProjection::Down => weights.down,
+        });
+    Ok(match weight {
+        Some(w) => ProjectionWeight::Streamed(w),
+        None => ProjectionWeight::Resident(resident),
+    })
 }
 
 pub(super) fn classic_linear(
     blas: &Blas,
     stream: &Arc<CudaStream>,
-    (streamed, resident): (
-        Option<super::super::linear::LinearWeightRef>,
-        Option<&CudaSlice<bf16>>,
-    ),
+    weight: ProjectionWeight<'_>,
     x: &crate::backend::gpu::CudaView<'_, bf16>,
     y: &mut crate::backend::gpu::CudaViewMut<'_, bf16>,
     shape: crate::backend::setup::LinearShape,
@@ -761,12 +760,19 @@ pub(super) fn classic_linear(
         output,
         input,
     } = shape;
-    if let Some(weight) = streamed {
-        let weight = super::super::weights::SlotWeight::new(weight, stream)?;
-        blas.linear(&weight, x, y, rows, output, input)
-    } else {
-        let weight = resident.context("classic layer weight missing")?;
-        blas.linear(weight, x, y, rows, output, input)
+    match weight {
+        ProjectionWeight::Streamed(weight) => {
+            let weight = super::super::weights::SlotWeight::new(weight, stream)?;
+            blas.linear(&weight, x, y, rows, output, input)
+        }
+        ProjectionWeight::Resident(weight) => blas.linear(
+            weight.context("classic layer weight missing")?,
+            x,
+            y,
+            rows,
+            output,
+            input,
+        ),
     }
 }
 
@@ -860,5 +866,129 @@ impl Engine {
             serde_json::json!({"backend_setup":{"role":"tree","rows":rows,"attention":plan,"selection":selection,"calibration":measured}})
         );
         Ok(attention)
+    }
+}
+
+impl Engine {
+    pub(super) fn finish_flint_profile(&self, dir: &Path) -> Result<()> {
+        let profile = super::super::closure::Profile::new(
+            &self.config,
+            self.capacity,
+            self.chunk,
+            None,
+            dir,
+            None,
+            None,
+        )?;
+        let bucket = crate::backend::setup::attention_bucket(self.capacity)?;
+        let path = super::super::calibrate::cache_path(
+            &self.runtime,
+            &self.device.key,
+            bucket,
+            self.capacity,
+            super::super::calibrate::head_geometry(&self.config),
+        );
+        self.closure.preflight(&[path])?;
+        self.closure
+            .finish(profile, &self.runtime, self.device.key.clone())?;
+        Ok(())
+    }
+
+    pub(super) fn check_media_architecture(arch: crate::model_spec::Architecture) -> Result<()> {
+        let _ = arch;
+        Ok(())
+    }
+
+    pub(super) fn uses_bucketed_prefill_head(&self, input: crate::backend::Input) -> bool {
+        let _ = input;
+        false
+    }
+
+    pub(super) fn poison_on_step_error(&self) -> bool {
+        self.qwen.is_some()
+    }
+
+    pub(super) fn workspace_spec_budget(&self) -> Option<crate::backend::SpecBudget> {
+        Some(self.spec_budget)
+    }
+
+    pub(super) fn prepare_workspace_prefill(&mut self) -> Result<()> {
+        self.prepare_prefill_plans()
+    }
+
+    pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {
+        self.diffusion.as_ref().map(|_| self.canvas_logits_f32())
+    }
+
+    pub(super) fn diffusion_prefill(
+        &mut self,
+        ids: &[u32],
+        trace: Option<&mut crate::trace::Trace>,
+        keep: usize,
+    ) -> Result<Option<u32>> {
+        if self.diffusion.is_none() {
+            return Ok(None);
+        }
+        ensure!(keep == ids.len(), "Clover trace tail is not bound");
+        Ok(Some(self.prefill_diffusion(ids, trace)?))
+    }
+
+    pub(super) fn dense_chunk_prefill(
+        &mut self,
+        ids: &[u32],
+        trace: Option<&mut crate::trace::Trace>,
+        keep: usize,
+        after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
+    ) -> Result<Option<u32>> {
+        if ids.len() > self.chunk
+            && self.images.is_none()
+            && self.qwen.as_ref().is_some_and(|q| q.prompt.is_some())
+        {
+            return self
+                .prefill_dense_layers(ids, trace, keep, after_chunk)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn diffusion_decode(&mut self, graph: bool, traced: bool) -> Result<Option<u32>> {
+        if self.diffusion.is_none() {
+            return Ok(None);
+        }
+        ensure!(!traced, "Clover decode trace is not bound");
+        self.decode_diffusion(graph).map(Some)
+    }
+
+    pub(super) fn check_draft_decode_graph(&self, graph: bool) -> Result<()> {
+        ensure!(
+            !graph || self.spec.is_none(),
+            "graph decode is not declared for draft-enabled engines"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_tree_rope(spec: &super::engine_state::Spec) -> Result<()> {
+        spec.tree
+            .as_ref()
+            .context("tree state missing")?
+            .check_rope()?;
+        Ok(())
+    }
+
+    pub(super) fn check_dspark_verification(&self) -> Result<()> {
+        ensure!(
+            self.qwen.is_none() || self.model_spec.moe.is_some(),
+            "DSpark verification is not bound for {:?}",
+            self.model_spec.architecture
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_dspark_proposal(&self) -> Result<()> {
+        ensure!(
+            self.qwen.is_none(),
+            "Qwen DSpark proposal execution is not bound"
+        );
+        Ok(())
     }
 }

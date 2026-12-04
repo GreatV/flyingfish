@@ -577,11 +577,7 @@ impl Engine {
         })?;
         let rows = spec_workspace_rows(
             plan.chunk,
-            if cfg!(feature = "cuda") || self.spec.is_some() {
-                Some(self.spec_budget)
-            } else {
-                None
-            },
+            self.workspace_spec_budget(),
             self.spec
                 .as_ref()
                 .map(|spec| spec.draft.config.verify_rows())
@@ -605,9 +601,7 @@ impl Engine {
         self.grow_rows(rows, plan.chunk).with_context(|| {
             format!("allocate prefill workspace: required={required} available={available}")
         })?;
-        if cfg!(feature = "cuda") || self.qwen.is_some() {
-            self.prepare_prefill_plans()?;
-        }
+        self.prepare_workspace_prefill()?;
         self.poisoned = false;
         Ok(())
     }
@@ -732,7 +726,6 @@ impl Engine {
 
     pub fn weight_bytes(&self) -> usize {
         let extra = self.qwen.as_ref().map_or(0, qwen::Runtime::vision_bytes);
-        #[cfg(feature = "cuda")]
         if let Some(bytes) = self.dense_checkpoint_bytes() {
             return bytes + extra;
         }
@@ -740,7 +733,6 @@ impl Engine {
     }
 
     pub fn decode_weight_bytes(&self) -> usize {
-        #[cfg(feature = "cuda")]
         if let Some(bytes) = self.dense_checkpoint_bytes() {
             return bytes
                 - self
@@ -799,9 +791,8 @@ impl Engine {
 
     pub fn decode_logits(&self) -> Result<Vec<f32>> {
         self.logits_cache.read()?;
-        #[cfg(feature = "cuda")]
-        if self.diffusion.is_some() {
-            return self.canvas_logits_f32();
+        if let Some(values) = self.diffusion_logit_values() {
+            return values;
         }
         if let Some(logits) = &self.logits_f32 {
             return self

@@ -166,11 +166,7 @@ impl Engine {
                 && spec.linear_format == crate::model_spec::LinearFormat::Bf16,
             "media-aware dense placement requires a BF16 dense Qwen-family runtime"
         );
-        #[cfg(feature = "rocm")]
-        ensure!(
-            spec.architecture != crate::model_spec::Architecture::Gemma4,
-            "Gemma 4 media attention kernels are not built for HIP"
-        );
+        Self::check_media_architecture(spec.architecture)?;
         let plan = input.validate(&spec, capacity)?;
         if let Some(chunk) = requested_chunk
             && spec.architecture == crate::model_spec::Architecture::Gemma4
@@ -299,30 +295,8 @@ impl Engine {
         Ok(Some(engine))
     }
 
-    pub(super) fn finish_flint_calibration(&mut self, _dir: &Path, started: Instant) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        {
-            let profile = super::super::closure::Profile::new(
-                &self.config,
-                self.capacity,
-                self.chunk,
-                None,
-                _dir,
-                None,
-                None,
-            )?;
-            let bucket = crate::backend::setup::attention_bucket(self.capacity)?;
-            let path = super::super::calibrate::cache_path(
-                &self.runtime,
-                &self.device.key,
-                bucket,
-                self.capacity,
-                super::super::calibrate::head_geometry(&self.config),
-            );
-            self.closure.preflight(&[path])?;
-            self.closure
-                .finish(profile, &self.runtime, self.device.key.clone())?;
-        }
+    pub(super) fn finish_flint_calibration(&mut self, dir: &Path, started: Instant) -> Result<()> {
+        self.finish_flint_profile(dir)?;
         self.reset()?;
         self.prepare_graphs()?;
         self.closure.expect_captures(self.graphs.len())?;
@@ -404,7 +378,6 @@ impl Engine {
             self.capacity,
             |_info, capacity| calibrated.choose(capacity),
         )?;
-        #[cfg(feature = "cuda")]
         eprintln!(
             "{}",
             serde_json::json!({"backend_setup":{"rows":1,"device":setup.device,"selection":setup.selection,"attention":setup.attention,"calibration":calibrated}})
@@ -589,9 +562,7 @@ impl Engine {
         // HIP Gemma prefill heads execute at the bucket bound by prepare_prefill_rows.
         if step.head == Head::All
             && self.deepseek_ffn.is_none()
-            && !(cfg!(feature = "rocm")
-                && step.input == crate::backend::Input::Ids
-                && self.model_spec.architecture == crate::model_spec::Architecture::Gemma4)
+            && !self.uses_bucketed_prefill_head(step.input)
         {
             self.blas
                 .prepare(rows, self.config.vocab_size, self.config.hidden_size)?;
@@ -614,7 +585,7 @@ impl Engine {
         }
         let result = self.run_step_inner(step, trace);
         self.qwen_device_prefix = previous;
-        if (cfg!(feature = "rocm") || self.qwen.is_some()) && result.is_err() {
+        if result.is_err() && self.poison_on_step_error() {
             self.poisoned = true;
         }
         result
@@ -2005,16 +1976,14 @@ impl Engine {
     pub(super) fn prefill_inner(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut Trace>,
+        mut trace: Option<&mut Trace>,
         keep: usize,
     ) -> Result<u32> {
         if self.recurrent.is_some() {
             return self.prefill_recurrent(ids, ids.len(), trace, keep);
         }
-        #[cfg(feature = "cuda")]
-        if self.diffusion.is_some() {
-            ensure!(keep == ids.len(), "Clover trace tail is not bound");
-            return self.prefill_diffusion(ids, trace);
+        if let Some(token) = self.diffusion_prefill(ids, trace.as_deref_mut(), keep)? {
+            return Ok(token);
         }
         self.prefill_chunks(ids, trace, keep, |_, _| Ok(()))
     }
@@ -2058,12 +2027,10 @@ impl Engine {
         {
             return self.prefill_moe_chunks(ids, trace, keep, &mut after_chunk);
         }
-        #[cfg(feature = "cuda")]
-        if ids.len() > self.chunk
-            && self.images.is_none()
-            && self.qwen.as_ref().is_some_and(|q| q.prompt.is_some())
+        if let Some(token) =
+            self.dense_chunk_prefill(ids, trace.as_deref_mut(), keep, &mut after_chunk)?
         {
-            return self.prefill_dense_layers(ids, trace, keep, &mut after_chunk);
+            return Ok(token);
         }
         let trace_start = self.position + ids.len() - keep;
         let end = self.position + ids.len();
@@ -2169,11 +2136,7 @@ impl Engine {
     }
 
     pub(super) fn advance(&mut self, graph: bool, trace: Option<(&mut Trace, &str)>) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        ensure!(
-            !graph || self.spec.is_none(),
-            "graph decode is not declared for draft-enabled engines"
-        );
+        self.check_draft_decode_graph(graph)?;
 
         self.closure.assert_ready()?;
         ensure!(
@@ -2238,10 +2201,8 @@ impl Engine {
     }
 
     pub fn decode(&mut self, graph: bool, trace: Option<(&mut Trace, &str)>) -> Result<u32> {
-        #[cfg(feature = "cuda")]
-        if self.diffusion.is_some() {
-            ensure!(trace.is_none(), "Clover decode trace is not bound");
-            return self.decode_diffusion(graph);
+        if let Some(token) = self.diffusion_decode(graph, trace.is_some())? {
+            return Ok(token);
         }
         self.advance(graph, trace)?;
         let pending_next_token = self.token()?;
@@ -2499,11 +2460,7 @@ impl Engine {
             self.run_step(step, trace)?;
         }
         let spec = self.spec.as_ref().context("draft State is not enabled")?;
-        #[cfg(feature = "cuda")]
-        spec.tree
-            .as_ref()
-            .context("tree state missing")?
-            .check_rope()?;
+        Self::check_tree_rope(spec)?;
         let values = self
             .device
             .stream
@@ -2855,12 +2812,7 @@ impl Engine {
         mut trace: Option<&mut Trace>,
         prefix: &str,
     ) -> Result<crate::dspark::Round> {
-        #[cfg(feature = "cuda")]
-        ensure!(
-            self.qwen.is_none() || self.model_spec.moe.is_some(),
-            "DSpark verification is not bound for {:?}",
-            self.model_spec.architecture
-        );
+        self.check_dspark_verification()?;
         let transaction = self.model_spec.moe.is_some();
         let origin = self.position;
         let pending = self.pending_token;
@@ -3530,11 +3482,7 @@ impl Engine {
         prefix: &str,
         forced: Option<&[u32]>,
     ) -> Result<Vec<u32>> {
-        #[cfg(feature = "cuda")]
-        ensure!(
-            self.qwen.is_none(),
-            "Qwen DSpark proposal execution is not bound"
-        );
+        self.check_dspark_proposal()?;
         let spec = self.spec.as_mut().context("draft is not enabled")?;
         spec.draft.setup_attention(
             &self.device,
