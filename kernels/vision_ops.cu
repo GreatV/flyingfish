@@ -2078,18 +2078,6 @@ extern "C" __global__ void qkv_unpack_hm_bf16(
     qkv_unpack_hm_impl(packed, q_out, k_out, v_hm_out, batch, seq_len, heads, dim, parts);
 }
 
-extern "C" __global__ void conv3d_im2col_f16(
-    const __half* x, __half* a, uint32_t channels, uint32_t depth, uint32_t height,
-    uint32_t width, uint32_t k, uint64_t first, uint32_t rows, uint32_t layout) {
-    frame_im2col(x,a,channels,height,width,width,k,k,1,k/2,first,rows,layout,depth,true);
-}
-
-extern "C" __global__ void conv3d_im2col_f32(
-    const float* x, float* a, uint32_t channels, uint32_t depth, uint32_t height,
-    uint32_t width, uint32_t k, uint64_t first, uint32_t rows, uint32_t layout) {
-    frame_im2col(x,a,channels,height,width,width,k,k,1,k/2,first,rows,layout,depth,true);
-}
-
 extern "C" __global__ void sparse_gather_f16(
     const __half* x, const int32_t* neighbours, __half* columns,
     uint32_t sites, uint32_t channels, uint32_t first, uint32_t rows) {
