@@ -686,7 +686,13 @@ pub fn conditioning_layer(text_encoder: &Path) -> Result<usize> {
         .context("MAGI-2 text encoder has fewer than three layers")
 }
 
-/// The text encoder loaded for prompts of up to `capacity` tokens.
+/// The capacity `load_text_encoder` binds for a prompt of `rows` tokens: `rows` raised to the Q38 binding's minimum.
+#[cfg(feature = "cuda")]
+fn text_encoder_capacity(rows: usize) -> usize {
+    rows.max(crate::backend::cuda::engine::MIN_CAPACITY)
+}
+
+/// The text encoder loaded for prompts of up to `text_encoder_capacity(capacity)` tokens.
 #[cfg(feature = "cuda")]
 pub fn load_text_encoder(
     text_encoder: &Path,
@@ -703,7 +709,13 @@ pub fn load_text_encoder(
         runtime_dir: Some(options.runtime_dir),
         device_budget_gib: None,
     };
-    crate::model::Model::load(text_encoder, options.device, capacity, None, settings)
+    crate::model::Model::load(
+        text_encoder,
+        options.device,
+        text_encoder_capacity(capacity),
+        None,
+        settings,
+    )
 }
 
 /// Token ids and the BF16 conditioning `[tokens, hidden]` of `prompt`.
@@ -924,6 +936,20 @@ mod tests {
             special_row(&hidden, 2, &[3]).is_err(),
             "row outside the tokens accepted"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn text_encoder_capacity_meets_the_q38_binding_minimum() -> Result<()> {
+        let minimum = crate::backend::cuda::engine::MIN_CAPACITY;
+        for rows in [1, minimum - 1, minimum, MAX_TEXT_TOKENS] {
+            ensure!(
+                text_encoder_capacity(rows) == rows.max(minimum),
+                "{rows} tokens bind capacity {}",
+                text_encoder_capacity(rows)
+            );
+        }
         Ok(())
     }
 }

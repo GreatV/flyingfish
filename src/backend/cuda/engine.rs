@@ -69,6 +69,8 @@ mod mtp_generate;
 mod mtp_launch_tests;
 #[path = "engine_qwen.rs"]
 mod qwen;
+#[cfg(feature = "cuda")]
+pub(crate) use qwen::MIN_CAPACITY;
 #[path = "engine_recurrent.rs"]
 mod recurrent;
 #[path = "engine_vision.rs"]

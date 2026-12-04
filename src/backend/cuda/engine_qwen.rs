@@ -16,6 +16,8 @@ use crate::backend::cuda::{
 };
 /// The workspace alignment the default-chunk cap must preserve; the same value the budget call passes.
 const CHUNK_ALIGNMENT: usize = 32;
+/// The smallest capacity this binding admits.
+pub(crate) const MIN_CAPACITY: usize = 32;
 /// The default chunk is bounded by the largest alignment multiple at or under the CUDA gridDim.y/z limit the GDN prep pair launches rows on.
 pub(super) fn default_chunk(admitted: usize) -> usize {
     admitted.min(CUDA_GRID_YZ_MAX as usize / CHUNK_ALIGNMENT * CHUNK_ALIGNMENT)
@@ -3540,7 +3542,7 @@ impl Engine {
             .transpose()?
             .unwrap_or(0);
         ensure!(
-            capacity >= 32 && capacity <= model_spec.max_position as usize,
+            capacity >= MIN_CAPACITY && capacity <= model_spec.max_position as usize,
             "invalid Q38 capacity"
         );
         // Reject an incomplete operator plan before allocating model weights.
