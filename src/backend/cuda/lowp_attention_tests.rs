@@ -13,6 +13,7 @@ const TILE_SWAP_REL_L2: f64 = 0.01;
 
 #[test]
 fn lowp_tma_selects_sm120_only() -> Result<()> {
+    use crate::backend::tma::TensorMapElement::U8;
     assert_eq!(super::attention_cubin(89), "lowp_attention");
     assert_eq!(super::attention_cubin(80), "lowp_attention");
     assert_eq!(super::attention_cubin(86), "lowp_attention");
@@ -24,20 +25,28 @@ fn lowp_tma_selects_sm120_only() -> Result<()> {
         assert!(!super::attention_uses_tma(cap), "cap {cap}");
     }
     let (dims, strides, box_dims) =
-        super::lowp_tma_u8_geometry(0x1000, [128, 56, 128], [128, 128 * 56], [128, 1, 64])?;
+        U8.geometry_3d(0x1000, [128, 56, 128], [128, 128 * 56], [128, 1, 64])?;
     assert_eq!(dims, [128, 56, 128]);
     assert_eq!(strides, [128, 7168]);
     assert_eq!(box_dims, [128, 1, 64]);
-    let kv = super::lowp_tma_u8_geometry(0x2000, [128, 128, 56], [128, 128 * 128], [128, 64, 1])?;
+    let kv = U8.geometry_3d(0x2000, [128, 128, 56], [128, 128 * 128], [128, 64, 1])?;
     assert_eq!(kv.1, [128, 16384]);
     assert_eq!(kv.2, [128, 64, 1]);
-    assert!(super::lowp_tma_u8_geometry(0x1000, [128, 56, 128], [128, 7168], [64, 1, 64]).is_err());
     assert!(
-        super::lowp_tma_u8_geometry(0x1008, [128, 56, 128], [128, 7168], [128, 1, 64]).is_err()
+        U8.geometry_3d(0x1000, [128, 56, 128], [128, 7168], [64, 1, 64])
+            .is_err()
     );
-    assert!(super::lowp_tma_u8_geometry(0, [128, 56, 128], [128, 7168], [128, 1, 64]).is_err());
     assert!(
-        super::lowp_tma_u8_geometry(0x1000, [128, 56, 128], [128, 7169], [128, 1, 64]).is_err()
+        U8.geometry_3d(0x1008, [128, 56, 128], [128, 7168], [128, 1, 64])
+            .is_err()
+    );
+    assert!(
+        U8.geometry_3d(0, [128, 56, 128], [128, 7168], [128, 1, 64])
+            .is_err()
+    );
+    assert!(
+        U8.geometry_3d(0x1000, [128, 56, 128], [128, 7169], [128, 1, 64])
+            .is_err()
     );
     Ok(())
 }

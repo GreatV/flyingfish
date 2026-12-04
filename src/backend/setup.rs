@@ -51,6 +51,36 @@ impl std::fmt::Display for DeviceArchitecture {
     }
 }
 
+#[cfg(any(test, feature = "cuda"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Hopper {
+    pub(crate) tma: bool,
+    pub(crate) optin_shared_bytes: usize,
+}
+
+#[cfg(any(test, feature = "cuda"))]
+impl Hopper {
+    pub(crate) fn fits(self, shared_bytes: usize) -> bool {
+        self.tma && self.optin_shared_bytes >= shared_bytes
+    }
+
+    pub(crate) fn d128_eligible(self) -> bool {
+        self.fits(SM90_D128_SMEM_BYTES as usize)
+    }
+
+    pub(crate) fn d256_eligible(self) -> bool {
+        self.fits(SM90_D256_SMEM_BYTES as usize)
+    }
+
+    pub(crate) fn d512_eligible(self) -> bool {
+        self.fits(SM90_D512_SMEM_BYTES as usize)
+    }
+
+    pub(crate) fn d64_windows(self, video: bool, longest: u32) -> bool {
+        video && longest > 64 && self.fits(SM90_D64_SMEM_BYTES as usize)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub name: String,
@@ -521,31 +551,11 @@ impl DeviceArchitecture {
     }
 
     #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn sm90_wgmma_d128_eligible(&self, optin_shared_bytes: usize) -> bool {
-        *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D128_SMEM_BYTES as usize
-    }
-
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn sm90_wgmma_d256_eligible(&self, optin_shared_bytes: usize) -> bool {
-        *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D256_SMEM_BYTES as usize
-    }
-
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn sm90_wgmma_d512_eligible(&self, optin_shared_bytes: usize) -> bool {
-        *self == Self::Cuda(90) && optin_shared_bytes >= SM90_D512_SMEM_BYTES as usize
-    }
-
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn sm90_wgmma_d64_eligible(
-        &self,
-        video: bool,
-        longest_window: u32,
-        optin_shared_bytes: usize,
-    ) -> bool {
-        *self == Self::Cuda(90)
-            && video
-            && longest_window > 64
-            && optin_shared_bytes >= SM90_D64_SMEM_BYTES as usize
+    pub(crate) fn hopper(&self, optin_shared_bytes: usize) -> Hopper {
+        Hopper {
+            tma: *self == Self::Cuda(90),
+            optin_shared_bytes,
+        }
     }
 
     pub(crate) fn decoder_weight_narrow(&self, name: &str) -> DecoderNarrow {
@@ -1034,34 +1044,46 @@ mod long_tests {
         assert_eq!(hip.arch.vae_d64_window_symbol(true), VAE_D64_WINDOWS);
 
         let arch90 = DeviceArchitecture::Cuda(90);
-        assert!(arch90.sm90_wgmma_d128_eligible(232_448));
-        assert!(!arch90.sm90_wgmma_d128_eligible(166_912));
-        assert!(!info89.arch.sm90_wgmma_d128_eligible(232_448));
-        assert!(!DeviceArchitecture::Cuda(120).sm90_wgmma_d128_eligible(232_448));
-        assert!(arch90.sm90_wgmma_d64_eligible(true, 1797, 232_448));
-        assert!(!arch90.sm90_wgmma_d64_eligible(false, 1797, 232_448));
-        assert!(!arch90.sm90_wgmma_d64_eligible(true, 64, 232_448));
-        assert!(!arch90.sm90_wgmma_d64_eligible(true, 1797, 101_376));
-        assert!(!info89.arch.sm90_wgmma_d64_eligible(true, 1797, 232_448));
+        assert!(arch90.hopper(232_448).d128_eligible());
+        assert!(!arch90.hopper(166_912).d128_eligible());
+        assert!(!info89.arch.hopper(232_448).d128_eligible());
+        assert!(
+            !DeviceArchitecture::Cuda(120)
+                .hopper(232_448)
+                .d128_eligible()
+        );
+        assert!(arch90.hopper(232_448).d64_windows(true, 1797));
+        assert!(!arch90.hopper(232_448).d64_windows(false, 1797));
+        assert!(!arch90.hopper(232_448).d64_windows(true, 64));
+        assert!(!arch90.hopper(101_376).d64_windows(true, 1797));
+        assert!(!info89.arch.hopper(232_448).d64_windows(true, 1797));
         assert_eq!(SM90_D128_SINGLE_PV, "attention_sm90_d128_bidir_single_pv");
         assert_eq!(SM90_D128_CAUSAL, "attention_sm90_d128_causal");
         assert_eq!(SM90_D128_BIDIR, "attention_sm90_d128_bidir");
         assert_eq!(SM90_D128_PREFIX, "attention_sm90_d128_prefix");
         assert_eq!(SM90_D128_WINDOW, "attention_sm90_d128_window");
-        assert!(arch90.sm90_wgmma_d256_eligible(232_448));
-        assert!(arch90.sm90_wgmma_d256_eligible(196_736));
-        assert!(!arch90.sm90_wgmma_d256_eligible(196_735));
-        assert!(!info89.arch.sm90_wgmma_d256_eligible(232_448));
-        assert!(!DeviceArchitecture::Cuda(120).sm90_wgmma_d256_eligible(232_448));
+        assert!(arch90.hopper(232_448).d256_eligible());
+        assert!(arch90.hopper(196_736).d256_eligible());
+        assert!(!arch90.hopper(196_735).d256_eligible());
+        assert!(!info89.arch.hopper(232_448).d256_eligible());
+        assert!(
+            !DeviceArchitecture::Cuda(120)
+                .hopper(232_448)
+                .d256_eligible()
+        );
         assert_eq!(SM90_D256_CAUSAL, "attention_sm90_d256_causal");
         assert_eq!(SM90_D256_BIDIR, "attention_sm90_d256_bidir");
         assert_eq!(SM90_D256_WINDOW, "attention_sm90_d256_window");
         assert_eq!(SM90_D256_SYMMETRIC, "attention_sm90_d256_symmetric");
-        assert!(arch90.sm90_wgmma_d512_eligible(232_448));
-        assert!(arch90.sm90_wgmma_d512_eligible(213_120));
-        assert!(!arch90.sm90_wgmma_d512_eligible(213_119));
-        assert!(!info89.arch.sm90_wgmma_d512_eligible(232_448));
-        assert!(!DeviceArchitecture::Cuda(120).sm90_wgmma_d512_eligible(232_448));
+        assert!(arch90.hopper(232_448).d512_eligible());
+        assert!(arch90.hopper(213_120).d512_eligible());
+        assert!(!arch90.hopper(213_119).d512_eligible());
+        assert!(!info89.arch.hopper(232_448).d512_eligible());
+        assert!(
+            !DeviceArchitecture::Cuda(120)
+                .hopper(232_448)
+                .d512_eligible()
+        );
         assert_eq!(SM90_D512_CAUSAL, "attention_sm90_d512_causal");
         assert_eq!(SM90_D512_BIDIR, "attention_sm90_d512_bidir");
         assert_eq!(

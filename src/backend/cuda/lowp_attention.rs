@@ -295,90 +295,8 @@ fn attention_uses_tma(cap: u32) -> bool {
     cap == 120
 }
 
-#[cfg(any(feature = "cuda", test))]
-fn lowp_tma_u8_geometry(
-    base: u64,
-    dims: [usize; 3],
-    strides_elems: [usize; 2],
-    box_dims: [u32; 3],
-) -> Result<([u64; 3], [u64; 2], [u32; 3])> {
-    ensure!(
-        base != 0 && base.is_multiple_of(16),
-        "low-precision TMA base 0x{base:x} is not 16-byte aligned"
-    );
-    ensure!(
-        dims.iter().all(|&d| d > 0 && d <= u32::MAX as usize),
-        "low-precision TMA dimensions {dims:?} out of range"
-    );
-    ensure!(
-        box_dims[0] == 128 && box_dims.iter().all(|&b| b > 0 && b <= 256),
-        "low-precision TMA box {box_dims:?} requires a 128-byte inner slab"
-    );
-    let mut strides_bytes = [0u64; 2];
-    for (dst, elems) in strides_bytes.iter_mut().zip(strides_elems) {
-        let bytes = u64::try_from(elems).context("low-precision TMA stride")?;
-        ensure!(
-            bytes > 0 && bytes.is_multiple_of(16) && bytes < (1u64 << 40),
-            "low-precision TMA byte stride {bytes} violates 16B alignment or 40-bit limit"
-        );
-        *dst = bytes;
-    }
-    Ok((
-        [
-            u64::try_from(dims[0])?,
-            u64::try_from(dims[1])?,
-            u64::try_from(dims[2])?,
-        ],
-        strides_bytes,
-        box_dims,
-    ))
-}
-
 #[cfg(feature = "cuda")]
-#[repr(C, align(128))]
-#[derive(Clone, Copy)]
-struct LowpTensorMap(cudarc::driver::sys::CUtensorMap);
-
-#[cfg(feature = "cuda")]
-unsafe impl crate::backend::gpu::DeviceRepr for LowpTensorMap {}
-
-#[cfg(feature = "cuda")]
-fn encode_lowp_tma_u8(
-    base: u64,
-    dims: [usize; 3],
-    strides_elems: [usize; 2],
-    box_dims: [u32; 3],
-) -> Result<LowpTensorMap> {
-    use cudarc::driver::sys::{
-        CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
-        CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeTiled,
-    };
-    let (global_dim, global_strides, box_dim) =
-        lowp_tma_u8_geometry(base, dims, strides_elems, box_dims)?;
-    let element_strides = [1u32, 1, 1];
-    let mut map = CUtensorMap { opaque: [0; 16] };
-    let status = unsafe {
-        cuTensorMapEncodeTiled(
-            &mut map,
-            CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
-            3,
-            base as *mut std::ffi::c_void,
-            global_dim.as_ptr(),
-            global_strides.as_ptr(),
-            box_dim.as_ptr(),
-            element_strides.as_ptr(),
-            CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
-            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-            CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-        )
-    };
-    ensure!(
-        status == CUresult::CUDA_SUCCESS,
-        "cuTensorMapEncodeTiled failed: {status:?}"
-    );
-    Ok(LowpTensorMap(map))
-}
+use crate::backend::tma::TensorMapElement;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fp8Launch<'a> {
@@ -445,19 +363,19 @@ fn launch_fp8_tma(
         .rows
         .checked_mul(DIM)
         .context("low-precision TMA K stride")?;
-    let tmap_q = encode_lowp_tma_u8(
+    let tmap_q = TensorMapElement::U8.encode_3d(
         q_addr,
         [DIM, attn.heads, attn.rows],
         [DIM, q_stride],
         [DIM as u32, 1, 64],
     )?;
-    let tmap_k = encode_lowp_tma_u8(
+    let tmap_k = TensorMapElement::U8.encode_3d(
         k_addr,
         [DIM, attn.rows, attn.heads],
         [DIM, kv_stride],
         [DIM as u32, 64, 1],
     )?;
-    let tmap_v = encode_lowp_tma_u8(
+    let tmap_v = TensorMapElement::U8.encode_3d(
         v_addr,
         [DIM, attn.rows, attn.heads],
         [DIM, kv_stride],

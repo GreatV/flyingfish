@@ -630,6 +630,7 @@ pub struct Blas {
     skinny: CudaFunction,
     skinny_fault: Option<Arc<super::skinny_fault::StoreFault>>,
     skinny_device: (usize, usize),
+    memory_bytes_per_second: f64,
     skinny_plans: RefCell<BTreeMap<(usize, usize), SkinnyLaunch>>,
     invariant_rows: usize,
     plans: LinearPlans,
@@ -914,6 +915,7 @@ impl Blas {
             skinny,
             skinny_fault,
             skinny_device: (device.info.sms, device.info.l2_bytes),
+            memory_bytes_per_second: device.info.memory_bytes_per_second,
             skinny_plans: RefCell::new(BTreeMap::new()),
             invariant_rows: 0,
             plans: RefCell::new(BTreeMap::new()),
@@ -1386,7 +1388,7 @@ impl Blas {
             crate::linear_plan::MAX_SKINNY_ROWS
         );
         if self.fp8.is_some() {
-            let fp8 = super::linear::Fp8Ops::for_rows(ctx, rows)?;
+            let fp8 = super::linear::Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
             fp8.require_rows(rows)?;
             self.fp8 = Some(fp8);
         }
@@ -1398,10 +1400,8 @@ impl Blas {
     }
     pub(crate) fn enable_fp8(&mut self, ctx: &Arc<cudarc::driver::CudaContext>) -> Result<()> {
         ensure!(self.fp8.is_none(), "FP8 operators already bound");
-        let fp8 = match self.invariant_rows {
-            0 => crate::backend::gpu::linear::Fp8Ops::new(ctx)?,
-            rows => super::linear::Fp8Ops::for_rows(ctx, rows)?,
-        };
+        let rows = *self.direct_fp8_rows().end();
+        let fp8 = super::linear::Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
         fp8.require_rows(*self.direct_fp8_rows().end())?;
         self.fp8 = Some(fp8);
         Ok(())

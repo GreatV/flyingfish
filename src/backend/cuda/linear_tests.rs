@@ -90,50 +90,94 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn sm90_fp8_wgmma_tma_eligibility_and_layout() -> Result<()> {
-    assert_eq!(std::mem::size_of::<Fp8TensorMapArg>(), 128);
-    assert!(std::mem::align_of::<Fp8TensorMapArg>() >= 64);
+    use crate::backend::tma::u8_matrix_geometry;
+    let hopper = |sm, optin| DeviceArchitecture::Cuda(sm).hopper(optin);
+    assert_eq!(std::mem::size_of::<TensorMapArg>(), 128);
+    assert!(std::mem::align_of::<TensorMapArg>() >= 64);
     assert!(sm90_fp8_wgmma_eligible(
-        90, 232_448, 17, 4096, 0x1000, 0x2000
+        hopper(90, 232_448),
+        17,
+        4096,
+        0x1000,
+        0x2000
     ));
-    assert!(sm90_fp8_wgmma_eligible(90, 131_200, 9, 32, 0x1000, 0x2000));
-    assert!(!sm90_fp8_wgmma_eligible(
-        89, 232_448, 17, 4096, 0x1000, 0x2000
-    ));
-    assert!(!sm90_fp8_wgmma_eligible(
-        120, 232_448, 17, 4096, 0x1000, 0x2000
-    ));
-    assert!(!sm90_fp8_wgmma_eligible(
-        90, 101_376, 17, 4096, 0x1000, 0x2000
-    ));
-    assert!(!sm90_fp8_wgmma_eligible(
-        90, 232_448, 8, 4096, 0x1000, 0x2000
+    assert!(sm90_fp8_wgmma_eligible(
+        hopper(90, 131_200),
+        9,
+        32,
+        0x1000,
+        0x2000
     ));
     assert!(!sm90_fp8_wgmma_eligible(
-        90, 232_448, 17, 261, 0x1000, 0x2000
+        hopper(89, 232_448),
+        17,
+        4096,
+        0x1000,
+        0x2000
     ));
     assert!(!sm90_fp8_wgmma_eligible(
-        90, 232_448, 17, 69, 0x1000, 0x2000
+        hopper(120, 232_448),
+        17,
+        4096,
+        0x1000,
+        0x2000
     ));
     assert!(!sm90_fp8_wgmma_eligible(
-        90, 232_448, 17, 4096, 0x1008, 0x2000
+        hopper(90, 101_376),
+        17,
+        4096,
+        0x1000,
+        0x2000
     ));
     assert!(!sm90_fp8_wgmma_eligible(
-        90, 232_448, 17, 4096, 0x1000, 0x2008
+        hopper(90, 232_448),
+        8,
+        4096,
+        0x1000,
+        0x2000
+    ));
+    assert!(!sm90_fp8_wgmma_eligible(
+        hopper(90, 232_448),
+        17,
+        261,
+        0x1000,
+        0x2000
+    ));
+    assert!(!sm90_fp8_wgmma_eligible(
+        hopper(90, 232_448),
+        17,
+        69,
+        0x1000,
+        0x2000
+    ));
+    assert!(!sm90_fp8_wgmma_eligible(
+        hopper(90, 232_448),
+        17,
+        4096,
+        0x1008,
+        0x2000
+    ));
+    assert!(!sm90_fp8_wgmma_eligible(
+        hopper(90, 232_448),
+        17,
+        4096,
+        0x1000,
+        0x2008
     ));
 
     assert_eq!(
-        sm90_fp8_tma_geometry(0x1000, 4096, 1536)?,
+        u8_matrix_geometry(0x1000, 4096, 1536, 128)?,
         ([4096, 1536], [4096], [128, 128])
     );
     assert_eq!(
-        sm90_fp8_tma_geometry(0x2000, 32, 64)?,
+        u8_matrix_geometry(0x2000, 32, 64, 128)?,
         ([32, 64], [32], [128, 128])
     );
-    assert!(sm90_fp8_tma_geometry(0, 4096, 1536).is_err());
-    assert!(sm90_fp8_tma_geometry(0x1008, 4096, 1536).is_err());
-    assert!(sm90_fp8_tma_geometry(0x1000, 261, 259).is_err());
-    assert!(sm90_fp8_tma_geometry(0x1000, 0, 64).is_err());
-    assert!(sm90_fp8_tma_geometry(0x1000, 64, 0).is_err());
+    assert!(u8_matrix_geometry(0, 4096, 1536, 128).is_err());
+    assert!(u8_matrix_geometry(0x1008, 4096, 1536, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 261, 259, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 0, 64, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 64, 0, 128).is_err());
 
     if super::super::cubin::arches().contains(&90) {
         let bytes =
@@ -157,7 +201,7 @@ fn nvfp4_hopper_identity_gpu() -> Result<()> {
     let d = Device::new(0)?;
     let stream = &d.stream;
     let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
-    let hopper = HopperNvFp4::bind(&d.ctx)?;
+    let hopper = HopperNvFp4::bind(&d)?;
     for (m, n, k) in [
         (64usize, 128usize, 64usize),
         (64, 256, 128),
@@ -2208,8 +2252,13 @@ fn channel_stored_half_gpu() -> Result<()> {
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
     )?;
     let rows = crate::linear_plan::MAX_SKINNY_ROWS;
-    let published = Fp8Ops::in_half(&device.ctx, rows, false)?;
-    let stored = Fp8Ops::in_half(&device.ctx, rows, true)?;
+    let published = Fp8Ops::in_half(
+        &device.ctx,
+        rows,
+        false,
+        device.info.memory_bytes_per_second,
+    )?;
+    let stored = Fp8Ops::in_half(&device.ctx, rows, true, device.info.memory_bytes_per_second)?;
     let mut bits = 0x243f_6a88_85a3_08d3u64;
     let mut next = move || {
         bits ^= bits << 13;
@@ -2330,8 +2379,13 @@ fn channel_stored_half_gpu() -> Result<()> {
                 .map(|sum| (u32::from(bf16::from_f32(*sum).to_bits()), f16_bits(*sum)))
                 .unzip();
             let mut forced = [
-                Fp8Ops::in_half(&device.ctx, rows, false)?,
-                Fp8Ops::in_half(&device.ctx, rows, true)?,
+                Fp8Ops::in_half(
+                    &device.ctx,
+                    rows,
+                    false,
+                    device.info.memory_bytes_per_second,
+                )?,
+                Fp8Ops::in_half(&device.ctx, rows, true, device.info.memory_bytes_per_second)?,
             ];
             for ops in &mut forced {
                 ops.split_forced = true;
@@ -2482,7 +2536,7 @@ fn channel_stored_half_gpu() -> Result<()> {
     let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
     let scales = stream.clone_htod(&vec![bf16::from_f32(1.0); n])?;
     let inputs = stream.clone_htod(&vec![bf16::from_f32(0.5); k])?;
-    let mut forced = Fp8Ops::in_half(&device.ctx, rows, true)?;
+    let mut forced = Fp8Ops::in_half(&device.ctx, rows, true, device.info.memory_bytes_per_second)?;
     forced.split_forced = true;
     let y = stream.alloc_zeros::<bf16>(n)?;
     let refused = forced
@@ -2531,7 +2585,11 @@ fn per_channel_rows_stop_at_the_direct_bound() -> Result<()> {
         device.ctx.disable_event_tracking();
     }
     let stream = &device.stream;
-    let ops = Fp8Ops::for_rows(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+    let ops = Fp8Ops::for_rows(
+        &device.ctx,
+        crate::linear_plan::MAX_SKINNY_ROWS,
+        device.info.memory_bytes_per_second,
+    )?;
     let (block_rows, channel_rows) = (ops.small[0].len(), ops.small[1].len());
     ops.require_rows(crate::linear_plan::MAX_SKINNY_ROWS)?;
     let direct = ops.channel_direct_rows();
@@ -2735,8 +2793,9 @@ fn per_channel_rows_stop_at_the_direct_bound() -> Result<()> {
     );
     // Fused per-channel MMA loads only for the device's matching half: BF16 on sm_80+, F16 on sm_75.
     let sm = super::super::cubin::capability(&device.ctx)?;
-    let published_ops = Fp8Ops::in_half(&device.ctx, 5, false)?;
-    let stored_ops = Fp8Ops::in_half(&device.ctx, 5, true)?;
+    let published_ops =
+        Fp8Ops::in_half(&device.ctx, 5, false, device.info.memory_bytes_per_second)?;
+    let stored_ops = Fp8Ops::in_half(&device.ctx, 5, true, device.info.memory_bytes_per_second)?;
     ensure!(
         published_ops.channel_mma.is_some() == (sm >= 80)
             && stored_ops.channel_mma.is_some() == (sm == 75),

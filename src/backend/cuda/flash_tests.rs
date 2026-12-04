@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "cuda")]
+use crate::backend::tma::TensorMapElement::Bf16;
 
 #[test]
 fn disjoint_windows_enforce_capacity_and_ragged_bounds() -> Result<()> {
@@ -26,33 +28,7 @@ fn disjoint_windows_enforce_capacity_and_ragged_bounds() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
-#[test]
-fn sm90_tma_tensor_map_layout_and_alignment() -> Result<()> {
-    assert_eq!(std::mem::size_of::<TensorMapArg>(), 128);
-    assert!(std::mem::align_of::<TensorMapArg>() >= 64);
-    assert_eq!(
-        sm90_tma_geometry(0x1000, [128, 30, 4437], [128, 3840], [64, 1, 64])?,
-        ([128, 30, 4437], [256, 7680], [64, 1, 64])
-    );
-    assert_eq!(
-        sm90_tma_geometry(0x2000, [64, 1797, 32], [64, 1797 * 64], [64, 128, 1])?,
-        ([64, 1797, 32], [128, 1797 * 128], [64, 128, 1])
-    );
-    assert!(sm90_tma_geometry(0, [128, 30, 64], [128, 3840], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x1008, [128, 30, 64], [128, 3840], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x1000, [128, 30, 64], [128, 3844], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x1000, [128, 30, 64], [128, 3840], [32, 1, 64]).is_err());
-    if super::super::cubin::arches().contains(&90) {
-        let bytes = super::super::cubin::bytes("attention_sm90", 90)
-            .context("attention_sm90 sm_90 cubin missing")?;
-        assert_eq!(&bytes[..4], b"\x7fELF");
-    }
-    if super::super::cubin::arches().contains(&89) {
-        assert!(super::super::cubin::bytes("attention_sm90", 89).is_none());
-    }
-    Ok(())
-}
+include!("tma_tests.rs");
 
 struct Sm90TileQuery {
     mode: u8,
@@ -581,7 +557,7 @@ fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
     );
     let optin = super::super::optin_shared_bytes(&ctx)?;
     ensure!(
-        DeviceArchitecture::Cuda(sm).sm90_wgmma_d128_eligible(optin),
+        DeviceArchitecture::Cuda(sm).hopper(optin).d128_eligible(),
         "RUNNER_FAIL sm90 opt-in SMEM {optin} below D128 requirement"
     );
     // SAFETY: all allocations, copies and launches use this one stream.
@@ -699,18 +675,33 @@ fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
 #[test]
 fn sm90_d256_tma_geometry_and_symmetric_tile_bounds() -> Result<()> {
     assert_eq!(
-        sm90_tma_geometry(0x4000, [256, 24, 1536], [256, 24 * 256 + 128], [64, 1, 64])?,
+        Bf16.geometry_3d(0x4000, [256, 24, 1536], [256, 24 * 256 + 128], [64, 1, 64])?,
         ([256, 24, 1536], [512, 12_544], [64, 1, 64])
     );
     assert_eq!(
-        sm90_tma_geometry(0x8000, [256, 4096, 4], [256, 4096 * 256], [64, 64, 1])?,
+        Bf16.geometry_3d(0x8000, [256, 4096, 4], [256, 4096 * 256], [64, 64, 1])?,
         ([256, 4096, 4], [512, 2_097_152], [64, 64, 1])
     );
-    assert!(sm90_tma_geometry(0x4008, [256, 24, 64], [256, 6144], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x4000, [256, 24, 64], [256, 6148], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x4000, [256, 24, 64], [256, 6144], [32, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x4000, [256, 0, 64], [256, 6144], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x4000, [256, 4096, 4], [256, 4096 * 256], [64, 512, 1]).is_err());
+    assert!(
+        Bf16.geometry_3d(0x4008, [256, 24, 64], [256, 6144], [64, 1, 64])
+            .is_err()
+    );
+    assert!(
+        Bf16.geometry_3d(0x4000, [256, 24, 64], [256, 6148], [64, 1, 64])
+            .is_err()
+    );
+    assert!(
+        Bf16.geometry_3d(0x4000, [256, 24, 64], [256, 6144], [32, 1, 64])
+            .is_err()
+    );
+    assert!(
+        Bf16.geometry_3d(0x4000, [256, 0, 64], [256, 6144], [64, 1, 64])
+            .is_err()
+    );
+    assert!(
+        Bf16.geometry_3d(0x4000, [256, 4096, 4], [256, 4096 * 256], [64, 512, 1])
+            .is_err()
+    );
     let cases = [
         (0u8, 128, 64, 0, 0, 1024, 0, 0, (0, 2)),
         (0, 128, 64, 128, 67, 260, 0, 0, (0, 5)),
@@ -794,7 +785,7 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
     );
     let optin = super::super::optin_shared_bytes(&ctx)?;
     ensure!(
-        DeviceArchitecture::Cuda(sm).sm90_wgmma_d256_eligible(optin),
+        DeviceArchitecture::Cuda(sm).hopper(optin).d256_eligible(),
         "RUNNER_FAIL sm90 opt-in SMEM {optin} below D256 requirement"
     );
     // SAFETY: all allocations, copies and launches use this one stream.
@@ -1013,16 +1004,25 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
 #[test]
 fn sm90_d512_tma_geometry_and_tile_bounds() -> Result<()> {
     assert_eq!(
-        sm90_tma_geometry(0x4000, [512, 16, 193], [512, 16 * 512 + 64], [64, 1, 64])?,
+        Bf16.geometry_3d(0x4000, [512, 16, 193], [512, 16 * 512 + 64], [64, 1, 64])?,
         ([512, 16, 193], [1024, 16_512], [64, 1, 64])
     );
     assert_eq!(
-        sm90_tma_geometry(0x8000, [512, 4096, 2], [512, 4096 * 512], [64, 64, 1])?,
+        Bf16.geometry_3d(0x8000, [512, 4096, 2], [512, 4096 * 512], [64, 64, 1])?,
         ([512, 4096, 2], [1024, 4_194_304], [64, 64, 1])
     );
-    assert!(sm90_tma_geometry(0x4008, [512, 16, 64], [512, 8192], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x4000, [512, 16, 64], [512, 8196], [64, 1, 64]).is_err());
-    assert!(sm90_tma_geometry(0x4000, [512, 16, 64], [512, 8192], [32, 1, 64]).is_err());
+    assert!(
+        Bf16.geometry_3d(0x4008, [512, 16, 64], [512, 8192], [64, 1, 64])
+            .is_err()
+    );
+    assert!(
+        Bf16.geometry_3d(0x4000, [512, 16, 64], [512, 8196], [64, 1, 64])
+            .is_err()
+    );
+    assert!(
+        Bf16.geometry_3d(0x4000, [512, 16, 64], [512, 8192], [32, 1, 64])
+            .is_err()
+    );
     for (mode, qstart, start_pos, keys, expected) in [
         (0u8, 0usize, 0usize, 1024usize, (0usize, 1usize)),
         (0, 64, 67, 260, (0, 4)),
@@ -1091,7 +1091,7 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
     );
     let optin = super::super::optin_shared_bytes(&ctx)?;
     ensure!(
-        DeviceArchitecture::Cuda(sm).sm90_wgmma_d512_eligible(optin),
+        DeviceArchitecture::Cuda(sm).hopper(optin).d512_eligible(),
         "RUNNER_FAIL sm90 opt-in SMEM {optin} below D512 requirement"
     );
     // SAFETY: all allocations, copies and launches use this one stream.

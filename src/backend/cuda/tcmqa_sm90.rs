@@ -1,10 +1,11 @@
 //! Hopper sm_90a warp-specialized TMA + WGMMA MTP batched tree verification attention (D=128 & D=256, BF16).
 use crate::backend::cuda::cubin;
-use crate::backend::cuda::flash::encode_tma_3d_bf16;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
 };
+use crate::backend::setup::DeviceArchitecture;
+use crate::backend::tma::TensorMapElement;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -27,9 +28,8 @@ pub fn tcmqa_sm90_smem_bytes(head_dim: usize) -> Option<u32> {
 }
 
 pub fn tcmqa_sm90_eligible(sm: u32, head_dim: usize, optin_shared_bytes: usize) -> bool {
-    sm == 90
-        && tcmqa_sm90_smem_bytes(head_dim)
-            .is_some_and(|smem| optin_shared_bytes >= smem as usize + 1024)
+    let hopper = DeviceArchitecture::Cuda(sm).hopper(optin_shared_bytes);
+    tcmqa_sm90_smem_bytes(head_dim).is_some_and(|smem| hopper.fits(smem as usize + 1024))
 }
 
 pub struct TcmqaSm90Dispatch<'a> {
@@ -222,13 +222,13 @@ impl TcmqaSm90 {
             "tcmqa_sm90 Q base 0x{q_ptr:x} must be 16-byte aligned"
         );
 
-        let tmap_k = encode_tma_3d_bf16(
+        let tmap_k = TensorMapElement::Bf16.encode_3d(
             k_ptr,
             [d.head_dim, total_keys, d.kv_heads],
             [d.head_dim, d.kv_capacity * d.head_dim],
             [64, 64, 1],
         )?;
-        let tmap_v = encode_tma_3d_bf16(
+        let tmap_v = TensorMapElement::Bf16.encode_3d(
             v_ptr,
             [d.head_dim, total_keys, d.kv_heads],
             [d.head_dim, d.kv_capacity * d.head_dim],

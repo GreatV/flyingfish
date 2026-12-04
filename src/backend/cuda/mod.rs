@@ -114,6 +114,18 @@ use crate::backend::setup::DeviceInfo;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
+    use cudarc::driver::sys::CUdevice_attribute as A;
+    let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
+    let bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
+    ensure!(
+        clock_khz > 0 && bus_bits > 0,
+        "invalid CUDA memory clock={clock_khz} kHz bus={bus_bits} bits"
+    );
+    Ok(2.0 * (f64::from(clock_khz) * 1000.0) * (f64::from(bus_bits) / 8.0))
+}
+
 pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
     #[cfg(feature = "cuda")]
     let bytes = usize::try_from(ctx.attribute(
@@ -313,18 +325,11 @@ impl Device {
         eprintln!("cuda_sm={sm} native cubins selected");
         use cudarc::driver::sys::CUdevice_attribute as A;
         let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
-        let memory_clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
-        let memory_bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
-        let memory_bytes_per_second =
-            2.0 * (f64::from(memory_clock_khz) * 1000.0) * (f64::from(memory_bus_bits) / 8.0);
         ensure!(
-            clock_khz > 0
-                && memory_clock_khz > 0
-                && memory_bus_bits > 0
-                && memory_bytes_per_second.is_finite()
-                && memory_bytes_per_second > 0.0,
-            "CUDA device {ordinal} reported invalid clock={clock_khz} kHz memory clock={memory_clock_khz} kHz bus={memory_bus_bits} bits"
+            clock_khz > 0,
+            "CUDA device {ordinal} reported invalid clock={clock_khz} kHz"
         );
+        let memory_bytes_per_second = memory_bandwidth(&ctx)?;
         let info = DeviceInfo {
             name: ctx.name()?,
             arch: crate::backend::setup::DeviceArchitecture::Cuda(sm),
