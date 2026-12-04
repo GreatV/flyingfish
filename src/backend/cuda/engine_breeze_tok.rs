@@ -167,7 +167,6 @@ struct Work {
     a: CudaSlice<f32>,
     b: CudaSlice<f32>,
     c: CudaSlice<f32>,
-    d: CudaSlice<f32>,
 }
 
 struct Op<'a> {
@@ -570,7 +569,6 @@ impl Tokenizer {
             a: zeros(peak)?,
             b: zeros(peak)?,
             c: zeros(peak)?,
-            d: zeros(peak)?,
         };
         let blas = CudaBlas::new(Arc::clone(&stream)).context("cublas")?;
         stream.synchronize().context("tokenizer load")?;
@@ -1761,37 +1759,38 @@ fn forward(tok: &Tokenizer, frames: i32) -> Result<u64> {
 }
 
 fn convnext(op: &mut Op<'_>, block: &ConvNext, w: &Work, rows: i32) -> Result<()> {
-    let rows_u = rows as usize;
+    let rows_u = usize::try_from(rows)?;
+    fits(&w.a, rows_u, LATENT)?;
+    fits(&w.b, rows_u, LATENT)?;
+    fits(&w.c, rows_u, LATENT * 4)?;
     let a = dev(&w.a, op.stream);
     let b = dev(&w.b, op.stream);
-    causal(op, &block.dw, a, b, rows, 0)?;
+    let c = dev(&w.c, op.stream);
+    ensure!(a != c, "ConvNeXt residual and output overlap");
+    causal(op, &block.dw, a, c, rows, 0)?;
     layernorm(
         op,
-        &w.b,
+        &w.c,
         &block.norm_w,
         &block.norm_b,
-        &w.c,
+        &w.b,
         rows as u32,
         LATENT as u32,
     )?;
-    gemm(op, &block.pw1, &w.c, &w.d, rows_u, LATENT * 4, LATENT)?;
+    gemm(op, &block.pw1, &w.b, &w.c, rows_u, LATENT * 4, LATENT)?;
     bias_at(
         op,
         &op.kernels.bias_gelu,
         &block.pw1_b,
-        dev(&w.d, op.stream),
+        c,
         rows_u,
         LATENT * 4,
     )?;
-    gemm(op, &block.pw2, &w.d, &w.b, rows_u, LATENT, LATENT * 4)?;
-    fits(&w.a, rows_u, LATENT)?;
-    fits(&w.c, rows_u, LATENT)?;
+    gemm(op, &block.pw2, &w.c, &w.b, rows_u, LATENT, LATENT * 4)?;
     ensure!(
         block.pw2_b.len() == LATENT && block.gamma.len() == LATENT,
         "ConvNeXt bias and scale width"
     );
-    let c = dev(&w.c, op.stream);
-    ensure!(a != c, "ConvNeXt residual and output overlap");
     let grid = LaunchConfig {
         grid_dim: ((LATENT as u32).div_ceil(256), rows as u32, 1),
         block_dim: (256, 1, 1),
@@ -2223,6 +2222,29 @@ mod gate {
             let reassociated = value(1, 0, 0) + (value(2, 0, 0) + value(3, 0, 0));
             assert_ne!(rest[1], reassociated);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an admitted CUDA device and tokenizer weights"]
+    fn convnext_rejects_short_expansion_before_launch() -> Result<()> {
+        let device = super::super::Device::new(0)?;
+        let mut tok = super::Tokenizer::load_for_frames(&env_file("N8_M2_WEIGHTS")?, &device, 1)?;
+        let rows = 4;
+        tok.work.c = tok
+            .stream
+            .alloc_zeros::<f32>(rows * super::LATENT * 4 - 1)?;
+        let mut count = 0;
+        let mut op = super::Op {
+            stream: &tok.stream,
+            blas: &tok.blas,
+            kernels: &tok.kernels,
+            attention: &tok.attention,
+            count: &mut count,
+        };
+        let result = super::convnext(&mut op, &tok.nexts[1], &tok.work, rows as i32);
+        assert!(result.is_err(), "short expansion was accepted");
+        assert_eq!(count, 0);
         Ok(())
     }
 
