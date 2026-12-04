@@ -1602,8 +1602,8 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU window required; Flint FA2 learned-sink gate"]
-fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
+#[ignore = "GPU window required; Flint native learned-sink gate"]
+fn native_gqa32_learned_sink_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let (rows, start, hq, hkv, dim, capacity) =
@@ -1655,14 +1655,14 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
             .iter()
             .zip(&negligible_output)
             .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "negligible FA2 sink changed ordinary output"
+        "negligible native sink changed ordinary output"
     );
     ensure!(
         ordinary
             .iter()
             .zip(&sink_output)
             .any(|(a, b)| a.to_bits() != b.to_bits()),
-        "meaningful FA2 sink did not change ordinary output"
+        "meaningful native sink did not change ordinary output"
     );
     let negligible_max = ordinary
         .iter()
@@ -1705,29 +1705,29 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
     let max_bound = bound as f32 * metrics.max_reference;
     ensure!(
         metrics.max_abs <= max_bound,
-        "FA2 sink max={:.9e} bound={max_bound:e}",
+        "native sink max={:.9e} bound={max_bound:e}",
         metrics.max_abs
     );
     ensure!(
         metrics.p99_abs <= max_bound / 2.0,
-        "FA2 sink p99={:.9e} bound={}",
+        "native sink p99={:.9e} bound={}",
         metrics.p99_abs,
         max_bound / 2.0
     );
     ensure!(
         metrics.mean_abs <= max_bound / 4.0,
-        "FA2 sink mean={:.9e} bound={}",
+        "native sink mean={:.9e} bound={}",
         metrics.mean_abs,
         max_bound / 4.0
     );
     ensure!(
         metrics.cosine >= 1.0 - bound as f32,
-        "FA2 sink cosine={:.9e} bound={}",
+        "native sink cosine={:.9e} bound={}",
         metrics.cosine,
         1.0 - bound as f32
     );
     eprintln!(
-        "FA2_GQA32_SINK rows={rows} negligible_max={negligible_max:e} max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} max_reference={:.9e} relative_bound={max_bound:e} PASS",
+        "NATIVE_GQA32_SINK rows={rows} negligible_max={negligible_max:e} max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} max_reference={:.9e} relative_bound={max_bound:e} PASS",
         metrics.max_abs, metrics.p99_abs, metrics.mean_abs, metrics.cosine, metrics.max_reference
     );
 
@@ -1779,7 +1779,7 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
             .iter()
             .zip(&slide_sink)
             .any(|(ordinary, sink)| ordinary.to_bits() != sink.to_bits()),
-        "zero FA2 sink did not rescale sliding prefill"
+        "zero native sink did not rescale sliding prefill"
     );
     let mut slide_expected = vec![0f32; slide_rows * hq * dim];
     for row in 0..slide_rows {
@@ -1794,7 +1794,7 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
     let slide_bound = super::bf16_chain_bound(3, &[dim, window + 2]);
     let slide_max_bound = slide_bound as f32 * slide_metrics.max_reference;
     eprintln!(
-        "FA2_SLIDING_METRICS max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} max_reference={:.9e}",
+        "NATIVE_SLIDING_METRICS max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} max_reference={:.9e}",
         slide_metrics.max_abs,
         slide_metrics.p99_abs,
         slide_metrics.mean_abs,
@@ -1803,24 +1803,24 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
     );
     ensure!(
         slide_metrics.max_abs <= slide_max_bound,
-        "sliding FA2 max={:.9e} bound={slide_max_bound:e}",
+        "sliding native max={:.9e} bound={slide_max_bound:e}",
         slide_metrics.max_abs
     );
     ensure!(
         slide_metrics.p99_abs <= slide_max_bound / 2.0,
-        "sliding FA2 p99={:.9e} bound={}",
+        "sliding native p99={:.9e} bound={}",
         slide_metrics.p99_abs,
         slide_max_bound / 2.0
     );
     ensure!(
         slide_metrics.mean_abs <= slide_max_bound / 4.0,
-        "sliding FA2 mean={:.9e} bound={}",
+        "sliding native mean={:.9e} bound={}",
         slide_metrics.mean_abs,
         slide_max_bound / 4.0
     );
     ensure!(
         slide_metrics.cosine >= 1.0 - slide_bound as f32,
-        "sliding FA2 cosine={:.9e} bound={}",
+        "sliding native cosine={:.9e} bound={}",
         slide_metrics.cosine,
         1.0 - slide_bound as f32
     );
@@ -1863,15 +1863,15 @@ fn fa2_gqa32_learned_sink_gpu() -> Result<()> {
         let base = head * dim;
         ensure!(
             one_output[base + 1].to_bits() == bf16::ZERO.to_bits(),
-            "sliding FA2 included excluded key p-513"
+            "sliding native included excluded key p-513"
         );
         ensure!(
             one_output[base].to_f32() > 0.0 && one_output[base + 2].to_f32() > 0.0,
-            "sliding FA2 omitted p-512 or p"
+            "sliding native omitted p-512 or p"
         );
     }
     eprintln!(
-        "FA2_GQA32_SLIDING rows={slide_rows} window={window} max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} relative_bound={slide_max_bound:e} one_hot_boundary=PASS",
+        "NATIVE_GQA32_SLIDING rows={slide_rows} window={window} max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} relative_bound={slide_max_bound:e} one_hot_boundary=PASS",
         slide_metrics.max_abs, slide_metrics.p99_abs, slide_metrics.mean_abs, slide_metrics.cosine
     );
 

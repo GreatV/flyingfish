@@ -40,51 +40,6 @@ fn digest_env_vars(vars: &[&str]) -> String {
     h.finish_hex()
 }
 
-fn host_cxx_version() -> String {
-    let ccbin = match env::var_os("NVCC_CCBIN") {
-        Some(val) if !val.is_empty() => {
-            let path = PathBuf::from(val);
-            if path.is_dir() {
-                path.join("g++")
-            } else {
-                path
-            }
-        }
-        _ => PathBuf::from("g++"),
-    };
-    let out = Command::new(&ccbin)
-        .arg("--version")
-        .output()
-        .unwrap_or_else(|e| panic!("cannot execute host C++ compiler {}: {e}", ccbin.display()));
-    assert!(
-        out.status.success(),
-        "host C++ compiler {} --version failed:\n{}",
-        ccbin.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-// A build list with no sm80+ architecture has no FA2 image.
-// ff_profile_push and ff_profile_pop are empty in that build.
-const FA2_ABSENT_CU: &str = r#"extern "C" {
-const char* ff_fa2_error() { return "FA2 is sm80+"; }
-
-int ff_fa2_run(void*, void*, void*, void*, void*, int, int, int, int, int, int, long long, int,
-               void*) {
-    return -1;
-}
-
-int ff_fa2_run_window(void*, void*, void*, void*, void*, int, int, int, int, int, int, long long,
-                      int, int, void*) {
-    return -1;
-}
-
-void ff_profile_push(const char*) {}
-void ff_profile_pop() {}
-}
-"#;
-
 struct DeviceJob {
     sm: u32,
     rustflags: String,
@@ -918,23 +873,6 @@ struct CudaJob {
 
 const CUDA_BASE_FLAGS: &[&str] = &["--cubin", "--threads=1", "-O3", "--std=c++17"];
 
-const FA2_ABSENT_FLAGS: &[&str] = &["--lib", "--threads=1", "-O3", "--std=c++17"];
-
-const FA2_FLAGS: &[&str] = &[
-    "--lib",
-    "-O3",
-    "--std=c++17",
-    "--expt-relaxed-constexpr",
-    "--expt-extended-lambda",
-    "-Xcompiler=-fPIC",
-    "--use_fast_math",
-    "-DFLASHATTENTION_DISABLE_DROPOUT",
-    "-DFLASHATTENTION_DISABLE_ALIBI",
-    "-DFLASHATTENTION_DISABLE_UNEVEN_K",
-    "-DFLASHATTENTION_DISABLE_SOFTCAP",
-    "-Ithird_party/cutlass/include",
-];
-
 struct NvccInfo {
     exe: PathBuf,
     version: String,
@@ -958,122 +896,6 @@ fn cuda_job_key(nvcc: &NvccInfo, arch_flag: &str, defines: &[&str], tu_digest: &
     h.update_str(arch_flag);
     h.update_str(tu_digest);
     h.finish_hex()
-}
-
-fn build_fa2(
-    repo_root: &Path,
-    out: &Path,
-    nvcc: &NvccInfo,
-    temp: &Path,
-    archs: &[u32],
-    cache_dir: Option<&Path>,
-) {
-    println!("cargo:rerun-if-changed=third_party/flash-attention/adapter.cu");
-    println!("cargo:rerun-if-changed=third_party/flash-attention/src");
-    println!("cargo:rerun-if-changed=third_party/cutlass/include");
-    let archive = out.join("libff_fa2.a");
-    let fa_archs: Vec<u32> = archs.iter().copied().filter(|sm| *sm >= 80).collect();
-    let host_cxx = host_cxx_version();
-
-    let mut fa_hasher = build_cache::Hasher::new();
-    fa_hasher.update_str(build_cache::CACHE_SCHEMA);
-    fa_hasher.update_str("fa2");
-    fa_hasher.update_str(env::consts::OS);
-    fa_hasher.update_str(env::consts::ARCH);
-    fa_hasher.update_str(&nvcc.version);
-    fa_hasher.update_str(&nvcc.env_digest);
-    fa_hasher.update_str(&host_cxx);
-    for sm in &fa_archs {
-        fa_hasher.update_str(&sm.to_string());
-    }
-    if fa_archs.is_empty() {
-        fa_hasher.update_str("absent");
-        for flag in FA2_ABSENT_FLAGS {
-            fa_hasher.update_str(flag);
-        }
-        fa_hasher.update_str(FA2_ABSENT_CU);
-    } else {
-        fa_hasher.update_str("present");
-        for flag in FA2_FLAGS {
-            fa_hasher.update_str(flag);
-        }
-        let adapter =
-            fs::read("third_party/flash-attention/adapter.cu").expect("cannot read FA2 adapter.cu");
-        fa_hasher.update_str("third_party/flash-attention/adapter.cu");
-        fa_hasher.update_framed(&adapter);
-        build_cache::hash_directory_tree(
-            &mut fa_hasher,
-            repo_root,
-            Path::new("third_party/flash-attention/src"),
-            &[],
-        )
-        .expect("cannot hash FA2 src");
-        build_cache::hash_directory_tree(
-            &mut fa_hasher,
-            repo_root,
-            Path::new("third_party/cutlass/include"),
-            &[],
-        )
-        .expect("cannot hash cutlass headers");
-    }
-    let fa_key = fa_hasher.finish_hex();
-
-    let fa_hit = cache_dir
-        .map(|dir| {
-            build_cache::try_load(
-                dir,
-                &fa_key,
-                "a",
-                build_cache::ArtifactKind::Archive,
-                &archive,
-            )
-            .expect("FA2 cache load failed")
-        })
-        .unwrap_or(false);
-
-    if fa_archs.is_empty() {
-        println!("cargo:warning=FA2 has no sm80+ architecture; calls return an error");
-    }
-    if !fa_hit {
-        let mut command = Command::new(&nvcc.exe);
-        command.env("TMPDIR", temp);
-        if fa_archs.is_empty() {
-            let stub = out.join("ff_fa2_absent.cu");
-            fs::write(&stub, FA2_ABSENT_CU).expect("cannot write the FA2 stub");
-            command.args(FA2_ABSENT_FLAGS).arg(&stub);
-        } else {
-            let threads = build_workers(fa_archs.len());
-            command.args(FA2_FLAGS).arg(format!("--threads={threads}"));
-            for sm in &fa_archs {
-                command
-                    .arg("--generate-code")
-                    .arg(format!("arch=compute_{sm},code=sm_{sm}"));
-            }
-            command.arg("third_party/flash-attention/adapter.cu");
-        }
-        let result = command
-            .arg("-o")
-            .arg(&archive)
-            .output()
-            .expect("cannot compile FA2");
-        assert!(
-            result.status.success(),
-            "FA2 nvcc failed:\n{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        if let Some(dir) = cache_dir {
-            build_cache::store_atomic(
-                dir,
-                &fa_key,
-                "a",
-                build_cache::ArtifactKind::Archive,
-                &archive,
-            )
-            .expect("FA2 cache store failed");
-        }
-    }
-    println!("cargo:warning=FA2 archive: cache_hit={fa_hit} archs={fa_archs:?}");
 }
 
 fn main() {
@@ -1413,28 +1235,27 @@ fn main() {
     );
     index.push_str("_ => None,\n}\n}\n");
     fs::write(out.join("kernels.rs"), index).expect("cannot write cubin index");
-    build_fa2(
-        &repo_root,
-        &out,
-        &nvcc_info,
-        &temp,
-        &archs,
-        cache_dir.as_deref(),
-    );
-    let home = nvcc_info
-        .exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("nvcc toolkit directory missing");
-    let lib = [home.join("lib64"), home.join("targets/x86_64-linux/lib")]
-        .into_iter()
-        .find(|p| p.join("libcudart_static.a").is_file())
-        .expect("CUDA static runtime library missing");
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-search=native={}", lib.display());
-    println!("cargo:rustc-link-lib=static=ff_fa2");
-    println!("cargo:rustc-link-lib=static=cudart_static");
-    for name in ["stdc++", "dl", "rt", "pthread"] {
-        println!("cargo:rustc-link-lib={name}");
+    let profile = "src/backend/cuda/profile.cu";
+    println!("cargo:rerun-if-changed={profile}");
+    let mut compiler = Command::new(&nvcc_info.exe);
+    if archs.iter().all(|&sm| sm < 80) {
+        compiler.arg("-DNVTX_DISABLE");
     }
+    let status = compiler
+        .env("TMPDIR", temp)
+        .args([
+            "--lib",
+            "-x",
+            "c++",
+            "-O2",
+            "-Xcompiler=-fPIC",
+            profile,
+            "-o",
+        ])
+        .arg(out.join("libff_profile.a"))
+        .status()
+        .expect("cannot execute NVTX host compiler");
+    assert!(status.success(), "NVTX range wrapper compilation failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=ff_profile");
 }

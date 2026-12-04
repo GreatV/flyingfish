@@ -15,46 +15,8 @@ use half::bf16;
 #[cfg(feature = "cuda")]
 use std::cell::Cell;
 #[cfg(feature = "cuda")]
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::c_void;
 use std::sync::Arc;
-
-#[cfg(feature = "cuda")]
-unsafe extern "C" {
-    fn ff_fa2_error() -> *const c_char;
-    fn ff_fa2_run(
-        q: *mut c_void,
-        k: *mut c_void,
-        v: *mut c_void,
-        out: *mut c_void,
-        lse: *mut c_void,
-        rows: i32,
-        start: i32,
-        q_heads: i32,
-        kv_heads: i32,
-        capacity: i32,
-        head_dim: i32,
-        q_row_stride: i64,
-        causal: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    fn ff_fa2_run_window(
-        q: *mut c_void,
-        k: *mut c_void,
-        v: *mut c_void,
-        out: *mut c_void,
-        lse: *mut c_void,
-        rows: i32,
-        start: i32,
-        q_heads: i32,
-        kv_heads: i32,
-        capacity: i32,
-        head_dim: i32,
-        q_row_stride: i64,
-        causal: i32,
-        window_left: i32,
-        stream: *mut c_void,
-    ) -> i32;
-}
 
 /// One attention problem: `rows` query rows at absolute positions
 /// `[start, start + rows)` against the head-major KV caches of `capacity`
@@ -1008,7 +970,7 @@ impl Flash {
         };
         ensure!(
             rows > 0 && heads > 0 && kv_heads > 0 && heads.is_multiple_of(kv_heads),
-            "invalid prefill attention geometry"
+            "invalid prefill attention geometry: rows={rows}, q_heads={heads}, kv_heads={kv_heads}, head_dim={head_dim}"
         );
         ensure!(
             matches!(head_dim, 64 | 72 | 128 | 256 | 512),
@@ -1097,7 +1059,9 @@ impl Flash {
                 }
                 (tile, dynamic_shared, threads, functions)
             } else {
-                (base_tile, base_shared, 128u32, Vec::new())
+                anyhow::bail!(
+                    "no native prefill binding for rows={rows}, q_heads={heads}, kv_heads={kv_heads}, head_dim={head_dim}"
+                )
             }
         };
         #[cfg(feature = "rocm")]
@@ -2262,199 +2226,125 @@ impl Flash {
                 return Ok(());
             }
         }
-        if !self.native.is_empty() {
+        ensure!(
+            shape.window_left.is_none()
+                || self.geometry == [32, 4, 128]
+                || (self.geometry[2] == 256 && self.score.is_some()),
+            "native prefill window is not bound for this geometry"
+        );
+        let window = shape.window_left.is_some();
+        let native = self
+            .native
+            .get(if windows.is_some() {
+                1
+            } else if image_blocks.is_some() {
+                3
+            } else if bidirectional_only {
+                0
+            } else if mode == 6 {
+                2
+            } else if window && self.score.is_none() && mode != 6 {
+                1
+            } else {
+                mode
+            })
+            .with_context(|| {
+                format!(
+                    "native prefill mask {mode} is not bound for q_heads={}, kv_heads={}, head_dim={}",
+                    shape.q_heads, shape.kv_heads, shape.head_dim
+                )
+            })?;
+        ensure!(
+            self.score
+                .is_none_or(|score| shape.window_left == score.window_left),
+            "native prefill window differs from setup binding"
+        );
+        let args = Attention {
+            q,
+            k,
+            v,
+            out,
+            lse,
+            rows: shape.rows as u32,
+            capacity: shape.capacity as u32,
+            q_stride: q_row_stride as u32,
+            q_heads: shape.q_heads as u32,
+            group: (shape.q_heads / shape.kv_heads) as u32,
+            start: if self.position == 0 {
+                shape.start as u32
+            } else {
+                self.position_limit
+                    .min((shape.capacity - shape.rows) as u32)
+            },
+            position: self.position,
+        };
+        if let Some(split) = &mut self.split {
             ensure!(
-                shape.window_left.is_none()
-                    || self.geometry == [32, 4, 128]
-                    || (self.geometry[2] == 256 && self.score.is_some()),
-                "native prefill window is not bound for this geometry"
+                shape.capacity == split.capacity,
+                "D512 capacity differs from setup binding"
             );
-            let window = shape.window_left.is_some();
-            let native = self
-                .native
-                .get(if windows.is_some() {
-                    1
-                } else if image_blocks.is_some() {
-                    3
-                } else if bidirectional_only {
-                    0
-                } else if mode == 6 {
-                    2
-                } else if window && self.score.is_none() && mode != 6 {
-                    1
-                } else {
-                    mode
-                })
-                .context("native prefill mask is not bound")?;
-            ensure!(
-                self.score
-                    .is_none_or(|score| shape.window_left == score.window_left),
-                "native prefill window differs from setup binding"
-            );
-            let args = Attention {
-                q,
-                k,
-                v,
-                out,
-                lse,
-                rows: shape.rows as u32,
-                capacity: shape.capacity as u32,
-                q_stride: q_row_stride as u32,
-                q_heads: shape.q_heads as u32,
-                group: (shape.q_heads / shape.kv_heads) as u32,
-                start: if self.position == 0 {
-                    shape.start as u32
-                } else {
-                    self.position_limit
-                        .min((shape.capacity - shape.rows) as u32)
-                },
-                position: self.position,
-            };
-            if let Some(split) = &mut self.split {
-                ensure!(
-                    shape.capacity == split.capacity,
-                    "D512 capacity differs from setup binding"
-                );
-                if mode == 0 && shape.rows <= 16 && split.parts > 1 {
-                    let (partials, _partials) = split.workspace.device_ptr_mut(&self.stream);
-                    let scale = self.score.context("D512 score is not bound")?.scale;
-                    #[cfg(feature = "cuda")]
-                    let grid = (1, shape.q_heads as u32, split.parts);
-                    #[cfg(feature = "rocm")]
-                    let grid = (split.parts, shape.q_heads as u32, 1);
-                    unsafe {
-                        self.stream
-                            .launch_builder(&split.partial)
-                            .arg(&args)
-                            .arg(&scale)
-                            .arg(&partials)
-                            .arg(&split.parts)
-                            .arg(&split.chunk)
-                            .launch(LaunchConfig {
-                                grid_dim: grid,
-                                block_dim: (128, 1, 1),
-                                shared_mem_bytes: split.shared,
-                            })?;
-                        self.stream
-                            .launch_builder(&split.merge)
-                            .arg(&args)
-                            .arg(&partials)
-                            .arg(&split.parts)
-                            .launch(LaunchConfig {
-                                grid_dim: (shape.rows as u32, shape.q_heads as u32, 1),
-                                block_dim: (128, 1, 1),
-                                shared_mem_bytes: 0,
-                            })?;
-                    }
-                    return Ok(());
-                }
-            }
-            let extent = shape.window_left.or(prefix).unwrap_or(keys) as u32;
-            unsafe {
-                let mut launch = self.stream.launch_builder(native);
-                launch.arg(&args);
-                if let Some(windows) = windows {
-                    let score = self.score.context("BF16 grouped score missing")?;
-                    let keys = keys as u32;
-                    launch
-                        .arg(&keys)
-                        .arg(&score.scale)
-                        .arg(&windows.offsets)
-                        .arg(&windows.count);
-                    launch.launch(LaunchConfig {
-                        grid_dim: (windows.tiles, shape.q_heads as u32, windows.count),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: windows.shared,
-                    })?;
-                    return Ok(());
-                }
-                if let Some((blocks, origin)) = image_blocks {
-                    let score = self.score.context("image-block score is not bound")?;
-                    let (bounds, _bounds) = blocks.device_ptr(&self.stream);
-                    let keys = keys as u32;
-                    let origin = u32::try_from(origin)?;
-                    launch.arg(&keys);
-                    let window = score.window_left.map_or(u32::MAX, |w| w as u32);
-                    launch.arg(&window);
-                    launch.arg(&score.scale).arg(&bounds).arg(&origin);
-                    launch.launch(LaunchConfig {
-                        grid_dim: (
-                            shape.rows.div_ceil(self.tile) as u32,
-                            shape.q_heads as u32,
-                            1,
-                        ),
-                        block_dim: (self.threads, 1, 1),
-                        shared_mem_bytes: self.shared,
-                    })?;
-                    return Ok(());
-                }
-                if let Some(score) = &self.score {
-                    let window = score.window_left.map_or(u32::MAX, |w| w as u32);
-                    let key_extent = keys as u32;
-                    let right = score.window_right.map_or(window, |w| w as u32);
-                    if bidirectional_only {
-                        launch.arg(&extent);
-                    } else if shape.head_dim == 256 {
-                        if mode == 1 {
-                            launch.arg(&key_extent);
-                        } else if mode == 6 {
-                            launch.arg(&key_extent).arg(&window).arg(&right);
-                        } else if score.window_left.is_some() {
-                            launch.arg(&window);
-                        } else if mode != 0 {
-                            launch.arg(&extent);
-                        }
-                    }
-                    if mode != 0 && shape.head_dim == 512 {
-                        launch.arg(&extent);
-                    }
-                    launch.arg(&score.scale);
-                    launch.launch(LaunchConfig {
-                        grid_dim: (
-                            shape.rows.div_ceil(self.tile) as u32,
-                            shape.q_heads as u32,
-                            1,
-                        ),
-                        block_dim: (self.threads, 1, 1),
-                        shared_mem_bytes: self.shared,
-                    })?;
-                    return Ok(());
-                }
+            if mode == 0 && shape.rows <= 16 && split.parts > 1 {
+                let (partials, _partials) = split.workspace.device_ptr_mut(&self.stream);
+                let scale = self.score.context("D512 score is not bound")?.scale;
                 #[cfg(feature = "cuda")]
-                if mode == 1
-                    && !window
-                    && shape.rows >= crate::backend::setup::IMAGE_D128_Q128_TILE
-                    && let Some(q128) = &self.full_q128
-                {
-                    drop(launch);
-                    let mut q128_launch = self.stream.launch_builder(q128);
-                    q128_launch.arg(&args).arg(&extent);
-                    q128_launch.launch(LaunchConfig {
-                        grid_dim: (
-                            shape
-                                .rows
-                                .div_ceil(crate::backend::setup::IMAGE_D128_Q128_TILE)
-                                as u32,
-                            shape.q_heads as u32,
-                            1,
-                        ),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES,
-                    })?;
-                    return Ok(());
+                let grid = (1, shape.q_heads as u32, split.parts);
+                #[cfg(feature = "rocm")]
+                let grid = (split.parts, shape.q_heads as u32, 1);
+                unsafe {
+                    self.stream
+                        .launch_builder(&split.partial)
+                        .arg(&args)
+                        .arg(&scale)
+                        .arg(&partials)
+                        .arg(&split.parts)
+                        .arg(&split.chunk)
+                        .launch(LaunchConfig {
+                            grid_dim: grid,
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: split.shared,
+                        })?;
+                    self.stream
+                        .launch_builder(&split.merge)
+                        .arg(&args)
+                        .arg(&partials)
+                        .arg(&split.parts)
+                        .launch(LaunchConfig {
+                            grid_dim: (shape.rows as u32, shape.q_heads as u32, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
                 }
-                let key_extent = keys as u32;
-                if mode == 6 {
-                    launch
-                        .arg(&key_extent)
-                        .arg(&extent)
-                        .arg(&extent)
-                        .arg(&0.0625f32);
-                } else {
-                    if mode != 0 || window {
-                        launch.arg(&extent);
-                    }
-                }
+                return Ok(());
+            }
+        }
+        let extent = shape.window_left.or(prefix).unwrap_or(keys) as u32;
+        unsafe {
+            let mut launch = self.stream.launch_builder(native);
+            launch.arg(&args);
+            if let Some(windows) = windows {
+                let score = self.score.context("BF16 grouped score missing")?;
+                let keys = keys as u32;
+                launch
+                    .arg(&keys)
+                    .arg(&score.scale)
+                    .arg(&windows.offsets)
+                    .arg(&windows.count);
+                launch.launch(LaunchConfig {
+                    grid_dim: (windows.tiles, shape.q_heads as u32, windows.count),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: windows.shared,
+                })?;
+                return Ok(());
+            }
+            if let Some((blocks, origin)) = image_blocks {
+                let score = self.score.context("image-block score is not bound")?;
+                let (bounds, _bounds) = blocks.device_ptr(&self.stream);
+                let keys = keys as u32;
+                let origin = u32::try_from(origin)?;
+                launch.arg(&keys);
+                let window = score.window_left.map_or(u32::MAX, |w| w as u32);
+                launch.arg(&window);
+                launch.arg(&score.scale).arg(&bounds).arg(&origin);
                 launch.launch(LaunchConfig {
                     grid_dim: (
                         shape.rows.div_ceil(self.tile) as u32,
@@ -2464,64 +2354,86 @@ impl Flash {
                     block_dim: (self.threads, 1, 1),
                     shared_mem_bytes: self.shared,
                 })?;
+                return Ok(());
             }
-            return Ok(());
-        }
-        #[cfg(feature = "cuda")]
-        {
-            if self.score.is_some_and(|score| {
-                score.window_right.is_some() && score.window_right != score.window_left
-            }) {
-                anyhow::bail!("asymmetric attention window has no native binding");
-            }
-            let status = if let Some(window_left) = shape.window_left {
-                unsafe {
-                    ff_fa2_run_window(
-                        q as _,
-                        k as _,
-                        v as _,
-                        out as _,
-                        lse as _,
-                        shape.rows as i32,
-                        shape.start as i32,
-                        shape.q_heads as i32,
-                        shape.kv_heads as i32,
-                        shape.capacity as i32,
-                        shape.head_dim as i32,
-                        q_row_stride as i64,
-                        i32::from(shape.causal),
-                        window_left as i32,
-                        self.stream.cu_stream() as _,
-                    )
+            if let Some(score) = &self.score {
+                let window = score.window_left.map_or(u32::MAX, |w| w as u32);
+                let key_extent = keys as u32;
+                let right = score.window_right.map_or(window, |w| w as u32);
+                if bidirectional_only {
+                    launch.arg(&extent);
+                } else if shape.head_dim == 256 {
+                    if mode == 1 {
+                        launch.arg(&key_extent);
+                    } else if mode == 6 {
+                        launch.arg(&key_extent).arg(&window).arg(&right);
+                    } else if score.window_left.is_some() {
+                        launch.arg(&window);
+                    } else if mode != 0 {
+                        launch.arg(&extent);
+                    }
                 }
+                if mode != 0 && shape.head_dim == 512 {
+                    launch.arg(&extent);
+                }
+                launch.arg(&score.scale);
+                launch.launch(LaunchConfig {
+                    grid_dim: (
+                        shape.rows.div_ceil(self.tile) as u32,
+                        shape.q_heads as u32,
+                        1,
+                    ),
+                    block_dim: (self.threads, 1, 1),
+                    shared_mem_bytes: self.shared,
+                })?;
+                return Ok(());
+            }
+            #[cfg(feature = "cuda")]
+            if mode == 1
+                && !window
+                && shape.rows >= crate::backend::setup::IMAGE_D128_Q128_TILE
+                && let Some(q128) = &self.full_q128
+            {
+                drop(launch);
+                let mut q128_launch = self.stream.launch_builder(q128);
+                q128_launch.arg(&args).arg(&extent);
+                q128_launch.launch(LaunchConfig {
+                    grid_dim: (
+                        shape
+                            .rows
+                            .div_ceil(crate::backend::setup::IMAGE_D128_Q128_TILE)
+                            as u32,
+                        shape.q_heads as u32,
+                        1,
+                    ),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES,
+                })?;
+                return Ok(());
+            }
+            let key_extent = keys as u32;
+            if mode == 6 {
+                launch
+                    .arg(&key_extent)
+                    .arg(&extent)
+                    .arg(&extent)
+                    .arg(&0.0625f32);
             } else {
-                unsafe {
-                    ff_fa2_run(
-                        q as _,
-                        k as _,
-                        v as _,
-                        out as _,
-                        lse as _,
-                        shape.rows as i32,
-                        shape.start as i32,
-                        shape.q_heads as i32,
-                        shape.kv_heads as i32,
-                        shape.capacity as i32,
-                        shape.head_dim as i32,
-                        q_row_stride as i64,
-                        i32::from(shape.causal),
-                        self.stream.cu_stream() as _,
-                    )
+                if mode != 0 || window {
+                    launch.arg(&extent);
                 }
-            };
-            if status != 0 {
-                let error = unsafe { CStr::from_ptr(ff_fa2_error()) }.to_string_lossy();
-                anyhow::bail!("FA2 launch failed: {error}");
             }
-            Ok(())
+            launch.launch(LaunchConfig {
+                grid_dim: (
+                    shape.rows.div_ceil(self.tile) as u32,
+                    shape.q_heads as u32,
+                    1,
+                ),
+                block_dim: (self.threads, 1, 1),
+                shared_mem_bytes: self.shared,
+            })?;
         }
-        #[cfg(feature = "rocm")]
-        anyhow::bail!("HIP native prefill binding is missing")
+        Ok(())
     }
 
     pub fn apply_sinks(
