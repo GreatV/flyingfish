@@ -235,12 +235,6 @@ impl TpuDevice {
         self.wrap_loaded_executable(handle, aliased_inputs)
     }
 
-    /// Loads a cached compiled executable from `cache_dir` keyed by
-    /// `(platform_name, platform_version, chip_kind, device_id, mlir)`, compiling and writing on miss.
-    pub fn compile_mlir_cached(&self, mlir: &str, cache_dir: &Path) -> Result<TpuExecutable> {
-        self.compile_mlir_donating_cached(mlir, &[], cache_dir)
-    }
-
     /// Cached counterpart to [`Self::compile_mlir_donating`].
     pub fn compile_mlir_donating_cached(
         &self,
@@ -413,34 +407,6 @@ impl TpuDevice {
             inner: Rc::clone(&self.inner),
             handle,
             byte_len: elems * BufferType::S32.byte_width(),
-        })
-    }
-
-    pub fn upload_u8(
-        &self,
-        data: &[u8],
-        semantics: HostSemantics,
-        target_memory: Option<&MemoryKindInfo>,
-    ) -> Result<TpuBuffer> {
-        let dims = [i64::try_from(data.len()).context("u8 buffer length overflows i64")?];
-        let (device, memory) = self.resolve_target_memory(target_memory)?;
-        let handle = unsafe {
-            self.inner.api.buffer_from_host_buffer(
-                self.inner.client,
-                HostBufferSpec {
-                    data: data.as_ptr() as *const c_void,
-                    buffer_type: BufferType::U8,
-                    dims: &dims,
-                    semantics,
-                    device,
-                    memory,
-                },
-            )?
-        };
-        Ok(TpuBuffer {
-            inner: Rc::clone(&self.inner),
-            handle,
-            byte_len: data.len(),
         })
     }
 
@@ -951,16 +917,6 @@ impl TpuExecutable {
         }
         let handles: Vec<*mut c_void> = inputs.iter().map(|b| b.handle).collect();
         self.execute_handles_async(&handles, &self.aliased_inputs, output_byte_lens)
-    }
-
-    pub fn execute_donating(
-        &self,
-        inputs: Vec<ExecInput<'_>>,
-        output_byte_lens: &[usize],
-    ) -> Result<Vec<TpuBuffer>> {
-        let (outputs, event) = self.execute_async_donating(inputs, output_byte_lens)?;
-        event.wait()?;
-        Ok(outputs)
     }
 
     pub fn execute_async_donating(

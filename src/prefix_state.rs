@@ -13,7 +13,6 @@ use crate::{
 };
 
 pub const SCHEMA: &str = "qwen38-prefix-state-e1-v1";
-pub const DEFAULT_BLOCK_TOKENS: usize = 256;
 
 pub fn sha256(bytes: &[u8]) -> String {
     let mut h = Sha256::new();

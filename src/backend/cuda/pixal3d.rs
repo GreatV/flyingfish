@@ -6209,6 +6209,7 @@ impl PixalDecoder {
         self.c2s(&x, &pairs, &output, [n, child_n, c / 8, co], true)?;
         Ok((children, output, predicted, conv))
     }
+    #[cfg(test)]
     fn sparse_decode<F>(
         &self,
         coordinates: Vec<[i32; 4]>,
@@ -6444,45 +6445,6 @@ impl PixalDecoder {
             [self.initial_free, self.device_budget],
         )?;
         Ok((mesh, guides))
-    }
-    pub fn shape_mesh(
-        &self,
-        coordinates: Vec<[i32; 4]>,
-        latent: &[f32],
-        resolution: u32,
-    ) -> Result<crate::sparse::SparseMesh> {
-        ensure!(
-            matches!(self.kind, DecoderKind::Shape),
-            "shape decoder required for mesh"
-        );
-        let (sites, features) = self.sparse_decode(coordinates, latent, &[], |_, _, _| Ok(()))?;
-        let fields = self.output_head(&sites, features)?;
-        super::sparse::dual_grid_mesh(
-            &self.device,
-            sites,
-            fields,
-            resolution,
-            [self.initial_free, self.device_budget],
-        )
-    }
-    pub fn cascade_coordinates(
-        &self,
-        coordinates: Vec<[i32; 4]>,
-        latent: &[f32],
-        requested_resolution: u32,
-        token_limit: usize,
-    ) -> Result<(u32, SparseSites)> {
-        ensure!(
-            matches!(self.kind, DecoderKind::Shape),
-            "shape decoder required for cascade"
-        );
-        ensure!(
-            matches!(requested_resolution, 1024 | 1536) && token_limit > 0,
-            "invalid cascade resolution or token limit"
-        );
-        let (sites, features) = self.sparse_decode(coordinates, latent, &[], |_, _, _| Ok(()))?;
-        drop(features);
-        Self::cascade_grid(&sites, requested_resolution, token_limit)
     }
     pub fn cascade_coordinates_device(
         &self,

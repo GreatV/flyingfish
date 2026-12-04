@@ -43,16 +43,6 @@ type AudioCacheKey = usize;
 #[cfg(test)]
 type AudioCacheKey = (usize, bool);
 
-#[cfg(not(test))]
-fn default_cache_key(latent_frames: usize) -> AudioCacheKey {
-    latent_frames
-}
-
-#[cfg(test)]
-fn default_cache_key(latent_frames: usize) -> AudioCacheKey {
-    (latent_frames, true)
-}
-
 /// Per-decode execution telemetry and HBM residency accounting for [`TpuAudioVae`].
 #[derive(Clone, Debug, Serialize)]
 pub struct AudioVaeDecodeReport {
@@ -178,13 +168,7 @@ impl TpuAudioVae {
     ) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
         #[cfg(not(test))]
         {
-            self.decode_keyed(
-                dev,
-                denorm_ncl,
-                latent_frames,
-                default_cache_key(latent_frames),
-                true,
-            )
+            self.decode_keyed(dev, denorm_ncl, latent_frames, latent_frames)
         }
         #[cfg(test)]
         {
@@ -210,7 +194,6 @@ impl TpuAudioVae {
             denorm_ncl,
             latent_frames,
             (latent_frames, opts.alias_free),
-            true,
         )
     }
 
@@ -220,7 +203,6 @@ impl TpuAudioVae {
         denorm_ncl: &[f32],
         latent_frames: usize,
         cache_key: AudioCacheKey,
-        record_hbm_stats: bool,
     ) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
         let t0 = Instant::now();
         let plan = plan_decode_stage_bytes(&self.spec, latent_frames)?;
@@ -235,11 +217,7 @@ impl TpuAudioVae {
             "audio VAE input contains non-finite value"
         );
 
-        let hbm_before_bytes = if record_hbm_stats {
-            dev.memory_stats()?.bytes_in_use
-        } else {
-            0
-        };
+        let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
         let compile_ms = match self.exec_cache.entry(cache_key) {
             Entry::Occupied(_) => 0.0,
             Entry::Vacant(slot) => {
@@ -337,11 +315,7 @@ impl TpuAudioVae {
                 .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
             "audio VAE PCM contains non-finite or out-of-range value"
         );
-        let hbm_after_drop_bytes = if record_hbm_stats {
-            dev.memory_stats()?.bytes_in_use
-        } else {
-            0
-        };
+        let hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
         Ok((
             pcm,
             AudioVaeDecodeReport {
@@ -359,30 +333,6 @@ impl TpuAudioVae {
             },
         ))
     }
-}
-
-/// One-shot stereo audio decode on an open [`TpuDevice`] with full HBM release accounting.
-pub fn audio_decode_with_device(
-    dev: &TpuDevice,
-    model: &Path,
-    denorm_ncl: &[f32],
-    latent_frames: usize,
-) -> Result<(Vec<f32>, AudioVaeDecodeReport)> {
-    let t0 = Instant::now();
-    let hbm_before_bytes = dev.memory_stats()?.bytes_in_use;
-    let mut vae = TpuAudioVae::load(dev, model)?;
-    let (pcm, mut report) = vae.decode_keyed(
-        dev,
-        denorm_ncl,
-        latent_frames,
-        default_cache_key(latent_frames),
-        false,
-    )?;
-    drop(vae);
-    report.hbm_before_bytes = hbm_before_bytes;
-    report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
-    report.elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((pcm, report))
 }
 
 fn validate_audio_vae_spec(spec: &AudioVaeSpec) -> Result<([usize; 3], [usize; 3])> {
