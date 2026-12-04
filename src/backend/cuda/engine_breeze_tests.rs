@@ -531,7 +531,11 @@ fn rope_omitted_table_is_identity() -> Result<()> {
             == 1,
         "one_plus instantiation"
     );
-    let engine = include_str!("engine_breeze.rs");
+    // Gate-bar plant literals are in engine_breeze_tests.rs.
+    let engine = concat!(
+        include_str!("engine_breeze.rs"),
+        include_str!("engine_breeze_tests.rs"),
+    );
     let rope_metric = ["text_encoder_rope_", "omitted"].concat();
     let window_metric = ["text_encoder_window_", "ignored"].concat();
     let detect = ["rmse_detect: ", "true"].concat();
