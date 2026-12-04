@@ -165,8 +165,8 @@ struct OptinRecorded {
 
 static OPTIN_RECORDED: Mutex<Vec<OptinRecorded>> = Mutex::new(Vec::new());
 
-/// Queries the opt-in shared memory of `ctx`'s device once and records it for `ctx`; every later
-/// `optin_shared_bytes` of that context reads the record.
+/// Records the opt-in shared memory of `ctx`'s device once; every later `optin_shared_bytes` of
+/// that context reads the record.
 pub(crate) fn record_optin_shared_bytes(ctx: &Arc<CudaContext>) -> Result<usize> {
     #[cfg(feature = "cuda")]
     let bytes = usize::try_from(ctx.attribute(
