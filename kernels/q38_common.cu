@@ -1280,18 +1280,31 @@ extern "C" __global__ void prepare_snake_beta_f32(
 }
 
 // One warp covers 32 adjacent channels of one time row.
-extern "C" __global__ void snake_beta_prepared_rows_f32(const float* __restrict__ x,
+template<bool Biased>
+__device__ __forceinline__ void apply_snake_beta_rows_f32(const float* __restrict__ x,
     const float* __restrict__ frequency, const float* __restrict__ inv_beta,
-    float* __restrict__ y, unsigned rows, unsigned channels) {
-    if (!x || !frequency || !inv_beta || !y || !rows || !channels ||
+    float* __restrict__ y, unsigned rows, unsigned channels, const float* bias) {
+    if (!x || !frequency || !inv_beta || !y || !rows || !channels || (Biased && !bias) ||
         blockDim.x != 32 || blockDim.y != 8 || blockDim.z != 1 || gridDim.z != 1) { __trap(); return; }
     const unsigned row = blockIdx.x * 8 + threadIdx.y;
     const unsigned c = blockIdx.y * 32 + threadIdx.x;
     if (row >= rows || c >= channels) return;
     const size_t i = size_t(row) * channels + c;
-    const float v = x[i];
+    const float v = Biased ? __fadd_rn(x[i], bias[c]) : x[i];
     const float s = sinf(__fmul_rn(frequency[c], v));
     y[i] = __fadd_rn(v, __fmul_rn(inv_beta[c], __fmul_rn(s, s)));
+}
+
+extern "C" __global__ void snake_beta_prepared_rows_f32(const float* __restrict__ x,
+    const float* __restrict__ frequency, const float* __restrict__ inv_beta,
+    float* __restrict__ y, unsigned rows, unsigned channels) {
+    apply_snake_beta_rows_f32<false>(x, frequency, inv_beta, y, rows, channels, nullptr);
+}
+
+extern "C" __global__ void bias_snake_beta_prepared_rows_f32(const float* __restrict__ x,
+    const float* __restrict__ frequency, const float* __restrict__ inv_beta,
+    float* __restrict__ y, unsigned rows, unsigned channels, const float* __restrict__ bias) {
+    apply_snake_beta_rows_f32<true>(x, frequency, inv_beta, y, rows, channels, bias);
 }
 
 // Depthwise FIR upsampler on rows [T, C] with one shared filter [kernel]: x replicate-padded by pad rows on both
