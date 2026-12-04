@@ -4,6 +4,7 @@ use super::{
     selection::{DsaSelectionPlan, DsaTopKInput, DsaTopKOutput},
 };
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -155,9 +156,34 @@ fn tensor_grid(rows: u32, columns: u32, candidates: bool) -> Result<u32> {
     Ok(grid as u32)
 }
 
-#[cfg(feature = "cuda")]
-fn tensor_selected(sm: u32, sm_count: u32, grid: u32) -> bool {
-    (sm == 75 || (80..=90).contains(&sm)) && grid >= sm_count.saturating_mul(4)
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn tensor_selected(arch: &DeviceArchitecture, sm_count: u32, grid: u32) -> bool {
+    matches!(arch, DeviceArchitecture::Cuda(sm) if *sm == 75 || (80..=90).contains(sm))
+        && grid >= sm_count.saturating_mul(4)
+}
+
+pub(crate) fn score_symbol(
+    arch: &DeviceArchitecture,
+    tensor: bool,
+    candidates: bool,
+) -> &'static str {
+    if !tensor {
+        if candidates {
+            "index_score_fp4_128_candidates"
+        } else {
+            "index_score_fp4_128"
+        }
+    } else if arch.is_sm75() {
+        if candidates {
+            "index_score_fp4_128_candidates_tensor_fp16"
+        } else {
+            "index_score_fp4_128_tensor_fp16"
+        }
+    } else if candidates {
+        "index_score_fp4_128_candidates_tensor_bf16"
+    } else {
+        "index_score_fp4_128_tensor_bf16"
+    }
 }
 
 fn score_launch(
@@ -168,7 +194,9 @@ fn score_launch(
 ) -> Result<(CudaFunction, LaunchConfig)> {
     let candidates = views.candidates.is_some();
     #[cfg(feature = "cuda")]
-    let sm = cubin::capability(ctx)?;
+    let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+    #[cfg(feature = "rocm")]
+    let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
     #[cfg(feature = "cuda")]
     let (tensor, grid) = {
         let rows = shape[0] as u32;
@@ -178,7 +206,7 @@ fn score_launch(
         )?)?;
         ensure!(sm_count > 0, "index score SM count is zero");
         let tensor_grid = tensor_grid(rows, columns, candidates)?;
-        let tensor = tensor_selected(sm, sm_count, tensor_grid);
+        let tensor = tensor_selected(&arch, sm_count, tensor_grid);
         (tensor, if tensor { tensor_grid } else { simt_grid })
     };
     #[cfg(feature = "rocm")]
@@ -186,30 +214,7 @@ fn score_launch(
         let _ = shape;
         (false, simt_grid)
     };
-    let function = if !tensor {
-        if candidates {
-            "index_score_fp4_128_candidates"
-        } else {
-            "index_score_fp4_128"
-        }
-    } else {
-        #[cfg(feature = "cuda")]
-        {
-            if sm == 75 {
-                if candidates {
-                    "index_score_fp4_128_candidates_tensor_fp16"
-                } else {
-                    "index_score_fp4_128_tensor_fp16"
-                }
-            } else if candidates {
-                "index_score_fp4_128_candidates_tensor_bf16"
-            } else {
-                "index_score_fp4_128_tensor_bf16"
-            }
-        }
-        #[cfg(feature = "rocm")]
-        unreachable!("ROCm index score uses SIMT")
-    };
+    let function = score_symbol(&arch, tensor, candidates);
     let kernel = cubin::module(ctx, "index_score")?.load_function(function)?;
     check_launch_config(ctx, &kernel, grid, 128)?;
     Ok((

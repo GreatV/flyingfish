@@ -7,9 +7,31 @@ use crate::backend::cuda::cubin;
 #[cfg(test)]
 use crate::backend::cuda::moe::combine::{CombineOps, MoeCombine};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
+
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn decode_checked_half(arch: &DeviceArchitecture) -> bool {
+    arch.is_sm75()
+}
+
+pub(crate) fn decode_shared_w8a16_lane16(arch: &DeviceArchitecture) -> bool {
+    arch.is_sm75()
+}
+
+pub(crate) fn native_moe_bf16_supported(arch: &DeviceArchitecture) -> bool {
+    !arch.fp16_stored_half()
+}
+
+pub(crate) fn native_fp8_quant_symbol(arch: &DeviceArchitecture) -> &'static str {
+    if arch.fp16_stored_half() {
+        "fp8_quant_f32_128_fp16"
+    } else {
+        "fp8_quant_f32_128"
+    }
+}
 
 pub(crate) struct DecodeOps {
     gate_up: CudaFunction,
@@ -411,7 +433,7 @@ impl DecodeOps {
             cubin::module(ctx, "act")?,
             #[cfg(feature = "cuda")]
             {
-                cubin::capability(ctx)? == 75
+                decode_checked_half(&DeviceArchitecture::Cuda(cubin::capability(ctx)?))
             },
         )
     }
@@ -456,9 +478,13 @@ impl DecodeOps {
                 act_module.load_function("silu_mul_split")?,
             )),
             #[cfg(feature = "cuda")]
-            shared_w8a16_in_lane16: cubin::capability(ctx)? == 75,
+            shared_w8a16_in_lane16: decode_shared_w8a16_lane16(&DeviceArchitecture::Cuda(
+                cubin::capability(ctx)?,
+            )),
             #[cfg(not(feature = "cuda"))]
-            shared_w8a16_in_lane16: false,
+            shared_w8a16_in_lane16: decode_shared_w8a16_lane16(&DeviceArchitecture::Hip(
+                ctx.architecture().to_owned(),
+            )),
             #[cfg(test)]
             combine: CombineOps::new(ctx)?,
         })
@@ -790,13 +816,13 @@ fn shared_activation_gate(half: bool) -> Result<()> {
     ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
     let device = Device::new(0)?;
     let s = &device.stream;
-    let sm = cubin::capability(&device.ctx)?;
+    let arch = &device.info.arch;
     let (h, i) = (512u32, 256u32);
     ensure!(
-        half || sm >= 80,
+        half || !arch.fp16_stored_half(),
         "native BF16 control requires sm80 or newer"
     );
-    let ops = if half && sm != 75 {
+    let ops = if half && !arch.is_sm75() {
         let file =
             std::env::var_os("FF_MOE_SM75_ACT_PTX").context("missing compute_75 activation PTX")?;
         let act =
@@ -886,7 +912,7 @@ fn shared_activation_gate(half: bool) -> Result<()> {
             }
         }
     }
-    println!("SHARED_ACT_FAULT_PASS sm={sm} physical_half={half} eager=1 replay=1 recovery=1");
+    println!("SHARED_ACT_FAULT_PASS sm={arch} physical_half={half} eager=1 replay=1 recovery=1");
     Ok(())
 }
 
@@ -1140,8 +1166,11 @@ mod native {
         ) -> Result<Self> {
             use super::super::super::linear::{Fp8Ops, NativeProjection};
             #[cfg(feature = "cuda")]
+            let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+            #[cfg(feature = "rocm")]
+            let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
             ensure!(
-                cubin::capability(ctx)? >= 80,
+                super::native_moe_bf16_supported(&arch),
                 "native block-scaled MoE requires BF16 tensor cores"
             );
             let g = &geometry;
@@ -1379,14 +1408,7 @@ mod native {
                     &TensorMut(views.shared_up),
                 )?,
             ];
-            #[cfg(feature = "cuda")]
-            let quant_kernel = if cubin::capability(ctx)? < 80 {
-                "fp8_quant_f32_128_fp16"
-            } else {
-                "fp8_quant_f32_128"
-            };
-            #[cfg(feature = "rocm")]
-            let quant_kernel = "fp8_quant_f32_128";
+            let quant_kernel = super::native_fp8_quant_symbol(&arch);
             let route = route::RouteOps::new(ctx, stream, g.experts, m)?;
             #[cfg(feature = "cuda")]
             let route = {
@@ -1800,7 +1822,7 @@ mod native {
             );
             let device = Device::new(0)?;
             let s = &device.stream;
-            let half = cubin::capability(&device.ctx)? < 80;
+            let half = device.info.arch.fp16_stored_half();
             let child = std::env::var("FF_MOE_CHILD").ok();
             let mode = child.as_deref().map(|m| m.trim_end_matches("-graph"));
             let extreme = match mode {

@@ -254,6 +254,12 @@ impl DeviceArchitecture {
         matches!(self, Self::Cuda(sm) if *sm < 80)
     }
 
+    /// Turing (`sm_75`) CUDA tensor-core FP16-only path.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn is_sm75(&self) -> bool {
+        matches!(self, Self::Cuda(75))
+    }
+
     #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn published_bf16_lt(&self) -> LtOperand {
         if self.fp16_stored_half() {

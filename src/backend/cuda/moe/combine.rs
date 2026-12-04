@@ -2,11 +2,16 @@
 use crate::backend::cuda::contracts::{Tensor, TensorMut, no_overlap};
 use crate::backend::cuda::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, PushKernelArg};
+use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
 
 use crate::backend::cuda::ops::grid;
+
+pub(crate) fn combine_prefill_half_symbol(arch: &DeviceArchitecture) -> Option<&'static str> {
+    arch.is_sm75().then_some("moe_combine_prefill_fp16")
+}
 
 pub struct CombineOps {
     physical_half: bool,
@@ -467,13 +472,12 @@ impl CombineOps {
     pub(crate) fn for_decode(ctx: &Arc<CudaContext>, physical_half: bool) -> Result<Self> {
         let module = cubin::module(ctx, "moe_combine")?;
         #[cfg(feature = "cuda")]
-        let prefill_half = if cubin::capability(ctx)? == 75 {
-            Some(module.load_function("moe_combine_prefill_fp16")?)
-        } else {
-            None
-        };
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
         #[cfg(feature = "rocm")]
-        let prefill_half = None;
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
+        let prefill_half = combine_prefill_half_symbol(&arch)
+            .map(|symbol| module.load_function(symbol))
+            .transpose()?;
         let decode = |name: &str| {
             if physical_half {
                 module.load_function(&format!("{name}_fp16"))

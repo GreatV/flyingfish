@@ -608,7 +608,11 @@ fn tensor_score_case(ctx: &Arc<CudaContext>, case: TensorScoreCase) -> Result<()
         let sm_count = u32::try_from(ctx.attribute(
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
         )?)?;
-        let tensor_expected = tensor_selected(sm, sm_count, tensor_launch.grid_dim.0);
+        let tensor_expected = tensor_selected(
+            &DeviceArchitecture::Cuda(sm),
+            sm_count,
+            tensor_launch.grid_dim.0,
+        );
         let expected_grid = if tensor_expected {
             tensor_launch.grid_dim.0
         } else {
@@ -1182,18 +1186,63 @@ fn index_tensor_dispatch_bounds() -> Result<()> {
     assert_eq!(tensor_grid(9, 16_321, false)?, 512);
     assert_eq!(tensor_grid(1, 16_384, true)?, 256);
     assert_eq!(tensor_grid(2, 16_384, true)?, 512);
-    assert!(!tensor_selected(89, 128, tensor_grid(1, 32_704, false)?));
-    assert!(tensor_selected(89, 128, tensor_grid(1, 32_705, false)?));
-    assert!(tensor_selected(89, 128, tensor_grid(1, 32_706, false)?));
-    assert!(!tensor_selected(89, 128, tensor_grid(9, 16_320, false)?));
-    assert!(tensor_selected(89, 128, tensor_grid(9, 16_321, false)?));
-    assert!(tensor_selected(89, 128, tensor_grid(9, 16_322, false)?));
-    assert!(!tensor_selected(89, 128, tensor_grid(1, 16_384, true)?));
-    assert!(tensor_selected(89, 128, tensor_grid(2, 16_384, true)?));
-    assert!(!tensor_selected(75, 40, tensor_grid(1, 10_176, false)?));
-    assert!(tensor_selected(75, 40, tensor_grid(1, 10_177, false)?));
-    assert!(!tensor_selected(120, 188, tensor_grid(8, 65_536, false)?));
-    assert!(!tensor_selected(89, u32::MAX, 1));
+    let arch = |sm| DeviceArchitecture::Cuda(sm);
+    assert!(!tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(1, 32_704, false)?
+    ));
+    assert!(tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(1, 32_705, false)?
+    ));
+    assert!(tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(1, 32_706, false)?
+    ));
+    assert!(!tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(9, 16_320, false)?
+    ));
+    assert!(tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(9, 16_321, false)?
+    ));
+    assert!(tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(9, 16_322, false)?
+    ));
+    assert!(!tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(1, 16_384, true)?
+    ));
+    assert!(tensor_selected(
+        &arch(89),
+        128,
+        tensor_grid(2, 16_384, true)?
+    ));
+    assert!(!tensor_selected(
+        &arch(75),
+        40,
+        tensor_grid(1, 10_176, false)?
+    ));
+    assert!(tensor_selected(
+        &arch(75),
+        40,
+        tensor_grid(1, 10_177, false)?
+    ));
+    assert!(!tensor_selected(
+        &arch(120),
+        188,
+        tensor_grid(8, 65_536, false)?
+    ));
+    assert!(!tensor_selected(&arch(89), u32::MAX, 1));
     Ok(())
 }
 
