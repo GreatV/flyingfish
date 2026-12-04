@@ -624,10 +624,7 @@ fn mhc_post_comb_bf16_differs_from_unrounded_coefficients() {
 #[test]
 #[ignore = "requires GPU window"]
 fn mhc_two_stage_bit_identity() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = MhcOps::new(&device.ctx)?;
@@ -733,10 +730,7 @@ fn mhc_two_stage_bit_identity() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = MhcOps::new(&device.ctx)?;
@@ -1415,10 +1409,7 @@ fn glm_runtime_policy(device: &Device) -> Result<()> {
 fn mhc_post_comb_matches_definition_reference() -> Result<()> {
     // Model-definition fixture (50e35cc0:1335-1337,1346-1348); the old fused mode
     // produced 18706 differing bits against this expression.
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = MhcOps::new(&device.ctx)?;

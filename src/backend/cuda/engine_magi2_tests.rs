@@ -149,10 +149,7 @@ fn layer_gate(layer: &Layer, fixture: &Path, limits: &Limits, label: &str) -> Re
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_LAYER0_PRODUCTION, FF_MAGI2_LAYER0_SMALL"]
 fn magi2_layer0_matches_the_publisher_layer() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let runtime = std::env::temp_dir().join(format!("ff-magi2-layer0-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<bool> {
@@ -197,10 +194,7 @@ fn magi2_layer0_matches_the_publisher_layer() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MODEL_LAYERS"]
 fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir = env("FF_MAGI2_MODEL_LAYERS")?;
     let read = |name: &str| -> Result<Vec<u8>> {
         let path = dir.join(name);
@@ -435,10 +429,7 @@ fn sink_attention_candidate(
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_SINK16, FF_MAGI2_SINK37"]
 fn magi2_attention_sink_matches_the_definition() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let mut pass = true;
     for (key, limit) in [("FF_MAGI2_SINK16", SINK16), ("FF_MAGI2_SINK37", SINK37)] {
@@ -530,10 +521,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MOE_PRODUCTION"]
 fn magi2_moe_layer_streams_experts_through_a_pool() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let runtime = std::env::temp_dir().join(format!("ff-magi2-pool-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<bool> {
@@ -652,10 +640,7 @@ fn union_overlap_and_kept_entries() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MOE_PRODUCTION"]
 fn magi2_expert_host_cache_keeps_bits_and_serves_repeats() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let runtime = std::env::temp_dir().join(format!("ff-magi2-host-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<bool> {
@@ -774,10 +759,7 @@ fn assignment_passes_bound_slots_and_assignments() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn fault_modules_are_the_running_modules() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let runtime = std::env::temp_dir().join(format!("ff-magi2-faults-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
@@ -924,10 +906,7 @@ fn streamed_reservation_includes_peak_layer_pair_flash_and_temps() -> Result<()>
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn expert_ffn_t64_matches_the_16_row_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (width, inter, count) = (256usize, 1280usize, 70usize);
     let device = crate::backend::cuda::Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
@@ -1027,10 +1006,7 @@ fn expert_ffn_t64_matches_the_16_row_kernel() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (keys, heads, dim, row0) = (37usize, 3usize, 128usize, 5usize);
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -1109,10 +1085,7 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn mhc_mixes_rows_match_the_row_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (rows, mult, hidden) = (37usize, 4usize, 3072usize);
     let (n, mixes) = (mult * hidden, (2 + mult) * mult);
     let device = crate::backend::cuda::Device::new(0)?;
@@ -1240,10 +1213,7 @@ fn weight_bytes(w: &Weights, s: &Arc<CudaStream>) -> Result<Vec<Vec<u8>>> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG"]
 fn streamed_weights_match_the_resident_weights() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let runtime = std::env::temp_dir().join(format!("ff-magi2-streamed-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {

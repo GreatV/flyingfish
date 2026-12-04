@@ -1881,10 +1881,7 @@ fn native_gqa32_learned_sink_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window required"]
 fn kv_cache_k_seal_exact_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fault = std::env::var_os("FF_TEST_K_SEAL_NAN").is_some();
     if !fault {
         let child = std::process::Command::new(std::env::current_exe()?)
@@ -2715,10 +2712,7 @@ fn same(a: &[bf16], b: &[bf16], label: &str) -> Result<()> {
 #[test]
 #[ignore]
 fn kv_cache_kernel_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "coordinator GPU window required"
-    );
+    crate::test_support::gpu_window("coordinator GPU window required")?;
     let (root, out, manifest) = input()?;
     let device = Device::new(0)?;
     device.finish_upload()?;
@@ -3328,10 +3322,7 @@ fn prefix_wrap_roundtrip(
 #[test]
 #[ignore = "authorized component GPU window required"]
 fn kv_cache_prefix_request_history_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "coordinator GPU window required"
-    );
+    crate::test_support::gpu_window("coordinator GPU window required")?;
     let (root, out, _) = input()?;
     let device = Device::new(0)?;
     device.finish_upload()?;

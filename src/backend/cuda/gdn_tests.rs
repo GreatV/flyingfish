@@ -1124,10 +1124,7 @@ fn clover_score(
 #[cfg(feature = "cuda")]
 #[ignore = "GPU window; FF_CLOVER_REFERENCE must name a create-exclusive frozen reference"]
 fn clover_gdn_real_weight_preview_commit_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let root = std::path::PathBuf::from(
         std::env::var_os("FF_CLOVER_REFERENCE").context("FF_CLOVER_REFERENCE missing")?,
     );
@@ -2714,10 +2711,7 @@ fn geometry_follow(
 #[ignore = "exclusive CUDA; bounded P2 against the original whole-span core"]
 #[cfg(feature = "cuda")]
 fn gdn_p2_groups_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     ensure!(
         GdnPolicy::for_device(&device.info).cw_p2_for_step(4096),
@@ -2988,10 +2982,7 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
 #[test]
 #[ignore = "requires an exclusive GPU window"]
 fn gdn_fused_identity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let root = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3008,10 +2999,7 @@ fn gdn_fused_identity_gpu() -> Result<()> {
 #[ignore = "requires an exclusive CUDA window"]
 #[cfg(feature = "cuda")]
 fn mixer_smoke_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let root = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3091,10 +3079,7 @@ fn mixer_smoke_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive GPU; native KDA key-axis model-definition control"]
 fn gdn_per_channel_key_axis_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/glm53-flash-config.json"
@@ -3251,10 +3236,7 @@ fn per_channel_norm_gate(device: &crate::backend::cuda::Device) -> Result<usize>
 #[test]
 #[ignore = "exclusive GPU; per-channel gate oracle and negative control"]
 fn gdn_per_channel_gates_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let spec = GdnSpec {
         hk: 64,
@@ -3366,10 +3348,7 @@ fn gdn_per_channel_gates_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive GPU; production-shape per-channel GDN oracle"]
 fn gdn_per_channel_geometry_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let spec = GdnSpec {
@@ -3618,10 +3597,7 @@ fn gdn_per_channel_geometry_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive GPU; small per-channel memcheck coverage"]
 fn gdn_per_channel_memcheck_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let spec = GdnSpec {
         hk: 64,
@@ -3673,10 +3649,7 @@ fn gdn_per_channel_memcheck_gpu() -> Result<()> {
 #[ignore = "requires CUDA and FF_Q38_PROBE_DIR/gdn_prep_h32_wrong_stride_sm<arch>.cubin"]
 #[cfg(feature = "cuda")]
 fn mixer_geometry_gdn_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3827,10 +3800,7 @@ fn mixer_geometry_gdn_gpu() -> Result<()> {
 #[ignore = "requires an exclusive CUDA window"]
 #[cfg(feature = "cuda")]
 fn gdn_operation_timing_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let stream = &device.stream;
     let mut cells = Vec::new();
@@ -4426,10 +4396,7 @@ fn gdn_verify_snapshot_rows_gpu() -> Result<()> {
     let qwen = GdnSpec::q38();
     let qwen_conv_dim = qwen.conv_dim().expect("Qwen GDN geometry");
     use cudarc::driver::{CudaSlice, DevicePtr};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let projection_defects = gate_projection_isolation(&device)?;
     let stream = &device.stream;

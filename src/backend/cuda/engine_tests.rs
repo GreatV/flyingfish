@@ -622,10 +622,7 @@ fn target_capture_wave_offsets_gpu() -> Result<()> {
         ops::{CommonOpsRef, ResidualRmsInput, RmsMode, RmsOptions},
     };
     use cudarc::driver::DevicePtr;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let config: Config = serde_json::from_value(serde_json::json!({
         "model_type":"llama", "hidden_size":2048, "intermediate_size":6144,
         "num_hidden_layers":42, "num_attention_heads":16, "num_key_value_heads":2,
@@ -874,10 +871,7 @@ fn rms_add_fp32_boundary_gpu() -> Result<()> {
     use super::super::ops::ResidualRmsInput;
     use cudarc::driver::DevicePtr;
 
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let rows = 2usize;
     let hidden = 2048usize;
     let device = Device::new(0)?;
@@ -1923,10 +1917,7 @@ fn sampled_logits_use_physical_precision_gpu() -> Result<()> {
 #[ignore = "requires a GPU window and FF_ARGMAX_MODEL/FF_ARGMAX_DRAFT/FLYINGFISH_RUNTIME_DIR"]
 fn target_hidden_capture_gpu() -> Result<()> {
     use cudarc::driver::DevicePtr;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
     let draft = PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?);
     let settings = Settings {

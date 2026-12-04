@@ -5,10 +5,7 @@ use anyhow::ensure;
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
     use super::super::contracts::view;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = super::super::Device::new(0)?;
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
@@ -121,10 +118,7 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = super::super::Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
@@ -200,10 +194,7 @@ fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn argmax_f32_covers_all_launch_warps_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = super::super::Device::new(0)?;
     let stream = &device.stream;
     let ops = Ops::new(&device.ctx)?;

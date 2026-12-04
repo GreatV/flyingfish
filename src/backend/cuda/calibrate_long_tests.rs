@@ -730,10 +730,7 @@ fn calibration_attention_cell(
 #[ignore = "exclusive CUDA, FF_ARGMAX_MODEL and an empty FLYINGFISH_RUNTIME_DIR"]
 #[cfg(feature = "cuda")]
 fn calibration_identity_capacity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model =
         PathBuf::from(std::env::var_os("FF_ARGMAX_MODEL").context("FF_ARGMAX_MODEL missing")?);
     let c = Config::read(&model)?;

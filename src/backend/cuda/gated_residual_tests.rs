@@ -92,10 +92,7 @@ fn gated_residual_physical_half_words() {
 fn gated_residual_storage_gpu() -> Result<()> {
     use cudarc::driver::sys::CUresult;
     use safetensors::Dtype;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let fp16 = device.info.arch.fp16_stored_half();

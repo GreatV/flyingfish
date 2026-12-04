@@ -4712,10 +4712,7 @@ fn minicpm_chain_verify_gpu() -> Result<()> {
 }
 
 fn minicpm_chain_verify(chunk: usize) -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let target = PathBuf::from(std::env::var("FF_MODEL")?);
     let draft = PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?);
     let settings = Settings {

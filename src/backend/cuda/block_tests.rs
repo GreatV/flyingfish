@@ -46,10 +46,7 @@ fn clover_rotary_storage_words() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA lease"]
 fn clover_rotary_physical_half_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
@@ -137,10 +134,7 @@ fn clover_rotary_physical_half_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; frozen Clover generation references and published checkpoint"]
 fn clover_generation_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let reference = std::path::PathBuf::from(
         std::env::var_os("FF_CLOVER_REFERENCE").context("FF_CLOVER_REFERENCE missing")?,
     );
@@ -698,10 +692,7 @@ fn score(
 }
 
 fn full_layer(layer: usize) -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
     ensure!(
         fixture.table["cross_device"].is_string(),
@@ -1331,10 +1322,7 @@ fn boundary_distance(
 #[test]
 #[ignore = "GPU window; matched FP32 layer2 commit operands required"]
 fn clover_generation_commit_operands_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
     ensure!(
         fixture.table["scope"] == "matched_fp32_commit_operands"
@@ -1478,10 +1466,7 @@ fn clover_generation_commit_operands_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; matched-input Clover boundary reference required"]
 fn clover_full_boundaries_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
     ensure!(
         fixture.table["allow_bf16_reduced_precision_reduction"] == false,
@@ -1651,10 +1636,7 @@ fn clover_full_boundaries_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; matched-QKV Clover SDPA reference required"]
 fn clover_attention_operands_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -1733,10 +1715,7 @@ fn clover_attention_operands_gpu() -> Result<()> {
 #[ignore = "GPU window; actual native Clover operands and published checkpoint"]
 fn clover_native_operands_gpu() -> Result<()> {
     use safetensors::{Dtype, tensor::TensorView};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let output = std::path::PathBuf::from(
         std::env::var_os("FF_CLOVER_CAPTURE").context("FF_CLOVER_CAPTURE missing")?,
     );
@@ -1911,10 +1890,7 @@ fn clover_native_operands_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; published weights and frozen full-model reference required"]
 fn clover_full_model_tiers_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open_named("full.safetensors")?;
     ensure!(
         fixture.table["consumed_keys"] == 813,
@@ -2077,10 +2053,7 @@ fn clover_full_model_tiers_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU setup window; real Clover checkpoint headers required"]
 fn clover_model_residency_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let path = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let spec = crate::model_spec::ModelSpec::read(&path)?;
     let checkpoint = crate::checkpoint::MappedCheckpoint::open(&path)?;

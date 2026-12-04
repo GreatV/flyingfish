@@ -43,10 +43,7 @@ fn packing_rejects_empty_or_unaligned_grids() {
 #[test]
 #[ignore = "requires a CUDA lease"]
 fn vision_key_plane_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     use crate::backend::cuda::contracts::view;
     let device = Device::new(0)?;
     let s = &device.stream;

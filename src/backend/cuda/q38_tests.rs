@@ -56,10 +56,7 @@ fn meta(
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted and FF_Q38_PROBE_DIR"]
 fn q38_primitives_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     invariant_attention(&d)?;
     let _dense = super::profile::Range::new(true, c"q38_primitives_dense");
@@ -1627,10 +1624,7 @@ fn verify_partial_sum_rejects_max_substitution() -> Result<()> {
 #[ignore = "requires coordinator-granted local 4090 window; FF_Q38_GPU_WINDOW=granted"]
 fn verify_attention_m4_serial_bits_gpu() -> Result<()> {
     let qwen = FullAttentionSpec::q38();
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     ensure!(
         device.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(89),
@@ -2054,10 +2048,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn q38_state_checkpoint_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     let dense = super::profile::Range::new(true, c"q38_state_checkpoint_dense");
     let s = &d.stream;
@@ -2370,10 +2361,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn q38_vision_common_gpu() -> Result<()> {
     use super::{linear::LinearBiasMode, ops::GeluMode};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
@@ -2917,10 +2905,7 @@ fn q38_norm_stage_ab_gpu() -> Result<()> {
         std::env::var_os("FF_Q38_NORM_ORACLE_DIR").context("FF_Q38_NORM_ORACLE_DIR is required")?,
     );
     ensure!(oracle_dir.is_dir(), "norm oracle directory is missing");
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     let ops = Ops::new(&d.ctx)?;
     let common = CommonOpsRef::new(&d.ctx)?;
@@ -3747,10 +3732,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
 #[ignore = "requires GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn residual_rms_capture_gpu() -> Result<()> {
     use super::ops::ResidualRmsCapture;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     invariant_gated_norm(&device)?;
     let stream = &device.stream;
@@ -4038,10 +4020,7 @@ fn residual_rms_capture_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive CUDA; FF_Q38_GPU_WINDOW=granted"]
 fn dsa_bounded_topk_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     use super::{

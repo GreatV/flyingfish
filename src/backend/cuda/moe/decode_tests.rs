@@ -29,10 +29,7 @@ fn decode_scratch_bytes_sizes_h_shared_and_scale() {
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn decode_w8a16_physical_words_gpu() -> Result<()> {
     use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let half = device.info.arch.fp16_stored_half();
@@ -1353,10 +1350,7 @@ fn trap_exit(outcome: Result<()>) -> ! {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn decode_expert_ffn_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     if std::env::var_os("FF_MOE_CHILD").is_none() {
         for (rounding, routed_weight) in [
@@ -1893,10 +1887,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
 /// A device-side trap poisons the CUDA context, so each trap arm runs in a
 /// re-exec'd child; the parent accepts exit 3 only.
 fn trap_parent(arm: &str) -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let status = Command::new(std::env::current_exe()?)
         .args(["decode_expert_ffn_gpu", "--ignored", "--test-threads=1"])
         .env("FF_MOE_CHILD", arm)
@@ -2005,10 +1996,7 @@ impl W8Gate<'_> {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     if device.info.arch.fp16_stored_half() {
         return decode_w8a16_physical_words_gpu();

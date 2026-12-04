@@ -105,10 +105,7 @@ fn rel_l2(candidate: &[f32], reference: &[f64]) -> f64 {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_REFINER (refiner dir), FF_MAGI2_REFINER_CONFIG (magi2_refiner.json), FF_MAGI2_REFINER_LAYERS (fixture dir)"]
 fn refiner_layers_match_the_publisher_layers() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let var = |key: &str| -> Result<std::path::PathBuf> {
         Ok(std::env::var_os(key)
             .with_context(|| format!("{key} missing"))?
@@ -580,10 +577,7 @@ fn check_runlist_cell(
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; verifies 0-diff parity vs gather + offset/LSE controls on non-multiple and production refiner cells"]
 fn refiner_runlist_attention_matches_gather_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dev = Device::new(0)?;
     let sm = crate::backend::cuda::cubin::capability(&dev.ctx)?;
     check_runlist_cell(

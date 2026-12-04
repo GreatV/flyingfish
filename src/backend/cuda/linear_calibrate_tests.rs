@@ -29,10 +29,7 @@ fn calibration_decodes_the_stored_half() -> Result<()> {
 fn native_and_skinny_stored_half_gpu() -> Result<()> {
     use super::super::blas::Blas;
     use std::collections::BTreeSet;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;

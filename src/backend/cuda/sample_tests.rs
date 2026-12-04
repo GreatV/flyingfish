@@ -21,10 +21,7 @@ fn clover_sampler_f32_workspace() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA lease"]
 fn clover_sampler_f32_parity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = serde_json::from_str(include_str!("../../../tests/fixtures/clover_config.json"))?;
     let generation = serde_json::from_str(include_str!(
         "../../../tests/fixtures/clover_generation_config.json"
@@ -420,10 +417,7 @@ fn policy_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, u
 #[test]
 #[ignore = "GPU window; frozen publisher sampling fixtures required"]
 fn clover_publisher_sampling_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open_named("sampling.safetensors")?;
     ensure!(
         fixture.table["bounds"]

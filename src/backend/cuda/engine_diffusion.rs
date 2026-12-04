@@ -3420,10 +3420,7 @@ impl Engine {
 #[test]
 #[ignore = "GPU window and published Clover checkpoint"]
 fn clover_canvas_logits_readback_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
 
     fn state(runtime: &Runtime) -> &CloverState {
         match &runtime.program {

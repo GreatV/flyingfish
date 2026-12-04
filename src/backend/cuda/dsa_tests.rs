@@ -385,10 +385,7 @@ fn dsa_attention_reference_cpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted; FF_DSA_REFERENCE_DIR"]
 fn dsa_attention_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = std::path::PathBuf::from(std::env::var("FF_DSA_REFERENCE_DIR")?);
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -650,10 +647,7 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
 #[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted"]
 fn dsa_index_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let mut defects = 0;
     for (keys, first, invalid) in [
@@ -746,10 +740,7 @@ impl Chunk {
 #[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted"]
 fn dsa_state_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let spec = DsaSpec::glm53();
@@ -1088,10 +1079,7 @@ fn dsa_direct_reference_cpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted; FF_DSA_REFERENCE_DIR"]
 fn dsa_direct_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = std::path::PathBuf::from(std::env::var("FF_DSA_REFERENCE_DIR")?);
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -1192,10 +1180,7 @@ fn dsa_direct_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted"]
 fn dsa_bounded_topk_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let plan = DsaPlan::new(&device.ctx, &device.info, direct_spec(), 65536, 3)?;
@@ -1295,10 +1280,7 @@ fn dsa_bounded_topk_gpu() -> Result<()> {
 #[ignore = "exclusive GPU; metadata traps execute in isolated child processes"]
 fn dsa_metadata_bounds_gpu() -> Result<()> {
     use std::io::Write;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let Ok(case) = std::env::var("FF_DSA_GUARD_CHILD") else {
         for case in ["valid", "rows", "capacity", "checkpoint_overflow"] {
             let output = std::process::Command::new(std::env::current_exe()?)

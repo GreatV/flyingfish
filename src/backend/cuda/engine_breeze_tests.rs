@@ -623,10 +623,7 @@ fn decode_shape_accepts_64_frames_and_rejects_65() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and Breeze weights"]
 fn breeze_depth_min_generation_mlp_scratch() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let runtime = RuntimeDir::with_prefix("n8-depth-min")?;
     let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, 3, 1)?;
@@ -643,10 +640,7 @@ fn breeze_depth_min_generation_mlp_scratch() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and Breeze weights"]
 fn breeze_default_text_max_mlp_scratch() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let runtime = RuntimeDir::with_prefix("n8-text-max")?;
     let mut model = super::Breeze::load(&weights, &runtime.0)?;
@@ -665,10 +659,7 @@ fn breeze_default_text_max_mlp_scratch() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and Breeze weights"]
 fn breeze_depth_one_text_one_frame_shared_kv() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let runtime = RuntimeDir::with_prefix("n8-depth-shared-kv")?;
     let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, 1, 1)?;
@@ -688,10 +679,7 @@ fn breeze_depth_one_text_one_frame_shared_kv() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and Breeze weights"]
 fn breeze_backbone_full_sequence_max_geometry() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let prompt = [2, 262146, 9259];
     let runtime = RuntimeDir::with_prefix("n8-full-sequence")?;
@@ -722,10 +710,7 @@ fn breeze_backbone_full_sequence_max_geometry() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and publisher prompt fixture"]
 fn breeze_repeated_generation_resets_history() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let fixture = env_path("N8_SAMPLE_PREFIX", false)?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
@@ -752,10 +737,7 @@ fn breeze_repeated_generation_resets_history() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and publisher prompt fixture"]
 fn breeze_generation_graph_tracks_seed_and_sampling() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let fixture = env_path("N8_SAMPLE_PREFIX", false)?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
@@ -789,10 +771,7 @@ fn breeze_generation_graph_tracks_seed_and_sampling() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease"]
 fn breeze_head_in_covers_padded_gemm_rows() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = super::Device::new(0)?;
     for max_new_tokens in 1..=16 {
         let geometry = super::generation_geometry(13, max_new_tokens)?;
@@ -810,10 +789,7 @@ fn breeze_head_in_covers_padded_gemm_rows() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and publisher prompt fixture"]
 fn breeze_sample_decode_eager_graph_match() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let fixture = env_path("N8_SAMPLE_PREFIX", false)?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
@@ -857,10 +833,7 @@ fn breeze_sample_decode_eager_graph_match() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease and publisher Philox fixture"]
 fn breeze_sample_prefix_matches_publisher_philox() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let fixture = env_path("N8_SAMPLE_PREFIX", false)?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
@@ -904,10 +877,7 @@ fn breeze_sample_prefix_matches_publisher_philox() -> Result<()> {
 #[ignore = "requires GPU lease and publisher teacher trace"]
 fn breeze_teacher_eos_matches_publisher_frames() -> Result<()> {
     const TRANSFORM_MAX: f32 = 1e-5;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let trace = env_path("N8_TRACE", false)?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(trace)?)?;
