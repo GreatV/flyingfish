@@ -2600,9 +2600,13 @@ extern "C" __global__ void alias_free_activation_rows_f32(const float* __restric
 // One block owns a 32 by 32 output tile, 128 threads, 8 accumulators.
 // Each K panel is 16. c and tap are formed while the activation panel is stored.
 // Static shared memory is two 32 by 16 panels, 1024 f32.
+// Null bias stores the sum. Bias stores __fadd_rn(sum, bias[o]).
+// Bias and residual store __fadd_rn(residual[t, o], __fadd_rn(sum, bias[o])).
+// A residual pointer with a null bias traps.
 extern "C" __global__ void conv1d_implicit_rows_f32(
     const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ y,
-    int rows, int input, int out_dim, int kernel, int dilation) {
+    int rows, int input, int out_dim, int kernel, int dilation, const float* __restrict__ bias,
+    const float* __restrict__ residual) {
     const int k_m1 = kernel > 1 ? kernel - 1 : 1;
     const bool span_ok = dilation > 0 && dilation <= 2147483647 / k_m1;
     const int span = span_ok ? dilation * k_m1 : 0;
@@ -2613,7 +2617,9 @@ extern "C" __global__ void conv1d_implicit_rows_f32(
         || out_dim > 2147483647 - 31 || !row_ok || !k_ok || k_total <= 0 || k_total >= 4194304
         || blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
         || gridDim.x != ((unsigned)rows + 31u) / 32u
-        || gridDim.y != ((unsigned)out_dim + 31u) / 32u;
+        || gridDim.y != ((unsigned)out_dim + 31u) / 32u
+        || (residual && !bias) || (const float*)y == bias
+        || (residual && (const float*)y == residual);
     if (bad) {
         __trap();
         return;
@@ -2669,7 +2675,15 @@ extern "C" __global__ void conv1d_implicit_rows_f32(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int o = o0 + col_group * 8 + i;
-            if (o < out_dim) y[(long long)t_out * out_dim + o] = acc[i];
+            if (o < out_dim) {
+                float v = acc[i];
+                if (bias) {
+                    v = __fadd_rn(acc[i], bias[o]);
+                    if (residual)
+                        v = __fadd_rn(residual[(long long)t_out * out_dim + o], v);
+                }
+                y[(long long)t_out * out_dim + o] = v;
+            }
         }
     }
 }
