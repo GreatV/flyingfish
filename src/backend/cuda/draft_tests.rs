@@ -612,10 +612,7 @@ fn staged_native_heads_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window and native target/draft, T14 fixtures and frozen reference floors"]
 fn fixture_forward_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let target = PathBuf::from(std::env::var("FF_ARGMAX_MODEL")?);
     let draft_path = PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?);
     let reference = PathBuf::from(std::env::var("FF_MARKOV_FIXTURES")?);

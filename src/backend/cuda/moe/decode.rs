@@ -1816,10 +1816,7 @@ mod native {
         #[test]
         #[ignore = "requires a GPU window"]
         fn routed_block128_storage_gpu() -> Result<()> {
-            ensure!(
-                std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-                "GPU window not acknowledged"
-            );
+            crate::test_support::gpu_window("GPU window not acknowledged")?;
             let device = Device::new(0)?;
             let s = &device.stream;
             let half = device.info.arch.fp16_stored_half();

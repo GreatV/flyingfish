@@ -402,10 +402,7 @@ mod gates {
     #[test]
     #[ignore = "requires admitted GPU window; FF_N1_MODEL, FF_N1_INPUTS, FF_N1_LAYER_FREEZE, FF_N1_WHOLE_FREEZE, FF_N1_REFERENCE_ARMS, FF_N1_EVIDENCE, FLYINGFISH_RUNTIME_DIR"]
     fn n1_streamed_classic_layer_cells_gpu() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not granted"
-        );
+        crate::test_support::gpu_window("GPU window not granted")?;
         let model = env_path("FF_N1_MODEL")?;
         let inputs_path = env_path("FF_N1_INPUTS")?;
         let arms_root = env_path("FF_N1_REFERENCE_ARMS")?;

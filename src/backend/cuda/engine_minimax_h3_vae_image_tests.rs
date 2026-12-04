@@ -770,10 +770,7 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_S0 frozen references, FF_H3_CAPTURE output"]
 fn image_decoder_matches_the_frozen_reference() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = path("FF_H3_S0")?;
     let model = path("FF_MODEL")?;
     let capture = path("FF_H3_CAPTURE")?;
@@ -1275,10 +1272,7 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_S0 encoder references, FF_H3_CAPTURE output"]
 fn image_encoder_matches_the_frozen_reference() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = path("FF_H3_S0")?;
     let model = path("FF_MODEL")?;
     let capture = path("FF_H3_CAPTURE")?;
@@ -1321,10 +1315,7 @@ fn cpu_rms_rstd(row: &[bf16], eps: f32) -> f32 {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn head_pack_lanes_match_the_shared_memory_kernel_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = cubin::module(&device.ctx, "vision_ops")?;
@@ -2002,10 +1993,7 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn vae_swiglu_down_matches_biased_down_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let arch = &d.info.arch;
     let crate::backend::setup::DeviceArchitecture::Cuda(sm) = arch else {
@@ -2103,10 +2091,7 @@ fn vae_down_nearest_bf16_round_bits() {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn vae_swiglu_down_image_matches_biased_down_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let arch = &d.info.arch;
     let crate::backend::setup::DeviceArchitecture::Cuda(sm) = arch else {
@@ -2403,10 +2388,7 @@ fn vae_f16_one_weight(n: usize, k: usize, term: u16) -> Vec<bf16> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn vae_swiglu_down_f16_matches_fp64_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let arch = &d.info.arch;
     let crate::backend::setup::DeviceArchitecture::Cuda(75) = arch else {
@@ -2468,10 +2450,7 @@ fn vae_swiglu_down_f16_matches_fp64_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let arch = &d.info.arch;
     let crate::backend::setup::DeviceArchitecture::Cuda(75) = arch else {
@@ -2690,10 +2669,7 @@ fn encoder_tap_geometry_matches_the_reflect_pad() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn encoder_tap_conv_matches_f64_reflect_oracle_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
     let s = &device.stream;

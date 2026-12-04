@@ -593,10 +593,7 @@ fn composition_controls(
 }
 
 fn load_composition_engine() -> Result<Engine> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("GLM model missing")?);
     let settings = crate::backend::Settings {
         tree_builder: crate::backend::TreeBuilder::Waves,
@@ -1493,10 +1490,7 @@ fn glm_graph_composition_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU GLM DSA sequence publication and append slots"]
 fn glm_dsa_publication_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/glm53-flash-config.json"
@@ -1589,10 +1583,7 @@ fn glm_dsa_publication_gpu() -> Result<()> {
 #[ignore = "GPU GLM final stream mean at production width"]
 fn glm_head_collapse_gpu() -> Result<()> {
     use crate::backend::cuda::{hc::HcBinding, mhc};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let (capacity, mult, hidden) = (16, 4, 4096);
@@ -1666,10 +1657,7 @@ fn glm_head_collapse_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU DSA production index-packing layout"]
 fn glm_index_pack_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let capacity = 16;
@@ -1705,10 +1693,7 @@ fn glm_index_pack_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU GLM-5.3-Flash Layer 45 MTP census validation"]
 fn glm_mtp_census_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model_dir =
         PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
     let spec = crate::model_spec::ModelSpec::read(&model_dir)?;
@@ -2108,10 +2093,7 @@ fn glm_fixture_admission_rejects_unqualified_floor() -> Result<()> {
 #[test]
 #[ignore = "GPU GLM Layer 45; FF_Q38_GPU_WINDOW=granted, FF_GLM_MODEL, FF_GLM_MTP_REF_DIR"]
 fn glm_mtp_layer45_numerics_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model_dir =
         PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
     let ref_dir = PathBuf::from(
@@ -2935,10 +2917,7 @@ fn glm_dsa_verify_window_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU GLM-5.3-Flash rollback transaction gate (G-MTP3)"]
 fn glm_mtp_rollback_transaction_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     // 1. Direct 1-row vs 2-row + select_prefix(1) bitwise oracle across incomplete & completed DSA pools.
     verify_select_prefix_kernel_oracle()?;
 
@@ -3100,10 +3079,7 @@ fn glm_mtp_rollback_transaction_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU GLM-5.3-Flash speculative verification gate (G-MTP4); FF_Q38_GPU_WINDOW=granted, FF_GLM_MODEL, FF_GLM_MTP_REF_DIR, G1_COMPOSITION_REFERENCE"]
 fn glm_mtp_speculative_verification_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let ref_dir = PathBuf::from(
         std::env::var_os("FF_GLM_MTP_REF_DIR").context("FF_GLM_MTP_REF_DIR missing")?,
     );
@@ -3816,10 +3792,7 @@ fn eval_draft_localization_cell(
 #[test]
 #[ignore = "GPU Phase-1 32-position draft-on-reference localization comparing definition vs engine-round pairing and hidden tap"]
 fn glm_mtp_draft_on_reference_32pos_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model_dir =
         PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
     let comp_root = PathBuf::from(
@@ -4158,10 +4131,7 @@ fn admit_glm_tokens(path: &std::path::Path, sha: &str) -> Result<Vec<u32>> {
 }
 
 fn admit_glm_engine() -> Result<Engine> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("GLM model missing")?);
     let settings = crate::backend::Settings {
         tree_builder: crate::backend::TreeBuilder::Waves,

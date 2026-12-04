@@ -126,10 +126,7 @@ const BATCH_COUNTS: [usize; 16] = [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64
 #[ignore = "requires a GPU window and FLYINGFISH_RUNTIME_DIR"]
 fn native_geometry_head_ops_gpu() -> Result<()> {
     use crate::backend::cuda::{bf16_chain_bound, cubin, gamma, markov_calibrate::Body, ops::grid};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let (rows, vocab, rank, width) = (15usize, 248144usize, 256usize, 2048usize);
     let coefficient = |i: usize, period: usize| {
         let v = i * 31 % period;

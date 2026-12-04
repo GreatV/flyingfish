@@ -589,10 +589,7 @@ fn noaux_margin(
 fn moe_route_decode_bitwise_gpu() -> Result<()> {
     use crate::backend::cuda::contracts::view;
     use crate::model_spec::RouterScore;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = cubin::module(&device.ctx, "moe_route")?;
@@ -1207,10 +1204,7 @@ fn noaux_fp32_route(device: &Device, ops: &RouteOps) -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn moe_route_noaux_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let ops = RouteOps::new(&device.ctx, &device.stream, 288, 512)?;
     noaux_route(&device, &ops)?;
@@ -1220,10 +1214,7 @@ fn moe_route_noaux_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn moe_route_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     invariant_route(&d)?;
     let s = &d.stream;
@@ -1441,10 +1432,7 @@ fn official_router_logits(d: &Device, ops: &RouteOps) -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn moe_route_prefill_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     let s = &d.stream;
     let ops = RouteOps::new(&d.ctx, s, 256, 4096)?;
@@ -1845,10 +1833,7 @@ fn diffusion_topk_reference(
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn diffusion_router_prescale_and_scaled_topk_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (rows, h, e, k) = (256usize, 2816usize, 128usize, 8usize);
     let eps = 1e-6f32;
     let d = Device::new(0)?;
@@ -2050,10 +2035,7 @@ fn clover_block_coreset_f32_gpu() -> anyhow::Result<()> {
     use crate::backend::cuda::contracts::Scratch;
     use crate::backend::gpu::DevicePtr;
     use anyhow::{Context, ensure};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = CloverMoeFixture::open()?;
     let device = crate::backend::cuda::Device::new(0)?;
     let stream = &device.stream;

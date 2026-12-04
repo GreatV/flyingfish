@@ -143,10 +143,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window"]
     fn haru_codec_kernels_match_their_host_form() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let device = Device::new(0)?;
         let s = &device.stream;
         let module = cubin::module(&device.ctx, "q38_common")?;
@@ -305,10 +302,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window"]
     fn haru_frame_kernels_match_their_host_form() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let device = Device::new(0)?;
         let s = &device.stream;
         let module = cubin::module(&device.ctx, "q38_common")?;
@@ -566,10 +560,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_LAYER_ARM, FF_HARU_LAYER_FROZEN"]
     fn haru_codec() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = arm()?;
         let frozen = frozen()?;
@@ -991,10 +982,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_LAYER_ARM, FF_HARU_LAYER_FROZEN"]
     fn haru_embed_sum() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = arm()?;
         let frozen = frozen()?;
@@ -1213,10 +1201,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_LAYER_ARM, FF_HARU_LAYER_FROZEN"]
     fn haru_head() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = arm()?;
         let frozen = frozen()?;
@@ -2085,10 +2070,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_FRAME_FORM"]
     fn haru_frame_launches() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let form = std::env::var("FF_HARU_FRAME_FORM").unwrap_or_else(|_| "captured".to_owned());
         ensure!(
             form == "captured" || form == "eager",
@@ -2203,10 +2185,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_SESSION, FF_HARU_SESSION_FROZEN"]
     fn haru_frame_loop() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = SessionArm::read()?;
         let frozen = session_frozen()?;
@@ -2377,10 +2356,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_SESSION, FF_HARU_SESSION_FROZEN, FF_HARU_SESSION_OUT"]
     fn haru_media_proof() -> Result<()> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window not acknowledged"
-        );
+        crate::test_support::gpu_window("GPU window not acknowledged")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = SessionArm::read()?;
         let frozen = session_frozen()?;

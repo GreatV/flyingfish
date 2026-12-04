@@ -87,10 +87,7 @@ fn i64s<'a>(map: &'a BTreeMap<String, Value>, name: &str) -> Result<&'a [i64]> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn diffusion_sampler_ops_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir = std::path::PathBuf::from(
         std::env::var_os("FF_DIFFUSION_FIXTURES").context("FF_DIFFUSION_FIXTURES missing")?,
     );
@@ -515,10 +512,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn breeze_sampling_ops_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let sample = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
@@ -698,10 +692,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window, FF_DIFFUSION_FIXTURES"]
 fn diffusion_moe_block_layer0_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
         use crate::backend::cuda::contracts::{RowDomain, SeqRef, TensorMut, view};
@@ -1246,10 +1237,7 @@ const CANVAS_SOFTCAP_REL: f64 = 1e-6;
 #[test]
 #[ignore = "requires coordinator-granted GPU window"]
 fn diffusion_canvas_ring_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     use crate::backend::cuda::copy::RingCopy;
     use crate::backend::cuda::flash::{Flash, Query, Score};
     use crate::backend::cuda::verification::Shape;
@@ -1490,10 +1478,7 @@ fn diffusion_canvas_ring_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window"]
 fn diffusion_canvas_kernels_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let act = crate::backend::cuda::cubin::module(&device.ctx, "act")?;
@@ -1686,10 +1671,7 @@ fn diffusion_canvas_positions() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window, FF_DIFFUSION_FIXTURES"]
 fn diffusion_moe_cohort_layer0_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
         use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut, view};
@@ -2119,10 +2101,7 @@ fn diffusion_moe_cohort_layer0_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window, FF_DIFFUSION_FIXTURES"]
 fn diffusion_tiered_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
         use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut, view};
@@ -2548,10 +2527,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window and FF_MODEL"]
 fn diffusion_real_load_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
         use crate::backend::Settings;
@@ -2597,10 +2573,7 @@ fn diffusion_real_load_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window and FF_MODEL"]
 fn diffusion_native_sampling_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
         use crate::backend::{Settings, SpecBudget, TreeBuilder};
@@ -2644,10 +2617,7 @@ fn diffusion_native_sampling_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window, FF_MODEL, FF_DIFFUSION_REFERENCE"]
 fn diffusion_trajectory_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
         use crate::backend::{Settings, SpecBudget, TreeBuilder};
@@ -3237,10 +3207,7 @@ fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window"]
 fn diffusion_resident_cohort_synthetic_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     use crate::backend::cuda::contracts::Scratch;
     use crate::backend::cuda::engine::{HOST_MARK, TieredCall, contribute_tiered};
     use crate::backend::cuda::moe::PrefillOps;

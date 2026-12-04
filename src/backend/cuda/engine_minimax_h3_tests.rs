@@ -863,10 +863,7 @@ fn refiner_block_runs_on_skinny_text_rows_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn decoded_rgb_is_byte_invariant_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     device.finish_upload()?;
@@ -1000,10 +997,7 @@ fn decoded_rgb_is_byte_invariant_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     device.finish_upload()?;
@@ -2767,10 +2761,7 @@ fn distance(candidate: &[f64], reference: &[f64]) -> Result<[f64; 3]> {
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn rotary_q_rows_match_the_one_warp_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
@@ -2850,10 +2841,7 @@ fn rotary_q_rows_match_the_one_warp_kernel() -> Result<()> {
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
@@ -3181,10 +3169,7 @@ fn capture_layout(spec: &H3Spec, capture: &Path) -> Result<PackedLayout> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_CAPTURE (BF16 run, --capture-adaln), FF_H3_REPLAY (its FP32 replay with the adaln stage), FF_H3_THRESHOLDS (frozen JSON)"]
 fn adaln_table_matches_the_fp32_replay() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -3335,10 +3320,7 @@ fn adaln_table_matches_the_fp32_replay() -> Result<()> {
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA, FF_H3_CAPTURE"]
 fn ffn_lora_is_row_count_invariant() -> Result<()> {
     use crate::backend::setup::LinearShape;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -3709,10 +3691,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_CAPTURE"]
 fn base_ffn_is_row_count_invariant() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = std::env::var_os("FF_MODEL")
         .map(PathBuf::from)
         .context("FF_MODEL missing")?;
@@ -3904,10 +3883,7 @@ fn base_ffn_is_row_count_invariant() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA, FF_H3_CAPTURE, FF_H3_REPLAY, FF_H3_THRESHOLDS"]
 fn ffn_alias_matches_owned_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -4215,10 +4191,7 @@ fn ffn_alias_matches_owned_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA, FF_H3_CAPTURE (BF16 run, --capture-block-io --capture-adaln), FF_H3_REPLAY (FP32 replay with the block0 stage), FF_H3_THRESHOLDS"]
 fn block0_matches_the_fp32_replay() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -5184,10 +5157,7 @@ fn gguf_adaln_matches_the_definition_modulation() -> Result<()> {
 #[test]
 #[ignore = "FF_MODEL, FF_H3_GGUF, FF_H3_CAPTURE, FF_Q38_GPU_WINDOW=granted"]
 fn gguf_adaln_table_builds_from_the_quantized_manifest() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let var = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -5264,10 +5234,7 @@ fn gguf_adaln_table_builds_from_the_quantized_manifest() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA, FF_H3_CAPTURE (BF16 run), FF_H3_REPLAY (the replay the frozen step thresholds were measured against), FF_H3_THRESHOLDS, FF_H3_CELL, FF_H3_PLACEMENT, FF_H3_STEPS"]
 fn dit_steps_match_the_fp32_replay() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -5511,10 +5478,7 @@ fn dit_steps_match_the_fp32_replay() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA, FF_H3_CAPTURE (BF16 run), FF_H3_THRESHOLDS, FF_H3_CELL, FF_H3_PLACEMENT"]
 fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -8227,10 +8191,7 @@ fn image_residual_capture_rejects_an_empty_buffer() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE, FF_H3_IMAGE_DEVICE0, FF_H3_PLACEMENT"]
 fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
             std::env::var_os(key).with_context(|| format!("{key} missing"))?,
@@ -8839,10 +8800,7 @@ fn image_f32_shaped(
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE, FF_H3_IMAGE_4096"]
 fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = |key: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
             std::env::var_os(key).with_context(|| format!("{key} missing"))?,
@@ -9216,10 +9174,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn image_dit_2048_streamed_admission() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = PathBuf::from(std::env::var_os("FF_H3_IMAGE").context("FF_H3_IMAGE missing")?);
     let image_spec = ImageSpec::read(&model)?;
     let spec = image_spec.to_h3_spec();
@@ -10958,10 +10913,7 @@ const GATE_READER_RATES: [f64; 4] = [
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<()> {
     use crate::minimax_h3::{ImageReference, ImageRequest, ImageRunOptions};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = image_e2e_env("FF_H3_IMAGE")?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-resident-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
@@ -11106,10 +11058,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA"]
 fn video_ff_in_qualification_uses_the_family_plan() -> Result<()> {
     use crate::backend::setup::{LinearShape, LtAlgorithm};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let path = |key: &str| {
         std::env::var_os(key)
             .map(PathBuf::from)
@@ -11347,10 +11296,7 @@ fn video_gate_requests(
 fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
     use crate::minimax_h3::H3Output;
     use cudarc::driver::sys::{self, CUmemPool_attribute as A};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let base = image_e2e_env("FF_H3_VIDEO_MODEL")?;
     let mode = std::env::var("FF_H3_VIDEO_MODE")?;
     let (model, companion, lora, schedule, spec) = match mode.as_str() {
@@ -11569,10 +11515,7 @@ fn posted_stage_bound() -> Result<Option<f64>> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_LORA"]
 fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = image_e2e_env("FF_H3_VIDEO_MODEL")?;
     let lora = image_e2e_env("FF_H3_LORA")?;
     let spec = H3Spec::read(&model)?;
@@ -11647,10 +11590,7 @@ fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_LORA"]
 fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = image_e2e_env("FF_H3_VIDEO_MODEL")?;
     let lora = image_e2e_env("FF_H3_LORA")?;
     let spec = H3Spec::read(&model)?;
@@ -11720,10 +11660,7 @@ fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Res
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE, FF_H3_IMAGE_E2E"]
 fn image_e2e_matches_the_frozen_cells() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = image_e2e_env("FF_H3_IMAGE")?;
     let root = image_e2e_env("FF_H3_IMAGE_E2E")?;
     let spec = ImageSpec::read(&model)?;
@@ -13699,10 +13636,7 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
 #[test]
 #[ignore = "requires a reserved GPU window; FF_HYPERFLOW_MODEL, FF_Q38_GPU_WINDOW=granted"]
 fn hyperflow_low_rank_overread_stays_in_allocation() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = env_dir("FF_HYPERFLOW_MODEL")?;
     let spec = H3Spec::parse(&serde_json::from_slice(&fs::read(
         model.join("config.json"),
@@ -13814,10 +13748,7 @@ fn hyperflow_low_rank_overread_stays_in_allocation() -> Result<()> {
 #[test]
 #[ignore = "requires a reserved GPU window; FF_HYPERFLOW_MODEL, FF_Q38_GPU_WINDOW=granted"]
 fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = env_dir("FF_HYPERFLOW_MODEL")?;
     let spec = H3Spec::parse(&serde_json::from_slice(&fs::read(
         model.join("config.json"),

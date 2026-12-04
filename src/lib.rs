@@ -58,6 +58,8 @@ pub mod serve;
 pub mod sophon;
 pub mod spec;
 pub mod tensors;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tokenizer;
 pub mod trace;
 pub mod tree;

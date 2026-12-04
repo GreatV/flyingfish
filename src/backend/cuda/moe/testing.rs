@@ -17,10 +17,7 @@ pub(super) fn check_expert_quant_nonfinite(
     use cudarc::driver::sys::CUresult;
     use half::bf16;
 
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let rejecting = std::env::var("FF_MOE_CHILD").as_deref() == Ok(gate);
     let device = Device::new(0)?;
     let stream = &device.stream;

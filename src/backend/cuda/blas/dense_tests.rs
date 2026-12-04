@@ -40,10 +40,7 @@ fn host_agreement(
 fn dense_repeat_matches_host_words() -> Result<()> {
     use crate::backend::cuda::Device;
     use cudarc::driver::DevicePtr;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let scan = crate::backend::cuda::cubin::module(&device.ctx, "q38_common")?
@@ -126,10 +123,7 @@ fn within(device: f64, host: f64, terms: usize) -> bool {
 fn agreement_partials_match_the_host_fold_gpu() -> Result<()> {
     use crate::backend::cuda::Device;
     use cudarc::driver::DevicePtr;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let kernel = crate::backend::cuda::cubin::module(&device.ctx, "q38_common")?

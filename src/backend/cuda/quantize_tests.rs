@@ -399,10 +399,7 @@ fn fp4_pack_words_distinguish_storage() {
 #[test]
 #[ignore = "CUDA FP4 physical input, RoPE and isolated nonfinite gates"]
 fn fp4_pack_physical_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let ctx = CudaContext::new(0)?;
     let fp16 = cubin::capability(&ctx)? == 75;
     let storage = if fp16 { Dtype::F16 } else { Dtype::BF16 };

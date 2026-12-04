@@ -33,10 +33,7 @@ fn rel_l2(candidate: &[f32], reference: &[f32]) -> f64 {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_REFINER (refiner dir), FF_MAGI2_REFINER_CONFIG (magi2_refiner.json), FF_MAGI2_REFINER_E2E (e2e-bf16.safetensors)"]
 fn refine_matches_the_publisher_refiner() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let var = |key: &str| -> Result<std::path::PathBuf> {
         Ok(std::env::var_os(key)
             .with_context(|| format!("{key} missing"))?

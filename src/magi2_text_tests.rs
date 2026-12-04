@@ -98,10 +98,7 @@ fn magi2_tokenizer_matches_the_publisher_ids() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TEXT_ENCODER, FF_MAGI2_TEXT_CASES"]
 fn magi2_text_encoder_matches_the_reference_layer() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let encoder = env("FF_MAGI2_TEXT_ENCODER")?;
     let cases = env("FF_MAGI2_TEXT_CASES")?;
     let last = conditioning_layer(&encoder)?;

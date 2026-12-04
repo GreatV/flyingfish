@@ -99,10 +99,7 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
     use crate::backend::{Settings, SpecBudget, TreeBuilder};
     use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
     use anyhow::{Context, ensure};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (root, spec, expected, data) = synthetic_block_fp8_q38((16, 2), (16, 32))?;
     let scratch = std::env::temp_dir().join(format!("ff-block-fp8-prefill-{}", std::process::id()));
     ensure!(!scratch.exists(), "{} exists", scratch.display());
@@ -226,10 +223,7 @@ fn kda_native_projections_gpu() -> anyhow::Result<()> {
     use crate::backend::cuda::{blas::Blas, closure::Closure, ops::Ops, weights::StoredTensor};
     use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
     use std::collections::BTreeMap;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/glm53-flash-config.json"
@@ -1209,10 +1203,7 @@ fn flint_engine_controls_and_graph_eager_nll_gpu() -> Result<()> {
     let dir = PathBuf::from(env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let runtime = PathBuf::from(env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?);
     let passage = PathBuf::from(env::var_os("FF_FLINT_PASSAGE").context("passage missing")?);
-    ensure!(
-        env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let reference_metrics = PathBuf::from(
         env::var_os("FF_FLINT_REFERENCE_METRICS").context("FF_FLINT_REFERENCE_METRICS missing")?,
     );
@@ -1389,10 +1380,7 @@ fn flint_window_boundary_dump_gpu() -> Result<()> {
     let passage = PathBuf::from(env::var_os("FF_FLINT_PASSAGE").context("passage missing")?);
     let output =
         PathBuf::from(env::var_os("FF_FLINT_WINDOW_DUMP").context("FF_FLINT_WINDOW_DUMP missing")?);
-    ensure!(
-        env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let settings = Settings {
         runtime_dir: Some(runtime),
         prefix_cache: false,
@@ -1464,10 +1452,7 @@ fn flint_decode_graph_length_gpu() -> Result<()> {
     let dir = PathBuf::from(env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let runtime = PathBuf::from(env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?);
     let passage = PathBuf::from(env::var_os("FF_FLINT_PASSAGE").context("passage missing")?);
-    ensure!(
-        env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let settings = Settings {
         runtime_dir: Some(runtime),
         prefix_cache: false,
@@ -1776,10 +1761,7 @@ fn nvfp4_h3_image_pe_layer_and_head_cells_gpu() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{env, path::PathBuf};
 
-    ensure!(
-        env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir =
         PathBuf::from(env::var_os("FF_H3_IMAGE_PE_MODEL").context("FF_H3_IMAGE_PE_MODEL missing")?);
     let ref_dir = PathBuf::from(
@@ -1935,10 +1917,7 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{env, path::PathBuf};
 
-    ensure!(
-        env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir =
         PathBuf::from(env::var_os("FF_H3_IMAGE_PE_MODEL").context("FF_H3_IMAGE_PE_MODEL missing")?);
     let ref_dir = PathBuf::from(
@@ -2180,10 +2159,7 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{env, path::PathBuf};
 
-    ensure!(
-        env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir =
         PathBuf::from(env::var_os("FF_H3_IMAGE_PE_MODEL").context("FF_H3_IMAGE_PE_MODEL missing")?);
     let ref_dir = PathBuf::from(

@@ -1221,10 +1221,7 @@ fn chain_replay(
 #[test]
 #[ignore = "requires CUDA, published target/draft, five T0 fixtures and owned runtime"]
 fn minicpm_chain_decode_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let target = PathBuf::from(std::env::var("FF_MODEL")?);
     let draft = PathBuf::from(std::env::var("FF_ARGMAX_DRAFT")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
@@ -1500,10 +1497,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive CUDA; FF_MODEL, FLYINGFISH_RUNTIME_DIR and FF_FLINT_PASSAGE required"]
 fn flint_ttft_timing_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let target = PathBuf::from(std::env::var("FF_MODEL")?);
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
     let passage = PathBuf::from(std::env::var("FF_FLINT_PASSAGE")?);
@@ -1574,10 +1568,7 @@ fn flint_ttft_timing_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive CUDA; native BF16 fixtures and pinned runtime/decode-prefix.json"]
 fn minicpm_gdn_workspace_timing_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let target = PathBuf::from(std::env::var("FF_MODEL")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
@@ -1712,10 +1703,7 @@ fn minicpm_expert_swap_timing_gpu() -> Result<()> {
 }
 
 fn chain_decode_timing(cases: &[&str], runs: usize, margins: bool) -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let target = PathBuf::from(std::env::var("FF_MODEL")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
     let graph = match std::env::var("FF_MINICPM_DECODE_GRAPH")?.as_str() {
@@ -3425,10 +3413,7 @@ fn run_decode_combine_case(
 #[test]
 #[ignore = "requires CUDA, published MiniCPM, pinned runtime, reference fixtures and FF_Q38_PROBE_DIR"]
 fn minicpm_decode_key_split_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = PathBuf::from(std::env::var("FF_MODEL")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
     let output = PathBuf::from(std::env::var("FF_Q38_PROBE_DIR")?);
@@ -3568,10 +3553,7 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires CUDA, published MiniCPM FF_MODEL, FF_MINICPM_REFERENCE_DIR and FLYINGFISH_RUNTIME_DIR"]
 fn minicpm_prefill_combine_bit_identity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = PathBuf::from(std::env::var("FF_MODEL")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
@@ -3642,10 +3624,7 @@ fn minicpm_prefill_combine_bit_identity_gpu() -> Result<()> {
 #[test]
 #[ignore = "exclusive CUDA, published MiniCPM FF_MODEL, text fixtures and pinned runtime"]
 fn minicpm_decode_reset_sequence_identity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = PathBuf::from(std::env::var("FF_MODEL")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
@@ -3751,10 +3730,7 @@ fn minicpm_decode_reset_sequence_identity_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires CUDA, published MiniCPM FF_MODEL, text_1k fixture and FLYINGFISH_RUNTIME_DIR"]
 fn minicpm_decode_combine_identity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = PathBuf::from(std::env::var("FF_MODEL")?);
     let fixtures = PathBuf::from(std::env::var("FF_MINICPM_REFERENCE_DIR")?);
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
@@ -3951,10 +3927,7 @@ fn flint_order_difference(
 #[test]
 #[ignore = "requires CUDA, published Flint FF_MODEL and FLYINGFISH_RUNTIME_DIR"]
 fn flint_decode_combine_identity_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let model = PathBuf::from(std::env::var("FF_MODEL")?);
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
     let spec = crate::model_spec::ModelSpec::read(&model)?;

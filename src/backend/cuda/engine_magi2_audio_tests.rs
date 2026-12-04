@@ -6,10 +6,7 @@ use super::*;
 #[test]
 #[ignore = "GPU sm80+; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_AUDIO"]
 fn tf32_decode_stays_within_the_tf32_bound_of_f32() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir = std::path::PathBuf::from(std::env::var("FF_MAGI2_AUDIO")?);
     let runtime = std::env::temp_dir().join(format!("ff-magi2-audio-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;

@@ -266,10 +266,7 @@ fn sm75_vision_fp16_encoding_roundtrip_and_overflow_bound() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn vision_binder_probe() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
@@ -571,10 +568,7 @@ fn window_reference(q: &[f32], k: &[f32], v: &[f32], rows: usize, shift: usize) 
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn vision_window_attention_matches_f64_within_twice_the_rounding_floor() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;

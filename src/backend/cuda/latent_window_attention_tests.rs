@@ -543,10 +543,7 @@ fn lwa_inverse_rope_changes_only_the_output_tail() {
 fn causal_prefill_matches_chronological_decode() -> Result<()> {
     use crate::backend::cuda::contracts::{SeqRef, view};
     use crate::backend::gpu::CudaSlice;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = LatentWindowAttention::new(&device.ctx)?;
@@ -888,10 +885,7 @@ fn live_position_replay(device: &Device, latent: &LatentWindowAttention) -> Resu
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn latent_window_attention_matches_oracle() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = LatentWindowAttention::new(&device.ctx)?;

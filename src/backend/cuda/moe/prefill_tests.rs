@@ -267,10 +267,7 @@ fn compare_prefill_projections(anchor: Option<&safetensors::SafeTensors<'_>>) ->
         model_spec::ExpertFormat,
     };
     use anyhow::{Context, ensure};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model = crate::model_spec::ModelSpec::minicpm(
         &serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -697,10 +694,7 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
     use crate::experts::catalogue::{ExpertGeometry, ExpertLayout};
     use crate::model_spec::{ExpertFormat, ModelSpec};
     use half::f16;
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let config = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/minicpm-config.json"
@@ -1893,10 +1887,7 @@ fn control_diff(
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn moe_prefill_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     match std::env::var("FF_MOE_CHILD").as_deref() {
         Ok(
             mode @ ("stale" | "slot-generation" | "slot-valid" | "wave-count" | "compact-capacity"),
@@ -2914,10 +2905,7 @@ fn pos_of_oob_child() -> Result<()> {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_stale_generation_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     for mode in ["stale", "slot-generation", "slot-valid"] {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -2943,10 +2931,7 @@ fn prefill_stale_generation_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_duplicate_ids_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "moe_prefill_gpu",
@@ -2969,10 +2954,7 @@ fn prefill_duplicate_ids_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_pos_of_bounds_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "moe_prefill_gpu",
@@ -3373,10 +3355,7 @@ fn gu_host_vecs(base: u64, experts: usize, stride: usize) -> (Vec<u64>, Vec<u64>
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_reset_done_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     if std::env::var("FF_MOE_CHILD").as_deref() == Ok("resetdone") {
         let d = crate::backend::cuda::Device::new(0)?;
         let s = &d.stream;
@@ -3894,10 +3873,7 @@ fn prefill_packed_waves(wave_rows: usize, grouped: bool) -> Result<()> {
         span::{SpanPlan, SpanRates},
     };
     use crate::model_spec::ExpertFormat;
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = crate::backend::cuda::Device::new(0)?;
     let s = &d.stream;
     let first_wave_rows = 2 * wave_rows;
@@ -4482,10 +4458,7 @@ fn routed_row_sum(
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn moe_combine_residual_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = crate::backend::cuda::Device::new(0)?;
     let s = &d.stream;
     let combine = CombineOps::new(&d.ctx)?;
@@ -5048,10 +5021,7 @@ fn check_combine_residual_shape(
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_combine_residual_and_routed_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = crate::backend::cuda::Device::new(0)?;
     let s = &d.stream;
     let source: CudaSlice<bf16> = s.alloc_zeros(8)?;
@@ -5294,10 +5264,7 @@ fn prefill_combine_residual_and_routed_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window; frozen Clover MoE reference required"]
 fn clover_moe_fp32_residency_cohorts_gpu() -> Result<()> {
-    anyhow::ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let fixture = reference::CloverMoeFixture::open()?;
     let device = crate::backend::cuda::Device::new(0)?;
     let mut defects = 0;

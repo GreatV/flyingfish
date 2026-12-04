@@ -152,10 +152,7 @@ fn deepseek_plain_serving_decodes_past_the_first_token() -> Result<()> {
 #[test]
 #[ignore = "loads official GLM-5.3-Flash; set FF_GLM_MODEL and FLYINGFISH_RUNTIME_DIR"]
 fn glm_plain_serving_decodes_past_the_first_token() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model_dir =
         PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
     let runtime = PathBuf::from(
@@ -214,10 +211,7 @@ fn glm_plain_serving_decodes_past_the_first_token() -> Result<()> {
 #[test]
 #[ignore = "loads official GLM-5.3-Flash MTP; set FF_GLM_MODEL and FLYINGFISH_RUNTIME_DIR"]
 fn glm_mtp_serving_decodes_and_matches_mtp_engine() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model_dir =
         PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
     let runtime = PathBuf::from(

@@ -43,10 +43,7 @@ fn rel_l2(candidate: &[f64], reference: &[f64]) -> f64 {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_WAN_VAE (the vae directory), FF_MAGI2_WAN_ENCODE (encode-cuda-tf32-off.safetensors)"]
 fn encoder_matches_the_publisher_latent() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let var = |key: &str| std::env::var_os(key).with_context(|| format!("{key} missing"));
     let bytes = std::fs::read(var("FF_MAGI2_WAN_ENCODE")?)?;
     let tensors = SafeTensors::deserialize(&bytes)?;

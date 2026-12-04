@@ -70,10 +70,7 @@ fn compare(
 #[test]
 #[ignore = "GPU GLM Layer 45; FF_Q38_GPU_WINDOW=granted, FF_GLM_MODEL"]
 fn prefill_rows_match_the_per_token_path_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let model_dir =
         std::path::PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
     let spec = crate::model_spec::ModelSpec::read(&model_dir)?;

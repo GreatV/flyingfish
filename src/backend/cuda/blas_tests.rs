@@ -6,10 +6,7 @@ use half::f16;
 fn skinny_staging_row_buckets_gpu() -> Result<()> {
     use super::super::contracts::view;
     use super::super::linear::Bf16F32Plan;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let ops = Ops::new(&d.ctx)?;
     let b = Blas::new(
@@ -179,10 +176,7 @@ fn cublas_half_dtype_follows_stored_half_operand() -> Result<()> {
 #[test]
 #[ignore = "exclusive CUDA window and an empty FLYINGFISH_RUNTIME_DIR"]
 fn m1_calibration_binds_skinny_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let runtime = PathBuf::from(
         std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
     );
@@ -807,10 +801,7 @@ fn check_skinny_range(
 #[test]
 #[ignore = "FP16 skinny GEMM boundaries and BF16 production floor"]
 fn gemm_skinny_fp16_matches_bf16_floor_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let sm = cubin::capability(&device.ctx)?;
     let name = if sm == 75 {
@@ -1387,10 +1378,7 @@ fn f32_output_lt_matches_the_host_dot() -> Result<()> {
         );
         ensure!(f16::from_f32(value).to_f32() == value, "{value} fp16");
     }
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let runtime = PathBuf::from(
         std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
     );

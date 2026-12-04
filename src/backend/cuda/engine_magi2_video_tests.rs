@@ -6,10 +6,7 @@ use super::*;
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TURBO"]
 fn tiled_window_interiors_match_the_whole_window() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dir = std::path::PathBuf::from(
         std::env::var_os("FF_MAGI2_TURBO").context("FF_MAGI2_TURBO missing")?,
     );

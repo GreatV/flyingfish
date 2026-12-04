@@ -50,10 +50,7 @@ fn prefill_cpu_experts_exchange_physical_words() -> Result<()> {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_peer_physical_words_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;

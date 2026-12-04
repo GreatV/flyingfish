@@ -1230,10 +1230,7 @@ fn decode_key_split_bounds_gpu() -> Result<()> {
 }
 
 fn check_decode_key_split(lengths: &[u32], geometries: &[(u32, u32)]) -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let directory = std::path::PathBuf::from(std::env::var("FF_Q38_OPREF_DUMP")?);
     std::fs::create_dir_all(&directory)?;
     let device = Device::new(0)?;
@@ -1379,10 +1376,7 @@ fn geometry_mismatches(a: &RunDump, b: &RunDump, valid: u32, capacity: u32) -> R
 #[test]
 #[ignore = "requires a GPU window acknowledged by FF_Q38_GPU_WINDOW"]
 fn full_rotary_plain_attention_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let spec = FullAttentionSpec {
         hq: 8,
         hkv: 2,
@@ -1457,10 +1451,7 @@ fn full_rotary_plain_attention_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires HIP GPU lease and FF_Q38_GPU_WINDOW=granted"]
 fn hip_hd256_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let model = crate::model_spec::ModelSpec::minicpm(
         &serde_json::from_str(include_str!(concat!(
@@ -1590,10 +1581,7 @@ fn hip_hd256_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window and FF_Q38_PROBE_DIR/tcmqa_d256_global_split_sm{86,89}.cubin required"]
 fn mixer_geometry_attention_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let model = crate::model_spec::ModelSpec::minicpm(
         &serde_json::from_str(include_str!(concat!(
@@ -1707,10 +1695,7 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn binder_matches_the_fp32_reference() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let ordinal: usize = std::env::var("FF_Q38_GPU_ORDINAL")
         .unwrap_or_else(|_| "0".into())
         .parse()?;

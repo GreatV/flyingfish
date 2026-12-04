@@ -345,10 +345,7 @@ fn shared_prefill_turing_physical_words_and_join() -> Result<()> {
     use crate::backend::cuda::moe::combine::{Accumulator, CombineOps, MoeCombineAccum};
     use half::f16;
     use safetensors::Dtype;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     if std::env::var("FF_MOE_CHILD").as_deref() != Ok("shared-prefill-half") {
         let child = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -502,10 +499,7 @@ fn prefill_scores(values: &[bf16], reference: &[bf16]) -> Result<[f64; 3]> {
 #[ignore = "requires an admitted GPU and a frozen shared-expert publisher fixture"]
 fn shared_prefill_matches_frozen_publisher() -> Result<()> {
     use safetensors::{Dtype, SafeTensors};
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let path = std::env::var_os("FF_DEEPSEEK_SHARED_PREFILL_REFERENCE")
         .context("missing shared prefill publisher fixture")?;
     let file = std::fs::read(path)?;
@@ -948,10 +942,7 @@ fn w8a8_rejects_nonfinite_activations() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn w8a8_shared_expert_matches_oracle() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = MoeSharedW8A8::new(&device.ctx)?;

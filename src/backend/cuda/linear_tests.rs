@@ -13,10 +13,7 @@ use std::{path::PathBuf, rc::Rc};
 #[test]
 #[ignore = "GPU window required"]
 fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
     let parent_kernel =
@@ -194,10 +191,7 @@ fn sm90_fp8_wgmma_tma_eligibility_and_layout() -> Result<()> {
 #[ignore = "GPU window required"]
 fn nvfp4_hopper_identity_gpu() -> Result<()> {
     use crate::backend::cuda::contracts::view;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
     let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
@@ -295,10 +289,7 @@ fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
     use crate::backend::cuda::contracts::view;
     use cudarc::driver::{DriverError, sys::CUresult};
     use std::process::Command;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let half = device.info.arch.fp16_stored_half();
@@ -759,10 +750,7 @@ fn w8a8_block128_runtime_words_gpu() -> Result<()> {
     use crate::fp8::Fp8BlockScale;
     use cudarc::driver::sys::CUresult;
     use safetensors::Dtype;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let control = std::env::var("FF_W8A8_RANGE_CHILD").ok();
@@ -1896,10 +1884,7 @@ fn channel_projection_gpu() -> Result<()> {
     use super::super::moe::testing::view;
     use crate::fp8::{effective_weight, gemv_reference, gemv_splits};
     use cudarc::driver::sys;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root =
         PathBuf::from(std::env::var_os("FF_Q38_PROBE_DIR").context("FF_Q38_PROBE_DIR missing")?);
     let reference_dir = PathBuf::from(
@@ -2237,10 +2222,7 @@ fn channel_stored_half_gpu() -> Result<()> {
     use super::super::moe::testing::view;
     use crate::fp8::{effective_weight, fake_quant_reference, gemv_reference_f32, gemv_splits};
     use cudarc::driver::sys::CUdevice_attribute;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     unsafe {
         device.ctx.disable_event_tracking();
@@ -2576,10 +2558,7 @@ fn channel_stored_half_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 fn per_channel_rows_stop_at_the_direct_bound() -> Result<()> {
     use super::super::moe::testing::view;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     unsafe {
         device.ctx.disable_event_tracking();
@@ -2926,10 +2905,7 @@ fn channel_mma_gpu() -> Result<()> {
     use super::super::moe::testing::view;
     use crate::fp8::effective_weight;
     use cudarc::driver::sys;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = std::env::temp_dir().join(format!("ff-fp8-channel-mma-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root)?;
@@ -3312,10 +3288,7 @@ fn token_quantization_gpu() -> Result<()> {
     use super::super::moe::testing::view;
     use crate::fp8::fake_quant_reference;
     use cudarc::driver::sys;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = PathBuf::from(
         std::env::var_os("FF_MINICPM_REFERENCE_DIR").context("FF_MINICPM_REFERENCE_DIR missing")?,
     );
@@ -3458,10 +3431,7 @@ fn token_quantization_gpu() -> Result<()> {
 fn token_quantization_live_rows_gpu() -> Result<()> {
     use super::super::{contracts::SeqRef, moe::testing::view};
     use crate::fp8::fake_quant_reference;
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let op = Fp8Ops::new(&device.ctx)?;
@@ -3629,10 +3599,7 @@ fn moe_ffn_binding_uses_native_router_and_shared_layouts() -> Result<()> {
 #[ignore = "coordinator-granted GPU window and FF_Q38_PROBE_DIR required"]
 #[cfg(feature = "cuda")]
 fn mixer_geometry_linear_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let root = PathBuf::from(
@@ -4350,10 +4317,7 @@ fn q4_0_dequant_kernels_match_cpu_golden() -> Result<()> {
 #[test]
 #[ignore = "GPU window required"]
 fn nvfp4_three_stage_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
     let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
@@ -4598,10 +4562,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
     use crate::fp8::{nvfp4_effective_weight, nvfp4_linear_reference};
     use std::io::Write;
 
-    ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
+    crate::test_support::gpu_window("GPU window required")?;
     let root = std::env::temp_dir().join(format!("ff-nvfp4-gate-a-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root)?;
