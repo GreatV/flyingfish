@@ -2,6 +2,8 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
+#include "async_copy_ldmatrix.cuh"
+
 namespace {
 
 constexpr int SM120_BM = 64;
@@ -14,46 +16,14 @@ constexpr int SM120_SMEM_BYTES = SM120_STAGES * (SM120_STAGE_A_BYTES + SM120_STA
 static_assert(SM120_SMEM_BYTES == 36864, "3-stage 64x128x64 SMEM size");
 static_assert(SM120_SMEM_BYTES <= 49152, "fits static 48 KiB SMEM limit");
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
+using ff_async_ldm::cp_async_cg_16;
+using ff_async_ldm::cp_async_commit;
+using ff_async_ldm::cp_async_wait_group;
+using ff_async_ldm::ldmatrix_x4;
+using ff_async_ldm::smem_u32;
 
 __device__ __forceinline__ int swizzle_c16(int row, int c16) {
     return c16 ^ ((row >> 1) & 3);
-}
-
-__device__ __forceinline__ void cp_async_cg_16(uint32_t dst, const void* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src));
-#else
-    (void)dst;
-    (void)src;
-#endif
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    asm volatile("cp.async.commit_group;");
-#endif
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait_group() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    asm volatile("cp.async.wait_group %0;" :: "n"(N));
-#endif
-}
-
-__device__ __forceinline__ void ldmatrix_x4(
-        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
-#else
-    r0 = r1 = r2 = r3 = addr;
-#endif
 }
 
 __device__ __forceinline__ void mma_fp8_m16n8k32(

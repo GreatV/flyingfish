@@ -1,6 +1,7 @@
 // sm_120a low-precision attention. QK is m16n8k32.s32.s8.s8. PV is m16n8k32.f32.e4m3.e4m3.
 // Dynamic shared memory is 41728 bytes. K and V tiles arrive by TMA. __maxnreg__(160).
 #include "gpu_compat.cuh"
+#include "sm90_tensor.cuh"
 #include <cuda.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
@@ -24,39 +25,12 @@ static_assert(kKScale + kQueries * (int)sizeof(float) == kVScale, "scales");
 static_assert(kVScale + kQueries * (int)sizeof(float) == kSmem, "fp8 smem");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
-__device__ __forceinline__ uint32_t smem_u32(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-
-__device__ __forceinline__ void mbar_init(uint64_t* mbar) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(smem_u32(mbar)), "r"(1) : "memory");
-}
-
-__device__ __forceinline__ void mbar_expect(uint64_t* mbar, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(mbar)),
-                 "r"(bytes)
-                 : "memory");
-}
-
-__device__ __forceinline__ void mbar_wait(uint64_t* mbar, uint32_t phase) {
-    asm volatile(
-        "{\n\t"
-        ".reg .pred P1;\n\t"
-        "LOWP120_WAIT_%=:\n\t"
-        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n\t"
-        "@!P1 bra LOWP120_WAIT_%=;\n\t"
-        "}\n" ::"r"(smem_u32(mbar)),
-        "r"(phase)
-        : "memory");
-}
-
-__device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, uint64_t* mbar, int c0, int c1, int c2) {
-    asm volatile(
-        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];\n" ::
-            "r"(smem_u32(dst)),
-        "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(smem_u32(mbar))
-        : "memory");
-}
+using sm90_tensor::mbar_arrive_expect_tx;
+using sm90_tensor::mbar_fence_init;
+using sm90_tensor::mbar_init;
+using sm90_tensor::mbar_wait;
+using sm90_tensor::smem_u32;
+using sm90_tensor::tma_load_3d;
 
 __device__ __forceinline__ int swizzle_byte(int row, int col) {
     const int c16 = col >> 4;
@@ -150,15 +124,15 @@ extern "C" __global__ void __maxnreg__(160)
     __shared__ __align__(8) uint64_t bar_k;
     __shared__ __align__(8) uint64_t bar_v;
     if (tid == 0) {
-        mbar_init(&bar_q);
-        mbar_init(&bar_k);
-        mbar_init(&bar_v);
-        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+        mbar_init(&bar_q, 1);
+        mbar_init(&bar_k, 1);
+        mbar_init(&bar_v, 1);
+        mbar_fence_init();
     }
     __syncthreads();
     if (tid == 0) {
-        mbar_expect(&bar_q, 8192);
-        tma_3d(q_s, &tmap_q, &bar_q, 0, head, q0);
+        mbar_arrive_expect_tx(&bar_q, 8192);
+        tma_load_3d(q_s, &tmap_q, &bar_q, 0, head, q0);
     }
     mbar_wait(&bar_q, 0);
     __syncthreads();
@@ -180,10 +154,10 @@ extern "C" __global__ void __maxnreg__(160)
     uint32_t phase_v = 0;
     for (int k0 = 0; k0 < rows; k0 += kQueries) {
         if (tid == 0) {
-            mbar_expect(&bar_k, 8192);
-            tma_3d(k_s, &tmap_k, &bar_k, 0, k0, head);
-            mbar_expect(&bar_v, 8192);
-            tma_3d(v_s, &tmap_v, &bar_v, 0, k0, head);
+            mbar_arrive_expect_tx(&bar_k, 8192);
+            tma_load_3d(k_s, &tmap_k, &bar_k, 0, k0, head);
+            mbar_arrive_expect_tx(&bar_v, 8192);
+            tma_load_3d(v_s, &tmap_v, &bar_v, 0, k0, head);
         }
         mbar_wait(&bar_k, phase_k);
         mbar_wait(&bar_v, phase_v);

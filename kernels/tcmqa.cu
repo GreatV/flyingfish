@@ -74,6 +74,7 @@
 // launch with grid.x = nchunks_max; blocks with blockIdx.x >= ceil((L+M)/chunk)
 // return before writing.
 #include "gpu_compat.cuh"
+#include "async_copy_ldmatrix.cuh"
 
 using bf16 = __nv_bfloat16;
 
@@ -226,22 +227,13 @@ __device__ __forceinline__ void tcmqa_phase1_body(
     }
 }
 #else
-__device__ __forceinline__ unsigned smem_u32(const void* p) {
-  return (unsigned)__cvta_generic_to_shared(p);
-}
-__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2_t(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
+using ff_async_ldm::cp_commit;
+using ff_async_ldm::cp_wait0;
+using ff_async_ldm::ldsm_x2;
+using ff_async_ldm::ldsm_x2_t;
+using ff_async_ldm::ldsm_x4;
+using ff_async_ldm::smem_u32;
+
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
@@ -289,20 +281,6 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
 #else
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                :: "r"(smem_u32(dst)), "l"(src), "r"(sz));
-#endif
-}
-__device__ __forceinline__ void cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  asm volatile("" ::: "memory");
-#else
-  asm volatile("cp.async.commit_group;\n");
-#endif
-}
-__device__ __forceinline__ void cp_wait0() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  __syncthreads();
-#else
-  asm volatile("cp.async.wait_group 0;\n");
 #endif
 }
 

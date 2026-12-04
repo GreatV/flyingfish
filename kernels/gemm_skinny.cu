@@ -3,6 +3,7 @@
 // cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32.
 // A segment with fewer than 8 live elements is scalar u16 loads.
 // W and X elements are FP16. Accumulators are F32.
+#include "async_copy_ldmatrix.cuh"
 #include "ff_sm75_f16.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,18 +19,9 @@ constexpr int LDS = CK + PAD;
 constexpr int MA = 16;
 constexpr int SPAN = NW * CK;
 
-__device__ __forceinline__ unsigned smem_u32(const void* p) {
-  return (unsigned)__cvta_generic_to_shared(p);
-}
-__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
+using ff_async_ldm::ldsm_x2;
+using ff_async_ldm::ldsm_x4;
+using ff_async_ldm::smem_u32;
 // PTX m16n8k16 A registers are two m16n8k8 fragments: (a0,a1) then (a2,a3).
 // B registers are the same split along K.
 __device__ __forceinline__ void mma_1688(float (&d)[4], unsigned a0, unsigned a1, unsigned b0) {
@@ -482,6 +474,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
 // tiny: grid [out,m,1], 128 threads, four FP32 shared partials per CTA.
 // tiny uses fixed lane-strided BF16 pairs and fixed FP32 reductions for every m.
 // tiny requires positive even in, even ldw >= in, and 4B-aligned W/X bases.
+#include "async_copy_ldmatrix.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <type_traits>
@@ -496,18 +489,9 @@ constexpr int PAD = 8;                  // smem row padding vs ldmatrix banks
 constexpr int LDS = CK + PAD;           // padded smem row stride = 72
 constexpr int MA  = 16;                 // max acts (one or two n8 tiles)
 
-__device__ __forceinline__ unsigned smem_u32(const void* p) {
-  return (unsigned)__cvta_generic_to_shared(p);
-}
-__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
+using ff_async_ldm::ldsm_x2;
+using ff_async_ldm::ldsm_x4;
+using ff_async_ldm::smem_u32;
 __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
                                           const unsigned (&b)[2]) {
   asm volatile(

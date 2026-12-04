@@ -17,6 +17,7 @@
 #else
 #include <cuda_bf16.h>
 #include <math_constants.h>
+#include "async_copy_ldmatrix.cuh"
 #include "ff_sm75_f16.cuh"
 #endif
 #include <stdint.h>
@@ -38,18 +39,13 @@ static_assert(D % 8 == 0, "D must be a multiple of 8 (k8 QK steps, n8 PV slices)
 static_assert(LDS % 8 == 0, "row stride must stay 16B-aligned for ldmatrix");
 
 #if !defined(__HIP__)
-__device__ __forceinline__ unsigned smem_u32(const void* p) {
-  return (unsigned)__cvta_generic_to_shared(p);
-}
-// m8n8.x2: lanes 0-7 address matrix 0's rows, lanes 8-15 matrix 1's rows.
-__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2_t(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
+using ff_async_ldm::cp16;
+using ff_async_ldm::cp_commit;
+using ff_async_ldm::cp_wait0;
+using ff_async_ldm::ldsm_x2;
+using ff_async_ldm::ldsm_x2_t;
+using ff_async_ldm::smem_u32;
+
 // m8n8.x1: lanes 0-7 address the matrix's 8 rows.
 __device__ __forceinline__ void ldsm_x1(unsigned& r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
@@ -86,21 +82,6 @@ __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
   t.y = store_f16_checked(hi);
   return *reinterpret_cast<const unsigned*>(&t);
 }
-// sz == 0 writes 16 zero bytes and does not load.
-__device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
-  unsigned x = 0u, y = 0u, z = 0u, w = 0u;
-  if (sz == 16) {
-    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
-                 : "l"(src));
-  }
-  asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_u32(dst)), "r"(x), "r"(y), "r"(z), "r"(w));
-}
-
-__device__ __forceinline__ void cp_commit() { asm volatile("" ::: "memory"); }
-
-__device__ __forceinline__ void cp_wait0() { __syncthreads(); }
-
 
 // A key is visible iff it lies inside its image block.
 __device__ __forceinline__ bool vision_key_visible(int q_local, int k_local, int n) {
@@ -490,6 +471,7 @@ VISION_ATTN_ENTRY(vision_attn_kernel, TILE_M64_ROWS, TILE_M64_KEYS, TILE_M64_WAR
 #else
 #include <cuda_bf16.h>
 #include <math_constants.h>
+#include "async_copy_ldmatrix.cuh"
 #endif
 #include <stdint.h>
 
@@ -510,28 +492,20 @@ static_assert(D % 8 == 0, "D must be a multiple of 8 (k8 QK steps, n8 PV slices)
 static_assert(LDS % 8 == 0, "row stride must stay 16B-aligned for ldmatrix/cp.async");
 
 #if !defined(__HIP__)
-__device__ __forceinline__ unsigned smem_u32(const void* p) {
-  return (unsigned)__cvta_generic_to_shared(p);
-}
-// m8n8.x2: lanes 0-7 address matrix 0's rows, lanes 8-15 matrix 1's rows.
-__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2_t(unsigned (&r)[2], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
-}
+using ff_async_ldm::cp16;
+using ff_async_ldm::cp_commit;
+using ff_async_ldm::cp_wait0;
+using ff_async_ldm::ldsm_x2;
+using ff_async_ldm::ldsm_x2_t;
+using ff_async_ldm::ldsm_x4;
+using ff_async_ldm::smem_u32;
+
 // m8n8.x1: lanes 0-7 address the matrix's 8 rows.
 __device__ __forceinline__ void ldsm_x1(unsigned& r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                : "=r"(r) : "r"(smem_u32(p)));
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
-__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
-}
 __device__ __forceinline__ void ldsm_x4_t(unsigned (&r)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
@@ -556,13 +530,6 @@ __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
   const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const unsigned*>(&t);
 }
-// cp.async 16B copy; sz == 0 zero-fills (rows outside the block's real extent).
-__device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-               ::"r"(smem_u32(dst)), "l"(src), "r"(sz));
-}
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
-__device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n"); }
 
 // A key is visible iff it lies inside its image block.
 __device__ __forceinline__ bool vision_key_visible(int q_local, int k_local, int n) {
