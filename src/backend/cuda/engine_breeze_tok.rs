@@ -1875,6 +1875,7 @@ mod gate {
     use anyhow::{Context, Result, bail, ensure};
     use safetensors::{Dtype, SafeTensors};
     use serde_json::Value;
+    use std::io::{BufWriter, Write};
     use std::path::PathBuf;
 
     const SHORT_MAX: f64 = f64::from_bits(0x3f5220e000000000);
@@ -2342,6 +2343,94 @@ mod gate {
             &mut protocol,
         );
         finish_gate(defect, protocol)?;
+        Ok(())
+    }
+
+    fn write_u32(out: &mut impl Write, value: u32) -> Result<()> {
+        out.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    fn write_u64(out: &mut impl Write, value: u64) -> Result<()> {
+        out.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    fn write_tokenizer_record(
+        out: &mut impl Write,
+        name: &str,
+        dtype: Dtype,
+        shape: &[usize],
+        data: &[u8],
+    ) -> Result<()> {
+        let dtype_name = format!("{dtype:?}");
+        write_u32(
+            out,
+            u32::try_from(name.len()).context("tensor name length")?,
+        )?;
+        out.write_all(name.as_bytes())?;
+        write_u32(
+            out,
+            u32::try_from(dtype_name.len()).context("dtype name length")?,
+        )?;
+        out.write_all(dtype_name.as_bytes())?;
+        write_u32(out, u32::try_from(shape.len()).context("shape rank")?)?;
+        for dim in shape {
+            write_u64(out, u64::try_from(*dim).context("shape dim")?)?;
+        }
+        write_u64(
+            out,
+            u64::try_from(data.len()).context("tensor byte length")?,
+        )?;
+        out.write_all(data)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Breeze tokenizer load parity: FF_BREEZE_TOKENIZER FF_BREEZE_INVENTORY"]
+    fn breeze_tokenizer_load_matches_published_bytes() -> Result<()> {
+        let path = PathBuf::from(
+            std::env::var_os("FF_BREEZE_TOKENIZER").context("FF_BREEZE_TOKENIZER missing")?,
+        );
+        let inventory = PathBuf::from(
+            std::env::var_os("FF_BREEZE_INVENTORY").context("FF_BREEZE_INVENTORY missing")?,
+        );
+        let bytes = std::fs::read(&path).context("tokenizer weights")?;
+        let header = crate::checkpoint::SafetensorsHeader::parse_map(
+            &bytes,
+            crate::checkpoint::HeaderPolicy::Checkpoint,
+        )
+        .context("tokenizer safetensors")?;
+        let published = SafeTensors::deserialize(&bytes).context("tokenizer safetensors")?;
+        let mut header_names: Vec<String> = header
+            .entries()
+            .map(|(name, _, _, _)| name.to_string())
+            .collect();
+        header_names.sort();
+        let mut published_names: Vec<String> =
+            published.names().into_iter().map(str::to_string).collect();
+        published_names.sort();
+        ensure!(header_names == published_names, "tensor name set");
+        let mut out = BufWriter::new(std::fs::File::create(&inventory)?);
+        out.write_all(b"BRZTOK1\n")?;
+        write_u64(
+            &mut out,
+            u64::try_from(header_names.len()).context("tensor count")?,
+        )?;
+        let mut total = 0u64;
+        for name in &header_names {
+            let view = header.tensor(&bytes, name)?;
+            let published_view = published
+                .tensor(name)
+                .with_context(|| format!("missing {name}"))?;
+            ensure!(view.dtype() == published_view.dtype(), "{name} dtype");
+            ensure!(view.shape() == published_view.shape(), "{name} shape");
+            ensure!(view.data() == published_view.data(), "{name} bytes");
+            write_tokenizer_record(&mut out, name, view.dtype(), view.shape(), view.data())?;
+            total += u64::try_from(view.data().len()).context("tensor byte length")?;
+        }
+        out.flush()?;
+        println!("BREEZE_TOK_OK tensors={} bytes={total}", header_names.len());
         Ok(())
     }
 
