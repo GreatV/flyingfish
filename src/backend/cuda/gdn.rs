@@ -34,6 +34,7 @@ use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut};
 use super::cubin;
 use super::ops::{GatedRmsInput, GdnGateBindings};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use crate::checkpoint::glm5_next;
 use crate::gdn_plan::{
     CW_P2_CHUNK, CW_P2_VALUE_BLOCK, GdnPolicy, GdnWorkspace, Region, add, cw_p2, mul,
 };
@@ -466,8 +467,8 @@ impl GdnDecayWeights {
         use crate::backend::gpu::DevicePtr;
         use safetensors::Dtype;
         spec.validate()?;
-        let name_a = format!("{prefix}{}", crate::checkpoint::GLM_ATTN_A_LOG);
-        let name_dt = format!("{prefix}{}", crate::checkpoint::GLM_ATTN_DT_BIAS);
+        let name_a = format!("{prefix}{}", glm5_next::GLM_ATTN_A_LOG);
+        let name_dt = format!("{prefix}{}", glm5_next::GLM_ATTN_DT_BIAS);
         match spec.gate_mode {
             GdnGateMode::PerHead => Ok(Self::Bf16 {
                 a_log: super::contracts::view(catalog.bf16(&name_a)?, stream, 0, [spec.hv], [1])?,
@@ -536,9 +537,9 @@ impl GdnConvWeights {
         match spec.gate_mode {
             GdnGateMode::PerHead => Ok(Self::Fused(bind("conv1d", spec.conv_dim()?)?)),
             GdnGateMode::PerChannel { .. } => Ok(Self::Separate([
-                bind(crate::checkpoint::GLM_ATTN_Q_CONV, spec.hk * DK)?,
-                bind(crate::checkpoint::GLM_ATTN_K_CONV, spec.hk * DK)?,
-                bind(crate::checkpoint::GLM_ATTN_V_CONV, spec.hv * DV)?,
+                bind(glm5_next::GLM_ATTN_Q_CONV, spec.hk * DK)?,
+                bind(glm5_next::GLM_ATTN_K_CONV, spec.hk * DK)?,
+                bind(glm5_next::GLM_ATTN_V_CONV, spec.hv * DV)?,
             ])),
         }
     }

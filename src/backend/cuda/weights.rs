@@ -1,6 +1,7 @@
 use super::Device;
 use crate::backend::gpu::{CudaContext, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice};
 use crate::backend::gpu::{CudaFunction, PushKernelArg};
+use crate::checkpoint::glm5_next;
 use crate::config::Config;
 use crate::experts::{
     arena::{HostBlocks, SlotLayout},
@@ -1461,11 +1462,11 @@ impl LoopvlVisionWeights {
                 )?;
                 layers.push(LoopvlVisionLayer {
                     input_norm: l.load(&[(
-                        format!("{p}.{}", crate::checkpoint::GLM_INPUT_LAYERNORM),
+                        format!("{p}.{}", glm5_next::GLM_INPUT_LAYERNORM),
                         vec![1024],
                     )])?,
                     post_norm: l.load(&[(
-                        format!("{p}.{}", crate::checkpoint::GLM_POST_ATTENTION_LAYERNORM),
+                        format!("{p}.{}", glm5_next::GLM_POST_ATTENTION_LAYERNORM),
                         vec![1024],
                     )])?,
                     q_norm: l.load(&[(format!("{p}.self_attn.q_norm.weight"), vec![128])])?,
@@ -3625,13 +3626,8 @@ impl StoredTensor {
             && a.shape[1] == b.shape[1]
             && matches!(
                 (a.role.as_str(), b.role.as_str()),
-                (
-                    crate::checkpoint::GLM_MLP_GATE_PROJ,
-                    crate::checkpoint::GLM_MLP_UP_PROJ
-                ) | (
-                    crate::checkpoint::GLM_ATTN_Q_PROJ,
-                    crate::checkpoint::GLM_ATTN_V_PROJ
-                )
+                (glm5_next::GLM_MLP_GATE_PROJ, glm5_next::GLM_MLP_UP_PROJ)
+                    | (glm5_next::GLM_ATTN_Q_PROJ, glm5_next::GLM_ATTN_V_PROJ)
             )
     }
 
@@ -4233,11 +4229,8 @@ impl WeightCatalog {
 
     /// Move shared global tensors into the existing Engine weight owner.
     pub fn take_globals(&mut self) -> Result<Weights> {
-        let embed_name = if self
-            .tensors
-            .contains_key(crate::checkpoint::GLM_EMBED_TOKENS)
-        {
-            crate::checkpoint::GLM_EMBED_TOKENS
+        let embed_name = if self.tensors.contains_key(glm5_next::GLM_EMBED_TOKENS) {
+            glm5_next::GLM_EMBED_TOKENS
         } else if self.tensors.contains_key("model.embed_tokens.weight") {
             "model.embed_tokens.weight"
         } else if self.tensors.contains_key("lm.embed_tokens.weight") {
@@ -4245,11 +4238,8 @@ impl WeightCatalog {
         } else {
             "language_model.embed_tokens.weight"
         };
-        let norm_name = if self
-            .tensors
-            .contains_key(crate::checkpoint::GLM_LANGUAGE_NORM)
-        {
-            crate::checkpoint::GLM_LANGUAGE_NORM
+        let norm_name = if self.tensors.contains_key(glm5_next::GLM_LANGUAGE_NORM) {
+            glm5_next::GLM_LANGUAGE_NORM
         } else if self.tensors.contains_key("model.norm.weight") {
             "model.norm.weight"
         } else if self.tensors.contains_key("lm.norm.weight") {
@@ -4257,7 +4247,7 @@ impl WeightCatalog {
         } else {
             "language_model.norm.weight"
         };
-        let head_entry = self.tensors.get(crate::checkpoint::GLM_LM_HEAD);
+        let head_entry = self.tensors.get(glm5_next::GLM_LM_HEAD);
         let native_head = matches!(head_entry, Some(StoredTensor::Bytes(_)));
         let has_head = head_entry.is_some();
         let mut take = |name: &str| match self.tensors.remove(name) {
@@ -4269,10 +4259,7 @@ impl WeightCatalog {
             let empty = embed.stream().alloc_zeros::<bf16>(0)?;
             (Some(embed), empty)
         } else if has_head {
-            (
-                Some(take(embed_name)?),
-                take(crate::checkpoint::GLM_LM_HEAD)?,
-            )
+            (Some(take(embed_name)?), take(glm5_next::GLM_LM_HEAD)?)
         } else {
             (None, take(embed_name)?)
         };
@@ -4865,12 +4852,10 @@ impl DiffusionWeights {
                     q_norm: l.load(&[(format!("{p}.self_attn.q_norm.weight"), vec![dim])])?,
                     k_norm: l.load(&[(format!("{p}.self_attn.k_norm.weight"), vec![dim])])?,
                     o: l.load(&[(format!("{p}.self_attn.o_proj.weight"), vec![h, qh * dim])])?,
-                    input_norm: l.load(&[(
-                        format!("{p}.{}", crate::checkpoint::GLM_INPUT_LAYERNORM),
-                        vec![h],
-                    )])?,
+                    input_norm: l
+                        .load(&[(format!("{p}.{}", glm5_next::GLM_INPUT_LAYERNORM), vec![h])])?,
                     post_attn: l.load(&[(
-                        format!("{p}.{}", crate::checkpoint::GLM_POST_ATTENTION_LAYERNORM),
+                        format!("{p}.{}", glm5_next::GLM_POST_ATTENTION_LAYERNORM),
                         vec![h],
                     )])?,
                     pre_ffn: l

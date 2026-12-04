@@ -2284,10 +2284,7 @@ fn native_f32_upload_gpu() -> Result<()> {
             "F32 native upload changed the published bytes"
         );
         println!("PASS native_f32_upload shape=[2,2] bytes=16");
-        for role in [
-            crate::checkpoint::GLM_HC_ATTN_FN,
-            crate::checkpoint::GLM_HC_FFN_FN,
-        ] {
+        for role in [glm5_next::GLM_HC_ATTN_FN, glm5_next::GLM_HC_FFN_FN] {
             let model = crate::model_spec::ModelSpec::glm5_next(
                 &serde_json::from_str(include_str!("../../../tests/data/glm53-flash-config.json"))?,
                 &serde_json::Value::Null,
@@ -2395,12 +2392,7 @@ fn expert_upload_partition_preserves_other_three_dimensional_weights() {
             true,
             Dtype::BF16,
         ),
-        (
-            crate::checkpoint::GLM_MLP_GATE,
-            vec![2, 4],
-            true,
-            Dtype::BF16,
-        ),
+        (glm5_next::GLM_MLP_GATE, vec![2, 4], true, Dtype::BF16),
         ("vision.projection.weight", vec![4, 4], false, Dtype::BF16),
     ]
     .map(|(role, shape, load, dtype)| TensorEntry {
@@ -2428,7 +2420,7 @@ fn expert_upload_partition_preserves_other_three_dimensional_weights() {
             .iter()
             .map(|entry| entry.role.as_str())
             .collect::<Vec<_>>(),
-        ["linear_attn.conv1d.weight", crate::checkpoint::GLM_MLP_GATE]
+        ["linear_attn.conv1d.weight", glm5_next::GLM_MLP_GATE]
     );
     assert_eq!(
         entries
@@ -2461,7 +2453,7 @@ fn quantized_device_slot_and_source_finite_checks() {
         data_offsets: [0, 0],
         scope: crate::checkpoint::TensorScope::Text,
         layer: Some(0),
-        role: crate::checkpoint::GLM_MLP_GATE_PROJ.into(),
+        role: glm5_next::GLM_MLP_GATE_PROJ.into(),
         scale_name: None,
         quant,
         swap_halves: false,
