@@ -792,6 +792,20 @@ fn video_rows(
     Ok(video_rows)
 }
 
+fn bind_normal(
+    device: &Device,
+    sample: std::sync::Arc<crate::backend::gpu::CudaModule>,
+) -> Result<crate::backend::gpu::CudaFunction> {
+    let module = if device.info.arch.fp16_stored_half() {
+        cubin::module(&device.ctx, "sample")?
+    } else {
+        sample
+    };
+    module
+        .load_function("philox_normal_f32")
+        .context("bind H3 Philox normal kernel")
+}
+
 fn run_mode<const SETUP_ONLY: bool>(
     (model, transformer): (&Path, &Path),
     lora: Option<&Path>,
@@ -802,7 +816,8 @@ fn run_mode<const SETUP_ONLY: bool>(
     low_precision_attention: bool,
 ) -> Result<Generated> {
     let device = Device::new(index)?;
-    let ops = Ops::new(&device.ctx)?;
+    let (ops, sample) =
+        Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
     let s = &device.stream;
     let mut blas = super::open_blas(
         &device,
@@ -827,7 +842,7 @@ fn run_mode<const SETUP_ONLY: bool>(
     let vae = VaeSpec::read(model)?;
     let audio_spec = AudioVaeSpec::read(model)?;
     let (geometry, layout) = request.layout(&spec)?;
-    let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
+    let normal = bind_normal(&device, sample)?;
     let mut kernels = BlockKernels::new(&device)?;
     let mut budget = H3Budget::sample(&device)?;
     let noise = video_noise(
@@ -2455,7 +2470,8 @@ impl VideoSession {
         }
         let device = Device::new(options.device)?;
         let page = stored_allocation_granularity(&device)?;
-        let ops = Ops::new(&device.ctx)?;
+        let (ops, sample) =
+            Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
         let blas = |name: &str| {
             Blas::new(
                 &device,
@@ -2464,7 +2480,7 @@ impl VideoSession {
                 Rc::new(Closure::new(false, name.into())),
             )
         };
-        let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
+        let normal = bind_normal(&device, sample)?;
         let mut kernels = BlockKernels::new(&device)?;
         let text_blas = blas("H3 conditioner")?;
         let mut sample_blas = blas("MiniMax-H3 generate")?;
@@ -3118,7 +3134,8 @@ impl ImageSession {
         let adaln = AdalnPlan::from_tags(&layout.token_tags, &plan)?;
         let d = Device::new(options.device)?;
         let device_page = stored_allocation_granularity(&d)?;
-        let ops = Ops::new(&d.ctx)?;
+        let (ops, sample) =
+            Ops::with_sample_module(&d.ctx, crate::model_spec::SwigluRounding::Twice)?;
         let blas = |name: &str| {
             super::open_blas(
                 &d,
@@ -3127,7 +3144,7 @@ impl ImageSession {
                 Rc::new(Closure::new(true, name.into())),
             )
         };
-        let normal = cubin::module(&d.ctx, "sample")?.load_function("philox_normal_f32")?;
+        let normal = bind_normal(&d, sample)?;
         let mut kernels = BlockKernels::new(&d)?;
         let mut decode_blas = blas("image VAE")?;
         let text_blas = blas("MiniMax-H3-Image conditioner")?;
@@ -3773,8 +3790,9 @@ pub(crate) fn image_pass(
     };
     let spec = ImageSpec::read(model)?;
     let device = Device::new(options.device)?;
-    let ops = Ops::new(&device.ctx)?;
-    let normal = cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?;
+    let (ops, sample) =
+        Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
+    let normal = bind_normal(&device, sample)?;
     let blas = super::open_blas(
         &device,
         &ops,
