@@ -5,9 +5,6 @@
 //! attention add, which rounds to BF16 (R:2045-2053, 2250).
 use super::*;
 
-/// Gathered `[kv_heads, count, head_dim]` K and V, or `None` for the head-major planes.
-type GatheredKv<'a> = Option<(&'a CudaSlice<bf16>, &'a CudaSlice<bf16>)>;
-
 /// `magi2_refiner_arch_config` keys of the publisher's refiner config.
 const REFINER_KEYS: [&str; 14] = [
     "num_layers",
@@ -120,17 +117,16 @@ struct RefinerWork {
     out: CudaSlice<bf16>,
     up: CudaSlice<bf16>,
     act: CudaSlice<bf16>,
-    /// The block-window gather index and its K/V buffers, built at the first window step.
-    window: Option<WindowGather>,
+    /// Block-window query table and source-row index list, built at the first window step.
+    window: Option<WindowRows>,
 }
 
-/// Row indices `[block keys..., text]` of every video block of a window plan, each block's
-/// `(first index, count)`, and K/V buffers of the widest block's gathered rows.
-struct WindowGather {
-    index: CudaSlice<i32>,
-    spans: Vec<(usize, usize)>,
-    keys: CudaSlice<bf16>,
-    values: CudaSlice<bf16>,
+/// Device window table and concatenated source-row indices `[block keys..., text]` for every
+/// video block of a window plan.
+struct WindowRows {
+    windows: CudaSlice<RowWindow>,
+    index: CudaSlice<u32>,
+    max_q_rows: usize,
 }
 
 impl RefinerLayer {
@@ -334,7 +330,7 @@ impl RefinerLayer {
             Some(window) => self.window_attention(s, &mut flash, w, window, rows)?,
             None => {
                 for &(start, len) in sequences {
-                    self.attend(&mut flash, w, (start, len), (None, start, len), rows)?;
+                    self.attend(&mut flash, w, (start, len), (start, len), rows)?;
                 }
             }
         }
@@ -644,41 +640,101 @@ pub struct Window<'a> {
     pub text: (usize, usize),
 }
 
+fn build_window_table(window: &Window, rows: usize) -> Result<(Vec<RowWindow>, Vec<u32>, usize)> {
+    ensure!(
+        window.plan.blocks.len() == window.plan.keys.len() && !window.plan.blocks.is_empty(),
+        "window plan without blocks"
+    );
+    let text_end = window
+        .text
+        .0
+        .checked_add(window.text.1)
+        .context("window text range overflow")?;
+    ensure!(text_end <= rows, "window text range exceeds rows {rows}");
+    let mut windows = Vec::with_capacity(window.plan.blocks.len());
+    let mut spans = Vec::with_capacity(window.plan.blocks.len());
+    let mut index = Vec::new();
+    let mut max_q_rows = 0usize;
+    for (&(first, len), keys) in window.plan.blocks.iter().zip(&window.plan.keys) {
+        ensure!(len > 0, "window block has zero query rows");
+        let q_first = window
+            .video
+            .checked_add(first)
+            .context("window query start overflow")?;
+        let q_end = q_first
+            .checked_add(len)
+            .context("window query end overflow")?;
+        ensure!(
+            q_end <= rows,
+            "window query range {q_first}..{q_end} exceeds rows {rows}"
+        );
+        spans.push((q_first, q_end));
+        let start = index.len();
+        for &(k_first, k_len) in keys {
+            let src_start = window
+                .video
+                .checked_add(k_first)
+                .context("window key start overflow")?;
+            let src_end = src_start
+                .checked_add(k_len)
+                .context("window key end overflow")?;
+            ensure!(src_end <= rows, "window key range exceeds rows {rows}");
+            index.extend((src_start..src_end).map(|r| r as u32));
+        }
+        index.extend((window.text.0..text_end).map(|r| r as u32));
+        let count = index.len() - start;
+        ensure!(count > 0, "window block has zero keys");
+        windows.push(RowWindow {
+            q_first: u32::try_from(q_first)?,
+            q_rows: u32::try_from(len)?,
+            at: u32::try_from(start)?,
+            count: u32::try_from(count)?,
+        });
+        max_q_rows = max_q_rows.max(len);
+    }
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        ensure!(
+            pair[0].1 <= pair[1].0,
+            "overlapping window query ranges {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    Ok((windows, index, max_q_rows))
+}
+
 impl RefinerLayer {
     /// Attention of query rows `(first, rows)` over key rows `(first, count)` of the layer's
-    /// head-major K/V, or over gathered `[kv_heads, count, head_dim]` K/V, into `w.attention`.
+    /// head-major K/V into `w.attention`.
     fn attend(
         &self,
         flash: &mut Flash,
         w: &mut RefinerWork,
         (q_start, q_len): (usize, usize),
-        (gathered, k_start, count): (GatheredKv<'_>, usize, usize),
+        (k_start, count): (usize, usize),
         capacity: usize,
     ) -> Result<()> {
         let spec = &self.spec;
         let (d, q) = (spec.head_dim, spec.heads * spec.head_dim);
-        let shape = |capacity: usize| Shape {
-            rows: q_len,
-            start: 0,
-            q_heads: spec.heads,
-            kv_heads: spec.kv_heads,
-            capacity,
-            head_dim: d,
-            causal: false,
-            window_left: None,
-        };
-        let (k, v, capacity, offset) = match gathered {
-            Some((k, v)) => (k, v, count, 0),
-            None => (&w.k, &w.v, capacity, k_start * d),
-        };
+        let offset = k_start * d;
         flash.run_masked_with_offsets(
             Query {
                 q: &w.q,
                 q_row_stride: q,
-                k,
-                v,
+                k: &w.k,
+                v: &w.v,
                 out: &mut w.attention,
-                shape: shape(capacity),
+                shape: Shape {
+                    rows: q_len,
+                    start: 0,
+                    q_heads: spec.heads,
+                    kv_heads: spec.kv_heads,
+                    capacity,
+                    head_dim: d,
+                    causal: false,
+                    window_left: None,
+                },
                 keys: count,
                 prefix: None,
                 image_blocks: None,
@@ -687,8 +743,8 @@ impl RefinerLayer {
         )
     }
 
-    /// Each video block attends the gathered rows of its window plus the text; text rows attend
-    /// every row of the sequence.
+    /// Each video block attends its window's K/V rows plus the text in one row-indexed launch;
+    /// text rows attend every row of the sequence.
     fn window_attention(
         &self,
         s: &Arc<CudaStream>,
@@ -698,57 +754,48 @@ impl RefinerLayer {
         rows: usize,
     ) -> Result<()> {
         let spec = &self.spec;
-        let d = spec.head_dim;
-        let gather = match w.window.take() {
-            Some(gather) => gather,
+        let (d, q_width) = (spec.head_dim, spec.heads * spec.head_dim);
+        let rows_plan = match w.window.take() {
+            Some(plan) => plan,
             None => {
-                let (mut index, mut spans) = (Vec::new(), Vec::new());
-                for keys in &window.plan.keys {
-                    let start = index.len();
-                    for &(first, len) in keys {
-                        index.extend(
-                            (window.video + first..window.video + first + len).map(|r| r as i32),
-                        );
-                    }
-                    index.extend((window.text.0..window.text.0 + window.text.1).map(|r| r as i32));
-                    spans.push((start, index.len() - start));
-                }
-                let widest = spans.iter().map(|s| s.1).max().unwrap_or(0);
-                ensure!(widest > 0, "window plan without blocks");
-                WindowGather {
+                let (windows, index, max_q_rows) = build_window_table(window, rows)?;
+                WindowRows {
+                    windows: s.clone_htod(&windows)?,
                     index: s.clone_htod(&index)?,
-                    spans,
-                    keys: s.alloc_zeros::<bf16>(spec.kv_heads * widest * d)?,
-                    values: s.alloc_zeros::<bf16>(spec.kv_heads * widest * d)?,
+                    max_q_rows,
                 }
             }
         };
-        let (index, ks, vs) = (&gather.index, &gather.keys, &gather.values);
-        for (&(first, len), &(at, count)) in window.plan.blocks.iter().zip(&gather.spans) {
-            for (src, dst) in [(&w.k, ks), (&w.v, vs)] {
-                unsafe {
-                    s.launch_builder(&self.rt.kernels.gather)
-                        .arg(&ptr(src, s))
-                        .arg(&(ptr(index, s) + (at * 4) as u64))
-                        .arg(&ptr(dst, s))
-                        .arg(&u32::try_from(spec.kv_heads)?)
-                        .arg(&u32::try_from(rows)?)
-                        .arg(&u32::try_from(d)?)
-                        .arg(&u32::try_from(count)?)
-                        .launch(grid(spec.kv_heads * count * d)?)?;
-                }
-            }
-            self.attend(
-                flash,
-                w,
-                (window.video + first, len),
-                (Some((ks, vs)), 0, count),
-                rows,
-            )?;
-        }
-        w.window = Some(gather);
+        flash.run_bidirectional_rows(
+            Query {
+                q: &w.q,
+                q_row_stride: q_width,
+                k: &w.k,
+                v: &w.v,
+                out: &mut w.attention,
+                shape: Shape {
+                    rows,
+                    start: 0,
+                    q_heads: spec.heads,
+                    kv_heads: spec.kv_heads,
+                    capacity: rows,
+                    head_dim: d,
+                    causal: false,
+                    window_left: None,
+                },
+                keys: rows,
+                prefix: None,
+                image_blocks: None,
+            },
+            RowWindows {
+                windows: &rows_plan.windows,
+                index: &rows_plan.index,
+                max_q_rows: rows_plan.max_q_rows,
+            },
+        )?;
+        w.window = Some(rows_plan);
         if window.text.1 > 0 {
-            self.attend(flash, w, window.text, (None, 0, rows), rows)?;
+            self.attend(flash, w, window.text, (0, rows), rows)?;
         }
         Ok(())
     }
@@ -1248,6 +1295,384 @@ mod window_tests {
             sorted == (0..9 * 64).collect::<Vec<_>>(),
             "order is not a permutation"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn window_table_rejects_overlapping_queries() -> Result<()> {
+        let bad = WindowPlan {
+            order: (0..12).collect(),
+            blocks: vec![(0, 8), (4, 8)],
+            keys: vec![vec![(0, 12)], vec![(0, 12)]],
+        };
+        let err = build_window_table(
+            &Window {
+                plan: &bad,
+                video: 0,
+                text: (12, 0),
+            },
+            12,
+        )
+        .unwrap_err();
+        ensure!(
+            err.to_string().contains("overlapping window query ranges"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn encode_half_word(v: f32, sm: u32) -> bf16 {
+        if sm < 80 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn fill_pattern(len: usize, p0: usize, p1: usize, scale: f32, sm: u32) -> Vec<bf16> {
+        (0..len)
+            .map(|i| {
+                let a = ((i * p0 + 17) % 251) as i32 - 125;
+                let b = ((i * p1 + 31) % 199) as i32 - 99;
+                let v = (a as f32 * 0.007 + b as f32 * 0.005) * scale;
+                encode_half_word(v, sm)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gather_block_runs(
+        s: &Arc<CudaStream>,
+        src: &CudaSlice<bf16>,
+        dst: &mut CudaSlice<bf16>,
+        (kv_heads, rows, d): (usize, usize, usize),
+        (runs, text, count): (&[(usize, usize)], (usize, usize), usize),
+    ) -> Result<()> {
+        for h in 0..kv_heads {
+            let src_head = h * rows * d;
+            let dst_head = h * count * d;
+            let mut pos = 0usize;
+            for &(first, len) in runs {
+                let elems = len * d;
+                s.memcpy_dtod(
+                    &src.slice(src_head + first * d..src_head + first * d + elems),
+                    &mut dst.slice_mut(dst_head + pos * d..dst_head + pos * d + elems),
+                )?;
+                pos += len;
+            }
+            if text.1 > 0 {
+                let elems = text.1 * d;
+                s.memcpy_dtod(
+                    &src.slice(src_head + text.0 * d..src_head + text.0 * d + elems),
+                    &mut dst.slice_mut(dst_head + pos * d..dst_head + pos * d + elems),
+                )?;
+                pos += text.1;
+            }
+            ensure!(pos == count, "gathered run length {pos} != {count}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn check_runlist_cell(
+        s: &Arc<CudaStream>,
+        sm: u32,
+        label: &str,
+        latent: [usize; 3],
+        text_rows: usize,
+        run_controls: bool,
+    ) -> Result<()> {
+        let (heads, kv_heads, d) = (32usize, 8usize, 128usize);
+        let q_width = heads * d;
+        let plan = WindowPlan::new(latent, [8, 4, 4], [2, 2, 2])?;
+        let video = plan.order.len();
+        let rows = video + text_rows;
+        let window = Window {
+            plan: &plan,
+            video: 0,
+            text: (video, text_rows),
+        };
+        let (win_host, idx_host, max_q_rows) = build_window_table(&window, rows)?;
+        let widest = win_host.iter().map(|w| w.count as usize).max().unwrap_or(0);
+        let q_host = fill_pattern(rows * q_width, 37, 53, 0.35, sm);
+        let q_dev = s.clone_htod(&q_host)?;
+        let k_dev = {
+            let k_host = fill_pattern(kv_heads * rows * d, 41, 61, 0.35, sm);
+            s.clone_htod(&k_host)?
+        };
+        let v_dev = {
+            let v_host = fill_pattern(kv_heads * rows * d, 43, 67, 0.35, sm);
+            s.clone_htod(&v_host)?
+        };
+        let win_dev = s.clone_htod(&win_host)?;
+        let idx_dev = s.clone_htod(&idx_host)?;
+        let mut out_rows = s.alloc_zeros::<bf16>(rows * q_width)?;
+        let mut flash = Flash::new(s.clone(), rows, heads, kv_heads, d)?;
+        flash.run_bidirectional_rows(
+            Query {
+                q: &q_dev,
+                q_row_stride: q_width,
+                k: &k_dev,
+                v: &v_dev,
+                out: &mut out_rows,
+                shape: Shape {
+                    rows,
+                    start: 0,
+                    q_heads: heads,
+                    kv_heads,
+                    capacity: rows,
+                    head_dim: d,
+                    causal: false,
+                    window_left: None,
+                },
+                keys: rows,
+                prefix: None,
+                image_blocks: None,
+            },
+            RowWindows {
+                windows: &win_dev,
+                index: &idx_dev,
+                max_q_rows,
+            },
+        )?;
+        let lse_base = if run_controls {
+            Some(flash.lse_dtoh()?)
+        } else {
+            None
+        };
+        let mut ref_flash = Flash::new(s.clone(), rows, heads, kv_heads, d)?.without_sm90_prefill();
+        let mut out_ref = s.alloc_zeros::<bf16>(rows * q_width)?;
+        let mut gk = s.alloc_zeros::<bf16>(kv_heads * widest * d)?;
+        let mut gv = s.alloc_zeros::<bf16>(kv_heads * widest * d)?;
+        let mut ref_lse_windows: [Option<Vec<f32>>; 2] = [None, None];
+        for (idx_w, ((&(first, len), runs), win)) in plan
+            .blocks
+            .iter()
+            .zip(&plan.keys)
+            .zip(&win_host)
+            .enumerate()
+        {
+            let count = win.count as usize;
+            gather_block_runs(
+                s,
+                &k_dev,
+                &mut gk,
+                (kv_heads, rows, d),
+                (runs, window.text, count),
+            )?;
+            gather_block_runs(
+                s,
+                &v_dev,
+                &mut gv,
+                (kv_heads, rows, d),
+                (runs, window.text, count),
+            )?;
+            ref_flash.run_masked_with_offsets(
+                Query {
+                    q: &q_dev,
+                    q_row_stride: q_width,
+                    k: &gk,
+                    v: &gv,
+                    out: &mut out_ref,
+                    shape: Shape {
+                        rows: len,
+                        start: 0,
+                        q_heads: heads,
+                        kv_heads,
+                        capacity: count,
+                        head_dim: d,
+                        causal: false,
+                        window_left: None,
+                    },
+                    keys: count,
+                    prefix: None,
+                    image_blocks: None,
+                },
+                [first * q_width, 0, 0, first * q_width],
+            )?;
+            if run_controls && idx_w < 2 {
+                ref_lse_windows[idx_w] = Some(ref_flash.lse_dtoh()?);
+            }
+        }
+        let got = s.clone_dtoh(&out_rows)?;
+        let expected = s.clone_dtoh(&out_ref)?;
+        let video_words = video * q_width;
+        let diffs = got[..video_words]
+            .iter()
+            .zip(&expected[..video_words])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!(
+            "REFINER_ROWS_CELL label={label} sm={sm} blocks={} rows={rows} video_words={video_words} diffs={diffs}",
+            win_host.len()
+        );
+        ensure!(diffs == 0, "{label}: {diffs} differing BF16 words");
+
+        if run_controls {
+            // Control 1: offset one run in window 0 by one block.
+            let mut bad_idx = idx_host.clone();
+            let shift = plan.blocks[0].1 as u32;
+            let run0_len = plan.keys[0][0].1;
+            for entry in &mut bad_idx[0..run0_len] {
+                *entry = (*entry + shift) % (video as u32);
+            }
+            let bad_idx_dev = s.clone_htod(&bad_idx)?;
+            let mut out_ctrl = s.alloc_zeros::<bf16>(rows * q_width)?;
+            flash.run_bidirectional_rows(
+                Query {
+                    q: &q_dev,
+                    q_row_stride: q_width,
+                    k: &k_dev,
+                    v: &v_dev,
+                    out: &mut out_ctrl,
+                    shape: Shape {
+                        rows,
+                        start: 0,
+                        q_heads: heads,
+                        kv_heads,
+                        capacity: rows,
+                        head_dim: d,
+                        causal: false,
+                        window_left: None,
+                    },
+                    keys: rows,
+                    prefix: None,
+                    image_blocks: None,
+                },
+                RowWindows {
+                    windows: &win_dev,
+                    index: &bad_idx_dev,
+                    max_q_rows,
+                },
+            )?;
+            let ctrl = s.clone_dtoh(&out_ctrl)?;
+            let w0_words = win_host[0].q_rows as usize * q_width;
+            let offset_diffs = got[..w0_words]
+                .iter()
+                .zip(&ctrl[..w0_words])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!("REFINER_ROWS_CONTROL_OFFSET label={label} diffs={offset_diffs}");
+            ensure!(
+                offset_diffs > 0,
+                "{label}: run-offset control did not differ"
+            );
+
+            // Control 2: both windows' baseline LSEs match per-block reference; perturbing window 0
+            // queries changes window 0 LSE while leaving window 1 LSE bit-identical.
+            let mut q_pert = q_host;
+            let w0 = win_host[0];
+            let w1 = win_host[1];
+            for r in w0.q_first as usize..(w0.q_first + w0.q_rows) as usize {
+                for c in 0..q_width {
+                    let i = r * q_width + c;
+                    let v = if sm < 80 {
+                        half::f16::from_bits(q_pert[i].to_bits()).to_f32()
+                    } else {
+                        q_pert[i].to_f32()
+                    };
+                    q_pert[i] = encode_half_word(-1.5 * v, sm);
+                }
+            }
+            let q_pert_dev = s.clone_htod(&q_pert)?;
+            flash.run_bidirectional_rows(
+                Query {
+                    q: &q_pert_dev,
+                    q_row_stride: q_width,
+                    k: &k_dev,
+                    v: &v_dev,
+                    out: &mut out_ctrl,
+                    shape: Shape {
+                        rows,
+                        start: 0,
+                        q_heads: heads,
+                        kv_heads,
+                        capacity: rows,
+                        head_dim: d,
+                        causal: false,
+                        window_left: None,
+                    },
+                    keys: rows,
+                    prefix: None,
+                    image_blocks: None,
+                },
+                RowWindows {
+                    windows: &win_dev,
+                    index: &idx_dev,
+                    max_q_rows,
+                },
+            )?;
+            let lse_base = lse_base.context("missing baseline LSE")?;
+            let lse_pert = flash.lse_dtoh()?;
+            let ref_lse_w0 = ref_lse_windows[0].as_ref().context("missing ref w0 LSE")?;
+            let ref_lse_w1 = ref_lse_windows[1].as_ref().context("missing ref w1 LSE")?;
+            let mut w0_ref_diffs = 0usize;
+            let mut w1_ref_diffs = 0usize;
+            let mut w0_lse_diffs = 0usize;
+            let mut w1_lse_diffs = 0usize;
+            for h in 0..heads {
+                let h_off = h * rows;
+                let w0_len = w0.q_rows as usize;
+                for i in 0..w0_len {
+                    let r = w0.q_first as usize + i;
+                    if lse_base[h_off + r].to_bits() != ref_lse_w0[h * w0_len + i].to_bits() {
+                        w0_ref_diffs += 1;
+                    }
+                    if lse_base[h_off + r].to_bits() != lse_pert[h_off + r].to_bits() {
+                        w0_lse_diffs += 1;
+                    }
+                }
+                let w1_len = w1.q_rows as usize;
+                for i in 0..w1_len {
+                    let r = w1.q_first as usize + i;
+                    if lse_base[h_off + r].to_bits() != ref_lse_w1[h * w1_len + i].to_bits() {
+                        w1_ref_diffs += 1;
+                    }
+                    if lse_base[h_off + r].to_bits() != lse_pert[h_off + r].to_bits() {
+                        w1_lse_diffs += 1;
+                    }
+                }
+            }
+            println!(
+                "REFINER_ROWS_CONTROL_LSE label={label} w0_ref_diffs={w0_ref_diffs} w1_ref_diffs={w1_ref_diffs} w0_pert_diffs={w0_lse_diffs} w1_pert_diffs={w1_lse_diffs}"
+            );
+            ensure!(
+                w0_ref_diffs == 0 && w1_ref_diffs == 0 && w0_lse_diffs > 0 && w1_lse_diffs == 0,
+                "{label}: LSE check failed w0_ref={w0_ref_diffs} w1_ref={w1_ref_diffs} w0_pert={w0_lse_diffs} w1_pert={w1_lse_diffs}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; verifies 0-diff parity vs gather + offset/LSE controls on non-multiple and production refiner cells"]
+    fn refiner_runlist_attention_matches_gather_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window not acknowledged"
+        );
+        let dev = Device::new(0)?;
+        let sm = crate::backend::cuda::cubin::capability(&dev.ctx)?;
+        check_runlist_cell(
+            &dev.stream,
+            sm,
+            "non_multiple_9x15x18",
+            [9, 15, 18],
+            11,
+            true,
+        )?;
+        check_runlist_cell(
+            &dev.stream,
+            sm,
+            "production_32x68x120",
+            [32, 68, 120],
+            7,
+            false,
+        )?;
+        println!("PASS REFINER_RUNLIST_ATTENTION cells=2 sm={sm} diffs=0");
         Ok(())
     }
 }

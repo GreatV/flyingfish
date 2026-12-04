@@ -74,6 +74,28 @@ pub struct Query<'a> {
     pub image_blocks: Option<(&'a CudaSlice<u32>, usize)>,
 }
 
+/// One window of row-indexed bidirectional attention: queries `[q_first, q_first + q_rows)` attend
+/// KV source rows `index[at..at + count]`.
+#[cfg(feature = "cuda")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowWindow {
+    pub q_first: u32,
+    pub q_rows: u32,
+    pub at: u32,
+    pub count: u32,
+}
+#[cfg(feature = "cuda")]
+unsafe impl DeviceRepr for RowWindow {}
+
+/// Device window table and source-row index list for [`Flash::run_bidirectional_rows`].
+#[cfg(feature = "cuda")]
+pub struct RowWindows<'a> {
+    pub windows: &'a CudaSlice<RowWindow>,
+    pub index: &'a CudaSlice<u32>,
+    pub max_q_rows: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct Score {
     pub scale: f32,
@@ -147,6 +169,8 @@ pub struct Flash {
     position_limit: u32,
     #[cfg(feature = "cuda")]
     full_q128: Option<CudaFunction>,
+    #[cfg(feature = "cuda")]
+    rows_bidir: Option<CudaFunction>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1271,6 +1295,8 @@ impl Flash {
             position_limit: 0,
             #[cfg(feature = "cuda")]
             full_q128: None,
+            #[cfg(feature = "cuda")]
+            rows_bidir: None,
         })
     }
 
@@ -1362,6 +1388,7 @@ impl Flash {
                 position: 0,
                 position_limit: 0,
                 full_q128: None,
+                rows_bidir: None,
             })
         }
     }
@@ -1711,6 +1738,157 @@ impl Flash {
     /// Offset order is Q, K, V and output elements.
     pub fn run_masked_with_offsets(&mut self, query: Query<'_>, offsets: [usize; 4]) -> Result<()> {
         self.run_masked_impl(query, offsets[0], offsets[1], offsets[2], offsets[3])
+    }
+
+    /// Runs bidirectional D128 attention over multiple disjoint query windows in one launch,
+    /// reading head-major K/V rows through `windows.index`.
+    #[cfg(feature = "cuda")]
+    pub fn run_bidirectional_rows(
+        &mut self,
+        query: Query<'_>,
+        windows: RowWindows<'_>,
+    ) -> Result<()> {
+        let Query {
+            q,
+            q_row_stride,
+            k,
+            v,
+            out,
+            shape,
+            keys,
+            prefix,
+            image_blocks,
+        } = query;
+        ensure!(
+            [shape.q_heads, shape.kv_heads, shape.head_dim] == self.geometry
+                && shape.head_dim == 128
+                && !shape.causal
+                && shape.window_left.is_none()
+                && shape.start == 0
+                && keys == shape.capacity
+                && prefix.is_none()
+                && image_blocks.is_none()
+                && self.windows.is_none()
+                && self.position == 0,
+            "row-indexed bidirectional attention requires D128 full bidirectional geometry"
+        );
+        ensure!(
+            [shape.rows, shape.capacity, shape.q_heads, shape.kv_heads]
+                .iter()
+                .all(|&x| x > 0 && x <= i32::MAX as usize)
+                && shape.q_heads.is_multiple_of(shape.kv_heads),
+            "invalid row-indexed attention dimensions"
+        );
+        ensure!(
+            shape.rows * shape.q_heads <= self.lse.len(),
+            "prefill LSE buffer is too small"
+        );
+        ensure!(
+            q_row_stride >= shape.q_heads * 128
+                && q_row_stride <= u32::MAX as usize
+                && q_row_stride.is_multiple_of(8),
+            "prefill Q row pitch {q_row_stride} is below one head row"
+        );
+        let q_span = shape
+            .rows
+            .saturating_sub(1)
+            .checked_mul(q_row_stride)
+            .and_then(|span| span.checked_add(shape.q_heads * 128))
+            .context("prefill Q extent overflow")?;
+        ensure!(q_span <= q.len(), "prefill Q buffer is too small");
+        let cache_span = shape
+            .capacity
+            .checked_mul(shape.kv_heads)
+            .and_then(|x| x.checked_mul(128))
+            .context("prefill cache span overflow")?;
+        ensure!(
+            cache_span <= k.len() && cache_span <= v.len(),
+            "prefill KV buffers are too small"
+        );
+        ensure!(
+            shape
+                .rows
+                .checked_mul(shape.q_heads)
+                .and_then(|n| n.checked_mul(128))
+                .is_some_and(|span| span <= out.len()),
+            "prefill output buffer is too small"
+        );
+        let count = windows.windows.len();
+        ensure!(
+            count > 0
+                && windows.max_q_rows > 0
+                && windows.max_q_rows <= shape.rows
+                && !windows.index.is_empty(),
+            "invalid row-indexed attention window table"
+        );
+        let ctx = self.stream.context();
+        ctx.bind_to_thread()?;
+        let [max_gx, max_gy, max_gz] = super::max_grid_dim(ctx)?;
+        let q_tiles = windows.max_q_rows.div_ceil(64);
+        ensure!(
+            q_tiles <= max_gx as usize
+                && shape.q_heads <= max_gy as usize
+                && count <= max_gz as usize,
+            "row-indexed attention grid ({q_tiles}, {}, {count}) exceeds device limits",
+            shape.q_heads
+        );
+        const SHARED: u32 = 49_152;
+        if self.rows_bidir.is_none() {
+            let module = super::cubin::module(ctx, "attention_native")?;
+            let name = "attention_prefill_d128_bidirectional_rows";
+            let function = module.load_function(name)?;
+            check_native_function(ctx, &function, name, 128, SHARED, true)?;
+            self.rows_bidir = Some(function);
+        }
+        let function = self
+            .rows_bidir
+            .as_ref()
+            .context("row-indexed bidirectional attention kernel missing")?;
+        let (q_ptr, _q) = q.device_ptr(&self.stream);
+        let (k_ptr, _k) = k.device_ptr(&self.stream);
+        let (v_ptr, _v) = v.device_ptr(&self.stream);
+        let (out_ptr, _out) = out.device_ptr_mut(&self.stream);
+        let (lse_ptr, _lse) = self.lse.device_ptr_mut(&self.stream);
+        let (win_ptr, _win) = windows.windows.device_ptr(&self.stream);
+        let (idx_ptr, _idx) = windows.index.device_ptr(&self.stream);
+        let args = Attention {
+            q: q_ptr,
+            k: k_ptr,
+            v: v_ptr,
+            out: out_ptr,
+            lse: lse_ptr,
+            rows: shape.rows as u32,
+            capacity: shape.capacity as u32,
+            q_stride: q_row_stride as u32,
+            q_heads: shape.q_heads as u32,
+            group: (shape.q_heads / shape.kv_heads) as u32,
+            start: 0,
+            position: 0,
+        };
+        unsafe {
+            self.stream
+                .launch_builder(function)
+                .arg(&args)
+                .arg(&win_ptr)
+                .arg(&idx_ptr)
+                .launch(LaunchConfig {
+                    grid_dim: (q_tiles as u32, shape.q_heads as u32, count as u32),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: SHARED,
+                })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn lse_dtoh(&self) -> Result<Vec<f32>> {
+        Ok(self.stream.clone_dtoh(&self.lse)?)
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn without_sm90_prefill(mut self) -> Self {
+        self.sm90_prefill = None;
+        self
     }
 
     fn run_masked_impl(
@@ -10559,6 +10737,83 @@ mod tests {
             ensure!(
                 diff > 0.1,
                 "RUNNER_FAIL sm80 last-dim V sign-flip control escaped for {label}: {diff:e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn d128_bidirectional_rows_cubin_is_spill_free() -> Result<()> {
+        struct DropFile(std::path::PathBuf);
+        impl Drop for DropFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let arches = super::super::cubin::arches();
+        ensure!(!arches.is_empty(), "no CUDA architectures compiled");
+        let symbol = "attention_prefill_d128_bidirectional_rows";
+        for &sm in arches {
+            let bytes = super::super::cubin::bytes("attention_native", sm)
+                .with_context(|| format!("attention_native sm_{sm} cubin missing"))?;
+            let path = std::env::temp_dir().join(format!(
+                "attention-native-rows-sm{sm}-{}.cubin",
+                std::process::id()
+            ));
+            let _guard = DropFile(path.clone());
+            std::fs::write(&path, bytes)?;
+            let res_out = std::process::Command::new(sm90_cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -res-usage")?;
+            ensure!(
+                res_out.status.success(),
+                "cuobjdump -res-usage failed for sm_{sm}: {}",
+                String::from_utf8_lossy(&res_out.stderr)
+            );
+            let res_text = String::from_utf8_lossy(&res_out.stdout);
+            let (reg, stack, local) = sm90_function_resources(&res_text, symbol)?;
+            let sass_out = std::process::Command::new(sm90_cuobjdump_bin())
+                .arg("-sass")
+                .arg(&path)
+                .output()
+                .context("cuobjdump -sass")?;
+            ensure!(
+                sass_out.status.success(),
+                "cuobjdump -sass failed for sm_{sm}: {}",
+                String::from_utf8_lossy(&sass_out.stderr)
+            );
+            let sass_text = String::from_utf8_lossy(&sass_out.stdout);
+            let body = sm90_function_sass(&sass_text, symbol)
+                .with_context(|| format!("sm_{sm} missing SASS for {symbol}"))?;
+            let mut hmma = 0usize;
+            let mut spills = 0usize;
+            for line in body.lines() {
+                let Some((_, rhs)) = line.split_once("*/") else {
+                    continue;
+                };
+                for tok in rhs.split_whitespace() {
+                    let op = tok.trim_end_matches(';');
+                    if op.starts_with("HMMA.") {
+                        hmma += 1;
+                    } else if op == "STL"
+                        || op.starts_with("STL.")
+                        || op == "LDL"
+                        || op.starts_with("LDL.")
+                    {
+                        spills += 1;
+                    }
+                }
+            }
+            println!(
+                "ATTN_D128_ROWS_SASS sm_{sm} HMMA={hmma} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+            let max_reg = if sm == 80 { 168 } else { 255 };
+            ensure!(
+                hmma > 0 && reg <= max_reg && stack == 0 && local == 0 && spills == 0,
+                "sm_{sm} {symbol} HMMA={hmma} REG={reg} (max {max_reg}) STACK={stack} LOCAL={local} SPILLS={spills}"
             );
         }
         Ok(())

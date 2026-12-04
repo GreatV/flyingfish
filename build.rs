@@ -160,6 +160,14 @@ fn compile_device(
     }
     let tree_digest = tree_hasher.finish_hex();
 
+    const SM80_LB3: &[&str] = &[
+        "attention_prefill_d128",
+        "attention_prefill_d128_bidirectional",
+        "attention_prefill_d128_bidirectional_rows",
+        "attention_prefill_d128_prefix",
+        "attention_prefill_d128_window",
+        "attention_prefill_d72_bidirectional",
+    ];
     let mut jobs = Vec::with_capacity(archs.len());
     for &sm in archs {
         let rustflags = if sm < 80 {
@@ -187,6 +195,9 @@ fn compile_device(
         h.update_str("-O3");
         if sm == 80 {
             h.update_str("sm80_d128_lb3");
+            for sym in SM80_LB3 {
+                h.update_str(sym);
+            }
         }
         h.update_str(&tree_digest);
         jobs.push(DeviceJob {
@@ -282,13 +293,7 @@ fn compile_device(
         };
         if sm == 80 {
             let mut text = patched.take().unwrap_or(ptx);
-            for sym in [
-                "attention_prefill_d128",
-                "attention_prefill_d128_bidirectional",
-                "attention_prefill_d128_prefix",
-                "attention_prefill_d128_window",
-                "attention_prefill_d72_bidirectional",
-            ] {
+            for sym in SM80_LB3 {
                 let needle = format!(".visible .entry {sym}(");
                 let start = text
                     .find(&needle)
