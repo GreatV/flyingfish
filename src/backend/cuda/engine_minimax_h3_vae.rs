@@ -5,7 +5,7 @@ use super::{
 use crate::backend::cuda::{
     Device,
     blas::Blas,
-    contracts::{Tensor, TensorMut, view},
+    contracts::{Tensor, TensorMut, spans_disjoint, view},
     cubin,
     flash::{Flash, Score},
     linear::LinearBiasMode,
@@ -583,8 +583,8 @@ impl ImageEncodeSetup {
     }
 
     pub(super) fn minimum_work(&self) -> usize {
-        let (activations, [minimum_columns, _]) = self.sizing;
-        4 * (5 * activations + minimum_columns)
+        let (activations, [minimum_pad, _]) = self.sizing;
+        4 * (5 * activations + minimum_pad)
     }
 
     pub(super) fn bind(
@@ -3947,6 +3947,76 @@ fn single_frame_weight(weight: &[f32], out: usize, input: usize, k: usize) -> Ve
     sliced
 }
 
+fn output_extent(size: usize, kernel: usize, stride: usize) -> usize {
+    if stride == 1 {
+        size
+    } else if stride == 2 && size < 2 {
+        0
+    } else {
+        (size + 1 - kernel) / stride + 1
+    }
+}
+
+/// Nine dense `[out, input]` taps. Source index `(o * input + c) * 9 + j` becomes `(j * out + o) * input + c`.
+fn pack_spatial_taps(sliced: &[f32], out: usize, input: usize, k: usize) -> Result<Vec<f32>> {
+    let taps = k.checked_mul(k).context("tap count overflow")?;
+    let plane = out.checked_mul(input).context("tap plane overflow")?;
+    let count = plane.checked_mul(taps).context("tap weight overflow")?;
+    ensure!(sliced.len() == count, "spatial tap slice length");
+    let mut packed = vec![0f32; count];
+    for o in 0..out {
+        for c in 0..input {
+            for j in 0..taps {
+                packed[(j * out + o) * input + c] = sliced[(o * input + c) * taps + j];
+            }
+        }
+    }
+    Ok(packed)
+}
+
+/// Stride 1: `(out_rows + 2) * (width + 2) * channels`. Stride 2: `4 * (out_rows + 1) * (width / 2 + 1) * channels`.
+fn tap_pad_elements(
+    stride: usize,
+    width: usize,
+    channels: usize,
+    out_rows: usize,
+) -> Result<usize> {
+    let (bands, across) = if stride == 1 {
+        (out_rows.checked_add(2), width.checked_add(2))
+    } else if stride == 2 {
+        (
+            out_rows.checked_add(1),
+            width
+                .checked_div(2)
+                .and_then(|half| half.checked_add(1))
+                .and_then(|half| half.checked_mul(4)),
+        )
+    } else {
+        return Err(anyhow::anyhow!("tap stride {stride}"));
+    };
+    bands
+        .and_then(|rows| across.and_then(|cols| rows.checked_mul(cols)))
+        .and_then(|n| n.checked_mul(channels))
+        .context("tap pad elements overflow")
+}
+
+fn tap_chunk_rows(
+    workspace: usize,
+    stride: usize,
+    width: usize,
+    channels: usize,
+    out_rows: usize,
+) -> Result<usize> {
+    let one = tap_pad_elements(stride, width, channels, 1)?;
+    let slack = if stride == 1 { 2 } else { 1 };
+    let pitch = one / (1 + slack);
+    ensure!(
+        pitch > 0 && workspace / pitch > slack,
+        "tap workspace holds no output row"
+    );
+    Ok((workspace / pitch - slack).min(out_rows))
+}
+
 /// Charges the F32 keyframe encoder's retained device bytes: one third of each `[out, input, 3, 3, 3]` weight (the
 /// slice `Conv::load` keeps), every other tensor in full. The largest full `k = 3` weight coexists with them while it
 /// loads and must fit on top. Returns the retained bytes.
@@ -4002,12 +4072,8 @@ impl Conv {
         let weight = if kernel == 1 {
             weight
         } else {
-            s.clone_htod(&single_frame_weight(
-                &s.clone_dtoh(&weight)?,
-                out,
-                input,
-                kernel,
-            ))?
+            let sliced = single_frame_weight(&s.clone_dtoh(&weight)?, out, input, kernel);
+            s.clone_htod(&pack_spatial_taps(&sliced, out, input, kernel)?)?
         };
         Ok(Self {
             weight,
@@ -4018,20 +4084,10 @@ impl Conv {
         })
     }
 
-    /// GEMM reduction width: `input x k^2` im2col columns after selecting the
-    /// last temporal weight slice (the input rows themselves for `k = 1`).
-    fn columns(&self) -> usize {
-        self.input * self.kernel.pow(2)
-    }
-
     /// Output extent of `size` input pixels: `size` at stride 1 (pad `k / 2` each side); at stride 2 the input carries
     /// one reflected row/column after it and no pad before, `(size + 1 - k) / 2 + 1`.
     fn extent(&self, size: usize, stride: usize) -> usize {
-        if stride == 1 {
-            size
-        } else {
-            (size + 1 - self.kernel) / stride + 1
-        }
+        output_extent(size, self.kernel, stride)
     }
 }
 
@@ -4064,7 +4120,7 @@ struct EncoderLevel {
 }
 
 struct EncoderKernels {
-    im2col: CudaFunction,
+    pad: CudaFunction,
     group_norm: CudaFunction,
     bias_residual: CudaFunction,
     pixels: CudaFunction,
@@ -4089,6 +4145,232 @@ pub(crate) struct KeyframeEncoder {
 
 /// F32 mean/std at the posterior extent and normalized latents at the output extent, channel-major.
 pub(crate) type KeyframeLatents = [CudaSlice<f32>; 3];
+
+// Slice address -> device pointer while a tap graph is captured.
+#[cfg(all(feature = "cuda", test))]
+std::thread_local! {
+    static TAP_PUBLISHED: std::cell::RefCell<std::collections::HashMap<usize, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(all(feature = "cuda", test))]
+struct TapPublished;
+
+#[cfg(all(feature = "cuda", test))]
+impl Drop for TapPublished {
+    fn drop(&mut self) {
+        TAP_PUBLISHED.with(|map| map.borrow_mut().clear());
+    }
+}
+
+#[cfg(all(feature = "cuda", test))]
+fn publish_tap_buffers(
+    s: &Arc<CudaStream>,
+    x: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    pad: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+) -> TapPublished {
+    let published = TapPublished;
+    for buffer in [x, weight, pad, y] {
+        let key = std::ptr::from_ref(buffer) as usize;
+        TAP_PUBLISHED.with(|map| map.borrow_mut().insert(key, pointer(buffer, s)));
+    }
+    published
+}
+
+#[cfg(all(feature = "cuda", test))]
+fn tap_published<T>(b: &CudaSlice<T>) -> Result<Option<u64>> {
+    let key = std::ptr::from_ref(b) as usize;
+    TAP_PUBLISHED.with(|map| {
+        let map = map.borrow();
+        if map.is_empty() {
+            Ok(None)
+        } else {
+            map.get(&key)
+                .copied()
+                .context("tap capture address was not published")
+                .map(Some)
+        }
+    })
+}
+
+macro_rules! tap_address {
+    ($b:expr, $s:expr) => {{
+        #[cfg(all(feature = "cuda", test))]
+        {
+            if let Some(ptr) = tap_published($b)? {
+                ptr
+            } else {
+                pointer($b, $s)
+            }
+        }
+        #[cfg(not(all(feature = "cuda", test)))]
+        {
+            pointer($b, $s)
+        }
+    }};
+}
+
+fn tap_f32_view(
+    b: &CudaSlice<f32>,
+    s: &Arc<CudaStream>,
+    offset: usize,
+    shape: [u32; 2],
+    stride: [u64; 2],
+) -> Result<Tensor<f32, 2>> {
+    #[cfg(all(feature = "cuda", test))]
+    if let Some(base) = tap_published(b)? {
+        ensure!(
+            b.context() == s.context(),
+            "tensor view belongs to a different CUDA context"
+        );
+        ensure!(offset < b.len(), "view offset outside allocation");
+        let elements = shape
+            .iter()
+            .zip(&stride)
+            .try_fold(1u64, |extent, (&n, &step)| {
+                ensure!(n > 0, "zero view dimension");
+                extent
+                    .checked_add(
+                        u64::from(n - 1)
+                            .checked_mul(step)
+                            .context("view stride overflow")?,
+                    )
+                    .context("view extent overflow")
+            })?;
+        ensure!(
+            elements <= (b.len() - offset) as u64,
+            "view exceeds allocation"
+        );
+        let bytes = elements.checked_mul(4).context("view byte overflow")?;
+        let address = base
+            .checked_add(
+                u64::try_from(offset)?
+                    .checked_mul(4)
+                    .context("view offset overflow")?,
+            )
+            .context("view address overflow")?;
+        return unsafe { Tensor::new(address, shape, stride, bytes) };
+    }
+    view(b, s, offset, shape, stride)
+}
+
+fn spatial_taps(
+    (s, blas): (&Arc<CudaStream>, &Blas),
+    pad_kernel: &CudaFunction,
+    pad: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    (out, input): (usize, usize),
+    (x, height, width, stride): (&CudaSlice<f32>, usize, usize, usize),
+    y: &CudaSlice<f32>,
+) -> Result<(usize, usize)> {
+    ensure!(stride == 1 || stride == 2, "tap stride {stride}");
+    ensure!(height >= 2 && width >= 2, "tap extent {height}x{width}");
+    let out_h = output_extent(height, 3, stride);
+    let out_w = output_extent(width, 3, stride);
+    let plane = out.checked_mul(input).context("tap plane overflow")?;
+    let taps = plane.checked_mul(9).context("tap weight overflow")?;
+    let x_count = height
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(input))
+        .context("tap activation overflow")?;
+    let y_count = out_h
+        .checked_mul(out_w)
+        .and_then(|n| n.checked_mul(out))
+        .context("tap output overflow")?;
+    ensure!(
+        weight.len() == taps && x_count <= x.len() && y_count <= y.len(),
+        "tap buffers"
+    );
+    let x_bytes = u64::try_from(x.len())
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .context("tap activation bytes")?;
+    let y_bytes = u64::try_from(y.len())
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .context("tap output bytes")?;
+    ensure!(
+        spans_disjoint(tap_address!(x, s), x_bytes, tap_address!(y, s), y_bytes)?,
+        "tap activation overlaps output"
+    );
+    let mut row0 = 0usize;
+    while row0 < out_h {
+        let rows = tap_chunk_rows(pad.len(), stride, width, input, out_h - row0)?;
+        let count = tap_pad_elements(stride, width, input, rows)?;
+        ensure!(count <= pad.len(), "tap pad exceeds workspace");
+        unsafe {
+            s.launch_builder(pad_kernel)
+                .arg(&tap_address!(x, s))
+                .arg(&tap_address!(pad, s))
+                .arg(&u32::try_from(input)?)
+                .arg(&u32::try_from(height)?)
+                .arg(&u32::try_from(width)?)
+                .arg(&u32::try_from(stride)?)
+                .arg(&u32::try_from(row0)?)
+                .arg(&u32::try_from(rows)?)
+                .launch(flat(count))?;
+        }
+        for ky in 0..3 {
+            for kx in 0..3 {
+                let j = ky * 3 + kx;
+                if stride == 1 {
+                    ensure!(kx + out_w <= width + 2, "tap row exceeds the reflect pad");
+                } else {
+                    ensure!(
+                        kx / 2 + out_w <= width / 2 + 1,
+                        "tap row exceeds the parity grid"
+                    );
+                }
+                let (offset, batch_stride) = if stride == 1 {
+                    let padded_w = width + 2;
+                    ((ky * padded_w + kx) * input, padded_w * input)
+                } else {
+                    let grid_w = width / 2 + 1;
+                    let grid_h = rows + 1;
+                    let parity = (ky % 2) * 2 + (kx % 2);
+                    (
+                        ((parity * grid_h + ky / 2) * grid_w + kx / 2) * input,
+                        grid_w * input,
+                    )
+                };
+                let row_span = out_w.checked_mul(input).context("tap row span")?;
+                let batch_span = (rows - 1)
+                    .checked_mul(batch_stride)
+                    .context("tap batch span")?;
+                let covered = offset
+                    .checked_add(batch_span)
+                    .and_then(|n| n.checked_add(row_span))
+                    .context("tap span overflow")?;
+                ensure!(covered <= count, "tap gemm exceeds the pad");
+                let x_ptr = tap_address!(pad, s)
+                    .checked_add(u64::try_from(offset)? * 4)
+                    .context("tap activation pointer")?;
+                let y_ptr = tap_address!(y, s)
+                    .checked_add(u64::try_from(row0)? * u64::try_from(out_w * out)? * 4)
+                    .context("tap output pointer")?;
+                unsafe {
+                    blas.linear_f32_strided_batch(
+                        tap_f32_view(
+                            weight,
+                            s,
+                            j * plane,
+                            [u32::try_from(out)?, u32::try_from(input)?],
+                            [input as u64, 1],
+                        )?,
+                        (x_ptr, i64::try_from(batch_stride)?),
+                        (y_ptr, i64::try_from(out_w * out)?),
+                        (u32::try_from(rows)?, u32::try_from(out_w)?),
+                        if j == 0 { 0.0 } else { 1.0 },
+                    )?;
+                }
+            }
+        }
+        row0 += rows;
+    }
+    Ok((out_h, out_w))
+}
 
 impl KeyframeEncoder {
     pub(crate) fn new(
@@ -4131,7 +4413,7 @@ impl KeyframeEncoder {
         );
         let vision = cubin::module(s.context(), "vision_ops")?;
         let kernels = EncoderKernels {
-            im2col: vision.load_function("causal_frame_im2col_f32")?,
+            pad: vision.load_function("encoder_tap_pad_f32")?,
             group_norm: vision.load_function("group_norm_silu_f32")?,
             bias_residual: vision.load_function("bias_residual_f32")?,
             pixels: vision.load_function(if image {
@@ -4306,11 +4588,11 @@ impl KeyframeEncoder {
         Ok(())
     }
 
-    /// `y [out_h * out_w, out] = conv(x [h * w, input]) + bias (+ residual)`: im2col row chunks that fit `columns`,
-    /// each one F32 GEMM against the published `[out, input * k^3]` weight. Returns the output extent.
+    /// `y [out_h * out_w, out] = conv(x [h * w, input]) + bias (+ residual)`. Kernel 3 is nine strided F32
+    /// GEMMs on a reflect pad (stride 1) or four parity grids (stride 2). Returns the output extent.
     fn conv(
         &self,
-        (s, blas, columns): (&Arc<CudaStream>, &Blas, &CudaSlice<f32>),
+        (s, blas, pad): (&Arc<CudaStream>, &Blas, &CudaSlice<f32>),
         c: &Conv,
         (x, height, width, stride): (&CudaSlice<f32>, usize, usize, usize),
         y: &CudaSlice<f32>,
@@ -4318,30 +4600,28 @@ impl KeyframeEncoder {
     ) -> Result<(usize, usize)> {
         let (out_h, out_w) = (c.extent(height, stride), c.extent(width, stride));
         let pixels = out_h * out_w;
-        let k = c.columns();
         ensure!(
             pixels * c.out <= y.len() && height * width * c.input <= x.len(),
             "convolution {height}x{width}x{} -> {out_h}x{out_w}x{} exceeds its buffers",
             c.input,
             c.out
         );
-        let weight = view(
-            &c.weight,
-            s,
-            0,
-            [u32::try_from(c.out)?, u32::try_from(k)?],
-            [k as u64, 1],
-        )?;
         if c.kernel == 1 {
             ensure!(stride == 1, "strided 1x1x1 convolution");
             blas.linear_f32(
-                weight,
+                view(
+                    &c.weight,
+                    s,
+                    0,
+                    [u32::try_from(c.out)?, u32::try_from(c.input)?],
+                    [c.input as u64, 1],
+                )?,
                 view(
                     x,
                     s,
                     0,
-                    [u32::try_from(pixels)?, u32::try_from(k)?],
-                    [k as u64, 1],
+                    [u32::try_from(pixels)?, u32::try_from(c.input)?],
+                    [c.input as u64, 1],
                 )?,
                 &mut TensorMut(view(
                     y,
@@ -4352,46 +4632,15 @@ impl KeyframeEncoder {
                 )?),
             )?;
         } else {
-            let chunk = (columns.len() / k) / 4 * 4;
-            ensure!(chunk > 0, "im2col workspace holds no row of {k} columns");
-            let pad = if stride == 1 { c.kernel / 2 } else { 0 };
-            for first in (0..pixels).step_by(chunk) {
-                let rows = chunk.min(pixels - first);
-                unsafe {
-                    s.launch_builder(&self.kernels.im2col)
-                        .arg(&pointer(x, s))
-                        .arg(&pointer(columns, s))
-                        .arg(&u32::try_from(c.input)?)
-                        .arg(&u32::try_from(height)?)
-                        .arg(&u32::try_from(width)?)
-                        .arg(&u32::try_from(out_w)?)
-                        .arg(&1u32)
-                        .arg(&u32::try_from(c.kernel)?)
-                        .arg(&u32::try_from(stride)?)
-                        .arg(&u32::try_from(pad)?)
-                        .arg(&(first as u64))
-                        .arg(&u32::try_from(rows)?)
-                        .arg(&0u32)
-                        .launch(flat(rows * k))?;
-                }
-                blas.linear_f32(
-                    weight,
-                    view(
-                        columns,
-                        s,
-                        0,
-                        [u32::try_from(rows)?, u32::try_from(k)?],
-                        [k as u64, 1],
-                    )?,
-                    &mut TensorMut(view(
-                        y,
-                        s,
-                        first * c.out,
-                        [u32::try_from(rows)?, u32::try_from(c.out)?],
-                        [c.out as u64, 1],
-                    )?),
-                )?;
-            }
+            spatial_taps(
+                (s, blas),
+                &self.kernels.pad,
+                pad,
+                &c.weight,
+                (c.out, c.input),
+                (x, height, width, stride),
+                y,
+            )?;
         }
         self.bias_residual(s, (y, 0, pixels * c.out), &c.bias, residual, (c.out, 1))?;
         Ok((out_h, out_w))
@@ -4423,14 +4672,14 @@ impl KeyframeEncoder {
                 .arg(&u32::try_from(wd)?)
                 .launch(flat(h * wd * channels))?;
         }
-        let ctx = (s, blas, &w.columns);
+        let ctx = (s, blas, &w.pad);
         self.conv(ctx, &self.conv_in, (&w.x, h, wd, 1), &w.y, None)?;
         std::mem::swap(&mut w.x, &mut w.y);
         for level in &self.levels {
             for r in &level.resnets {
                 let px = h * wd;
                 self.group_norm(s, &r.norm1, &w.x, &w.normed, (px, r.conv1.input))?;
-                let ctx = (s, blas, &w.columns);
+                let ctx = (s, blas, &w.pad);
                 self.conv(ctx, &r.conv1, (&w.normed, h, wd, 1), &w.hidden, None)?;
                 self.group_norm(s, &r.norm2, &w.hidden, &w.normed, (px, r.conv1.out))?;
                 let residual = match &r.shortcut {
@@ -4444,7 +4693,7 @@ impl KeyframeEncoder {
                 std::mem::swap(&mut w.x, &mut w.y);
             }
             if let Some(down) = &level.down {
-                let ctx = (s, blas, &w.columns);
+                let ctx = (s, blas, &w.pad);
                 (h, wd) = self.conv(ctx, down, (&w.x, h, wd, 2), &w.y, None)?;
                 std::mem::swap(&mut w.x, &mut w.y);
             }
@@ -4457,7 +4706,7 @@ impl KeyframeEncoder {
             &w.normed,
             (px, self.conv_out.input),
         )?;
-        let ctx = (s, blas, &w.columns);
+        let ctx = (s, blas, &w.pad);
         self.conv(ctx, &self.conv_out, (&w.normed, h, wd, 1), &w.y, None)?;
         let q = &self.quant;
         let size = q.out * px;
@@ -4632,8 +4881,7 @@ impl KeyframeEncoder {
 }
 
 /// Activations of one encoder tile forward over `height x width` pixels, pixel-major `[pixels, channels]` F32, and
-/// the im2col workspace: the largest convolution of a released `VAE_TILE` tile in one chunk, larger frames in row
-/// chunks.
+/// the 3×3 reflect pad: one output row at minimum, the largest pad of a released `VAE_TILE` at maximum.
 pub(crate) struct EncodeWork {
     height: usize,
     width: usize,
@@ -4642,7 +4890,7 @@ pub(crate) struct EncodeWork {
     normed: CudaSlice<f32>,
     hidden: CudaSlice<f32>,
     shortcut: CudaSlice<f32>,
-    columns: CudaSlice<f32>,
+    pad: CudaSlice<f32>,
 }
 
 impl EncodeWork {
@@ -4652,7 +4900,7 @@ impl EncodeWork {
             + self.normed.len()
             + self.hidden.len()
             + self.shortcut.len()
-            + self.columns.len())
+            + self.pad.len())
     }
 
     pub(crate) fn new(
@@ -4684,25 +4932,24 @@ impl EncodeWork {
             })
             .max()
             .context("encoder without convolutions")?;
-        let columns = |(h, w): (usize, usize)| -> Result<usize> {
-            encoder
-                .convolutions((h, w))
-                .iter()
-                .filter(|(c, ..)| c.kernel > 1)
-                .map(|(c, stride, h, w)| {
-                    c.extent(*h, *stride) * c.extent(*w, *stride) * c.columns()
-                })
-                .max()
-                .context("encoder without spatial convolutions")
+        let spatial_pad = |tile: (usize, usize), one_row: bool| -> Result<usize> {
+            let mut best = 0usize;
+            let mut saw = false;
+            for (c, stride, h, w) in encoder.convolutions(tile) {
+                if c.kernel == 1 {
+                    continue;
+                }
+                saw = true;
+                let rows = if one_row { 1 } else { c.extent(h, stride) };
+                best = best.max(tap_pad_elements(stride, w, c.input, rows)?);
+            }
+            ensure!(saw, "encoder without spatial convolutions");
+            Ok(best)
         };
-        let minimum = encoder
-            .convolutions((height, width))
-            .iter()
-            .filter(|(c, ..)| c.kernel > 1)
-            .map(|(c, ..)| 4 * c.columns())
-            .max()
-            .context("encoder without spatial convolutions")?;
-        let maximum = columns((height, width))?.min(columns((VAE_TILE, VAE_TILE))?);
+        let minimum = spatial_pad((height, width), true)?;
+        let maximum = spatial_pad((height, width), false)?
+            .min(spatial_pad((VAE_TILE, VAE_TILE), false)?)
+            .max(minimum);
         Ok((activations, [minimum, maximum]))
     }
 
@@ -4719,14 +4966,14 @@ impl EncodeWork {
         let workspace = maximum.min(available / 4);
         ensure!(
             workspace >= minimum,
-            "encoder im2col budget needs at least {} bytes",
+            "encoder tap pad budget needs at least {} bytes",
             4 * minimum
         );
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
                 serde_json::json!({"vae_encoder_work":{
-                "activation_bytes":fixed,"column_bytes":4 * workspace,"minimum_column_bytes":4 * minimum,
+                "activation_bytes":fixed,"pad_bytes":4 * workspace,"minimum_pad_bytes":4 * minimum,
                 "budget":budget,"tile":[height,width]}})
             );
         }
@@ -4739,7 +4986,7 @@ impl EncodeWork {
             normed: buffer()?,
             hidden: buffer()?,
             shortcut: buffer()?,
-            columns: s.alloc_zeros::<f32>(workspace)?,
+            pad: s.alloc_zeros::<f32>(workspace)?,
         })
     }
 }
@@ -5941,14 +6188,14 @@ pub(crate) mod image_tests {
                     .checked_sub(image_encode_future(&spec, &tiles, shape.0, shape.1)?)
                     .context("RUNNER_FAIL encoder future memory budget")?;
                 let budget = if low {
-                    available.min(167_772_160 + (64 << 20))
+                    available.min(167_772_160 + (16 << 20))
                 } else {
                     available
                 };
                 let mut work =
                     EncodeWork::with_budget(s, &encoder, (tiles.height, tiles.width), budget)?;
                 ensure!(
-                    !low || work.columns.len() * 4 <= 64 << 20,
+                    !low || work.pad.len() * 4 <= 16 << 20,
                     "RUNNER_FAIL low encoder budget not forced"
                 );
                 ensure!(
@@ -5993,9 +6240,9 @@ pub(crate) mod image_tests {
                     &expected,
                 )?;
                 println!(
-                    "IMAGE_VAE_ENCODER_PLAN case={name} low={low} tiles={} column_bytes={} output={:?}",
+                    "IMAGE_VAE_ENCODER_PLAN case={name} low={low} tiles={} pad_bytes={} output={:?}",
                     tiles.count(),
-                    4 * work.columns.len(),
+                    4 * work.pad.len(),
                     shape.1
                 );
             }
@@ -7461,6 +7708,402 @@ pub(crate) mod image_tests {
         };
         let msg = format!("{err:#}");
         ensure!(!msg.contains("FP16 store of"), "{msg}");
+        Ok(())
+    }
+
+    /// Products are integers in `-4..4`. Each output sums at most `9 * 128 * 4 = 4608` of them, below `2^24`.
+    const ENCODER_TAP_MAX_ABS: f32 = 0.0;
+
+    fn encoder_tap_reflect(i: isize, n: usize) -> usize {
+        let n = n as isize;
+        if i < 0 {
+            (-i) as usize
+        } else if i >= n {
+            (2 * (n - 1) - i) as usize
+        } else {
+            i as usize
+        }
+    }
+
+    fn encoder_tap_activation(y: usize, x: usize, c: usize) -> f32 {
+        ((y * 3 + x * 5 + c * 7) % 5) as f32
+    }
+
+    fn encoder_tap_weight(j: usize, o: usize, c: usize) -> f32 {
+        ((j * 2 + o * 3 + c) % 3) as f32 - 1.0
+    }
+
+    fn encoder_tap_conv(
+        x: &[f32],
+        weight: &[f32],
+        (height, width, input, out, stride): (usize, usize, usize, usize, usize),
+        reflect: bool,
+    ) -> Vec<f32> {
+        let out_h = output_extent(height, 3, stride);
+        let out_w = output_extent(width, 3, stride);
+        let pad = if stride == 1 { 1isize } else { 0 };
+        let mut y = vec![0f32; out_h * out_w * out];
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(out_h.max(1));
+        let rows = out_h.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (band, dest) in y.chunks_mut(rows * out_w * out).enumerate() {
+                let row0 = band * rows;
+                scope.spawn(move || {
+                    let nrows = dest.len() / (out_w * out);
+                    for local in 0..nrows {
+                        let oy = row0 + local;
+                        for ox in 0..out_w {
+                            for o in 0..out {
+                                let mut acc = 0f64;
+                                for ky in 0..3usize {
+                                    for kx in 0..3usize {
+                                        let iy0 = oy as isize * stride as isize + ky as isize - pad;
+                                        let ix0 = ox as isize * stride as isize + kx as isize - pad;
+                                        let sample = if reflect {
+                                            Some((
+                                                encoder_tap_reflect(iy0, height),
+                                                encoder_tap_reflect(ix0, width),
+                                            ))
+                                        } else if iy0 < 0
+                                            || ix0 < 0
+                                            || iy0 >= height as isize
+                                            || ix0 >= width as isize
+                                        {
+                                            None
+                                        } else {
+                                            Some((iy0 as usize, ix0 as usize))
+                                        };
+                                        let Some((iy, ix)) = sample else {
+                                            continue;
+                                        };
+                                        let j = ky * 3 + kx;
+                                        for c in 0..input {
+                                            let a = x[(iy * width + ix) * input + c] as f64;
+                                            let wt = weight[(o * input + c) * 9 + j] as f64;
+                                            acc += a * wt;
+                                        }
+                                    }
+                                }
+                                dest[(local * out_w + ox) * out + o] = acc as f32;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        y
+    }
+
+    #[test]
+    fn encoder_tap_geometry_matches_the_reflect_pad() -> Result<()> {
+        let (out, input) = (4usize, 3usize);
+        let mut sliced = vec![0f32; out * input * 9];
+        for o in 0..out {
+            for c in 0..input {
+                for j in 0..9 {
+                    sliced[(o * input + c) * 9 + j] = encoder_tap_weight(j, o, c);
+                }
+            }
+        }
+        let packed = pack_spatial_taps(&sliced, out, input, 3)?;
+        for o in 0..out {
+            for c in 0..input {
+                for j in 0..9 {
+                    assert_eq!(
+                        packed[(j * out + o) * input + c],
+                        sliced[(o * input + c) * 9 + j]
+                    );
+                }
+            }
+        }
+        assert_eq!((out * input * std::mem::size_of::<f32>()) % 16, 0);
+        let (w, c) = (256usize, 128usize);
+        assert_eq!((w + 2) * c - w * c, 2 * c);
+        let ox = 3usize;
+        assert_eq!(((ox + 1) * 2 - ox * 2) * c, 2 * c);
+        assert_eq!((w / 2 + 1) * c - (w / 2) * c, c);
+        assert_eq!(tap_pad_elements(1, w, c, w)?, 258 * 258 * c);
+        assert_eq!(tap_pad_elements(2, w, c, w / 2)?, 4 * 129 * 129 * c);
+        assert_eq!(tap_pad_elements(1, w, c, w)?, 8_520_192);
+        assert_eq!(tap_pad_elements(1, w, c, w)? * 4, 34_080_768);
+        assert_eq!(
+            tap_pad_elements(1, w, c, w)?,
+            tap_pad_elements(2, w, c, w / 2)?
+        );
+        assert_eq!(
+            tap_chunk_rows(tap_pad_elements(1, w, c, w)?, 1, w, c, w)?,
+            w
+        );
+        assert_eq!(
+            tap_chunk_rows(tap_pad_elements(2, w, c, w / 2)?, 2, w, c, w / 2)?,
+            w / 2
+        );
+        let one = tap_pad_elements(1, 7, 3, 1)?;
+        assert_eq!(tap_chunk_rows(one, 1, 7, 3, 5)?, 1);
+        assert!(tap_chunk_rows(one - 1, 1, 7, 3, 5).is_err());
+        assert_eq!(
+            tap_chunk_rows(tap_pad_elements(1, 7, 3, 5)?, 1, 7, 3, 5)?,
+            5
+        );
+        assert_eq!(
+            tap_chunk_rows(tap_pad_elements(2, w, c, 1)?, 2, w, c, w / 2)?,
+            1
+        );
+        assert_eq!(output_extent(7, 3, 2), 3);
+        assert_eq!(2 / 2 + output_extent(7, 3, 2), 7 / 2 + 1);
+        assert_eq!(output_extent(5, 3, 2), 2);
+        assert_eq!(2 / 2 + output_extent(5, 3, 2), 5 / 2 + 1);
+        assert_eq!(output_extent(2, 3, 2), 1);
+        assert_eq!(output_extent(1, 3, 2), 0);
+        assert_eq!(output_extent(0, 3, 2), 0);
+        assert_eq!(encoder_tap_reflect(-1, 7), 1);
+        assert_eq!(encoder_tap_reflect(-1, 5), 1);
+        assert_eq!(encoder_tap_reflect(256, 256), 254);
+        assert_eq!(encoder_tap_reflect(257, 256), 253);
+        assert_eq!(encoder_tap_reflect(4, 5), 4);
+        assert_eq!(encoder_tap_reflect(5, 5), 3);
+        let (ky, kx) = (0usize, 1usize);
+        let border = (ky * (7 + 2) + kx) * 3 * std::mem::size_of::<f32>();
+        assert_eq!(border % 4, 0);
+        assert_eq!(border % 16, 12);
+        let (h, width, channels, outputs) = (5usize, 7usize, 3usize, 4usize);
+        let x: Vec<f32> = (0..h * width * channels)
+            .map(|i| {
+                let c = i % channels;
+                let p = i / channels;
+                encoder_tap_activation(p / width, p % width, c)
+            })
+            .collect();
+        let weight: Vec<f32> = (0..outputs * channels * 9)
+            .map(|i| {
+                let j = i % 9;
+                let oc = i / 9;
+                encoder_tap_weight(j, oc / channels, oc % channels)
+            })
+            .collect();
+        let reflected = encoder_tap_conv(&x, &weight, (h, width, channels, outputs, 1), true);
+        let zeroed = encoder_tap_conv(&x, &weight, (h, width, channels, outputs, 1), false);
+        assert_ne!(reflected[0].to_bits(), zeroed[0].to_bits());
+        assert_ne!(reflected, zeroed);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+    fn encoder_tap_conv_matches_f64_reflect_oracle_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let device = Device::new(0)?;
+        let ops = Ops::new(&device.ctx)?;
+        let s = &device.stream;
+        let runtime = std::env::temp_dir().join(format!("ff-encoder-tap-{}", std::process::id()));
+        fs::create_dir(&runtime)?;
+        let result = (|| {
+            let blas = super::super::open_blas(
+                &device,
+                &ops,
+                &runtime,
+                Rc::new(Closure::new(false, "encoder taps".into())),
+            )?;
+            ensure!(
+                std::sync::Arc::ptr_eq(s, blas.stream()),
+                "tap stream is not the cuBLAS stream"
+            );
+            #[cfg(feature = "cuda")]
+            let _f32_workspace = blas.bind_f32_workspace()?;
+            let pad_kernel =
+                cubin::module(&device.ctx, "vision_ops")?.load_function("encoder_tap_pad_f32")?;
+            // Reflect and zero-pad differ only when a tap index falls outside the image.
+            let mut pad_controls = 0usize;
+            for (height, width, input, out, stride, one_row) in [
+                (256usize, 256usize, 128usize, 128usize, 1usize, false),
+                (256, 256, 128, 128, 2, false),
+                (5, 7, 3, 4, 1, true),
+                (2, 2, 3, 4, 2, false),
+                (5, 7, 3, 4, 2, true),
+            ] {
+                let out_h = output_extent(height, 3, stride);
+                let out_w = output_extent(width, 3, stride);
+                let x: Vec<f32> = (0..height * width * input)
+                    .map(|i| {
+                        let c = i % input;
+                        let p = i / input;
+                        encoder_tap_activation(p / width, p % width, c)
+                    })
+                    .collect();
+                let sliced: Vec<f32> = (0..out * input * 9)
+                    .map(|i| {
+                        let j = i % 9;
+                        let oc = i / 9;
+                        encoder_tap_weight(j, oc / input, oc % input)
+                    })
+                    .collect();
+                let packed = pack_spatial_taps(&sliced, out, input, 3)?;
+                let want = encoder_tap_conv(&x, &sliced, (height, width, input, out, stride), true);
+                let pad_rows = if one_row { 1 } else { out_h };
+                let pad_n = tap_pad_elements(stride, width, input, pad_rows)?;
+                if one_row {
+                    assert_eq!(tap_chunk_rows(pad_n, stride, width, input, out_h)?, 1);
+                    assert!(out_h > 1);
+                }
+                let x_d = s.clone_htod(&x)?;
+                let weight_d = s.clone_htod(&packed)?;
+                let pad = s.alloc_zeros::<f32>(pad_n)?;
+                let y_len = out_h * out_w * out;
+                let mut y = s.alloc_zeros::<f32>(y_len)?;
+                let sentinel = vec![f32::NAN; y_len];
+                s.memcpy_htod(&sentinel, &mut y)?;
+                s.synchronize()?;
+                #[cfg(feature = "cuda")]
+                s.context().synchronize()?;
+                let graph = {
+                    #[cfg(feature = "cuda")]
+                    let _published = publish_tap_buffers(s, &x_d, &weight_d, &pad, &y);
+                    super::super::capture_graph(s, false, || {
+                        let (h, w) = spatial_taps(
+                            (s, &blas),
+                            &pad_kernel,
+                            &pad,
+                            &weight_d,
+                            (out, input),
+                            (&x_d, height, width, stride),
+                            &y,
+                        )?;
+                        ensure!(h == out_h && w == out_w, "tap graph extent");
+                        Ok(())
+                    })?
+                };
+                graph.launch()?;
+                let replayed = s.clone_dtoh(&y)?;
+                s.memcpy_htod(&sentinel, &mut y)?;
+                let (got_h, got_w) = spatial_taps(
+                    (s, &blas),
+                    &pad_kernel,
+                    &pad,
+                    &weight_d,
+                    (out, input),
+                    (&x_d, height, width, stride),
+                    &y,
+                )?;
+                ensure!(got_h == out_h && got_w == out_w, "tap extent");
+                let got = s.clone_dtoh(&y)?;
+                let mut max_abs = 0f32;
+                ensure!(got.len() == want.len(), "tap oracle length");
+                for (a, b) in got.iter().zip(&want) {
+                    ensure!(a.is_finite() && b.is_finite(), "tap non-finite");
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                ensure!(
+                    max_abs <= ENCODER_TAP_MAX_ABS,
+                    "tap max abs {max_abs} at {height}x{width} stride {stride}"
+                );
+                let zeroed =
+                    encoder_tap_conv(&x, &sliced, (height, width, input, out, stride), false);
+                if want
+                    .iter()
+                    .zip(&zeroed)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+                {
+                    ensure!(
+                        got.iter()
+                            .zip(&zeroed)
+                            .any(|(a, b)| a.to_bits() != b.to_bits()),
+                        "tap matched the zero-pad reference at {height}x{width} stride {stride}"
+                    );
+                    pad_controls += 1;
+                }
+                ensure!(
+                    replayed.len() == got.len()
+                        && replayed
+                            .iter()
+                            .zip(&got)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "tap graph differs at {height}x{width} stride {stride}"
+                );
+            }
+            ensure!(pad_controls > 0, "tap zero-pad control did not run");
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&runtime);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn encoder_tap_pad_has_no_stack_or_spills() -> Result<()> {
+        let cuobjdump = std::env::var_os("CUDA_HOME")
+            .map(|home| std::path::Path::new(&home).join("bin/cuobjdump"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
+        for &sm in cubin::arches() {
+            let bytes = cubin::bytes("vision_ops", sm)
+                .with_context(|| format!("vision_ops sm_{sm} missing"))?;
+            let path = std::env::temp_dir().join(format!(
+                "encoder-tap-pad-sm{sm}-{}.cubin",
+                std::process::id()
+            ));
+            fs::write(&path, bytes)?;
+            let resources = std::process::Command::new(&cuobjdump)
+                .arg("-res-usage")
+                .arg(&path)
+                .output();
+            let sass = std::process::Command::new(&cuobjdump)
+                .arg("-sass")
+                .arg(&path)
+                .output();
+            let _ = fs::remove_file(&path);
+            let resources = resources.context("cuobjdump -res-usage")?;
+            let sass = sass.context("cuobjdump -sass")?;
+            ensure!(
+                resources.status.success() && sass.status.success(),
+                "cuobjdump sm_{sm} failed"
+            );
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let marker = "Function encoder_tap_pad_f32:";
+            let rest = usage
+                .find(marker)
+                .map(|start| &usage[start + marker.len()..])
+                .context("encoder_tap_pad_f32 resources")?;
+            let block = &rest[..rest.find("Function ").unwrap_or(rest.len())];
+            let field = |name: &str| -> Result<u32> {
+                block
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix(name)?.parse().ok())
+                    .with_context(|| format!("missing {name}"))
+            };
+            let (reg, stack, local) = (field("REG:")?, field("STACK:")?, field("LOCAL:")?);
+            let listing = String::from_utf8_lossy(&sass.stdout);
+            let smarker = "Function : encoder_tap_pad_f32\n";
+            let body = listing
+                .find(smarker)
+                .map(|start| &listing[start + smarker.len()..])
+                .context("encoder_tap_pad_f32 sass")?;
+            let body = &body[..body.find("Function :").unwrap_or(body.len())];
+            let spills = body
+                .split_whitespace()
+                .map(|word| word.trim_end_matches(';'))
+                .filter(|word| {
+                    *word == "STL"
+                        || word.starts_with("STL.")
+                        || *word == "LDL"
+                        || word.starts_with("LDL.")
+                })
+                .count();
+            println!(
+                "ENCODER_TAP_PAD sm_{sm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+            ensure!(
+                stack == 0 && local == 0 && spills == 0,
+                "sm_{sm} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+        }
         Ok(())
     }
 }

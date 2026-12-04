@@ -82,6 +82,31 @@ unsafe extern "C" {
         compute: i32,
         algo: i32,
     ) -> i32;
+    fn hipblasGemmStridedBatchedEx(
+        handle: Handle,
+        ta: i32,
+        tb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const c_void,
+        a: *const c_void,
+        at: i32,
+        lda: i32,
+        stride_a: i64,
+        b: *const c_void,
+        bt: i32,
+        ldb: i32,
+        stride_b: i64,
+        beta: *const c_void,
+        c: Handle,
+        ct: i32,
+        ldc: i32,
+        stride_c: i64,
+        batch: i32,
+        compute: i32,
+        algo: i32,
+    ) -> i32;
     fn hipblasLtCreate(handle: *mut Handle) -> i32;
     fn hipblasLtDestroy(handle: Handle) -> i32;
     fn hipblasLtGetVersion(handle: Handle, version: *mut i32) -> i32;
@@ -865,6 +890,101 @@ impl Blas {
                     160,
                 ),
                 "hipblasGemmEx FP32 linear",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `y = x weight^T + beta y` over `batches` of `pixels` rows. The activation batch stride
+    /// may exceed `pixels * input` (the stride-1 pad gap is `2 * input`).
+    /// # Safety
+    /// Pointers cover the strided matrices.
+    /// Their allocations and ordering remain valid until the stream completes.
+    pub(crate) unsafe fn linear_f32_strided_batch(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        (x, x_stride): (u64, i64),
+        (y, y_stride): (u64, i64),
+        (batches, pixels): (u32, u32),
+        beta: f32,
+    ) -> Result<()> {
+        weight.validate()?;
+        let output = weight.shape[0];
+        let input = weight.shape[1];
+        ensure!(
+            batches > 0
+                && pixels > 0
+                && output > 0
+                && input > 0
+                && batches <= i32::MAX as u32
+                && pixels <= i32::MAX as u32
+                && output <= i32::MAX as u32
+                && input <= i32::MAX as u32
+                && weight.stride == [u64::from(input), 1]
+                && x != 0
+                && y != 0
+                && x % 4 == 0
+                && y % 4 == 0
+                && x_stride > 0
+                && y_stride > 0
+                && beta.is_finite(),
+            "strided F32 linear layout"
+        );
+        let dense_x = i64::from(pixels) * i64::from(input);
+        let dense_y = i64::from(pixels) * i64::from(output);
+        ensure!(
+            x_stride >= dense_x && y_stride == dense_y,
+            "strided F32 linear batch pitch"
+        );
+        let dense_x_elems = u64::try_from(dense_x)?;
+        let x_bytes = u64::from(batches - 1)
+            .checked_mul(u64::try_from(x_stride)?)
+            .and_then(|lead| lead.checked_add(dense_x_elems))
+            .and_then(|elems| elems.checked_mul(size_of::<f32>() as u64))
+            .context("strided F32 activation span overflow")?;
+        let y_bytes = u64::from(batches)
+            .checked_mul(u64::try_from(y_stride)?)
+            .and_then(|elems| elems.checked_mul(size_of::<f32>() as u64))
+            .context("strided F32 output span overflow")?;
+        ensure!(
+            super::contracts::spans_disjoint(weight.ptr, weight.span_bytes, y, y_bytes)?,
+            "strided F32 weight overlaps output"
+        );
+        ensure!(
+            super::contracts::spans_disjoint(x, x_bytes, y, y_bytes)?,
+            "strided F32 activation overlaps output"
+        );
+        self.stream.context().bind_to_thread()?;
+        self.stream.retain(&self.handles);
+        let alpha = 1f32;
+        unsafe {
+            check(
+                hipblasGemmStridedBatchedEx(
+                    self.handles.handle,
+                    112,
+                    111,
+                    output as i32,
+                    pixels as i32,
+                    input as i32,
+                    (&alpha as *const f32).cast(),
+                    weight.ptr as *const c_void,
+                    0,
+                    input as i32,
+                    0,
+                    x as *const c_void,
+                    0,
+                    input as i32,
+                    x_stride,
+                    (&beta as *const f32).cast(),
+                    y as Handle,
+                    0,
+                    output as i32,
+                    y_stride,
+                    batches as i32,
+                    2,
+                    160,
+                ),
+                "hipblasGemmStridedBatchedEx FP32 linear",
             )?;
         }
         Ok(())
