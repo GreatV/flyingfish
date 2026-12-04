@@ -801,7 +801,9 @@ fn bind_normal(
     } else {
         sample
     };
-    Ok(module.load_function("philox_normal_f32")?)
+    module
+        .load_function("philox_normal_f32")
+        .context("bind H3 Philox normal kernel")
 }
 
 fn run_mode<const SETUP_ONLY: bool>(
