@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(feature = "cuda")]
+use super::{
+    hi3d::Hi3DImageConditioner,
+    pixal3d_conditioning::{PixalConditioningRuntime, PixalConditioningShape, ProjectionCamera},
+};
 use crate::backend::cuda::weights::StoredTensor;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::{env_path, fixture_reference};

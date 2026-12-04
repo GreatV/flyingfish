@@ -34,17 +34,24 @@ pub use cuda::engine::Engine as Backend;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::TextPrefixSaveOutput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::vision_runtime::flux2_vae::Flux2VaeConfig;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::vision_runtime::hi3d::Hi3DImageConditioner;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::vision_runtime::pixal3d_conditioning::{
+    PixalConditioningRuntime, PixalConditioningShape, ProjectedConditioning, ProjectionCamera,
+};
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::engine::vision_runtime::{
-    DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeConfig, Flux2VaeEncoder, Flux2VaeOutput,
+    DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeEncoder, Flux2VaeOutput,
     Flux2VaeWorkspace, VisionEncoderConfig,
 };
 #[cfg(feature = "cuda")]
 pub use cuda::engine::vision_runtime::{
-    Hi3DImageConditioner, IdolCamera, IdolConfig, IdolDenoiser, IdolDenoiserWorkspace,
-    IdolFlowTrajectory, IdolGaussianDecoder, IdolGaussianSplat, IdolGaussianWorkspace,
-    IdolOctreeDecoder, IdolOctreeWorkspace, IdolPipelineRuntime, IdolVisionEncoderRuntime,
-    PixalConditioningRuntime, PixalConditioningShape, ProjectedConditioning, ProjectionCamera,
-    TrellisConditioningStages, TrellisImageConditioner,
+    IdolCamera, IdolConfig, IdolDenoiser, IdolDenoiserWorkspace, IdolFlowTrajectory,
+    IdolGaussianDecoder, IdolGaussianSplat, IdolGaussianWorkspace, IdolOctreeDecoder,
+    IdolOctreeWorkspace, IdolPipelineRuntime, IdolVisionEncoderRuntime, TrellisConditioningStages,
+    TrellisImageConditioner,
 };
 #[cfg(feature = "cuda")]
 pub use cuda::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
