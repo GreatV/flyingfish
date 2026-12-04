@@ -3499,7 +3499,7 @@ impl BlockKernels {
             #[cfg(test)]
             rotary: rope_module.load_function("rotary_prefix_kv")?,
             rotary_q: norm_module.load_function("rmsnorm_rotary_q_rows")?,
-            rotary_kv: norm_module.load_function("rmsnorm_rotary_kv")?,
+            rotary_kv: norm_module.load_function("rmsnorm_rotary_kv_rows")?,
             swiglu: act_module.load_function("silu_mul")?,
             #[cfg(test)]
             modulate: modulate_module.load_function("row_modulate")?,
@@ -5161,7 +5161,7 @@ fn block_forward_tail<const LORA: bool>(
             "H3 query head_dim {} is not a multiple of 8 within 256",
             spec.head_dim
         );
-        // `rmsnorm_rotary_q_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of two.
+        // `rmsnorm_rotary_q_rows` and `_kv_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of 2.
         let q_items = 2 * (32 / (spec.head_dim / 8).next_power_of_two());
         let q_cfg = LaunchConfig {
             grid_dim: (
@@ -5208,7 +5208,7 @@ fn block_forward_tail<const LORA: bool>(
                 .arg(&i32::try_from(rotary_width)?)
                 .arg(&rows_i)
                 .arg(&spec.qk_norm_eps)
-                .launch(qk_rope_cfg)?;
+                .launch(q_cfg)?;
         }
         kernels.finish_fp16_store(s, &kernels.norm_module, "k")?;
         #[cfg(test)]
