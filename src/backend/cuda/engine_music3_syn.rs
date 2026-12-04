@@ -1,6 +1,6 @@
 use super::Device;
 use super::contracts::{Tensor, TensorMut};
-use super::weights::Music3SynWeights;
+use super::music3::Music3SynWeights;
 use crate::backend::gpu::{CudaFunction, DevicePtr, DevicePtrMut, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaView, CudaViewMut};
