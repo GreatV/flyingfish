@@ -282,7 +282,7 @@ pub(super) fn prefix_bytes(rows: usize, geometry: &VisionGeometry, trace: bool) 
     } else {
         8
     };
-    let projection_bytes = if cfg!(feature = "rocm") { 4 } else { 0 };
+    let projection_bytes = super::backend::PREFIX_PROJECTION_BYTES_PER_HIDDEN;
     rows.checked_mul(
         geometry.patch as usize * 6
             + geometry.hidden() as usize * (hidden_bytes + projection_bytes)
@@ -1211,11 +1211,14 @@ impl LayerNormTower {
             }
         };
         let hidden = geometry.hidden() as usize;
-        if cfg!(feature = "cuda") && bilinear.is_some() {
-            blas.prepare_request_fixed(row_count, geometry.hidden(), geometry.patch)?;
-        } else {
-            self.weights.patch.prepare(s, blas, row_count)?;
-        }
+        super::backend::prepare_prefix_patch(
+            s,
+            blas,
+            &self.weights.patch,
+            row_count,
+            [geometry.hidden(), geometry.patch],
+            bilinear.is_some(),
+        )?;
         Ok(VisionPrefix {
             positions,
             pixels: s.clone_htod(input.pixel_values)?,

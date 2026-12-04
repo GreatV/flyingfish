@@ -1,5 +1,4 @@
-#[cfg(feature = "cuda")]
-use super::bail;
+use super::backend::{DinoEncoderStorage, DinoWorkspaceStorage};
 use super::{
     AffineWeights, Arc, BiasedWeight, Blas, CommonOpsRef, Context, CudaContext, CudaFunction,
     CudaModule, CudaSlice, CudaStream, Device, DevicePtr, Flash, LinearBiasMode, PushKernelArg,
@@ -1357,20 +1356,8 @@ pub struct DinoV3Encoder {
     pub(super) inner: DinoEncoderStorage,
 }
 
-pub(super) enum DinoEncoderStorage {
-    Bf16(Box<DinoEncoder<bf16>>),
-    #[cfg(feature = "cuda")]
-    F32(Box<DinoEncoder<f32>>),
-}
-
 pub struct DinoV3Workspace {
     inner: DinoWorkspaceStorage,
-}
-
-enum DinoWorkspaceStorage {
-    Bf16(Box<DinoWorkspace<bf16>>),
-    #[cfg(feature = "cuda")]
-    F32(Box<DinoWorkspace<f32>>),
 }
 
 #[derive(Clone, Copy)]
@@ -1437,21 +1424,14 @@ impl DinoV3Encoder {
         rope_override: Option<&CudaSlice<bf16>>,
         capture_layers: bool,
     ) -> Result<DinoV3Output> {
-        match (&self.inner, &mut ws.inner) {
-            (DinoEncoderStorage::Bf16(encoder), DinoWorkspaceStorage::Bf16(workspace)) => {
-                encoder.encode(s, blas, workspace, chw_f32, rope_override, capture_layers)
-            }
-            #[cfg(feature = "cuda")]
-            (DinoEncoderStorage::F32(encoder), DinoWorkspaceStorage::F32(workspace)) => {
-                ensure!(
-                    rope_override.is_none(),
-                    "BF16 RoPE override for F32 encoder"
-                );
-                encoder.encode(s, blas, workspace, chw_f32, None, capture_layers)
-            }
-            #[cfg(feature = "cuda")]
-            _ => bail!("DINO encoder/workspace precision mismatch"),
-        }
+        self.inner.encode(
+            &mut ws.inner,
+            s,
+            blas,
+            chw_f32,
+            rope_override,
+            capture_layers,
+        )
     }
 }
 

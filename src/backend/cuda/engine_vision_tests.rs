@@ -5140,3 +5140,16 @@ fn trellis_preprocess_and_prepare_chw_validate_inputs() -> Result<()> {
     assert!(TrellisImageConditioner::prepare_chw(&rgba, [4, 4, 4], 4).is_err());
     Ok(())
 }
+
+#[test]
+fn axial_head_dim_policy_matches_backend_boundary() -> Result<()> {
+    super::backend::validate_axial_head_dim(64)?;
+    let d72 = super::backend::validate_axial_head_dim(72);
+    if cfg!(feature = "rocm") {
+        let err = d72.expect_err("ROCm must reject AxialTower head_dim=72");
+        assert!(err.to_string().contains("head_dim=72"), "{err}");
+    } else {
+        d72?;
+    }
+    Ok(())
+}
