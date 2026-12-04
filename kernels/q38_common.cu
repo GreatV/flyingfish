@@ -2235,3 +2235,58 @@ extern "C" __global__ void conv1d_implicit_rows_f32(
         }
     }
 }
+
+// Transposed conv1d, trim 0. Block (blockIdx.x, blockIdx.y) owns output channel o and one time tile.
+// Stages w[c, o, :] (kernel floats, stride out * kernel) into dynamic shared memory, then walks that tile.
+// y[t, o] = bias[o] + sum_k sum_c __fadd_rn(acc, __fmul_rn(x[j, c], panel[c, k])), c ascending.
+// k starts at (t + pad) % stride and steps by stride. j = (t + pad - k) / stride, skipped outside [0, rows).
+// Dynamic shared memory is in * kernel f32, at most 12288. pad = (kernel - stride) / 2.
+extern "C" __global__ void conv_transpose_oc_rows_f32(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
+    float* __restrict__ out, int rows, int in_dim, int out_dim, int kernel, int stride, int pad,
+    int trim) {
+    extern __shared__ float panel[];
+    const bool stride_ok = stride > 0 && kernel > 0 && kernel >= stride && ((kernel - stride) & 1) == 0;
+    const int expect_pad = stride_ok ? (kernel - stride) / 2 : -1;
+    const bool trim0 = trim == 0 && stride_ok && pad == expect_pad && kernel - 2 * expect_pad == stride;
+    const bool panel_ok = stride_ok && kernel <= 12288 && in_dim > 0 && in_dim <= 12288 / kernel;
+    const bool rows_ok = rows > 0 && stride > 0 && rows <= 2147483647 / stride;
+    const int out_rows = rows_ok ? rows * stride : 0;
+    const bool index_ok = rows_ok && out_rows > 0 && pad >= 0 && out_rows - 1 <= 2147483647 - pad;
+    const bool bad = !x || !w || !bias || !out || out == x || out == w || out == bias
+        || out_dim <= 0 || !panel_ok || !trim0 || !index_ok
+        || blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1
+        || gridDim.x != (unsigned)out_dim || gridDim.y == 0 || gridDim.z != 1;
+    if (bad) {
+        __trap();
+        return;
+    }
+    const int o = (int)blockIdx.x;
+    for (int c = (int)threadIdx.x; c < in_dim; c += 256) {
+        const float* src = w + ((long long)c * out_dim + o) * kernel;
+        float* dst = panel + (long long)c * kernel;
+        for (int k = 0; k < kernel; ++k) dst[k] = src[k];
+    }
+    __syncthreads();
+    const long long tiles = (long long)gridDim.y;
+    const long long chunk = ((long long)out_rows + tiles - 1) / tiles;
+    const long long begin = (long long)blockIdx.y * chunk;
+    long long end = begin + chunk;
+    if (end > out_rows) end = out_rows;
+    if (begin < end) {
+        for (long long t = begin + (long long)threadIdx.x; t < end; t += 256) {
+            float acc = 0.0f;
+            const long long tpad = t + pad;
+            for (int k = (int)(tpad % (long long)stride); k < kernel; k += stride) {
+                const long long j = (tpad - k) / stride;
+                if ((unsigned long long)j < (unsigned long long)rows) {
+                    const float* xr = x + j * in_dim;
+#pragma unroll 1
+                    for (int c = 0; c < in_dim; ++c)
+                        acc = __fadd_rn(acc, __fmul_rn(xr[c], panel[(long long)c * kernel + k]));
+                }
+            }
+            out[t * out_dim + o] = __fadd_rn(acc, bias[o]);
+        }
+    }
+}
