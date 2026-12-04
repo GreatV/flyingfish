@@ -10,9 +10,10 @@ use super::{
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
+use crate::checkpoint::{HeaderPolicy, SafetensorsHeader};
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::CudaBlas;
-use safetensors::{Dtype, SafeTensors};
+use safetensors::Dtype;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::{path::Path, sync::Arc};
@@ -299,7 +300,9 @@ impl Tokenizer {
             device.ctx.disable_event_tracking();
         }
         let bytes = std::fs::read(path).context("tokenizer weights")?;
-        let st = SafeTensors::deserialize(&bytes).context("tokenizer safetensors")?;
+        let header = SafetensorsHeader::parse_map(&bytes, HeaderPolicy::Checkpoint)
+            .context("tokenizer safetensors")?;
+        let st = (&header, bytes.as_slice());
         let stream = Arc::clone(&device.stream);
         let mut weight_bytes = 0u64;
         let common = cubin::module(&device.ctx, "q38_common")?;
@@ -350,14 +353,14 @@ impl Tokenizer {
         )?;
         let mut books = Vec::with_capacity(BOOKS);
         books.push(codebook(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.quantizer.rvq_first.vq.layers.0._codebook",
         )?);
         for layer in 0..BOOKS - 1 {
             books.push(codebook(
-                &st,
+                st,
                 &stream,
                 &mut weight_bytes,
                 &format!("decoder.quantizer.rvq_rest.vq.layers.{layer}._codebook"),
@@ -366,7 +369,7 @@ impl Tokenizer {
         let addresses: Vec<_> = books.iter().map(|table| dev(table, &stream)).collect();
         let book_ptrs = stream.clone_htod(&addresses).context("codebook pointers")?;
         let quant_first = causal_conv(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.quantizer.rvq_first.output_proj",
@@ -381,7 +384,7 @@ impl Tokenizer {
             tf32,
         )?;
         let quant_rest = causal_conv(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.quantizer.rvq_rest.output_proj",
@@ -396,7 +399,7 @@ impl Tokenizer {
             tf32,
         )?;
         let pre_conv = causal_conv(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.pre_conv.conv",
@@ -411,14 +414,14 @@ impl Tokenizer {
             tf32,
         )?;
         let input_w = f32_tensor(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.pre_transformer.input_proj.weight",
             &[HIDDEN, LATENT],
         )?;
         let input_b = f32_tensor(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.pre_transformer.input_proj.bias",
@@ -426,24 +429,24 @@ impl Tokenizer {
         )?;
         let mut layers = Vec::with_capacity(LAYERS);
         for index in 0..LAYERS {
-            layers.push(load_layer(&st, &stream, &mut weight_bytes, index)?);
+            layers.push(load_layer(st, &stream, &mut weight_bytes, index)?);
         }
         let final_rms = f32_tensor(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.pre_transformer.norm.weight",
             &[HIDDEN],
         )?;
         let output_w = f32_tensor(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.pre_transformer.output_proj.weight",
             &[LATENT, HIDDEN],
         )?;
         let output_b = f32_tensor(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.pre_transformer.output_proj.bias",
@@ -459,7 +462,7 @@ impl Tokenizer {
         let mut nexts = Vec::with_capacity(2);
         for index in 0..2 {
             ups.push(trans_conv(
-                &st,
+                st,
                 &stream,
                 &mut weight_bytes,
                 &format!("decoder.upsample.{index}.0.conv"),
@@ -473,7 +476,7 @@ impl Tokenizer {
                 tf32,
             )?);
             nexts.push(load_next(
-                &st,
+                st,
                 &stream,
                 &mut weight_bytes,
                 &format!("decoder.upsample.{index}.1"),
@@ -481,7 +484,7 @@ impl Tokenizer {
             )?);
         }
         let dec0 = causal_conv(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.decoder.0.conv",
@@ -499,7 +502,7 @@ impl Tokenizer {
         let mut blocks = Vec::with_capacity(4);
         for (index, (in_dim, out_dim, rate)) in specs.iter().copied().enumerate() {
             blocks.push(load_block(
-                &st,
+                st,
                 &stream,
                 &mut weight_bytes,
                 index + 1,
@@ -507,7 +510,7 @@ impl Tokenizer {
                 tf32,
             )?);
         }
-        let mut tail_act = snake(&st, &stream, &mut weight_bytes, "decoder.decoder.5", 96)?;
+        let mut tail_act = snake(st, &stream, &mut weight_bytes, "decoder.decoder.5", 96)?;
         let prepare = kernel("prepare_snake_beta_f32")?;
         let prepare_snake = |act: &mut Snake| -> Result<()> {
             unsafe {
@@ -529,7 +532,7 @@ impl Tokenizer {
         }
         prepare_snake(&mut tail_act)?;
         let tail_conv = causal_conv(
-            &st,
+            st,
             &stream,
             &mut weight_bytes,
             "decoder.decoder.6.conv",
@@ -645,8 +648,10 @@ fn rope_inv() -> [f32; 32] {
     inv
 }
 
-fn read_f32(st: &SafeTensors, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let view = st.tensor(key).with_context(|| format!("missing {key}"))?;
+fn read_f32(st: (&SafetensorsHeader, &[u8]), key: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let view =
+        st.0.tensor(st.1, key)
+            .with_context(|| format!("missing {key}"))?;
     let count = shape.iter().product::<usize>();
     ensure!(view.dtype() == Dtype::F32, "{key} dtype");
     ensure!(view.shape() == shape, "{key} shape");
@@ -662,7 +667,7 @@ fn read_f32(st: &SafeTensors, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
 }
 
 fn f32_tensor(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     key: &str,
@@ -676,7 +681,7 @@ fn f32_tensor(
 }
 
 fn codebook(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
@@ -749,7 +754,7 @@ struct TransSpec {
 }
 
 fn causal_conv(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
@@ -806,7 +811,7 @@ fn causal_conv(
 }
 
 fn trans_conv(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
@@ -853,7 +858,7 @@ fn trans_conv(
 }
 
 fn snake(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
@@ -867,7 +872,7 @@ fn snake(
 }
 
 fn load_layer(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     index: usize,
@@ -891,7 +896,7 @@ fn load_layer(
 }
 
 fn load_next(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
@@ -954,7 +959,7 @@ fn load_next(
 }
 
 fn load_unit(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     prefix: &str,
@@ -999,7 +1004,7 @@ fn load_unit(
 }
 
 fn load_block(
-    st: &SafeTensors,
+    st: (&SafetensorsHeader, &[u8]),
     stream: &Arc<CudaStream>,
     bytes: &mut u64,
     index: usize,
@@ -1870,6 +1875,7 @@ mod gate {
     use anyhow::{Context, Result, bail, ensure};
     use safetensors::{Dtype, SafeTensors};
     use serde_json::Value;
+    use std::io::{BufWriter, Write};
     use std::path::PathBuf;
 
     const SHORT_MAX: f64 = f64::from_bits(0x3f5220e000000000);
@@ -2337,6 +2343,94 @@ mod gate {
             &mut protocol,
         );
         finish_gate(defect, protocol)?;
+        Ok(())
+    }
+
+    fn write_u32(out: &mut impl Write, value: u32) -> Result<()> {
+        out.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    fn write_u64(out: &mut impl Write, value: u64) -> Result<()> {
+        out.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    fn write_tokenizer_record(
+        out: &mut impl Write,
+        name: &str,
+        dtype: Dtype,
+        shape: &[usize],
+        data: &[u8],
+    ) -> Result<()> {
+        let dtype_name = format!("{dtype:?}");
+        write_u32(
+            out,
+            u32::try_from(name.len()).context("tensor name length")?,
+        )?;
+        out.write_all(name.as_bytes())?;
+        write_u32(
+            out,
+            u32::try_from(dtype_name.len()).context("dtype name length")?,
+        )?;
+        out.write_all(dtype_name.as_bytes())?;
+        write_u32(out, u32::try_from(shape.len()).context("shape rank")?)?;
+        for dim in shape {
+            write_u64(out, u64::try_from(*dim).context("shape dim")?)?;
+        }
+        write_u64(
+            out,
+            u64::try_from(data.len()).context("tensor byte length")?,
+        )?;
+        out.write_all(data)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Breeze tokenizer load parity: FF_BREEZE_TOKENIZER FF_BREEZE_INVENTORY"]
+    fn breeze_tokenizer_load_matches_published_bytes() -> Result<()> {
+        let path = PathBuf::from(
+            std::env::var_os("FF_BREEZE_TOKENIZER").context("FF_BREEZE_TOKENIZER missing")?,
+        );
+        let inventory = PathBuf::from(
+            std::env::var_os("FF_BREEZE_INVENTORY").context("FF_BREEZE_INVENTORY missing")?,
+        );
+        let bytes = std::fs::read(&path).context("tokenizer weights")?;
+        let header = crate::checkpoint::SafetensorsHeader::parse_map(
+            &bytes,
+            crate::checkpoint::HeaderPolicy::Checkpoint,
+        )
+        .context("tokenizer safetensors")?;
+        let published = SafeTensors::deserialize(&bytes).context("tokenizer safetensors")?;
+        let mut header_names: Vec<String> = header
+            .entries()
+            .map(|(name, _, _, _)| name.to_string())
+            .collect();
+        header_names.sort();
+        let mut published_names: Vec<String> =
+            published.names().into_iter().map(str::to_string).collect();
+        published_names.sort();
+        ensure!(header_names == published_names, "tensor name set");
+        let mut out = BufWriter::new(std::fs::File::create(&inventory)?);
+        out.write_all(b"BRZTOK1\n")?;
+        write_u64(
+            &mut out,
+            u64::try_from(header_names.len()).context("tensor count")?,
+        )?;
+        let mut total = 0u64;
+        for name in &header_names {
+            let view = header.tensor(&bytes, name)?;
+            let published_view = published
+                .tensor(name)
+                .with_context(|| format!("missing {name}"))?;
+            ensure!(view.dtype() == published_view.dtype(), "{name} dtype");
+            ensure!(view.shape() == published_view.shape(), "{name} shape");
+            ensure!(view.data() == published_view.data(), "{name} bytes");
+            write_tokenizer_record(&mut out, name, view.dtype(), view.shape(), view.data())?;
+            total += u64::try_from(view.data().len()).context("tensor byte length")?;
+        }
+        out.flush()?;
+        println!("BREEZE_TOK_OK tensors={} bytes={total}", header_names.len());
         Ok(())
     }
 

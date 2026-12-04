@@ -2278,3 +2278,76 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
     println!("PASS TRELLIS2_E2E fixtures=2 stages=8 structural=exact");
     Ok(())
 }
+
+fn write_le_f32(path: &std::path::Path, values: &[f32]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn write_le_i32(path: &std::path::Path, values: &[i32]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 image mesh bytes: FF_TRELLIS2_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR FF_TRELLIS2_MESH_OUTPUT"]
+#[test]
+fn trellis_image_mesh_bytes_gpu() -> Result<()> {
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let dino: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_DINO")
+        .map(Into::into)
+        .context("FF_TRELLIS2_DINO missing")?;
+    let runtime: std::path::PathBuf = std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+        .map(Into::into)
+        .context("FLYINGFISH_RUNTIME_DIR missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MESH_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MESH_OUTPUT missing")?;
+    std::fs::create_dir_all(&runtime)?;
+    std::fs::create_dir_all(&out)?;
+    // 512 RGBA disk, seed 42. Background alpha is 0 outside radius side/3.
+    let side = 512usize;
+    let mut rgba = vec![0u8; side * side * 4];
+    for y in 0..side {
+        for x in 0..side {
+            let idx = (y * side + x) * 4;
+            let dx = x as isize - (side as isize / 2);
+            let dy = y as isize - (side as isize / 2);
+            let inside = dx * dx + dy * dy <= (side as isize / 3).pow(2);
+            rgba[idx] = u8::try_from((x * 23 + y * 41) % 251)?;
+            rgba[idx + 1] = u8::try_from((x * 37 + y * 19) % 251)?;
+            rgba[idx + 2] = u8::try_from((x * 53 + y * 13) % 251)?;
+            rgba[idx + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    let mesh = TrellisTo3d {
+        model: &model,
+        dino: &dino,
+        runtime: &runtime,
+        rgba: &rgba,
+        dimensions: [side, side],
+        seed: 42,
+        device: 0,
+    }
+    .run()?;
+    write_le_f32(&out.join("trellis_vertices.bin"), &mesh.vertices)?;
+    write_le_i32(&out.join("trellis_faces.bin"), &mesh.faces)?;
+    write_le_f32(&out.join("trellis_material.bin"), &mesh.material)?;
+    println!(
+        "TRELLIS_OK res={} verts={} faces={} mat={}",
+        mesh.resolution,
+        mesh.vertices.len(),
+        mesh.faces.len(),
+        mesh.material.len()
+    );
+    Ok(())
+}
