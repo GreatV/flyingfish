@@ -669,11 +669,13 @@ impl Eou {
                 continue;
             }
             let window = stream_window(features, mel_bins, step, &mut scratch);
-            let step_rows = self.encoder.eou_encode_step(&mut session, window, valid)?;
-            let hidden = self.spec.d_model as usize;
-            let row: Vec<f32> = step_rows.rows[..hidden].to_vec();
-            let device_row = self.encoder.stream.clone_htod(&row)?;
-            let projected = self.encoder.linear(&device_row, 1, &self.enc_projector)?;
+            let step_rows = self
+                .encoder
+                .eou_encode_step_device(&mut session, window, valid)?;
+            let row = step_rows
+                .try_slice(..self.spec.d_model as usize)
+                .context("EOU streaming encoder row missing")?;
+            let projected = self.encoder.linear(&row, 1, &self.enc_projector)?;
             self.projected = Some(projected);
             self.predict(self.blank())?;
             let mut symbols = 0usize;

@@ -888,7 +888,7 @@ impl ParakeetEncoder {
 
     pub(crate) fn linear(
         &self,
-        input: &CudaSlice<f32>,
+        input: &impl DevicePtr<f32>,
         rows: u32,
         weight: &Linear,
     ) -> Result<CudaSlice<f32>> {
@@ -919,7 +919,7 @@ impl ParakeetEncoder {
 
     pub(crate) fn linear_into(
         &self,
-        input: &CudaSlice<f32>,
+        input: &impl DevicePtr<f32>,
         rows: u32,
         weight: &Linear,
         output: &mut CudaSlice<f32>,
@@ -983,7 +983,7 @@ impl ParakeetEncoder {
 
     fn linear_into_algo(
         &self,
-        input: &CudaSlice<f32>,
+        input: &impl DevicePtr<f32>,
         rows: u32,
         weight: &Linear,
         output: &mut CudaSlice<f32>,
@@ -3130,6 +3130,18 @@ impl ParakeetEncoder {
         window: &[f32],
         valid: usize,
     ) -> Result<EouStep> {
+        let hidden = self.eou_encode_step_device(session, window, valid)?;
+        Ok(EouStep {
+            rows: self.stream.clone_dtoh(&hidden)?,
+        })
+    }
+
+    pub(crate) fn eou_encode_step_device(
+        &self,
+        session: &mut EouStream,
+        window: &[f32],
+        valid: usize,
+    ) -> Result<CudaSlice<f32>> {
         let width = self.conformer.hidden as usize;
         ensure!(
             window.len() == 9 * 128 || window.len() == 25 * 128,
@@ -3171,7 +3183,6 @@ impl ParakeetEncoder {
             next_attention_rows.push(attention_input);
             next_conv_rows.push(conv_input);
         }
-        let rows = self.stream.clone_dtoh(&hidden)?;
         let keep = (session.cache_len + 1).min(70);
         for index in 0..self.blocks.len() {
             // The retained prefix and the new final row cover the allocation.
@@ -3205,7 +3216,7 @@ impl ParakeetEncoder {
             session.depthwise[index] = depthwise;
         }
         session.cache_len = keep;
-        Ok(EouStep { rows })
+        Ok(hidden)
     }
 
     /// Resets the streaming session after an <EOU>: both caches restart; the
