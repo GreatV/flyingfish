@@ -883,3 +883,128 @@ extern "C" __global__ void moe_route_topk_softmax_scale_f32(
   }
 }
 
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+// The kernels below: sm75 16-bit load is cvt.f32.f16, 16-bit store is cvt.rn.f16.f32.
+#include "ff_sm75_f16.cuh"
+#define __bfloat162float(v) ff_f32_from_f16((v))
+#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#endif
+// moe_route_heads_sigmoid_f32(x, gate, bias, ids, probs, rows, heads, experts, width, top_k, scale):
+//   x [rows, heads*width] 16-bit, gate [heads*experts, width] F32, bias [heads*experts] F32;
+//   one 256-thread block per (row, head); thread e < experts computes the F32 logit
+//   x[row, head] . gate[head*experts + e] and its sigmoid; top_k rounds take the largest
+//   sigmoid + bias (exact ties by lower expert id); ids [rows, heads, top_k] i32 in selection
+//   order; probs = the chosen sigmoid scores / max(sum, 1e-12) * scale, F32.
+extern "C" __global__ __launch_bounds__(256) void moe_route_heads_sigmoid_f32(
+    const __nv_bfloat16* __restrict__ x, const float* __restrict__ gate,
+    const float* __restrict__ bias, int* __restrict__ ids, float* __restrict__ probs,
+    int rows, int heads, int experts, int width, int top_k, float scale) {
+  __shared__ float s_x[1024];
+  __shared__ float s_key[256];
+  __shared__ int s_pick[32];
+  __shared__ float s_score[32];
+  if (blockDim.x != 256 || experts < 1 || experts > 256 || width < 1 || width > 1024 ||
+      top_k < 1 || top_k > 32 || top_k > experts || !(scale > 0.0f)) {__trap(); return;}
+  const int row = blockIdx.x / heads;
+  const int head = blockIdx.x % heads;
+  if (row >= rows) return;
+  const int e = threadIdx.x;
+  for (int d = e; d < width; d += 256)
+    s_x[d] = __bfloat162float(x[((long long)row * heads + head) * width + d]);
+  __syncthreads();
+  float score = 0.0f;
+  float key = -INFINITY;
+  if (e < experts) {
+    const float* g = gate + ((long long)head * experts + e) * width;
+    float logit = 0.0f;
+    for (int d = 0; d < width; ++d) logit = fmaf(s_x[d], g[d], logit);
+    score = 1.0f / (1.0f + expf(-logit));
+    key = score + bias[head * experts + e];
+  }
+  s_key[e] = key;
+  __syncthreads();
+  for (int k = 0; k < top_k; ++k) {
+    if (e == 0) {
+      int best = 0;
+      for (int i = 1; i < experts; ++i)
+        if (s_key[i] > s_key[best]) best = i;
+      s_pick[k] = best;
+      s_key[best] = -INFINITY;
+    }
+    __syncthreads();
+    if (e == s_pick[k]) s_score[k] = score;
+    __syncthreads();
+  }
+  if (e == 0) {
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) sum += fabsf(s_score[k]);
+    const float denominator = fmaxf(sum, 1e-12f);
+    const long long base = ((long long)row * heads + head) * top_k;
+    for (int k = 0; k < top_k; ++k) {
+      ids[base + k] = s_pick[k];
+      probs[base + k] = s_score[k] / denominator * scale;
+    }
+  }
+}
+
+// Per-head expert routing tables from routed ids [assignments] (assignment c belongs to group
+// c / top_k, head (c / top_k) % heads, row c / (heads * top_k)); slot = head * experts + id.
+// moe_route_slot_counts(ids, counts, fault, assignments, heads, experts, top_k):
+//   counts [heads * experts] i32 (zeroed by the caller) gains one per assignment; an id outside
+//   0..experts sets *fault and is not counted. One thread per assignment.
+extern "C" __global__ void moe_route_slot_counts(const int* __restrict__ ids,
+                                                 int* __restrict__ counts, int* __restrict__ fault,
+                                                 long long assignments, int heads, int experts,
+                                                 int top_k) {
+  const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= assignments) return;
+  const int id = ids[c];
+  if (id < 0 || id >= experts) {
+    atomicExch(fault, 1);
+    return;
+  }
+  const int head = (int)((c / top_k) % heads);
+  atomicAdd(&counts[head * experts + id], 1);
+}
+
+// moe_route_slot_scatter(ids, fill, token, row, place, assignments, heads, experts, top_k):
+//   fill [heads * experts] i32 holds each slot's first position and advances by one per placed
+//   assignment; token[p] = c / (heads * top_k), row[p] = c and place[c] = p at the assignment's
+//   position p.
+//   Positions within a slot follow atomic order. One thread per assignment.
+extern "C" __global__ void moe_route_slot_scatter(const int* __restrict__ ids,
+                                                  int* __restrict__ fill, int* __restrict__ token,
+                                                  int* __restrict__ row, int* __restrict__ place,
+                                                  long long assignments,
+                                                  int heads, int experts, int top_k) {
+  const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= assignments) return;
+  const int head = (int)((c / top_k) % heads);
+  const int p = atomicAdd(&fill[head * experts + ids[c]], 1);
+  token[p] = (int)(c / ((long long)heads * top_k));
+  row[p] = (int)c;
+  place[c] = p;
+}
+
+// moe_route_group_order(ids, order, groups, top_k):
+//   order [groups * top_k] lists each group's assignments in ascending expert id (ids within a
+//   group are distinct). One thread per group; top_k <= 16.
+extern "C" __global__ void moe_route_group_order(const int* __restrict__ ids,
+                                                 int* __restrict__ order, long long groups,
+                                                 int top_k) {
+  const long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (top_k > 16) __trap();
+  if (g >= groups) return;
+  int picks[16];
+  for (int j = 0; j < top_k; ++j) {
+    const int c = (int)(g * top_k + j);
+    int at = j;
+    while (at > 0 && ids[picks[at - 1]] > ids[c]) {
+      picks[at] = picks[at - 1];
+      --at;
+    }
+    picks[at] = c;
+  }
+  for (int j = 0; j < top_k; ++j) order[g * top_k + j] = picks[j];
+}

@@ -35,93 +35,9 @@
 // __trap() guards: grid beyond rows, mult below 2, hidden or iters below 1,
 // non-positive eps or norm_eps. mhc_update additionally traps on a rounding
 // or orientation mode above 1.
-#include "gpu_compat.cuh"
-#include <math.h>
-#include <stdint.h>
+#include "mhc_common.cuh"
 
-#define MHC_THREADS 256
-
-// Exact FP32 register upcast of one fn weight element.
-__device__ __forceinline__ float mhc_fn_to_float(float v) { return v; }
-__device__ __forceinline__ float mhc_fn_to_float(__nv_bfloat16 v) {
-  return __bfloat162float(v);
-}
-
-// Block-wide FP32 sum; every thread receives the result.
-__device__ __forceinline__ float mhc_block_sum(float value, float* s_red) {
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  const int nwarp = (int)blockDim.x >> 5;
-  float v = value;
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(FF_WARP_MASK, v, off);
-  if (lane == 0) s_red[warp] = v;
-  __syncthreads();
-  if (warp == 0) {
-    float w = lane < nwarp ? s_red[lane] : 0.0f;
-    for (int off = 16; off > 0; off >>= 1) w += __shfl_down_sync(FF_WARP_MASK, w, off);
-    if (lane == 0) s_red[0] = w;
-  }
-  __syncthreads();
-  const float total = s_red[0];
-  __syncthreads();
-  return total;
-}
-
-__device__ __forceinline__ void mhc_finish(
-    float* s_mix, float* s_comb, const float* base, const float* scale,
-    int mult, int iters, float eps, float* pre, float* post, float* comb,
-    int row) {
-  if (threadIdx.x == 0) {
-    for (int j = 0; j < mult; ++j)
-      pre[(size_t)row * mult + j] =
-          1.0f / (1.0f + expf(-(s_mix[j] * scale[0] + base[j]))) + eps;
-    for (int j = 0; j < mult; ++j)
-      post[(size_t)row * mult + j] =
-          2.0f * (1.0f / (1.0f + expf(-(s_mix[mult + j] * scale[1] + base[mult + j]))));
-    for (int j = 0; j < mult; ++j)
-      for (int k = 0; k < mult; ++k)
-        s_comb[j * mult + k] = s_mix[2 * mult + j * mult + k] * scale[2] +
-                               base[2 * mult + j * mult + k];
-
-    for (int j = 0; j < mult; ++j) {
-      float mx = -INFINITY;
-      for (int k = 0; k < mult; ++k) mx = fmaxf(mx, s_comb[j * mult + k]);
-      float rowsum = 0.0f;
-      for (int k = 0; k < mult; ++k) {
-        const float e = expf(s_comb[j * mult + k] - mx);
-        s_comb[j * mult + k] = e;
-        rowsum += e;
-      }
-      for (int k = 0; k < mult; ++k)
-        s_comb[j * mult + k] = s_comb[j * mult + k] / rowsum + eps;
-    }
-    for (int k = 0; k < mult; ++k) {
-      float colsum = 0.0f;
-      for (int j = 0; j < mult; ++j) colsum += s_comb[j * mult + k];
-      for (int j = 0; j < mult; ++j)
-        s_comb[j * mult + k] = s_comb[j * mult + k] / (colsum + eps);
-    }
-    for (int it = 1; it < iters; ++it) {
-      for (int j = 0; j < mult; ++j) {
-        float rowsum = 0.0f;
-        for (int k = 0; k < mult; ++k) rowsum += s_comb[j * mult + k];
-        for (int k = 0; k < mult; ++k)
-          s_comb[j * mult + k] = s_comb[j * mult + k] / (rowsum + eps);
-      }
-      for (int k = 0; k < mult; ++k) {
-        float colsum = 0.0f;
-        for (int j = 0; j < mult; ++j) colsum += s_comb[j * mult + k];
-        for (int j = 0; j < mult; ++j)
-          s_comb[j * mult + k] = s_comb[j * mult + k] / (colsum + eps);
-      }
-    }
-    for (int j = 0; j < mult; ++j)
-      for (int k = 0; k < mult; ++k)
-        comb[(size_t)row * mult * mult + j * mult + k] = s_comb[j * mult + k];
-  }
-}
-
-template <typename FnT>
+template <typename FnT, bool COLUMN_FIRST = false>
 __device__ __forceinline__ void mhc_mixes_body(
     char* mhc_smem, float* s_red, const __nv_bfloat16* __restrict__ stream,
     const FnT* __restrict__ fn, const float* __restrict__ base,
@@ -162,7 +78,23 @@ __device__ __forceinline__ void mhc_mixes_body(
     if (tid == 0) s_mix[c] = dot * rsqrt;
   }
 
-  mhc_finish(s_mix, s_comb, base, scale, mult, iters, eps, pre, post, comb, row);
+  if (COLUMN_FIRST)
+    mhc_finish_column_first(s_mix, s_comb, base, scale, mult, iters, eps, pre, post, comb, row);
+  else
+    mhc_finish(s_mix, s_comb, base, scale, mult, iters, eps, pre, post, comb, row);
+}
+
+// mhc_mixes with F32 fn and the column-first finish.
+extern "C" __global__ __launch_bounds__(MHC_THREADS) void mhc_mixes_column_first(
+    const __nv_bfloat16* __restrict__ stream, const float* __restrict__ fn,
+    const float* __restrict__ base, const float* __restrict__ scale, int mult,
+    int hidden, int iters, float eps, float norm_eps,
+    float* __restrict__ pre, float* __restrict__ post,
+    float* __restrict__ comb, int rows) {
+  extern __shared__ __align__(16) char mhc_smem[];
+  __shared__ float s_red[8];
+  mhc_mixes_body<float, true>(mhc_smem, s_red, stream, fn, base, scale, mult, hidden,
+                              iters, eps, norm_eps, pre, post, comb, rows);
 }
 
 extern "C" __global__ __launch_bounds__(MHC_THREADS) void mhc_mixes(

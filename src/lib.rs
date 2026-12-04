@@ -29,6 +29,8 @@ pub mod dspark;
 pub mod engram;
 pub mod eou;
 pub mod experts;
+pub mod fft;
+pub mod flow_unipc;
 pub mod fp8;
 pub mod gdn_plan;
 pub mod gguf;

@@ -29,6 +29,16 @@ pub mod engine_diarization;
 #[cfg(feature = "cuda")]
 pub mod engine_eou;
 #[cfg(feature = "cuda")]
+pub mod engine_magi2;
+#[cfg(feature = "cuda")]
+pub mod engine_magi2_audio;
+#[cfg(feature = "cuda")]
+pub mod engine_magi2_image;
+#[cfg(feature = "cuda")]
+pub mod engine_magi2_render;
+#[cfg(feature = "cuda")]
+pub mod engine_magi2_video;
+#[cfg(feature = "cuda")]
 pub mod engine_multitalker;
 #[cfg(feature = "cuda")]
 pub(crate) mod engine_music3_syn;

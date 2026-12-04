@@ -192,7 +192,10 @@ fn emit_classic_resident(
             .entries
             .get(name)
             .with_context(|| format!("classic tensor {name} missing"))?;
-        tensors.insert(name.clone(), StoredTensor::load(loader, name, entry)?);
+        tensors.insert(
+            name.clone(),
+            StoredTensor::load(loader, name, entry, false)?,
+        );
     }
     Ok(())
 }
@@ -1848,21 +1851,85 @@ impl Loader<'_> {
         dst.handoff(&self.compute)?;
         Ok(dst)
     }
-    #[cfg(feature = "cuda")]
-    pub(super) fn load_bytes_bf16_from_f32(
+    /// Reads F32 tensor `name` from the mapped checkpoint, converts to BF16 on the host
+    /// (rejecting any non-finite value), and uploads once into `CudaSlice<T>` (`u8` or `bf16`).
+    pub(super) fn load_bytes_bf16_from_f32<T: crate::backend::gpu::DeviceRepr>(
         &mut self,
         name: &str,
         shape: &[usize],
-    ) -> Result<CudaSlice<u8>> {
-        let source = self.load_bytes(name, shape, Dtype::F32)?;
-        let host = self.stream.clone_dtoh(&source)?;
-        ensure!(host.len() % 4 == 0, "F32 source extent for {name}");
-        let mut converted = Vec::with_capacity(host.len() / 2);
-        for bytes in host.as_chunks::<4>().0 {
-            let value = f32::from_le_bytes(*bytes);
-            converted.extend_from_slice(&bf16::from_f32(value).to_le_bytes());
+    ) -> Result<CudaSlice<T>> {
+        const {
+            assert!(
+                (size_of::<T>() == 1 || size_of::<T>() == size_of::<bf16>())
+                    && align_of::<T>() <= align_of::<bf16>()
+            );
         }
-        Ok(self.stream.clone_htod(&converted)?)
+        let file = self
+            .index
+            .weight_map
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        let t = self.tensors[file].tensor(name)?;
+        ensure!(
+            t.dtype() == Dtype::F32 && t.shape() == shape,
+            "native dtype/shape mismatch: {name}"
+        );
+        ensure!(
+            t.data().len().is_multiple_of(4),
+            "F32 source extent for {name}"
+        );
+        ensure!(
+            self.seen.insert(name.into()),
+            "tensor {name} consumed twice"
+        );
+        if let Some(hasher) = self.upload_hashers.get(file) {
+            hasher.begin(name)?;
+        }
+        let staging = self
+            .byte_staging
+            .as_mut()
+            .context("native byte upload requires audited manifest")?;
+        let mut converted = Vec::with_capacity(t.data().len() / 4);
+        for mapped_chunk in t.data().chunks(UPLOAD_CHUNK_BYTES) {
+            let len = mapped_chunk.len();
+            self.source.read_mapped_range(
+                file,
+                mapped_chunk,
+                &mut staging.as_mut_slice()?[..len],
+            )?;
+            let slice = &staging.as_slice()?[..len];
+            if let Some(hasher) = self.upload_hashers.get(file) {
+                hasher.bytes(slice)?;
+            }
+            for bytes in slice.as_chunks::<4>().0 {
+                let value = f32::from_le_bytes(*bytes);
+                let cast = bf16::from_f32(value);
+                ensure!(
+                    value.is_finite() && cast.is_finite(),
+                    "nonfinite BF16 cast in {name}"
+                );
+                converted.push(cast);
+            }
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(t.data().len())
+            .context("uploaded byte count overflow")?;
+        // SAFETY: `T` is `DeviceRepr` (POD) with size 1 or 2 and alignment <= align_of::<bf16>().
+        let payload: &[T] = unsafe {
+            std::slice::from_raw_parts(
+                converted.as_ptr().cast::<T>(),
+                converted.len() * size_of::<bf16>() / size_of::<T>(),
+            )
+        };
+        #[cfg(feature = "rocm")]
+        {
+            let mut dst = self.stream.clone_htod(payload)?;
+            dst.handoff(&self.compute)?;
+            Ok(dst)
+        }
+        #[cfg(not(feature = "rocm"))]
+        Ok(self.stream.clone_htod(payload)?)
     }
 }
 
@@ -3623,8 +3690,18 @@ impl StoredTensor {
         ))
     }
 
-    fn load(loader: &mut Loader<'_>, name: &str, entry: &TensorEntry) -> Result<Self> {
-        if entry.native_byte_storage() {
+    fn load(loader: &mut Loader<'_>, name: &str, entry: &TensorEntry, q38: bool) -> Result<Self> {
+        if q38
+            && entry.dtype == Dtype::F32
+            && matches!(
+                entry.role.as_str(),
+                "linear_attn.A_log" | "linear_attn.norm.weight"
+            )
+        {
+            Ok(Self::Bf16(
+                loader.load_bytes_bf16_from_f32(name, &entry.shape)?,
+            ))
+        } else if entry.native_byte_storage() {
             Ok(Self::Bytes(loader.load_bytes(
                 name,
                 &entry.shape,
@@ -4061,6 +4138,7 @@ impl WeightCatalog {
             crate::model_spec::Architecture::Gemma4
                 | crate::model_spec::Architecture::EmbeddingGemma2
         );
+        let q38 = spec.architecture == crate::model_spec::Architecture::Qwen35Text;
         let ((tensors, uploaded), _) =
             checkpoint_mapped(&mapped, d, Some(&manifest), false, |loader| {
                 let mut tensors = BTreeMap::new();
@@ -4138,7 +4216,7 @@ impl WeightCatalog {
                         tensors.insert(next_name.clone(), second);
                         continue;
                     }
-                    tensors.insert(name.clone(), StoredTensor::load(loader, name, entry)?);
+                    tensors.insert(name.clone(), StoredTensor::load(loader, name, entry, q38)?);
                 }
                 Ok((tensors, loader.bytes))
             })?;
@@ -4444,6 +4522,7 @@ impl WeightCatalog {
             crate::model_spec::Architecture::Gemma4
                 | crate::model_spec::Architecture::EmbeddingGemma2
         );
+        let q38 = spec.architecture == crate::model_spec::Architecture::Qwen35Text;
         let classic = classic_order(dir, spec)?;
         let phase = Instant::now();
         let ((tensors, bytes, upload_timings), upload_digest) =
@@ -4505,7 +4584,7 @@ impl WeightCatalog {
                         tensors.insert(next_name.clone(), second);
                         continue;
                     }
-                    let value = StoredTensor::load(loader, name, entry)?;
+                    let value = StoredTensor::load(loader, name, entry, q38)?;
                     tensors.insert(name.clone(), value);
                 }
                 Ok((tensors, loader.bytes, loader.timings))
@@ -4856,7 +4935,9 @@ mod tests {
                             .entries
                             .iter()
                             .map(|(name, entry)| {
-                                Ok((name.clone(), StoredTensor::load(loader, name, entry)?))
+                                let q38 = spec.architecture
+                                    == crate::model_spec::Architecture::Qwen35Text;
+                                Ok((name.clone(), StoredTensor::load(loader, name, entry, q38)?))
                             })
                             .collect::<Result<BTreeMap<_, _>>>()
                     });
@@ -7030,7 +7111,7 @@ mod tests {
             let (uploaded, _) =
                 checkpoint_mapped(&mapped, &device, Some(&manifest), false, |loader| {
                     let StoredTensor::Bytes(uploaded) =
-                        StoredTensor::load(loader, "scale", &manifest.entries["scale"])?
+                        StoredTensor::load(loader, "scale", &manifest.entries["scale"], false)?
                     else {
                         anyhow::bail!("native F32 upload used typed storage");
                     };
@@ -7106,7 +7187,8 @@ mod tests {
                 let mapped = MappedCheckpoint::open(&root)?;
                 let (uploaded, _) =
                     checkpoint_mapped(&mapped, &device, Some(&manifest), false, |loader| {
-                        let value = StoredTensor::load(loader, &name, &manifest.entries[&name])?;
+                        let value =
+                            StoredTensor::load(loader, &name, &manifest.entries[&name], false)?;
                         let StoredTensor::Bytes(uploaded) = value else {
                             anyhow::bail!("mHC BF16 upload used typed storage: {role}");
                         };

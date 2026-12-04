@@ -449,6 +449,7 @@ const ROCM_KERNELS: &[&str] = &[
     "flow",
     "modulate",
     "speech_ops",
+    "mhc_mixes_rows",
 ];
 
 fn wave32_rdna_arch(arch: &str) -> bool {
@@ -657,7 +658,9 @@ fn build_rocm(repo_root: &Path, out: &Path) {
         seen_deps.extend(deps);
         let tu_digest = tu_hasher.finish_hex();
         let fp_contract = match *name {
-            "mhc" | "latent_compress" | "latent_window_attention" => Some("-ffp-contract=off"),
+            "mhc" | "mhc_mixes_rows" | "latent_compress" | "latent_window_attention" => {
+                Some("-ffp-contract=off")
+            }
             // Standard contraction preserves explicit BF16 rounding boundaries between multiply and add.
             "norm" | "modulate" => Some("-ffp-contract=on"),
             _ => None,
