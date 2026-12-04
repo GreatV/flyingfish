@@ -26,17 +26,7 @@ struct Fixture {
     rows: usize,
 }
 
-fn f32_values(tensors: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
-    let tensor = tensors.tensor(name)?;
-    ensure!(tensor.dtype() == Dtype::F32, "{name} must be F32");
-    Ok(tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect())
-}
+use crate::test_support::f32_values;
 
 fn read_fixture(path: &Path) -> Result<Fixture> {
     read_case(path, true)

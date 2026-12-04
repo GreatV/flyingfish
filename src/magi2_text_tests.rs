@@ -1,16 +1,11 @@
 use super::*;
 use safetensors::{Dtype, SafeTensors};
-use std::path::PathBuf;
 
 /// Reference cases: `<case>.txt` prompt, `<case>.bf16.safetensors` and `<case>.f32.safetensors` written by
 /// the transformers reference (`input_ids` I64, `hidden_layer61`).
 const CASES: [&str; 2] = ["latin", "cjk"];
 
-fn env(key: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(
-        std::env::var_os(key).with_context(|| format!("{key} missing"))?,
-    ))
-}
+use crate::test_support::env;
 
 fn fixture(cases: &Path, case: &str, precision: &str) -> Result<(Vec<u32>, Vec<f64>)> {
     let bytes = std::fs::read(cases.join(format!("{case}.{precision}.safetensors")))?;

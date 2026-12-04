@@ -2,6 +2,13 @@
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::{Result, ensure};
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) mod mhc;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) mod sass;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) mod w4a8;
+
 /// The GPU-window guard: `Ok` when `FF_Q38_GPU_WINDOW` is `granted`, otherwise the error `message`.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn gpu_window(message: &str) -> Result<()> {
@@ -10,4 +17,155 @@ pub fn gpu_window(message: &str) -> Result<()> {
         "{message}"
     );
     Ok(())
+}
+
+pub(crate) fn env(key: &str) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context as _;
+    Ok(std::path::PathBuf::from(
+        std::env::var_os(key).with_context(|| format!("{key} missing"))?,
+    ))
+}
+
+pub(crate) fn expert_geometry_8() -> crate::experts::catalogue::ExpertGeometry {
+    crate::experts::catalogue::ExpertGeometry {
+        first_layer: 0,
+        layers: 2,
+        experts: 8,
+        hidden: 8,
+        intermediate: 4,
+        top_k: 2,
+    }
+}
+
+pub(crate) fn expert_geometry_4() -> crate::experts::catalogue::ExpertGeometry {
+    crate::experts::catalogue::ExpertGeometry {
+        first_layer: 0,
+        layers: 2,
+        experts: 4,
+        hidden: 8,
+        intermediate: 4,
+        top_k: 2,
+    }
+}
+
+pub(crate) fn max_abs_bf16(a: &[half::bf16], b: &[half::bf16]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0, f32::max)
+}
+
+pub(crate) fn fill_bf16(len: usize) -> Vec<half::bf16> {
+    (0..len)
+        .map(|i| half::bf16::from_f32(((i % 17) as i32 - 8) as f32 / 16.0))
+        .collect()
+}
+
+pub(crate) fn bf16_tensor(file: &safetensors::SafeTensors<'_>, name: &str) -> Vec<half::bf16> {
+    let view = file.tensor(name).unwrap();
+    assert_eq!(view.dtype(), safetensors::Dtype::BF16, "{name}");
+    view.data()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| half::bf16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect()
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn tensor<T: Copy, const R: usize>(
+    ptr: u64,
+    shape: [u32; R],
+) -> Result<crate::backend::cuda::contracts::Tensor<T, R>> {
+    let (stride, count) = crate::backend::cuda::contracts::dense_layout(shape)?;
+    unsafe {
+        crate::backend::cuda::contracts::Tensor::new(
+            ptr,
+            shape,
+            stride,
+            count * std::mem::size_of::<T>() as u64,
+        )
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn admit_logit_bits(engine: &crate::backend::cuda::engine::Engine) -> Result<Vec<u32>> {
+    let row = engine.decode_logits()?;
+    ensure!(
+        row.iter().all(|value| value.is_finite()),
+        "Runner FAIL non-finite logits"
+    );
+    Ok(row.into_iter().map(f32::to_bits).collect())
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn admit_same_bits(step: usize, left: &[u32], right: &[u32]) -> Result<()> {
+    let mismatch = left
+        .iter()
+        .zip(right)
+        .position(|(left, right)| left != right);
+    ensure!(
+        left.len() == right.len() && mismatch.is_none(),
+        "DEFECT admit logits differ at step {step} len {}/{} index {mismatch:?}",
+        left.len(),
+        right.len()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn f32_values(tensors: &safetensors::SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
+    let tensor = tensors.tensor(name)?;
+    ensure!(
+        tensor.dtype() == safetensors::Dtype::F32,
+        "{name} must be F32"
+    );
+    Ok(tensor
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn read_f32(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<Vec<f32>> {
+    let tensor = st.tensor(key)?;
+    ensure!(
+        tensor.dtype() == safetensors::Dtype::F32,
+        "tensor {key} dtype"
+    );
+    let bytes = tensor.data();
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn read_i64(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<Vec<i64>> {
+    let tensor = st.tensor(key)?;
+    ensure!(
+        tensor.dtype() == safetensors::Dtype::I64,
+        "tensor {key} dtype"
+    );
+    let bytes = tensor.data();
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| {
+            i64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        })
+        .collect())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn eou_metrics(candidate: &[f32], reference: &[f32]) -> Result<(f64, f64)> {
+    crate::verify::max_abs_rmse("eou.metrics", candidate, reference)
 }

@@ -1122,10 +1122,7 @@ fn index_score_gpu() -> Result<()> {
     );
     Ok(())
 }
-fn tensor<T: Copy, const R: usize>(ptr: u64, shape: [u32; R]) -> Result<Tensor<T, R>> {
-    let (stride, count) = dense_layout(shape)?;
-    unsafe { Tensor::new(ptr, shape, stride, count * std::mem::size_of::<T>() as u64) }
-}
+use crate::test_support::tensor;
 
 #[test]
 fn index_score_rejects_i64_query_overflow_and_invalid_launch_or_order() -> Result<()> {

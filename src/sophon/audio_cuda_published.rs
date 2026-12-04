@@ -47,13 +47,4 @@ fn max_abs(a: &[bf16], b: &[bf16]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-fn bf16_tensor(file: &safetensors::SafeTensors<'_>, name: &str) -> Vec<bf16> {
-    let view = file.tensor(name).unwrap();
-    assert_eq!(view.dtype(), safetensors::Dtype::BF16, "{name}");
-    view.data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect()
-}
+use crate::test_support::bf16_tensor;

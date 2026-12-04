@@ -4182,28 +4182,9 @@ fn admit_glm_engine() -> Result<Engine> {
     Ok(engine)
 }
 
-fn admit_logit_bits(engine: &Engine) -> Result<Vec<u32>> {
-    let row = engine.decode_logits()?;
-    ensure!(
-        row.iter().all(|value| value.is_finite()),
-        "Runner FAIL non-finite logits"
-    );
-    Ok(row.into_iter().map(f32::to_bits).collect())
-}
+use crate::test_support::admit_logit_bits;
 
-fn admit_same_bits(step: usize, left: &[u32], right: &[u32]) -> Result<()> {
-    let mismatch = left
-        .iter()
-        .zip(right)
-        .position(|(left, right)| left != right);
-    ensure!(
-        left.len() == right.len() && mismatch.is_none(),
-        "DEFECT admit logits differ at step {step} len {}/{} index {mismatch:?}",
-        left.len(),
-        right.len()
-    );
-    Ok(())
-}
+use crate::test_support::admit_same_bits;
 
 fn admit_glm_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result<()> {
     let geometry = crate::experts::catalogue::ExpertGeometry::from_model(&engine.model_spec)?;

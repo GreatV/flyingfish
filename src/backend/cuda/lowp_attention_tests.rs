@@ -1682,15 +1682,7 @@ fn lowp_attention_both_kernels() -> Result<()> {
 }
 
 #[cfg(feature = "cuda")]
-fn cuobjdump_bin() -> std::path::PathBuf {
-    if let Some(home) = std::env::var_os("CUDA_HOME") {
-        let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    std::path::PathBuf::from("cuobjdump")
-}
+use crate::test_support::sass::cuobjdump_bin;
 
 #[cfg(feature = "cuda")]
 fn cubin_resources(dump: &str, function: &str) -> Option<(u32, u32, u32)> {

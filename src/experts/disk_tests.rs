@@ -7,16 +7,7 @@ std::thread_local! {
     pub(super) static ALIGNED_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn geometry() -> ExpertGeometry {
-    ExpertGeometry {
-        first_layer: 0,
-        layers: 2,
-        experts: 4,
-        hidden: 8,
-        intermediate: 4,
-        top_k: 2,
-    }
-}
+use crate::test_support::expert_geometry_4 as geometry;
 
 fn entry(role: &str, shape: Vec<usize>, shard: &str, start: u64, len: u64) -> TensorEntry {
     TensorEntry {

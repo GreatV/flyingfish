@@ -1,7 +1,6 @@
 use super::*;
 use anyhow::Context;
 use safetensors::{Dtype, SafeTensors};
-use std::path::PathBuf;
 
 /// Per modality (all, video, audio, text): `rel_l2` and `max_abs` limits, 2 × the BF16-vs-F32
 /// floor of the publisher layer measured before this gate.
@@ -24,11 +23,7 @@ const SMALL: Limits = [
 const SINK16: (f64, f64) = (5.8640e-3, 0.099412);
 const SINK37: (f64, f64) = (5.9992e-3, 0.087836);
 
-fn env(key: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(
-        std::env::var_os(key).with_context(|| format!("{key} missing"))?,
-    ))
-}
+use crate::test_support::env;
 
 fn values(tensors: &SafeTensors<'_>, name: &str) -> Result<Vec<f64>> {
     let t = tensors.tensor(name)?;

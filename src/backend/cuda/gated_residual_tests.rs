@@ -34,10 +34,7 @@ fn bf16_values(bytes: &[u8]) -> Result<Vec<bf16>> {
         .map(|&v| bf16::from_bits(u16::from_le_bytes(v)))
         .collect())
 }
-fn tensor<T: Copy, const R: usize>(ptr: u64, shape: [u32; R]) -> Result<Tensor<T, R>> {
-    let (stride, count) = dense_layout(shape)?;
-    unsafe { Tensor::new(ptr, shape, stride, count * std::mem::size_of::<T>() as u64) }
-}
+use crate::test_support::tensor;
 #[test]
 fn gated_residual_stream_bounds() -> Result<()> {
     let v = GatedResidualViews {
