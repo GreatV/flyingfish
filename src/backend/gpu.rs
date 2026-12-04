@@ -25,6 +25,18 @@ pub use cudarc::driver::{
     ValidAsZeroBits,
 };
 
+pub(crate) fn grow_workspace(
+    stream: &std::sync::Arc<CudaStream>,
+    workspace: &std::cell::RefCell<CudaSlice<u8>>,
+    bytes: usize,
+) -> anyhow::Result<()> {
+    if bytes > workspace.borrow().len() {
+        let replacement = stream.alloc_zeros::<u8>(bytes)?;
+        *workspace.borrow_mut() = replacement;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "cuda/dense_tests.rs"]
 mod tests;

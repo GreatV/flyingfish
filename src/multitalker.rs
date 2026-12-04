@@ -205,16 +205,13 @@ impl MultitalkerSpec {
     }
 
     pub fn mel(&self) -> crate::audio::LogMelConfig {
-        crate::audio::LogMelConfig {
-            sampling_rate: self.sample_rate,
-            n_fft: self.n_fft,
-            win_length: (self.window_size * f64::from(self.sample_rate)) as u32,
-            hop_length: (self.window_stride * f64::from(self.sample_rate)) as u32,
-            mel_bins: self.features,
-            preemphasis: 0.97,
-            log_guard: 2.0f32.powi(-24),
-            norm_eps: 1e-5,
-        }
+        crate::audio::LogMelConfig::from_nemo_windows(
+            self.sample_rate,
+            self.n_fft,
+            self.window_size,
+            self.window_stride,
+            self.features,
+        )
     }
 
     pub fn validate(&self) -> Result<()> {

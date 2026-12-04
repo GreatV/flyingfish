@@ -1688,11 +1688,7 @@ impl Blas {
     /// a fixed-operator binding.
     pub(crate) fn bind_workspace(&self, bytes: usize) -> Result<()> {
         self.closure.bind_fixed()?;
-        if bytes > self.workspace.borrow().len() {
-            let workspace = self.stream.alloc_zeros::<u8>(bytes)?;
-            *self.workspace.borrow_mut() = workspace;
-        }
-        Ok(())
+        crate::backend::gpu::grow_workspace(&self.stream, &self.workspace, bytes)
     }
 
     pub(crate) fn is_not_supported(error: &anyhow::Error) -> bool {
