@@ -27,9 +27,8 @@ use manifest::{projection_scoped, put, split_layer_role};
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub(crate) use mapped_core::Index;
 pub(crate) use mapped_core::PublishedTensor;
-#[cfg(test)]
-use mapped_core::SafetensorsHeader;
 use mapped_core::StoredTensor;
+pub(crate) use mapped_core::{HeaderPolicy, MappedShard, SafetensorsHeader};
 pub use mapped_core::{MappedCheckpoint, has_mtp_component};
 #[cfg(test)]
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};

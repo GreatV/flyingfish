@@ -3,7 +3,7 @@ use super::contract::{
     FLASH_TALKER_PAYLOAD, HIFT_PAYLOAD, LORA_PAYLOAD, TAG_FLOW_PHRASE, TALKER220_PAYLOAD,
     THINKER_BF16_BYTES, THINKER_F8_BYTES, THINKER_SHARD_PAYLOAD, TOKENIZER_PAYLOAD, VISUAL_PAYLOAD,
 };
-use super::header::{HEADER_CAP, HeaderDtype};
+use super::header::HeaderDtype;
 use super::published_config::{
     AUDIO_CONFIG, E2E_BASE, E2E_CONFIG, E2E_TALKER220, FLASH_TALKER, ROOT_FLASH, THINKER_CONFIG,
 };
@@ -405,7 +405,7 @@ fn header_reader_checks_dtype_span_and_file_length() {
     let path = dir.path.join("cap.safetensors");
     std::fs::File::create(&path)
         .unwrap()
-        .write_all(&(HEADER_CAP + 1).to_le_bytes())
+        .write_all(&(64 * 1024 * 1024u64 + 1).to_le_bytes())
         .unwrap();
     assert_err(
         super::read_safetensors_header(&path).map(|_| ()),
@@ -415,7 +415,13 @@ fn header_reader_checks_dtype_span_and_file_length() {
 
 fn parse_bytes(json: &str, payload: u64) -> anyhow::Result<()> {
     let header_len = u64::try_from(json.len()).unwrap();
-    super::header::parse_header(header_len, json.as_bytes(), 8 + header_len + payload).map(|_| ())
+    let dir = TempDir::new();
+    let path = dir.path.join("header.safetensors");
+    let mut file = std::fs::File::create(&path)?;
+    file.write_all(&header_len.to_le_bytes())?;
+    file.write_all(json.as_bytes())?;
+    file.set_len(8 + header_len + payload)?;
+    super::read_safetensors_header(&path).map(|_| ())
 }
 
 #[test]
@@ -442,7 +448,7 @@ fn copy_safetensors_reads_one_span() {
     let mut file = std::fs::File::options().write(true).open(&path).unwrap();
     file.seek(SeekFrom::Start(data_start + 4)).unwrap();
     file.write_all(&[0x11, 0x22, 0x33, 0x44]).unwrap();
-    let mapped = super::MappedSafetensors::open(&path).unwrap();
+    let mapped = super::header::open_shard(&path).unwrap();
     let copied = mapped.copy("b").unwrap();
     assert_eq!(copied.dtype, HeaderDtype::Bf16);
     assert_eq!(copied.shape, vec![2]);

@@ -9,7 +9,7 @@ use half::bf16;
 
 use super::audio::{add, linear, mul, rms_norm, silu};
 use super::dequant::channel_weight_bf16;
-use super::{CopiedTensor, HeaderDtype, MappedSafetensors, copied_bf16};
+use super::{CopiedTensor, HeaderDtype, copied_bf16};
 
 /// Layer-0 BF16-vs-F32 max abs. Output shape `[1, 2, 5120]`.
 pub const THINKER_LAYER0_BF16_F32_MAX_ABS: f32 = 0.008_355_141;
@@ -77,7 +77,7 @@ impl ThinkerLayer {
         }
         let mut copied = BTreeMap::new();
         for (shard, tensors) in &by_shard {
-            let mapped = MappedSafetensors::open(&thinker.join(shard))?;
+            let mapped = super::header::open_shard(&thinker.join(shard))?;
             for name in tensors {
                 copied.insert(name.clone(), mapped.copy(name)?);
             }
