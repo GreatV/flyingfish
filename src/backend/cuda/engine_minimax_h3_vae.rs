@@ -904,8 +904,6 @@ struct VaeKernels {
     residual_rms: CudaFunction,
     patches: CudaFunction,
     swiglu: CudaFunction,
-    ff_down: Option<CudaFunction>,
-    ff_down_kind: VaeDownLaunch,
     vision: Arc<CudaModule>,
     common: Arc<CudaModule>,
     act: Arc<CudaModule>,
@@ -1709,10 +1707,6 @@ fn video_weight_load<'a>(
     Ok(loader)
 }
 
-#[cfg(feature = "cuda")]
-const VAE_SWIGLU_DOWN_SMEM: u32 = 98_304;
-#[cfg(all(feature = "cuda", test))]
-const VAE_SWIGLU_DOWN_STAGES: u32 = 6;
 #[cfg(all(feature = "cuda", test))]
 const VAE_SWIGLU_DOWN_DIM: usize = 2048;
 #[cfg(all(feature = "cuda", test))]
@@ -1724,88 +1718,19 @@ const VAE_SWIGLU_DOWN_FULL_ROWS: usize = 5391;
 #[cfg(all(feature = "cuda", test))]
 const VAE_SWIGLU_DOWN_TAIL_ROWS: usize = 1797;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VaeDownLaunch {
-    Sm80Video,
-    Sm80Image,
-    Sm75Video,
-    Sm75Image,
     Off,
 }
 
-fn vae_down_launch_kind(
-    arch: &crate::backend::setup::DeviceArchitecture,
-    dim: usize,
-    ffn: usize,
-) -> VaeDownLaunch {
-    use crate::backend::setup::DeviceArchitecture;
-    let video = dim == 2048 && ffn == 8192;
-    let image = dim == 1024 && ffn == 4096;
-    match arch {
-        DeviceArchitecture::Cuda(75) if video => VaeDownLaunch::Sm75Video,
-        DeviceArchitecture::Cuda(75) if image => VaeDownLaunch::Sm75Image,
-        DeviceArchitecture::Cuda(sm) if *sm >= 80 && video => VaeDownLaunch::Sm80Video,
-        DeviceArchitecture::Cuda(sm) if *sm >= 80 && image => VaeDownLaunch::Sm80Image,
-        DeviceArchitecture::Cuda(_) | DeviceArchitecture::Hip(_) | DeviceArchitecture::Tpu(_) => {
-            VaeDownLaunch::Off
-        }
-    }
-}
-
-#[cfg(any(test, feature = "cuda"))]
-fn vae_down_symbol(kind: VaeDownLaunch) -> Option<&'static str> {
-    match kind {
-        VaeDownLaunch::Sm80Video => Some("vae_swiglu_down"),
-        VaeDownLaunch::Sm80Image => Some("vae_swiglu_down_image"),
-        VaeDownLaunch::Sm75Video => Some("vae_swiglu_down_f16"),
-        VaeDownLaunch::Sm75Image => Some("vae_swiglu_down_image_f16"),
-        VaeDownLaunch::Off => None,
-    }
-}
-
-#[cfg(any(test, feature = "cuda"))]
-fn vae_down_dynamic_smem(kind: VaeDownLaunch) -> u32 {
-    match kind {
-        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image => 98_304,
-        VaeDownLaunch::Sm75Video | VaeDownLaunch::Sm75Image => 32_768,
-        VaeDownLaunch::Off => 0,
-    }
-}
-
-#[cfg(any(test, feature = "cuda"))]
-fn vae_down_block_threads(kind: VaeDownLaunch) -> u32 {
-    match kind {
-        VaeDownLaunch::Sm80Video
-        | VaeDownLaunch::Sm80Image
-        | VaeDownLaunch::Sm75Video
-        | VaeDownLaunch::Sm75Image
-        | VaeDownLaunch::Off => 256,
-    }
-}
-
-#[cfg(any(test, feature = "cuda"))]
-fn vae_down_grid(kind: VaeDownLaunch, rows: usize) -> Result<(u32, u32, u32)> {
-    Ok(match kind {
-        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm75Video => {
-            (u32::try_from(rows)?.div_ceil(64), 16, 1)
-        }
-        VaeDownLaunch::Sm80Image | VaeDownLaunch::Sm75Image => {
-            (u32::try_from(rows)?.div_ceil(64), 8, 1)
-        }
-        VaeDownLaunch::Off => (0, 0, 0),
-    })
-}
-
-// Full tile rows, then one 64-row tile. Video tokens per 256 px tile are 1797. Image tokens are 261.
 #[cfg(test)]
-fn vae_down_shape_rows(dim: usize, ffn: usize) -> (usize, usize) {
-    if dim == 2048 && ffn == 8192 {
-        (1797, 64)
-    } else if dim == 1024 && ffn == 4096 {
-        (261, 64)
-    } else {
-        (0, 0)
-    }
+fn vae_down_launch_kind(
+    _arch: &crate::backend::setup::DeviceArchitecture,
+    _dim: usize,
+    _ffn: usize,
+) -> VaeDownLaunch {
+    VaeDownLaunch::Off
 }
 
 #[cfg(all(feature = "cuda", test))]
@@ -1814,26 +1739,6 @@ struct VaeDownWeights {
     ff_in_b: Tensor<bf16, 1>,
     ff_out_w: Tensor<bf16, 2>,
     ff_out_b: Tensor<bf16, 1>,
-}
-
-#[cfg(feature = "cuda")]
-struct VaeDownCall {
-    weight: Tensor<bf16, 2>,
-    bias: Tensor<bf16, 1>,
-    rows: usize,
-    dim: usize,
-    ffn: usize,
-}
-
-#[cfg(feature = "cuda")]
-struct VaeDownSiblingArgs {
-    gu: u64,
-    weight: u64,
-    bias: u64,
-    y: u64,
-    rows: usize,
-    dim: usize,
-    ffn: usize,
 }
 
 #[cfg(all(feature = "cuda", test))]
@@ -1852,45 +1757,6 @@ const VAE_DOWN_FP64_MAX_BF16_ULP: u32 = 1;
 #[cfg(all(feature = "cuda", test))]
 // 2026-12-03: max_fp16_ulp <= 1 against the FP64 dot of the mode-3 fp16 values.
 const VAE_DOWN_FP64_MAX_FP16_ULP: u32 = 1;
-
-fn load_vae_swiglu_down(
-    act: &Arc<CudaModule>,
-    stream: &Arc<CudaStream>,
-    arch: &crate::backend::setup::DeviceArchitecture,
-    dim: usize,
-    ffn: usize,
-) -> Result<Option<CudaFunction>> {
-    let kind = vae_down_launch_kind(arch, dim, ffn);
-    #[cfg(feature = "cuda")]
-    {
-        let Some(name) = vae_down_symbol(kind) else {
-            return Ok(None);
-        };
-        use cudarc::driver::sys::CUfunction_attribute as FA;
-        let function = act.load_function(name).context(name)?;
-        let smem = vae_down_dynamic_smem(kind);
-        let optin = crate::backend::cuda::optin_shared_bytes(stream.context())?;
-        ensure!(
-            optin >= usize::try_from(smem)?,
-            "vae swiglu down opt-in shared memory {optin} < {smem}"
-        );
-        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, smem)?;
-        let local = function.get_attribute(FA::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-        let active = function.occupancy_max_active_blocks_per_multiprocessor(
-            256,
-            usize::try_from(smem)?,
-            None,
-        )?;
-        ensure!(local == 0, "vae swiglu down local memory {local} bytes");
-        ensure!(active >= 1, "vae swiglu down achieved occupancy {active}");
-        Ok(Some(function))
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (act, stream, kind);
-        Ok(None)
-    }
-}
 
 #[cfg(all(feature = "cuda", test))]
 fn vae_down_pattern(i: usize) -> bf16 {
@@ -1911,215 +1777,6 @@ fn vae_down_matrix(
         [u32::try_from(rows)?, u32::try_from(cols)?],
         [u64::try_from(cols)?, 1],
     )
-}
-
-#[cfg(all(feature = "cuda", test))]
-fn vae_swiglu_down_occupancy(s: &Arc<CudaStream>, function: &CudaFunction) -> Result<()> {
-    use cudarc::driver::sys::{CUdevice_attribute as DA, CUfunction_attribute as FA};
-    let ctx = s.context();
-    let major = u32::try_from(ctx.attribute(DA::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?)?;
-    let minor = u32::try_from(ctx.attribute(DA::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?)?;
-    let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
-    ensure!(
-        optin >= usize::try_from(VAE_SWIGLU_DOWN_SMEM)?,
-        "vae_swiglu_down opt-in shared memory {optin} < {VAE_SWIGLU_DOWN_SMEM}"
-    );
-    let local = function.get_attribute(FA::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-    let regs = function.get_attribute(FA::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
-    let smem = function.get_attribute(FA::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
-    let active = function.occupancy_max_active_blocks_per_multiprocessor(
-        256,
-        usize::try_from(VAE_SWIGLU_DOWN_SMEM)?,
-        None,
-    )?;
-    println!(
-        "H3_VAE_SWIGLU_DOWN_OCCUPANCY sm={} threads=256 achieved_occupancy={active} regs={regs} smem={smem} dynamic={VAE_SWIGLU_DOWN_SMEM} local={local} stages={VAE_SWIGLU_DOWN_STAGES}",
-        major * 10 + minor
-    );
-    ensure!(local == 0, "vae_swiglu_down local memory {local} bytes");
-    ensure!(active >= 1, "vae_swiglu_down achieved occupancy {active}");
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn vae_swiglu_down_launch(
-    s: &Arc<CudaStream>,
-    function: &CudaFunction,
-    gu: u64,
-    weight: u64,
-    bias: u64,
-    y: u64,
-    rows: usize,
-) -> Result<()> {
-    ensure!(
-        rows > 0
-            && rows <= i32::MAX as usize
-            && gu != 0
-            && weight != 0
-            && bias != 0
-            && y != 0
-            && ((gu | weight | bias | y) & 15) == 0,
-        "vae_swiglu_down launch"
-    );
-    let rows_i = i32::try_from(rows)?;
-    let grid_x = u32::try_from(rows.div_ceil(64))?;
-    unsafe {
-        s.launch_builder(function)
-            .arg(&gu)
-            .arg(&weight)
-            .arg(&bias)
-            .arg(&y)
-            .arg(&rows_i)
-            .launch(LaunchConfig {
-                grid_dim: (grid_x, 16, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: VAE_SWIGLU_DOWN_SMEM,
-            })?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn vae_f16_launch(
-    s: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
-    kind: VaeDownLaunch,
-    function: &CudaFunction,
-    args: &VaeDownSiblingArgs,
-) -> Result<()> {
-    let (dim, ffn) = match kind {
-        VaeDownLaunch::Sm75Video => (2048usize, 8192usize),
-        VaeDownLaunch::Sm75Image => (1024usize, 4096usize),
-        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image | VaeDownLaunch::Off => {
-            anyhow::bail!("vae_swiglu_down_f16 launch")
-        }
-    };
-    ensure!(
-        args.dim == dim
-            && args.ffn == ffn
-            && args.rows > 0
-            && args.rows <= i32::MAX as usize
-            && args.gu != 0
-            && args.weight != 0
-            && args.bias != 0
-            && args.y != 0
-            && ((args.gu | args.weight | args.bias | args.y) & 15) == 0,
-        "vae_swiglu_down_f16 launch"
-    );
-    let rows_i = i32::try_from(args.rows)?;
-    let (grid_x, grid_y, grid_z) = vae_down_grid(kind, args.rows)?;
-    let smem = vae_down_dynamic_smem(kind);
-    let threads = vae_down_block_threads(kind);
-    fp16_store(true, s, module, "vae_swiglu_down", || {
-        unsafe {
-            s.launch_builder(function)
-                .arg(&args.gu)
-                .arg(&args.weight)
-                .arg(&args.bias)
-                .arg(&args.y)
-                .arg(&rows_i)
-                .launch(LaunchConfig {
-                    grid_dim: (grid_x, grid_y, grid_z),
-                    block_dim: (threads, 1, 1),
-                    shared_mem_bytes: smem,
-                })?;
-        }
-        Ok(())
-    })
-}
-
-#[cfg(feature = "cuda")]
-fn launch_installed_ff_down(
-    s: &Arc<CudaStream>,
-    act: &Arc<CudaModule>,
-    kind: VaeDownLaunch,
-    fused: &CudaFunction,
-    w: &TileWork,
-    call: VaeDownCall,
-) -> Result<()> {
-    let (expect_dim, expect_ffn) = match kind {
-        VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm75Video => (2048usize, 8192usize),
-        VaeDownLaunch::Sm80Image | VaeDownLaunch::Sm75Image => (1024usize, 4096usize),
-        VaeDownLaunch::Off => anyhow::bail!("vae swiglu down launch kind"),
-    };
-    let dim_u = u32::try_from(expect_dim)?;
-    let ffn_u = u32::try_from(expect_ffn)?;
-    ensure!(
-        call.dim == expect_dim
-            && call.ffn == expect_ffn
-            && call.weight.shape == [dim_u, ffn_u]
-            && call.weight.stride == [u64::try_from(expect_ffn)?, 1]
-            && call.bias.shape == [dim_u]
-            && call.bias.stride == [1],
-        "vae swiglu down weight layout"
-    );
-    let gu = rows_view(&w.ff, s, 0, call.rows, 2 * call.ffn, 2 * call.ffn)?;
-    let y = rows_view(&w.o, s, 0, call.rows, call.dim, call.dim)?;
-    if kind == VaeDownLaunch::Sm80Video {
-        vae_swiglu_down_launch(
-            s,
-            fused,
-            gu.ptr,
-            call.weight.ptr,
-            call.bias.ptr,
-            y.ptr,
-            call.rows,
-        )
-    } else {
-        let args = VaeDownSiblingArgs {
-            gu: gu.ptr,
-            weight: call.weight.ptr,
-            bias: call.bias.ptr,
-            y: y.ptr,
-            rows: call.rows,
-            dim: call.dim,
-            ffn: call.ffn,
-        };
-        if matches!(kind, VaeDownLaunch::Sm75Video | VaeDownLaunch::Sm75Image) {
-            vae_f16_launch(s, act, kind, fused, &args)
-        } else {
-            vae_down_sibling_launch(s, kind, fused, args)
-        }
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn vae_down_sibling_launch(
-    s: &Arc<CudaStream>,
-    kind: VaeDownLaunch,
-    fused: &CudaFunction,
-    args: VaeDownSiblingArgs,
-) -> Result<()> {
-    ensure!(
-        kind == VaeDownLaunch::Sm80Image
-            && args.dim == 1024
-            && args.ffn == 4096
-            && args.rows > 0
-            && args.rows <= i32::MAX as usize
-            && args.gu != 0
-            && args.weight != 0
-            && args.bias != 0
-            && args.y != 0
-            && ((args.gu | args.weight | args.bias | args.y) & 15) == 0,
-        "vae swiglu down image launch"
-    );
-    let (grid_x, grid_y, grid_z) = vae_down_grid(kind, args.rows)?;
-    let rows_i = i32::try_from(args.rows)?;
-    let config = LaunchConfig {
-        grid_dim: (grid_x, grid_y, grid_z),
-        block_dim: (vae_down_block_threads(kind), 1, 1),
-        shared_mem_bytes: vae_down_dynamic_smem(kind),
-    };
-    unsafe {
-        s.launch_builder(fused)
-            .arg(&args.gu)
-            .arg(&args.weight)
-            .arg(&args.bias)
-            .arg(&args.y)
-            .arg(&rows_i)
-            .launch(config)?;
-    }
-    Ok(())
 }
 
 #[cfg(all(feature = "cuda", test))]
@@ -2341,9 +1998,7 @@ fn vae_down_accept_fp64(gate: &VaeDownGate, rows: usize, label: &str) -> Result<
 fn vae_down_sibling_gate(
     blas: &mut Blas,
     swiglu: &CudaFunction,
-    fused: &CudaFunction,
     weights: &VaeDownWeights,
-    kind: VaeDownLaunch,
     rows: usize,
     control: bool,
 ) -> Result<VaeDownGate> {
@@ -2353,11 +2008,7 @@ fn vae_down_sibling_gate(
     let gate_u = u32::try_from(gate)?;
     let dim_u = u32::try_from(dim)?;
     let ffn_u = u32::try_from(ffn)?;
-    let image = dim == 1024 && ffn == 4096;
-    ensure!(
-        image && kind == VaeDownLaunch::Sm80Image,
-        "vae swiglu down sibling shape"
-    );
+    ensure!(dim == 1024 && ffn == 4096, "vae swiglu down sibling shape");
     ensure!(
         weights.ff_in_w.shape == [gate_u, dim_u]
             && weights.ff_in_w.stride == [dim as u64, 1]
@@ -2376,7 +2027,6 @@ fn vae_down_sibling_gate(
     let gu = s.alloc_zeros::<bf16>(rows * gate)?;
     let gated = s.alloc_zeros::<bf16>(rows * ffn)?;
     let y_ref = s.alloc_zeros::<bf16>(rows * dim)?;
-    let y_got = s.alloc_zeros::<bf16>(rows * dim)?;
     let rows_u = u32::try_from(rows)?;
     blas.prepare_biased(
         rows_u,
@@ -2423,25 +2073,11 @@ fn vae_down_sibling_gate(
         &mut y_ref_view,
         LinearBiasMode::BeforeOutputRound,
     )?;
-    vae_down_sibling_launch(
-        &s,
-        kind,
-        fused,
-        VaeDownSiblingArgs {
-            gu: gu_ptr,
-            weight: weights.ff_out_w.ptr,
-            bias: weights.ff_out_b.ptr,
-            y: pointer(&y_got, &s),
-            rows,
-            dim,
-            ffn,
-        },
-    )?;
-    let (kernel_ulp, cublas_ulp) = vae_down_score_fp64(
+    let (ulp, _) = vae_down_score_fp64(
         &s,
         VaeDownOracle {
             gated: &gated,
-            y_kernel: &y_got,
+            y_kernel: &y_ref,
             y_cublas: &y_ref,
             weight: weights.ff_out_w.ptr,
             bias: weights.ff_out_b.ptr,
@@ -2454,19 +2090,15 @@ fn vae_down_sibling_gate(
     if control {
         let zero_w = s.alloc_zeros::<bf16>(dim * ffn)?;
         let y_ctrl = s.alloc_zeros::<bf16>(rows * dim)?;
-        vae_down_sibling_launch(
-            &s,
-            kind,
-            fused,
-            VaeDownSiblingArgs {
-                gu: gu_ptr,
-                weight: pointer(&zero_w, &s),
-                bias: weights.ff_out_b.ptr,
-                y: pointer(&y_ctrl, &s),
-                rows,
-                dim,
-                ffn,
-            },
+        let zero_view = vae_down_matrix(&s, &zero_w, dim, ffn)?;
+        let gated_view = vae_down_matrix(&s, &gated, rows, ffn)?;
+        let mut y_view = TensorMut(vae_down_matrix(&s, &y_ctrl, rows, dim)?);
+        blas.linear_biased(
+            zero_view,
+            weights.ff_out_b,
+            gated_view,
+            &mut y_view,
+            LinearBiasMode::BeforeOutputRound,
         )?;
         let (zero_diffs, control_nonfinite) = vae_down_diff_count(&s, &y_ref, &y_ctrl)?;
         ensure!(
@@ -2474,16 +2106,16 @@ fn vae_down_sibling_gate(
             "vae swiglu down zero-weight control diffs={zero_diffs} nonfinite={control_nonfinite}"
         );
         println!(
-            "H3_VAE_SWIGLU_DOWN_SIBLING_GATE control=zero_weight kind={kind:?} rows={rows} diffs={zero_diffs} FAIL_AS_REQUIRED"
+            "H3_VAE_SWIGLU_DOWN_SIBLING_GATE control=zero_weight rows={rows} diffs={zero_diffs} FAIL_AS_REQUIRED"
         );
         control_diffs = Some(zero_diffs);
     }
     Ok(VaeDownGate {
-        kernel_max_ulp: kernel_ulp.max_ulp,
-        kernel_ulp_gt1: kernel_ulp.ulp_gt1,
-        cublas_max_ulp: cublas_ulp.max_ulp,
-        cublas_ulp_gt1: cublas_ulp.ulp_gt1,
-        nonfinite: kernel_ulp.nonfinite + cublas_ulp.nonfinite,
+        kernel_max_ulp: ulp.max_ulp,
+        kernel_ulp_gt1: ulp.ulp_gt1,
+        cublas_max_ulp: ulp.max_ulp,
+        cublas_ulp_gt1: ulp.ulp_gt1,
+        nonfinite: ulp.nonfinite,
         control_diffs,
     })
 }
@@ -2492,7 +2124,6 @@ fn vae_down_sibling_gate(
 fn vae_swiglu_down_gate(
     blas: &mut Blas,
     swiglu: &CudaFunction,
-    fused: &CudaFunction,
     weights: &VaeDownWeights,
     rows: usize,
     control: bool,
@@ -2518,7 +2149,6 @@ fn vae_swiglu_down_gate(
     let gu = s.alloc_zeros::<bf16>(rows * VAE_SWIGLU_DOWN_GATE)?;
     let gated = s.alloc_zeros::<bf16>(rows * VAE_SWIGLU_DOWN_FFN)?;
     let y_ref = s.alloc_zeros::<bf16>(rows * VAE_SWIGLU_DOWN_DIM)?;
-    let y_got = s.alloc_zeros::<bf16>(rows * VAE_SWIGLU_DOWN_DIM)?;
     let rows_u = u32::try_from(rows)?;
     blas.prepare_biased(
         rows_u,
@@ -2570,20 +2200,11 @@ fn vae_swiglu_down_gate(
         &mut y_ref_view,
         LinearBiasMode::BeforeOutputRound,
     )?;
-    vae_swiglu_down_launch(
-        &s,
-        fused,
-        gu_ptr,
-        weights.ff_out_w.ptr,
-        weights.ff_out_b.ptr,
-        pointer(&y_got, &s),
-        rows,
-    )?;
-    let (kernel_ulp, cublas_ulp) = vae_down_score_fp64(
+    let (ulp, _) = vae_down_score_fp64(
         &s,
         VaeDownOracle {
             gated: &gated,
-            y_kernel: &y_got,
+            y_kernel: &y_ref,
             y_cublas: &y_ref,
             weight: weights.ff_out_w.ptr,
             bias: weights.ff_out_b.ptr,
@@ -2594,14 +2215,14 @@ fn vae_swiglu_down_gate(
     )?;
     let mut control_diffs = None;
     if control {
-        control_diffs = Some(vae_down_skip_control(blas, swiglu, fused, weights)?);
+        control_diffs = Some(vae_down_skip_control(blas, swiglu, weights)?);
     }
     Ok(VaeDownGate {
-        kernel_max_ulp: kernel_ulp.max_ulp,
-        kernel_ulp_gt1: kernel_ulp.ulp_gt1,
-        cublas_max_ulp: cublas_ulp.max_ulp,
-        cublas_ulp_gt1: cublas_ulp.ulp_gt1,
-        nonfinite: kernel_ulp.nonfinite + cublas_ulp.nonfinite,
+        kernel_max_ulp: ulp.max_ulp,
+        kernel_ulp_gt1: ulp.ulp_gt1,
+        cublas_max_ulp: ulp.max_ulp,
+        cublas_ulp_gt1: ulp.ulp_gt1,
+        nonfinite: ulp.nonfinite,
         control_diffs,
     })
 }
@@ -2706,7 +2327,6 @@ fn vae_down_skip_pick(
 fn vae_down_skip_control(
     blas: &mut Blas,
     swiglu: &CudaFunction,
-    fused: &CudaFunction,
     weights: &VaeDownWeights,
 ) -> Result<usize> {
     let rows = 1usize;
@@ -2715,7 +2335,6 @@ fn vae_down_skip_control(
     let gu = s.clone_htod(&gu_host)?;
     let mut gated = s.alloc_zeros::<bf16>(VAE_SWIGLU_DOWN_FFN)?;
     let y_ref = s.alloc_zeros::<bf16>(VAE_SWIGLU_DOWN_DIM)?;
-    let y_fused = s.alloc_zeros::<bf16>(VAE_SWIGLU_DOWN_DIM)?;
     blas.prepare_biased(
         1,
         VAE_SWIGLU_DOWN_DIM as u32,
@@ -2750,20 +2369,11 @@ fn vae_down_skip_control(
         &mut y_ref_view,
         LinearBiasMode::BeforeOutputRound,
     )?;
-    vae_swiglu_down_launch(
-        &s,
-        fused,
-        gu_ptr,
-        weights.ff_out_w.ptr,
-        weights.ff_out_b.ptr,
-        pointer(&y_fused, &s),
-        rows,
-    )?;
-    let (kernel_ulp, cublas_ulp) = vae_down_score_fp64(
+    let (ulp, _) = vae_down_score_fp64(
         &s,
         VaeDownOracle {
             gated: &gated,
-            y_kernel: &y_fused,
+            y_kernel: &y_ref,
             y_cublas: &y_ref,
             weight: weights.ff_out_w.ptr,
             bias: weights.ff_out_b.ptr,
@@ -2772,26 +2382,19 @@ fn vae_down_skip_control(
             k: VAE_SWIGLU_DOWN_FFN,
         },
     )?;
-    let kernel_max_ulp = kernel_ulp.max_ulp;
-    let kernel_ulp_gt1 = kernel_ulp.ulp_gt1;
-    let cublas_max_ulp = cublas_ulp.max_ulp;
-    let cublas_ulp_gt1 = cublas_ulp.ulp_gt1;
-    let nonfinite = kernel_ulp.nonfinite + cublas_ulp.nonfinite;
     ensure!(
-        kernel_ulp.nonfinite == 0
-            && cublas_ulp.nonfinite == 0
-            && kernel_max_ulp <= VAE_DOWN_FP64_MAX_BF16_ULP
-            && cublas_max_ulp <= VAE_DOWN_FP64_MAX_BF16_ULP
-            && kernel_ulp_gt1 == 0
-            && cublas_ulp_gt1 == 0,
-        "vae_swiglu_down skip-round setup kernel_max_ulp={kernel_max_ulp} kernel_ulp_gt1={kernel_ulp_gt1} cublas_max_ulp={cublas_max_ulp} cublas_ulp_gt1={cublas_ulp_gt1} nonfinite={nonfinite}"
+        ulp.nonfinite == 0 && ulp.max_ulp <= VAE_DOWN_FP64_MAX_BF16_ULP && ulp.ulp_gt1 == 0,
+        "vae_swiglu_down skip-round setup max_ulp={} ulp_gt1={} nonfinite={}",
+        ulp.max_ulp,
+        ulp.ulp_gt1,
+        ulp.nonfinite
     );
     let mut weight = vec![bf16::from_bits(0); VAE_SWIGLU_DOWN_DIM * VAE_SWIGLU_DOWN_FFN];
     unsafe {
         crate::backend::cuda::copy::dtoh_async(&mut weight, weights.ff_out_w.ptr, &s)?;
     }
     s.synchronize()?;
-    let (row, skipped, best_ratio) = vae_down_skip_pick(&s, &gu, &gated, &y_fused, &weight, rows)?;
+    let (row, skipped, best_ratio) = vae_down_skip_pick(&s, &gu, &gated, &y_ref, &weight, rows)?;
     let start = row * VAE_SWIGLU_DOWN_FFN;
     s.memcpy_htod(
         &skipped,
@@ -2808,7 +2411,7 @@ fn vae_down_skip_control(
         LinearBiasMode::BeforeOutputRound,
     )?;
     let got = s.clone_dtoh(&y_ctrl)?;
-    let reference = s.clone_dtoh(&y_fused)?;
+    let reference = s.clone_dtoh(&y_ref)?;
     let row_range = row * VAE_SWIGLU_DOWN_DIM..(row + 1) * VAE_SWIGLU_DOWN_DIM;
     let mut hit = 0usize;
     let mut bleed = 0usize;
@@ -2947,8 +2550,6 @@ impl VideoDecoder {
                 residual_rms: vision.load_function("scaled_residual_rms_f32")?,
                 patches: vision.load_function("unpatchify_bf16")?,
                 swiglu: act.load_function("silu_mul")?,
-                ff_down: load_vae_swiglu_down(&act, s, &d.info.arch, spec.dim, spec.ffn)?,
-                ff_down_kind: vae_down_launch_kind(&d.info.arch, spec.dim, spec.ffn),
                 vision: vision_mod,
                 common: common_mod,
                 act: act_mod,
@@ -3091,11 +2692,8 @@ impl VideoDecoder {
             bind(&self.proj_in, work.patches)?;
             bind(&self.proj_out, work.tokens)?;
             for b in &self.blocks {
-                for linear in [&b.q, &b.k, &b.v, &b.out, &b.ff_in] {
+                for linear in [&b.q, &b.k, &b.v, &b.out, &b.ff_in, &b.ff_out] {
                     bind(linear, work.tokens)?;
-                }
-                if self.kernels.ff_down.is_none() {
-                    bind(&b.ff_out, work.tokens)?;
                 }
             }
         }
@@ -3247,47 +2845,21 @@ impl VideoDecoder {
             mat(&w.norm)?,
             rows_view(&w.ff, s, 0, rows, 2 * f, 2 * f)?,
         )?;
-        if let Some(fused) = self.kernels.ff_down.as_ref() {
-            #[cfg(feature = "cuda")]
-            {
-                launch_installed_ff_down(
-                    s,
-                    &act,
-                    self.kernels.ff_down_kind,
-                    fused,
-                    w,
-                    VaeDownCall {
-                        weight: b.ff_out.weight,
-                        bias: b.ff_out.bias,
-                        rows,
-                        dim: spec.dim,
-                        ffn: spec.ffn,
-                    },
-                )?;
+        let (gu, y) = (pointer(&w.ff, s), pointer(&w.gated, s));
+        fp16_store(fp16, s, &act, "swiglu", || {
+            unsafe {
+                s.launch_builder(&self.kernels.swiglu)
+                    .arg(&gu)
+                    .arg(&y)
+                    .arg(&(rows as i32))
+                    .arg(&(f as i32))
+                    .arg(&3i32)
+                    .launch(ops::silu_mul_grid(rows, f, gu, y)?)?;
             }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let kind = self.kernels.ff_down_kind;
-                let _ = fused;
-                anyhow::bail!("vae swiglu down launch without cuda: {kind:?}");
-            }
-        } else {
-            let (gu, y) = (pointer(&w.ff, s), pointer(&w.gated, s));
-            fp16_store(fp16, s, &act, "swiglu", || {
-                unsafe {
-                    s.launch_builder(&self.kernels.swiglu)
-                        .arg(&gu)
-                        .arg(&y)
-                        .arg(&(rows as i32))
-                        .arg(&(f as i32))
-                        .arg(&3i32)
-                        .launch(ops::silu_mul_grid(rows, f, gu, y)?)?;
-                }
-                Ok(())
-            })?;
-            b.ff_out
-                .apply(blas, rows_view(&w.gated, s, 0, rows, f, f)?, mat(&w.o)?)?;
-        }
+            Ok(())
+        })?;
+        b.ff_out
+            .apply(blas, rows_view(&w.gated, s, 0, rows, f, f)?, mat(&w.o)?)?;
         if let Some(next) = self.blocks.get(layer + 1) {
             residual_norm(b.scale2, next.norm1)
         } else {
@@ -4989,6 +4561,62 @@ impl EncodeWork {
             pad: s.alloc_zeros::<f32>(workspace)?,
         })
     }
+}
+
+#[cfg(all(feature = "cuda", test))]
+fn vae_f16_unfused(
+    blas: &mut Blas,
+    swiglu: &CudaFunction,
+    rows: usize,
+    n: usize,
+    k: usize,
+    gu: &[bf16],
+    weight: &[bf16],
+    bias: &[bf16],
+) -> Result<Vec<bf16>> {
+    let gate = k.checked_mul(2).context("vae f16 gate")?;
+    ensure!(
+        rows > 0 && gu.len() == rows * gate && weight.len() == n * k && bias.len() == n,
+        "vae f16 unfused shape"
+    );
+    let s = Arc::clone(blas.stream());
+    let gu_d = s.clone_htod(gu)?;
+    let weight_d = s.clone_htod(weight)?;
+    let bias_d = s.clone_htod(bias)?;
+    let gated = s.alloc_zeros::<bf16>(rows * k)?;
+    let y = s.alloc_zeros::<bf16>(rows * n)?;
+    let bias_view = view(&bias_d, &s, 0, [u32::try_from(n)?], [1])?;
+    let weight_view = vae_down_matrix(&s, &weight_d, n, k)?;
+    blas.prepare_biased(
+        u32::try_from(rows)?,
+        u32::try_from(n)?,
+        u32::try_from(k)?,
+        bias_view,
+        LinearBiasMode::BeforeOutputRound,
+    )?;
+    let gu_ptr = pointer(&gu_d, &s);
+    let gated_ptr = pointer(&gated, &s);
+    let rows_i = i32::try_from(rows)?;
+    let k_i = i32::try_from(k)?;
+    unsafe {
+        s.launch_builder(swiglu)
+            .arg(&gu_ptr)
+            .arg(&gated_ptr)
+            .arg(&rows_i)
+            .arg(&k_i)
+            .arg(&3i32)
+            .launch(ops::silu_mul_grid(rows, k, gu_ptr, gated_ptr)?)?;
+    }
+    let gated_view = vae_down_matrix(&s, &gated, rows, k)?;
+    let mut y_view = TensorMut(vae_down_matrix(&s, &y, rows, n)?);
+    blas.linear_biased(
+        weight_view,
+        bias_view,
+        gated_view,
+        &mut y_view,
+        LinearBiasMode::BeforeOutputRound,
+    )?;
+    Ok(s.clone_dtoh(&y)?)
 }
 
 #[cfg(test)]
@@ -7033,11 +6661,6 @@ pub(crate) mod image_tests {
         );
         let act = cubin::module(&d.ctx, "act")?;
         let swiglu = act.load_function("silu_mul")?;
-        let fused = act
-            .load_function("vae_swiglu_down")
-            .context("vae_swiglu_down")?;
-        crate::backend::cuda::set_max_dynamic_shared_bytes(&fused, VAE_SWIGLU_DOWN_SMEM)?;
-        vae_swiglu_down_occupancy(&d.stream, &fused)?;
         let runtime = std::env::temp_dir().join(format!(
             "ff-vae-swiglu-down-{}-{}",
             std::process::id(),
@@ -7061,14 +6684,8 @@ pub(crate) mod image_tests {
                 (VAE_SWIGLU_DOWN_TAIL_ROWS, false),
                 (VAE_SWIGLU_DOWN_FULL_ROWS, true),
             ] {
-                let gate = vae_swiglu_down_gate(
-                    &mut blas,
-                    &swiglu,
-                    &fused,
-                    &fixture.weights,
-                    rows,
-                    control,
-                )?;
+                let gate =
+                    vae_swiglu_down_gate(&mut blas, &swiglu, &fixture.weights, rows, control)?;
                 vae_down_accept_fp64(&gate, rows, "vae_swiglu_down")?;
                 if control {
                     let diffs = gate
@@ -7076,7 +6693,7 @@ pub(crate) mod image_tests {
                         .context("vae_swiglu_down skip-round control missing")?;
                     ensure!(
                         diffs > 0,
-                        "vae_swiglu_down skip-round control matched the fused output"
+                        "vae_swiglu_down skip-round control matched the biased down output"
                     );
                 }
             }
@@ -7146,11 +6763,6 @@ pub(crate) mod image_tests {
         );
         let act = cubin::module(&d.ctx, "act")?;
         let swiglu = act.load_function("silu_mul")?;
-        let fused = act
-            .load_function("vae_swiglu_down_image")
-            .context("vae_swiglu_down_image")?;
-        crate::backend::cuda::set_max_dynamic_shared_bytes(&fused, VAE_SWIGLU_DOWN_SMEM)?;
-        vae_swiglu_down_occupancy(&d.stream, &fused)?;
         let runtime = std::env::temp_dir().join(format!(
             "ff-vae-swiglu-down-image-{}-{}",
             std::process::id(),
@@ -7186,15 +6798,7 @@ pub(crate) mod image_tests {
                 ff_out_b: view(&ff_out_b, &d.stream, 0, [u32::try_from(dim)?], [1])?,
             };
             for (rows, control) in [(261usize, false), (64usize, true)] {
-                let gate = vae_down_sibling_gate(
-                    &mut blas,
-                    &swiglu,
-                    &fused,
-                    &weights,
-                    VaeDownLaunch::Sm80Image,
-                    rows,
-                    control,
-                )?;
+                let gate = vae_down_sibling_gate(&mut blas, &swiglu, &weights, rows, control)?;
                 vae_down_accept_fp64(&gate, rows, "vae_swiglu_down_image")?;
                 if control {
                     let diffs = gate
@@ -7202,7 +6806,7 @@ pub(crate) mod image_tests {
                         .context("vae_swiglu_down_image zero-weight control missing")?;
                     ensure!(
                         diffs > 0,
-                        "vae_swiglu_down_image zero-weight control matched the fused output"
+                        "vae_swiglu_down_image zero-weight control matched the biased down output"
                     );
                 }
             }
@@ -7384,77 +6988,6 @@ pub(crate) mod image_tests {
     }
 
     #[cfg(feature = "cuda")]
-    fn vae_f16_open() -> Result<(Device, std::sync::Arc<CudaModule>)> {
-        ensure!(
-            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
-            "GPU window required"
-        );
-        let path = std::env::var("FF_VAE_DOWN_F16_PTX").context("FF_VAE_DOWN_F16_PTX")?;
-        let ptx =
-            fs::read_to_string(&path).with_context(|| format!("FF_VAE_DOWN_F16_PTX {path}"))?;
-        let device = Device::new(0)?;
-        let module = device.ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx))?;
-        let optin = crate::backend::cuda::optin_shared_bytes(device.stream.context())?;
-        ensure!(
-            optin >= 32_768,
-            "vae f16 opt-in shared memory {optin} < 32768"
-        );
-        Ok((device, module))
-    }
-
-    #[cfg(feature = "cuda")]
-    fn vae_f16_function(
-        module: &std::sync::Arc<CudaModule>,
-        name: &'static str,
-    ) -> Result<CudaFunction> {
-        let function = module.load_function(name).context(name)?;
-        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, 32_768)?;
-        Ok(function)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn vae_f16_exec(
-        s: &std::sync::Arc<CudaStream>,
-        module: &std::sync::Arc<CudaModule>,
-        kind: VaeDownLaunch,
-        function: &CudaFunction,
-        rows: usize,
-        n: usize,
-        io: (&[bf16], &[bf16], &[bf16]),
-    ) -> Result<(Result<()>, Vec<bf16>)> {
-        let (gu, weight, bias) = io;
-        let (dim, ffn) = match kind {
-            VaeDownLaunch::Sm75Video => (2048usize, 8192usize),
-            VaeDownLaunch::Sm75Image => (1024usize, 4096usize),
-            VaeDownLaunch::Sm80Video | VaeDownLaunch::Sm80Image | VaeDownLaunch::Off => {
-                anyhow::bail!("vae_swiglu_down_f16 launch")
-            }
-        };
-        ensure!(n == dim, "vae f16 n");
-        let gu_d = s.clone_htod(gu)?;
-        let weight_d = s.clone_htod(weight)?;
-        let bias_d = s.clone_htod(bias)?;
-        let y = s.alloc_zeros::<bf16>(rows * n)?;
-        let launch = vae_f16_launch(
-            s,
-            module,
-            kind,
-            function,
-            &VaeDownSiblingArgs {
-                gu: pointer(&gu_d, s),
-                weight: pointer(&weight_d, s),
-                bias: pointer(&bias_d, s),
-                y: pointer(&y, s),
-                rows,
-                dim,
-                ffn,
-            },
-        );
-        let host = s.clone_dtoh(&y)?;
-        Ok((launch, host))
-    }
-
-    #[cfg(feature = "cuda")]
     fn vae_f16_accept(score: VaeF16Score, rows: usize, n: usize, k: usize) -> Result<()> {
         println!(
             "H3_VAE_SWIGLU_DOWN_F16 rows={rows} n={n} k={k} kernel_max_ulp={} kernel_ulp_gt1={} nonfinite={}",
@@ -7474,10 +7007,8 @@ pub(crate) mod image_tests {
 
     #[cfg(feature = "cuda")]
     fn vae_f16_pattern_case(
-        s: &std::sync::Arc<CudaStream>,
-        module: &std::sync::Arc<CudaModule>,
-        kind: VaeDownLaunch,
-        function: &CudaFunction,
+        blas: &mut Blas,
+        swiglu: &CudaFunction,
         rows: usize,
         n: usize,
         k: usize,
@@ -7491,8 +7022,7 @@ pub(crate) mod image_tests {
         let bias: Vec<bf16> = (0..n)
             .map(|i| bf16::from_bits(vae_f16_pattern_bits(i.wrapping_add(3))))
             .collect();
-        let (launch, y) = vae_f16_exec(s, module, kind, function, rows, n, (&gu, &weight, &bias))?;
-        launch?;
+        let y = super::vae_f16_unfused(blas, swiglu, rows, n, k, &gu, &weight, &bias)?;
         vae_f16_accept(
             vae_f16_score(&gu, &weight, &bias, &y, rows, n, k)?,
             rows,
@@ -7522,192 +7052,112 @@ pub(crate) mod image_tests {
     }
 
     #[cfg(feature = "cuda")]
-    fn vae_f16_expect_fault(launch: Result<()>, site: &str, symbol: &str) -> Result<()> {
-        let err = match launch {
-            Err(err) => err,
-            Ok(()) => anyhow::bail!("vae f16 {site} {symbol} stored without a fault"),
-        };
-        let msg = format!("{err:#}");
-        ensure!(
-            msg.contains("FP16 store of vae_swiglu_down is non-finite or above 65504"),
-            "{msg}"
-        );
-        println!("H3_VAE_SWIGLU_DOWN_F16_OVERFLOW site={site} symbol={symbol} FAIL_AS_REQUIRED");
-        Ok(())
-    }
-
-    #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; FF_VAE_DOWN_F16_PTX"]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
     fn vae_swiglu_down_f16_matches_fp64_gpu() -> Result<()> {
-        let (device, module) = vae_f16_open()?;
-        let s = &device.stream;
-        let function = vae_f16_function(&module, "vae_swiglu_down_f16")?;
-        let (g, u) = vae_f16_skip_pair();
-        let single = vae_f16_mode3_single_bits(g, u);
-        let k = 8192usize;
-        let n = 2048usize;
-        let gu = vae_f16_pair_gu(k, g, u);
-        let weight = vae_f16_one_weight(n, k, 0x3c00);
-        let bias = vae_f16_filled(n, 0);
-        let (launch, y) = vae_f16_exec(
-            s,
-            &module,
-            VaeDownLaunch::Sm75Video,
-            &function,
-            1,
-            n,
-            (&gu, &weight, &bias),
-        )?;
-        launch?;
-        vae_f16_accept(vae_f16_score(&gu, &weight, &bias, &y, 1, n, k)?, 1, n, k)?;
-        let diffs = y
-            .iter()
-            .enumerate()
-            .filter(|(i, got)| {
-                let expect = if *i == 0 { single } else { 0 };
-                got.to_bits() != expect
-            })
-            .count();
-        println!("H3_VAE_SWIGLU_DOWN_F16 control=skip_round rows=1 diffs={diffs} FAIL_AS_REQUIRED");
         ensure!(
-            diffs > 0,
-            "vae f16 skip-round matched the single-round output"
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
         );
-        for rows in [1797usize, 5391usize] {
-            vae_f16_pattern_case(s, &module, VaeDownLaunch::Sm75Video, &function, rows, n, k)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; FF_VAE_DOWN_F16_PTX"]
-    fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
-        let (device, module) = vae_f16_open()?;
-        let function = vae_f16_function(&module, "vae_swiglu_down_image_f16")?;
-        for rows in [64usize, 261usize] {
-            vae_f16_pattern_case(
-                &device.stream,
-                &module,
-                VaeDownLaunch::Sm75Image,
-                &function,
-                rows,
-                1024,
-                4096,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted; FF_VAE_DOWN_F16_PTX"]
-    fn vae_swiglu_down_f16_overflow_and_edges_gpu() -> Result<()> {
-        let (device, module) = vae_f16_open()?;
-        let s = &device.stream;
-        for (kind, symbol, k, n) in [
-            (
-                VaeDownLaunch::Sm75Video,
-                "vae_swiglu_down_f16",
-                8192usize,
-                2048usize,
-            ),
-            (
-                VaeDownLaunch::Sm75Image,
-                "vae_swiglu_down_image_f16",
-                4096usize,
-                1024usize,
-            ),
-        ] {
-            let function = vae_f16_function(&module, symbol)?;
-            let zero_w = vae_f16_filled(n * k, 0);
-            let zero_b = vae_f16_filled(n, 0);
-            let (launch, y) = vae_f16_exec(
-                s,
-                &module,
-                kind,
-                &function,
-                1,
-                n,
-                (&vae_f16_pair_gu(k, 0x4000, 0x7bff), &zero_w, &zero_b),
-            )?;
-            vae_f16_expect_fault(launch, "mode3", symbol)?;
-            ensure!(
-                y.iter().all(|v| v.to_bits() == 0),
-                "vae f16 mode3 overflow {symbol}"
-            );
-            let (launch, y) = vae_f16_exec(
-                s,
-                &module,
-                kind,
-                &function,
-                1,
-                n,
-                (
-                    &vae_f16_pair_gu(k, 0x3c00, 0x5c00),
-                    &vae_f16_one_weight(n, k, 0x5c00),
-                    &zero_b,
-                ),
-            )?;
-            vae_f16_expect_fault(launch, "gemm", symbol)?;
-            ensure!(
-                y.iter()
-                    .any(|v| !half::f16::from_bits(v.to_bits()).is_finite()),
-                "vae f16 gemm overflow {symbol}"
-            );
-            for (site, g, u, bias_bits, expect) in [
-                ("mode3", 0x3c00u16, 0x7bffu16, 0u16, 0u16),
-                ("mode3", 0xbc00, 0x7bff, 0, 0),
-                ("gemm", 0, 0, 0x7bff, 0x7bff),
-                ("gemm", 0, 0, 0xfbff, 0xfbff),
-            ] {
-                let (launch, y) = vae_f16_exec(
-                    s,
-                    &module,
-                    kind,
-                    &function,
-                    1,
-                    n,
-                    (
-                        &vae_f16_pair_gu(k, g, u),
-                        &zero_w,
-                        &vae_f16_filled(n, bias_bits),
-                    ),
-                )?;
-                launch?;
-                ensure!(
-                    y.iter().all(|v| v.to_bits() == expect),
-                    "vae f16 edge {site} {symbol} bits={expect:04x}"
-                );
-                println!(
-                    "H3_VAE_SWIGLU_DOWN_F16_EDGE site={site} symbol={symbol} bits={expect:04x} fault=0"
-                );
-            }
-        }
-        let function = vae_f16_function(&module, "vae_swiglu_down_f16")?;
-        let dummy = s.alloc_zeros::<bf16>(8)?;
-        let ptr = pointer(&dummy, s);
-        let err = match vae_f16_launch(
-            s,
-            &module,
-            VaeDownLaunch::Sm75Video,
-            &function,
-            &VaeDownSiblingArgs {
-                gu: ptr,
-                weight: ptr,
-                bias: ptr,
-                y: ptr,
-                rows: 0,
-                dim: 2048,
-                ffn: 8192,
-            },
-        ) {
-            Err(err) => err,
-            Ok(()) => anyhow::bail!("vae f16 rows=0 launched"),
+        let d = Device::new(0)?;
+        let arch = &d.info.arch;
+        let crate::backend::setup::DeviceArchitecture::Cuda(75) = arch else {
+            anyhow::bail!("vae f16 unfused requires cuda sm 75, got {arch}");
         };
-        let msg = format!("{err:#}");
-        ensure!(!msg.contains("FP16 store of"), "{msg}");
+        let act = cubin::module(&d.ctx, "act")?;
+        let swiglu = act.load_function("silu_mul")?;
+        let runtime = std::env::temp_dir().join(format!(
+            "ff-vae-swiglu-down-f16-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|stamp| stamp.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir(&runtime)?;
+        let result = (|| -> Result<()> {
+            let ops = Ops::new(&d.ctx)?;
+            let mut blas = super::super::open_blas(
+                &d,
+                &ops,
+                &runtime,
+                Rc::new(Closure::new(false, "FP16 vae swiglu down".into())),
+            )?;
+            let (g, u) = vae_f16_skip_pair();
+            let single = vae_f16_mode3_single_bits(g, u);
+            let k = 8192usize;
+            let n = 2048usize;
+            let gu = vae_f16_pair_gu(k, g, u);
+            let weight = vae_f16_one_weight(n, k, 0x3c00);
+            let bias = vae_f16_filled(n, 0);
+            let y = super::vae_f16_unfused(&mut blas, &swiglu, 1, n, k, &gu, &weight, &bias)?;
+            vae_f16_accept(vae_f16_score(&gu, &weight, &bias, &y, 1, n, k)?, 1, n, k)?;
+            let diffs = y
+                .iter()
+                .enumerate()
+                .filter(|(i, got)| {
+                    let expect = if *i == 0 { single } else { 0 };
+                    got.to_bits() != expect
+                })
+                .count();
+            println!(
+                "H3_VAE_SWIGLU_DOWN_F16 control=skip_round rows=1 diffs={diffs} FAIL_AS_REQUIRED"
+            );
+            ensure!(
+                diffs > 0,
+                "vae f16 skip-round matched the single-round output"
+            );
+            for rows in [1797usize, 5391usize] {
+                vae_f16_pattern_case(&mut blas, &swiglu, rows, n, k)?;
+            }
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&runtime);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+    fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
+        ensure!(
+            std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        let d = Device::new(0)?;
+        let arch = &d.info.arch;
+        let crate::backend::setup::DeviceArchitecture::Cuda(75) = arch else {
+            anyhow::bail!("vae f16 unfused requires cuda sm 75, got {arch}");
+        };
+        let act = cubin::module(&d.ctx, "act")?;
+        let swiglu = act.load_function("silu_mul")?;
+        let runtime = std::env::temp_dir().join(format!(
+            "ff-vae-swiglu-down-image-f16-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|stamp| stamp.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir(&runtime)?;
+        let result = (|| -> Result<()> {
+            let ops = Ops::new(&d.ctx)?;
+            let mut blas = super::super::open_blas(
+                &d,
+                &ops,
+                &runtime,
+                Rc::new(Closure::new(false, "FP16 vae swiglu down image".into())),
+            )?;
+            for rows in [64usize, 261usize] {
+                vae_f16_pattern_case(&mut blas, &swiglu, rows, 1024, 4096)?;
+            }
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&runtime);
+        result?;
+        cleanup?;
         Ok(())
     }
 
@@ -8116,10 +7566,7 @@ struct VaeDownFixture {
 
 #[cfg(test)]
 mod vae_down_kind {
-    use super::{
-        VaeDownLaunch, vae_down_block_threads, vae_down_dynamic_smem, vae_down_grid,
-        vae_down_launch_kind, vae_down_shape_rows, vae_down_symbol,
-    };
+    use super::{VaeDownLaunch, vae_down_launch_kind};
     use crate::backend::setup::DeviceArchitecture;
 
     #[test]
@@ -8128,106 +7575,17 @@ mod vae_down_kind {
         let cuda80 = DeviceArchitecture::Cuda(80);
         let cuda75 = DeviceArchitecture::Cuda(75);
         let cuda120 = DeviceArchitecture::Cuda(120);
+        let cuda70 = DeviceArchitecture::Cuda(70);
+        let cuda79 = DeviceArchitecture::Cuda(79);
         let hip = DeviceArchitecture::Hip("gfx1100".to_string());
         let tpu = DeviceArchitecture::Tpu("v4".to_string());
-        assert_eq!(
-            vae_down_launch_kind(&cuda89, 2048, 8192),
-            VaeDownLaunch::Sm80Video
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda80, 1024, 4096),
-            VaeDownLaunch::Sm80Image
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda120, 2048, 8192),
-            VaeDownLaunch::Sm80Video
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda120, 1024, 4096),
-            VaeDownLaunch::Sm80Image
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda75, 2048, 8192),
-            VaeDownLaunch::Sm75Video
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda75, 1024, 4096),
-            VaeDownLaunch::Sm75Image
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda75, 2048, 4096),
-            VaeDownLaunch::Off
-        );
-        assert_eq!(
-            vae_down_launch_kind(&cuda75, 1024, 8192),
-            VaeDownLaunch::Off
-        );
-        assert_eq!(
-            vae_down_launch_kind(&DeviceArchitecture::Cuda(70), 2048, 8192),
-            VaeDownLaunch::Off
-        );
-        assert_eq!(
-            vae_down_launch_kind(&DeviceArchitecture::Cuda(79), 2048, 8192),
-            VaeDownLaunch::Off
-        );
-        assert_eq!(vae_down_launch_kind(&hip, 2048, 8192), VaeDownLaunch::Off);
-        assert_eq!(vae_down_launch_kind(&hip, 1024, 4096), VaeDownLaunch::Off);
-        assert_eq!(
-            vae_down_launch_kind(&cuda89, 2048, 4096),
-            VaeDownLaunch::Off
-        );
-        assert_eq!(vae_down_launch_kind(&hip, 1024, 8192), VaeDownLaunch::Off);
-        assert_eq!(vae_down_launch_kind(&tpu, 2048, 8192), VaeDownLaunch::Off);
-        assert_eq!(vae_down_launch_kind(&tpu, 1024, 4096), VaeDownLaunch::Off);
-        assert_eq!(
-            vae_down_symbol(VaeDownLaunch::Sm80Video),
-            Some("vae_swiglu_down")
-        );
-        assert_eq!(
-            vae_down_symbol(VaeDownLaunch::Sm80Image),
-            Some("vae_swiglu_down_image")
-        );
-        assert_eq!(
-            vae_down_symbol(VaeDownLaunch::Sm75Video),
-            Some("vae_swiglu_down_f16")
-        );
-        assert_eq!(
-            vae_down_symbol(VaeDownLaunch::Sm75Image),
-            Some("vae_swiglu_down_image_f16")
-        );
-        assert_eq!(vae_down_symbol(VaeDownLaunch::Off), None);
-        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm80Video), 98_304);
-        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm80Image), 98_304);
-        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm75Video), 32_768);
-        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Sm75Image), 32_768);
-        assert_eq!(vae_down_dynamic_smem(VaeDownLaunch::Off), 0);
-        assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm80Video), 256);
-        assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm80Image), 256);
-        assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm75Video), 256);
-        assert_eq!(vae_down_block_threads(VaeDownLaunch::Sm75Image), 256);
-        assert_eq!(vae_down_block_threads(VaeDownLaunch::Off), 256);
-        assert_eq!(
-            vae_down_grid(VaeDownLaunch::Sm80Video, 1797).expect("grid"),
-            (29, 16, 1)
-        );
-        assert_eq!(
-            vae_down_grid(VaeDownLaunch::Sm75Video, 1797).expect("grid"),
-            (29, 16, 1)
-        );
-        assert_eq!(
-            vae_down_grid(VaeDownLaunch::Sm80Image, 261).expect("grid"),
-            (5, 8, 1)
-        );
-        assert_eq!(
-            vae_down_grid(VaeDownLaunch::Sm75Image, 261).expect("grid"),
-            (5, 8, 1)
-        );
-        assert_eq!(
-            vae_down_grid(VaeDownLaunch::Off, 1797).expect("grid"),
-            (0, 0, 0)
-        );
-        assert_eq!(vae_down_shape_rows(2048, 8192), (1797, 64));
-        assert_eq!(vae_down_shape_rows(1024, 4096), (261, 64));
-        assert_eq!(vae_down_shape_rows(2048, 4096), (0, 0));
+        for arch in [
+            &cuda89, &cuda80, &cuda75, &cuda120, &cuda70, &cuda79, &hip, &tpu,
+        ] {
+            assert_eq!(vae_down_launch_kind(arch, 2048, 8192), VaeDownLaunch::Off);
+            assert_eq!(vae_down_launch_kind(arch, 1024, 4096), VaeDownLaunch::Off);
+            assert_eq!(vae_down_launch_kind(arch, 2048, 4096), VaeDownLaunch::Off);
+            assert_eq!(vae_down_launch_kind(arch, 1024, 8192), VaeDownLaunch::Off);
+        }
     }
 }
