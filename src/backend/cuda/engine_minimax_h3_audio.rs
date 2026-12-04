@@ -1671,12 +1671,11 @@ mod tests {
         let sm90 = AudioDecoder::transpose_panel_cap(49_152, 1024)?;
         ensure!(below == 12_288, "cap below sm90 {below}");
         ensure!(sm90 == 12_032, "cap at sm90 {sm90}");
-        ensure!(
-            12_032 <= sm90 && 12_033 > sm90 && 12_288 > sm90,
-            "sm90 rejects 12033"
-        );
-        ensure!(12_033 <= below && 12_288 <= below, "12033 fits below sm90");
-        ensure!(9_216 <= sm90 && 9_216 <= below, "production peak 9216");
+        ensure!(sm90 < 12_033, "12033 exceeds the sm90 cap");
+        ensure!(sm90 < 12_288, "12288 exceeds the sm90 cap");
+        ensure!(12_288 <= below, "12288 fits below sm90");
+        ensure!(9_216 <= sm90, "production peak fits sm90");
+        ensure!(9_216 <= below, "production peak fits below sm90");
         ensure!(
             AudioDecoder::transpose_panel_cap(0, 0).is_err()
                 && AudioDecoder::transpose_panel_cap(1_024, 1_024).is_err()
