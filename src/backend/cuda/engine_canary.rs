@@ -8,7 +8,9 @@ use super::{
     ops,
 };
 use crate::{
-    backend::gpu::{CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PushKernelArg},
+    backend::gpu::{
+        CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView, DevicePtr, PushKernelArg,
+    },
     canary::CanarySpec,
     checkpoint::MappedCheckpoint,
 };
@@ -60,6 +62,7 @@ struct Ops {
     residual: CudaFunction,
     activation: CudaFunction,
     bias: CudaFunction,
+    bias_residual: CudaFunction,
     layer_norm: CudaFunction,
     argmax: CudaFunction,
     finite: CudaFunction,
@@ -68,6 +71,7 @@ struct Ops {
 enum Mark {
     GemmEx,
     Bias,
+    BiasResidual,
     Norm,
     Residual,
     Activation,
@@ -173,6 +177,7 @@ pub struct Canary {
 pub(crate) struct StepTally {
     pub gemm_ex: u64,
     pub bias: u64,
+    pub bias_residual: u64,
     pub norm: u64,
     pub residual: u64,
     pub activation: u64,
@@ -195,6 +200,7 @@ pub(crate) struct StepTally {
 struct Tally {
     gemm_ex: Cell<u64>,
     bias: Cell<u64>,
+    bias_residual: Cell<u64>,
     norm: Cell<u64>,
     residual: Cell<u64>,
     activation: Cell<u64>,
@@ -222,6 +228,7 @@ impl Tally {
         Self {
             gemm_ex: Cell::new(0),
             bias: Cell::new(0),
+            bias_residual: Cell::new(0),
             norm: Cell::new(0),
             residual: Cell::new(0),
             activation: Cell::new(0),
@@ -241,6 +248,7 @@ impl Tally {
         let cell = match kind {
             Mark::GemmEx => &self.gemm_ex,
             Mark::Bias => &self.bias,
+            Mark::BiasResidual => &self.bias_residual,
             Mark::Norm => &self.norm,
             Mark::Residual => &self.residual,
             Mark::Activation => &self.activation,
@@ -269,6 +277,7 @@ impl Tally {
         StepTally {
             gemm_ex: self.gemm_ex.get(),
             bias: self.bias.get(),
+            bias_residual: self.bias_residual.get(),
             norm: self.norm.get(),
             residual: self.residual.get(),
             activation: self.activation.get(),
@@ -291,6 +300,7 @@ impl Tally {
     fn store(&self, host: StepTally) {
         self.gemm_ex.set(host.gemm_ex);
         self.bias.set(host.bias);
+        self.bias_residual.set(host.bias_residual);
         self.norm.set(host.norm);
         self.residual.set(host.residual);
         self.activation.set(host.activation);
@@ -312,6 +322,7 @@ impl StepTally {
         Self {
             gemm_ex: self.gemm_ex - earlier.gemm_ex,
             bias: self.bias - earlier.bias,
+            bias_residual: self.bias_residual - earlier.bias_residual,
             norm: self.norm - earlier.norm,
             residual: self.residual - earlier.residual,
             activation: self.activation - earlier.activation,
@@ -448,10 +459,11 @@ impl Canary {
         let sample = cubin::module(&device.ctx, "sample")?;
         let ops = Ops {
             gather: vision.load_function("vision_row_gather_f32")?,
-            place: vision.load_function("row_place_f32")?,
+            place: vision.load_function("bias_row_place_f32")?,
             residual: speech.load_function("speech_residual_f32")?,
             activation: vision.load_function("activation_f32")?,
             bias: vision.load_function("vision_bias_f32")?,
+            bias_residual: vision.load_function("bias_residual_f32")?,
             layer_norm: common.load_function("q38_layer_norm_f32")?,
             argmax: sample.load_function("argmax_f32")?,
             finite: common.load_function("copy_finite_f32")?,
@@ -532,6 +544,71 @@ impl Canary {
         output: &mut CudaSlice<f32>,
         row0: u32,
     ) -> Result<()> {
+        let destination = self.project_into(input, rows, weight, output, row0)?;
+        let count = rows as usize * weight.output as usize;
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.bias)
+                .arg(&destination)
+                .arg(&weight.bias)
+                .arg(&destination)
+                .arg(&rows)
+                .arg(&weight.output)
+                .launch(ops::flat(count))?;
+            self.mark(Mark::Bias);
+        }
+        Ok(())
+    }
+
+    fn project_residual_into(
+        &self,
+        input: &CudaSlice<f32>,
+        rows: u32,
+        weight: &Linear,
+        hidden: &mut CudaSlice<f32>,
+        projected: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let count = rows as usize * weight.output as usize;
+        ensure!(
+            hidden.len() == count && projected.len() == count,
+            "projection residual length"
+        );
+        let destination = self.project_into(input, rows, weight, projected, 0)?;
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.bias_residual)
+                .arg(&destination)
+                .arg(&weight.bias)
+                .arg(&*hidden)
+                .arg(&(count as u64))
+                .arg(&weight.output)
+                .arg(&1u64)
+                .launch(ops::flat(count))?;
+        }
+        self.mark(Mark::BiasResidual);
+        std::mem::swap(hidden, projected);
+        Ok(())
+    }
+
+    fn project_residual(
+        &self,
+        input: &CudaSlice<f32>,
+        rows: u32,
+        weight: &Linear,
+        hidden: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let mut projected = self.stream.alloc_zeros(hidden.len())?;
+        self.project_residual_into(input, rows, weight, hidden, &mut projected)
+    }
+
+    fn project_into<'a>(
+        &self,
+        input: &CudaSlice<f32>,
+        rows: u32,
+        weight: &Linear,
+        output: &'a mut CudaSlice<f32>,
+        row0: u32,
+    ) -> Result<CudaView<'a, f32>> {
         ensure!(rows > 0, "linear requires rows");
         ensure!(
             input.len() == rows as usize * weight.input as usize,
@@ -569,17 +646,8 @@ impl Canary {
             )
             .result()?;
             self.mark(Mark::GemmEx);
-            self.stream
-                .launch_builder(&self.ops.bias)
-                .arg(&destination)
-                .arg(&weight.bias)
-                .arg(&destination)
-                .arg(&rows)
-                .arg(&weight.output)
-                .launch(ops::flat(count))?;
-            self.mark(Mark::Bias);
         }
-        Ok(())
+        Ok(destination)
     }
 
     fn mark(&self, kind: Mark) {
@@ -738,27 +806,33 @@ impl Canary {
         Ok(output)
     }
 
-    fn place_row(
+    fn project_cache_row(
         &self,
-        src: &CudaSlice<f32>,
+        scratch: &mut RowScratch,
+        weight: &Linear,
         dst: &mut CudaSlice<f32>,
-        row: &CudaSlice<i32>,
-        rows: u32,
     ) -> Result<()> {
-        let width = self.hidden;
+        let width = self.hidden as usize;
+        let extent = MAX_POSITIONS.checked_mul(width).context("KV cache size")?;
         ensure!(
-            src.len() == width as usize && dst.len() == rows as usize * width as usize,
-            "row place length"
+            weight.output == self.hidden
+                && scratch.kv.len() == width
+                && weight.bias.len() == width
+                && dst.len() == extent
+                && scratch.bounds.len() == 2,
+            "KV projection placement geometry"
         );
+        let raw = self.project_into(&scratch.mix, 1, weight, &mut scratch.kv, 0)?;
         unsafe {
             self.stream
                 .launch_builder(&self.ops.place)
-                .arg(src)
+                .arg(&raw)
+                .arg(&weight.bias)
                 .arg(&*dst)
-                .arg(row)
-                .arg(&width)
-                .arg(&rows)
-                .launch(ops::flat(width as usize))?;
+                .arg(&scratch.bounds)
+                .arg(&self.hidden)
+                .arg(&(MAX_POSITIONS as u32))
+                .launch(ops::flat(width))?;
         }
         self.mark(Mark::Place);
         Ok(())
@@ -831,8 +905,7 @@ impl Canary {
                 window: 0,
             },
         )?;
-        let delta = self.linear(&attended, pass.queries, &layer.self_attn.o)?;
-        self.residual(hidden, &delta, 1.0)?;
+        self.project_residual(&attended, pass.queries, &layer.self_attn.o, hidden)?;
         let normed = self.normalize(hidden, pass.queries, &layer.post_norm)?;
         let q = self.linear(&normed, pass.queries, &layer.cross_attn.q)?;
         let k = self.linear(pass.encoder, pass.keys, &layer.cross_attn.k)?;
@@ -850,13 +923,11 @@ impl Canary {
                 window: 0,
             },
         )?;
-        let delta = self.linear(&attended, pass.queries, &layer.cross_attn.o)?;
-        self.residual(hidden, &delta, 1.0)?;
+        self.project_residual(&attended, pass.queries, &layer.cross_attn.o, hidden)?;
         let normed = self.normalize(hidden, pass.queries, &layer.final_norm)?;
         let expanded = self.linear(&normed, pass.queries, &layer.fc1)?;
         let activated = self.activate(&expanded, pass.queries, layer.fc1.output)?;
-        let delta = self.linear(&activated, pass.queries, &layer.fc2)?;
-        self.residual(hidden, &delta, 1.0)?;
+        self.project_residual(&activated, pass.queries, &layer.fc2, hidden)?;
         Ok(())
     }
 
@@ -1098,32 +1169,9 @@ impl Canary {
             &mut cache.scratch.q,
             0,
         )?;
-        self.linear_into(
-            &cache.scratch.mix,
-            1,
-            &self.layers[index].self_attn.k,
-            &mut cache.scratch.kv,
-            0,
-        )?;
-        self.place_row(
-            &cache.scratch.kv,
-            &mut cache.self_k[index],
-            &cache.scratch.bounds,
-            MAX_POSITIONS as u32,
-        )?;
-        self.linear_into(
-            &cache.scratch.mix,
-            1,
-            &self.layers[index].self_attn.v,
-            &mut cache.scratch.kv,
-            0,
-        )?;
-        self.place_row(
-            &cache.scratch.kv,
-            &mut cache.self_v[index],
-            &cache.scratch.bounds,
-            MAX_POSITIONS as u32,
-        )?;
+        let attention = &self.layers[index].self_attn;
+        self.project_cache_row(&mut cache.scratch, &attention.k, &mut cache.self_k[index])?;
+        self.project_cache_row(&mut cache.scratch, &attention.v, &mut cache.self_v[index])?;
         let query = cache.scratch.bound_ptr;
         cache.self_attn.set_length_device(query, query + 4);
         let attended = self.attend_into(
@@ -1144,14 +1192,13 @@ impl Canary {
         );
         cache.self_attn.set_length_device(0, 0);
         attended?;
-        self.linear_into(
+        self.project_residual_into(
             &cache.scratch.attended,
             1,
             &self.layers[index].self_attn.o,
+            &mut cache.scratch.state,
             &mut cache.scratch.delta,
-            0,
         )?;
-        self.residual(&mut cache.scratch.state, &cache.scratch.delta, 1.0)?;
         Ok(())
     }
 
@@ -1185,14 +1232,13 @@ impl Canary {
                 },
             ),
         )?;
-        self.linear_into(
+        self.project_residual_into(
             &cache.scratch.attended,
             1,
             &self.layers[index].cross_attn.o,
+            &mut cache.scratch.state,
             &mut cache.scratch.delta,
-            0,
         )?;
-        self.residual(&mut cache.scratch.state, &cache.scratch.delta, 1.0)?;
         Ok(())
     }
 
@@ -1217,14 +1263,13 @@ impl Canary {
             width,
             &mut cache.scratch.activated,
         )?;
-        self.linear_into(
+        self.project_residual_into(
             &cache.scratch.activated,
             1,
             &self.layers[index].fc2,
+            &mut cache.scratch.state,
             &mut cache.scratch.delta,
-            0,
         )?;
-        self.residual(&mut cache.scratch.state, &cache.scratch.delta, 1.0)?;
         Ok(())
     }
 
@@ -1435,8 +1480,12 @@ impl Canary {
                     window: 0,
                 },
             )?;
-            let delta = self.linear(&attended, queries, &self.layers[index].self_attn.o)?;
-            self.residual(&mut hidden, &delta, 1.0)?;
+            self.project_residual(
+                &attended,
+                queries,
+                &self.layers[index].self_attn.o,
+                &mut hidden,
+            )?;
             let normed = self.normalize(&hidden, queries, &self.layers[index].post_norm)?;
             let q = self.linear(&normed, queries, &self.layers[index].cross_attn.q)?;
             let attended = self.attend(
@@ -1452,13 +1501,16 @@ impl Canary {
                     window: 0,
                 },
             )?;
-            let delta = self.linear(&attended, queries, &self.layers[index].cross_attn.o)?;
-            self.residual(&mut hidden, &delta, 1.0)?;
+            self.project_residual(
+                &attended,
+                queries,
+                &self.layers[index].cross_attn.o,
+                &mut hidden,
+            )?;
             let normed = self.normalize(&hidden, queries, &self.layers[index].final_norm)?;
             let expanded = self.linear(&normed, queries, &self.layers[index].fc1)?;
             let activated = self.activate(&expanded, queries, self.layers[index].fc1.output)?;
-            let delta = self.linear(&activated, queries, &self.layers[index].fc2)?;
-            self.residual(&mut hidden, &delta, 1.0)?;
+            self.project_residual(&activated, queries, &self.layers[index].fc2, &mut hidden)?;
         }
         cache.filled = filled_after;
         Ok(hidden)
