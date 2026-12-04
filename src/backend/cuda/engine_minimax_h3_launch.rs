@@ -1,3 +1,4 @@
+use super::platform::{self, finish_fp16_store_at, prepare_fp16_store_at};
 use super::storage::{
     BlockLinear, BlockWeights, FF_IN, FF_OUT, FFN_CHUNK_ROWS, FfnBlockProfile, FfnPlan, FfnStorage,
     K, OUT, Q, V, VectorWeight, ffn_chunk, ffn_projection_family, matrix,
@@ -359,29 +360,7 @@ impl BlockWork {
     /// chunks.
     pub(crate) fn prepare<const LORA: bool>(&self, blas: &Blas, spec: &H3Spec) -> Result<()> {
         let (h, width, f, r) = (spec.hidden, spec.heads * spec.head_dim, spec.ffn, self.rank);
-        #[cfg(feature = "cuda")]
-        let base_family = blas.bf16_row_family();
-        #[cfg(not(feature = "cuda"))]
-        let base_family = false;
-        #[cfg(feature = "cuda")]
-        if base_family {
-            blas.bind_base_ffn_family(
-                crate::backend::setup::LinearShape {
-                    rows: FFN_CHUNK_ROWS,
-                    output: 2 * f,
-                    input: h,
-                },
-                false,
-            )?;
-            blas.bind_base_ffn_family(
-                crate::backend::setup::LinearShape {
-                    rows: FFN_CHUNK_ROWS,
-                    output: h,
-                    input: f,
-                },
-                true,
-            )?;
-        }
+        let base_family = platform::bind_base_ffn_family(blas, h, f)?;
         let mut shapes = vec![(self.rows, width, h, false), (self.rows, h, width, false)];
         if LORA {
             shapes.extend([(self.rows, 3 * r, h, false), (self.rows, r, width, false)]);
@@ -494,10 +473,7 @@ impl BlockWork {
             plan.launches = stored_launches;
             return Ok(plan);
         }
-        #[cfg(feature = "cuda")]
-        let base_family = blas.bf16_row_family();
-        #[cfg(not(feature = "cuda"))]
-        let base_family = false;
+        let base_family = platform::bf16_row_family(blas);
         let kept = profile.kept_blocks.max(1) as f64;
         let mut dense_flops = 0.0f64;
         for (rows, count) in [(chunk, self.rows / chunk), (self.rows % chunk, 1)] {
@@ -752,7 +728,6 @@ impl BlockWork {
             "residual",
         )?;
         self.chunk = plan.chunk;
-        #[cfg(feature = "cuda")]
         if self.wide.is_some() {
             self.prepare_wide(blas, spec)?;
         }
@@ -762,10 +737,7 @@ impl BlockWork {
         );
         self.fixed_lora = true;
         self.prepare::<LORA>(blas, spec)?;
-        #[cfg(feature = "cuda")]
-        let per_m_lower_wave = !blas.bf16_row_family();
-        #[cfg(not(feature = "cuda"))]
-        let per_m_lower_wave = true;
+        let per_m_lower_wave = !platform::bf16_row_family(blas);
         if per_m_lower_wave && profile.has_dense_ffn() {
             for rows in [self.chunk, self.rows % self.chunk]
                 .into_iter()
@@ -1337,21 +1309,7 @@ fn wide_dense(
         BlockLinear::Int8 { .. } => bail!("sm75 F32 residual has no int8 down"),
         BlockLinear::LowRank { .. } => bail!("sm75 F32 residual requires a dense projection"),
     };
-    #[cfg(feature = "cuda")]
-    {
-        match device_scale {
-            None => c.blas.linear_wide_f32(weight, x, &mut TensorMut(y)),
-            Some((alpha, beta)) => {
-                c.blas
-                    .linear_wide_f32_device(weight, x, &mut TensorMut(y), alpha, beta)
-            }
-        }
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (c, weight, x, y, device_scale);
-        bail!("sm75 F32 residual is CUDA-only");
-    }
+    platform::wide_dense(c, weight, x, y, device_scale)
 }
 
 pub(super) fn bind_low_precision(
@@ -2031,14 +1989,10 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
             ptrs.rotate = rotate[index];
             ptrs
         });
-        #[cfg(feature = "cuda")]
-        if let BlockLinear::Dense { weight, .. } = &w.linears[index]
-            && wide.is_none()
-            && c.blas.bf16_row_family()
+        if let Some(result) =
+            platform::dense_row_projection(c, &w.linears[index], wide.is_none(), x, y)
         {
-            return c
-                .blas
-                .linear_row_family(*weight, x, &mut TensorMut(y), 1.0, 0.0);
+            return result;
         }
         w.apply_projection(c, index, x, y, scratch)
     };
@@ -2274,17 +2228,16 @@ pub(super) struct ModulateRows {
 }
 
 // Only FP16-store targets (CUDA below sm80) define ff_fp16_store_fault in kernels.
+#[cfg(any(feature = "cuda", test))]
 #[derive(Default)]
 pub(super) struct Fp16StoreTracker {
     depth: usize,
-    #[cfg(any(feature = "cuda", test))]
     stream: Option<usize>,
-    #[cfg(any(feature = "cuda", test))]
     pub(super) armed: Vec<(usize, &'static str)>,
 }
 
+#[cfg(any(feature = "cuda", test))]
 impl Fp16StoreTracker {
-    #[cfg(any(feature = "cuda", test))]
     pub(super) fn begin(&mut self, stream: usize) -> Result<()> {
         if let Some(bound) = self.stream {
             ensure!(bound == stream, "FP16 store batch spans multiple streams");
@@ -2295,12 +2248,10 @@ impl Fp16StoreTracker {
         Ok(())
     }
 
-    #[cfg(any(feature = "cuda", test))]
     pub(super) fn is_active(&self) -> bool {
         self.depth > 0
     }
 
-    #[cfg(any(feature = "cuda", test))]
     pub(super) fn check_stream(&self, stream: usize) -> Result<()> {
         ensure!(
             self.stream == Some(stream),
@@ -2309,12 +2260,10 @@ impl Fp16StoreTracker {
         Ok(())
     }
 
-    #[cfg(any(feature = "cuda", test))]
-    fn is_armed(&self, key: usize) -> bool {
+    pub(super) fn is_armed(&self, key: usize) -> bool {
         self.armed.iter().any(|&(existing, _)| existing == key)
     }
 
-    #[cfg(any(feature = "cuda", test))]
     pub(super) fn arm_key(&mut self, key: usize, label: &'static str) -> bool {
         if self.is_armed(key) {
             return false;
@@ -2323,7 +2272,6 @@ impl Fp16StoreTracker {
         true
     }
 
-    #[cfg(any(feature = "cuda", test))]
     pub(super) fn finish_keys(
         &mut self,
         stream: usize,
@@ -2344,7 +2292,6 @@ impl Fp16StoreTracker {
     pub(super) fn unwind(&mut self) {
         if self.depth > 0 {
             self.depth -= 1;
-            #[cfg(any(feature = "cuda", test))]
             if self.depth == 0 {
                 self.stream = None;
                 self.armed.clear();
@@ -2362,244 +2309,6 @@ pub(super) fn check_fp16_fault_words(stage: &str, faults: &[(&str, [u8; 4])]) ->
         );
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct Fp16StoreBatchState {
-    tracker: Fp16StoreTracker,
-    #[cfg(feature = "cuda")]
-    modules: Vec<Arc<CudaModule>>,
-}
-
-thread_local! {
-    static FP16_STORE_BATCH: std::cell::RefCell<Fp16StoreBatchState> =
-        std::cell::RefCell::new(Fp16StoreBatchState::default());
-}
-
-#[cfg(feature = "cuda")]
-fn reset_fp16_fault_latch(s: &Arc<CudaStream>, module: &Arc<CudaModule>) -> Result<()> {
-    cubin::prepare_fp16_store_at(true, s, module)
-}
-
-#[cfg(feature = "cuda")]
-fn read_and_reset_fp16_fault_latch(
-    s: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
-) -> Result<[u8; 4]> {
-    cubin::read_and_reset_fp16_store_fault(s, module)
-}
-
-/// Scoped sm75 sticky-fault batch: clears each module's `ff_fp16_store_fault` once and reads once at finish.
-pub(in super::super) struct Fp16StoreBatch {
-    active: bool,
-    stage: &'static str,
-}
-
-impl Fp16StoreBatch {
-    pub(in super::super) fn begin(
-        enabled: bool,
-        s: &Arc<CudaStream>,
-        stage: &'static str,
-    ) -> Result<Self> {
-        if !enabled {
-            return Ok(Self {
-                active: false,
-                stage,
-            });
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (s, stage);
-            bail!("FP16 store check requires CUDA");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let sid = s.cu_stream() as usize;
-            FP16_STORE_BATCH.with(|cell| cell.borrow_mut().tracker.begin(sid))?;
-            Ok(Self {
-                active: true,
-                stage,
-            })
-        }
-    }
-
-    pub(in super::super) fn arm(
-        &self,
-        s: &Arc<CudaStream>,
-        modules: &[(&Arc<CudaModule>, &'static str)],
-    ) -> Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (s, modules);
-            bail!("FP16 store check requires CUDA");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let sid = s.cu_stream() as usize;
-            for &(module, label) in modules {
-                let key = Arc::as_ptr(module) as usize;
-                let already_armed = FP16_STORE_BATCH.with(|cell| -> Result<bool> {
-                    let state = cell.borrow();
-                    state.tracker.check_stream(sid)?;
-                    Ok(state.tracker.is_armed(key))
-                })?;
-                if already_armed {
-                    continue;
-                }
-                reset_fp16_fault_latch(s, module)?;
-                FP16_STORE_BATCH.with(|cell| {
-                    let mut state = cell.borrow_mut();
-                    if state.tracker.arm_key(key, label) {
-                        state.modules.push(Arc::clone(module));
-                    }
-                });
-            }
-            Ok(())
-        }
-    }
-
-    pub(in super::super) fn finish(mut self, s: &Arc<CudaStream>) -> Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            self.active = false;
-            let _ = (s, self.stage);
-            FP16_STORE_BATCH.with(|cell| cell.borrow_mut().tracker.unwind());
-            bail!("FP16 store check requires CUDA");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let sid = s.cu_stream() as usize;
-            let drained = FP16_STORE_BATCH.with(|cell| -> Result<Option<_>> {
-                let mut state = cell.borrow_mut();
-                let Some(keys) = state.tracker.finish_keys(sid)? else {
-                    return Ok(None);
-                };
-                let modules = std::mem::take(&mut state.modules);
-                Ok(Some((keys, modules)))
-            })?;
-            self.active = false;
-            let Some((keys, modules)) = drained else {
-                return Ok(());
-            };
-            let mut results = Vec::with_capacity(keys.len());
-            let mut read_error = None;
-            for ((_, label), module) in keys.into_iter().zip(modules) {
-                match read_and_reset_fp16_fault_latch(s, &module) {
-                    Ok(word) => results.push((label, word)),
-                    Err(err) if read_error.is_none() => read_error = Some(err),
-                    Err(_) => {}
-                }
-            }
-            if let Some(err) = read_error {
-                return Err(err);
-            }
-            check_fp16_fault_words(self.stage, &results)
-        }
-    }
-}
-
-impl Drop for Fp16StoreBatch {
-    fn drop(&mut self) {
-        if self.active {
-            FP16_STORE_BATCH.with(|cell| {
-                let mut state = cell.borrow_mut();
-                state.tracker.unwind();
-                #[cfg(feature = "cuda")]
-                if !state.tracker.is_active() {
-                    state.modules.clear();
-                }
-            });
-        }
-    }
-}
-
-pub(in super::super) fn prepare_fp16_store_at(
-    fp16_store: bool,
-    s: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
-    label: &'static str,
-) -> Result<()> {
-    if !fp16_store {
-        return Ok(());
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (s, module, label);
-        bail!("FP16 store check requires CUDA");
-    }
-    #[cfg(feature = "cuda")]
-    {
-        let key = Arc::as_ptr(module) as usize;
-        let sid = s.cu_stream() as usize;
-        let (batched, already_armed) = FP16_STORE_BATCH.with(|cell| -> Result<(bool, bool)> {
-            let state = cell.borrow();
-            if !state.tracker.is_active() {
-                return Ok((false, false));
-            }
-            state.tracker.check_stream(sid)?;
-            Ok((true, state.tracker.is_armed(key)))
-        })?;
-        if already_armed {
-            return Ok(());
-        }
-        reset_fp16_fault_latch(s, module)?;
-        if batched {
-            FP16_STORE_BATCH.with(|cell| {
-                let mut state = cell.borrow_mut();
-                if state.tracker.is_active() && state.tracker.arm_key(key, label) {
-                    state.modules.push(Arc::clone(module));
-                }
-            });
-        }
-        Ok(())
-    }
-}
-
-pub(in super::super) fn finish_fp16_store_at(
-    fp16_store: bool,
-    s: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
-    tensor: &str,
-) -> Result<()> {
-    if !fp16_store {
-        return Ok(());
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (s, module, tensor);
-        bail!("FP16 store check requires CUDA");
-    }
-    #[cfg(feature = "cuda")]
-    {
-        let sid = s.cu_stream() as usize;
-        let batched = FP16_STORE_BATCH.with(|cell| -> Result<bool> {
-            let state = cell.borrow();
-            if !state.tracker.is_active() {
-                return Ok(false);
-            }
-            state.tracker.check_stream(sid)?;
-            ensure!(
-                state.tracker.is_armed(Arc::as_ptr(module) as usize),
-                "FP16 store finished for unarmed module {tensor}"
-            );
-            Ok(true)
-        })?;
-        if batched {
-            return Ok(());
-        }
-        let word = read_and_reset_fp16_fault_latch(s, module)?;
-        ensure!(
-            word == [0u8; 4],
-            "FP16 store of {tensor} is non-finite or above 65504"
-        );
-        Ok(())
-    }
 }
 
 impl BlockKernels {

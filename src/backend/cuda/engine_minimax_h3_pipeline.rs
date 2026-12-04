@@ -608,11 +608,7 @@ fn prepare_transformer(
     choose: &mut super::VideoPlacementChooser<'_>,
 ) -> Result<VideoTransformer> {
     let hyperflow = spec.is_hyperflow()?;
-    #[cfg(feature = "cuda")]
-    ensure!(
-        !hyperflow || spec.int8_convrot.is_some(),
-        "CUDA HyperFlow requires fl2va_int8_convrot"
-    );
+    super::platform::check_hyperflow_storage(hyperflow, spec)?;
     let (source_dir, manifest) = transformer_source((transformer, gguf), spec)?;
     let adapter = lora
         .map(|lora| -> Result<_> {
@@ -830,11 +826,7 @@ fn run_mode<const SETUP_ONLY: bool>(
         &std::fs::read(&config).with_context(|| format!("read {}", config.display()))?,
     )?)?;
     let hyperflow = spec.is_hyperflow()?;
-    #[cfg(feature = "cuda")]
-    ensure!(
-        !hyperflow || spec.int8_convrot.is_some(),
-        "CUDA HyperFlow requires fl2va_int8_convrot"
-    );
+    super::platform::check_hyperflow_storage(hyperflow, &spec)?;
     ensure!(
         hyperflow == lora.is_none() && (!hyperflow || gguf.is_none()),
         "HyperFlow requires stored fl2va weights without LoRA or GGUF; MiniMax-H3 requires LoRA"

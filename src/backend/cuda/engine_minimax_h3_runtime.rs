@@ -1,21 +1,22 @@
 #[cfg(test)]
 use super::placement::{PlacementFacts, choose_single_video_dit, trace_placement_pool};
 use super::{
-    budget_fill::{DenseTier, Element, H3Budget, open_blas, upload_runtime_half},
+    budget_fill::{DenseTier, Element, H3Budget, upload_runtime_half},
     launch::{
-        BlockContext, BlockKernels, BlockWork, Conditioning, Fp16StoreBatch, GatedAddRms,
-        HIDDEN_NORM_THREADS, HeadRows, Modulation, NormRows, Scale2Sources, bind_low_precision,
-        block_forward, block_forward_tail, forward_block, fuse_cross_block, pointer, projection,
+        BlockContext, BlockKernels, BlockWork, Conditioning, GatedAddRms, HIDDEN_NORM_THREADS,
+        HeadRows, Modulation, NormRows, Scale2Sources, bind_low_precision, block_forward,
+        block_forward_tail, forward_block, fuse_cross_block, pointer, projection,
         projection_from_view, projection_product, rows_view, scale2_tail,
     },
     pipeline,
     placement::{
         ImagePlacementArgs, ImagePlacementChooser, Placement, StageLayers, VideoPlacementArgs,
-        VideoPlacementChooser, bind_layers, charge_low_precision_attention,
-        choose_single_image_dit, dense_sizing, place_layers, place_projection, place_stored_layers,
-        preload_resident_dense_storage, preload_stored_resident_linears, require_resident_norms,
-        resident_block_names, stored_allocation_bytes, stored_allocation_costs, stored_layer_table,
+        VideoPlacementChooser, bind_layers, choose_single_image_dit, dense_sizing, place_layers,
+        place_projection, place_stored_layers, preload_resident_dense_storage,
+        preload_stored_resident_linears, require_resident_norms, resident_block_names,
+        stored_allocation_bytes, stored_allocation_costs, stored_layer_table,
     },
+    platform::{Fp16StoreBatch, ImageWide, charge_low_precision_attention, open_blas},
     storage::{
         AdalnTable, BlockWeights, BoundFfn, FF_IN, FF_OUT, FFN_CHUNK_ROWS, FfnBlockProfile,
         FfnPlan, GgufFp16Check, LINEAR_ROLES, MatrixLayout, OUT, Source, matrix, matrix_layout,
@@ -899,12 +900,9 @@ impl Dit {
             #[cfg(test)]
             refiner_trace: None,
         };
-        #[cfg(feature = "cuda")]
         if !hyperflow && !d.info.arch.fp16_stored_half() {
             dit.qualify_projections(blas, table)?;
         }
-        #[cfg(not(feature = "cuda"))]
-        let _ = table;
         Ok(dit)
     }
 
@@ -1336,28 +1334,6 @@ pub(crate) struct ImageStepInputs<'a> {
 
 /// Image transformer over one `[text | reference | generated]` layout. No audio projection and no LoRA. Six F32
 /// `pdd_proj_out` heads; head `k` is evaluation `k`. The block matrices are placed by `DensePlacement`.
-pub(super) struct ImageWide {
-    pub(super) x: CudaSlice<f32>,
-    #[cfg(feature = "cuda")]
-    text: CudaSlice<f32>,
-    /// `[max_abs, alpha, beta]`. Beta stays 0.
-    #[cfg(feature = "cuda")]
-    scale: CudaSlice<f32>,
-}
-
-impl ImageWide {
-    fn device_bytes(&self) -> usize {
-        #[cfg(feature = "cuda")]
-        {
-            (self.x.len() + self.text.len() + self.scale.len()) * 4
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            self.x.len() * 4
-        }
-    }
-}
-
 pub(crate) struct ImageDit {
     text_rows: usize,
     image_rows: usize,
@@ -1520,13 +1496,7 @@ impl ImageDit {
         let wide_storage = if wide_residual {
             work.wide = Some(s.alloc_zeros::<f32>(rows * h)?);
             text_work.wide = Some(s.alloc_zeros::<f32>(text_rows * h)?);
-            Some(ImageWide {
-                x: s.alloc_zeros::<f32>(rows * h)?,
-                #[cfg(feature = "cuda")]
-                text: s.alloc_zeros::<f32>(text_rows * h)?,
-                #[cfg(feature = "cuda")]
-                scale: s.alloc_zeros::<f32>(3)?,
-            })
+            Some(ImageWide::new(s, rows * h, text_rows * h)?)
         } else {
             None
         };
@@ -1665,15 +1635,8 @@ impl ImageDit {
         }
         s.synchronize()?;
         require_resident_norms(s, &blocks, &norm_out, h)?;
-        #[cfg(feature = "cuda")]
         if wide_residual {
-            blas.prepare_biased_f32(
-                u32::try_from(text_rows)?,
-                u32::try_from(h)?,
-                u32::try_from(spec.text_dim)?,
-                vector(&context[1], s)?,
-            )?;
-            text_work.prepare_wide(blas, spec)?;
+            super::platform::prepare_image_wide(blas, spec, text_rows, s, &context[1], &text_work)?;
         }
         Ok(Self {
             text_rows,
@@ -1774,13 +1737,8 @@ impl ImageDit {
         head: usize,
         inputs: &ImageStepInputs<'_>,
     ) -> Result<()> {
-        #[cfg(feature = "cuda")]
         if self.wide.is_some() {
             return self.step_wide(c, adaln, (pairs, timesteps), head, inputs);
-        }
-        #[cfg(not(feature = "cuda"))]
-        if self.wide.is_some() {
-            bail!("sm75 F32 residual is CUDA-only");
         }
         if let Some(tier) = self.tier.as_mut() {
             tier.ready()?;

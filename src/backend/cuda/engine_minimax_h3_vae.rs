@@ -2615,13 +2615,14 @@ impl VideoDecoder {
         debug_assert!(work.batch <= cap);
         for &(active, _) in &work.attention {
             let mut bind = |linear: &Linear<bf16>, stride| {
-                #[cfg(feature = "cuda")]
-                if work.batch != cap {
-                    return blas.prepare_biased_group(
-                        (active * stride, cap * stride),
-                        linear.weight.shape,
-                        linear.bias,
-                    );
+                if let Some(result) = super::platform::bind_vae_group(
+                    blas,
+                    (work.batch, cap),
+                    (active, stride),
+                    linear.weight.shape,
+                    linear.bias,
+                ) {
+                    return result;
                 }
                 linear.bind(blas, active * stride)
             };
