@@ -5,7 +5,7 @@ use super::Device;
 use super::blas::Blas;
 use super::contracts::{Tensor, TensorMut, view};
 use super::copy::{htod_async, pinned_zeros};
-use super::flash::{Flash, Query, Shape};
+use super::flash::{Flash, Query, RowWindow, RowWindows, Shape};
 use super::mhc::{HcCombOrientation, HcParams, HcRounding, HcUpdate, MhcOps};
 use crate::backend::gpu::{
     CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
@@ -341,7 +341,6 @@ struct Kernels {
     adapter: CudaFunction,
     norm_f32x: CudaFunction,
     residual: CudaFunction,
-    gather: CudaFunction,
     route: CudaFunction,
     slot_counts: CudaFunction,
     slot_scatter: CudaFunction,
@@ -1054,8 +1053,6 @@ impl Runtime {
             adapter: act.load_function("add_bias_f32_head_to_bf16")?,
             norm_f32x: norm.load_function("rms_norm_offset_f32x")?,
             residual: act.load_function("residual_add_f32_bf16")?,
-            gather: super::cubin::module(&device.ctx, "vision_ops")?
-                .load_function("gather_head_major_b16")?,
             route: route.load_function("moe_route_heads_sigmoid_f32")?,
             slot_counts: route.load_function("moe_route_slot_counts")?,
             slot_scatter: route.load_function("moe_route_slot_scatter")?,

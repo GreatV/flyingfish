@@ -2878,19 +2878,3 @@ extern "C" __global__ void avg_down_frame_f32(
         y[i] = sum / float(g);
     }
 }
-
-// Head-major row gather: dst [heads, total, dim] = src [heads, capacity, dim] at rows index[j],
-// 16-bit values copied bit for bit.
-extern "C" __global__ void gather_head_major_b16(
-    const __nv_bfloat16* src, const int* index, __nv_bfloat16* dst, uint32_t heads,
-    uint32_t capacity, uint32_t dim, uint32_t total) {
-    if (!vision_flat_launch() || !src || !index || !dst || !heads || !capacity || !dim || !total) { __trap(); return; }
-    const uint64_t count = uint64_t(heads) * total * dim;
-    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * 256) {
-        const uint64_t d = i % dim, j = (i / dim) % total, h = i / (uint64_t(dim) * total);
-        const int row = index[j];
-        if (row < 0 || uint32_t(row) >= capacity) { __trap(); return; }
-        dst[i] = src[(h * capacity + uint64_t(row)) * dim + d];
-    }
-}
