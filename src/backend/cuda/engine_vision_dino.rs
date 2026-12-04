@@ -1,10 +1,10 @@
 #[cfg(feature = "cuda")]
 use super::bail;
 use super::{
-    AffineWeights, Arc, BiasedWeight, Blas, CommonOpsRef, Context, CudaFunction, CudaSlice,
-    CudaStream, Device, DevicePtr, Flash, LinearBiasMode, PushKernelArg, Result, SafetensorsLoader,
-    Score, Shape, Tensor, TensorMut, UnbiasedWeight, bf16, cubin, dense, dense_at, ensure, grid,
-    load_affine_weights, load_biased_weight, size_of, stage_view,
+    AffineWeights, Arc, BiasedWeight, Blas, CommonOpsRef, Context, CudaContext, CudaFunction,
+    CudaModule, CudaSlice, CudaStream, Device, DevicePtr, Flash, LinearBiasMode, PushKernelArg,
+    Result, SafetensorsLoader, Score, Shape, Tensor, TensorMut, UnbiasedWeight, bf16, cubin, dense,
+    dense_at, ensure, grid, load_affine_weights, load_biased_weight, size_of, stage_view,
 };
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -259,6 +259,77 @@ pub(super) struct DinoWorkspace<T: DinoScalar> {
     pub(super) completed_encodes: u64,
 }
 
+pub(super) struct DinoKernels {
+    add: CudaFunction,
+    unit_norm: CudaFunction,
+    ordered_linear: CudaFunction,
+    rotary_prefix: CudaFunction,
+    patch_rows: CudaFunction,
+    pub(super) gelu: CudaFunction,
+    channel_scale_residual: CudaFunction,
+    layer_norm_f32: CudaFunction,
+    upcast_f32: CudaFunction,
+    silu_mul_split: CudaFunction,
+}
+
+impl DinoKernels {
+    fn bind<T: DinoScalar>(
+        ctx: &Arc<CudaContext>,
+        vis_mod: &Arc<CudaModule>,
+        common: &CommonOpsRef,
+        clip: bool,
+    ) -> Result<Self> {
+        let q38_mod = common.q38_common_module();
+        let act_mod = common.act_module();
+        let norm_mod = cubin::module(ctx, "norm")?;
+        let rope_mod = cubin::module(ctx, "rope")?;
+        Ok(Self {
+            add: cubin::bind(q38_mod, "q38_common", "add_scale_f32")?,
+            unit_norm: cubin::bind(&norm_mod, "norm", "l2_norm_scale_f32")?,
+            ordered_linear: cubin::bind(vis_mod, "vision_ops", "linear_ordered_f32")?,
+            rotary_prefix: cubin::bind(
+                &rope_mod,
+                "rope",
+                if T::F32 {
+                    "rotary_prefix_kv_f32"
+                } else {
+                    "rotary_prefix_kv"
+                },
+            )?,
+            patch_rows: cubin::bind(
+                vis_mod,
+                "vision_ops",
+                if T::F32 {
+                    "vision_patch_rows_f32"
+                } else {
+                    "vision_patch_rows"
+                },
+            )?,
+            gelu: cubin::bind(
+                vis_mod,
+                "vision_ops",
+                if clip {
+                    "vision_bias_quick_gelu_f32"
+                } else {
+                    "vision_bias_gelu_f32"
+                },
+            )?,
+            channel_scale_residual: cubin::bind(
+                q38_mod,
+                "q38_common",
+                if T::F32 {
+                    "channel_scale_residual_f32"
+                } else {
+                    "channel_scale_residual_bf16"
+                },
+            )?,
+            layer_norm_f32: cubin::bind(q38_mod, "q38_common", "q38_layer_norm_f32")?,
+            upcast_f32: cubin::bind(vis_mod, "vision_ops", "vision_upcast_f32")?,
+            silu_mul_split: cubin::bind(act_mod, "act", "silu_mul_split")?,
+        })
+    }
+}
+
 pub(super) struct DinoEncoder<T: DinoScalar> {
     pub(super) cfg: VisionEncoderConfig,
     pub(super) image_side: u32,
@@ -266,21 +337,12 @@ pub(super) struct DinoEncoder<T: DinoScalar> {
     positions: CudaSlice<T>,
     pre_norm: Option<AffineWeights<T>>,
     unit_gamma: CudaSlice<f32>,
-    add: CudaFunction,
-    unit_norm: CudaFunction,
     patch_embed: BiasedWeight<T>,
-    ordered_linear: CudaFunction,
     pub(super) layers: Vec<VisionEncoderLayer<T>>,
     final_norm: AffineWeights<T>,
     common: CommonOpsRef,
-    rotary_prefix: CudaFunction,
-    patch_rows: CudaFunction,
-    pub(super) gelu: CudaFunction,
     final_affine: bool,
-    channel_scale_residual: CudaFunction,
-    layer_norm_f32: CudaFunction,
-    upcast_f32: CudaFunction,
-    silu_mul_split: CudaFunction,
+    pub(super) kernels: DinoKernels,
 }
 
 pub struct DinoV3Output {
@@ -310,7 +372,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         );
         let vis_mod = cubin::module(&device.ctx, "vision_ops")?;
         let f32_bias = if T::F32 {
-            Some(vis_mod.load_function("vision_bias_f32")?)
+            Some(cubin::bind(&vis_mod, "vision_ops", "vision_bias_f32")?)
         } else {
             None
         };
@@ -631,8 +693,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
             },
             completed_encodes: 0,
         };
-        let q38_mod = cubin::module(&device.ctx, "q38_common")?;
-        let act_mod = cubin::module(&device.ctx, "act")?;
+        let kernels = DinoKernels::bind::<T>(&device.ctx, &vis_mod, &common, clip)?;
         ensure!(
             absolute || rope_host.len() == rows_u * (head_dim as usize),
             "DINOv3 RoPE table length {} != rows x head_dim",
@@ -662,38 +723,12 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 } else {
                     Vec::new()
                 })?,
-                add: q38_mod.load_function("add_scale_f32")?,
-                unit_norm: cubin::module(&device.ctx, "norm")?
-                    .load_function("l2_norm_scale_f32")?,
                 patch_embed,
-                ordered_linear: vis_mod.load_function("linear_ordered_f32")?,
                 layers,
                 final_norm,
                 common,
-                rotary_prefix: cubin::module(&device.ctx, "rope")?.load_function(if T::F32 {
-                    "rotary_prefix_kv_f32"
-                } else {
-                    "rotary_prefix_kv"
-                })?,
-                patch_rows: vis_mod.load_function(if T::F32 {
-                    "vision_patch_rows_f32"
-                } else {
-                    "vision_patch_rows"
-                })?,
-                gelu: vis_mod.load_function(if clip {
-                    "vision_bias_quick_gelu_f32"
-                } else {
-                    "vision_bias_gelu_f32"
-                })?,
                 final_affine,
-                channel_scale_residual: q38_mod.load_function(if T::F32 {
-                    "channel_scale_residual_f32"
-                } else {
-                    "channel_scale_residual_bf16"
-                })?,
-                layer_norm_f32: q38_mod.load_function("q38_layer_norm_f32")?,
-                upcast_f32: vis_mod.load_function("vision_upcast_f32")?,
-                silu_mul_split: act_mod.load_function("silu_mul_split")?,
+                kernels,
             },
             ws,
         ))
@@ -710,7 +745,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         let h = self.cfg.hidden_size;
         if T::F32 {
             unsafe {
-                s.launch_builder(&self.layer_norm_f32)
+                s.launch_builder(&self.kernels.layer_norm_f32)
                     .arg(input)
                     .arg(&norm.weight)
                     .arg(&norm.bias)
@@ -752,7 +787,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         if scale.is_empty() {
             ensure!(T::F32, "unscaled residual requires F32");
             unsafe {
-                s.launch_builder(&self.add)
+                s.launch_builder(&self.kernels.add)
                     .arg(residual)
                     .arg(branch)
                     .arg(&i64::try_from(count)?)
@@ -762,7 +797,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
             return Ok(());
         }
         unsafe {
-            s.launch_builder(&self.channel_scale_residual)
+            s.launch_builder(&self.kernels.channel_scale_residual)
                 .arg(residual)
                 .arg(branch)
                 .arg(scale)
@@ -814,7 +849,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         let prefix_rows = self.cfg.prefix_rows();
         let h = self.cfg.hidden_size;
         unsafe {
-            s.launch_builder(&self.patch_rows)
+            s.launch_builder(&self.kernels.patch_rows)
                 .arg(&ws.pixel_packed)
                 .arg(&ws.patches)
                 .arg(&patch_rows)
@@ -839,7 +874,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 self.patch_embed.bias.device_ptr(s).0
             };
             unsafe {
-                s.launch_builder(&self.ordered_linear)
+                s.launch_builder(&self.kernels.ordered_linear)
                     .arg(&ws.patches)
                     .arg(&self.patch_embed.weight)
                     .arg(&bias)
@@ -869,7 +904,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         if !self.positions.is_empty() {
             let count = i64::from(self.cfg.total_rows(self.image_side)?) * i64::from(h);
             unsafe {
-                s.launch_builder(&self.add)
+                s.launch_builder(&self.kernels.add)
                     .arg(&ws.x_a)
                     .arg(&self.positions)
                     .arg(&count)
@@ -962,7 +997,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
             )?;
             if !absolute {
                 unsafe {
-                    s.launch_builder(&self.rotary_prefix)
+                    s.launch_builder(&self.kernels.rotary_prefix)
                         .arg(&ws.x_c)
                         .arg(&ws.mlp_a)
                         .arg(&ws.mlp_b)
@@ -1026,7 +1061,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 )?;
                 let mlp_count = i32::try_from(mlp_elems)?;
                 unsafe {
-                    s.launch_builder(&self.silu_mul_split)
+                    s.launch_builder(&self.kernels.silu_mul_split)
                         .arg(&ws.mlp_a)
                         .arg(&ws.mlp_b)
                         .arg(&ws.mlp_c)
@@ -1044,7 +1079,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 let gelu_elems = u32::try_from(u64::from(rows) * u64::from(inter))
                     .context("DINO GELU element count exceeds u32")?;
                 unsafe {
-                    s.launch_builder(&self.gelu)
+                    s.launch_builder(&self.kernels.gelu)
                         .arg(&ws.mlp_b)
                         .arg(&layer.up.bias)
                         .arg(&ws.mlp_b)
@@ -1094,7 +1129,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         }
         if self.cfg.position_size > 0 {
             unsafe {
-                s.launch_builder(&self.unit_norm)
+                s.launch_builder(&self.kernels.unit_norm)
                     .arg(&ws.x_b)
                     .arg(&self.unit_gamma)
                     .arg(&ws.feature1)
@@ -1115,7 +1150,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
             last.device_ptr(s).0
         } else {
             unsafe {
-                s.launch_builder(&self.upcast_f32)
+                s.launch_builder(&self.kernels.upcast_f32)
                     .arg(last)
                     .arg(&ws.feature1)
                     .arg(&total_elems)
@@ -1124,7 +1159,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
             ws.feature1.device_ptr(s).0
         };
         unsafe {
-            s.launch_builder(&self.layer_norm_f32)
+            s.launch_builder(&self.kernels.layer_norm_f32)
                 .arg(&source_ptr)
                 .arg(&0u64)
                 .arg(&0u64)

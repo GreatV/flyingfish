@@ -1,5 +1,5 @@
-use crate::backend::gpu::{CudaContext, CudaModule, CudaStream};
-use anyhow::{Result, ensure};
+use crate::backend::gpu::{CudaContext, CudaFunction, CudaModule, CudaStream};
+use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::nvrtc::Ptx;
 use std::sync::{Arc, Mutex, Weak};
@@ -151,6 +151,16 @@ pub fn module(ctx: &Arc<CudaContext>, name: &str) -> Result<Arc<CudaModule>> {
         ctx.require_simt(name)?;
         ctx.load_binary(bytes)
     })
+}
+
+pub(crate) fn bind(
+    module: &Arc<CudaModule>,
+    module_name: &str,
+    symbol: &str,
+) -> Result<CudaFunction> {
+    module
+        .load_function(symbol)
+        .with_context(|| format!("missing kernel {module_name}::{symbol}"))
 }
 
 #[cfg(feature = "cuda")]

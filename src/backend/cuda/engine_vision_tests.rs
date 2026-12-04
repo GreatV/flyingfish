@@ -593,7 +593,7 @@ fn hi3d_image_conditioning_definition_gpu() -> Result<()> {
                         )?,
                         "activation" => unsafe {
                             stream
-                                .launch_builder(&encoder.gelu)
+                                .launch_builder(&encoder.kernels.gelu)
                                 .arg(&input)
                                 .arg(&0u64)
                                 .arg(&result)

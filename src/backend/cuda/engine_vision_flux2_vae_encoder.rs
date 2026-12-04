@@ -1,8 +1,8 @@
 use super::{
-    AffineWeights, Arc, BiasedWeight, Blas, Context, CudaFunction, CudaSlice, CudaStream, Device,
-    DevicePtr, Flash, Flux2VaeConfig, LinearBiasMode, PushKernelArg, Result, SafetensorsLoader,
-    Score, Shape, TensorMut, bf16, cubin, dense, dense_at, ensure, flat, grid, load_affine_weights,
-    load_biased_weight, size_of, stage_view,
+    AffineWeights, Arc, BiasedWeight, Blas, Context, CudaContext, CudaFunction, CudaSlice,
+    CudaStream, Device, DevicePtr, Flash, Flux2VaeConfig, LinearBiasMode, PushKernelArg, Result,
+    SafetensorsLoader, Score, Shape, TensorMut, bf16, cubin, dense, dense_at, ensure, flat, grid,
+    load_affine_weights, load_biased_weight, size_of, stage_view,
 };
 
 #[derive(Clone, Copy)]
@@ -71,6 +71,31 @@ pub struct Flux2VaeWorkspace {
     flash_d512: Flash,
 }
 
+struct Flux2VaeKernels {
+    residual: CudaFunction,
+    chw_scale_shift: CudaFunction,
+    im2col: CudaFunction,
+    group_norm: CudaFunction,
+    act: CudaFunction,
+    diag_gauss_bn: CudaFunction,
+}
+
+impl Flux2VaeKernels {
+    fn bind(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let vis_mod = cubin::module(ctx, "vision_ops")?;
+        let q38_mod = cubin::module(ctx, "q38_common")?;
+        let norm_mod = cubin::module(ctx, "norm")?;
+        Ok(Self {
+            residual: cubin::bind(&norm_mod, "norm", "residual")?,
+            chw_scale_shift: cubin::bind(&vis_mod, "vision_ops", "chw_to_nhwc_scale_shift_bf16")?,
+            im2col: cubin::bind(&vis_mod, "vision_ops", "masked_strided_patch_bf16")?,
+            group_norm: cubin::bind(&q38_mod, "q38_common", "group_norm_nhwc_bf16")?,
+            act: cubin::bind(&vis_mod, "vision_ops", "activation_bf16")?,
+            diag_gauss_bn: cubin::bind(&vis_mod, "vision_ops", "diagonal_gaussian_patch_bn_f32")?,
+        })
+    }
+}
+
 pub struct Flux2VaeEncoder {
     pub(super) cfg: Flux2VaeConfig,
     prefix_rows: usize,
@@ -84,12 +109,7 @@ pub struct Flux2VaeEncoder {
     quant_conv: BiasedWeight,
     bn_mean: CudaSlice<bf16>,
     bn_var: CudaSlice<bf16>,
-    residual_fn: CudaFunction,
-    chw_scale_shift: CudaFunction,
-    im2col_fn: CudaFunction,
-    group_norm_fn: CudaFunction,
-    act_fn: CudaFunction,
-    diag_gauss_bn_fn: CudaFunction,
+    kernels: Flux2VaeKernels,
 }
 
 pub struct Flux2VaeOutput {
@@ -442,9 +462,7 @@ impl Flux2VaeEncoder {
                 latent_spatial as usize,
             )?,
         };
-        let vis_mod = cubin::module(&device.ctx, "vision_ops")?;
-        let q38_mod = cubin::module(&device.ctx, "q38_common")?;
-        let norm_mod = cubin::module(&device.ctx, "norm")?;
+        let kernels = Flux2VaeKernels::bind(&device.ctx)?;
         let im2col_bytes = (strip_pixels as usize) * mcu * 9 * size_of::<bf16>();
         let ws_bytes = base_ws + im2col_bytes;
         if crate::backend::diagnostics_enabled() {
@@ -473,12 +491,7 @@ impl Flux2VaeEncoder {
                 quant_conv,
                 bn_mean,
                 bn_var,
-                residual_fn: norm_mod.load_function("residual")?,
-                chw_scale_shift: vis_mod.load_function("chw_to_nhwc_scale_shift_bf16")?,
-                im2col_fn: vis_mod.load_function("masked_strided_patch_bf16")?,
-                group_norm_fn: q38_mod.load_function("group_norm_nhwc_bf16")?,
-                act_fn: vis_mod.load_function("activation_bf16")?,
-                diag_gauss_bn_fn: vis_mod.load_function("diagonal_gaussian_patch_bn_f32")?,
+                kernels,
             },
             ws,
         ))
@@ -496,7 +509,7 @@ impl Flux2VaeEncoder {
         let spatial = h * w;
         let groups = self.cfg.norm_num_groups;
         unsafe {
-            s.launch_builder(&self.group_norm_fn)
+            s.launch_builder(&self.kernels.group_norm)
                 .arg(input)
                 .arg(&norm.weight)
                 .arg(&norm.bias)
@@ -520,7 +533,7 @@ impl Flux2VaeEncoder {
     ) -> Result<()> {
         let count = u64::from(rows) * u64::from(width);
         unsafe {
-            s.launch_builder(&self.act_fn)
+            s.launch_builder(&self.kernels.act)
                 .arg(buf)
                 .arg(buf)
                 .arg(&rows)
@@ -540,7 +553,7 @@ impl Flux2VaeEncoder {
     ) -> Result<()> {
         let n = i32::try_from(count)?;
         unsafe {
-            s.launch_builder(&self.residual_fn)
+            s.launch_builder(&self.kernels.residual)
                 .arg(dst)
                 .arg(src)
                 .arg(&n)
@@ -581,7 +594,7 @@ impl Flux2VaeEncoder {
             let strip_rows = yc * out_w;
             let count = u64::from(strip_rows) * u64::from(col_width);
             unsafe {
-                s.launch_builder(&self.im2col_fn)
+                s.launch_builder(&self.kernels.im2col)
                     .arg(input)
                     .arg(&0u64)
                     .arg(im2col)
@@ -741,7 +754,7 @@ impl Flux2VaeEncoder {
         s.memcpy_htod(noise_bf16, &mut ws.noise_nchw)?;
         let in_elems = u64::from(in_ch) * u64::from(sample_size) * u64::from(sample_size);
         unsafe {
-            s.launch_builder(&self.chw_scale_shift)
+            s.launch_builder(&self.kernels.chw_scale_shift)
                 .arg(&ws.input_chw)
                 .arg(&ws.buf_1)
                 .arg(&in_ch)
@@ -899,7 +912,7 @@ impl Flux2VaeEncoder {
         let feat2_patch_ptr = feat2_ptr + (prefix_elems * size_of::<f32>()) as u64;
         let count = u64::from(latent_ch) * u64::from(latent_spatial);
         unsafe {
-            s.launch_builder(&self.diag_gauss_bn_fn)
+            s.launch_builder(&self.kernels.diag_gauss_bn)
                 .arg(&ws.buf_1)
                 .arg(&ws.noise_nchw)
                 .arg(&self.bn_mean)
