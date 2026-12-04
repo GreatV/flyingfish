@@ -2,6 +2,7 @@ use super::*;
 #[cfg(feature = "cuda")]
 use super::{
     hi3d::Hi3DImageConditioner,
+    idol::{IdolCamera, IdolConfig, IdolOctreeDecoder, IdolVisionEncoderRuntime},
     pixal3d_conditioning::{PixalConditioningRuntime, PixalConditioningShape, ProjectionCamera},
 };
 use crate::backend::cuda::weights::StoredTensor;

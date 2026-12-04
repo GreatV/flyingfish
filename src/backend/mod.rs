@@ -38,6 +38,12 @@ pub use cuda::engine::vision_runtime::flux2_vae::Flux2VaeConfig;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::vision_runtime::hi3d::Hi3DImageConditioner;
 #[cfg(feature = "cuda")]
+pub use cuda::engine::vision_runtime::idol::{
+    IdolCamera, IdolConfig, IdolDenoiser, IdolDenoiserWorkspace, IdolFlowTrajectory,
+    IdolGaussianDecoder, IdolGaussianSplat, IdolGaussianWorkspace, IdolOctreeDecoder,
+    IdolOctreeWorkspace, IdolPipelineRuntime, IdolVisionEncoderRuntime,
+};
+#[cfg(feature = "cuda")]
 pub use cuda::engine::vision_runtime::pixal3d_conditioning::{
     PixalConditioningRuntime, PixalConditioningShape, ProjectedConditioning, ProjectionCamera,
 };
@@ -47,12 +53,7 @@ pub use cuda::engine::vision_runtime::{
     Flux2VaeWorkspace, VisionEncoderConfig,
 };
 #[cfg(feature = "cuda")]
-pub use cuda::engine::vision_runtime::{
-    IdolCamera, IdolConfig, IdolDenoiser, IdolDenoiserWorkspace, IdolFlowTrajectory,
-    IdolGaussianDecoder, IdolGaussianSplat, IdolGaussianWorkspace, IdolOctreeDecoder,
-    IdolOctreeWorkspace, IdolPipelineRuntime, IdolVisionEncoderRuntime, TrellisConditioningStages,
-    TrellisImageConditioner,
-};
+pub use cuda::engine::vision_runtime::{TrellisConditioningStages, TrellisImageConditioner};
 #[cfg(feature = "cuda")]
 pub use cuda::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
 #[cfg(feature = "cuda")]
