@@ -827,6 +827,97 @@ fn forward_bytes_choose_packed_or_split_branches() -> Result<()> {
     Ok(())
 }
 
+/// Streamed non-expert layer placement reserves the largest current+next layer pair in addition to
+/// activation buffers, Flash LSE and step temporaries, for both branch selection and pool sizing.
+#[test]
+fn streamed_reservation_includes_peak_layer_pair_flash_and_temps() -> Result<()> {
+    let spec = Magi2Spec {
+        layers: 40,
+        hidden: 3072,
+        head_dim: 128,
+        heads: 24,
+        kv_heads: 24,
+        video_in: 48,
+        audio_in: 64,
+        text_in: 5120,
+        dense_ffn: 12_288,
+        mm_layers: vec![0, 1, 2, 3],
+        streams: 4,
+        sink_tokens: 1,
+        moe: Magi2Moe {
+            layers: (2..40).collect(),
+            experts: 256,
+            top_k: 6,
+            heads: 12,
+            route_scale: 1.0,
+            expert_ffn: 1280,
+            shared_ffn: 1280,
+            modality_ffn: 1280,
+        },
+    };
+    let page = 2 << 20;
+    let dense_mm = streamed_layer_bytes(&spec, 0, page);
+    let moe_mm = streamed_layer_bytes(&spec, 2, page);
+    let moe_shared = streamed_layer_bytes(&spec, 4, page);
+    ensure!(
+        dense_mm > moe_mm && moe_mm > moe_shared,
+        "layer byte ordering: dense_mm={dense_mm} moe_mm={moe_mm} moe_shared={moe_shared}"
+    );
+    let resident_pair = streamed_pair_bytes(&spec, &vec![false; spec.layers]);
+    ensure!(
+        resident_pair == 0,
+        "resident placement streamed pair {resident_pair}"
+    );
+    let all_streamed_pair = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
+    ensure!(
+        all_streamed_pair == dense_mm + streamed_layer_bytes(&spec, 1, page),
+        "all-streamed pair {all_streamed_pair} does not equal dense multimodal pair"
+    );
+    // Only the trailing MoE pair streamed: scans the full layer order rather than assuming (0, 1).
+    let mut tail_only = vec![false; spec.layers];
+    tail_only[38] = true;
+    tail_only[39] = true;
+    ensure!(
+        streamed_pair_bytes(&spec, &tail_only) == 2 * moe_shared,
+        "trailing streamed pair mismatch"
+    );
+    let (packed, split, time_channels, slot) = (16_000, 8_000, 64, 1_966_080);
+    let act_whole = forward_bytes(&spec, time_channels, packed);
+    let act_half = forward_bytes(&spec, time_channels, split);
+    let res_whole = forward_reservation_bytes(&spec, time_channels, packed, 0);
+    let whole = forward_reservation_bytes(&spec, time_channels, packed, all_streamed_pair);
+    let half = forward_reservation_bytes(&spec, time_channels, split, all_streamed_pair);
+    ensure!(
+        res_whole > act_whole && whole - res_whole == all_streamed_pair,
+        "reservation must add streamed pair ({all_streamed_pair}) + Flash LSE + step temps"
+    );
+    // Free memory that only fits split+streamed+2*slot (above act_whole+2*slot, so accepted as
+    // packed without streamed-layer reservation) must switch to split branches under streamed
+    // placement; free memory that fits whole+2*slot runs packed.
+    let free_fits_split_only = half + 2 * slot;
+    ensure!(
+        free_fits_split_only >= act_whole + 2 * slot && free_fits_split_only < whole + 2 * slot,
+        "test setup requires half+2*slot between act_whole+2*slot and whole+2*slot"
+    );
+    ensure!(
+        !branch_split(free_fits_split_only, (act_whole, act_half), slot)?
+            && branch_split(free_fits_split_only, (whole, half), slot)?,
+        "streamed reservation must force split when free memory leaves no room for packed + pair"
+    );
+    ensure!(
+        !branch_split(whole + 2 * slot, (whole, half), slot)?,
+        "streamed reservation must allow packed when free memory fits whole + 2 slots"
+    );
+    // Free memory that only fits packed activations + 2 slots must reject rather than OOM on upload.
+    let free_barely_packed = act_whole + 2 * slot;
+    ensure!(
+        !branch_split(free_barely_packed, (act_whole, act_half), slot)?
+            && branch_split(free_barely_packed, (whole, half), slot).is_err(),
+        "streamed reservation must reject when free memory cannot hold split + streamed pair"
+    );
+    Ok(())
+}
+
 /// `moe_head_expert_ffn_t64` (64-assignment tiles) against `moe_head_expert_ffn` (16) on 70
 /// assignments of one slot: every contribution bit-identical.
 #[test]

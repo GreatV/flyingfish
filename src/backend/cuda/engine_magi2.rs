@@ -92,6 +92,110 @@ fn forward_bytes(spec: &Magi2Spec, time_channels: usize, rows: usize) -> usize {
         + round(rows * time_channels * 4)
 }
 
+/// Device bytes `Layer::upload_weights` allocates for layer `layer` (each `CudaSlice` rounded up
+/// to `page`).
+fn streamed_layer_bytes(spec: &Magi2Spec, layer: usize, page: usize) -> usize {
+    let round = |bytes: usize| bytes.div_ceil(page) * page;
+    let m = spec.modalities(layer);
+    let h = spec.hidden;
+    let q = spec.heads * spec.head_dim;
+    let qkv = q + 2 * spec.kv_heads * spec.head_dim;
+    let wide = spec.streams * h;
+    let mix = 2 * spec.streams + spec.streams * spec.streams;
+    let is_moe = spec.moe.layers.contains(&layer);
+    let common: usize = [
+        m * h * 4,
+        m * spec.heads * h * 2,
+        m * qkv * h * 2,
+        m * h * q * 2,
+        m * spec.head_dim * 4,
+        m * spec.head_dim * 4,
+        spec.sink_tokens * spec.heads * 4,
+        (if is_moe { MODALITIES } else { m }) * h * 4,
+    ]
+    .into_iter()
+    .map(round)
+    .sum();
+    let sites = 2 * (m * round(mix * wide * 4) + round(mix * 4) + round(3 * 4));
+    let mlp: usize = if is_moe {
+        let moe = &spec.moe;
+        let routed = moe.heads * moe.experts;
+        let d_head = h / moe.heads;
+        [
+            h * h * 2,
+            h * h * 2,
+            2 * moe.shared_ffn * h * 2,
+            h * moe.shared_ffn * 2,
+            MODALITIES * 2 * moe.modality_ffn * h * 2,
+            MODALITIES * h * moe.modality_ffn * 2,
+            routed * d_head * 4,
+            routed * 4,
+        ]
+        .into_iter()
+        .map(round)
+        .sum()
+    } else {
+        round(m * 2 * spec.dense_ffn * h * 2) + round(m * h * spec.dense_ffn * 2)
+    };
+    common + sites + mlp
+}
+
+/// Peak device bytes of simultaneously live streamed layer weights over the layer order: the
+/// largest adjacent current+next pair where each layer in `streamed` is streamed from host.
+fn streamed_pair_bytes(spec: &Magi2Spec, streamed: &[bool]) -> usize {
+    let page = 2 << 20;
+    let bytes = |i: usize| {
+        if streamed[i] {
+            streamed_layer_bytes(spec, i, page)
+        } else {
+            0
+        }
+    };
+    match streamed.len() {
+        0 => 0,
+        1 => bytes(0),
+        n => (0..n - 1)
+            .map(|i| bytes(i) + bytes(i + 1))
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// Counted device bytes reserved beside the expert pool for a forward of `rows` tokens:
+/// `forward_bytes`, the peak current+next streamed layer weight pair, Flash LSE, the step's
+/// MoE tile descriptor uploads and 3-plane pool rounding, bounded below by the pre/post-adapter
+/// peaks.
+fn forward_reservation_bytes(
+    spec: &Magi2Spec,
+    time_channels: usize,
+    rows: usize,
+    streamed_pair: usize,
+) -> usize {
+    let page = 2 << 20;
+    let round = |bytes: usize| bytes.div_ceil(page) * page;
+    let wide = spec.streams * spec.hidden;
+    let rotary = 3 * (spec.head_dim / 8) * 2;
+    let flash_lse = round(rows * spec.heads * 4);
+    let slots = spec.moe.heads * spec.moe.experts;
+    let routes = rows * spec.moe.heads * spec.moe.top_k;
+    let max_tiles = slots + routes / EXPERT_TILE;
+    let step_temps = 4 * round(max_tiles * 4) + 3 * page;
+    let layer_peak =
+        forward_bytes(spec, time_channels, rows) + streamed_pair + flash_lse + step_temps;
+    let max_in = spec.video_in.max(spec.audio_in).max(spec.text_in);
+    let pre_peak = 2 * round(rows * wide * 2)
+        + round(rows * rotary * 4)
+        + round(rows * time_channels * 4)
+        + round(rows * wide * 4)
+        + round(rows * max_in * 4)
+        + 3 * page;
+    let post_peak = round(rows * wide * 2)
+        + round(rows * wide * 4)
+        + round(rows * spec.video_in.max(spec.audio_in) * 4)
+        + 3 * page;
+    layer_peak.max(pre_peak).max(post_peak)
+}
+
 /// Device bytes of layer `layer`'s non-expert weights as `Layer::host_tables` holds them:
 /// every tensor under the layer but the routed experts and `mhc_norm.weight` (folded into the
 /// `fn`s), each `mhc_phi_fused_*` once per weight set.
@@ -150,7 +254,7 @@ fn weight_placement(
     let (free, _) = rt.device.ctx.mem_get_info()?;
     let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     Ok(
-        if free >= weights + forward_bytes(spec, time_channels, rows) + 2 * slot {
+        if free >= weights + forward_reservation_bytes(spec, time_channels, rows, 0) + 2 * slot {
             Placement::Device
         } else if weights <= host / 2 {
             Placement::Pinned
@@ -2279,11 +2383,12 @@ impl Model {
         Ok((dense, moe))
     }
 
-    /// Device bytes a forward of `rows` tokens holds while its layers run: the shared work set,
-    /// the BF16 state pair, the RoPE table and the time embedding, each allocation rounded up to
-    /// the 2 MiB allocation page.
-    fn forward_bytes(&self, rows: usize) -> usize {
-        forward_bytes(&self.spec, self.time_channels, rows)
+    /// Device bytes reserved beside the expert pool for a forward of `rows` tokens: forward
+    /// buffers, peak current+next streamed layer weights, Flash LSE, and step temporary buffers.
+    fn reservation_bytes(&self, rows: usize) -> usize {
+        let streamed: Vec<bool> = self.layers.iter().map(|l| l.resident().is_none()).collect();
+        let pair = streamed_pair_bytes(&self.spec, &streamed);
+        forward_reservation_bytes(&self.spec, self.time_channels, rows, pair)
     }
 
     /// The expert pool beside a forward of `packed` rows (both guidance branches at once) when
@@ -2298,7 +2403,10 @@ impl Model {
             .context("MAGI-2 MoE layer without expert shards")?;
         let slot: usize = files.bytes.iter().map(|&b| b as usize).sum();
         let (free, _) = self.rt.device.ctx.mem_get_info()?;
-        let (whole, half) = (self.forward_bytes(packed), self.forward_bytes(split));
+        let (whole, half) = (
+            self.reservation_bytes(packed),
+            self.reservation_bytes(split),
+        );
         let split_branches = branch_split(free, (whole, half), slot)
             .with_context(|| format!("MAGI-2 forwards of {packed} or {split} rows"))?;
         let keep = if split_branches { half } else { whole };
