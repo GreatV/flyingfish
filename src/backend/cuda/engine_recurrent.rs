@@ -652,6 +652,10 @@ impl Engine {
         settings: Settings,
         model_spec: crate::model_spec::ModelSpec,
     ) -> Result<Self> {
+        let runtime = settings
+            .runtime_dir
+            .clone()
+            .context("LoopVL setup requires Settings.runtime_dir")?;
         let started = Instant::now();
         ensure!(
             (2..=model_spec.max_position as usize).contains(&capacity),
@@ -703,7 +707,6 @@ impl Engine {
             false,
             "LoopVL fixed setup".into(),
         ));
-        let runtime = settings.runtime_dir.clone().unwrap_or_default();
         #[cfg(feature = "cuda")]
         let mut blas = Blas::new(&device, &ops, &runtime, closure.clone())?;
         #[cfg(feature = "rocm")]
