@@ -328,11 +328,6 @@ impl TpuTopology {
             .saturating_sub(reserve)
     }
 
-    /// Derives hardware MXU and VMEM profile from the sensed `chip_kind`.
-    pub fn chip_profile(&self) -> Result<TpuChipProfile> {
-        TpuChipProfile::from_chip_kind(&self.chip_kind)
-    }
-
     /// Usable host RAM for weight staging after reserving `min(host / 4, max(2 GiB, host / 8))` for OS and process.
     pub fn usable_host_bytes(&self) -> u64 {
         let quarter = self.host_available_bytes / 4;

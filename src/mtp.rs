@@ -84,12 +84,6 @@ impl MtpHiddenTap {
             Self::PostFinalNorm => "target.head_input.postnorm",
         }
     }
-    pub fn logits_key(self) -> &'static str {
-        match self {
-            Self::PreFinalNorm => "mtp.logits",
-            Self::PostFinalNorm => "mtp.logits.postnorm_h2",
-        }
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MtpRecurrentTap {
