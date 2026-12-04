@@ -161,10 +161,7 @@ impl Work {
         let shape = W::new(spec)?;
         let ids = stream.alloc_zeros(rows)?;
         let x = stream.alloc_zeros(W::elements(rows, shape.hidden)?)?;
-        #[cfg(feature = "cuda")]
-        let peer_tail = self.peer_tail_elems;
-        #[cfg(feature = "rocm")]
-        let peer_tail = 0;
+        let peer_tail = self.peer_tail_elements();
         let n_elems = W::elements(rows, shape.hidden)?
             .checked_add(peer_tail)
             .context("peer send workspace overflow")?;
@@ -643,17 +640,7 @@ impl Engine {
             {
                 slots.end_request()?;
             }
-            #[cfg(feature = "cuda")]
-            if let Some(chain) = self.mtp.as_mut() {
-                chain.invalidate_verify();
-            }
-            #[cfg(feature = "cuda")]
-            {
-                self.mtp_epoch = self
-                    .mtp_epoch
-                    .checked_add(1)
-                    .context("MTP state epoch exhausted")?;
-            }
+            self.reset_mtp_epoch()?;
             self.device.stream.synchronize()?;
             if let Some(decode) = self.moe.as_mut() {
                 decode.reset()?;
@@ -662,20 +649,11 @@ impl Engine {
             if let Some(recurrent) = self.recurrent.as_mut() {
                 recurrent.reset(&self.device.stream, self.capacity)?;
             }
-            #[cfg(feature = "cuda")]
-            if let Some(diffusion) = self.diffusion.as_mut() {
-                diffusion.reset(&self.device)?;
-            }
+            self.reset_diffusion()?;
             self.reset_qwen_positions()?;
         }
         self.state.reset(&self.device.stream)?;
-        #[cfg(feature = "cuda")]
-        if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next
-            && let Some(state) = self.mtp_state.as_mut()
-        {
-            state.reset(&self.device.stream)?;
-            state.clear_dsa(&self.device.stream)?;
-        }
+        self.reset_glm_mtp_state()?;
         if self.deepseek_ffn.is_some()
             && let Some(slots) = self.moe_slots.as_mut()
         {

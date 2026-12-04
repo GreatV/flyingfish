@@ -40,9 +40,9 @@ mod capture;
 mod dispatch;
 #[path = "engine_state.rs"]
 mod engine_state;
-#[cfg(feature = "rocm")]
-#[path = "engine_hip.rs"]
-mod hip;
+#[cfg_attr(feature = "cuda", path = "engine_cuda.rs")]
+#[cfg_attr(feature = "rocm", path = "engine_hip.rs")]
+mod platform;
 #[path = "engine_prefix_cache.rs"]
 mod prefix_cache;
 

@@ -4,8 +4,6 @@ use crate::{
     trace::Trace,
 };
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "cuda")]
-use cudarc::driver::sys;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,10 +115,8 @@ impl Engine {
                 .unwrap_or(self.model_spec.layers.len());
             return layer < seg_end && self.has_moe_segments();
         }
-        #[cfg(feature = "cuda")]
         if let Graph::MoePeerTail(start) = graph {
-            return self.moe_peer_tail_start().ok().flatten() == Some(start)
-                && self.has_moe_peer_tail();
+            return self.peer_tail_graph_ready(start);
         }
         let Some(spec) = &self.spec else {
             return false;
@@ -191,33 +187,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Graph capability of the bound execution path.
-    pub fn graph_decode(&self) -> bool {
-        if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
-            #[cfg(feature = "cuda")]
-            return self.moe_slots.is_some() && self.glm_graph_count() > 0;
-            #[cfg(feature = "rocm")]
-            return false;
-        }
-        if matches!(
-            self.model_spec.architecture,
-            crate::model_spec::Architecture::Clover
-                | crate::model_spec::Architecture::DiffusionGemma
-        ) {
-            return false;
-        }
-        if let Some(ffn) = &self.deepseek_ffn {
-            #[cfg(feature = "cuda")]
-            return self.moe_slots.is_some() && ffn.graphs.len() == self.config.num_hidden_layers;
-            #[cfg(feature = "rocm")]
-            {
-                let _ = ffn;
-                return false;
-            }
-        }
-        true
-    }
-
     pub fn capture(&mut self) -> Result<()> {
         ensure!(
             !matches!(
@@ -227,17 +196,8 @@ impl Engine {
             ),
             "canvas graph execution is not bound"
         );
-        #[cfg(feature = "cuda")]
-        if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
-            return self.capture_glm();
-        }
-        ensure!(
-            self.model_spec.architecture != crate::model_spec::Architecture::Glm5Next,
-            "GLM storage-only expert graph segments are not bound"
-        );
-        #[cfg(feature = "cuda")]
-        if self.deepseek_mixer.is_some() {
-            return self.capture_deepseek();
+        if let Some(result) = self.capture_model_graph() {
+            return result;
         }
         ensure!(self.graph_decode(), "decode graph path is not bound");
         if self.moe.is_some() {
@@ -258,10 +218,7 @@ impl Engine {
             return Ok(());
         }
         self.closure.capture()?;
-        #[cfg(feature = "cuda")]
-        if let Some(chain) = self.mtp.as_mut() {
-            chain.invalidate_verify();
-        }
+        self.invalidate_mtp_verify();
         self.ensure_decode()?;
         ensure!(
             self.position < self.capacity,
@@ -288,19 +245,10 @@ impl Engine {
                 self.capture_fail_stage != Some(CaptureFault::Begin),
                 "injected capture begin failure"
             );
-            #[cfg(feature = "cuda")]
-            s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            #[cfg(feature = "rocm")]
-            let capture = s.begin_capture()?;
+            let finish = super::platform::begin_capture(&s)?;
             let launches = self.run_decode_step(None);
             // End capture even when a host-side launch check fails.
-            #[cfg(feature = "cuda")]
-            let captured = crate::backend::cuda::skinny_fault::end_capture(
-                s.clone(),
-                sys::CUgraphInstantiate_flags(0),
-            );
-            #[cfg(feature = "rocm")]
-            let captured = capture.finish().map(Some);
+            let captured = finish();
             launches?;
             #[cfg(test)]
             ensure!(
@@ -370,18 +318,9 @@ impl Engine {
         s.memcpy_htod(&position, &mut self.work.position)?;
         s.memcpy_htod(&length, &mut self.work.length)?;
         s.synchronize()?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
+        let finish = super::platform::begin_capture(&s)?;
         let launched = self.run_step(step, None);
-        #[cfg(feature = "cuda")]
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
-            s.clone(),
-            sys::CUgraphInstantiate_flags(0),
-        );
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish().map(Some);
+        let captured = finish();
         launched?;
         let graph = captured?.context("empty tree verify Graph")?;
         graph.upload()?;
@@ -415,18 +354,9 @@ impl Engine {
         self.closure.capture()?;
         let s = self.device.stream.clone();
         s.synchronize()?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
+        let finish = super::platform::begin_capture(&s)?;
         let launched = self.tree_gather_scatter();
-        #[cfg(feature = "cuda")]
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
-            s.clone(),
-            sys::CUgraphInstantiate_flags(0),
-        );
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish().map(Some);
+        let captured = finish();
         launched?;
         let graph = captured?.context("empty tree commit Graph")?;
         graph.upload()?;
@@ -467,18 +397,9 @@ impl Engine {
         let s = self.device.stream.clone();
         self.tree_inject(start)?;
         s.synchronize()?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
+        let finish = super::platform::begin_capture(&s)?;
         let launched = self.tree_inject(start);
-        #[cfg(feature = "cuda")]
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
-            s.clone(),
-            sys::CUgraphInstantiate_flags(0),
-        );
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish().map(Some);
+        let captured = finish();
         launched?;
         let graph = captured?.context("empty tree inject Graph")?;
         graph.upload()?;
@@ -558,18 +479,9 @@ impl Engine {
         s.memcpy_htod(&length, &mut self.work.length)?;
         s.synchronize()?;
         warmed?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
+        let finish = super::platform::begin_capture(&s)?;
         let launched = self.run_spec_device(phase, start);
-        #[cfg(feature = "cuda")]
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
-            s.clone(),
-            sys::CUgraphInstantiate_flags(0),
-        );
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish().map(Some);
+        let captured = finish();
         launched?;
         let graph = captured?.context("empty spec Graph")?;
         graph.upload()?;
@@ -643,18 +555,9 @@ impl Engine {
         let s = self.device.stream.clone();
         self.run_tree_draft_device(start)?;
         s.synchronize()?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
+        let finish = super::platform::begin_capture(&s)?;
         let launched = self.run_tree_draft_device(start);
-        #[cfg(feature = "cuda")]
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
-            s.clone(),
-            sys::CUgraphInstantiate_flags(0),
-        );
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish().map(Some);
+        let captured = finish();
         launched?;
         let graph = captured?.context("empty tree draft Graph")?;
         graph.upload()?;
