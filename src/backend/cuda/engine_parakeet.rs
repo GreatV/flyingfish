@@ -2963,6 +2963,19 @@ impl ParakeetEncoder {
                 && self.blocks.len() == 17,
             "EOU streaming session requires the published EOU encoder"
         );
+        // Two history generations and two pending two-row updates per layer.
+        let width = conformer.hidden as usize;
+        let history_rows = (conformer.left_chunks * conformer.chunk_size) as usize;
+        let cache_words = self.blocks.len()
+            * (2 * (history_rows + conformer.depthwise_left as usize) + 4)
+            * width;
+        // Two full pre-stride [25, 128, 256] feature planes bound transient step scratch.
+        let scratch_words = 2 * 25 * 128 * 256;
+        let key_rows = history_rows + conformer.chunk_size as usize;
+        self.prepare_position_slots(
+            &[key_rows as u32],
+            (cache_words + scratch_words) * size_of::<f32>() + key_rows,
+        )?;
         let mut hidden_rows = Vec::with_capacity(17);
         let mut depthwise = Vec::with_capacity(17);
         for _ in 0..17 {
@@ -2986,7 +2999,7 @@ impl ParakeetEncoder {
         index: usize,
         input: &CudaSlice<f32>,
         session: &EouStream,
-        position_table: &CudaSlice<f32>,
+        positions: &PositionRows<'_>,
         valid: usize,
     ) -> Result<(CudaSlice<f32>, CudaSlice<f32>, CudaSlice<f32>)> {
         let block = self.blocks.get(index).context("EOU layer outside range")?;
@@ -3009,7 +3022,7 @@ impl ParakeetEncoder {
         let attention_input = self.normalize(&hidden, rows, &block.attention_norm)?;
         let cached = session.cache_len;
         let key_rows = (cached + rows as usize) as u32;
-        let relative = self.linear(position_table, 2 * key_rows - 1, &block.attention.relative)?;
+        let relative = positions.for_layer(self, index, key_rows)?;
         let mut keys_input = self.stream.alloc_zeros(key_rows as usize * width)?;
         self.copy_device(
             &session.hidden_rows[index],
@@ -3141,15 +3154,19 @@ impl ParakeetEncoder {
         );
         let mut query = self.stream.alloc_zeros(2 * width)?;
         self.copy_device(&subsampled.hidden, drop * width, &mut query, 0, 2 * width)?;
-        let position_table = self
-            .stream
-            .clone_htod(&relative_positions(session.cache_len + 2, width)?)?;
+        let key_rows = session.cache_len + 2;
+        let positions = self.position_rows(key_rows as u32, || {
+            Ok(Cow::Owned(
+                self.stream
+                    .clone_htod(&relative_positions(key_rows, width)?)?,
+            ))
+        })?;
         let mut hidden = query;
         let mut next_attention_rows = Vec::with_capacity(17);
         let mut next_conv_rows = Vec::with_capacity(17);
         for index in 0..self.blocks.len() {
             let (output, attention_input, conv_input) =
-                self.eou_layer_step(index, &hidden, session, &position_table, valid)?;
+                self.eou_layer_step(index, &hidden, session, &positions, valid)?;
             hidden = output;
             next_attention_rows.push(attention_input);
             next_conv_rows.push(conv_input);
@@ -4265,6 +4282,11 @@ mod position_tests {
                 .map(|s| s.key_rows)
                 .collect::<Vec<_>>()
         };
+        assert!(PositionSlot::within_budget(&[72], 512, 17, 4_978_687).is_empty());
+        assert_eq!(
+            PositionSlot::within_budget(&[72], 512, 17, 4_978_688).len(),
+            1
+        );
         assert!(choose(&[60], 11_698_175).is_empty());
         assert_eq!(choose(&[60], 11_698_176), [60]);
         assert_eq!(choose(&keys, 16_809_984), [86]);
