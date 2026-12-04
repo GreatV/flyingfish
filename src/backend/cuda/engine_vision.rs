@@ -12,7 +12,9 @@ pub(crate) mod idol;
 pub(crate) mod pixal3d_conditioning;
 
 use self::flux2_vae::Flux2VaeConfig;
-use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
+use crate::backend::gpu::{
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
+};
 use crate::{
     backend::cuda::{
         Device,
@@ -74,7 +76,9 @@ use self::dino::DinoEncoderStorage;
 #[cfg(feature = "cuda")]
 use self::dino::{DinoEncoder, DinoWorkspace, VisionEncoderTap};
 use self::dino::{DinoScalar, dino_tensor_cast};
-use self::io::{PatchPositionBindings, SegmentPack, VisionGeometry, split_projection_views};
+use self::io::{
+    PatchPositionBindings, SegmentPack, VisionEmbedOps, VisionGeometry, split_projection_views,
+};
 #[cfg(test)]
 use self::io::{PositionInputs, splice_bounds};
 use self::safetensors_loader::SafetensorsLoader;

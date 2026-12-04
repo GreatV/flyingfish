@@ -1,8 +1,9 @@
 use super::{
-    Arc, Blas, ClippedLinear, CommonOpsRef, Context, CudaFunction, CudaSlice, CudaStream, Device,
-    DevicePtr, EncodedImages, Flash, ImageGrid, MultimodalInput, PositionPlan, PushKernelArg,
-    Query, Result, RmsMode, RmsOptions, Score, Shape, Tensor, TensorMut, VisionIo, WeightCatalog,
-    bf16, cubin, dense_at, ensure, flat, grid, record, stage_view,
+    Arc, Blas, ClippedLinear, CommonOpsRef, Context, CudaContext, CudaFunction, CudaModule,
+    CudaSlice, CudaStream, Device, DevicePtr, EncodedImages, Flash, ImageGrid, MultimodalInput,
+    PositionPlan, PushKernelArg, Query, Result, RmsMode, RmsOptions, Score, Shape, Tensor,
+    TensorMut, VisionEmbedOps, VisionIo, WeightCatalog, bf16, cubin, dense_at, ensure, flat, grid,
+    record, stage_view,
 };
 
 struct AxialBlock {
@@ -22,13 +23,34 @@ struct AxialBlock {
 }
 
 struct AxialOps {
-    affine: CudaFunction,
-    position: CudaFunction,
+    embed: VisionEmbedOps,
     clamp: CudaFunction,
     pool: CudaFunction,
     rope: CudaFunction,
     branch: CudaFunction,
     activation: CudaFunction,
+}
+
+impl AxialOps {
+    fn bind(
+        ctx: &Arc<CudaContext>,
+        vision_ops: &Arc<CudaModule>,
+        common: &CommonOpsRef,
+    ) -> Result<Self> {
+        let vision_rope = cubin::module(ctx, "vision_rope")?;
+        Ok(Self {
+            embed: VisionEmbedOps::bind(vision_ops)?,
+            clamp: cubin::bind(vision_ops, "vision_ops", "vision_clamp_bf16")?,
+            pool: cubin::bind(vision_ops, "vision_ops", "vision_spatial_mean_scale_bf16")?,
+            rope: cubin::bind(
+                &vision_rope,
+                "vision_rope",
+                "vision_axial_rope_prepare_bf16",
+            )?,
+            branch: cubin::bind(common.q38_common_module(), "q38_common", "rms_branch_add")?,
+            activation: cubin::bind(common.act_module(), "act", "silu_mul_split")?,
+        })
+    }
 }
 
 pub(in super::super) struct AxialTower {
@@ -163,17 +185,8 @@ impl AxialTower {
                 down: linear("mlp.down_proj", [h, i])?,
             });
         }
-        let module = cubin::module(&device.ctx, "vision_ops")?;
-        let ops = AxialOps {
-            affine: module.load_function("vision_affine_cast_bf16")?,
-            position: module.load_function("vision_axis_position_add_bf16")?,
-            clamp: module.load_function("vision_clamp_bf16")?,
-            pool: module.load_function("vision_spatial_mean_scale_bf16")?,
-            rope: cubin::module(&device.ctx, "vision_rope")?
-                .load_function("vision_axial_rope_prepare_bf16")?,
-            branch: cubin::module(&device.ctx, "q38_common")?.load_function("rms_branch_add")?,
-            activation: cubin::module(&device.ctx, "act")?.load_function("silu_mul_split")?,
-        };
+        let vision_ops = cubin::module(&device.ctx, "vision_ops")?;
+        let ops = AxialOps::bind(&device.ctx, &vision_ops, &common)?;
         Ok(Self {
             vision: vision.clone(),
             patch,
@@ -184,7 +197,11 @@ impl AxialTower {
             ones: device.stream.clone_htod(&vec![bf16::ONE; h as usize])?,
             common,
             ops,
-            io: Arc::new(VisionIo::new(device, vision.output)?),
+            io: Arc::new(VisionIo::from_vision_ops(
+                device,
+                &vision_ops,
+                vision.output,
+            )?),
         })
     }
 
@@ -426,7 +443,7 @@ impl AxialTower {
                 let count = u64::from(rows) * u64::from(self.patch.shape[1]);
                 unsafe {
                     stream
-                        .launch_builder(&self.ops.affine)
+                        .launch_builder(&self.ops.embed.affine)
                         .arg(&image.pixels)
                         .arg(&request.patches)
                         .arg(&count)
@@ -445,7 +462,7 @@ impl AxialTower {
                 )?;
                 unsafe {
                     stream
-                        .launch_builder(&self.ops.position)
+                        .launch_builder(&self.ops.embed.position)
                         .arg(&request.delta)
                         .arg(&self.position)
                         .arg(&request.hidden)

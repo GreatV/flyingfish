@@ -1,8 +1,8 @@
 use super::{
-    AffineWeights, Arc, Architecture, BiasedWeight, Blas, CommonOpsRef, Context, CudaFunction,
-    CudaSlice, CudaStream, Device, DevicePtr, EncodedImages, LinearBiasMode, LinearWeightRef,
-    MultimodalInput, PositionPlan, PushKernelArg, Result, RmsMode, RmsOptions, SpliceRange,
-    TensorMut, VisionIo, WeightCatalog, bf16, cubin, dense, dense_at, ensure, flat, record,
+    AffineWeights, Arc, Architecture, BiasedWeight, Blas, CommonOpsRef, Context, CudaSlice,
+    CudaStream, Device, DevicePtr, EncodedImages, LinearBiasMode, LinearWeightRef, MultimodalInput,
+    PositionPlan, PushKernelArg, Result, RmsMode, RmsOptions, SpliceRange, TensorMut,
+    VisionEmbedOps, VisionIo, WeightCatalog, bf16, cubin, dense, dense_at, ensure, flat, record,
 };
 
 pub(in super::super) struct UnifiedTower {
@@ -12,8 +12,7 @@ pub(in super::super) struct UnifiedTower {
     position: CudaSlice<bf16>,
     projection: CudaSlice<bf16>,
     ones: CudaSlice<bf16>,
-    cast: CudaFunction,
-    axis: CudaFunction,
+    embed: VisionEmbedOps,
     common: CommonOpsRef,
     io: Arc<VisionIo>,
 }
@@ -72,10 +71,9 @@ impl UnifiedTower {
                 &[vision.output as usize, h as usize],
             )?,
             ones: device.stream.clone_htod(&vec![bf16::ONE; h as usize])?,
-            cast: module.load_function("vision_affine_cast_bf16")?,
-            axis: module.load_function("vision_axis_position_add_bf16")?,
+            embed: VisionEmbedOps::bind(&module)?,
             common,
-            io: Arc::new(VisionIo::new(device, vision.output)?),
+            io: Arc::new(VisionIo::from_vision_ops(device, &module, vision.output)?),
         })
     }
 
@@ -162,7 +160,7 @@ impl UnifiedTower {
             let count = u64::from(rows) * u64::from(patch);
             unsafe {
                 stream
-                    .launch_builder(&self.cast)
+                    .launch_builder(&self.embed.affine)
                     .arg(&request.pixels)
                     .arg(&request.patches)
                     .arg(&count)
@@ -207,7 +205,7 @@ impl UnifiedTower {
                 let end = slot.patches.end * h as usize;
                 unsafe {
                     stream
-                        .launch_builder(&self.axis)
+                        .launch_builder(&self.embed.position)
                         .arg(&request.hidden.slice(offset..end))
                         .arg(&self.position)
                         .arg(&request.hidden.slice(offset..end))

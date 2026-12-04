@@ -499,6 +499,8 @@ pub struct GateOps {
 pub struct CommonOpsRef {
     pub norm: Arc<NormOps>,
     pub gate: Arc<GateOps>,
+    q38_common: Arc<CudaModule>,
+    act: Arc<CudaModule>,
 }
 impl CommonOpsRef {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
@@ -527,7 +529,17 @@ impl CommonOpsRef {
                 swiglu_rounding,
                 swiglu_limit,
             }),
+            q38_common: module,
+            act,
         })
+    }
+
+    pub(super) fn q38_common_module(&self) -> &Arc<CudaModule> {
+        &self.q38_common
+    }
+
+    pub(super) fn act_module(&self) -> &Arc<CudaModule> {
+        &self.act
     }
 }
 fn validate_io(x: &Tensor<bf16, 3>, y: &Tensor<bf16, 3>, rows: RowDomain) -> Result<()> {

@@ -1,8 +1,8 @@
 use super::{
-    Arc, Architecture, BiasedWeight, BilinearTables, Blas, Context, CudaFunction, CudaSlice,
-    CudaStream, Device, DevicePtr, LinearWeightRef, ModelSpec, PositionPlan, PushKernelArg, Result,
-    SpliceRange, Tensor, TensorMut, VisionSpec, bail, bf16, cubin, dense_layout, disjoint, ensure,
-    grid, size_of,
+    Arc, Architecture, BiasedWeight, BilinearTables, Blas, Context, CudaFunction, CudaModule,
+    CudaSlice, CudaStream, Device, DevicePtr, LinearWeightRef, ModelSpec, PositionPlan,
+    PushKernelArg, Result, SpliceRange, Tensor, TensorMut, VisionSpec, bail, bf16, cubin,
+    dense_layout, disjoint, ensure, grid, size_of,
 };
 
 /// Tower geometry resolved from the validated model spec.
@@ -303,8 +303,32 @@ pub(super) struct PatchPositionBindings<'a> {
     pub(super) trace_patches: bool,
 }
 
+pub(super) struct VisionEmbedOps {
+    pub(super) affine: CudaFunction,
+    pub(super) position: CudaFunction,
+}
+
+impl VisionEmbedOps {
+    pub(super) fn bind(vision_ops: &Arc<CudaModule>) -> Result<Self> {
+        Ok(Self {
+            affine: cubin::bind(vision_ops, "vision_ops", "vision_affine_cast_bf16")?,
+            position: cubin::bind(vision_ops, "vision_ops", "vision_axis_position_add_bf16")?,
+        })
+    }
+}
+
 impl VisionIo {
     pub(in super::super) fn new(device: &Device, width: u32) -> Result<Self> {
+        ensure!(width > 0, "vision splice output width is zero");
+        let wide = cubin::module(&device.ctx, "vision_ops")?;
+        Self::from_vision_ops(device, &wide, width)
+    }
+
+    pub(super) fn from_vision_ops(
+        device: &Device,
+        wide: &Arc<CudaModule>,
+        width: u32,
+    ) -> Result<Self> {
         let splice = match width {
             2048 => "vision_splice_2048",
             5120 => "q38_vision_splice",
@@ -312,20 +336,19 @@ impl VisionIo {
         };
         ensure!(width > 0, "vision splice output width is zero");
         let module = cubin::module(&device.ctx, "q38_vision_io")?;
-        let wide = cubin::module(&device.ctx, "vision_ops")?;
         Ok(Self {
-            cast: module.load_function("q38_vision_cast_patches")?,
-            position_add: module.load_function("q38_vision_position_add")?,
-            splice: module.load_function(splice)?,
+            cast: cubin::bind(&module, "q38_vision_io", "q38_vision_cast_patches")?,
+            position_add: cubin::bind(&module, "q38_vision_io", "q38_vision_position_add")?,
+            splice: cubin::bind(&module, "q38_vision_io", splice)?,
             width,
-            pack: module.load_function("q38_vision_pack")?,
-            residual: module.load_function("q38_vision_residual")?,
+            pack: cubin::bind(&module, "q38_vision_io", "q38_vision_pack")?,
+            residual: cubin::bind(&module, "q38_vision_io", "q38_vision_residual")?,
             wide: WideVisionOps {
-                pack_split: wide.load_function("vision_pack_split")?,
-                bucket_add: wide.load_function("vision_bucket_position_add")?,
-                gather: wide.load_function("vision_row_gather")?,
-                mean: wide.load_function("vision_mean_rows")?,
-                patch_rows: wide.load_function("vision_patch_rows")?,
+                pack_split: cubin::bind(wide, "vision_ops", "vision_pack_split")?,
+                bucket_add: cubin::bind(wide, "vision_ops", "vision_bucket_position_add")?,
+                gather: cubin::bind(wide, "vision_ops", "vision_row_gather")?,
+                mean: cubin::bind(wide, "vision_ops", "vision_mean_rows")?,
+                patch_rows: cubin::bind(wide, "vision_ops", "vision_patch_rows")?,
             },
         })
     }
