@@ -1,9 +1,10 @@
 //! Hopper sm_90a warp-specialized TMA + WGMMA ping-pong vision attention (HQ=16, D=72, BF16).
 use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout, no_overlap};
 use crate::backend::cuda::cubin;
-use crate::backend::cuda::flash::encode_tma_3d_bf16;
 use crate::backend::cuda::vision::{D, HQ};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use crate::backend::setup::DeviceArchitecture;
+use crate::backend::tma::TensorMapElement;
 use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -14,7 +15,9 @@ const BQ: u32 = 128;
 const THREADS: u32 = 384;
 
 pub fn vision_attn_sm90_eligible(sm: u32, optin_shared_bytes: usize) -> bool {
-    sm == 90 && optin_shared_bytes >= VISION_ATTN_SM90_SMEM_BYTES as usize + 1024
+    DeviceArchitecture::Cuda(sm)
+        .hopper(optin_shared_bytes)
+        .fits(VISION_ATTN_SM90_SMEM_BYTES as usize + 1024)
 }
 
 pub struct VisionAttnSm90Dispatch<'a> {
@@ -129,19 +132,19 @@ impl VisionAttnSm90 {
         let d_usize = D as usize;
         let rows_usize = rows as usize;
         let krows_usize = krows as usize;
-        let tmap_q = encode_tma_3d_bf16(
+        let tmap_q = TensorMapElement::Bf16.encode_3d(
             input.q.ptr,
             [d_usize, rows_usize, HQ as usize],
             [d_usize, rows_usize * d_usize],
             [64, 64, 1],
         )?;
-        let tmap_k = encode_tma_3d_bf16(
+        let tmap_k = TensorMapElement::Bf16.encode_3d(
             input.k.ptr,
             [d_usize, krows_usize, HQ as usize],
             [d_usize, krows_usize * d_usize],
             [64, 128, 1],
         )?;
-        let tmap_v = encode_tma_3d_bf16(
+        let tmap_v = TensorMapElement::Bf16.encode_3d(
             input.v.ptr,
             [d_usize, krows_usize, HQ as usize],
             [d_usize, krows_usize * d_usize],

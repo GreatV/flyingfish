@@ -1,9 +1,10 @@
 use super::plan::{
     ProductKernel, RotatePlan, SM90_CONVROT_SMEM_BYTES, SM90_CONVROT_SYMBOL, ensure_group,
     gate_up_products, m_fast_stage, n_fast_swizzle_stage, qkv_product_eligible, select_rotate_plan,
-    sm90_convrot_eligible, sm90_tma_2d_geometry,
+    sm90_convrot_eligible,
 };
 use super::{hadamard, int8_product, linear};
+use crate::backend::tma::u8_matrix_geometry;
 use anyhow::{Result, ensure};
 use half::bf16;
 
@@ -22,34 +23,37 @@ fn sm90_wgmma_tma_plan_and_geometry() -> Result<()> {
     assert!(!sm90_convrot_eligible(&Tpu("v6e".into()), 232_448));
 
     assert_eq!(
-        sm90_tma_2d_geometry(0x1000, 5_376, 37_717, 128)?,
+        u8_matrix_geometry(0x1000, 5_376, 37_717, 128)?,
         ([5_376, 37_717], [5_376], [128, 128])
     );
     assert_eq!(
-        sm90_tma_2d_geometry(0x2000, 5_376, 28_672, 256)?,
+        u8_matrix_geometry(0x2000, 5_376, 28_672, 256)?,
         ([5_376, 28_672], [5_376], [128, 256])
     );
     assert_eq!(
-        sm90_tma_2d_geometry(0x3000, 14_336, 5_376, 256)?,
+        u8_matrix_geometry(0x3000, 14_336, 5_376, 256)?,
         ([14_336, 5_376], [14_336], [128, 256])
     );
     // K=64 < boxDim[0]=128 and odd N=257 satisfy cuda.h cuTensorMapEncodeTiled preconditions.
     assert_eq!(
-        sm90_tma_2d_geometry(0x4000, 64, 257, 256)?,
+        u8_matrix_geometry(0x4000, 64, 257, 256)?,
         ([64, 257], [64], [128, 256])
     );
-    assert!(sm90_tma_2d_geometry(0, 5_376, 64, 128).is_err());
-    assert!(sm90_tma_2d_geometry(0x1008, 5_376, 64, 128).is_err());
-    assert!(sm90_tma_2d_geometry(0x1000, 24, 64, 128).is_err());
-    assert!(sm90_tma_2d_geometry(0x1000, 0, 64, 128).is_err());
-    assert!(sm90_tma_2d_geometry(0x1000, 64, 0, 128).is_err());
-    assert!(sm90_tma_2d_geometry(0x1000, 64, 64, 64).is_err());
+    assert!(u8_matrix_geometry(0, 5_376, 64, 128).is_err());
+    assert!(u8_matrix_geometry(0x1008, 5_376, 64, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 24, 64, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 0, 64, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 64, 0, 128).is_err());
+    assert!(u8_matrix_geometry(0x1000, 64, 64, 64).is_err());
 
     #[cfg(feature = "cuda")]
     {
         use anyhow::Context;
-        assert_eq!(std::mem::size_of::<super::runtime::TensorMapArg>(), 128);
-        assert!(std::mem::align_of::<super::runtime::TensorMapArg>() >= 64);
+        assert_eq!(
+            std::mem::size_of::<crate::backend::tma::TensorMapArg>(),
+            128
+        );
+        assert!(std::mem::align_of::<crate::backend::tma::TensorMapArg>() >= 64);
         if crate::backend::cuda::cubin::arches().contains(&90) {
             let bytes = crate::backend::cuda::cubin::bytes("convrot_sm90", 90)
                 .context("convrot_sm90 sm_90 cubin missing")?;

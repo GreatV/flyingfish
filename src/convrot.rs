@@ -671,37 +671,8 @@ mod plan {
         arch: &crate::backend::setup::DeviceArchitecture,
         optin_shared_bytes: usize,
     ) -> bool {
-        *arch == crate::backend::setup::DeviceArchitecture::Cuda(90)
-            && optin_shared_bytes >= SM90_CONVROT_SMEM_BYTES as usize
-    }
-
-    #[cfg(any(test, feature = "cuda"))]
-    pub(super) fn sm90_tma_2d_geometry(
-        base: u64,
-        cols: usize,
-        rows: usize,
-        box_rows: u32,
-    ) -> Result<([u64; 2], [u64; 1], [u32; 2])> {
-        ensure!(
-            base != 0 && base.is_multiple_of(16),
-            "sm90 ConvRot TMA base 0x{base:x} is not 16-byte aligned"
-        );
-        ensure!(
-            cols > 0
-                && cols <= u32::MAX as usize
-                && cols.is_multiple_of(16)
-                && (cols as u64) < (1u64 << 40),
-            "sm90 ConvRot TMA cols {cols} violates 16B alignment or bounds"
-        );
-        ensure!(
-            rows > 0 && rows <= u32::MAX as usize,
-            "sm90 ConvRot TMA rows {rows} out of range"
-        );
-        ensure!(
-            matches!(box_rows, 128 | 256),
-            "sm90 ConvRot TMA box_rows {box_rows} must be 128 or 256"
-        );
-        Ok(([cols as u64, rows as u64], [cols as u64], [128, box_rows]))
+        arch.hopper(optin_shared_bytes)
+            .fits(SM90_CONVROT_SMEM_BYTES as usize)
     }
 }
 
@@ -713,58 +684,12 @@ mod runtime {
         select_rotate_plan,
     };
     #[cfg(feature = "cuda")]
-    use super::plan::{
-        SM90_CONVROT_SMEM_BYTES, SM90_CONVROT_SYMBOL, sm90_convrot_eligible, sm90_tma_2d_geometry,
-    };
+    use super::plan::{SM90_CONVROT_SMEM_BYTES, SM90_CONVROT_SYMBOL, sm90_convrot_eligible};
     use super::{TENSOR_CORE_ROWS, power_of_four};
     use anyhow::{Context, Result, ensure};
 
     #[cfg(feature = "cuda")]
-    #[repr(C, align(128))]
-    #[derive(Clone, Copy)]
-    pub(super) struct TensorMapArg(cudarc::driver::sys::CUtensorMap);
-
-    #[cfg(feature = "cuda")]
-    unsafe impl crate::backend::gpu::DeviceRepr for TensorMapArg {}
-
-    #[cfg(feature = "cuda")]
-    fn encode_tma_2d_u8(
-        base: u64,
-        cols: usize,
-        rows: usize,
-        box_rows: u32,
-    ) -> Result<TensorMapArg> {
-        use cudarc::driver::sys::{
-            CUresult, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill,
-            CUtensorMapInterleave, CUtensorMapL2promotion, CUtensorMapSwizzle,
-            cuTensorMapEncodeTiled,
-        };
-        let (global_dim, global_strides, box_dim) =
-            sm90_tma_2d_geometry(base, cols, rows, box_rows)?;
-        let element_strides = [1u32, 1];
-        let mut map = CUtensorMap { opaque: [0; 16] };
-        let status = unsafe {
-            cuTensorMapEncodeTiled(
-                &mut map,
-                CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                2,
-                base as *mut std::ffi::c_void,
-                global_dim.as_ptr(),
-                global_strides.as_ptr(),
-                box_dim.as_ptr(),
-                element_strides.as_ptr(),
-                CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-                CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
-                CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-            )
-        };
-        ensure!(
-            status == CUresult::CUDA_SUCCESS,
-            "cuTensorMapEncodeTiled failed: {status:?}"
-        );
-        Ok(TensorMapArg(map))
-    }
+    use crate::backend::tma::encode_u8_matrix;
 
     pub struct ConvrotFns {
         module: std::sync::Arc<crate::backend::gpu::CudaModule>,
@@ -1519,8 +1444,8 @@ mod runtime {
             let rows_u = usize::try_from(args.rows)?;
             let k_u = usize::try_from(args.k)?;
             let n_u = usize::try_from(args.n)?;
-            let tmap_a = encode_tma_2d_u8(args.codes, k_u, rows_u, 128)?;
-            let tmap_b = encode_tma_2d_u8(args.qweight, k_u, n_u, 256)?;
+            let tmap_a = encode_u8_matrix(args.codes, k_u, rows_u, 128)?;
+            let tmap_b = encode_u8_matrix(args.qweight, k_u, n_u, 256)?;
             unsafe {
                 stream
                     .launch_builder(sm90)

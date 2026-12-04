@@ -7,6 +7,9 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::Serialize;
 pub mod setup;
+#[cfg(any(feature = "cuda", test))]
+#[path = "cuda/tma.rs"]
+pub(crate) mod tma;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub mod gpu;

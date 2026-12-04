@@ -425,7 +425,7 @@ impl NvFp4Ops {
             );
         }
         Ok(Self {
-            hopper: HopperNvFp4::bind(ctx)?,
+            hopper: HopperNvFp4::bind(device)?,
             dequant: module.load_function("nvfp4_dequant_bf16")?,
             check_f16_io: device
                 .info
@@ -682,24 +682,19 @@ const SM90_FP8_SYMBOLS: [&str; 2] = [
 ];
 
 #[cfg(feature = "cuda")]
-#[repr(C, align(128))]
-#[derive(Clone, Copy)]
-struct Fp8TensorMapArg(cudarc::driver::sys::CUtensorMap);
-
+use crate::backend::setup::{DeviceArchitecture, Hopper};
 #[cfg(feature = "cuda")]
-unsafe impl crate::backend::gpu::DeviceRepr for Fp8TensorMapArg {}
+use crate::backend::tma::{TensorMapArg, TensorMapElement, encode_u8_matrix};
 
 #[cfg(feature = "cuda")]
 fn sm90_fp8_wgmma_eligible(
-    sm: u32,
-    optin_shared_bytes: usize,
+    hopper: Hopper,
     m: u32,
     k: u32,
     weight_ptr: u64,
     codes_ptr: u64,
 ) -> bool {
-    sm == 90
-        && optin_shared_bytes >= SM90_FP8_SMEM_BYTES as usize
+    hopper.fits(SM90_FP8_SMEM_BYTES as usize)
         && m > 8
         && k.is_multiple_of(16)
         && weight_ptr.is_multiple_of(16)
@@ -707,82 +702,7 @@ fn sm90_fp8_wgmma_eligible(
 }
 
 #[cfg(feature = "cuda")]
-fn sm90_fp8_tma_geometry(
-    base: u64,
-    cols: usize,
-    rows: usize,
-) -> Result<([u64; 2], [u64; 1], [u32; 2])> {
-    ensure!(
-        base != 0 && base.is_multiple_of(16),
-        "sm90 FP8 TMA base 0x{base:x} is not 16-byte aligned"
-    );
-    ensure!(
-        cols > 0
-            && cols <= u32::MAX as usize
-            && cols.is_multiple_of(16)
-            && (cols as u64) < (1u64 << 40),
-        "sm90 FP8 TMA cols {cols} violates 16B alignment or bounds"
-    );
-    ensure!(
-        rows > 0 && rows <= u32::MAX as usize,
-        "sm90 FP8 TMA rows {rows} out of range"
-    );
-    Ok(([cols as u64, rows as u64], [cols as u64], [128, 128]))
-}
-
-#[cfg(feature = "cuda")]
-fn encode_fp8_tma_2d(base: u64, cols: usize, rows: usize) -> Result<Fp8TensorMapArg> {
-    let (dims, strides, tile) = sm90_fp8_tma_geometry(base, cols, rows)?;
-    encode_tma_2d(
-        base,
-        cudarc::driver::sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        dims,
-        strides,
-        tile,
-        cudarc::driver::sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
-    )
-}
-
-#[cfg(feature = "cuda")]
-fn encode_tma_2d(
-    base: u64,
-    element: cudarc::driver::sys::CUtensorMapDataType,
-    global_dim: [u64; 2],
-    global_strides: [u64; 1],
-    box_dim: [u32; 2],
-    swizzle: cudarc::driver::sys::CUtensorMapSwizzle,
-) -> Result<Fp8TensorMapArg> {
-    use cudarc::driver::sys::{
-        CUresult, CUtensorMap, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
-        CUtensorMapL2promotion, cuTensorMapEncodeTiled,
-    };
-    let element_strides = [1u32, 1];
-    let mut map = CUtensorMap { opaque: [0; 16] };
-    let status = unsafe {
-        cuTensorMapEncodeTiled(
-            &mut map,
-            element,
-            2,
-            base as *mut std::ffi::c_void,
-            global_dim.as_ptr(),
-            global_strides.as_ptr(),
-            box_dim.as_ptr(),
-            element_strides.as_ptr(),
-            CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-            swizzle,
-            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-            CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-        )
-    };
-    ensure!(
-        status == CUresult::CUDA_SUCCESS,
-        "cuTensorMapEncodeTiled failed: {status:?}"
-    );
-    Ok(Fp8TensorMapArg(map))
-}
-
-#[cfg(feature = "cuda")]
-type HopperMaps = std::collections::BTreeMap<(u64, bool), ([u32; 2], Fp8TensorMapArg)>;
+type HopperMaps = std::collections::BTreeMap<(u64, bool), ([u32; 2], TensorMapArg)>;
 
 #[cfg(feature = "cuda")]
 struct HopperNvFp4 {
@@ -794,9 +714,11 @@ struct HopperNvFp4 {
 impl HopperNvFp4 {
     const SHARED: u32 = 58_384;
 
-    fn bind(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+    fn bind(device: &super::Device) -> Result<Option<Self>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
-        if super::cubin::capability(ctx)? != 90 {
+        let ctx = &device.ctx;
+        let hopper = device.info.arch.hopper(device.info.optin_shared_bytes);
+        if !hopper.tma {
             return Ok(None);
         }
         let kernel = super::cubin::module(ctx, "nvfp4_sm90")?.load_function("nvfp4_sm90_bf16")?;
@@ -804,7 +726,7 @@ impl HopperNvFp4 {
             usize::try_from(kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?)?
                 + Self::SHARED as usize;
         ensure!(
-            shared <= super::optin_shared_bytes(ctx)?
+            hopper.fits(shared)
                 && kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0,
             "Hopper NVFP4 shared/local resource limit"
         );
@@ -823,18 +745,18 @@ impl HopperNvFp4 {
         }))
     }
 
-    fn map(&self, ptr: u64, cols: u32, rows: u32, packed: bool) -> Result<Fp8TensorMapArg> {
-        use cudarc::driver::sys::{CUtensorMapDataType as D, CUtensorMapSwizzle as S};
+    fn map(&self, ptr: u64, cols: u32, rows: u32, packed: bool) -> Result<TensorMapArg> {
+        use cudarc::driver::sys::CUtensorMapSwizzle as S;
         let (dtype, bytes, tile, swizzle) = if packed {
             (
-                D::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                TensorMapElement::U8,
                 u64::from(cols),
                 [32, 128],
                 S::CU_TENSOR_MAP_SWIZZLE_NONE,
             )
         } else {
             (
-                D::CU_TENSOR_MAP_DATA_TYPE_UINT16,
+                TensorMapElement::U16,
                 2 * u64::from(cols),
                 [64, 64],
                 S::CU_TENSOR_MAP_SWIZZLE_128B,
@@ -850,14 +772,7 @@ impl HopperNvFp4 {
         {
             return Ok(*map);
         }
-        let map = encode_tma_2d(
-            ptr,
-            dtype,
-            [cols.into(), rows.into()],
-            [bytes],
-            tile,
-            swizzle,
-        )?;
+        let map = dtype.encode(ptr, [cols.into(), rows.into()], &[bytes], tile, swizzle)?;
         maps.insert((ptr, packed), ([cols, rows], map));
         Ok(map)
     }
@@ -897,11 +812,12 @@ impl HopperNvFp4 {
 }
 
 #[cfg(feature = "cuda")]
-fn load_sm90_fp8_block(ctx: &Arc<CudaContext>) -> Result<Option<[CudaFunction; 2]>> {
+fn load_sm90_fp8_block(
+    ctx: &Arc<CudaContext>,
+    hopper: Hopper,
+) -> Result<Option<[CudaFunction; 2]>> {
     use cudarc::driver::sys::CUfunction_attribute as F;
-    let sm = super::cubin::capability(ctx)?;
-    let optin = super::optin_shared_bytes(ctx)?;
-    if sm != 90 || optin < SM90_FP8_SMEM_BYTES as usize {
+    if !hopper.fits(SM90_FP8_SMEM_BYTES as usize) {
         return Ok(None);
     }
     let module = super::cubin::module(ctx, "fp8_sm90")?;
@@ -918,8 +834,9 @@ fn load_sm90_fp8_block(ctx: &Arc<CudaContext>) -> Result<Option<[CudaFunction; 2
             "{name} resource limit: regs={regs} local={local}"
         );
         ensure!(
-            usize::try_from(SM90_FP8_SMEM_BYTES as i32 + static_smem)? <= optin,
-            "{name} shared memory exceeds opt-in limit {optin}"
+            usize::try_from(SM90_FP8_SMEM_BYTES as i32 + static_smem)? <= hopper.optin_shared_bytes,
+            "{name} shared memory exceeds opt-in limit {}",
+            hopper.optin_shared_bytes
         );
         super::set_max_dynamic_shared_bytes(&function, SM90_FP8_SMEM_BYTES)?;
         let active = function.occupancy_max_active_blocks_per_multiprocessor(
@@ -993,7 +910,7 @@ pub(crate) struct Fp8Ops {
     #[cfg(feature = "cuda")]
     channel_mma: Option<Fp8ChannelMma>,
     #[cfg(feature = "cuda")]
-    sm90_block: Option<[CudaFunction; 2]>,
+    sm90_block: Option<(Hopper, [CudaFunction; 2])>,
     #[cfg(feature = "cuda")]
     sm120_block: Option<[CudaFunction; 2]>,
     #[cfg(feature = "cuda")]
@@ -1053,6 +970,7 @@ fn load_fp8_channel_mma(
     ctx: &Arc<CudaContext>,
     module: &Arc<crate::backend::gpu::CudaModule>,
     stored_half: bool,
+    memory_bytes_per_second: f64,
 ) -> Result<Option<Fp8ChannelMma>> {
     use cudarc::driver::sys::{CUdevice_attribute as A, CUfunction_attribute as F};
     let sm = super::cubin::capability(ctx)?;
@@ -1062,14 +980,6 @@ fn load_fp8_channel_mma(
     let sms = usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)
         .context("invalid CUDA SM count")?;
     let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
-    let memory_clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
-    let memory_bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
-    ensure!(
-        memory_clock_khz > 0 && memory_bus_bits > 0,
-        "invalid CUDA memory clock={memory_clock_khz} kHz bus={memory_bus_bits} bits"
-    );
-    let memory_bytes_per_second =
-        2.0 * (f64::from(memory_clock_khz) * 1000.0) * (f64::from(memory_bus_bits) / 8.0);
     let plan = crate::linear_plan::Fp8ChannelMMaxPlan::derive(
         sm,
         &ctx.name()?,
@@ -1133,7 +1043,7 @@ pub(crate) struct Fp8BlockPlan {
     pointers: [u64; 5],
     shape: [i32; 3],
     #[cfg(feature = "cuda")]
-    sm90_tmaps: Option<[Fp8TensorMapArg; 2]>,
+    sm90_tmaps: Option<[TensorMapArg; 2]>,
 }
 
 impl Fp8BlockPlan {
@@ -1276,20 +1186,13 @@ impl Fp8Ops {
         }
         let tiled = prefill || m > 8;
         #[cfg(feature = "cuda")]
-        if let Some(sm90) = self.sm90_block.as_ref()
+        if let Some((hopper, sm90)) = self.sm90_block.as_ref()
             && !WARP_MMA
             && (!prefill || m >= 64)
-            && sm90_fp8_wgmma_eligible(
-                90,
-                SM90_FP8_SMEM_BYTES as usize,
-                m,
-                k,
-                weight.ptr,
-                codes.ptr,
-            )
+            && sm90_fp8_wgmma_eligible(*hopper, m, k, weight.ptr, codes.ptr)
         {
-            let tmap_x = encode_fp8_tma_2d(codes.ptr, k as usize, m as usize)?;
-            let tmap_w = encode_fp8_tma_2d(weight.ptr, k as usize, n as usize)?;
+            let tmap_x = encode_u8_matrix(codes.ptr, k as usize, m as usize, 128)?;
+            let tmap_w = encode_u8_matrix(weight.ptr, k as usize, n as usize, 128)?;
             return Ok(Fp8BlockPlan {
                 kernel: sm90[family].clone(),
                 grid: crate::backend::gpu::LaunchConfig {
@@ -1383,20 +1286,39 @@ impl Fp8Ops {
     }
     #[cfg(feature = "cuda")]
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
-        Self::for_rows(ctx, crate::mtp::MAX_VERIFY_ROWS)
+        Self::for_rows(
+            ctx,
+            crate::mtp::MAX_VERIFY_ROWS,
+            super::memory_bandwidth(ctx)?,
+        )
     }
     #[cfg(feature = "cuda")]
-    pub(super) fn for_rows(ctx: &Arc<CudaContext>, rows: usize) -> Result<Self> {
-        Self::in_half(ctx, rows, super::cubin::capability(ctx)? < 80)
+    pub(super) fn for_rows(
+        ctx: &Arc<CudaContext>,
+        rows: usize,
+        memory_bytes_per_second: f64,
+    ) -> Result<Self> {
+        Self::in_half(
+            ctx,
+            rows,
+            super::cubin::capability(ctx)? < 80,
+            memory_bytes_per_second,
+        )
     }
     /// `stored_half` selects the per-channel kernels of the device's stored half: F16 below sm80,
     /// where they read their activations and write their outputs as F16. The fused MMA kernel comes
     /// with them for the device's matching half: from sm80 on in published BF16 (`!stored_half`), on
     /// sm75 in stored F16 (`stored_half`) alone.
     #[cfg(feature = "cuda")]
-    fn in_half(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
+    fn in_half(
+        ctx: &Arc<CudaContext>,
+        rows: usize,
+        stored_half: bool,
+        memory_bytes_per_second: f64,
+    ) -> Result<Self> {
         let mut ops = Self::published(ctx, rows)?;
-        ops.channel_mma = load_fp8_channel_mma(ctx, &ops.module, stored_half)?;
+        ops.channel_mma =
+            load_fp8_channel_mma(ctx, &ops.module, stored_half, memory_bytes_per_second)?;
         if stored_half {
             ops.stored_half = true;
             let module = Arc::clone(&ops.module);
@@ -1443,8 +1365,10 @@ impl Fp8Ops {
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
         };
-        let sm90_block = load_sm90_fp8_block(ctx)?;
-        let sm120_block = if super::cubin::capability(ctx)? == 120 {
+        let sm = super::cubin::capability(ctx)?;
+        let hopper = DeviceArchitecture::Cuda(sm).hopper(super::optin_shared_bytes(ctx)?);
+        let sm90_block = load_sm90_fp8_block(ctx, hopper)?.map(|kernels| (hopper, kernels));
+        let sm120_block = if sm == 120 {
             let sm120 = super::cubin::module(ctx, "fp8_sm120")?;
             Some([
                 sm120.load_function("fp8_sm120_block_f32_128_mma")?,
@@ -1455,7 +1379,7 @@ impl Fp8Ops {
         };
         Ok(Self {
             fake_quant: module.load_function("e4m3_fake_quant_bf16")?,
-            quant_block_f32: module.load_function(if super::cubin::capability(ctx)? < 80 {
+            quant_block_f32: module.load_function(if sm < 80 {
                 "fp8_quant_f32_128_fp16"
             } else {
                 "fp8_quant_f32_128"
@@ -1468,7 +1392,7 @@ impl Fp8Ops {
             channel_mma: None,
             sm90_block,
             sm120_block,
-            shared_prefill_half: if super::cubin::capability(ctx)? == 75 {
+            shared_prefill_half: if sm == 75 {
                 Some(module.load_function("fp8_block_e8m0_32_prefill_fp16")?)
             } else {
                 None
