@@ -121,7 +121,7 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
         bytes,
         load: true,
         data_start: start,
-        data_offsets: [0, 0],
+        data_offsets: [0, bytes as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -129,10 +129,14 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
         quant: None,
         swap_halves: false,
     };
-    let entries = [
-        entry(align as u64 + 96, 5 * align / 2),
-        entry(32 * align as u64 + 33, 3 * align),
-    ];
+    let starts = [align + 96, 32 * align + 33];
+    let entries = starts.map(|offset| {
+        let bytes = 5 * align / 2;
+        let mut tensor = entry(align as u64, bytes);
+        let relative = (offset - align) as u64;
+        tensor.data_offsets = [relative, relative + bytes as u64];
+        tensor
+    });
     let mut reader = EntryReader::new(&dir);
     // Packed destinations at arbitrary offsets, as the dense fill produces.
     let mut offsets = [0usize; 2];
@@ -156,9 +160,18 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
     reader.read_many_direct(&mut requests, 1)?;
     for (index, entry) in entries.iter().enumerate() {
         let got = &arena.as_mut()[offsets[index]..offsets[index] + entry.bytes];
-        let want = &file[entry.data_start as usize..entry.data_start as usize + entry.bytes];
+        let start = starts[index];
+        let want = &file[start..start + entry.bytes];
         ensure!(got == want, "tensor {index}: batch bytes differ");
+        let other = &entries[1 - index];
+        assert_eq!(reader.read("serial", entry)?, want);
+        assert_ne!(reader.read("swapped", other)?, want);
     }
+    let mut invalid = entry(0, align);
+    invalid.data_offsets[1] -= 1;
+    assert!(reader.read_range("truncated", &invalid, 0, 2).is_err());
+    let overflow = entry(u64::MAX - 1, align);
+    assert!(reader.read_range("overflow", &overflow, 0, 1).is_err());
     reader.read_many_direct(&mut [], 1)?;
     let entry = &entries[0];
     let mut overlap = [
@@ -207,7 +220,7 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
         bytes: align,
         load: true,
         data_start: 0,
-        data_offsets: [0, 0],
+        data_offsets: [0, align as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -256,7 +269,7 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
         bytes: 2 * align,
         load: true,
         data_start: align as u64,
-        data_offsets: [0, 0],
+        data_offsets: [0, (2 * align) as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -304,7 +317,7 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
         bytes: align,
         load: true,
         data_start: 0,
-        data_offsets: [0, 0],
+        data_offsets: [0, align as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -416,7 +429,7 @@ fn resident_raw_finite_rejects_nan_kept_as_f32() -> Result<()> {
         bytes: 32,
         load: true,
         data_start: 0,
-        data_offsets: [0, 0],
+        data_offsets: [0, 32],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -480,7 +493,7 @@ fn converted_fill_narrows_f32_to_bf16_and_rejects_overflow() -> Result<()> {
         bytes: source.len(),
         load: true,
         data_start: 0,
-        data_offsets: [0, 0],
+        data_offsets: [0, source.len() as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -540,7 +553,7 @@ fn fill_schedule_keeps_serial_when_the_derived_host_budget_does_not_fit() -> Res
         bytes: 2 * align,
         load: true,
         data_start: align as u64,
-        data_offsets: [0, 0],
+        data_offsets: [0, (2 * align) as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -648,7 +661,7 @@ fn bf16_to_fp16_fill_flushes_and_rejects_overflow() -> Result<()> {
         bytes: source.len(),
         load: true,
         data_start: 0,
-        data_offsets: [0, 0],
+        data_offsets: [0, source.len() as u64],
         scope: crate::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
