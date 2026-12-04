@@ -625,6 +625,11 @@ fn cached_safetensors_offsets_survive_header_control() -> Result<()> {
             assert!(MappedCheckpoint::open(&path).is_err());
         }
         write(
+            r#"{"x":{"dtype":"BF16","dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[7],
+        )?;
+        assert!(MappedCheckpoint::open(&path).is_err());
+        write(
             r#"{"x":{"dtype":"C64","shape":[1],"data_offsets":[0,8]},"y":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}"#,
             &[0; 12],
         )?;
@@ -687,7 +692,9 @@ fn complex_checkpoint_ranges_are_checked() -> Result<()> {
         Ok(bytes)
     };
     let bytes = make(2, 0, 16)?;
-    let header = SafetensorsHeader::parse(&bytes)?;
+    let parse_checkpoint_header =
+        |bytes: &[u8]| SafetensorsHeader::parse_map(bytes, HeaderPolicy::Checkpoint);
+    let header = parse_checkpoint_header(&bytes)?;
     let tensors: BTreeMap<_, _> = header.published(&bytes).collect();
     assert_eq!(tensors["phases"].shape, [2]);
     assert_eq!(tensors["phases"].data.len(), 16);
@@ -695,9 +702,9 @@ fn complex_checkpoint_ranges_are_checked() -> Result<()> {
         f32::from_le_bytes(tensors["phases"].data[8..12].try_into()?),
         -1.0
     );
-    assert!(SafetensorsHeader::parse(&make(2, 0, 8)?).is_err());
-    assert!(SafetensorsHeader::parse(&make(2, 8, 24)?).is_err());
-    assert!(SafetensorsHeader::parse(&make(usize::MAX, 0, 16)?).is_err());
+    assert!(parse_checkpoint_header(&make(2, 0, 8)?).is_err());
+    assert!(parse_checkpoint_header(&make(2, 8, 24)?).is_err());
+    assert!(parse_checkpoint_header(&make(usize::MAX, 0, 16)?).is_err());
     let root = std::env::temp_dir().join(format!("ff-indexed-packed-{}", std::process::id()));
     std::fs::create_dir(&root)?;
     let write_shard = |name: &str, dtype: &str, bytes: usize| -> Result<()> {

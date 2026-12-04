@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 
 use super::audio::{AudioActivation, AudioEncoderLayer, AudioProjector, add, layer_norm, linear};
-use super::{CopiedTensor, HeaderDtype, MappedSafetensors, copied_bf16};
+use super::{CopiedTensor, HeaderDtype, copied_bf16};
 
 const MEL_BINS: usize = 128;
 const CONV_HIDDEN: usize = 480;
@@ -45,7 +45,7 @@ pub struct AudioStack {
 
 impl AudioStack {
     pub fn load(path: &Path) -> Result<Self> {
-        let mapped = MappedSafetensors::open(path)?;
+        let mapped = super::header::open_shard(path)?;
         let mut layers = Vec::with_capacity(LAYERS);
         for index in 0..LAYERS {
             layers.push(load_layer(&mapped, index)?);
@@ -302,7 +302,7 @@ fn window_after_cnn(max_positions: usize, n_window: usize, n_window_infer: usize
     max_positions * (n_window_infer / (n_window * 2))
 }
 
-fn load_layer(mapped: &MappedSafetensors, index: usize) -> Result<AudioEncoderLayer> {
+fn load_layer(mapped: &crate::checkpoint::MappedShard, index: usize) -> Result<AudioEncoderLayer> {
     let prefix = format!("audio_tower.layers.{index}.");
     let named = |stem: &str, shape: &[u64]| bf16_named(mapped, &format!("{prefix}{stem}"), shape);
     Ok(AudioEncoderLayer {
@@ -330,7 +330,11 @@ fn load_layer(mapped: &MappedSafetensors, index: usize) -> Result<AudioEncoderLa
     })
 }
 
-fn bf16_named(mapped: &MappedSafetensors, name: &str, shape: &[u64]) -> Result<Vec<bf16>> {
+fn bf16_named(
+    mapped: &crate::checkpoint::MappedShard,
+    name: &str,
+    shape: &[u64],
+) -> Result<Vec<bf16>> {
     let copied = mapped.copy(name)?;
     ensure!(
         copied.dtype == HeaderDtype::Bf16 && copied.shape == shape,

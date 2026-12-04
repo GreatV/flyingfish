@@ -4,12 +4,13 @@ use memmap2::{Mmap, MmapOptions};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use serde::{
     Deserialize, Deserializer,
-    de::{Error, MapAccess, Visitor},
+    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
+    io::Read,
     path::{Component, Path},
 };
 
@@ -44,91 +45,272 @@ pub(crate) struct Index {
     pub weight_map: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
-struct Header(#[serde(deserialize_with = "unique_map")] BTreeMap<String, serde_json::Value>);
-
 pub(crate) struct PublishedTensor<'a> {
     pub dtype: String,
     pub shape: Vec<usize>,
     pub data: &'a [u8],
 }
 
-pub(super) struct SafetensorsHeader {
+struct TensorFields {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [usize; 2],
+}
+
+struct TensorFieldsFor<'a>(&'a str);
+
+impl<'de> DeserializeSeed<'de> for TensorFieldsFor<'_> {
+    type Value = TensorFields;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<TensorFields, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TensorFieldsFor<'_> {
+    type Value = TensorFields;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("tensor header")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let tensor = self.0;
+        let mut dtype = None;
+        let mut shape = None;
+        let mut data_offsets = None;
+        while let Some(key) = access.next_key::<String>()? {
+            match key.as_str() {
+                "dtype" if dtype.is_none() => dtype = Some(access.next_value()?),
+                "shape" if shape.is_none() => shape = Some(access.next_value()?),
+                "data_offsets" if data_offsets.is_none() => {
+                    data_offsets = Some(access.next_value()?)
+                }
+                "dtype" | "shape" | "data_offsets" => {
+                    return Err(A::Error::custom(format!("{tensor} duplicate key {key}")));
+                }
+                _ => return Err(A::Error::custom(format!("{tensor} field {key}"))),
+            }
+        }
+        Ok(TensorFields {
+            dtype: dtype.ok_or_else(|| A::Error::custom(format!("{tensor} dtype")))?,
+            shape: shape.ok_or_else(|| A::Error::custom(format!("{tensor} shape")))?,
+            data_offsets: data_offsets
+                .ok_or_else(|| A::Error::custom(format!("{tensor} data_offsets")))?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderPolicy {
+    Checkpoint,
+    Sophon,
+}
+
+impl HeaderPolicy {
+    fn data_start(self, prefix: &[u8]) -> Result<usize> {
+        let length = usize::try_from(u64::from_le_bytes(
+            prefix.try_into().context("safetensors length")?,
+        ))?;
+        let limit = match self {
+            Self::Checkpoint => 16 * 1024 * 1024,
+            Self::Sophon => 64 * 1024 * 1024,
+        };
+        ensure!(length <= limit, "safetensors header length {length}");
+        Ok(8 + length)
+    }
+}
+
+pub(crate) struct SafetensorsHeader {
     // None denotes the published C64 format, which has no safetensors Dtype.
     tensors: BTreeMap<String, (Option<Dtype>, StoredTensor)>,
     contains_c64: bool,
+    pub(super) metadata: Option<BTreeMap<String, String>>,
+    pub(crate) data_start: usize,
+    pub(crate) file_len: usize,
 }
 
-impl SafetensorsHeader {
-    pub(super) fn parse(map: &[u8]) -> Result<Self> {
-        ensure!(map.len() >= 8, "truncated safetensors header");
-        let length = usize::try_from(u64::from_le_bytes(map[..8].try_into()?))?;
-        let end = 8usize.checked_add(length).context("header size overflow")?;
-        ensure!(
-            length <= 16 * 1024 * 1024 && end <= map.len(),
-            "invalid safetensors header size"
-        );
-        let header: Header = serde_json::from_slice(&map[8..end])?;
+struct HeaderVisitor {
+    policy: HeaderPolicy,
+    data_start: usize,
+    file_len: usize,
+}
+
+impl<'de> Visitor<'de> for HeaderVisitor {
+    type Value = SafetensorsHeader;
+
+    fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        out.write_str("safetensors header")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
         let mut tensors = BTreeMap::new();
-        let mut ranges = Vec::new();
+        let mut metadata = None;
         let mut contains_c64 = false;
-        for (name, value) in header.0 {
+        let mut ranges = Vec::new();
+        while let Some(name) = access.next_key::<String>()? {
             if name == "__metadata__" {
-                let _: BTreeMap<String, String> = serde_json::from_value(value)?;
+                if metadata.is_some() {
+                    return Err(A::Error::custom("duplicate key __metadata__"));
+                }
+                metadata = Some(match self.policy {
+                    HeaderPolicy::Checkpoint => access.next_value()?,
+                    HeaderPolicy::Sophon => {
+                        let _: IgnoredAny = access.next_value()?;
+                        BTreeMap::new()
+                    }
+                });
                 continue;
             }
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Entry {
-                dtype: String,
-                shape: Vec<usize>,
-                data_offsets: [usize; 2],
+            if tensors.contains_key(&name) {
+                return Err(A::Error::custom(format!("duplicate tensor {name}")));
             }
-            let entry: Entry = serde_json::from_value(value)?;
-            let dtype = if entry.dtype == "C64" {
-                contains_c64 = true;
-                None
-            } else {
-                Some(serde_json::from_value::<Dtype>(serde_json::Value::String(
-                    entry.dtype,
-                ))?)
-            };
-            let bits = dtype.as_ref().map_or(64, Dtype::bitsize);
+            let entry = access.next_value_seed(TensorFieldsFor(&name))?;
+            let (dtype, tensor) = self.tensor(&name, entry).map_err(A::Error::custom)?;
+            contains_c64 |= dtype.is_none();
+            ranges.push((tensor.range.start, tensor.range.end));
+            tensors.insert(name, (dtype, tensor));
+        }
+        ranges.sort_unstable();
+        let mut next = self.data_start;
+        for (start, stop) in ranges {
+            if start != next {
+                return Err(A::Error::custom("gap or overlap in tensor ranges"));
+            }
+            next = stop;
+        }
+        if next != self.file_len {
+            return Err(A::Error::custom(format!(
+                "file length {} != {next}",
+                self.file_len
+            )));
+        }
+        Ok(SafetensorsHeader {
+            tensors,
+            contains_c64,
+            metadata,
+            data_start: self.data_start,
+            file_len: self.file_len,
+        })
+    }
+}
+
+impl HeaderVisitor {
+    fn tensor(&self, name: &str, entry: TensorFields) -> Result<(Option<Dtype>, StoredTensor)> {
+        if self.policy == HeaderPolicy::Sophon {
+            ensure!(
+                matches!(entry.dtype.as_str(), "F8_E4M3" | "BF16" | "F32"),
+                "unknown dtype {} for {name}",
+                entry.dtype
+            );
+        }
+        let dtype = if entry.dtype == "C64" {
+            None
+        } else {
+            Some(serde_json::from_value::<Dtype>(entry.dtype.into())?)
+        };
+        let length = if self.policy == HeaderPolicy::Sophon {
+            // Sophon computes the checked byte product in dimension order.
+            entry
+                .shape
+                .iter()
+                .try_fold(dtype.context("Sophon dtype")?.bitsize() / 8, |n, &d| {
+                    n.checked_mul(d).context("tensor byte size overflow")
+                })?
+        } else {
             let elements = entry.shape.iter().try_fold(1usize, |n, &d| {
                 n.checked_mul(d).context("tensor shape overflow")
             })?;
-            let total_bits = elements
-                .checked_mul(bits)
+            let bits = elements
+                .checked_mul(dtype.as_ref().map_or(64, Dtype::bitsize))
                 .context("tensor byte size overflow")?;
-            let [start, stop] = entry.data_offsets;
             ensure!(
-                total_bits.is_multiple_of(8) && stop.checked_sub(start) == Some(total_bits / 8),
+                bits.is_multiple_of(8),
                 "invalid tensor byte span for {name}"
             );
-            ensure!(stop <= map.len() - end, "tensor range outside file: {name}");
-            ranges.push([start, stop]);
-            tensors.insert(
-                name,
-                (
-                    dtype,
-                    StoredTensor {
-                        shape: entry.shape,
-                        range: end + start..end + stop,
-                    },
-                ),
-            );
-        }
-        ranges.sort_unstable();
-        let mut next = 0;
-        for [start, stop] in ranges {
-            ensure!(start == next, "tensor ranges overlap or contain holes");
-            next = stop;
-        }
-        ensure!(next == map.len() - end, "unindexed bytes in checkpoint");
-        Ok(Self {
-            tensors,
-            contains_c64,
-        })
+            bits / 8
+        };
+        let [start, end] = entry.data_offsets;
+        ensure!(
+            end.checked_sub(start) == Some(length),
+            "invalid tensor byte span for {name}"
+        );
+        let begin = self
+            .data_start
+            .checked_add(start)
+            .context("tensor offset overflow")?;
+        let stop = self
+            .data_start
+            .checked_add(end)
+            .context("tensor offset overflow")?;
+        Ok((
+            dtype,
+            StoredTensor {
+                shape: entry.shape,
+                range: begin..stop,
+            },
+        ))
+    }
+}
+
+impl SafetensorsHeader {
+    fn decode(
+        bytes: &[u8],
+        data_start: usize,
+        file_len: usize,
+        policy: HeaderPolicy,
+    ) -> Result<Self> {
+        let mut json = serde_json::Deserializer::from_slice(bytes);
+        let header = json.deserialize_map(HeaderVisitor {
+            policy,
+            data_start,
+            file_len,
+        })?;
+        json.end()?;
+        Ok(header)
+    }
+
+    pub(crate) fn read(file: &mut File, policy: HeaderPolicy) -> Result<Self> {
+        let file_len = usize::try_from(file.metadata()?.len())?;
+        let mut prefix = [0; 8];
+        file.read_exact(&mut prefix).context("safetensors length")?;
+        let start = policy.data_start(&prefix)?;
+        ensure!(start <= file_len, "safetensors header exceeds file length");
+        let mut bytes = vec![0; start - 8];
+        file.read_exact(&mut bytes).context("safetensors header")?;
+        Self::decode(&bytes, start, file_len, policy)
+    }
+
+    pub(super) fn parse_map(map: &[u8], policy: HeaderPolicy) -> Result<Self> {
+        let start = policy.data_start(map.get(..8).context("truncated safetensors header")?)?;
+        let bytes = map
+            .get(8..start)
+            .context("safetensors header exceeds file length")?;
+        Self::decode(bytes, start, map.len(), policy)
+    }
+
+    pub(crate) fn entries(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<Dtype>, &[usize], std::ops::Range<usize>)> {
+        self.tensors
+            .iter()
+            .map(|(name, (dtype, t))| (name.as_str(), *dtype, t.shape.as_slice(), t.range.clone()))
+    }
+
+    fn tensor<'a>(&self, map: &'a [u8], name: &str) -> Result<TensorView<'a>> {
+        ensure!(
+            !self.contains_c64,
+            "shard contains C64 and cannot provide a typed view for {name}"
+        );
+        let (dtype, t) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("checkpoint lacks {name}"))?;
+        Ok(TensorView::new(
+            dtype.context("C64 has no typed view")?,
+            t.shape.clone(),
+            &map[t.range.clone()],
+        )?)
     }
 
     pub(super) fn published<'a>(
@@ -145,6 +327,23 @@ impl SafetensorsHeader {
                 },
             )
         })
+    }
+}
+
+pub(crate) struct MappedShard {
+    map: Mmap,
+    header: SafetensorsHeader,
+}
+
+impl MappedShard {
+    pub(crate) fn open(file: &File, policy: HeaderPolicy) -> Result<Self> {
+        let map = unsafe { MmapOptions::new().map(file)? };
+        let header = SafetensorsHeader::parse_map(&map, policy)?;
+        Ok(Self { map, header })
+    }
+
+    pub(crate) fn tensor(&self, name: &str) -> Result<TensorView<'_>> {
+        self.header.tensor(&self.map, name)
     }
 }
 
@@ -224,8 +423,7 @@ impl MappedCheckpoint {
                 "shard symlink escapes model directory"
             );
             let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-            let map = unsafe { MmapOptions::new().map(&file)? };
-            let header = SafetensorsHeader::parse(&map)?;
+            let MappedShard { map, header } = MappedShard::open(&file, HeaderPolicy::Checkpoint)?;
             Ok((file, map, header))
         };
         let mut single = None;
@@ -374,19 +572,7 @@ impl MappedCheckpoint {
             .headers
             .get(shard)
             .context("unknown safetensors header")?;
-        ensure!(
-            !header.contains_c64,
-            "shard {shard} contains C64 and cannot provide a typed view for {name}"
-        );
-        let (dtype, t) = header
-            .tensors
-            .get(name)
-            .with_context(|| format!("checkpoint lacks {name}"))?;
-        Ok(TensorView::new(
-            dtype.context("C64 has no typed view")?,
-            t.shape.clone(),
-            &map[t.range.clone()],
-        )?)
+        header.tensor(map, name)
     }
 
     /// Names of every tensor the index holds.

@@ -2160,9 +2160,11 @@ impl MappedCheckpoint {
             self.maps.len()
         );
         let (shard, map) = self.maps.iter().next().context("empty LoRA checkpoint")?;
-        let (_, metadata) = SafeTensors::read_metadata(map)?;
-        let metadata = metadata
-            .metadata()
+        let metadata = self
+            .headers
+            .get(shard)
+            .context("unknown LoRA shard")?
+            .metadata
             .as_ref()
             .context("MiniMax-H3 LoRA metadata missing")?;
         let field = |key: &str| metadata.get(key).map(String::as_str);
