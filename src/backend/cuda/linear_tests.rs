@@ -3562,7 +3562,7 @@ fn moe_ffn_binding_uses_native_router_and_shared_layouts() -> Result<()> {
         &serde_json::json!({"eos_token_id": [248044, 248046]}),
     )?;
     let shapes = [
-        (crate::checkpoint::GLM_MLP_GATE, [256, 2048]),
+        (glm5_next::GLM_MLP_GATE, [256, 2048]),
         ("mlp.shared_expert.gate_proj.weight", [512, 2048]),
         ("mlp.shared_expert.up_proj.weight", [512, 2048]),
         ("mlp.shared_expert.down_proj.weight", [2048, 512]),
@@ -3805,7 +3805,7 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                     data_offsets: [0, q_bytes as u64],
                     scope: TensorScope::Text,
                     layer: Some(5),
-                    role: crate::checkpoint::GLM_ATTN_Q_PROJ.into(),
+                    role: glm5_next::GLM_ATTN_Q_PROJ.into(),
                     scale_name: None,
                     quant: None,
                     swap_halves: false,
@@ -3823,7 +3823,7 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                     data_offsets: [q_bytes as u64, (q_bytes + v_bytes) as u64],
                     scope: TensorScope::Text,
                     layer: Some(5),
-                    role: crate::checkpoint::GLM_ATTN_V_PROJ.into(),
+                    role: glm5_next::GLM_ATTN_V_PROJ.into(),
                     scale_name: None,
                     quant: None,
                     swap_halves: false,
@@ -3840,7 +3840,7 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
         Ok(LayerLinearPlan {
             projections: [
                 (
-                    crate::checkpoint::GLM_ATTN_Q_PROJ.to_owned(),
+                    glm5_next::GLM_ATTN_Q_PROJ.to_owned(),
                     BoundProjection {
                         resident: LinearWeightRef::Bf16(tq),
                         #[cfg(feature = "cuda")]
@@ -3852,7 +3852,7 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                     },
                 ),
                 (
-                    crate::checkpoint::GLM_ATTN_V_PROJ.to_owned(),
+                    glm5_next::GLM_ATTN_V_PROJ.to_owned(),
                     BoundProjection {
                         resident: LinearWeightRef::Bf16(tv),
                         #[cfg(feature = "cuda")]
@@ -3873,22 +3873,21 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
     contiguous.fuse_pair(
         &dequant,
         &manifest,
-        crate::checkpoint::GLM_ATTN_Q_PROJ,
-        crate::checkpoint::GLM_ATTN_V_PROJ,
-        crate::checkpoint::GLM_ATTN_QV_PROJ,
+        glm5_next::GLM_ATTN_Q_PROJ,
+        glm5_next::GLM_ATTN_V_PROJ,
+        glm5_next::GLM_ATTN_QV_PROJ,
     )?;
     assert!(
         !contiguous
             .projections
-            .contains_key(crate::checkpoint::GLM_ATTN_Q_PROJ)
+            .contains_key(glm5_next::GLM_ATTN_Q_PROJ)
     );
     assert!(
         !contiguous
             .projections
-            .contains_key(crate::checkpoint::GLM_ATTN_V_PROJ)
+            .contains_key(glm5_next::GLM_ATTN_V_PROJ)
     );
-    let LinearWeightRef::Bf16(fused) =
-        contiguous.projections[crate::checkpoint::GLM_ATTN_QV_PROJ].resident
+    let LinearWeightRef::Bf16(fused) = contiguous.projections[glm5_next::GLM_ATTN_QV_PROJ].resident
     else {
         panic!("expected BF16 fused projection");
     };
@@ -3901,9 +3900,9 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
         .fuse_pair(
             &dequant,
             &manifest,
-            crate::checkpoint::GLM_ATTN_Q_PROJ,
-            crate::checkpoint::GLM_ATTN_V_PROJ,
-            crate::checkpoint::GLM_ATTN_QV_PROJ,
+            glm5_next::GLM_ATTN_Q_PROJ,
+            glm5_next::GLM_ATTN_V_PROJ,
+            glm5_next::GLM_ATTN_QV_PROJ,
         )
         .unwrap_err()
         .to_string();
@@ -4795,7 +4794,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
                         safetensors::Dtype::U8,
                         vec![n, k / 2],
                         codes_host.len(),
-                        crate::checkpoint::GLM_MLP_GATE_PROJ,
+                        glm5_next::GLM_MLP_GATE_PROJ,
                         Some(scale_name.clone()),
                     ),
                 ),
@@ -4890,7 +4889,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             )?);
             layer.run(
                 &blas,
-                crate::checkpoint::GLM_MLP_GATE_PROJ,
+                glm5_next::GLM_MLP_GATE_PROJ,
                 if m == 1 {
                     ExecutionPhase::Decode
                 } else {
@@ -5629,7 +5628,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             layer_no_arena.prepare(&blas, m_below as u32)?;
             layer_no_arena.run(
                 &blas,
-                crate::checkpoint::GLM_MLP_GATE_PROJ,
+                glm5_next::GLM_MLP_GATE_PROJ,
                 ExecutionPhase::Prefill,
                 view(
                     &x_bound_dev,
@@ -5663,7 +5662,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
                 layer_no_arena
                     .run(
                         &blas,
-                        crate::checkpoint::GLM_MLP_GATE_PROJ,
+                        glm5_next::GLM_MLP_GATE_PROJ,
                         ExecutionPhase::Prefill,
                         view(
                             &x_bound_dev,
@@ -5734,7 +5733,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             layer_zero.prepare(&blas, m_at as u32)?;
             layer_zero.run(
                 &blas,
-                crate::checkpoint::GLM_MLP_GATE_PROJ,
+                glm5_next::GLM_MLP_GATE_PROJ,
                 ExecutionPhase::Prefill,
                 view(
                     &x_bound_dev,
@@ -5767,7 +5766,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
 
             layer_zero.run(
                 &blas,
-                crate::checkpoint::GLM_MLP_GATE_PROJ,
+                glm5_next::GLM_MLP_GATE_PROJ,
                 ExecutionPhase::Prefill,
                 view(
                     &x_bound_dev,
@@ -5793,7 +5792,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             layer_zero.materialize(&blas, stream)?;
             layer_zero.run(
                 &blas,
-                crate::checkpoint::GLM_MLP_GATE_PROJ,
+                glm5_next::GLM_MLP_GATE_PROJ,
                 ExecutionPhase::Prefill,
                 view(
                     &x_bound_dev,

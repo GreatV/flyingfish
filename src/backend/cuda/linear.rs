@@ -6,6 +6,7 @@ use super::{
 };
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, DevicePtr, PushKernelArg};
+use crate::checkpoint::glm5_next;
 use crate::fp8::Fp8ScaleLayout;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -2312,16 +2313,15 @@ pub(crate) enum BoundFfn {
 
 impl BoundFfn {
     pub fn bind(spec: &crate::model_spec::ModelSpec, linear: &mut LayerLinearPlan) -> Result<Self> {
-        let Some(moe) = spec.moe.filter(|_| {
-            linear
-                .projections
-                .contains_key(crate::checkpoint::GLM_MLP_GATE)
-        }) else {
+        let Some(moe) = spec
+            .moe
+            .filter(|_| linear.projections.contains_key(glm5_next::GLM_MLP_GATE))
+        else {
             return Ok(Self::Dense);
         };
         let h = spec.hidden;
         let i = moe.shared_intermediate;
-        let router = linear.take_bf16(crate::checkpoint::GLM_MLP_GATE, [moe.experts, h])?;
+        let router = linear.take_bf16(glm5_next::GLM_MLP_GATE, [moe.experts, h])?;
         if spec.architecture == crate::model_spec::Architecture::Glm5Next {
             let mut take = |role: &str| -> Result<LinearWeightRef> {
                 let projection = linear
@@ -2343,9 +2343,9 @@ impl BoundFfn {
             return Ok(Self::Native {
                 router,
                 shared: Box::new([
-                    take(crate::checkpoint::GLM_MLP_SHARED_GATE)?,
-                    take(crate::checkpoint::GLM_MLP_SHARED_UP)?,
-                    take(crate::checkpoint::GLM_MLP_SHARED_DOWN)?,
+                    take(glm5_next::GLM_MLP_SHARED_GATE)?,
+                    take(glm5_next::GLM_MLP_SHARED_UP)?,
+                    take(glm5_next::GLM_MLP_SHARED_DOWN)?,
                 ]),
             });
         }
