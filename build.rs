@@ -40,6 +40,385 @@ fn digest_env_vars(vars: &[&str]) -> String {
     h.finish_hex()
 }
 
+const SM80_LB3: &[&str] = &[
+    "attention_prefill_d128",
+    "attention_prefill_d128_bidirectional",
+    "attention_prefill_d128_bidirectional_rows",
+    "attention_prefill_d128_prefix",
+    "attention_prefill_d128_window",
+    "attention_prefill_d72_bidirectional",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CudaArchFilter {
+    Any,
+    Exact(u32),
+    Accel(u32),
+}
+
+impl CudaArchFilter {
+    fn flag(self, sm: u32) -> Option<String> {
+        match self {
+            Self::Any => Some(format!("-arch=sm_{sm}")),
+            Self::Exact(target) => (sm == target).then(|| format!("-arch=sm_{sm}")),
+            Self::Accel(target) => (sm == target).then(|| format!("-arch=sm_{sm}a")),
+        }
+    }
+}
+
+fn cuda_arch_flag(module: CudaArchFilter, variant: CudaArchFilter, sm: u32) -> Option<String> {
+    match (module, variant) {
+        (CudaArchFilter::Any, v) => v.flag(sm),
+        (m, CudaArchFilter::Any) => m.flag(sm),
+        (m, v) if m == v => m.flag(sm),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RocmArchFilter {
+    None,
+    Any,
+    Gfx11,
+}
+
+impl RocmArchFilter {
+    fn matches(self, arch: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Gfx11 => arch.starts_with("gfx11"),
+        }
+    }
+}
+
+struct KernelVariant {
+    suffix: &'static str,
+    defines: &'static [&'static str],
+    cuda_arch: CudaArchFilter,
+    rocm: bool,
+    cfg_test: bool,
+}
+
+struct KernelModule {
+    name: &'static str,
+    variants: &'static [KernelVariant],
+    cuda_arch: CudaArchFilter,
+    rocm_arch: RocmArchFilter,
+    rocm_fp_contract: Option<&'static str>,
+}
+
+impl KernelModule {
+    const fn cuda_rocm(name: &'static str) -> Self {
+        Self {
+            name,
+            variants: DEFAULT_VARIANTS,
+            cuda_arch: CudaArchFilter::Any,
+            rocm_arch: RocmArchFilter::Any,
+            rocm_fp_contract: None,
+        }
+    }
+
+    const fn cuda_rocm_gfx11(name: &'static str) -> Self {
+        Self {
+            rocm_arch: RocmArchFilter::Gfx11,
+            ..Self::cuda_rocm(name)
+        }
+    }
+
+    const fn cuda_only(name: &'static str) -> Self {
+        Self {
+            rocm_arch: RocmArchFilter::None,
+            ..Self::cuda_rocm(name)
+        }
+    }
+
+    const fn cuda_accel(name: &'static str, sm: u32) -> Self {
+        Self {
+            cuda_arch: CudaArchFilter::Accel(sm),
+            ..Self::cuda_only(name)
+        }
+    }
+
+    const fn with_variants(mut self, variants: &'static [KernelVariant]) -> Self {
+        self.variants = variants;
+        self
+    }
+
+    const fn with_rocm_fp_contract(mut self, flag: &'static str) -> Self {
+        self.rocm_fp_contract = Some(flag);
+        self
+    }
+}
+
+const fn variant(
+    suffix: &'static str,
+    defines: &'static [&'static str],
+    cuda_arch: CudaArchFilter,
+    rocm: bool,
+    cfg_test: bool,
+) -> KernelVariant {
+    KernelVariant {
+        suffix,
+        defines,
+        cuda_arch,
+        rocm,
+        cfg_test,
+    }
+}
+
+const DEFAULT_VARIANTS: &[KernelVariant] = &[variant("", &[], CudaArchFilter::Any, true, false)];
+
+const GDN_VARIANTS: &[KernelVariant] = &[
+    variant("", &[], CudaArchFilter::Any, true, false),
+    variant(
+        "_h32",
+        &["-DGDN_HEADS=32"],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+    variant(
+        "_per_channel",
+        &["-DGDN_HEADS=64", "-DGDN_KHEADS=64"],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+];
+
+const GDN_CW_P2_VARIANTS: &[KernelVariant] = &[
+    variant("", &[], CudaArchFilter::Any, true, false),
+    variant(
+        "_h32",
+        &["-DGDN_HEADS=32"],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+    variant(
+        "_per_channel",
+        &["-DGDN_HEADS=64", "-DGDN_KHEADS=64"],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+    variant(
+        "_compact",
+        &["-DGDN_COMPACT_QK=1"],
+        CudaArchFilter::Any,
+        false,
+        false,
+    ),
+];
+
+const GEMM_SKINNY_VARIANTS: &[KernelVariant] = &[
+    variant("", &[], CudaArchFilter::Any, true, false),
+    variant(
+        "_fp16",
+        &["-DFF_FP16_GEMM_BODY"],
+        CudaArchFilter::Any,
+        false,
+        true,
+    ),
+];
+
+const TCMQA_VARIANTS: &[KernelVariant] = &[
+    variant("", &[], CudaArchFilter::Any, true, false),
+    variant(
+        "_native_half",
+        &["-DTCMQA_NATIVE_HALF"],
+        CudaArchFilter::Exact(75),
+        false,
+        false,
+    ),
+];
+
+const TCMQA_D256_VARIANTS: &[KernelVariant] = &[
+    variant("", &[], CudaArchFilter::Any, true, false),
+    variant(
+        "_q16_kv2",
+        &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=2"],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+    variant(
+        "_q16_kv4",
+        &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=4"],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+    variant(
+        "_q8_kv2",
+        &[
+            "-DATTENTION_Q_HEADS=8",
+            "-DATTENTION_KV_HEADS=2",
+            "-DATTENTION_ROTARY_DIM=256",
+        ],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+];
+
+const KERNEL_MODULES: &[KernelModule] = &[
+    KernelModule::cuda_rocm("act"),
+    KernelModule::cuda_rocm("add_rmsnorm_capture"),
+    KernelModule::cuda_rocm("attention"),
+    KernelModule::cuda_accel("attention_sm90", 90),
+    KernelModule::cuda_only("conv3d_implicit"),
+    KernelModule::cuda_rocm_gfx11("convrot"),
+    KernelModule::cuda_accel("convrot_sm90", 90),
+    KernelModule::cuda_rocm("dsa"),
+    KernelModule::cuda_rocm("embed"),
+    KernelModule::cuda_rocm("embed_rmsnorm"),
+    KernelModule::cuda_rocm("flow"),
+    KernelModule::cuda_rocm_gfx11("fp8_linear"),
+    KernelModule::cuda_accel("fp8_sm120", 120),
+    KernelModule::cuda_accel("fp8_sm90", 90),
+    KernelModule::cuda_rocm("gated_residual"),
+    KernelModule::cuda_rocm("gdn/gdn_chunked").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_only("gdn/gdn_chunkwise_p1").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_rocm("gdn/gdn_conv").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_only("gdn/gdn_cw_p2").with_variants(GDN_CW_P2_VARIANTS),
+    KernelModule::cuda_rocm("gdn/gdn_prep").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_rocm("gdn/gdn_recurrent").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_rocm("gdn/gdn_rstep").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_rocm_gfx11("gemm_skinny").with_variants(GEMM_SKINNY_VARIANTS),
+    KernelModule::cuda_only("glm_mtp"),
+    KernelModule::cuda_rocm("index_score"),
+    KernelModule::cuda_rocm("latent_compress").with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_rocm("latent_window_attention").with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_only("lowp_attention"),
+    KernelModule::cuda_accel("lowp_attention_sm120", 120),
+    KernelModule::cuda_rocm_gfx11("markov"),
+    KernelModule::cuda_rocm("mhc").with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_rocm("mhc_mixes_rows").with_rocm_fp_contract("-ffp-contract=off"),
+    // Standard contraction preserves explicit BF16 rounding boundaries between multiply and add.
+    KernelModule::cuda_rocm("modulate").with_rocm_fp_contract("-ffp-contract=on"),
+    KernelModule::cuda_rocm("moe_combine"),
+    KernelModule::cuda_rocm("moe_ffn"),
+    KernelModule::cuda_rocm_gfx11("moe_prefill"),
+    KernelModule::cuda_only("moe_prefill_bf16_rows"),
+    KernelModule::cuda_accel("moe_prefill_mxfp4_sm120", 120),
+    KernelModule::cuda_only("moe_prefill_w4a8_mma"),
+    KernelModule::cuda_accel("moe_prefill_w4a8_sm90", 90),
+    KernelModule::cuda_rocm("moe_route"),
+    KernelModule::cuda_rocm("norm").with_rocm_fp_contract("-ffp-contract=on"),
+    KernelModule::cuda_only("nvfp4_linear"),
+    KernelModule::cuda_accel("nvfp4_sm90", 90),
+    KernelModule::cuda_rocm("q38_common"),
+    KernelModule::cuda_rocm("q38_vision_io"),
+    KernelModule::cuda_rocm("q4_0_linear"),
+    KernelModule::cuda_rocm("quantize"),
+    KernelModule::cuda_rocm("rope"),
+    KernelModule::cuda_rocm("rope_kv"),
+    KernelModule::cuda_rocm("sample"),
+    KernelModule::cuda_rocm("speech_ops"),
+    KernelModule::cuda_rocm_gfx11("tcmqa").with_variants(TCMQA_VARIANTS),
+    KernelModule::cuda_rocm_gfx11("tcmqa_d256").with_variants(TCMQA_D256_VARIANTS),
+    KernelModule::cuda_accel("tcmqa_sm90", 90),
+    KernelModule::cuda_only("top2_rows"),
+    KernelModule::cuda_rocm("topk"),
+    KernelModule::cuda_rocm("tree/meta"),
+    KernelModule::cuda_rocm("tree/tree_rope_kv"),
+    KernelModule::cuda_rocm_gfx11("vision_attn"),
+    KernelModule::cuda_accel("vision_attn_sm90", 90),
+    KernelModule::cuda_rocm("vision_ops"),
+    KernelModule::cuda_rocm("vision_rope"),
+];
+
+fn validate_kernel_modules() -> Vec<PathBuf> {
+    fn collect(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+        for item in fs::read_dir(dir).expect("cannot read kernel directory") {
+            let item = item.expect("cannot read kernel entry");
+            let kind = item.file_type().expect("cannot read kernel type");
+            assert!(!kind.is_symlink(), "kernel symlinks are unsupported");
+            if kind.is_dir() {
+                dirs.push(item.path());
+                collect(&item.path(), files, dirs);
+            } else if item.path().extension().is_some_and(|e| e == "cu") {
+                files.push(item.path());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    collect(Path::new("kernels"), &mut files, &mut subdirs);
+    subdirs.sort();
+
+    let mut discovered = BTreeSet::new();
+    for file in files {
+        let name = file
+            .strip_prefix("kernels")
+            .expect("invalid kernel path")
+            .with_extension("");
+        let name = name
+            .to_str()
+            .expect("invalid kernel filename")
+            .replace('\\', "/");
+        discovered.insert(name);
+    }
+
+    let mut registered = BTreeSet::new();
+    for module in KERNEL_MODULES {
+        assert!(
+            registered.insert(module.name),
+            "duplicate kernel module in KERNEL_MODULES: {}",
+            module.name
+        );
+        assert!(
+            !module.variants.is_empty(),
+            "kernel module has no variants: {}",
+            module.name
+        );
+        let mut suffixes = BTreeSet::new();
+        for variant in module.variants {
+            assert!(
+                suffixes.insert(variant.suffix),
+                "duplicate variant suffix {:?} in kernel module {}",
+                variant.suffix,
+                module.name
+            );
+        }
+        assert!(
+            module.rocm_fp_contract.is_none() || module.rocm_arch != RocmArchFilter::None,
+            "CUDA-only kernel module {} sets rocm_fp_contract",
+            module.name
+        );
+        let file = PathBuf::from(format!("kernels/{}.cu", module.name));
+        assert!(
+            file.is_file(),
+            "registered kernel missing: {}",
+            file.display()
+        );
+        assert!(
+            discovered.contains(module.name),
+            "registered kernel not found in kernels/: {}",
+            module.name
+        );
+    }
+    for name in &discovered {
+        assert!(
+            registered.contains(name.as_str()),
+            "unregistered kernel file kernels/{name}.cu: add it to KERNEL_MODULES in build.rs"
+        );
+    }
+    subdirs
+}
+
+fn device_rustflags(sm: u32) -> String {
+    match sm {
+        ..80 => format!("-C target-cpu=sm_{sm} --cfg ff_sm75"),
+        80 => format!("-C target-cpu=sm_{sm} --cfg ff_sm80"),
+        86 => format!("-C target-cpu=sm_{sm} --cfg ff_sm86"),
+        120 => format!("-C target-cpu=sm_{sm} --cfg ff_sm120"),
+        _ => format!("-C target-cpu=sm_{sm}"),
+    }
+}
+
 struct DeviceJob {
     sm: u32,
     rustflags: String,
@@ -115,27 +494,9 @@ fn compile_device(
     }
     let tree_digest = tree_hasher.finish_hex();
 
-    const SM80_LB3: &[&str] = &[
-        "attention_prefill_d128",
-        "attention_prefill_d128_bidirectional",
-        "attention_prefill_d128_bidirectional_rows",
-        "attention_prefill_d128_prefix",
-        "attention_prefill_d128_window",
-        "attention_prefill_d72_bidirectional",
-    ];
     let mut jobs = Vec::with_capacity(archs.len());
     for &sm in archs {
-        let rustflags = if sm < 80 {
-            format!("-C target-cpu=sm_{sm} --cfg ff_sm75")
-        } else if sm == 80 {
-            format!("-C target-cpu=sm_{sm} --cfg ff_sm80")
-        } else if sm == 86 {
-            format!("-C target-cpu=sm_{sm} --cfg ff_sm86")
-        } else if sm == 120 {
-            format!("-C target-cpu=sm_{sm} --cfg ff_sm120")
-        } else {
-            format!("-C target-cpu=sm_{sm}")
-        };
+        let rustflags = device_rustflags(sm);
         let filename = format!("attention_native_sm{sm}.cubin");
         let mut h = build_cache::Hasher::new();
         h.update_str(build_cache::CACHE_SCHEMA);
@@ -365,53 +726,6 @@ fn architectures() -> Vec<u32> {
     archs
 }
 
-const ROCM_KERNELS: &[&str] = &[
-    "embed",
-    "embed_rmsnorm",
-    "norm",
-    "add_rmsnorm_capture",
-    "rope",
-    "rope_kv",
-    "act",
-    "sample",
-    "attention",
-    "q38_common",
-    "q38_vision_io",
-    "vision_attn",
-    "vision_rope",
-    "vision_ops",
-    "gemm_skinny",
-    "fp8_linear",
-    "convrot",
-    "q4_0_linear",
-    "mhc",
-    "quantize",
-    "latent_compress",
-    "latent_window_attention",
-    "index_score",
-    "dsa",
-    "topk",
-    "gated_residual",
-    "moe_route",
-    "moe_ffn",
-    "moe_combine",
-    "moe_prefill",
-    "gdn/gdn_conv",
-    "gdn/gdn_prep",
-    "gdn/gdn_recurrent",
-    "gdn/gdn_rstep",
-    "gdn/gdn_chunked",
-    "tcmqa",
-    "tcmqa_d256",
-    "markov",
-    "tree/meta",
-    "tree/tree_rope_kv",
-    "flow",
-    "modulate",
-    "speech_ops",
-    "mhc_mixes_rows",
-];
-
 fn wave32_rdna_arch(arch: &str) -> bool {
     let Some(number) = arch.strip_prefix("gfx") else {
         return false;
@@ -570,78 +884,40 @@ fn build_rocm(repo_root: &Path, out: &Path) {
     );
 
     let archs = rocm_architectures();
+    println!("cargo:rerun-if-changed=kernels");
+    for dir in validate_kernel_modules() {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     let temp = out.join("hipcc-tmp");
     fs::create_dir_all(&temp).expect("cannot create hipcc temporary directory");
     let kernel_inc = [Path::new("kernels")];
     let mut seen_deps = BTreeSet::new();
     let mut jobs = Vec::new();
-    for name in ROCM_KERNELS {
-        let variants: &[(&str, &[&str])] = if name.starts_with("gdn/") {
-            &[
-                ("", &[]),
-                ("_h32", &["-DGDN_HEADS=32"]),
-                ("_per_channel", &["-DGDN_HEADS=64", "-DGDN_KHEADS=64"]),
-            ]
-        } else if *name == "tcmqa_d256" {
-            &[
-                ("", &[]),
-                (
-                    "_q16_kv2",
-                    &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=2"],
-                ),
-                (
-                    "_q16_kv4",
-                    &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=4"],
-                ),
-                (
-                    "_q8_kv2",
-                    &[
-                        "-DATTENTION_Q_HEADS=8",
-                        "-DATTENTION_KV_HEADS=2",
-                        "-DATTENTION_ROTARY_DIM=256",
-                    ],
-                ),
-            ]
-        } else {
-            &[("", &[])]
-        };
-        let file = PathBuf::from(format!("kernels/{name}.cu"));
-        assert!(
-            file.is_file(),
-            "ROCm allowlist kernel missing: {}",
-            file.display()
-        );
+    for module in KERNEL_MODULES {
+        if module.rocm_arch == RocmArchFilter::None {
+            continue;
+        }
+        let file = PathBuf::from(format!("kernels/{}.cu", module.name));
         let mut tu_hasher = build_cache::Hasher::new();
         let deps =
             build_cache::hash_translation_unit(&mut tu_hasher, repo_root, &file, &kernel_inc)
                 .unwrap_or_else(|e| panic!("cannot hash ROCm kernel {}: {e}", file.display()));
         seen_deps.extend(deps);
         let tu_digest = tu_hasher.finish_hex();
-        let fp_contract = match *name {
-            "mhc" | "mhc_mixes_rows" | "latent_compress" | "latent_window_attention" => {
-                Some("-ffp-contract=off")
+        let fp_contract = module.rocm_fp_contract;
+        for variant in module.variants {
+            if !variant.rocm {
+                continue;
             }
-            // Standard contraction preserves explicit BF16 rounding boundaries between multiply and add.
-            "norm" | "modulate" => Some("-ffp-contract=on"),
-            _ => None,
-        };
-        for (suffix, defines) in variants {
             for arch in &archs {
-                if matches!(
-                    *name,
-                    "gemm_skinny"
-                        | "tcmqa"
-                        | "tcmqa_d256"
-                        | "markov"
-                        | "fp8_linear"
-                        | "convrot"
-                        | "moe_prefill"
-                        | "vision_attn"
-                ) && !arch.starts_with("gfx11")
-                {
+                if !module.rocm_arch.matches(arch) {
                     continue;
                 }
-                let filename = format!("{}{suffix}_{arch}.hsaco", name.replace('/', "_"));
+                let filename = format!(
+                    "{}{}_{arch}.hsaco",
+                    module.name.replace('/', "_"),
+                    variant.suffix
+                );
                 let hsaco = out.join(&filename);
                 let mut h = build_cache::Hasher::new();
                 h.update_str(build_cache::CACHE_SCHEMA);
@@ -654,17 +930,17 @@ fn build_rocm(repo_root: &Path, out: &Path) {
                     h.update_str(flag);
                 }
                 h.update_str(fp_contract.unwrap_or(""));
-                for def in *defines {
+                for def in variant.defines {
                     h.update_str(def);
                 }
                 h.update_str(arch);
                 h.update_str(&tu_digest);
                 jobs.push(RocmJob {
                     file: file.clone(),
-                    module: format!("{name}{suffix}"),
+                    module: format!("{}{}", module.name, variant.suffix),
                     arch: arch.clone(),
                     fp_contract,
-                    defines,
+                    defines: variant.defines,
                     filename,
                     hsaco,
                     key: h.finish_hex(),
@@ -1012,31 +1288,14 @@ fn main() {
     };
     let temp = out.join("nvcc-tmp");
     fs::create_dir_all(&temp).expect("cannot create nvcc temporary directory");
-    fn collect(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
-        for item in fs::read_dir(dir).expect("cannot read kernel directory") {
-            let item = item.expect("cannot read kernel entry");
-            let kind = item.file_type().expect("cannot read kernel type");
-            assert!(!kind.is_symlink(), "kernel symlinks are unsupported");
-            if kind.is_dir() {
-                dirs.push(item.path());
-                collect(&item.path(), files, dirs);
-            } else if item.path().extension().is_some_and(|e| e == "cu") {
-                files.push(item.path());
-            }
-        }
-    }
-    let mut files = Vec::new();
-    let mut subdirs = Vec::new();
-    collect(Path::new("kernels"), &mut files, &mut subdirs);
-    subdirs.sort();
-    for dir in subdirs {
+    for dir in validate_kernel_modules() {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
-    files.sort();
     let kernel_inc = [Path::new("kernels")];
     let mut seen_deps = BTreeSet::new();
     let mut jobs = Vec::new();
-    for file in files {
+    for module in KERNEL_MODULES {
+        let file = PathBuf::from(format!("kernels/{}.cu", module.name));
         let mut tu_hasher = build_cache::Hasher::new();
         let deps =
             build_cache::hash_translation_unit(&mut tu_hasher, &repo_root, &file, &kernel_inc)
@@ -1044,107 +1303,29 @@ fn main() {
         seen_deps.extend(deps);
         let tu_digest = tu_hasher.finish_hex();
 
-        let name = file
-            .strip_prefix("kernels")
-            .expect("invalid kernel path")
-            .with_extension("");
-        let name = name
-            .to_str()
-            .expect("invalid kernel filename")
-            .replace('\\', "/");
-        let variants: &[(&str, &[&str])] = if name == "gdn/gdn_cw_p2" {
-            &[
-                ("", &[]),
-                ("_h32", &["-DGDN_HEADS=32"]),
-                ("_per_channel", &["-DGDN_HEADS=64", "-DGDN_KHEADS=64"]),
-                ("_compact", &["-DGDN_COMPACT_QK=1"]),
-            ]
-        } else if name.starts_with("gdn/") {
-            &[
-                ("", &[]),
-                ("_h32", &["-DGDN_HEADS=32"]),
-                ("_per_channel", &["-DGDN_HEADS=64", "-DGDN_KHEADS=64"]),
-            ]
-        } else if name == "tcmqa" {
-            &[("", &[]), ("_native_half", &["-DTCMQA_NATIVE_HALF"])]
-        } else if name == "tcmqa_d256" {
-            &[
-                ("", &[]),
-                (
-                    "_q16_kv2",
-                    &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=2"],
-                ),
-                (
-                    "_q16_kv4",
-                    &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=4"],
-                ),
-                (
-                    "_q8_kv2",
-                    &[
-                        "-DATTENTION_Q_HEADS=8",
-                        "-DATTENTION_KV_HEADS=2",
-                        "-DATTENTION_ROTARY_DIM=256",
-                    ],
-                ),
-            ]
-        } else {
-            &[("", &[])]
-        };
-        for (suffix, defines) in variants {
-            let name = format!("{name}{suffix}");
+        for variant in module.variants {
+            let name = format!("{}{}", module.name, variant.suffix);
             for &sm in &archs {
-                if *suffix == "_native_half" && sm != 75 {
+                let Some(arch_flag) = cuda_arch_flag(module.cuda_arch, variant.cuda_arch, sm)
+                else {
                     continue;
-                }
-                let arch_specific = if name.ends_with("_sm90") {
-                    Some(90)
-                } else if name.ends_with("_sm120") {
-                    Some(120)
-                } else {
-                    None
-                };
-                if arch_specific.is_some_and(|target| sm != target) {
-                    continue;
-                }
-                let arch_flag = if arch_specific.is_some() {
-                    format!("-arch=sm_{sm}a")
-                } else {
-                    format!("-arch=sm_{sm}")
                 };
                 let filename = format!("{name}_sm{sm}.cubin");
                 let cubin = out.join(&filename);
                 fs::create_dir_all(cubin.parent().expect("cubin has no parent"))
                     .expect("cannot create cubin directory");
-                let key = cuda_job_key(&nvcc_info, &arch_flag, defines, &tu_digest);
+                let key = cuda_job_key(&nvcc_info, &arch_flag, variant.defines, &tu_digest);
                 jobs.push(CudaJob {
                     file: file.clone(),
                     name: name.clone(),
                     sm,
                     arch_flag,
-                    defines,
+                    defines: variant.defines,
                     filename,
                     cubin,
-                    cfg_test: false,
+                    cfg_test: variant.cfg_test,
                     key,
                 });
-                if name == "gemm_skinny" {
-                    let fp16_filename = format!("gemm_skinny_fp16_sm{sm}.cubin");
-                    let fp16 = out.join(&fp16_filename);
-                    let fp16_arch = format!("-arch=sm_{sm}");
-                    const FP16_DEFINES: &[&str] = &["-DFF_FP16_GEMM_BODY"];
-                    let fp16_key = cuda_job_key(&nvcc_info, &fp16_arch, FP16_DEFINES, &tu_digest);
-                    jobs.push(CudaJob {
-                        file: file.clone(),
-                        name: "gemm_skinny_fp16".into(),
-                        sm,
-                        arch_flag: fp16_arch,
-                        defines: FP16_DEFINES,
-                        filename: fp16_filename,
-                        cubin: fp16,
-                        cfg_test: true,
-                        key: fp16_key,
-                    });
-                }
             }
         }
     }
