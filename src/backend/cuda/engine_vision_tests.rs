@@ -43,12 +43,16 @@ fn hi3d_image_inventory_cpu() -> Result<()> {
             "published vision inventory count mismatch"
         );
         loader.validate_absolute_vision(&cfg)?;
-        let elements = loader
+        let counted: Vec<String> = loader
             .remaining
             .iter()
             .filter(|name| name.as_str() != "embeddings.mask_token")
+            .cloned()
+            .collect();
+        let elements = counted
+            .iter()
             .try_fold(0usize, |sum, name| -> Result<usize> {
-                Ok(sum + loader.st.tensor(name)?.shape().iter().product::<usize>())
+                Ok(sum + loader.tensor(name)?.shape().iter().product::<usize>())
             })?;
         ensure!(
             elements == cfg.expected_loaded_elements(),
@@ -56,17 +60,25 @@ fn hi3d_image_inventory_cpu() -> Result<()> {
         );
         if cfg.model_type == "dinov2" {
             let name = "embeddings.patch_embeddings.projection.weight";
-            let tensor = loader.st.tensor(name)?;
+            let tensor = loader.tensor(name)?;
             let wrong = safetensors::tensor::TensorView::new(
                 tensor.dtype(),
                 vec![1024, 14, 14, 3],
                 tensor.data(),
             )?;
-            let mut tensors = loader
-                .st
-                .tensors()
-                .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>();
+            let names: Vec<String> = loader.remaining.iter().cloned().collect();
+            let mut tensors = std::collections::BTreeMap::new();
+            for stored in &names {
+                let view = loader.tensor(stored)?;
+                tensors.insert(
+                    stored.clone(),
+                    safetensors::tensor::TensorView::new(
+                        view.dtype(),
+                        view.shape().to_vec(),
+                        view.data(),
+                    )?,
+                );
+            }
             tensors.insert(name.into(), wrong);
             let mutant = safetensors::tensor::serialize(tensors, None)?;
             let mut mutant = SafetensorsLoader::new(&mutant)?;
@@ -78,6 +90,24 @@ fn hi3d_image_inventory_cpu() -> Result<()> {
     }
     println!(
         "N5_M2A_INVENTORY PASS dino_tensors=439 clip_tensors=592 clip_vision_tensors=392 integer_positions=true physical_extent_control=rejected GPU_allocations=0"
+    );
+    Ok(())
+}
+
+#[test]
+fn f32_block_weight_rejects_f16_overflow() -> Result<()> {
+    let value = 131072.0f32;
+    let raw = value.to_le_bytes();
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &raw)?;
+    let bytes = safetensors::tensor::serialize([("blocks.0.attn.qkv.weight", view)], None)?;
+    let mut loader = SafetensorsLoader::new(&bytes)?;
+    let err = loader
+        .take_f16_host("blocks.0.attn.qkv.weight", &[1])
+        .expect_err("F32 131072.0");
+    ensure!(
+        err.to_string().contains("blocks.0.attn.qkv.weight")
+            && err.to_string().contains("overflows F16 or is non-finite"),
+        "{err}"
     );
     Ok(())
 }

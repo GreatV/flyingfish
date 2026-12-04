@@ -281,7 +281,7 @@ impl SafetensorsHeader {
         Self::decode(&bytes, start, file_len, policy)
     }
 
-    pub(super) fn parse_map(map: &[u8], policy: HeaderPolicy) -> Result<Self> {
+    pub(crate) fn parse_map(map: &[u8], policy: HeaderPolicy) -> Result<Self> {
         let start = policy.data_start(map.get(..8).context("truncated safetensors header")?)?;
         let bytes = map
             .get(8..start)
@@ -297,7 +297,7 @@ impl SafetensorsHeader {
             .map(|(name, (dtype, t))| (name.as_str(), *dtype, t.shape.as_slice(), t.range.clone()))
     }
 
-    fn tensor<'a>(&self, map: &'a [u8], name: &str) -> Result<TensorView<'a>> {
+    pub(crate) fn tensor<'a>(&self, map: &'a [u8], name: &str) -> Result<TensorView<'a>> {
         ensure!(
             !self.contains_c64,
             "shard contains C64 and cannot provide a typed view for {name}"

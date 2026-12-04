@@ -50,8 +50,6 @@ mod dino;
 mod flux2_vae_encoder;
 #[path = "engine_vision_io.rs"]
 mod io;
-#[path = "engine_vision_safetensors.rs"]
-mod safetensors_loader;
 #[path = "engine_vision_tower_axial.rs"]
 mod tower_axial;
 #[path = "engine_vision_tower_layernorm.rs"]
@@ -81,12 +79,12 @@ use self::io::{
 };
 #[cfg(test)]
 use self::io::{PositionInputs, splice_bounds};
-use self::safetensors_loader::SafetensorsLoader;
 use self::tower_layernorm::BilinearTables;
 #[cfg(all(test, feature = "cuda"))]
 use self::tower_layernorm::{BlockRun, BlockStage, SplitStage};
 #[cfg(test)]
 use self::tower_layernorm::{VisionPackings, check_vision_budget, prefix_bytes, tower_bytes};
+use self::weights::SafetensorsLoader;
 use self::weights::{
     AffineWeights, BiasedWeight, BlockWeights, QkvWeights, UnbiasedWeight, VisionWeights,
     load_affine_weights, load_biased_weight,

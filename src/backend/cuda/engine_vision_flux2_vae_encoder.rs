@@ -217,7 +217,7 @@ impl Flux2VaeEncoder {
         let mut removed_decoder = 0usize;
         for name in names {
             if name.starts_with("decoder.") || name.starts_with("post_quant_conv.") {
-                let shape = loader.st.tensor(&name)?.shape().to_vec();
+                let shape = loader.tensor(&name)?.shape().to_vec();
                 loader.remove_unused(&name, &shape)?;
                 removed_decoder += 1;
             }

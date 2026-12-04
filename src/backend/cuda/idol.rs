@@ -5,7 +5,8 @@ use super::{
     Tensor, TensorMut, UnbiasedWeight, VisionEncoderConfig, cubin, dense, grid, stage_view,
 };
 use crate::backend::gpu::LaunchConfig;
-use anyhow::{Context, Result, ensure};
+use crate::checkpoint::{HeaderPolicy, SafetensorsHeader};
+use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::{mem::size_of, sync::Arc};
 
@@ -607,9 +608,10 @@ pub struct IdolDenoiser {
 }
 
 impl IdolDenoiser {
-    pub fn load(
+    pub(crate) fn load(
         device: &Device,
         args: IdolDenoiserArgs,
+        header: SafetensorsHeader,
         safetensors_bytes: &[u8],
         cfg_batch: usize,
     ) -> Result<(Self, IdolDenoiserWorkspace)> {
@@ -619,7 +621,7 @@ impl IdolDenoiser {
         );
         let s = &device.stream;
         let kernels = IdolSharedKernels::new(device)?;
-        let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
+        let mut loader = SafetensorsLoader::from_header(header, safetensors_bytes)?;
         let t_mlp0 = BiasedWeight::<f32>::load_f32(
             &mut loader,
             s,
@@ -1863,14 +1865,15 @@ pub struct IdolOctreeDecoder {
 }
 
 impl IdolOctreeDecoder {
-    pub fn load(
+    pub(crate) fn load(
         device: &Device,
         args: IdolOctreeDecoderArgs,
+        header: SafetensorsHeader,
         safetensors_bytes: &[u8],
     ) -> Result<(Self, IdolOctreeWorkspace)> {
         let s = &device.stream;
         let kernels = IdolSharedKernels::new(device)?;
-        let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
+        let mut loader = SafetensorsLoader::from_header(header, safetensors_bytes)?;
         let in_proj =
             BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3], &kernels.bias_f32)?;
         let input_layer = BiasedWeight::<f32>::load_f32(
@@ -2764,14 +2767,15 @@ pub struct IdolGaussianDecoder {
 }
 
 impl IdolGaussianDecoder {
-    pub fn load(
+    pub(crate) fn load(
         device: &Device,
         args: IdolGaussianDecoderArgs,
+        header: SafetensorsHeader,
         safetensors_bytes: &[u8],
     ) -> Result<(Self, IdolGaussianWorkspace)> {
         let s = &device.stream;
         let kernels = IdolSharedKernels::new(device)?;
-        let mut loader = SafetensorsLoader::new(safetensors_bytes)?;
+        let mut loader = SafetensorsLoader::from_header(header, safetensors_bytes)?;
         let in_proj =
             BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3], &kernels.bias_f32)?;
         let input_layer = BiasedWeight::<f32>::load_f32(
@@ -3339,14 +3343,16 @@ impl IdolCamera {
 /// attention and MLP linears (weight and bias) of the block stacks (`blocks.N`, `context_refiner.N`,
 /// `noise_refiner.N`) plus block shift tables (`blocks.N.shift_table`, `noise_refiner.N.shift_table`) are F16,
 /// every other tensor stays F32.
-fn idol_resident_bytes(checkpoint: &[u8]) -> Result<usize> {
-    let st = safetensors::SafeTensors::deserialize(checkpoint)?;
+fn idol_resident_bytes(header: &SafetensorsHeader) -> Result<usize> {
     let mut bytes = 0usize;
-    for (name, view) in st.tensors() {
+    for (name, dtype, shape, _) in header.entries() {
+        let dtype = match dtype {
+            Some(dtype) => dtype,
+            None => bail!("Idol checkpoint tensor {name} is C64, not F32"),
+        };
         ensure!(
-            view.dtype() == safetensors::Dtype::F32,
-            "Idol checkpoint tensor {name} is {:?}, not F32",
-            view.dtype()
+            dtype == safetensors::Dtype::F32,
+            "Idol checkpoint tensor {name} is {dtype:?}, not F32"
         );
         let parts: Vec<&str> = name.split('.').collect();
         let indexed_block = parts.len() >= 3
@@ -3361,7 +3367,7 @@ fn idol_resident_bytes(checkpoint: &[u8]) -> Result<usize> {
                 && indexed_block
                 && matches!(parts[0], "blocks" | "noise_refiner")
                 && parts[2] == "shift_table");
-        bytes += view.shape().iter().product::<usize>() * if half { 2 } else { 4 };
+        bytes += shape.iter().product::<usize>() * if half { 2 } else { 4 };
     }
     Ok(bytes)
 }
@@ -3420,9 +3426,12 @@ impl IdolPipelineRuntime {
                 map("decoder.safetensors")?,
                 map("decoder_gs.safetensors")?,
             );
-            let m3_weight_bytes = idol_resident_bytes(&den_mmap)?
-                + idol_resident_bytes(&oct_mmap)?
-                + idol_resident_bytes(&gs_mmap)?;
+            let den_header = SafetensorsHeader::parse_map(&den_mmap, HeaderPolicy::Checkpoint)?;
+            let oct_header = SafetensorsHeader::parse_map(&oct_mmap, HeaderPolicy::Checkpoint)?;
+            let gs_header = SafetensorsHeader::parse_map(&gs_mmap, HeaderPolicy::Checkpoint)?;
+            let m3_weight_bytes = idol_resident_bytes(&den_header)?
+                + idol_resident_bytes(&oct_header)?
+                + idol_resident_bytes(&gs_header)?;
             let den_pos_pe_bytes = 8192usize * 1024 * size_of::<half::f16>();
             let oct_ws_bytes = IdolOctreeWorkspace::byte_size();
             let gs_ws_bytes = IdolGaussianWorkspace::byte_size();
@@ -3454,14 +3463,23 @@ impl IdolPipelineRuntime {
                 vae_dir,
                 vae_reserve_bytes,
             )?;
-            let (denoiser, denoiser_ws) =
-                IdolDenoiser::load(&device, cfg.denoiser.args.clone(), &den_mmap, cfg_batch)?;
+            let (denoiser, denoiser_ws) = IdolDenoiser::load(
+                &device,
+                cfg.denoiser.args.clone(),
+                den_header,
+                &den_mmap,
+                cfg_batch,
+            )?;
 
             let (octree, octree_ws) =
-                IdolOctreeDecoder::load(&device, cfg.decoder.args.clone(), &oct_mmap)?;
+                IdolOctreeDecoder::load(&device, cfg.decoder.args.clone(), oct_header, &oct_mmap)?;
 
-            let (gaussian, gaussian_ws) =
-                IdolGaussianDecoder::load(&device, cfg.decoder_gs.args.clone(), &gs_mmap)?;
+            let (gaussian, gaussian_ws) = IdolGaussianDecoder::load(
+                &device,
+                cfg.decoder_gs.args.clone(),
+                gs_header,
+                &gs_mmap,
+            )?;
             ensure!(
                 denoiser.weight_bytes + octree.weight_bytes + gaussian.weight_bytes
                     == m3_weight_bytes,
