@@ -3,10 +3,7 @@ use crate::{
     backend::{
         cuda::{
             Device,
-            blas::Blas,
-            closure::Closure,
             disk_read::{block_drive_count, claim_order},
-            ops,
             weights::quant_source_finite,
         },
         gpu::{CudaSlice, CudaStream, CudaViewMut, DevicePtrMut},
@@ -22,28 +19,8 @@ use safetensors::Dtype;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
 };
-
-pub(in super::super) fn open_blas(
-    device: &Device,
-    ops: &ops::Ops,
-    runtime: &Path,
-    closure: Rc<Closure>,
-) -> Result<Blas> {
-    #[cfg(feature = "cuda")]
-    {
-        Blas::new(device, ops, runtime, closure)
-    }
-    #[cfg(feature = "rocm")]
-    {
-        let _ = (ops, closure);
-        let mut blas = Blas::new(Arc::clone(&device.stream))?;
-        blas.set_runtime(runtime);
-        Ok(blas)
-    }
-}
 
 pub(super) fn upload_runtime_half(
     stream: &Arc<CudaStream>,

@@ -1,16 +1,8 @@
 //! MiniMax-H3 audio VAE decoder: dec_in_proj and the BigVGAN decoder, F32, on time-major rows `[T, C]` per stereo
 //! channel.
 use super::Source;
-use crate::backend::cuda::{
-    Device,
-    blas::Blas,
-    contracts::{TensorMut, view},
-    cubin,
-    ops::flat,
-};
-use crate::backend::gpu::{
-    CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
-};
+use crate::backend::cuda::{Device, blas::Blas, contracts::TensorMut, cubin, ops::flat};
+use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use crate::checkpoint::TensorManifest;
 use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS, AudioVaeSpec};
@@ -26,235 +18,13 @@ const EDGE_KERNEL: usize = 7;
 #[cfg(test)]
 static GRAPH_CAPTURES: AtomicUsize = AtomicUsize::new(0);
 
-// Field address -> device pointer, filled before `cuStreamBeginCapture` and swapped with the buffers.
 #[cfg(feature = "cuda")]
-std::thread_local! {
-    static PUBLISHED: std::cell::RefCell<std::collections::HashMap<usize, u64>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-#[cfg(feature = "cuda")]
-struct PublishedAddresses;
-
-#[cfg(feature = "cuda")]
-impl Drop for PublishedAddresses {
-    fn drop(&mut self) {
-        PUBLISHED.with(|map| map.borrow_mut().clear());
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn slice_key<T>(b: &CudaSlice<T>) -> usize {
-    std::ptr::from_ref(b) as usize
-}
-
-fn require_slice_stream<T>(b: &CudaSlice<T>, s: &Arc<CudaStream>) -> Result<()> {
-    #[cfg(feature = "cuda")]
-    ensure!(
-        b.context() == s.context(),
-        "audio capture slice belongs to a different CUDA context"
-    );
-    #[cfg(feature = "rocm")]
-    b.check_stream(s)?;
-    Ok(())
-}
-
-fn address<T>(b: &CudaSlice<T>, s: &Arc<CudaStream>) -> Result<u64> {
-    require_slice_stream(b, s)?;
-    #[cfg(feature = "cuda")]
-    {
-        let key = slice_key(b);
-        let published = PUBLISHED.with(|map| {
-            let map = map.borrow();
-            if map.is_empty() {
-                None
-            } else {
-                Some(map.get(&key).copied())
-            }
-        });
-        if let Some(ptr) = published {
-            return ptr.context("audio capture address was not published");
-        }
-    }
-    Ok(b.device_ptr(s).0)
-}
-
-fn f32_view(
-    b: &CudaSlice<f32>,
-    s: &Arc<CudaStream>,
-    shape: [u32; 2],
-    stride: [u64; 2],
-) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
-    require_slice_stream(b, s)?;
-    #[cfg(feature = "cuda")]
-    {
-        let key = slice_key(b);
-        let published = PUBLISHED.with(|map| {
-            let map = map.borrow();
-            if map.is_empty() {
-                None
-            } else {
-                Some(map.get(&key).copied())
-            }
-        });
-        if let Some(ptr) = published {
-            let base = ptr.context("audio capture address was not published")?;
-            let elements = shape
-                .iter()
-                .zip(&stride)
-                .try_fold(1u64, |extent, (&n, &step)| {
-                    ensure!(n > 0, "zero view dimension");
-                    extent
-                        .checked_add(
-                            u64::from(n - 1)
-                                .checked_mul(step)
-                                .context("view stride overflow")?,
-                        )
-                        .context("view extent overflow")
-                })?;
-            ensure!(
-                !b.is_empty() && elements <= b.len() as u64,
-                "audio view exceeds allocation"
-            );
-            let bytes = elements.checked_mul(4).context("view byte overflow")?;
-            return unsafe {
-                crate::backend::cuda::contracts::Tensor::new(base, shape, stride, bytes)
-            };
-        }
-    }
-    view(b, s, 0, shape, stride)
-}
-
-fn copy_prefix(
-    s: &Arc<CudaStream>,
-    src: &CudaSlice<f32>,
-    dst: &mut CudaSlice<f32>,
-    n: usize,
-) -> Result<()> {
-    require_slice_stream(src, s)?;
-    require_slice_stream(dst, s)?;
-    #[cfg(feature = "cuda")]
-    {
-        let src_key = slice_key(src);
-        let dst_key = slice_key(dst);
-        let published = PUBLISHED.with(|map| {
-            let map = map.borrow();
-            if map.is_empty() {
-                return Ok(None);
-            }
-            match (map.get(&src_key).copied(), map.get(&dst_key).copied()) {
-                (Some(src_ptr), Some(dst_ptr)) => Ok(Some((src_ptr, dst_ptr))),
-                _ => Err(anyhow::anyhow!(
-                    "audio capture copy missing a published address"
-                )),
-            }
-        })?;
-        if let Some((src_ptr, dst_ptr)) = published {
-            ensure!(
-                n <= src.len() && n <= dst.len(),
-                "audio copy length {n} exceeds the buffers"
-            );
-            let bytes = n.checked_mul(4).context("audio copy byte overflow")?;
-            s.context().bind_to_thread()?;
-            unsafe {
-                crate::backend::cuda::copy::dtod_raw(dst_ptr, src_ptr, bytes, s)?;
-            }
-            return Ok(());
-        }
-    }
-    s.memcpy_dtod(&src.slice(..n), &mut dst.slice_mut(..n))?;
-    Ok(())
-}
-
-fn note_swap<T>(x: &CudaSlice<T>, y: &CudaSlice<T>) -> Result<()> {
-    #[cfg(feature = "cuda")]
-    {
-        let x_key = slice_key(x);
-        let y_key = slice_key(y);
-        PUBLISHED.with(|map| {
-            let mut map = map.borrow_mut();
-            if map.is_empty() {
-                return Ok(());
-            }
-            match (map.get(&x_key).copied(), map.get(&y_key).copied()) {
-                (Some(x_ptr), Some(y_ptr)) => {
-                    map.insert(x_key, y_ptr);
-                    map.insert(y_key, x_ptr);
-                    Ok(())
-                }
-                _ => Err(anyhow::anyhow!(
-                    "audio capture swap missing a published address"
-                )),
-            }
-        })?;
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (x, y);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn publish_slice<T>(b: &CudaSlice<T>, s: &Arc<CudaStream>) -> Result<()> {
-    require_slice_stream(b, s)?;
-    let ptr = b.device_ptr(s).0;
-    let key = slice_key(b);
-    PUBLISHED.with(|map| map.borrow_mut().insert(key, ptr));
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn publish_conv(c: &Conv, s: &Arc<CudaStream>) -> Result<()> {
-    publish_slice(&c.weight, s)?;
-    if let Some(bias) = &c.bias {
-        publish_slice(bias, s)?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn publish_activation(a: &Activation, s: &Arc<CudaStream>) -> Result<()> {
-    publish_slice(&a.alpha, s)?;
-    publish_slice(&a.beta, s)?;
-    publish_slice(&a.up, s)?;
-    publish_slice(&a.down, s)?;
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn publish_decoder(
-    decoder: &AudioDecoder,
-    s: &Arc<CudaStream>,
-    w: &AudioWork,
-    src: &CudaSlice<f32>,
-    pcm: &CudaSlice<f32>,
-) -> Result<()> {
-    publish_slice(src, s)?;
-    publish_slice(pcm, s)?;
-    for buffer in [&w.a, &w.b, &w.c, &w.t, &w.acc, &w.act] {
-        publish_slice(buffer, s)?;
-    }
-    for conv in [&decoder.in_proj, &decoder.conv_pre, &decoder.conv_post] {
-        publish_conv(conv, s)?;
-    }
-    publish_activation(&decoder.post, s)?;
-    for level in &decoder.levels {
-        publish_slice(&level.up.weight, s)?;
-        publish_slice(&level.up.bias, s)?;
-        for block in &level.blocks {
-            for (first, second) in &block.convs {
-                publish_conv(first, s)?;
-                publish_conv(second, s)?;
-            }
-            for (first, second) in &block.activations {
-                publish_activation(first, s)?;
-                publish_activation(second, s)?;
-            }
-        }
-    }
-    Ok(())
-}
+#[path = "engine_minimax_h3_audio_cuda.rs"]
+mod capture;
+#[cfg(feature = "rocm")]
+#[path = "engine_minimax_h3_audio_rocm.rs"]
+mod capture;
+use capture::{address, copy_prefix, f32_view, note_swap};
 
 /// A 1D convolution `[out, input, kernel]` at `dilation` with zero padding `dilation * (kernel - 1) / 2`; the weight
 /// is the published one (weight-norm folded at load when the module is weight-normed).
@@ -1123,8 +893,7 @@ impl AudioDecoder {
             "audio decode stream is not the cuBLAS stream"
         );
         let samples = frames * self.spec.hop();
-        #[cfg(feature = "cuda")]
-        let _f32_workspace = capture.then(|| blas.bind_f32_workspace()).transpose()?;
+        let _f32_workspace = capture::workspace(blas, capture)?;
         let mut out = s.alloc_zeros::<f32>(channels * samples)?;
         let mut w = self.work(s, frames)?;
         let mut src = s.alloc_zeros::<f32>(lc * frames)?;
@@ -1137,10 +906,7 @@ impl AudioDecoder {
             );
         }
         let graph = if capture {
-            #[cfg(feature = "cuda")]
-            let _published = PublishedAddresses;
-            #[cfg(feature = "cuda")]
-            publish_decoder(self, s, &w, &src, &pcm)?;
+            let _published = capture::publish_decoder(self, s, &w, &src, &pcm)?;
             let graph = super::capture_graph(s, false, || {
                 self.channel((s, blas, &mut w), &src, &mut pcm, frames)
             })?;

@@ -4,7 +4,8 @@ use super::{
         fill_element_dtype, fill_in_flight, pinned_host_reserve, plan_resident_ring,
         run_resident_ring, used_dense_slots, weight_fill_cast,
     },
-    launch::{finish_fp16_store_at, pointer, prepare_fp16_store_at},
+    launch::pointer,
+    platform::{finish_fp16_store_at, prepare_fp16_store_at},
     storage::{
         BlockLinear, BlockWeights, BoundFfn, LINEAR_ROLES, MatrixLayout, Source, factor_shape,
         low_rank_overread, matrix, matrix_layout,
@@ -526,41 +527,7 @@ impl VectorArenaLayout {
 }
 
 pub(super) fn stored_allocation_granularity(d: &Device) -> Result<usize> {
-    #[cfg(feature = "cuda")]
-    let granularity = {
-        use cudarc::driver::sys::{self, CUmemAllocationGranularity_flags as G};
-        #[repr(C)]
-        struct DeviceLocation {
-            type_: sys::CUmemLocationType,
-            id: std::ffi::c_int,
-        }
-        const _: () = assert!(
-            std::mem::size_of::<DeviceLocation>() == std::mem::size_of::<sys::CUmemLocation>()
-        );
-        const _: () = assert!(
-            std::mem::align_of::<DeviceLocation>() == std::mem::align_of::<sys::CUmemLocation>()
-        );
-        let mut properties: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
-        properties.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        properties.location = unsafe {
-            std::mem::transmute::<DeviceLocation, sys::CUmemLocation>(DeviceLocation {
-                type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-                id: d.ctx.cu_device(),
-            })
-        };
-        let mut granularity = 0;
-        unsafe {
-            sys::cuMemGetAllocationGranularity(
-                &mut granularity,
-                &properties,
-                G::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-            )
-            .result()?;
-        }
-        granularity
-    };
-    #[cfg(feature = "rocm")]
-    let granularity = d.ctx.allocation_granularity()?;
+    let granularity = super::platform::allocation_granularity(d)?;
     ensure!(granularity > 0, "zero stored allocation granularity");
     Ok(granularity)
 }
@@ -1616,36 +1583,6 @@ pub(super) fn preload_stored_resident_linears(
     }
     run_resident_ring(d, &base.reader.dir, &requests, &plan)?;
     Ok(preloaded)
-}
-
-pub(super) fn charge_low_precision_attention(
-    budget: &mut H3Budget,
-    arch: &crate::backend::setup::DeviceArchitecture,
-    rows: usize,
-    heads: usize,
-    enabled: bool,
-) -> Result<()> {
-    if !enabled {
-        return Ok(());
-    }
-    #[cfg(feature = "cuda")]
-    {
-        if !crate::backend::cuda::lowp_attention::lowp_attention_supported(arch) {
-            bail!("low-precision attention is not implemented for capability {arch}");
-        }
-        let bytes = crate::backend::cuda::lowp_attention::buffer_bytes(
-            rows,
-            heads,
-            crate::backend::cuda::lowp_attention::lowp_pv_e4m3(arch),
-        )?;
-        budget.charge_device("low_precision_attention", bytes)?;
-        Ok(())
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (budget, arch, rows, heads);
-        bail!("low-precision attention is CUDA-only")
-    }
 }
 
 pub(in super::super) struct ImagePlacementArgs<'a> {

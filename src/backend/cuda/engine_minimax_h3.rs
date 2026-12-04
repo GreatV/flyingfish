@@ -1,8 +1,7 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
-use crate::backend::{
-    cuda::{Device, blas::Blas, closure::Closure, ops},
-    gpu::CudaStream,
-};
+use crate::backend::cuda::{Device, blas::Blas, closure::Closure, ops};
+#[cfg(test)]
+use crate::backend::gpu::CudaStream;
 #[cfg(all(test, feature = "cuda"))]
 use crate::gguf::GgmlType;
 #[cfg(test)]
@@ -25,7 +24,7 @@ use crate::{
         adaln_tags, image_row_plan, mixed_adaln_input,
     },
 };
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(test)]
 use anyhow::Context;
 #[cfg(test)]
 use anyhow::bail;
@@ -35,8 +34,17 @@ use half::bf16;
 #[cfg(test)]
 use safetensors::Dtype;
 #[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
 use std::{collections::BTreeMap, path::PathBuf};
-use std::{path::Path, rc::Rc, sync::Arc};
+use std::{path::Path, rc::Rc};
+
+#[cfg(feature = "cuda")]
+#[path = "engine_minimax_h3_cuda.rs"]
+mod platform;
+#[cfg(feature = "rocm")]
+#[path = "engine_minimax_h3_rocm.rs"]
+mod platform;
 
 #[path = "engine_minimax_h3_budget_fill.rs"]
 mod budget_fill;
@@ -65,13 +73,12 @@ use budget_fill::{
 };
 use budget_fill::{Element, EntryReader, FillBounce, fill_bounce_bound, fill_element_dtype};
 pub(super) use budget_fill::{
-    ResidentRingRequest, ResidentRingSpec, live_fill_bounce_bytes, open_blas, plan_resident_ring,
+    ResidentRingRequest, ResidentRingSpec, live_fill_bounce_bytes, plan_resident_ring,
     resident_raw_finite, resident_ring_floor_bytes, run_resident_ring,
 };
 pub(crate) use launch::{BlockContext, BlockKernels};
 #[cfg(test)]
 pub(crate) use launch::{BlockWork, Conditioning, Modulation, block_forward};
-pub(super) use launch::{Fp16StoreBatch, finish_fp16_store_at, prepare_fp16_store_at};
 #[cfg(test)]
 use launch::{
     Fp16StoreTracker, GatedAddRms, HEAD_NORM_THREADS, HIDDEN_NORM_THREADS, HeadRows, ModulateRows,
@@ -90,6 +97,9 @@ use placement::{
 use placement::{
     VectorArenaLayout, dense_ring_requests, dense_sizing, place_layers, place_projection,
     plan_dense_layers, require_resident_norms, resident_block_names, stored_allocation_costs,
+};
+pub(super) use platform::{
+    Fp16StoreBatch, capture_graph, finish_fp16_store_at, open_blas, prepare_fp16_store_at,
 };
 #[cfg(all(test, feature = "cuda"))]
 use runtime::check_qualify_views;
@@ -126,36 +136,6 @@ pub use pipeline::{ImageSession, image_latents};
 
 #[path = "engine_minimax_h3_vae.rs"]
 mod vae;
-
-pub(super) fn capture_graph(
-    stream: &Arc<CudaStream>,
-    auto_free: bool,
-    launch: impl FnOnce() -> Result<()>,
-) -> Result<crate::backend::gpu::CudaGraph> {
-    #[cfg(feature = "cuda")]
-    {
-        use cudarc::driver::sys::{CUgraphInstantiate_flags as F, CUstreamCaptureMode as M};
-        stream.begin_capture(M::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let launched = launch();
-        let flags = if auto_free {
-            F::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
-        } else {
-            F(0)
-        };
-        let captured = crate::backend::cuda::skinny_fault::end_capture(stream.clone(), flags);
-        launched?;
-        captured?.context("stream capture produced no graph")
-    }
-    #[cfg(feature = "rocm")]
-    {
-        let _ = auto_free;
-        let capture = stream.begin_capture()?;
-        let launched = launch();
-        let captured = capture.finish();
-        launched?;
-        captured
-    }
-}
 
 pub(super) fn image_decode_with_device(
     (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
