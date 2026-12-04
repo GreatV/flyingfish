@@ -705,6 +705,14 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Cancellation {
+        OppositeSignOverflow,
+        DisjointLanes,
+        SameLanes,
+    }
+
+    #[cfg(feature = "cuda")]
     #[derive(Clone, Copy)]
     struct TensorScoreCase {
         rows: usize,
@@ -720,9 +728,8 @@ mod tests {
         overflow_unreachable: bool,
         operand_overflow_unreachable: bool,
         negative_inf_group: bool,
-        scale_cancellation: bool,
+        cancellation: Option<Cancellation>,
         scale_underflow: bool,
-        nonadjacent_cancellation: bool,
         masked_query_poison: bool,
         dispatch: bool,
         repeats: usize,
@@ -744,9 +751,8 @@ mod tests {
             overflow_unreachable,
             operand_overflow_unreachable,
             negative_inf_group,
-            scale_cancellation,
+            cancellation,
             scale_underflow,
-            nonadjacent_cancellation,
             masked_query_poison,
             dispatch,
             repeats,
@@ -780,7 +786,7 @@ mod tests {
             k.fill(0xff);
             ks.fill(252);
         }
-        if scale_cancellation {
+        if cancellation == Some(Cancellation::OppositeSignOverflow) {
             q.fill(0x22);
             for head in 0..rows * heads {
                 qs[head * 4..head * 4 + 4].copy_from_slice(&[190, 190, 127, 127]);
@@ -807,12 +813,21 @@ mod tests {
                 k[key * 64 + 16..key * 64 + 32].fill(0x22);
             }
         }
-        if nonadjacent_cancellation {
+        let nonadjacent = matches!(
+            cancellation,
+            Some(Cancellation::DisjointLanes | Cancellation::SameLanes)
+        );
+        if nonadjacent {
             qs.copy_from_slice(&[147, 127, 147, 127]);
             ks.copy_from_slice(&qs);
             q.fill(0);
             q[..8].fill(0x22);
-            q[24..32].fill(0x22);
+            let middle = if cancellation == Some(Cancellation::SameLanes) {
+                16..24
+            } else {
+                24..32
+            };
+            q[middle].fill(0x22);
             q[32..40].fill(0x22);
             k.copy_from_slice(&q);
             k[32..40].fill(0xaa);
@@ -824,13 +839,31 @@ mod tests {
         let query_scales = stream.clone_htod(&qs)?;
         let keys = stream.clone_htod(&k)?;
         let key_scales = stream.clone_htod(&ks)?;
-        let weights = if nonadjacent_cancellation {
+        let weights = if nonadjacent {
             vec![bf16::ONE]
         } else {
             (0..rows * heads)
                 .map(|i| bf16::from_f32((((i * 13 + 5) % 47) as i32 - 23) as f32 / 32.0))
                 .collect()
         };
+        // 2026-12-04: SIMT summation is lane-order dependent for cancellation, so these fixtures use an exact F64 dot.
+        let exact_score = cancellation.map(|kind| {
+            let normalization = (128.0 * heads as f64).sqrt().recip();
+            let score: f64 = weights
+                .iter()
+                .enumerate()
+                .map(|(head, weight)| {
+                    let dot: f64 = (0..128)
+                        .map(|d| {
+                            index_native_value(&q, &qs, head * 128 + d)
+                                * index_native_value(&k, &ks, d)
+                        })
+                        .sum();
+                    dot.max(0.0) * f64::from(weight.to_f32()) * normalization
+                })
+                .sum();
+            (kind, score)
+        });
         let weights = stream.clone_htod(&weights)?;
         let committed_device = stream.clone_htod(&[committed as u32])?;
         let (prefix, key_count) = if masked_query_poison {
@@ -1059,7 +1092,21 @@ mod tests {
                 actual_ids_host[i] == baseline_ids_host[i],
                 "index tensor position DEFECT at {i}"
             );
-            if baseline_scores_host[i] == f32::NEG_INFINITY {
+            if let Some((kind, exact)) = exact_score {
+                let simt = f64::from(baseline_scores_host[i]);
+                let tensor = f64::from(actual_scores_host[i]);
+                ensure!(
+                    tensor.is_finite() && exact.is_finite(),
+                    "nonfinite cancellation score"
+                );
+                let tensor_error = (tensor - exact).abs();
+                let simt_error = (simt - exact).abs();
+                let same_lane = kind == Cancellation::SameLanes;
+                println!(
+                    "SIMT_ORDER_DEVIATION same_lane={same_lane} fixture={kind:?} exact={exact} simt={simt} tensor={tensor} simt_abs={simt_error} tensor_abs={tensor_error}"
+                );
+                maximum = maximum.max(tensor_error);
+            } else if baseline_scores_host[i] == f32::NEG_INFINITY {
                 ensure!(
                     actual_scores_host[i] == f32::NEG_INFINITY,
                     "index tensor padding DEFECT at {i}"
@@ -1078,13 +1125,6 @@ mod tests {
             maximum <= SCORE_LIMIT,
             "index tensor score DEFECT max={maximum}"
         );
-        if nonadjacent_cancellation {
-            ensure!(
-                baseline_scores_host[0] == 1.4140625 && maximum == 0.0,
-                "index nonadjacent cancellation reference={} error={maximum}",
-                baseline_scores_host[0]
-            );
-        }
         ensure!(
             actual_scores_host[rows * columns..]
                 .iter()
@@ -1125,9 +1165,8 @@ mod tests {
                 overflow_unreachable: false,
                 operand_overflow_unreachable: false,
                 negative_inf_group: false,
-                scale_cancellation: false,
+                cancellation: None,
                 scale_underflow: false,
-                nonadjacent_cancellation: false,
                 masked_query_poison: false,
                 dispatch: false,
                 repeats: 1,
@@ -1267,9 +1306,8 @@ mod tests {
             overflow_unreachable: false,
             operand_overflow_unreachable: false,
             negative_inf_group: false,
-            scale_cancellation: false,
+            cancellation: None,
             scale_underflow: false,
-            nonadjacent_cancellation: false,
             masked_query_poison: false,
             dispatch: false,
             repeats: 1,
@@ -1305,7 +1343,7 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
-    fn scale_cancellation_case(ctx: &Arc<CudaContext>) -> Result<()> {
+    fn cancellation_case(ctx: &Arc<CudaContext>, kind: Cancellation) -> Result<()> {
         tensor_score_case(
             ctx,
             TensorScoreCase {
@@ -1313,7 +1351,12 @@ mod tests {
                 capacity: 1,
                 committed: 1,
                 valid_rows: 1,
-                scale_cancellation: true,
+                heads: if kind == Cancellation::OppositeSignOverflow {
+                    32
+                } else {
+                    1
+                },
+                cancellation: Some(kind),
                 ..tensor_score_base()
             },
         )
@@ -1329,22 +1372,6 @@ mod tests {
                 committed: 1,
                 valid_rows: 1,
                 scale_underflow: true,
-                ..tensor_score_base()
-            },
-        )
-    }
-
-    #[cfg(feature = "cuda")]
-    fn nonadjacent_cancellation_case(ctx: &Arc<CudaContext>) -> Result<()> {
-        tensor_score_case(
-            ctx,
-            TensorScoreCase {
-                rows: 1,
-                heads: 1,
-                capacity: 1,
-                committed: 1,
-                valid_rows: 1,
-                nonadjacent_cancellation: true,
                 ..tensor_score_base()
             },
         )
@@ -1480,11 +1507,12 @@ mod tests {
             },
         )?;
         masked_tile_cases(&ctx)?;
-        scale_cancellation_case(&ctx)?;
+        cancellation_case(&ctx, Cancellation::OppositeSignOverflow)?;
         scale_underflow_case(&ctx)?;
-        nonadjacent_cancellation_case(&ctx)?;
+        cancellation_case(&ctx, Cancellation::DisjointLanes)?;
+        cancellation_case(&ctx, Cancellation::SameLanes)?;
         println!(
-            "PASS INDEX_TENSOR cases=32 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
+            "PASS INDEX_TENSOR cases=33 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
         );
         Ok(())
     }
@@ -1500,7 +1528,7 @@ mod tests {
     #[test]
     #[ignore = "requires GPU lease; scale-group cancellation regression gate"]
     fn index_score_scale_cancellation_gpu() -> Result<()> {
-        scale_cancellation_case(&CudaContext::new(0)?)
+        cancellation_case(&CudaContext::new(0)?, Cancellation::OppositeSignOverflow)
     }
 
     #[cfg(feature = "cuda")]
@@ -1514,7 +1542,14 @@ mod tests {
     #[test]
     #[ignore = "requires GPU lease; nonadjacent scale-group cancellation regression gate"]
     fn index_score_nonadjacent_cancellation_gpu() -> Result<()> {
-        nonadjacent_cancellation_case(&CudaContext::new(0)?)
+        cancellation_case(&CudaContext::new(0)?, Cancellation::DisjointLanes)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU lease; same-lane scale-group cancellation regression gate"]
+    fn index_score_same_lane_cancellation_gpu() -> Result<()> {
+        cancellation_case(&CudaContext::new(0)?, Cancellation::SameLanes)
     }
 
     #[test]
