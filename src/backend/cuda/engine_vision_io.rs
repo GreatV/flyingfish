@@ -1,8 +1,8 @@
 use super::{
     Arc, Architecture, BiasedWeight, BilinearTables, Blas, Context, CudaFunction, CudaModule,
-    CudaSlice, CudaStream, Device, DevicePtr, LinearWeightRef, ModelSpec, PositionPlan,
-    PushKernelArg, Result, SpliceRange, Tensor, TensorMut, VisionSpec, bail, bf16, cubin,
-    dense_layout, disjoint, ensure, grid, size_of,
+    CudaSlice, CudaStream, Device, DevicePtr, ModelSpec, PositionPlan, PushKernelArg, Result,
+    SpliceRange, Tensor, TensorMut, VisionSpec, bail, bf16, cubin, dense_layout, disjoint, ensure,
+    grid, size_of,
 };
 
 /// Tower geometry resolved from the validated model spec.
@@ -553,16 +553,15 @@ impl VisionIo {
         let input = dense(packed, stream, [rows, patch.shape[1]])?;
         let bias = dense(&patch.bias, stream, [width])?;
         disjoint(&bias, &output)?;
-        if cfg!(feature = "cuda") && bilinear.is_some() {
-            blas.linear_typed(
-                crate::op_contract::ExecutionPhase::Prefill,
-                LinearWeightRef::Bf16(dense(&patch.weight, stream, patch.shape)?),
-                input,
-                &mut TensorMut(output),
-            )?;
-        } else {
-            patch.run(stream, blas, input, &mut TensorMut(output))?;
-        }
+        let (pos_bias, pos_trace) = super::backend::project_patch_embedding(
+            stream,
+            blas,
+            patch,
+            input,
+            &mut TensorMut(output),
+            bias,
+            bilinear.map(|_| trace_patches),
+        )?;
         let mut hidden = TensorMut(dense(hidden, stream, [rows, width])?);
         match bilinear {
             Some(bilinear) => self.position_add(
@@ -572,8 +571,8 @@ impl VisionIo {
                     indices: dense(indices, stream, [4, rows])?,
                     weights: dense(&bilinear.coefficients, stream, [4, rows])?,
                     patches: output,
-                    bias: cfg!(feature = "cuda").then_some(bias),
-                    trace_patches: cfg!(feature = "cuda") && trace_patches,
+                    bias: pos_bias,
+                    trace_patches: pos_trace,
                 },
                 &mut hidden,
                 pos_out

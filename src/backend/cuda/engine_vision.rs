@@ -44,6 +44,9 @@ const PATCH: u32 = 1536;
 #[cfg(test)]
 const OUTPUT: u32 = 5120;
 
+#[cfg_attr(feature = "cuda", path = "engine_vision_cuda.rs")]
+#[cfg_attr(feature = "rocm", path = "engine_vision_hip.rs")]
+mod backend;
 #[path = "engine_vision_dino.rs"]
 mod dino;
 #[path = "engine_vision_flux2_vae_encoder.rs"]
@@ -72,10 +75,10 @@ pub(super) use self::tower_layernorm::{LayerNormRequest, LayerNormTower, record}
 pub(super) use self::tower_unified::{UnifiedRequest, UnifiedTower};
 
 #[cfg(all(test, feature = "cuda"))]
-use self::dino::DinoEncoderStorage;
+use self::backend::DinoEncoderStorage;
 #[cfg(feature = "cuda")]
-use self::dino::{DinoEncoder, DinoWorkspace, VisionEncoderTap};
-use self::dino::{DinoScalar, dino_tensor_cast};
+use self::dino::VisionEncoderTap;
+use self::dino::{DinoEncoder, DinoScalar, DinoWorkspace, dino_tensor_cast};
 use self::io::{
     PatchPositionBindings, SegmentPack, VisionEmbedOps, VisionGeometry, split_projection_views,
 };

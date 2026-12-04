@@ -121,11 +121,7 @@ impl AxialTower {
         let h = vision.hidden;
         let i = vision.intermediate;
         let d = axial.head_dim;
-        #[cfg(feature = "rocm")]
-        ensure!(
-            d != 72,
-            "ROCm AxialTower head_dim=72 attention is not bound"
-        );
+        super::backend::validate_axial_head_dim(d)?;
         let patch = ClippedLinear::take(
             catalog,
             &format!("{tower_prefix}.patch_embedder.input_proj.weight"),
