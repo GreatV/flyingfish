@@ -121,3 +121,66 @@ fn a_wrongly_keyed_capability_record_is_refused() -> Result<()> {
     assert!(capability(&other).is_err());
     Ok(())
 }
+
+/// The record is keyed by context: two contexts of one device keep their own entries, and a
+/// context with no record errors naming itself instead of querying the driver.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn optin_shared_bytes_is_read_from_a_record_keyed_by_context() -> Result<()> {
+    let first = test_context(0)?;
+    let second = test_context(0)?;
+    assert_eq!(
+        super::super::optin_shared_bytes(&first)?,
+        super::super::optin_shared_bytes(&second)?
+    );
+    let before = super::super::optin_shared_queries();
+    let bare = CudaContext::new(0)?;
+    let error = super::super::optin_shared_bytes(&bare)
+        .err()
+        .map(|error| error.to_string())
+        .expect("a context without a record must error");
+    assert!(
+        error.contains(&format!("{:p}", Arc::as_ptr(&bare))) && error.contains("no recorded"),
+        "the error names the context: {error}"
+    );
+    assert_eq!(
+        super::super::optin_shared_queries(),
+        before,
+        "a context without a record does not query the driver"
+    );
+    let recorded = super::super::record_optin_shared_bytes(&bare)?;
+    assert_eq!(recorded, super::super::optin_shared_bytes(&first)?);
+    assert_eq!(
+        super::super::optin_shared_queries(),
+        before + 1,
+        "recording queries the driver once"
+    );
+    assert_eq!(super::super::optin_shared_bytes(&bare)?, recorded);
+    assert_eq!(
+        super::super::optin_shared_queries(),
+        before + 1,
+        "reading a record does not query the driver"
+    );
+    Ok(())
+}
+
+/// A record keyed wrongly, by a constant for every context, would give one device's opt-in shared
+/// memory to another; two recorded contexts of one device and the missing record of a third tell
+/// them apart.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_wrongly_keyed_optin_record_is_refused() -> Result<()> {
+    let recorded = test_context(0)?;
+    let expected = super::super::optin_shared_bytes(&recorded)?;
+    let bare = CudaContext::new(0)?;
+    let refused = super::super::optin_shared_bytes(&bare).is_err();
+    assert!(
+        refused,
+        "a context without a record must not read another context's record"
+    );
+    super::super::record_optin_shared_bytes(&bare)?;
+    assert_eq!(super::super::optin_shared_bytes(&bare)?, expected);
+    let other = CudaContext::new(0)?;
+    assert!(super::super::optin_shared_bytes(&other).is_err());
+    Ok(())
+}

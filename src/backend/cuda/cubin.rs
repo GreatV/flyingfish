@@ -110,12 +110,13 @@ pub fn record_capability(ctx: &Arc<CudaContext>) -> Result<u32> {
 }
 
 /// A context of device `ordinal` for a test that builds one without a device setup: its compute
-/// capability is recorded, as device setup records it.
+/// capability and its opt-in shared memory are recorded, as device setup records them.
 #[cfg(test)]
 pub fn test_context(ordinal: usize) -> Result<Arc<CudaContext>> {
     let ctx = CudaContext::new(ordinal)?;
     #[cfg(feature = "cuda")]
     record_capability(&ctx)?;
+    super::record_optin_shared_bytes(&ctx)?;
     Ok(ctx)
 }
 
