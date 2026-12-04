@@ -11,6 +11,7 @@ use crate::backend::cuda::{
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
+use crate::backend::setup::DeviceArchitecture;
 use crate::checkpoint::TensorManifest;
 use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS, AudioVaeSpec};
 use anyhow::{Context, Result, ensure};
@@ -389,6 +390,7 @@ pub(crate) struct AudioDecoder {
     /// Activations resample around SnakeBeta (the definition); off only for the gate's control.
     alias_free: bool,
     sm_count: usize,
+    panel_cap: usize,
 }
 
 /// Per-channel scratch rows of one decode, each sized for the widest `[T, C]` of the decoder: `a` holds a level's
@@ -413,6 +415,9 @@ impl AudioDecoder {
         let s = &d.stream;
         let sm_count = d.info.sms;
         ensure!(sm_count > 0, "audio decoder device has no multiprocessors");
+        let static_shared = Self::transpose_static_shared(&d.info.arch);
+        let panel_cap = Self::transpose_panel_cap(d.info.shared_bytes, static_shared)?;
+        Self::require_decoder_panel_cap(panel_cap, d.info.shared_bytes, static_shared)?;
         let device_before = budget.device_remaining;
         let q38 = cubin::module(s.context(), "q38_common")?;
         let vision = cubin::module(s.context(), "vision_ops")?;
@@ -519,6 +524,7 @@ impl AudioDecoder {
             kernels,
             alias_free: true,
             sm_count,
+            panel_cap,
         })
     }
 
@@ -591,6 +597,36 @@ impl AudioDecoder {
         Ok(())
     }
 
+    /// Static shared bytes of `conv_transpose_oc_rows_f32`: 1024 on CUDA sm >= 90, otherwise 0.
+    fn transpose_static_shared(arch: &DeviceArchitecture) -> usize {
+        match arch {
+            DeviceArchitecture::Cuda(sm) if *sm >= 90 => 1024,
+            _ => 0,
+        }
+    }
+
+    /// `((shared_bytes - static_shared) / 4).min(12288)`.
+    fn transpose_panel_cap(shared_bytes: usize, static_shared: usize) -> Result<usize> {
+        ensure!(
+            shared_bytes > static_shared,
+            "transpose shared {shared_bytes} static {static_shared}"
+        );
+        Ok(((shared_bytes - static_shared) / 4).min(12288))
+    }
+
+    /// Production peak panel is 9216 floats.
+    fn require_decoder_panel_cap(
+        panel_cap: usize,
+        shared_bytes: usize,
+        static_shared: usize,
+    ) -> Result<()> {
+        ensure!(
+            panel_cap >= 9216,
+            "audio decoder transpose panel cap {panel_cap} shared {shared_bytes} static {static_shared}"
+        );
+        Ok(())
+    }
+
     /// `time_tiles = (4 * sm_count).div_ceil(out).min(out_rows.div_ceil(256)).max(1)`.
     fn transpose_time_tiles(sm_count: usize, out: usize, out_rows: usize) -> Result<usize> {
         ensure!(
@@ -607,13 +643,14 @@ impl AudioDecoder {
 
     /// `y [rows * stride, out]` from `x [rows, input]`, weight `[input, out * kernel]`, trim 0.
     /// Grid is `(out, time_tiles, 1)`, block `(256, 1, 1)`, dynamic shared `input * kernel * 4`.
+    /// The panel length is at most `panel_cap` floats.
     fn launch_transpose_oc(
         s: &Arc<CudaStream>,
         kernel: &CudaFunction,
         up: &ConvTranspose,
         x: &CudaSlice<f32>,
         y: &CudaSlice<f32>,
-        (rows, sm_count): (usize, usize),
+        (rows, sm_count, panel_cap): (usize, usize, usize),
     ) -> Result<usize> {
         ensure!(
             rows > 0 && up.input > 0 && up.out > 0 && up.kernel > 0 && up.stride > 0,
@@ -636,8 +673,8 @@ impl AudioDecoder {
         );
         let panel = up.input.checked_mul(up.kernel).context("transpose panel")?;
         ensure!(
-            panel <= 12288,
-            "transpose panel {panel} exceeds 12288 floats"
+            panel <= panel_cap,
+            "transpose panel {panel} exceeds cap {panel_cap}"
         );
         let shared = u32::try_from(panel.checked_mul(4).context("transpose panel bytes")?)?;
         let out_rows = rows.checked_mul(up.stride).context("transpose out rows")?;
@@ -708,12 +745,13 @@ impl AudioDecoder {
             up,
             x,
             y,
-            (rows, self.sm_count),
+            (rows, self.sm_count, self.panel_cap),
         )?;
         Ok(())
     }
 
     /// `y [rows, out] = conv1d_implicit_rows_f32(x [rows, input], weight [out, input * kernel])`.
+    /// A null bias stores the sum. Bias then residual use `__fadd_rn` in that order.
     fn conv_implicit(
         &self,
         s: &Arc<CudaStream>,
@@ -721,6 +759,7 @@ impl AudioDecoder {
         x: &CudaSlice<f32>,
         rows: usize,
         y: &CudaSlice<f32>,
+        (bias, residual): (Option<&CudaSlice<f32>>, Option<&CudaSlice<f32>>),
     ) -> Result<()> {
         ensure!(
             rows > 0
@@ -735,9 +774,22 @@ impl AudioDecoder {
             c.dilation
         );
         ensure!(
+            bias.is_some() || residual.is_none(),
+            "residual on a bias-less convolution"
+        );
+        ensure!(
             !std::ptr::eq(x, y) && !std::ptr::eq(&c.weight, y),
             "implicit conv1d aliases its output"
         );
+        if let Some(bias) = bias {
+            ensure!(!std::ptr::eq(bias, y), "implicit conv1d aliases its output");
+        }
+        if let Some(residual) = residual {
+            ensure!(
+                !std::ptr::eq(residual, y),
+                "implicit conv1d aliases its output"
+            );
+        }
         let rows_i = i32::try_from(rows)?;
         let input_i = i32::try_from(c.input)?;
         let out_i = i32::try_from(c.out)?;
@@ -773,6 +825,29 @@ impl AudioDecoder {
             c.out,
             c.kernel
         );
+        if let Some(bias) = bias {
+            ensure!(
+                bias.len() >= c.out,
+                "implicit conv1d bias {} channels {}",
+                bias.len(),
+                c.out
+            );
+        }
+        if let Some(residual) = residual {
+            ensure!(
+                residual.len() >= y_n,
+                "implicit conv1d residual {} values, {y_n} required",
+                residual.len()
+            );
+        }
+        let bias_ptr = match bias {
+            Some(bias) => address(bias, s)?,
+            None => 0u64,
+        };
+        let residual_ptr = match residual {
+            Some(residual) => address(residual, s)?,
+            None => 0u64,
+        };
         unsafe {
             s.launch_builder(&self.kernels.implicit)
                 .arg(&address(x, s)?)
@@ -783,6 +858,8 @@ impl AudioDecoder {
                 .arg(&out_i)
                 .arg(&kernel_i)
                 .arg(&dilation_i)
+                .arg(&bias_ptr)
+                .arg(&residual_ptr)
                 .launch(LaunchConfig {
                     grid_dim: (
                         u32::try_from(rows.div_ceil(32))?,
@@ -796,8 +873,8 @@ impl AudioDecoder {
         Ok(())
     }
 
-    /// `y [rows, out] = conv(x [rows, input]) + bias (+ residual)`. Kernel 1 is one F32 GEMM. A larger odd kernel is
-    /// one implicit-pad conv against the folded `[out, input * kernel]` weight.
+    /// `y [rows, out] = conv(x [rows, input]) + bias (+ residual)`. Kernel 1 is one F32 GEMM plus
+    /// `bias_residual_f32`. A larger odd kernel adds bias and residual in its store.
     fn conv(
         &self,
         (s, blas): (&Arc<CudaStream>, &Blas),
@@ -825,15 +902,15 @@ impl AudioDecoder {
                     [c.out as u64, 1],
                 )?),
             )?;
-        } else {
-            self.conv_implicit(s, c, x, rows, y)?;
-        }
-        match &c.bias {
-            Some(bias) => self.bias(s, y, (bias, residual), (rows * c.out, c.out)),
-            None => {
-                ensure!(residual.is_none(), "residual on a bias-less convolution");
-                Ok(())
+            match &c.bias {
+                Some(bias) => self.bias(s, y, (bias, residual), (rows * c.out, c.out)),
+                None => {
+                    ensure!(residual.is_none(), "residual on a bias-less convolution");
+                    Ok(())
+                }
             }
+        } else {
+            self.conv_implicit(s, c, x, rows, y, (c.bias.as_ref(), residual))
         }
     }
 
@@ -1117,6 +1194,7 @@ mod tests {
     use crate::backend::cuda::cubin;
     use crate::backend::cuda::ops::{Ops, flat};
     use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+    use crate::backend::setup::DeviceArchitecture;
     use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS};
     use anyhow::{Context, Result, ensure};
     use std::rc::Rc;
@@ -1270,6 +1348,10 @@ mod tests {
         };
         let sm_count = device.info.sms;
         ensure!(sm_count > 0, "audio decoder device has no multiprocessors");
+        let panel_cap = AudioDecoder::transpose_panel_cap(
+            device.info.shared_bytes,
+            AudioDecoder::transpose_static_shared(&device.info.arch),
+        )?;
         let decoder = AudioDecoder {
             spec: spec.clone(),
             in_proj: center_conv(s, (spec.latent_dim, spec.latent_channels, 1, 1), true)?,
@@ -1283,6 +1365,7 @@ mod tests {
             kernels,
             alias_free: true,
             sm_count,
+            panel_cap,
         };
         ensure!(
             decoder.alias_free
@@ -1467,6 +1550,147 @@ mod tests {
         ensure!(
             AudioDecoder::work_bytes(&spec, (2, frames))? == 33_808_896,
             "work_bytes"
+        );
+        Ok(())
+    }
+
+    /// 63 residual convs at 207 frames. convs2 y read+write is 610467840 bytes. Kernel>1 bias fusion removes 127 launches and 1222631424 y bytes per channel.
+    fn published_residual_shapes(
+        spec: &AudioVaeSpec,
+        frames: usize,
+    ) -> Result<Vec<(usize, usize, usize)>> {
+        let mut rows = frames;
+        let mut channels = spec.decoder_dim;
+        let mut shapes = Vec::new();
+        for &rate in &spec.decoder_rates {
+            rows = rows.checked_mul(rate).context("residual rows")?;
+            channels /= 2;
+            for (&kernel, dilations) in spec.resblock_kernels.iter().zip(&spec.resblock_dilations) {
+                for _ in dilations {
+                    shapes.push((rows, channels, kernel));
+                }
+            }
+        }
+        Ok(shapes)
+    }
+
+    /// Fusing every kernel>1 bias removes 127 launches and 1222631424 bytes of y traffic per channel.
+    #[test]
+    fn residual_epilogue_drops_bias_residual_traffic() -> Result<()> {
+        let spec = published_audio_spec();
+        let frames = 207usize;
+        let shapes = published_residual_shapes(&spec, frames)?;
+        ensure!(shapes.len() == 63, "residual convs {}", shapes.len());
+        let levels = [
+            (1035usize, 512usize),
+            (5175, 256),
+            (10350, 128),
+            (20700, 64),
+            (41400, 32),
+            (82800, 16),
+            (165600, 8),
+        ];
+        let mut elements = 0usize;
+        for (i, &(rows, channels)) in levels.iter().enumerate() {
+            for &kernel in [3usize, 7, 11].iter() {
+                let n = shapes
+                    .iter()
+                    .filter(|shape| shape.0 == rows && shape.1 == channels && shape.2 == kernel)
+                    .count();
+                ensure!(n == 3, "level {i} kernel {kernel} count {n}");
+            }
+            elements = elements
+                .checked_add(
+                    rows.checked_mul(channels)
+                        .and_then(|n| n.checked_mul(9))
+                        .context("level elements")?,
+                )
+                .context("residual elements")?;
+        }
+        ensure!(elements == 76_308_480, "residual elements {elements}");
+        let y_bytes = elements.checked_mul(8).context("residual bytes")?;
+        ensure!(y_bytes == 610_467_840, "residual y bytes {y_bytes}");
+        let conv_pre = frames
+            .checked_mul(spec.decoder_dim)
+            .and_then(|n| n.checked_mul(8))
+            .context("conv_pre")?;
+        ensure!(conv_pre == 1_695_744, "conv_pre {conv_pre}");
+        let removed = y_bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(conv_pre))
+            .context("removed bytes")?;
+        ensure!(removed == 1_222_631_424, "removed y bytes {removed}");
+        ensure!(
+            removed.checked_mul(2).context("stereo")? == 2_445_262_848,
+            "stereo removed bytes"
+        );
+        let launches = 1 + shapes.len() * 2;
+        ensure!(launches == 127, "removed launches {launches}");
+        ensure!(1 + shapes.len() * 2 + 1 == 128, "kernel>1 convs stay");
+        let conv_post = 165_600usize * 8;
+        ensure!(conv_post == 1_324_800, "conv_post {conv_post}");
+        let in_proj = frames
+            .checked_mul(spec.latent_dim)
+            .and_then(|n| n.checked_mul(8))
+            .context("in_proj")?;
+        ensure!(in_proj == 3_391_488, "in_proj {in_proj}");
+        ensure!(
+            shapes
+                .iter()
+                .filter(|shape| **shape == (5175, 256, 11))
+                .count()
+                == 3,
+            "5175 x 256 kernel 11"
+        );
+        Ok(())
+    }
+
+    /// shared_bytes 49152 and static 1024 yield cap 12032. 12033 is above that cap.
+    #[test]
+    fn transpose_panel_cap_reserves_sm90_static_shared() -> Result<()> {
+        let cuda = |sm: u32| DeviceArchitecture::Cuda(sm);
+        ensure!(
+            AudioDecoder::transpose_static_shared(&cuda(75)) == 0
+                && AudioDecoder::transpose_static_shared(&cuda(80)) == 0
+                && AudioDecoder::transpose_static_shared(&cuda(86)) == 0
+                && AudioDecoder::transpose_static_shared(&cuda(89)) == 0,
+            "static shared below sm90"
+        );
+        ensure!(
+            AudioDecoder::transpose_static_shared(&cuda(90)) == 1024
+                && AudioDecoder::transpose_static_shared(&cuda(120)) == 1024,
+            "static shared at sm90"
+        );
+        ensure!(
+            AudioDecoder::transpose_static_shared(&DeviceArchitecture::Hip("gfx1100".into())) == 0
+                && AudioDecoder::transpose_static_shared(&DeviceArchitecture::Tpu("v4".into()))
+                    == 0,
+            "static shared off CUDA"
+        );
+        let below = AudioDecoder::transpose_panel_cap(49_152, 0)?;
+        let sm90 = AudioDecoder::transpose_panel_cap(49_152, 1024)?;
+        ensure!(below == 12_288, "cap below sm90 {below}");
+        ensure!(sm90 == 12_032, "cap at sm90 {sm90}");
+        ensure!(
+            12_032 <= sm90 && 12_033 > sm90 && 12_288 > sm90,
+            "sm90 rejects 12033"
+        );
+        ensure!(12_033 <= below && 12_288 <= below, "12033 fits below sm90");
+        ensure!(9_216 <= sm90 && 9_216 <= below, "production peak 9216");
+        ensure!(
+            AudioDecoder::transpose_panel_cap(0, 0).is_err()
+                && AudioDecoder::transpose_panel_cap(1_024, 1_024).is_err()
+                && AudioDecoder::transpose_panel_cap(1_023, 1_024).is_err(),
+            "shared_bytes must exceed static"
+        );
+        let small = AudioDecoder::transpose_panel_cap(32_768, 0)?;
+        ensure!(small == 8_192, "small cap {small}");
+        ensure!(
+            AudioDecoder::require_decoder_panel_cap(small, 32_768, 0).is_err()
+                && AudioDecoder::require_decoder_panel_cap(9_215, 49_152, 1_024).is_err()
+                && AudioDecoder::require_decoder_panel_cap(9_216, 49_152, 1_024).is_ok()
+                && AudioDecoder::require_decoder_panel_cap(sm90, 49_152, 1_024).is_ok(),
+            "production cap floor 9216"
         );
         Ok(())
     }
@@ -1986,6 +2210,7 @@ mod tests {
         weight: &CudaSlice<f32>,
         y: &CudaSlice<f32>,
         (rows, input, out, kernel, dilation): (usize, usize, usize, usize, usize),
+        (bias, residual): (u64, u64),
     ) -> Result<()> {
         unsafe {
             s.launch_builder(kernel_fn)
@@ -1997,6 +2222,8 @@ mod tests {
                 .arg(&i32::try_from(out)?)
                 .arg(&i32::try_from(kernel)?)
                 .arg(&i32::try_from(dilation)?)
+                .arg(&bias)
+                .arg(&residual)
                 .launch(LaunchConfig {
                     grid_dim: (
                         u32::try_from(rows.div_ceil(32))?,
@@ -2042,6 +2269,7 @@ mod tests {
                 &weight,
                 &y,
                 (rows, input, out, kernel, dilation),
+                (0u64, 0u64),
             )?;
             s.synchronize().context("implicit conv")?;
             let got = s.clone_dtoh(&y)?;
@@ -2067,6 +2295,7 @@ mod tests {
                     &weight_bad,
                     &y_bad,
                     (rows, input, out, kernel, dilation),
+                    (0u64, 0u64),
                 )?;
                 s.synchronize().context("implicit conv control")?;
                 let bad = s.clone_dtoh(&y_bad)?;
@@ -2132,6 +2361,212 @@ mod tests {
             contraction_holds(&gemm, &acc, &abs, n)?,
             "pad im2col gemm outside the contraction"
         );
+        Ok(())
+    }
+
+    fn epilogue_bias(out: usize) -> Vec<f32> {
+        (0..out).map(|o| (o as f32) * 0.01f32 - 0.05f32).collect()
+    }
+
+    fn epilogue_residual(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 7 + 3) % 97) as f32 * 0.01f32 - 0.2f32)
+            .collect()
+    }
+
+    fn launch_bias_residual(
+        s: &Arc<CudaStream>,
+        kernel: &CudaFunction,
+        y: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        residual: u64,
+        (count, channels): (usize, usize),
+    ) -> Result<()> {
+        unsafe {
+            s.launch_builder(kernel)
+                .arg(&address(y, s)?)
+                .arg(&address(bias, s)?)
+                .arg(&residual)
+                .arg(&(count as u64))
+                .arg(&u32::try_from(channels)?)
+                .arg(&1u64)
+                .launch(flat(count))?;
+        }
+        Ok(())
+    }
+
+    fn epilogue_pair(
+        s: &Arc<CudaStream>,
+        (implicit, bias_residual): (&CudaFunction, &CudaFunction),
+        (x, weight, bias): (&CudaSlice<f32>, &CudaSlice<f32>, &CudaSlice<f32>),
+        residual: Option<&CudaSlice<f32>>,
+        (rows, input, out, kernel, dilation): (usize, usize, usize, usize, usize),
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let n = rows * out;
+        let y = s.alloc_zeros::<f32>(n)?;
+        let y_ref = s.alloc_zeros::<f32>(n)?;
+        let residual_ptr = match residual {
+            Some(residual) => address(residual, s)?,
+            None => 0u64,
+        };
+        launch_implicit(
+            s,
+            implicit,
+            x,
+            weight,
+            &y,
+            (rows, input, out, kernel, dilation),
+            (address(bias, s)?, residual_ptr),
+        )?;
+        launch_implicit(
+            s,
+            implicit,
+            x,
+            weight,
+            &y_ref,
+            (rows, input, out, kernel, dilation),
+            (0u64, 0u64),
+        )?;
+        launch_bias_residual(s, bias_residual, &y_ref, bias, residual_ptr, (n, out))?;
+        s.synchronize().context("implicit epilogue")?;
+        Ok((s.clone_dtoh(&y)?, s.clone_dtoh(&y_ref)?))
+    }
+
+    fn epilogue_shape(
+        s: &Arc<CudaStream>,
+        kernels: (&CudaFunction, &CudaFunction),
+        (rows, input, out, kernel, dilation): (usize, usize, usize, usize, usize),
+        with_residual: bool,
+    ) -> Result<()> {
+        let (x_h, w_h) = implicit_signal(rows, input, out, kernel);
+        let bias_h = epilogue_bias(out);
+        let residual_h = epilogue_residual(rows * out);
+        let x = s.clone_htod(&x_h)?;
+        let weight = s.clone_htod(&w_h)?;
+        let bias = s.clone_htod(&bias_h)?;
+        let residual = s.clone_htod(&residual_h)?;
+        let (fused, reference) = epilogue_pair(
+            s,
+            kernels,
+            (&x, &weight, &bias),
+            with_residual.then_some(&residual),
+            (rows, input, out, kernel, dilation),
+        )?;
+        ensure!(
+            same_bits(&fused, &reference),
+            "epilogue {rows} x {input} -> {out} k{kernel} d{dilation} residual {with_residual}"
+        );
+        Ok(())
+    }
+
+    fn differs_on_channel(before: &[f32], after: &[f32], out: usize, channel: usize) -> bool {
+        before.len() == after.len()
+            && !before.is_empty()
+            && before.len().is_multiple_of(out)
+            && before
+                .chunks(out)
+                .zip(after.chunks(out))
+                .any(|(left, right)| left[channel].to_bits() != right[channel].to_bits())
+            && before
+                .chunks(out)
+                .zip(after.chunks(out))
+                .all(|(left, right)| {
+                    left.iter()
+                        .zip(right)
+                        .enumerate()
+                        .all(|(o, (a, b))| o == channel || a.to_bits() == b.to_bits())
+                })
+    }
+
+    fn differs_only_at(before: &[f32], after: &[f32], index: usize) -> bool {
+        before.len() == after.len()
+            && index < before.len()
+            && before[index].to_bits() != after[index].to_bits()
+            && before
+                .iter()
+                .zip(after)
+                .enumerate()
+                .all(|(i, (a, b))| i == index || a.to_bits() == b.to_bits())
+    }
+
+    /// Bias-only and bias-plus-residual stores match a null-bias conv followed by `bias_residual_f32`.
+    #[test]
+    #[ignore = "requires the GPU"]
+    fn conv1d_implicit_epilogue_matches_bias_residual() -> Result<()> {
+        let device = Device::new(0)?;
+        let s = &device.stream;
+        let q38 = cubin::module(s.context(), "q38_common")?;
+        let vision = cubin::module(s.context(), "vision_ops")?;
+        let implicit = q38.load_function("conv1d_implicit_rows_f32")?;
+        let bias_residual = vision.load_function("bias_residual_f32")?;
+        let kernels = (&implicit, &bias_residual);
+        let (rows, input, out, kernel, dilation) = (33usize, 5usize, 40usize, 3usize, 1usize);
+        let (x_h, w_h) = implicit_signal(rows, input, out, kernel);
+        let bias_h = epilogue_bias(out);
+        let n = rows * out;
+        let residual_h = epilogue_residual(n);
+        let x = s.clone_htod(&x_h)?;
+        let weight = s.clone_htod(&w_h)?;
+        let bias = s.clone_htod(&bias_h)?;
+        let residual = s.clone_htod(&residual_h)?;
+        let shape = (rows, input, out, kernel, dilation);
+        let (fused_bias, ref_bias) = epilogue_pair(s, kernels, (&x, &weight, &bias), None, shape)?;
+        ensure!(same_bits(&fused_bias, &ref_bias), "bias-only store");
+        let (fused_both, ref_both) =
+            epilogue_pair(s, kernels, (&x, &weight, &bias), Some(&residual), shape)?;
+        ensure!(same_bits(&fused_both, &ref_both), "bias+residual store");
+        let mut bias_p = bias_h;
+        bias_p[0] += 0.25f32;
+        ensure!(bias_p[0].is_finite(), "bias control");
+        let bias_moved = s.clone_htod(&bias_p)?;
+        let (fused_bias_p, ref_bias_p) =
+            epilogue_pair(s, kernels, (&x, &weight, &bias_moved), None, shape)?;
+        ensure!(
+            same_bits(&fused_bias_p, &ref_bias_p)
+                && differs_on_channel(&fused_bias, &fused_bias_p, out, 0),
+            "bias perturbation"
+        );
+        let (fused_both_p, ref_both_p) = epilogue_pair(
+            s,
+            kernels,
+            (&x, &weight, &bias_moved),
+            Some(&residual),
+            shape,
+        )?;
+        ensure!(
+            same_bits(&fused_both_p, &ref_both_p)
+                && differs_on_channel(&fused_both, &fused_both_p, out, 0),
+            "bias perturbation on the residual store"
+        );
+        let mut residual_p = residual_h;
+        let index = out + 2;
+        residual_p[index] += 0.25f32;
+        ensure!(residual_p[index].is_finite(), "residual control");
+        let residual_moved = s.clone_htod(&residual_p)?;
+        let (fused_bias_r, ref_bias_r) =
+            epilogue_pair(s, kernels, (&x, &weight, &bias), None, shape)?;
+        ensure!(
+            same_bits(&fused_bias_r, &ref_bias_r) && same_bits(&fused_bias_r, &fused_bias),
+            "residual perturbation moved the bias-only store"
+        );
+        let (fused_res_p, ref_res_p) = epilogue_pair(
+            s,
+            kernels,
+            (&x, &weight, &bias),
+            Some(&residual_moved),
+            shape,
+        )?;
+        ensure!(
+            same_bits(&fused_res_p, &ref_res_p)
+                && differs_only_at(&fused_both, &fused_res_p, index),
+            "residual perturbation"
+        );
+        epilogue_shape(s, kernels, (5175, 256, 256, 11, 1), false)?;
+        epilogue_shape(s, kernels, (5175, 256, 256, 11, 1), true)?;
+        let spec = published_audio_spec();
+        for (rows, channels, kernel) in published_residual_shapes(&spec, 207)? {
+            epilogue_shape(s, kernels, (rows, channels, channels, kernel, 1), true)?;
+        }
         Ok(())
     }
 
@@ -2345,7 +2780,15 @@ mod tests {
         s: &Arc<CudaStream>,
         (panel, rows_fn): (&CudaFunction, &CudaFunction),
         (x_h, w_h, b_h): (&[f32], &[f32], &[f32]),
-        (sms, rows, input, out, kernel, stride): (usize, usize, usize, usize, usize, usize),
+        (sms, panel_cap, rows, input, out, kernel, stride): (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ),
     ) -> Result<(Vec<f32>, Vec<f32>, usize)> {
         let x = s.clone_htod(x_h)?;
         let weight = s.clone_htod(w_h)?;
@@ -2361,7 +2804,8 @@ mod tests {
             kernel,
             stride,
         };
-        let tiles = AudioDecoder::launch_transpose_oc(s, panel, &up, &x, &y, (rows, sms))?;
+        let tiles =
+            AudioDecoder::launch_transpose_oc(s, panel, &up, &x, &y, (rows, sms, panel_cap))?;
         launch_transpose_rows(
             s,
             rows_fn,
@@ -2507,6 +2951,10 @@ mod tests {
         let device = Device::new(0)?;
         let sms = device.info.sms;
         ensure!(sms > 0, "audio decoder device has no multiprocessors");
+        let panel_cap = AudioDecoder::transpose_panel_cap(
+            device.info.shared_bytes,
+            AudioDecoder::transpose_static_shared(&device.info.arch),
+        )?;
         let s = &device.stream;
         let q38 = cubin::module(s.context(), "q38_common")?;
         let panel = q38.load_function("conv_transpose_oc_rows_f32")?;
@@ -2520,7 +2968,7 @@ mod tests {
                     s,
                     kernels,
                     (&x, &w, &bias),
-                    (sms, rows, input, out, kernel, stride),
+                    (sms, panel_cap, rows, input, out, kernel, stride),
                 )?;
                 ensure!(
                     tiles == AudioDecoder::transpose_time_tiles(sms, out, rows * stride)?
@@ -2536,8 +2984,12 @@ mod tests {
         let base = transpose_scalar(&x, &w, &bias, (1, 4, 3, 9, 5));
         let mut dead = w.clone();
         dead[0] += 0.25f32;
-        let (got_dead, ref_dead, _) =
-            transpose_device(s, kernels, (&x, &dead, &bias), (sms, 1, 4, 3, 9, 5))?;
+        let (got_dead, ref_dead, _) = transpose_device(
+            s,
+            kernels,
+            (&x, &dead, &bias),
+            (sms, panel_cap, 1, 4, 3, 9, 5),
+        )?;
         ensure!(
             same_bits(&got_dead, &base) && same_bits(&ref_dead, &base),
             "k=0 weight changed the rows=1 sum"
@@ -2549,8 +3001,12 @@ mod tests {
             !same_bits(&moved, &base),
             "k=2 weight left the rows=1 sum unchanged"
         );
-        let (got_live, ref_live, _) =
-            transpose_device(s, kernels, (&x, &live, &bias), (sms, 1, 4, 3, 9, 5))?;
+        let (got_live, ref_live, _) = transpose_device(
+            s,
+            kernels,
+            (&x, &live, &bias),
+            (sms, panel_cap, 1, 4, 3, 9, 5),
+        )?;
         ensure!(
             same_bits(&got_live, &moved) && same_bits(&ref_live, &moved),
             "k=2 weight did not match the perturbed scalar"
@@ -2562,7 +3018,7 @@ mod tests {
             s,
             kernels,
             (&x, &w, &bias),
-            (sms, rows, input, out, kernel, stride),
+            (sms, panel_cap, rows, input, out, kernel, stride),
         )?;
         ensure!(
             tiles >= 2
@@ -2586,7 +3042,7 @@ mod tests {
                 s,
                 kernels,
                 (&x, &w, &bias),
-                (sms, rows, input, out, kernel, stride),
+                (sms, panel_cap, rows, input, out, kernel, stride),
             )?;
             ensure!(
                 tiles == AudioDecoder::transpose_time_tiles(sms, out, rows * stride)?
