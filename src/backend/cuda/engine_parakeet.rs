@@ -3,8 +3,8 @@ use crate::{
     backend::{
         cuda::{Device, cubin},
         gpu::{
-            CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
-            PushKernelArg,
+            CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView, DevicePtr, DevicePtrMut,
+            LaunchConfig, PushKernelArg,
         },
     },
     checkpoint::MappedCheckpoint,
@@ -389,7 +389,7 @@ fn relative_positions(rows: usize, hidden: usize) -> Result<Vec<f32>> {
 }
 
 struct AttentionLaunch<'a> {
-    q: &'a CudaSlice<f32>,
+    q: CudaView<'a, f32>,
     k: &'a CudaSlice<f32>,
     v: &'a CudaSlice<f32>,
     relative: &'a CudaSlice<f32>,
@@ -1307,7 +1307,7 @@ impl ParakeetEncoder {
         let relative = self.linear(positions, 2 * rows - 1, &block.attention.relative)?;
         let core = self.stream.alloc_zeros(hidden.len())?;
         self.attend(AttentionLaunch {
-            q: &q,
+            q: q.slice(..),
             k: &k,
             v: &v,
             relative: &relative,
@@ -1539,7 +1539,7 @@ impl ParakeetEncoder {
         unsafe {
             self.stream
                 .launch_builder(&self.ops.relative_attention)
-                .arg(launch.q)
+                .arg(&launch.q)
                 .arg(launch.k)
                 .arg(launch.v)
                 .arg(launch.relative)
@@ -2119,7 +2119,7 @@ impl ParakeetEncoder {
         self.copy_device(&v, 0, &mut cat_v, dest, rows as usize * width)?;
         let core = self.stream.alloc_zeros(hidden.len())?;
         self.attend(AttentionLaunch {
-            q: &q,
+            q: q.slice(..),
             k: &cat_k,
             v: &cat_v,
             relative: &relative,
@@ -3028,34 +3028,26 @@ impl ParakeetEncoder {
         let q_full = self.linear(&keys_input, key_rows, &block.attention.q)?;
         let k = self.linear(&keys_input, key_rows, &block.attention.k)?;
         let v = self.linear(&keys_input, key_rows, &block.attention.v)?;
-        let core_full = self.stream.alloc_zeros(key_rows as usize * width)?;
+        let core = self.stream.alloc_zeros(rows as usize * width)?;
         let valid_keys = cached as u32 + valid as u32;
         self.attend(AttentionLaunch {
-            q: &q_full,
+            q: q_full.slice(cached * width..),
             k: &k,
             v: &v,
             relative: &relative,
             bias_u: &block.attention.bias_u,
             bias_v: &block.attention.bias_v,
             mask: &session.mask,
-            output: &core_full,
-            rows: key_rows,
+            output: &core,
+            rows,
             key_rows,
-            query_offset: 0,
+            query_offset: cached as i64,
             kv_offset: 0,
             right_chunks: 1,
             valid_keys,
             lanes: 1,
             left_slide: 0,
         })?;
-        let mut core: CudaSlice<f32> = self.stream.alloc_zeros(rows as usize * width)?;
-        self.copy_device(
-            &core_full,
-            cached * width,
-            &mut core,
-            0,
-            rows as usize * width,
-        )?;
         let delta = self.linear(&core, rows, &block.attention.o)?;
         self.residual(&mut hidden, &delta, 1.0)?;
         let conv_normalized = self.normalize(&hidden, rows, &block.convolution.norm)?;
@@ -3799,7 +3791,7 @@ impl ParakeetEncoder {
         let core = self.stream.alloc_zeros(hidden.len())?;
 
         self.attend(AttentionLaunch {
-            q: &q,
+            q: q.slice(..),
             k: &cat_k,
             v: &cat_v,
             relative: &relative,
@@ -4208,7 +4200,7 @@ impl ParakeetEncoder {
             let _ = ch;
         }
         self.attend(AttentionLaunch {
-            q: &q,
+            q: q.slice(..),
             k: &cat_k,
             v: &cat_v,
             relative: &relative,
