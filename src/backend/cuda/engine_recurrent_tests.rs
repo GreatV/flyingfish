@@ -308,7 +308,7 @@ fn loopvl_vision_gpu() -> Result<()> {
     );
     let spec = crate::model_spec::ModelSpec::read(&dir)?;
     let mapped = crate::checkpoint::MappedCheckpoint::open(&dir)?;
-    let checkpoint_views = mapped.views()?;
+    mapped.typed_headers()?;
     let d = Device::new(0)?;
     let s = &d.stream;
     let mut weights = LoopvlVisionWeights::load(&dir, &spec, &d)?;
@@ -448,8 +448,10 @@ fn loopvl_vision_gpu() -> Result<()> {
         )?);
         if case == "image_hockey" {
             let projected = s.clone_dtoh(&work.projected_bf16)?;
-            let embedding = checkpoint_views["model.safetensors"]
-                .tensor("language_model.model.embed_tokens.weight")?;
+            let embedding = mapped.tensor_in_shard(
+                "model.safetensors",
+                "language_model.model.embed_tokens.weight",
+            )?;
             let mut initial = vec![bf16::from_f32(0.0); input_ids.len() * 1536];
             let embedding_scale = 39.191835884530846f64 as f32;
             for position in 0..input_ids.len() {

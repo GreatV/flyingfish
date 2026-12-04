@@ -1534,7 +1534,7 @@ fn deepseek_compressor_indexer_sources_gpu() -> Result<()> {
     );
     let mapped =
         crate::checkpoint::MappedCheckpoint::open(&PathBuf::from(std::env::var("F3_MODEL")?))?;
-    let views = mapped.views()?;
+    mapped.typed_headers()?;
     let mut weights = BTreeMap::new();
     for cell in fixture.projections.iter().chain(&fixture.norms) {
         for suffix in if cell.kind == "fp8" {
@@ -1550,10 +1550,12 @@ fn deepseek_compressor_indexer_sources_gpu() -> Result<()> {
             if weights.contains_key(&name) {
                 continue;
             }
-            let (shard, tensor) = views
-                .iter()
-                .find_map(|(shard, tensors)| tensors.tensor(&name).ok().map(|v| (shard, v)))
-                .context("source weight missing")?;
+            let shard = mapped
+                .index
+                .weight_map
+                .get(&name)
+                .with_context(|| format!("source weight {name} missing"))?;
+            let tensor = mapped.tensor_in_shard(shard, &name)?;
             let mut data = vec![0u8; tensor.data().len()];
             mapped.read_mapped_range(shard, tensor.data(), &mut data)?;
             let dtype = if *suffix == 's' {

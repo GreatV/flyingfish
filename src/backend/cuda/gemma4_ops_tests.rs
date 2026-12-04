@@ -1576,11 +1576,8 @@ fn model_tag(spec: &crate::model_spec::ModelSpec) -> Result<&'static str> {
 fn embedding_table(dir: &std::path::Path) -> Result<Vec<bf16>> {
     let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
     let name = "model.language_model.embed_tokens.weight";
-    let views = checkpoint.views()?;
-    let view = views
-        .values()
-        .find_map(|shard| shard.tensor(name).ok())
-        .context("embedding table missing")?;
+    checkpoint.typed_headers()?;
+    let view = checkpoint.tensor(name)?;
     Ok(view
         .data()
         .as_chunks::<2>()
@@ -4808,8 +4805,8 @@ fn checkpoint_tensor(dir: &std::path::Path, name: &str) -> Result<Vec<bf16>> {
         .weight_map
         .get(name)
         .context("checkpoint tensor is absent")?;
-    let tensors = mapped.views()?;
-    let view = tensors[shard].tensor(name)?;
+    mapped.typed_headers()?;
+    let view = mapped.tensor_in_shard(shard, name)?;
     let mut bytes = vec![0u8; view.data().len()];
     mapped.read_mapped_range(shard, view.data(), &mut bytes)?;
     ensure!(

@@ -1366,14 +1366,14 @@ fn official_router_logits(d: &Device, ops: &RouteOps) -> Result<()> {
         spec.hidden
     );
     let checkpoint = crate::checkpoint::MappedCheckpoint::open(&model)?;
-    let views = checkpoint.views()?;
+    checkpoint.typed_headers()?;
     let name = format!("model.language_model.layers.{layer}.mlp.gate.weight");
     let shard = checkpoint
         .index
         .weight_map
         .get(&name)
         .context("router weight absent")?;
-    let w = views[shard].tensor(&name)?;
+    let w = checkpoint.tensor_in_shard(shard, &name)?;
     ensure!(
         w.dtype() == Dtype::BF16 && w.shape() == [moe.experts as usize, spec.hidden as usize],
         "router weight {name} layout {:?}",

@@ -543,20 +543,9 @@ impl GlmMtpRuntime {
         let add = mtp_mod.load_function("glm_mtp_add")?;
 
         let checkpoint = crate::checkpoint::MappedCheckpoint::open_component(model_dir, "model")?;
-        let views = checkpoint.views()?;
-        let tensor = |name: &str| -> Result<safetensors::tensor::TensorView<'_>> {
-            let shard = checkpoint
-                .index
-                .weight_map
-                .get(name)
-                .with_context(|| format!("GLM MTP tensor missing from index: {name}"))?;
-            Ok(views
-                .get(shard)
-                .context("indexed shard missing")?
-                .tensor(name)?)
-        };
+        checkpoint.typed_headers()?;
         let get_st_bf16 = |name: &str| -> Result<Vec<bf16>> {
-            let t = tensor(name)?;
+            let t = checkpoint.tensor(name)?;
             ensure!(
                 t.dtype() == safetensors::Dtype::BF16,
                 "{name}: expected BF16"
@@ -569,7 +558,7 @@ impl GlmMtpRuntime {
                 .collect())
         };
         let get_st_f32 = |name: &str| -> Result<Vec<f32>> {
-            let t = tensor(name)?;
+            let t = checkpoint.tensor(name)?;
             ensure!(t.dtype() == safetensors::Dtype::F32, "{name}: expected F32");
             Ok(t.data()
                 .as_chunks::<4>()
@@ -579,7 +568,7 @@ impl GlmMtpRuntime {
                 .collect())
         };
         let get_st_slice_info = |name: &str| -> Result<GlmMtpSliceInfo> {
-            let t = tensor(name)?;
+            let t = checkpoint.tensor(name)?;
             Ok(GlmMtpSliceInfo {
                 address: t.data().as_ptr() as usize,
                 len: t.data().len(),
@@ -898,7 +887,6 @@ impl GlmMtpRuntime {
         let index_norm_w = load_index("k_norm.weight")?;
         let index_norm_b = load_index("k_norm.bias")?;
         let index_ape = load_index("index_kpool_compress_ape")?;
-        drop(views);
         Ok(Self {
             stream: stream.clone(),
             rms_norm,

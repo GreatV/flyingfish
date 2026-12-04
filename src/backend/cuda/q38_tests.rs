@@ -430,10 +430,8 @@ fn q38_primitives_gpu() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("official fixture has no parent"))?;
         // Fixture uses the same safetensors basename and shared Loader as a checkpoint.
         let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
-        let views = mapped.views()?;
-        let tensors = views
-            .get("model.safetensors")
-            .ok_or_else(|| anyhow::anyhow!("official fixture shard missing"))?;
+        mapped.typed_headers()?;
+
         let manifest = crate::checkpoint::TensorManifest {
             entries: std::collections::BTreeMap::new(),
             resident_bytes: 204497280,
@@ -460,8 +458,9 @@ fn q38_primitives_gpu() -> Result<()> {
                 Ok(values)
             })?;
         for (label, n, k, codes, scales) in uploaded {
-            let source = tensors.tensor(&format!("{label}.weight"))?;
-            let scale_source = tensors.tensor(&format!("{label}.weight_scale_inv"))?;
+            let source = mapped.tensor_in_shard("model.safetensors", &format!("{label}.weight"))?;
+            let scale_source = mapped
+                .tensor_in_shard("model.safetensors", &format!("{label}.weight_scale_inv"))?;
             let expected = |row: u32, col: u32| {
                 let code = source.data()[(u64::from(row) * u64::from(k) + u64::from(col)) as usize];
                 let index = ((row / 128) * k.div_ceil(128) + col / 128) as usize * 2;

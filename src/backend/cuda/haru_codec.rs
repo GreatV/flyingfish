@@ -183,7 +183,7 @@ pub(super) fn upload_groups(
     groups: &[Vec<(String, Vec<usize>)>],
 ) -> Result<Vec<CudaSlice<bf16>>> {
     let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
-    let views = mapped.views()?;
+    mapped.typed_headers()?;
     groups
         .iter()
         .map(|group| {
@@ -195,7 +195,7 @@ pub(super) fn upload_groups(
                         .weight_map
                         .get(name)
                         .with_context(|| format!("codec tensor {name} is absent"))?;
-                    let tensor = views[shard].tensor(name)?;
+                    let tensor = mapped.tensor_in_shard(shard, name)?;
                     ensure!(
                         tensor.dtype() == Dtype::BF16 && tensor.shape() == shape.as_slice(),
                         "codec tensor {name} is not BF16 of shape {shape:?}"

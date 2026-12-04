@@ -615,6 +615,37 @@ fn cached_safetensors_offsets_survive_header_control() -> Result<()> {
             assert_eq!(checkpoint.component_tensors()?["a"].data, &src[..4]);
         }
         drop(checkpoint);
+        let pair = r#"{"k":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]},"q":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let payload = [0x80, 0x3f, 0x00, 0x40, 0x40, 0x40, 0x80, 0x40];
+        write(pair, &payload)?;
+        let mut checkpoint = MappedCheckpoint::open(&path)?;
+        let mut altered = memmap2::MmapMut::map_anon(checkpoint.maps[shard].len())?;
+        altered.copy_from_slice(&checkpoint.maps[shard]);
+        altered[..8].fill(0);
+        checkpoint
+            .maps
+            .insert(shard.into(), altered.make_read_only()?);
+        let expected = ["q", "k"]
+            .map(|name| (name.to_owned(), (Dtype::BF16, vec![2], TensorScope::Text)))
+            .into();
+        let manifest = checkpoint.assemble_manifest(
+            "pair",
+            expected,
+            LoadPolicy::TextOnly,
+            payload.len(),
+            None,
+        )?;
+        let q = &manifest.entries["q"];
+        let k = &manifest.entries["k"];
+        assert_eq!(
+            (q.data_start, k.data_start),
+            ((8 + pair.len()) as u64, (8 + pair.len()) as u64)
+        );
+        assert_eq!((q.data_offsets, k.data_offsets), ([0, 4], [4, 8]));
+        assert_eq!(checkpoint.tensor("q")?.data(), &payload[..4]);
+        assert_eq!(checkpoint.tensor("k")?.data(), &payload[4..]);
+        assert_ne!(checkpoint.tensor("k")?.data(), &payload[..4]);
+        drop(checkpoint);
         for invalid in [
             r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
             r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,

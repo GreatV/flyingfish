@@ -1352,7 +1352,7 @@ impl Engine {
             running += slots;
             expert_slot_prefix.push(running);
         }
-        let views = mapped.views()?;
+        mapped.typed_headers()?;
         // One fused expert tensor spans every expert of the layer; each tier
         // source slices its own expert out of the mapping. gate_up holds
         // experts x [2*inter, hidden]; down holds experts x [hidden, inter].
@@ -1363,10 +1363,7 @@ impl Engine {
                 .entries
                 .get(name)
                 .with_context(|| format!("expert tensor {name} missing from the manifest"))?;
-            let shard = views
-                .get(&entry.shard)
-                .with_context(|| format!("expert shard {} missing", entry.shard))?;
-            let data = shard.tensor(name)?.data();
+            let data = mapped.tensor_in_shard(&entry.shard, name)?.data();
             let (pointer, length) = (data.as_ptr(), data.len());
             ensure!(
                 length == moe.experts as usize * gu_span

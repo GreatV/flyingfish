@@ -1,7 +1,7 @@
 use super::{stored_zip_tensors, tar_member};
 use anyhow::{Context, Result, ensure};
 use memmap2::{Mmap, MmapOptions};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::{Dtype, tensor::TensorView};
 use serde::{
     Deserialize, Deserializer,
     de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor},
@@ -39,7 +39,7 @@ fn unique_map<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d.deserialize_map(Unique(std::marker::PhantomData))
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct Index {
     #[serde(deserialize_with = "unique_map")]
     pub weight_map: BTreeMap<String, String>,
@@ -297,19 +297,24 @@ impl SafetensorsHeader {
             .map(|(name, (dtype, t))| (name.as_str(), *dtype, t.shape.as_slice(), t.range.clone()))
     }
 
-    pub(crate) fn tensor<'a>(&self, map: &'a [u8], name: &str) -> Result<TensorView<'a>> {
+    pub(super) fn descriptor(&self, name: &str) -> Result<(Dtype, &StoredTensor)> {
         ensure!(
             !self.contains_c64,
             "shard contains C64 and cannot provide a typed view for {name}"
         );
-        let (dtype, t) = self
+        let (dtype, tensor) = self
             .tensors
             .get(name)
             .with_context(|| format!("checkpoint lacks {name}"))?;
+        Ok((dtype.context("C64 has no typed view")?, tensor))
+    }
+
+    pub(crate) fn tensor<'a>(&self, map: &'a [u8], name: &str) -> Result<TensorView<'a>> {
+        let (dtype, tensor) = self.descriptor(name)?;
         Ok(TensorView::new(
-            dtype.context("C64 has no typed view")?,
-            t.shape.clone(),
-            &map[t.range.clone()],
+            dtype,
+            tensor.shape.clone(),
+            &map[tensor.range.clone()],
         )?)
     }
 
@@ -559,7 +564,14 @@ impl MappedCheckpoint {
             .weight_map
             .get(name)
             .with_context(|| format!("checkpoint lacks {name}"))?;
-        let map = self.maps.get(shard).context("unknown checkpoint shard")?;
+        self.tensor_in_shard(shard, name)
+    }
+
+    pub(crate) fn tensor_in_shard(&self, shard: &str, name: &str) -> Result<TensorView<'_>> {
+        let map = self
+            .maps
+            .get(shard)
+            .with_context(|| format!("tensor {name} requires unopened shard {shard}"))?;
         if let Some(tensors) = &self.zip_tensors {
             let tensor = tensors.get(name).context("ZIP tensor missing")?;
             return Ok(TensorView::new(
@@ -642,15 +654,18 @@ impl MappedCheckpoint {
             .collect())
     }
 
-    pub(crate) fn views(&self) -> Result<BTreeMap<String, SafeTensors<'_>>> {
+    pub(crate) fn typed_headers(&self) -> Result<&BTreeMap<String, SafetensorsHeader>> {
         ensure!(
             self.zip_tensors.is_none(),
             "safetensors shard views requested for stored ZIP"
         );
-        self.maps
-            .iter()
-            .map(|(n, m)| Ok((n.clone(), SafeTensors::deserialize(m)?)))
-            .collect()
+        for (shard, header) in &self.headers {
+            ensure!(
+                !header.contains_c64,
+                "{shard} contains C64 and cannot provide typed views"
+            );
+        }
+        Ok(&self.headers)
     }
 }
 

@@ -278,13 +278,13 @@ pub(crate) fn require_checkpoint(
     label: &str,
 ) -> Result<usize> {
     let count = expected.len();
-    for shard in checkpoint.views()?.values() {
-        for (name, tensor) in shard.iter() {
+    for header in checkpoint.typed_headers()?.values() {
+        for (name, stored_dtype, stored_shape, _) in header.entries() {
             let (dtype, shape) = expected
                 .remove(name)
                 .with_context(|| format!("{label} tensor unexpected: {name}"))?;
             ensure!(
-                tensor.dtype() == dtype && tensor.shape() == shape,
+                stored_dtype == Some(dtype) && stored_shape == shape,
                 "{label} tensor contract mismatch: {name}"
             );
         }
