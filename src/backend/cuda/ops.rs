@@ -1,5 +1,7 @@
 use super::{contracts::no_overlap, cubin};
-use crate::backend::gpu::{CudaContext, CudaFunction, CudaSlice, CudaView, LaunchConfig};
+use crate::backend::gpu::{
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaView, LaunchConfig,
+};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
@@ -273,6 +275,13 @@ impl Ops {
         ctx: &Arc<CudaContext>,
         swiglu_rounding: crate::model_spec::SwigluRounding,
     ) -> Result<Self> {
+        Ok(Self::with_sample_module(ctx, swiglu_rounding)?.0)
+    }
+
+    pub(super) fn with_sample_module(
+        ctx: &Arc<CudaContext>,
+        swiglu_rounding: crate::model_spec::SwigluRounding,
+    ) -> Result<(Self, Arc<CudaModule>)> {
         let embed = cubin::module(ctx, "embed")?;
         let embed_rmsnorm = cubin::module(ctx, "embed_rmsnorm")?;
         let norm = cubin::module(ctx, "norm")?;
@@ -281,7 +290,7 @@ impl Ops {
         let rope_kv = cubin::module(ctx, "rope_kv")?;
         let act = cubin::module(ctx, "act")?;
         let sample = cubin::module(ctx, "sample")?;
-        Ok(Self {
+        let ops = Self {
             embed: embed.load_function("embed")?,
             embed_rmsnorm: embed_rmsnorm.load_function("embed_rmsnorm")?,
             add_norm: norm.load_function("add_rmsnorm")?,
@@ -304,7 +313,8 @@ impl Ops {
             lm_head_f32: sample.load_function("lm_head_f32")?,
             residual: norm.load_function("residual")?,
             swiglu_rounding,
-        })
+        };
+        Ok((ops, sample))
     }
 
     pub fn flint_decode_length(

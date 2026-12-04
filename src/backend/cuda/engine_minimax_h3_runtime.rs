@@ -127,6 +127,25 @@ pub(super) struct SampleTrace {
 /// The transformer over one request layout: F32 patch and output projections, BF16 text embedder, norms, refiner
 /// blocks and LoRA factors resident; the 50 transformer blocks' matrices placed by `DensePlacement` from the sensed
 /// VRAM and host budgets (resident, or device slots fed from pinned host memory or the disk tier).
+struct DitUpdateKernels {
+    bias: CudaFunction,
+    input_placement: CudaFunction,
+    vision_ops: Arc<CudaModule>,
+    euler: CudaFunction,
+}
+
+impl DitUpdateKernels {
+    fn load(s: &Arc<CudaStream>) -> Result<Self> {
+        let vision_ops = cubin::module(s.context(), "vision_ops")?;
+        Ok(Self {
+            bias: vision_ops.load_function("vision_bias_f32")?,
+            input_placement: vision_ops.load_function("bias_place_half")?,
+            vision_ops,
+            euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
+        })
+    }
+}
+
 /// A HyperFlow kept block loads its stored int8, low-rank, or dense factor. A dropped block is identity.
 pub(crate) struct Dit {
     context_check: Option<(Rc<GgufFp16Check>, u32)>,
@@ -150,10 +169,7 @@ pub(crate) struct Dit {
     pub(super) text_work: BlockWork,
     text_flash: Flash,
     scratch: CudaSlice<f32>,
-    bias: crate::backend::gpu::CudaFunction,
-    input_placement: crate::backend::gpu::CudaFunction,
-    vision_ops: Arc<CudaModule>,
-    euler: crate::backend::gpu::CudaFunction,
+    update: DitUpdateKernels,
     /// Velocity of the generated video rows, `[generated rows, 96]`.
     pub video: CudaSlice<f32>,
     /// Velocity of the audio rows, `[audio rows, 32]`.
@@ -831,8 +847,6 @@ impl Dit {
             }
             (tier, blocks)
         };
-        let vision = cubin::module(s.context(), "vision_ops")?;
-        let vision_ops = Arc::clone(&vision);
         #[cfg(test)]
         if let Some((layout, buffer)) = &base.vectors {
             let expected = base
@@ -875,10 +889,7 @@ impl Dit {
             text_work,
             text_flash,
             scratch,
-            bias: vision.load_function("vision_bias_f32")?,
-            input_placement: vision.load_function("bias_place_half")?,
-            vision_ops,
-            euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
+            update: DitUpdateKernels::load(s)?,
             video,
             audio,
             #[cfg(test)]
@@ -914,7 +925,7 @@ impl Dit {
         let step = 1.0f32 - grid.timesteps[k];
         let ratio = grid.sigmas[k + 1] / grid.sigmas[k];
         unsafe {
-            s.launch_builder(&self.euler)
+            s.launch_builder(&self.update.euler)
                 .arg(&(pointer(x, s) + 4 * offset as u64))
                 .arg(&pointer(v, s))
                 .arg(&(count as u64))
@@ -1133,7 +1144,7 @@ impl Dit {
                 (&c.kernels.norm_module, "norm"),
                 (&c.kernels.act_module, "act"),
                 (&c.kernels.modulate_module, "modulate"),
-                (&self.vision_ops, "vision_ops"),
+                (&self.update.vision_ops, "vision_ops"),
             ],
         )?;
         let count = r.text * h;
@@ -1171,12 +1182,12 @@ impl Dit {
         )?;
         place_projection(
             s,
-            &self.input_placement,
+            &self.update.input_placement,
             &self.scratch,
             &self.proj_in[1],
             &self.x,
             [video_rows, r.condition, r.text, r.video_start],
-            (c.kernels.fp16_store, &self.vision_ops),
+            (c.kernels.fp16_store, &self.update.vision_ops),
         )?;
         projection_product(
             s,
@@ -1187,12 +1198,12 @@ impl Dit {
         )?;
         place_projection(
             s,
-            &self.input_placement,
+            &self.update.input_placement,
             &self.scratch,
             &self.audio_proj_in[1],
             &self.x,
             [r.audio, 0, 0, r.audio_start],
-            (c.kernels.fp16_store, &self.vision_ops),
+            (c.kernels.fp16_store, &self.update.vision_ops),
         )?;
         let block_rows = 6 * h * pairs as usize;
         let head_rows = HeadRows::new(
@@ -1296,7 +1307,7 @@ impl Dit {
         projection_from_view(
             c.s,
             c.blas,
-            &self.bias,
+            &self.update.bias,
             [&self.proj_out[0], &self.proj_out[1]],
             head_rows.view(r.video_start, generated)?,
             (&self.video, generated),
@@ -1304,7 +1315,7 @@ impl Dit {
         projection_from_view(
             c.s,
             c.blas,
-            &self.bias,
+            &self.update.bias,
             [&self.audio_proj_out[0], &self.audio_proj_out[1]],
             head_rows.view(r.audio_start, r.audio)?,
             (&self.audio, r.audio),
@@ -1374,10 +1385,7 @@ pub(crate) struct ImageDit {
     scratch: CudaSlice<f32>,
     /// Velocity of every image row, `[image rows, 96]`, references first.
     pub velocity: CudaSlice<f32>,
-    bias: crate::backend::gpu::CudaFunction,
-    input_placement: crate::backend::gpu::CudaFunction,
-    vision_ops: Arc<CudaModule>,
-    euler: crate::backend::gpu::CudaFunction,
+    update: DitUpdateKernels,
 }
 
 type ImageCaptured<'a> = (Option<&'a mut Vec<Vec<f32>>>, Option<&'a [Vec<f32>]>);
@@ -1656,8 +1664,6 @@ impl ImageDit {
             });
         }
         s.synchronize()?;
-        let vision = cubin::module(s.context(), "vision_ops")?;
-        let vision_ops = Arc::clone(&vision);
         require_resident_norms(s, &blocks, &norm_out, h)?;
         #[cfg(feature = "cuda")]
         if wide_residual {
@@ -1695,10 +1701,7 @@ impl ImageDit {
             text_flash,
             scratch,
             velocity,
-            bias: vision.load_function("vision_bias_f32")?,
-            input_placement: vision.load_function("bias_place_half")?,
-            vision_ops,
-            euler: cubin::module(s.context(), "flow")?.load_function("euler_blend_f32")?,
+            update: DitUpdateKernels::load(s)?,
         })
     }
 
@@ -1750,7 +1753,7 @@ impl ImageDit {
         ensure!(sigma > 0.0 && sigma_next >= 0.0, "image sigma {sigma}");
         let ratio = sigma_next / sigma;
         unsafe {
-            s.launch_builder(&self.euler)
+            s.launch_builder(&self.update.euler)
                 .arg(&(pointer(image, s) + 4 * offset as u64))
                 .arg(&(pointer(&self.velocity, s) + 4 * offset as u64))
                 .arg(&(count as u64))
@@ -1804,7 +1807,7 @@ impl ImageDit {
                 (&c.kernels.norm_module, "norm"),
                 (&c.kernels.act_module, "act"),
                 (&c.kernels.modulate_module, "modulate"),
-                (&self.vision_ops, "vision_ops"),
+                (&self.update.vision_ops, "vision_ops"),
             ],
         )?;
         c.blas.linear_biased(
@@ -1845,12 +1848,12 @@ impl ImageDit {
         )?;
         place_projection(
             s,
-            &self.input_placement,
+            &self.update.input_placement,
             &self.scratch,
             &self.proj_in[1],
             &self.x,
             [image_rows, 0, 0, text_rows],
-            (c.kernels.fp16_store, &self.vision_ops),
+            (c.kernels.fp16_store, &self.update.vision_ops),
         )?;
         let block_rows = 6 * h * pairs as usize;
         let head_rows = HeadRows::new(
@@ -1940,7 +1943,7 @@ impl ImageDit {
         projection(
             c.s,
             c.blas,
-            &self.bias,
+            &self.update.bias,
             &self.heads[head],
             (&self.scratch, 0),
             (&self.velocity, image_rows),
@@ -1983,7 +1986,7 @@ impl ImageDit {
                 (&c.kernels.norm_module, "norm"),
                 (&c.kernels.act_module, "act"),
                 (&c.kernels.modulate_module, "modulate"),
-                (&self.vision_ops, "vision_ops"),
+                (&self.update.vision_ops, "vision_ops"),
             ],
         )?;
         let (text_residual, packed, scale) = {
@@ -2046,7 +2049,7 @@ impl ImageDit {
         let dst = packed + 4 * (text_rows * h) as u64;
         projection_bias(
             s,
-            &self.bias,
+            &self.update.bias,
             &self.proj_in[1],
             &self.scratch,
             dst,
@@ -2141,7 +2144,7 @@ impl ImageDit {
         projection(
             c.s,
             c.blas,
-            &self.bias,
+            &self.update.bias,
             &self.heads[head],
             (&self.scratch, 0),
             (&self.velocity, image_rows),
