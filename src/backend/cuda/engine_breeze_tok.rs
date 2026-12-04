@@ -72,7 +72,7 @@ struct Kernels {
     bias_scale_residual: CudaFunction,
     scale: CudaFunction,
     silu: CudaFunction,
-    clamp: CudaFunction,
+    mono_clamp: CudaFunction,
 }
 
 struct Snake {
@@ -333,7 +333,7 @@ impl Tokenizer {
             silu: act
                 .load_function("silu_mul_split_f32")
                 .context("kernel silu_mul_split_f32")?,
-            clamp: kernel("clamp_f32")?,
+            mono_clamp: kernel("causal_conv_mono_clamp_f32")?,
         };
         let geometry = [
             u32::try_from(HEADS)?,
@@ -1558,17 +1558,36 @@ fn scale_residual(
     Ok(())
 }
 
-fn clamp_wave(op: &mut Op<'_>, x: &CudaSlice<f32>, count: i64) -> Result<()> {
-    ensure!(count > 0 && (count as usize) <= x.len(), "clamp count");
+fn mono_wave(
+    op: &mut Op<'_>,
+    conv: &Causal,
+    x: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: i32,
+) -> Result<()> {
+    let n = usize::try_from(rows)?;
+    fits(x, n, 96)?;
+    fits(y, n, 1)?;
+    ensure!(
+        conv.weight.len() == 7 * 96 && conv.bias.len() == 1,
+        "mono convolution weights"
+    );
     let xp = dev(x, op.stream);
+    let yp = dev(y, op.stream);
+    let bytes = u64::try_from(rows)? * size_of::<f32>() as u64;
+    ensure!(
+        super::contracts::spans_disjoint(xp, bytes * 96, yp, bytes)?,
+        "mono convolution output overlaps input"
+    );
     unsafe {
         op.stream
-            .launch_builder(&op.kernels.clamp)
+            .launch_builder(&op.kernels.mono_clamp)
             .arg(&xp)
-            .arg(&count)
-            .arg(&-1.0f32)
-            .arg(&1.0f32)
-            .launch(ops::flat(count as usize))?;
+            .arg(&conv.weight)
+            .arg(&conv.bias)
+            .arg(&yp)
+            .arg(&rows)
+            .launch(ops::grid(n.div_ceil(64), 64))?;
     }
     op.tick();
     Ok(())
@@ -1698,8 +1717,7 @@ fn forward(tok: &Tokenizer, frames: i32) -> Result<u64> {
     let a = dev(&w.a, &tok.stream);
     let b = dev(&w.b, &tok.stream);
     snake_act(&mut op, &tok.tail_act, a, b, cur)?;
-    causal(&mut op, &tok.tail_conv, b, a, cur, 0)?;
-    clamp_wave(&mut op, &w.a, i64::from(cur))?;
+    mono_wave(&mut op, &tok.tail_conv, &w.b, &w.a, cur)?;
     Ok(count)
 }
 
