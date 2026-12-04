@@ -201,6 +201,7 @@ impl LayerDequantPlan {
         let language = format!("model.language_model.layers.{layer}.");
         let model = format!("model.layers.{layer}.");
         let direct = format!("language_model.layers.{layer}.");
+        let haru = format!("lm.layers.{layer}.");
         let count = |prefix: &str| {
             manifest
                 .entries
@@ -211,12 +212,13 @@ impl LayerDequantPlan {
         let language_count = count(&language);
         let model_count = count(&model);
         let direct_count = count(&direct);
+        let haru_count = count(&haru);
         ensure!(
-            language_count > 0 || model_count > 0 || direct_count > 0,
+            language_count > 0 || model_count > 0 || direct_count > 0 || haru_count > 0,
             "missing linear layer {layer}"
         );
         ensure!(
-            [language_count, model_count, direct_count]
+            [language_count, model_count, direct_count, haru_count]
                 .into_iter()
                 .filter(|&count| count > 0)
                 .count()
@@ -227,8 +229,10 @@ impl LayerDequantPlan {
             language
         } else if model_count > 0 {
             model
-        } else {
+        } else if direct_count > 0 {
             direct
+        } else {
+            haru
         };
         Self::build(manifest, layer, prefix, format)
     }

@@ -2090,6 +2090,9 @@ impl ModelSpec {
             let c = crate::config::Config::read(dir)?;
             return Self::from_llama(&c);
         }
+        if root.get("model_type").and_then(Value::as_str) == Some("haru") {
+            return Ok(crate::haru::HaruConfig::from_value(&root)?.lm);
+        }
         let path = dir.join("generation_config.json");
         let generation = if path.exists() {
             serde_json::from_slice(&fs::read(path)?)?

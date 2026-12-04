@@ -712,6 +712,9 @@ pub(super) struct Runtime {
     pub(super) scratch: CudaSlice<u8>,
     kv_scratch: Option<(CudaSlice<bf16>, CudaSlice<bf16>)>,
     pub(super) prompt: Option<CudaSlice<bf16>>,
+    /// Haru's conversation on this backbone, bound by `Engine::load_haru` inside the load.
+    #[cfg(feature = "cuda")]
+    pub(super) haru: Option<super::haru::Session>,
     mask: CudaSlice<u64>,
     layers: Vec<Layer>,
     head: Option<LinearWeightRef>,
@@ -724,6 +727,7 @@ pub(super) struct Runtime {
     #[cfg(feature = "cuda")]
     verify_rows: usize,
 }
+
 struct Layer {
     linear: LayerLinearPlan,
     ffn: BoundFfn,
@@ -2261,6 +2265,8 @@ impl Runtime {
             scratch: scratch_buffer,
             kv_scratch,
             prompt: None,
+            #[cfg(feature = "cuda")]
+            haru: None,
             mask,
             layers,
             head,
@@ -2528,6 +2534,7 @@ impl Runtime {
         );
         Ok(bound)
     }
+
     fn ensure_complete(&self) -> Result<()> {
         // These allocations own every address retained by the operator plans.
         ensure!(
@@ -4399,6 +4406,10 @@ impl Engine {
             .context("Q38 runtime missing")?
             .ensure_complete()?;
         #[cfg(feature = "cuda")]
+        if matches!(mode, super::SetupMode::Haru) {
+            engine.bind_haru_session(dir)?;
+        }
+        #[cfg(feature = "cuda")]
         if let Some(spec) = &engine.spec {
             let profile = super::super::closure::Profile::draft(
                 &spec.draft.config,
@@ -4434,6 +4445,8 @@ impl Engine {
             let captures = captures + engine.glm_graph_count();
             engine.closure.expect_captures(captures)?;
             engine.check_graphs()?;
+            #[cfg(feature = "cuda")]
+            engine.capture_haru_frames()?;
             engine.reset()?;
             engine.closure.ready(started)?;
         }
@@ -5210,6 +5223,7 @@ impl Engine {
             Ok(())
         }
     }
+
     pub(super) fn glm_dsa_mixer(&mut self, i: usize, step: crate::backend::Step<'_>) -> Result<()> {
         use crate::op_contract::ExecutionPhase;
         let rows = step.rows;
@@ -7234,6 +7248,18 @@ impl Engine {
                             .launch(flat(rows * h))?;
                     }
                 }
+                // Haru's two audio streams meet the token embeddings before another operator
+                // reads the rows.
+                #[cfg(feature = "cuda")]
+                if let Some(haru) = q.haru.as_mut() {
+                    let mut x = w.x.slice_mut(..rows * h);
+                    haru.add_streams(
+                        &self.ops.residual,
+                        &mut x,
+                        rows,
+                        step.input == crate::backend::Input::Token,
+                    )?;
+                }
                 if step.input == crate::backend::Input::Ids
                     && let Some(images) = &self.images
                 {
@@ -7745,6 +7771,10 @@ impl Engine {
                     )?;
                 }
                 trace_value(trace, s, "norm", &w.n, rows, h)?;
+                #[cfg(feature = "cuda")]
+                if let Some(haru) = q.haru.as_mut() {
+                    haru.take_norm_row(&w.n.slice((rows - 1) * h..rows * h))?;
+                }
                 if step.head == Head::All {
                     if gemma {
                         #[cfg(test)]
