@@ -73,6 +73,7 @@ enum PlanAlgo {
     Fixed(sys::cublasLtMatmulAlgo_t),
 }
 
+#[derive(Clone, Copy)]
 struct PlanOperands {
     ab: sys::cudaDataType_t,
     c: sys::cudaDataType_t,
@@ -367,8 +368,8 @@ impl Plan {
         }
         p.pref = lt::create_matmul_pref()?;
         unsafe {
-            // Biased plans are single-pass; split-K bias epilogues round before bias.
-            let reduction_mask = if bias.is_some() {
+            // Biased and zero-workspace plans are single-pass; split-K bias epilogues round before bias.
+            let reduction_mask = if bias.is_some() || workspace == 0 {
                 sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_NONE as u32
             } else {
                 sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE as u32
@@ -639,6 +640,7 @@ pub struct Blas {
     biased_plans: RefCell<BTreeMap<(LinearShape, u64, super::linear::LinearBiasMode), Plan>>,
     batched_biased: RefCell<BTreeMap<(BatchedLinear, u64), Plan>>,
     wide_plans: RefCell<BTreeMap<(LinearShape, u8), Plan>>,
+    wide_families: RefCell<BTreeMap<(usize, usize), sys::cublasLtMatmulAlgo_t>>,
     biased_f32_out: RefCell<BTreeMap<(LinearShape, u64), Plan>>,
     // F32 bias storage. Dropped after the Lt descriptors, which keep this pointer.
     biased_f32_bias: RefCell<BTreeMap<u64, CudaSlice<f32>>>,
@@ -922,6 +924,7 @@ impl Blas {
             biased_plans: RefCell::new(BTreeMap::new()),
             batched_biased: RefCell::new(BTreeMap::new()),
             wide_plans: RefCell::new(BTreeMap::new()),
+            wide_families: RefCell::new(BTreeMap::new()),
             biased_f32_out: RefCell::new(BTreeMap::new()),
             biased_f32_bias: RefCell::new(BTreeMap::new()),
             f16_reference: false,
@@ -2314,33 +2317,14 @@ impl Blas {
         Ok(())
     }
 
+    /// `y = x @ weight^T`, 16-bit operands (`self.half_dtype`), F32 output and accumulation.
     pub(crate) fn linear_bf16_to_f32(
         &self,
         weight: super::contracts::Tensor<bf16, 2>,
         x: super::contracts::Tensor<bf16, 2>,
         y: &mut super::contracts::TensorMut<f32, 2>,
     ) -> Result<()> {
-        self.linear_16bit_to_f32(weight, x, y, cuda_bs_dtype(self.half_dtype)?)
-    }
-
-    /// `linear_bf16_to_f32` over FP16 operands.
-    pub(crate) fn linear_f16_to_f32(
-        &self,
-        weight: super::contracts::Tensor<half::f16, 2>,
-        x: super::contracts::Tensor<half::f16, 2>,
-        y: &mut super::contracts::TensorMut<f32, 2>,
-    ) -> Result<()> {
-        self.linear_16bit_to_f32(weight, x, y, bs::cudaDataType_t::CUDA_R_16F)
-    }
-
-    /// `y = x @ weight^T`, 16-bit operands of type `operand`, F32 output and accumulation.
-    fn linear_16bit_to_f32<T: Copy>(
-        &self,
-        weight: super::contracts::Tensor<T, 2>,
-        x: super::contracts::Tensor<T, 2>,
-        y: &mut super::contracts::TensorMut<f32, 2>,
-        operand: bs::cudaDataType_t,
-    ) -> Result<()> {
+        let operand = cuda_bs_dtype(self.half_dtype)?;
         weight.validate()?;
         x.validate()?;
         y.0.validate()?;
@@ -3008,6 +2992,106 @@ impl Blas {
             entry.insert(plan);
         }
         Ok(())
+    }
+
+    /// `y = x @ weight^T`, stored 16-bit operands to F32 with one single-pass Lt algorithm per
+    /// `(output, input)`, invariant across row counts.
+    pub(crate) fn linear_wide_f32_invariant(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        let shape = wide_f32_shape(weight, x, &y.0)?;
+        let algo = {
+            let mut families = self.wide_families.borrow_mut();
+            if let Some(&algo) = families.get(&(shape.output, shape.input)) {
+                algo
+            } else {
+                let algo = self.pick_wide_f32_family(shape.output, shape.input)?;
+                families.insert((shape.output, shape.input), algo);
+                algo
+            }
+        };
+        let call = {
+            let mut plans = self.wide_plans.borrow_mut();
+            let plan = match plans.entry((shape, 2)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let plan = Plan::build(
+                        self.handle,
+                        (shape.rows, shape.output, shape.input, shape.input),
+                        0,
+                        None,
+                        PlanOperands {
+                            ab: self.half_dtype,
+                            c: sys::cudaDataType_t::CUDA_R_32F,
+                            device_alpha: false,
+                        },
+                        PlanAlgo::Fixed(algo),
+                    )?;
+                    entry.insert(plan)
+                }
+            };
+            wide_call(plan)?
+        };
+        let alpha = 1f32;
+        let beta = 0f32;
+        self.launch_wide(
+            call,
+            weight.ptr,
+            x.ptr,
+            y.0.ptr,
+            (&alpha as *const f32).cast(),
+            (&beta as *const f32).cast(),
+        )
+    }
+
+    /// First zero-workspace, single-pass Lt heuristic algorithm for `(output, input)` that also
+    /// passes `cublasLtMatmulAlgoCheck` at `rows = 1`.
+    fn pick_wide_f32_family(
+        &self,
+        output: usize,
+        input: usize,
+    ) -> Result<sys::cublasLtMatmulAlgo_t> {
+        let operands = PlanOperands {
+            ab: self.half_dtype,
+            c: sys::cudaDataType_t::CUDA_R_32F,
+            device_alpha: false,
+        };
+        let mut limit = 1usize;
+        let mut index = 0u32;
+        while (index as usize) < limit {
+            let plan = Plan::build(
+                self.handle,
+                (1024, output, input, input),
+                0,
+                None,
+                operands,
+                PlanAlgo::Heuristic(index),
+            )?;
+            limit = plan.algo_count;
+            let split_k = plan
+                .attr(sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM)?;
+            let algo = plan.algo.context("wide F32 family algorithm missing")?;
+            if split_k <= 1
+                && Plan::build(
+                    self.handle,
+                    (1, output, input, input),
+                    0,
+                    None,
+                    operands,
+                    PlanAlgo::Fixed(algo),
+                )
+                .is_ok()
+            {
+                return Ok(algo);
+            }
+            index += 1;
+        }
+        anyhow::bail!(
+            "no single-pass row-invariant wide F32 Lt algorithm for output={output} input={input}"
+        )
     }
 
     pub(crate) fn linear_wide_f32(

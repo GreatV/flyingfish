@@ -6,7 +6,6 @@ use super::blas::Blas;
 use super::contracts::{TensorMut, view};
 use super::copy::dtod_raw;
 use super::cubin;
-use super::engine_magi2::as_f16;
 use super::ops::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
@@ -467,8 +466,8 @@ impl VideoDecoder {
 
     /// One decoder pass over channels-last BF16 `rows` of shape `shape`; returns F32 pixels
     /// `[out_channels, frames, 16h, 16w]` and their shape.
-    /// Latent pixels each side a spatial tile reads beyond its interior: per resolution level, the
-    /// spatial radii of its convs summed, divided by the level's scale (2 per resample) rounded up.
+    /// Latent pixels each side a spatial tile reads beyond its interior: each resolution level's
+    /// conv radii scaled to output resolution, summed, and divided by the top scale rounded up.
     fn halo(&self) -> usize {
         let radius = |c: &Conv| c.k / 2;
         let res = |r: &Res| radius(&r.conv1) + radius(&r.conv2);
@@ -483,11 +482,13 @@ impl VideoDecoder {
         }
         let last = levels.pop().unwrap_or(0) + radius(&self.conv_out);
         levels.push(last);
+        let top = levels.len().saturating_sub(1);
         levels
             .iter()
             .enumerate()
-            .map(|(level, &r)| r.div_ceil(1 << level))
-            .sum()
+            .map(|(level, &r)| r << (top - level))
+            .sum::<usize>()
+            .div_ceil(1 << top)
     }
 
     /// Bytes of the largest activation a window of `frames` latent frames over `area` latent
@@ -846,12 +847,7 @@ impl VideoDecoder {
                 [u32::try_from(rows)?, u32::try_from(c.out)?],
                 [c.out as u64, 1],
             )?);
-            if self.half {
-                self.blas
-                    .linear_f16_to_f32(as_f16(weight)?, as_f16(a)?, &mut y32)?;
-            } else {
-                self.blas.linear_bf16_to_f32(weight, a, &mut y32)?;
-            }
+            self.blas.linear_wide_f32_invariant(weight, a, &mut y32)?;
             let residual = residual.map_or(0, |r| ptr(r, s) + (start * c.out * 2) as u64);
             unsafe {
                 s.launch_builder(&self.kernels.bias)

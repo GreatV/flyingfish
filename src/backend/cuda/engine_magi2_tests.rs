@@ -190,9 +190,10 @@ fn magi2_layer0_matches_the_publisher_layer() -> Result<()> {
 
 /// Teacher-forced per-layer gate on the small two-sequence publisher run (latent 1x4x6, 7 audio,
 /// 11 cond and 5 uncond text tokens, t 0.7, seed 7): each of the 40 layers runs on the BF16
-/// publisher's input to that layer, and per modality its `rel_l2` and `max_abs` against the BF16
-/// layer output stay within 2 × the distance of the F32 publisher layer run on the same input.
-/// Control: the publisher's layer 0 with attention over both sequences exceeds layer 0's limit.
+/// publisher's input to that layer. Per modality, `rel_l2` stays within 2 x the F32 publisher floor
+/// on that layer; `max_abs` stays within 2 x the layer floor on dense layers and 2 x the maximum
+/// MoE-layer floor on MoE layers. Controls: one-sequence attention on layer 0 and zeroed router
+/// gate on the first MoE layer each exceed their layer's limit.
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MODEL_LAYERS"]
 fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
@@ -259,10 +260,20 @@ fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
     let runtime = std::env::temp_dir().join(format!("ff-magi2-layers-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let names = ["all", "video", "audio", "text"];
+    let mut moe_floor_max = [0.0f64; 4];
+    for &i in &spec.moe.layers {
+        let floor = distances(
+            &values(&layers_f32, &format!("out.{i}"))?,
+            &values(&layers_bf16, &format!("out.{i}"))?,
+        );
+        for (acc, (_, max)) in moe_floor_max.iter_mut().zip(floor) {
+            *acc = acc.max(max);
+        }
+    }
     let result = (|| -> Result<bool> {
         let mut pass = true;
         for i in 0..spec.layers {
-            let layer = Layer::open(&preview, &config, i, 0, &runtime)?;
+            let mut layer = Layer::open(&preview, &config, i, 0, &runtime)?;
             ensure!(
                 !layer.runtime_half(),
                 "FP16-storage limits are frozen from the CPU FP16 floor before an sm75 run"
@@ -270,7 +281,8 @@ fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
             let input: Vec<bf16> = bf16s(layers_bf16.tensor(&format!("in.{i}"))?.data());
             let reference = values(&layers_bf16, &format!("out.{i}"))?;
             let floor = distances(&values(&layers_f32, &format!("out.{i}"))?, &reference);
-            let mut pool = if spec.moe.layers.contains(&i) {
+            let is_moe = spec.moe.layers.contains(&i);
+            let mut pool = if is_moe {
                 Some(ExpertPool::fit(&layer, rows)?)
             } else {
                 None
@@ -282,13 +294,14 @@ fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
                 .zip(floor)
                 .enumerate()
             {
-                let ok = rel <= 2.0 * floor_rel && max <= 2.0 * floor_max;
+                // 2026-12-04: MoE router ties below 1 BF16 ULP flip top-k; the publisher's CUDA BF16 run fails the per-layer max_abs floor.
+                let max_limit = 2.0 * if is_moe { moe_floor_max[m] } else { floor_max };
+                let ok = rel <= 2.0 * floor_rel && max <= max_limit;
                 pass &= ok;
                 println!(
-                    "MAGI2_LAYER_TF layer={i} modality={} rel_l2={rel:.4e} max_abs={max:.4e} limit=({:.4e}, {:.4e}) {}",
+                    "MAGI2_LAYER_TF layer={i} modality={} rel_l2={rel:.4e} max_abs={max:.4e} limit=({:.4e}, {max_limit:.4e}) {}",
                     names[m],
                     2.0 * floor_rel,
-                    2.0 * floor_max,
                     if ok { "PASS" } else { "FAIL" }
                 );
             }
@@ -303,6 +316,31 @@ fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
                 ensure!(
                     detected,
                     "the one_sequence control stays within layer 0's limit"
+                );
+            }
+            if spec.moe.layers.first() == Some(&i) {
+                let Home::Device(w) = &mut layer.home else {
+                    anyhow::bail!("MoE control layer {i} is not device-resident");
+                };
+                let Mlp::Moe(moe) = &mut w.mlp else {
+                    anyhow::bail!("MoE control layer {i} has no MoE weights");
+                };
+                layer.rt.device.stream.memset_zeros(&mut moe.gate)?;
+                let perturbed =
+                    layer.forward(&input, &rope, (&ranges, &sequences), pool.as_mut())?;
+                let perturbed: Vec<f64> = perturbed.iter().map(|&v| f64::from(v)).collect();
+                let control = distances(&perturbed, &reference)[0];
+                let detected = control.0 > 2.0 * floor[0].0 || control.1 > 2.0 * moe_floor_max[0];
+                println!(
+                    "MAGI2_LAYER_TF_CONTROL layer={i} zero_router_gate rel_l2={:.4e} max_abs={:.4e} limit=({:.4e}, {:.4e}) detected={detected}",
+                    control.0,
+                    control.1,
+                    2.0 * floor[0].0,
+                    2.0 * moe_floor_max[0]
+                );
+                ensure!(
+                    detected,
+                    "the zero_router_gate control stays within layer {i}'s limit"
                 );
             }
         }

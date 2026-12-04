@@ -2816,16 +2816,28 @@ impl MappedCheckpoint {
         let views = self.views()?;
         let mut entries = BTreeMap::new();
         let mut resident_bytes = 0usize;
+        let mut expected_bytes = expected_bytes;
         for (name, shard) in &self.index.weight_map {
             let (dtype, shape, scope) = expected
                 .remove(name)
                 .with_context(|| format!("unknown {label} tensor {name}"))?;
             let load = policy.selects_tensor(scope, name);
             let t = opened_shard(&views, shard, name)?.tensor(name)?;
+            let gdn_f32_override = label == "Q38"
+                && dtype == Dtype::BF16
+                && t.dtype() == Dtype::F32
+                && (name.ends_with(".linear_attn.A_log")
+                    || name.ends_with(".linear_attn.norm.weight"));
             ensure!(
-                t.dtype() == dtype && t.shape() == shape,
+                (t.dtype() == dtype || gdn_f32_override) && t.shape() == shape,
                 "{label} dtype/shape mismatch: {name}"
             );
+            let dtype = t.dtype();
+            if load && gdn_f32_override {
+                expected_bytes = expected_bytes
+                    .checked_add(t.data().len() / 2)
+                    .context("expected size overflow")?;
+            }
             if load {
                 resident_bytes = resident_bytes
                     .checked_add(t.data().len())
@@ -6926,11 +6938,14 @@ impl CheckpointPickle<'_> {
                         .context("state metadata missing")?
                         .dictionary()?;
                     for (module, value) in metadata {
-                        let value = value.dictionary()?;
+                        let value = value
+                            .dictionary()
+                            .with_context(|| format!("unsupported module metadata for {module}"))?;
                         let version = value
                             .get("version")
                             .with_context(|| format!("module {module} version missing"))?
-                            .integer()?;
+                            .integer()
+                            .with_context(|| format!("unsupported module metadata for {module}"))?;
                         ensure!(
                             value.len() == 1 && matches!(version, 1 | 2),
                             "unsupported module metadata for {module}: version {version}"
@@ -7311,17 +7326,15 @@ mod stored_zip_tests {
             data.extend_from_slice(&(value.len() as u32).to_le_bytes());
             data.extend_from_slice(value.as_bytes());
         }
-        let make = |version: u8| -> Vec<u8> {
+        let make = |meta_value: &[u8]| -> Vec<u8> {
             let mut pkl = pickle(0);
             assert_eq!(pkl.pop(), Some(b'.'));
             pkl.extend_from_slice(b"}(");
             string(&mut pkl, "_metadata");
             pkl.extend_from_slice(b"}(");
             string(&mut pkl, "discriminator.main.12");
-            pkl.extend_from_slice(b"}(");
-            string(&mut pkl, "version");
-            pkl.extend_from_slice(&[b'K', version]);
-            pkl.extend_from_slice(b"uuub.");
+            pkl.extend_from_slice(meta_value);
+            pkl.extend_from_slice(b"uub.");
             let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
             zip_members(
                 &[
@@ -7334,24 +7347,39 @@ mod stored_zip_tests {
                 0,
             )
         };
-        let v1 = stored_zip_tensors(&make(1), None)?;
+        let version_dict = |ver_bytes: &[u8]| -> Vec<u8> {
+            let mut d = b"}(".to_vec();
+            string(&mut d, "version");
+            d.extend_from_slice(ver_bytes);
+            d.push(b'u');
+            d
+        };
+        let v1 = stored_zip_tensors(&make(&version_dict(&[b'K', 1])), None)?;
         ensure!(
             v1.len() == 1 && v1["weight"].shape == [2],
             "version 1 rejected"
         );
-        let v2 = stored_zip_tensors(&make(2), None)?;
+        let v2 = stored_zip_tensors(&make(&version_dict(&[b'K', 2])), None)?;
         ensure!(
             v2.len() == 1 && v2["weight"].shape == [2],
             "version 2 rejected"
         );
-        let err = match stored_zip_tensors(&make(3), None) {
-            Ok(_) => anyhow::bail!("version 3 accepted"),
-            Err(err) => err,
-        };
-        ensure!(
-            err.to_string().contains("discriminator.main.12"),
-            "version 3 error must name the module: {err}"
-        );
+        let mut str_v2 = Vec::new();
+        string(&mut str_v2, "2");
+        for (label, bad) in [
+            ("version 3", version_dict(&[b'K', 3])),
+            ("string version", version_dict(&str_v2)),
+            ("non-dict entry", vec![b'K', 1]),
+        ] {
+            let err = match stored_zip_tensors(&make(&bad), None) {
+                Ok(_) => anyhow::bail!("{label} accepted"),
+                Err(err) => err,
+            };
+            ensure!(
+                err.to_string().contains("discriminator.main.12"),
+                "{label} error must name the module: {err}"
+            );
+        }
         Ok(())
     }
 
@@ -8432,6 +8460,62 @@ mod image_manifest_tests {
             MappedCheckpoint::open_component_shards(&dir.0, "model", |n| n == "active.weight")
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn q38_manifest_accepts_f32_only_for_gdn_a_log_and_norm_weight() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ff-q38-gdn-f32-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let dir = Scratch(root);
+        let f32_bytes: Vec<u8> = [1.0f32, -2.0, 0.5, 0.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let a_log = "model.language_model.layers.0.linear_attn.A_log";
+        let norm_w = "model.language_model.layers.0.linear_attn.norm.weight";
+        let other = "model.language_model.layers.0.linear_attn.dt_bias";
+        let write_shard = |file: &str, name: &str| -> Result<()> {
+            let shard = safetensors::serialize(
+                [(
+                    name.to_owned(),
+                    safetensors::tensor::TensorView::new(Dtype::F32, vec![4], &f32_bytes)?,
+                )],
+                None,
+            )?;
+            std::fs::write(dir.0.join(file), shard)?;
+            let index = serde_json::json!({ "weight_map": { name: file } });
+            std::fs::write(
+                dir.0.join("model.safetensors.index.json"),
+                serde_json::to_vec(&index)?,
+            )?;
+            Ok(())
+        };
+        for allowed in [a_log, norm_w] {
+            write_shard("model-00001-of-00001.safetensors", allowed)?;
+            let expected = BTreeMap::from([(
+                allowed.to_owned(),
+                (Dtype::BF16, vec![4], TensorScope::Text),
+            )]);
+            let cp = MappedCheckpoint::open_component(&dir.0, "model")?;
+            let manifest =
+                cp.assemble_manifest("Q38", expected.clone(), LoadPolicy::TextOnly, 8, None)?;
+            assert_eq!(manifest.entries[allowed].dtype, Dtype::F32);
+            assert_eq!(manifest.resident_bytes, f32_bytes.len());
+            assert!(
+                cp.assemble_manifest("Qwen3", expected, LoadPolicy::TextOnly, 8, None)
+                    .is_err(),
+                "non-Q38 manifest accepted F32 for {allowed}"
+            );
+        }
+        write_shard("model-00001-of-00001.safetensors", other)?;
+        let expected =
+            BTreeMap::from([(other.to_owned(), (Dtype::BF16, vec![4], TensorScope::Text))]);
+        let err = MappedCheckpoint::open_component(&dir.0, "model")?
+            .assemble_manifest("Q38", expected, LoadPolicy::TextOnly, 8, None)
+            .expect_err("Q38 manifest accepted F32 for non-override role")
+            .to_string();
+        assert!(err.contains(other), "{err}");
         Ok(())
     }
 }
