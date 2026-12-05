@@ -2,13 +2,16 @@
 use super::*;
 #[cfg(test)]
 use crate::backend::cuda::attention_d256::FullAttentionOps;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::contracts::RowDomain;
+#[cfg(any(feature = "cuda", test))]
 use crate::backend::cuda::contracts::view;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::linear::LayerLinearPlan;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::ops::RmsOptions;
 use crate::backend::cuda::{
-    contracts::{RowDomain, Tensor, TensorMut},
+    contracts::{Tensor, TensorMut},
     gdn::{CUDA_GRID_YZ_MAX, GdnGateInput, GdnOps},
     linear::BoundFfn,
     ops::RmsMode,
@@ -31,7 +34,9 @@ use crate::backend::HcRuntime;
 use crate::backend::cuda::cubin;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::dsa::{DsaAppendInput, DsaPlan};
-use crate::backend::gpu::{CudaFunction, DevicePtr};
+use crate::backend::gpu::CudaFunction;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::DevicePtr;
 #[cfg(test)]
 use crate::gdn_plan::GdnPolicy;
 #[cfg(all(test, feature = "cuda"))]

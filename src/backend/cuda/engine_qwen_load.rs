@@ -14,11 +14,12 @@ use crate::backend::cuda::{
 use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
 use crate::checkpoint::glm5_next;
 use crate::gdn_plan::GdnPolicy;
-use crate::{
-    linear_plan::LayerDequantPlan,
-    op_contract::{AttentionLimits, FullAttentionSpec, GdnSpec},
-};
+#[cfg(feature = "cuda")]
+use crate::linear_plan::LayerDequantPlan;
+use crate::op_contract::{AttentionLimits, FullAttentionSpec, GdnSpec};
 
+#[cfg(feature = "rocm")]
+use super::runtime::Layer;
 use super::*;
 
 type AttentionMixerSetup<'a> = (
