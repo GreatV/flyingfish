@@ -1,39 +1,14 @@
-use super::super::*;
-use super::{CHUNK_ALIGNMENT, all_layers, debug_name, default_chunk, norm_mode};
+use super::{all_layers, debug_name, norm_mode};
 use crate::backend::cuda::contracts::view;
-use crate::backend::cuda::cubin;
-use crate::backend::cuda::decode::{
-    CausalDecodeD512, CausalDecodeD512Input, GqaDecodeInput, RingDecode, RingDecodeInput,
-    SlidingWindow,
-};
-use crate::backend::cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan,
-};
-use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
 use crate::backend::cuda::{
-    attention_d256::{AttentionBindings, FullAttentionOps, FullAttentionPlan, PositionBindings},
-    contracts::{RowDomain, Scratch, Tensor, TensorMut},
-    flash::{Flash, Query, Score},
-    gdn::{
-        CUDA_GRID_YZ_MAX, GdnBindings, GdnConvWeights, GdnDecayWeights, GdnGateInput, GdnOps,
-        GdnPlan,
-    },
-    linear::{BoundFfn, LayerLinearPlan, LinearWeightRef},
-    ops::{CommonOpsRef, GatedRmsInput, ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions},
-    weights::{StoredTensor, WeightCatalog},
+    contracts::{RowDomain, TensorMut},
+    linear::{BoundFfn, LinearWeightRef},
+    ops::{ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions},
 };
+use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
-use crate::backend::gpu::{CudaFunction, DevicePtr};
-use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
 use crate::checkpoint::glm5_next;
-use crate::gdn_plan::GdnPolicy;
-use crate::work_layout::DsaRowLayout;
-use crate::{
-    linear_plan::LayerDequantPlan,
-    model_spec::Mixer,
-    op_contract::{AttentionLimits, ExecutionPhase, FullAttentionSpec, GdnSpec},
-};
-use std::collections::BTreeSet;
+use crate::op_contract::ExecutionPhase;
 
 use super::*;
 
@@ -812,6 +787,7 @@ impl Engine {
         } else {
             ExecutionPhase::Prefill
         };
+        #[cfg(test)]
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         let domain = RowDomain {
             meta: self.state.seq_ref(s)?,

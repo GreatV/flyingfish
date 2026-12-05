@@ -1,39 +1,22 @@
-use super::super::*;
-use super::{CHUNK_ALIGNMENT, all_layers, debug_name, default_chunk, norm_mode};
+use super::{CHUNK_ALIGNMENT, default_chunk};
 use crate::backend::cuda::contracts::view;
-use crate::backend::cuda::cubin;
-use crate::backend::cuda::decode::{
-    CausalDecodeD512, CausalDecodeD512Input, GqaDecodeInput, RingDecode, RingDecodeInput,
-    SlidingWindow,
-};
-use crate::backend::cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan,
-};
-use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
+use crate::backend::cuda::decode::{CausalDecodeD512, RingDecode};
+use crate::backend::cuda::dsa::DsaPlan;
 use crate::backend::cuda::{
     attention_d256::{AttentionBindings, FullAttentionOps, FullAttentionPlan, PositionBindings},
-    contracts::{RowDomain, Scratch, Tensor, TensorMut},
-    flash::{Flash, Query, Score},
-    gdn::{
-        CUDA_GRID_YZ_MAX, GdnBindings, GdnConvWeights, GdnDecayWeights, GdnGateInput, GdnOps,
-        GdnPlan,
-    },
-    linear::{BoundFfn, LayerLinearPlan, LinearWeightRef},
-    ops::{CommonOpsRef, GatedRmsInput, ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions},
+    contracts::{Tensor, TensorMut},
+    flash::{Flash, Score},
+    gdn::{GdnGateInput, GdnOps},
+    ops::CommonOpsRef,
     weights::{StoredTensor, WeightCatalog},
 };
-use crate::backend::gpu::LaunchConfig;
-use crate::backend::gpu::{CudaFunction, DevicePtr};
 use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
 use crate::checkpoint::glm5_next;
 use crate::gdn_plan::GdnPolicy;
-use crate::work_layout::DsaRowLayout;
 use crate::{
     linear_plan::LayerDequantPlan,
-    model_spec::Mixer,
-    op_contract::{AttentionLimits, ExecutionPhase, FullAttentionSpec, GdnSpec},
+    op_contract::{AttentionLimits, FullAttentionSpec, GdnSpec},
 };
-use std::collections::BTreeSet;
 
 use super::*;
 
@@ -107,7 +90,7 @@ impl GlmDsaOutputs {
         })
     }
 
-    fn pack_index(
+    pub(super) fn pack_index(
         &mut self,
         stream: &Arc<CudaStream>,
         input: &CudaSlice<bf16>,
@@ -1246,6 +1229,8 @@ impl Runtime {
         s: &Arc<CudaStream>,
         weight: &impl Fn(&str) -> Result<Tensor<bf16, 1>>,
     ) -> Result<BoundMixer> {
+        #[cfg(not(feature = "rocm"))]
+        let _ = s;
         let module = rope_module.as_ref().context("Flint rope module missing")?;
         let offset = catalog.bf16(&format!("{prefix}self_attn.softmax_offset"))?;
         #[cfg(feature = "cuda")]

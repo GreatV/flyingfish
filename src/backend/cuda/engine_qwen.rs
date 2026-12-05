@@ -1,19 +1,20 @@
 //! Qwen bindings and operators of the shared Engine.
 use super::*;
+#[cfg(test)]
+use crate::backend::cuda::attention_d256::FullAttentionOps;
 use crate::backend::cuda::contracts::view;
-use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::linear::LayerLinearPlan;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::ops::RmsOptions;
 use crate::backend::cuda::{
-    attention_d256::{AttentionBindings, FullAttentionOps, FullAttentionPlan, PositionBindings},
-    contracts::{RowDomain, Scratch, Tensor, TensorMut},
-    flash::{Flash, Query, Score},
-    gdn::{
-        CUDA_GRID_YZ_MAX, GdnBindings, GdnConvWeights, GdnDecayWeights, GdnGateInput, GdnOps,
-        GdnPlan,
-    },
-    linear::{BoundFfn, LayerLinearPlan, LinearWeightRef},
-    ops::{CommonOpsRef, GatedRmsInput, ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions},
-    weights::{StoredTensor, WeightCatalog},
+    contracts::{RowDomain, Tensor, TensorMut},
+    gdn::{CUDA_GRID_YZ_MAX, GdnGateInput, GdnOps},
+    linear::BoundFfn,
+    ops::RmsMode,
+    weights::WeightCatalog,
 };
+#[cfg(all(test, feature = "cuda"))]
 use crate::checkpoint::glm5_next;
 /// The workspace alignment the default-chunk cap must preserve; the same value the budget call passes.
 const CHUNK_ALIGNMENT: usize = 32;
@@ -24,24 +25,21 @@ pub(super) fn default_chunk(admitted: usize) -> usize {
     admitted.min(CUDA_GRID_YZ_MAX as usize / CHUNK_ALIGNMENT * CHUNK_ALIGNMENT)
 }
 
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::HcRuntime;
+#[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::cubin;
-use crate::backend::cuda::decode::{
-    CausalDecodeD512, CausalDecodeD512Input, GqaDecodeInput, RingDecode, RingDecodeInput,
-    SlidingWindow,
-};
-use crate::backend::cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan,
-};
-use crate::backend::gpu::LaunchConfig;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::dsa::{DsaAppendInput, DsaPlan};
 use crate::backend::gpu::{CudaFunction, DevicePtr};
-use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
+#[cfg(test)]
 use crate::gdn_plan::GdnPolicy;
-use crate::work_layout::DsaRowLayout;
-use crate::{
-    linear_plan::LayerDequantPlan,
-    model_spec::Mixer,
-    op_contract::{AttentionLimits, ExecutionPhase, FullAttentionSpec, GdnSpec},
-};
+#[cfg(all(test, feature = "cuda"))]
+use crate::linear_plan::LayerDequantPlan;
+#[cfg(test)]
+use crate::op_contract::{FullAttentionSpec, GdnSpec};
+use crate::{model_spec::Mixer, op_contract::ExecutionPhase};
+#[cfg(feature = "rocm")]
 use std::collections::BTreeSet;
 
 #[path = "engine_qwen_geometry.rs"]
@@ -59,11 +57,14 @@ use geometry::{
     require_flint_geometry, require_gemma_geometry, require_glm_geometry, require_qwen35_geometry,
 };
 pub(super) use load::GlmDsaOutputs;
+#[cfg(all(test, feature = "cuda"))]
 use mixer::project_kda;
+#[cfg(test)]
+use runtime::Narrowed;
 #[cfg(feature = "cuda")]
 use runtime::nested_verify_tcmqa;
-use runtime::{BoundMixer, Layer, Narrowed, PrefillPlans, limits};
-pub(super) use runtime::{Runtime, heads, matrix, scratch, vector};
+use runtime::{BoundMixer, PrefillPlans};
+pub(super) use runtime::{Runtime, heads, limits, matrix, scratch, vector};
 
 fn all_layers(trace: &Option<Target<'_>>) -> bool {
     trace.as_ref().is_some_and(|t| t.trace.all_layers)

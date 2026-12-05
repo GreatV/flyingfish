@@ -1,33 +1,21 @@
-use super::super::*;
-use super::{CHUNK_ALIGNMENT, all_layers, debug_name, default_chunk, norm_mode};
+use super::norm_mode;
 use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::cubin;
-use crate::backend::cuda::decode::{
-    CausalDecodeD512, CausalDecodeD512Input, GqaDecodeInput, RingDecode, RingDecodeInput,
-    SlidingWindow,
-};
-use crate::backend::cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan,
-};
+use crate::backend::cuda::decode::{CausalDecodeD512, RingDecode};
+use crate::backend::cuda::dsa::DsaPlan;
 use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
 use crate::backend::cuda::{
-    attention_d256::{AttentionBindings, FullAttentionOps, FullAttentionPlan, PositionBindings},
-    contracts::{RowDomain, Scratch, Tensor, TensorMut},
-    flash::{Flash, Query, Score},
-    gdn::{
-        CUDA_GRID_YZ_MAX, GdnBindings, GdnConvWeights, GdnDecayWeights, GdnGateInput, GdnOps,
-        GdnPlan,
-    },
+    attention_d256::{FullAttentionOps, FullAttentionPlan},
+    contracts::{Scratch, Tensor, TensorMut},
+    flash::Flash,
+    gdn::{GdnBindings, GdnConvWeights, GdnDecayWeights, GdnOps, GdnPlan},
     linear::{BoundFfn, LayerLinearPlan, LinearWeightRef},
-    ops::{CommonOpsRef, GatedRmsInput, ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions},
+    ops::{CommonOpsRef, RmsMode},
     weights::{StoredTensor, WeightCatalog},
 };
-use crate::backend::gpu::LaunchConfig;
 use crate::backend::gpu::{CudaFunction, DevicePtr};
-use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
 use crate::checkpoint::glm5_next;
 use crate::gdn_plan::GdnPolicy;
-use crate::work_layout::DsaRowLayout;
 use crate::{
     linear_plan::LayerDequantPlan,
     model_spec::Mixer,
@@ -63,7 +51,7 @@ pub(super) struct PerLayerInputs {
     pub(super) norm: Tensor<bf16, 1>,
     pub(super) inputs: CudaSlice<bf16>,
 }
-fn attention_kv_stage_elements(
+pub(super) fn attention_kv_stage_elements(
     model: &crate::model_spec::ModelSpec,
     rows: usize,
     capacity: usize,
@@ -258,7 +246,7 @@ impl NativeFfn {
         }))
     }
 
-    fn service_tier(
+    pub(super) fn service_tier(
         &mut self,
         stream: &Arc<CudaStream>,
         rows: usize,
@@ -294,41 +282,41 @@ impl NativeFfn {
 }
 pub(super) enum BoundMixer {
     Attention {
-        pub(super) image_prefill: PrefillPlans<FullAttentionPlan>,
-        pub(super) text_prefill: PrefillPlans<FullAttentionPlan>,
-        pub(super) decode: Box<FullAttentionPlan>,
+        image_prefill: PrefillPlans<FullAttentionPlan>,
+        text_prefill: PrefillPlans<FullAttentionPlan>,
+        decode: Box<FullAttentionPlan>,
         #[cfg(feature = "cuda")]
-        pub(super) compact_small: Option<PrefillPlans<FullAttentionPlan>>,
+        compact_small: Option<PrefillPlans<FullAttentionPlan>>,
     },
     Gemma {
-        pub(super) flash: Box<Flash>,
-        pub(super) q_norm: Tensor<bf16, 1>,
-        pub(super) k_norm: Option<Tensor<bf16, 1>>,
-        pub(super) full: bool,
+        flash: Box<Flash>,
+        q_norm: Tensor<bf16, 1>,
+        k_norm: Option<Tensor<bf16, 1>>,
+        full: bool,
     },
     Gdn {
-        pub(super) norm: Tensor<bf16, 1>,
-        pub(super) prefill: PrefillPlans<GdnPlan>,
-        pub(super) verify: Vec<GdnPlan>,
-        pub(super) replay: Vec<GdnPlan>,
-        pub(super) decode: Box<GdnPlan>,
+        norm: Tensor<bf16, 1>,
+        prefill: PrefillPlans<GdnPlan>,
+        verify: Vec<GdnPlan>,
+        replay: Vec<GdnPlan>,
+        decode: Box<GdnPlan>,
     },
     Dsa {
-        pub(super) q_norm: Tensor<bf16, 1>,
-        pub(super) kv_norm: Tensor<bf16, 1>,
-        pub(super) k_norm: Tensor<bf16, 1>,
-        pub(super) k_bias: Tensor<bf16, 1>,
-        pub(super) ape: Tensor<bf16, 2>,
-        pub(super) kv_b: Tensor<bf16, 2>,
-        pub(super) prefill: PrefillPlans<DsaPlan>,
-        pub(super) decode: Box<DsaPlan>,
+        q_norm: Tensor<bf16, 1>,
+        kv_norm: Tensor<bf16, 1>,
+        k_norm: Tensor<bf16, 1>,
+        k_bias: Tensor<bf16, 1>,
+        ape: Tensor<bf16, 2>,
+        kv_b: Tensor<bf16, 2>,
+        prefill: PrefillPlans<DsaPlan>,
+        decode: Box<DsaPlan>,
     },
     Flint {
-        pub(super) q_norm: Tensor<bf16, 1>,
-        pub(super) k_norm: Tensor<bf16, 1>,
-        pub(super) sinks: CudaSlice<bf16>,
-        pub(super) rope: CudaFunction,
-        pub(super) nope: CudaFunction,
+        q_norm: Tensor<bf16, 1>,
+        k_norm: Tensor<bf16, 1>,
+        sinks: CudaSlice<bf16>,
+        rope: CudaFunction,
+        nope: CudaFunction,
     },
 }
 /// Prebound logical extents for MTP verify/replay. All plans share the Engine's
@@ -453,7 +441,7 @@ pub(super) fn nested_verify_tcmqa(device_prefix: bool, rows: usize, bound: usize
     Ok(true)
 }
 impl Runtime {
-    fn native_workspace(
+    pub(super) fn native_workspace(
         spec: &crate::model_spec::ModelSpec,
         manifest: &crate::checkpoint::TensorManifest,
         rows: usize,
@@ -527,7 +515,7 @@ impl Runtime {
         self.scratch.len() as u64
     }
 
-    fn select_positions(
+    pub(super) fn select_positions(
         &self,
         stream: &Arc<CudaStream>,
         meta: crate::backend::cuda::contracts::SeqRef,
@@ -559,7 +547,12 @@ impl Runtime {
         let values = stream.clone_dtoh(&self.positions)?;
         Ok(values)
     }
-    fn check_media_reservation(&self, audio: bool, vision: bool, request: usize) -> Result<()> {
+    pub(super) fn check_media_reservation(
+        &self,
+        audio: bool,
+        vision: bool,
+        request: usize,
+    ) -> Result<()> {
         if self.media_reserved_bytes == 0 {
             return Ok(());
         }
@@ -588,7 +581,7 @@ impl Runtime {
     pub(in super::super) fn vision_bytes(&self) -> usize {
         self.vision_bytes
     }
-    fn row_bytes(spec: &crate::model_spec::ModelSpec) -> Result<usize> {
+    pub(super) fn row_bytes(spec: &crate::model_spec::ModelSpec) -> Result<usize> {
         crate::work_layout::RowWorkSpec::new(spec)?
             .row_bytes()?
             .checked_add(spec.q_heads as usize * size_of::<f32>())
@@ -602,7 +595,10 @@ impl Runtime {
             })
             .context("Q38 row workspace including FA2 LSE overflow")
     }
-    fn fixed_bytes(spec: &crate::model_spec::ModelSpec, capacity: usize) -> Result<usize> {
+    pub(super) fn fixed_bytes(
+        spec: &crate::model_spec::ModelSpec,
+        capacity: usize,
+    ) -> Result<usize> {
         capacity
             .checked_mul(3 * size_of::<i32>())
             .and_then(|n| n.checked_add(spec.vocab as usize * 2 + 12 + 64 * size_of::<u64>()))
@@ -839,8 +835,6 @@ impl Runtime {
         } else {
             Some(GdnSpec::from_model(&engine.model_spec)?)
         };
-        let q_width = engine.model_spec.q_width;
-        let kv_width = engine.model_spec.kv_heads * engine.model_spec.head_dim;
         let gdn_policy = if flint {
             GdnPolicy::P2
         } else {
@@ -1411,7 +1405,7 @@ impl Runtime {
         }
         Ok(())
     }
-    fn prepare(
+    pub(super) fn prepare(
         &mut self,
         blas: &Blas,
         rows: u32,
@@ -1513,7 +1507,7 @@ impl Runtime {
         Ok(bound)
     }
 
-    fn ensure_complete(&self) -> Result<()> {
+    pub(super) fn ensure_complete(&self) -> Result<()> {
         // These allocations own every address retained by the operator plans.
         ensure!(
             self.catalog.bytes > 0
