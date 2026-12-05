@@ -12,7 +12,9 @@ use super::{
     weights::WeightCatalog,
 };
 use crate::backend::gpu::CudaSlice;
-use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, DevicePtr, PushKernelArg};
+use crate::backend::gpu::{
+    CudaContext, CudaFunction, CudaModule, CudaStream, DevicePtr, PushKernelArg,
+};
 use crate::checkpoint::glm5_next;
 use crate::fp8::Fp8ScaleLayout;
 use anyhow::{Context, Result, ensure};
@@ -178,8 +180,9 @@ impl Bf16F32Plan {
         weight: Tensor<bf16, 2>,
         output: Tensor<f32, 2>,
     ) -> Result<Self> {
+        let module = super::cubin::module(ctx, "gemm_skinny")?;
         Self::bind(
-            super::cubin::module(ctx, "gemm_skinny")?.load_function("gemm_skinny_bf16_f32")?,
+            super::cubin::bind(&module, "gemm_skinny", "gemm_skinny_bf16_f32")?,
             input,
             weight,
             output,
@@ -403,16 +406,17 @@ impl NvFp4Ops {
         let module = super::cubin::module(ctx, "nvfp4_linear")?;
         let small = (1..=rows)
             .map(|row| {
-                module.load_function(&if row == 1 {
+                let name = if row == 1 {
                     "nvfp4_gemv_bf16".to_owned()
                 } else {
                     format!("nvfp4_skinny_bf16_m{row}")
-                })
+                };
+                super::cubin::bind(&module, "nvfp4_linear", &name)
             })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mma_m64 = module.load_function("nvfp4_mma_bf16_m64")?;
-        let mma_m128 = module.load_function("nvfp4_mma_bf16_m128")?;
-        let triple = Self::three_stage(ctx, [&mma_m64, &mma_m128])?;
+            .collect::<Result<Vec<_>>>()?;
+        let mma_m64 = super::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m64")?;
+        let mma_m128 = super::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m128")?;
+        let triple = Self::three_stage(ctx, &module, [&mma_m64, &mma_m128])?;
         for (label, function) in [
             ("nvfp4_mma_bf16_m64", &mma_m64),
             ("nvfp4_mma_bf16_m128", &mma_m128),
@@ -426,29 +430,31 @@ impl NvFp4Ops {
         }
         Ok(Self {
             hopper: HopperNvFp4::bind(device)?,
-            dequant: module.load_function("nvfp4_dequant_bf16")?,
+            dequant: super::cubin::bind(&module, "nvfp4_linear", "nvfp4_dequant_bf16")?,
             check_f16_io: device
                 .info
                 .arch
                 .fp16_stored_half()
-                .then(|| module.load_function("nvfp4_check_f16_io"))
+                .then(|| super::cubin::bind(&module, "nvfp4_linear", "nvfp4_check_f16_io"))
                 .transpose()?,
             small,
             mma_m64,
-            ada_stripe: Self::load_ada_stripe(ctx)?,
+            ada_stripe: Self::load_ada_stripe(ctx, &module)?,
             mma_m128,
             plan,
             triple,
         })
     }
 
-    fn load_ada_stripe(ctx: &Arc<CudaContext>) -> Result<Option<CudaFunction>> {
+    fn load_ada_stripe(
+        ctx: &Arc<CudaContext>,
+        module: &Arc<CudaModule>,
+    ) -> Result<Option<CudaFunction>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
         if super::cubin::capability(ctx)? != 89 {
             return Ok(None);
         }
-        let f =
-            super::cubin::module(ctx, "nvfp4_linear")?.load_function("nvfp4_gemv_ada_stripe")?;
+        let f = super::cubin::bind(module, "nvfp4_linear", "nvfp4_gemv_ada_stripe")?;
         ensure!(
             f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
                 && f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
@@ -517,6 +523,7 @@ impl NvFp4Ops {
 
     fn three_stage(
         ctx: &Arc<CudaContext>,
+        module: &Arc<CudaModule>,
         parents: [&CudaFunction; 2],
     ) -> Result<Option<[CudaFunction; 2]>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
@@ -525,9 +532,8 @@ impl NvFp4Ops {
         {
             return Ok(None);
         }
-        let module = super::cubin::module(ctx, "nvfp4_linear")?;
         let bind = |index: usize, name: &str| -> Result<CudaFunction> {
-            let f = module.load_function(name)?;
+            let f = super::cubin::bind(module, "nvfp4_linear", name)?;
             let bytes = Self::THREE_BYTES[index];
             ensure!(
                 f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0,
@@ -721,7 +727,8 @@ impl HopperNvFp4 {
         if !hopper.tma {
             return Ok(None);
         }
-        let kernel = super::cubin::module(ctx, "nvfp4_sm90")?.load_function("nvfp4_sm90_bf16")?;
+        let module = super::cubin::module(ctx, "nvfp4_sm90")?;
+        let kernel = super::cubin::bind(&module, "nvfp4_sm90", "nvfp4_sm90_bf16")?;
         let shared =
             usize::try_from(kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?)?
                 + Self::SHARED as usize;
@@ -823,9 +830,7 @@ fn load_sm90_fp8_block(
     let module = super::cubin::module(ctx, "fp8_sm90")?;
     let mut fns = Vec::with_capacity(2);
     for name in SM90_FP8_SYMBOLS {
-        let function = module
-            .load_function(name)
-            .with_context(|| format!("load {name}"))?;
+        let function = super::cubin::bind(&module, "fp8_sm90", name)?;
         let regs = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
         let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
         let static_smem = function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
@@ -1005,7 +1010,7 @@ fn load_fp8_channel_mma(
     };
     let mut kernels = Vec::with_capacity(forms.len());
     for (name, rows, columns, shared_bytes, resident) in forms {
-        let function = module.load_function(name)?;
+        let function = super::cubin::bind(module, "fp8_linear", name)?;
         if shared_bytes > 0 {
             let optin = super::optin_shared_bytes(ctx)?;
             ensure!(
@@ -1065,6 +1070,39 @@ impl Fp8BlockPlan {
                 .launch(self.grid)?;
         }
         Ok(())
+    }
+}
+
+struct Fp8LinearCommon {
+    fake_quant: CudaFunction,
+    quant_block_f32: CudaFunction,
+    accurate_block: CudaFunction,
+    native_block: [[CudaFunction; 2]; 2],
+}
+
+impl Fp8LinearCommon {
+    fn load(
+        ctx: &Arc<CudaContext>,
+        fake_quant_symbol: &str,
+        quant_symbol: &str,
+    ) -> Result<(Arc<CudaModule>, Self)> {
+        let module = super::cubin::module(ctx, "fp8_linear")?;
+        let common = Self {
+            fake_quant: super::cubin::bind(&module, "fp8_linear", fake_quant_symbol)?,
+            quant_block_f32: super::cubin::bind(&module, "fp8_linear", quant_symbol)?,
+            accurate_block: super::cubin::bind(&module, "fp8_linear", "fp8_block_e8m0_32_exact")?,
+            native_block: [
+                [
+                    super::cubin::bind(&module, "fp8_linear", "fp8_block_f32_128_decode")?,
+                    super::cubin::bind(&module, "fp8_linear", "fp8_block_f32_128_mma")?,
+                ],
+                [
+                    super::cubin::bind(&module, "fp8_linear", "fp8_block_e8m0_32_decode")?,
+                    super::cubin::bind(&module, "fp8_linear", "fp8_block_e8m0_32_mma")?,
+                ],
+            ],
+        };
+        Ok((module, common))
     }
 }
 
@@ -1257,35 +1295,36 @@ impl Fp8Ops {
         stored_half: bool,
         memory_bytes_per_second: f64,
     ) -> Result<Self> {
-        let mut ops = Self::published(ctx, rows)?;
+        let mut ops = Self::bind_cuda(ctx, rows, stored_half)?;
         ops.channel_mma =
             load_fp8_channel_mma(ctx, &ops.module, stored_half, memory_bytes_per_second)?;
-        if stored_half {
-            ops.stored_half = true;
-            let module = Arc::clone(&ops.module);
-            ops.fake_quant = module.load_function("e4m3_fake_quant_f16")?;
-            ops.dequant[1] = module.load_function("fp8_dequant_f16_per_channel")?;
-            ops.split = module.load_function("fp8_gemv_f16_per_channel_split4")?;
-            ops.small[1] = (1..=rows)
-                .map(|row| {
-                    module.load_function(&if row == 1 {
-                        "fp8_gemv_f16_per_channel".to_owned()
-                    } else {
-                        format!("fp8_skinny_f16_m{row}_per_channel")
-                    })
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-        }
         Ok(ops)
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(all(test, feature = "cuda"))]
     fn published(ctx: &Arc<CudaContext>, rows: usize) -> Result<Self> {
+        Self::bind_cuda(ctx, rows, false)
+    }
+    #[cfg(feature = "cuda")]
+    fn bind_cuda(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
         ensure!(
             (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows),
             "FP8 skinny row bound={rows} exceeds {}",
             crate::linear_plan::MAX_SKINNY_ROWS
         );
-        let module = super::cubin::module(ctx, "fp8_linear")?;
+        let sm = super::cubin::capability(ctx)?;
+        let (module, common) = Fp8LinearCommon::load(
+            ctx,
+            if stored_half {
+                "e4m3_fake_quant_f16"
+            } else {
+                "e4m3_fake_quant_bf16"
+            },
+            if sm < 80 {
+                "fp8_quant_f32_128_fp16"
+            } else {
+                "fp8_quant_f32_128"
+            },
+        )?;
         use cudarc::driver::sys::CUdevice_attribute as A;
         let setup = ctx.default_stream();
         let sms = usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)
@@ -1295,80 +1334,89 @@ impl Fp8Ops {
             setup.alloc_zeros::<u32>(8 * sms)?,
         );
         setup.synchronize()?;
-        let load = |suffix: &str| {
+        let load = |half: &str, suffix: &str| {
             (1..=rows)
                 .map(|row| {
-                    module.load_function(&if row == 1 {
-                        format!("fp8_gemv_bf16{suffix}")
+                    let name = if row == 1 {
+                        format!("fp8_gemv_{half}{suffix}")
                     } else {
-                        format!("fp8_skinny_bf16_m{row}{suffix}")
-                    })
+                        format!("fp8_skinny_{half}_m{row}{suffix}")
+                    };
+                    super::cubin::bind(&module, "fp8_linear", &name)
                 })
-                .collect::<std::result::Result<Vec<_>, _>>()
+                .collect::<Result<Vec<_>>>()
         };
-        let sm = super::cubin::capability(ctx)?;
+        let channel_half = if stored_half { "f16" } else { "bf16" };
         let hopper = DeviceArchitecture::Cuda(sm).hopper(super::optin_shared_bytes(ctx)?);
         let sm90_block = load_sm90_fp8_block(ctx, hopper)?.map(|kernels| (hopper, kernels));
         let sm120_block = if sm == 120 {
             let sm120 = super::cubin::module(ctx, "fp8_sm120")?;
             Some([
-                sm120.load_function("fp8_sm120_block_f32_128_mma")?,
-                sm120.load_function("fp8_sm120_block_e8m0_32_mxfp8")?,
+                super::cubin::bind(&sm120, "fp8_sm120", "fp8_sm120_block_f32_128_mma")?,
+                super::cubin::bind(&sm120, "fp8_sm120", "fp8_sm120_block_e8m0_32_mxfp8")?,
             ])
         } else {
             None
         };
         Ok(Self {
-            fake_quant: module.load_function("e4m3_fake_quant_bf16")?,
-            quant_block_f32: module.load_function(if sm < 80 {
-                "fp8_quant_f32_128_fp16"
-            } else {
-                "fp8_quant_f32_128"
-            })?,
+            fake_quant: common.fake_quant,
+            quant_block_f32: common.quant_block_f32,
             dequant: [
-                module.load_function("fp8_dequant_bf16")?,
-                module.load_function("fp8_dequant_bf16_per_channel")?,
+                super::cubin::bind(&module, "fp8_linear", "fp8_dequant_bf16")?,
+                super::cubin::bind(
+                    &module,
+                    "fp8_linear",
+                    if stored_half {
+                        "fp8_dequant_f16_per_channel"
+                    } else {
+                        "fp8_dequant_bf16_per_channel"
+                    },
+                )?,
             ],
-            small: [load("")?, load("_per_channel")?],
+            small: [load("bf16", "")?, load(channel_half, "_per_channel")?],
             channel_mma: None,
             sm90_block,
             sm120_block,
             shared_prefill_half: if sm == 75 {
-                Some(module.load_function("fp8_block_e8m0_32_prefill_fp16")?)
+                Some(super::cubin::bind(
+                    &module,
+                    "fp8_linear",
+                    "fp8_block_e8m0_32_prefill_fp16",
+                )?)
             } else {
                 None
             },
-            accurate_block: module.load_function("fp8_block_e8m0_32_exact")?,
-            native_block: [
-                [
-                    module.load_function("fp8_block_f32_128_decode")?,
-                    module.load_function("fp8_block_f32_128_mma")?,
-                ],
-                [
-                    module.load_function("fp8_block_e8m0_32_decode")?,
-                    module.load_function("fp8_block_e8m0_32_mma")?,
-                ],
-            ],
-            split: module.load_function("fp8_gemv_bf16_per_channel_split4")?,
+            accurate_block: common.accurate_block,
+            native_block: common.native_block,
+            split: super::cubin::bind(
+                &module,
+                "fp8_linear",
+                if stored_half {
+                    "fp8_gemv_f16_per_channel_split4"
+                } else {
+                    "fp8_gemv_bf16_per_channel_split4"
+                },
+            )?,
             parts,
             sms,
             #[cfg(all(test, feature = "cuda"))]
             split_forced: false,
             module,
-            stored_half: false,
+            stored_half,
         })
     }
     #[cfg(feature = "rocm")]
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         ctx.require_wmma()?;
-        let module = super::cubin::module(ctx, "fp8_linear")?;
+        let (module, common) =
+            Fp8LinearCommon::load(ctx, "e4m3_fake_quant_bf16", "fp8_quant_f32_128")?;
         let channel = [
-            module.load_function("fp8_channel_bf16_simt")?,
-            module.load_function("fp8_channel_bf16_wmma")?,
+            super::cubin::bind(&module, "fp8_linear", "fp8_channel_bf16_simt")?,
+            super::cubin::bind(&module, "fp8_linear", "fp8_channel_bf16_wmma")?,
         ];
         let block = [
-            module.load_function("fp8_block_bf16_simt")?,
-            module.load_function("fp8_block_bf16_wmma")?,
+            super::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_simt")?,
+            super::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_wmma")?,
         ];
         for function in channel.iter().chain(&block) {
             ensure!(
@@ -1378,22 +1426,13 @@ impl Fp8Ops {
             );
         }
         Ok(Self {
-            quant_block_f32: module.load_function("fp8_quant_f32_128")?,
+            quant_block_f32: common.quant_block_f32,
             channel,
             block,
             context: ctx.clone(),
-            fake_quant: module.load_function("e4m3_fake_quant_bf16")?,
-            accurate_block: module.load_function("fp8_block_e8m0_32_exact")?,
-            native_block: [
-                [
-                    module.load_function("fp8_block_f32_128_decode")?,
-                    module.load_function("fp8_block_f32_128_mma")?,
-                ],
-                [
-                    module.load_function("fp8_block_e8m0_32_decode")?,
-                    module.load_function("fp8_block_e8m0_32_mma")?,
-                ],
-            ],
+            fake_quant: common.fake_quant,
+            accurate_block: common.accurate_block,
+            native_block: common.native_block,
         })
     }
 
