@@ -112,7 +112,9 @@ use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream};
 use crate::backend::setup::CacheKey;
 use crate::backend::setup::DeviceInfo;
 use anyhow::{Context, Result, ensure};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
+
+pub(crate) use cubin::optin_shared_bytes;
 
 #[cfg(feature = "cuda")]
 fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
@@ -124,73 +126,6 @@ fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
         "invalid CUDA memory clock={clock_khz} kHz bus={bus_bits} bits"
     );
     Ok(2.0 * (f64::from(clock_khz) * 1000.0) * (f64::from(bus_bits) / 8.0))
-}
-
-/// The opt-in shared memory of `ctx`'s device, recorded by `record_optin_shared_bytes` at device setup.
-pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
-    let context = std::ptr::from_ref(ctx).cast_mut();
-    let recorded = OPTIN_RECORDED
-        .lock()
-        .map_err(|_| anyhow::anyhow!("device opt-in shared memory table mutex poisoned"))?;
-    let bytes = recorded
-        .iter()
-        .find(|held| std::ptr::eq(held.context.as_ptr(), context))
-        .filter(|held| held.context.strong_count() > 0)
-        .map(|held| held.bytes)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no recorded opt-in shared memory for CUDA context {context:p}; device setup records it"
-            )
-        })?;
-    ensure!(bytes > 0, "device opt-in shared memory is 0");
-    Ok(bytes)
-}
-
-/// Driver queries of the opt-in shared memory since the process started; test builds only.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) fn optin_shared_queries() -> usize {
-    OPTIN_SHARED_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(all(test, feature = "cuda"))]
-static OPTIN_SHARED_QUERIES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// One recorded opt-in shared-memory size of one context. The handle is weak: the entry keeps no
-/// context alive, and an entry whose context is gone is never read.
-struct OptinRecorded {
-    context: Weak<CudaContext>,
-    bytes: usize,
-}
-
-static OPTIN_RECORDED: Mutex<Vec<OptinRecorded>> = Mutex::new(Vec::new());
-
-/// Records the opt-in shared memory of `ctx`'s device once; every later `optin_shared_bytes` of
-/// that context reads the record.
-pub(crate) fn record_optin_shared_bytes(ctx: &Arc<CudaContext>) -> Result<usize> {
-    #[cfg(feature = "cuda")]
-    let bytes = usize::try_from(ctx.attribute(
-        cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-    )?)?;
-    #[cfg(feature = "rocm")]
-    let bytes = usize::try_from(ctx.properties.optin_shared_bytes)?;
-    #[cfg(all(test, feature = "cuda"))]
-    OPTIN_SHARED_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ensure!(bytes > 0, "device opt-in shared memory is 0");
-    let context = Arc::downgrade(ctx);
-    let mut recorded = OPTIN_RECORDED
-        .lock()
-        .map_err(|_| anyhow::anyhow!("device opt-in shared memory table mutex poisoned"))?;
-    // An entry whose context is gone takes the new one's place.
-    if let Some(place) = recorded
-        .iter_mut()
-        .find(|held| held.context.strong_count() == 0)
-    {
-        *place = OptinRecorded { context, bytes };
-    } else {
-        recorded.push(OptinRecorded { context, bytes });
-    }
-    Ok(bytes)
 }
 
 /// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
@@ -376,7 +311,8 @@ impl Device {
         );
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("CUDA backend unavailable: initialize device {ordinal}"))?;
-        let sm = cubin::record_capability(&ctx)?;
+        cubin::record_device(&ctx)?;
+        let sm = cubin::capability(&ctx)?;
         cubin::check(sm)?;
         eprintln!("cuda_sm={sm} native cubins selected");
         use cudarc::driver::sys::CUdevice_attribute as A;
@@ -392,7 +328,7 @@ impl Device {
             sms: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
             l2_bytes: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize,
             cooperative: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH)? != 0,
-            optin_shared_bytes: record_optin_shared_bytes(&ctx)?,
+            optin_shared_bytes: optin_shared_bytes(&ctx)?,
             warp: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_WARP_SIZE)? as usize,
             max_threads: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)? as u32,
             shared_bytes: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?
@@ -911,7 +847,7 @@ impl Device {
     pub fn new(ordinal: usize) -> Result<Self> {
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("HIP initialize device {ordinal}"))?;
-        record_optin_shared_bytes(&ctx)?;
+        cubin::record_device(&ctx)?;
         let info = ctx.device_info()?;
         let stream = ctx.new_stream()?;
         let upload = ctx.new_stream()?;

@@ -25,7 +25,7 @@ fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
                 }
             }
         };
-        crate::backend::cuda::cubin::record_capability(&secondary)?;
+        crate::backend::cuda::cubin::record_device(&secondary)?;
         [primary, secondary]
     };
     #[cfg(feature = "rocm")]

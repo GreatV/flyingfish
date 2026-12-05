@@ -40,23 +40,17 @@ pub fn check(sm: u32) -> Result<()> {
     Ok(())
 }
 
-/// The compute capability of `ctx`'s device, recorded by `record_capability` at device setup.
+/// The compute capability of `ctx`'s device, recorded by `record_device` at device setup.
 #[cfg(feature = "cuda")]
 pub fn capability(ctx: &CudaContext) -> Result<u32> {
-    let context = std::ptr::from_ref(ctx).cast_mut();
-    let recorded = RECORDED
-        .lock()
-        .map_err(|_| anyhow::anyhow!("device capability table mutex poisoned"))?;
-    recorded
-        .iter()
-        .find(|held| std::ptr::eq(held.context.as_ptr(), context))
-        .filter(|held| held.context.strong_count() > 0)
-        .map(|held| held.sm)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no recorded compute capability for CUDA context {context:p}; device setup records it"
-            )
-        })
+    Ok(lookup(ctx)?.sm)
+}
+
+/// The opt-in shared memory of `ctx`'s device, recorded by `record_device` at device setup.
+pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
+    let bytes = lookup(ctx)?.optin;
+    ensure!(bytes > 0, "device opt-in shared memory is 0");
+    Ok(bytes)
 }
 
 /// Driver queries of the compute capability since the process started; test builds only.
@@ -68,55 +62,109 @@ pub fn capability_queries() -> usize {
 #[cfg(all(test, feature = "cuda"))]
 static CAPABILITY_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// One recorded compute capability of one context. The handle is weak: the entry keeps no context
-/// alive, and an entry whose context is gone is never read.
-#[cfg(feature = "cuda")]
-struct Recorded {
-    context: Weak<CudaContext>,
-    sm: u32,
+/// Driver queries of the opt-in shared memory since the process started; test builds only.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn optin_shared_queries() -> usize {
+    OPTIN_SHARED_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(all(test, feature = "cuda"))]
+static OPTIN_SHARED_QUERIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// One recorded device of one context. The handle is weak: the entry keeps no context alive, and
+/// an entry whose context is gone is never read.
+struct Recorded {
+    context: Weak<CudaContext>,
+    #[cfg(feature = "cuda")]
+    sm: u32,
+    optin: usize,
+}
+
+struct Found {
+    #[cfg(feature = "cuda")]
+    sm: u32,
+    optin: usize,
+}
+
 static RECORDED: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
 
-/// Queries the compute capability of `ctx`'s device once and records it for `ctx`; every later
-/// `capability` of that context reads the record.
-#[cfg(feature = "cuda")]
-pub fn record_capability(ctx: &Arc<CudaContext>) -> Result<u32> {
-    use cudarc::driver::sys::CUdevice_attribute as A;
-    let major = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
-    let minor = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
-    #[cfg(test)]
-    CAPABILITY_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ensure!(
-        major > 0 && (0..=9).contains(&minor),
-        "invalid CUDA compute capability {major}.{minor}"
-    );
-    let sm = (major * 10 + minor) as u32;
+fn lookup(ctx: &CudaContext) -> Result<Found> {
+    let context = std::ptr::from_ref(ctx).cast_mut();
+    let recorded = RECORDED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("device record mutex poisoned"))?;
+    let held = recorded
+        .iter()
+        .find(|held| std::ptr::eq(held.context.as_ptr(), context))
+        .filter(|held| held.context.strong_count() > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no recorded device for CUDA context {context:p}; device setup records it"
+            )
+        })?;
+    Ok(Found {
+        #[cfg(feature = "cuda")]
+        sm: held.sm,
+        optin: held.optin,
+    })
+}
+
+/// Records `ctx`'s device once. CUDA stores the compute capability and the opt-in shared memory. ROCm stores the opt-in shared memory.
+pub fn record_device(ctx: &Arc<CudaContext>) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    let sm = {
+        use cudarc::driver::sys::CUdevice_attribute as A;
+        let major = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        #[cfg(test)]
+        CAPABILITY_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ensure!(
+            major > 0 && (0..=9).contains(&minor),
+            "invalid CUDA compute capability {major}.{minor}"
+        );
+        (major * 10 + minor) as u32
+    };
+    #[cfg(feature = "cuda")]
+    let optin = {
+        let bytes = usize::try_from(ctx.attribute(
+            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+        )?)?;
+        #[cfg(test)]
+        OPTIN_SHARED_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        bytes
+    };
+    #[cfg(feature = "rocm")]
+    let optin = usize::try_from(ctx.properties.optin_shared_bytes)?;
+    ensure!(optin > 0, "device opt-in shared memory is 0");
     let context = Arc::downgrade(ctx);
     let mut recorded = RECORDED
         .lock()
-        .map_err(|_| anyhow::anyhow!("device capability table mutex poisoned"))?;
+        .map_err(|_| anyhow::anyhow!("device record mutex poisoned"))?;
     // An entry whose context is gone takes the new one's place.
+    let entry = Recorded {
+        context,
+        #[cfg(feature = "cuda")]
+        sm,
+        optin,
+    };
     if let Some(place) = recorded
         .iter_mut()
         .find(|held| held.context.strong_count() == 0)
     {
-        *place = Recorded { context, sm };
+        *place = entry;
     } else {
-        recorded.push(Recorded { context, sm });
+        recorded.push(entry);
     }
-    Ok(sm)
+    Ok(())
 }
 
-/// A context of device `ordinal` for a test that builds one without a device setup: its compute
-/// capability and its opt-in shared memory are recorded, as device setup records them.
+/// A context of device `ordinal` for a test that builds one without a device setup. Its device
+/// record is written, as device setup writes it.
 #[cfg(test)]
 pub fn test_context(ordinal: usize) -> Result<Arc<CudaContext>> {
     let ctx = CudaContext::new(ordinal)?;
-    #[cfg(feature = "cuda")]
-    record_capability(&ctx)?;
-    super::record_optin_shared_bytes(&ctx)?;
+    record_device(&ctx)?;
     Ok(ctx)
 }
 
