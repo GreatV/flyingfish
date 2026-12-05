@@ -1770,7 +1770,7 @@ fn hi3d_serialized_attention_definition_gpu() -> Result<()> {
 }
 
 fn serialized_attention_modes(gate: &mut OperationGate, common: &Path, maps: &Path) -> Result<()> {
-    let context = crate::backend::gpu::CudaContext::new(0)?;
+    let context = crate::backend::cuda::cubin::test_context(0)?;
     // Replay buffers and metadata belong to this isolated stream.
     unsafe {
         context.disable_event_tracking();

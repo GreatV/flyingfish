@@ -538,7 +538,7 @@ fn deepseek_dsa_publication_gpu() -> Result<()> {
         record.reference_only && !record.candidate_seen,
         "publication fixture not reference-only"
     );
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut cases = 0;
     let mut defects = 0;
     for owner in [2, 8, 14, 20] {

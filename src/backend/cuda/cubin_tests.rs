@@ -1,11 +1,14 @@
-use super::{CudaContext, binaries, capability, check, holders, module};
+use super::{
+    CudaContext, binaries, capability, capability_queries, check, holders, module,
+    record_capability, test_context,
+};
 use anyhow::Result;
 use std::sync::Arc;
 
 #[test]
 #[ignore = "requires a CUDA device"]
 fn a_module_is_loaded_once_per_context_and_kept_by_its_holders() -> Result<()> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = test_context(0)?;
     let first = module(&ctx, "norm")?;
     let again = module(&ctx, "norm")?;
     if capability(&ctx)? < 80 {
@@ -29,7 +32,7 @@ fn a_module_is_loaded_once_per_context_and_kept_by_its_holders() -> Result<()> {
     assert_eq!(holders(&ctx, "norm"), None, "released with its last holder");
     let reloaded = module(&ctx, "norm")?;
     assert_eq!(holders(&ctx, "norm"), Some(1));
-    let other_context = CudaContext::new(0)?;
+    let other_context = test_context(0)?;
     assert!(
         !Arc::ptr_eq(&reloaded, &module(&other_context, "norm")?),
         "one module a context"
@@ -58,4 +61,63 @@ fn exact_architecture_and_elf_only() {
     }
     assert!(check(0).unwrap_err().to_string().contains("sm_0"));
     assert!(binaries::cubin("norm", 0).is_none());
+}
+
+/// The record is keyed by context: two contexts of one device keep their own entries, and a
+/// context with no record errors naming itself instead of querying the driver.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn capability_is_read_from_a_record_keyed_by_context() -> Result<()> {
+    let first = test_context(0)?;
+    let second = test_context(0)?;
+    assert_eq!(capability(&first)?, capability(&second)?);
+    let before = capability_queries();
+    let bare = CudaContext::new(0)?;
+    let error = capability(&bare)
+        .err()
+        .map(|error| error.to_string())
+        .expect("a context without a record must error");
+    assert!(
+        error.contains(&format!("{:p}", Arc::as_ptr(&bare))) && error.contains("no recorded"),
+        "the error names the context: {error}"
+    );
+    assert_eq!(
+        capability_queries(),
+        before,
+        "a context without a record does not query the driver"
+    );
+    let recorded = record_capability(&bare)?;
+    assert_eq!(recorded, capability(&first)?);
+    assert_eq!(
+        capability_queries(),
+        before + 1,
+        "recording queries the driver once"
+    );
+    assert_eq!(capability(&bare)?, recorded);
+    assert_eq!(
+        capability_queries(),
+        before + 1,
+        "reading a record does not query the driver"
+    );
+    Ok(())
+}
+
+/// A record keyed wrongly, by a constant for every context, would give one device's capability to
+/// another; two recorded contexts of one device and the missing record of a third tell them apart.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_wrongly_keyed_capability_record_is_refused() -> Result<()> {
+    let recorded = test_context(0)?;
+    let expected = capability(&recorded)?;
+    let bare = CudaContext::new(0)?;
+    let refused = capability(&bare).is_err();
+    assert!(
+        refused,
+        "a context without a record must not read another context's record"
+    );
+    record_capability(&bare)?;
+    assert_eq!(capability(&bare)?, expected);
+    let other = CudaContext::new(0)?;
+    assert!(capability(&other).is_err());
+    Ok(())
 }

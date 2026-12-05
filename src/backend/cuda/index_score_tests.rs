@@ -925,7 +925,7 @@ fn scale_underflow_case(ctx: &Arc<CudaContext>) -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease; tensor-core index score correctness gate"]
 fn index_score_tensor_gpu() -> Result<()> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     tensor_score_cell(&ctx, 2, 129, false, 1, false)?;
     tensor_score_cell(&ctx, 4, 129, false, 1, false)?;
     for capacity in [32_704, 32_705, 32_706] {
@@ -1065,35 +1065,44 @@ fn index_score_tensor_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease; masked-tile early-return regression gate"]
 fn index_score_masked_tile_gpu() -> Result<()> {
-    masked_tile_cases(&CudaContext::new(0)?)
+    masked_tile_cases(&crate::backend::cuda::cubin::test_context(0)?)
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires GPU lease; scale-group cancellation regression gate"]
 fn index_score_scale_cancellation_gpu() -> Result<()> {
-    cancellation_case(&CudaContext::new(0)?, Cancellation::OppositeSignOverflow)
+    cancellation_case(
+        &crate::backend::cuda::cubin::test_context(0)?,
+        Cancellation::OppositeSignOverflow,
+    )
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires GPU lease; scale-group underflow regression gate"]
 fn index_score_scale_underflow_gpu() -> Result<()> {
-    scale_underflow_case(&CudaContext::new(0)?)
+    scale_underflow_case(&crate::backend::cuda::cubin::test_context(0)?)
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires GPU lease; nonadjacent scale-group cancellation regression gate"]
 fn index_score_nonadjacent_cancellation_gpu() -> Result<()> {
-    cancellation_case(&CudaContext::new(0)?, Cancellation::DisjointLanes)
+    cancellation_case(
+        &crate::backend::cuda::cubin::test_context(0)?,
+        Cancellation::DisjointLanes,
+    )
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires GPU lease; same-lane scale-group cancellation regression gate"]
 fn index_score_same_lane_cancellation_gpu() -> Result<()> {
-    cancellation_case(&CudaContext::new(0)?, Cancellation::SameLanes)
+    cancellation_case(
+        &crate::backend::cuda::cubin::test_context(0)?,
+        Cancellation::SameLanes,
+    )
 }
 
 #[test]
@@ -1105,7 +1114,7 @@ fn index_score_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 12,
         "index frozen reference matrix"
     );
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut controls = 0;
     for cell in fixture.cells.iter().filter(|c| c.repeat == 0) {
         for ratio in [1, 2] {
@@ -1571,7 +1580,7 @@ fn order_cell(ctx: &Arc<CudaContext>, graph: bool) -> Result<()> {
 #[test]
 #[ignore = "requires a GPU lease; exact candidate and position-order gate"]
 fn index_candidates_gpu() -> Result<()> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut controls = 0;
     for capacity in [17, 32769] {
         for ratio in [1, 2] {
@@ -2142,7 +2151,7 @@ fn index_publisher_operands_gpu() -> Result<()> {
         record.reference_only && !record.candidate_seen && record.indexes.len() == 66,
         "index owner/long matrix"
     );
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let (mut defects, mut swaps, mut controls) = (0, 0, 0);
     for cell in &record.indexes {
         for graph in [false, true] {

@@ -5,12 +5,12 @@
 #[test]
 #[ignore = "requires a CUDA or HIP device"]
 fn transpose_word_tile_gpu() -> anyhow::Result<()> {
-    use crate::backend::gpu::{CudaContext, DevicePtr, PushKernelArg};
+    use crate::backend::gpu::{DevicePtr, PushKernelArg};
     use anyhow::ensure;
     const CHANNELS: usize = 64;
     const PAD: usize = 16;
     const GUARD: u16 = 0xa55a;
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
     let module = super::cubin::module(&ctx, "q38_common")?;
     let flat = module.load_function("transpose_bf16")?;

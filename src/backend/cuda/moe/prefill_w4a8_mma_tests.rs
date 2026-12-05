@@ -168,7 +168,7 @@ fn moe_prefill_w4a8_sm89_cubin_is_qmma_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; Ada sm_89 DeepSeek-V4.1 W4A8 grouped MoE prefill F64 oracle"]
 fn moe_prefill_w4a8_mma_matches_oracle_and_controls_gpu() -> Result<()> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let sm = cubin::capability(&ctx)?;
     ensure!(
         moe_prefill_w4a8_sm89_eligible(sm),

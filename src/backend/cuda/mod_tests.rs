@@ -4,7 +4,7 @@ use super::*;
 #[ignore = "requires a CUDA device"]
 fn dynamic_shared_limit_is_never_lowered() -> Result<()> {
     use cudarc::driver::sys::CUfunction_attribute_enum as Attribute;
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let function =
         cubin::module(&ctx, "gdn/gdn_chunked_h32")?.load_function("gdn_chunked_core_v1")?;
     let limit = || -> Result<i64> {

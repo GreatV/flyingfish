@@ -612,7 +612,7 @@ fn bf16_f32_projection_gpu() -> Result<()> {
     use super::super::contracts::view;
     const K: usize = 5120;
     const N: usize = 512;
-    let ctx = CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let inputs: Vec<i32> = (0..16 * K)
         .map(|i| ((i % K * 37 + i / K * 17) % 251 % 15) as i32 - 7)

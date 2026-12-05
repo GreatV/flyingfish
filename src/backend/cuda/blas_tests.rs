@@ -1294,7 +1294,7 @@ fn stored_bias_rounding_gpu() -> Result<()> {
 #[ignore = "requires a CUDA sm75 device and isolated failure controls"]
 fn stored_bias_range_sm75_gpu() -> Result<()> {
     use std::io::Write;
-    let ctx = cudarc::driver::CudaContext::new(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ensure!(
         cubin::capability(&ctx)? == 75,
         "sm75 required for checked FP16 bias stores"
