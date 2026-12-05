@@ -1,3 +1,4 @@
+use super::runtime::attention_kv_stage_elements;
 use super::{CHUNK_ALIGNMENT, default_chunk};
 use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::decode::{CausalDecodeD512, RingDecode};

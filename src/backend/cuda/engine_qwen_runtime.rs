@@ -420,7 +420,7 @@ pub(in super::super) fn scratch(b: &CudaSlice<u8>, s: &Arc<CudaStream>) -> Scrat
         bytes: b.len() as u64,
     }
 }
-pub(super) fn limits(rows: usize, capacity: usize) -> Result<AttentionLimits> {
+pub(in super::super) fn limits(rows: usize, capacity: usize) -> Result<AttentionLimits> {
     ensure!(capacity >= 32, "Q38 attention capacity must be at least 32");
     Ok(AttentionLimits {
         max_rows: u32::try_from(rows)?,
