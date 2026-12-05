@@ -16,9 +16,9 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
-    let parent_kernel =
-        super::super::cubin::module(&d.ctx, "nvfp4_linear")?.load_function("nvfp4_gemv_bf16")?;
-    let stripe = NvFp4Ops::load_ada_stripe(&d.ctx)?.context("requires Ada")?;
+    let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
+    let parent_kernel = module.load_function("nvfp4_gemv_bf16")?;
+    let stripe = NvFp4Ops::load_ada_stripe(&d.ctx, &module)?.context("requires Ada")?;
     let pick = |n, k| NvFp4Ops::small_kernel(Some(&stripe), &parent_kernel, 1, n, k);
     for n in [3, 4, 5] {
         for k in [1008, 1024] {
@@ -4323,7 +4323,7 @@ fn nvfp4_three_stage_gpu() -> Result<()> {
     let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
     let m64 = module.load_function("nvfp4_mma_bf16_m64")?;
     let m128 = module.load_function("nvfp4_mma_bf16_m128")?;
-    let triple = NvFp4Ops::three_stage(&d.ctx, [&m64, &m128])?;
+    let triple = NvFp4Ops::three_stage(&d.ctx, &module, [&m64, &m128])?;
     for (m, n, k) in [
         (17usize, 131usize, 64usize),
         (63, 128, 128),

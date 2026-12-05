@@ -792,13 +792,25 @@ mod runtime {
         Ok(())
     }
 
+    struct ConvrotModule(std::sync::Arc<crate::backend::gpu::CudaModule>);
+
+    impl ConvrotModule {
+        fn open(ctx: &std::sync::Arc<crate::backend::gpu::CudaContext>) -> Result<Self> {
+            Ok(Self(crate::backend::cuda::cubin::module(ctx, "convrot")?))
+        }
+
+        fn bind(&self, symbol: &str) -> Result<crate::backend::gpu::CudaFunction> {
+            crate::backend::cuda::cubin::bind(&self.0, "convrot", symbol)
+        }
+    }
+
     fn product_function(
-        module: &std::sync::Arc<crate::backend::gpu::CudaModule>,
+        module: &ConvrotModule,
         arch: &crate::backend::setup::DeviceArchitecture,
         product: ProductKernel,
     ) -> Result<crate::backend::gpu::CudaFunction> {
         validate_product_stages(product)?;
-        let function = module.load_function(product.symbol_name_for(arch))?;
+        let function = module.bind(product.symbol_name_for(arch))?;
         crate::backend::cuda::set_max_dynamic_shared_bytes(
             &function,
             product.shared_mem_bytes(arch),
@@ -807,6 +819,7 @@ mod runtime {
     }
 
     fn probe_product_stage(
+        module: &ConvrotModule,
         device: &crate::backend::cuda::Device,
         product: ProductKernel,
     ) -> Result<std::result::Result<usize, String>> {
@@ -828,8 +841,7 @@ mod runtime {
             device.info.warp,
         );
         validate_product_stages(product)?;
-        let module = crate::backend::cuda::cubin::module(&device.ctx, "convrot")?;
-        let function = module.load_function(symbol)?;
+        let function = module.bind(symbol)?;
         let (regs, local, static_smem) = function_attributes(&function)?;
         let (max_regs, min_ctas) = product.resource_limits(arch);
         ensure!(
@@ -860,11 +872,12 @@ mod runtime {
         Ok(Ok(usize::try_from(active)?))
     }
 
-    pub(super) fn product_residency(
+    fn product_residency_in(
+        module: &ConvrotModule,
         device: &crate::backend::cuda::Device,
         product: ProductKernel,
     ) -> Result<Option<usize>> {
-        match probe_product_stage(device, product)? {
+        match probe_product_stage(module, device, product)? {
             Ok(active) => Ok(Some(active)),
             Err(reason) => {
                 if crate::backend::diagnostics_enabled() {
@@ -883,7 +896,17 @@ mod runtime {
         }
     }
 
-    pub(crate) fn n_fast_product(
+    #[cfg(test)]
+    pub(super) fn product_residency(
+        device: &crate::backend::cuda::Device,
+        product: ProductKernel,
+    ) -> Result<Option<usize>> {
+        let module = ConvrotModule::open(&device.ctx)?;
+        product_residency_in(&module, device, product)
+    }
+
+    fn n_fast_product_in(
+        module: &ConvrotModule,
         device: &crate::backend::cuda::Device,
         rows: usize,
         dims: (usize, usize),
@@ -908,7 +931,7 @@ mod runtime {
         if let Some(max_stages) = n_fast_swizzle_stage(info, rows, dims) {
             for stages in [4u8, 3, 2].into_iter().filter(|&s| s <= max_stages) {
                 let kernel = ProductKernel::NFastSwizzled { stages };
-                if product_residency(device, kernel)?.is_some() {
+                if product_residency_in(module, device, kernel)?.is_some() {
                     return checked(kernel);
                 }
             }
@@ -919,11 +942,23 @@ mod runtime {
             );
         }
         if qkv_product_eligible(info, rows, dims)
-            && product_residency(device, ProductKernel::NFastLdsm)?.is_some()
+            && product_residency_in(module, device, ProductKernel::NFastLdsm)?.is_some()
         {
             return checked(ProductKernel::NFastLdsm);
         }
         checked(ProductKernel::NFast)
+    }
+
+    pub(crate) fn n_fast_product(
+        device: &crate::backend::cuda::Device,
+        rows: usize,
+        dims: (usize, usize),
+    ) -> Result<ProductKernel> {
+        if rows < TENSOR_CORE_ROWS {
+            return Ok(ProductKernel::NFast);
+        }
+        let module = ConvrotModule::open(&device.ctx)?;
+        n_fast_product_in(&module, device, rows, dims)
     }
 
     pub(crate) fn gate_up_product_order(
@@ -937,6 +972,7 @@ mod runtime {
             rows < TENSOR_CORE_ROWS || product_extents_fit(rows, k, n),
             "ConvRot gate/up exceeds signed dot or tensor extents: row_counts={row_counts:?} k={k} n={n}"
         );
+        let module = ConvrotModule::open(&device.ctx)?;
         let mut selected = [ProductKernel::NFast; 2];
         if n.saturating_mul(k) > info.l2_bytes
             && let Some(max_stages) = m_fast_stage(info)
@@ -951,7 +987,7 @@ mod runtime {
             };
             for &stages in stages_to_try.iter().filter(|&&s| s <= max_stages) {
                 let probe = ProductKernel::MFastLdsm { stages };
-                match probe_product_stage(device, probe)? {
+                match probe_product_stage(&module, device, probe)? {
                     Ok(active) => {
                         let mut candidate =
                             gate_up_products(info, active, row_counts, (k, n), stages);
@@ -965,7 +1001,7 @@ mod runtime {
                             )
                         }) {
                             let limits = crate::backend::cuda::max_grid_dim(&device.ctx)?;
-                            let one_ctas = product_residency(device, kernel)?;
+                            let one_ctas = product_residency_in(&module, device, kernel)?;
                             for (product, rows) in candidate.iter_mut().zip(row_counts) {
                                 if matches!(
                                     product,
@@ -1007,7 +1043,7 @@ mod runtime {
                     ProductKernel::MFastLdsm { .. } | ProductKernel::MFastStriped { .. }
                 )
             {
-                *slot = n_fast_product(device, rows, (k, n))?;
+                *slot = n_fast_product_in(&module, device, rows, (k, n))?;
             }
         }
         if crate::backend::diagnostics_enabled() {
@@ -1062,7 +1098,7 @@ mod runtime {
             power_of_four(group) && k > 0 && k.is_multiple_of(group) && k.is_multiple_of(8),
             "convrot FWHT shape k={k} group={group}"
         );
-        let module = crate::backend::cuda::cubin::module(&device.ctx, "convrot")?;
+        let module = ConvrotModule::open(&device.ctx)?;
         let silu = usize::from(fuse_silu);
         let max_warps = ((info.max_threads / 32) as usize).min(32);
         let chunks = k.div_ceil(256);
@@ -1075,7 +1111,7 @@ mod runtime {
                 }
                 let threads = u32::try_from(warps * 32)?;
                 let name = FWHT_REG_NAMES[silu][idx];
-                let function = module.load_function(name)?;
+                let function = module.bind(name)?;
                 let (regs, local, _) = function_attributes(&function)?;
                 let active = active_blocks(&function, threads, 0)?;
                 if crate::backend::diagnostics_enabled() {
@@ -1093,7 +1129,7 @@ mod runtime {
         } = plan
         {
             let name = FWHT_SMEM_NAMES[silu];
-            let function = module.load_function(name)?;
+            let function = module.bind(name)?;
             crate::backend::cuda::set_max_dynamic_shared_bytes(
                 &function,
                 fwht_max_dynamic_smem(info.optin_shared_bytes)?,
@@ -1121,13 +1157,13 @@ mod runtime {
 
     /// Loads and validates one staged product kernel when `optin` fits static + dynamic shared memory.
     fn load_staged_slot(
-        module: &std::sync::Arc<crate::backend::gpu::CudaModule>,
+        module: &ConvrotModule,
         arch: &crate::backend::setup::DeviceArchitecture,
         optin: usize,
         kernel: ProductKernel,
     ) -> Result<Option<crate::backend::gpu::CudaFunction>> {
         let symbol = kernel.symbol_name_for(arch);
-        let function = module.load_function(symbol)?;
+        let function = module.bind(symbol)?;
         let (regs, local, static_smem) = function_attributes(&function)?;
         let (max_regs, _) = kernel.resource_limits(arch);
         ensure!(
@@ -1149,7 +1185,7 @@ mod runtime {
 
     /// Loads the `2..=4`-stage family produced by `make_kernel`.
     fn load_staged_products(
-        module: &std::sync::Arc<crate::backend::gpu::CudaModule>,
+        module: &ConvrotModule,
         arch: &crate::backend::setup::DeviceArchitecture,
         optin: usize,
         make_kernel: impl Fn(u8) -> ProductKernel,
@@ -1178,7 +1214,7 @@ mod runtime {
                 crate::backend::setup::DeviceArchitecture::Hip(ctx.architecture().to_owned())
             }
         };
-        let module = crate::backend::cuda::cubin::module(ctx, "convrot")?;
+        let module = ConvrotModule::open(ctx)?;
         let product = [
             product_function(&module, &arch, ProductKernel::NFast)?,
             product_function(&module, &arch, ProductKernel::NFastLdsm)?,
@@ -1203,19 +1239,19 @@ mod runtime {
         };
         let fwht_reg = [
             [
-                module.load_function(FWHT_REG_NAMES[0][0])?,
-                module.load_function(FWHT_REG_NAMES[0][1])?,
-                module.load_function(FWHT_REG_NAMES[0][2])?,
+                module.bind(FWHT_REG_NAMES[0][0])?,
+                module.bind(FWHT_REG_NAMES[0][1])?,
+                module.bind(FWHT_REG_NAMES[0][2])?,
             ],
             [
-                module.load_function(FWHT_REG_NAMES[1][0])?,
-                module.load_function(FWHT_REG_NAMES[1][1])?,
-                module.load_function(FWHT_REG_NAMES[1][2])?,
+                module.bind(FWHT_REG_NAMES[1][0])?,
+                module.bind(FWHT_REG_NAMES[1][1])?,
+                module.bind(FWHT_REG_NAMES[1][2])?,
             ],
         ];
         let fwht_smem = [
-            module.load_function(FWHT_SMEM_NAMES[0])?,
-            module.load_function(FWHT_SMEM_NAMES[1])?,
+            module.bind(FWHT_SMEM_NAMES[0])?,
+            module.bind(FWHT_SMEM_NAMES[1])?,
         ];
         let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
         let fwht_dyn = fwht_max_dynamic_smem(optin)?;
@@ -1224,11 +1260,11 @@ mod runtime {
         }
         #[cfg(test)]
         let fwht_probe = {
-            let smem = module.load_function(FWHT_PROBE_NAMES[2])?;
+            let smem = module.bind(FWHT_PROBE_NAMES[2])?;
             crate::backend::cuda::set_max_dynamic_shared_bytes(&smem, fwht_dyn)?;
             [
-                module.load_function(FWHT_PROBE_NAMES[0])?,
-                module.load_function(FWHT_PROBE_NAMES[1])?,
+                module.bind(FWHT_PROBE_NAMES[0])?,
+                module.bind(FWHT_PROBE_NAMES[1])?,
                 smem,
             ]
         };
@@ -1289,7 +1325,7 @@ mod runtime {
         };
         let m_fast_one_barrier =
             if arch == crate::backend::setup::DeviceArchitecture::Cuda(120) && sm120_binary {
-                let f = module.load_function(ProductKernel::ONE_BARRIER_SYMBOL)?;
+                let f = module.bind(ProductKernel::ONE_BARRIER_SYMBOL)?;
                 crate::backend::cuda::set_max_dynamic_shared_bytes(
                     &f,
                     ProductKernel::MFastLdsm { stages: 2 }.shared_mem_bytes(&arch),
@@ -1301,7 +1337,8 @@ mod runtime {
         #[cfg(feature = "cuda")]
         let sm90_wgmma = if sm90_convrot_eligible(&arch, optin) {
             let sm90_mod = crate::backend::cuda::cubin::module(ctx, "convrot_sm90")?;
-            let f = sm90_mod.load_function(SM90_CONVROT_SYMBOL)?;
+            let f =
+                crate::backend::cuda::cubin::bind(&sm90_mod, "convrot_sm90", SM90_CONVROT_SYMBOL)?;
             let (regs, local, static_smem) = function_attributes(&f)?;
             ensure!(
                 local == 0 && (1..=255).contains(&regs),
@@ -1330,8 +1367,8 @@ mod runtime {
             None
         };
         Ok(ConvrotFns {
-            linear: module.load_function("convrot_linear")?,
-            module,
+            linear: module.bind("convrot_linear")?,
+            module: module.0,
             fwht_reg,
             fwht_smem,
             #[cfg(test)]

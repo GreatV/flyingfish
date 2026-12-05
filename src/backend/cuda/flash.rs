@@ -21,11 +21,11 @@ mod f32_attention;
 #[path = "flash_native.rs"]
 mod native;
 
+use native::{FlashModules, Split, check_native_function, native_d128, split_extent};
 #[cfg(all(feature = "cuda", test))]
 use native::{SM80_164K_THREADS, SM80_D512_SMEM_BYTES};
 #[cfg(feature = "cuda")]
-use native::{Sm90Kernel, Sm90Prefill, load_sm90_function, sm80_native_names};
-use native::{Split, check_native_function, native_d128, split_extent};
+use native::{Sm90Kernel, Sm90Prefill, sm80_native_names};
 #[cfg(any(feature = "cuda", test))]
 use native::{d256_dynamic_shared_bytes, d512_dynamic_shared_bytes};
 
@@ -98,15 +98,6 @@ impl Score {
     }
 }
 
-/// `attention_sink_rescale` and `attention_sink_rescale_f32` of the attention module.
-fn sink_rescale_entries(stream: &Arc<CudaStream>) -> Result<[CudaFunction; 2]> {
-    let module = super::cubin::module(stream.context(), "attention")?;
-    Ok([
-        module.load_function("attention_sink_rescale")?,
-        module.load_function("attention_sink_rescale_f32")?,
-    ])
-}
-
 /// Inclusive radii for a bidirectional window of `window` tokens: keys `q-left..=q+right`.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn window_radii(window: usize) -> (usize, usize) {
@@ -128,6 +119,7 @@ pub(crate) fn symmetric_visible(
 
 pub struct Flash {
     stream: Arc<CudaStream>,
+    modules: FlashModules,
     pub(super) lse: CudaSlice<f32>,
     /// `attention_sink_rescale` (BF16 sinks) and `attention_sink_rescale_f32`.
     sink_rescale: [CudaFunction; 2],
@@ -142,7 +134,7 @@ pub struct Flash {
     shared: u32,
     threads: u32,
     split: Option<Split>,
-    windows: Option<Windows>,
+    windows: Option<Box<Windows>>,
     position: u64,
     position_limit: u32,
     #[cfg(feature = "cuda")]
@@ -152,6 +144,7 @@ pub struct Flash {
 }
 
 struct Windows {
+    symbol: &'static str,
     offsets: CudaSlice<u32>,
     rows: usize,
     count: u32,
@@ -199,33 +192,7 @@ impl Flash {
             .context("prefill LSE extent overflow")?;
         let mut bytes = elements.checked_mul(4).context("LSE bytes overflow")?;
         if head_dim == 512 {
-            #[cfg(feature = "cuda")]
-            let (resident, units) = {
-                use cudarc::driver::sys::CUdevice_attribute as A;
-                let ctx = stream.context();
-                let module = super::cubin::module(ctx, "attention_native")?;
-                let partial = module.load_function("attention_partial_d512")?;
-                let partial_shared = d512_dynamic_shared_bytes(super::cubin::capability(ctx)?);
-                super::set_max_dynamic_shared_bytes(&partial, partial_shared)?;
-                let resident = partial.occupancy_max_active_blocks_per_multiprocessor(
-                    128,
-                    partial_shared as usize,
-                    None,
-                )? as usize;
-                (
-                    resident,
-                    usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?,
-                )
-            };
-            #[cfg(feature = "rocm")]
-            let (resident, units) = {
-                let ctx = stream.context();
-                let module = super::cubin::module(ctx, "attention")?;
-                let partial = module.load_function("attention_partial_d512")?;
-                let resident =
-                    partial.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? as usize;
-                (resident, usize::try_from(ctx.properties.compute_units)?)
-            };
+            let (resident, units) = Split::partial_resident_units(stream.context())?;
             let (parts, _) = split_extent(
                 capacity,
                 heads,
@@ -307,8 +274,12 @@ impl Flash {
             let arch = DeviceArchitecture::Cuda(sm);
             let optin = super::optin_shared_bytes(ctx)?;
             if arch.hopper(optin).d128_eligible() {
-                let single_pv =
-                    load_sm90_function(ctx, optin, SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES)?;
+                let single_pv = this.modules.bind_sm90(
+                    ctx,
+                    optin,
+                    SM90_D128_SINGLE_PV,
+                    SM90_D128_SMEM_BYTES,
+                )?;
                 if let Some(sm90) = this.sm90_prefill.as_mut() {
                     sm90.bidir = Some(single_pv);
                 } else {
@@ -324,8 +295,7 @@ impl Flash {
             }
             let name = arch.image_d128_full_symbol();
             if name == IMAGE_D128_SINGLE_PV {
-                let module = super::cubin::module(ctx, "attention_native")?;
-                let function = module.load_function(name)?;
+                let function = this.modules.bind_native(name)?;
                 let registers = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
                 let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
                 let shared = function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
@@ -366,7 +336,7 @@ impl Flash {
                 if DeviceArchitecture::Cuda(sm).image_d128_q128_eligible(optin) {
                     let q128_name = crate::backend::setup::IMAGE_D128_SINGLE_PV_Q128;
                     let q128_shared = crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES;
-                    let q128 = module.load_function(q128_name)?;
+                    let q128 = this.modules.bind_native(q128_name)?;
                     let q128_regs = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
                     let q128_local = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
                     let q128_static = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
@@ -423,8 +393,7 @@ impl Flash {
             let mut this = self;
             let ctx = this.stream.context();
             let name = "attention_prefill_d128_bidirectional_single_pv";
-            let module = super::cubin::module(ctx, "attention")?;
-            let function = module.load_function(name)?;
+            let function = this.modules.bind_native(name)?;
             check_native_function(ctx, &function, name, 128, 0, true)?;
             let resident = function.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
             let previous =
@@ -551,6 +520,7 @@ impl Flash {
             elements <= u32::MAX as usize,
             "prefill LSE indexing exceeds u32"
         );
+        let modules = FlashModules::open(stream.context())?;
         #[cfg(feature = "cuda")]
         let (tile, dynamic_shared, threads, native) = {
             let bidirectional_256 = if score.as_ref().is_some_and(|score| score.scale != 0.0625) {
@@ -613,10 +583,9 @@ impl Flash {
                         "attention_prefill_d128_prefix",
                     ]
                 };
-                let module = super::cubin::module(ctx, "attention_native")?;
                 let mut functions = Vec::with_capacity(names.len());
                 for name in names {
-                    let function = module.load_function(name)?;
+                    let function = modules.bind_native(name)?;
                     check_native_function(ctx, &function, name, threads, dynamic_shared, true)?;
                     functions.push(function);
                 }
@@ -683,11 +652,10 @@ impl Flash {
                     "attention_prefill_d128_prefix",
                 ]
             };
-            let module = super::cubin::module(ctx, "attention")?;
             let functions = names
                 .iter()
                 .map(|name| {
-                    let function = module.load_function(name)?;
+                    let function = modules.bind_native(name)?;
                     check_native_function(ctx, &function, name, threads, 0, true)?;
                     Ok(function)
                 })
@@ -695,23 +663,21 @@ impl Flash {
             (tile, dynamic_shared, threads, functions)
         };
         #[cfg(feature = "cuda")]
+        let mut modules = modules;
+        #[cfg(feature = "cuda")]
         let sm90_prefill = if head_dim == 128 && score.is_none() {
             let ctx = stream.context();
             let optin = super::optin_shared_bytes(ctx)?;
             if DeviceArchitecture::Cuda(sm).hopper(optin).d128_eligible() {
-                let causal = Some(load_sm90_function(
-                    ctx,
-                    optin,
-                    SM90_D128_CAUSAL,
-                    SM90_D128_SMEM_BYTES,
-                )?);
+                let causal =
+                    Some(modules.bind_sm90(ctx, optin, SM90_D128_CAUSAL, SM90_D128_SMEM_BYTES)?);
                 if (heads, kv_heads) == (32, 4) {
                     Some(Sm90Prefill {
                         shared: SM90_D128_SMEM_BYTES,
                         causal,
                         bidir: None,
                         prefix: None,
-                        window: Some(load_sm90_function(
+                        window: Some(modules.bind_sm90(
                             ctx,
                             optin,
                             SM90_D128_WINDOW,
@@ -723,13 +689,13 @@ impl Flash {
                     Some(Sm90Prefill {
                         shared: SM90_D128_SMEM_BYTES,
                         causal,
-                        bidir: Some(load_sm90_function(
+                        bidir: Some(modules.bind_sm90(
                             ctx,
                             optin,
                             SM90_D128_BIDIR,
                             SM90_D128_SMEM_BYTES,
                         )?),
-                        prefix: Some(load_sm90_function(
+                        prefix: Some(modules.bind_sm90(
                             ctx,
                             optin,
                             SM90_D128_PREFIX,
@@ -751,10 +717,10 @@ impl Flash {
                     shared: SM90_D256_SMEM_BYTES,
                     causal: (!has_window)
                         .then(|| {
-                            load_sm90_function(ctx, optin, SM90_D256_CAUSAL, SM90_D256_SMEM_BYTES)
+                            modules.bind_sm90(ctx, optin, SM90_D256_CAUSAL, SM90_D256_SMEM_BYTES)
                         })
                         .transpose()?,
-                    bidir: Some(load_sm90_function(
+                    bidir: Some(modules.bind_sm90(
                         ctx,
                         optin,
                         SM90_D256_BIDIR,
@@ -763,10 +729,10 @@ impl Flash {
                     prefix: None,
                     window: has_window
                         .then(|| {
-                            load_sm90_function(ctx, optin, SM90_D256_WINDOW, SM90_D256_SMEM_BYTES)
+                            modules.bind_sm90(ctx, optin, SM90_D256_WINDOW, SM90_D256_SMEM_BYTES)
                         })
                         .transpose()?,
-                    symmetric: Some(load_sm90_function(
+                    symmetric: Some(modules.bind_sm90(
                         ctx,
                         optin,
                         SM90_D256_SYMMETRIC,
@@ -782,13 +748,13 @@ impl Flash {
             if DeviceArchitecture::Cuda(sm).hopper(optin).d512_eligible() {
                 Some(Sm90Prefill {
                     shared: SM90_D512_SMEM_BYTES,
-                    causal: Some(load_sm90_function(
+                    causal: Some(modules.bind_sm90(
                         ctx,
                         optin,
                         SM90_D512_CAUSAL,
                         SM90_D512_SMEM_BYTES,
                     )?),
-                    bidir: Some(load_sm90_function(
+                    bidir: Some(modules.bind_sm90(
                         ctx,
                         optin,
                         SM90_D512_BIDIR,
@@ -805,14 +771,15 @@ impl Flash {
             None
         };
         let split = if head_dim == 512 {
-            Some(Split::new(&stream, rows, heads, capacity)?)
+            Some(Split::new(&stream, &modules, rows, heads, capacity)?)
         } else {
             None
         };
         let lse = stream.alloc_zeros(elements)?;
-        let sink_rescale = sink_rescale_entries(&stream)?;
+        let sink_rescale = modules.sink_rescale(stream.context())?;
         Ok(Self {
             stream,
+            modules,
             lse,
             sink_rescale,
             native,
@@ -869,6 +836,7 @@ impl Flash {
         }
         #[cfg(feature = "cuda")]
         {
+            let modules = FlashModules::open(stream.context())?;
             let native = {
                 use cudarc::driver::sys::CUfunction_attribute as F;
                 let ctx = stream.context();
@@ -876,14 +844,13 @@ impl Flash {
                     heads <= super::max_grid_dim(ctx)?[1] as usize,
                     "prefill heads exceed grid limit"
                 );
-                let module = super::cubin::module(ctx, "attention_native")?;
                 let name = match head_dim {
                     16 => "attention_prefill_d16_bidirectional_f16",
                     64 => "attention_prefill_d64_bidirectional_f16",
                     96 => "attention_prefill_d96_bidirectional_f16",
                     _ => unreachable!(),
                 };
-                let function = module.load_function(name)?;
+                let function = modules.bind_native(name)?;
                 let shared = function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
                 let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
                 let registers = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
@@ -906,9 +873,10 @@ impl Flash {
                 vec![function]
             };
             let lse = stream.alloc_zeros(elements)?;
-            let sink_rescale = sink_rescale_entries(&stream)?;
+            let sink_rescale = modules.sink_rescale(stream.context())?;
             Ok(Self {
                 stream,
+                modules,
                 lse,
                 sink_rescale,
                 native,
@@ -961,25 +929,29 @@ impl Flash {
                     count <= max_grid_z && tiles <= max_grid_x,
                     "attention windows exceed device grid limits"
                 );
-                let function = load_sm90_function(
-                    ctx,
-                    optin,
-                    SM90_D64_WINDOWS_SINGLE_PV,
-                    SM90_D64_SMEM_BYTES,
-                )?;
+                let function = match self.sm90_d64_windows.take() {
+                    Some(previous) => previous.function,
+                    None => self.modules.bind_sm90(
+                        ctx,
+                        optin,
+                        SM90_D64_WINDOWS_SINGLE_PV,
+                        SM90_D64_SMEM_BYTES,
+                    )?,
+                };
                 let offsets = self.stream.clone_htod(offsets)?;
                 self.sm90_d64_windows = Some(Sm90Kernel {
                     function,
                     shared: SM90_D64_SMEM_BYTES,
                     tiles,
                 });
-                self.windows = Some(Windows {
+                self.windows = Some(Box::new(Windows {
+                    symbol: SM90_D64_WINDOWS_SINGLE_PV,
                     offsets,
                     rows,
                     count,
                     tiles,
                     shared: SM90_D64_SMEM_BYTES,
-                });
+                }));
                 return Ok(());
             }
             self.sm90_d64_windows = None;
@@ -1036,7 +1008,7 @@ impl Flash {
         &mut self,
         offsets: &[u32],
         max_rows: u32,
-        name: &str,
+        name: &'static str,
         tile: u32,
         shared: u32,
     ) -> Result<()> {
@@ -1048,47 +1020,50 @@ impl Flash {
             count <= max_grid_z && tiles <= max_grid_x,
             "attention windows exceed device grid limits"
         );
-        let module = if cfg!(feature = "rocm") {
-            "attention"
-        } else {
-            "attention_native"
-        };
-        let module = super::cubin::module(ctx, module)?;
-        let load = |symbol: &str| {
-            module
-                .load_function(symbol)
-                .with_context(|| format!("load {symbol}"))
-        };
-        let function = load(name)?;
-        let set_dynamic = shared > self.shared;
-        let active = check_native_function(ctx, &function, name, 128, shared, set_dynamic)?;
-        #[cfg(feature = "cuda")]
-        if name == VAE_D64_SINGLE_PV || name == VAE_D64_SINGLE_PV_Q128 {
-            let residual = load(VAE_D64_WINDOWS)?;
-            let previous =
-                check_native_function(ctx, &residual, VAE_D64_WINDOWS, 128, self.shared, false)?;
-            ensure!(
-                active * i64::from(tile) >= previous * 64,
-                "{name} resident Q rows/SM {} below {VAE_D64_WINDOWS} {}",
-                active * i64::from(tile),
-                previous * 64
-            );
+        let already_bound = self
+            .windows
+            .as_ref()
+            .is_some_and(|w| w.symbol == name && w.shared == shared)
+            && self.native.len() >= 2;
+        if !already_bound {
+            let function = self.modules.bind_native(name)?;
+            let set_dynamic = shared > self.shared;
+            let active = check_native_function(ctx, &function, name, 128, shared, set_dynamic)?;
+            #[cfg(feature = "cuda")]
+            if name == VAE_D64_SINGLE_PV || name == VAE_D64_SINGLE_PV_Q128 {
+                let residual = self.modules.bind_native(VAE_D64_WINDOWS)?;
+                let previous = check_native_function(
+                    ctx,
+                    &residual,
+                    VAE_D64_WINDOWS,
+                    128,
+                    self.shared,
+                    false,
+                )?;
+                ensure!(
+                    active * i64::from(tile) >= previous * 64,
+                    "{name} resident Q rows/SM {} below {VAE_D64_WINDOWS} {}",
+                    active * i64::from(tile),
+                    previous * 64
+                );
+            }
+            #[cfg(feature = "rocm")]
+            let _ = active;
+            if self.native.len() == 1 {
+                self.native.push(function);
+            } else {
+                self.native[1] = function;
+            }
         }
-        #[cfg(feature = "rocm")]
-        let _ = active;
         let offsets = self.stream.clone_htod(offsets)?;
-        if self.native.len() == 1 {
-            self.native.push(function);
-        } else {
-            self.native[1] = function;
-        }
-        self.windows = Some(Windows {
+        self.windows = Some(Box::new(Windows {
+            symbol: name,
             offsets,
             rows,
             count,
             tiles,
             shared,
-        });
+        }));
         Ok(())
     }
 

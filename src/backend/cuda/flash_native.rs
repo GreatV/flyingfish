@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream};
+use crate::backend::gpu::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream};
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
@@ -26,57 +26,104 @@ pub(super) struct Sm90Prefill {
     pub(super) symmetric: Option<CudaFunction>,
 }
 
-#[cfg(feature = "cuda")]
-pub(super) fn load_sm90_function(
-    ctx: &Arc<crate::backend::gpu::CudaContext>,
-    optin: usize,
-    name: &str,
-    dynamic_shared: u32,
-) -> Result<CudaFunction> {
-    use cudarc::driver::sys::CUfunction_attribute as F;
-    let module = super::super::cubin::module(ctx, "attention_sm90")?;
-    let function = module
-        .load_function(name)
-        .with_context(|| format!("load {name}"))?;
-    let shared = function
-        .get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
-        .with_context(|| format!("{name} SHARED_SIZE_BYTES"))?;
-    let local = function
-        .get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)
-        .with_context(|| format!("{name} LOCAL_SIZE_BYTES"))?;
-    let registers = function
-        .get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)
-        .with_context(|| format!("{name} NUM_REGS"))?;
-    ensure!(
-        local == 0 && (1..=255).contains(&registers),
-        "{name} resource limit: registers={registers} local={local}"
-    );
-    let total_smem = usize::try_from(shared)?
-        .checked_next_multiple_of(1024)
-        .and_then(|aligned| aligned.checked_add(dynamic_shared as usize))
-        .context("sm90 attention shared memory overflow")?;
-    ensure!(
-        total_smem <= optin,
-        "{name} shared memory {total_smem} exceeds opt-in limit {optin}"
-    );
-    super::super::set_max_dynamic_shared_bytes(&function, dynamic_shared)?;
-    let active = function
-        .occupancy_max_active_blocks_per_multiprocessor(384, dynamic_shared as usize, None)
-        .with_context(|| format!("{name} active blocks per SM"))?;
-    ensure!(active > 0, "{name} has zero active blocks per SM");
-    if crate::backend::diagnostics_enabled() {
-        eprintln!(
-            "{}",
-            serde_json::json!({"attention_sm90": {
-                "symbol": name,
-                "registers": registers,
-                "local_bytes": local,
-                "dynamic_shared_bytes": dynamic_shared,
-                "resident_blocks": active
-            }})
-        );
+const NATIVE_MODULE: &str = if cfg!(feature = "rocm") {
+    "attention"
+} else {
+    "attention_native"
+};
+
+/// Resolved attention modules for one `Flash` instance; none of these modules uses `ff_fp16_store_fault`.
+pub(super) struct FlashModules {
+    native: Arc<CudaModule>,
+    #[cfg(feature = "cuda")]
+    sm90: Option<Arc<CudaModule>>,
+}
+
+impl FlashModules {
+    pub(super) fn open(ctx: &Arc<CudaContext>) -> Result<Self> {
+        Ok(Self {
+            native: super::super::cubin::module(ctx, NATIVE_MODULE)?,
+            #[cfg(feature = "cuda")]
+            sm90: None,
+        })
     }
-    Ok(function)
+
+    pub(super) fn bind_native(&self, symbol: &str) -> Result<CudaFunction> {
+        super::super::cubin::bind(&self.native, NATIVE_MODULE, symbol)
+    }
+
+    pub(super) fn sink_rescale(&self, ctx: &Arc<CudaContext>) -> Result<[CudaFunction; 2]> {
+        #[cfg(feature = "cuda")]
+        let module = super::super::cubin::module(ctx, "attention")?;
+        #[cfg(feature = "cuda")]
+        let module = &module;
+        #[cfg(feature = "rocm")]
+        let module = {
+            let _ = ctx;
+            &self.native
+        };
+        Ok([
+            super::super::cubin::bind(module, "attention", "attention_sink_rescale")?,
+            super::super::cubin::bind(module, "attention", "attention_sink_rescale_f32")?,
+        ])
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn bind_sm90(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        optin: usize,
+        name: &str,
+        dynamic_shared: u32,
+    ) -> Result<CudaFunction> {
+        use cudarc::driver::sys::CUfunction_attribute as F;
+        let module = match &self.sm90 {
+            Some(module) => module,
+            None => self
+                .sm90
+                .insert(super::super::cubin::module(ctx, "attention_sm90")?),
+        };
+        let function = super::super::cubin::bind(module, "attention_sm90", name)?;
+        let shared = function
+            .get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+            .with_context(|| format!("{name} SHARED_SIZE_BYTES"))?;
+        let local = function
+            .get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)
+            .with_context(|| format!("{name} LOCAL_SIZE_BYTES"))?;
+        let registers = function
+            .get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)
+            .with_context(|| format!("{name} NUM_REGS"))?;
+        ensure!(
+            local == 0 && (1..=255).contains(&registers),
+            "{name} resource limit: registers={registers} local={local}"
+        );
+        let total_smem = usize::try_from(shared)?
+            .checked_next_multiple_of(1024)
+            .and_then(|aligned| aligned.checked_add(dynamic_shared as usize))
+            .context("sm90 attention shared memory overflow")?;
+        ensure!(
+            total_smem <= optin,
+            "{name} shared memory {total_smem} exceeds opt-in limit {optin}"
+        );
+        super::super::set_max_dynamic_shared_bytes(&function, dynamic_shared)?;
+        let active = function
+            .occupancy_max_active_blocks_per_multiprocessor(384, dynamic_shared as usize, None)
+            .with_context(|| format!("{name} active blocks per SM"))?;
+        ensure!(active > 0, "{name} has zero active blocks per SM");
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"attention_sm90": {
+                    "symbol": name,
+                    "registers": registers,
+                    "local_bytes": local,
+                    "dynamic_shared_bytes": dynamic_shared,
+                    "resident_blocks": active
+                }})
+            );
+        }
+        Ok(function)
+    }
 }
 
 pub(super) struct Split {
@@ -256,18 +303,45 @@ pub(super) fn split_extent(
     Ok((capacity.div_ceil(chunk), chunk))
 }
 
+impl Split {
+    pub(super) fn partial_resident_units(ctx: &Arc<CudaContext>) -> Result<(usize, usize)> {
+        let partial = FlashModules::open(ctx)?.bind_native("attention_partial_d512")?;
+        #[cfg(feature = "cuda")]
+        {
+            use cudarc::driver::sys::CUdevice_attribute as A;
+            let partial_shared = d512_dynamic_shared_bytes(super::super::cubin::capability(ctx)?);
+            super::super::set_max_dynamic_shared_bytes(&partial, partial_shared)?;
+            let resident = partial.occupancy_max_active_blocks_per_multiprocessor(
+                128,
+                partial_shared as usize,
+                None,
+            )? as usize;
+            Ok((
+                resident,
+                usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?,
+            ))
+        }
+        #[cfg(feature = "rocm")]
+        {
+            let resident =
+                partial.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? as usize;
+            Ok((resident, usize::try_from(ctx.properties.compute_units)?))
+        }
+    }
+}
+
 #[cfg(feature = "rocm")]
 impl Split {
     pub(super) fn new(
         stream: &Arc<CudaStream>,
+        modules: &FlashModules,
         rows: usize,
         heads: usize,
         capacity: usize,
     ) -> Result<Self> {
         let ctx = stream.context();
-        let module = super::super::cubin::module(ctx, "attention")?;
-        let partial = module.load_function("attention_partial_d512")?;
-        let merge = module.load_function("attention_merge_d512")?;
+        let partial = modules.bind_native("attention_partial_d512")?;
+        let merge = modules.bind_native("attention_merge_d512")?;
         for function in [&partial, &merge] {
             check_native_function(ctx, function, "attention_d512_split", 128, 0, true)?;
         }
@@ -323,15 +397,15 @@ pub(super) const fn d512_dynamic_shared_bytes(sm: u32) -> u32 {
 impl Split {
     pub(super) fn new(
         stream: &Arc<CudaStream>,
+        modules: &FlashModules,
         rows: usize,
         heads: usize,
         capacity: usize,
     ) -> Result<Self> {
         use cudarc::driver::sys::CUdevice_attribute as A;
         let ctx = stream.context();
-        let module = super::super::cubin::module(ctx, "attention_native")?;
-        let partial = module.load_function("attention_partial_d512")?;
-        let merge = module.load_function("attention_merge_d512")?;
+        let partial = modules.bind_native("attention_partial_d512")?;
+        let merge = modules.bind_native("attention_merge_d512")?;
         let partial_shared = d512_dynamic_shared_bytes(super::super::cubin::capability(ctx)?);
         for (function, shared) in [(&partial, partial_shared), (&merge, 0)] {
             check_native_function(ctx, function, "attention_d512_split", 128, shared, true)?;
@@ -401,10 +475,7 @@ impl Flash {
             2 => "attention_prefill_d96_bidirectional_f16_padded",
             _ => anyhow::bail!("unknown F16 attention reference {reference}"),
         };
-        self.native = vec![
-            super::super::cubin::module(self.stream.context(), "attention_native")?
-                .load_function(name)?,
-        ];
+        self.native = vec![self.modules.bind_native(name)?];
         self.shared = if reference == 2 { 49_152 } else { 36_864 };
         Ok(())
     }
@@ -517,9 +588,8 @@ impl Flash {
         );
         const SHARED: u32 = 49_152;
         if self.rows_bidir.is_none() {
-            let module = super::super::cubin::module(ctx, "attention_native")?;
             let name = "attention_prefill_d128_bidirectional_rows";
-            let function = module.load_function(name)?;
+            let function = self.modules.bind_native(name)?;
             check_native_function(ctx, &function, name, 128, SHARED, true)?;
             self.rows_bidir = Some(function);
         }
