@@ -364,6 +364,7 @@ impl IdolUnifiedBlock {
 }
 
 struct IdolSharedKernels {
+    bias_fill: CudaFunction,
     bias_f32: CudaFunction,
     bias_f16: CudaFunction,
     ln_f16: CudaFunction,
@@ -399,29 +400,34 @@ impl IdolSharedKernels {
         let mod_m = cubin::module(&device.ctx, "modulate")?;
         let samp = cubin::module(&device.ctx, "sample")?;
         Ok(Self {
-            bias_f32: vis.load_function("vision_bias_f32")?,
-            bias_f16: q38.load_function("q38_bias_add_f16")?,
-            ln_f16: q38.load_function("q38_layer_norm_f16")?,
-            ln_f16_to_f32: q38.load_function("q38_layer_norm_f16_to_f32")?,
-            gelu_f16: q38.load_function("q38_gelu_f16")?,
-            gelu_f32: q38.load_function("q38_gelu_f32")?,
-            silu_row_f32: vis.load_function("vision_add_row_silu_f32")?,
-            silu_mul_split_f32: act.load_function("silu_mul_split_f32")?,
-            downcast_f32_to_f16: vis.load_function("vision_downcast_f32_to_f16_checked")?,
-            sinusoidal_f32: vis.load_function("sinusoidal_embed_f32")?,
-            pcd_pos_f32: vis.load_function("pcd_pos_embed_f32")?,
-            qkv_unpack_hm_f16: vis.load_function("qkv_unpack_hm_f16")?,
-            rope_pair_rows_3d: rope.load_function("rope_pair_rows_3d")?,
-            rope_pair_tail_f16: rope.load_function("rope_pair_tail_f16")?,
-            l2_norm_scale_f16: norm.load_function("l2_norm_scale_f16")?,
-            row_modulate_f16: mod_m.load_function("row_modulate_f16")?,
-            row_gated_add_f16: mod_m.load_function("row_gated_add_f16")?,
-            row_modulate_f32: mod_m.load_function("row_modulate_f32")?,
-            residual_f16: norm.load_function("residual_f16")?,
-            add_scale_f32: q38.load_function("add_scale_f32")?,
-            philox_uniform_f32: samp.load_function("philox_uniform_f32")?,
-            philox_normal_f32: samp.load_function("philox_normal_f32")?,
-            philox_normal_bf16: samp.load_function("philox_normal_bf16")?,
+            bias_fill: cubin::bind(&q38, "q38_common", "q38_bias_fill_f16")?,
+            bias_f32: cubin::bind(&vis, "vision_ops", "vision_bias_f32")?,
+            bias_f16: cubin::bind(&q38, "q38_common", "q38_bias_add_f16")?,
+            ln_f16: cubin::bind(&q38, "q38_common", "q38_layer_norm_f16")?,
+            ln_f16_to_f32: cubin::bind(&q38, "q38_common", "q38_layer_norm_f16_to_f32")?,
+            gelu_f16: cubin::bind(&q38, "q38_common", "q38_gelu_f16")?,
+            gelu_f32: cubin::bind(&q38, "q38_common", "q38_gelu_f32")?,
+            silu_row_f32: cubin::bind(&vis, "vision_ops", "vision_add_row_silu_f32")?,
+            silu_mul_split_f32: cubin::bind(&act, "act", "silu_mul_split_f32")?,
+            downcast_f32_to_f16: cubin::bind(
+                &vis,
+                "vision_ops",
+                "vision_downcast_f32_to_f16_checked",
+            )?,
+            sinusoidal_f32: cubin::bind(&vis, "vision_ops", "sinusoidal_embed_f32")?,
+            pcd_pos_f32: cubin::bind(&vis, "vision_ops", "pcd_pos_embed_f32")?,
+            qkv_unpack_hm_f16: cubin::bind(&vis, "vision_ops", "qkv_unpack_hm_f16")?,
+            rope_pair_rows_3d: cubin::bind(&rope, "rope", "rope_pair_rows_3d")?,
+            rope_pair_tail_f16: cubin::bind(&rope, "rope", "rope_pair_tail_f16")?,
+            l2_norm_scale_f16: cubin::bind(&norm, "norm", "l2_norm_scale_f16")?,
+            row_modulate_f16: cubin::bind(&mod_m, "modulate", "row_modulate_f16")?,
+            row_gated_add_f16: cubin::bind(&mod_m, "modulate", "row_gated_add_f16")?,
+            row_modulate_f32: cubin::bind(&mod_m, "modulate", "row_modulate_f32")?,
+            residual_f16: cubin::bind(&norm, "norm", "residual_f16")?,
+            add_scale_f32: cubin::bind(&q38, "q38_common", "add_scale_f32")?,
+            philox_uniform_f32: cubin::bind(&samp, "sample", "philox_uniform_f32")?,
+            philox_normal_f32: cubin::bind(&samp, "sample", "philox_normal_f32")?,
+            philox_normal_bf16: cubin::bind(&samp, "sample", "philox_normal_bf16")?,
         })
     }
 
@@ -604,12 +610,13 @@ pub struct IdolDenoiser {
     shift_table: CudaSlice<f32>,
     out_layer: BiasedWeight<f32>,
     cam_out_layer: BiasedWeight<f32>,
-    kernels: IdolSharedKernels,
+    kernels: Arc<IdolSharedKernels>,
 }
 
 impl IdolDenoiser {
-    pub(crate) fn load(
+    fn load(
         device: &Device,
+        kernels: Arc<IdolSharedKernels>,
         args: IdolDenoiserArgs,
         header: SafetensorsHeader,
         safetensors_bytes: &[u8],
@@ -620,7 +627,6 @@ impl IdolDenoiser {
             "unsupported cfg_batch {cfg_batch}"
         );
         let s = &device.stream;
-        let kernels = IdolSharedKernels::new(device)?;
         let mut loader = SafetensorsLoader::from_header(header, safetensors_bytes)?;
         let t_mlp0 = BiasedWeight::<f32>::load_f32(
             &mut loader,
@@ -1860,19 +1866,18 @@ pub struct IdolOctreeDecoder {
     adaln_modulation: BiasedWeight<f32>,
     blocks: Vec<IdolCrossOnlyBlock>,
     out_proj: BiasedWeight<f32>,
-    kernels: IdolSharedKernels,
-    bias_fill: CudaFunction,
+    kernels: Arc<IdolSharedKernels>,
 }
 
 impl IdolOctreeDecoder {
-    pub(crate) fn load(
+    fn load(
         device: &Device,
+        kernels: Arc<IdolSharedKernels>,
         args: IdolOctreeDecoderArgs,
         header: SafetensorsHeader,
         safetensors_bytes: &[u8],
     ) -> Result<(Self, IdolOctreeWorkspace)> {
         let s = &device.stream;
-        let kernels = IdolSharedKernels::new(device)?;
         let mut loader = SafetensorsLoader::from_header(header, safetensors_bytes)?;
         let in_proj =
             BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3], &kernels.bias_f32)?;
@@ -2022,8 +2027,6 @@ impl IdolOctreeDecoder {
                 blocks,
                 out_proj,
                 kernels,
-                bias_fill: cubin::module(&device.ctx, "q38_common")?
-                    .load_function("q38_bias_fill_f16")?,
             },
             ws,
         ))
@@ -2063,7 +2066,7 @@ impl IdolOctreeDecoder {
                        input: Tensor<half::f16, 2>,
                        output: &mut TensorMut<half::f16, 2>| {
             blas.linear_f16_biased_with_fill(
-                &self.bias_fill,
+                &self.kernels.bias_fill,
                 dense(&weight.weight, s, weight.shape)?,
                 dense(&weight.bias, s, [weight.shape[0]])?,
                 input,
@@ -2763,18 +2766,18 @@ pub struct IdolGaussianDecoder {
     out_proj: BiasedWeight<f32>,
     pub points_offset_perturbation: Vec<f32>,
     pub base_offset_scale: f32,
-    kernels: IdolSharedKernels,
+    kernels: Arc<IdolSharedKernels>,
 }
 
 impl IdolGaussianDecoder {
-    pub(crate) fn load(
+    fn load(
         device: &Device,
+        kernels: Arc<IdolSharedKernels>,
         args: IdolGaussianDecoderArgs,
         header: SafetensorsHeader,
         safetensors_bytes: &[u8],
     ) -> Result<(Self, IdolGaussianWorkspace)> {
         let s = &device.stream;
-        let kernels = IdolSharedKernels::new(device)?;
         let mut loader = SafetensorsLoader::from_header(header, safetensors_bytes)?;
         let in_proj =
             BiasedWeight::<f32>::load_f32(&mut loader, s, "in_proj", [1024, 3], &kernels.bias_f32)?;
@@ -3463,19 +3466,27 @@ impl IdolPipelineRuntime {
                 vae_dir,
                 vae_reserve_bytes,
             )?;
+            let kernels = Arc::new(IdolSharedKernels::new(&device)?);
             let (denoiser, denoiser_ws) = IdolDenoiser::load(
                 &device,
+                kernels.clone(),
                 cfg.denoiser.args.clone(),
                 den_header,
                 &den_mmap,
                 cfg_batch,
             )?;
 
-            let (octree, octree_ws) =
-                IdolOctreeDecoder::load(&device, cfg.decoder.args.clone(), oct_header, &oct_mmap)?;
+            let (octree, octree_ws) = IdolOctreeDecoder::load(
+                &device,
+                kernels.clone(),
+                cfg.decoder.args.clone(),
+                oct_header,
+                &oct_mmap,
+            )?;
 
             let (gaussian, gaussian_ws) = IdolGaussianDecoder::load(
                 &device,
+                kernels,
                 cfg.decoder_gs.args.clone(),
                 gs_header,
                 &gs_mmap,

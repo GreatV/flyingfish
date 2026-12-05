@@ -45,7 +45,25 @@ fn face_counts_from_offsets(mut offsets: Vec<u64>) -> Vec<u64> {
     offsets
 }
 
+struct VoxelKernels {
+    count: CudaFunction,
+    emit: CudaFunction,
+    scan: SparseScan,
+}
+
+impl VoxelKernels {
+    fn bind(d: &Device) -> Result<Self> {
+        let module = cubin::module(&d.ctx, "vision_ops")?;
+        Ok(Self {
+            count: cubin::bind(&module, "vision_ops", "triangle_box_count")?,
+            emit: cubin::bind(&module, "vision_ops", "triangle_box_emit")?,
+            scan: SparseScan::new(module),
+        })
+    }
+}
+
 struct VoxelMesh<'a> {
+    kernels: Option<VoxelKernels>,
     vertices: &'a [f32],
     faces: CudaSlice<i32>,
     center: [f32; 3],
@@ -92,6 +110,9 @@ impl<'a> VoxelMesh<'a> {
             .context("triangle workspace overflow")?;
         d.workspace_budget(budget[0], budget[1], size_of_val(mesh.faces.as_slice()))?;
         Ok(Self {
+            kernels: (!d.info.arch.fp16_stored_half())
+                .then(|| VoxelKernels::bind(d))
+                .transpose()?,
             vertices: &mesh.vertices,
             faces: d.stream.clone_htod(&mesh.faces)?,
             center,
@@ -114,13 +135,13 @@ pub fn triangle_voxels(
         resolution > 0 && resolution <= 2048 && pad < resolution.div_ceil(2),
         "invalid triangle voxel grid"
     );
-    let mesh = VoxelMesh::upload(d, mesh, budget)?;
-    voxelize(d, &mesh, resolution, pad, capacity, budget)
+    let mut mesh = VoxelMesh::upload(d, mesh, budget)?;
+    voxelize(d, &mut mesh, resolution, pad, capacity, budget)
 }
 
 fn voxelize(
     d: &Device,
-    mesh: &VoxelMesh<'_>,
+    mesh: &mut VoxelMesh<'_>,
     resolution: u32,
     pad: u32,
     capacity: usize,
@@ -149,10 +170,13 @@ fn voxelize(
     let vertices = d.stream.clone_htod(&normalized)?;
     drop(normalized);
     let counts = d.stream.alloc_zeros::<u64>(faces)?;
-    let module = cubin::module(&d.ctx, "vision_ops")?;
+    let kernels = match &mut mesh.kernels {
+        Some(kernels) => kernels,
+        None => &mut VoxelKernels::bind(d)?,
+    };
     unsafe {
         d.stream
-            .launch_builder(&module.load_function("triangle_box_count")?)
+            .launch_builder(&kernels.count)
             .arg(&vertices)
             .arg(&mesh.faces)
             .arg(&face_count)
@@ -160,7 +184,7 @@ fn voxelize(
             .arg(&counts)
             .launch(flat(faces))?;
     }
-    let offsets = exclusive_scan(d, &counts)?;
+    let offsets = kernels.scan.run(d, &counts)?;
     let host_offsets = d.stream.clone_dtoh(&offsets)?;
     let max_face = largest_face(&host_offsets)?;
     let total = usize::try_from(*host_offsets.last().context("triangle scan missing total")?)?;
@@ -187,7 +211,6 @@ fn voxelize(
     );
     let keys = d.stream.alloc_zeros::<u64>(tile)?;
     let owners = d.stream.alloc_zeros::<u32>(tile)?;
-    let emit = module.load_function("triangle_box_emit")?;
     let mut records = Vec::with_capacity(total);
     let mut first = 0;
     while first < faces {
@@ -199,7 +222,7 @@ fn voxelize(
         let n = usize::try_from(host_offsets[end] - base)?;
         unsafe {
             d.stream
-                .launch_builder(&emit)
+                .launch_builder(&kernels.emit)
                 .arg(&vertices)
                 .arg(&mesh.faces)
                 .arg(&u32::try_from(first)?)
@@ -281,7 +304,7 @@ pub fn adaptive_mesh_support(
         (7..=2048).contains(&nominal) && limit > 0,
         "invalid adaptive surface grid/budget"
     );
-    let mesh = VoxelMesh::upload(d, mesh, budget)?;
+    let mut mesh = VoxelMesh::upload(d, mesh, budget)?;
     let mut scale = 1.0f64;
     let mut attempt = 0;
     loop {
@@ -291,7 +314,7 @@ pub fn adaptive_mesh_support(
             "adaptive surface grid exhausted {attempt} attempts from {nominal} for {limit} sites"
         );
         attempt += 1;
-        let voxels = voxelize(d, &mesh, resolution, 3, capacity, budget)?;
+        let voxels = voxelize(d, &mut mesh, resolution, 3, capacity, budget)?;
         let rows = voxels.sites.coordinates().len();
         println!(
             "ADAPTIVE_SURFACE_GRID attempt={attempt} nominal={nominal} resolution={resolution} rows={rows} limit={limit}"
@@ -621,34 +644,78 @@ impl BatchGroupNorm {
     }
 }
 
-pub(crate) fn exclusive_scan(d: &Device, counts: &CudaSlice<u64>) -> Result<CudaSlice<u64>> {
-    let count = u32::try_from(counts.len())?;
-    ensure!(count > 0, "empty sparse prefix scan");
-    let blocks = counts.len().div_ceil(1024);
-    let output = d.stream.alloc_zeros::<u64>(counts.len() + 1)?;
-    let totals = d.stream.alloc_zeros::<u64>(blocks)?;
-    let module = cubin::module(&d.ctx, "vision_ops")?;
-    unsafe {
-        d.stream
-            .launch_builder(&module.load_function("exclusive_scan_u64")?)
-            .arg(counts)
-            .arg(&output)
-            .arg(&totals)
-            .arg(&count)
-            .launch(grid(blocks, 256))?;
-    }
-    if blocks > 1 {
-        let offsets = exclusive_scan(d, &totals)?;
-        unsafe {
-            d.stream
-                .launch_builder(&module.load_function("add_scan_offsets_u64")?)
-                .arg(&output)
-                .arg(&offsets)
-                .arg(&count)
-                .launch(flat(counts.len() + 1))?;
+struct SparseScan {
+    module: Arc<CudaModule>,
+    blocks: Option<CudaFunction>,
+    offsets: Option<CudaFunction>,
+}
+
+impl SparseScan {
+    fn new(module: Arc<CudaModule>) -> Self {
+        Self {
+            module,
+            blocks: None,
+            offsets: None,
         }
     }
-    Ok(output)
+
+    fn run(&mut self, d: &Device, counts: &CudaSlice<u64>) -> Result<CudaSlice<u64>> {
+        if d.info.arch.fp16_stored_half() {
+            Self::new(cubin::module(&d.ctx, "vision_ops")?).run_level(d, counts)
+        } else {
+            self.run_level(d, counts)
+        }
+    }
+
+    fn run_level(&mut self, d: &Device, counts: &CudaSlice<u64>) -> Result<CudaSlice<u64>> {
+        let count = u32::try_from(counts.len())?;
+        ensure!(count > 0, "empty sparse prefix scan");
+        let blocks = counts.len().div_ceil(1024);
+        let output = d.stream.alloc_zeros::<u64>(counts.len() + 1)?;
+        let totals = d.stream.alloc_zeros::<u64>(blocks)?;
+        let scan = match &self.blocks {
+            Some(scan) => scan,
+            None => self.blocks.insert(cubin::bind(
+                &self.module,
+                "vision_ops",
+                "exclusive_scan_u64",
+            )?),
+        };
+        unsafe {
+            d.stream
+                .launch_builder(scan)
+                .arg(counts)
+                .arg(&output)
+                .arg(&totals)
+                .arg(&count)
+                .launch(grid(blocks, 256))?;
+        }
+        if blocks > 1 {
+            let offsets = self.run(d, &totals)?;
+            let add = match &self.offsets {
+                Some(add) => add,
+                None => self.offsets.insert(cubin::bind(
+                    &self.module,
+                    "vision_ops",
+                    "add_scan_offsets_u64",
+                )?),
+            };
+            unsafe {
+                d.stream
+                    .launch_builder(add)
+                    .arg(&output)
+                    .arg(&offsets)
+                    .arg(&count)
+                    .launch(flat(counts.len() + 1))?;
+            }
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn exclusive_scan(d: &Device, counts: &CudaSlice<u64>) -> Result<CudaSlice<u64>> {
+    SparseScan::new(cubin::module(&d.ctx, "vision_ops")?).run_level(d, counts)
 }
 
 fn upload_sites(d: &Device, sites: &SparseSites) -> Result<[CudaSlice<i32>; 2]> {
@@ -720,7 +787,8 @@ pub(crate) fn cube_mesh(
             .launch(flat(rows))?;
     }
     drop(masks);
-    let offsets = exclusive_scan(d, &counts)?;
+    let mut scan = SparseScan::new(module.clone());
+    let offsets = scan.run(d, &counts)?;
     drop(counts);
     let vertices_count = d.stream.clone_dtoh(&offsets.slice(rows..rows + 1))?[0];
     ensure!(
@@ -782,7 +850,7 @@ pub(crate) fn cube_mesh(
     );
     compact_quads(
         d,
-        &module,
+        &mut scan,
         vertices,
         quads,
         face_counts,
@@ -903,7 +971,7 @@ pub(crate) fn mesh_from_dual(
     drop(sites);
     compact_quads(
         d,
-        &module,
+        &mut SparseScan::new(module),
         vertices,
         quads,
         counts,
@@ -914,7 +982,7 @@ pub(crate) fn mesh_from_dual(
 
 fn compact_quads(
     d: &Device,
-    module: &Arc<CudaModule>,
+    scan: &mut SparseScan,
     vertices: CudaSlice<f32>,
     quads: CudaSlice<i32>,
     counts: CudaSlice<u64>,
@@ -928,7 +996,7 @@ fn compact_quads(
         vertices.len().is_multiple_of(3) && quads.len() == edges * 4,
         "invalid quad mesh extents"
     );
-    let offsets = exclusive_scan(d, &counts)?;
+    let offsets = scan.run(d, &counts)?;
     drop(counts);
     let total = d.stream.clone_dtoh(&offsets.slice(edges..edges + 1))?[0];
     ensure!(
@@ -959,7 +1027,7 @@ fn compact_quads(
             let diagonal = d.stream.alloc_zeros::<u8>(edges)?;
             unsafe {
                 d.stream
-                    .launch_builder(&module.load_function("quad_diagonal_f32")?)
+                    .launch_builder(&scan.module.load_function("quad_diagonal_f32")?)
                     .arg(&quads)
                     .arg(&offsets)
                     .arg(&weights)
@@ -974,7 +1042,7 @@ fn compact_quads(
     let faces = d.stream.alloc_zeros::<i32>(face_elements)?;
     unsafe {
         d.stream
-            .launch_builder(&module.load_function("sparse_face_compact")?)
+            .launch_builder(&scan.module.load_function("sparse_face_compact")?)
             .arg(&quads)
             .arg(&offsets)
             .arg(&diagonal)
