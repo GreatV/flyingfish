@@ -21,8 +21,6 @@ pub(super) struct Runtime {
     prefix: usize,
     meta: CudaSlice<i32>,
     embed: CudaFunction,
-    rotary: CudaFunction,
-    common: CommonOpsRef,
     program: Vec<(bool, usize)>,
     vision: VisionRuntime,
     vision_attention: Flash,
@@ -197,7 +195,7 @@ struct VisionRuntime {
     #[cfg(test)]
     projector_calls: std::cell::Cell<usize>,
     rope_2d: CudaFunction,
-    kv_write: CudaFunction,
+    rotary: CudaFunction,
     upcast: CudaFunction,
     bias: CudaFunction,
     bias_gelu: CudaFunction,
@@ -250,7 +248,8 @@ impl VisionRuntime {
         let rope = cubin::module(ctx, "rope")?;
         let vision = cubin::module(ctx, "vision_ops")?;
         let mut ops = Ops::new_with_swiglu_rounding(ctx, crate::model_spec::SwigluRounding::Twice)?;
-        ops.add_norm = cubin::module(ctx, "norm")?.load_function("add_rmsnorm_bf16")?;
+        let norm = cubin::module(ctx, "norm")?;
+        ops.add_norm = cubin::bind(&norm, "norm", "add_rmsnorm_bf16")?;
         Ok(Self {
             #[cfg(test)]
             reinjection_calls: std::cell::Cell::new(0),
@@ -258,16 +257,16 @@ impl VisionRuntime {
             encoder_calls: std::cell::Cell::new(0),
             #[cfg(test)]
             projector_calls: std::cell::Cell::new(0),
-            rope_2d: rope.load_function("rope_2d_qk")?,
-            kv_write: rope.load_function("kv_write")?,
-            upcast: vision.load_function("vision_upcast_f32")?,
-            bias: vision.load_function("vision_bias_f32")?,
-            bias_gelu: vision.load_function("vision_bias_gelu_f32")?,
-            rms_scale: vision.load_function("vision_rms_scale_f32")?,
-            add_row_silu: vision.load_function("vision_add_row_silu_f32")?,
-            gate_round: vision.load_function("vision_gate_round_bf16")?,
-            masked_mean: vision.load_function("vision_masked_mean_bf16")?,
-            anchor: vision.load_function("vision_anchor_reinject_bf16")?,
+            rope_2d: cubin::bind(&rope, "rope", "rope_2d_qk")?,
+            rotary: cubin::bind(&rope, "rope", "rope_table_kv")?,
+            upcast: cubin::bind(&vision, "vision_ops", "vision_upcast_f32")?,
+            bias: cubin::bind(&vision, "vision_ops", "vision_bias_f32")?,
+            bias_gelu: cubin::bind(&vision, "vision_ops", "vision_bias_gelu_f32")?,
+            rms_scale: cubin::bind(&vision, "vision_ops", "vision_rms_scale_f32")?,
+            add_row_silu: cubin::bind(&vision, "vision_ops", "vision_add_row_silu_f32")?,
+            gate_round: cubin::bind(&vision, "vision_ops", "vision_gate_round_bf16")?,
+            masked_mean: cubin::bind(&vision, "vision_ops", "vision_masked_mean_bf16")?,
+            anchor: cubin::bind(&vision, "vision_ops", "vision_anchor_reinject_bf16")?,
             common: CommonOpsRef::new(ctx)?,
             ops,
         })
@@ -387,7 +386,7 @@ impl VisionRuntime {
                     .arg(&4096i32)
                     .arg(&1_000_000.0f32)
                     .launch(flat(rows * 24 * 64))?;
-                s.launch_builder(&self.kv_write)
+                s.launch_builder(&self.ops.kv_write)
                     .arg(&work.qkv)
                     .arg(&mut work.k)
                     .arg(&mut work.v)
@@ -733,6 +732,7 @@ impl Engine {
             merge_threads: 128,
         };
         let decode = Attention::new(&device.ctx, s, &config, capacity, plan)?;
+        let embed = cubin::module(&device.ctx, "embed")?;
         let recurrent = Runtime {
             initial,
             high: s.alloc_zeros(rows * config.hidden_size)?,
@@ -743,9 +743,7 @@ impl Engine {
             prefix: 0,
             // Elementwise metadata spans the workspace; attention uses the request prefix.
             meta: s.clone_htod(&[0i32, rows as i32, rows as i32, capacity as i32, 1, 0, 0, 0])?,
-            embed: cubin::module(&device.ctx, "embed")?.load_function("embed_scale_broadcast")?,
-            rotary: cubin::module(&device.ctx, "rope")?.load_function("rope_table_kv")?,
-            common: CommonOpsRef::new(&device.ctx)?,
+            embed: cubin::bind(&embed, "embed", "embed_scale_broadcast")?,
             program: (0..8).map(|call| (call % 4 == 3, call * 16)).collect(),
             vision: VisionRuntime::new(&device.ctx)?,
             vision_attention: Flash::new(s.clone(), 2048, 16, 8, 128)?,
@@ -1119,7 +1117,7 @@ impl Engine {
                 let slot = if r.control == 6 { slot % 32 } else { slot };
                 let kv = &mut self.state.kv[slot];
                 unsafe {
-                    s.launch_builder(&r.rotary)
+                    s.launch_builder(&r.vision.rotary)
                         .arg(&mut w.qkv)
                         .arg(&mut kv.k)
                         .arg(&mut kv.v)
@@ -1204,9 +1202,13 @@ impl Engine {
                 if bypass {
                     s.memcpy_dtod(&w.attn.slice(..rows * h), &mut w.n.slice_mut(..rows * h))?;
                 } else {
-                    r.common
-                        .gate
-                        .sigmoid_mul(s, domain, attn, gate, &mut TensorMut(gated))?;
+                    r.vision.common.gate.sigmoid_mul(
+                        s,
+                        domain,
+                        attn,
+                        gate,
+                        &mut TensorMut(gated),
+                    )?;
                 }
                 linear(
                     &self.blas,

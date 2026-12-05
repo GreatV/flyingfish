@@ -540,18 +540,21 @@ impl EncoderAudioRuntime {
         let head_dim = h / a.heads;
         let s = &device.stream;
         let module = cubin::module(&device.ctx, "vision_ops")?;
-        let common_module = cubin::module(&device.ctx, "q38_common")?;
+        let attention = cubin::module(&device.ctx, "attention")?;
+        let io = cubin::module(&device.ctx, "q38_vision_io")?;
         let ops = AudioOps {
-            patch: module.load_function("masked_strided_patch_bf16")?,
-            activation: module.load_function("activation_bf16")?,
-            depthwise: module.load_function("causal_depthwise_conv_bf16")?,
-            attention: cubin::module(&device.ctx, "attention")?
-                .load_function("relative_window_attention_d128")?,
-            branch: common_module.load_function("rms_scaled_branch_add")?,
-            residual: cubin::module(&device.ctx, "q38_vision_io")?
-                .load_function("q38_vision_residual")?,
-            clamp: module.load_function("vision_clamp_bf16")?,
-            gather: module.load_function("vision_row_gather")?,
+            patch: cubin::bind(&module, "vision_ops", "masked_strided_patch_bf16")?,
+            activation: cubin::bind(&module, "vision_ops", "activation_bf16")?,
+            depthwise: cubin::bind(&module, "vision_ops", "causal_depthwise_conv_bf16")?,
+            attention: cubin::bind(&attention, "attention", "relative_window_attention_d128")?,
+            branch: cubin::bind(
+                common.q38_common_module(),
+                "q38_common",
+                "rms_scaled_branch_add",
+            )?,
+            residual: cubin::bind(&io, "q38_vision_io", "q38_vision_residual")?,
+            clamp: cubin::bind(&module, "vision_ops", "vision_clamp_bf16")?,
+            gather: cubin::bind(&module, "vision_ops", "vision_row_gather")?,
         };
         let p = if model.architecture == crate::model_spec::Architecture::EmbeddingGemma2 {
             "audio_tower"
@@ -1540,14 +1543,15 @@ impl RawAudioEmbedder {
         projection: CudaSlice<bf16>,
     ) -> Result<Self> {
         let vision = cubin::module(&device.ctx, "vision_ops")?;
-        let cast = vision.load_function("vision_affine_cast_bf16")?;
+        let cast = cubin::bind(&vision, "vision_ops", "vision_affine_cast_bf16")?;
         #[cfg(feature = "cuda")]
         let (projection, norm, one) = if device.info.arch.fp16_stored_half() {
             let mut projection = projection;
             let mut words = device.stream.clone_dtoh(&projection)?;
             crate::tensors::bf16_table_to_runtime_half(Self::PROJECTION, &mut words)?;
             device.stream.memcpy_htod(&words, &mut projection)?;
-            let rms = cubin::module(&device.ctx, "norm")?.load_function("rms_norm")?;
+            let norm = cubin::module(&device.ctx, "norm")?;
+            let rms = cubin::bind(&norm, "norm", "rms_norm")?;
             (
                 projection,
                 RawAudioNorm::Fp16 { rms, vision },

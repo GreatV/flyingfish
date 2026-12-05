@@ -3,8 +3,8 @@ use crate::{
     backend::{
         cuda::{Device, cubin},
         gpu::{
-            CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView, DevicePtr, DevicePtrMut,
-            LaunchConfig, PushKernelArg,
+            CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView, DevicePtr,
+            DevicePtrMut, LaunchConfig, PushKernelArg,
         },
     },
     checkpoint::MappedCheckpoint,
@@ -645,6 +645,18 @@ impl ParakeetEncoder {
         device: &Device,
         conformer: &FastConformer,
     ) -> Result<Self> {
+        let speech = cubin::module(&device.ctx, "speech_ops")?;
+        let vision = cubin::module(&device.ctx, "vision_ops")?;
+        Self::load_with_modules(checkpoint, device, conformer, &speech, &vision)
+    }
+
+    fn load_with_modules(
+        checkpoint: MappedCheckpoint,
+        device: &Device,
+        conformer: &FastConformer,
+        speech: &Arc<CudaModule>,
+        vision: &Arc<CudaModule>,
+    ) -> Result<Self> {
         let root = conformer.prefix;
         let stream = Arc::clone(&device.stream);
         let blas = CudaBlas::new(Arc::clone(&stream))?;
@@ -655,24 +667,22 @@ impl ParakeetEncoder {
             )
             .result()?;
         }
-        let speech = cubin::module(&device.ctx, "speech_ops")?;
-        let vision = cubin::module(&device.ctx, "vision_ops")?;
         let common = cubin::module(&device.ctx, "q38_common")?;
         let sample = cubin::module(&device.ctx, "sample")?;
         let ops = Ops {
-            conv2d: speech.load_function("speech_conv2d_f32")?,
-            mask_time: speech.load_function("speech_mask_time_f32")?,
-            pack: speech.load_function("speech_pack_subsample_f32")?,
-            depthwise: speech.load_function("speech_depthwise_conv_f32")?,
-            batch_norm: speech.load_function("speech_batch_norm_f32")?,
-            residual: speech.load_function("speech_residual_f32")?,
-            relative_attention: speech.load_function("speech_relative_attention_f32")?,
-            lstm: speech.load_function("lstm_step_f32")?,
-            activation: vision.load_function("activation_f32")?,
-            bias: vision.load_function("vision_bias_f32")?,
-            layer_norm: common.load_function("q38_layer_norm_f32")?,
-            argmax: sample.load_function("argmax_f32")?,
-            row_scale: speech.load_function("speech_row_scale_f32")?,
+            conv2d: cubin::bind(speech, "speech_ops", "speech_conv2d_f32")?,
+            mask_time: cubin::bind(speech, "speech_ops", "speech_mask_time_f32")?,
+            pack: cubin::bind(speech, "speech_ops", "speech_pack_subsample_f32")?,
+            depthwise: cubin::bind(speech, "speech_ops", "speech_depthwise_conv_f32")?,
+            batch_norm: cubin::bind(speech, "speech_ops", "speech_batch_norm_f32")?,
+            residual: cubin::bind(speech, "speech_ops", "speech_residual_f32")?,
+            relative_attention: cubin::bind(speech, "speech_ops", "speech_relative_attention_f32")?,
+            lstm: cubin::bind(speech, "speech_ops", "lstm_step_f32")?,
+            activation: cubin::bind(vision, "vision_ops", "activation_f32")?,
+            bias: cubin::bind(vision, "vision_ops", "vision_bias_f32")?,
+            layer_norm: cubin::bind(&common, "q38_common", "q38_layer_norm_f32")?,
+            argmax: cubin::bind(&sample, "sample", "argmax_f32")?,
+            row_scale: cubin::bind(speech, "speech_ops", "speech_row_scale_f32")?,
         };
         let mut subsample_conv = Vec::new();
         for name in conformer.conv_names {
@@ -2284,7 +2294,15 @@ impl ParakeetEncoder {
 impl ParakeetTdt {
     pub fn load(directory: &Path, device: &Device) -> Result<Self> {
         let spec = ParakeetSpec::read(directory)?;
-        let encoder = ParakeetEncoder::load(directory, device)?;
+        let speech = cubin::module(&device.ctx, "speech_ops")?;
+        let vision = cubin::module(&device.ctx, "vision_ops")?;
+        let encoder = ParakeetEncoder::load_with_modules(
+            MappedCheckpoint::open(directory)?,
+            device,
+            &spec.conformer(),
+            &speech,
+            &vision,
+        )?;
         let checkpoint = MappedCheckpoint::open(directory)?;
         let stream = Arc::clone(&encoder.stream);
         let hidden = spec.decoder_hidden as usize;
@@ -2372,10 +2390,8 @@ impl ParakeetTdt {
         let joint_logits = stream.alloc_zeros(joint_width)?;
         let selection = stream.alloc_zeros(2)?;
         let step_index = stream.alloc_zeros::<i32>(2)?;
-        let gather =
-            cubin::module(&device.ctx, "vision_ops")?.load_function("vision_row_gather_f32")?;
-        let indexed_add_relu = cubin::module(&device.ctx, "speech_ops")?
-            .load_function("speech_indexed_add_relu_f32")?;
+        let gather = cubin::bind(&vision, "vision_ops", "vision_row_gather_f32")?;
+        let indexed_add_relu = cubin::bind(&speech, "speech_ops", "speech_indexed_add_relu_f32")?;
         stream.synchronize()?;
         device.finish_upload()?;
         Ok(Self {
