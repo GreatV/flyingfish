@@ -45,17 +45,21 @@ fn wait_input<T>(device: &Device, input: &CudaSlice<T>) -> Result<()> {
     Ok(())
 }
 
-fn finite_copy(device: &Device, input: &CudaSlice<f32>, output: &CudaSlice<f32>) -> Result<()> {
+fn finite_copy(
+    device: &Device,
+    kernel: &CudaFunction,
+    input: &CudaSlice<f32>,
+    output: &CudaSlice<f32>,
+) -> Result<()> {
     wait_input(device, input)?;
     ensure!(
         output.context() == &device.ctx && input.len() == output.len() && !input.is_empty(),
         "finite copy extent/context mismatch"
     );
-    let kernel = cubin::module(&device.ctx, "q38_common")?.load_function("copy_finite_f32")?;
     unsafe {
         device
             .stream
-            .launch_builder(&kernel)
+            .launch_builder(kernel)
             .arg(input)
             .arg(output)
             .arg(&(input.len() as u64))
@@ -67,12 +71,17 @@ fn finite_copy(device: &Device, input: &CudaSlice<f32>, output: &CudaSlice<f32>)
 pub(crate) fn ptr<T: DeviceRepr>(x: &CudaSlice<T>, d: &Device) -> u64 {
     x.device_ptr(&d.stream).0
 }
-fn zero_attention_tail(d: &Device, values: [u64; 3], rows: [usize; 3], width: usize) -> Result<()> {
-    let kernel = cubin::module(&d.ctx, "vision_ops")?.load_function("zero_head_tail_f16")?;
+fn zero_attention_tail(
+    d: &Device,
+    kernel: &CudaFunction,
+    values: [u64; 3],
+    rows: [usize; 3],
+    width: usize,
+) -> Result<()> {
     for (data, rows) in values.into_iter().zip(rows) {
         unsafe {
             d.stream
-                .launch_builder(&kernel)
+                .launch_builder(kernel)
                 .arg(&data)
                 .arg(&u32::try_from(rows * width)?)
                 .arg(&96u32)
@@ -81,6 +90,56 @@ fn zero_attention_tail(d: &Device, values: [u64; 3], rows: [usize; 3], width: us
         }
     }
     Ok(())
+}
+
+/// The kernels the flow and decoder launch outside their binders. These files have no FP16 store-fault latch
+/// user, so the modules are held on every architecture.
+struct PixalOps {
+    copy_finite_f32: CudaFunction,
+    channel_affine_f32: CudaFunction,
+    channel_affine_inverse_f32: CudaFunction,
+    transpose_f32: CudaFunction,
+    zero_head_tail_f16: CudaFunction,
+    downcast_f16: CudaFunction,
+    downcast_bf16: CudaFunction,
+    qkv_gather_head_major_f16: CudaFunction,
+    sparse_index_rows_f16: CudaFunction,
+    heun_update_f32: CudaFunction,
+    philox_normal_f32: CudaFunction,
+}
+
+impl PixalOps {
+    fn load(d: &Device) -> Result<Self> {
+        let q38 = cubin::module(&d.ctx, "q38_common")?;
+        let vision = cubin::module(&d.ctx, "vision_ops")?;
+        let flow = cubin::module(&d.ctx, "flow")?;
+        let sample = cubin::module(&d.ctx, "sample")?;
+        Ok(Self {
+            copy_finite_f32: cubin::bind(&q38, "q38_common", "copy_finite_f32")?,
+            channel_affine_f32: cubin::bind(&q38, "q38_common", "channel_affine_f32")?,
+            channel_affine_inverse_f32: cubin::bind(
+                &q38,
+                "q38_common",
+                "channel_affine_inverse_f32",
+            )?,
+            transpose_f32: cubin::bind(&q38, "q38_common", "transpose_f32")?,
+            zero_head_tail_f16: cubin::bind(&vision, "vision_ops", "zero_head_tail_f16")?,
+            downcast_f16: cubin::bind(&vision, "vision_ops", "vision_downcast_f32_to_f16_checked")?,
+            downcast_bf16: cubin::bind(
+                &vision,
+                "vision_ops",
+                "vision_downcast_f32_to_bf16_checked",
+            )?,
+            qkv_gather_head_major_f16: cubin::bind(
+                &vision,
+                "vision_ops",
+                "qkv_gather_head_major_f16",
+            )?,
+            sparse_index_rows_f16: cubin::bind(&vision, "vision_ops", "sparse_index_rows_f16")?,
+            heun_update_f32: cubin::bind(&flow, "flow", "heun_update_f32")?,
+            philox_normal_f32: cubin::bind(&sample, "sample", "philox_normal_f32")?,
+        })
+    }
 }
 pub(crate) fn dense<T: DeviceRepr + Copy, const R: usize>(
     x: &CudaSlice<T>,
@@ -1675,6 +1734,7 @@ pub struct Flow<T: FlowElement = bf16> {
     output: Linear<f32>,
     time: [Linear<f32>; 3],
     kernels: Kernels,
+    pixal_ops: PixalOps,
     blas: Blas,
     flash: Flash,
     cross: CrossAttention,
@@ -1862,6 +1922,7 @@ impl Flow<bf16> {
             "invalid admitted flow device budget"
         );
         let kernels = Kernels::load::<bf16>(&device, &spec)?;
+        let pixal_ops = PixalOps::load(&device)?;
         let ops = Ops::new(&device.ctx)?;
         let mut blas = Blas::new(
             &device,
@@ -2034,6 +2095,7 @@ impl Flow<bf16> {
             output,
             time,
             kernels,
+            pixal_ops,
             blas,
             flash,
             cross: CrossAttention::F32(cross),
@@ -2095,7 +2157,7 @@ impl Flow<f16> {
             .positive_x0
             .as_mut()
             .context("Heun corrector buffer missing")?;
-        let update = cubin::module(&self.device.ctx, "flow")?.load_function("heun_update_f32")?;
+        let update = &self.pixal_ops.heun_update_f32;
         for (step, &(time, next)) in times.iter().enumerate() {
             for (stage, t) in [time, next].into_iter().enumerate() {
                 let input = if stage == 0 { &state.state } else { &*x0 };
@@ -2188,7 +2250,7 @@ impl Flow<f16> {
                 unsafe {
                     self.device
                         .stream
-                        .launch_builder(&update)
+                        .launch_builder(update)
                         .arg(&state.state)
                         .arg(&state.velocity)
                         .arg(&second)
@@ -2199,12 +2261,11 @@ impl Flow<f16> {
                 }
             }
         }
-        let affine =
-            cubin::module(&self.device.ctx, "q38_common")?.load_function("channel_affine_f32")?;
+        let affine = &self.pixal_ops.channel_affine_f32;
         unsafe {
             self.device
                 .stream
-                .launch_builder(&affine)
+                .launch_builder(affine)
                 .arg(&state.state)
                 .arg(&self._f32["output_scale"])
                 .arg(&self._f32["output_shift"])
@@ -2350,6 +2411,7 @@ impl Flow<f16> {
         )?;
         let mut kernels = Kernels::load::<f16>(&device, &spec)?;
         kernels.producer_bias = Some(ProducerBias::new(&device, rows, h)?);
+        let pixal_ops = PixalOps::load(&device)?;
         let ops = Ops::new(&device.ctx)?;
         let mut blas = Blas::new(
             &device,
@@ -2570,6 +2632,7 @@ impl Flow<f16> {
             output,
             time,
             kernels,
+            pixal_ops,
             blas,
             flash,
             cross: CrossAttention::F16(cross),
@@ -2872,15 +2935,15 @@ impl<T: FlowElement> Flow<T> {
     fn cast_conditioning(&self, input: &CudaSlice<f32>) -> Result<CudaSlice<T>> {
         wait_input(&self.device, input)?;
         let mut output = self.device.stream.alloc_zeros(input.len())?;
-        let cast = cubin::module(&self.device.ctx, "vision_ops")?.load_function(if T::HALF {
-            "vision_downcast_f32_to_f16_checked"
+        let cast = if T::HALF {
+            &self.pixal_ops.downcast_f16
         } else {
-            "vision_downcast_f32_to_bf16_checked"
-        })?;
+            &self.pixal_ops.downcast_bf16
+        };
         unsafe {
             self.device
                 .stream
-                .launch_builder(&cast)
+                .launch_builder(cast)
                 .arg(input)
                 .arg(&mut output)
                 .arg(&u32::try_from(input.len())?)
@@ -2920,7 +2983,12 @@ impl<T: FlowElement> Flow<T> {
             "shape condition extent/coordinate mismatch"
         );
         let values = self.device.stream.alloc_zeros(physical_shape.len())?;
-        finite_copy(&self.device, physical_shape, &values)?;
+        finite_copy(
+            &self.device,
+            &self.pixal_ops.copy_finite_f32,
+            physical_shape,
+            &values,
+        )?;
         self.bind_shape(condition, values)
     }
     fn bind_shape(
@@ -2934,6 +3002,7 @@ impl<T: FlowElement> Flow<T> {
             .context("texture flow required")?;
         channel_transform(
             &self.device,
+            &self.pixal_ops,
             &mut values,
             [&normalization[0][0], &normalization[0][1]],
             true,
@@ -3052,7 +3121,13 @@ impl<T: FlowElement> Flow<T> {
             }
         }
         if CONTROL {
-            zero_attention_tail(d, [q, kn, value], [n, n, n], h)?;
+            zero_attention_tail(
+                d,
+                &self.pixal_ops.zero_head_tail_f16,
+                [q, kn, value],
+                [n, n, n],
+                h,
+            )?;
         }
         T::attention(
             &mut self.flash,
@@ -3154,6 +3229,7 @@ impl<T: FlowElement> Flow<T> {
             if CONTROL {
                 zero_attention_tail(
                     d,
+                    &self.pixal_ops.zero_head_tail_f16,
                     [
                         q,
                         ptr(keys, d) + (offsets[0] * size_of::<T>()) as u64,
@@ -3708,7 +3784,12 @@ impl Flow<bf16> {
         positive: &Conditioning,
         negative: Option<&Conditioning>,
     ) -> Result<CudaSlice<f32>> {
-        finite_copy(&self.device, &noise, &noise)?;
+        finite_copy(
+            &self.device,
+            &self.pixal_ops.copy_finite_f32,
+            &noise,
+            &noise,
+        )?;
         self.sample_state(noise, positive, negative)
     }
     fn sample_state(
@@ -3770,6 +3851,7 @@ impl Flow<bf16> {
             let normalized = self.device.stream.clone_dtoh(&sampler.state)?;
             channel_transform(
                 &self.device,
+                &self.pixal_ops,
                 &mut sampler.state,
                 [&normalization[1][0], &normalization[1][1]],
                 false,
@@ -3840,6 +3922,7 @@ fn transform_contract(
 
 fn channel_transform(
     d: &Device,
+    ops: &PixalOps,
     values: &mut CudaSlice<f32>,
     normalization: [&[f32]; 2],
     inverse: bool,
@@ -3859,14 +3942,14 @@ fn channel_transform(
     );
     let mean = d.stream.clone_htod(mean)?;
     let std = d.stream.clone_htod(std)?;
-    let kernel = cubin::module(&d.ctx, "q38_common")?.load_function(if inverse {
-        "channel_affine_inverse_f32"
+    let kernel = if inverse {
+        &ops.channel_affine_inverse_f32
     } else {
-        "channel_affine_f32"
-    })?;
+        &ops.channel_affine_f32
+    };
     unsafe {
         d.stream
-            .launch_builder(&kernel)
+            .launch_builder(kernel)
             .arg(&ptr(values, d))
             .arg(&std)
             .arg(&mean)
@@ -4416,6 +4499,7 @@ impl Hi3DGeneration<'_> {
     /// Raw mesh before final fill, filtering, simplification and normalization, with its resolution.
     pub fn run(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)> {
         self.validate()?;
+        let pixal_ops = PixalOps::load(device)?;
         let ops = Ops::new(&device.ctx)?;
         let mut blas = Blas::new(
             device,
@@ -4485,7 +4569,7 @@ impl Hi3DGeneration<'_> {
             let frame = voxels.sites.unit_ball_frame()?;
             drop(voxels);
             drop(previous.take());
-            let latent = self.flow_stage(device, &context, &grid, (stream, nominal))?;
+            let latent = self.flow_stage(device, &pixal_ops, &context, &grid, (stream, nominal))?;
             device.stream.synchronize()?;
             let decoder_budget = self.budget(device)?;
             let decoder = PixalDecoder::open(
@@ -4534,6 +4618,7 @@ impl Hi3DGeneration<'_> {
     fn flow_stage(
         &self,
         device: &Device,
+        ops: &PixalOps,
         context: &CudaSlice<f32>,
         grid: &[[i32; 3]],
         stage: (u64, u32),
@@ -4547,9 +4632,7 @@ impl Hi3DGeneration<'_> {
         unsafe {
             device
                 .stream
-                .launch_builder(
-                    &cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?,
-                )
+                .launch_builder(&ops.philox_normal_f32)
                 .arg(&self.seed)
                 .arg(&stream)
                 .arg(&noise)
@@ -4939,7 +5022,7 @@ impl PixalGeneration<'_> {
                 mean.len() == spec.out_channels && std.len() == spec.out_channels,
                 "shape normalization channel count"
             );
-            channel_transform(device, &mut output, [&mean, &std], false)?;
+            channel_transform(device, &flow.pixal_ops, &mut output, [&mean, &std], false)?;
             #[cfg(test)]
             transform_contract(device, &before_transform, &output, [&mean, &std])?;
         }
@@ -4983,6 +5066,7 @@ pub struct PixalDecoder {
     blas: Blas,
     weights: Weights,
     k: DecoderKernels,
+    pixal_ops: PixalOps,
     kind: DecoderKind,
     initial_free: usize,
     device_budget: usize,
@@ -5145,6 +5229,7 @@ impl PixalDecoder {
             Rc::new(Closure::new(false, "Pixal decoder".into())),
         )?;
         let k = DecoderKernels::load(&device, matches!(kind, DecoderKind::PointTransformer))?;
+        let pixal_ops = PixalOps::load(&device)?;
         let weights = Weights::load(&device, &checkpoint)?;
         let ones = device.stream.clone_htod(&vec![f16::ONE; 1024])?;
         device.workspace_budget(free, device_budget, 0)?;
@@ -5153,6 +5238,7 @@ impl PixalDecoder {
             blas,
             weights,
             k,
+            pixal_ops,
             kind,
             #[cfg(test)]
             subdivision_launches: std::cell::Cell::new(0),
@@ -5235,7 +5321,6 @@ impl PixalDecoder {
         let v = d.stream.alloc_zeros::<f16>(packed_rows * 512)?;
         let mut packed = d.stream.alloc_zeros::<f16>(packed_rows * 512)?;
         let output = d.stream.alloc_zeros::<f16>(rows * 512)?;
-        let module = cubin::module(&d.ctx, "vision_ops")?;
         let mut attention = Flash::new_f16(
             d.stream.clone(),
             packed_rows,
@@ -5251,7 +5336,7 @@ impl PixalDecoder {
         attention.bind_f16_windows(&maps.offsets)?;
         unsafe {
             d.stream
-                .launch_builder(&module.load_function("qkv_gather_head_major_f16")?)
+                .launch_builder(&self.pixal_ops.qkv_gather_head_major_f16)
                 .arg(&qkv.ptr)
                 .arg(&gather)
                 .arg(&q)
@@ -5273,7 +5358,7 @@ impl PixalDecoder {
         )?;
         unsafe {
             d.stream
-                .launch_builder(&module.load_function("sparse_index_rows_f16")?)
+                .launch_builder(&self.pixal_ops.sparse_index_rows_f16)
                 .arg(&packed)
                 .arg(&inverse)
                 .arg(&output)
@@ -6362,7 +6447,12 @@ impl PixalDecoder {
         latent: CudaSlice<f32>,
         guides: &[SparseDecoderOutput],
     ) -> Result<(SparseDecoderOutput, Vec<SparseDecoderOutput>)> {
-        finite_copy(&self.device, &latent, &latent)?;
+        finite_copy(
+            &self.device,
+            &self.pixal_ops.copy_finite_f32,
+            &latent,
+            &latent,
+        )?;
         self.decode_output(coordinates, latent, guides)
     }
     fn decode_output(
@@ -6421,7 +6511,13 @@ impl PixalDecoder {
             })?;
         let mut output = self.output_head(&sites, features)?;
         if matches!(self.kind, DecoderKind::Texture) {
-            channel_transform(&self.device, &mut output, [&[0.5; 6], &[0.5; 6]], false)?;
+            channel_transform(
+                &self.device,
+                &self.pixal_ops,
+                &mut output,
+                [&[0.5; 6], &[0.5; 6]],
+                false,
+            )?;
         }
         Ok((sites, output, generated))
     }
@@ -6435,7 +6531,12 @@ impl PixalDecoder {
             matches!(self.kind, DecoderKind::Shape),
             "shape decoder required for mesh"
         );
-        finite_copy(&self.device, &latent, &latent)?;
+        finite_copy(
+            &self.device,
+            &self.pixal_ops.copy_finite_f32,
+            &latent,
+            &latent,
+        )?;
         let (sites, fields, guides) = self.decode_fields(coordinates, latent, &[])?;
         let mesh = super::sparse::dual_grid_mesh(
             &self.device,
@@ -6457,7 +6558,12 @@ impl PixalDecoder {
             matches!(self.kind, DecoderKind::Shape),
             "shape decoder required for cascade"
         );
-        finite_copy(&self.device, &latent, &latent)?;
+        finite_copy(
+            &self.device,
+            &self.pixal_ops.copy_finite_f32,
+            &latent,
+            &latent,
+        )?;
         let (sites, features) =
             self.sparse_decode_rows(coordinates, latent, &[], |_, _, _| Ok(()))?;
         drop(features);
@@ -6631,7 +6737,7 @@ impl PixalDecoder {
             "structure latent must be [8,16,16,16]"
         );
         let d = &self.device;
-        finite_copy(d, &latent_chw, &latent_chw)?;
+        finite_copy(d, &self.pixal_ops.copy_finite_f32, &latent_chw, &latent_chw)?;
         d.workspace_budget(
             self.initial_free,
             self.device_budget,
@@ -6639,10 +6745,10 @@ impl PixalDecoder {
         )?;
         let rows = 16usize.pow(3);
         let input = d.stream.alloc_zeros::<f32>(latent_chw.len())?;
-        let transpose = cubin::module(&d.ctx, "q38_common")?.load_function("transpose_f32")?;
+        let transpose = &self.pixal_ops.transpose_f32;
         unsafe {
             d.stream
-                .launch_builder(&transpose)
+                .launch_builder(transpose)
                 .arg(&latent_chw)
                 .arg(&input)
                 .arg(&8i64)
