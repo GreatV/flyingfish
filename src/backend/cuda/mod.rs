@@ -114,6 +114,8 @@ use crate::backend::setup::DeviceInfo;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
+pub(crate) use cubin::optin_shared_bytes;
+
 #[cfg(feature = "cuda")]
 fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
     use cudarc::driver::sys::CUdevice_attribute as A;
@@ -124,17 +126,6 @@ fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
         "invalid CUDA memory clock={clock_khz} kHz bus={bus_bits} bits"
     );
     Ok(2.0 * (f64::from(clock_khz) * 1000.0) * (f64::from(bus_bits) / 8.0))
-}
-
-pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
-    #[cfg(feature = "cuda")]
-    let bytes = usize::try_from(ctx.attribute(
-        cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-    )?)?;
-    #[cfg(feature = "rocm")]
-    let bytes = usize::try_from(ctx.properties.optin_shared_bytes)?;
-    ensure!(bytes > 0, "device opt-in shared memory is 0");
-    Ok(bytes)
 }
 
 /// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
@@ -320,7 +311,8 @@ impl Device {
         );
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("CUDA backend unavailable: initialize device {ordinal}"))?;
-        let sm = cubin::record_capability(&ctx)?;
+        cubin::record_device(&ctx)?;
+        let sm = cubin::capability(&ctx)?;
         cubin::check(sm)?;
         eprintln!("cuda_sm={sm} native cubins selected");
         use cudarc::driver::sys::CUdevice_attribute as A;
@@ -855,6 +847,7 @@ impl Device {
     pub fn new(ordinal: usize) -> Result<Self> {
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("HIP initialize device {ordinal}"))?;
+        cubin::record_device(&ctx)?;
         let info = ctx.device_info()?;
         let stream = ctx.new_stream()?;
         let upload = ctx.new_stream()?;
