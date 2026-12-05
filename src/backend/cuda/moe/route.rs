@@ -124,9 +124,9 @@ impl BlockRoutePlan {
         }
         let module = cubin::module(ctx, "moe_route")?;
         let kernels = [
-            module.load_function("moe_route_topk_mass")?,
-            module.load_function("moe_route_mass_coreset")?,
-            module.load_function("moe_route_topk_masked_f32")?,
+            cubin::bind(&module, "moe_route", "moe_route_topk_mass")?,
+            cubin::bind(&module, "moe_route", "moe_route_mass_coreset")?,
+            cubin::bind(&module, "moe_route", "moe_route_topk_masked_f32")?,
         ];
         for kernel in &kernels {
             ensure!(
@@ -241,6 +241,7 @@ pub(crate) struct DiffusionRoute<'a> {
 pub(crate) struct RouteOps {
     physical_half: bool,
     decode: CudaFunction,
+    pub(crate) mask: CudaFunction,
     launch: Vec<(u32, LaunchConfig)>,
     #[cfg(feature = "cuda")]
     prescale: CudaFunction,
@@ -307,11 +308,15 @@ impl RouteOps {
             "invalid route capacity={max_rows}"
         );
         let module = cubin::module(ctx, "moe_route")?;
-        let decode = module.load_function(if physical_half {
-            "moe_route_decode_fp16"
-        } else {
-            "moe_route_decode_bf16"
-        })?;
+        let decode = cubin::bind(
+            &module,
+            "moe_route",
+            if physical_half {
+                "moe_route_decode_fp16"
+            } else {
+                "moe_route_decode_bf16"
+            },
+        )?;
         let grid_y = crate::backend::cuda::max_grid_dim(ctx)?[1];
         #[cfg(feature = "cuda")]
         let (sms, max_threads, shared_limit) = (
@@ -336,8 +341,8 @@ impl RouteOps {
         let sms = u32::try_from(sms)?;
         #[cfg(feature = "cuda")]
         let (logits_bf16, four_row_min) = {
-            let one = module.load_function("moe_route_logits_bf16")?;
-            let four = module.load_function("moe_route_logits_bf16_rows4")?;
+            let one = cubin::bind(&module, "moe_route", "moe_route_logits_bf16")?;
+            let four = cubin::bind(&module, "moe_route", "moe_route_logits_bf16_rows4")?;
             let resident = |f: &CudaFunction| -> Result<u32> {
                 Ok(f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?)
             };
@@ -412,26 +417,28 @@ impl RouteOps {
             decode,
             launch,
             #[cfg(feature = "cuda")]
-            prescale: module.load_function("moe_route_prescale_bf16")?,
+            prescale: cubin::bind(&module, "moe_route", "moe_route_prescale_bf16")?,
             #[cfg(feature = "cuda")]
             logits_bf16,
             #[cfg(feature = "cuda")]
             four_row_min,
             #[cfg(feature = "cuda")]
-            topk_scale: module.load_function("moe_route_topk_softmax_scale_f32")?,
+            topk_scale: cubin::bind(&module, "moe_route", "moe_route_topk_softmax_scale_f32")?,
             completed: stream.alloc_zeros(max_rows)?,
             experts,
-            topk: module.load_function("moe_route_topk")?,
-            sigmoid_topk: module.load_function("moe_route_topk_sigmoid")?,
-            noaux_topk: module.load_function("moe_route_topk_noaux")?,
+            topk: cubin::bind(&module, "moe_route", "moe_route_topk")?,
+            sigmoid_topk: cubin::bind(&module, "moe_route", "moe_route_topk_sigmoid")?,
+            noaux_topk: cubin::bind(&module, "moe_route", "moe_route_topk_noaux")?,
             noaux_topk_f32: [
-                module.load_function("moe_route_topk_noaux_f32")?,
-                module.load_function("moe_route_topk_sqrtsoftplus_f32")?,
+                cubin::bind(&module, "moe_route", "moe_route_topk_noaux_f32")?,
+                cubin::bind(&module, "moe_route", "moe_route_topk_sqrtsoftplus_f32")?,
             ],
             blas,
             #[cfg(feature = "cuda")]
             logits_gemm: None,
             stream: stream.clone(),
+            // No kernel of moe_route sets ff_fp16_store_fault, so the mask shares this module below sm_80.
+            mask: cubin::bind(&module, "moe_route", "moe_route_mask")?,
         })
     }
 
