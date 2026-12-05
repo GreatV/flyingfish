@@ -21,6 +21,15 @@ use crate::{
 
 use super::*;
 
+type AttentionMixerSetup<'a> = (
+    Option<&'a super::super::engine_state::MixerWork>,
+    &'a CudaSlice<u64>,
+    &'a CommonOpsRef,
+    Option<AttentionLimits>,
+    &'a CudaSlice<i32>,
+    (usize, bool),
+);
+
 fn take_glm_hc_weights(
     catalog: &mut WeightCatalog,
     spec: &crate::model_spec::ModelSpec,
@@ -1339,14 +1348,7 @@ impl Runtime {
         weight: &'a impl Fn(&str) -> Result<Tensor<bf16, 1>>,
         kv_scratch: &'a Option<(CudaSlice<bf16>, CudaSlice<bf16>)>,
         scratch_buffer: &'a CudaSlice<u8>,
-        setup: (
-            Option<&'a super::super::engine_state::MixerWork>,
-            &'a CudaSlice<u64>,
-            &'a CommonOpsRef,
-            Option<AttentionLimits>,
-            &'a CudaSlice<i32>,
-            (usize, bool),
-        ),
+        setup: AttentionMixerSetup<'a>,
     ) -> Result<BoundMixer> {
         let (mw, mask, common, decode_limits, active_positions, (verify_rows, invariant)) = setup;
         let s = &engine.device.stream;
@@ -1434,7 +1436,7 @@ impl Runtime {
                     core_out: TensorMut(heads(&w.attn, s, 0, active_rows, attention.hq, 256)?),
                     q_norm: weight("self_attn.q_norm.weight")?,
                     k_norm: weight("self_attn.k_norm.weight")?,
-                    causal_mask: view(&mask, s, 0, [64], [1])?,
+                    causal_mask: view(mask, s, 0, [64], [1])?,
                     positions,
                 },
                 common.clone(),
@@ -1442,7 +1444,7 @@ impl Runtime {
         };
         let decode = bind(
             decode_limits.context("decode attention limits missing")?,
-            PositionBindings::Axes(view(&active_positions, s, 0, [1, 3], [3, 1])?),
+            PositionBindings::Axes(view(active_positions, s, 0, [1, 3], [3, 1])?),
             kv.compact.is_some(),
         )?;
         ensure!(
@@ -1474,7 +1476,7 @@ impl Runtime {
                             max_rows: rows,
                             ..decode_limits.context("verify attention limits missing")?
                         },
-                        PositionBindings::Axes(view(&active_positions, s, 0, [rows, 3], [3, 1])?),
+                        PositionBindings::Axes(view(active_positions, s, 0, [rows, 3], [3, 1])?),
                         false,
                     )?
                     .with_single_row_segments()
@@ -1494,13 +1496,7 @@ impl Runtime {
             image_prefill: PrefillPlans::bind(
                 bind(
                     limits(rows, engine.capacity)?,
-                    PositionBindings::Axes(view(
-                        &active_positions,
-                        s,
-                        0,
-                        [rows as u32, 3],
-                        [3, 1],
-                    )?),
+                    PositionBindings::Axes(view(active_positions, s, 0, [rows as u32, 3], [3, 1])?),
                     false,
                 )?,
                 (rows, verify_rows),
