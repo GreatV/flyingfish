@@ -2157,7 +2157,7 @@ impl Flow<f16> {
             .positive_x0
             .as_mut()
             .context("Heun corrector buffer missing")?;
-        let update = &self.pixal_ops.heun_update_f32;
+        let update = self.pixal_ops.heun_update_f32.clone();
         for (step, &(time, next)) in times.iter().enumerate() {
             for (stage, t) in [time, next].into_iter().enumerate() {
                 let input = if stage == 0 { &state.state } else { &*x0 };
@@ -2250,7 +2250,7 @@ impl Flow<f16> {
                 unsafe {
                     self.device
                         .stream
-                        .launch_builder(update)
+                        .launch_builder(&update)
                         .arg(&state.state)
                         .arg(&state.velocity)
                         .arg(&second)
