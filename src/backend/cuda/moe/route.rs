@@ -437,7 +437,7 @@ impl RouteOps {
             #[cfg(feature = "cuda")]
             logits_gemm: None,
             stream: stream.clone(),
-            // No kernel of moe_route sets ff_fp16_store_fault, so the mask shares this module below sm_80.
+            // No moe_route kernel sets ff_fp16_store_fault; below sm_80 the mask shares this module.
             mask: cubin::bind(&module, "moe_route", "moe_route_mask")?,
         })
     }
