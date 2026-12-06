@@ -401,16 +401,16 @@ impl DecodeOps {
     ) -> Result<Self> {
         let module = cubin::module(ctx, "moe_ffn")?;
         Ok(Self {
-            gate_up: module.load_function("moe_ffn_gate_up")?,
-            down: module.load_function("moe_ffn_down")?,
+            gate_up: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up")?,
+            down: cubin::bind(&module, "moe_ffn", "moe_ffn_down")?,
             invariant: None,
             shared_w8a16_in_lane16: false,
             #[cfg(feature = "cuda")]
             skinny_fault: None,
             #[cfg(feature = "cuda")]
             shared_act_fault: None,
-            gate_up_w8a16: module.load_function("moe_ffn_gate_up_w8a16")?,
-            down_w8a16: module.load_function("moe_ffn_down_w8a16")?,
+            gate_up_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up_w8a16")?,
+            down_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_down_w8a16")?,
             swiglu_rounding,
             routed_weight,
             #[cfg(test)]
@@ -463,10 +463,10 @@ impl DecodeOps {
             (None, None)
         };
         Ok(Self {
-            gate_up: module.load_function("moe_ffn_gate_up_lane16")?,
-            down: module.load_function("moe_ffn_down_lane16")?,
-            gate_up_w8a16: module.load_function("moe_ffn_gate_up_w8a16_lane16")?,
-            down_w8a16: module.load_function("moe_ffn_down_w8a16_lane16")?,
+            gate_up: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up_lane16")?,
+            down: cubin::bind(&module, "moe_ffn", "moe_ffn_down_lane16")?,
+            gate_up_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up_w8a16_lane16")?,
+            down_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_down_w8a16_lane16")?,
             swiglu_rounding,
             routed_weight,
             #[cfg(feature = "cuda")]
@@ -474,8 +474,8 @@ impl DecodeOps {
             #[cfg(feature = "cuda")]
             shared_act_fault,
             invariant: Some((
-                skinny_module.load_function("gemm_skinny_bf16")?,
-                act_module.load_function("silu_mul_split")?,
+                cubin::bind(&skinny_module, "gemm_skinny", "gemm_skinny_bf16")?,
+                cubin::bind(&act_module, "act", "silu_mul_split")?,
             )),
             #[cfg(feature = "cuda")]
             shared_w8a16_in_lane16: decode_shared_w8a16_lane16(&DeviceArchitecture::Cuda(
@@ -1428,10 +1428,12 @@ mod native {
                     g.limit,
                 )?,
                 combine: combine::CombineOps::new(ctx)?,
-                dispatch: module
-                    .load_function("moe_ffn_dispatch_e4m3_f32_128")
-                    .map_err(|e| anyhow::anyhow!("moe_ffn: moe_ffn_dispatch_e4m3_f32_128: {e}"))?,
-                quant: cubin::module(ctx, "fp8_linear")?.load_function(quant_kernel)?,
+                dispatch: cubin::bind(&module, "moe_ffn", "moe_ffn_dispatch_e4m3_f32_128")?,
+                quant: cubin::bind(
+                    &cubin::module(ctx, "fp8_linear")?,
+                    "fp8_linear",
+                    quant_kernel,
+                )?,
                 _buffers: NativeMoeBuffers {
                     _logits: logits_buf,
                     route_ids_and_weights: route_buffer,

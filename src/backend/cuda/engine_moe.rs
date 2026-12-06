@@ -1166,10 +1166,16 @@ impl Decode {
             let peer_half = w8a16 && bind.device.info.arch.fp16_stored_half();
             let convert_peer = if peer_half != physical_half {
                 Some((
-                    super::super::cubin::module(pctx, "moe_ffn")?
-                        .load_function("moe_convert_peer_words")?,
-                    super::super::cubin::module(context, "moe_ffn")?
-                        .load_function("moe_convert_peer_words")?,
+                    super::super::cubin::bind(
+                        &super::super::cubin::module(pctx, "moe_ffn")?,
+                        "moe_ffn",
+                        "moe_convert_peer_words",
+                    )?,
+                    super::super::cubin::bind(
+                        &super::super::cubin::module(context, "moe_ffn")?,
+                        "moe_ffn",
+                        "moe_convert_peer_words",
+                    )?,
                     peer_half,
                 ))
             } else {
@@ -1183,8 +1189,11 @@ impl Decode {
                 device: bind.device.clone(),
                 contribute: DecodeOps::new_with_boundaries(pctx, swiglu_rounding, routed_weight)?,
                 combine: CombineOps::for_decode(pctx, peer_half)?,
-                mask: super::super::cubin::module(pctx, "moe_route")?
-                    .load_function("moe_route_mask")?,
+                mask: super::super::cubin::bind(
+                    &super::super::cubin::module(pctx, "moe_route")?,
+                    "moe_route",
+                    "moe_route_mask",
+                )?,
                 recv: pstream.alloc_zeros(max_send.send_bytes)?,
                 active: pstream.alloc_zeros(choices)?,
                 final_active: pstream.clone_htod(&vec![1u32; choices])?,
@@ -1205,6 +1214,9 @@ impl Decode {
         } else {
             None
         };
+        let route =
+            RouteOps::for_decode(context, stream, geometry.experts, max_rows, physical_half)?;
+        let mask = route.mask.clone();
         let decode = Self {
             physical_half,
             form: crate::cpu::expert_ffn::Form::Lane8,
@@ -1219,13 +1231,7 @@ impl Decode {
             fp8_slot: layout.fp8_slot().cloned(),
             max_rows,
             phase: DecodePhase::default(),
-            route: RouteOps::for_decode(
-                context,
-                stream,
-                geometry.experts,
-                max_rows,
-                physical_half,
-            )?,
+            route,
             contribute: DecodeOps::new_with_boundaries(context, swiglu_rounding, routed_weight)?,
             prefill: PrefillOps::new_with_boundaries(
                 context,
@@ -1261,8 +1267,7 @@ impl Decode {
             verify_peer_tails: std::collections::BTreeMap::new(),
             mailbox_ready: context.new_event(None)?,
             reader: Arc::new(context.new_event(None)?),
-            mask: super::super::cubin::module(context, "moe_route")?
-                .load_function("moe_route_mask")?,
+            mask,
             pool: ExpertPool::new_with_boundaries(
                 workers as usize,
                 Shape::new(geometry.hidden as usize, geometry.intermediate as usize)?,

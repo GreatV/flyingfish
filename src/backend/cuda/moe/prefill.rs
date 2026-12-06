@@ -966,8 +966,8 @@ struct FourRows {
 impl FourRows {
     fn bind(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = cubin::module(ctx, "moe_prefill_bf16_rows")?;
-        let bf16 = module.load_function("moe_lane16_bf16_rows4")?;
-        let fp32 = module.load_function("moe_lane16_f32_rows4")?;
+        let bf16 = cubin::bind(&module, "moe_prefill_bf16_rows", "moe_lane16_bf16_rows4")?;
+        let fp32 = cubin::bind(&module, "moe_prefill_bf16_rows", "moe_lane16_f32_rows4")?;
         for f in [&bf16, &fp32] {
             ensure!(
                 f.get_attribute(ds::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
@@ -1083,7 +1083,7 @@ impl PrefillOps {
             )
             .result()?;
         }
-        let count_scan = module.load_function("moe_count_scan")?;
+        let count_scan = cubin::bind(&module, "moe_prefill", "moe_count_scan")?;
         #[cfg(feature = "cuda")]
         let sms = usize::try_from(
             ctx.attribute(ds::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
@@ -1105,9 +1105,13 @@ impl PrefillOps {
         #[cfg(feature = "cuda")]
         let fp16 = if prefill_fp16_eligible(&arch, format) {
             Some(Fp16Prefill {
-                shared_projection: module.load_function("moe_shared_projection_fp16")?,
-                permute: module.load_function("moe_permute_w8a16")?,
-                scatter: module.load_function("moe_scatter_w8a16")?,
+                shared_projection: cubin::bind(
+                    &module,
+                    "moe_prefill",
+                    "moe_shared_projection_fp16",
+                )?,
+                permute: cubin::bind(&module, "moe_prefill", "moe_permute_w8a16")?,
+                scatter: cubin::bind(&module, "moe_prefill", "moe_scatter_w8a16")?,
                 projections: module.clone(),
                 activation: act.clone(),
             })
@@ -1122,27 +1126,27 @@ impl PrefillOps {
             fp8: (format == ExpertFormat::Fp8W8a16)
                 .then(|| -> Result<_> {
                     Ok((
-                        module.load_function("moe_gemm_w8a16")?,
-                        module.load_function("moe_gemm_lane16_w8a16")?,
+                        cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?,
+                        cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_w8a16")?,
                     ))
                 })
                 .transpose()?,
             count_scan,
             count_state: stream.alloc_zeros(MAX_EXPERTS + 2)?,
             count_blocks,
-            permute: module.load_function("moe_permute")?,
-            scatter: module.load_function("moe_scatter")?,
-            scatter_f32: module.load_function("moe_scatter_f32")?,
-            scatter_route_f32: module.load_function("moe_scatter_route_f32")?,
+            permute: cubin::bind(&module, "moe_prefill", "moe_permute")?,
+            scatter: cubin::bind(&module, "moe_prefill", "moe_scatter")?,
+            scatter_f32: cubin::bind(&module, "moe_prefill", "moe_scatter_f32")?,
+            scatter_route_f32: cubin::bind(&module, "moe_prefill", "moe_scatter_route_f32")?,
             #[cfg(feature = "cuda")]
             four_rows: if prefill_four_rows_eligible(&arch, format) {
                 Some(FourRows::bind(ctx)?)
             } else {
                 None
             },
-            lane16: module.load_function("moe_gemm_lane16")?,
-            lane16_f32: module.load_function("moe_gemm_lane16_f32")?,
-            silu: act.load_function("silu_mul")?,
+            lane16: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16")?,
+            lane16_f32: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_f32")?,
+            silu: cubin::bind(&act, "act", "silu_mul")?,
             swiglu_rounding,
             routed_weight,
             combine,

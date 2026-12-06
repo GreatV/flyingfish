@@ -1456,8 +1456,11 @@ impl Slots {
                 valid,
                 generation,
                 synced: peer.ctx.new_event(None)?,
-                publish: super::super::super::cubin::module(&peer.ctx, "moe_route")?
-                    .load_function("moe_slot_publish")?,
+                publish: super::super::super::cubin::bind(
+                    &super::super::super::cubin::module(&peer.ctx, "moe_route")?,
+                    "moe_route",
+                    "moe_slot_publish",
+                )?,
             })
         } else {
             None
@@ -1481,8 +1484,11 @@ impl Slots {
             pool,
             leased: Vec::new(),
             leased_namespace: None,
-            publish: super::super::super::cubin::module(&device.ctx, "moe_route")?
-                .load_function("moe_slot_publish")?,
+            publish: super::super::super::cubin::bind(
+                &super::super::super::cubin::module(&device.ctx, "moe_route")?,
+                "moe_route",
+                "moe_slot_publish",
+            )?,
             routes: Vec::with_capacity(input.max_rows as usize * geometry.top_k as usize),
             host_weights: Vec::with_capacity(geometry.experts as usize),
             moves: Vec::with_capacity(physical_count),

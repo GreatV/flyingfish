@@ -1044,22 +1044,26 @@ impl Runtime {
         let route = super::cubin::module(&device.ctx, "moe_route")?;
         let mixes_rows = super::cubin::module(&device.ctx, "mhc_mixes_rows")?;
         let kernels = Kernels {
-            norm: norm.load_function("rms_norm_offset_f32w")?,
-            rotary_q: norm.load_function("rmsnorm_offset_rotary_q_f32")?,
-            rotary_kv: norm.load_function("rmsnorm_offset_rotary_kv_f32")?,
-            swiglu: act.load_function("swiglu_clamped_interleaved")?,
-            gate: act.load_function("sigmoid_gate_heads")?,
-            add: act.load_function("residual_scale")?,
-            adapter: act.load_function("add_bias_f32_head_to_bf16")?,
-            norm_f32x: norm.load_function("rms_norm_offset_f32x")?,
-            residual: act.load_function("residual_add_f32_bf16")?,
-            route: route.load_function("moe_route_heads_sigmoid_f32")?,
-            slot_counts: route.load_function("moe_route_slot_counts")?,
-            slot_scatter: route.load_function("moe_route_slot_scatter")?,
-            group_order: route.load_function("moe_route_group_order")?,
-            experts: moe_ffn.load_function("moe_head_expert_ffn_t64")?,
-            combine_range: moe_ffn.load_function("moe_combine_ordered_range")?,
-            mixes: mixes_rows.load_function("mhc_mixes_rows_column_first")?,
+            norm: super::cubin::bind(&norm, "norm", "rms_norm_offset_f32w")?,
+            rotary_q: super::cubin::bind(&norm, "norm", "rmsnorm_offset_rotary_q_f32")?,
+            rotary_kv: super::cubin::bind(&norm, "norm", "rmsnorm_offset_rotary_kv_f32")?,
+            swiglu: super::cubin::bind(&act, "act", "swiglu_clamped_interleaved")?,
+            gate: super::cubin::bind(&act, "act", "sigmoid_gate_heads")?,
+            add: super::cubin::bind(&act, "act", "residual_scale")?,
+            adapter: super::cubin::bind(&act, "act", "add_bias_f32_head_to_bf16")?,
+            norm_f32x: super::cubin::bind(&norm, "norm", "rms_norm_offset_f32x")?,
+            residual: super::cubin::bind(&act, "act", "residual_add_f32_bf16")?,
+            route: super::cubin::bind(&route, "moe_route", "moe_route_heads_sigmoid_f32")?,
+            slot_counts: super::cubin::bind(&route, "moe_route", "moe_route_slot_counts")?,
+            slot_scatter: super::cubin::bind(&route, "moe_route", "moe_route_slot_scatter")?,
+            group_order: super::cubin::bind(&route, "moe_route", "moe_route_group_order")?,
+            experts: super::cubin::bind(&moe_ffn, "moe_ffn", "moe_head_expert_ffn_t64")?,
+            combine_range: super::cubin::bind(&moe_ffn, "moe_ffn", "moe_combine_ordered_range")?,
+            mixes: super::cubin::bind(
+                &mixes_rows,
+                "mhc_mixes_rows",
+                "mhc_mixes_rows_column_first",
+            )?,
         };
         // `cubin::module` returns the instance a holder keeps, so `mhc` is the module `MhcOps` of this
         // context runs.
