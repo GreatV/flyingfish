@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::{Result, ensure};
 
 fn assert_dot_precisions(mlir: &str, expected_f32_highest: usize, expected_bf16_default: usize) {
     let mut f32_highest = 0usize;

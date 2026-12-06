@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Result;
 
 fn count_dot_precisions(mlir: &str) -> (usize, usize) {
     let mut f32_highest = 0usize;
