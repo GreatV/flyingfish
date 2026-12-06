@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Result;
 
 fn assert_all_convs_f32_highest(mlir: &str, expected: usize) {
     let mut count = 0usize;
