@@ -92,8 +92,7 @@ fn zero_attention_tail(
     Ok(())
 }
 
-/// The kernels the flow and decoder launch outside their binders. These files have no FP16 store-fault latch
-/// user, so the modules are held on every architecture.
+/// Kernels the flow and decoder launch outside their binders; no Pixal3D code reads ff_fp16_store_fault.
 struct PixalOps {
     copy_finite_f32: CudaFunction,
     channel_affine_f32: CudaFunction,
