@@ -125,40 +125,6 @@ impl StoredTensor {
     }
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) struct PcieLink {
-    pub width: usize,
-    pub max_speed: String,
-}
-
-#[cfg(feature = "cuda")]
-pub(crate) fn sense_pcie(d: &Device) -> Result<PcieLink> {
-    let mut pci_name = [0i8; 32];
-    unsafe {
-        sys::cuDeviceGetPCIBusId(
-            pci_name.as_mut_ptr(),
-            pci_name.len() as i32,
-            d.ctx.cu_device(),
-        )
-        .result()?;
-    }
-    let pci_name = unsafe { std::ffi::CStr::from_ptr(pci_name.as_ptr()) }.to_str()?;
-    let pci = Path::new("/sys/bus/pci/devices").join(pci_name);
-    let link_speed = std::fs::read_to_string(pci.join("max_link_speed"))
-        .context("probe dense PCIe link speed")?;
-    let width: usize = std::fs::read_to_string(pci.join("current_link_width"))
-        .context("probe dense PCIe link width")?
-        .trim()
-        .parse()?;
-    let max_speed = link_speed.trim().to_owned();
-    ensure!(
-        width > 0 && !max_speed.is_empty(),
-        "invalid dense PCIe capability"
-    );
-    crate::prefill::pcie_payload_bytes_per_second(&max_speed, width)?;
-    Ok(PcieLink { width, max_speed })
-}
-
 pub(crate) struct WeightCatalog {
     #[cfg(feature = "cuda")]
     pub dense: Option<DenseStreaming>,
@@ -457,11 +423,10 @@ impl WeightCatalog {
         let copy_engines = d
             .ctx
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT)?;
-        let pcie = sense_pcie(d)?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"dense_placement": &plan, "fixed_bytes": fixed, "transient_bytes": transient_bytes, "host_available_bytes": available_host, "copy_engines": copy_engines, "memory_bus_bits": memory_bus_bits, "sms": d.info.sms, "pcie_link_width": pcie.width, "pcie_max_link_speed": pcie.max_speed})
+                serde_json::json!({"dense_placement": &plan, "fixed_bytes": fixed, "transient_bytes": transient_bytes, "host_available_bytes": available_host, "copy_engines": copy_engines, "memory_bus_bits": memory_bus_bits, "sms": d.info.sms})
             );
         }
         let started = Instant::now();
