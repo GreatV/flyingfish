@@ -24,7 +24,8 @@ pub(crate) struct NvFp4MMaxPlan {
 impl NvFp4MMaxPlan {
     pub(crate) fn derive(device: &crate::backend::setup::DeviceInfo) -> Result<Self> {
         use crate::backend::setup::DeviceArchitecture;
-        let DeviceArchitecture::Cuda(sm @ (75 | 80 | 86 | 87 | 89 | 90 | 100 | 120)) = device.arch
+        let DeviceArchitecture::Cuda(sm @ (75 | 80 | 86 | 87 | 89 | 90 | 100 | 120 | 121)) =
+            device.arch
         else {
             anyhow::bail!("unsupported NVFP4 projection architecture {}", device.arch);
         };

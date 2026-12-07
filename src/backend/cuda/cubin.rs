@@ -53,6 +53,12 @@ pub(crate) fn optin_shared_bytes(ctx: &CudaContext) -> Result<usize> {
     Ok(bytes)
 }
 
+/// One memory pool of host and device on `ctx`'s device, recorded by `record_device` at device setup.
+#[cfg(feature = "cuda")]
+pub(crate) fn unified_pool(ctx: &CudaContext) -> Result<bool> {
+    lookup(ctx).map(|found| found.unified_pool)
+}
+
 /// Driver queries of the compute capability since the process started; test builds only.
 #[cfg(all(test, feature = "cuda"))]
 pub fn capability_queries() -> usize {
@@ -79,12 +85,16 @@ struct Recorded {
     #[cfg(feature = "cuda")]
     sm: u32,
     optin: usize,
+    #[cfg(feature = "cuda")]
+    unified_pool: bool,
 }
 
 struct Found {
     #[cfg(feature = "cuda")]
     sm: u32,
     optin: usize,
+    #[cfg(feature = "cuda")]
+    unified_pool: bool,
 }
 
 static RECORDED: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
@@ -107,10 +117,13 @@ fn lookup(ctx: &CudaContext) -> Result<Found> {
         #[cfg(feature = "cuda")]
         sm: held.sm,
         optin: held.optin,
+        #[cfg(feature = "cuda")]
+        unified_pool: held.unified_pool,
     })
 }
 
-/// Records `ctx`'s device once. CUDA stores the compute capability and the opt-in shared memory. ROCm stores the opt-in shared memory.
+/// Records `ctx`'s device once. CUDA stores the compute capability, the opt-in shared memory and
+/// whether host and device share one memory pool. ROCm stores the opt-in shared memory.
 pub fn record_device(ctx: &Arc<CudaContext>) -> Result<()> {
     #[cfg(feature = "cuda")]
     let sm = {
@@ -137,6 +150,8 @@ pub fn record_device(ctx: &Arc<CudaContext>) -> Result<()> {
     #[cfg(feature = "rocm")]
     let optin = usize::try_from(ctx.properties.optin_shared_bytes)?;
     ensure!(optin > 0, "device opt-in shared memory is 0");
+    #[cfg(feature = "cuda")]
+    let unified_pool = super::sense_unified_pool(ctx)?;
     let context = Arc::downgrade(ctx);
     let mut recorded = RECORDED
         .lock()
@@ -147,6 +162,8 @@ pub fn record_device(ctx: &Arc<CudaContext>) -> Result<()> {
         #[cfg(feature = "cuda")]
         sm,
         optin,
+        #[cfg(feature = "cuda")]
+        unified_pool,
     };
     if let Some(place) = recorded
         .iter_mut()

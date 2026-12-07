@@ -198,13 +198,19 @@ fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
     Ok(())
 }
 
-/// A 4-layer block-FP8 Q38-family checkpoint (F8_E4M3 projections, BF16 `[n/128, k/128]` scales,
-/// BF16 `linear_attn.in_proj_a`/`in_proj_b`) measured on a device with room for its fixed tensors
-/// and three layers: each streamed layer binds FP8 block and BF16 slot references whose bytes after
-/// `begin` equal the published ones. Control: one streamed FP8 code set to 0x7f fails the load. The
-/// largest layer's dequant arena counts against the device: room for the fixed tensors, every layer and
-/// the arena keeps every layer resident, and one byte less streams.
-/// With an sm75 architecture the streamed load is refused; sm80 and sm89 stream.
+/// A block-FP8 Q38-family checkpoint (F8_E4M3 projections, BF16 `[n/128, k/128]` scales, BF16
+/// `linear_attn.in_proj_a`/`in_proj_b`) with its forced budget derived from the sensed topology. Two
+/// pools: four layers and room for the fixed tensors and three layers. One pool: the readers' staging
+/// comes out of the same bytes as the layers, so the room is two slots and the readers' staging beside
+/// the largest layer, the checkpoint carries enough layers to outweigh that room, and the streamed
+/// plan's slots, resident layers and readers' staging must fit the room with no layer pinned. Each
+/// streamed layer binds FP8 block and BF16 slot references whose bytes after `begin` equal the
+/// published ones. Control: the first streamed FP8 code set of the plan with a 0x7f code fails the
+/// load, through the streamed check or, when the control checkpoint's own plan keeps that layer
+/// resident, through the native upload check. The largest layer's
+/// dequant arena counts against the device: room for the fixed tensors, every layer and the arena
+/// keeps every layer resident, and one byte less streams. With an sm75 architecture the streamed load
+/// is refused; sm80 and sm89 stream.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
@@ -212,18 +218,25 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
     use super::super::linear::LinearWeightRef;
     use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let (root, spec, expected, data) = super::synthetic_block_fp8_q38((2, 1), (1, 2))?;
+    let (root, spec, expected, data) = super::synthetic_block_fp8_q38((2, 1), (1, 2), 4)?;
     let scratch = std::env::temp_dir().join(format!("ff-block-fp8-stream-{}", std::process::id()));
     ensure!(!scratch.exists(), "{} exists", scratch.display());
-    let write = |dir: &Path, data: &BTreeMap<String, Vec<u8>>| {
-        super::write_synthetic_q38(dir, &root, &expected, data)
-    };
     let result = (|| -> Result<()> {
         let (dir, runtime) = (scratch.join("model"), scratch.join("runtime"));
-        write(&dir, &data)?;
+        super::write_synthetic_q38(&dir, &root, &expected, &data)?;
         std::fs::create_dir_all(&runtime)?;
         let device = crate::backend::cuda::Device::new(0)?;
         let s = device.stream.clone();
+        let (root, spec, expected, data, one_pool) = if device.unified_pool()? {
+            let manifest = MappedCheckpoint::open(&dir)?.manifest(&spec, LoadPolicy::TextOnly)?;
+            let (layers, room) = super::one_pool_dense_budget(&dir, &manifest, &runtime)?;
+            let checkpoint = super::synthetic_block_fp8_q38((2, 1), (1, 2), layers)?;
+            super::write_synthetic_q38(&dir, &checkpoint.0, &checkpoint.2, &checkpoint.3)?;
+            let (root, spec, expected, data) = checkpoint;
+            (root, spec, expected, data, Some(room))
+        } else {
+            (root, spec, expected, data, None)
+        };
         let mapped = MappedCheckpoint::open(&dir)?;
         let manifest = mapped.manifest(&spec, LoadPolicy::TextOnly)?;
         let fixed = WeightCatalog::dense_fixed_bytes(&manifest)?;
@@ -245,7 +258,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
         ensure!(arena > 0, "RUNNER_FAIL block-FP8 layers dequantize nothing");
         let (_, total) = device.ctx.mem_get_info()?;
         let reserve = crate::prefill::device_reserve(total);
-        let free = reserve + fixed + arena + 3 * largest;
+        let free = reserve + fixed + arena + one_pool.unwrap_or(3 * largest);
         let load = |dir: &Path, free: usize| {
             WeightCatalog::load_dense_measured(
                 (dir, &runtime),
@@ -296,6 +309,28 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
             "the dense placement does not count the {arena}-byte dequant arena"
         );
         let mut catalog = load(&dir, free)?;
+        if let Some(room) = one_pool {
+            // One pool: the slots, the resident layers and the readers' staging share the room, and
+            // no layer is pinned. The plan is measured from the manifest the loader planned with.
+            let plan = &catalog.dense.as_ref().context("no layer streamed")?.plan;
+            let facts = super::dense_stream_facts(&dir, &catalog.manifest, &runtime)?;
+            let held = super::one_pool_plan_bytes(plan, &facts)?;
+            let fits = held <= room && plan.host_bytes == 0;
+            println!(
+                "BLOCK_FP8_DENSE_ONE_POOL layers={} room={room} readers={} largest={} staging={} plan_bytes={held} pinned_bytes={} {}",
+                spec.layers.len(),
+                facts.2,
+                facts.0.iter().max().unwrap_or(&0),
+                facts.1.iter().max().unwrap_or(&0),
+                plan.host_bytes,
+                if fits { "PASS" } else { "FAIL" }
+            );
+            ensure!(
+                fits,
+                "one pool: the streamed plan holds {held} bytes with {} pinned of a room of {room}",
+                plan.host_bytes
+            );
+        }
         let slots = catalog
             .dense
             .as_ref()
@@ -356,13 +391,16 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
         let mut poisoned = data.clone();
         poisoned.get_mut(&name).context("planted tensor")?[5] = 0x7f;
         let control = scratch.join("control");
-        write(&control, &poisoned)?;
+        super::write_synthetic_q38(&control, &root, &expected, &poisoned)?;
         let error = match load(&control, free) {
-            Ok(_) => bail!("a 0x7f code in streamed {name} loaded"),
+            Ok(_) => bail!("a 0x7f code in {name} loaded"),
             Err(error) => format!("{error:#}"),
         };
+        // The control checkpoint is calibrated on its own, so on one pool its plan may keep the
+        // planted layer resident: the native upload rejects the code there.
         ensure!(
-            error.contains(&format!("nonfinite F8_E4M3 tensor {name}")),
+            error.contains(&format!("nonfinite F8_E4M3 tensor {name}"))
+                || error.contains(&format!("nonfinite native value in {name}")),
             "control failed for another reason: {error}"
         );
         println!("BLOCK_FP8_DENSE_STREAM_CONTROL {name} rejected PASS");
@@ -1125,6 +1163,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             2 * per_layer,
             host_only_avail,
             1,
+            false,
         )?;
         ensure!(
             host_fixed == host_only_reserve
@@ -1140,6 +1179,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             2 * per_layer,
             disk_avail,
             1,
+            false,
         )?;
         ensure!(
             disk_fixed == disk_reserve + per_layer + max_staging
@@ -2682,6 +2722,7 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
                 2 * per_layer,
                 avail_all_disk,
                 workers,
+                false,
             )?;
             assert_eq!(
                 plan.host_bytes, 0,
@@ -2702,6 +2743,7 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
                 2 * per_layer,
                 available,
                 workers,
+                false,
             )?;
             let (host, disk_layers) = if alignment == 4096 {
                 (per_layer, 15)
@@ -2719,6 +2761,44 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
             );
         }
     }
+    // One pool: no layer is pinned, the staging comes out of the device budget, and a device
+    // budget without room for the staging is an error.
+    let ranges: [(_, u64, u64, u64); 16] = std::array::from_fn(|layer| (layer, offset, len, 4096));
+    let spawned = 4 * (per_layer + staging_4096);
+    let available = base_reserve + spawned + per_layer;
+    let (fixed, plan) = WeightCatalog::dense_host_fixed(
+        &layers,
+        &ranges,
+        2 * per_layer + spawned,
+        available,
+        4,
+        true,
+    )?;
+    assert_eq!(
+        (fixed, plan.host_bytes, plan.resident_bytes, plan.disk_bytes),
+        (base_reserve + spawned, 0, 0, 16 * per_layer)
+    );
+    let (_, plan) = WeightCatalog::dense_host_fixed(
+        &layers,
+        &ranges,
+        3 * per_layer + spawned,
+        available,
+        4,
+        true,
+    )?;
+    assert_eq!(
+        (plan.host_bytes, plan.resident_bytes, plan.disk_bytes),
+        (0, per_layer, 15 * per_layer)
+    );
+    let error =
+        WeightCatalog::dense_host_fixed(&layers, &ranges, 2 * per_layer, available, 4, true)
+            .err()
+            .context("a device budget without room for the staging placed the layers")?
+            .to_string();
+    assert!(
+        error.contains("exceeds the device budget of one pool"),
+        "{error}"
+    );
     Ok(())
 }
 

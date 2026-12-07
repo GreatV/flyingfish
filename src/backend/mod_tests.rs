@@ -112,3 +112,61 @@ fn verification_accepts_128_rows_and_rejects_cycles() {
         .is_err()
     );
 }
+
+#[test]
+fn one_pool_needs_an_integrated_device_with_pageable_access_and_equal_totals() -> Result<()> {
+    let gib = 1u64 << 30;
+    // A discrete device stops at INTEGRATED = 0: its totals are never compared.
+    assert!(!setup::unified_pool_from(
+        (false, false, false),
+        (24 * gib, 64 * gib)
+    )?);
+    // GB10: cuDeviceTotalMem and MemTotal are both 129453047808 B.
+    assert!(setup::unified_pool_from(
+        (true, true, true),
+        (129_453_047_808, 129_453_047_808)
+    )?);
+    for (pageable_access, host_page_tables) in [(false, true), (true, false), (false, false)] {
+        let error = setup::unified_pool_from(
+            (true, pageable_access, host_page_tables),
+            (129_453_047_808, 129_453_047_808),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("PAGEABLE_MEMORY_ACCESS="), "{error}");
+    }
+    let error = setup::unified_pool_from((true, true, true), (8 * gib, 64 * gib))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("device total") && error.contains("MemTotal"),
+        "{error}"
+    );
+    // Equal within a sixteenth.
+    assert!(setup::unified_pool_from(
+        (true, true, true),
+        (120 * gib, 128 * gib)
+    )?);
+    assert!(setup::unified_pool_from((true, true, true), (119 * gib, 128 * gib)).is_err());
+    Ok(())
+}
+
+#[test]
+fn memory_bandwidth_doubles_a_discrete_clock_and_not_a_unified_one() -> Result<()> {
+    // RTX 4090: 10501 MHz on 384 bits. GB10: 8533 MHz on 256 bits, its LPDDR5X data rate.
+    assert_eq!(
+        setup::memory_bytes_per_second((10_501_000, 384), false)?,
+        1_008_096_000_000.0
+    );
+    assert_eq!(
+        setup::memory_bytes_per_second((8_533_000, 256), true)?,
+        273_056_000_000.0
+    );
+    assert_eq!(
+        setup::memory_bytes_per_second((8_533_000, 256), false)?,
+        546_112_000_000.0
+    );
+    assert!(setup::memory_bytes_per_second((0, 256), false).is_err());
+    assert!(setup::memory_bytes_per_second((8_533_000, 0), true).is_err());
+    Ok(())
+}

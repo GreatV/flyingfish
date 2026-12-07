@@ -272,6 +272,16 @@ fn nvfp4_m_max_uses_the_detected_device_peak() -> Result<()> {
             678,
         ),
         (75, "Tesla T4", 40, 1_590_000, 320_000_000_000.0, 1024, 439),
+        // GB10: 48 SMs at 2418 MHz, 273056000000 B a second is its data rate on 256 bits.
+        (
+            121,
+            "NVIDIA GB10",
+            48,
+            2_418_000,
+            273_056_000_000.0,
+            512,
+            470,
+        ),
         (
             90,
             "NVIDIA H100",
@@ -304,12 +314,13 @@ fn nvfp4_m_max_uses_the_detected_device_peak() -> Result<()> {
         (90, "", 2048),
         (100, "", 4096),
         (120, "NVIDIA GeForce RTX 5090", 512),
+        (121, "NVIDIA GB10", 512),
     ] {
         info.name = name.into();
         info.arch = DeviceArchitecture::Cuda(sm);
         assert_eq!(NvFp4MMaxPlan::derive(&info)?.tc_flops_per_sm_clock, rate);
     }
-    for unsupported in [0, 70, 88, 91, 101, 121] {
+    for unsupported in [0, 70, 88, 91, 101, 122] {
         info.arch = DeviceArchitecture::Cuda(unsupported);
         assert!(NvFp4MMaxPlan::derive(&info).is_err(), "sm_{unsupported}");
     }

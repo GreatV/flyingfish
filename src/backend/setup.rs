@@ -18,6 +18,10 @@ pub(crate) use device::IMAGE_D128_Q128_TILE;
 pub(crate) use device::cuda_dense_fp32_accumulate_ops;
 #[cfg(any(test, feature = "cuda", feature = "rocm", feature = "tpu"))]
 pub(crate) use device::decoder_weight_is_raw_f32;
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) use device::memory_bytes_per_second;
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) use device::unified_pool_from;
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) use device::{CONDITIONER_D128, DecoderNarrow, IMAGE_D128_RESIDUAL, VAE_D64_WINDOWS};
 pub use device::{DeviceArchitecture, DeviceInfo};
@@ -33,7 +37,7 @@ pub(crate) use device::{
     SM90_D256_BIDIR, SM90_D256_CAUSAL, SM90_D256_SYMMETRIC, SM90_D256_WINDOW, SM90_D512_BIDIR,
     SM90_D512_CAUSAL, VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128, lt_compute_operand,
 };
-pub use host_memory::host_memory;
+pub use host_memory::{host_memory, host_total};
 pub use selection::{
     ATTENTION_CAPACITIES, ATTENTION_LENGTHS, AttentionPlan, CacheKey, LinearChoice, LinearImpl,
     LinearShape, LtAlgorithm, MultiImpl, MultiPlan, MultiShape, Selection, Setup, attention_bucket,

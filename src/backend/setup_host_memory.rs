@@ -242,3 +242,16 @@ pub fn host_memory(root: &Path) -> Result<u64> {
     }
     Ok(available)
 }
+
+/// `MemTotal` of the host under `root`, in bytes.
+pub fn host_total(root: &Path) -> Result<u64> {
+    let meminfo = std::fs::read_to_string(root.join("proc/meminfo"))?;
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|line| line.split_whitespace().next())
+        .context("host profile has no MemTotal")?
+        .parse::<u64>()?
+        .checked_mul(1024)
+        .context("host total bytes overflow")
+}

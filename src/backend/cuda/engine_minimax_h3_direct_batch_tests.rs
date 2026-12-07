@@ -1093,6 +1093,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
         rates_4090,
         0.0,
         [2; 3],
+        false,
     )?
     .context("uncounted 4090 plan")?;
     let uncounted_cond_host = uncounted.plans[0].host.iter().filter(|&&h| h).count();
@@ -1126,6 +1127,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
         rates_4090,
         0.0,
         [2; 3],
+        false,
     )?
     .context("fixed 4090 plan")?;
     assert!(fixed.keeps_preload_ring);
@@ -1205,6 +1207,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
         (19.0e9, 4.0e9),
         0.0,
         [2; 3],
+        false,
     )?
     .context("tight one-short plan")?;
     assert!(one_short.keeps_preload_ring);
@@ -1230,6 +1233,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
         (19.0e9, 4.0e9),
         0.0,
         [2; 3],
+        false,
     )?
     .context("tight exact plan")?;
     assert!(exact.keeps_preload_ring);
@@ -1257,6 +1261,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
         (19.0e9, 4.0e9),
         0.0,
         [2; 3],
+        false,
     )?
     .context("extreme tight budget must fall back instead of failing init")?;
     assert!(!extreme.keeps_preload_ring);

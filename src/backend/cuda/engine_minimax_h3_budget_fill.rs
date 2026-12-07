@@ -67,7 +67,8 @@ pub(super) fn bf16_preferred_for_device(
 
 /// Device and host memory budget sampled once at session or request open.
 /// Reserves are deducted once at construction and stages deduct from `device_remaining`
-/// and `host_remaining` without re-reading live memory.
+/// and `host_remaining` without re-reading live memory. On one pool of host and device the two
+/// remainings are the same bytes: every charge and every release moves both.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct H3Budget {
     pub(crate) device_total: usize,
@@ -78,13 +79,18 @@ pub(crate) struct H3Budget {
     pub(crate) host_initial_available: usize,
     pub(crate) host_reserve: usize,
     pub(crate) host_remaining: usize,
+    #[serde(skip_serializing)]
+    pub(crate) unified_pool: bool,
 }
 
 impl H3Budget {
     pub(crate) fn sample(d: &Device) -> Result<Self> {
         d.ctx.synchronize()?;
-        let (device_free, device_total) = d.ctx.mem_get_info()?;
+        let (device_free, device_total) = d.pool_memory()?;
         let device_granularity = stored_allocation_granularity(d)?;
+        if d.unified_pool()? {
+            return Self::from_pool(device_free, device_total, device_granularity);
+        }
         let host_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Self::from_measured(
             device_free,
@@ -125,6 +131,37 @@ impl H3Budget {
             host_initial_available: host_available,
             host_reserve,
             host_remaining,
+            unified_pool: false,
+        })
+    }
+
+    /// One pool of host and device: `pool_free` available bytes of `total`, and one reserve held
+    /// back from the device and the host alike.
+    pub(crate) fn from_pool(
+        pool_free: usize,
+        total: usize,
+        device_granularity: usize,
+    ) -> Result<Self> {
+        ensure!(
+            pool_free <= total && device_granularity > 0,
+            "invalid H3 pool sample: free={pool_free} total={total} granule={device_granularity}"
+        );
+        let device_reserve = crate::prefill::device_reserve(total);
+        let remaining = pool_free.checked_sub(device_reserve).with_context(|| {
+            format!(
+                "pool free {pool_free} is below device reserve {device_reserve} (total {total})"
+            )
+        })?;
+        Ok(Self {
+            device_total: total,
+            device_initial_free: pool_free,
+            device_reserve,
+            device_remaining: remaining,
+            device_granularity,
+            host_initial_available: pool_free,
+            host_reserve: device_reserve,
+            host_remaining: remaining,
+            unified_pool: true,
         })
     }
 
@@ -140,6 +177,16 @@ impl H3Budget {
     pub(crate) fn spendable_pinned_host(&self) -> usize {
         self.host_remaining
             .saturating_sub(crate::prefill::pinned_host_overhead(self.host_remaining))
+    }
+
+    /// Bytes a pinned host tier may hold: none on one pool, where a pinned copy costs the bytes
+    /// of a resident layer and is copied again at every visit.
+    pub(crate) fn host_tier_budget(&self) -> usize {
+        if self.unified_pool {
+            0
+        } else {
+            self.spendable_pinned_host()
+        }
     }
 
     pub(crate) fn charge_device(&mut self, stage: &str, bytes: usize) -> Result<usize> {
@@ -158,6 +205,9 @@ impl H3Budget {
                 self.device_remaining
             )
         })?;
+        if self.unified_pool {
+            self.host_remaining = self.device_remaining;
+        }
         Ok(())
     }
 
@@ -172,6 +222,9 @@ impl H3Budget {
             self.device_limit()
         );
         self.device_remaining = next;
+        if self.unified_pool {
+            self.host_remaining = next;
+        }
         Ok(())
     }
 
@@ -200,6 +253,9 @@ impl H3Budget {
                 self.host_remaining
             )
         })?;
+        if self.unified_pool {
+            self.device_remaining = self.host_remaining;
+        }
         Ok(())
     }
 
@@ -214,6 +270,9 @@ impl H3Budget {
             self.host_limit()
         );
         self.host_remaining = next;
+        if self.unified_pool {
+            self.device_remaining = next;
+        }
         Ok(())
     }
 }
