@@ -534,6 +534,8 @@ fn rope_omitted_table_is_identity() -> Result<()> {
     // Gate-bar plant literals are in engine_breeze_tests.rs.
     let engine = concat!(
         include_str!("engine_breeze.rs"),
+        include_str!("engine_breeze_load.rs"),
+        include_str!("engine_breeze_decode.rs"),
         include_str!("engine_breeze_tests.rs"),
     );
     let rope_metric = ["text_encoder_rope_", "omitted"].concat();
@@ -577,7 +579,11 @@ fn audio_plant_wraps_every_codebook() {
     assert_eq!(super::audio_source_book(super::BOOKS - 1), 0);
     let kernel = include_str!("../../../kernels/embed.cu");
     assert!(kernel.contains("(size_t)book * (unsigned)vocab"));
-    let engine = include_str!("engine_breeze.rs");
+    let engine = concat!(
+        include_str!("engine_breeze.rs"),
+        include_str!("engine_breeze_load.rs"),
+        include_str!("engine_breeze_decode.rs"),
+    );
     assert!(engine.contains("audio_source_book(book)"));
     let old = ["audio_codes", "[0]"].concat();
     assert!(!engine.contains(&old));
