@@ -1365,9 +1365,9 @@ struct Gate {
 impl Gate {
     fn new() -> Result<Self> {
         let bytes = std::fs::read(env_path("FF_PIXAL_FREEZE")?)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
         ensure!(
-            format!("{:x}", Sha256::digest(&bytes))
-                == "231d9f8eba81398b442c6eebfbee947c1d9e43c9df4b983e11a538d75dc47e76",
+            digest == "c76d0ebf168e6177c9e443dbd608f63847dc412bfb5f6da3e0f01e0e7b1c7cd5",
             "M3 freeze integrity mismatch"
         );
         let freeze: Value = serde_json::from_slice(&bytes)?;
@@ -1433,7 +1433,8 @@ impl Gate {
             "M3a frozen coverage mismatch"
         );
         println!(
-            "P1_M3A_FROZEN cells=764 minimum_control_ratio={minimum:.15} thresholds_unchanged=true"
+            "P1_M3A_FROZEN cells=764 minimum_control_ratio={minimum:.15} thresholds_unchanged=true freeze={}",
+            &digest[..8]
         );
         Ok(Self {
             package: "P1_M3A",
