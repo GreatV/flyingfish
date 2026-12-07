@@ -3023,6 +3023,28 @@ pub struct TensorEntry {
 }
 
 impl TensorEntry {
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn file_offset(&self, name: &str, first: usize, len: usize) -> Result<u64> {
+        let [begin, end] = self.data_offsets;
+        ensure!(
+            end.checked_sub(begin) == Some(u64::try_from(self.bytes)?),
+            "{name}: stored range {begin}..{end} disagrees with {} bytes",
+            self.bytes
+        );
+        ensure!(
+            first
+                .checked_add(len)
+                .is_some_and(|last| last <= self.bytes),
+            "{name}: range {first}+{len} outside {} B",
+            self.bytes
+        );
+        ensure!(
+            self.data_start.checked_add(end).is_some(),
+            "{name}: tensor end exceeds file offset range"
+        );
+        Ok(self.data_start + begin + u64::try_from(first)?)
+    }
+
     #[cfg(any(feature = "cuda", feature = "rocm", test))]
     pub(crate) fn native_byte_storage(&self) -> bool {
         matches!(self.dtype, Dtype::F8_E4M3 | Dtype::U8 | Dtype::F32)

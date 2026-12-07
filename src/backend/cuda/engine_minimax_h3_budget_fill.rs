@@ -1545,21 +1545,10 @@ impl EntryReader {
         destination: &mut [u8],
         bounce: &mut AlignedBytes,
     ) -> Result<()> {
-        ensure!(
-            src_offset
-                .checked_add(src_len)
-                .is_some_and(|end| end <= entry.bytes),
-            "{name}: range {src_offset}+{src_len} outside {} B",
-            entry.bytes
-        );
+        let start = entry.file_offset(name, src_offset, src_len)?;
         let reader = readers
             .get(&entry.shard)
             .with_context(|| format!("{name}: shard {} not open", entry.shard))?;
-        let start = entry
-            .data_start
-            .checked_add(entry.data_offsets[0])
-            .and_then(|v| v.checked_add(src_offset as u64))
-            .context("tensor offset overflow")?;
         let filled = match cast {
             FillCast::Raw => {
                 if entry.quant.is_none() {
@@ -1637,23 +1626,12 @@ impl EntryReader {
         start: usize,
         bytes: usize,
     ) -> Result<&[u8]> {
-        ensure!(
-            start
-                .checked_add(bytes)
-                .is_some_and(|end| end <= entry.bytes),
-            "{name}: range {start}+{bytes} outside {} B",
-            entry.bytes
-        );
+        let offset = entry.file_offset(name, start, bytes)?;
         if !self.readers.contains_key(&entry.shard) {
             let reader = SpanReader::open(&self.dir.join(&entry.shard), true)?;
             self.readers.insert(entry.shard.clone(), reader);
         }
         let reader = &self.readers[&entry.shard];
-        let offset = entry
-            .data_start
-            .checked_add(entry.data_offsets[0])
-            .and_then(|offset| offset.checked_add(start as u64))
-            .context("tensor offset overflow")?;
         let span = reader
             .plan(&[(offset, bytes as u64)], READ_CHUNK_BYTES)?
             .pop()
