@@ -5678,6 +5678,9 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
         let x = mix_x(5, position);
         s.memcpy_htod(&x, &mut engine.work.n.slice_mut(..MIX_HIDDEN))?;
         engine.position = position;
+        engine
+            .state
+            .set_sequence(s, position as u32, 1, MIX_ROWS as u32)?;
         engine.run_mixer(
             crate::model_spec::Mixer::FullAttention,
             0,
@@ -5701,6 +5704,9 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
         &mut engine.work.n.slice_mut(..MIX_ROWS * MIX_HIDDEN),
     )?;
     engine.position = MIX_SEED_STEPS;
+    engine
+        .state
+        .set_sequence(s, MIX_SEED_STEPS as u32, MIX_ROWS as u32, MIX_ROWS as u32)?;
     engine.run_mixer(
         crate::model_spec::Mixer::FullAttention,
         0,
@@ -6063,6 +6069,9 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
     let x = mix_x(5, MIX_SEED_STEPS);
     s.memcpy_htod(&x, &mut engine.work.n.slice_mut(..MIX_HIDDEN))?;
     engine.position = MIX_SEED_STEPS;
+    engine
+        .state
+        .set_sequence(s, MIX_SEED_STEPS as u32, 1, MIX_ROWS as u32)?;
     engine.run_mixer(
         crate::model_spec::Mixer::FullAttention,
         0,
