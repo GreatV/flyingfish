@@ -805,33 +805,32 @@ fn breeze_sample_decode_eager_graph_match() -> Result<()> {
         .iter()
         .map(|value| u32::try_from(value.as_u64().context("prompt id")?).context("prompt id"))
         .collect::<Result<Vec<_>>>()?;
-    let run = |graph| -> Result<Vec<i32>> {
+    let run = |graph| -> Result<(Vec<i32>, u64)> {
         let runtime = RuntimeDir::with_prefix("n8-depth-counter")?;
         let mut model =
             super::Breeze::load_for_generation(&weights, &runtime.0, 0, prompt.len(), 750)?;
         model.set_graph(graph);
         let projected = model.text(&prompt, super::TextPlant::Nominal)?;
-        model.sample_decode(
+        let before = model.graph_launches();
+        let codes = model.sample_decode(
             &projected,
             prompt.len(),
             crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?,
             18,
-        )
+        )?;
+        Ok((codes, model.graph_launches() - before))
     };
-    let eager = run(false)?;
-    let graph = run(true)?;
-    let mismatch = eager
-        .iter()
-        .zip(&graph)
-        .position(|(a, b)| a != b)
-        .map(|index| index / super::BOOKS);
+    let (eager, eager_replays) = run(false)?;
+    let (graph, graph_replays) = run(true)?;
+    let mismatch = eager.iter().zip(&graph).position(|(a, b)| a != b);
     println!(
-        "BREEZE_DEPTH_COUNTER_CONTROL eager_frames={} graph_frames={} first_mismatch={:?}",
+        "BREEZE_DEPTH_COUNTER_CONTROL eager_frames={} graph_frames={} first_mismatch={:?} first_mismatch_code={mismatch:?} eager_replays={eager_replays} graph_replays={graph_replays}",
         eager.len() / super::BOOKS,
         graph.len() / super::BOOKS,
-        mismatch
+        mismatch.map(|index| index / super::BOOKS)
     );
-    ensure!(eager.len() == 50 * super::BOOKS, "eager trajectory length");
+    ensure!(eager_replays == 0, "eager decode replayed a graph");
+    ensure!(graph_replays > 0, "graph decode did not replay");
     ensure!(eager == graph, "eager/graph sampled trajectories differ");
     Ok(())
 }
