@@ -407,29 +407,6 @@ fn select_slot(
     Ok(best)
 }
 
-/// Payload bytes per second of a sysfs `max_link_speed` (`"16.0 GT/s"`) at `width` lanes.
-/// At 8.0 GT/s and above the encoding is 128/130; below it is 8/10.
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) fn pcie_payload_bytes_per_second(max_link_speed: &str, width: usize) -> Result<f64> {
-    let head = max_link_speed
-        .split_whitespace()
-        .next()
-        .context("empty PCIe link speed")?;
-    let gt_per_second: f64 = head.parse().context("PCIe link speed")?;
-    ensure!(
-        gt_per_second.is_finite() && gt_per_second > 0.0 && width > 0,
-        "invalid PCIe link"
-    );
-    let encoding = if gt_per_second >= 8.0 {
-        128.0 / 130.0
-    } else {
-        8.0 / 10.0
-    };
-    let payload = gt_per_second * 1.0e9 * (width as f64) / 8.0 * encoding;
-    ensure!(payload.is_finite() && payload > 0.0, "PCIe payload rate");
-    Ok(payload)
-}
-
 #[derive(Debug, Serialize)]
 pub struct Plan {
     pub chunk: usize,

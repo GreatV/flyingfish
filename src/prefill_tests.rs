@@ -1132,24 +1132,12 @@ fn stage_with_fewer_disk_layers_than_workers_pays_the_spawned_slots() -> anyhow:
 
 use super::{
     Plan, WorkspaceBudget, WorkspaceRequest, chunk_end, dense_prompt_bytes, dense_workspace_budget,
-    pcie_payload_bytes_per_second, prompt_direct_max_rows, quant_linear_rows,
+    prompt_direct_max_rows, quant_linear_rows,
 };
 
 #[test]
 fn two_streaming_slots_reject_a_third() -> anyhow::Result<()> {
     use super::DensePlacement;
-    let rate = pcie_payload_bytes_per_second("16.0 GT/s", 16)?;
-    assert_eq!(rate, 16.0e9 * 16.0 / 8.0 * (128.0 / 130.0));
-    assert!((rate - 31_507_692_307.692).abs() < 1e-3);
-    assert_eq!(
-        pcie_payload_bytes_per_second("8.0 GT/s", 16)?,
-        8.0e9 * 16.0 / 8.0 * (128.0 / 130.0)
-    );
-    assert_eq!(
-        pcie_payload_bytes_per_second("5.0 GT/s", 16)?,
-        8_000_000_000.0
-    );
-    assert!(pcie_payload_bytes_per_second("fast", 16).is_err());
     let two = DensePlacement::with_allocations(&[100; 10], &[100; 10], None, 800, 0, 0, 2)?;
     assert_eq!(two.resident_bytes, 600);
     assert_eq!(two.resident_bytes + 2 * two.slot_bytes, 800);
