@@ -3,6 +3,7 @@ use super::{
     DevicePtr, DinoEncoder, DinoWorkspace, LinearBiasMode, PushKernelArg, Tensor, TensorMut,
     VisionEncoderConfig, cubin, dense, dense_at, grid, stage_view,
 };
+use crate::backend::gpu::CudaModule;
 use anyhow::{Context, Result, ensure};
 use std::{mem::size_of, sync::Arc};
 
@@ -72,7 +73,7 @@ impl NafWorkspace {
 }
 
 impl NafEncoder {
-    fn load(device: &Device, dir: &std::path::Path) -> Result<Self> {
+    fn load(device: &Device, dir: &std::path::Path, vision: &Arc<CudaModule>) -> Result<Self> {
         let checkpoint =
             crate::checkpoint::MappedCheckpoint::open_component(dir, "naf_release.pth")?;
         let mut remaining = checkpoint
@@ -94,7 +95,6 @@ impl NafEncoder {
             );
             Ok(data)
         };
-        let module = cubin::module(&device.ctx, "vision_ops")?;
         let mut branches = Vec::with_capacity(2);
         for (name, kernel) in [("encoder", 1u32), ("sem_encoder", 3u32)] {
             let mut conv = |suffix: &str, channels: u32| -> Result<NafConv> {
@@ -149,13 +149,13 @@ impl NafEncoder {
             branches: branches
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("NAF guide branch count"))?,
-            im2col: module.load_function("causal_frame_im2col_f32")?,
-            bias: module.load_function("bias_residual_f32")?,
+            im2col: vision.load_function("causal_frame_im2col_f32")?,
+            bias: vision.load_function("bias_residual_f32")?,
             transpose: cubin::module(&device.ctx, "q38_common")?.load_function("transpose_f32")?,
-            group_norm: module.load_function("group_norm_silu_f32")?,
-            pool: module.load_function("adaptive_avg_pool2d_f32")?,
-            rope: module.load_function("rotary_spatial_f32")?,
-            attention: module.load_function("neighborhood_attention_2d_f32")?,
+            group_norm: vision.load_function("group_norm_silu_f32")?,
+            pool: vision.load_function("adaptive_avg_pool2d_f32")?,
+            rope: vision.load_function("rotary_spatial_f32")?,
+            attention: vision.load_function("neighborhood_attention_2d_f32")?,
             periods,
         })
     }
@@ -683,8 +683,9 @@ impl PixalConditioningRuntime {
                 ))
             })
             .transpose()?;
+        let module = cubin::module(&device.ctx, "vision_ops")?;
         let naf = if let (Some(side), Some(dir)) = (shape.naf_side, naf_dir) {
-            let encoder = NafEncoder::load(device, dir)?;
+            let encoder = NafEncoder::load(device, dir, &module)?;
             let ws = encoder.workspace(
                 device,
                 [shape.image_side, side, shape.image_side / 16],
@@ -694,7 +695,6 @@ impl PixalConditioningRuntime {
         } else {
             None
         };
-        let module = cubin::module(&device.ctx, "vision_ops")?;
         device.workspace_budget(free_before, capacity, 0)?;
         let (free_after, _) = device.ctx.mem_get_info()?;
         let project = module.load_function(if indexed {

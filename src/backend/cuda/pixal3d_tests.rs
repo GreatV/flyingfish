@@ -8502,6 +8502,7 @@ fn transitions(gate: &mut Gate, model: &Path) -> Result<()> {
         "normalization width differs from flow"
     );
     let d = Device::new(0)?;
+    let ops = PixalOps::load(&d)?;
     for (variant, resolution, fixture) in [
         ("single", 1536, "cottage"),
         ("single", 1536, "robot_crab"),
@@ -8517,7 +8518,7 @@ fn transitions(gate: &mut Gate, model: &Path) -> Result<()> {
         let mut values = d
             .stream
             .clone_htod(&host.values.iter().map(|&x| x as f32).collect::<Vec<_>>())?;
-        channel_transform(&d, &mut values, [&mean, &std], false)?;
+        channel_transform(&d, &ops, &mut values, [&mean, &std], false)?;
         gate.score_f32(
             id(
                 "floors-transition-published.json",
@@ -10820,7 +10821,7 @@ fn surface_generated(
         let mut latent = d
             .stream
             .clone_htod(&f32_tensor(&input, "samples.features")?)?;
-        channel_transform(d, &mut latent, [&mean, &std], false)?;
+        channel_transform(d, &decoder.pixal_ops, &mut latent, [&mean, &std], false)?;
         let physical = d.stream.clone_dtoh(&latent)?;
         drop(latent);
         let (sites, features) = decoder.sparse_decode(coords, &physical, &[], |plan @ [level, _, _], (parents, logits), (next, _)| {
@@ -10875,6 +10876,7 @@ fn surface_generated(
 fn surface_normalization(g: &mut DecoderGate, model: &Path) -> Result<()> {
     let config: Value = serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
     let d = Device::new(0)?;
+    let ops = PixalOps::load(&d)?;
     for (fixture, capture) in [
         ("cottage", "FF_PIXAL_PIPELINE_COTTAGE_1536_REFERENCE"),
         ("robot_crab", "FF_PIXAL_PIPELINE_ROBOT_CRAB_1408_REFERENCE"),
@@ -10899,7 +10901,7 @@ fn surface_normalization(g: &mut DecoderGate, model: &Path) -> Result<()> {
             let mut values = d
                 .stream
                 .clone_htod(&host.values.iter().map(|&x| x as f32).collect::<Vec<_>>())?;
-            channel_transform(&d, &mut values, [&mean, &std], false)?;
+            channel_transform(&d, &ops, &mut values, [&mean, &std], false)?;
             g.score_f32(
                 id(
                     "floors-transition-published.json",
@@ -11182,7 +11184,7 @@ fn pixal3d_generated_topology_isolation_gpu() -> Result<()> {
     let mut latent = d
         .stream
         .clone_htod(&f32_tensor(&input, "samples.features")?)?;
-    channel_transform(d, &mut latent, [&mean, &std], false)?;
+    channel_transform(d, &decoder.pixal_ops, &mut latent, [&mean, &std], false)?;
     let physical = d.stream.clone_dtoh(&latent)?;
     drop(latent);
     let mut guide_coords = Vec::new();
@@ -11527,6 +11529,7 @@ fn pixal3d_texture_flow_matches_frozen_definition_gpu() -> Result<()> {
 
 fn material_pointwise(g: &mut DecoderGate, model: &Path) -> Result<()> {
     let d = Device::new(0)?;
+    let ops = PixalOps::load(&d)?;
     let path = env_path("FF_PIXAL_NORMALIZATION")?;
     let shape = tensor(&path, "physical_shape")?;
     let noise = f32_tensor(&path, "noise")?;
@@ -11535,7 +11538,7 @@ fn material_pointwise(g: &mut DecoderGate, model: &Path) -> Result<()> {
         .clone_htod(&shape.values.iter().map(|&x| x as f32).collect::<Vec<_>>())?;
     let mean = f32_tensor(&path, "shape_mean")?;
     let std = f32_tensor(&path, "shape_std")?;
-    channel_transform(&d, &mut normalized, [&mean, &std], true)?;
+    channel_transform(&d, &ops, &mut normalized, [&mean, &std], true)?;
     g.score_f32(
         id("m4-geometry-pointwise", "normalization-shape_inverse", None),
         &shape.shape,
@@ -11544,6 +11547,7 @@ fn material_pointwise(g: &mut DecoderGate, model: &Path) -> Result<()> {
     let mut denorm = d.stream.clone_htod(&noise)?;
     channel_transform(
         &d,
+        &ops,
         &mut denorm,
         [
             &f32_tensor(&path, "tex_mean")?,
@@ -11606,7 +11610,7 @@ fn material_pointwise(g: &mut DecoderGate, model: &Path) -> Result<()> {
         .map(|i| ((i * 37 % 103) - 51) as f32 / 13.0)
         .collect();
     let mut material = d.stream.clone_htod(&raw)?;
-    channel_transform(&d, &mut material, [&[0.5; 6], &[0.5; 6]], false)?;
+    channel_transform(&d, &ops, &mut material, [&[0.5; 6], &[0.5; 6]], false)?;
     let expected: Vec<f32> = raw.iter().map(|&v| v * 0.5 + 0.5).collect();
     let validate = |values: &[f32]| -> Result<()> {
         ensure!(values == expected, "material channel/affine defect");
@@ -11640,7 +11644,7 @@ fn material_pointwise(g: &mut DecoderGate, model: &Path) -> Result<()> {
         let mut values = d
             .stream
             .clone_htod(&host.values.iter().map(|&v| v as f32).collect::<Vec<_>>())?;
-        channel_transform(&d, &mut values, [&mean, &std], false)?;
+        channel_transform(&d, &ops, &mut values, [&mean, &std], false)?;
         g.score_f32(
             id(
                 "floors-transition-published.json",
@@ -12203,6 +12207,7 @@ fn pixal3d_device_handoff_gpu() -> Result<()> {
             "invalid handoff control"
         );
         let device = Device::new(0)?;
+        let ops = PixalOps::load(&device)?;
         let mut values = vec![1.0f32; 257];
         values[128] = if case == "cast_overflow" {
             f32::MAX
@@ -12212,7 +12217,7 @@ fn pixal3d_device_handoff_gpu() -> Result<()> {
         let input = device.stream.clone_htod(&values)?;
         if case == "copy_nan" {
             let output = device.stream.alloc_zeros::<f32>(257)?;
-            finite_copy(&device, &input, &output)?;
+            finite_copy(&device, &ops.copy_finite_f32, &input, &output)?;
             std::mem::forget(output);
         } else {
             let output = device.stream.alloc_zeros::<bf16>(257)?;
@@ -12266,6 +12271,7 @@ fn pixal3d_device_handoff_gpu() -> Result<()> {
         print!("{output}");
     }
     let device = Device::new(0)?;
+    let ops = PixalOps::load(&device)?;
     let producer = device.ctx.new_stream()?;
     let mut source = producer.alloc_zeros::<f32>(257)?;
     producer.synchronize()?;
@@ -12297,7 +12303,7 @@ fn pixal3d_device_handoff_gpu() -> Result<()> {
     producer.wait(&release)?;
     producer.memcpy_htod(&values, &mut source)?;
     let output = device.stream.alloc_zeros::<f32>(257)?;
-    finite_copy(&device, &source, &output)?;
+    finite_copy(&device, &ops.copy_finite_f32, &source, &output)?;
     drop(source);
     drop(producer);
     ensure!(
@@ -12393,6 +12399,7 @@ fn pixal3d_composed_normalization_gpu() -> Result<()> {
         .context("normalization cells")?;
     ensure!(cells.len() == 18, "normalization coverage");
     let device = Device::new(0)?;
+    let ops = PixalOps::load(&device)?;
     let mut defects = 0;
     for cell in cells {
         let name = cell["name"].as_str().context("normalization name")?;
@@ -12402,7 +12409,7 @@ fn pixal3d_composed_normalization_gpu() -> Result<()> {
         let std = f32_tensor(path, "std")?;
         let reference = tensor(path, "physical")?;
         let mut output = device.stream.clone_htod(&input)?;
-        channel_transform(&device, &mut output, [&mean, &std], false)?;
+        channel_transform(&device, &ops, &mut output, [&mean, &std], false)?;
         let observed: Vec<_> = device
             .stream
             .clone_dtoh(&output)?
@@ -12420,7 +12427,7 @@ fn pixal3d_composed_normalization_gpu() -> Result<()> {
                 distance[metric]
             );
         }
-        channel_transform(&device, &mut output, [&mean, &std], false)?;
+        channel_transform(&device, &ops, &mut output, [&mean, &std], false)?;
         let doubled: Vec<_> = device
             .stream
             .clone_dtoh(&output)?
