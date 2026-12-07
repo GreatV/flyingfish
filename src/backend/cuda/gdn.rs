@@ -1006,7 +1006,8 @@ impl GdnOps {
         }
 
         let module = |name| load(&format!("gdn/{name}{suffix}"));
-        let conv = module("gdn_conv")?;
+        let conv_name = format!("gdn/gdn_conv{suffix}");
+        let conv = load(&conv_name)?;
         let chunked_mod = module("gdn_chunked")?;
         let prep_mod = module("gdn_prep")?;
         let recurrent_mod = module("gdn_recurrent")?;
@@ -1042,17 +1043,34 @@ impl GdnOps {
             }
         }
 
-        let rstep = Some(module("gdn_rstep")?.load_function(if per_channel {
-            "gdn_rstep_core_per_channel_v1"
-        } else {
-            "gdn_rstep_core_v1"
-        })?);
-        let hist_snapshot = module("gdn_conv")?.load_function("gdn_conv_hist_snapshot")?;
-        let core_snapshot = module("gdn_rstep")?.load_function(if per_channel {
-            "gdn_rstep_core_per_channel_snapshot"
-        } else {
-            "gdn_rstep_core_snapshot"
-        })?;
+        let rstep_name = format!("gdn/gdn_rstep{suffix}");
+        let rstep_module = load(&rstep_name)?;
+        let bind_again = |owner: &Arc<_>, name: &str, symbol: &str| {
+            if half {
+                cubin::bind(&load(name)?, name, symbol)
+            } else {
+                cubin::bind(owner, name, symbol)
+            }
+        };
+        let rstep = Some(cubin::bind(
+            &rstep_module,
+            &rstep_name,
+            if per_channel {
+                "gdn_rstep_core_per_channel_v1"
+            } else {
+                "gdn_rstep_core_v1"
+            },
+        )?);
+        let hist_snapshot = bind_again(&conv, &conv_name, "gdn_conv_hist_snapshot")?;
+        let core_snapshot = bind_again(
+            &rstep_module,
+            &rstep_name,
+            if per_channel {
+                "gdn_rstep_core_per_channel_snapshot"
+            } else {
+                "gdn_rstep_core_snapshot"
+            },
+        )?;
         // All three arenas are under the 48 KiB no-opt-in cap.
         let p2 = if !cw_p2 {
             None
@@ -1080,7 +1098,7 @@ impl GdnOps {
                 .then(|| prep_mod.load_function("gdn_half_gated_norm"))
                 .transpose()?,
             step: if fused_step_geometry(spec) {
-                Some(module("gdn_rstep")?.load_function("gdn_step_fused")?)
+                Some(bind_again(&rstep_module, &rstep_name, "gdn_step_fused")?)
             } else {
                 None
             },
