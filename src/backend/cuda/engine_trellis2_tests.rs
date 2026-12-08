@@ -1697,6 +1697,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
     };
     let device = Device::new(0)?;
     let (free, _) = device.ctx.mem_get_info()?;
+    let used = device.memory_used()?;
     let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
         .map(|value| {
             value
@@ -1799,7 +1800,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                 &mut defects,
             )?;
             scored += 1;
-            let budget = [free, free];
+            let budget = [free, used, free];
             let mesh = super::super::sparse::mesh_from_dual(
                 d, sites, vertices, flags, weights, resolution, budget,
             )?;

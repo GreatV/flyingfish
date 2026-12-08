@@ -598,7 +598,8 @@ impl PixalConditioningRuntime {
             "Pixal conditioning requires ViT-L/16 with four registers and GELU"
         );
         let (free_before, total) = device.ctx.mem_get_info()?;
-        let capacity = device.workspace_budget(free_before, total, total / 16)?;
+        let used_before = device.memory_used()?;
+        let capacity = device.workspace_budget(free_before, used_before, total, total / 16)?;
         let channels = if shape.naf_side.is_some() { 2048 } else { 1024 };
         let projection_rows = if let Some(coordinates) = coordinates {
             ensure!(
@@ -650,6 +651,7 @@ impl PixalConditioningRuntime {
             .context("conditioning encoder size overflow")?;
         device.workspace_budget(
             free_before,
+            used_before,
             capacity,
             live.checked_add(encoder)
                 .context("conditioning setup size overflow")?,
@@ -666,7 +668,7 @@ impl PixalConditioningRuntime {
             false,
         )?;
         let s = &device.stream;
-        device.workspace_budget(free_before, capacity, live)?;
+        device.workspace_budget(free_before, used_before, capacity, live)?;
         let projection = s.alloc_zeros(projection_rows as usize * channels as usize)?;
         let image = s.alloc_zeros(shape.image_side as usize * shape.image_side as usize * 3)?;
         let camera = s.alloc_zeros(15)?;
@@ -689,13 +691,13 @@ impl PixalConditioningRuntime {
             let ws = encoder.workspace(
                 device,
                 [shape.image_side, side, shape.image_side / 16],
-                device.workspace_budget(free_before, capacity, 0)?,
+                device.workspace_budget(free_before, used_before, capacity, 0)?,
             )?;
             Some((encoder, ws))
         } else {
             None
         };
-        device.workspace_budget(free_before, capacity, 0)?;
+        device.workspace_budget(free_before, used_before, capacity, 0)?;
         let (free_after, _) = device.ctx.mem_get_info()?;
         let project = module.load_function(if indexed {
             "project_bilinear_indexed_f32"

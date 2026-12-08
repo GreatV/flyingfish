@@ -596,7 +596,7 @@ fn sparse_ops(g: &mut DecoderGate, decoder: &PixalDecoder) -> Result<()> {
         let live = n
             .checked_mul(co * size_of::<f16>())
             .context("sparse operator output overflow")?;
-        let budget = d.workspace_budget(decoder.initial_free, decoder.device_budget, live)?;
+        let budget = d.workspace_budget(decoder.initial_free, decoder.initial_used, decoder.device_budget, live)?;
         let conv = SparseConv::new(d, &sites, 1024, budget)?;
         let mut y = d.stream.alloc_zeros::<f16>(n * co)?;
         decoder.sparse_conv(
@@ -1103,6 +1103,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
     let input = env_path("FF_PIXAL_TOPOLOGY")?;
     let d = Device::new(0)?;
     let (free, _) = d.ctx.mem_get_info()?;
+    let used = d.memory_used()?;
     geometry_compaction(&mut g, &d, &input)?;
     geometry_heads(&mut g, &d, &input)?;
     for axis in 0..3 {
@@ -1150,7 +1151,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
                     flags,
                     weights,
                     resolution,
-                    [free, free],
+                    [free, used, free],
                 )?;
                 g.score_f32(vertex_key, &[mesh.vertices.len() / 3, 3], &mesh.vertices)?;
                 g.score(
@@ -1212,7 +1213,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
         d.stream.clone_htod(&flags)?,
         d.stream.clone_htod(&[1f32; 7])?,
         8,
-        [free, free],
+        [free, used, free],
     )?;
     ensure!(
         mesh.faces == [0, 1, 2, 2, 1, 3],
@@ -1226,7 +1227,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
         d.stream.clone_htod(&[0u8; 3])?,
         d.stream.clone_htod(&[1f32])?,
         8,
-        [free, free],
+        [free, used, free],
     )?;
     ensure!(
         mesh.faces.is_empty() && mesh.vertices.len() == 3,
@@ -1600,6 +1601,7 @@ fn surface_forced(g: &mut DecoderGate, decoder: &PixalDecoder, case: &str) -> Re
             drop(input);
             let budget = d.workspace_budget(
                 decoder.initial_free,
+                decoder.initial_used,
                 decoder.device_budget,
                 n * channels * 14,
             )?;
@@ -1695,7 +1697,7 @@ fn surface_generated(
                 sites,
                 fields,
                 resolution,
-                [decoder.initial_free, decoder.device_budget],
+                [decoder.initial_free, decoder.initial_used, decoder.device_budget],
             )?;
             println!(
                 "P1_M4A_RAW_MESH_MEASUREMENT case={case} actual_grid={resolution} vertices={} triangles={} gating=false scope=generated_decoder_on_recorded_flow",
@@ -1789,6 +1791,7 @@ fn canonical_quad(faces: &[i32]) -> Option<([i32; 4], [i32; 6])> {
 fn surface_mesh(g: &mut DecoderGate) -> Result<()> {
     let d = Device::new(0)?;
     let (free, _) = d.ctx.mem_get_info()?;
+    let used = d.memory_used()?;
     let base = env_path("FF_PIXAL_PIPELINE_COTTAGE_1024_REFERENCE")?;
     let path = base.join("shape_slat_decoder-fields.safetensors");
     let sites = SparseSites::new(decoder_coordinates(&path, "output.coords")?)?;
@@ -1814,7 +1817,7 @@ fn surface_mesh(g: &mut DecoderGate) -> Result<()> {
         d.stream.clone_htod(&flags)?,
         weights,
         1024,
-        [free, free],
+        [free, used, free],
     )?;
     g.score_f32(
         id("floors-mesh-published-r2.json", "vertices", None),
@@ -2178,6 +2181,7 @@ where
     let d = &decoder.device;
     d.workspace_budget(
         decoder.initial_free,
+        decoder.initial_used,
         decoder.device_budget,
         latent
             .len()
@@ -2191,7 +2195,7 @@ where
     let live = n
         .checked_mul(1024 * 6)
         .context("sparse input live bytes overflow")?;
-    d.workspace_budget(decoder.initial_free, decoder.device_budget, live)?;
+    d.workspace_budget(decoder.initial_free, decoder.initial_used, decoder.device_budget, live)?;
     let mut float = d.stream.alloc_zeros::<f32>(n * 1024)?;
     decoder.linear32("from_latent", &input, &mut float, [n, 32, 1024])?;
     drop(input);
@@ -2203,7 +2207,7 @@ where
     let additional = n
         .checked_mul(1024 * 14)
         .context("initial sparse workspace overflow")?;
-    let budget = d.workspace_budget(decoder.initial_free, decoder.device_budget, additional)?;
+    let budget = d.workspace_budget(decoder.initial_free, decoder.initial_used, decoder.device_budget, additional)?;
     let mut conv = SparseConv::new(d, &sites, 1024, budget)?;
     let mut sites = sites;
     let borrowed: Vec<_> = guides

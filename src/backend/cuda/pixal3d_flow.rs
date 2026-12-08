@@ -275,6 +275,7 @@ impl Flow<bf16> {
         }
         let device = device.clone();
         let (free, total) = device.ctx.mem_get_info()?;
+        let used = device.memory_used()?;
         ensure!(
             budget > 0 && budget <= total,
             "invalid admitted flow device budget"
@@ -424,13 +425,13 @@ impl Flow<bf16> {
             .checked_add(sampler_bytes)
             .and_then(|n| n.checked_add(time_bytes))
             .context("flow live bytes overflow")?;
-        let cross_budget = device.workspace_budget(free, budget, live_bytes)?;
+        let cross_budget = device.workspace_budget(free, used, budget, live_bytes)?;
         let cross = F32Attention::new(
             device.stream.clone(),
             [heads as u32, rows as u32, 5, dim as u32, dim as u32],
             cross_budget,
         )?;
-        device.workspace_budget(free, budget, live_bytes)?;
+        device.workspace_budget(free, used, budget, live_bytes)?;
         if spec.texture() {
             eprintln!(
                 "{}",
@@ -715,6 +716,7 @@ impl Flow<f16> {
         let device = device.clone();
         device.stream.synchronize()?;
         let (free, total) = device.ctx.mem_get_info()?;
+        let used = device.memory_used()?;
         let h = spec.model_channels;
         let context_rows = 2917;
         let steps = 50;
@@ -760,6 +762,7 @@ impl Flow<f16> {
             .context("sparse IO work bytes overflow")?;
         device.workspace_budget(
             free,
+            used,
             budget,
             checkpoint
                 .runtime_bytes
@@ -892,7 +895,7 @@ impl Flow<f16> {
             .and_then(|n| n.checked_add(time_bytes))
             .and_then(|n| n.checked_add(total / 16))
             .context("flow live bytes overflow")?;
-        let baseline_remaining = device.workspace_budget(free, budget, live_bytes)?;
+        let baseline_remaining = device.workspace_budget(free, used, budget, live_bytes)?;
         let io_shape = [io_rows, rows, h, 256];
         let baseline_partition = SparseFlowIo::gather_partition(io_shape, baseline_remaining)?;
         let cache_elements = count(&[2, spec.num_blocks, 2, context_rows, h])?;
@@ -918,7 +921,7 @@ impl Flow<f16> {
             let cache_live_bytes = live_bytes
                 .checked_add(zero_context_bytes)
                 .context("context cache live bytes overflow")?;
-            let remaining = device.workspace_budget(free, budget, cache_live_bytes)?;
+            let remaining = device.workspace_budget(free, used, budget, cache_live_bytes)?;
             ensure!(
                 SparseFlowIo::gather_partition(io_shape, remaining)? == baseline_partition,
                 "context cache allocation changed sparse partitions; baseline allowance {baseline_remaining}, actual {remaining}, cache {cache_bytes}"
@@ -940,7 +943,7 @@ impl Flow<f16> {
             actual_partition == baseline_partition,
             "constructed sparse partitions differ from setup"
         );
-        device.workspace_budget(free, budget, sampler_bytes + conditioning_bytes)?;
+        device.workspace_budget(free, used, budget, sampler_bytes + conditioning_bytes)?;
         #[cfg(test)]
         {
             let gather_bytes = io.blocks[2].conv[0].workspace_bytes() - io.rows * 27 * 4;

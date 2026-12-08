@@ -111,6 +111,7 @@ pub struct Diarization {
     device: Device,
     stream: Arc<CudaStream>,
     initial_free: usize,
+    initial_used: usize,
     device_budget: usize,
     blas: CudaBlas,
     kernels: Kernels,
@@ -425,7 +426,9 @@ impl Diarization {
         let frontend = LogMel::new(spec.mel)?;
         let cp = MappedCheckpoint::open(directory)?;
         let (initial_free, total) = device.ctx.mem_get_info()?;
-        let device_budget = device.workspace_budget(initial_free, total, total / 16)?;
+        let initial_used = device.memory_used()?;
+        let device_budget =
+            device.workspace_budget(initial_free, initial_used, total, total / 16)?;
         let stream = device.stream.clone();
         let blas = CudaBlas::new(stream.clone())?;
         unsafe {
@@ -568,7 +571,7 @@ impl Diarization {
             probs: alloc(spec.speakers)?,
         };
         let geometry = [spec.heads, max_rows, max_rows, dim, dim];
-        let available = device.workspace_budget(initial_free, initial_free, 0)?;
+        let available = device.workspace_budget(initial_free, initial_used, initial_free, 0)?;
         let bytes = F32Attention::required_bytes(geometry)?.min(available);
         let attention = F32Attention::new(stream.clone(), geometry, bytes)?;
         let state = || -> Result<SpeakerState> {
@@ -590,6 +593,7 @@ impl Diarization {
             device: device.clone(),
             stream,
             initial_free,
+            initial_used,
             device_budget,
             blas,
             kernels,
@@ -822,7 +826,7 @@ impl Diarization {
             .context("diarization input buffer bytes overflow")?;
         let available = self
             .device
-            .workspace_budget(self.initial_free, self.device_budget, 0)
+            .workspace_budget(self.initial_free, self.initial_used, self.device_budget, 0)
             .context("diarization input buffer budget")?;
         ensure!(
             bytes <= available,

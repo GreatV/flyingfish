@@ -511,7 +511,8 @@ fn cascade_corner_geometry(shapes: &[&str]) -> Result<()> {
                     .collect(),
             )?;
             let (free, total) = d.ctx.mem_get_info()?;
-            let budget = [free, total.min(14 << 30).saturating_sub(total / 32)];
+            let used = d.memory_used()?;
+            let budget = [free, used, total.min(14 << 30).saturating_sub(total / 32)];
             let input = d.stream.clone_htod(&attributes)?;
             let fields = super::super::sparse::corner_fields(&d, &sites, &input, frame, budget)?;
             drop(input);
@@ -709,8 +710,9 @@ fn adaptive_mesh_reuses_faces_gpu() -> Result<()> {
         faces: vec![0, 1, 2, 2, 1, 3],
     };
     let (free, _) = device.ctx.mem_get_info()?;
-    let budget = [free, 64 << 20];
-    assert!(adaptive_mesh_support(&device, &mesh, 32, 1, usize::MAX, [free, 23]).is_err());
+    let used = device.memory_used()?;
+    let budget = [free, used, 64 << 20];
+    assert!(adaptive_mesh_support(&device, &mesh, 32, 1, usize::MAX, [free, used, 23]).is_err());
     let first = triangle_voxels(&device, &mesh, 32, 3, usize::MAX, budget)?;
     let (grid, adaptive) = adaptive_mesh_support(
         &device,
@@ -747,13 +749,14 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
                 .collect(),
         };
         let (free, _) = device.ctx.mem_get_info()?;
+        let used = device.memory_used()?;
         for pad in [u32::MAX, (1 << 31) + 1] {
             ensure!(
-                triangle_voxels(&device, &mesh, 12, pad, usize::MAX, [free, 1 << 30]).is_err(),
+                triangle_voxels(&device, &mesh, 12, pad, usize::MAX, [free, used, 1 << 30]).is_err(),
                 "overflowing voxel pad was accepted"
             );
         }
-        let voxels = triangle_voxels(&device, &mesh, 12, 3, usize::MAX, [free, 1 << 30])?;
+        let voxels = triangle_voxels(&device, &mesh, 12, 3, usize::MAX, [free, used, 1 << 30])?;
         let exact = cascade_incidence_exact(&voxels, &path)?;
         defects += usize::from(!exact);
         println!(
@@ -785,7 +788,8 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
                     .context("reference support budget missing")?
                     as usize;
                 let (free, total) = device.ctx.mem_get_info()?;
-                let budget = [free, total.min(14 << 30).saturating_sub(total / 32)];
+                let used = device.memory_used()?;
+                let budget = [free, used, total.min(14 << 30).saturating_sub(total / 32)];
                 let (grid, voxels) =
                     adaptive_mesh_support(&device, &mesh, *nominal, limit, usize::MAX, budget)?;
                 let exact = grid as u64 == expected_grid
@@ -801,7 +805,7 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
                     let tile = usize::try_from(largest)?;
                     ensure!(tile < emissions, "mesh fixture fits in one tile");
                     let tiled =
-                        triangle_voxels(&device, &mesh, grid, 3, emissions, [0, 12 * tile])?;
+                        triangle_voxels(&device, &mesh, grid, 3, emissions, [0, 0, 12 * tile])?;
                     ensure!(
                         tiled.face_counts == voxels.face_counts
                             && tiled.voxel_offsets == voxels.voxel_offsets
@@ -1228,13 +1232,14 @@ struct ExtractionInput {
 impl ExtractionInput {
     fn run(&self, d: &Device, positions: &[f32]) -> Result<crate::sparse::SparseMesh> {
         let initial = d.ctx.mem_get_info()?.0;
+        let used = d.memory_used()?;
         super::super::sparse::cube_mesh(
             d,
             SparseSites::new(self.coordinates.clone())?,
             d.stream.clone_htod(&self.cubes)?,
             d.stream.clone_htod(positions)?,
             d.stream.clone_htod(&self.scalar)?,
-            [initial, 6 << 30],
+            [initial, used, 6 << 30],
         )
     }
 }
@@ -1405,9 +1410,10 @@ fn extraction_real(g: &mut OperationGate, d: &Device, case: &str) -> Result<()> 
         &format!("{case}.stable_sign_rows"),
     )?;
     let initial = d.ctx.mem_get_info()?.0;
+    let used = d.memory_used()?;
     let values = d.stream.clone_htod(&fields)?;
     let aggregate =
-        super::super::sparse::corner_fields(d, &sites, &values, frame, [initial, 6 << 30])?;
+        super::super::sparse::corner_fields(d, &sites, &values, frame, [initial, used, 6 << 30])?;
     let canonical = env_path("FF_HI3D_EXTRACTION_DEFINITION_REFERENCE")?
         .join(format!("{case}/canonical-corners.safetensors"));
     let inverse = extraction_indices(&canonical, "cubes")?;
@@ -1475,7 +1481,7 @@ fn extraction_real(g: &mut OperationGate, d: &Device, case: &str) -> Result<()> 
     }
     let control = d.stream.clone_htod(&associated)?;
     let aggregate =
-        super::super::sparse::corner_fields(d, &sites, &control, frame, [initial, 6 << 30])?;
+        super::super::sparse::corner_fields(d, &sites, &control, frame, [initial, used, 6 << 30])?;
     g.score(
         &format!("{case}.corner_means"),
         &selected_values(d, &aggregate.means, &selected, 5, f64::from)?,
@@ -1504,7 +1510,7 @@ fn extraction_real(g: &mut OperationGate, d: &Device, case: &str) -> Result<()> 
     }
     let control = d.stream.clone_htod(&associated)?;
     let aggregate =
-        super::super::sparse::corner_fields(d, &sites, &control, frame, [initial, 6 << 30])?;
+        super::super::sparse::corner_fields(d, &sites, &control, frame, [initial, used, 6 << 30])?;
     let control_positions = d.stream.clone_dtoh(&aggregate.positions)?;
     drop(aggregate);
     drop(control);
@@ -2371,7 +2377,8 @@ fn hi3d_generation_initial_support_gpu() -> Result<()> {
                 .collect(),
         };
         let (free, total) = device.ctx.mem_get_info()?;
-        let budget = [free, total - total / 8];
+        let used = device.memory_used()?;
+        let budget = [free, used, total - total / 8];
         let (grid, voxels) = adaptive_mesh_support(&device, &mesh, 64, 80000, usize::MAX, budget)?;
         let coordinates = tensor(
             Path::new(

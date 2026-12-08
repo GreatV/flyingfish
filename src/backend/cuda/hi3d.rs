@@ -23,6 +23,7 @@ impl Hi3DImageConditioner {
     ) -> Result<Self> {
         device.finish_upload()?;
         let (free_before, total) = device.ctx.mem_get_info()?;
+        let used_before = device.memory_used()?;
         ensure!(
             limit > 0 && limit <= total,
             "invalid image conditioner device limit"
@@ -37,7 +38,7 @@ impl Hi3DImageConditioner {
             let live = cfg.expected_loaded_elements() * 4
                 + cfg.workspace_bytes(side)?
                 + cfg.total_rows(side)? as usize * cfg.hidden_size as usize * 4;
-            device.workspace_budget(free_before, limit, live)?;
+            device.workspace_budget(free_before, used_before, limit, live)?;
             let file = std::fs::File::open(dir.join("model.safetensors"))?;
             let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
             encoders.push(DinoEncoder::<f32>::load(

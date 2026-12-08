@@ -687,7 +687,8 @@ impl<T: DinoScalar> DinoEncoder<T> {
             feature1: s.alloc_zeros(if clip { hu } else { rows_u * hu })?,
             flash_d64: {
                 let (free, total) = device.ctx.mem_get_info()?;
-                let budget = device.workspace_budget(free, total, total / 16)?;
+                let used = device.memory_used()?;
+                let budget = device.workspace_budget(free, used, total, total / 16)?;
                 T::attention_setup(s, [rows, heads, head_dim], budget)?
             },
             completed_encodes: 0,
@@ -1466,6 +1467,7 @@ impl TrellisImageConditioner {
     ) -> Result<Self> {
         device.finish_upload()?;
         let (free_before, total) = device.ctx.mem_get_info()?;
+        let used_before = device.memory_used()?;
         ensure!(
             limit > 0 && limit <= total,
             "invalid image conditioner device limit"
@@ -1494,7 +1496,7 @@ impl TrellisImageConditioner {
             + cfg.workspace_bytes(image_side)?
             + rows * 4
             + (1 + non_last) * rows * 4;
-        device.workspace_budget(free_before, limit, live)?;
+        device.workspace_budget(free_before, used_before, limit, live)?;
         let file = std::fs::File::open(dino_dir.join("model.safetensors"))?;
         let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
         let (encoder, workspace) = DinoEncoder::<f32>::load(

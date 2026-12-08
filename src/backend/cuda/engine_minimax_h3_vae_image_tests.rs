@@ -585,7 +585,8 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
         let expected = SafeTensors::deserialize(&expected_bytes)?;
         for low in [false, true] {
             let (free, total) = device.ctx.mem_get_info()?;
-            let live = device.workspace_budget(free, free, total / 16)?;
+            let used = device.memory_used()?;
+            let live = device.workspace_budget(free, used, free, total / 16)?;
             let budget = if low {
                 let tiles = VaeTiles::released(&spec, canvas[0], canvas[1])?;
                 live.min(ImageDecoder::work_size(&spec, &tiles, canvas, 1)?)
@@ -1168,8 +1169,9 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
         let expected = SafeTensors::deserialize(&expected_bytes)?;
         for low in [false, true] {
             let (free, total) = device.ctx.mem_get_info()?;
+            let used = device.memory_used()?;
             let available = device
-                .workspace_budget(free, free, total / 16)?
+                .workspace_budget(free, used, free, total / 16)?
                 .checked_sub(image_encode_future(&spec, &tiles, shape.0, shape.1)?)
                 .context("RUNNER_FAIL encoder future memory budget")?;
             let budget = if low {
@@ -1234,8 +1236,9 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
         if name == "edit0" {
             let eps = s.clone_htod(&vec![0f32; noise.len()])?;
             let (free, total) = device.ctx.mem_get_info()?;
+            let used = device.memory_used()?;
             let budget = device
-                .workspace_budget(free, free, total / 16)?
+                .workspace_budget(free, used, free, total / 16)?
                 .checked_sub(image_encode_future(&spec, &tiles, shape.0, shape.1)?)
                 .context("RUNNER_FAIL control budget")?;
             let mut work =

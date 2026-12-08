@@ -315,6 +315,7 @@ pub struct PixalDecoder {
     pub(super) pixal_ops: PixalOps,
     pub(super) kind: DecoderKind,
     pub(super) initial_free: usize,
+    pub(super) initial_used: usize,
     pub(super) device_budget: usize,
     pub(super) ones: CudaSlice<f16>,
     #[cfg(test)]
@@ -417,7 +418,12 @@ impl<T: DeviceRepr + Copy + ValidAsZeroBits + 'static> PointWorkspace<T> {
             "SPARSE_POINT_WORKSPACE rows={n} input_channels={ci} output_channels={co} element_bytes={} final_stage={final_stage} scratch_bytes={scratch_bytes} live_bytes={reserve}",
             size_of::<T>()
         );
-        let available = d.workspace_budget(decoder.initial_free, decoder.device_budget, reserve)?;
+        let available = d.workspace_budget(
+            decoder.initial_free,
+            decoder.initial_used,
+            decoder.device_budget,
+            reserve,
+        )?;
         let conv = SparseConv::<f32>::promoted(d, sites, [ci, co], available)?;
         let scratch = [d.stream.alloc_zeros(count)?, d.stream.alloc_zeros(count)?];
         Ok(Self {
@@ -465,6 +471,7 @@ impl PixalDecoder {
         let checkpoint = DecoderCheckpoint::open(&dir.join(component), kind)?;
         let device = device.clone();
         let (free, _) = device.ctx.mem_get_info()?;
+        let used = device.memory_used()?;
         #[cfg(test)]
         println!("SPARSE_DECODER_PLACEMENT initial_free={free} device_budget={device_budget}");
         let ops = Ops::new(&device.ctx)?;
@@ -478,7 +485,7 @@ impl PixalDecoder {
         let pixal_ops = PixalOps::load(&device)?;
         let weights = Weights::load(&device, &checkpoint)?;
         let ones = device.stream.clone_htod(&vec![f16::ONE; 1024])?;
-        device.workspace_budget(free, device_budget, 0)?;
+        device.workspace_budget(free, used, device_budget, 0)?;
         Ok(Self {
             device,
             blas,
@@ -491,6 +498,7 @@ impl PixalDecoder {
             #[cfg(test)]
             decode_passes: std::cell::Cell::new(0),
             initial_free: free,
+            initial_used: used,
             device_budget,
             ones,
         })
@@ -559,7 +567,12 @@ impl PixalDecoder {
             .and_then(|n| n.checked_add(packed_rows * 32 * size_of::<f32>()))
             .context("serialized attention workspace overflow")?;
         let d = &self.device;
-        d.workspace_budget(self.initial_free, self.device_budget, live)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            live,
+        )?;
         let gather = d.stream.clone_htod(&gather)?;
         let inverse = d.stream.clone_htod(&inverse)?;
         let q = d.stream.alloc_zeros::<f16>(packed_rows * 512)?;
@@ -1098,7 +1111,12 @@ impl PixalDecoder {
             .checked_mul(18 * c)
             .and_then(|v| v.checked_add(rows * (2 * c + 8)))
             .context("point subdivision allocation overflow")?;
-        d.workspace_budget(self.initial_free, self.device_budget, reserve)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            reserve,
+        )?;
         let projection = self.point_project(x, stage)?;
         drop(input);
         let pairs = d.stream.clone_htod(source.as_flattened())?;
@@ -1163,7 +1181,12 @@ impl PixalDecoder {
         let mut sites = SparseSites::new(coordinates)?;
         let n = sites.coordinates().len();
         let d = &self.device;
-        d.workspace_budget(self.initial_free, self.device_budget, n * (32 + 512) * 4)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            n * (32 + 512) * 4,
+        )?;
         let input = d.stream.clone_htod(latent)?;
         let mut features = d.stream.alloc_zeros::<f32>(n * 512)?;
         let workspace = PointWorkspace::new(self, &sites, [512, 512], false)?;
@@ -1252,7 +1275,7 @@ impl PixalDecoder {
         );
         let output = self.points_device(coordinates, latent, frame, resolution)?;
         let d = &self.device;
-        let budget = [self.initial_free, self.device_budget];
+        let budget = [self.initial_free, self.initial_used, self.device_budget];
         let fields = super::super::sparse::corner_fields(
             d,
             &output.sites,

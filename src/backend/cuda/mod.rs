@@ -267,16 +267,11 @@ pub(crate) fn default_mem_pool_peak(ctx: &CudaContext) -> Result<(u64, u64)> {
     #[cfg(feature = "cuda")]
     {
         use cudarc::driver::sys::{self, CUmemPool_attribute};
+        let used = default_mem_pool_used(ctx)?;
         let mut pool = std::ptr::null_mut();
-        let (mut used, mut peak) = (0u64, 0u64);
+        let mut peak = 0u64;
         unsafe {
             sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
-            sys::cuMemPoolGetAttribute(
-                pool,
-                CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
-                (&mut used as *mut u64).cast(),
-            )
-            .result()?;
             sys::cuMemPoolGetAttribute(
                 pool,
                 CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH,
@@ -292,17 +287,53 @@ pub(crate) fn default_mem_pool_peak(ctx: &CudaContext) -> Result<(u64, u64)> {
     }
 }
 
+/// Bytes the device's default memory pool holds for this process now.
+pub(crate) fn default_mem_pool_used(ctx: &CudaContext) -> Result<u64> {
+    #[cfg(feature = "cuda")]
+    {
+        use cudarc::driver::sys::{self, CUmemPool_attribute};
+        let mut pool = std::ptr::null_mut();
+        let mut used = 0u64;
+        unsafe {
+            sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+            sys::cuMemPoolGetAttribute(
+                pool,
+                CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+                (&mut used as *mut u64).cast(),
+            )
+            .result()?;
+        }
+        Ok(used)
+    }
+    #[cfg(feature = "rocm")]
+    {
+        Ok(ctx.default_mem_pool_peak()?.0)
+    }
+}
+
 impl Device {
+    /// Bytes the default memory pool holds for this process now.
+    pub(crate) fn memory_used(&self) -> Result<usize> {
+        Ok(usize::try_from(default_mem_pool_used(&self.ctx)?)?)
+    }
+
     pub(crate) fn workspace_budget(
         &self,
         initial_free: usize,
+        initial_used: usize,
         limit: usize,
         live_bytes: usize,
     ) -> Result<usize> {
         self.stream.synchronize()?;
         let (free, total) = self.ctx.mem_get_info()?;
         ensure!(limit > 0 && limit <= total, "invalid device memory limit");
-        let allocated = initial_free.saturating_sub(free);
+        // One pool shared with the host: its free bytes move with every other consumer, so the bytes this
+        // process allocated are read from the default memory pool.
+        let allocated = if self.unified_pool()? {
+            self.memory_used()?.saturating_sub(initial_used)
+        } else {
+            initial_free.saturating_sub(free)
+        };
         let available = limit
             .checked_sub(allocated)
             .context("device allocations exceed memory limit")?
