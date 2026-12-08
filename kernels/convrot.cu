@@ -948,6 +948,11 @@ __device__ __forceinline__ void convrot_product_tile_pipelined(
     const int kb_ldsm = ((lane >> 3) & 1) * 16;
     const int rb_off0 = CONVROT_BM * CONVROT_BK + convrot_segment_offset<true>(c_ldsm, kb_ldsm);
 
+    const unsigned ra0 = smem_base + ra_off0;
+    const unsigned ra1 = smem_base + (ra_off0 ^ 32);
+    const unsigned rb0 = smem_base + rb_off0;
+    const unsigned rb1 = smem_base + (rb_off0 ^ 32);
+
     const int tiles = k >> 6;
     unsigned w_off = 0;
 #pragma unroll
@@ -970,10 +975,10 @@ __device__ __forceinline__ void convrot_product_tile_pipelined(
     unsigned r_off = 0;
 #pragma unroll 1
     for (int kt = 0; kt < tiles; ++kt) {
-        const unsigned a_rd0 = r_off + ra_off0;
-        const unsigned a_rd1 = r_off + (ra_off0 ^ 32);
-        const unsigned b_rd0 = r_off + rb_off0;
-        const unsigned b_rd1 = r_off + (rb_off0 ^ 32);
+        const unsigned a_rd0 = r_off + ra0;
+        const unsigned a_rd1 = r_off + ra1;
+        const unsigned b_rd0 = r_off + rb0;
+        const unsigned b_rd1 = r_off + rb1;
         const bool do_issue = issue_rem > 0;
 
         unsigned af[2][2][4];
