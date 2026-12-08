@@ -744,13 +744,11 @@ fn parse_cpu_list(text: &str) -> Result<std::collections::BTreeSet<u32>> {
     Ok(cpus)
 }
 
-impl ExpertHost {
-    fn read() -> Result<Self> {
-        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").context("read host CPU identity")?;
-        let cpu = cpuinfo
-            .split("\n\n")
-            .next()
-            .context("empty host CPU identity")?
+/// The hardware lines of every distinct processor block of a cpuinfo text, in order of first appearance.
+fn cpu_identity(cpuinfo: &str) -> Result<String> {
+    let mut blocks = Vec::new();
+    for block in cpuinfo.split("\n\n") {
+        let fields = block
             .lines()
             .filter(|line| {
                 line.split_once(':').is_some_and(|(name, _)| {
@@ -761,13 +759,31 @@ impl ExpertHost {
                         "stepping",
                         "model name",
                         "flags",
+                        "CPU implementer",
+                        "CPU architecture",
+                        "CPU variant",
+                        "CPU part",
+                        "CPU revision",
+                        "Features",
                     ]
                     .contains(&name.trim())
                 })
             })
             .collect::<Vec<_>>()
             .join("\n");
-        ensure!(!cpu.is_empty(), "host CPU identity has no hardware fields");
+        if !fields.is_empty() && !blocks.contains(&fields) {
+            blocks.push(fields);
+        }
+    }
+    let cpu = blocks.join("\n");
+    ensure!(!cpu.is_empty(), "host CPU identity has no hardware fields");
+    Ok(cpu)
+}
+
+impl ExpertHost {
+    fn read() -> Result<Self> {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").context("read host CPU identity")?;
+        let cpu = cpu_identity(&cpuinfo)?;
         let status = std::fs::read_to_string("/proc/self/status").context("read CPU affinity")?;
         let affinity = status
             .lines()
