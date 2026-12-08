@@ -387,7 +387,7 @@ pub(crate) struct NvFp4Ops {
     hopper: Option<HopperNvFp4>,
     dequant: CudaFunction,
     small: Vec<CudaFunction>,
-    ada_stripe: Option<CudaFunction>,
+    shared_stripe: Option<[CudaFunction; 2]>,
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
@@ -439,45 +439,55 @@ impl NvFp4Ops {
                 .transpose()?,
             small,
             mma_m64,
-            ada_stripe: Self::load_ada_stripe(ctx, &module)?,
+            shared_stripe: Self::load_shared_stripe(ctx, &module, plan.sm)?,
             mma_m128,
             plan,
             triple,
         })
     }
 
-    fn load_ada_stripe(
+    fn load_shared_stripe(
         ctx: &Arc<CudaContext>,
         module: &Arc<CudaModule>,
-    ) -> Result<Option<CudaFunction>> {
+        sm: u32,
+    ) -> Result<Option<[CudaFunction; 2]>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
-        if super::cubin::capability(ctx)? != 89 {
-            return Ok(None);
+        let name = match sm {
+            89 => "nvfp4_linear_stripe_tail",
+            121 => "nvfp4_linear_stripe",
+            _ => return Ok(None),
+        };
+        let stripe = super::cubin::module(ctx, name)?;
+        let aligned = if sm == 89 {
+            super::cubin::bind(module, "nvfp4_linear", "nvfp4_gemv_ada_stripe")?
+        } else {
+            super::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe")?
+        };
+        let tail = super::cubin::bind(&stripe, name, "nvfp4_gemv_stripe_tail")?;
+        for (symbol, f) in [
+            ("nvfp4_gemv_ada_stripe", &aligned),
+            ("nvfp4_gemv_stripe_tail", &tail),
+        ] {
+            ensure!(
+                f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
+                    && f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
+                "{symbol} failed 128-thread zero-spill residency check"
+            );
         }
-        let f = super::cubin::bind(module, "nvfp4_linear", "nvfp4_gemv_ada_stripe")?;
-        ensure!(
-            f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
-                && f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
-            "Ada NVFP4 GEMV has invalid residency"
-        );
-        Ok(Some(f))
+        Ok(Some([aligned, tail]))
     }
 
-    fn small_kernel<'a>(
-        stripe: Option<&'a CudaFunction>,
-        parent: &'a CudaFunction,
-        m: usize,
-        n: u32,
-        k: u32,
-    ) -> &'a CudaFunction {
+    fn small_kernel(&self, m: usize, n: u32, k: u32) -> &CudaFunction {
         if m == 1
-            && n.is_multiple_of(4)
-            && k.is_multiple_of(1024)
-            && let Some(f) = stripe
+            && let Some([aligned, tail]) = &self.shared_stripe
         {
-            return f;
+            return if n.is_multiple_of(4) && k.is_multiple_of(1024) {
+                aligned
+            } else {
+                tail
+            };
         }
-        parent
+        &self.small[m - 1]
     }
 
     pub(crate) fn direct_max_rows(&self) -> usize {
@@ -610,13 +620,7 @@ impl NvFp4Ops {
             self.require_rows(m)?;
             unsafe {
                 stream
-                    .launch_builder(Self::small_kernel(
-                        self.ada_stripe.as_ref(),
-                        &self.small[m - 1],
-                        m,
-                        n,
-                        k,
-                    ))
+                    .launch_builder(self.small_kernel(m, n, k))
                     .arg(&codes.ptr)
                     .arg(&scale.ptr)
                     .arg(&global_scale.ptr)
