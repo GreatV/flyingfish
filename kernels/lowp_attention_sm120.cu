@@ -24,7 +24,7 @@ static_assert(kScores + kQueries * kQueries * (int)sizeof(float) == kQScale, "sc
 static_assert(kKScale + kQueries * (int)sizeof(float) == kVScale, "scales");
 static_assert(kVScale + kQueries * (int)sizeof(float) == kSmem, "fp8 smem");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 using sm90_tensor::mbar_arrive_expect_tx;
 using sm90_tensor::mbar_fence_init;
 using sm90_tensor::mbar_init;
@@ -82,7 +82,7 @@ extern "C" __global__ void __maxnreg__(160)
     attention_lowp_d128_fp8(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k,
                             const __grid_constant__ CUtensorMap tmap_v, const float* q_scale, const float* k_scale,
                             const float* v_scale, __nv_bfloat16* out, int rows, int heads) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1200
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 1200 && __CUDA_ARCH__ != 1210)
     (void)tmap_q;
     (void)tmap_k;
     (void)tmap_v;

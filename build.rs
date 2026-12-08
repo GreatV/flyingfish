@@ -61,20 +61,14 @@ impl CudaArchFilter {
         match self {
             Self::Any => Some(format!("-arch=sm_{sm}")),
             Self::Exact(target) => (sm == target).then(|| format!("-arch=sm_{sm}")),
-            Self::Accel(120) if sm == 121 => Some("-arch=sm_120f".to_owned()),
+            Self::Accel(120) if sm == 121 => Some("-arch=sm_121f".to_owned()),
             Self::Accel(target) => (sm == target).then(|| format!("-arch=sm_{sm}a")),
         }
     }
 }
 
 fn cuda_arch_flag(module: &KernelModule, variant: CudaArchFilter, sm: u32) -> Option<String> {
-    if sm == 121
-        && matches!(
-            (module.name, variant),
-            ("lowp_attention", CudaArchFilter::Any)
-                | ("nvfp4_linear_stripe", CudaArchFilter::Exact(121))
-        )
-    {
+    if sm == 121 && module.name == "nvfp4_linear_stripe" && variant == CudaArchFilter::Exact(121) {
         return Some("--generate-code=arch=compute_89,code=sm_121".to_owned());
     }
     match (module.cuda_arch, variant) {

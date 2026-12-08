@@ -41,14 +41,14 @@ __device__ __forceinline__ float lowp_corr_bf16(const __nv_bfloat16* row, int ch
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
 #define LOWP_FP16_BODY 1
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define LOWP_FP16_BODY 1
 #else
 #define LOWP_FP16_BODY 0
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #define LOWP_FP8_BODY 1
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define LOWP_FP8_BODY 1
 #else
 #define LOWP_FP8_BODY 0
@@ -59,19 +59,21 @@ __device__ __forceinline__ float lowp_corr_bf16(const __nv_bfloat16* row, int ch
 #define LOWP_CP_ASYNC_KV 0
 #endif
 #if defined(__CUDA_ARCH__) && !defined(__HIP__) && \
-    (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200)
+    (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900 || \
+     __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define LOWP_CP_ASYNC_FP16 1
 #else
 #define LOWP_CP_ASYNC_FP16 0
 #endif
-#if defined(__CUDA_ARCH__) && !defined(__HIP__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200)
+#if defined(__CUDA_ARCH__) && !defined(__HIP__) && \
+    (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define LOWP_CP_ASYNC_E4M3 1
 #else
 #define LOWP_CP_ASYNC_E4M3 0
 #endif
 
 __device__ __forceinline__ float lowp_div(float numerator, float denominator) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
     float out;
     asm volatile("div.approx.ftz.f32 %0, %1, %2;" : "=f"(out) : "f"(numerator), "f"(denominator));
     return out;
@@ -80,7 +82,7 @@ __device__ __forceinline__ float lowp_div(float numerator, float denominator) {
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 __device__ __noinline__ void lowp_sm120_fp16_store(const volatile float* slot, __nv_bfloat16* out, int heads,
                                                    int head, int q0, int row_base, int group, int thread, bool live0,
                                                    bool live1, float running_sum0, float running_sum1) {
@@ -319,7 +321,7 @@ __device__ __forceinline__ void load_e4m3_kv_tile(int8_t* k_s, uint8_t* v8, floa
 #endif
 
 // q_bar is the 64-row tile mean. k_mean is the full-sequence channel mean already removed from INT8 K.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 __device__ __forceinline__
 #else
 __device__ __noinline__
@@ -694,7 +696,7 @@ __device__ void attention_lowp(const int8_t* q, const float* q_scale, const int8
     }
     if (live0 && running_sum0 == 0.0f) FF_TRAP();
     if (live1 && running_sum1 == 0.0f) FF_TRAP();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
     if constexpr (FP16_PV) {
         volatile float* slot = acc_park[threadIdx.x];
 #pragma unroll
