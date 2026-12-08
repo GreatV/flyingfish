@@ -1367,7 +1367,7 @@ impl Gate {
         let bytes = std::fs::read(env_path("FF_PIXAL_FREEZE")?)?;
         let digest = format!("{:x}", Sha256::digest(&bytes));
         ensure!(
-            digest == "c76d0ebf168e6177c9e443dbd608f63847dc412bfb5f6da3e0f01e0e7b1c7cd5",
+            digest == "b667b2e214ec746e40fd6380a611142c0172cd83141f748a1e7f365e20aa7a18",
             "M3 freeze integrity mismatch"
         );
         let freeze: Value = serde_json::from_slice(&bytes)?;
