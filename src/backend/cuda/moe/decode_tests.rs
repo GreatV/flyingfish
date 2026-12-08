@@ -958,7 +958,7 @@ fn invariant_decode(
                 );
             }
         }
-        for isa in [cpu::Isa::Avx2, cpu::Isa::Avx512Bf16] {
+        for isa in [cpu::Isa::Avx2, cpu::Isa::Avx512Bf16, cpu::Isa::Neon] {
             if !isa.available() {
                 println!("INVARIANT_MOE_CPU_ISA_UNAVAILABLE isa={}", isa.name());
                 continue;

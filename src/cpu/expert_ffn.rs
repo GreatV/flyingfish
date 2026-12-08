@@ -139,6 +139,7 @@ pub enum Isa {
     Scalar,
     Avx2,
     Avx512Bf16,
+    Neon,
 }
 
 impl Isa {
@@ -153,6 +154,12 @@ impl Isa {
                 return Self::Avx2;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return Self::Neon;
+            }
+        }
         Self::Scalar
     }
 
@@ -161,6 +168,7 @@ impl Isa {
             Self::Scalar => "scalar",
             Self::Avx2 => "avx2+fma",
             Self::Avx512Bf16 => "avx512bf16",
+            Self::Neon => "neon",
         }
     }
 
@@ -177,7 +185,8 @@ impl Isa {
                 use std::arch::is_x86_feature_detected as has;
                 has!("avx512bf16") && has!("avx512f") && has!("avx2") && has!("fma")
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => std::arch::is_aarch64_feature_detected!("neon"),
             _ => false,
         }
     }
@@ -402,7 +411,11 @@ fn arm_for(isa: Isa) -> Result<&'static Arm> {
             ensure!(isa.available(), "AVX512_BF16 not available");
             Ok(&AVX512_ARM)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => {
+            ensure!(isa.available(), "NEON not available");
+            Ok(&NEON_ARM)
+        }
         _ => bail!("unsupported ISA arm {}", isa.name()),
     }
 }
@@ -899,6 +912,13 @@ mod x86;
 
 #[cfg(target_arch = "x86_64")]
 use x86::{AVX2 as AVX2_ARM, AVX512 as AVX512_ARM};
+
+#[cfg(target_arch = "aarch64")]
+#[path = "expert_ffn_aarch64.rs"]
+mod aarch64;
+
+#[cfg(target_arch = "aarch64")]
+use aarch64::NEON as NEON_ARM;
 
 /// A fixed worker pool over native expert slices with per-job block read leases.
 pub struct ExpertPool {
