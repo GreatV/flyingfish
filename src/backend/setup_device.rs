@@ -290,6 +290,7 @@ pub(crate) fn decoder_weight_is_raw_f32(name: &str) -> bool {
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl DeviceArchitecture {
+    #[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
     pub(crate) fn sm12x_family(&self) -> bool {
         matches!(self, Self::Cuda(120 | 121))
     }
