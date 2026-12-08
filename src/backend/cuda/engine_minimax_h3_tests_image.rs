@@ -990,6 +990,148 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
 /// Canvas 2048, latent 128, 4096 image rows. Placement is `Streamed`.
 /// One step of constant 0.1. The velocity is finite. Two device slots and no resident block.
 /// Host pins follow the sensed host budget. The counted re-read is `disk_layers * slot_bytes * 6`.
+#[cfg(feature = "cuda")]
+fn verify_image_2048_qualification(
+    runtime: &Path,
+    blas: &Blas,
+    dit: &ImageDit,
+    spec: &H3Spec,
+    text_rows: usize,
+) -> Result<()> {
+    use crate::backend::setup::{LinearShape, LtAlgorithm};
+    let rows = dit.work.rows;
+    let chunk = dit.work.chunk;
+    let tail = rows % chunk;
+    let attn_width = spec.heads * spec.head_dim;
+    let base_family = blas.bf16_row_family();
+    let mut cached = BTreeMap::new();
+    for entry in fs::read_dir(runtime)? {
+        let path = entry?.path();
+        if !path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|name| name.starts_with("dense-v1-") && name.ends_with(".json"))
+        {
+            continue;
+        }
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        let descriptor = &record["descriptor"];
+        let shape: LinearShape = serde_json::from_value(descriptor["shape"].clone())?;
+        let family = descriptor["family"]
+            .as_bool()
+            .context("dense-v1 descriptor family missing")?;
+        ensure!(
+            cached.insert((shape, family), record).is_none(),
+            "duplicate dense-v1 entry for {shape:?} family={family}"
+        );
+    }
+    let mut expected = vec![
+        (
+            "Q",
+            LinearShape {
+                rows,
+                output: attn_width,
+                input: spec.hidden,
+            },
+            false,
+            false,
+        ),
+        (
+            "OUT",
+            LinearShape {
+                rows,
+                output: spec.hidden,
+                input: attn_width,
+            },
+            false,
+            false,
+        ),
+    ];
+    for m in [chunk, tail].into_iter().filter(|&n| n > 0) {
+        expected.push((
+            "FF_IN",
+            LinearShape {
+                rows: m,
+                output: 2 * spec.ffn,
+                input: spec.hidden,
+            },
+            base_family,
+            m == chunk,
+        ));
+        expected.push((
+            "FF_OUT",
+            LinearShape {
+                rows: m,
+                output: spec.hidden,
+                input: spec.ffn,
+            },
+            base_family,
+            m == chunk,
+        ));
+    }
+    let mut family_winners = BTreeMap::new();
+    for (role, shape, family, is_chunk) in expected {
+        let record = cached
+            .remove(&(shape, family))
+            .with_context(|| format!("missing dense-v1 record for {role} {shape:?}"))?;
+        let incumbent: LtAlgorithm = serde_json::from_value(record["incumbent"].clone())?;
+        let algorithm: LtAlgorithm = serde_json::from_value(record["algorithm"].clone())?;
+        let margin = record["challenger_margin"].as_f64();
+        let medians: Vec<(LtAlgorithm, f32)> =
+            serde_json::from_value(record["medians_ms"].clone())?;
+        let inc_ms = medians.first().map_or(0.0, |v| v.1);
+        let win_ms = medians
+            .iter()
+            .find(|(a, _)| *a == algorithm)
+            .map_or(0.0, |v| v.1);
+        ensure!(
+            blas.dense_parent_count(shape, family) == 1
+                && blas.dense_parent_count(shape, !family) == 0,
+            "{role} dense parent count mismatch for {shape:?} family={family}"
+        );
+        let installed = if family {
+            let winner = if is_chunk {
+                family_winners.insert((shape.output, shape.input), algorithm);
+                algorithm
+            } else {
+                *family_winners
+                    .get(&(shape.output, shape.input))
+                    .context("missing chunk family winner")?
+            };
+            let current = blas.row_family_identity(shape)?;
+            ensure!(
+                current == winner,
+                "{role} family plan mismatch at {} rows: {current:?} != {winner:?}",
+                shape.rows
+            );
+            if is_chunk {
+                let text_shape = LinearShape {
+                    rows: text_rows,
+                    output: shape.output,
+                    input: shape.input,
+                };
+                let text_current = blas.row_family_identity(text_shape)?;
+                ensure!(
+                    text_current == winner,
+                    "{role} text refiner family plan mismatch: {text_current:?} != {winner:?}"
+                );
+            }
+            Some(current)
+        } else {
+            None
+        };
+        println!(
+            "H3_IMAGE_2048_QUALIFY role={role} rows={} output={} input={} family={family} chunk={chunk} tail={tail} adopted={} margin={margin:?} inc_ms={inc_ms:.3} win_ms={win_ms:.3} incumbent={incumbent:?} algorithm={algorithm:?} installed={installed:?}",
+            shape.rows,
+            shape.output,
+            shape.input,
+            algorithm != incumbent
+        );
+    }
+    ensure!(cached.is_empty(), "unexpected dense-v1 entries: {}", cached.len());
+    Ok(())
+}
+
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn image_dit_2048_streamed_admission() -> Result<()> {
@@ -1031,105 +1173,114 @@ fn image_dit_2048_streamed_admission() -> Result<()> {
     let s = &device.stream;
     let runtime = std::env::temp_dir().join(format!("ff-h3-image-2048-{}", std::process::id()));
     fs::create_dir(&runtime)?;
-    let mut blas = open_blas(
-        &device,
-        &ops,
-        &runtime,
-        Rc::new(Closure::new(true, "MiniMax-H3-Image 2048 admission".into())),
-    )?;
-    let visits = crate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
-    let mut budget = H3Budget::sample(&device)?;
-    let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &row_plan)?;
-    budget.charge_device("adaln_table", table.device_bytes())?;
-    let mut dit = ImageDit::new(
-        (&device, &mut blas, &mut budget),
-        (&spec, &image_spec),
-        &layout,
-        (&dir, &manifest),
-        (Placement::Streamed, visits, false),
-    )?;
-    let host_budget = dit.placement.host_budget;
-    let plan = dit
-        .tier
-        .as_ref()
-        .context("2048 streamed tier missing")?
-        .dense
-        .plan
-        .clone();
-    let host_pins = plan.host.iter().filter(|flag| **flag).count();
-    let disk_layers = plan
-        .slots
-        .iter()
-        .zip(&plan.host)
-        .filter(|(slot, flag)| slot.is_some() && !**flag)
-        .count();
-    let resident = plan.slots.iter().filter(|slot| slot.is_none()).count();
-    let slot_n = plan
-        .slots
-        .iter()
-        .flatten()
-        .copied()
-        .max()
-        .map(|index| index + 1)
-        .context("2048 streamed slots missing")?;
-    let reread = disk_layers
-        .checked_mul(plan.slot_bytes)
-        .and_then(|bytes| bytes.checked_mul(steps))
-        .context("2048 re-read bytes overflow")?;
-    println!(
-        "H3_IMAGE_2048_PLACEMENT arch={:?} fp16={fp16} resident={resident} resident_bytes={} host_pins={host_pins} disk_layers={disk_layers} slot_bytes={} slot_count={slot_n} host_bytes={} disk_bytes={} host_budget={host_budget} visits={visits} reread_bytes={reread}",
-        device.info.arch, plan.resident_bytes, plan.slot_bytes, plan.host_bytes, plan.disk_bytes
-    );
-    ensure!(
-        plan.slot_bytes == 770_703_360
-            && plan.resident_bytes == 0
-            && resident == 0
-            && slot_n == 2
-            && host_pins + disk_layers == spec.layers,
-        "2048 streamed placement slot_bytes={} resident_bytes={} resident={resident} slots={slot_n} host_pins={host_pins} disk_layers={disk_layers}",
-        plan.slot_bytes,
-        plan.resident_bytes
-    );
-    let kernels = BlockKernels::new(&device)?;
-    let context = BlockContext {
-        s,
-        blas: &blas,
-        kernels: &kernels,
-        spec: &spec,
-        lora_scale: 1.0,
-    };
-    let counts = (
-        u32::try_from(row_plan.pairs.len())?,
-        u32::try_from(row_plan.timesteps.len())?,
-    );
-    let rows_d = s.clone_htod(&rows_host)?;
-    let text_d = upload_runtime_half(s, device.info.arch.fp16_stored_half(), "image_text", &text)?;
-    let row_pairs = s.clone_htod(&row_plan.row_pairs[0])?;
-    let row_timesteps = s.clone_htod(&row_plan.row_timesteps[0])?;
-    dit.step(
-        &context,
-        &table,
-        counts,
-        0,
-        &ImageStepInputs {
-            image: &rows_d,
-            text: &text_d,
-            row_pairs: &row_pairs,
-            row_timesteps: &row_timesteps,
-        },
-    )?;
-    let velocity = s.clone_dtoh(&dit.velocity)?;
-    drop(dit);
-    fs::remove_dir_all(&runtime)?;
-    ensure!(
-        velocity.len() == image_rows * width && velocity.iter().all(|value| value.is_finite()),
-        "2048 velocity length {} or a non-finite value",
-        velocity.len()
-    );
-    println!(
-        "H3_IMAGE_2048_ADMISSION finite=true rows={image_rows} width={width} arch={:?} fp16={fp16}",
-        device.info.arch
-    );
+    let result = (|| -> Result<()> {
+        let mut blas = open_blas(
+            &device,
+            &ops,
+            &runtime,
+            Rc::new(Closure::new(true, "MiniMax-H3-Image 2048 admission".into())),
+        )?;
+        let visits = crate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
+        let mut budget = H3Budget::sample(&device)?;
+        let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &row_plan)?;
+        budget.charge_device("adaln_table", table.device_bytes())?;
+        let mut dit = ImageDit::new(
+            (&device, &mut blas, &mut budget),
+            (&spec, &image_spec),
+            &layout,
+            (&dir, &manifest),
+            (Placement::Streamed, visits, false),
+        )?;
+        #[cfg(feature = "cuda")]
+        if !fp16 {
+            verify_image_2048_qualification(&runtime, &blas, &dit, &spec, tags.len())?;
+        }
+        let host_budget = dit.placement.host_budget;
+        let plan = dit
+            .tier
+            .as_ref()
+            .context("2048 streamed tier missing")?
+            .dense
+            .plan
+            .clone();
+        let host_pins = plan.host.iter().filter(|flag| **flag).count();
+        let disk_layers = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .filter(|(slot, flag)| slot.is_some() && !**flag)
+            .count();
+        let resident = plan.slots.iter().filter(|slot| slot.is_none()).count();
+        let slot_n = plan
+            .slots
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .map(|index| index + 1)
+            .context("2048 streamed slots missing")?;
+        let reread = disk_layers
+            .checked_mul(plan.slot_bytes)
+            .and_then(|bytes| bytes.checked_mul(steps))
+            .context("2048 re-read bytes overflow")?;
+        println!(
+            "H3_IMAGE_2048_PLACEMENT arch={:?} fp16={fp16} resident={resident} resident_bytes={} host_pins={host_pins} disk_layers={disk_layers} slot_bytes={} slot_count={slot_n} host_bytes={} disk_bytes={} host_budget={host_budget} visits={visits} reread_bytes={reread}",
+            device.info.arch, plan.resident_bytes, plan.slot_bytes, plan.host_bytes, plan.disk_bytes
+        );
+        ensure!(
+            plan.slot_bytes == 770_703_360
+                && plan.resident_bytes == 0
+                && resident == 0
+                && slot_n == 2
+                && host_pins + disk_layers == spec.layers,
+            "2048 streamed placement slot_bytes={} resident_bytes={} resident={resident} slots={slot_n} host_pins={host_pins} disk_layers={disk_layers}",
+            plan.slot_bytes,
+            plan.resident_bytes
+        );
+        let kernels = BlockKernels::new(&device)?;
+        let context = BlockContext {
+            s,
+            blas: &blas,
+            kernels: &kernels,
+            spec: &spec,
+            lora_scale: 1.0,
+        };
+        let counts = (
+            u32::try_from(row_plan.pairs.len())?,
+            u32::try_from(row_plan.timesteps.len())?,
+        );
+        let rows_d = s.clone_htod(&rows_host)?;
+        let text_d = upload_runtime_half(s, device.info.arch.fp16_stored_half(), "image_text", &text)?;
+        let row_pairs = s.clone_htod(&row_plan.row_pairs[0])?;
+        let row_timesteps = s.clone_htod(&row_plan.row_timesteps[0])?;
+        dit.step(
+            &context,
+            &table,
+            counts,
+            0,
+            &ImageStepInputs {
+                image: &rows_d,
+                text: &text_d,
+                row_pairs: &row_pairs,
+                row_timesteps: &row_timesteps,
+            },
+        )?;
+        let velocity = s.clone_dtoh(&dit.velocity)?;
+        drop(dit);
+        ensure!(
+            velocity.len() == image_rows * width && velocity.iter().all(|value| value.is_finite()),
+            "2048 velocity length {} or a non-finite value",
+            velocity.len()
+        );
+        println!(
+            "H3_IMAGE_2048_ADMISSION finite=true rows={image_rows} width={width} arch={:?} fp16={fp16}",
+            device.info.arch
+        );
+        Ok(())
+    })();
+    let cleanup = fs::remove_dir_all(&runtime);
+    result?;
+    cleanup?;
     Ok(())
 }
 

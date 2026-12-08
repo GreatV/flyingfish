@@ -147,12 +147,6 @@ impl ImageWide {
     }
 }
 
-impl super::runtime::Dit {
-    pub(super) fn qualify_projections(&self, _: &Blas, _: &super::AdalnTable) -> Result<()> {
-        Ok(())
-    }
-}
-
 impl super::launch::BlockWork {
     pub(super) fn prepare_wide(&self, _: &Blas, _: &H3Spec) -> Result<()> {
         Ok(())

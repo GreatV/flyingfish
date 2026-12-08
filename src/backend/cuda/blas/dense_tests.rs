@@ -235,6 +235,16 @@ fn swap_restores_the_pre_qualification_family_plan() -> Result<()> {
 }
 
 #[test]
+fn unchunked_ffn_family_adopts_without_overwriting_chunk_tail() {
+    assert!(adopts_qualified_family(true, 4_103, Some(0)));
+    assert!(adopts_qualified_family(true, 4_103, None));
+    assert!(adopts_qualified_family(true, 1_024, Some(853)));
+    assert!(!adopts_qualified_family(true, 853, Some(853)));
+    assert!(!adopts_qualified_family(false, 4_103, None));
+    assert!(!adopts_qualified_family(false, 1_024, Some(853)));
+}
+
+#[test]
 fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
     let parent = LtAlgorithm {
         id: 1,

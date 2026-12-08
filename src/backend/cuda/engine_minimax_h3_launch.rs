@@ -2933,14 +2933,18 @@ impl BlockWork {
         width: usize,
     ) -> Result<[Tensor<bf16, 2>; 2]> {
         let elements = rows.checked_mul(width).context("dense comparison extent")?;
-        let use_gated = role == FF_IN && elements > self.attn_stride.min(self.v_raw.len());
-        let available = if use_gated {
-            self.gated.validate()?;
+        let scratch = match role {
+            FF_IN if elements > self.attn_stride.min(self.v_raw.len()) => Some(self.gated),
+            FF_OUT => Some(self.hidden),
+            _ => None,
+        };
+        let available = if let Some(buf) = scratch {
+            buf.validate()?;
             ensure!(
-                self.gated.stride == [u64::from(self.gated.shape[1]), 1],
-                "dense comparison needs packed gated scratch"
+                buf.stride == [u64::from(buf.shape[1]), 1],
+                "dense comparison needs packed FFN scratch"
             );
-            self.gated.shape.iter().map(|&n| n as usize).product()
+            buf.shape.iter().map(|&n| n as usize).product()
         } else {
             self.attn_stride
         };
@@ -2956,19 +2960,12 @@ impl BlockWork {
             stripe_width,
             stripe_width,
         )?;
-        let reference = if use_gated {
+        let reference = if let Some(buf) = scratch {
             ensure!(
-                repeat.span_bytes <= self.gated.span_bytes,
-                "dense comparison exceeds gated scratch"
+                repeat.span_bytes <= buf.span_bytes,
+                "dense comparison exceeds FFN scratch"
             );
-            unsafe {
-                Tensor::new(
-                    self.gated.ptr,
-                    repeat.shape,
-                    repeat.stride,
-                    repeat.span_bytes,
-                )?
-            }
+            unsafe { Tensor::new(buf.ptr, repeat.shape, repeat.stride, repeat.span_bytes)? }
         } else {
             self.attn_rows_view(stream, self.k_raw_offset(), stripe_rows, stripe_width)?
         };

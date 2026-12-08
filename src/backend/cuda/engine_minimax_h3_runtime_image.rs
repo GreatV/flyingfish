@@ -316,6 +316,10 @@ impl ImageDit {
         if wide_residual {
             super::platform::prepare_image_wide(blas, spec, text_rows, s, &context[1], &text_work)?;
         }
+        #[cfg(feature = "cuda")]
+        if !wide_residual {
+            qualify_projections(&blocks, &refiners, &work, blas, &context[0])?;
+        }
         Ok(Self {
             text_rows,
             image_rows,
