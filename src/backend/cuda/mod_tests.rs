@@ -118,7 +118,9 @@ fn peer_copy_verifier_detects_single_byte_corruption_cpu() -> Result<()> {
 
 #[test]
 fn peer_capability_predicate_skips_unsupported_sm_and_propagates_errors_cpu() -> Result<()> {
-    let supported_sm = (50..=120)
+    let supported_sm = cubin::arches()
+        .iter()
+        .copied()
         .find(|&sm| cubin::check(sm).is_ok())
         .context("built binary must include at least one native cubin architecture")?;
     let supported = (
