@@ -531,7 +531,7 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
             ? (w + uint64_t(n0 + w_row) * uint64_t(k >> 1) + uint64_t(w_half * 16))
             : w;
         auto stage_tile = [&](int stage, int k0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
             if constexpr (BM == 128) {
                 // Each copy forms its 64-bit row offset at issue from the current K panel.
                 auto offset = [](uint32_t row, uint32_t pitch, uint32_t col) {
