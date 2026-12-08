@@ -1494,3 +1494,59 @@ fn reads_the_published_checkpoint_ranges() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn aligned_bytes_new_huge_is_2m_aligned_and_backed_by_thp() -> Result<()> {
+    let bytes = 4 << 20;
+    let mut buf = AlignedBytes::new_huge(bytes, 4096)?;
+    let addr = buf.as_ptr() as usize;
+    assert_eq!(buf.len(), bytes);
+    assert_eq!(buf.alignment(), 2 << 20);
+    assert_eq!(
+        addr % (2 << 20),
+        0,
+        "address {addr:#x} is not 2 MiB-aligned"
+    );
+    // Write before reading so first faults allocate 2 MiB THP folios rather than the shared 4 KiB zero page.
+    for (i, byte) in buf.as_mut().iter_mut().enumerate() {
+        *byte = ((i * 131 + 17) & 0xff) as u8;
+    }
+    assert_eq!(buf.as_mut()[0], 17);
+    assert_eq!(
+        buf.as_mut()[bytes - 1],
+        (((bytes - 1) * 131 + 17) & 0xff) as u8
+    );
+    let enabled =
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
+    if !enabled.contains("[never]") {
+        let smaps = std::fs::read_to_string("/proc/self/smaps")?;
+        let mut in_vma = false;
+        let mut anon_huge_kb = 0usize;
+        for line in smaps.lines() {
+            if let Some((range, _)) = line.split_once(' ')
+                && let Some((lo, hi)) = range.split_once('-')
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                if in_vma {
+                    break;
+                }
+                in_vma = addr >= lo && addr < hi;
+                continue;
+            }
+            if in_vma
+                && let Some(rest) = line.strip_prefix("AnonHugePages:")
+                && let Some(kb) = rest.split_whitespace().next()
+            {
+                anon_huge_kb = kb.parse()?;
+            }
+        }
+        assert_eq!(
+            anon_huge_kb,
+            bytes / 1024,
+            "expected full 4096 kB THP backing, got {anon_huge_kb} kB (enabled={enabled:?})"
+        );
+    }
+    Ok(())
+}

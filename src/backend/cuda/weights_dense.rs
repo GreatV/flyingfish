@@ -295,11 +295,13 @@ pub(crate) struct LayerSupply {
     registrations: SupplySlots,
 }
 
-/// Registered slot buffers of a dense supply. `Drop` unregisters every address before its
-/// buffer frees: along a failed `LayerSupply::spawn` and at the supply's end.
+/// Slot buffers of a dense supply. On discrete devices `Drop` unregisters every address before its
+/// buffer frees: along a failed `LayerSupply::spawn` and at the supply's end. On a unified pool
+/// slots are 2 MiB-aligned `MADV_HUGEPAGE` pageable buffers with no CUDA registration.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 struct SupplySlots {
     context: Arc<CudaContext>,
+    registered: bool,
     buffers: Vec<(usize, crate::experts::disk::AlignedBytes)>,
 }
 
@@ -308,6 +310,10 @@ impl SupplySlots {
     /// Unregisters every buffer; a call after the first finds none.
     fn unregister(&mut self) {
         if self.buffers.is_empty() {
+            return;
+        }
+        if !self.registered {
+            self.buffers.clear();
             return;
         }
         let context = &self.context;
@@ -346,8 +352,10 @@ impl LayerSupply {
         source_bytes: Vec<usize>,
         slot_bytes: usize,
         dir: &Path,
-        context: &Arc<CudaContext>,
+        (context, hugepages, register): (&Arc<CudaContext>, bool, bool),
     ) -> Result<Self> {
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let _ = hugepages;
         ensure!(workers > 0, "dense supply worker count is zero");
         ensure!(visits != Some(0), "dense supply visit count is zero");
         ensure!(
@@ -378,26 +386,36 @@ impl LayerSupply {
         context.bind_to_thread()?;
         let mut slots = SupplySlots {
             context: context.clone(),
+            registered: register,
             buffers: Vec::with_capacity(slot_count),
         };
         let mut slot_base = Vec::with_capacity(slot_count);
         let mut events = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            let mut buffer = if hugepages {
+                crate::experts::disk::AlignedBytes::new_huge(slot_bytes, alignment)?
+            } else {
+                crate::experts::disk::AlignedBytes::new(slot_bytes, alignment)?
+            };
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
             let mut buffer = crate::experts::disk::AlignedBytes::new(slot_bytes, alignment)?;
             let base = buffer.as_mut().as_mut_ptr();
-            // SAFETY: the buffer lives in `slots` until a drop of it unregisters the address
-            // before the buffer frees.
-            #[cfg(feature = "cuda")]
-            unsafe {
-                cudarc::driver::sys::cuMemHostRegister_v2(base.cast(), slot_bytes, 0)
-                    .result()
-                    .context("register dense supply slot")?;
-            }
-            #[cfg(feature = "rocm")]
-            unsafe {
-                context
-                    .register_host(base as u64, slot_bytes, false)
-                    .context("register dense supply slot")?;
+            if register {
+                // SAFETY: the buffer lives in `slots` until a drop of it unregisters the address
+                // before the buffer frees.
+                #[cfg(feature = "cuda")]
+                unsafe {
+                    cudarc::driver::sys::cuMemHostRegister_v2(base.cast(), slot_bytes, 0)
+                        .result()
+                        .context("register dense supply slot")?;
+                }
+                #[cfg(feature = "rocm")]
+                unsafe {
+                    context
+                        .register_host(base as u64, slot_bytes, false)
+                        .context("register dense supply slot")?;
+                }
             }
             slots.buffers.push((base as usize, buffer));
             slot_base.push(base);
@@ -732,6 +750,8 @@ pub(crate) struct DenseStreaming {
     next_disk_read: Option<usize>,
     pub(super) upload: Arc<CudaStream>,
     staging: Option<CudaSlice<u8>>,
+    /// One-pool disk layers that need cast or dequant read straight from their supply slot.
+    zero_copy_staging: bool,
     quant: Option<QuantKernels>,
     narrow_f32: Option<CudaFunction>,
     pub plan: crate::prefill::DensePlacement,
@@ -743,6 +763,10 @@ pub(crate) struct DenseStreaming {
     pub(crate) begins: usize,
     #[cfg(test)]
     pub(crate) ends: usize,
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) staging_device_bytes: usize,
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) staging_htod_bytes: usize,
 }
 
 impl Drop for DenseStreaming {
@@ -954,12 +978,7 @@ impl DenseStreaming {
                 }
             }
         }
-        let staging_bytes = layers
-            .iter()
-            .filter(|layer| layer.needs_staging)
-            .map(|layer| layer.source_bytes)
-            .max()
-            .unwrap_or(0);
+        let unified_pool = d.unified_pool()?;
         let first_disk = (0..layers.len()).find(|&i| layers[i].slot.is_some() && !plan.host[i]);
         let mut next = None;
         let mut next_disk = first_disk;
@@ -976,6 +995,21 @@ impl DenseStreaming {
                 }
             }
         }
+        let zero_copy_staging = unified_pool
+            && layers
+                .iter()
+                .enumerate()
+                .all(|(i, layer)| !layer.needs_staging || (!plan.host[i] && !layer.rewrite_fp16));
+        let staging_bytes = if zero_copy_staging {
+            0
+        } else {
+            layers
+                .iter()
+                .filter(|layer| layer.needs_staging)
+                .map(|layer| layer.source_bytes)
+                .max()
+                .unwrap_or(0)
+        };
         #[cfg(test)]
         let mut allocation_before = d.ctx.mem_get_info()?.0;
         #[cfg(test)]
@@ -1040,6 +1074,19 @@ impl DenseStreaming {
                 .map(|layer| layer.source_bytes)
                 .collect::<Vec<_>>();
             let input = input.as_ref().context("dense supply needs a manifest")?;
+            // Skip CUDA host registration only when every streamed disk layer entry is read
+            // directly by GPU kernels (no `htod_async`, which synchronizes on unregistered host memory).
+            let no_htod_on_supply = zero_copy_staging
+                && layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, layer)| layer.slot.is_some() && !plan.host[*i])
+                    .all(|(_, layer)| {
+                        layer.needs_staging
+                            && layer.entries.iter().all(|entry| {
+                                entry.narrow_f32 || dequantizes(entry.entry.quant, fp16_weights)
+                            })
+                    });
             Some(LayerSupply::spawn(
                 input.workers,
                 visits,
@@ -1047,7 +1094,7 @@ impl DenseStreaming {
                 source_bytes,
                 disk_slot_bytes,
                 dir,
-                &d.ctx,
+                (&d.ctx, unified_pool, !no_htod_on_supply),
             )?)
         } else {
             None
@@ -1101,6 +1148,7 @@ impl DenseStreaming {
             next_disk_read: first_disk,
             upload: d.upload.clone(),
             staging,
+            zero_copy_staging,
             quant,
             narrow_f32,
             plan,
@@ -1110,6 +1158,33 @@ impl DenseStreaming {
             begins: 0,
             #[cfg(test)]
             ends: 0,
+            #[cfg(all(test, feature = "cuda"))]
+            staging_device_bytes: staging_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            staging_htod_bytes: 0,
+        })
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn supply_registered_slots(&self) -> usize {
+        self.supply.as_ref().map_or(0, |supply| {
+            if supply.registrations.registered {
+                supply.registrations.buffers.len()
+            } else {
+                0
+            }
+        })
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn supply_slot_pointers(&self) -> Vec<(usize, usize)> {
+        self.supply.as_ref().map_or_else(Vec::new, |supply| {
+            supply
+                .registrations
+                .buffers
+                .iter()
+                .map(|(address, buffer)| (*address, buffer.len()))
+                .collect()
         })
     }
 
@@ -1321,6 +1396,62 @@ impl DenseStreaming {
         Ok(slot.device.device_ptr(&self.upload).0 + offset as u64)
     }
 
+    fn run_staging_entries(
+        &self,
+        index: usize,
+        pointer: u64,
+        source_pointer: u64,
+        host_raw: Option<&[u8]>,
+    ) -> Result<()> {
+        for entry in &self.layers[index].entries {
+            let destination = pointer + entry.device_offset as u64;
+            if entry.narrow_f32 {
+                let count = u32::try_from(entry.entry.bytes / 4)?;
+                unsafe {
+                    self.upload
+                        .launch_builder(
+                            self.narrow_f32
+                                .as_ref()
+                                .context("missing F32 cast kernel")?,
+                        )
+                        .arg(&(source_pointer + entry.source_offset as u64))
+                        .arg(&destination)
+                        .arg(&count)
+                        .launch(super::super::ops::flat(count as usize))?;
+                }
+            } else if dequantizes(entry.entry.quant, self.fp16_weights) {
+                let quant = self.quant.as_ref().context("missing dequant kernels")?;
+                let elements = entry.entry.shape[0] * entry.entry.shape[1];
+                quant.dequant(
+                    &self.upload,
+                    &entry.name,
+                    &entry.entry,
+                    DequantCopy {
+                        source: source_pointer + entry.source_offset as u64,
+                        destination,
+                        elements,
+                        dtype: entry.entry.dtype,
+                    },
+                )?;
+            } else if let Some(raw) = host_raw {
+                let slice = &raw[entry.source_offset..entry.source_offset + entry.entry.bytes];
+                unsafe {
+                    super::super::copy::htod_async(destination, slice, &self.upload)?;
+                }
+            } else {
+                unsafe {
+                    super::super::copy::dtod_raw(
+                        destination,
+                        source_pointer + entry.source_offset as u64,
+                        entry.entry.bytes,
+                        &self.upload,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prefetch(&mut self, index: usize) -> Result<()> {
         let Some(slot_index) = self.layers[index].slot else {
             return Ok(());
@@ -1346,97 +1477,90 @@ impl DenseStreaming {
         let check_source = !self.layers[index].checked;
         let needs_staging = self.layers[index].needs_staging;
         let pointer = self.slots[slot_index].device.device_ptr(&self.upload).0;
-        let staging = needs_staging
-            .then(|| {
-                self.staging
-                    .as_ref()
-                    .context("converted layer without a staging buffer")
-                    .map(|staging| staging.device_ptr(&self.upload).0)
-            })
-            .transpose()?;
-        let source_pointer = staging.unwrap_or(pointer);
-        if let Some(host) = &self.layers[index].host {
-            let source = &host.as_slice()?[..source_bytes];
-            if check_source {
-                check_layer_source(&self.layers[index], source, self.fp16_weights)?;
-            }
-            unsafe {
-                super::super::copy::htod_async(source_pointer, source, &self.upload)?;
-            }
-        } else {
+        if needs_staging && self.zero_copy_staging {
             self.pump_disk();
             let (base, slot) = self
                 .supply
                 .as_ref()
                 .context("dense disk supply missing after demand")?
                 .demand(index)?;
-            // SAFETY: the slot holds `source_bytes` initialized bytes until the retire.
+            // SAFETY: the slot holds `source_bytes` initialized bytes until the retire below.
             let raw = unsafe { std::slice::from_raw_parts(base, source_bytes) };
-            if check_source {
-                check_layer_source(&self.layers[index], raw, self.fp16_weights)?;
-            }
-            let payload = if self.layers[index].rewrite_fp16 {
-                // The previous transfer from scratch completes before the host writes it again.
-                self.upload.synchronize()?;
-                if self.fp16_scratch.len() < source_bytes {
-                    self.fp16_scratch.resize(source_bytes, 0);
-                }
-                let scratch = &mut self.fp16_scratch[..source_bytes];
-                scratch.copy_from_slice(raw);
-                rewrite_fp16_weights(&self.layers[index], scratch, check_source)?;
-                &*scratch
+            let checked = if check_source {
+                check_layer_source(&self.layers[index], raw, self.fp16_weights)
             } else {
-                raw
+                Ok(())
             };
-            unsafe {
-                super::super::copy::htod_async(source_pointer, payload, &self.upload)?;
-            }
-            self.supply
+            let staged = checked
+                .and_then(|()| self.run_staging_entries(index, pointer, base as u64, Some(raw)));
+            let retired = self
+                .supply
                 .as_ref()
                 .context("dense disk supply missing after demand")?
-                .retire(index, slot, &self.upload)?;
-        }
-        if needs_staging {
-            for entry in &self.layers[index].entries {
-                let destination = pointer + entry.device_offset as u64;
-                if entry.narrow_f32 {
-                    let count = u32::try_from(entry.entry.bytes / 4)?;
-                    unsafe {
-                        self.upload
-                            .launch_builder(
-                                self.narrow_f32
-                                    .as_ref()
-                                    .context("missing F32 cast kernel")?,
-                            )
-                            .arg(&(source_pointer + entry.source_offset as u64))
-                            .arg(&destination)
-                            .arg(&count)
-                            .launch(super::super::ops::flat(count as usize))?;
-                    }
-                } else if dequantizes(entry.entry.quant, self.fp16_weights) {
-                    let quant = self.quant.as_ref().context("missing dequant kernels")?;
-                    let elements = entry.entry.shape[0] * entry.entry.shape[1];
-                    quant.dequant(
-                        &self.upload,
-                        &entry.name,
-                        &entry.entry,
-                        DequantCopy {
-                            source: source_pointer + entry.source_offset as u64,
-                            destination,
-                            elements,
-                            dtype: entry.entry.dtype,
-                        },
-                    )?;
-                } else {
-                    unsafe {
-                        super::super::copy::dtod_raw(
-                            destination,
-                            source_pointer + entry.source_offset as u64,
-                            entry.entry.bytes,
-                            &self.upload,
-                        )?;
-                    }
+                .retire(index, slot, &self.upload);
+            staged?;
+            retired?;
+        } else {
+            let staging = needs_staging
+                .then(|| {
+                    self.staging
+                        .as_ref()
+                        .context("converted layer without a staging buffer")
+                        .map(|staging| staging.device_ptr(&self.upload).0)
+                })
+                .transpose()?;
+            let source_pointer = staging.unwrap_or(pointer);
+            if let Some(host) = &self.layers[index].host {
+                let source = &host.as_slice()?[..source_bytes];
+                if check_source {
+                    check_layer_source(&self.layers[index], source, self.fp16_weights)?;
                 }
+                unsafe {
+                    super::super::copy::htod_async(source_pointer, source, &self.upload)?;
+                }
+                #[cfg(all(test, feature = "cuda"))]
+                if needs_staging {
+                    self.staging_htod_bytes += source.len();
+                }
+            } else {
+                self.pump_disk();
+                let (base, slot) = self
+                    .supply
+                    .as_ref()
+                    .context("dense disk supply missing after demand")?
+                    .demand(index)?;
+                // SAFETY: the slot holds `source_bytes` initialized bytes until the retire.
+                let raw = unsafe { std::slice::from_raw_parts(base, source_bytes) };
+                if check_source {
+                    check_layer_source(&self.layers[index], raw, self.fp16_weights)?;
+                }
+                let payload = if self.layers[index].rewrite_fp16 {
+                    // The previous transfer from scratch completes before the host writes it again.
+                    self.upload.synchronize()?;
+                    if self.fp16_scratch.len() < source_bytes {
+                        self.fp16_scratch.resize(source_bytes, 0);
+                    }
+                    let scratch = &mut self.fp16_scratch[..source_bytes];
+                    scratch.copy_from_slice(raw);
+                    rewrite_fp16_weights(&self.layers[index], scratch, check_source)?;
+                    &*scratch
+                } else {
+                    raw
+                };
+                unsafe {
+                    super::super::copy::htod_async(source_pointer, payload, &self.upload)?;
+                }
+                #[cfg(all(test, feature = "cuda"))]
+                if needs_staging {
+                    self.staging_htod_bytes += payload.len();
+                }
+                self.supply
+                    .as_ref()
+                    .context("dense disk supply missing after demand")?
+                    .retire(index, slot, &self.upload)?;
+            }
+            if needs_staging {
+                self.run_staging_entries(index, pointer, source_pointer, None)?;
             }
         }
         self.slots[slot_index].ready.record(&self.upload)?;
