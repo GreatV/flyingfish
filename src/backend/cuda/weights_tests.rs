@@ -1844,19 +1844,11 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
             2,
         )?;
         ensure!(
-            q_plan.slots == [Some(0), Some(1), Some(0)],
-            "expected quant test 3 layers across 2 streaming slots: {q_plan:?}"
+            q_plan.slots == [Some(0), Some(1), Some(0)] && q_plan.disk_bytes == 0,
+            "expected quant test 3 host layers across 2 streaming slots: {q_plan:?}"
         );
-        let mut q_dense = DenseStreaming::new(
-            &root,
-            &q_manifest,
-            q_plan,
-            &device,
-            Some(&q_order),
-            None,
-            crate::backend::cuda::disk_read::dense_supply_workers(&root, &q_manifest, None)?
-                .workers,
-        )?;
+        let mut q_dense =
+            DenseStreaming::new(&root, &q_manifest, q_plan, &device, Some(&q_order), None, 1)?;
         let make_q4_blocks = |blocks: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
             let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];
             let mut raw = vec![0u8; blocks * 18];
