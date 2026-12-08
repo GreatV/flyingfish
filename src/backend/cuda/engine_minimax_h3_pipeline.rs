@@ -2704,13 +2704,20 @@ impl VideoSession {
                     },
                 ];
                 // The supplies' mapping pages are device bytes the FFN plan and the decoder's
-                // work leave room for: they belong to the floors both are chosen within.
+                // work leave room for: they belong to the floors both are chosen within. On one
+                // pool their rings and read scratch are pool bytes and belong to the same floors.
                 let supply_mapping =
                     crate::prefill::supply_mapping_bytes(stages, other_workers, page)?;
                 let floors = crate::prefill::stage_floors(
                     stages,
                     (fixed + transient, supply_mapping, page),
-                )?;
+                )?
+                .checked_add(if budget.unified_pool {
+                    crate::prefill::pooled_supply_reserve(stages, (other_workers, page))?
+                } else {
+                    0
+                })
+                .context("resident video pooled supply floor overflow")?;
                 let ffn = bind_ffn(budget, floors + stored_allocation_bytes(one_tile, page)?)
                     .with_context(|| {
                         format!(
@@ -3329,13 +3336,20 @@ impl ImageSession {
                     .context("resident image fixed and transient reserve overflow")?;
                 // The supplies' mapping pages are device bytes the FFN plan, the encoder and the
                 // decoder's work leave room for: they belong to the floors all three are chosen
-                // within.
+                // within. On one pool their rings and read scratch are pool bytes and belong to
+                // the same floors.
                 let supply_mapping =
                     crate::prefill::supply_mapping_bytes(stages, other_workers, device_page)?;
                 let pending = crate::prefill::stage_floors(
                     stages,
                     (fixed_and_transient, supply_mapping, device_page),
-                )?;
+                )?
+                .checked_add(if budget.unified_pool {
+                    crate::prefill::pooled_supply_reserve(stages, (other_workers, device_page))?
+                } else {
+                    0
+                })
+                .context("resident image pooled supply floor overflow")?;
                 let decoder_floor = stored_allocation_bytes(
                     ImageDecodeStage::minimum_work(&vae, shape.canvas)?,
                     device_page,
