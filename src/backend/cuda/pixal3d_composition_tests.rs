@@ -3,7 +3,7 @@ impl DecoderGate {
         let bytes = std::fs::read(env_path("FF_PIXAL_FREEZE")?)?;
         ensure!(
             format!("{:x}", Sha256::digest(&bytes))
-                == "bc06c2394b677124a2041bacd29167d93a9a679e0205c4e229fd0afcefc0a3db",
+                == "131ca343a31a35164d7547565712795ccdd69efadfdc982ef2cb1e6adc3047ee",
             "texture freeze integrity mismatch"
         );
         let freeze: Value = serde_json::from_slice(&bytes)?;
