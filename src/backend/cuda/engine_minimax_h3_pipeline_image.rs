@@ -624,7 +624,7 @@ impl ImageSession {
             super::bind_low_precision(&d, &mut kernels, &mut dit.work, &mut dit.text_work, &spec)?;
         }
         d.finish_upload()?;
-        let (free, _) = d.pool_memory()?;
+        let (free, _, _) = d.pool_memory()?;
         let required_device = budget
             .device_reserve
             .checked_add(temporary)

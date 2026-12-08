@@ -59,7 +59,12 @@ fn cgroup_v2_chains(
     Ok(chains)
 }
 
-fn cgroup_charged_bytes(directory: &Path, current_name: &str, v1: bool) -> Result<u64> {
+fn cgroup_charged_bytes(
+    directory: &Path,
+    current_name: &str,
+    v1: bool,
+    driver_cap: Option<u64>,
+) -> Result<(u64, u64)> {
     let current = directory.join(current_name);
     let used = std::fs::read_to_string(&current)
         .with_context(|| format!("read expert cgroup usage {}", current.display()))?
@@ -91,20 +96,49 @@ fn cgroup_charged_bytes(directory: &Path, current_name: &str, v1: bool) -> Resul
     } else {
         counter("file")?.saturating_sub(counter("shmem")?)
     };
-    Ok(used.saturating_sub(reclaimable))
+    let charged = used.saturating_sub(reclaimable);
+    let credit = if let Some(cap) = driver_cap {
+        let mut residual = counter("kernel")?;
+        for key in [
+            "slab",
+            "pagetables",
+            "sec_pagetables",
+            "kernel_stack",
+            "percpu",
+            "vmalloc",
+            "sock",
+        ] {
+            residual = residual.saturating_sub(counter(key)?);
+        }
+        // GB10 reused 45,030,047,744 of 48,211,685,376 non-slab reclaimable bytes.
+        (u128::from(residual.min(charged).min(cap)) * 93 / 100) as u64
+    } else {
+        0
+    };
+    Ok((charged, credit))
 }
 
 /// Effective available host RAM under `root`: `MemAvailable` bounded by cgroup v1/v2 limits and RLIMIT_RSS.
 pub fn host_memory(root: &Path) -> Result<u64> {
+    Ok(memory_available(root, false)?.0)
+}
+
+/// Ordinary available memory and additional capacity usable only for GB10 device allocations.
+pub(crate) fn memory_available(root: &Path, gb10: bool) -> Result<(u64, u64)> {
     let meminfo = std::fs::read_to_string(root.join("proc/meminfo"))?;
-    let mut available = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|line| line.split_whitespace().next())
-        .context("expert host profile has no MemAvailable")?
-        .parse::<u64>()?
-        .checked_mul(1024)
-        .context("expert available host bytes overflow")?;
+    let kib = |key: &str| -> Result<u64> {
+        meminfo
+            .lines()
+            .find_map(|line| line.split_once(':').filter(|(name, _)| *name == key))
+            .and_then(|(_, value)| value.split_whitespace().next())
+            .with_context(|| format!("host meminfo missing {key}"))?
+            .parse::<u64>()
+            .with_context(|| format!("invalid host meminfo {key}"))?
+            .checked_mul(1024)
+            .with_context(|| format!("host meminfo {key} overflow"))
+    };
+    let mut available = kib("MemAvailable")?;
+    let mut device_available = available;
     let groups = std::fs::read_to_string(root.join("proc/self/cgroup"))?;
     let memory = groups.lines().find_map(|line| {
         let (_, rest) = line.split_once(':')?;
@@ -145,7 +179,7 @@ pub fn host_memory(root: &Path) -> Result<u64> {
             }
             let limit = std::fs::read_to_string(&maximum)
                 .with_context(|| format!("read expert cgroup limit {}", maximum.display()))?;
-            let used = cgroup_charged_bytes(&directory, "memory.usage_in_bytes", true)?;
+            let (used, _) = cgroup_charged_bytes(&directory, "memory.usage_in_bytes", true, None)?;
             available = available.min(limit.trim().parse::<u64>()?.saturating_sub(used));
             if directory == mount {
                 break;
@@ -156,6 +190,7 @@ pub fn host_memory(root: &Path) -> Result<u64> {
                 mount.display()
             );
         }
+        device_available = available;
     } else {
         let group = groups
             .lines()
@@ -167,7 +202,29 @@ pub fn host_memory(root: &Path) -> Result<u64> {
         let mut tried = Vec::new();
         let mut saw_v2_controller = false;
         let mut root_unlimited = false;
+        let principal = format!("/user.slice/user-{}.slice", unsafe { libc::geteuid() });
+        let principal = Path::new(&principal);
+        let driver_cap = if gb10 && Path::new(group).starts_with(principal) {
+            let path = root.join("proc/driver/nvidia/params");
+            let params = std::fs::read_to_string(&path)
+                .with_context(|| format!("read NVIDIA parameters {}", path.display()))?;
+            let mask = params
+                .lines()
+                .find_map(|line| line.strip_prefix("EnableSystemMemoryPools:"))
+                .context("NVIDIA parameters missing EnableSystemMemoryPools")?
+                .trim()
+                .parse::<u32>()
+                .context("invalid NVIDIA EnableSystemMemoryPools")?;
+            if mask == 0x211 {
+                Some(kib("KReclaimable")?.saturating_sub(kib("SReclaimable")?))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for (mount, mut directory, hierarchy_root) in chains {
+            let mut logical = PathBuf::from(group);
             loop {
                 let maximum = directory.join("memory.max");
                 match std::fs::read_to_string(&maximum) {
@@ -194,14 +251,18 @@ pub fn host_memory(root: &Path) -> Result<u64> {
                         };
                         let finite = |text: &str| text.trim() != "max";
                         if finite(&limit) || high.as_ref().is_some_and(|text| finite(text)) {
-                            let used = cgroup_charged_bytes(&directory, "memory.current", false)?;
-                            if finite(&limit) {
-                                available = available
-                                    .min(limit.trim().parse::<u64>()?.saturating_sub(used));
-                            }
-                            if let Some(text) = high.as_deref().filter(|text| finite(text)) {
-                                available =
-                                    available.min(text.trim().parse::<u64>()?.saturating_sub(used));
+                            let cap = driver_cap.filter(|_| logical.starts_with(principal));
+                            let (used, credit) =
+                                cgroup_charged_bytes(&directory, "memory.current", false, cap)?;
+                            for value in [Some(limit.as_str()), high.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .filter(|v| finite(v))
+                            {
+                                let limit = value.trim().parse::<u64>()?;
+                                available = available.min(limit.saturating_sub(used));
+                                device_available =
+                                    device_available.min(limit.saturating_sub(used - credit));
                             }
                         }
                     }
@@ -209,6 +270,7 @@ pub fn host_memory(root: &Path) -> Result<u64> {
                 if directory == mount {
                     break;
                 }
+                logical.pop();
                 ensure!(
                     directory.pop(),
                     "expert cgroup has no parent under {}",
@@ -238,9 +300,11 @@ pub fn host_memory(root: &Path) -> Result<u64> {
             .parse::<u64>()?
             .checked_mul(1024)
             .context("expert resident bytes overflow")?;
-        available = available.min(resident_limit.parse::<u64>()?.saturating_sub(resident));
+        let headroom = resident_limit.parse::<u64>()?.saturating_sub(resident);
+        available = available.min(headroom);
+        device_available = device_available.min(headroom);
     }
-    Ok(available)
+    Ok((available, device_available - available))
 }
 
 /// `MemTotal` of the host under `root`, in bytes.
