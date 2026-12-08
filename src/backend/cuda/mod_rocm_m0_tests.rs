@@ -6,7 +6,8 @@ use crate::backend::gpu::{DevicePtr, DevicePtrMut, PushKernelArg};
 fn m0_flow_and_modulate_kernels_gpu() -> Result<()> {
     let d = Device::new(0)?;
     let (free, total) = d.ctx.mem_get_info()?;
-    let workspace = d.workspace_budget(free, free, 0)?;
+    let used = d.memory_used()?;
+    let workspace = d.workspace_budget(free, used, free, 0)?;
     ensure!(total >= free && workspace > 0);
 
     let flow = cubin::module(&d.ctx, "flow")?.load_function("euler_blend_f32")?;

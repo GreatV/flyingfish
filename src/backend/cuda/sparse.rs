@@ -73,7 +73,7 @@ struct VoxelMesh<'a> {
 }
 
 impl<'a> VoxelMesh<'a> {
-    fn upload(d: &Device, mesh: &'a SparseMesh, budget: [usize; 2]) -> Result<Self> {
+    fn upload(d: &Device, mesh: &'a SparseMesh, budget: [usize; 3]) -> Result<Self> {
         ensure!(
             !mesh.vertices.is_empty()
                 && mesh.vertices.len().is_multiple_of(3)
@@ -108,7 +108,12 @@ impl<'a> VoxelMesh<'a> {
             .and_then(|v| v.checked_add(faces.checked_mul(16)?))
             .and_then(|v| v.checked_add(8))
             .context("triangle workspace overflow")?;
-        d.workspace_budget(budget[0], budget[1], size_of_val(mesh.faces.as_slice()))?;
+        d.workspace_budget(
+            budget[0],
+            budget[1],
+            budget[2],
+            size_of_val(mesh.faces.as_slice()),
+        )?;
         Ok(Self {
             kernels: (!d.info.arch.fp16_stored_half())
                 .then(|| VoxelKernels::bind(d))
@@ -129,14 +134,27 @@ pub fn triangle_voxels(
     resolution: u32,
     pad: u32,
     capacity: usize,
-    budget: [usize; 2],
+    budget: [usize; 3],
+) -> Result<TriangleVoxels> {
+    triangle_voxels_tiled(d, mesh, resolution, pad, capacity, budget, None)
+}
+
+/// `triangle_voxels` with the emission tile fixed to `tile` rows in place of the one the budget allows.
+pub fn triangle_voxels_tiled(
+    d: &Device,
+    mesh: &SparseMesh,
+    resolution: u32,
+    pad: u32,
+    capacity: usize,
+    budget: [usize; 3],
+    tile: Option<usize>,
 ) -> Result<TriangleVoxels> {
     ensure!(
         resolution > 0 && resolution <= 2048 && pad < resolution.div_ceil(2),
         "invalid triangle voxel grid"
     );
     let mut mesh = VoxelMesh::upload(d, mesh, budget)?;
-    voxelize(d, &mut mesh, resolution, pad, capacity, budget)
+    voxelize(d, &mut mesh, resolution, pad, capacity, budget, tile)
 }
 
 fn voxelize(
@@ -145,7 +163,8 @@ fn voxelize(
     resolution: u32,
     pad: u32,
     capacity: usize,
-    budget: [usize; 2],
+    budget: [usize; 3],
+    forced_tile: Option<usize>,
 ) -> Result<TriangleVoxels> {
     let face_count = mesh.face_count;
     let faces = face_count as usize;
@@ -166,7 +185,7 @@ fn voxelize(
         .work_bytes
         .checked_add(mesh.faces.len() * 4)
         .context("triangle workspace overflow")?;
-    d.workspace_budget(budget[0], budget[1], mesh.work_bytes)?;
+    d.workspace_budget(budget[0], budget[1], budget[2], mesh.work_bytes)?;
     let vertices = d.stream.clone_htod(&normalized)?;
     drop(normalized);
     let counts = d.stream.alloc_zeros::<u64>(faces)?;
@@ -203,8 +222,10 @@ fn voxelize(
         host_bytes as u64 <= host_available.saturating_sub(host_available / 16),
         "triangle emission host workspace {host_bytes} exceeds available {host_available}"
     );
-    let available = d.workspace_budget(budget[0], budget[1], 0)?;
-    let tile = (available / 12).min(total);
+    let tile = match forced_tile {
+        Some(tile) => tile,
+        None => (d.workspace_budget(budget[0], budget[1], budget[2], 0)? / 12).min(total),
+    };
     ensure!(
         tile >= max_face && tile > 0,
         "triangle emission cannot fit its largest face ({max_face} rows)"
@@ -298,7 +319,7 @@ pub fn adaptive_mesh_support(
     nominal: u32,
     limit: usize,
     capacity: usize,
-    budget: [usize; 2],
+    budget: [usize; 3],
 ) -> Result<(u32, TriangleVoxels)> {
     ensure!(
         (7..=2048).contains(&nominal) && limit > 0,
@@ -314,7 +335,7 @@ pub fn adaptive_mesh_support(
             "adaptive surface grid exhausted {attempt} attempts from {nominal} for {limit} sites"
         );
         attempt += 1;
-        let voxels = voxelize(d, &mut mesh, resolution, 3, capacity, budget)?;
+        let voxels = voxelize(d, &mut mesh, resolution, 3, capacity, budget, None)?;
         let rows = voxels.sites.coordinates().len();
         println!(
             "ADAPTIVE_SURFACE_GRID attempt={attempt} nominal={nominal} resolution={resolution} rows={rows} limit={limit}"
@@ -339,7 +360,7 @@ pub(crate) fn corner_fields(
     cubes: &SparseSites,
     fields: &CudaSlice<f32>,
     frame: [[f32; 4]; 4],
-    budget: [usize; 2],
+    budget: [usize; 3],
 ) -> Result<CornerFields> {
     let rows = cubes.coordinates().len();
     ensure!(
@@ -354,7 +375,7 @@ pub(crate) fn corner_fields(
         .and_then(|v| v.checked_add(corners.checked_mul(60)?))
         .and_then(|v| v.checked_add(72))
         .context("cube corner workspace overflow")?;
-    d.workspace_budget(budget[0], budget[1], live)?;
+    d.workspace_budget(budget[0], budget[1], budget[2], live)?;
     let n = u32::try_from(rows)?;
     let u = u32::try_from(corners)?;
     let cube_to_corner = d.stream.clone_htod(&layout.cube_to_corner)?;
@@ -734,7 +755,7 @@ pub(crate) fn cube_mesh(
     cubes: CudaSlice<u32>,
     positions: CudaSlice<f32>,
     scalar: CudaSlice<f32>,
-    budget: [usize; 2],
+    budget: [usize; 3],
 ) -> Result<SparseMesh> {
     let rows = sites.coordinates().len();
     ensure!(
@@ -758,7 +779,7 @@ pub(crate) fn cube_mesh(
         .checked_mul(216)
         .and_then(|v| v.checked_add(4096))
         .context("cube extraction workspace overflow")?;
-    d.workspace_budget(budget[0], budget[1], live)?;
+    d.workspace_budget(budget[0], budget[1], budget[2], live)?;
     let [coordinates, sorted] = upload_sites(d, &sites)?;
     let table = crate::sparse::cube_topology()?;
     let table = d.stream.clone_htod(table.as_flattened())?;
@@ -869,7 +890,7 @@ pub(crate) fn dual_grid_mesh(
     sites: SparseSites,
     fields: CudaSlice<f32>,
     resolution: u32,
-    budget: [usize; 2],
+    budget: [usize; 3],
 ) -> Result<SparseMesh> {
     let rows = sites.coordinates().len();
     ensure!(
@@ -877,7 +898,12 @@ pub(crate) fn dual_grid_mesh(
         "invalid dual grid fields"
     );
     let n = u32::try_from(rows)?;
-    d.workspace_budget(budget[0], budget[1], rows * (4 * size_of::<f32>() + 3))?;
+    d.workspace_budget(
+        budget[0],
+        budget[1],
+        budget[2],
+        rows * (4 * size_of::<f32>() + 3),
+    )?;
     let vertices = d.stream.alloc_zeros::<f32>(rows * 3)?;
     let flags = d.stream.alloc_zeros::<u8>(rows * 3)?;
     let weights = d.stream.alloc_zeros::<f32>(rows)?;
@@ -911,7 +937,7 @@ pub(crate) fn mesh_from_dual(
     flags: CudaSlice<u8>,
     weights: CudaSlice<f32>,
     resolution: u32,
-    budget: [usize; 2],
+    budget: [usize; 3],
 ) -> Result<SparseMesh> {
     let rows = sites.coordinates().len();
     ensure!(
@@ -941,7 +967,7 @@ pub(crate) fn mesh_from_dual(
         .checked_mul(row_bytes)
         .and_then(|v| v.checked_add(scan_bytes + size_of::<u64>()))
         .context("mesh workspace overflow")?;
-    d.workspace_budget(budget[0], budget[1], live)?;
+    d.workspace_budget(budget[0], budget[1], budget[2], live)?;
     let [coordinates, sorted] = upload_sites(d, &sites)?;
     let quads = d.stream.alloc_zeros::<i32>(edges * 4)?;
     let counts = d.stream.alloc_zeros::<u64>(edges)?;
@@ -987,7 +1013,7 @@ fn compact_quads(
     quads: CudaSlice<i32>,
     counts: CudaSlice<u64>,
     split: QuadSplit,
-    budget: [usize; 2],
+    budget: [usize; 3],
 ) -> Result<SparseMesh> {
     let edges = counts.len();
     let edge_count = u32::try_from(edges)?;
@@ -1016,7 +1042,7 @@ fn compact_quads(
         .checked_mul(size_of::<i32>())
         .and_then(|v| v.checked_add(edges))
         .context("face workspace overflow")?;
-    d.workspace_budget(budget[0], budget[1], additional)?;
+    d.workspace_budget(budget[0], budget[1], budget[2], additional)?;
     let diagonal = match split {
         QuadSplit::Fixed(diagonal) => {
             ensure!(diagonal.len() == edges, "quad diagonal extent mismatch");

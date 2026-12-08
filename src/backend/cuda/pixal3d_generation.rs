@@ -412,13 +412,14 @@ impl Hi3DGeneration<'_> {
             }
             let mesh = previous.as_ref().unwrap_or(self.mesh);
             let (free, _) = device.ctx.mem_get_info()?;
+            let used = device.memory_used()?;
             let (accepted, voxels) = adaptive_mesh_support(
                 device,
                 mesh,
                 nominal,
                 limit,
                 usize::MAX,
-                [free, self.budget(device)?],
+                [free, used, self.budget(device)?],
             )?;
             let coordinates = voxels.sites.coordinates().to_vec();
             let grid = coordinates
@@ -712,7 +713,8 @@ impl PixalGeneration<'_> {
     }
     pub(super) fn budget(&self, device: &Device) -> Result<usize> {
         let (free, total) = device.ctx.mem_get_info()?;
-        device.workspace_budget(free, total, total / 16)
+        let used = device.memory_used()?;
+        device.workspace_budget(free, used, total, total / 16)
     }
     pub(super) fn decoder(&self, device: &Device, kind: DecoderKind) -> Result<PixalDecoder> {
         PixalDecoder::open(device, self.model, kind, self.runtime, self.budget(device)?)

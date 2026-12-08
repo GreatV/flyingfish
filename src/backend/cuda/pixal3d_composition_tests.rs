@@ -1076,19 +1076,36 @@ fn pixal3d_device_handoff_gpu() -> Result<()> {
     drop(foreign);
     device.ctx.bind_to_thread()?;
     let (free, _) = device.ctx.mem_get_info()?;
+    let used = device.memory_used()?;
     let needed = 257 * size_of::<f32>();
     ensure!(
-        device.workspace_budget(free, needed - 1, needed).is_err(),
+        device
+            .workspace_budget(free, used, needed - 1, needed)
+            .is_err(),
         "undersized live-set budget accepted"
     );
     ensure!(
         device
-            .workspace_budget(free, needed - 1, needed - 4)
+            .workspace_budget(free, used, needed - 1, needed - 4)
             .is_ok(),
         "one-word omission control did not discriminate"
     );
+    let growth = device.stream.alloc_zeros::<u8>(64 << 20)?;
+    let (free_after, _) = device.ctx.mem_get_info()?;
+    let used_after = device.memory_used()?;
+    ensure!(
+        device.workspace_budget(free, used, 1, 0).is_err(),
+        "allocation growth above the limit accepted"
+    );
+    ensure!(
+        device.workspace_budget(free, used, free, 0).is_ok(),
+        "allocation growth inside the limit rejected"
+    );
+    drop(growth);
     println!(
-        "P1_M4C_HANDOFF PASS values=257 cast_bit_exact=true producer_lifetime=true foreign_context_rejected=true stale_read_mutant=257 capacity_omission_bytes=4 timing=false"
+        "P1_M4C_HANDOFF PASS values=257 cast_bit_exact=true producer_lifetime=true foreign_context_rejected=true stale_read_mutant=257 capacity_omission_bytes=4 timing=false pool_delta={} used_growth={}",
+        free.saturating_sub(free_after),
+        used_after.saturating_sub(used)
     );
     Ok(())
 }

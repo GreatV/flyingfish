@@ -186,6 +186,7 @@ impl TrellisSsFlow {
         );
         device.finish_upload()?;
         let (free_before, total) = device.ctx.mem_get_info()?;
+        let used_before = device.memory_used()?;
         ensure!(
             limit > 0 && limit <= total,
             "invalid TRELLIS.2 SS flow device limit"
@@ -357,7 +358,7 @@ impl TrellisSsFlow {
             spec.in_channels
         };
         let live = live + sampler_live_bytes(rows, state_channels, sampling_guided);
-        let remaining = device.workspace_budget(free_before, limit, live)?;
+        let remaining = device.workspace_budget(free_before, used_before, limit, live)?;
         let self_geometry = [
             heads as u32,
             rows as u32,

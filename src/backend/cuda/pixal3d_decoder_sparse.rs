@@ -129,7 +129,12 @@ impl PixalDecoder {
         let additional = features
             .checked_mul(14)
             .context("sparse workspace overflow")?;
-        d.workspace_budget(self.initial_free, self.device_budget, additional)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            additional,
+        )?;
         let mut a = d.stream.alloc_zeros::<f16>(features)?;
         let b = d.stream.alloc_zeros::<f16>(features)?;
         let mut wide = d.stream.alloc_zeros::<f16>(features * 4)?;
@@ -187,7 +192,7 @@ impl PixalDecoder {
         }
         let d = &self.device;
         let available = d
-            .workspace_budget(self.initial_free, self.device_budget, 0)?
+            .workspace_budget(self.initial_free, self.initial_used, self.device_budget, 0)?
             .checked_add(conv.workspace_bytes())
             .context("released sparse workspace overflow")?;
         let capacity = available / (co * 16 + 27 * size_of::<i32>() + size_of::<[i32; 4]>());
@@ -195,7 +200,12 @@ impl PixalDecoder {
         let live = n
             .checked_mul(c * 10 + 16)
             .context("C2S workspace overflow")?;
-        d.workspace_budget(self.initial_free, self.device_budget, live)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            live,
+        )?;
         let predicted = if matches!(self.kind, DecoderKind::Shape) {
             #[cfg(test)]
             self.subdivision_launches
@@ -248,7 +258,12 @@ impl PixalDecoder {
         let live = child_n
             .checked_mul(co * 2 + size_of::<[u32; 2]>())
             .context("C2S child workspace overflow")?;
-        d.workspace_budget(self.initial_free, self.device_budget, live)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            live,
+        )?;
         let pairs = d.stream.clone_htod(source.as_flattened())?;
         let child = d.stream.alloc_zeros::<f16>(child_n * co)?;
         self.c2s(&expanded, &pairs, &child, [n, child_n, co, co], false)?;
@@ -265,7 +280,12 @@ impl PixalDecoder {
                 .checked_mul(co * 14)
                 .context("child workspace overflow")?
         };
-        let budget = d.workspace_budget(self.initial_free, self.device_budget, additional)?;
+        let budget = d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            additional,
+        )?;
         let conv = SparseConv::new(d, &children, co, budget)?;
         self.sparse_conv(
             &conv,
@@ -294,6 +314,7 @@ impl PixalDecoder {
         );
         self.device.workspace_budget(
             self.initial_free,
+            self.initial_used,
             self.device_budget,
             latent
                 .len()
@@ -331,7 +352,12 @@ impl PixalDecoder {
         let live = n
             .checked_mul(1024 * 6)
             .context("sparse input live bytes overflow")?;
-        d.workspace_budget(self.initial_free, self.device_budget, live)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            live,
+        )?;
         let mut float = d.stream.alloc_zeros::<f32>(n * 1024)?;
         self.linear32("from_latent", &input, &mut float, [n, 32, 1024])?;
         drop(input);
@@ -342,7 +368,12 @@ impl PixalDecoder {
         let additional = n
             .checked_mul(1024 * 14)
             .context("initial sparse workspace overflow")?;
-        let budget = d.workspace_budget(self.initial_free, self.device_budget, additional)?;
+        let budget = d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            additional,
+        )?;
         let mut conv = SparseConv::new(d, &sites, 1024, budget)?;
         for stage in 0..4 {
             let parent_workspace = conv.workspace_bytes();
@@ -526,7 +557,7 @@ impl PixalDecoder {
             sites,
             fields,
             resolution,
-            [self.initial_free, self.device_budget],
+            [self.initial_free, self.initial_used, self.device_budget],
         )?;
         Ok((mesh, guides))
     }
@@ -588,7 +619,12 @@ impl PixalDecoder {
             .checked_mul(channels + output_channels)
             .and_then(|n| n.checked_mul(size_of::<f32>()))
             .context("shape output workspace overflow")?;
-        d.workspace_budget(self.initial_free, self.device_budget, bytes)?;
+        d.workspace_budget(
+            self.initial_free,
+            self.initial_used,
+            self.device_budget,
+            bytes,
+        )?;
         let normalized = d.stream.alloc_zeros::<f32>(rows * channels)?;
         self.k.norm(
             d,
@@ -719,6 +755,7 @@ impl PixalDecoder {
         );
         self.device.workspace_budget(
             self.initial_free,
+            self.initial_used,
             self.device_budget,
             64usize.pow(3) * 32 * 8,
         )?;
@@ -739,6 +776,7 @@ impl PixalDecoder {
         finite_copy(d, &self.pixal_ops.copy_finite_f32, &latent_chw, &latent_chw)?;
         d.workspace_budget(
             self.initial_free,
+            self.initial_used,
             self.device_budget,
             64usize.pow(3) * 32 * 8,
         )?;
