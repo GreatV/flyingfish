@@ -39,7 +39,7 @@ fn per_expert(shape: &Shape) -> usize {
 #[test]
 fn lane8_simd_dot_and_row_paths_match_scalar_bits() -> Result<()> {
     let form = Form::Lane8;
-    for isa in [Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             println!("LANE8_CPU_UNAVAILABLE isa={}", isa.name());
             continue;
@@ -303,7 +303,7 @@ fn native_expert_silu_boundary_is_per_model() -> Result<()> {
     let mut scratch = Scratch::new(&shape);
     let mut output = vec![bf16::ZERO; h];
     let mut mismatches = 0;
-    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             continue;
         }
@@ -373,7 +373,7 @@ fn native_expert_silu_boundary_is_per_model() -> Result<()> {
     for row in 0..h {
         native[slot.down.start as usize + row * i] = 0x38;
     }
-    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             continue;
         }
@@ -426,7 +426,7 @@ fn native_expert_silu_boundary_is_per_model() -> Result<()> {
     assert!(output.iter().all(|v| v.to_bits() == expected.to_bits()));
     println!("expert_silu_boundary arm=fp8_pool bit_mismatches=0");
     let expected = once;
-    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             continue;
         }
@@ -474,7 +474,7 @@ fn native_expert_silu_boundary_is_per_model() -> Result<()> {
     })?;
     assert!(output.iter().all(|v| v.to_bits() == expected.to_bits()));
     println!("expert_silu_boundary_once arm=pool bit_mismatches=0");
-    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             continue;
         }
@@ -659,7 +659,7 @@ fn fp8_effective_weight_rounds_to_bf16_before_the_dot() -> Result<()> {
     assert_ne!(product, rounded);
     let x = [1.0f32];
     let codes = [0x3f];
-    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             println!("arm {} unavailable", isa.name());
             continue;
@@ -925,7 +925,7 @@ fn fp8_detected_arms_match_the_scalar_arm_bitwise() -> Result<()> {
             &mut scalar,
             &mut scratch,
         )?;
-        for isa in [Isa::Avx2, Isa::Avx512Bf16] {
+        for isa in [Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
             if !isa.available() {
                 println!("arm {} unavailable", isa.name());
                 continue;
@@ -1004,7 +1004,7 @@ fn detected_arms_match_the_scalar_arm_bitwise() -> Result<()> {
             &mut scalar,
             &mut scratch,
         )?;
-        for isa in [Isa::Avx2, Isa::Avx512Bf16] {
+        for isa in [Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
             if !isa.available() {
                 println!("arm {} unavailable", isa.name());
                 continue;
@@ -1743,7 +1743,7 @@ fn model_definition_matches_torch_cpu() -> Result<()> {
         .max()
         .context("empty torch contribution reference")?;
     let mut scratch = Scratch::new(&shape);
-    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16] {
+    for isa in [Isa::Scalar, Isa::Avx2, Isa::Avx512Bf16, Isa::Neon] {
         if !isa.available() {
             continue;
         }
@@ -1874,6 +1874,32 @@ fn t28_1_pool_multi_row_bitwise_and_lane_mutant_control() -> Result<()> {
                         expected_hi.to_bits(),
                         "code={:#04x}",
                         chunk[8 + i]
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if Isa::Neon.available() {
+        let codes: Vec<u8> = (0u8..=255).collect();
+        for chunk in codes.as_chunks::<16>().0 {
+            let mut decoded = [0.0f32; 16];
+            unsafe {
+                let regs = aarch64::decode16_neon(chunk.as_ptr());
+                for (i, reg) in regs.into_iter().enumerate() {
+                    std::arch::aarch64::vst1q_f32(decoded.as_mut_ptr().add(i * 4), reg);
+                }
+            }
+            for i in 0..16 {
+                let expected = crate::fp8::decode_e4m3(chunk[i]);
+                if expected.is_nan() {
+                    assert!(decoded[i].is_nan(), "code={:#04x}", chunk[i]);
+                } else {
+                    assert_eq!(
+                        decoded[i].to_bits(),
+                        expected.to_bits(),
+                        "code={:#04x}",
+                        chunk[i]
                     );
                 }
             }
@@ -2364,7 +2390,7 @@ fn fp8_subnormal_dequant_and_round_match_scalar_across_detected_arm() -> Result<
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 #[should_panic(expected = "exceeds x_buf len")]
 fn simd_down_rows_rejects_out_of_bounds_row_offset_before_load() {
@@ -2460,5 +2486,224 @@ fn finish_rejects_pending_job_from_other_pool_and_leaves_both_pools_usable() -> 
     })?;
     assert_eq!(reuse_a, expected);
     assert_eq!(reuse_b, expected);
+    Ok(())
+}
+
+fn fnv1a_bf16(values: &[bf16]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for value in values {
+        for byte in value.to_bits().to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+#[test]
+fn lane8_intra_group_control_and_cross_arch_digest() -> Result<()> {
+    let shape = production_shape();
+    let arena = build_arena(&shape, 2);
+    let flat = arena_flat(&arena);
+    let expert0 = weights(&shape, 0);
+    let hidden = hidden_row(&shape, 0);
+    let routing = bf16::from_f32(0.3125).to_f32();
+    let (fp8_slot_bytes, fp8_layout) = fp8_fixture(&shape);
+    let mut scratch = Scratch::new(&shape);
+    let detected = Isa::detect();
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(detected, Isa::Neon, "aarch64 must detect Isa::Neon");
+
+    let mut bf16_lane16 = vec![bf16::ZERO; shape.hidden];
+    let mut bf16_lane8 = vec![bf16::ZERO; shape.hidden];
+    let mut fp8_lane16 = vec![bf16::ZERO; shape.hidden];
+    let mut fp8_lane8 = vec![bf16::ZERO; shape.hidden];
+    for (form, bf16_out, fp8_out) in [
+        (Form::Lane16, &mut bf16_lane16, &mut fp8_lane16),
+        (Form::Lane8, &mut bf16_lane8, &mut fp8_lane8),
+    ] {
+        let mut scalar_bf16 = vec![bf16::ZERO; shape.hidden];
+        let mut scalar_fp8 = vec![bf16::ZERO; shape.hidden];
+        contribution(
+            Isa::Scalar,
+            Contribution {
+                form,
+                shape: &shape,
+                arena: &flat,
+                weights: &expert0,
+                hidden: &hidden,
+                routing,
+                rounding: crate::model_spec::SwigluRounding::Twice,
+                limit: 0.0,
+                routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+            },
+            &mut scalar_bf16,
+            &mut scratch,
+        )?;
+        contribution(
+            detected,
+            Contribution {
+                form,
+                shape: &shape,
+                arena: &flat,
+                weights: &expert0,
+                hidden: &hidden,
+                routing,
+                rounding: crate::model_spec::SwigluRounding::Twice,
+                limit: 0.0,
+                routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+            },
+            bf16_out,
+            &mut scratch,
+        )?;
+        assert_eq!(bf16_out, &scalar_bf16, "BF16 {form:?} vs scalar");
+
+        fp8_contribution(
+            Isa::Scalar,
+            Fp8Contribution {
+                form,
+                shape: &shape,
+                slot: &fp8_slot_bytes,
+                slot_layout: &fp8_layout,
+                hidden: &hidden,
+                routing,
+                rounding: crate::model_spec::SwigluRounding::Twice,
+                limit: 0.0,
+                routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+            },
+            &mut scalar_fp8,
+            &mut scratch,
+        )?;
+        fp8_contribution(
+            detected,
+            Fp8Contribution {
+                form,
+                shape: &shape,
+                slot: &fp8_slot_bytes,
+                slot_layout: &fp8_layout,
+                hidden: &hidden,
+                routing,
+                rounding: crate::model_spec::SwigluRounding::Twice,
+                limit: 0.0,
+                routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+            },
+            fp8_out,
+            &mut scratch,
+        )?;
+        assert_eq!(fp8_out, &scalar_fp8, "FP8 {form:?} vs scalar");
+    }
+
+    // Planted controls:
+    // 1. Direct F32 dot reduction-order control: Lane8 and Lane16 produce distinct F32 bits on
+    //    high-dynamic-range cancellation inputs while each matches `Isa::Scalar` bitwise.
+    let arm = arm_for(detected)?;
+    let hdr_x: Vec<f32> = (0..128)
+        .map(|k| match k % 8 {
+            0 => 1024.0,
+            7 => -1024.0,
+            _ => pattern(k, 0.37).to_f32() * 1e-4,
+        })
+        .collect();
+    let hdr_w: Vec<bf16> = (0..128)
+        .map(|k| match k % 8 {
+            0 | 7 => bf16::ONE,
+            _ => pattern(k, 0.53),
+        })
+        .collect();
+    let hdr_codes: Vec<u8> = (0..128)
+        .map(|k| match k % 8 {
+            0 | 7 => 0x38,
+            _ => ((k * 37 + 19) % 126) as u8 | if k % 3 == 0 { 128 } else { 0 },
+        })
+        .collect();
+    let hdr_scale = bf16::from_f32(0.11328125);
+    let dot_bf16_l16 = unsafe { (arm.dot)(&hdr_x, &hdr_w, Form::Lane16) };
+    let dot_bf16_l8 = unsafe { (arm.dot)(&hdr_x, &hdr_w, Form::Lane8) };
+    assert_eq!(
+        dot_bf16_l16.to_bits(),
+        scalar_dot(&hdr_x, &hdr_w, Form::Lane16).to_bits()
+    );
+    assert_eq!(
+        dot_bf16_l8.to_bits(),
+        scalar_dot(&hdr_x, &hdr_w, Form::Lane8).to_bits()
+    );
+    assert_ne!(
+        dot_bf16_l16.to_bits(),
+        dot_bf16_l8.to_bits(),
+        "BF16 Lane8 vs Lane16 F32 reduction-order control"
+    );
+    let dot_fp8_l16 = unsafe { (arm.dot_e4m3)(&hdr_x, &hdr_codes, hdr_scale, Form::Lane16) };
+    let dot_fp8_l8 = unsafe { (arm.dot_e4m3)(&hdr_x, &hdr_codes, hdr_scale, Form::Lane8) };
+    assert_eq!(
+        dot_fp8_l16.to_bits(),
+        scalar_dot_e4m3(&hdr_x, &hdr_codes, hdr_scale, Form::Lane16).to_bits()
+    );
+    assert_eq!(
+        dot_fp8_l8.to_bits(),
+        scalar_dot_e4m3(&hdr_x, &hdr_codes, hdr_scale, Form::Lane8).to_bits()
+    );
+    assert_ne!(
+        dot_fp8_l16.to_bits(),
+        dot_fp8_l8.to_bits(),
+        "FP8 Lane8 vs Lane16 F32 reduction-order control"
+    );
+
+    // 2. Intra-group Lane8 permutation control: swapping two elements inside each 8-element
+    //    group changes the detected-arm Lane8 pretransposed ExpertPool output.
+    let mut permuted_hidden = hidden.clone();
+    for chunk in permuted_hidden.as_chunks_mut::<8>().0 {
+        chunk.swap(1, 5);
+    }
+    let pool = ExpertPool::new(4, shape, 1, 1, None)?;
+    let assignment = [Assignment {
+        row: 0,
+        choice: 0,
+        expert: 0,
+        weight: routing,
+    }];
+    let experts = [expert0];
+    let mut pool_out = vec![bf16::ZERO; shape.hidden];
+    pool.run(Job {
+        form: Form::Lane8,
+        arena: arena.clone(),
+        hidden: &hidden,
+        rows: 1,
+        experts: &experts,
+        assignments: &assignment,
+        out: &mut pool_out,
+    })?;
+    assert_eq!(pool_out, bf16_lane8, "pool Lane8 pretranspose vs scalar");
+    let mut permuted_out = vec![bf16::ZERO; shape.hidden];
+    pool.run(Job {
+        form: Form::Lane8,
+        arena,
+        hidden: &permuted_hidden,
+        rows: 1,
+        experts: &experts,
+        assignments: &assignment,
+        out: &mut permuted_out,
+    })?;
+    let intra_group_diffs = permuted_out
+        .iter()
+        .zip(&bf16_lane8)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert!(
+        intra_group_diffs > 0,
+        "Lane8 intra-group permutation control did not discriminate"
+    );
+
+    println!(
+        "PASS EXPERT_FFN_CROSS_ARCH isa={} bf16_lane16={:#018x} bf16_lane8={:#018x} fp8_lane16={:#018x} fp8_lane8={:#018x} dot_bf16_l16={:#010x} dot_bf16_l8={:#010x} dot_fp8_l16={:#010x} dot_fp8_l8={:#010x} intra_group_diffs={intra_group_diffs}",
+        detected.name(),
+        fnv1a_bf16(&bf16_lane16),
+        fnv1a_bf16(&bf16_lane8),
+        fnv1a_bf16(&fp8_lane16),
+        fnv1a_bf16(&fp8_lane8),
+        dot_bf16_l16.to_bits(),
+        dot_bf16_l8.to_bits(),
+        dot_fp8_l16.to_bits(),
+        dot_fp8_l8.to_bits(),
+    );
     Ok(())
 }

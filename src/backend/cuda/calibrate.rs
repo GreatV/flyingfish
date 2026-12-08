@@ -219,7 +219,10 @@ pub(super) fn key(ctx: &cudarc::driver::CudaContext) -> Result<CacheKey> {
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let bytes = ctx.uuid()?.bytes;
-    let hex: Vec<String> = bytes.iter().map(|&v| format!("{:02x}", v as u8)).collect();
+    let hex: Vec<String> = bytes
+        .iter()
+        .map(|&v| format!("{:02x}", v.to_ne_bytes()[0]))
+        .collect();
     let uuid = format!(
         "GPU-{}-{}-{}-{}-{}",
         hex[0..4].concat(),

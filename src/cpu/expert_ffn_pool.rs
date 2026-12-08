@@ -317,11 +317,20 @@ impl ExpertPool {
                     *dst = f32::from(src);
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            if self.isa != Isa::Scalar {
+                // SAFETY: Isa::Neon guarantees baseline AArch64 NEON.
+                unsafe { aarch64::widen_bf16_slice(hidden, dst_hidden) };
+            } else {
+                for (dst, &src) in dst_hidden.iter_mut().zip(*hidden) {
+                    *dst = f32::from(src);
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             for (dst, &src) in dst_hidden.iter_mut().zip(*hidden) {
                 *dst = f32::from(src);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if *form == Form::Lane8 && self.isa != Isa::Scalar {
                 let need = rows * self.shape.hidden;
                 if slot.hidden_lane8.len() < need {
@@ -329,9 +338,18 @@ impl ExpertPool {
                 }
                 let h = self.shape.hidden;
                 for row in 0..rows {
+                    #[cfg(target_arch = "x86_64")]
                     // SAFETY: Isa::Avx2 and Isa::Avx512Bf16 both guarantee avx2+fma.
                     unsafe {
                         x86::pretranspose_lane8_row(
+                            &slot.hidden_f[row * h..(row + 1) * h],
+                            &mut slot.hidden_lane8[row * h..(row + 1) * h],
+                        );
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: Isa::Neon guarantees baseline AArch64 NEON.
+                    unsafe {
+                        aarch64::pretranspose_lane8_row(
                             &slot.hidden_f[row * h..(row + 1) * h],
                             &mut slot.hidden_lane8[row * h..(row + 1) * h],
                         );
@@ -706,9 +724,9 @@ fn phases<const FP8: bool>(
     let lease = slot.arena.as_ref().context("job lease missing")?;
     let groups_len = slot.groups.len();
     let form = slot.form;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let use_pre = form == Form::Lane8 && isa != Isa::Scalar;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let use_pre = false;
     let hidden_src: &[f32] = if use_pre {
         &slot.hidden_lane8
@@ -872,7 +890,17 @@ fn phases<const FP8: bool>(
                         );
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let act_base = item.item as usize * intermediate;
+                    unsafe {
+                        aarch64::pretranspose_lane8_row(
+                            &activated_all[act_base..act_base + intermediate],
+                            &mut local.act_lane8[r * intermediate..(r + 1) * intermediate],
+                        );
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let _ = item;
                 local.row_offsets.push(r * intermediate);
             }
