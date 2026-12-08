@@ -296,7 +296,8 @@ impl Runtime {
         let chunk = ((free - reserve) / (16 << 20)).clamp(8, 32);
         let work = Work::new(&device, chunk)?;
         let policy = Policy::new(&device)?;
-        let ops = Ops::new(&device.ctx)?;
+        let (ops, sample) =
+            Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
         let blas = Blas::new(
             &device,
             &ops,
@@ -374,21 +375,21 @@ impl Runtime {
             });
         }
         let norm = cubin::module(&device.ctx, "norm")?;
+        let act = cubin::module(&device.ctx, "act")?;
+        let rope = cubin::module(&device.ctx, "rope")?;
+        let embed = cubin::module(&device.ctx, "embed")?;
         let kernels = Kernels {
-            norm: norm.load_function("rms_norm_bf16")?,
-            residual: norm.load_function("residual")?,
-            silu: cubin::module(&device.ctx, "act")?.load_function("silu_mul_split")?,
+            norm: cubin::bind(&norm, "norm", "rms_norm_bf16")?,
+            residual: ops.residual,
+            silu: cubin::bind(&act, "act", "silu_mul_split")?,
             embed: ops.embed,
-            rotary: cubin::module(&device.ctx, "rope")?.load_function("rotary_prefix_kv")?,
-            code_embed: cubin::module(&device.ctx, "embed")?
-                .load_function("embed_code_broadcast")?,
-            feedback: cubin::module(&device.ctx, "embed")?
-                .load_function("codebook_embedding_sum")?,
-            policy: cubin::module(&device.ctx, "sample")?.load_function("guided_topk_bf16")?,
-            draw: cubin::module(&device.ctx, "sample")?.load_function("categorical_sample_rows")?,
-            rotary_device: cubin::module(&device.ctx, "rope")?
-                .load_function("rotary_prefix_kv_device")?,
-            advance: cubin::module(&device.ctx, "sample")?.load_function("advance")?,
+            rotary: cubin::bind(&rope, "rope", "rotary_prefix_kv")?,
+            code_embed: cubin::bind(&embed, "embed", "embed_code_broadcast")?,
+            feedback: cubin::bind(&embed, "embed", "codebook_embedding_sum")?,
+            policy: cubin::bind(&sample, "sample", "guided_topk_bf16")?,
+            draw: cubin::bind(&sample, "sample", "categorical_sample_rows")?,
+            rotary_device: cubin::bind(&rope, "rope", "rotary_prefix_kv_device")?,
+            advance: ops.advance,
         };
         device.finish_upload()?;
         eprintln!(
@@ -1470,6 +1471,7 @@ pub(crate) fn generate_inner(
             .map(|v| bf16::from_f32(*v))
             .collect::<Vec<_>>(),
     )?;
+    let vision = cubin::module(&device_ctx.ctx, "vision_ops")?;
     let d_initial: CudaSlice<bf16> = match initial {
         Some(initial) => s.clone_htod(
             &initial
@@ -1480,8 +1482,8 @@ pub(crate) fn generate_inner(
         None => {
             let count = channels * length;
             let drawn = unsafe { s.alloc::<f32>(count)? };
-            let sample = super::cubin::module(&device_ctx.ctx, "sample")?;
-            let philox = sample.load_function("philox_normal_f32")?;
+            let sample = cubin::module(&device_ctx.ctx, "sample")?;
+            let philox = cubin::bind(&sample, "sample", "philox_normal_f32")?;
             unsafe {
                 s.launch_builder(&philox)
                     .arg(&request.seed)
@@ -1493,8 +1495,7 @@ pub(crate) fn generate_inner(
                         256,
                     ))?;
             }
-            let vision = super::cubin::module(&device_ctx.ctx, "vision_ops")?;
-            let cast = vision.load_function("vision_affine_cast_bf16")?;
+            let cast = cubin::bind(&vision, "vision_ops", "vision_affine_cast_bf16")?;
             let mut converted = s.alloc_zeros::<bf16>(count)?;
             unsafe {
                 s.launch_builder(&cast)
@@ -1510,8 +1511,7 @@ pub(crate) fn generate_inner(
     };
     let mut audio = unsafe { s.alloc::<bf16>(2 * length * total)? };
     engine.synthesize(&mut ws, &d_features, request.frames, &d_initial, &mut audio)?;
-    let vision = super::cubin::module(&device_ctx.ctx, "vision_ops")?;
-    let upcast = vision.load_function("vision_upcast_f32")?;
+    let upcast = cubin::bind(&vision, "vision_ops", "vision_upcast_f32")?;
     let mut pcm = s.alloc_zeros::<f32>(audio.len())?;
     let mut latent = s.alloc_zeros::<f32>(d_initial.len())?;
     unsafe {
