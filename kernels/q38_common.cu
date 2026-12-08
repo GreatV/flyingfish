@@ -1050,7 +1050,7 @@ extern "C" __global__ __launch_bounds__(256) void rms_scaled_branch_add(
     for (uint32_t d = threadIdx.x; d < width; d += 256) {
         const float v = fminf(bound, fmaxf(-bound, __bfloat162float(branch[base + d])));
         const __nv_bfloat16 normalized = norm_scale<false>(v, inv, weight[d], zero, 5);
-        x[base + d] = __hadd(x[base + d], __hmul(normalized, multiplier));
+        x[base + d] = __hadd_rn(x[base + d], __hmul_rn(normalized, multiplier));
     }
 }
 
@@ -1490,6 +1490,17 @@ extern "C" __global__ __launch_bounds__(256) void group_norm_nhwc_bf16(
 }
 
 // y[r, c] = bf16(residual[r, c] + bf16(branch[r, c] * scale[c])).
+__device__ __forceinline__ float channel_scale_add(float r, float b, float s) {
+    return __fadd_rn(r, __fmul_rn(b, s));
+}
+__device__ __forceinline__ __nv_bfloat16 channel_scale_add(
+    __nv_bfloat16 r, __nv_bfloat16 b, __nv_bfloat16 s) {
+    return __hadd_rn(r, __hmul_rn(b, s));
+}
+__device__ __forceinline__ __half channel_scale_add(__half r, __half b, __half s) {
+    return __hadd(r, __hmul(b, s));
+}
+
 template<typename T, bool Inverse = false>
 __device__ __forceinline__ void channel_scale_residual(
     const T* residual, const T* branch,
@@ -1504,10 +1515,8 @@ __device__ __forceinline__ void channel_scale_residual(
         const uint32_t c = uint32_t(i % width);
         if constexpr (Inverse)
             y[i] = __fdiv_rn(__fsub_rn(branch[i], residual[c]), scale[c]);
-        else if constexpr (sizeof(T) == sizeof(float))
-            y[i] = __fadd_rn(residual[broadcast_residual ? c : i], __fmul_rn(branch[i], scale[c]));
         else
-            y[i] = __hadd(residual[broadcast_residual ? c : i], __hmul(branch[i], scale[c]));
+            y[i] = channel_scale_add(residual[broadcast_residual ? c : i], branch[i], scale[c]);
     }
 }
 
@@ -1708,7 +1717,7 @@ extern "C" __global__ void snake_rows_bf16(const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16 a_eps = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a), 1e-9f));
     const __nv_bfloat16 reciprocal = __float2bfloat16_rn(__frcp_rn(__bfloat162float(a_eps)));
     const __nv_bfloat16 s = __float2bfloat16_rn(sinf(__bfloat162float(__hmul(a, x[i]))));
-    y[i] = __hadd(x[i], __hmul(reciprocal, __hmul(s, s)));
+    y[i] = __hadd_rn(x[i], __hmul_rn(reciprocal, __hmul_rn(s, s)));
 }
 
 extern "C" __global__ void tanh_bf16(__nv_bfloat16* __restrict__ x, long long count) {
