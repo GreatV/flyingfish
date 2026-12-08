@@ -5176,6 +5176,13 @@ fn latent_check_snake(device: &Device, failures: &mut Vec<String>) -> Result<()>
 #[ignore = "requires a GPU"]
 fn bf16_separate_rounding_latent_sites_gpu() -> Result<()> {
     let device = Device::new(0)?;
+    if device.info.arch.fp16_stored_half() {
+        eprintln!(
+            "SKIP bf16_separate_rounding_latent_sites_gpu: fp16_stored_half device ({:?})",
+            device.info.arch
+        );
+        return Ok(());
+    }
     let ops = ops::Ops::new(&device.ctx)?;
     let mut failures = Vec::new();
     latent_check_rope_kv(&device.stream, &ops, &mut failures)?;
