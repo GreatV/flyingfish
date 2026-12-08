@@ -61,6 +61,7 @@ fn lowp_pv_e4m3_selects_89_90_120() {
     assert!(super::lowp_pv_e4m3(&Cuda(89)));
     assert!(super::lowp_pv_e4m3(&Cuda(90)));
     assert!(super::lowp_pv_e4m3(&Cuda(120)));
+    assert!(super::lowp_pv_e4m3(&Cuda(121)));
     assert!(!super::lowp_pv_e4m3(&Cuda(75)));
     assert!(!super::lowp_pv_e4m3(&Cuda(80)));
     assert!(!super::lowp_pv_e4m3(&Cuda(86)));
@@ -70,6 +71,7 @@ fn lowp_pv_e4m3_selects_89_90_120() {
     assert!(super::lowp_attention_supported(&Cuda(89)));
     assert!(super::lowp_attention_supported(&Cuda(90)));
     assert!(super::lowp_attention_supported(&Cuda(120)));
+    assert!(super::lowp_attention_supported(&Cuda(121)));
     assert!(!super::lowp_attention_supported(&Cuda(75)));
     assert!(!super::lowp_attention_supported(&Cuda(70)));
     assert!(!super::lowp_attention_supported(&DeviceArchitecture::Hip(
@@ -1738,11 +1740,16 @@ fn lowp_attention_cubin_resources() -> Result<()> {
             cubin_resources(&dump, "lowp_rel_l2_partial").is_none(),
             "sm_{sm} lowp_rel_l2_partial is still in the cubin"
         );
-        for name in ["attention_lowp_d128_fp8", "attention_lowp_d128_fp16"] {
+        for name in [
+            "attention_lowp_d128_fp8",
+            "attention_lowp_d128_fp16",
+            "lowp_quantize_v_e4m3",
+        ] {
             let required = matches!(
                 (name, sm),
                 ("attention_lowp_d128_fp8", 89 | 90 | 120 | 121)
                     | ("attention_lowp_d128_fp16", 80 | 86 | 89 | 90 | 120 | 121)
+                    | ("lowp_quantize_v_e4m3", 89 | 90 | 120 | 121)
             );
             let trap = sm == 75;
             match cubin_resources(&dump, name) {
@@ -1757,7 +1764,7 @@ fn lowp_attention_cubin_resources() -> Result<()> {
                         );
                     } else if required {
                         ensure!(
-                            reg <= 160 && stack == 0 && local == 0,
+                            reg > 4 && reg <= 160 && stack == 0 && local == 0,
                             "sm_{sm} {name} REG={reg} STACK={stack} LOCAL={local}"
                         );
                     }
@@ -1780,14 +1787,21 @@ fn lowp_attention_cubin_resources() -> Result<()> {
         let Some(bytes) = super::super::cubin::bytes("lowp_attention_sm120", sm) else {
             anyhow::bail!("lowp_attention_sm120 missing from the sm_{sm} build");
         };
-        let path =
-            std::env::temp_dir().join(format!("lowp-attention-sm120-{}.cubin", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "lowp-attention-sm120-{}-{sm}.cubin",
+            std::process::id()
+        ));
         std::fs::write(&path, bytes).context("lowp sm120 cubin")?;
         let resources = std::process::Command::new(cuobjdump_bin())
             .arg("-res-usage")
             .arg(&path)
             .output()
             .context("cuobjdump sm120 resources")?;
+        let sass_out = std::process::Command::new(cuobjdump_bin())
+            .arg("-sass")
+            .arg(&path)
+            .output()
+            .context("cuobjdump sm120 sass")?;
         let _ = std::fs::remove_file(&path);
         let dump = String::from_utf8_lossy(&resources.stdout);
         let err = String::from_utf8_lossy(&resources.stderr);
@@ -1796,13 +1810,29 @@ fn lowp_attention_cubin_resources() -> Result<()> {
             "cuobjdump resources lowp_attention_sm120 status {} {err}",
             resources.status
         );
+        let sass = String::from_utf8_lossy(&sass_out.stdout);
+        let sass_err = String::from_utf8_lossy(&sass_out.stderr);
+        ensure!(
+            sass_out.status.success(),
+            "cuobjdump sass lowp_attention_sm120 status {} {sass_err}",
+            sass_out.status
+        );
+        let target = format!("code for sm_{sm}");
+        ensure!(
+            sass.contains(&target),
+            "lowp_attention_sm120 missing native target {target}"
+        );
+        ensure!(
+            sass.contains("IMMA.") && sass.contains("QMMA.") && sass.contains("UTMALDG."),
+            "lowp_attention_sm120 sm_{sm} missing IMMA/QMMA/UTMALDG instructions"
+        );
         match cubin_resources(&dump, "attention_lowp_d128_fp8") {
             Some((reg, stack, local)) => {
                 println!(
                     "lowp_attention_sm120 sm_{sm} attention_lowp_d128_fp8 REG={reg} STACK={stack} LOCAL={local}"
                 );
                 ensure!(
-                    reg <= 160 && stack == 0 && local == 0,
+                    reg > 4 && reg <= 160 && stack == 0 && local == 0,
                     "lowp_attention_sm120 REG={reg} STACK={stack} LOCAL={local}"
                 );
             }
