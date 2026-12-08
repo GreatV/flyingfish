@@ -2057,19 +2057,37 @@ fn expert_storage_case(geometry: crate::experts::catalogue::ExpertGeometry) -> R
         .ctx
         .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING)?
         != 0;
-    let allowed_host_flags = if unified_addressing {
-        sys::CU_MEMHOSTALLOC_DEVICEMAP
-    } else {
-        0
+    let host_page_tables = device.ctx.attribute(
+        sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
+    )? != 0;
+    // A registration's flags word on a device with CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
+    // set carries CU_MEMHOSTREGISTER_READ_ONLY beside the requested flags (GB10: 10 for flags 0).
+    let allowed_host_flags = match (unified_addressing, host_page_tables) {
+        (true, true) => sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTREGISTER_READ_ONLY,
+        (true, false) => sys::CU_MEMHOSTALLOC_DEVICEMAP,
+        (false, _) => 0,
     };
     ensure!(
         flags & !allowed_host_flags == 0,
-        "expert host registration flags={flags} allowed={allowed_host_flags} unified_addressing={unified_addressing} portable_bit={} writecombined_bit={}",
+        "expert host registration flags={flags} allowed={allowed_host_flags} unified_addressing={unified_addressing} host_page_tables={host_page_tables} portable_bit={} writecombined_bit={}",
         flags & sys::CU_MEMHOSTALLOC_PORTABLE,
         flags & sys::CU_MEMHOSTALLOC_WRITECOMBINED
     );
+    // The flags word tells a registered range from one that was never registered; no production path reads it.
+    let unregistered = vec![0u8; 1 << 20];
+    let mut unregistered_flags = 0;
+    let unregistered_read = unsafe {
+        sys::cuMemHostGetFlags(
+            &mut unregistered_flags,
+            unregistered.as_ptr() as *mut std::ffi::c_void,
+        )
+    };
+    ensure!(
+        unregistered_read == sys::CUresult::CUDA_ERROR_INVALID_VALUE,
+        "expert host registration control: the flags of a range that was never registered read as {unregistered_read:?}, expected CUDA_ERROR_INVALID_VALUE"
+    );
     println!(
-        "PASS expert_storage_registration flags={flags} unified_addressing={unified_addressing} portable=false writecombined=false"
+        "PASS expert_storage_registration flags={flags} allowed={allowed_host_flags} unified_addressing={unified_addressing} host_page_tables={host_page_tables} unregistered=CUDA_ERROR_INVALID_VALUE portable=false writecombined=false"
     );
     let upload = &device.upload;
     let stream = &device.stream;
