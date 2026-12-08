@@ -11,11 +11,6 @@
 #include "gpu_compat.cuh"
 #include "moe_word.cuh"
 
-#if defined(__HIP__)
-#define __hadd __hadd_rn
-#define __hmul __hmul_rn
-#endif
-
 using bf16 = __nv_bfloat16;
 
 // scale[row] = BF16(sigmoid(BF16(dot(x_row, shared_expert_gate)))).
@@ -112,11 +107,11 @@ extern "C" __global__ void moe_combine(
   const bf16* __restrict__ sh = shared_out + (long long)row * hidden;
   bf16* __restrict__ yr = y + (long long)row * hidden;
   for (long long d = tid; d < hidden; d += blockDim.x) {
-    const bf16 gated = __hmul(scale[row], sh[d]);
+    const bf16 gated = __hmul_rn(scale[row], sh[d]);
     float acc = 0.0f;
     for (int k = 0; k < live; ++k)
       acc += __bfloat162float(contributions[(long long)(a0 + order[k]) * hidden + d]);
-    yr[d] = __hadd(__float2bfloat16(acc), gated);
+    yr[d] = __hadd_rn(__float2bfloat16(acc), gated);
   }
 }
 
@@ -139,7 +134,7 @@ extern "C" __global__ void moe_combine_ungated(
     float acc = 0.0f;
     for (int k = 0; k < live; ++k)
       acc += __bfloat162float(contributions[(long long)(a0 + order[k]) * hidden + d]);
-    yr[d] = __hadd(__float2bfloat16(acc), sh[d]);
+    yr[d] = __hadd_rn(__float2bfloat16(acc), sh[d]);
   }
 }
 
@@ -152,13 +147,13 @@ union Bf16x8 {
 template<bool Half>
 __device__ __forceinline__ bf16 moe_add_word(bf16 a, bf16 b) {
   if constexpr (Half) return MoeWord<Half>::store(MoeWord<Half>::read(a) + MoeWord<Half>::read(b));
-  return __hadd(a, b);
+  return __hadd_rn(a, b);
 }
 
 template<bool Half>
 __device__ __forceinline__ bf16 moe_mul_word(bf16 a, bf16 b) {
   if constexpr (Half) return MoeWord<Half>::store(MoeWord<Half>::read(a) * MoeWord<Half>::read(b));
-  return __hmul(a, b);
+  return __hmul_rn(a, b);
 }
 
 // FP32 products and warp/shared reduction of moe_shared_scale; the value is
@@ -313,12 +308,12 @@ extern "C" __global__ void moe_join_routed(
   if (scale != nullptr) {
     const bf16 s = scale[row];
     for (long long d = tid; d < hidden; d += blockDim.x) {
-      const bf16 gated = __hmul(s, sh[d]);
-      yr[d] = __hadd(rr[d], gated);
+      const bf16 gated = __hmul_rn(s, sh[d]);
+      yr[d] = __hadd_rn(rr[d], gated);
     }
   } else {
     for (long long d = tid; d < hidden; d += blockDim.x) {
-      yr[d] = __hadd(rr[d], sh[d]);
+      yr[d] = __hadd_rn(rr[d], sh[d]);
     }
   }
 }
@@ -744,7 +739,7 @@ __device__ __forceinline__ bf16 moe_ordered_half_add(bf16 a, bf16 b) {
   return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(sum)));
 }
 #else
-#define moe_ordered_half_add(a, b) __hadd((a), (b))
+#define moe_ordered_half_add(a, b) __hadd_rn((a), (b))
 #endif
 
 extern "C" __global__ void moe_combine_bf16(

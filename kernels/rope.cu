@@ -8,9 +8,12 @@
 #define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
 #define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
 #define __hadd(a, b) ff_hadd((a), (b))
+#define __hadd_rn(a, b) ff_hadd((a), (b))
 #define __hadd2(a, b) ff_hadd2((a), (b))
 #define __hsub(a, b) ff_hsub((a), (b))
+#define __hsub_rn(a, b) ff_hsub((a), (b))
 #define __hmul(a, b) ff_hmul((a), (b))
+#define __hmul_rn(a, b) ff_hmul((a), (b))
 #endif
 
 
@@ -56,13 +59,8 @@ extern "C" __global__ void rope_table_kv(__nv_bfloat16* qkvg,
     const __nv_bfloat16 s1 = table[position * 2 * dim + dim + half + d];
     const __nv_bfloat16 a = qkvg[off];
     const __nv_bfloat16 b = qkvg[off + half];
-#if defined(__HIP__)
-    const __nv_bfloat16 lo = __hsub_rn(__hmul_rn(a,c0), __hmul_rn(b,s0));
-    const __nv_bfloat16 hi = __hadd_rn(__hmul_rn(b,c1), __hmul_rn(a,s1));
-#else
-    const __nv_bfloat16 lo = __hsub(__hmul(a,c0), __hmul(b,s0));
-    const __nv_bfloat16 hi = __hadd(__hmul(b,c1), __hmul(a,s1));
-#endif
+    const __nv_bfloat16 lo = __hsub_rn(__hmul_rn(a, c0), __hmul_rn(b, s0));
+    const __nv_bfloat16 hi = __hadd_rn(__hmul_rn(b, c1), __hmul_rn(a, s1));
     if (head < q_heads) {
         qkvg[off] = lo;
         qkvg[off + half] = hi;
@@ -95,13 +93,8 @@ extern "C" __global__ void rope_2d_qk(__nv_bfloat16* qkv, const int* positions,
     const __nv_bfloat16 s1 = __float2bfloat16_rn(sinf(angle1));
     const __nv_bfloat16 a = qkv[off];
     const __nv_bfloat16 b = qkv[off + half];
-#if defined(__HIP__)
     qkv[off] = __hsub_rn(__hmul_rn(a, c0), __hmul_rn(b, s0));
     qkv[off + half] = __hadd_rn(__hmul_rn(b, c1), __hmul_rn(a, s1));
-#else
-    qkv[off] = __hsub(__hmul(a, c0), __hmul(b, s0));
-    qkv[off + half] = __hadd(__hmul(b, c1), __hmul(a, s1));
-#endif
 }
 
 template<bool Causal>
@@ -154,8 +147,8 @@ extern "C" __global__ void rope(__nv_bfloat16* qkv, const int* start,
     __nv_bfloat16 s = __float2bfloat16(sinf(angle));
     __nv_bfloat16 a = qkv[off];
     __nv_bfloat16 b = qkv[off + dim / 2];
-    qkv[off] = __hsub(__hmul(a, c), __hmul(b, s));
-    qkv[off + dim / 2] = __hadd(__hmul(b, c), __hmul(a, s));
+    qkv[off] = __hsub_rn(__hmul_rn(a, c), __hmul_rn(b, s));
+    qkv[off + dim / 2] = __hadd_rn(__hmul_rn(b, c), __hmul_rn(a, s));
 }
 
 extern "C" __global__ void kv_write(const __nv_bfloat16* qkv, __nv_bfloat16* k,
@@ -804,8 +797,8 @@ extern "C" __global__ void partial_rotary_bf16(__nv_bfloat16* __restrict__ q,
         const __nv_bfloat16 s1 = sin[row * rotary_dim + half + d];
         const __nv_bfloat16 a = q[base + d];
         const __nv_bfloat16 b = q[base + half + d];
-        q[base + d] = __hsub(__hmul(a, c0), __hmul(b, s0));
-        q[base + half + d] = __hadd(__hmul(a, s1), __hmul(b, c1));
+        q[base + d] = __hsub_rn(__hmul_rn(a, c0), __hmul_rn(b, s0));
+        q[base + half + d] = __hadd_rn(__hmul_rn(a, s1), __hmul_rn(b, c1));
     }
 }
 
