@@ -1009,22 +1009,33 @@ fn f16_sparse_gather_identity_gpu() -> Result<()> {
     cells += 1;
     let sm = cubin::capability(&d.ctx)?;
     ensure!(
-        matches!(sm, 86 | 89),
+        matches!(sm, 86 | 89 | 121),
         "sparse gate architecture {sm} unqualified"
     );
-    if sm == 89 {
-        for range in [[0, 18829], [18829, 9]] {
-            defects +=
-                sparse_gather_case(&d, &blas, [18838, 4224, 128, 18829], range, false, false)?;
+    let max_tile = matches!(sm, 89 | 121);
+    if max_tile {
+        let (sites, ci, co) = (18_838usize, 4_224usize, 128usize);
+        let width = 27 * ci;
+        let fixed_bytes = (sites * ci + sites * co + 16 + co * width + co + 1 + 8)
+            * size_of::<f16>()
+            + 2 * sites * 27 * size_of::<i32>();
+        let free = d.ctx.mem_get_info()?.0;
+        let elements = free.saturating_sub(fixed_bytes) / size_of::<f16>();
+        let tile = SparseConv::tile_rows(sites, ci, elements)?;
+        ensure!(
+            tile == 18_829,
+            "sparse gather max tile needs 18829 rows, fits {tile} with {free} free bytes"
+        );
+        for range in [[0, tile], [tile, sites - tile]] {
+            defects += sparse_gather_case(&d, &blas, [sites, ci, co, tile], range, false, false)?;
             cells += 1;
         }
     }
     println!(
-        "F16_VECTOR_GATHER_RESULT sm={sm} cells={cells} controls=1 max_tile={} defects={defects} threshold_bits=0 timing=false",
-        sm == 89
+        "F16_VECTOR_GATHER_RESULT sm={sm} cells={cells} controls=1 max_tile={max_tile} defects={defects} threshold_bits=0 timing=false"
     );
     ensure!(
-        defects == 0 && cells == if sm == 89 { 33 } else { 31 },
+        defects == 0 && cells == if max_tile { 33 } else { 31 },
         "sparse gather candidate defects"
     );
     Ok(())
