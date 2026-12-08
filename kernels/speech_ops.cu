@@ -298,18 +298,16 @@ extern "C" __global__ void speech_relative_attention_f32(
     if (lane == 0u) reduction[warp] = local_max;
     __syncthreads();
     const float maximum = fmaxf(fmaxf(reduction[0], reduction[1]), fmaxf(reduction[2], reduction[3]));
-    float local_sum = 0.0f;
-    for (uint32_t key = d; key < key_rows; key += 128u) {
-        const float p = expf(probabilities[key] - maximum);
-        probabilities[key] = p;
-        local_sum += p;
-    }
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        local_sum += __shfl_down_sync(FF_WARP_MASK, local_sum, offset);
-    if (lane == 0u) reduction[4u + warp] = local_sum;
+    for (uint32_t key = d; key < key_rows; key += 128u)
+        probabilities[key] = expf(probabilities[key] - maximum);
     __syncthreads();
-    const float sum = (reduction[4] + reduction[5]) + (reduction[6] + reduction[7]);
+    if (d == 0u) {
+        float sum = 0.0f;
+        for (uint32_t key = 0; key < key_rows; ++key) sum += probabilities[key];
+        reduction[4] = sum;
+    }
+    __syncthreads();
+    const float sum = reduction[4];
     for (uint32_t key = d; key < key_rows; key += 128u) probabilities[key] /= sum;
     __syncthreads();
     float result = 0.0f;
