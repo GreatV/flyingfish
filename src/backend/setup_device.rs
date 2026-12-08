@@ -290,6 +290,10 @@ pub(crate) fn decoder_weight_is_raw_f32(name: &str) -> bool {
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl DeviceArchitecture {
+    pub(crate) fn sm12x_family(&self) -> bool {
+        matches!(self, Self::Cuda(120 | 121))
+    }
+
     /// Published BF16 weights store and compute as FP16 below sm80; sm80+ and HIP keep BF16.
     pub(crate) fn fp16_stored_half(&self) -> bool {
         matches!(self, Self::Cuda(sm) if *sm < 80)

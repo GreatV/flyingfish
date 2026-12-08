@@ -497,7 +497,7 @@ fn sm120_fp8_mxfp8_eligibility_and_cubin() {
     assert_eq!(sm120_fp8_grid_blocks(1024, 4096), 512);
     for &sm in super::super::cubin::arches() {
         let cubin = super::super::cubin::bytes("fp8_sm120", sm);
-        if sm == 120 {
+        if DeviceArchitecture::Cuda(sm).sm12x_family() {
             let bytes = cubin.expect("sm_120 build must embed fp8_sm120 cubin");
             assert!(bytes.starts_with(b"\x7fELF"), "fp8_sm120 must be ELF cubin");
         } else {

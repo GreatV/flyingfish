@@ -1,7 +1,5 @@
-//! QK is INT8 m16n8k32. PV is e4m3 on sm_89, sm_90, and sm_120, and FP16 on sm_80 and sm_86.
-//! sm_120 loads Q, K, and V by TMA from lowp_attention_sm120. sm_90 stays on lowp_attention.
-//! Dynamic shared memory is 41728 bytes for e4m3 and 49664 bytes for FP16.
-//! Setup accepts sm_80, sm_86, sm_89, sm_90, and sm_120.
+//! QK uses INT8 m16n8k32. PV uses E4M3 on sm89, sm90, sm120 and sm121, and FP16 on sm80 and sm86.
+//! The sm12x path loads Q, K and V by TMA. Dynamic shared memory is 41728 bytes for E4M3 and 49664 for FP16.
 
 use crate::backend::cuda::Device;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -12,12 +10,12 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn lowp_pv_e4m3(arch: &DeviceArchitecture) -> bool {
-    matches!(arch, DeviceArchitecture::Cuda(89 | 90 | 120))
+    matches!(arch, DeviceArchitecture::Cuda(89 | 90)) || arch.sm12x_family()
 }
 
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn lowp_attention_supported(arch: &DeviceArchitecture) -> bool {
-    matches!(arch, DeviceArchitecture::Cuda(80 | 86 | 89 | 90 | 120))
+    matches!(arch, DeviceArchitecture::Cuda(80 | 86)) || lowp_pv_e4m3(arch)
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -284,15 +282,16 @@ pub(crate) fn k_quantize_launch(rows: usize, heads: usize) -> Result<LaunchConfi
 
 #[cfg(any(feature = "cuda", test))]
 fn attention_cubin(cap: u32) -> &'static str {
-    match cap {
-        120 => "lowp_attention_sm120",
-        _ => "lowp_attention",
+    if attention_uses_tma(cap) {
+        "lowp_attention_sm120"
+    } else {
+        "lowp_attention"
     }
 }
 
 #[cfg(any(feature = "cuda", test))]
 fn attention_uses_tma(cap: u32) -> bool {
-    cap == 120
+    DeviceArchitecture::Cuda(cap).sm12x_family()
 }
 
 #[cfg(feature = "cuda")]
