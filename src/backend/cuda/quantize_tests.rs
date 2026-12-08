@@ -1340,7 +1340,8 @@ fn synthetic_arch_selectors_match_parent_matrix() {
             let tensor = tensor_selected(arch, sm_count, grid);
             let exp_tensor = match arch {
                 DeviceArchitecture::Cuda(sm) => {
-                    (*sm == 75 || (80..=90).contains(sm)) && grid >= sm_count.saturating_mul(4)
+                    (*sm == 75 || (80..=90).contains(sm) || *sm == 121)
+                        && grid >= sm_count.saturating_mul(4)
                 }
                 _ => false,
             };
