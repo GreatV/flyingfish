@@ -291,11 +291,9 @@ pub(crate) fn decoder_weight_is_raw_f32(name: &str) -> bool {
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl DeviceArchitecture {
-    #[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
     pub(crate) fn sm12x_family(&self) -> bool {
         matches!(self, Self::Cuda(120 | 121))
     }
-
     /// Published BF16 weights store and compute as FP16 below sm80; sm80+ and HIP keep BF16.
     pub(crate) fn fp16_stored_half(&self) -> bool {
         matches!(self, Self::Cuda(sm) if *sm < 80)
@@ -339,7 +337,7 @@ impl DeviceArchitecture {
         longest_window: u32,
         optin_shared_bytes: usize,
     ) -> (&'static str, u32, u32) {
-        if matches!(self, Self::Cuda(80 | 120))
+        if (matches!(self, Self::Cuda(80)) || self.sm12x_family())
             && video
             && longest_window > 64
             && optin_shared_bytes >= 33_792

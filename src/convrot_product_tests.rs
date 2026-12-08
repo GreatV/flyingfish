@@ -181,10 +181,10 @@
 
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "sm120 GPU window; validates the prime, drain and first shared-slot reuse"]
+    #[ignore = "sm12x GPU window; validates the prime, drain and first shared-slot reuse"]
     fn convrot_gate_up_one_barrier_panels() -> Result<()> {
         let device = Device::new(0)?;
-        ensure!(device.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(120));
+        ensure!(device.info.arch.sm12x_family());
         for rows in [127usize, 128, 129] {
             for k in [64, 128, 192] {
                 let n = 257;
@@ -231,20 +231,87 @@
                 }
             }
         }
-        let (rows, k, n) = (37_845, 5376, 28_672);
-        let [selected, tail] = gate_up_product_order(&device, [rows, 0], (k, n))?;
+        let stages = m_fast_stage(&device.info).context("sm12x M-fast stages missing")?;
+        let active = product_residency(&device, ProductKernel::MFastLdsm { stages })?
+            .context("sm12x M-fast residency missing")?;
+        let (sel_rows, sel_k, sel_n) = if matches!(
+            gate_up_products(&device.info, active, [37_717, 0], (5376, 28_672), stages)[0],
+            ProductKernel::MFastStriped {
+                one_barrier: true,
+                stages: 2,
+                ..
+            }
+        ) {
+            (37_717usize, 5376usize, 28_672usize)
+        } else {
+            let k = 1024usize;
+            let n = (device.info.l2_bytes / k + 1024).next_multiple_of(256);
+            let rows = (16usize..=512)
+                .map(|m_tiles| m_tiles * 128)
+                .find(|&rows| {
+                    matches!(
+                        gate_up_products(&device.info, active, [rows, 0], (k, n), stages)[0],
+                        ProductKernel::MFastStriped {
+                            one_barrier: true,
+                            stages: 2,
+                            ..
+                        }
+                    )
+                })
+                .with_context(|| {
+                    format!(
+                        "no sm12x one-barrier shape for l2={} sms={}",
+                        device.info.l2_bytes, device.info.sms
+                    )
+                })?;
+            (rows, k, n)
+        };
+        let [selected, tail] = gate_up_product_order(&device, [sel_rows, 0], (sel_k, sel_n))?;
         let ProductKernel::MFastStriped {
-            tiles,
-            stripes,
+            tiles: sel_tiles,
+            stripes: sel_stripes,
             one_barrier: true,
             stages: 2,
         } = selected
         else {
-            anyhow::bail!(
-                "ragged two-stage one-barrier gate requires a qualifying sm120: {selected:?}"
-            );
+            anyhow::bail!("one-barrier gate requires a qualifying sm12x: {selected:?}");
         };
-        ensure!(tail == ProductKernel::NFast && tiles * stripes > rows.div_ceil(128) as u32);
+        ensure!(tail == ProductKernel::NFast);
+        let (sel_codes, sel_scales, sel_weights, sel_wscale) = fixture(sel_rows, sel_k, sel_n);
+        let sel_diff =
+            fixture_product_oracle(&sel_codes, &sel_scales, &sel_weights, &sel_wscale, sel_k);
+        let sel_out = launch_product_at(
+            &device,
+            &sel_codes,
+            &sel_scales,
+            &sel_weights,
+            &sel_wscale,
+            sel_k,
+            (0, 0, selected),
+        )?;
+        let sel_differ = sel_diff(&sel_out);
+        ensure!(
+            sel_out.len() == sel_rows * sel_n && sel_differ == 0,
+            "selected one-barrier oracle differs in {sel_differ} words"
+        );
+        println!(
+            "CONVROT_SELECTED_ONE_BARRIER l2_bytes={} rows={sel_rows} k={sel_k} n={sel_n} tiles={sel_tiles} stripes={sel_stripes} words={} differ={sel_differ}",
+            device.info.l2_bytes,
+            sel_out.len()
+        );
+        let (rows, k, n) = (37_845, 5376, 28_672);
+        let ragged = ProductKernel::MFastStriped {
+            tiles: 60,
+            stripes: 5,
+            one_barrier: true,
+            stages: 2,
+        };
+        let limits = crate::backend::cuda::max_grid_dim(&device.ctx)?;
+        ragged.check_grid(&device.info.arch, rows, n, limits)?;
+        ensure!(
+            product_residency(&device, ragged)?.is_some()
+                && 60 * 5 > rows.div_ceil(128) as u32
+        );
         let (codes, scales, weights, wscale) = fixture(rows, k, n);
         let diff = fixture_product_oracle(&codes, &scales, &weights, &wscale, k);
         let output = launch_product_at(
@@ -254,7 +321,7 @@
             &weights,
             &wscale,
             k,
-            (0, 0, selected),
+            (0, 0, ragged),
         )?;
         let differ = diff(&output);
         ensure!(
@@ -262,7 +329,7 @@
             "ragged stripe oracle differs in {differ} words"
         );
         println!(
-            "CONVROT_RAGGED_ONE_BARRIER rows={rows} k={k} n={n} tiles={tiles} stripes={stripes} words={} differ={differ}",
+            "CONVROT_RAGGED_ONE_BARRIER rows={rows} k={k} n={n} tiles=60 stripes=5 words={} differ={differ}",
             output.len()
         );
         Ok(())

@@ -620,8 +620,7 @@ mod plan {
                     // A wave straddles at most two stripes.
                     if working_set(tiles * bm, tiles) < l2 / 2 {
                         // Deeper pipelines retain their stages when the final stripe has padded CTAs.
-                        let one_barrier = info.arch
-                            == crate::backend::setup::DeviceArchitecture::Cuda(120)
+                        let one_barrier = info.arch.sm12x_family()
                             && (stages == 2 || m_tiles.is_multiple_of(tiles));
                         return ProductKernel::MFastStriped {
                             tiles: tiles as u32,
@@ -1227,10 +1226,10 @@ mod runtime {
             ensure!(version > 0, "corrupt ConvRot binary version {version}");
             version
         };
-        let (striped, sm120_binary) = {
+        let (striped, sm12x_binary) = {
             #[cfg(feature = "cuda")]
             {
-                (binary_version >= 80, binary_version == 120)
+                (binary_version >= 80, matches!(binary_version, 120 | 121))
             }
             #[cfg(feature = "rocm")]
             {
@@ -1323,17 +1322,16 @@ mod runtime {
                 [None, None, None]
             }
         };
-        let m_fast_one_barrier =
-            if arch == crate::backend::setup::DeviceArchitecture::Cuda(120) && sm120_binary {
-                let f = module.bind(ProductKernel::ONE_BARRIER_SYMBOL)?;
-                crate::backend::cuda::set_max_dynamic_shared_bytes(
-                    &f,
-                    ProductKernel::MFastLdsm { stages: 2 }.shared_mem_bytes(&arch),
-                )?;
-                Some(f)
-            } else {
-                None
-            };
+        let m_fast_one_barrier = if arch.sm12x_family() && sm12x_binary {
+            let f = module.bind(ProductKernel::ONE_BARRIER_SYMBOL)?;
+            crate::backend::cuda::set_max_dynamic_shared_bytes(
+                &f,
+                ProductKernel::MFastLdsm { stages: 2 }.shared_mem_bytes(&arch),
+            )?;
+            Some(f)
+        } else {
+            None
+        };
         #[cfg(feature = "cuda")]
         let sm90_wgmma = if sm90_convrot_eligible(&arch, optin) {
             let sm90_mod = crate::backend::cuda::cubin::module(ctx, "convrot_sm90")?;
@@ -1523,7 +1521,7 @@ mod runtime {
                 if one_barrier {
                     fns.m_fast_one_barrier
                         .as_ref()
-                        .context("one-barrier product requires sm120")?
+                        .context("one-barrier product requires sm120 or sm121")?
                 } else {
                     staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
                 }

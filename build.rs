@@ -440,7 +440,7 @@ fn device_rustflags(sm: u32) -> String {
         ..80 => format!("-C target-cpu=sm_{sm} --cfg ff_sm75"),
         80 => format!("-C target-cpu=sm_{sm} --cfg ff_sm80"),
         86 => format!("-C target-cpu=sm_{sm} --cfg ff_sm86"),
-        120 => format!("-C target-cpu=sm_{sm} --cfg ff_sm120"),
+        120 | 121 => format!("-C target-cpu=sm_{sm} --cfg ff_sm120"),
         _ => format!("-C target-cpu=sm_{sm}"),
     }
 }

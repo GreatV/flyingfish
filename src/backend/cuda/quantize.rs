@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub(crate) fn fp8_lookup_vector_eligible(arch: &DeviceArchitecture) -> bool {
     match arch {
-        DeviceArchitecture::Cuda(75 | 80 | 86 | 90 | 120) => true,
+        DeviceArchitecture::Cuda(75 | 80 | 86 | 90 | 120 | 121) => true,
         DeviceArchitecture::Hip(gfx) => gfx == "gfx1100",
         _ => false,
     }
