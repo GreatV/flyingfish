@@ -807,6 +807,7 @@ impl Dit {
                     roles: &LINEAR_ROLES,
                     visits: Some(visits),
                     workers: dit_workers,
+                    in_place: false,
                 },
                 (d, budget),
                 &mut base,
@@ -1356,8 +1357,6 @@ mod conditioner;
 #[path = "engine_minimax_h3_runtime_image.rs"]
 mod image;
 
-#[cfg(test)]
-pub(super) use conditioner::TEXT_ROLES;
 pub(in super::super) use conditioner::image_sample_with_device;
 pub(crate) use conditioner::{
     Conditioner, ConditionerInput, ConditionerPrompt, conditioner_embeds, conditioner_rope,
@@ -1365,6 +1364,8 @@ pub(crate) use conditioner::{
 };
 #[cfg(test)]
 pub(crate) use conditioner::{ImageSampleTrace, image_sample_trace};
+#[cfg(test)]
+pub(super) use conditioner::{Matrix, MatrixViews, TEXT_ROLES, matrix_shapes};
 pub use conditioner::{generate, image_sample};
 use image::ImageCaptured;
 pub(crate) use image::ImageDit;

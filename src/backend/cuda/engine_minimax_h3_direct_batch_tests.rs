@@ -31,23 +31,26 @@ fn conditioner_resident_blocks_follow_placement() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn conditioner_ring_keeps_published_projection_offsets() -> Result<()> {
+/// The published layout of one conditioner layer: seven projections in manifest name order, each
+/// at a shard offset that is no multiple of the disk alignment.
+const LAYER_PROJECTIONS: [(&str, [usize; 2], u64); 7] = [
+    ("mlp.down_proj.weight", [5120, 25600], 0),
+    ("mlp.gate_proj.weight", [25600, 5120], 262_144_000),
+    ("mlp.up_proj.weight", [25600, 5120], 524_288_000),
+    ("self_attn.k_proj.weight", [1024, 5120], 786_432_000),
+    ("self_attn.o_proj.weight", [5120, 8192], 796_917_760),
+    ("self_attn.q_proj.weight", [8192, 5120], 880_803_840),
+    ("self_attn.v_proj.weight", [1024, 5120], 964_689_920),
+];
+
+/// The manifest of one conditioner layer that holds `LAYER_PROJECTIONS`.
+fn layer_seventeen_manifest() -> (String, TensorManifest) {
     let block = "model.language_model.layers.17";
-    let projections = [
-        ("mlp.down_proj.weight", [5120, 25600], 0),
-        ("mlp.gate_proj.weight", [25600, 5120], 262_144_000),
-        ("mlp.up_proj.weight", [25600, 5120], 524_288_000),
-        ("self_attn.k_proj.weight", [1024, 5120], 786_432_000),
-        ("self_attn.o_proj.weight", [5120, 8192], 796_917_760),
-        ("self_attn.q_proj.weight", [8192, 5120], 880_803_840),
-        ("self_attn.v_proj.weight", [1024, 5120], 964_689_920),
-    ];
     let mut manifest = TensorManifest {
         entries: BTreeMap::new(),
         resident_bytes: 0,
     };
-    for (i, (role, shape, _)) in projections.iter().enumerate() {
+    for (i, (role, shape, _)) in LAYER_PROJECTIONS.iter().enumerate() {
         let bytes = 2 * shape[0] * shape[1];
         let start = (i as u64 + 1) * 300_000_000 + 258;
         manifest.entries.insert(
@@ -69,14 +72,21 @@ fn conditioner_ring_keeps_published_projection_offsets() -> Result<()> {
             },
         );
     }
-    let (layout, elements) = matrix_layout(&manifest, block, &TEXT_ROLES)?;
+    (block.to_owned(), manifest)
+}
+
+#[test]
+fn conditioner_ring_keeps_published_projection_offsets() -> Result<()> {
+    let (block, manifest) = layer_seventeen_manifest();
+    let projections = LAYER_PROJECTIONS;
+    let (layout, elements) = matrix_layout(&manifest, &block, &TEXT_ROLES)?;
     assert_eq!(2 * elements, 975_175_680);
-    assert!(matrix_layout(&manifest, block, &LINEAR_ROLES).is_err());
+    assert!(matrix_layout(&manifest, &block, &LINEAR_ROLES).is_err());
     let at = 0x1_0000_0100;
     for (fp16, cast) in [(false, FillCast::Raw), (true, FillCast::Bf16ToFp16)] {
         let base = Source::new(Path::new("."), &manifest, fp16);
         let mut requests = Vec::new();
-        dense_ring_requests(&base, block, &layout, at, &mut requests)?;
+        dense_ring_requests(&base, &block, &layout, at, &mut requests)?;
         assert_eq!(requests.len(), projections.len());
         for (request, &(role, shape, offset)) in requests.iter().zip(&projections) {
             assert_eq!(request.name, format!("{block}.{role}"));
@@ -101,6 +111,82 @@ fn conditioner_ring_keeps_published_projection_offsets() -> Result<()> {
             .context("missing interior gate chunk")?;
         gate.dst_ptr = at + projections[2].2 + gate.src_offset as u64;
         assert!(!placed(&chunks), "a gate chunk in the up half passed");
+    }
+    Ok(())
+}
+
+/// An in-place layer's view table follows the published layout, and its views exist only between
+/// a `bind` and the `unbind` that follows: unbound they are an error naming the layer and the
+/// matrix, bound they equal the views of a fixed layer at the same address.
+#[test]
+fn conditioner_in_place_views_follow_the_slot_only_between_bind_and_unbind() -> Result<()> {
+    let (block, manifest) = layer_seventeen_manifest();
+    let (layout, _) = matrix_layout(&manifest, &block, &TEXT_ROLES)?;
+    // The layout counts elements; the table gives bytes.
+    let offset = |role: &str| {
+        LAYER_PROJECTIONS
+            .iter()
+            .find(|p| p.0 == role)
+            .map(|p| p.2 as usize / 2)
+            .context("projection missing")
+    };
+    let shapes = matrix_shapes(&block, &layout)?;
+    assert_eq!(
+        shapes,
+        [
+            (offset("self_attn.q_proj.weight")?, [8192, 5120]),
+            (offset("self_attn.k_proj.weight")?, [1024, 5120]),
+            (offset("self_attn.v_proj.weight")?, [1024, 5120]),
+            (offset("self_attn.o_proj.weight")?, [5120, 8192]),
+            (offset("mlp.gate_proj.weight")?, [51200, 5120]),
+            (offset("mlp.down_proj.weight")?, [5120, 25600]),
+        ]
+    );
+    // Two 2 MiB-aligned supply slots.
+    let (first, second) = (0x2_0000_0000u64, 0x2_0200_0000u64);
+    let mut fixed = MatrixViews::fixed(&block, first, &shapes)?;
+    let mut rebound = MatrixViews::in_place(&block, shapes);
+    assert!(!fixed.is_in_place() && rebound.is_in_place());
+    let matrices = [
+        Matrix::Q,
+        Matrix::K,
+        Matrix::V,
+        Matrix::O,
+        Matrix::GateUp,
+        Matrix::Down,
+    ];
+    for matrix in matrices {
+        let error = format!(
+            "{:#}",
+            rebound
+                .matrix(matrix)
+                .expect_err("an unbound layer returned a view")
+        );
+        assert!(
+            error.contains(&block) && error.contains(matrix.name()),
+            "{error}"
+        );
+    }
+    assert!(
+        fixed.bind(second).is_err(),
+        "a layer with a fixed address rebound its views"
+    );
+    for (at, shift) in [(first, 0), (second, second - first)] {
+        rebound.bind(at)?;
+        for matrix in matrices {
+            let (view, reference) = (rebound.matrix(matrix)?, fixed.matrix(matrix)?);
+            assert_eq!(
+                (view.ptr, view.shape, view.stride),
+                (reference.ptr + shift, reference.shape, reference.stride)
+            );
+        }
+        rebound.unbind();
+        assert!(
+            matrices
+                .iter()
+                .all(|matrix| rebound.matrix(*matrix).is_err()),
+            "a view outlived its visit"
+        );
     }
     Ok(())
 }

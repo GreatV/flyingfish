@@ -1710,6 +1710,7 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                     placement,
                     crate::prefill::placement_visits(2, 1)?,
                     dense_supply_workers(&gguf_dir, &manifest, None)?.workers,
+                    false,
                 ),
                 |layer| format!("transformer_blocks.{layer}"),
                 &LINEAR_ROLES,

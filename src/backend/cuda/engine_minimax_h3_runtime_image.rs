@@ -357,6 +357,7 @@ impl ImageDit {
                 roles: &LINEAR_ROLES,
                 visits: Some(visits),
                 workers: dit_workers,
+                in_place: false,
             },
             (d, budget),
             &mut base,

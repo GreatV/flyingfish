@@ -18,13 +18,141 @@ pub(crate) struct TextLayer {
     post_norm: CudaSlice<bf16>,
     q_norm: CudaSlice<bf16>,
     k_norm: CudaSlice<bf16>,
-    q: Tensor<bf16, 2>,
-    k: Tensor<bf16, 2>,
-    v: Tensor<bf16, 2>,
-    o: Tensor<bf16, 2>,
-    gate_up: Tensor<bf16, 2>,
-    down: Tensor<bf16, 2>,
+    matrices: MatrixViews,
     storage: Option<CudaSlice<bf16>>,
+}
+
+/// The offset and shape of each matrix view of a layer, in `Matrix` order.
+pub(in super::super) type MatrixShapes = [(usize, [u32; 2]); 6];
+
+/// The matrix views of a conditioner layer, in manifest name order within the streamed layer bytes.
+#[derive(Clone, Copy)]
+pub(in super::super) enum Matrix {
+    Q,
+    K,
+    V,
+    O,
+    GateUp,
+    Down,
+}
+
+impl Matrix {
+    pub(in super::super) fn name(self) -> &'static str {
+        match self {
+            Self::Q => "q",
+            Self::K => "k",
+            Self::V => "v",
+            Self::O => "o",
+            Self::GateUp => "gate_up",
+            Self::Down => "down",
+        }
+    }
+}
+
+/// The offset and shape of the layer's six views within its streamed bytes: `q`, `k`, `v`, `o`, the
+/// adjacent `gate` and `up` projections as one view, and `down`.
+pub(in super::super) fn matrix_shapes(block: &str, layout: &MatrixLayout) -> Result<MatrixShapes> {
+    let (gate, gate_shape) = layout["mlp.gate_proj.weight"];
+    let (up, up_shape) = layout["mlp.up_proj.weight"];
+    ensure!(
+        gate_shape == up_shape && up == gate + gate_shape[0] as usize * gate_shape[1] as usize,
+        "{block}: gate and up projections are not adjacent"
+    );
+    Ok([
+        layout["self_attn.q_proj.weight"],
+        layout["self_attn.k_proj.weight"],
+        layout["self_attn.v_proj.weight"],
+        layout["self_attn.o_proj.weight"],
+        (gate, [2 * gate_shape[0], gate_shape[1]]),
+        layout["mlp.down_proj.weight"],
+    ])
+}
+
+/// The matrix views of one conditioner layer. A layer with a fixed address holds its views from its
+/// construction. An in-place streamed layer builds them at every visit on the address its
+/// `begin_in_place` returned, and holds none from its `unbind` to its next `bind`.
+pub(in super::super) struct MatrixViews {
+    name: String,
+    views: Option<[Tensor<bf16, 2>; 6]>,
+    /// The offset and shape of each view of an in-place layer; `None` for a layer with a fixed address.
+    in_place: Option<MatrixShapes>,
+}
+
+impl MatrixViews {
+    /// One matrix view at `offset` elements of the layer whose bytes start at `at`.
+    fn view(at: u64, offset: usize, shape: [u32; 2]) -> Result<Tensor<bf16, 2>> {
+        // SAFETY: the offset is a multiple of the matrix element and the layer base is 16-byte aligned.
+        unsafe {
+            Tensor::new(
+                at + 2 * offset as u64,
+                shape,
+                [u64::from(shape[1]), 1],
+                2 * u64::from(shape[0]) * u64::from(shape[1]),
+            )
+        }
+    }
+
+    /// The six matrix views of a layer whose bytes start at `at`.
+    fn views(at: u64, shapes: &MatrixShapes) -> Result<[Tensor<bf16, 2>; 6]> {
+        Ok([
+            Self::view(at, shapes[0].0, shapes[0].1)?,
+            Self::view(at, shapes[1].0, shapes[1].1)?,
+            Self::view(at, shapes[2].0, shapes[2].1)?,
+            Self::view(at, shapes[3].0, shapes[3].1)?,
+            Self::view(at, shapes[4].0, shapes[4].1)?,
+            Self::view(at, shapes[5].0, shapes[5].1)?,
+        ])
+    }
+
+    /// The views of a layer whose bytes start at the fixed address `at`.
+    pub(in super::super) fn fixed(name: &str, at: u64, shapes: &MatrixShapes) -> Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            views: Some(Self::views(at, shapes)?),
+            in_place: None,
+        })
+    }
+
+    /// The view table of a layer read in place; it holds no view until its first `bind`.
+    pub(in super::super) fn in_place(name: &str, shapes: MatrixShapes) -> Self {
+        Self {
+            name: name.to_owned(),
+            views: None,
+            in_place: Some(shapes),
+        }
+    }
+
+    /// The layer builds its views on a supply slot at every visit.
+    pub(in super::super) fn is_in_place(&self) -> bool {
+        self.in_place.is_some()
+    }
+
+    /// Binds the matrix views to the supply slot at `at`.
+    pub(in super::super) fn bind(&mut self, at: u64) -> Result<()> {
+        let shapes = self
+            .in_place
+            .as_ref()
+            .context("a layer that is not read in place has a fixed address")?;
+        self.views = Some(Self::views(at, shapes)?);
+        Ok(())
+    }
+
+    /// Drops the matrix views: the supply slot they read is no longer held.
+    pub(in super::super) fn unbind(&mut self) {
+        self.views = None;
+    }
+
+    /// The layer's view of `matrix`; an error naming the layer while it is not bound.
+    pub(in super::super) fn matrix(&self, matrix: Matrix) -> Result<Tensor<bf16, 2>> {
+        let views = self.views.as_ref().with_context(|| {
+            format!(
+                "{}: {} is read while the layer is not bound to a supply slot",
+                self.name,
+                matrix.name()
+            )
+        })?;
+        Ok(views[matrix as usize])
+    }
 }
 
 impl TextLayer {
@@ -32,50 +160,50 @@ impl TextLayer {
         s: &Arc<CudaStream>,
         block: &str,
         (hidden, head_dim): (usize, usize),
-        slot: Option<u64>,
+        (slot, in_place): (Option<u64>, bool),
         preloaded: Option<(MatrixLayout, CudaSlice<bf16>)>,
         base: &mut Source<'_>,
     ) -> Result<Self> {
-        let (layout, at, storage) = match (slot, preloaded) {
-            (Some(_), Some(_)) => bail!("{block}: streamed layer has resident storage"),
-            (Some(at), None) => (
-                matrix_layout(base.manifest, block, &TEXT_ROLES)?.0,
-                at,
-                None,
-            ),
-            (None, Some((layout, owned))) => (layout, pointer(&owned, s), Some(owned)),
-            (None, None) => {
-                let (layout, elements) = matrix_layout(base.manifest, block, &TEXT_ROLES)?;
-                let mut owned = s.alloc_zeros::<bf16>(elements)?;
-                for (role, (offset, shape)) in &layout {
-                    let count = shape[0] as usize * shape[1] as usize;
-                    base.fill(
-                        s,
-                        &format!("{block}.{role}"),
-                        &mut owned.slice_mut(*offset..offset + count),
-                    )?;
+        // A resident layer has neither a slot address nor the in-place flag; a streamed layer has one.
+        ensure!(
+            !(in_place && slot.is_some()),
+            "{block}: a layer is read in place and through a slot address"
+        );
+        let layout_of =
+            || matrix_layout(base.manifest, block, &TEXT_ROLES).map(|(layout, _)| layout);
+        // An in-place layer owns no storage and holds no address until its first `bind`.
+        let (layout, at, storage) = if in_place {
+            ensure!(
+                preloaded.is_none(),
+                "{block}: a layer read in place has resident storage"
+            );
+            (layout_of()?, 0, None)
+        } else {
+            match (slot, preloaded) {
+                (Some(at), None) => (layout_of()?, at, None),
+                (Some(_), Some(_)) => bail!("{block}: streamed layer has resident storage"),
+                (None, Some((layout, owned))) => (layout, pointer(&owned, s), Some(owned)),
+                (None, None) => {
+                    let (layout, elements) = matrix_layout(base.manifest, block, &TEXT_ROLES)?;
+                    let mut owned = s.alloc_zeros::<bf16>(elements)?;
+                    for (role, (offset, shape)) in &layout {
+                        let count = shape[0] as usize * shape[1] as usize;
+                        base.fill(
+                            s,
+                            &format!("{block}.{role}"),
+                            &mut owned.slice_mut(*offset..offset + count),
+                        )?;
+                    }
+                    (layout, pointer(&owned, s), Some(owned))
                 }
-                (layout, pointer(&owned, s), Some(owned))
             }
         };
-        let view = |offset: usize, shape: [u32; 2]| unsafe {
-            Tensor::new(
-                at + 2 * offset as u64,
-                shape,
-                [u64::from(shape[1]), 1],
-                2 * u64::from(shape[0]) * u64::from(shape[1]),
-            )
+        let shapes = matrix_shapes(block, &layout)?;
+        let matrices = if in_place {
+            MatrixViews::in_place(block, shapes)
+        } else {
+            MatrixViews::fixed(block, at, &shapes)?
         };
-        let role = |name: &str| -> Result<Tensor<bf16, 2>> {
-            let (offset, shape) = layout[name];
-            view(offset, shape)
-        };
-        let (gate, gate_shape) = layout["mlp.gate_proj.weight"];
-        let (up, up_shape) = layout["mlp.up_proj.weight"];
-        ensure!(
-            gate_shape == up_shape && up == gate + gate_shape[0] as usize * gate_shape[1] as usize,
-            "{block}: gate and up projections are not adjacent"
-        );
         let norm = |base: &mut Source<'_>, name: &str, n: usize| {
             base.tensor::<bf16>(s, &format!("{block}.{name}.weight"), n)
         };
@@ -84,12 +212,7 @@ impl TextLayer {
             post_norm: norm(base, "post_attention_layernorm", hidden)?,
             q_norm: norm(base, "self_attn.q_norm", head_dim)?,
             k_norm: norm(base, "self_attn.k_norm", head_dim)?,
-            q: role("self_attn.q_proj.weight")?,
-            k: role("self_attn.k_proj.weight")?,
-            v: role("self_attn.v_proj.weight")?,
-            o: role("self_attn.o_proj.weight")?,
-            gate_up: view(gate, [2 * gate_shape[0], gate_shape[1]])?,
-            down: role("mlp.down_proj.weight")?,
+            matrices,
             storage: None,
         };
         layer.storage = storage;
@@ -242,6 +365,7 @@ impl Conditioner {
                     roles: &TEXT_ROLES,
                     visits: Some(visits),
                     workers,
+                    in_place: true,
                 },
                 (d, budget),
                 &mut base,
@@ -268,11 +392,14 @@ impl Conditioner {
                 (d, budget),
                 &mut base,
                 (&bytes, &bytes, largest, owned, media),
-                (placement, visits, workers),
+                (placement, visits, workers, true),
                 name,
                 &TEXT_ROLES,
             )?
         };
+        let in_place: Vec<usize> = tier
+            .as_ref()
+            .map_or_else(Vec::new, |tier| tier.dense.in_place_layers());
         let mut preloaded = if one_shot {
             let resident =
                 resident_block_names(layers, tier.as_ref().map(|tier| &tier.dense.plan), name);
@@ -288,17 +415,18 @@ impl Conditioner {
         };
         let mut text_layers = Vec::with_capacity(layers);
         for (layer, &layer_bytes) in bytes.iter().enumerate() {
-            let slot = match tier.as_ref().map(|tier| &tier.dense) {
+            let (slot, in_place_layer) = match tier.as_ref().map(|tier| &tier.dense) {
+                _ if in_place.contains(&layer) => (None, true),
                 Some(streaming) if streaming.plan.slots[layer].is_some() => {
-                    Some(streaming.pointer(layer, 0, layer_bytes)?)
+                    (Some(streaming.pointer(layer, 0, layer_bytes)?), false)
                 }
-                _ => None,
+                _ => (None, false),
             };
             text_layers.push(TextLayer::new(
                 s,
                 &name(layer),
                 (hidden, head_dim),
-                slot,
+                (slot, in_place_layer),
                 preloaded.remove(&layer),
                 &mut base,
             )?);
@@ -447,19 +575,35 @@ impl Conditioner {
         )?;
         let x = pointer(&self.x, s);
         let normed = pointer(&self.normed, s);
-        for (index, layer) in self.layers.iter().enumerate() {
+        for index in 0..self.layers.len() {
+            // An in-place layer's weight views follow its supply slot, which differs every visit.
+            let in_place = self.layers[index].matrices.is_in_place();
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.begin(index, s)?;
+                if in_place {
+                    let at = tier.ready()?.begin_in_place(index)?;
+                    self.layers[index].matrices.bind(at)?;
+                } else {
+                    tier.ready()?.begin(index, s)?;
+                }
             }
+            let layer = &self.layers[index];
+            let (q, k, v, o, gate_up, down) = (
+                layer.matrices.matrix(Matrix::Q)?,
+                layer.matrices.matrix(Matrix::K)?,
+                layer.matrices.matrix(Matrix::V)?,
+                layer.matrices.matrix(Matrix::O)?,
+                layer.matrices.matrix(Matrix::GateUp)?,
+                layer.matrices.matrix(Matrix::Down)?,
+            );
             norm(
                 &self.x,
                 &layer.input_norm,
                 &self.normed,
                 (rows, h, HIDDEN_NORM_THREADS),
             )?;
-            linear(layer.q, &self.normed, h, &self.attention, qw)?;
-            linear(layer.k, &self.normed, h, &self.keys, kvw)?;
-            linear(layer.v, &self.normed, h, &self.v, kvw)?;
+            linear(q, &self.normed, h, &self.attention, qw)?;
+            linear(k, &self.normed, h, &self.keys, kvw)?;
+            linear(v, &self.normed, h, &self.v, kvw)?;
             kernels.conditioner_qk(
                 s,
                 [
@@ -497,7 +641,7 @@ impl Conditioner {
                     window_left: None,
                 },
             )?;
-            linear(layer.o, &self.attention, qw, &self.normed, h)?;
+            linear(o, &self.attention, qw, &self.normed, h)?;
             residual(x, normed, rows * h)?;
             norm(
                 &self.x,
@@ -505,7 +649,7 @@ impl Conditioner {
                 &self.normed,
                 (rows, h, HIDDEN_NORM_THREADS),
             )?;
-            linear(layer.gate_up, &self.normed, h, &self.gate_up, 2 * self.ffn)?;
+            linear(gate_up, &self.normed, h, &self.gate_up, 2 * self.ffn)?;
             let (gate_up, gated) = (pointer(&self.gate_up, s), pointer(&self.gated, s));
             let cfg = ops::silu_mul_grid(rows, self.ffn, gate_up, gated)?;
             kernels.prepare_fp16_store(s, &kernels.act_module, "act")?;
@@ -519,7 +663,7 @@ impl Conditioner {
                     .launch(cfg)?;
             }
             kernels.finish_fp16_store(s, &kernels.act_module, "ffn")?;
-            linear(layer.down, &self.gated, self.ffn, &self.normed, h)?;
+            linear(down, &self.gated, self.ffn, &self.normed, h)?;
             #[cfg(test)]
             if index == 43 && rows > 20 && h > 731 {
                 let coordinate = s.clone_dtoh(&self.normed.slice(20 * h + 731..20 * h + 732))?[0];
@@ -542,7 +686,12 @@ impl Conditioner {
                 }
             }
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.end(index, s)?;
+                if in_place {
+                    tier.ready()?.end_in_place(index, s)?;
+                    self.layers[index].matrices.unbind();
+                } else {
+                    tier.ready()?.end(index, s)?;
+                }
             }
             if taps.contains(&(index + 1)) {
                 tapped.push((index + 1, s.clone_dtoh(&self.x.slice(..rows * h))?));

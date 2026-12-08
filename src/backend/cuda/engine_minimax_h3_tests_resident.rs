@@ -940,7 +940,16 @@ fn check_resident_device_reserve(available: usize, total: usize) -> Result<usize
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<()> {
     use crate::minimax_h3::{ImageReference, ImageRequest, ImageRunOptions};
+    use sha2::{Digest, Sha256};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
+    // FF_H3_IN_PLACE_ON_TWO_POOLS reads the disk-tier conditioner layers in place on a discrete
+    // device too; there the supply slots stay registered.
+    let in_place_forced = std::env::var_os("FF_H3_IN_PLACE_ON_TWO_POOLS").is_some();
+    if in_place_forced {
+        crate::backend::cuda::weights::IN_PLACE_ON_TWO_POOLS
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    println!("H3_IMAGE_RESIDENT_MODE in_place_on_two_pools={in_place_forced}");
     let model = image_e2e_env("FF_H3_IMAGE")?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-resident-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
@@ -1000,6 +1009,18 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 request
             };
             let fresh = super::image_latents(&model, &options, &make_request(true))?;
+            // The fresh render's RGB and latent values, named for a comparison across runs.
+            println!(
+                "H3_IMAGE_FRESH edit={edit} rgb_sha256={:x} latent_sha256={:x}",
+                Sha256::digest(&fresh.rgb),
+                Sha256::digest(
+                    fresh
+                        .values
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect::<Vec<u8>>()
+                )
+            );
             // The session is opened with the eight requests it renders: a streamed stage reads
             // each disk layer once per visit of the requests given at open.
             let request_at = |number: usize| {

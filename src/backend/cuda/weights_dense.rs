@@ -615,6 +615,16 @@ pub(super) static SUPPLY_UNREGISTERS: std::sync::atomic::AtomicUsize =
 pub(super) static SUPPLY_ADMITS_LOADED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Test switch that frees an in-place layer's supply slot at its `begin` instead of its `end`.
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(super) static IN_PLACE_SLOT_FREES_AT_BEGIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test switch that reads native disk layers in place on a device of two pools as well.
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(crate) static IN_PLACE_ON_TWO_POOLS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Spawns supply worker `slot`. A test refuses the worker that `SUPPLY_SPAWN_FAIL_SLOT` names.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn spawn_supply_worker(
@@ -767,6 +777,11 @@ pub(crate) struct DenseStreaming {
     pub(crate) staging_device_bytes: usize,
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) staging_htod_bytes: usize,
+    /// Native disk layers the caller opted in: `begin_in_place` hands out the address of the
+    /// supply slot holding them, and no device slot, copy, cast or dequant touches their bytes.
+    zero_copy: Vec<bool>,
+    /// The supply slot an in-place layer holds between its `begin_in_place` and `end_in_place`.
+    bound: Vec<Option<usize>>,
 }
 
 impl Drop for DenseStreaming {
@@ -783,6 +798,9 @@ struct DenseInput<'a> {
     order: Option<&'a [Vec<String>]>,
     /// Threads the disk supply spawns, at most one a disk layer.
     workers: usize,
+    /// The caller rebinds its weight views on every visit, so native disk layers are read in
+    /// place on a unified pool.
+    in_place: bool,
 }
 
 impl DenseStreaming {
@@ -804,6 +822,35 @@ impl DenseStreaming {
                 manifest,
                 order,
                 workers,
+                in_place: false,
+            }),
+            plan,
+            d,
+            None,
+            None,
+            visits,
+        )
+    }
+
+    /// [`Self::new`] with native disk layers read in place on a unified pool: the caller takes
+    /// the supply slot's address from [`Self::begin_in_place`] and rebinds its weight views to it
+    /// on every visit. Each such layer holds one supply slot from its `begin` to its `end`, so
+    /// the supply reads it once per visit.
+    pub(crate) fn new_in_place(
+        dir: &Path,
+        manifest: &TensorManifest,
+        plan: crate::prefill::DensePlacement,
+        d: &Device,
+        visits: Option<usize>,
+        workers: usize,
+    ) -> Result<Self> {
+        Self::allocate(
+            dir,
+            Some(DenseInput {
+                manifest,
+                order: None,
+                workers,
+                in_place: true,
             }),
             plan,
             d,
@@ -831,6 +878,7 @@ impl DenseStreaming {
                 manifest,
                 order: Some(order),
                 workers,
+                in_place: false,
             }),
             plan,
             d,
@@ -1000,6 +1048,26 @@ impl DenseStreaming {
                 .iter()
                 .enumerate()
                 .all(|(i, layer)| !layer.needs_staging || (!plan.host[i] && !layer.rewrite_fp16));
+        // A native disk layer reads in place only on a unified pool, only when the caller opted
+        // in, and only when nothing but its consumer kernels touch its bytes: no cast, no
+        // dequant, no FP16 rewrite and no pinned copy. A test switch selects it on two pools too.
+        #[cfg(test)]
+        let in_place_pool =
+            unified_pool || IN_PLACE_ON_TWO_POOLS.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let in_place_pool = unified_pool;
+        let zero_copy: Vec<bool> = layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| {
+                input.as_ref().is_some_and(|input| input.in_place)
+                    && in_place_pool
+                    && layer.slot.is_some()
+                    && !plan.host[i]
+                    && !layer.needs_staging
+                    && !layer.rewrite_fp16
+            })
+            .collect();
         let staging_bytes = if zero_copy_staging {
             0
         } else {
@@ -1035,14 +1103,16 @@ impl DenseStreaming {
                 allocation_record(&format!("pinned_layer{index}"), 0, layer.source_bytes)?;
             }
         }
-        let slot_count = plan
-            .slots
-            .iter()
-            .flatten()
-            .copied()
+        ensure!(
+            plan.slots.iter().any(Option::is_some),
+            "dense streaming plan has no slot"
+        );
+        // A zero-copy layer holds a supply slot and no device slot.
+        let slot_count = (0..layers.len())
+            .filter(|&index| !zero_copy[index])
+            .filter_map(|index| plan.slots[index])
             .max()
-            .map(|index| index + 1)
-            .context("dense streaming plan has no slot")?;
+            .map_or(0, |index| index + 1);
         let supply = if plan.disk_bytes > 0 {
             let disk_slot_bytes = layers
                 .iter()
@@ -1074,18 +1144,21 @@ impl DenseStreaming {
                 .map(|layer| layer.source_bytes)
                 .collect::<Vec<_>>();
             let input = input.as_ref().context("dense supply needs a manifest")?;
-            // Skip CUDA host registration only when every streamed disk layer entry is read
-            // directly by GPU kernels (no `htod_async`, which synchronizes on unregistered host memory).
-            let no_htod_on_supply = zero_copy_staging
+            // Skip CUDA host registration only on a unified pool, and only when every streamed disk
+            // layer entry is read directly by GPU kernels (no `htod_async`, which synchronizes on
+            // unregistered host memory).
+            let no_htod_on_supply = unified_pool
                 && layers
                     .iter()
                     .enumerate()
                     .filter(|(i, layer)| layer.slot.is_some() && !plan.host[*i])
-                    .all(|(_, layer)| {
-                        layer.needs_staging
-                            && layer.entries.iter().all(|entry| {
-                                entry.narrow_f32 || dequantizes(entry.entry.quant, fp16_weights)
-                            })
+                    .all(|(i, layer)| {
+                        zero_copy[i]
+                            || (zero_copy_staging
+                                && layer.needs_staging
+                                && layer.entries.iter().all(|entry| {
+                                    entry.narrow_f32 || dequantizes(entry.entry.quant, fp16_weights)
+                                }))
                     });
             Some(LayerSupply::spawn(
                 input.workers,
@@ -1141,6 +1214,7 @@ impl DenseStreaming {
         };
         #[cfg(test)]
         allocation_record("staging_and_quant_modules", staging_bytes, 0)?;
+        let bound = vec![None; layers.len()];
         Ok(Self {
             layers,
             slots,
@@ -1162,7 +1236,18 @@ impl DenseStreaming {
             staging_device_bytes: staging_bytes,
             #[cfg(all(test, feature = "cuda"))]
             staging_htod_bytes: 0,
+            zero_copy,
+            bound,
         })
+    }
+
+    /// The layers whose disk bytes the consumer reads in place.
+    pub(crate) fn in_place_layers(&self) -> Vec<usize> {
+        self.zero_copy
+            .iter()
+            .enumerate()
+            .filter_map(|(layer, &in_place)| in_place.then_some(layer))
+            .collect()
     }
 
     #[cfg(all(test, feature = "cuda"))]
@@ -1280,10 +1365,8 @@ impl DenseStreaming {
     #[cfg(any(feature = "cuda", test))]
     pub(super) fn prime(&mut self) -> Result<()> {
         for slot in 0..self.slots.len() {
-            if let Some(first) = self
-                .layers
-                .iter()
-                .position(|layer| layer.slot == Some(slot))
+            if let Some(first) = (0..self.layers.len())
+                .find(|&index| !self.zero_copy[index] && self.layers[index].slot == Some(slot))
             {
                 self.prefetch(first)?;
             }
@@ -1294,12 +1377,13 @@ impl DenseStreaming {
 
     /// Admits the disk layers the read-ahead reaches. A layer whose device slot still holds it
     /// queues no read: the upload of another streamed layer into that slot queues the read it
-    /// reserved, and a layer that no other streamed layer maps to is read once.
+    /// reserved, and a layer that no other streamed layer maps to is read once. An in-place
+    /// layer holds no device slot: each of its visits takes a read.
     fn pump_disk(&mut self) {
         let Some(supply) = self.supply.as_ref() else {
             return;
         };
-        let (layers, slots) = (&self.layers, &self.slots);
+        let (layers, slots, zero_copy) = (&self.layers, &self.slots, &self.zero_copy);
         supply.pump(
             &mut self.next_disk_read,
             |index| layers[index].next_disk,
@@ -1310,17 +1394,19 @@ impl DenseStreaming {
                         return false;
                     }
                 }
-                layers[index]
-                    .slot
-                    .is_some_and(|slot| slots[slot].loaded == Some(index))
+                !zero_copy[index]
+                    && layers[index]
+                        .slot
+                        .is_some_and(|slot| slots[slot].loaded == Some(index))
             },
             |index| {
-                layers[index].slot.is_some_and(|slot| {
-                    layers
-                        .iter()
-                        .enumerate()
-                        .any(|(other, layer)| other != index && layer.slot == Some(slot))
-                })
+                !zero_copy[index]
+                    && layers[index].slot.is_some_and(|slot| {
+                        layers
+                            .iter()
+                            .enumerate()
+                            .any(|(other, layer)| other != index && layer.slot == Some(slot))
+                    })
             },
         );
     }
@@ -1385,6 +1471,16 @@ impl DenseStreaming {
             .map_or(0, |supply| supply.handles.len())
     }
 
+    /// The layer's device slot; an in-place layer has none.
+    fn device_slot(&self, layer: usize) -> Result<Option<usize>> {
+        let binding = self.layers.get(layer).context("dense layer outside plan")?;
+        ensure!(
+            !self.zero_copy[layer],
+            "dense layer {layer} is read in place and has no device slot"
+        );
+        Ok(binding.slot)
+    }
+
     pub(crate) fn pointer(&self, layer: usize, offset: usize, bytes: usize) -> Result<u64> {
         let binding = self.layers.get(layer).context("dense layer outside plan")?;
         ensure!(
@@ -1393,7 +1489,9 @@ impl DenseStreaming {
                 .is_some_and(|end| end <= binding.bytes),
             "dense tensor exceeds layer slot"
         );
-        let slot = &self.slots[binding.slot.context("dense layer is resident")?];
+        let slot = &self.slots[self
+            .device_slot(layer)?
+            .context("dense layer is resident")?];
         Ok(slot.device.device_ptr(&self.upload).0 + offset as u64)
     }
 
@@ -1454,6 +1552,10 @@ impl DenseStreaming {
     }
 
     fn prefetch(&mut self, index: usize) -> Result<()> {
+        if self.zero_copy[index] {
+            // An in-place layer has no device slot; its read is demanded at its own `begin`.
+            return Ok(());
+        }
         let Some(slot_index) = self.layers[index].slot else {
             return Ok(());
         };
@@ -1581,6 +1683,7 @@ impl DenseStreaming {
     }
 
     pub(crate) fn begin(&mut self, layer: usize, stream: &Arc<CudaStream>) -> Result<()> {
+        let slot = self.device_slot(layer)?;
         #[cfg(test)]
         {
             self.begins += 1;
@@ -1589,15 +1692,59 @@ impl DenseStreaming {
         if self.layers[layer].host.is_none()
             && let Some(supply) = self.supply.as_ref()
         {
-            let loaded = self.layers[layer]
-                .slot
-                .is_some_and(|slot| self.slots[slot].loaded == Some(layer));
+            let loaded = slot.is_some_and(|slot| self.slots[slot].loaded == Some(layer));
             supply.visit(layer, loaded);
         }
         self.prefetch(layer)?;
-        if let Some(slot) = self.layers[layer].slot {
+        if let Some(slot) = slot {
             stream.wait(&self.slots[slot].ready)?;
         }
+        Ok(())
+    }
+
+    /// [`Self::begin`] for an in-place layer: the address of its bytes, which stay valid until
+    /// [`Self::end_in_place`]. The supply reads the layer on every visit; the address is the slot
+    /// of that read, published by the reader before `demand` returns.
+    pub(crate) fn begin_in_place(&mut self, layer: usize) -> Result<u64> {
+        ensure!(
+            self.zero_copy.get(layer).is_some_and(|&in_place| in_place),
+            "dense layer {layer} is not read in place"
+        );
+        if let Some(held) = self.bound[layer] {
+            bail!("dense in-place layer {layer} begins while it holds supply slot {held}");
+        }
+        self.pump_disk();
+        let supply = self
+            .supply
+            .as_ref()
+            .context("dense disk supply missing at an in-place layer")?;
+        let (base, slot) = supply.demand(layer)?;
+        self.bound[layer] = Some(slot);
+        // Test control: the slot frees at `begin`.
+        #[cfg(test)]
+        if IN_PLACE_SLOT_FREES_AT_BEGIN.load(std::sync::atomic::Ordering::SeqCst) {
+            supply.retire(layer, slot, &self.upload)?;
+        }
+        Ok(base as u64)
+    }
+
+    /// [`Self::end`] for an in-place layer begun with [`Self::begin_in_place`]. The slot frees
+    /// once the work this visit queued on `stream` has read it.
+    pub(crate) fn end_in_place(&mut self, layer: usize, stream: &Arc<CudaStream>) -> Result<()> {
+        let slot = self.bound[layer]
+            .take()
+            .context("dense in-place layer not bound")?;
+        // Test control: the slot freed at `begin`.
+        #[cfg(test)]
+        if IN_PLACE_SLOT_FREES_AT_BEGIN.load(std::sync::atomic::Ordering::SeqCst) {
+            self.pump_disk();
+            return Ok(());
+        }
+        self.supply
+            .as_ref()
+            .context("dense disk supply missing at an in-place layer")?
+            .retire(layer, slot, stream)?;
+        self.pump_disk();
         Ok(())
     }
 
@@ -1606,7 +1753,7 @@ impl DenseStreaming {
         {
             self.ends += 1;
         }
-        if let Some(slot) = self.layers[layer].slot {
+        if let Some(slot) = self.device_slot(layer)? {
             self.slots[slot].retired.record(stream)?;
             self.slots[slot].retired_valid = true;
             if let Some(next) = self.layers[layer].next {
