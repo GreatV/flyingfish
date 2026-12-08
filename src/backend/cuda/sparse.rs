@@ -136,12 +136,25 @@ pub fn triangle_voxels(
     capacity: usize,
     budget: [usize; 3],
 ) -> Result<TriangleVoxels> {
+    triangle_voxels_tiled(d, mesh, resolution, pad, capacity, budget, None)
+}
+
+/// `triangle_voxels` with the emission tile fixed to `tile` rows in place of the one the budget allows.
+pub fn triangle_voxels_tiled(
+    d: &Device,
+    mesh: &SparseMesh,
+    resolution: u32,
+    pad: u32,
+    capacity: usize,
+    budget: [usize; 3],
+    tile: Option<usize>,
+) -> Result<TriangleVoxels> {
     ensure!(
         resolution > 0 && resolution <= 2048 && pad < resolution.div_ceil(2),
         "invalid triangle voxel grid"
     );
     let mut mesh = VoxelMesh::upload(d, mesh, budget)?;
-    voxelize(d, &mut mesh, resolution, pad, capacity, budget)
+    voxelize(d, &mut mesh, resolution, pad, capacity, budget, tile)
 }
 
 fn voxelize(
@@ -151,6 +164,7 @@ fn voxelize(
     pad: u32,
     capacity: usize,
     budget: [usize; 3],
+    forced_tile: Option<usize>,
 ) -> Result<TriangleVoxels> {
     let face_count = mesh.face_count;
     let faces = face_count as usize;
@@ -208,8 +222,10 @@ fn voxelize(
         host_bytes as u64 <= host_available.saturating_sub(host_available / 16),
         "triangle emission host workspace {host_bytes} exceeds available {host_available}"
     );
-    let available = d.workspace_budget(budget[0], budget[1], budget[2], 0)?;
-    let tile = (available / 12).min(total);
+    let tile = match forced_tile {
+        Some(tile) => tile,
+        None => (d.workspace_budget(budget[0], budget[1], budget[2], 0)? / 12).min(total),
+    };
     ensure!(
         tile >= max_face && tile > 0,
         "triangle emission cannot fit its largest face ({max_face} rows)"
@@ -319,7 +335,7 @@ pub fn adaptive_mesh_support(
             "adaptive surface grid exhausted {attempt} attempts from {nominal} for {limit} sites"
         );
         attempt += 1;
-        let voxels = voxelize(d, &mut mesh, resolution, 3, capacity, budget)?;
+        let voxels = voxelize(d, &mut mesh, resolution, 3, capacity, budget, None)?;
         let rows = voxels.sites.coordinates().len();
         println!(
             "ADAPTIVE_SURFACE_GRID attempt={attempt} nominal={nominal} resolution={resolution} rows={rows} limit={limit}"

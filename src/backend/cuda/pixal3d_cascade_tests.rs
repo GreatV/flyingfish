@@ -804,8 +804,15 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
                     let largest = *voxels.face_counts.iter().max().context("no mesh faces")?;
                     let tile = usize::try_from(largest)?;
                     ensure!(tile < emissions, "mesh fixture fits in one tile");
-                    let tiled =
-                        triangle_voxels(&device, &mesh, grid, 3, emissions, [0, 0, 12 * tile])?;
+                    let tiled = super::super::sparse::triangle_voxels_tiled(
+                        &device,
+                        &mesh,
+                        grid,
+                        3,
+                        emissions,
+                        budget,
+                        Some(tile),
+                    )?;
                     ensure!(
                         tiled.face_counts == voxels.face_counts
                             && tiled.voxel_offsets == voxels.voxel_offsets
