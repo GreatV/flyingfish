@@ -1248,7 +1248,89 @@ fn index_tensor_dispatch_bounds() -> Result<()> {
         188,
         tensor_grid(8, 65_536, false)?
     ));
+    assert!(!tensor_selected(
+        &arch(121),
+        48,
+        tensor_grid(1, 12_224, false)?
+    ));
+    assert!(tensor_selected(
+        &arch(121),
+        48,
+        tensor_grid(1, 12_225, false)?
+    ));
+    assert!(!tensor_selected(
+        &arch(121),
+        48,
+        tensor_grid(1, 12_224, true)?
+    ));
+    assert!(tensor_selected(
+        &arch(121),
+        48,
+        tensor_grid(1, 12_225, true)?
+    ));
     assert!(!tensor_selected(&arch(89), u32::MAX, 1));
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn index_score_sm121_tensor_cubin_is_hmma_and_spill_free() -> Result<()> {
+    use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
+    let Some(bytes) = cubin::bytes("index_score", 121) else {
+        return Ok(());
+    };
+    let path = std::env::temp_dir().join(format!("index-score-sm121-{}.cubin", std::process::id()));
+    std::fs::write(&path, bytes).context("write index_score sm_121 cubin")?;
+    let sass_out = std::process::Command::new(cuobjdump_bin())
+        .arg("-sass")
+        .arg(&path)
+        .output()
+        .context("cuobjdump -sass")?;
+    let res_out = std::process::Command::new(cuobjdump_bin())
+        .arg("-res-usage")
+        .arg(&path)
+        .output()
+        .context("cuobjdump -res-usage")?;
+    let _ = std::fs::remove_file(&path);
+    ensure!(
+        sass_out.status.success(),
+        "cuobjdump -sass index_score sm_121 failed: {}",
+        String::from_utf8_lossy(&sass_out.stderr)
+    );
+    ensure!(
+        res_out.status.success(),
+        "cuobjdump -res-usage index_score sm_121 failed: {}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    let sass = String::from_utf8_lossy(&sass_out.stdout);
+    let usage = String::from_utf8_lossy(&res_out.stdout);
+    for symbol in [
+        "index_score_fp4_128_tensor_bf16",
+        "index_score_fp4_128_candidates_tensor_bf16",
+    ] {
+        let body =
+            function_sass(&sass, symbol).with_context(|| format!("sm_121 missing {symbol}"))?;
+        let ops = sass_ops(body);
+        let hmma = ops
+            .iter()
+            .filter(|op| op.starts_with("HMMA.16816."))
+            .count();
+        let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
+        let spills = ops
+            .iter()
+            .filter(|op| {
+                **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
+            })
+            .count();
+        let (reg, stack, local) = function_resources(&usage, symbol)?;
+        println!(
+            "INDEX_SCORE_SASS sm=121 {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+        );
+        ensure!(
+            hmma > 0 && ldsm > 0 && reg <= 255 && stack == 0 && local == 0 && spills == 0,
+            "sm_121 {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+        );
+    }
     Ok(())
 }
 
