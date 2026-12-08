@@ -649,15 +649,9 @@ extern "C" __global__ void vision_anchor_reinject_bf16(
     __nv_bfloat16 alpha = __float2bfloat16_rn(alpha_f32);
     uint32_t count = uint32_t(visual_rows) * width;
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256) {
-#if defined(__HIP__)
         __nv_bfloat16 scaled_gate = __hmul_rn(alpha, gates[i / width]);
         __nv_bfloat16 delta = __hmul_rn(scaled_gate, anchor[i]);
         states[i] = __hadd_rn(states[i], delta);
-#else
-        __nv_bfloat16 scaled_gate = __hmul(alpha, gates[i / width]);
-        __nv_bfloat16 delta = __hmul(scaled_gate, anchor[i]);
-        states[i] = __hadd(states[i], delta);
-#endif
     }
 }
 
@@ -1547,7 +1541,7 @@ extern "C" __global__ void chw_to_nhwc_scale_shift_bf16(
         const float v = input[uint64_t(c) * plane + hw];
         const __nv_bfloat16 x = __float2bfloat16_rn(v);
         if (!isfinite(v) || !isfinite(__bfloat162float(x))) { __trap(); return; }
-        output[i] = __hadd(__hmul(x, sc), sh);
+        output[i] = __hadd_rn(__hmul_rn(x, sc), sh);
     }
 }
 
@@ -1595,7 +1589,7 @@ extern "C" __global__ void diagonal_gaussian_patch_bn_f32(
         const __nv_bfloat16 half_lv = __hmul(half_bf16, lv_clamped);
         const __nv_bfloat16 std_val = __float2bfloat16_rn(expf(__bfloat162float(half_lv)));
         const __nv_bfloat16 u = noise_nchw[uint64_t(c) * uint64_t(height) * width + hw_in];
-        const __nv_bfloat16 z = __hadd(mean, __hmul(std_val, u));
+        const __nv_bfloat16 z = __hadd_rn(mean, __hmul_rn(std_val, u));
         const __nv_bfloat16 var_eps = __hadd(running_var[c_bn], eps_bf16);
         const __nv_bfloat16 bn_std = __float2bfloat16_rn(sqrtf(__bfloat162float(var_eps)));
         const __nv_bfloat16 z_centered = __hsub(z, running_mean[c_bn]);

@@ -18,9 +18,9 @@ __device__ __forceinline__ __nv_bfloat16 store_half(float value, unsigned* fault
 }
 }
 #define __float2bfloat16(v) tree_meta::store_half((v), fault)
-#define __hmul(a, b) tree_meta::store_half(tree_meta::load_half(a) * tree_meta::load_half(b), fault)
-#define __hadd(a, b) tree_meta::store_half(tree_meta::load_half(a) + tree_meta::load_half(b), fault)
-#define __hsub(a, b) tree_meta::store_half(tree_meta::load_half(a) - tree_meta::load_half(b), fault)
+#define __hmul_rn(a, b) tree_meta::store_half(tree_meta::load_half(a) * tree_meta::load_half(b), fault)
+#define __hadd_rn(a, b) tree_meta::store_half(tree_meta::load_half(a) + tree_meta::load_half(b), fault)
+#define __hsub_rn(a, b) tree_meta::store_half(tree_meta::load_half(a) - tree_meta::load_half(b), fault)
 #endif
 
 namespace tree_meta {
@@ -87,8 +87,8 @@ extern "C" __global__ void tree_rope_kv(__nv_bfloat16* __restrict__ qkv,
     const float angle = float(positions[row]) * (1.f / powf(theta, float(2 * d) / 128));
     const __nv_bfloat16 c = __float2bfloat16(cosf(angle)), s = __float2bfloat16(sinf(angle));
     const __nv_bfloat16 a = qkv[off], b = qkv[off + 64];
-    const __nv_bfloat16 x = __hsub(__hmul(a, c), __hmul(b, s));
-    const __nv_bfloat16 y = __hadd(__hmul(b, c), __hmul(a, s));
+    const __nv_bfloat16 x = __hsub_rn(__hmul_rn(a, c), __hmul_rn(b, s));
+    const __nv_bfloat16 y = __hadd_rn(__hmul_rn(b, c), __hmul_rn(a, s));
     qkv[off] = x;
     qkv[off + 64] = y;
     if (head >= 16) {

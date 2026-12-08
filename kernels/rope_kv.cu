@@ -39,8 +39,8 @@ extern "C" __global__ void rope_kv(__nv_bfloat16* __restrict__ qkv,
         __nv_bfloat16 s = __float2bfloat16(sinf(angle));
         __nv_bfloat16 a = qkv[off];
         __nv_bfloat16 b = qkv[off + half];
-        __nv_bfloat16 x = __hsub(__hmul(a, c), __hmul(b, s));
-        __nv_bfloat16 y = __hadd(__hmul(b, c), __hmul(a, s));
+        __nv_bfloat16 x = __hsub_rn(__hmul_rn(a, c), __hmul_rn(b, s));
+        __nv_bfloat16 y = __hadd_rn(__hmul_rn(b, c), __hmul_rn(a, s));
         qkv[off] = x;
         qkv[off + half] = y;
         if (head >= q_heads) {

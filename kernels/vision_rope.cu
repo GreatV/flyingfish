@@ -56,10 +56,10 @@ extern "C" __global__ void vision_axial_rope_prepare_bf16(
         k_out[target] = vision_rope_store_f16_checked(k_rot);
 #else
         const __nv_bfloat16 cosine = table[angle], sine = table[angle + 1];
-        q_out[i] = __hadd(__hmul(q[i], cosine),
-            __hmul(__float2bfloat16_rn(sign * __bfloat162float(q[other])), sine));
-        k_out[target] = __hadd(__hmul(k[i], cosine),
-            __hmul(__float2bfloat16_rn(sign * __bfloat162float(k[other])), sine));
+        q_out[i] = __hadd_rn(__hmul_rn(q[i], cosine),
+            __hmul_rn(__float2bfloat16_rn(sign * __bfloat162float(q[other])), sine));
+        k_out[target] = __hadd_rn(__hmul_rn(k[i], cosine),
+            __hmul_rn(__float2bfloat16_rn(sign * __bfloat162float(k[other])), sine));
 #endif
         v_out[target] = v[i];
     }
