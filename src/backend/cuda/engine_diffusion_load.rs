@@ -1,0 +1,1257 @@
+//! Clover and DiffusionGemma canvas loading and policy validation.
+use super::super::*;
+#[cfg(test)]
+use super::{CloverCapture, CloverPolicyStep};
+use super::{CloverState, DISK_MARK, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS};
+use crate::backend::cuda::{cubin, moe::RouteOps, ops::CommonOpsRef, weights::DiffusionWeights};
+use crate::backend::gpu::DevicePtr;
+use anyhow::{Context, Result, ensure};
+use cudarc::cublas::CudaBlas;
+use half::bf16;
+use std::collections::VecDeque;
+
+impl Engine {
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn validate_canvas_reference(
+        &mut self,
+        reference: &std::path::Path,
+    ) -> Result<usize> {
+        let frozen: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(reference.join("FROZEN.json"))?)?;
+        let data = std::fs::read(reference.join("inputs.safetensors"))?;
+        let inputs = safetensors::SafeTensors::deserialize(&data)?;
+        let integers = |name: &str| -> Result<Vec<i32>> {
+            let value = inputs.tensor(name)?;
+            ensure!(
+                value.dtype() == safetensors::Dtype::I32,
+                "Runner FAIL canonical input dtype"
+            );
+            Ok(value
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| i32::from_le_bytes(*v))
+                .collect())
+        };
+        let mut defects = 0;
+        for case in frozen["cases"]
+            .as_array()
+            .context("Runner FAIL canonical cases")?
+        {
+            self.reset()?;
+            self.generation_request(case["maximum"].as_u64().unwrap() as usize, false, false)?;
+            let rows = case["prompt"].as_array().unwrap().len() % 32;
+            let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+            let Program::Clover(state) = &mut runtime.program else {
+                anyhow::bail!("Runner FAIL canonical payload");
+            };
+            state
+                .forward
+                .prepare_causal_rows(&self.device, if rows == 0 { 32 } else { rows as u32 })?;
+            for call in frozen["calls"]
+                .as_array()
+                .context("Runner FAIL canonical calls")?
+                .iter()
+                .filter(|call| call["case"] == case["tag"])
+            {
+                let key = call["key"].as_str().unwrap();
+                let tokens = integers(&format!("{key}.tokens"))?;
+                if call["preview"] == false {
+                    let tokens: Vec<_> = tokens.into_iter().map(|id| id as u32).collect();
+                    for chunk in tokens.chunks(32) {
+                        self.diffusion_encoder_chunk(chunk)?;
+                    }
+                } else {
+                    let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+                    runtime.produced = call["length"].as_u64().unwrap() as usize;
+                    let Program::Clover(state) = &mut runtime.program else {
+                        unreachable!();
+                    };
+                    self.device
+                        .stream
+                        .memcpy_htod(&tokens, &mut state.sampler.block)?;
+                    self.canvas_forward()?;
+                    self.capture_clover("raw", None)?;
+                }
+            }
+            let runtime = self.diffusion.as_ref().context("canvas runtime missing")?;
+            let Program::Clover(state) = &runtime.program else {
+                unreachable!();
+            };
+            let capture = state
+                .capture
+                .as_ref()
+                .context("Runner FAIL canonical capture missing")?;
+            defects += capture.defects.len() + usize::from(!capture.control);
+            std::fs::write(
+                capture.directory().join("result.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                "mode":"canonical","case":case["tag"],"prompt":case["prompt"],"position":self.position}))?,
+            )?;
+            println!(
+                "CLOVER_GENERATION_CANONICAL case={} calls={} cache_defects={} control={}",
+                case["tag"],
+                capture.calls.len(),
+                capture.defects.len(),
+                capture.control
+            );
+        }
+        defects += self.validate_clover_policy()?;
+        let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+        let saved = (
+            runtime.prefix,
+            runtime.terminal,
+            std::mem::take(&mut runtime.pending),
+        );
+        runtime.prefix = self.capacity;
+        runtime.terminal = false;
+        runtime.pending.extend([17, 19]);
+        let first = self.decode_diffusion(false);
+        let second = self.decode_diffusion(false);
+        let exhausted = self.decode_diffusion(false);
+        let valid =
+            first.is_ok_and(|id| id == 17) && second.is_ok_and(|id| id == 19) && exhausted.is_err();
+        let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+        (runtime.prefix, runtime.terminal, runtime.pending) = saved;
+        defects += usize::from(!valid);
+        println!(
+            "CLOVER_CANVAS_QUEUE_BOUNDARY {} returned=2 exhausted_capacity_rejected={}",
+            if valid { "PASS" } else { "DEFECT" },
+            exhausted.is_err()
+        );
+        Ok(defects)
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    fn validate_clover_policy(&mut self) -> Result<usize> {
+        use crate::backend::cuda::sample::tests::{
+            expected_fill, histogram, integer_values, restore,
+        };
+        let fixture = crate::backend::cuda::moe::reference::CloverMoeFixture::open_named(
+            "sampling.safetensors",
+        )?;
+        ensure!(
+            fixture.table["bounds"]
+                == serde_json::json!({"logit_bits":0,"ids":0,"pending":0,"counts":0,"returned":0}),
+            "Runner FAIL fixed policy bounds"
+        );
+        let mut defects = 0;
+        let raw = fixture.values("raw")?;
+        for case in fixture.table["penalty_cases"]
+            .as_array()
+            .context("Runner FAIL penalty cases")?
+        {
+            self.reset()?;
+            let tag = case["tag"].as_str().unwrap();
+            let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+            let Program::Clover(state) = &mut runtime.program else {
+                unreachable!();
+            };
+            restore(&mut state.sampler, &fixture, case, &serde_json::Value::Null)?;
+            self.device.stream.memcpy_htod(&raw, &mut state.logits)?;
+            self.canvas_sample(1)?;
+            let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+            let Program::Clover(state) = &mut runtime.program else {
+                unreachable!();
+            };
+            let mut expected = raw.clone();
+            for (index, value) in integer_values(&fixture, &format!("{tag}.patch_ids"))?
+                .into_iter()
+                .zip(fixture.values(&format!("{tag}.patch_values"))?)
+            {
+                expected[index as usize] = value;
+            }
+            let (block, pending) = expected_fill(&fixture, tag)?;
+            let s = &self.device.stream;
+            let valid = s
+                .clone_dtoh(&state.logits)?
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.iter().map(|v| v.to_bits()))
+                && s.clone_dtoh(&state.sampler.picks)?
+                    == integer_values(&fixture, &format!("{tag}.picks"))?
+                && s.clone_dtoh(&state.sampler.block)? == block
+                && s.clone_dtoh(&state.sampler.pending)? == pending
+                && s.clone_dtoh(&state.sampler.counts)?
+                    == histogram(
+                        &fixture,
+                        &format!("{tag}.counts"),
+                        self.model_spec.vocab as usize,
+                    )?;
+            defects += usize::from(!valid);
+            println!(
+                "CLOVER_DRIVER_PENALTY {} tag={tag} logit_bits_exact={valid}",
+                if valid { "PASS" } else { "DEFECT" }
+            );
+        }
+        for case in fixture.table["policy_cases"]
+            .as_array()
+            .context("Runner FAIL policy cases")?
+        {
+            self.reset()?;
+            let tag = case["tag"].as_str().unwrap();
+            let maximum = case["maximum"].as_u64().unwrap() as usize;
+            self.generation_request(maximum, false, false)?;
+            let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+            let Program::Clover(state) = &mut runtime.program else {
+                unreachable!();
+            };
+            state.forward.prepare_causal_rows(&self.device, 3)?;
+            let literal_mask =
+                self.device
+                    .stream
+                    .clone_dtoh(&state.sampler.block.slice(..1))?[0] as u32;
+            self.diffusion_encoder_chunk(&[literal_mask, 17, 17])?;
+            let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+            let Program::Clover(state) = &mut runtime.program else {
+                unreachable!();
+            };
+            let capture = state.capture.take();
+            let mut steps = VecDeque::new();
+            for event in case["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["kind"] == "fill")
+            {
+                let key = event["key"].as_str().unwrap();
+                steps.push_back(CloverPolicyStep {
+                    picks: integer_values(&fixture, &format!("{key}.picks"))?,
+                    confidence: fixture.values(&format!("{key}.confidence"))?,
+                    block: integer_values(&fixture, &format!("{key}.block"))?,
+                    pending: integer_values(&fixture, &format!("{key}.pending"))?
+                        .into_iter()
+                        .map(|v| v as u8)
+                        .collect(),
+                });
+            }
+            state.policy = Some(steps);
+            let mut returned = Vec::new();
+            let result: Result<()> = (|| {
+                loop {
+                    self.canvas_step_forced(None, None)?;
+                    let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+                    returned.extend(runtime.pending.drain(..));
+                    if runtime.terminal {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+            let Program::Clover(state) = &mut runtime.program else {
+                unreachable!();
+            };
+            state.capture = capture;
+            let exhausted = state.policy.take().unwrap().is_empty();
+            let last = case["events"].as_array().unwrap().last().unwrap();
+            let counts = histogram(
+                &fixture,
+                &format!("{}.counts", last["key"].as_str().unwrap()),
+                self.model_spec.vocab as usize,
+            )?;
+            let expected: Vec<_> = integer_values(&fixture, &format!("{tag}.returned"))?
+                .into_iter()
+                .map(|v| v as u32)
+                .collect();
+            let valid = result.is_ok()
+                && exhausted
+                && returned == expected
+                && self.device.stream.clone_dtoh(&state.sampler.counts)? == counts
+                && self.position == 3 + 32 * (maximum.div_ceil(32) - 1);
+            defects += usize::from(!valid);
+            println!(
+                "CLOVER_DRIVER_POLICY {} tag={tag} returned={} position={} error={:?}",
+                if valid { "PASS" } else { "DEFECT" },
+                returned.len(),
+                self.position,
+                result.err()
+            );
+        }
+        Ok(defects)
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture_clover(&mut self, phase: &str, host: Option<&[u32]>) -> Result<()> {
+        use safetensors::Dtype;
+        let runtime = self.diffusion.as_mut().context("canvas runtime missing")?;
+        let Program::Clover(state) = &mut runtime.program else {
+            return Ok(());
+        };
+        let Some(capture) = &mut state.capture else {
+            return Ok(());
+        };
+        let s = &self.device.stream;
+        let bytes = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let integers = |values: &[i32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        match phase {
+            "causal" => {
+                let tokens: Vec<i32> = match host {
+                    Some(ids) => ids.iter().map(|&v| v as i32).collect(),
+                    None => s.clone_dtoh(&state.sampler.block)?,
+                };
+                let rows = tokens.len();
+                let image = state.forward.committed_image(&self.device)?;
+                capture.committed = image
+                    .iter()
+                    .map(|cache| {
+                        cache
+                            .iter()
+                            .map(|(name, values)| {
+                                (name.clone(), values.iter().map(|v| v.to_bits()).collect())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut tensors = vec![(
+                    "tokens".to_owned(),
+                    vec![1, rows],
+                    integers(&tokens),
+                    Dtype::I32,
+                )];
+                for (index, cache) in image.iter().enumerate() {
+                    for (name, values) in cache {
+                        ensure!(
+                            values.iter().all(|v| v.is_finite()),
+                            "Runner FAIL nonfinite Clover cache"
+                        );
+                        let (name, shape) = match name.as_str() {
+                            "state_ssm" => ("ssm", vec![1, 32, 128, 128]),
+                            "state_conv" => ("conv", vec![1, 8192, 3]),
+                            "state_key" => ("key", vec![1, 2, runtime.prefix, 256]),
+                            "state_value" => ("value", vec![1, 2, runtime.prefix, 256]),
+                            _ => anyhow::bail!("Runner FAIL unknown Clover cache field"),
+                        };
+                        tensors.push((
+                            format!("cache.layer{index}.{name}"),
+                            shape,
+                            bytes(values),
+                            Dtype::F32,
+                        ));
+                    }
+                }
+                let key = format!("call{:04}", capture.calls.len());
+                capture.save(
+                    &format!("{key}.safetensors"),
+                    tensors.iter().map(|(n, shape, data, dtype)| {
+                        (n.as_str(), shape.clone(), data.clone(), *dtype)
+                    }),
+                )?;
+                capture
+                    .calls
+                    .push(serde_json::json!({"key":key,"preview":false,
+                    "prefix":runtime.prefix - rows,"rows":rows,"tier_counts":state.forward.counts}));
+            }
+            "raw" => {
+                let image = state.forward.committed_image(&self.device)?;
+                let image: Vec<std::collections::BTreeMap<String, Vec<u32>>> = image
+                    .iter()
+                    .map(|cache| {
+                        cache
+                            .iter()
+                            .map(|(name, values)| {
+                                (name.clone(), values.iter().map(|v| v.to_bits()).collect())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let unchanged = image == capture.committed;
+                if !unchanged {
+                    capture
+                        .defects
+                        .push("preview changed committed state".into());
+                }
+                if !capture.control_attempted {
+                    capture.control_attempted = true;
+                    capture.control = state.forward.preview_commit_control(&self.device)?;
+                    if !capture.control {
+                        capture
+                            .defects
+                            .push("preview commit control escaped".into());
+                    }
+                }
+                let key = format!("call{:04}", capture.calls.len());
+                let tokens = s.clone_dtoh(&state.sampler.block)?;
+                let logits = s.clone_dtoh(&state.forward.logits)?;
+                let upcast = s.clone_dtoh(&state.logits)?;
+                ensure!(
+                    logits.iter().all(|v| v.to_f32().is_finite())
+                        && upcast.iter().all(|v| v.is_finite()),
+                    "Runner FAIL nonfinite Clover logits"
+                );
+                let upcast_exact = upcast
+                    .iter()
+                    .zip(&logits)
+                    .all(|(a, b)| a.to_bits() == b.to_f32().to_bits());
+                if !upcast_exact {
+                    capture.defects.push("BF16 upcast differs".into());
+                }
+                capture.save(
+                    &format!("{key}.safetensors"),
+                    [
+                        ("tokens", vec![1, 32], integers(&tokens), Dtype::I32),
+                        (
+                            "logits",
+                            vec![32, self.model_spec.vocab as usize],
+                            logits.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                            Dtype::BF16,
+                        ),
+                    ],
+                )?;
+                capture.calls.push(
+                    serde_json::json!({"key":key,"preview":true,"prefix":runtime.prefix,"rows":32,
+                    "length":runtime.produced,"committed_unchanged":unchanged,"tier_counts":state.forward.counts,"upcast_exact":upcast_exact}),
+                );
+            }
+            "fill" => {
+                let call = capture
+                    .calls
+                    .last()
+                    .context("Runner FAIL fill without preview")?;
+                let key = call["key"].as_str().context("Runner FAIL capture key")?;
+                let picks = s.clone_dtoh(&state.sampler.picks)?;
+                let probabilities = s.clone_dtoh(&state.sampler.probabilities)?;
+                let confidence: Vec<_> = picks
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &id)| {
+                        probabilities[row * self.model_spec.vocab as usize + id as usize]
+                    })
+                    .collect();
+                let logits = s.clone_dtoh(&state.logits)?;
+                let raw = s.clone_dtoh(&state.forward.logits)?;
+                let mut indices = Vec::new();
+                let mut values = Vec::new();
+                for (index, (&value, original)) in logits.iter().zip(raw).enumerate() {
+                    if value.to_bits() != original.to_f32().to_bits() {
+                        indices.push(i32::try_from(index)?);
+                        values.push(value);
+                    }
+                }
+                capture.save(
+                    &format!("{key}.policy.safetensors"),
+                    [
+                        (
+                            "penalty_indices",
+                            vec![indices.len()],
+                            integers(&indices),
+                            Dtype::I32,
+                        ),
+                        (
+                            "penalty_values",
+                            vec![values.len()],
+                            bytes(&values),
+                            Dtype::F32,
+                        ),
+                        ("picks", vec![32], integers(&picks), Dtype::I32),
+                        ("confidence", vec![32], bytes(&confidence), Dtype::F32),
+                    ],
+                )?;
+                let block = s.clone_dtoh(&state.sampler.block)?;
+                let pending: Vec<_> = s
+                    .clone_dtoh(&state.sampler.pending)?
+                    .into_iter()
+                    .map(i32::from)
+                    .collect();
+                let counts = s.clone_dtoh(&state.sampler.counts)?;
+                let control = s.clone_dtoh(&state.sampler.state)?;
+                let count_bytes = counts.iter().flat_map(|v| v.to_le_bytes()).collect();
+                capture.save(
+                    &format!("{key}.fill.safetensors"),
+                    [
+                        ("block", vec![1, 32], integers(&block), Dtype::I32),
+                        ("pending", vec![1, 32], integers(&pending), Dtype::I32),
+                        ("counts", vec![counts.len()], count_bytes, Dtype::U32),
+                    ],
+                )?;
+                capture.calls.last_mut().unwrap()["state"] = serde_json::json!(control);
+            }
+            "commit" => {
+                let control = s.clone_dtoh(&state.sampler.state)?;
+                let returned = s.clone_dtoh(&state.sampler.block.slice(..control[1] as usize))?;
+                let call = capture
+                    .calls
+                    .last_mut()
+                    .context("Runner FAIL commit without preview")?;
+                call["commit"] = serde_json::json!({"state":control,"returned":returned,
+                    "produced":runtime.produced,"terminal":runtime.terminal});
+            }
+            _ => anyhow::bail!("Runner FAIL unknown Clover capture phase"),
+        }
+        capture.metadata()
+    }
+
+    pub(crate) fn generation_request(
+        &mut self,
+        count: usize,
+        ignore_eos: bool,
+        graph: bool,
+    ) -> Result<()> {
+        if self.diffusion.is_some() {
+            ensure!(!graph, "canvas graph execution is not bound");
+        }
+        if let Some(runtime) = &mut self.diffusion
+            && let Program::Clover(_) = &runtime.program
+        {
+            ensure!(
+                count > 0 && count <= self.model_spec.max_position as usize,
+                "Clover response limit outside model capacity"
+            );
+            ensure!(
+                !ignore_eos,
+                "Clover generation requires the published EOS policy"
+            );
+            ensure!(
+                self.position == 0 && runtime.limit.is_none(),
+                "Clover generation requires reset"
+            );
+            runtime.limit = Some(count);
+            runtime.produced = 0;
+            runtime.terminal = false;
+            #[cfg(test)]
+            if let Program::Clover(state) = &mut runtime.program
+                && let Some(capture) = &mut state.capture
+            {
+                capture.request += 1;
+                capture.calls.clear();
+                capture.committed.clear();
+                capture.control = false;
+                capture.control_attempted = false;
+                capture.defects.clear();
+                std::fs::create_dir(capture.directory())?;
+            }
+        }
+        if let Some(runtime) = &mut self.diffusion
+            && let Program::Gemma(state) = &mut runtime.program
+        {
+            state.ignore_eos = ignore_eos;
+            state.requested = count;
+            // Necessary condition at request time (the prompt length is only
+            // known at prefill, which carries the full extent check).
+            let canvas = self.diffusion_canvas()?;
+            let canvases = count.div_ceil(canvas);
+            let span = canvases
+                .checked_mul(canvas)
+                .context("canvas extent overflow")?;
+            ensure!(
+                span <= self.capacity,
+                "requested canvases exceed KV capacity {} ({} x {} canvas)",
+                self.capacity,
+                canvases,
+                canvas
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation_request_for_test(
+        &mut self,
+        count: usize,
+        ignore_eos: bool,
+    ) -> Result<()> {
+        self.generation_request(count, ignore_eos, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diffusion_requested_for_test(&self) -> Option<usize> {
+        self.diffusion.as_ref().and_then(|runtime| {
+            if let Program::Gemma(state) = &runtime.program {
+                Some(state.requested)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(in super::super) fn load_clover(
+        dir: &std::path::Path,
+        ordinal: usize,
+        capacity: usize,
+        requested_chunk: Option<usize>,
+        mut settings: Settings,
+        model_spec: crate::model_spec::ModelSpec,
+    ) -> Result<Self> {
+        let runtime_dir = settings
+            .runtime_dir
+            .take()
+            .context("Clover setup requires Settings.runtime_dir")?;
+        let started = std::time::Instant::now();
+        ensure!(
+            requested_chunk.is_none_or(|n| n == 32),
+            "Clover causal chunk must be 32"
+        );
+        ensure!(
+            capacity >= 32 && capacity <= model_spec.max_position as usize,
+            "Clover capacity outside model bounds"
+        );
+        ensure!(
+            settings.draft_model.is_none() && !settings.prefix_cache,
+            "Clover draft and prefix-cache execution are not bound"
+        );
+        ensure!(
+            settings.kv_format == crate::kv::KvFormat::Bf16,
+            "Clover KV storage requires BF16"
+        );
+        let device = Device::new(ordinal)?;
+        let (free, _) = device.ctx.mem_get_info()?;
+        let work = super::Work::new(&device.stream, &model_spec, 1)?;
+        let state = super::super::super::state::StateStore::empty(capacity)?;
+        let budget = settings
+            .device_budget_gib
+            .map(|n| n << 30)
+            .unwrap_or(free as u64)
+            .min(free as u64)
+            .checked_sub(
+                work.bytes() as u64
+                    + crate::backend::cuda::blas::Blas::initial_lt_workspace_bytes(
+                        &device.info.arch,
+                    ) as u64,
+            )
+            .context("Clover base workspace exceeds device budget")?;
+        let policy = crate::model_spec::BlockGeneration::read(dir)?;
+        let forward = crate::backend::cuda::block::BlockForward::load(
+            &device,
+            dir,
+            &runtime_dir,
+            u32::try_from(capacity)?,
+            Some(budget),
+        )?;
+        let sampler = crate::backend::cuda::sample::BlockSampler::prepare(&device, policy)?;
+        let logits = device.stream.alloc_zeros(32 * model_spec.vocab as usize)?;
+        let upcast =
+            cubin::module(&device.ctx, "vision_ops")?.load_function("vision_upcast_f32")?;
+        let runtime = Runtime {
+            program: Program::Clover(Box::new(CloverState {
+                forward,
+                sampler,
+                logits,
+                upcast,
+                #[cfg(test)]
+                capture: std::env::var_os("FF_CLOVER_CAPTURE").map(|root| CloverCapture {
+                    root: root.into(),
+                    request: 0,
+                    calls: Vec::new(),
+                    committed: Vec::new(),
+                    control: false,
+                    control_attempted: false,
+                    defects: Vec::new(),
+                }),
+                #[cfg(test)]
+                policy: None,
+            })),
+            prefix: 0,
+            pending: VecDeque::new(),
+            canvas: 32,
+            limit: None,
+            produced: 0,
+            terminal: false,
+        };
+        Self::from_canvas(
+            device,
+            model_spec,
+            settings,
+            (capacity, started, runtime_dir),
+            runtime,
+            state,
+            work,
+        )
+    }
+
+    fn from_canvas(
+        device: Device,
+        model_spec: crate::model_spec::ModelSpec,
+        settings: Settings,
+        setup: (usize, std::time::Instant, std::path::PathBuf),
+        runtime: Runtime,
+        state: super::super::super::state::StateStore,
+        work: super::Work,
+    ) -> Result<Self> {
+        let (capacity, started, runtime_dir) = setup;
+        let canvas = runtime.canvas;
+        let config = model_spec.config();
+        let s = &device.stream;
+        let ops = crate::backend::cuda::ops::Ops::new_with_swiglu_rounding(
+            &device.ctx,
+            model_spec.swiglu_rounding(),
+        )?;
+        let closure = std::rc::Rc::new(super::super::super::closure::Closure::new(
+            false,
+            "Canvas setup".into(),
+        ));
+        #[cfg(feature = "cuda")]
+        let mut blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
+        #[cfg(feature = "rocm")]
+        let mut blas = Blas::new(s.clone())?;
+        blas.bind_invariant(&device.ctx, 1)?;
+        let mut engine = Self {
+            #[cfg(test)]
+            capture_fail_after_layer: None,
+            #[cfg(test)]
+            capture_fail_stage: None,
+            #[cfg(test)]
+            flint_window_capture: None,
+            #[cfg(test)]
+            moe_test_ffn: None,
+            #[cfg(test)]
+            flint_legacy_overflow_prefill: false,
+            qwen_device_prefix: false,
+            forward_rows: (1..=canvas).collect(),
+            graphs: Vec::new(),
+            closure,
+            graph: None,
+            poisoned: false,
+            spec_budget: settings.spec_budget,
+            spec_graph: settings.spec_graph,
+            tree_builder: settings.tree_builder,
+            compare_builders: false,
+            profile_rounds: false,
+            runtime: runtime_dir,
+            spec: None,
+            hidden_capture: None,
+            qwen: None,
+            deepseek_mixer: None,
+            deepseek_ffn: None,
+            deepseek_engram: None,
+            recurrent: None,
+            diffusion: Some(runtime),
+            hc: None,
+            glm_dsa: None,
+            moe: None,
+            moe_slots: None,
+            moe_prefill: None,
+            flint_frozen_decode_length: false,
+            #[cfg(feature = "cuda")]
+            mtp: None,
+            #[cfg(feature = "cuda")]
+            mtp_state: None,
+            #[cfg(feature = "cuda")]
+            mtp_epoch: 0,
+            images: None,
+            weights: crate::backend::cuda::weights::Weights {
+                embed: None,
+                layers: Vec::new(),
+                norm: None,
+                head: s.alloc_zeros::<bf16>(0)?,
+                bytes: 0,
+            },
+            catalog: None,
+            dense_graphs: Vec::new(),
+            state,
+            capture_checkpoint: None,
+            work,
+            ops,
+            blas,
+            flash: None,
+            decode: None,
+            logits_f32: None,
+            device,
+            config,
+            model_spec,
+            capacity,
+            chunk: canvas,
+            workspace_rows: canvas,
+            trace_layer: 0,
+            position: 0,
+            #[cfg(feature = "cuda")]
+            prefix_identity: None,
+            #[cfg(feature = "cuda")]
+            prefix_identity_load_ms: 0.0,
+            logits_cache: Default::default(),
+            committed_prefix_ids: Vec::new(),
+            pending_token: None,
+            resident_ids_len: 0,
+            last_input_kind: None,
+            #[cfg(test)]
+            diffusion_single_step: false,
+            #[cfg(test)]
+            diffusion_forced_draws: None,
+        };
+        engine.closure.freeze_fixed()?;
+        engine.reset()?;
+        engine.closure.ready(started)?;
+        Ok(engine)
+    }
+
+    pub(in super::super) fn load_diffusion(
+        dir: &std::path::Path,
+        ordinal: usize,
+        capacity: usize,
+        requested_chunk: Option<usize>,
+        mut settings: Settings,
+        model_spec: crate::model_spec::ModelSpec,
+    ) -> Result<Self> {
+        if model_spec.architecture == crate::model_spec::Architecture::Clover {
+            return Self::load_clover(
+                dir,
+                ordinal,
+                capacity,
+                requested_chunk,
+                settings,
+                model_spec,
+            );
+        }
+        let runtime_dir = settings
+            .runtime_dir
+            .take()
+            .context("DiffusionGemma setup requires Settings.runtime_dir")?;
+        let started = std::time::Instant::now();
+        let canvas = model_spec
+            .canvas_length
+            .context("DiffusionGemma canvas length missing")? as usize;
+        ensure!(
+            requested_chunk.is_none_or(|n| n == canvas),
+            "DiffusionGemma commit chunk is the canvas length {canvas}"
+        );
+        ensure!(
+            canvas < capacity && capacity <= model_spec.max_position as usize,
+            "DiffusionGemma capacity must cover one canvas beyond the prompt"
+        );
+        ensure!(
+            settings.draft_model.is_none() && !settings.prefix_cache,
+            "DiffusionGemma does not support draft or prefix-cache execution"
+        );
+        let diffusion_cfg = model_spec
+            .diffusion
+            .clone()
+            .context("DiffusionGemma sampler schedule missing")?;
+        let device = Device::new(ordinal)?;
+        let s = &device.stream;
+        let (free, _total) = device.ctx.mem_get_info()?;
+        let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
+        let manifest = mapped.manifest(&model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let hidden = model_spec.hidden as usize;
+        let vocab = model_spec.vocab as usize;
+        let moe = model_spec
+            .moe
+            .as_ref()
+            .context("DiffusionGemma MoE missing")?;
+        let expert_inter = moe.expert_intermediate as usize;
+        let weights = DiffusionWeights::load(dir, &model_spec, &device)?;
+        let ring = model_spec
+            .layers
+            .iter()
+            .filter_map(|l| l.sliding_window)
+            .map(|window| window as usize + canvas - 1)
+            .max()
+            .context("sliding window missing")?;
+        // Per-layer projection widths: sliding packs q|k|v, full packs q|k.
+        let (mut qkv_width, mut q_width, mut kv_width) = (0usize, 0usize, 0usize);
+        for layer in &model_spec.layers {
+            let geometry = layer.geometry.context("layer geometry missing")?;
+            let kvh = geometry.kv_heads.unwrap_or(model_spec.kv_heads) as usize;
+            qkv_width = qkv_width.max(
+                model_spec.q_heads as usize * geometry.head_dim as usize
+                    + kvh
+                        * geometry.head_dim as usize
+                        * (1 + usize::from(layer.sliding_window.is_some())),
+            );
+            q_width = q_width.max(model_spec.q_heads as usize * geometry.head_dim as usize);
+            kv_width = kv_width.max(kvh * geometry.head_dim as usize);
+        }
+        let mut tables = Vec::new();
+        for full in [false, true] {
+            let geometry = model_spec
+                .layers
+                .iter()
+                .find_map(|l| l.geometry.filter(|g| (g.head_dim == 512) == full))
+                .context("per-layer rope geometry missing")?;
+            tables.push(s.clone_htod(&geometry.rope.table(geometry.head_dim, capacity)?)?);
+        }
+        let rope_tables: [CudaSlice<bf16>; 2] = tables
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("two rope tables required"))?;
+        let flash_sliding_canvas = Flash::new_with_score(
+            s.clone(),
+            canvas,
+            model_spec.q_heads as usize,
+            model_spec.kv_heads as usize,
+            256,
+            crate::backend::cuda::flash::Score::from_tokens(1.0, None)?,
+            ring,
+        )?;
+        let flash_sliding_commit = Flash::new_with_score(
+            s.clone(),
+            canvas,
+            model_spec.q_heads as usize,
+            model_spec.kv_heads as usize,
+            256,
+            // from_tokens takes window TOKENS (minus one inside); the commit window
+            // in left-inclusive tokens is the sliding_window itself.
+            crate::backend::cuda::flash::Score::from_tokens(1.0, Some(ring - canvas + 1))?,
+            ring + canvas,
+        )?;
+        let flash_full = Flash::new_with_score(
+            s.clone(),
+            canvas,
+            model_spec.q_heads as usize,
+            2,
+            512,
+            crate::backend::cuda::flash::Score::from_tokens(1.0, None)?,
+            capacity,
+        )?;
+        let rope = cubin::module(&device.ctx, "rope")?;
+        let route_ops = RouteOps::new(&device.ctx, s, moe.experts, canvas)?;
+        let scratch_bytes =
+            crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+                canvas,
+                canvas,
+                moe.experts_per_tok as usize,
+                moe.experts as usize,
+                hidden,
+                (expert_inter, expert_inter),
+                (
+                    None,
+                    crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+                ),
+            )?;
+        let moe_scratch = s.alloc_zeros::<u8>(scratch_bytes as usize)?;
+        let moe_ops = crate::backend::cuda::moe::PrefillOps::new_with_boundaries(
+            &device.ctx,
+            s,
+            crate::model_spec::ExpertFormat::Bf16,
+            crate::model_spec::SwigluRounding::GeluTwice,
+            crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+        )?;
+
+        let gemm = CudaBlas::new(s.clone())?;
+        #[cfg(feature = "cuda")]
+        unsafe {
+            cudarc::cublas::sys::cublasSetMathMode(
+                *gemm.handle(),
+                cudarc::cublas::sys::cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+            )
+            .result()?;
+        }
+        let common = CommonOpsRef::new(&device.ctx)?;
+        let act = cubin::module(&device.ctx, "act")?;
+        let sample = cubin::module(&device.ctx, "sample")?;
+        let embed = cubin::module(&device.ctx, "embed")?;
+
+        let ones = vec![1u8; canvas];
+        let prev = vec![-1i32; canvas];
+        let intermediate = model_spec.intermediate as usize;
+        let read_scalar = |slice: &CudaSlice<bf16>| -> Result<f32> {
+            let host = s.clone_dtoh(&slice.slice(..1))?;
+            Ok(host[0].to_f32())
+        };
+        let mut decoder_scalars_host = Vec::with_capacity(model_spec.layers.len());
+        let mut encoder_scalars_host = Vec::with_capacity(model_spec.layers.len());
+        for i in 0..model_spec.layers.len() {
+            decoder_scalars_host.push(read_scalar(&weights.layers[i].layer_scalar)?);
+            encoder_scalars_host.push(read_scalar(&weights.encoder_scalars[i])?);
+        }
+        let mut runtime = GemmaState {
+            weights,
+            rope_tables,
+            flash_sliding_canvas,
+            flash_sliding_commit,
+            flash_full,
+            gemm,
+            route: route_ops,
+            moe: moe_ops,
+            rope_sliding: rope.load_function("qknorm_rope_table_kv")?,
+            rope_shared: rope.load_function("qknorm_rope_table_shared_kv")?,
+            softcap_f32: act.load_function("softcap_cast_f32")?,
+            residual_scale: act.load_function("residual_scale")?,
+            softmax: sample.load_function("softmax_rows_dual")?,
+            accept_scatter: sample.load_function("canvas_accept_scatter")?,
+            scaled_embed: embed.load_function("embed_scale_broadcast")?,
+            temperature: sample.load_function("temperature_scale_f32")?,
+            entropy: sample.load_function("row_entropy_f32")?,
+            accept: sample.load_function("entropy_bound_accept")?,
+            philox: sample.load_function("philox_uniform_ids")?,
+            categorical: sample.load_function("categorical_sample_rows")?,
+            stop: sample.load_function("canvas_stability_stop")?,
+            argmax: sample.load_function("argmax_rows_f32")?,
+            common,
+            unit: s.clone_htod(&vec![bf16::ONE; hidden])?,
+            ones: s.clone_htod(&ones)?,
+            meta: s.clone_htod(&[
+                0i32,
+                canvas as i32,
+                canvas as i32,
+                canvas as i32,
+                1,
+                0,
+                0,
+                0,
+            ])?,
+            x: s.alloc_zeros(canvas * hidden)?,
+            x2: s.alloc_zeros(canvas * hidden)?,
+            n: s.alloc_zeros(canvas * hidden)?,
+            qkv: s.alloc_zeros(canvas * qkv_width)?,
+            attn: s.alloc_zeros(canvas * q_width)?,
+            o: s.alloc_zeros(canvas * hidden)?,
+            norm_sum: s.alloc_zeros(canvas * hidden)?,
+            dense_gu: s.alloc_zeros(canvas * 2 * intermediate)?,
+            dense_act: s.alloc_zeros(canvas * intermediate)?,
+            dense_out: s.alloc_zeros(canvas * hidden)?,
+            x_dense: s.alloc_zeros(canvas * hidden)?,
+            x_experts: s.alloc_zeros(canvas * hidden)?,
+            dense_normed: s.alloc_zeros(canvas * hidden)?,
+            routed_normed: s.alloc_zeros(canvas * hidden)?,
+            summed: s.alloc_zeros(canvas * hidden)?,
+            prescale_out: s.alloc_zeros(canvas * hidden)?,
+            route_logits: s.alloc_zeros(canvas * moe.experts as usize)?,
+            route_ids: s.alloc_zeros(canvas * moe.experts_per_tok as usize)?,
+            route_weights: s.alloc_zeros(canvas * moe.experts_per_tok as usize)?,
+            routed: s.alloc_zeros(canvas * hidden)?,
+            cohort_scratch: moe_scratch,
+            mapped: None,
+            expert_gpu_slots: s.alloc_zeros(0)?,
+            expert_host: Vec::new(),
+            expert_disk: Vec::new(),
+            expert_tier: Vec::new(),
+            slot_generation: s.clone_htod(&vec![0u64; moe.experts as usize])?,
+            route_active: s.clone_htod(&vec![1u32; canvas * moe.experts_per_tok as usize])?,
+            route_gen: s.clone_htod(&vec![0u64; canvas * moe.experts_per_tok as usize])?,
+            staging_gu: s.alloc_zeros(0)?,
+            staging_dn: s.alloc_zeros(0)?,
+            wave_slots_gu: s.clone_htod(&vec![0u64; moe.experts as usize])?,
+            wave_slots_dn: s.clone_htod(&vec![0u64; moe.experts as usize])?,
+            wave_valid: s.clone_htod(&vec![0u32; moe.experts as usize])?,
+            wave_active: s.alloc_zeros(canvas * moe.experts_per_tok as usize)?,
+            shared_dummy_gate: s.alloc_zeros(expert_inter * hidden)?,
+            shared_dummy_down: s.alloc_zeros(hidden * expert_inter)?,
+            contributions: s.alloc_zeros(canvas * moe.experts_per_tok as usize * hidden)?,
+            route_done: s.alloc_zeros(canvas * moe.experts_per_tok as usize)?,
+            head_bf16: s.alloc_zeros(canvas * vocab)?,
+            logits: s.alloc_zeros(canvas * vocab)?,
+            processed: s.alloc_zeros(canvas * vocab)?,
+            probs: s.alloc_zeros(canvas * vocab)?,
+            categorical_counter: s.alloc_zeros(1)?,
+            categorical_history: s.alloc_zeros(vocab)?,
+            soft: s.alloc_zeros(canvas * vocab)?,
+            sc_pre: s.alloc_zeros(canvas * hidden)?,
+            sc_emb: s.alloc_zeros(canvas * hidden)?,
+            sc_act: s.alloc_zeros(canvas * intermediate)?,
+            sc_down: s.alloc_zeros(canvas * hidden)?,
+            sc_summed: s.alloc_zeros(canvas * hidden)?,
+            sc_post: s.alloc_zeros(canvas * hidden)?,
+            embed_x: s.alloc_zeros(canvas * hidden)?,
+            entropies: s.alloc_zeros(canvas)?,
+            accept_mask: s.clone_htod(&vec![0u8; canvas])?,
+            argmax_cur: s.clone_htod(&prev)?,
+            argmax_prev: s.clone_htod(&prev)?,
+            picks: s.alloc_zeros(canvas)?,
+            renoise: s.alloc_zeros(canvas)?,
+            canvas_ids: s.alloc_zeros(canvas)?,
+            commit_ids: s.alloc_zeros(canvas)?,
+            stop_flag: s.alloc_zeros(1)?,
+            stage_k: s.alloc_zeros(kv_width * (ring + canvas))?,
+            stage_v: s.alloc_zeros(kv_width * (ring + canvas))?,
+            zero: s.alloc_zeros(canvas * hidden)?,
+            position: s.clone_htod(&[0i32])?,
+            decoder_scalars_host,
+            encoder_scalars_host,
+            denoise_steps: diffusion_cfg.denoise_steps,
+            t_min: diffusion_cfg.t_min,
+            t_max: diffusion_cfg.t_max,
+            entropy_bound: diffusion_cfg.entropy_bound,
+            confidence: diffusion_cfg.confidence,
+            pad: diffusion_cfg.pad,
+            ignore_eos: false,
+            requested: 0,
+            #[cfg(test)]
+            tap_capture: None,
+            #[cfg(test)]
+            route_taps: Vec::new(),
+            seed: 0,
+            draws: 0,
+        };
+        let _ = &runtime.rope_tables;
+        let state = super::super::super::state::StateStore::new(&model_spec, capacity, s)?;
+        let work = super::Work::new(s, &model_spec, canvas)?;
+        let workspace_bytes = runtime
+            .workspace_bytes()?
+            .checked_add(state.bytes() as u64)
+            .and_then(|n| n.checked_add(work.bytes() as u64))
+            .and_then(|n| {
+                n.checked_add(
+                    (44 << 20)
+                        + crate::backend::cuda::blas::Blas::initial_lt_workspace_bytes(
+                            &device.info.arch,
+                        ) as u64,
+                )
+            })
+            .context("canvas fixed workspace bytes overflow")?;
+        // Shared model-tier planner: per-expert GPU slots, a cgroup-bounded
+        // host tier and the disk remainder, from the counted budget.
+        // The declared budget constrains the derivation; unset senses free.
+        let device_budget = settings
+            .device_budget_gib
+            .map(|gib| gib << 30)
+            .unwrap_or(free as u64)
+            .min(free as u64);
+        let resources = crate::experts::plan::BlockResources {
+            device_free_bytes: device_budget,
+            host_available_bytes: crate::backend::setup::host_memory(std::path::Path::new("/"))?,
+            device_work_bytes: workspace_bytes,
+            host_work_bytes: 256 << 20,
+            compute_units: u32::try_from(device.info.sms)?,
+            copy_engines: 2,
+            rows: canvas as u32,
+            staging_slots_max: STAGING_SLOTS as u32,
+        };
+        let residency =
+            crate::experts::plan::BlockResidency::new(&model_spec, &manifest, resources)?;
+        ensure!(
+            residency.dense.host_bytes == 0 && residency.dense.disk_bytes == 0,
+            "DiffusionGemma forward requires the derived dense-resident placement"
+        );
+        println!(
+            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} staging_slots={} budget_bytes={device_budget}",
+            residency.experts.prefill_staging_slots
+        );
+        let slots_per_layer = residency.experts.slots_per_layer.clone();
+        let host_blocks = residency.experts.host_blocks;
+        let slot_elems = 2 * expert_inter * hidden + hidden * expert_inter;
+        let slots_total: u32 = slots_per_layer.iter().sum();
+        let mut expert_gpu_slots = s.alloc_zeros::<bf16>(slots_total as usize * slot_elems)?;
+        let (gpu_base, _) = expert_gpu_slots.device_ptr(s);
+        let mut expert_slot_prefix = Vec::with_capacity(slots_per_layer.len() + 1);
+        let mut running = 0u32;
+        expert_slot_prefix.push(0);
+        for slots in &slots_per_layer {
+            running += slots;
+            expert_slot_prefix.push(running);
+        }
+        mapped.typed_headers()?;
+        // One fused expert tensor spans every expert of the layer; each tier
+        // source slices its own expert out of the mapping. gate_up holds
+        // experts x [2*inter, hidden]; down holds experts x [hidden, inter].
+        let gu_span = 2 * expert_inter * hidden * 2;
+        let dn_span = hidden * expert_inter * 2;
+        let expert_tensor = |name: &str| -> Result<(*const u8, usize)> {
+            let entry = manifest
+                .entries
+                .get(name)
+                .with_context(|| format!("expert tensor {name} missing from the manifest"))?;
+            let data = mapped.tensor_in_shard(&entry.shard, name)?.data();
+            let (pointer, length) = (data.as_ptr(), data.len());
+            ensure!(
+                length == moe.experts as usize * gu_span
+                    || length == moe.experts as usize * dn_span,
+                "expert tensor byte count mismatch for {name}: {length}"
+            );
+            Ok((pointer, length))
+        };
+        let mut expert_host: Vec<Vec<bf16>> = Vec::new();
+        let mut expert_disk = Vec::new();
+        // Per-(layer, expert) tier: the GPU slot index, HOST_MARK plus the
+        // arena index, or DISK_MARK plus the disk-record index.
+        let mut expert_tier = Vec::with_capacity(moe.experts as usize * model_spec.layers.len());
+        let mut host_used = 0u32;
+        let mut slot_fill = 0u32;
+        for (layer, slots) in slots_per_layer.iter().enumerate() {
+            for e in 0..moe.experts as usize {
+                let name_gu = format!("model.decoder.layers.{layer}.experts.gate_up_proj");
+                let name_dn = format!("model.decoder.layers.{layer}.experts.down_proj");
+                let (gu_ptr, _gu_len) = expert_tensor(&name_gu)?;
+                let (dn_ptr, _dn_len) = expert_tensor(&name_dn)?;
+                let gu_ptr = gu_ptr as usize + e * gu_span;
+                let dn_ptr = dn_ptr as usize + e * dn_span;
+                let gu_ptr = gu_ptr as *const u8;
+                let dn_ptr = dn_ptr as *const u8;
+                let (gu_len, dn_len) = (gu_span, dn_span);
+                if (e as u32) < *slots {
+                    expert_tier.push(slot_fill);
+                    let offset = slot_fill as usize * slot_elems;
+                    // Slot layout: gate_up bytes then down bytes.
+                    unsafe {
+                        let gu_slice =
+                            std::slice::from_raw_parts(gu_ptr as *const bf16, gu_len / 2);
+                        let dn_slice =
+                            std::slice::from_raw_parts(dn_ptr as *const bf16, dn_len / 2);
+                        s.memcpy_htod(
+                            gu_slice,
+                            &mut expert_gpu_slots.slice_mut(offset..offset + gu_len / 2),
+                        )?;
+                        s.memcpy_htod(
+                            dn_slice,
+                            &mut expert_gpu_slots
+                                .slice_mut(offset + gu_len / 2..offset + slot_elems),
+                        )?;
+                    }
+                    slot_fill += 1;
+                } else if host_used < host_blocks {
+                    expert_tier.push(HOST_MARK | host_used);
+                    let mut block = Vec::with_capacity(slot_elems);
+                    unsafe {
+                        block.extend_from_slice(std::slice::from_raw_parts(
+                            gu_ptr as *const bf16,
+                            gu_len / 2,
+                        ));
+                        block.extend_from_slice(std::slice::from_raw_parts(
+                            dn_ptr as *const bf16,
+                            dn_len / 2,
+                        ));
+                    }
+                    expert_host.push(block);
+                    host_used += 1;
+                } else {
+                    expert_tier.push(DISK_MARK | (expert_disk.len() as u32));
+                    expert_disk.push((gu_ptr, gu_len, dn_ptr, dn_len));
+                }
+            }
+        }
+        ensure!(
+            slot_fill == slots_total
+                && host_used == host_blocks
+                && expert_disk.len()
+                    == moe.experts as usize * model_spec.layers.len()
+                        - slots_total as usize
+                        - host_blocks as usize,
+            "DiffusionGemma tier assignment lost experts: slots={slot_fill}/{slots_total} host={host_used}/{host_blocks} disk={}",
+            expert_disk.len()
+        );
+        println!(
+            "DIFFUSION_TIER_PLAN slots_total={slots_total} slots_per_layer_max={} host_blocks={host_blocks} disk_experts={} slot_bytes={} dense_resident={} dense_host={} dense_disk={}",
+            slots_per_layer.iter().copied().max().unwrap_or(0),
+            expert_disk.len(),
+            residency.experts.slot_bytes(),
+            residency.dense.resident_bytes,
+            residency.dense.host_bytes,
+            residency.dense.disk_bytes,
+        );
+        let _ = gpu_base;
+        runtime.mapped = Some(mapped);
+        runtime.expert_gpu_slots = expert_gpu_slots;
+        runtime.expert_host = expert_host;
+        runtime.expert_disk = expert_disk;
+        runtime.expert_tier = expert_tier;
+        let staging = residency.experts.prefill_staging_slots as usize;
+        runtime.staging_gu = s.alloc_zeros(staging * 2 * expert_inter * hidden)?;
+        runtime.staging_dn = s.alloc_zeros(staging * hidden * expert_inter)?;
+        let runtime = Runtime {
+            program: Program::Gemma(Box::new(runtime)),
+            prefix: 0,
+            pending: VecDeque::new(),
+            canvas,
+            limit: None,
+            produced: 0,
+            terminal: false,
+        };
+        Self::from_canvas(
+            device,
+            model_spec,
+            settings,
+            (capacity, started, runtime_dir),
+            runtime,
+            state,
+            work,
+        )
+    }
+}
