@@ -68,7 +68,13 @@ impl CudaArchFilter {
 }
 
 fn cuda_arch_flag(module: &KernelModule, variant: CudaArchFilter, sm: u32) -> Option<String> {
-    if sm == 121 && module.name == "lowp_attention" && variant == CudaArchFilter::Any {
+    if sm == 121
+        && matches!(
+            (module.name, variant),
+            ("lowp_attention", CudaArchFilter::Any)
+                | ("nvfp4_linear_stripe", CudaArchFilter::Exact(121))
+        )
+    {
         return Some("--generate-code=arch=compute_89,code=sm_121".to_owned());
     }
     match (module.cuda_arch, variant) {
@@ -312,6 +318,22 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_rocm("moe_route"),
     KernelModule::cuda_rocm("norm").with_rocm_fp_contract("-ffp-contract=on"),
     KernelModule::cuda_only("nvfp4_linear"),
+    KernelModule::cuda_only("nvfp4_linear_stripe").with_variants(&[
+        variant(
+            "_tail",
+            &["--entries=nvfp4_gemv_stripe_tail"],
+            CudaArchFilter::Exact(89),
+            false,
+            false,
+        ),
+        variant(
+            "",
+            &["--entries=nvfp4_gemv_ada_stripe,nvfp4_gemv_stripe_tail"],
+            CudaArchFilter::Exact(121),
+            false,
+            false,
+        ),
+    ]),
     KernelModule::cuda_accel("nvfp4_sm90", 90),
     KernelModule::cuda_rocm("q38_common"),
     KernelModule::cuda_rocm("q38_vision_io"),

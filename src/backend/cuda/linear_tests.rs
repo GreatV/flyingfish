@@ -16,16 +16,20 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
-    let module = super::super::cubin::module(&d.ctx, "nvfp4_linear")?;
-    let parent_kernel = module.load_function("nvfp4_gemv_bf16")?;
-    let stripe = NvFp4Ops::load_ada_stripe(&d.ctx, &module)?.context("requires Ada")?;
-    let pick = |n, k| NvFp4Ops::small_kernel(Some(&stripe), &parent_kernel, 1, n, k);
-    for n in [3, 4, 5] {
-        for k in [1008, 1024] {
-            assert_eq!(std::ptr::eq(pick(n, k), &stripe), n == 4 && k == 1024);
-        }
-    }
-    for (n, k) in [
+    let ops = NvFp4Ops::new(&d)?;
+    let parent_kernel = &ops.small[0];
+    let [aligned, tail] = ops
+        .shared_stripe
+        .as_ref()
+        .context("requires sm89 or sm121")?;
+    let boundaries = [3usize, 4, 5]
+        .into_iter()
+        .flat_map(|n| [1008, 1024, 1040].map(|k| (n, k)));
+    for (n, k) in boundaries.chain([
+        (1, 16),
+        (5, 3088),
+        (5, 3072),
+        (12, 18_432),
         (17408, 5120),
         (5120, 6144),
         (5120, 17408),
@@ -34,7 +38,18 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
         (1024, 5120),
         (12288, 5120),
         (248320, 5120),
-    ] {
+    ]) {
+        let selected = ops.small_kernel(1, n as u32, k as u32);
+        let expected_kernel = if n % 4 == 0 && k % 1024 == 0 {
+            aligned
+        } else {
+            tail
+        };
+        assert!(std::ptr::eq(selected, expected_kernel), "{n}x{k}");
+        assert!(std::ptr::eq(
+            ops.small_kernel(2, n as u32, k as u32),
+            &ops.small[1]
+        ));
         let pattern: Vec<u8> = (0..251).map(|i| (i * 73) as u8).collect();
         let codes = stream.clone_htod(
             &pattern
@@ -52,7 +67,8 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
             .collect();
         let run = |f: &CudaFunction, xs: &[bf16]| -> Result<Vec<bf16>> {
             let x = stream.clone_htod(xs)?;
-            let mut y = stream.alloc_zeros::<bf16>(n)?;
+            let guard = bf16::from_bits(0x7fb1);
+            let mut y = stream.clone_htod(&vec![guard; n + 16])?;
             unsafe {
                 stream
                     .launch_builder(f)
@@ -60,26 +76,35 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
                     .arg(&scales)
                     .arg(&gain)
                     .arg(&x)
-                    .arg(&mut y)
+                    .arg(&mut y.slice_mut(8..8 + n))
                     .arg(&(n as i32))
                     .arg(&(k as i32))
-                    .launch(super::super::ops::grid(n / 4, 128))?;
+                    .launch(super::super::ops::grid(n.div_ceil(4), 128))?;
             }
-            Ok(stream.clone_dtoh(&y)?)
+            let output = stream.clone_dtoh(&y)?;
+            ensure!(
+                output[..8]
+                    .iter()
+                    .chain(&output[n + 8..])
+                    .all(|v| v.to_bits() == guard.to_bits()),
+                "GEMV output guard at {n}x{k}"
+            );
+            Ok(output[8..8 + n].to_vec())
         };
-        let parent = run(&parent_kernel, &xs)?;
-        let got = run(pick(n as u32, k as u32), &xs)?;
-        ensure!(
-            got.iter()
-                .zip(&parent)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "Ada stripe mismatch at {n}x{k}"
-        );
+        let compare = |xs: &[bf16]| -> Result<Vec<bf16>> {
+            let expected = run(parent_kernel, xs)?;
+            let got = run(selected, xs)?;
+            ensure!(
+                got.iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "shared-x stripe mismatch at {n}x{k}"
+            );
+            Ok(expected)
+        };
+        let original = compare(&xs)?;
         xs.rotate_left(8);
-        ensure!(
-            run(&parent_kernel, &xs)? != parent,
-            "stripe control at {n}x{k}"
-        );
+        ensure!(compare(&xs)? != original, "stripe control at {n}x{k}");
     }
     Ok(())
 }
