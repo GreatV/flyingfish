@@ -107,10 +107,11 @@ pub(crate) fn cuda_dense_fp32_accumulate_ops(sm: u32, name: &str) -> Result<u32>
             | "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
             | "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
         ) => Ok(1024),
-        // GB10: 512 a SM clock. The DGX Spark user guide gives up to 1000 TOPS at FP4 with
-        // sparsity; the RTX 5090 row of the tests below, of the same tensor-core generation,
-        // holds 3352 AI TOPS to 209.5 dense TFLOPS; the probe gives 48 SMs at 2418 MHz.
-        (75 | 86 | 87 | 89 | 120 | 121, _) => Ok(512),
+        // GB10: 1024 a SM clock. The DGX Spark user guide gives up to 1000 TOPS at FP4 with
+        // sparsity; over 48 SMs at 2418 MHz that is 8616 a SM clock, the 8192 step: FP4 sparse
+        // 8192, FP4 dense 4096, FP8 dense 2048, BF16 dense 1024.
+        (121, _) => Ok(1024),
+        (75 | 86 | 87 | 89 | 120, _) => Ok(512),
         (80, _) => Ok(2048),
         (90 | 100, _) => Ok(4096),
         _ => bail!("no tensor-core rate defined for device architecture {sm} (int8=false)"),
@@ -178,7 +179,7 @@ impl DeviceInfo {
             (DeviceArchitecture::Cuda(sm), false) => {
                 cuda_dense_fp32_accumulate_ops(*sm, &self.name)?
             }
-            // GB10: 2048, as every architecture of this arm.
+            // GB10: 2048, the FP8 dense step of the ladder above, as every architecture of this arm.
             (DeviceArchitecture::Cuda(75 | 86 | 87 | 89 | 120 | 121), true) => 2048,
             (DeviceArchitecture::Cuda(80), true) => 4096,
             (DeviceArchitecture::Cuda(90 | 100), true) => 8192,

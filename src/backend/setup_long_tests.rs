@@ -381,6 +381,7 @@ fn peak_tensor_ops_matches_supported_tables_and_rejects_unknown() -> Result<()> 
         (DeviceArchitecture::Cuda(89), 128, 2_520_000, 512.0, 2048.0),
         (DeviceArchitecture::Cuda(90), 132, 1_830_000, 4096.0, 8192.0),
         (DeviceArchitecture::Cuda(120), 170, 2_410_000, 512.0, 2048.0),
+        (DeviceArchitecture::Cuda(121), 48, 2_418_000, 1024.0, 2048.0),
         (
             DeviceArchitecture::Hip("gfx1100".into()),
             96,
@@ -424,8 +425,8 @@ fn peak_tensor_ops_matches_supported_tables_and_rejects_unknown() -> Result<()> 
         ("NVIDIA GeForce RTX 4090", 89, 128, 2_520_000, 165.2, 660.6),
         // Only the device name differs from the Server Edition case.
         (other_pro, 120, 188, 2_430_000, 233.9, 935.6),
-        // GB10: 48 SMs at 2418 MHz are 59.4 dense TOPS and 237.7 INT8 TOPS.
-        ("NVIDIA GB10", 121, 48, 2_418_000, 59.4, 237.7),
+        // GB10: 48 SMs at 2418 MHz are 118.8 dense TOPS and 237.7 INT8 TOPS.
+        ("NVIDIA GB10", 121, 48, 2_418_000, 118.8, 237.7),
     ] {
         let mut info = make(DeviceArchitecture::Cuda(sm), sms, clock_khz);
         info.name = name.into();

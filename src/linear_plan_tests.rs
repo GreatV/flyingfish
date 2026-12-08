@@ -279,8 +279,8 @@ fn nvfp4_m_max_uses_the_detected_device_peak() -> Result<()> {
             48,
             2_418_000,
             273_056_000_000.0,
-            512,
-            470,
+            1024,
+            2272,
         ),
         (
             90,
@@ -314,7 +314,7 @@ fn nvfp4_m_max_uses_the_detected_device_peak() -> Result<()> {
         (90, "", 2048),
         (100, "", 4096),
         (120, "NVIDIA GeForce RTX 5090", 512),
-        (121, "NVIDIA GB10", 512),
+        (121, "NVIDIA GB10", 1024),
     ] {
         info.name = name.into();
         info.arch = DeviceArchitecture::Cuda(sm);
