@@ -157,6 +157,16 @@ impl ImageDecoder {
         canvas: [usize; 2],
         budget: usize,
     ) -> Result<ImageWork> {
+        let (tiles, batch, bytes) = Self::work_shape(device, spec, canvas, budget)?;
+        Self::allocate_work(device, spec, canvas, (tiles, batch, bytes))
+    }
+
+    fn work_shape(
+        device: &Device,
+        spec: &VaeSpec,
+        canvas: [usize; 2],
+        budget: usize,
+    ) -> Result<(VaeTiles, usize, usize)> {
         ensure!(
             canvas
                 .into_iter()
@@ -170,6 +180,24 @@ impl ImageDecoder {
         let tiles = VaeTiles::released(spec, canvas[0], canvas[1])?;
         let grid_limit = crate::backend::cuda::max_grid_dim(&device.ctx)?[0] as usize;
         let (batch, bytes) = Self::batch(spec, &tiles, canvas, budget, grid_limit)?;
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"image_vae_plan":{
+                    "canvas":canvas,"tiles":tiles.count(),"tokens":tiles.height / spec.spatial_ratio * (tiles.width / spec.spatial_ratio) + spec.registers + 1,
+                    "linear_batch":batch,"attention_batch":batch,"bytes":bytes,"workspace_budget":budget
+                }})
+            );
+        }
+        Ok((tiles, batch, bytes))
+    }
+
+    pub(in super::super) fn allocate_work(
+        device: &Device,
+        spec: &VaeSpec,
+        canvas: [usize; 2],
+        (tiles, batch, bytes): (VaeTiles, usize, usize),
+    ) -> Result<ImageWork> {
         let s = &device.stream;
         let grid: Vec<u32> = tiles
             .rows
@@ -196,22 +224,11 @@ impl ImageDecoder {
             tiles,
             canvas,
         };
-        let actual = work.core.allocated_bytes()
-            + 4 * (work.grid.len() + work.rgb.len())
-            + 2 * (work.raw.len() + work.planar.len());
+        let actual = work.device_bytes();
         ensure!(
             actual == bytes,
             "image VAE workspace allocation {actual}/{bytes}"
         );
-        if crate::backend::diagnostics_enabled() {
-            eprintln!(
-                "{}",
-                serde_json::json!({"image_vae_plan":{
-                    "canvas":canvas,"tiles":work.tiles.count(),"tokens":work.core.tokens,
-                    "linear_batch":batch,"attention_batch":batch,"bytes":bytes,"workspace_budget":budget
-                }})
-            );
-        }
         Ok(work)
     }
 
@@ -412,6 +429,30 @@ impl ImageDecodeStage {
         ImageDecoder::work_size(spec, &tiles, canvas, 1)
     }
 
+    pub(in super::super) fn price_work(
+        device: &Device,
+        spec: &VaeSpec,
+        canvas: [usize; 2],
+        later: usize,
+        budget: &mut super::H3Budget,
+    ) -> Result<(VaeTiles, usize, usize)> {
+        let room = budget.device_available_after("image_vae_workspace", later)?;
+        let room = room - room % budget.device_granularity;
+        let plan = ImageDecoder::work_shape(device, spec, canvas, room)?;
+        budget.charge_device("image_vae_workspace", plan.2)?;
+        Ok(plan)
+    }
+
+    pub(in super::super) fn allocate_work(
+        device: &Device,
+        spec: &VaeSpec,
+        canvas: [usize; 2],
+        plan: (VaeTiles, usize, usize),
+    ) -> Result<ImageWork> {
+        ImageDecoder::allocate_work(device, spec, canvas, plan)
+    }
+
+    #[cfg(test)]
     pub(in super::super) fn prepare_work(
         device: &Device,
         spec: &VaeSpec,
@@ -419,10 +460,8 @@ impl ImageDecodeStage {
         later: usize,
         budget: &mut super::H3Budget,
     ) -> Result<ImageWork> {
-        let work_budget = budget.device_available_after("image_vae_workspace", later)?;
-        let work = ImageDecoder::work_for(device, spec, canvas, work_budget)?;
-        budget.charge_device("image_vae_workspace", work.device_bytes())?;
-        Ok(work)
+        let plan = Self::price_work(device, spec, canvas, later, budget)?;
+        Self::allocate_work(device, spec, canvas, plan)
     }
 
     pub(in super::super) fn bind(
@@ -503,7 +542,6 @@ pub(in super::super) struct ImageEncodeStage {
 }
 
 pub(in super::super) struct ImageEncodeSetup {
-    encoder: KeyframeEncoder,
     tiles: VaeTiles,
     extent: [usize; 2],
     sizing: (usize, [usize; 2]),
@@ -511,12 +549,37 @@ pub(in super::super) struct ImageEncodeSetup {
 }
 
 impl ImageEncodeSetup {
-    pub(in super::super) fn new(
-        device: &Device,
-        (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
-        extent: [usize; 2],
+    pub(in super::super) fn charge_weights(
         budget: &mut super::H3Budget,
-    ) -> Result<Self> {
+        (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
+    ) -> Result<usize> {
+        let names = KeyframeEncoder::weight_names(manifest);
+        let retained = KeyframeEncoder::charge_weights(budget, manifest, &names, spec)?;
+        let alignment = crate::experts::disk::directory_alignment(dir)?;
+        let mut staging = 0;
+        let mut full = 0;
+        for name in names {
+            let entry = &manifest.entries[&name];
+            staging = staging.max(crate::experts::disk::DiskReader::aligned_staging_bytes(
+                entry.file_offset(&name, 0, entry.bytes)?,
+                u64::try_from(entry.bytes)?,
+                alignment,
+            )?);
+            if entry.shape.len() == 5 && entry.shape[2..] == [3, 3, 3] {
+                full = full.max(entry.bytes);
+            }
+        }
+        let mut loading = budget.clone();
+        let host = staging
+            .checked_add(full)
+            .and_then(|n| n.checked_add(full / 3))
+            .context("encoder host upload extent overflow")?;
+        loading.charge_host("vae_encoder_weight_load", host)?;
+        loading.charge_device("vae_encoder_weight_load", full)?;
+        Ok(retained)
+    }
+
+    pub(in super::super) fn new(spec: &VaeSpec, extent: [usize; 2]) -> Result<Self> {
         let [height, width] = extent;
         let pixels = height
             .checked_mul(width)
@@ -527,7 +590,6 @@ impl ImageEncodeSetup {
             .and_then(|n| n.checked_mul(spec.latent_channels))
             .context("resident image encoder noise extent overflow")?;
         let (frame, output) = image_encode_shape(spec, extent, pixels, noise)?;
-        let encoder = KeyframeEncoder::load(device, spec, dir, manifest, true, budget)?;
         let tiles = VaeTiles::released(spec, frame[0], frame[1])?;
         let future = image_encode_future(spec, &tiles, frame, output)?;
         let transient_bytes = pixels
@@ -535,9 +597,8 @@ impl ImageEncodeSetup {
             .and_then(|n| n.checked_mul(4))
             .and_then(|n| n.checked_add(future))
             .context("resident image encoder transient extent overflow")?;
-        let sizing = EncodeWork::sizing(&encoder, (tiles.height, tiles.width))?;
+        let sizing = EncodeWork::sizing(spec, (tiles.height, tiles.width))?;
         Ok(Self {
-            encoder,
             tiles,
             extent,
             sizing,
@@ -550,22 +611,44 @@ impl ImageEncodeSetup {
         4 * (5 * activations + minimum_pad)
     }
 
+    pub(in super::super) fn price_work(
+        &self,
+        later: usize,
+        budget: &mut super::H3Budget,
+    ) -> Result<usize> {
+        let available = budget.device_available_after("resident_image_encoder_work", later)?;
+        let available = available - available % budget.device_granularity;
+        let bytes = EncodeWork::work_bytes(self.sizing, available)?;
+        budget.charge_device("resident_image_encoder_work", bytes)?;
+        Ok(bytes)
+    }
+
+    pub(in super::super) fn load_weights(
+        device: &Device,
+        (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
+        budget: &mut super::H3Budget,
+    ) -> Result<KeyframeEncoder> {
+        KeyframeEncoder::load(device, spec, dir, manifest, true, budget)
+    }
+
     pub(in super::super) fn bind(
         self,
         device: &Device,
-        later: usize,
-        budget: &mut super::H3Budget,
+        encoder: KeyframeEncoder,
+        bytes: usize,
     ) -> Result<ImageEncodeStage> {
-        let work_budget = budget.device_available_after("resident_image_encoder_work", later)?;
         let work = EncodeWork::allocate(
             &device.stream,
             (self.tiles.height, self.tiles.width),
             self.sizing,
-            work_budget,
+            bytes,
         )?;
-        budget.charge_device("resident_image_encoder_work", work.device_bytes())?;
+        ensure!(
+            work.device_bytes() == bytes,
+            "image encoder workspace differs from its admitted size"
+        );
         Ok(ImageEncodeStage {
-            encoder: self.encoder,
+            encoder,
             work,
             tiles: self.tiles,
             extent: self.extent,

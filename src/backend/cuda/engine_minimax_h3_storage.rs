@@ -67,6 +67,28 @@ pub(crate) struct AdalnTable {
 }
 
 impl AdalnTable {
+    fn elements(spec: &H3Spec, plan: &AdalnPlan) -> Result<(usize, usize)> {
+        let h = spec.hidden as u128;
+        Ok((
+            usize::try_from(spec.layers as u128 * plan.pairs.len() as u128 * 6 * h)?,
+            usize::try_from(plan.timesteps.len() as u128 * 2 * h)?,
+        ))
+    }
+
+    pub(in super::super) fn image_bytes(spec: &H3Spec, plan: &AdalnPlan) -> Result<(usize, usize)> {
+        let h = spec.hidden as u128;
+        let time = plan.timesteps.len() as u128;
+        let dim = spec.time_dim as u128;
+        let norm = 2 * h;
+        let compact = 6 * h * adaln_tags(&plan.pairs).len() as u128;
+        let (blocks, output) = Self::elements(spec, plan)?;
+        let retained = 2 * (blocks as u128 + output as u128);
+        let compact_build = 2 * (time * dim + compact * (dim + 1 + time) + norm * (dim + 1));
+        let time_weight = 4 * spec.time_hidden as u128 * dim.max(spec.freq_dim as u128);
+        let temporary = compact_build.max(time_weight.saturating_sub(retained));
+        Ok((usize::try_from(retained)?, usize::try_from(temporary)?))
+    }
+
     /// Kept blocks: `[6 * hidden * tags, time_dim]` projection of the plan embedding over the plan's addressed
     /// modality tags (full 3-tag tables read every block), bias before output rounding, keeping the addressed
     /// `(timestep, tag)` slices. HyperFlow's embedding is SiLU of `mix_temb` on the two f32
@@ -154,7 +176,8 @@ impl AdalnTable {
         let mut weight = s.alloc_zeros::<bf16>(compact * spec.time_dim)?;
         let mut bias = s.alloc_zeros::<bf16>(compact)?;
         let y = s.alloc_zeros::<bf16>(timesteps * compact)?;
-        let mut blocks = s.alloc_zeros::<bf16>(spec.layers * plan.pairs.len() * width)?;
+        let (block_elements, norm_elements) = Self::elements(spec, plan)?;
+        let mut blocks = s.alloc_zeros::<bf16>(block_elements)?;
         let mode = LinearBiasMode::BeforeOutputRound;
         blas.prepare_biased(
             u32::try_from(timesteps)?,
@@ -236,7 +259,7 @@ impl AdalnTable {
             let name = format!("norm_out.linear.{suffix}");
             source.fill(s, &name, &mut buffer.slice_mut(..))?;
         }
-        let norm_out = s.alloc_zeros::<bf16>(timesteps * norm)?;
+        let norm_out = s.alloc_zeros::<bf16>(norm_elements)?;
         blas.prepare_biased(
             u32::try_from(timesteps)?,
             u32::try_from(norm)?,
@@ -669,6 +692,63 @@ impl FfnPlan {
         } else {
             Ok((FfnStorage::Owned, Self::allocation(chunk, ffn)?))
         }
+    }
+
+    pub(super) fn retained_bytes(self, ffn: usize) -> Result<usize> {
+        match self.storage {
+            FfnStorage::FullAlias => Ok(0),
+            FfnStorage::HalfAlias => Self::gated_allocation(self.chunk, ffn),
+            FfnStorage::Owned => Self::allocation(self.chunk, ffn),
+        }
+    }
+
+    pub(super) fn price_image(
+        choices: Vec<Self>,
+        budget: &mut super::H3Budget,
+        later: usize,
+        (ffn, initial_charge, prepared_workspace): (usize, usize, usize),
+    ) -> Result<Self> {
+        use super::placement::stored_allocation_bytes;
+        ensure!(!choices.is_empty(), "no legal image FFN descriptor");
+        let room = budget.device_available_after("image_ffn", later)?;
+        let page = budget.device_granularity;
+        let mut fitting = Vec::new();
+        let mut minimum = usize::MAX;
+        for choice in choices {
+            let replacement = stored_allocation_bytes(choice.workspace, page)?;
+            let growth =
+                stored_allocation_bytes(choice.workspace.saturating_sub(prepared_workspace), page)?;
+            let extra = stored_allocation_bytes(choice.retained_bytes(ffn)?, page)?
+                .saturating_sub(initial_charge);
+            let cost = growth
+                .checked_add(extra)
+                .context("image FFN retained bytes overflow")?
+                .max(replacement)
+                .max(
+                    choice
+                        .allocation
+                        .checked_add(choice.workspace)
+                        .context("image FFN workspace overflow")?,
+                );
+            minimum = minimum.min(cost);
+            if cost <= room {
+                fitting.push(choice);
+            }
+        }
+        budget.require_device(
+            "image_ffn_workspace",
+            later
+                .checked_add(minimum)
+                .context("image FFN stage reservation overflow")?,
+        )?;
+        let plan = FfnPlan::select(&fitting, room)?;
+        budget.release_device(initial_charge)?;
+        budget.charge_device("image_ffn", plan.retained_bytes(ffn)?)?;
+        budget.charge_device(
+            "image_ffn_workspace",
+            plan.workspace.saturating_sub(prepared_workspace),
+        )?;
+        Ok(plan)
     }
 
     pub(super) fn select(choices: &[Self], budget: usize) -> Result<Self> {

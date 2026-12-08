@@ -205,12 +205,7 @@ impl H3Budget {
     }
 
     pub(crate) fn charge_device_exact(&mut self, stage: &str, bytes: usize) -> Result<()> {
-        self.device_remaining = self.device_remaining.checked_sub(bytes).with_context(|| {
-            format!(
-                "{stage} needs {bytes} device bytes; remaining {}",
-                self.device_remaining
-            )
-        })?;
+        self.device_remaining = self.device_available_after(stage, bytes)?;
         if self.unified_pool {
             self.host_remaining = self.host_remaining.min(self.device_remaining);
         }
@@ -237,26 +232,28 @@ impl H3Budget {
     pub(crate) fn device_available_after(&self, stage: &str, pending: usize) -> Result<usize> {
         self.device_remaining.checked_sub(pending).with_context(|| {
             format!(
-                "{stage} pending reservation {pending} exceeds remaining device budget {}",
-                self.device_remaining
+                "admission phase={stage} pool={} required={pending} available={} deficit={} bytes",
+                if self.unified_pool {
+                    "unified"
+                } else {
+                    "device"
+                },
+                self.device_remaining,
+                pending - self.device_remaining
             )
         })
     }
 
     pub(crate) fn require_device(&self, stage: &str, needed: usize) -> Result<()> {
-        ensure!(
-            needed <= self.device_remaining,
-            "{stage} requires {needed} device bytes; remaining {}",
-            self.device_remaining
-        );
-        Ok(())
+        self.device_available_after(stage, needed).map(|_| ())
     }
 
     pub(crate) fn charge_host(&mut self, stage: &str, bytes: usize) -> Result<()> {
         self.host_remaining = self.host_remaining.checked_sub(bytes).with_context(|| {
             format!(
-                "{stage} needs {bytes} host bytes; remaining {}",
-                self.host_remaining
+                "admission phase={stage} pool=host required={bytes} available={} deficit={} bytes",
+                self.host_remaining,
+                bytes - self.host_remaining
             )
         })?;
         if self.unified_pool {

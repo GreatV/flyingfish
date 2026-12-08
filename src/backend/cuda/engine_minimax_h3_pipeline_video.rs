@@ -210,7 +210,7 @@ impl DecoderVisitCost {
             };
             let Some((priced, prices)) = try_price_reader_counts(
                 stages,
-                (stage_room, host, page),
+                (stage_room, if one_pool { stage_room } else { host }, page),
                 rates,
                 self.streamed_block_seconds(),
                 other_workers,

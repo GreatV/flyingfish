@@ -1074,14 +1074,18 @@ pub(crate) fn try_price_dense_stages(
                                 .context("resident pinned ring overflow")
                         },
                     )?;
+                    let supply = held
+                        .into_iter()
+                        .try_fold(pinned_host_overhead(pinned), usize::checked_add)
+                        .context("resident pooled supply extent overflow")?;
+                    let Some(host_room) = host_limit.checked_sub(supply) else {
+                        continue;
+                    };
                     let Some(room) = device_limit
                         .checked_sub(*d0)
                         .and_then(|n| n.checked_sub(*d1))
                         .and_then(|n| n.checked_sub(*d2))
-                        .and_then(|n| n.checked_sub(held[0]))
-                        .and_then(|n| n.checked_sub(held[1]))
-                        .and_then(|n| n.checked_sub(held[2]))
-                        .and_then(|n| n.checked_sub(pinned_host_overhead(pinned)))
+                        .and_then(|n| n.checked_sub(supply))
                     else {
                         continue;
                     };
@@ -1095,7 +1099,7 @@ pub(crate) fn try_price_dense_stages(
                         &options[1][j].choices[0],
                         &options[2][k].choices[0],
                     ];
-                    if room >= preload_bytes {
+                    if room.min(host_room) >= preload_bytes {
                         with_ring.record(
                             stages,
                             [c0, c1, c2],
