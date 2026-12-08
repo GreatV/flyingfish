@@ -52,7 +52,7 @@
                     ("convrot_product_m_fast_s4", 32, 6, 12, 4),
                 ]);
                 absent.push("convrot_product_m_fast");
-                if sm == 120 {
+                if matches!(sm, 120 | 121) {
                     // Peeled kt=0 + steady-state loop: 2*(32 IMMA, 12 LDSM, 1 BAR) and 3*3 @!PT LDS RZ cp.async placeholders.
                     kernels.push(("convrot_product_m_fast_one_barrier", 64, 9, 24, 2));
                 } else {

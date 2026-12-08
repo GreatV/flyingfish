@@ -529,7 +529,18 @@ fn lookup_cell(ctx: &Arc<CudaContext>, c: &LookupCell, graph: bool, offset: usiz
         sequence: SeqRef { ptr: sequence },
     };
     let plan = if offset == 0 {
-        Fp8LookupPlan::new(ctx, views)?
+        let plan = Fp8LookupPlan::new(ctx, views)?;
+        #[cfg(feature = "cuda")]
+        {
+            let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+            let want_threads = if fp8_lookup_vector_eligible(&arch) {
+                32
+            } else {
+                256
+            };
+            assert_eq!(plan.grid.block_dim.0, want_threads);
+        }
+        plan
     } else {
         let plan = Fp8LookupPlan::bind(ctx, views, true)?;
         assert_eq!(plan.grid.block_dim.0, if offset == 32 { 32 } else { 256 });
@@ -1211,6 +1222,7 @@ fn synthetic_arch_selectors_match_parent_matrix() {
         DeviceArchitecture::Cuda(89),
         DeviceArchitecture::Cuda(90),
         DeviceArchitecture::Cuda(120),
+        DeviceArchitecture::Cuda(121),
         DeviceArchitecture::Hip("gfx1100".into()),
         DeviceArchitecture::Hip("gfx1200".into()),
     ];
@@ -1246,7 +1258,7 @@ fn synthetic_arch_selectors_match_parent_matrix() {
                         "fp8_quant_f32_128"
                     },
                     (*sm == 75).then_some("moe_combine_prefill_fp16"),
-                    matches!(sm, 75 | 80 | 86 | 90 | 120),
+                    matches!(sm, 75 | 80 | 86 | 90 | 120 | 121),
                     *sm >= 80,
                 ),
                 DeviceArchitecture::Hip(gfx) => (
@@ -1364,4 +1376,53 @@ fn synthetic_arch_selectors_match_parent_matrix() {
     }
 
     assert_eq!(actual.as_bytes(), expected.as_bytes());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn quantize_sm121_lookup_vec8_cubin_is_spill_free() -> Result<()> {
+    use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
+    let Some(bytes) = super::super::cubin::bytes("quantize", 121) else {
+        return Ok(());
+    };
+    let path = std::env::temp_dir().join(format!(
+        "quantize-lookup-sm121-{}.cubin",
+        std::process::id()
+    ));
+    std::fs::write(&path, bytes).context("write quantize sm_121 cubin")?;
+    let sass_out = std::process::Command::new(cuobjdump_bin())
+        .arg("-sass")
+        .arg(&path)
+        .output()
+        .context("cuobjdump -sass")?;
+    let res_out = std::process::Command::new(cuobjdump_bin())
+        .arg("-res-usage")
+        .arg(&path)
+        .output()
+        .context("cuobjdump -res-usage")?;
+    let _ = std::fs::remove_file(&path);
+    ensure!(
+        sass_out.status.success() && res_out.status.success(),
+        "cuobjdump failed on quantize sm_121"
+    );
+    let sass = String::from_utf8_lossy(&sass_out.stdout);
+    let res = String::from_utf8_lossy(&res_out.stdout);
+    let symbol = "fp8_lookup_prepare_vec8";
+    let body = function_sass(&sass, symbol).context("sm_121 missing fp8_lookup_prepare_vec8")?;
+    let ops = sass_ops(body);
+    let spills = ops
+        .iter()
+        .filter(|op| {
+            **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
+        })
+        .count();
+    let (reg, stack, local) = function_resources(&res, symbol)?;
+    println!(
+        "FP8_LOOKUP_VEC8_SASS sm=121 {symbol} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+    );
+    ensure!(
+        stack == 0 && local == 0 && spills == 0,
+        "sm_121 {symbol} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+    );
+    Ok(())
 }

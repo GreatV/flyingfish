@@ -716,7 +716,7 @@ extern "C" __global__ void __maxnreg__(124) convrot_product_n_fast_ldsm(
     convrot_product_tile<true>(codes, scales, qweight, wscale, y, rows, k, n, blockIdx.y, blockIdx.x);
 }
 
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
 extern "C" __global__ void __maxnreg__(124) convrot_product_m_fast_one_barrier(
     const int8_t* codes, const float* scales, const int8_t* qweight, const float* wscale,
     __nv_bfloat16* y, int rows, int k, int n) {

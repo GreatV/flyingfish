@@ -94,6 +94,81 @@ fn transpose_word_tile_gpu() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "cuda")]
+#[test]
+fn transpose_symbol_qualifies_sm121_and_declines_sm89_or_other_streams() {
+    use super::engine_music3_syn::Music3Syn;
+    use crate::backend::setup::DeviceArchitecture::{Cuda, Hip};
+    for sm in [75u32, 80, 86, 90, 120, 121] {
+        assert_eq!(
+            Music3Syn::transpose_symbol(&Cuda(sm), 64),
+            "transpose_bf16_tile16",
+            "sm_{sm} streams=64"
+        );
+        assert_eq!(
+            Music3Syn::transpose_symbol(&Cuda(sm), 32),
+            "transpose_bf16",
+            "sm_{sm} streams=32"
+        );
+    }
+    assert_eq!(Music3Syn::transpose_symbol(&Cuda(89), 64), "transpose_bf16");
+    assert_eq!(
+        Music3Syn::transpose_symbol(&Hip("gfx1100".into()), 64),
+        "transpose_bf16"
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn transpose_tile16_sm121_cubin_is_spill_free() -> anyhow::Result<()> {
+    use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
+    use anyhow::{Context, ensure};
+    let Some(bytes) = super::cubin::bytes("q38_common", 121) else {
+        return Ok(());
+    };
+    let path = std::env::temp_dir().join(format!(
+        "q38-common-transpose-sm121-{}.cubin",
+        std::process::id()
+    ));
+    std::fs::write(&path, bytes).context("write q38_common sm_121 cubin")?;
+    let sass_out = std::process::Command::new(cuobjdump_bin())
+        .arg("-sass")
+        .arg(&path)
+        .output()
+        .context("cuobjdump -sass")?;
+    let res_out = std::process::Command::new(cuobjdump_bin())
+        .arg("-res-usage")
+        .arg(&path)
+        .output()
+        .context("cuobjdump -res-usage")?;
+    let _ = std::fs::remove_file(&path);
+    ensure!(
+        sass_out.status.success() && res_out.status.success(),
+        "cuobjdump failed on q38_common sm_121"
+    );
+    let sass = String::from_utf8_lossy(&sass_out.stdout);
+    let res = String::from_utf8_lossy(&res_out.stdout);
+    let symbol = "transpose_bf16_tile16";
+    let body = function_sass(&sass, symbol).context("sm_121 missing transpose_bf16_tile16")?;
+    let ops = sass_ops(body);
+    let barriers = ops.iter().filter(|op| op.starts_with("BAR.SYNC")).count();
+    let spills = ops
+        .iter()
+        .filter(|op| {
+            **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
+        })
+        .count();
+    let (reg, stack, local) = function_resources(&res, symbol)?;
+    println!(
+        "TRANSPOSE_TILE16_SASS sm=121 {symbol} REG={reg} BAR={barriers} STACK={stack} LOCAL={local} SPILLS={spills}"
+    );
+    ensure!(
+        barriers >= 1 && stack == 0 && local == 0 && spills == 0,
+        "sm_121 {symbol} REG={reg} BAR={barriers} STACK={stack} LOCAL={local} SPILLS={spills}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 mod gates {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;

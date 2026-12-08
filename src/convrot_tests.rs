@@ -336,6 +336,13 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         "convrot_product_m_fast_one_barrier"
     );
     assert_eq!(g4_one_barrier.shared_mem_bytes(&g4.arch), 49_152);
+    let g4_sm121 = mock_device_info(121, 188, 128 << 20, 101_376);
+    let gb10 = mock_device_info(121, 48, 24 << 20, 101_376);
+    assert_eq!(
+        g4_one_barrier.symbol_name_for(&gb10.arch),
+        "convrot_product_m_fast_one_barrier"
+    );
+    assert_eq!(g4_one_barrier.shared_mem_bytes(&gb10.arch), 49_152);
     assert_eq!(
         ProductKernel::MFastLdsm { stages: 2 }.symbol_name_for(&gfx1100.arch),
         "convrot_product_m_fast"
@@ -574,6 +581,26 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         ]
     );
     assert_eq!(
+        gate_up_products(&g4_sm121, 1, [9935, 37_717], gate_up, 4),
+        gate_up_products(&g4, 1, [9935, 37_717], gate_up, 4)
+    );
+    assert_eq!(
+        gate_up_products(&g4_sm121, 1, [39_740, 37_717], gate_up, 4),
+        gate_up_products(&g4, 1, [39_740, 37_717], gate_up, 4)
+    );
+    assert_eq!(
+        gate_up_products(&gb10, 1, [30_720, 0], (1024, 28_672), 4),
+        [
+            MFastStriped {
+                tiles: 60,
+                stripes: 4,
+                one_barrier: true,
+                stages: 2,
+            },
+            NFast,
+        ]
+    );
+    assert_eq!(
         gate_up_products(&t4, 1, [1509, 37_717], gate_up, 2),
         [NFastSwizzled { stages: 2 }; 2]
     );
@@ -628,21 +655,23 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
 #[test]
 fn convrot_cached_products_and_ragged_stripes_accept_noncanonical_shapes() {
     let gfx = mock_hip_device_info("gfx1100", 48, 6 << 20, 65_536);
-    let g4 = mock_device_info(120, 188, 128 << 20, 101_376);
-    let [stripe, tail] = gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 2);
-    assert_eq!(
-        (qkv_product_eligible(&gfx, 1025, (2048, 2047)), stripe, tail),
-        (
-            true,
-            ProductKernel::MFastStriped {
-                tiles: 60,
-                stripes: 5,
-                one_barrier: true,
-                stages: 2
-            },
-            ProductKernel::NFast
-        )
-    );
+    for sm in [120u32, 121] {
+        let sm12x = mock_device_info(sm, 188, 128 << 20, 101_376);
+        let [stripe, tail] = gate_up_products(&sm12x, 1, [37_845, 0], (5376, 28_672), 2);
+        assert_eq!(
+            (qkv_product_eligible(&gfx, 1025, (2048, 2047)), stripe, tail),
+            (
+                true,
+                ProductKernel::MFastStriped {
+                    tiles: 60,
+                    stripes: 5,
+                    one_barrier: true,
+                    stages: 2
+                },
+                ProductKernel::NFast
+            )
+        );
+    }
 }
 
 #[test]

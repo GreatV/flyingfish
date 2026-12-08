@@ -190,7 +190,7 @@ fn sm75_published_bf16_selects_fp16_operands() {
         assert_eq!(arch.vae_d64_window_symbol(true), VAE_D64_SINGLE_PV);
         assert_eq!(arch.vae_d64_window_symbol(false), VAE_D64_WINDOWS);
     }
-    for sm in [80, 120] {
+    for sm in [80, 120, 121] {
         let arch = DeviceArchitecture::Cuda(sm);
         assert_eq!(
             arch.vae_d64_window_plan(true, 1797, 101_376),

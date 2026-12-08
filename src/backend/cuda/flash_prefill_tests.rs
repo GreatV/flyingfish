@@ -347,7 +347,15 @@ fn d128_res_and_d256_sm80_sm120_pipelined_sass_and_occupancy() -> Result<()> {
         let max_ctas = if sm == 80 { 16 } else { 12 };
         ctas_reg.min(ctas_smem).min(max_ctas)
     };
-    let specs: [(&str, usize, usize, usize, usize, usize); 13] = [
+    let specs: [(&str, usize, usize, usize, usize, usize); 14] = [
+        (
+            "attention_prefill_d64_bidirectional_windows_single_pv_q128",
+            256,
+            80,
+            32_768,
+            255,
+            255,
+        ),
         (
             "attention_prefill_d128_bidirectional_single_pv",
             256,
@@ -404,7 +412,7 @@ fn d128_res_and_d256_sm80_sm120_pipelined_sass_and_occupancy() -> Result<()> {
         ("attention_prefill_d256_window", 512, 288, 98_304, 255, 250),
         ("attention_prefill_d256_blocks", 512, 288, 98_304, 255, 250),
     ];
-    for sm in [80u32, 120u32] {
+    for sm in [80u32, 120u32, 121u32] {
         let Some(bytes) = super::super::cubin::bytes("attention_native", sm) else {
             continue;
         };
@@ -485,7 +493,7 @@ fn d128_res_and_d256_sm80_sm120_pipelined_sass_and_occupancy() -> Result<()> {
             let max_reg = if sm == 80 { max_reg_80 } else { max_reg_120 };
             let min_ctas = if dyn_smem == 98_304 {
                 1
-            } else if sm == 80 {
+            } else if sm == 80 && dyn_smem == 49_152 {
                 3
             } else {
                 2
@@ -802,6 +810,282 @@ fn d128_res_and_d256_pipelined_gpu() -> Result<()> {
     ensure!(
         out_max <= out_max_lim && out_rms <= out_rms_lim,
         "DEFECT d256-blocks out_max={out_max:e} out_rms={out_rms:e}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn vae_d64_window_f64_oracle(
+    q: &[bf16],
+    k: &[bf16],
+    v: &[bf16],
+    offsets: &[u32],
+    pitch: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let rows = *offsets.last().unwrap_or(&0) as usize;
+    let width = 32 * 64;
+    let mut f64_out = vec![0.0f64; rows * width];
+    let mut f64_lse = vec![0.0f64; rows * 32];
+    for pair in offsets.windows(2) {
+        let (first, end) = (pair[0] as usize, pair[1] as usize);
+        let len = end - first;
+        for local_row in 0..len {
+            let row = first + local_row;
+            for h in 0..32 {
+                let scores: Vec<f64> = (first..end)
+                    .map(|key| {
+                        let dot: f64 = (0..64)
+                            .map(|d| {
+                                q[row * pitch + h * 64 + d].to_f64()
+                                    * k[(h * rows + key) * 64 + d].to_f64()
+                            })
+                            .sum();
+                        dot * 0.125
+                    })
+                    .collect();
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                let sum: f64 = weights.iter().sum();
+                f64_lse[first * 32 + h * len + local_row] = max_s + sum.ln();
+                for d in 0..64 {
+                    f64_out[row * width + h * 64 + d] = weights
+                        .iter()
+                        .enumerate()
+                        .map(|(j, wt)| (wt / sum) * v[(h * rows + first + j) * 64 + d].to_f64())
+                        .sum();
+                }
+            }
+        }
+    }
+    (f64_out, f64_lse)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU lease; sm80/sm12x D64 video VAE q128 window equivalence and FP64 oracle"]
+fn vae_d64_q128_windows_gpu() -> Result<()> {
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    unsafe {
+        ctx.disable_event_tracking();
+    }
+    let stream = ctx.new_stream()?;
+    let sm = super::super::cubin::capability(&ctx)?;
+    ensure!(
+        matches!(sm, 80 | 120 | 121),
+        "vae_d64_q128_windows_gpu requires sm_80 or sm_12x (got sm_{sm})"
+    );
+    let limits: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/attention_reference.json"
+    ))?;
+    // Uniform-Q floor frozen from tests/fixtures/attention_reference.json limits["128-bidirectional"];
+    // non-uniform periodic floor frozen from d128_res_and_d256_pipelined_gpu (3.0e-2, 4.0e-3, 2.0e-2).
+    let uni_bound = &limits["limits"]["128-bidirectional"];
+    let uni_limits = (
+        uni_bound["output_max"]
+            .as_f64()
+            .context("128-bidirectional output_max missing")?,
+        uni_bound["output_rms"]
+            .as_f64()
+            .context("128-bidirectional output_rms missing")?,
+        uni_bound["lse_max"]
+            .as_f64()
+            .context("128-bidirectional lse_max missing")?,
+    );
+    let periodic_limits = (3.0e-2f64, 4.0e-3f64, 2.0e-2f64);
+    let sentinel = bf16::from_f32(-123.5);
+    let width = 32 * 64;
+    let shapes: [(&str, &[usize], bool, bool); 7] = [
+        ("boundary-64", &[64, 64], false, false),
+        ("mixed-q128", &[1, 64, 65, 72, 73, 1797], false, false),
+        ("video-b1", &[1797], false, false),
+        ("video-b3", &[1797, 1797, 1797], false, false),
+        ("small-17-19", &[17, 19], false, false),
+        ("oracle-65-129", &[65, 129], false, true),
+        ("uniform-129-65", &[129, 65], true, true),
+    ];
+    let mut controls = 0usize;
+    for (name, lengths, uniform, check_f64) in shapes {
+        let rows: usize = lengths.iter().sum();
+        let case = Case {
+            name: name.into(),
+            d: 64,
+            hq: 32,
+            hkv: 32,
+            mode: "bidirectional".into(),
+            seed: 53,
+            rows,
+            start: 0,
+            keys: rows,
+            extent: 0,
+            capacity: rows,
+            pitch: width + 8,
+            scale: Some(0.125),
+        };
+        let mut q = vec![sentinel; rows * case.pitch];
+        let mut k = vec![sentinel; rows * width];
+        let mut v = k.clone();
+        let mut offsets = vec![0u32];
+        for (tile, &length) in lengths.iter().enumerate() {
+            let first = *offsets.last().context("offsets empty")? as usize;
+            for row in first..first + length {
+                for head in 0..32 {
+                    for col in 0..64 {
+                        let position = row + tile * 269;
+                        q[row * case.pitch + head * 64 + col] = if uniform {
+                            bf16::ZERO
+                        } else {
+                            case.extended_value(position, head, col, b'q')
+                        };
+                        k[(head * rows + row) * 64 + col] =
+                            case.extended_value(position, head, col, b'k');
+                        v[(head * rows + row) * 64 + col] = bf16::from_f32(
+                            case.extended_value(position, head, col, b'v').to_f32()
+                                + tile as f32 * 0.25,
+                        );
+                    }
+                }
+            }
+            offsets.push(u32::try_from(first + length)?);
+        }
+        let mut buffers = Buffers {
+            q: stream.clone_htod(&q)?,
+            k: stream.clone_htod(&k)?,
+            v: stream.clone_htod(&v)?,
+            out: stream.clone_htod(&vec![sentinel; rows * width + 8])?,
+        };
+        let mut ref_op = case.binding(&stream)?;
+        ref_op.lse = stream.clone_htod(&vec![-123.5f32; rows * 32 + 8])?;
+        ref_op.bind_windows(&offsets, i32::MAX as u32, VAE_D64_SINGLE_PV, 64, 24_576)?;
+        stream.memset_zeros(&mut buffers.out.slice_mut(..rows * width))?;
+        stream.memset_zeros(&mut ref_op.lse.slice_mut(..rows * 32))?;
+        case.run(&mut ref_op, &mut buffers)?;
+        let ref_out = stream.clone_dtoh(&buffers.out)?;
+        let ref_lse = stream.clone_dtoh(&ref_op.lse)?;
+        ensure!(
+            ref_out[..rows * width].iter().all(|x| x.is_finite())
+                && ref_lse[..rows * 32].iter().all(|x| x.is_finite())
+                && ref_out[rows * width..].iter().all(|&x| x == sentinel)
+                && ref_lse[rows * 32..].iter().all(|&x| x == -123.5),
+            "RUNNER_FAIL q64 reference guard/nonfinite {name}"
+        );
+
+        let longest = lengths.iter().copied().max().unwrap_or(0);
+        let want_sym = if longest > 64 {
+            VAE_D64_SINGLE_PV_Q128
+        } else {
+            VAE_D64_SINGLE_PV
+        };
+        let mut op = case.binding(&stream)?;
+        op.lse = stream.clone_htod(&vec![-123.5f32; rows * 32 + 8])?;
+        op.bind_bf16_windows(&offsets, true)?;
+        ensure!(
+            op.windows.as_ref().map(|w| w.symbol) == Some(want_sym),
+            "expected {want_sym} for {name}, got {:?}",
+            op.windows.as_ref().map(|w| w.symbol)
+        );
+
+        let mut eager: Option<(Vec<bf16>, Vec<f32>)> = None;
+        for graph in [false, true] {
+            stream.memset_zeros(&mut buffers.out.slice_mut(..rows * width))?;
+            stream.memset_zeros(&mut op.lse.slice_mut(..rows * 32))?;
+            if graph {
+                stream.begin_capture(
+                    cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )?;
+                let launched = case.run(&mut op, &mut buffers);
+                let captured =
+                    stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                launched?;
+                captured?.context("D64 q128 graph empty")?.launch()?;
+            } else {
+                case.run(&mut op, &mut buffers)?;
+            }
+            let got_out = stream.clone_dtoh(&buffers.out)?;
+            let got_lse = stream.clone_dtoh(&op.lse)?;
+            ensure!(
+                got_out[..rows * width].iter().all(|x| x.is_finite())
+                    && got_lse[..rows * 32].iter().all(|x| x.is_finite())
+                    && got_out[rows * width..].iter().all(|&x| x == sentinel)
+                    && got_lse[rows * 32..].iter().all(|&x| x == -123.5),
+                "RUNNER_FAIL q128 guard/nonfinite {name} graph={graph}"
+            );
+            let out_diffs = got_out[..rows * width]
+                .iter()
+                .zip(&ref_out[..rows * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let lse_diffs = got_lse[..rows * 32]
+                .iter()
+                .zip(&ref_lse[..rows * 32])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            ensure!(
+                out_diffs == 0 && lse_diffs == 0,
+                "DEFECT {name} graph={graph} symbol={want_sym} out_diffs={out_diffs} lse_diffs={lse_diffs}"
+            );
+            if let Some((prior_out, prior_lse)) = eager.as_ref() {
+                ensure!(
+                    got_out
+                        .iter()
+                        .zip(prior_out)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                        && got_lse
+                            .iter()
+                            .zip(prior_lse)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "DEFECT {name} eager/graph mismatch"
+                );
+            } else {
+                eager = Some((got_out, got_lse));
+            }
+        }
+        println!(
+            "VAE_D64_Q128_PARITY name={name} symbol={want_sym} lengths={lengths:?} out_bit_diffs=0 lse_bit_diffs=0 eager_graph=bit_exact"
+        );
+
+        if check_f64 {
+            let (got_out, got_lse) = eager.as_ref().context("missing eager output")?;
+            let (f64_out, f64_lse) = vae_d64_window_f64_oracle(&q, &k, &v, &offsets, case.pitch);
+            let actual_out: Vec<f64> = got_out[..rows * width].iter().map(|x| x.to_f64()).collect();
+            let actual_lse: Vec<f64> = got_lse[..rows * 32].iter().map(|&x| f64::from(x)).collect();
+            let (out_max, out_rms) = errors(&actual_out, &f64_out, false)?;
+            let (lse_max, _) = errors(&actual_lse, &f64_lse, false)?;
+            let (lim_max, lim_rms, lim_lse) = if uniform { uni_limits } else { periodic_limits };
+            println!(
+                "VAE_D64_Q128_F64 name={name} uniform={uniform} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e} limits=({lim_max:e},{lim_rms:e},{lim_lse:e})"
+            );
+            ensure!(
+                out_max <= lim_max && out_rms <= lim_rms && lse_max <= lim_lse,
+                "DEFECT {name} FP64 oracle out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e}"
+            );
+            if !uniform {
+                op.bind_bf16_windows(&[0, u32::try_from(rows)?], true)?;
+                ensure!(op.windows.as_ref().map(|w| w.symbol) == Some(VAE_D64_SINGLE_PV_Q128));
+                case.run(&mut op, &mut buffers)?;
+                let wrong_out = stream.clone_dtoh(&buffers.out)?;
+                let wrong_bits = wrong_out[..rows * width]
+                    .iter()
+                    .zip(&got_out[..rows * width])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                let wrong_f64: Vec<f64> =
+                    wrong_out[..rows * width].iter().map(|x| x.to_f64()).collect();
+                let (wrong_max, _) = errors(&wrong_f64, &f64_out, false)?;
+                ensure!(
+                    wrong_bits > 0 && wrong_max > lim_max,
+                    "RUNNER_FAIL merged-window control escaped: wrong_bits={wrong_bits} wrong_max={wrong_max:e}"
+                );
+                println!(
+                    "VAE_D64_Q128_CONTROL name={name} merged_bit_diffs={wrong_bits} wrong_max={wrong_max:e} status=FAIL_AS_REQUIRED"
+                );
+                controls += 1;
+            }
+        }
+    }
+    ensure!(controls == 1, "merged-window control count");
+    println!(
+        "PASS VAE_D64_Q128_WINDOWS_GPU sm={sm} shapes={} controls={controls} bit_diffs=0",
+        shapes.len()
     );
     Ok(())
 }
