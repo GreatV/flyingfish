@@ -1,0 +1,880 @@
+use super::*;
+
+impl Blas {
+    /// Stores the lower whole-wave heuristic of this down shape at plan index 0. A tie keeps 0. `algo_count < 2` keeps 0.
+    pub(crate) fn bind_lower_wave(&self, shape: LinearShape) -> Result<()> {
+        let key = (shape.rows, shape.output, shape.input, 0u32, false);
+        let (waves, algo_count) = {
+            let plans = self.plans.borrow();
+            let plan = plans.get(&key).context("fixed linear cost plan missing")?;
+            (f64::from(plan.waves), plan.algo_count)
+        };
+        if algo_count < 2 {
+            return Ok(());
+        }
+        let alternative = Plan::new(
+            self.handle,
+            shape.rows,
+            shape.output,
+            shape.input,
+            self.workspace.borrow().len(),
+            1,
+            self.half_dtype,
+        )?;
+        let index = lower_wave_index(&[waves, f64::from(alternative.waves)])?;
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"h3_down_wave":{
+                    "rows": shape.rows, "output": shape.output, "input": shape.input,
+                    "waves0": waves, "waves1": alternative.waves, "index": index
+                }})
+            );
+        }
+        if index == 0 {
+            return Ok(());
+        }
+        self.bind_workspace(alternative.workspace)?;
+        self.plans.borrow_mut().insert(key, alternative);
+        Ok(())
+    }
+
+    /// Fixed Lt plan's whole-wave work multiplier and separate split-K reduction launch count.
+    pub(crate) fn fixed_plan_cost(
+        &self,
+        shape: LinearShape,
+        describe: bool,
+        family: bool,
+    ) -> Result<(f64, usize)> {
+        if family {
+            self.prepare_row_family(shape)?;
+        } else {
+            self.prepare_fixed(
+                u32::try_from(shape.rows)?,
+                u32::try_from(shape.output)?,
+                u32::try_from(shape.input)?,
+            )?;
+        }
+        let plans = self.plans.borrow();
+        let plan = plans
+            .get(&(shape.rows, shape.output, shape.input, 0, family))
+            .context("fixed linear cost plan missing")?;
+        let waves = f64::from(plan.waves);
+        if describe {
+            plan.describe(shape.rows, shape.output, shape.input)?;
+            if let Some(&(_, original_workspace)) = self
+                .row_families
+                .borrow()
+                .get(&(shape.output, shape.input))
+                .filter(|_| family)
+            {
+                let previous = Plan::new(
+                    self.handle,
+                    shape.rows,
+                    shape.output,
+                    shape.input,
+                    original_workspace,
+                    0,
+                    self.half_dtype,
+                )?;
+                if crate::backend::diagnostics_enabled() {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"row_family_comparison":{
+                            "rows":shape.rows,"output":shape.output,"input":shape.input,
+                            "bound":plan.identity()?,"heuristic":previous.identity()?,
+                            "bound_workspace":plan.workspace,"heuristic_workspace":previous.workspace,
+                            "bound_waves":plan.waves,"heuristic_waves":previous.waves
+                        }})
+                    );
+                }
+            }
+        }
+        let split =
+            plan.attr(sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM)?;
+        Ok((wave_multiplier(waves)?, usize::from(split > 1)))
+    }
+
+    /// Request-bound BF16 Lt plans have no measured choices or calibration files.
+    pub(crate) fn prepare_request_fixed(&self, rows: u32, output: u32, input: u32) -> Result<()> {
+        ensure!(
+            [rows, output, input]
+                .iter()
+                .all(|&n| n > 0 && n <= i32::MAX as u32),
+            "invalid fixed linear dimensions"
+        );
+        let key = (rows as usize, output as usize, input as usize, 0, false);
+        if (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&key.0)
+            && (input.is_multiple_of(256) || key.0 <= self.invariant_rows)
+        {
+            self.prepare_skinny(LinearShape {
+                rows: key.0,
+                output: key.1,
+                input: key.2,
+            })?;
+        }
+        if !self.plans.borrow().contains_key(&key) {
+            let p = Plan::new(
+                self.handle,
+                key.0,
+                key.1,
+                key.2,
+                self.workspace.borrow().len(),
+                0,
+                self.half_dtype,
+            )?;
+            self.plans.borrow_mut().insert(key, p);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(in super::super) fn fixed_plan_count(&self) -> usize {
+        self.plans.borrow().len()
+    }
+    #[cfg(test)]
+    pub(in super::super) fn has_fixed_plan(&self, rows: u32) -> bool {
+        self.plans.borrow().keys().any(|key| key.0 == rows as usize)
+    }
+    #[inline(always)]
+    pub(crate) fn linear_f32(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        x: super::contracts::Tensor<f32, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        linear_f32_on(&self.decode, weight, x, y)
+    }
+
+    /// `linear_f32` with TF32 tensor-core products (`CUBLAS_COMPUTE_32F_FAST_TF32`), sm80 and newer.
+    pub(crate) fn linear_f32_tf32(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        x: super::contracts::Tensor<f32, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        linear_f32_tf32_on(&self.decode, weight, x, y, false)
+    }
+
+    pub(crate) fn linear_f16(
+        &self,
+        weight: super::contracts::Tensor<half::f16, 2>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &mut super::contracts::TensorMut<half::f16, 2>,
+        accumulate: bool,
+    ) -> Result<()> {
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let rows = x.shape[0] as usize;
+        let input = x.shape[1] as usize;
+        let output = weight.shape[0] as usize;
+        checked_dims(rows, output, input)?;
+        ensure!(
+            weight.shape == [output as u32, input as u32]
+                && weight.stride == [input as u64, 1]
+                && x.stride == [input as u64, 1]
+                && y.0.shape == [rows as u32, output as u32]
+                && y.0.stride == [output as u64, 1],
+            "FP16 linear requires dense [output,input] x [rows,input] -> [rows,output]"
+        );
+        if self.f16_reference {
+            return self.linear_f16_reference(weight, x, y, accumulate);
+        }
+        let alpha = 1f32;
+        let beta = if accumulate { 1f32 } else { 0f32 };
+        unsafe {
+            bs::cublasGemmEx(
+                *self.decode.handle(),
+                bs::cublasOperation_t::CUBLAS_OP_T,
+                bs::cublasOperation_t::CUBLAS_OP_N,
+                output as i32,
+                rows as i32,
+                input as i32,
+                (&alpha as *const f32).cast(),
+                weight.ptr as *const core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16F,
+                input as i32,
+                x.ptr as *const core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16F,
+                input as i32,
+                (&beta as *const f32).cast(),
+                y.0.ptr as *mut core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16F,
+                output as i32,
+                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+            .result()?;
+        }
+        Ok(())
+    }
+
+    /// Binds subsequent F16 linears to the heuristic first result, the
+    /// reference library's algorithm pick, instead of the legacy GEMM entry.
+    pub(crate) fn enable_f16_reference(&mut self) {
+        self.f16_reference = true;
+    }
+
+    fn linear_f16_reference(
+        &self,
+        weight: super::contracts::Tensor<half::f16, 2>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &mut super::contracts::TensorMut<half::f16, 2>,
+        accumulate: bool,
+    ) -> Result<()> {
+        let shape = LinearShape {
+            rows: x.shape[0] as usize,
+            output: weight.shape[0] as usize,
+            input: weight.shape[1] as usize,
+        };
+        {
+            let mut plans = self.f16_plans.borrow_mut();
+            if let std::collections::btree_map::Entry::Vacant(entry) = plans.entry(shape) {
+                let plan = Plan::new_f16(
+                    self.handle,
+                    shape.rows,
+                    shape.output,
+                    shape.input,
+                    1 << 20,
+                    0,
+                )?;
+                entry.insert(plan);
+            }
+        }
+        let plans = self.f16_plans.borrow();
+        let p = plans.get(&shape).context("F16 reference plan missing")?;
+        let workspace_owner = self.workspace.borrow();
+        let (workspace, _read) = workspace_owner.device_ptr(&self.stream);
+        let alpha = 1f32;
+        let beta = if accumulate { 1f32 } else { 0f32 };
+        unsafe {
+            lt::matmul(
+                self.handle,
+                p.desc,
+                (&alpha as *const f32).cast(),
+                (&beta as *const f32).cast(),
+                weight.ptr as _,
+                p.a,
+                x.ptr as _,
+                p.b,
+                y.0.ptr as _,
+                p.c,
+                y.0.ptr as _,
+                p.c,
+                p.algo.as_ref().context("F16 reference algo missing")?,
+                workspace as _,
+                workspace_owner.len(),
+                self.stream.cu_stream() as _,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_f16_biased(&mut self) -> Result<()> {
+        if self.bias_fill_f16.is_none() {
+            self.bias_fill_f16 = Some(
+                cubin::module(self.stream.context(), "q38_common")?
+                    .load_function("q38_bias_fill_f16")?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn linear_f16_biased(
+        &self,
+        weight: super::contracts::Tensor<half::f16, 2>,
+        bias: super::contracts::Tensor<half::f16, 1>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &mut super::contracts::TensorMut<half::f16, 2>,
+    ) -> Result<()> {
+        let kernel = self
+            .bias_fill_f16
+            .as_ref()
+            .context("F16 bias fill not prepared")?;
+        self.linear_f16_biased_with_fill(kernel, weight, bias, x, y)
+    }
+
+    pub(crate) fn linear_f16_biased_with_fill(
+        &self,
+        kernel: &CudaFunction,
+        weight: super::contracts::Tensor<half::f16, 2>,
+        bias: super::contracts::Tensor<half::f16, 1>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &mut super::contracts::TensorMut<half::f16, 2>,
+    ) -> Result<()> {
+        Self::validate_f16_bias(weight, bias, x, y)?;
+        unsafe {
+            self.stream
+                .launch_builder(kernel)
+                .arg(&y.0.ptr)
+                .arg(&bias.ptr)
+                .arg(&(u64::from(y.0.shape[0]) * u64::from(y.0.shape[1])))
+                .arg(&y.0.shape[1])
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        (u64::from(y.0.shape[0]) * u64::from(y.0.shape[1]))
+                            .div_ceil(256)
+                            .min(65535) as u32,
+                        1,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        self.linear_f16(weight, x, y, true)
+    }
+
+    fn validate_f16_bias(
+        weight: super::contracts::Tensor<half::f16, 2>,
+        bias: super::contracts::Tensor<half::f16, 1>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &super::contracts::TensorMut<half::f16, 2>,
+    ) -> Result<()> {
+        bias.validate()?;
+        super::linear::validate_call(weight.shape, x, &y.0)?;
+        ensure!(
+            bias.shape == [weight.shape[0]] && bias.stride == [1],
+            "F16 bias extent"
+        );
+        super::linear::disjoint(&bias, &y.0)?;
+        super::linear::disjoint(&weight, &y.0)
+    }
+
+    pub(crate) fn linear_f16_prefilled(
+        &self,
+        weight: super::contracts::Tensor<half::f16, 2>,
+        bias: super::contracts::Tensor<half::f16, 1>,
+        x: super::contracts::Tensor<half::f16, 2>,
+        y: &mut super::contracts::TensorMut<half::f16, 2>,
+    ) -> Result<()> {
+        Self::validate_f16_bias(weight, bias, x, y)?;
+        self.linear_f16(weight, x, y, true)
+    }
+
+    /// `y = bf16(y + alpha * x * weight^T)` with BF16 operands and FP32 compute. `weight` is dense
+    /// `[output, input]`; `x [rows, input]` and `y [rows, output]` may have row pitches above their widths.
+    pub(crate) fn linear_accumulate(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+        alpha: f32,
+    ) -> Result<()> {
+        self.accumulate_bound(weight, x, y, alpha, 1.0, false)
+    }
+
+    pub(crate) fn linear_row_family(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        self.accumulate_bound(weight, x, y, alpha, beta, true)
+    }
+
+    fn accumulate_bound(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+        alpha: f32,
+        beta: f32,
+        fixed: bool,
+    ) -> Result<()> {
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let rows = x.shape[0] as usize;
+        let input = x.shape[1] as usize;
+        let output = weight.shape[0] as usize;
+        checked_dims(rows, output, input)?;
+        let (x_pitch, y_pitch) = (x.stride[0], y.0.stride[0]);
+        ensure!(
+            weight.shape == [output as u32, input as u32]
+                && weight.stride == [input as u64, 1]
+                && x.stride[1] == 1
+                && x_pitch >= input as u64
+                && y.0.shape == [rows as u32, output as u32]
+                && y.0.stride[1] == 1
+                && y_pitch >= output as u64
+                && x_pitch <= i32::MAX as u64
+                && y_pitch <= i32::MAX as u64,
+            "accumulating linear requires dense [output,input] weights and unit-stride rows"
+        );
+        ensure!(alpha.is_finite(), "accumulating linear alpha {alpha}");
+        if fixed {
+            ensure!(
+                beta == 0.0 || beta == 1.0,
+                "linear beta must be zero or one"
+            );
+            super::linear::disjoint(&weight, &y.0)?;
+            super::linear::disjoint(&x, &y.0)?;
+            ensure!(
+                [weight.ptr, x.ptr, y.0.ptr]
+                    .iter()
+                    .all(|p| p.is_multiple_of(256)),
+                "fixed family pointer alignment"
+            );
+            ensure!(
+                self.row_families.borrow().contains_key(&(output, input)),
+                "accumulating row family not bound"
+            );
+            ensure!(
+                x_pitch == input as u64 && y_pitch == output as u64,
+                "fixed accumulating family requires dense rows"
+            );
+            let plans = self.plans.borrow();
+            let p = plans
+                .get(&(rows, output, input, 0, true))
+                .context("accumulating family was not prepared")?;
+            let owner = self.workspace.borrow();
+            ensure!(
+                p.workspace <= owner.len(),
+                "fixed accumulating workspace was not bound"
+            );
+            let (workspace, _guard) = owner.device_ptr(&self.stream);
+            unsafe {
+                lt::matmul(
+                    self.handle,
+                    p.desc,
+                    (&alpha as *const f32).cast(),
+                    (&beta as *const f32).cast(),
+                    weight.ptr as _,
+                    p.a,
+                    x.ptr as _,
+                    p.b,
+                    y.0.ptr as _,
+                    p.c,
+                    y.0.ptr as _,
+                    p.c,
+                    p.algo.as_ref().context("accumulating algorithm missing")?,
+                    workspace as _,
+                    owner.len(),
+                    self.stream.cu_stream() as _,
+                )?;
+            }
+            return Ok(());
+        }
+        let half = cuda_bs_dtype(self.half_dtype)?;
+        unsafe {
+            bs::cublasGemmEx(
+                *self.decode.handle(),
+                bs::cublasOperation_t::CUBLAS_OP_T,
+                bs::cublasOperation_t::CUBLAS_OP_N,
+                output as i32,
+                rows as i32,
+                input as i32,
+                (&alpha as *const f32).cast(),
+                weight.ptr as *const core::ffi::c_void,
+                half,
+                input as i32,
+                x.ptr as *const core::ffi::c_void,
+                half,
+                x_pitch as i32,
+                (&beta as *const f32).cast(),
+                y.0.ptr as *mut core::ffi::c_void,
+                half,
+                y_pitch as i32,
+                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+            .result()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn linear_bf16(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let rows = x.shape[0] as usize;
+        let input = x.shape[1] as usize;
+        let output = weight.shape[0] as usize;
+        checked_dims(rows, output, input)?;
+        let (x_pitch, y_pitch) = (x.stride[0], y.0.stride[0]);
+        ensure!(
+            weight.shape == [output as u32, input as u32]
+                && weight.stride == [input as u64, 1]
+                && x.stride[1] == 1
+                && x_pitch >= input as u64
+                && y.0.shape == [rows as u32, output as u32]
+                && y.0.stride[1] == 1
+                && y_pitch >= output as u64
+                && x_pitch <= i32::MAX as u64
+                && y_pitch <= i32::MAX as u64,
+            "linear_bf16 requires dense weights and unit-stride rows"
+        );
+        let alpha = 1f32;
+        let beta = 0f32;
+        let half = cuda_bs_dtype(self.half_dtype)?;
+        unsafe {
+            bs::cublasGemmEx(
+                *self.decode.handle(),
+                bs::cublasOperation_t::CUBLAS_OP_T,
+                bs::cublasOperation_t::CUBLAS_OP_N,
+                output as i32,
+                rows as i32,
+                input as i32,
+                (&alpha as *const f32).cast(),
+                weight.ptr as *const core::ffi::c_void,
+                half,
+                input as i32,
+                x.ptr as *const core::ffi::c_void,
+                half,
+                x_pitch as i32,
+                (&beta as *const f32).cast(),
+                y.0.ptr as *mut core::ffi::c_void,
+                half,
+                y_pitch as i32,
+                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+            .result()?;
+        }
+        Ok(())
+    }
+
+    /// `y[b] = x[b] W[b]^T` over a strided batch in BF16 with FP32 accumulation: the weights
+    /// `[batch, output, input]` beside each other, `x [batch, rows, input]`, `y [batch, rows, output]`.
+    pub(crate) fn linear_bf16_batched(
+        &self,
+        weight: super::contracts::Tensor<bf16, 3>,
+        x: super::contracts::Tensor<bf16, 3>,
+        y: &mut super::contracts::TensorMut<bf16, 3>,
+    ) -> Result<()> {
+        use super::contracts::no_overlap;
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let [batch, rows, input] = x.shape;
+        let output = weight.shape[1];
+        checked_dims(
+            usize::try_from(rows)?,
+            usize::try_from(output)?,
+            usize::try_from(input)?,
+        )?;
+        ensure!(
+            self.bf16_row_family(),
+            "a batched BF16 projection takes BF16 rows, which this device does not store"
+        );
+        ensure!(
+            batch > 0
+                && weight.shape == [batch, output, input]
+                && weight.stride == [u64::from(output) * u64::from(input), u64::from(input), 1]
+                && x.stride == [x.stride[0], u64::from(input), 1]
+                && y.0.shape == [batch, rows, output]
+                && y.0.stride == [y.0.stride[0], u64::from(output), 1]
+                && x.stride[0] >= u64::from(input)
+                && y.0.stride[0] >= u64::from(output),
+            "linear_bf16_batched requires dense weights and unit-stride rows"
+        );
+        no_overlap(&weight, &y.0, "weights", "output")?;
+        no_overlap(&x, &y.0, "input", "output")?;
+        let alpha = 1f32;
+        let beta = 0f32;
+        unsafe {
+            bs::cublasGemmStridedBatchedEx(
+                *self.decode.handle(),
+                bs::cublasOperation_t::CUBLAS_OP_T,
+                bs::cublasOperation_t::CUBLAS_OP_N,
+                output as i32,
+                rows as i32,
+                input as i32,
+                (&alpha as *const f32).cast(),
+                weight.ptr as *const core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16BF,
+                input as i32,
+                i64::try_from(weight.stride[0])?,
+                x.ptr as *const core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16BF,
+                input as i32,
+                i64::try_from(x.stride[0])?,
+                (&beta as *const f32).cast(),
+                y.0.ptr as *mut core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_16BF,
+                output as i32,
+                i64::try_from(y.0.stride[0])?,
+                i32::try_from(batch)?,
+                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+            .result()?;
+        }
+        Ok(())
+    }
+
+    /// `y = x @ weight^T`, 16-bit operands (`self.half_dtype`), F32 output and accumulation.
+    pub(crate) fn linear_bf16_to_f32(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        let operand = cuda_bs_dtype(self.half_dtype)?;
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let rows = x.shape[0] as usize;
+        let input = x.shape[1] as usize;
+        let output = weight.shape[0] as usize;
+        checked_dims(rows, output, input)?;
+        let (x_pitch, y_pitch) = (x.stride[0], y.0.stride[0]);
+        ensure!(
+            weight.shape == [output as u32, input as u32]
+                && weight.stride == [input as u64, 1]
+                && x.stride[1] == 1
+                && x_pitch >= input as u64
+                && y.0.shape == [rows as u32, output as u32]
+                && y.0.stride[1] == 1
+                && y_pitch >= output as u64
+                && x_pitch <= i32::MAX as u64
+                && y_pitch <= i32::MAX as u64,
+            "linear_bf16_to_f32 requires dense weights and unit-stride rows"
+        );
+        let alpha = 1f32;
+        let beta = 0f32;
+        unsafe {
+            bs::cublasGemmEx(
+                *self.decode.handle(),
+                bs::cublasOperation_t::CUBLAS_OP_T,
+                bs::cublasOperation_t::CUBLAS_OP_N,
+                output as i32,
+                rows as i32,
+                input as i32,
+                (&alpha as *const f32).cast(),
+                weight.ptr as *const core::ffi::c_void,
+                operand,
+                input as i32,
+                x.ptr as *const core::ffi::c_void,
+                operand,
+                x_pitch as i32,
+                (&beta as *const f32).cast(),
+                y.0.ptr as *mut core::ffi::c_void,
+                bs::cudaDataType_t::CUDA_R_32F,
+                y_pitch as i32,
+                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+            .result()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn linear_typed(
+        &self,
+        phase: crate::op_contract::ExecutionPhase,
+        weight: super::linear::LinearWeightRef,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        self.linear_typed_bound(phase, weight, x, y, 0)
+    }
+    pub(crate) fn linear_typed_bound(
+        &self,
+        phase: crate::op_contract::ExecutionPhase,
+        weight: super::linear::LinearWeightRef,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+        invariant_rows: usize,
+    ) -> Result<()> {
+        use super::linear::LinearWeightRef;
+        if phase == crate::op_contract::ExecutionPhase::Decode {
+            ensure!(x.shape[0] == 1, "Decode requires M1");
+        }
+        match weight {
+            LinearWeightRef::Fp8 {
+                codes,
+                scale,
+                layout,
+            } => {
+                let fp8 = self.fp8_ops()?;
+                let direct_rows = match layout {
+                    crate::fp8::Fp8ScaleLayout::PerChannel => 1..=fp8.channel_direct_rows(),
+                    crate::fp8::Fp8ScaleLayout::Block(_) => self.direct_fp8_rows(),
+                };
+                ensure!(
+                    direct_rows.contains(&(x.shape[0] as usize)),
+                    "direct FP8 rows={} exceeds the bound={} and requires materialized BF16 weight",
+                    x.shape[0],
+                    direct_rows.end()
+                );
+                fp8.small_gemm(&self.stream, codes, scale, layout, x, y)
+            }
+            LinearWeightRef::NvFp4 {
+                codes,
+                scale,
+                global_scale,
+            } => {
+                let nvfp4 = self.nvfp4_ops()?;
+                let direct_rows = 1..=nvfp4.direct_max_rows();
+                ensure!(
+                    direct_rows.contains(&(x.shape[0] as usize)),
+                    "direct NVFP4 rows={} exceeds the bound={} and requires materialized BF16 weight",
+                    x.shape[0],
+                    direct_rows.end()
+                );
+                nvfp4.gemm(&self.stream, codes, scale, global_scale, x, y)
+            }
+            LinearWeightRef::Bf16(w) => {
+                w.validate()?;
+                super::linear::validate_call(w.shape, x, &y.0)?;
+                super::linear::disjoint(&w, &y.0)?;
+                ensure!(
+                    w.stride == [u64::from(w.shape[1]), 1],
+                    "BF16 linear requires row-major weight"
+                );
+                if (1..=self.invariant_rows.max(invariant_rows)).contains(&(x.shape[0] as usize)) {
+                    #[cfg(test)]
+                    if std::env::var_os("FF_ORACLE_ROWS").is_some() {
+                        eprintln!(
+                            "GEMMA4_LINEAR_LAUNCH backend=skinny phase={phase:?} rows={} output={} input={}",
+                            x.shape[0], w.shape[0], w.shape[1]
+                        );
+                    }
+                    return self.skinny_raw(
+                        w.ptr,
+                        x.ptr,
+                        y.0.ptr,
+                        LinearShape {
+                            rows: x.shape[0] as usize,
+                            output: w.shape[0] as usize,
+                            input: w.shape[1] as usize,
+                        },
+                    );
+                }
+                let plans = self.plans.borrow();
+                let p = plans
+                    .get(&(
+                        x.shape[0] as usize,
+                        w.shape[0] as usize,
+                        w.shape[1] as usize,
+                        0,
+                        false,
+                    ))
+                    .with_context(|| {
+                        format!(
+                            "fixed Lt plan missing; bind before run/capture rows={} output={} input={}",
+                            x.shape[0], w.shape[0], w.shape[1]
+                        )
+                    })?;
+                #[cfg(test)]
+                if std::env::var_os("FF_ORACLE_ROWS").is_some() {
+                    eprintln!(
+                        "GEMMA4_LINEAR_LAUNCH backend=lt phase={phase:?} rows={} output={} input={}",
+                        x.shape[0], w.shape[0], w.shape[1]
+                    );
+                }
+                let alpha = 1f32;
+                let beta = 0f32;
+                let workspace_owner = self.workspace.borrow();
+                ensure!(
+                    p.workspace <= workspace_owner.len(),
+                    "fixed Lt workspace not bound"
+                );
+                let (workspace, _guard) = workspace_owner.device_ptr(&self.stream);
+                unsafe {
+                    lt::matmul(
+                        self.handle,
+                        p.desc,
+                        (&alpha as *const f32).cast(),
+                        (&beta as *const f32).cast(),
+                        w.ptr as _,
+                        p.a,
+                        x.ptr as _,
+                        p.b,
+                        y.0.ptr as _,
+                        p.c,
+                        y.0.ptr as _,
+                        p.c,
+                        p.algo.as_ref().context("fixed Lt algo missing")?,
+                        workspace as _,
+                        self.workspace.borrow().len(),
+                        self.stream.cu_stream() as _,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// BF16 Lt GEMM whose B leading dimension is `b_ld` and whose K stays `weight.shape[1]`.
+    pub(crate) fn linear_bf16_b_ld(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+        b_ld: usize,
+    ) -> Result<()> {
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        ensure!(
+            weight.stride == [u64::from(weight.shape[1]), 1],
+            "BF16 linear requires row-major weight"
+        );
+        ensure!(
+            b_ld >= weight.shape[1] as usize
+                && x.shape[1] == weight.shape[1]
+                && y.0.shape == [x.shape[0], weight.shape[0]]
+                && x.stride == [u64::try_from(b_ld)?, 1]
+                && y.0.stride == [u64::from(weight.shape[0]), 1],
+            "pitched linear shape rows={} output={} input={} b_ld={b_ld}",
+            x.shape[0],
+            weight.shape[0],
+            weight.shape[1]
+        );
+        super::linear::disjoint(&weight, &y.0)?;
+        super::linear::disjoint(&x, &y.0)?;
+        let plans = self.pitched_b.borrow();
+        let p = plans
+            .get(&(
+                x.shape[0] as usize,
+                weight.shape[0] as usize,
+                weight.shape[1] as usize,
+                b_ld,
+            ))
+            .with_context(|| {
+                format!(
+                    "pitched Lt plan missing; bind before run rows={} output={} input={} b_ld={b_ld}",
+                    x.shape[0], weight.shape[0], weight.shape[1]
+                )
+            })?;
+        let alpha = 1f32;
+        let beta = 0f32;
+        let workspace_owner = self.workspace.borrow();
+        ensure!(
+            p.workspace <= workspace_owner.len(),
+            "pitched Lt workspace not bound"
+        );
+        let (workspace, _guard) = workspace_owner.device_ptr(&self.stream);
+        unsafe {
+            lt::matmul(
+                self.handle,
+                p.desc,
+                (&alpha as *const f32).cast(),
+                (&beta as *const f32).cast(),
+                weight.ptr as _,
+                p.a,
+                x.ptr as _,
+                p.b,
+                y.0.ptr as _,
+                p.c,
+                y.0.ptr as _,
+                p.c,
+                p.algo.as_ref().context("pitched Lt algo missing")?,
+                workspace as _,
+                self.workspace.borrow().len(),
+                self.stream.cu_stream() as _,
+            )?;
+        }
+        Ok(())
+    }
+}
