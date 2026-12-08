@@ -21,6 +21,8 @@ fn lowp_tma_selects_sm120_only() -> Result<()> {
     assert_eq!(super::attention_cubin(90), "lowp_attention");
     assert_eq!(super::attention_cubin(120), "lowp_attention_sm120");
     assert!(super::attention_uses_tma(120));
+    assert!(super::attention_uses_tma(121));
+    assert_eq!(super::attention_cubin(121), "lowp_attention_sm120");
     for cap in [75u32, 80, 86, 89, 90] {
         assert!(!super::attention_uses_tma(cap), "cap {cap}");
     }
@@ -120,12 +122,12 @@ fn require_sm89(device: &Device) -> Result<()> {
 }
 
 fn require_sm120(device: &Device) -> Result<()> {
-    match &device.info.arch {
-        DeviceArchitecture::Cuda(120) => Ok(()),
-        other => {
-            anyhow::bail!("lowp_attention_fp8_tma requires capability 120, found {other}")
-        }
-    }
+    ensure!(
+        device.info.arch.sm12x_family(),
+        "lowp_attention_fp8_tma requires sm12x, found {}",
+        device.info.arch
+    );
+    Ok(())
 }
 
 fn bail_capability(arch: &DeviceArchitecture) -> Result<()> {
@@ -1471,7 +1473,7 @@ fn gain_rows(values: &[bf16], rows: usize, heads: usize, head_major: bool) -> Ve
 }
 
 #[test]
-#[ignore = "CUDA sm120"]
+#[ignore = "CUDA sm120 or sm121"]
 fn lowp_attention_fp8_tma() -> Result<()> {
     let device = Device::new(0)?;
     require_sm120(&device)?;
@@ -1565,19 +1567,26 @@ fn lowp_attention_fp8_tma() -> Result<()> {
         "index control rel_l2 {control} does not exceed {REL_L2_BAR}"
     );
     println!(
-        "cuda_sm=120 tma=1 cubin=lowp_attention_sm120 fp8_rel_l2={fp8_rel:.8} tail_rel_l2={tail:.8} control_rel_l2={control:.8}"
+        "cuda_sm={} tma=1 cubin=lowp_attention_sm120 fp8_rel_l2={fp8_rel:.8} tail_rel_l2={tail:.8} control_rel_l2={control:.8}",
+        device.info.arch
     );
     Ok(())
 }
 
 #[test]
-#[ignore = "CUDA sm89"]
+#[ignore = "CUDA sm89 or sm121"]
 fn lowp_attention_both_kernels() -> Result<()> {
     let device = Device::new(0)?;
-    require_sm89(&device)?;
+    ensure!(
+        matches!(device.info.arch, DeviceArchitecture::Cuda(89 | 121)),
+        "generic lowp attention gate requires sm89 or sm121, found {}",
+        device.info.arch
+    );
     let bound = super::bind(&device)?;
     ensure!(
-        !bound.tma && bound.local_bytes == 0 && bound.registers <= 160,
+        bound.tma == device.info.arch.sm12x_family()
+            && bound.local_bytes == 0
+            && bound.registers <= 160,
         "bind tma={} registers={} local={}",
         bound.tma,
         bound.registers,
@@ -1703,7 +1712,7 @@ fn cubin_resources(dump: &str, function: &str) -> Option<(u32, u32, u32)> {
 fn lowp_attention_cubin_resources() -> Result<()> {
     let built = super::super::cubin::arches();
     ensure!(!built.is_empty(), "lowp attention cubin missing");
-    let want: [u32; 6] = [75, 80, 86, 89, 90, 120];
+    let want = [75, 80, 86, 89, 90, 120, 121];
     for sm in want {
         let Some(bytes) = super::super::cubin::bytes("lowp_attention", sm) else {
             println!("lowp_attention_cubin sm_{sm} not_in_build");
@@ -1732,8 +1741,8 @@ fn lowp_attention_cubin_resources() -> Result<()> {
         for name in ["attention_lowp_d128_fp8", "attention_lowp_d128_fp16"] {
             let required = matches!(
                 (name, sm),
-                ("attention_lowp_d128_fp8", 89 | 90 | 120)
-                    | ("attention_lowp_d128_fp16", 80 | 86 | 89 | 90 | 120)
+                ("attention_lowp_d128_fp8", 89 | 90 | 120 | 121)
+                    | ("attention_lowp_d128_fp16", 80 | 86 | 89 | 90 | 120 | 121)
             );
             let trap = sm == 75;
             match cubin_resources(&dump, name) {
@@ -1767,9 +1776,9 @@ fn lowp_attention_cubin_resources() -> Result<()> {
         );
         println!("lowp_attention_sm90 sm_90 ABSENT");
     }
-    if built.contains(&120) {
-        let Some(bytes) = super::super::cubin::bytes("lowp_attention_sm120", 120) else {
-            anyhow::bail!("lowp_attention_sm120 missing from the sm_120 build");
+    for sm in [120, 121].into_iter().filter(|sm| built.contains(sm)) {
+        let Some(bytes) = super::super::cubin::bytes("lowp_attention_sm120", sm) else {
+            anyhow::bail!("lowp_attention_sm120 missing from the sm_{sm} build");
         };
         let path =
             std::env::temp_dir().join(format!("lowp-attention-sm120-{}.cubin", std::process::id()));
@@ -1790,7 +1799,7 @@ fn lowp_attention_cubin_resources() -> Result<()> {
         match cubin_resources(&dump, "attention_lowp_d128_fp8") {
             Some((reg, stack, local)) => {
                 println!(
-                    "lowp_attention_sm120 sm_120 attention_lowp_d128_fp8 REG={reg} STACK={stack} LOCAL={local}"
+                    "lowp_attention_sm120 sm_{sm} attention_lowp_d128_fp8 REG={reg} STACK={stack} LOCAL={local}"
                 );
                 ensure!(
                     reg <= 160 && stack == 0 && local == 0,

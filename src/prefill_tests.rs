@@ -178,6 +178,292 @@ fn resident_stage_rates_select_different_decoder_tiers() -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// One pool of host and device: no stage pins a layer, each supply's reserve, the pinned-page
+/// metadata of its ring and the decoder's preload ring are held out of the device limit, and the
+/// device tiers take what is left.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn one_pool_pricing_pins_no_layer_and_holds_the_reserves_out_of_the_device_limit()
+-> anyhow::Result<()> {
+    use super::{DenseStage, try_price_dense_stages};
+    let layer_bytes = [8; 4];
+    let streamed = DenseStage {
+        device: &layer_bytes,
+        source: &layer_bytes,
+        visits: 1,
+        load_scratch: 0,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.0,
+    };
+    let price = |stages, device_limit, one_pool| {
+        try_price_dense_stages(
+            stages,
+            (device_limit, 150, 4),
+            (100.0, 1.0),
+            0.0,
+            [2; 3],
+            one_pool,
+        )
+    };
+    // Two pools: two slots and their mapping page a stage take the 72 B, the three reserves
+    // of 16 B the host's 150 B.
+    let two = price([streamed; 3], 72, false)?.expect("two pools place the stages in 72 B");
+    assert_eq!(two.device_bytes, [24; 3]);
+    assert!(two.plans.iter().all(|plan| plan.slot_bytes == 8));
+    // One pool: a streaming stage holds two slots, its two readers' reserve of 16 B and the
+    // 32 B of metadata of that 16 B ring, 72 B; a resident stage 32 B. 72 B hold nothing, 95 B
+    // hold nothing and 96 B hold every layer resident.
+    assert!(price([streamed; 3], 72, true)?.is_none());
+    assert!(price([streamed; 3], 95, true)?.is_none());
+    let resident = price([streamed; 3], 96, true)?.expect("one pool places the stages in 96 B");
+    assert_eq!(resident.device_bytes, [32; 3]);
+    assert!(
+        resident
+            .plans
+            .iter()
+            .all(|plan| plan.slot_bytes == 0 && plan.resident_bytes == 32)
+    );
+    // A fifty-layer stage beside two four-layer stages: when every layer of the wide stage streams,
+    // its two slots, its two readers' reserve of 16 B and the 32 B of metadata of its ring hold
+    // 72 B and the others 32 B resident each, so 135 B hold nothing and 136 B hold that placement
+    // with no layer pinned. Without the metadata 104 B would hold it.
+    let wide_bytes = [8; 50];
+    let wide = DenseStage {
+        device: &wide_bytes,
+        source: &wide_bytes,
+        ..streamed
+    };
+    let stages = [wide, streamed, streamed];
+    assert!(price(stages, 135, true)?.is_none());
+    let streamed_wide = price(stages, 136, true)?.expect("one pool places the stages in 136 B");
+    assert_eq!(streamed_wide.device_bytes, [24, 32, 32]);
+    assert_eq!(
+        (
+            streamed_wide.plans[0].slot_bytes,
+            streamed_wide.plans[0].disk_bytes,
+            streamed_wide.plans[0].resident_bytes
+        ),
+        (8, 400, 0)
+    );
+    assert!(
+        streamed_wide
+            .plans
+            .iter()
+            .all(|plan| plan.host_bytes == 0 && plan.host.iter().all(|&pinned| !pinned))
+    );
+    assert_eq!(streamed_wide.stage_workers, [2; 3]);
+    let all = price(stages, 464, true)?.expect("one pool holds every layer resident in 464 B");
+    assert_eq!(all.device_bytes, [400, 32, 32]);
+    // The decoder's preload ring is held out of the same bytes. With a resident decoder (32 B) the
+    // 136 B placement has no room for 24 B of ring up to 143 B and 135 B hold nothing; from 144 B
+    // to 159 B the decoder streams every layer and needs no ring (80 B of tiers, 32 B of reserves
+    // and one 32 B of metadata for 48 B of rings together); from 160 B it stays resident beside
+    // its ring.
+    let ring = DenseStage {
+        resident_preload_bytes: 24,
+        ..streamed
+    };
+    let stages = [wide, streamed, ring];
+    assert!(price(stages, 135, true)?.is_none());
+    for limit in [136, 143] {
+        let dropped = price(stages, limit, true)?.expect("the stages fit without the ring");
+        assert!(!dropped.keeps_preload_ring);
+        assert_eq!(dropped.plans[2].resident_bytes, 32);
+    }
+    for limit in [144, 159] {
+        let streamed_decoder =
+            price(stages, limit, true)?.expect("the decoder streams and needs no ring");
+        assert!(streamed_decoder.keeps_preload_ring);
+        assert_eq!(streamed_decoder.plans[2].resident_bytes, 0);
+    }
+    let kept = price(stages, 160, true)?.expect("the decoder keeps its ring in 160 B");
+    assert!(kept.keeps_preload_ring);
+    assert_eq!(kept.plans[2].resident_bytes, 32);
+    Ok(())
+}
+
+/// The floors a resident session's workspaces are chosen within on one pool, the stage floors
+/// and the pooled tiers, leave the pricer its least placement, and one byte below that placement
+/// nothing fits.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> anyhow::Result<()> {
+    use super::{
+        DenseStage, READER_COUNTS, pooled_supply_reserve, stage_floors, supply_mapping_bytes,
+        try_price_dense_stages,
+    };
+    let layer_bytes = [8; 50];
+    let first = DenseStage {
+        device: &layer_bytes,
+        source: &layer_bytes,
+        visits: 1,
+        load_scratch: 6,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.0,
+    };
+    let second = DenseStage {
+        load_scratch: 0,
+        device_staging: 12,
+        ..first
+    };
+    let third = DenseStage {
+        load_scratch: 4,
+        ..first
+    };
+    let stages = [first, second, third];
+    let other_workers = [3, 1];
+    let workers = [READER_COUNTS[0], 3, 1];
+    let page = 4;
+    // The pooled tier of each stage: its whole supply at the reader count the floor takes, the
+    // first stage at one reader (14 B and 32 B of metadata), the second at three (three of 12 B:
+    // its staging of 12 B is above its 8 B slot) and the third at one (12 B), each with 32 B.
+    let pooled = pooled_supply_reserve(stages, (other_workers, page))?;
+    assert_eq!(pooled, (14 + 32) + (36 + 32) + (12 + 32));
+    // Eight, three and one mapped slots of 4 B; two slots and their mapping page a stage, and
+    // the second stage's staging of 12 B.
+    let mapping = supply_mapping_bytes(stages, other_workers, page)?;
+    assert_eq!(mapping, 48);
+    let tiers = stage_floors(stages, (0, mapping, page))?;
+    assert_eq!(tiers, 24 + 36 + 24 + 48);
+    let price =
+        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    // The least placement holds 84 B of tiers, reserves of 14, 36 and 12 B and one 32 B of
+    // metadata for its 52 B of rings together. A resident layer costs 8 B more and frees no
+    // reserve byte while 49 layers still stream.
+    let least = 24 + 36 + 24 + 14 + 36 + 12 + 32;
+    assert!(price(least - 1)?.is_none());
+    let placed = price(least)?.expect("one pool places the stages in the least bytes");
+    assert_eq!(placed.device_bytes, [24, 36, 24]);
+    assert!(
+        placed
+            .plans
+            .iter()
+            .all(|plan| plan.slot_bytes == 8 && plan.resident_bytes == 0)
+    );
+    // The floors less the mapping pages hold that placement: a workspace chosen within the floors
+    // leaves the pricer its supplies.
+    assert!(price(tiers + pooled - mapping)?.is_some());
+    // A stage whose two resident layers (16 B) hold less than its streaming supply floors nothing
+    // beyond its tier, including when it carries an optional decoder preload ring.
+    let narrow = DenseStage {
+        device: &[8; 2],
+        source: &[8; 2],
+        ..first
+    };
+    assert_eq!(narrow.pooled_tier((1, page))?, 0);
+    assert_eq!(
+        DenseStage {
+            resident_preload_bytes: 24,
+            ..narrow
+        }
+        .pooled_tier((1, page))?,
+        0
+    );
+    let stages = [narrow, second, third];
+    let pooled = pooled_supply_reserve(stages, (other_workers, page))?;
+    assert_eq!(pooled, (36 + 32) + (12 + 32));
+    // With that stage first the pricer keeps its layers resident and streams the other two stages.
+    let price_narrow =
+        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    let least = 16 + 36 + 24 + 36 + 12 + 32;
+    assert!(price_narrow(least - 1)?.is_none());
+    let placed = price_narrow(least)?.expect("one pool places the narrow stage resident");
+    assert_eq!(placed.device_bytes, [16, 36, 24]);
+    assert_eq!(placed.plans[0].resident_bytes, 16);
+    assert!(price_narrow(16 + 36 + 24 + pooled)?.is_some());
+    Ok(())
+}
+
+/// On one pool the optional decoder preload ring is omitted from the workspace floor: when the
+/// decoder's resident footprint is below its streaming supply, the floor holds zero preload bytes
+/// and still leaves the pricer a legal no-preload placement (`keeps_preload_ring = false`).
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn one_pool_workspace_floors_omit_the_optional_preload_ring() -> anyhow::Result<()> {
+    use super::{
+        DenseStage, READER_COUNTS, pooled_supply_reserve, stage_floors, supply_mapping_bytes,
+        try_price_dense_stages,
+    };
+    let layer_bytes = [8; 50];
+    let first = DenseStage {
+        device: &layer_bytes,
+        source: &layer_bytes,
+        visits: 1,
+        load_scratch: 6,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.0,
+    };
+    let second = DenseStage {
+        load_scratch: 0,
+        device_staging: 12,
+        ..first
+    };
+    // Two 8 B layers fit resident in 16 B, below the 88 B streamed cost (24 B slots + 32 B reserve
+    // + 32 B metadata). Its 40 B preload ring is optional and excluded from the mandatory floor.
+    let decoder = DenseStage {
+        device: &[8; 2],
+        source: &[8; 2],
+        load_scratch: 24,
+        resident_preload_bytes: 40,
+        ..first
+    };
+    let stages = [first, second, decoder];
+    let other_workers = [3, 1];
+    let workers = [READER_COUNTS[0], 3, 1];
+    let page = 4;
+    assert_eq!(decoder.pooled_tier((1, page))?, 0);
+    let pooled = pooled_supply_reserve(stages, (other_workers, page))?;
+    assert_eq!(pooled, (14 + 32) + (36 + 32));
+    let mapping = supply_mapping_bytes(stages, other_workers, page)?;
+    assert_eq!(mapping, 48);
+    let tiers = stage_floors(stages, (0, mapping, page))?;
+    assert_eq!(tiers, 24 + 36 + 16 + 48);
+    let price =
+        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    // Least placement without the preload ring: 76 B tiers + 50 B reserves + 32 B metadata = 158 B.
+    let least = 24 + 36 + 16 + 14 + 36 + 32;
+    assert!(price(least - 1)?.is_none());
+    let placed = price(least)?.expect("one pool places the decoder resident without its ring");
+    assert_eq!(placed.device_bytes, [24, 36, 16]);
+    assert_eq!(placed.plans[2].resident_bytes, 16);
+    assert!(!placed.keeps_preload_ring);
+    // At the exact workspace floor less mapping (190 B), the no-preload placement fits while a
+    // floor charging the 40 B preload ring would require 230 B and reject the session.
+    let floor_budget = tiers + pooled - mapping;
+    assert_eq!(floor_budget, 190);
+    let at_floor = price(floor_budget)?.expect("the no-preload floor leaves a legal placement");
+    assert_eq!(at_floor.plans[2].resident_bytes, 16);
+    assert!(!at_floor.keeps_preload_ring);
+    let with_ring = price(least + 40)?.expect("adding the 40 B preload ring restores it");
+    assert!(with_ring.keeps_preload_ring);
+    // Recorded MiniMax-H3-Image decoder geometry on GB10 (24 layers, 8 readers, 2 MiB page):
+    // resident 855,638,016 B beats streamed 954,732,544 B; omitting the 25,182,208 B preload ring
+    // gives 710,934,528 B above the 144,703,488 B tier instead of 736,116,736 B.
+    let h3_dec_dev = [33_593_344usize; 24];
+    let h3_dec_src = [67_174_400usize; 24];
+    let h3_decoder = DenseStage {
+        device: &h3_dec_dev,
+        source: &h3_dec_src,
+        visits: 1,
+        load_scratch: 33_554_432,
+        device_staging: 67_174_400,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 25_182_208,
+        compute_floor: 0.0,
+    };
+    assert_eq!(h3_decoder.pooled_tier((8, 2_097_152))?, 710_934_528);
+    Ok(())
+}
 
 /// The A100 t2i DiT stage (50 layers of 770,703,360 B, 6 visits, 12,320,461,881 B/s link, 15.6 ms a
 /// layer) at the limit of 40 resident layers and 2 slots: the 10 streamed layers are every 5th
@@ -412,7 +698,14 @@ fn every_stage_holds_the_reserve_of_its_own_reader_count() -> anyhow::Result<()>
     };
     let stages = [stage; 3];
     let price = |stage_workers: [usize; 3]| {
-        try_price_dense_stages(stages, (6006, 7700, 1), (1e12, 1.0), 0.0, stage_workers)
+        try_price_dense_stages(
+            stages,
+            (6006, 7700, 1),
+            (1e12, 1.0),
+            0.0,
+            stage_workers,
+            false,
+        )
     };
     for counts in [[1, 4, 4], [4, 1, 4], [4, 4, 1]] {
         let priced = price(counts)?.expect("one reader in one stage holds 7700 B");
@@ -474,6 +767,7 @@ fn the_least_priced_reader_count_wins_and_one_within_the_margin_takes_fewer_read
             },
             0.0,
             [4, 4],
+            false,
         )
     };
     let seconds = |prices: &[super::ReaderPrice; 4]| {
@@ -548,6 +842,7 @@ fn the_least_priced_reader_count_wins_and_one_within_the_margin_takes_fewer_read
         },
         0.0,
         [4, 4],
+        false,
     )?
     .expect("one reader keeps the ring");
     assert_eq!(priced.stage_workers, [1, 4, 4]);
@@ -564,6 +859,7 @@ fn the_least_priced_reader_count_wins_and_one_within_the_margin_takes_fewer_read
         },
         0.0,
         [2, 1],
+        false,
     )?
     .expect("a placement fits at two and one reader");
     assert_eq!(priced.stage_workers[1..], [2, 1]);
@@ -662,6 +958,7 @@ fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count(
             rates,
             0.0,
             [8, decoder_readers],
+            false,
         )?
         .with_context(|| format!("no placement at {decoder_readers} decoder readers"))?;
         assert!(
@@ -674,7 +971,7 @@ fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count(
     // Without the held pages the plan at two decoder readers is the one the recorded session
     // failed to open: its charged bytes leave 2,695,168 B of the limit and the mapping pages
     // of its supplies take nine pages more.
-    let (priced, _) = try_price_reader_counts(stages, limits, rates, 0.0, [8, 2])?
+    let (priced, _) = try_price_reader_counts(stages, limits, rates, 0.0, [8, 2], false)?
         .context("the recorded placement fits without the held pages")?;
     assert_eq!(
         priced.device_bytes,

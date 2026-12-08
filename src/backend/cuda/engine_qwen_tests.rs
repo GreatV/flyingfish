@@ -85,22 +85,27 @@ fn qwen_gemma_cached_logits_physical_gpu() -> Result<()> {
     Ok(())
 }
 
-/// A 4-layer synthetic block-FP8 Q38 checkpoint (16 query and 2 KV heads, 16 key and 32 value GDN heads) prefilled layer-major with a
-/// 300-token prompt in 128-row chunks, once resident and once with a dense budget of three layers: the streamed
-/// prefill begins and ends every layer once, and its first token and logits equal the resident run's bits.
+/// A synthetic block-FP8 Q38 checkpoint (16 query and 2 KV heads, 16 key and 32 value GDN heads) prefilled layer-major with a
+/// 300-token prompt in 128-row chunks, once resident and once with a dense budget derived from the sensed
+/// topology: three layers beside four layers on two pools; on one pool two slots and the readers' staging
+/// beside the largest layer, beside enough layers to outweigh that room, and the streamed plan's slots,
+/// resident layers and readers' staging must fit the room with no layer pinned, with every layer
+/// streamed. The streamed prefill begins and ends every layer once, and its first token and logits equal
+/// the resident run's bits.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Result<()> {
     use super::super::{Engine, SetupMode};
     use crate::backend::cuda::weights::{
-        DENSE_BUDGET, synthetic_block_fp8_q38, write_synthetic_q38,
+        DENSE_BUDGET, dense_stream_facts, one_pool_dense_budget, one_pool_plan_bytes,
+        synthetic_block_fp8_q38, write_synthetic_q38,
     };
     use crate::backend::{Settings, SpecBudget, TreeBuilder};
     use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
     use anyhow::{Context, ensure};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let (root, spec, expected, data) = synthetic_block_fp8_q38((16, 2), (16, 32))?;
+    let (root, spec, expected, data) = synthetic_block_fp8_q38((16, 2), (16, 32), 4)?;
     let scratch = std::env::temp_dir().join(format!("ff-block-fp8-prefill-{}", std::process::id()));
     ensure!(!scratch.exists(), "{} exists", scratch.display());
     let result = (|| -> anyhow::Result<()> {
@@ -118,6 +123,15 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
             }
         }
         let largest = *layers.iter().max().context("no layers")?;
+        let (spec, one_pool) = if crate::backend::cuda::Device::new(0)?.unified_pool()? {
+            let (layers, room) = one_pool_dense_budget(&dir, &manifest, &runtime)?;
+            let checkpoint = synthetic_block_fp8_q38((16, 2), (16, 32), layers)?;
+            write_synthetic_q38(&dir, &checkpoint.0, &checkpoint.2, &checkpoint.3)?;
+            (checkpoint.1, Some(room))
+        } else {
+            (spec, None)
+        };
+        let streamed_room = one_pool.unwrap_or(3 * largest);
         let settings = Settings {
             tree_builder: TreeBuilder::Waves,
             spec_budget: SpecBudget::Chain,
@@ -129,7 +143,9 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
             device_budget_gib: None,
         };
         let ids: Vec<u32> = (0..300u32).map(|i| 10 + (i * 7919) % 1000).collect();
-        // `(first token, logits, streamed layers, begins and ends during the prefill)`.
+        // `(first token, logits, streamed layers, begins and ends during the prefill, on one pool the
+        // streamed plan's bytes, its readers, the largest layer, the largest staging extent and its
+        // pinned bytes)`.
         let run = |mode: SetupMode, budget: Option<usize>| {
             DENSE_BUDGET.with(|replaced| replaced.set(budget));
             let loaded = Engine::load_kind_for(&dir, 0, 512, Some(128), settings.clone(), mode);
@@ -149,6 +165,24 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
                         (d.plan.slots.iter().flatten().count(), d.begins, d.ends)
                     })
             };
+            // One pool: the plan is measured from the manifest the loader planned with.
+            let plan_bytes = match (one_pool, budget) {
+                (Some(_), Some(_)) => {
+                    let catalog = &engine.qwen.as_ref().context("Q38 runtime missing")?.catalog;
+                    let dense = catalog.dense.as_ref().context(
+                        "RUNNER_FAIL the forced dense budget streamed no layer on one pool",
+                    )?;
+                    let facts = dense_stream_facts(&dir, &catalog.manifest, &runtime)?;
+                    Some((
+                        one_pool_plan_bytes(&dense.plan, &facts)?,
+                        facts.2,
+                        *facts.0.iter().max().unwrap_or(&0),
+                        *facts.1.iter().max().unwrap_or(&0),
+                        dense.plan.host_bytes,
+                    ))
+                }
+                _ => None,
+            };
             let (streamed, begins, ends) = counts(&engine);
             let token = engine.prefill(&ids, None)?;
             let logits = engine.decode_logits()?;
@@ -163,10 +197,11 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
                 streamed,
                 begins_after - begins,
                 ends_after - ends,
+                plan_bytes,
             ))
         };
         // Calibration for both placements; a Prepare engine is not Ready to run.
-        for budget in [None, Some(3 * largest)] {
+        for budget in [None, Some(streamed_room)] {
             DENSE_BUDGET.with(|replaced| replaced.set(budget));
             let prepared = Engine::load_kind_for(
                 &dir,
@@ -184,18 +219,34 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
             resident_streamed == 0,
             "RUNNER_FAIL the resident run streams"
         );
-        let (streamed_token, streamed_logits, streamed, begins, ends) =
-            run(SetupMode::Ready, Some(3 * largest))?;
+        let (streamed_token, streamed_logits, streamed, begins, ends, plan_bytes) =
+            run(SetupMode::Ready, Some(streamed_room))?;
         ensure!(
             streamed > 0,
-            "RUNNER_FAIL the three-layer budget streams no layer"
+            "RUNNER_FAIL the forced dense budget streams no layer"
         );
+        // One pool: every layer streams; the slots, the resident layers and the readers' staging
+        // share the room, and no layer is pinned.
+        let fits_one_pool = match (one_pool, plan_bytes) {
+            (Some(room), Some((held, readers, largest, staging, pinned))) => {
+                let fits = held <= room && pinned == 0 && streamed == spec.layers.len();
+                println!(
+                    "BLOCK_FP8_LAYER_MAJOR_ONE_POOL layers={} streamed={streamed} room={room} readers={readers} largest={largest} staging={staging} plan_bytes={held} pinned_bytes={pinned} {}",
+                    spec.layers.len(),
+                    if fits { "PASS" } else { "FAIL" }
+                );
+                fits
+            }
+            (None, None) => true,
+            _ => false,
+        };
         let differing = logits
             .iter()
             .zip(&streamed_logits)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
-        let pass = begins == spec.layers.len()
+        let pass = fits_one_pool
+            && begins == spec.layers.len()
             && ends == spec.layers.len()
             && token == streamed_token
             && differing == 0;
@@ -207,7 +258,8 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
         );
         ensure!(
             pass,
-            "streamed layer-major prefill leaves layers open or differs from the resident run"
+            "streamed layer-major prefill: streamed={streamed} layers={} begins={begins} ends={ends} differing={differing}; every layer streams on one pool and its plan fits the room, every layer begins and ends once, and the logits equal the resident run's",
+            spec.layers.len()
         );
         Ok(())
     })();

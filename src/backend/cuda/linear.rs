@@ -1349,7 +1349,7 @@ impl Fp8Ops {
         let channel_half = if stored_half { "f16" } else { "bf16" };
         let hopper = DeviceArchitecture::Cuda(sm).hopper(super::optin_shared_bytes(ctx)?);
         let sm90_block = load_sm90_fp8_block(ctx, hopper)?.map(|kernels| (hopper, kernels));
-        let sm120_block = if sm == 120 {
+        let sm120_block = if DeviceArchitecture::Cuda(sm).sm12x_family() {
             let sm120 = super::cubin::module(ctx, "fp8_sm120")?;
             Some([
                 super::cubin::bind(&sm120, "fp8_sm120", "fp8_sm120_block_f32_128_mma")?,

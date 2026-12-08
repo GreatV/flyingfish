@@ -121,11 +121,28 @@ fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
     use cudarc::driver::sys::CUdevice_attribute as A;
     let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
     let bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
-    ensure!(
-        clock_khz > 0 && bus_bits > 0,
-        "invalid CUDA memory clock={clock_khz} kHz bus={bus_bits} bits"
-    );
-    Ok(2.0 * (f64::from(clock_khz) * 1000.0) * (f64::from(bus_bits) / 8.0))
+    crate::backend::setup::memory_bytes_per_second((clock_khz, bus_bits), cubin::unified_pool(ctx)?)
+}
+
+/// One memory pool of host and device, or two: an integrated device reads the two pageable
+/// attributes, then its total memory against the host's `MemTotal`.
+#[cfg(feature = "cuda")]
+fn sense_unified_pool(ctx: &Arc<CudaContext>) -> Result<bool> {
+    use cudarc::driver::sys::CUdevice_attribute as A;
+    if ctx.attribute(A::CU_DEVICE_ATTRIBUTE_INTEGRATED)? == 0 {
+        return Ok(false);
+    }
+    let pageable_access = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS)? != 0;
+    let host_page_tables =
+        ctx.attribute(A::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES)? != 0;
+    let mut device_total = 0usize;
+    unsafe { cudarc::driver::sys::cuDeviceTotalMem_v2(&mut device_total, ctx.cu_device()) }
+        .result()?;
+    let host_total = crate::backend::setup::host_total(std::path::Path::new("/"))?;
+    crate::backend::setup::unified_pool_from(
+        (true, pageable_access, host_page_tables),
+        (device_total as u64, host_total),
+    )
 }
 
 /// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
@@ -293,6 +310,28 @@ impl Device {
         available
             .checked_sub(live_bytes)
             .with_context(|| format!("live arrays need {live_bytes} bytes; available {available}"))
+    }
+
+    /// Free and total bytes of the memory a placement draws from: on a unified pool the host's
+    /// available bytes and the device total, elsewhere the device's own reading.
+    pub(crate) fn pool_memory(&self) -> Result<(usize, usize)> {
+        let (device_free, total) = self.ctx.mem_get_info()?;
+        #[cfg(feature = "cuda")]
+        if cubin::unified_pool(&self.ctx)? {
+            let free = usize::try_from(crate::backend::setup::host_memory(std::path::Path::new(
+                "/",
+            ))?)?;
+            return Ok((free, total));
+        }
+        Ok((device_free, total))
+    }
+
+    /// One memory pool of host and device on this context's device.
+    pub(crate) fn unified_pool(&self) -> Result<bool> {
+        #[cfg(feature = "cuda")]
+        return cubin::unified_pool(&self.ctx);
+        #[cfg(not(feature = "cuda"))]
+        Ok(false)
     }
 
     #[cfg(feature = "cuda")]

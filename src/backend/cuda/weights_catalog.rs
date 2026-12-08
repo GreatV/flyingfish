@@ -161,6 +161,7 @@ impl WeightCatalog {
         budget: usize,
         available_host: usize,
         supply_workers: usize,
+        unified_pool: bool,
     ) -> Result<(usize, crate::prefill::DensePlacement)> {
         use crate::prefill::DensePlacement;
         let mut layer_staging = vec![0usize; layers.len()];
@@ -177,7 +178,7 @@ impl WeightCatalog {
             "invalid dense layer staging extent"
         );
         let base_reserve = crate::prefill::host_reserve(available_host);
-        if available_host >= base_reserve {
+        if !unified_pool && available_host >= base_reserve {
             let host_only =
                 DensePlacement::new(layers, None, budget, available_host - base_reserve)?;
             if host_only.disk_bytes == 0 {
@@ -195,7 +196,20 @@ impl WeightCatalog {
                 available_host >= host_fixed,
                 "dense pinned staging and host reserve exceed available RAM: need={host_fixed} available={available_host}"
             );
-            let plan = DensePlacement::new(layers, None, budget, available_host - host_fixed)?;
+            // On one pool no layer is pinned and the staging is taken out of the device budget,
+            // which already holds the pool's reserve.
+            let plan = if unified_pool {
+                DensePlacement::new(
+                    layers,
+                    None,
+                    budget
+                        .checked_sub(host_fixed - base_reserve)
+                        .context("dense pinned staging exceeds the device budget of one pool")?,
+                    0,
+                )?
+            } else {
+                DensePlacement::new(layers, None, budget, available_host - host_fixed)?
+            };
             let disk: Vec<usize> = (0..layers.len())
                 .filter(|&i| plan.slots[i].is_some() && !plan.host[i])
                 .collect();
@@ -292,7 +306,7 @@ impl WeightCatalog {
         prefix_cache: bool,
         host_bytes: usize,
     ) -> Result<Self> {
-        let (free, total) = d.ctx.mem_get_info()?;
+        let (free, total) = d.pool_memory()?;
         let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Self::load_dense_measured(
             (dir, runtime),
@@ -302,6 +316,43 @@ impl WeightCatalog {
             prefix_cache,
             (free, total, host),
         )
+    }
+
+    /// The disk ranges of the linear projections of `manifest` in `dir`: `(layer, offset, bytes,
+    /// alignment)` of each, with the alignment its shard reports for direct reads.
+    #[cfg(feature = "cuda")]
+    pub(super) fn dense_ranges(
+        dir: &Path,
+        manifest: &TensorManifest,
+    ) -> Result<Vec<(usize, u64, u64, u64)>> {
+        let mut shard_alignments = BTreeMap::new();
+        let mut ranges = Vec::new();
+        for entry in manifest
+            .entries
+            .values()
+            .filter(|entry| entry.is_linear_projection())
+        {
+            let Some(layer) = entry.layer else { continue };
+            let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
+                align
+            } else {
+                #[cfg(test)]
+                if tests::DENY_DENSE_DIRECT.get() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                        .with_context(|| format!("open native shard {} direct=true", entry.shard));
+                }
+                let align = crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
+                    .alignment;
+                shard_alignments.insert(entry.shard.clone(), align);
+                align
+            };
+            let offset = entry
+                .data_start
+                .checked_add(entry.data_offsets[0])
+                .context("dense source offset overflow")?;
+            ranges.push((layer as usize, offset, entry.bytes as u64, alignment));
+        }
+        Ok(ranges)
     }
 
     /// `load_dense` from measured device free and total bytes and available host bytes.
@@ -379,33 +430,7 @@ impl WeightCatalog {
                 prefix_cache,
             );
         }
-        let mut shard_alignments = BTreeMap::new();
-        let mut ranges = Vec::new();
-        for entry in manifest
-            .entries
-            .values()
-            .filter(|entry| entry.is_linear_projection())
-        {
-            let Some(layer) = entry.layer else { continue };
-            let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
-                align
-            } else {
-                #[cfg(test)]
-                if tests::DENY_DENSE_DIRECT.get() {
-                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-                        .with_context(|| format!("open native shard {} direct=true", entry.shard));
-                }
-                let align = crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
-                    .alignment;
-                shard_alignments.insert(entry.shard.clone(), align);
-                align
-            };
-            let offset = entry
-                .data_start
-                .checked_add(entry.data_offsets[0])
-                .context("dense source offset overflow")?;
-            ranges.push((layer as usize, offset, entry.bytes as u64, alignment));
-        }
+        let ranges = Self::dense_ranges(dir, &manifest)?;
         ensure!(
             !prefix_cache,
             "prefix-cache identity for streamed dense weights is not bound"
@@ -415,8 +440,14 @@ impl WeightCatalog {
             .context("dense host feature reservation exceeds available RAM")?;
         let supply_workers =
             super::super::disk_read::dense_supply_workers(dir, &manifest, Some(runtime))?.workers;
-        let (_, plan) =
-            Self::dense_host_fixed(&layers, &ranges, budget, available_host, supply_workers)?;
+        let (_, plan) = Self::dense_host_fixed(
+            &layers,
+            &ranges,
+            budget,
+            available_host,
+            supply_workers,
+            d.unified_pool()?,
+        )?;
         let memory_bus_bits = d
             .ctx
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;

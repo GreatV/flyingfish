@@ -107,11 +107,52 @@ pub(crate) fn cuda_dense_fp32_accumulate_ops(sm: u32, name: &str) -> Result<u32>
             | "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
             | "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
         ) => Ok(1024),
+        // GB10: 1024 a SM clock. The DGX Spark user guide gives up to 1000 TOPS at FP4 with
+        // sparsity; over 48 SMs at 2418 MHz that is 8616 a SM clock, the 8192 step: FP4 sparse
+        // 8192, FP4 dense 4096, FP8 dense 2048, BF16 dense 1024.
+        (121, _) => Ok(1024),
         (75 | 86 | 87 | 89 | 120, _) => Ok(512),
         (80, _) => Ok(2048),
         (90 | 100, _) => Ok(4096),
         _ => bail!("no tensor-core rate defined for device architecture {sm} (int8=false)"),
     }
+}
+
+/// Bytes a second of a CUDA device's memory: twice the reported clock times the bus width, since
+/// a discrete card reports half its data rate (RTX 4090: 10501 MHz on 384 bits is 1008 GB/s). A
+/// unified pool reports the data rate itself (GB10: 8533 MHz on 256 bits is 273 GB/s).
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn memory_bytes_per_second(
+    (clock_khz, bus_bits): (i32, i32),
+    unified_pool: bool,
+) -> Result<f64> {
+    ensure!(
+        clock_khz > 0 && bus_bits > 0,
+        "invalid CUDA memory clock={clock_khz} kHz bus={bus_bits} bits"
+    );
+    let data_rate = if unified_pool { 1.0 } else { 2.0 };
+    Ok(data_rate * (f64::from(clock_khz) * 1000.0) * (f64::from(bus_bits) / 8.0))
+}
+
+/// One memory pool of host and device: an integrated device that reaches pageable memory through
+/// the host page tables, with a device total equal to the host's `MemTotal` within a sixteenth.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn unified_pool_from(
+    (integrated, pageable_access, host_page_tables): (bool, bool, bool),
+    (device_total, host_total): (u64, u64),
+) -> Result<bool> {
+    if !integrated {
+        return Ok(false);
+    }
+    ensure!(
+        pageable_access && host_page_tables,
+        "integrated device without pageable access through the host page tables: PAGEABLE_MEMORY_ACCESS={pageable_access} PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES={host_page_tables}"
+    );
+    ensure!(
+        device_total.abs_diff(host_total) <= device_total.max(host_total) / 16,
+        "integrated device whose memory is not the host's: device total {device_total} B, host MemTotal {host_total} B"
+    );
+    Ok(true)
 }
 
 impl DeviceInfo {
@@ -138,7 +179,8 @@ impl DeviceInfo {
             (DeviceArchitecture::Cuda(sm), false) => {
                 cuda_dense_fp32_accumulate_ops(*sm, &self.name)?
             }
-            (DeviceArchitecture::Cuda(75 | 86 | 87 | 89 | 120), true) => 2048,
+            // GB10: 2048, the FP8 dense step of the ladder above, as every architecture of this arm.
+            (DeviceArchitecture::Cuda(75 | 86 | 87 | 89 | 120 | 121), true) => 2048,
             (DeviceArchitecture::Cuda(80), true) => 4096,
             (DeviceArchitecture::Cuda(90 | 100), true) => 8192,
             (DeviceArchitecture::Hip(arch), false) if arch.starts_with("gfx11") => 512,
@@ -249,6 +291,11 @@ pub(crate) fn decoder_weight_is_raw_f32(name: &str) -> bool {
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl DeviceArchitecture {
+    #[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
+    pub(crate) fn sm12x_family(&self) -> bool {
+        matches!(self, Self::Cuda(120 | 121))
+    }
+
     /// Published BF16 weights store and compute as FP16 below sm80; sm80+ and HIP keep BF16.
     pub(crate) fn fp16_stored_half(&self) -> bool {
         matches!(self, Self::Cuda(sm) if *sm < 80)

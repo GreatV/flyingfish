@@ -1524,10 +1524,10 @@ fn video_weight_load<'a>(
         );
         device_budget = slots;
     }
-    let host = if sizes.iter().sum::<usize>() > device_budget {
-        budget.host_remaining
-    } else {
+    let host = if budget.unified_pool || sizes.iter().sum::<usize>() <= device_budget {
         0
+    } else {
+        budget.host_remaining
     };
     let plan = crate::prefill::DensePlacement::new(&sizes, Some(&sizes), device_budget, host)?;
     ensure!(

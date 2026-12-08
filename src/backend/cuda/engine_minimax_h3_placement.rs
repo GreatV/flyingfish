@@ -180,10 +180,67 @@ pub(super) struct PlacementFacts {
     pub(super) host_budget: usize,
 }
 
+/// Host bytes a dense placement charges: its host tier, the staging of the readers its disk
+/// layers spawn, and the pinned-page metadata of both. No charge without a slot.
+fn dense_host_charge(
+    plan: &crate::prefill::DensePlacement,
+    (largest, supply_workers): (usize, usize),
+) -> Result<usize> {
+    if plan.slot_bytes == 0 {
+        return Ok(0);
+    }
+    let disk_layers = plan
+        .slots
+        .iter()
+        .zip(&plan.host)
+        .filter(|(slot, host)| slot.is_some() && !**host)
+        .count();
+    let spawned = supply_workers.min(disk_layers);
+    let staging = pinned_host_reserve(spawned, plan.slot_bytes, largest)?;
+    let pinned = plan
+        .host_bytes
+        .checked_add(
+            spawned
+                .checked_mul(plan.slot_bytes)
+                .context("dense pinned ring overflow")?,
+        )
+        .context("dense pinned host byte sum overflow")?;
+    plan.host_bytes
+        .checked_add(staging)
+        .and_then(|n| n.checked_add(crate::prefill::pinned_host_overhead(pinned)))
+        .context("dense placement host byte sum overflow")
+}
+
+/// The device budget of a placement on one pool: no host tier, and the host charge of its disk
+/// supply is held back from `device_budget`. `probe` is the plan without that hold-back and
+/// `place` the plan for a device budget and no host tier. The charge grows with every layer the
+/// hold-back streams, at most once a supply worker.
+fn pooled_device_budget(
+    (largest, supply_workers): (usize, usize),
+    device_budget: usize,
+    probe: &crate::prefill::DensePlacement,
+    place: impl Fn(usize) -> Result<crate::prefill::DensePlacement>,
+) -> Result<usize> {
+    let mut held = dense_host_charge(probe, (largest, supply_workers))?;
+    loop {
+        let plan = place(
+            device_budget
+                .checked_sub(held)
+                .context("dense pinned staging exceeds the device budget of one pool")?,
+        )?;
+        let next = dense_host_charge(&plan, (largest, supply_workers))?;
+        if next <= held {
+            return Ok(device_budget - held);
+        }
+        held = next;
+    }
+}
+
 /// Device budget and host budget for `layers`, then the `DensePlacement` those budgets produce.
 /// Reserves are already deducted from `budget`. Visit count 1 spends no host budget.
 /// `supply_workers` is the calibrated disk supply worker count; staging is charged for the
-/// workers the placement spawns, at most one per streamed layer.
+/// workers the placement spawns, at most one per streamed layer. On one pool a derived placement
+/// holds no host tier and its staging is taken out of the device budget.
 pub(super) fn plan_dense_layers(
     (layers, source_layers, largest, owned, media): (&[usize], &[usize], usize, usize, usize),
     placement: Placement,
@@ -206,15 +263,18 @@ pub(super) fn plan_dense_layers(
         );
         device_budget = slots;
     }
-    let probe = DensePlacement::with_allocations(
-        layers,
-        layers,
-        Some(source_layers),
-        device_budget,
-        0,
-        0,
-        slot_count,
-    )?;
+    let unpinned = |device_bytes| {
+        DensePlacement::with_allocations(
+            layers,
+            layers,
+            Some(source_layers),
+            device_bytes,
+            0,
+            0,
+            slot_count,
+        )
+    };
+    let probe = unpinned(device_budget)?;
     let (host_budget, host_available) = if probe.slot_bytes > 0 {
         let spawned = supply_workers.min(probe.slots.iter().flatten().count());
         let reserved = pinned_host_reserve(spawned, probe.slot_bytes, largest)?;
@@ -224,14 +284,26 @@ pub(super) fn plan_dense_layers(
             "dense pinned staging exceeds remaining host RAM: need={reserved} spendable={spendable} remaining={}",
             budget.host_remaining
         );
-        let host_bytes = match placement {
-            Placement::Derived => {
-                DensePlacement::host_budget_for_visits(spendable - reserved, visits)?
+        let host_bytes = if budget.unified_pool {
+            if placement == Placement::Derived {
+                device_budget = pooled_device_budget(
+                    (largest, supply_workers),
+                    device_budget,
+                    &probe,
+                    unpinned,
+                )?;
             }
-            #[cfg(test)]
-            Placement::Streamed => spendable - reserved,
-            #[cfg(test)]
-            Placement::StreamedDisk => 0,
+            0
+        } else {
+            match placement {
+                Placement::Derived => {
+                    DensePlacement::host_budget_for_visits(spendable - reserved, visits)?
+                }
+                #[cfg(test)]
+                Placement::Streamed => spendable - reserved,
+                #[cfg(test)]
+                Placement::StreamedDisk => 0,
+            }
         };
         (host_bytes, Some(spendable))
     } else {
@@ -277,30 +349,10 @@ fn charge_dense_placement(
         .and_then(|n| n.checked_add(used_slots.checked_mul(plan.slot_bytes)?))
         .context("dense placement device byte sum overflow")?;
     budget.charge_device_exact(component, device_bytes)?;
-    if plan.slot_bytes > 0 {
-        let disk_layers = plan
-            .slots
-            .iter()
-            .zip(&plan.host)
-            .filter(|(slot, host)| slot.is_some() && !**host)
-            .count();
-        let spawned = supply_workers.min(disk_layers);
-        let staging = pinned_host_reserve(spawned, plan.slot_bytes, largest)?;
-        let pinned = plan
-            .host_bytes
-            .checked_add(
-                spawned
-                    .checked_mul(plan.slot_bytes)
-                    .context("dense pinned ring overflow")?,
-            )
-            .context("dense pinned host byte sum overflow")?;
-        let host_bytes = plan
-            .host_bytes
-            .checked_add(staging)
-            .and_then(|n| n.checked_add(crate::prefill::pinned_host_overhead(pinned)))
-            .context("dense placement host byte sum overflow")?;
-        budget.charge_host(component, host_bytes)?;
-    }
+    budget.charge_host(
+        component,
+        dense_host_charge(plan, (largest, supply_workers))?,
+    )?;
     Ok(())
 }
 
@@ -704,13 +756,14 @@ fn low_rank_layer_tail(
 /// `(plan, device budget, host budget, host staging)` for one charged stored table.
 /// Reserves are already deducted from `host_remaining`. `supply_workers` is the calibrated disk
 /// supply worker count; staging is charged for the workers the placement spawns, at most one per
-/// streamed layer.
+/// streamed layer. On one pool a derived placement holds no host tier and its staging is taken
+/// out of the device cap.
 fn stored_compact(
     (placement, visits): (Placement, usize),
     charged_device: &[usize],
     charged_slots: &[usize],
     kept_source: &[usize],
-    (device_cap, host_remaining): (usize, usize),
+    (device_cap, host_remaining, unified_pool): (usize, usize, bool),
     (largest, supply_workers): (usize, usize),
     granularity: usize,
 ) -> Result<(crate::prefill::DensePlacement, usize, usize, usize)> {
@@ -756,17 +809,36 @@ fn stored_compact(
     let host_budget = if probe.slot_bytes > 0 {
         let spawned = supply_workers.min(probe.slots.iter().flatten().count());
         let reserved = pinned_host_reserve(spawned, probe.slot_bytes, largest)?;
-        let spendable =
-            host_remaining.saturating_sub(crate::prefill::pinned_host_overhead(host_remaining));
-        let budget = spendable
-            .checked_sub(reserved)
-            .context("stored pinned staging exceeds remaining host RAM")?;
-        match placement {
-            Placement::Derived => DensePlacement::host_budget_for_visits(budget, visits)?,
-            #[cfg(test)]
-            Placement::Streamed => budget,
-            #[cfg(test)]
-            Placement::StreamedDisk => 0,
+        if unified_pool {
+            if placement == Placement::Derived {
+                let place = |device_bytes| {
+                    DensePlacement::with_allocations(
+                        charged_device,
+                        charged_slots,
+                        Some(kept_source),
+                        device_bytes,
+                        0,
+                        granularity,
+                        2,
+                    )
+                };
+                device_budget =
+                    pooled_device_budget((largest, supply_workers), device_budget, &probe, place)?;
+            }
+            0
+        } else {
+            let spendable =
+                host_remaining.saturating_sub(crate::prefill::pinned_host_overhead(host_remaining));
+            let budget = spendable
+                .checked_sub(reserved)
+                .context("stored pinned staging exceeds remaining host RAM")?;
+            match placement {
+                Placement::Derived => DensePlacement::host_budget_for_visits(budget, visits)?,
+                #[cfg(test)]
+                Placement::Streamed => budget,
+                #[cfg(test)]
+                Placement::StreamedDisk => 0,
+            }
         }
     } else {
         0
@@ -1184,7 +1256,7 @@ pub(in super::super) fn choose_single_video_dit(
             &kept_device,
             &kept_slots,
             &kept_source,
-            (device_cap, budget.host_remaining),
+            (device_cap, budget.host_remaining, budget.unified_pool),
             (args.sizing.largest, args.workers),
             page,
         )?;

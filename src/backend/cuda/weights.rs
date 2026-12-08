@@ -702,14 +702,20 @@ pub(crate) type SyntheticQ38 = (
     BTreeMap<String, Vec<u8>>,
 );
 
-/// A synthetic block-FP8 Q38-family checkpoint's config, spec, expected tensors and bytes: 4 layers
-/// (3 linear-attention, 1 full), hidden 256, intermediate 512, `attention` query and KV heads, no vision
-/// tower, `linear` key and value heads. F8_E4M3 codes stay below 0x7f; BF16 scales are 1/512 to 7/512.
+/// A synthetic block-FP8 Q38-family checkpoint's config, spec, expected tensors and bytes: `layers`
+/// layers, full attention every fourth and linear attention elsewhere, hidden 256, intermediate 512,
+/// `attention` query and KV heads, no vision tower, `linear` key and value heads. F8_E4M3 codes stay
+/// below 0x7f; BF16 scales are 1/512 to 7/512.
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn synthetic_block_fp8_q38(
     attention: (u64, u64),
     linear: (u64, u64),
+    layers: usize,
 ) -> Result<SyntheticQ38> {
+    ensure!(
+        layers >= 2,
+        "a synthetic Q38 checkpoint needs two layers, not {layers}"
+    );
     let mut root: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?;
     root.as_object_mut()
@@ -717,7 +723,7 @@ pub(crate) fn synthetic_block_fp8_q38(
         .remove("vision_config");
     let text = root.get_mut("text_config").context("text_config")?;
     for (key, value) in [
-        ("num_hidden_layers", 4),
+        ("num_hidden_layers", layers as u64),
         ("hidden_size", 256),
         ("intermediate_size", 512),
         ("num_attention_heads", attention.0),
@@ -727,12 +733,17 @@ pub(crate) fn synthetic_block_fp8_q38(
     ] {
         text[key] = value.into();
     }
-    text["layer_types"] = serde_json::json!([
-        "linear_attention",
-        "linear_attention",
-        "linear_attention",
-        "full_attention"
-    ]);
+    // Full attention every fourth layer, the published config's full_attention_interval.
+    let kinds: Vec<&str> = (0..layers)
+        .map(|layer| {
+            if (layer + 1).is_multiple_of(4) {
+                "full_attention"
+            } else {
+                "linear_attention"
+            }
+        })
+        .collect();
+    text["layer_types"] = serde_json::json!(kinds);
     let spec = crate::model_spec::ModelSpec::qwen(&root, &serde_json::json!({}))?;
     ensure!(
         spec.vision.is_none()
@@ -788,6 +799,101 @@ pub(crate) fn write_synthetic_q38(
     }
     safetensors::serialize_to_file(views, None, &dir.join("model.safetensors"))?;
     Ok(())
+}
+
+/// What a gate that forces a dense budget reads from a written synthetic checkpoint: the bytes of
+/// each layer's loaded linear projections, the largest aligned staging extent of each layer's
+/// projections, and the reader count its shard directory calibrates.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) type DenseStreamFacts = (Vec<usize>, Vec<usize>, usize);
+
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn dense_stream_facts(
+    dir: &Path,
+    manifest: &crate::checkpoint::TensorManifest,
+    runtime: &Path,
+) -> Result<DenseStreamFacts> {
+    let count = manifest
+        .entries
+        .values()
+        .filter_map(|entry| entry.layer)
+        .map(|layer| layer as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut layers = vec![0usize; count];
+    for entry in manifest.entries.values() {
+        if entry.load
+            && entry.is_linear_projection()
+            && let Some(layer) = entry.layer
+        {
+            layers[layer as usize] += entry.bytes;
+        }
+    }
+    let mut staging = vec![0usize; count];
+    for &(layer, offset, len, alignment) in &catalog::WeightCatalog::dense_ranges(dir, manifest)? {
+        staging[layer] = staging[layer].max(
+            crate::experts::disk::DiskReader::aligned_staging_bytes(offset, len, alignment)?,
+        );
+    }
+    let workers = super::disk_read::dense_supply_workers(dir, manifest, Some(runtime))?.workers;
+    Ok((layers, staging, workers))
+}
+
+/// `(layer count, layer room)` for a gate's forced dense budget on one pool of host and device,
+/// read from a synthetic checkpoint of four layers: the room is two slots and the staging of the
+/// readers beside the largest layer, and the count is the fewest whose layers outweigh that room.
+/// The checkpoint holds a linear-attention layer of `linear` bytes and a full-attention layer of
+/// `full` bytes every fourth place.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn one_pool_dense_budget(
+    dir: &Path,
+    manifest: &crate::checkpoint::TensorManifest,
+    runtime: &Path,
+) -> Result<(usize, usize)> {
+    let (layers, staging, workers) = dense_stream_facts(dir, manifest, runtime)?;
+    let largest = *layers.iter().max().context("no layers")?;
+    let linear = layers.first().copied().context("no layers")?;
+    let full = layers.last().copied().context("no layers")?;
+    ensure!(
+        linear > 0 && full > 0,
+        "a layer of the synthetic checkpoint holds no projection"
+    );
+    let extent = staging.iter().copied().max().unwrap_or(0);
+    let room =
+        2 * largest + crate::prefill::supply_reserve((largest, extent, usize::MAX, workers))?;
+    let bytes = |count: usize| (count - count / 4) * linear + (count / 4) * full;
+    let count = (2..=4096)
+        .find(|&count| bytes(count) > room)
+        .context("no layer count up to 4096 outweighs the room on one pool")?;
+    Ok((count, room))
+}
+
+/// The bytes a dense plan holds on one pool of host and device: its slots (one more than the
+/// highest slot index, each of `slot_bytes`), its resident layers, its pinned layers and the staging
+/// of the readers of its disk layers, one slot and one aligned extent per reader and never more
+/// readers than disk layers.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn one_pool_plan_bytes(
+    plan: &crate::prefill::DensePlacement,
+    (layers, staging, workers): &DenseStreamFacts,
+) -> Result<usize> {
+    let disk: Vec<usize> = (0..layers.len())
+        .filter(|&layer| plan.slots[layer].is_some() && !plan.host[layer])
+        .collect();
+    let supply = crate::prefill::supply_reserve((
+        disk.iter().map(|&layer| layers[layer]).max().unwrap_or(0),
+        disk.iter().map(|&layer| staging[layer]).max().unwrap_or(0),
+        disk.len(),
+        *workers,
+    ))?;
+    let slots = plan
+        .slots
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .map_or(0, |slot| slot + 1);
+    Ok(plan.host_bytes + plan.resident_bytes + slots * plan.slot_bytes + supply)
 }
 
 #[cfg(test)]

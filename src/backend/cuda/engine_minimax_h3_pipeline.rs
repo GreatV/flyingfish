@@ -1857,7 +1857,7 @@ impl DecoderVisitCost {
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
         rates: impl Into<crate::prefill::StageRates>,
         other_workers: [usize; 2],
-        supply_mapping: usize,
+        (supply_mapping, one_pool): (usize, bool),
     ) -> Result<PricedGroups> {
         use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts};
         let rates = rates.into();
@@ -1905,6 +1905,7 @@ impl DecoderVisitCost {
                 rates,
                 self.streamed_block_seconds(),
                 other_workers,
+                one_pool,
             )?
             else {
                 continue;
@@ -2237,6 +2238,31 @@ impl VideoSession {
 /// `total_held` is pinned host tiers plus full disk supply reserves; `pinned_bytes` is the
 /// pinned subset (host tiers plus supply ring slots); `deferred_supply_scratch` is the pageable
 /// worker bounce memory that `LayerSupply` grows lazily on the first disk read.
+/// Admission of a resident request on one pool of host and device: its transient device bytes
+/// and its host bytes are the same memory, so they are admitted together, at the request and in
+/// the steady state beside the deferred supply scratch.
+fn admit_pool(
+    (free, steady_free): (usize, usize),
+    (required_device, request_host_bytes, deferred_supply_scratch): (usize, usize, usize),
+    request: &str,
+) -> Result<()> {
+    let required = required_device
+        .checked_add(request_host_bytes)
+        .with_context(|| format!("resident {request} pool reserve overflow"))?;
+    ensure!(
+        free >= required,
+        "resident {request} needs {required} free pool bytes for transient work, request work and reserve, found {free}"
+    );
+    let steady_required = required
+        .checked_add(deferred_supply_scratch)
+        .with_context(|| format!("resident {request} steady pool reserve overflow"))?;
+    ensure!(
+        steady_free >= steady_required,
+        "resident {request} steady state needs {steady_required} pool bytes (transient work, request work, reserve and {deferred_supply_scratch} deferred supply scratch), found {steady_free}"
+    );
+    Ok(())
+}
+
 pub(super) fn priced_host_bytes(
     stages: &[crate::prefill::DenseStage<'_>; 3],
     priced: &crate::prefill::PricedDense,
@@ -2678,13 +2704,20 @@ impl VideoSession {
                     },
                 ];
                 // The supplies' mapping pages are device bytes the FFN plan and the decoder's
-                // work leave room for: they belong to the floors both are chosen within.
+                // work leave room for: they belong to the floors both are chosen within. On one
+                // pool their rings and read scratch are pool bytes and belong to the same floors.
                 let supply_mapping =
                     crate::prefill::supply_mapping_bytes(stages, other_workers, page)?;
                 let floors = crate::prefill::stage_floors(
                     stages,
                     (fixed + transient, supply_mapping, page),
-                )?;
+                )?
+                .checked_add(if budget.unified_pool {
+                    crate::prefill::pooled_supply_reserve(stages, (other_workers, page))?
+                } else {
+                    0
+                })
+                .context("resident video pooled supply floor overflow")?;
                 let ffn = bind_ffn(budget, floors + stored_allocation_bytes(one_tile, page)?)
                     .with_context(|| {
                         format!(
@@ -2695,7 +2728,7 @@ impl VideoSession {
                 let work_budget = remaining - remaining % page;
                 let stage_and_work =
                     budget.device_available_after("video_stages", fixed + transient)?;
-                let host = budget.spendable_pinned_host();
+                let host = budget.host_tier_budget();
                 let (batch, device_budget, priced, inputs, prices, alternatives) = visit
                     .price_groups(
                         (&vae, &decode_geometry, cap),
@@ -2703,7 +2736,7 @@ impl VideoSession {
                         (stage_and_work, work_budget, host, page),
                         rates,
                         other_workers,
-                        supply_mapping,
+                        (supply_mapping, budget.unified_pool),
                     )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
                 let bytes = TileWork::charged_bytes(
@@ -2869,7 +2902,7 @@ impl VideoSession {
             device.ctx.new_event(untimed)?,
         ];
         device.finish_upload()?;
-        let (free, _) = device.ctx.mem_get_info()?;
+        let (free, _) = device.pool_memory()?;
         let required_device = budget
             .device_reserve
             .checked_add(transient)
@@ -2895,6 +2928,13 @@ impl VideoSession {
             steady_host >= steady_required,
             "resident video steady state needs {steady_required} host bytes (reserve + request + {deferred_supply_scratch} deferred supply scratch), found {steady_host} (live_free={host_free})"
         );
+        if budget.unified_pool {
+            admit_pool(
+                (free, steady_host),
+                (required_device, request_host_bytes, deferred_supply_scratch),
+                "video",
+            )?;
+        }
         Ok(Self {
             device,
             shape,
@@ -3296,13 +3336,20 @@ impl ImageSession {
                     .context("resident image fixed and transient reserve overflow")?;
                 // The supplies' mapping pages are device bytes the FFN plan, the encoder and the
                 // decoder's work leave room for: they belong to the floors all three are chosen
-                // within.
+                // within. On one pool their rings and read scratch are pool bytes and belong to
+                // the same floors.
                 let supply_mapping =
                     crate::prefill::supply_mapping_bytes(stages, other_workers, device_page)?;
                 let pending = crate::prefill::stage_floors(
                     stages,
                     (fixed_and_transient, supply_mapping, device_page),
-                )?;
+                )?
+                .checked_add(if budget.unified_pool {
+                    crate::prefill::pooled_supply_reserve(stages, (other_workers, device_page))?
+                } else {
+                    0
+                })
+                .context("resident image pooled supply floor overflow")?;
                 let decoder_floor = stored_allocation_bytes(
                     ImageDecodeStage::minimum_work(&vae, shape.canvas)?,
                     device_page,
@@ -3324,7 +3371,7 @@ impl ImageSession {
                 let decoder_visits = decoder_work.visits();
                 stages[2].visits = decoder_visits;
                 let device = budget.device_available_after("image_stages", fixed + temporary)?;
-                let host = budget.spendable_pinned_host();
+                let host = budget.host_tier_budget();
                 // The placement is priced inside the device limit less the supplies' mapping pages.
                 let room = device
                     .checked_sub(supply_mapping)
@@ -3335,6 +3382,7 @@ impl ImageSession {
                     rates,
                     0.0,
                     other_workers,
+                    budget.unified_pool,
                 )?
                 .with_context(|| {
                     format!(
@@ -3471,7 +3519,7 @@ impl ImageSession {
             super::bind_low_precision(&d, &mut kernels, &mut dit.work, &mut dit.text_work, &spec)?;
         }
         d.finish_upload()?;
-        let (free, _) = d.ctx.mem_get_info()?;
+        let (free, _) = d.pool_memory()?;
         let required_device = budget
             .device_reserve
             .checked_add(temporary)
@@ -3497,6 +3545,13 @@ impl ImageSession {
             steady_host >= steady_required,
             "resident image steady state needs {steady_required} host bytes (reserve + request + {deferred_supply_scratch} deferred supply scratch), found {steady_host} (live_free={host_free})"
         );
+        if budget.unified_pool {
+            admit_pool(
+                (free, steady_host),
+                (required_device, request_host_bytes, deferred_supply_scratch),
+                "image",
+            )?;
+        }
         let text = ConditionerStage {
             dir,
             spec: text_spec,

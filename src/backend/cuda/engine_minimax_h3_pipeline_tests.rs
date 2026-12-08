@@ -2289,7 +2289,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
             (available, full, 1 << 30, page),
             (10e9, 1e9),
             [2, 2],
-            0,
+            (0, false),
         )
     };
     let (batch, _, _, _, _, alternatives) = select_priced(full + (180 << 20))?;

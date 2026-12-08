@@ -61,13 +61,17 @@ impl CudaArchFilter {
         match self {
             Self::Any => Some(format!("-arch=sm_{sm}")),
             Self::Exact(target) => (sm == target).then(|| format!("-arch=sm_{sm}")),
+            Self::Accel(120) if sm == 121 => Some("-arch=sm_120f".to_owned()),
             Self::Accel(target) => (sm == target).then(|| format!("-arch=sm_{sm}a")),
         }
     }
 }
 
-fn cuda_arch_flag(module: CudaArchFilter, variant: CudaArchFilter, sm: u32) -> Option<String> {
-    match (module, variant) {
+fn cuda_arch_flag(module: &KernelModule, variant: CudaArchFilter, sm: u32) -> Option<String> {
+    if sm == 121 && module.name == "lowp_attention" && variant == CudaArchFilter::Any {
+        return Some("--generate-code=arch=compute_89,code=sm_121".to_owned());
+    }
+    match (module.cuda_arch, variant) {
         (CudaArchFilter::Any, v) => v.flag(sm),
         (m, CudaArchFilter::Any) => m.flag(sm),
         (m, v) if m == v => m.flag(sm),
@@ -1140,7 +1144,7 @@ struct CudaJob {
     name: String,
     sm: u32,
     arch_flag: String,
-    defines: &'static [&'static str],
+    variant_flags: Vec<&'static str>,
     filename: String,
     cubin: PathBuf,
     cfg_test: bool,
@@ -1155,7 +1159,12 @@ struct NvccInfo {
     env_digest: String,
 }
 
-fn cuda_job_key(nvcc: &NvccInfo, arch_flag: &str, defines: &[&str], tu_digest: &str) -> String {
+fn cuda_job_key(
+    nvcc: &NvccInfo,
+    arch_flag: &str,
+    variant_flags: &[&str],
+    tu_digest: &str,
+) -> String {
     let mut h = build_cache::Hasher::new();
     h.update_str(build_cache::CACHE_SCHEMA);
     h.update_str("cuda");
@@ -1166,8 +1175,8 @@ fn cuda_job_key(nvcc: &NvccInfo, arch_flag: &str, defines: &[&str], tu_digest: &
     for flag in CUDA_BASE_FLAGS {
         h.update_str(flag);
     }
-    for def in defines {
-        h.update_str(def);
+    for flag in variant_flags {
+        h.update_str(flag);
     }
     h.update_str(arch_flag);
     h.update_str(tu_digest);
@@ -1306,21 +1315,25 @@ fn main() {
         for variant in module.variants {
             let name = format!("{}{}", module.name, variant.suffix);
             for &sm in &archs {
-                let Some(arch_flag) = cuda_arch_flag(module.cuda_arch, variant.cuda_arch, sm)
-                else {
+                let Some(arch_flag) = cuda_arch_flag(module, variant.cuda_arch, sm) else {
                     continue;
                 };
                 let filename = format!("{name}_sm{sm}.cubin");
                 let cubin = out.join(&filename);
                 fs::create_dir_all(cubin.parent().expect("cubin has no parent"))
                     .expect("cannot create cubin directory");
-                let key = cuda_job_key(&nvcc_info, &arch_flag, variant.defines, &tu_digest);
+                let mut variant_flags = variant.defines.to_vec();
+                if sm == 121 && module.name == "moe_prefill_mxfp4_sm120" {
+                    // With ptxas 13.4, -O1 keeps the M64 gate/up kernel spill-free.
+                    variant_flags.push("-Xptxas=-O1");
+                }
+                let key = cuda_job_key(&nvcc_info, &arch_flag, &variant_flags, &tu_digest);
                 jobs.push(CudaJob {
                     file: file.clone(),
                     name: name.clone(),
                     sm,
                     arch_flag,
-                    defines: variant.defines,
+                    variant_flags,
                     filename,
                     cubin,
                     cfg_test: variant.cfg_test,
@@ -1358,7 +1371,7 @@ fn main() {
         let result = Command::new(&nvcc_info.exe)
             .env("TMPDIR", &worker_tmp)
             .args(CUDA_BASE_FLAGS)
-            .args(job.defines)
+            .args(&job.variant_flags)
             .arg(&job.arch_flag)
             .arg(&job.file)
             .arg("-o")

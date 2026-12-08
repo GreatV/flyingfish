@@ -9007,6 +9007,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                     host_initial_available: host_remaining + budget.host_reserve,
                     host_reserve: budget.host_reserve,
                     host_remaining,
+                    unified_pool: false,
                 };
                 let (plan, again) = super::plan_dense_layers(
                     (
@@ -10350,6 +10351,209 @@ fn one_shot_reserve_spawns_no_more_workers_than_disk_layers() -> Result<()> {
     Ok(())
 }
 
+/// One pool of host and device: a derived placement pins no layer, the host charge of its disk
+/// supply is taken out of the device budget, and what the plan holds fits the pool. On two pools
+/// the device bytes fit the device budget and the host bytes the host budget.
+#[test]
+fn one_pool_dense_placement_holds_no_host_tier_and_fits_the_pool() -> Result<()> {
+    use super::{Placement, plan_dense_layers};
+    let gib = 1usize << 30;
+    let mib = 1usize << 20;
+    let layers = [gib; 50];
+    let largest = 256 << 20;
+    let (free, total) = (54 * gib, 80 * gib);
+    // The host bytes `charge_dense_placement` charges for a plan.
+    let host_charge = |plan: &crate::prefill::DensePlacement| {
+        let spawned = 8usize.min(
+            plan.slots
+                .iter()
+                .zip(&plan.host)
+                .filter(|(slot, host)| slot.is_some() && !**host)
+                .count(),
+        );
+        plan.host_bytes
+            + spawned * (plan.slot_bytes + largest)
+            + crate::prefill::pinned_host_overhead(plan.host_bytes + spawned * plan.slot_bytes)
+    };
+    let device_bytes = |plan: &crate::prefill::DensePlacement| {
+        plan.resident_bytes
+            + plan
+                .slots
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .map_or(0, |index| index + 1)
+                * plan.slot_bytes
+    };
+    for visits in [1, 2, 50] {
+        let budget = H3Budget::from_measured(free, total, 1, 64 * gib)?;
+        let (plan, facts) = plan_dense_layers(
+            (&layers, &layers, largest, 0, 0),
+            Placement::Derived,
+            &budget,
+            2,
+            8,
+            visits,
+        )?;
+        assert_eq!(facts.device_budget, 49 * gib);
+        assert!(device_bytes(&plan) <= facts.device_budget);
+        assert!(
+            host_charge(&plan) <= budget.host_remaining,
+            "two pools, {visits} visits: {} host bytes of {}",
+            host_charge(&plan),
+            budget.host_remaining
+        );
+        // Two pools: one visit reads the three streamed layers from disk; more visits pin them.
+        let streamed = 50 * gib - plan.resident_bytes;
+        assert_eq!(
+            (plan.host_bytes, plan.disk_bytes),
+            if visits == 1 {
+                (0, streamed)
+            } else {
+                (streamed, 0)
+            }
+        );
+        let budget = H3Budget::from_pool(free, total, 1)?;
+        assert_eq!(budget.host_tier_budget(), 0);
+        let (plan, facts) = plan_dense_layers(
+            (&layers, &layers, largest, 0, 0),
+            Placement::Derived,
+            &budget,
+            2,
+            8,
+            visits,
+        )?;
+        assert_eq!(plan.host_bytes, 0);
+        assert!(plan.host.iter().all(|&pinned| !pinned));
+        // Eight readers hold a slot and a bounce buffer each: 10 GiB and 64 MiB of page metadata
+        // come out of the 49 GiB, which leaves 36 layers resident beside two slots.
+        let held = 10 * gib + 64 * mib;
+        assert_eq!(host_charge(&plan), held);
+        assert_eq!(facts.device_budget, 49 * gib - held);
+        assert_eq!(
+            (plan.resident_bytes, plan.disk_bytes, plan.slot_bytes),
+            (36 * gib, 14 * gib, gib)
+        );
+        assert!(device_bytes(&plan) <= facts.device_budget);
+        assert!(
+            facts.device_budget + host_charge(&plan) <= budget.device_remaining,
+            "one pool, {visits} visits"
+        );
+        assert_eq!(budget.device_remaining, budget.host_remaining);
+    }
+    Ok(())
+}
+
+#[test]
+fn one_pool_budget_moves_both_remainings_together() -> Result<()> {
+    let gib = 1usize << 30;
+    let mut budget = H3Budget::from_pool(54 * gib, 80 * gib, 1)?;
+    assert_eq!(
+        (budget.device_reserve, budget.host_reserve),
+        (5 * gib, 5 * gib)
+    );
+    assert_eq!(budget.host_tier_budget(), 0);
+    let charged = budget.charge_device("stage", gib)?;
+    assert_eq!(budget.device_remaining, budget.host_remaining);
+    assert_eq!(budget.host_remaining, 48 * gib);
+    budget.charge_host("pinned", gib)?;
+    assert_eq!(
+        (budget.device_remaining, budget.host_remaining),
+        (47 * gib, 47 * gib)
+    );
+    budget.release_device(charged)?;
+    budget.release_host(gib)?;
+    assert_eq!(
+        (budget.device_remaining, budget.host_remaining),
+        (49 * gib, 49 * gib)
+    );
+    assert!(budget.release_host(1).is_err());
+    assert!(budget.release_device(1).is_err());
+    assert!(budget.charge_host("over", 49 * gib + 1).is_err());
+    assert!(H3Budget::from_pool(81 * gib, 80 * gib, 1).is_err());
+    assert!(H3Budget::from_pool(5 * gib - 1, 80 * gib, 1).is_err());
+    Ok(())
+}
+
+/// The budget as the device samples it: a derived plan over more bytes than the device holds
+/// streams, and what it holds fits its pools, one or two. On one pool nothing is pinned.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn sampled_budget_streams_a_derived_plan_within_its_pools() -> Result<()> {
+    use super::{Placement, plan_dense_layers};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let gib = 1usize << 30;
+    let layers = [gib; 256];
+    let largest = 256 << 20;
+    let workers = 8;
+    let budget = H3Budget::sample(&device)?;
+    let (plan, facts) = plan_dense_layers(
+        (&layers, &layers, largest, 0, 0),
+        Placement::Derived,
+        &budget,
+        2,
+        workers,
+        4,
+    )?;
+    ensure!(
+        plan.slot_bytes > 0 && plan.resident_bytes < layers.len() * gib,
+        "256 GiB of layers did not stream"
+    );
+    let disk_layers = plan
+        .slots
+        .iter()
+        .zip(&plan.host)
+        .filter(|(slot, host)| slot.is_some() && !**host)
+        .count();
+    let spawned = workers.min(disk_layers);
+    let used_slots = plan
+        .slots
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .map_or(0, |index| index + 1);
+    let device_bytes = plan.resident_bytes + used_slots * plan.slot_bytes;
+    let host_bytes = plan.host_bytes
+        + spawned * (plan.slot_bytes + largest)
+        + crate::prefill::pinned_host_overhead(plan.host_bytes + spawned * plan.slot_bytes);
+    let pinned = plan.host.iter().filter(|&&pinned| pinned).count();
+    if device.unified_pool()? {
+        ensure!(
+            budget.unified_pool
+                && plan.host_bytes == 0
+                && pinned == 0
+                && budget.device_remaining == budget.host_remaining
+                && device_bytes + host_bytes <= budget.device_remaining,
+            "one pool: pinned {pinned} layers of {} B, device {device_bytes} B and host {host_bytes} B of {} B",
+            plan.host_bytes,
+            budget.device_remaining
+        );
+    } else {
+        ensure!(
+            !budget.unified_pool
+                && device_bytes <= facts.device_budget
+                && host_bytes <= budget.host_remaining,
+            "two pools: device {device_bytes} B of {} and host {host_bytes} B of {}",
+            facts.device_budget,
+            budget.host_remaining
+        );
+    }
+    eprintln!(
+        "{}",
+        serde_json::json!({"h3_sampled_budget": {
+            "unified_pool": budget.unified_pool, "device_total": budget.device_total,
+            "device_initial_free": budget.device_initial_free, "host_initial_available": budget.host_initial_available,
+            "device_budget": facts.device_budget, "host_budget": facts.host_budget,
+            "plan": &plan, "device_bytes": device_bytes, "host_bytes": host_bytes,
+        }})
+    );
+    Ok(())
+}
+
 #[test]
 fn h3_budget_deducts_reserves_once_and_rejects_underflow_or_over_release() -> Result<()> {
     let gib = 1usize << 30;
@@ -10680,6 +10884,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         rates,
         0.000_031_110_703_125,
         [4, 4, 4],
+        false,
     )?
     .context("legacy L4 E2 plan")?;
     let (legacy_held, _, _) = super::pipeline::priced_host_bytes(&stages, &legacy_priced)?;
@@ -10714,6 +10919,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         rates,
         0.000_031_110_703_125,
         [4, 4, 4],
+        false,
     )?
     .context("fixed L4 E2 plan")?;
     let (fixed_held, fixed_pinned, fixed_deferred) =
@@ -10800,6 +11006,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         img_rates,
         0.0,
         [1, 2, 2],
+        false,
     )?
     .context("unpadded 4090 resident-image plan")?;
     let (unpadded_held, unpadded_pinned, unpadded_deferred) =
@@ -10827,6 +11034,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         img_rates,
         0.0,
         [1, 2, 2],
+        false,
     )?
     .context("padded 4090 resident-image plan")?;
     let (padded_held, padded_pinned, padded_deferred) =

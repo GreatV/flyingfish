@@ -559,6 +559,27 @@ impl DenseStage<'_> {
             .context("resident stage has no legal device tier")
     }
 
+    /// The least pool bytes a one-pool placement of the stage holds beyond its device tier: over
+    /// the stage's candidates the least of its device bytes, its supply reserve at `readers` and
+    /// the pinned-page metadata of its ring, less the tier. The optional decoder preload ring is
+    /// omitted because `try_price_dense_stages` accepts placements with `keeps_preload_ring = false`.
+    fn pooled_tier(self, (readers, page): (usize, usize)) -> Result<usize> {
+        let tier = self.minimum_device_bytes(page)?;
+        self.choices(usize::MAX, page)?
+            .into_iter()
+            .map(|(device, plan)| {
+                let disk_layers = plan.slots.iter().flatten().count();
+                let ring_slot = plan.slot_bytes.max(self.device_staging);
+                let reserve = supply_reserve((ring_slot, self.load_scratch, disk_layers, readers))?;
+                let ring = readers
+                    .min(disk_layers)
+                    .checked_mul(ring_slot)
+                    .context("resident supply ring overflow")?;
+                Ok((device + reserve + pinned_host_overhead(ring)).saturating_sub(tier))
+            })
+            .try_fold(usize::MAX, |least, held| held.map(|held| least.min(held)))
+    }
+
     fn choices(self, limit: usize, page: usize) -> Result<Vec<(usize, DensePlacement)>> {
         ensure!(
             !self.device.is_empty()
@@ -967,6 +988,7 @@ pub(crate) fn price_dense_stages(
         rates.into(),
         0.0,
         [ring_workers; 3],
+        false,
     )?
     .with_context(|| {
         format!(
@@ -976,7 +998,9 @@ pub(crate) fn price_dense_stages(
 }
 
 /// The priced placement whose supplies spawn `stage_workers` readers, one count a stage:
-/// `None` where no placement fits.
+/// `None` where no placement fits. On one pool of host and device (`one_pool`) no stage pins a
+/// layer: each supply's reserve, the pinned-page metadata of its ring and the decoder's preload
+/// ring are held out of `device_limit`.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn try_price_dense_stages(
     stages: [DenseStage<'_>; 3],
@@ -984,6 +1008,7 @@ pub(crate) fn try_price_dense_stages(
     rates: impl Into<StageRates>,
     decoder_stream_layer_seconds: f64,
     stage_workers: [usize; 3],
+    one_pool: bool,
 ) -> Result<Option<PricedDense>> {
     let rates = rates.into();
     let rate = |stage: usize| (rates.pcie, rates.disk[stage]);
@@ -1026,6 +1051,76 @@ pub(crate) fn try_price_dense_stages(
     ];
     let mut with_ring = BestDense::default();
     let mut fallback = BestDense::default();
+    if one_pool {
+        for (i, (d0, c0)) in choices[0].iter().enumerate() {
+            for (j, (d1, c1)) in choices[1].iter().enumerate() {
+                for (k, (d2, c2)) in choices[2].iter().enumerate() {
+                    // A stage's first choice pins no layer and holds its whole supply reserve
+                    // and the pinned-page metadata of its ring.
+                    let held = [&options[0][i], &options[1][j], &options[2][k]]
+                        .map(|stage| stage.choices[0].held);
+                    let pinned = [(c0, 0), (c1, 1), (c2, 2)].into_iter().try_fold(
+                        0usize,
+                        |pinned, (plan, stage)| {
+                            let ring_slot = plan.slot_bytes.max(stages[stage].device_staging);
+                            let readers =
+                                stage_workers[stage].min(plan.slots.iter().flatten().count());
+                            pinned
+                                .checked_add(
+                                    ring_slot
+                                        .checked_mul(readers)
+                                        .context("resident supply ring overflow")?,
+                                )
+                                .context("resident pinned ring overflow")
+                        },
+                    )?;
+                    let Some(room) = device_limit
+                        .checked_sub(*d0)
+                        .and_then(|n| n.checked_sub(*d1))
+                        .and_then(|n| n.checked_sub(*d2))
+                        .and_then(|n| n.checked_sub(held[0]))
+                        .and_then(|n| n.checked_sub(held[1]))
+                        .and_then(|n| n.checked_sub(held[2]))
+                        .and_then(|n| n.checked_sub(pinned_host_overhead(pinned)))
+                    else {
+                        continue;
+                    };
+                    let preload_bytes = if c2.resident_bytes > 0 {
+                        stages[2].resident_preload_bytes
+                    } else {
+                        0
+                    };
+                    let chosen = [
+                        &options[0][i].choices[0],
+                        &options[1][j].choices[0],
+                        &options[2][k].choices[0],
+                    ];
+                    if room >= preload_bytes {
+                        with_ring.record(
+                            stages,
+                            [c0, c1, c2],
+                            [*d0, *d1, *d2],
+                            chosen,
+                            (decoder_dispatch[k], device_page),
+                        );
+                    } else if with_ring.best.is_none() {
+                        fallback.record(
+                            stages,
+                            [c0, c1, c2],
+                            [*d0, *d1, *d2],
+                            chosen,
+                            (decoder_dispatch[k], device_page),
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(if with_ring.best.is_some() {
+            with_ring.finish(stages, rates, (true, stage_workers))
+        } else {
+            fallback.finish(stages, rates, (false, stage_workers))
+        });
+    }
     for (i, (d0, c0)) in choices[0].iter().enumerate() {
         for (j, (d1, c1)) in choices[1].iter().enumerate() {
             for (k, (d2, c2)) in choices[2].iter().enumerate() {
@@ -1111,6 +1206,7 @@ pub(crate) fn try_price_reader_counts(
     rates: StageRates,
     decoder_stream_layer_seconds: f64,
     other_workers: [usize; 2],
+    one_pool: bool,
 ) -> Result<Option<(PricedDense, [ReaderPrice; 4])>> {
     ensure!(
         rates
@@ -1133,6 +1229,7 @@ pub(crate) fn try_price_reader_counts(
             },
             decoder_stream_layer_seconds,
             [count, other_workers[0], other_workers[1]],
+            one_pool,
         )?;
     }
     let ring = solved
@@ -1195,6 +1292,25 @@ pub(crate) fn supply_mapping_bytes(
         })?
         .checked_mul(device_page)
         .context("resident supply mapping bytes overflow")
+}
+
+/// The pooled tiers of a resident session's stages on one pool: the first stage at its least
+/// reader count of [`READER_COUNTS`], the other two at `other_workers`. A resident session
+/// includes them in the floors its workspaces are chosen within.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn pooled_supply_reserve(
+    stages: [DenseStage<'_>; 3],
+    (other_workers, device_page): ([usize; 2], usize),
+) -> Result<usize> {
+    let counts = [READER_COUNTS[0], other_workers[0], other_workers[1]];
+    stages
+        .iter()
+        .zip(counts)
+        .try_fold(0usize, |bytes, (stage, readers)| {
+            bytes
+                .checked_add(stage.pooled_tier((readers, device_page))?)
+                .context("resident pooled supply reserve overflow")
+        })
 }
 
 /// The device bytes a resident session holds before its workspaces are chosen: `base`, the

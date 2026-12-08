@@ -19,7 +19,7 @@ const MAX_EXPERTS: u32 = 1024;
 const SCALE_BLOCK: u32 = 32;
 
 pub fn moe_prefill_w4a8_sm120_eligible(sm: u32) -> bool {
-    sm == 120
+    crate::backend::setup::DeviceArchitecture::Cuda(sm).sm12x_family()
 }
 
 pub fn validate_ue8m0_scales(tensor_name: &str, scales: &[u8]) -> Result<()> {

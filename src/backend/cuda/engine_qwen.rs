@@ -672,7 +672,7 @@ impl Engine {
             self.prepare_vision_weights(request_bytes)?;
         }
         let q = self.qwen.as_mut().context("Q38 runtime missing")?;
-        let (free, total) = self.device.ctx.mem_get_info()?;
+        let (free, total) = self.device.pool_memory()?;
         let reserve = if q.media_reserved_bytes == 0 {
             total / 16
         } else {
@@ -801,7 +801,7 @@ impl Engine {
                 sum.checked_add(n).context("resident byte count overflow")
             })?;
         let device = Device::new(options.device)?;
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, total) = device.pool_memory()?;
         ensure!(
             free.checked_sub(total / 16).is_some_and(|n| minimum <= n),
             "co-resident MTP/vision/KV minimum exceeds memory budget: main_weights_bytes={main_bytes} mtp_minimum_bytes={mtp_bytes} vision_bytes={vision_bytes} kv_bytes={kv_bytes} minimum_required_bytes={minimum} free_bytes={free} reserve_bytes={}",
@@ -831,7 +831,7 @@ impl Engine {
             .checked_add(request_bytes)
             .and_then(|n| n.checked_add(1024 * 1024))
             .context("audio resident budget overflow")?;
-        let (free, total) = self.device.ctx.mem_get_info()?;
+        let (free, total) = self.device.pool_memory()?;
         let reserve = if q.media_reserved_bytes == 0 {
             total / 16
         } else {
@@ -886,7 +886,7 @@ impl Engine {
                 .resident_bytes
                 .checked_add(request_bytes)
                 .context("vision resident/workspace overflow")?;
-            let (free, total) = self.device.ctx.mem_get_info()?;
+            let (free, total) = self.device.pool_memory()?;
             let reserve = if q.media_reserved_bytes == 0 {
                 total / 16
             } else {
