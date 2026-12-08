@@ -360,9 +360,9 @@ fn published_speech_manifests_match_four_headers() -> Result<()> {
         }
         assert_eq!(
             MappedCheckpoint::open(&dir)?
-                .views()?
+                .typed_headers()?
                 .values()
-                .map(|shard| shard.len())
+                .map(|h| h.entries().count())
                 .sum::<usize>(),
             count
         );

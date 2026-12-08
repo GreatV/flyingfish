@@ -4293,7 +4293,7 @@ fn gate_projection_isolation(device: &crate::backend::cuda::Device) -> Result<us
         "gate isolation requires the published Qwen geometry"
     );
     let mapped = crate::checkpoint::MappedCheckpoint::open(&model)?;
-    let views = mapped.views()?;
+    mapped.typed_headers()?;
     let read = |role: &str, shape: &[usize]| -> Result<Vec<bf16>> {
         let name = format!("model.language_model.layers.0.linear_attn.{role}");
         let shard = mapped
@@ -4301,10 +4301,7 @@ fn gate_projection_isolation(device: &crate::backend::cuda::Device) -> Result<us
             .weight_map
             .get(&name)
             .context("gate weight missing")?;
-        let tensor = views
-            .get(shard)
-            .context("gate shard missing")?
-            .tensor(&name)?;
+        let tensor = mapped.tensor_in_shard(shard, &name)?;
         ensure!(
             tensor.dtype() == Dtype::BF16 && tensor.shape() == shape,
             "gate weight layout {name}"

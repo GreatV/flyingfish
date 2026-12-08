@@ -1213,11 +1213,12 @@ impl DenseStreaming {
             .context("dense tensor offset overflow")?;
         ensure!(end <= binding.bytes, "dense tensor exceeds layer slot");
         let file = loader
+            .source
             .index
             .weight_map
             .get(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        let t = loader.tensors[file].tensor(name)?;
+        let t = loader.source.tensor_in_shard(file, name)?;
         ensure!(
             t.dtype() == entry.dtype,
             "tensor {name}: expected {:?}, found {:?}",

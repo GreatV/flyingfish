@@ -24,7 +24,7 @@ pub(crate) use manifest::{magi2_preview_expected, minimax_h3_image_expected};
 #[cfg(test)]
 use manifest::{planned_bytes, tensor_bytes};
 use manifest::{projection_scoped, put, split_layer_role};
-#[cfg(any(feature = "cuda", feature = "rocm", test))]
+#[cfg(test)]
 pub(crate) use mapped_core::Index;
 pub(crate) use mapped_core::PublishedTensor;
 use mapped_core::StoredTensor;

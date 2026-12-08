@@ -1925,7 +1925,7 @@ fn channel_projection_gpu() -> Result<()> {
     );
     let checkpoint = crate::checkpoint::MappedCheckpoint::open(&model)?;
     let mut manifest = checkpoint.manifest(&spec, crate::checkpoint::LoadPolicy::TextOnly)?;
-    let views = checkpoint.views()?;
+    checkpoint.typed_headers()?;
     let tap_bytes = std::fs::read(reference_dir.join("fixtures/text_32_mixer.safetensors"))?;
     let taps = safetensors::SafeTensors::deserialize(&tap_bytes)?;
     let reference_bytes = std::fs::read(root.join("projection-reference.safetensors"))?;
@@ -1981,8 +1981,8 @@ fn channel_projection_gpu() -> Result<()> {
             .entries
             .remove(&scale_name)
             .context("projection scale missing")?;
-        let code = views[&entry.shard].tensor(&name)?;
-        let scale = views[&scale_entry.shard].tensor(&scale_name)?;
+        let code = checkpoint.tensor_in_shard(&entry.shard, &name)?;
+        let scale = checkpoint.tensor_in_shard(&scale_entry.shard, &scale_name)?;
         ensure!(
             code.dtype() == safetensors::Dtype::F8_E4M3
                 && code.shape() == [n as usize, k as usize]

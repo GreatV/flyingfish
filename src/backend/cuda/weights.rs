@@ -18,7 +18,7 @@ use crate::experts::{arena::SlotLayout, catalogue::ExpertGeometry};
 use crate::{backend::gpu::DevicePtr, checkpoint::glm5_next, config::Config, gguf::GgmlType};
 use crate::{
     backend::gpu::{CudaSlice, CudaStream, PinnedHostSlice},
-    checkpoint::{Index, MappedCheckpoint, TensorEntry, TensorManifest},
+    checkpoint::{MappedCheckpoint, TensorEntry, TensorManifest},
 };
 #[cfg(all(test, feature = "cuda"))]
 use anyhow::bail;
@@ -56,7 +56,7 @@ pub use moe_storage::ExpertStorage;
 pub(crate) use quant::{
     DequantCopy, QuantKernels, dequantizes, device_slot_bytes, quant_source_finite,
 };
-use safetensors::{Dtype, SafeTensors};
+use safetensors::Dtype;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -91,8 +91,6 @@ fn upload_entry(entry: &TensorEntry) -> bool {
 pub(crate) struct Loader<'a> {
     source: &'a MappedCheckpoint,
     read_buffer: Vec<u8>,
-    tensors: BTreeMap<String, SafeTensors<'a>>,
-    index: Index,
     seen: BTreeSet<String>,
     staging: PinnedHostSlice<bf16>,
     staging_ready: crate::backend::gpu::CudaEvent,
@@ -248,11 +246,12 @@ impl Loader<'_> {
         let mut offset = 0;
         for (name, shape) in specs {
             let file = self
+                .source
                 .index
                 .weight_map
                 .get(name)
                 .with_context(|| format!("missing tensor {name}"))?;
-            let t = self.tensors[file].tensor(name)?;
+            let t = self.source.tensor_in_shard(file, name)?;
             ensure!(
                 t.dtype() == Dtype::BF16,
                 "tensor {name}: expected BF16, found {:?}",
@@ -358,8 +357,7 @@ pub(super) fn checkpoint_mapped<T>(
     read: impl FnOnce(&mut Loader<'_>) -> Result<T>,
 ) -> Result<(T, Option<(usize, String)>)> {
     let init_started = Instant::now();
-    let index = mapped.index.clone();
-    let tensors = mapped.views()?;
+    mapped.typed_headers()?;
     // Verified uploads read staging on the CPU, so they need cacheable pinned memory.
     let staging = unsafe {
         if manifest.is_some() {
@@ -405,8 +403,6 @@ pub(super) fn checkpoint_mapped<T>(
         } else {
             Vec::new()
         },
-        tensors,
-        index,
         seen: manifest
             .map(|m| {
                 m.entries
@@ -456,7 +452,7 @@ pub(super) fn checkpoint_mapped<T>(
         None
     };
     ensure!(
-        l.seen.len() == l.index.weight_map.len(),
+        l.seen.len() == mapped.index.weight_map.len(),
         "checkpoint contains unexpected tensors"
     );
     drop(l);
@@ -521,14 +517,13 @@ impl Loader<'_> {
         let tensor = |suffix: &str| {
             let name = format!("{stem}.{suffix}");
             let file = self
+                .source
                 .index
                 .weight_map
                 .get(&name)
                 .with_context(|| format!("missing NVFP4 tensor {name}"))?;
-            self.tensors
-                .get(file)
-                .with_context(|| format!("missing shard for {name}"))?
-                .tensor(&name)
+            self.source
+                .tensor_in_shard(file, &name)
                 .with_context(|| format!("reading {name}"))
         };
         let global = tensor("weight_scale_2")?;
@@ -553,11 +548,12 @@ impl Loader<'_> {
         dtype: Dtype,
     ) -> Result<CudaSlice<u8>> {
         let file = self
+            .source
             .index
             .weight_map
             .get(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        let t = self.tensors[file].tensor(name)?;
+        let t = self.source.tensor_in_shard(file, name)?;
         ensure!(
             t.dtype() == dtype && t.shape() == shape,
             "native dtype/shape mismatch: {name}"
@@ -619,11 +615,12 @@ impl Loader<'_> {
             );
         }
         let file = self
+            .source
             .index
             .weight_map
             .get(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        let t = self.tensors[file].tensor(name)?;
+        let t = self.source.tensor_in_shard(file, name)?;
         ensure!(
             t.dtype() == Dtype::F32 && t.shape() == shape,
             "native dtype/shape mismatch: {name}"

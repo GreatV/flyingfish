@@ -2,7 +2,7 @@
 use super::glm5_next::{GLM_HC_ATTN_FN, GLM_HC_FFN_FN};
 use super::{MappedCheckpoint, glm5_next::GLM_DSA_INDEX_GATE};
 use anyhow::{Context, Result, bail, ensure};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::Dtype;
 use std::collections::BTreeMap;
 
 impl MappedCheckpoint {
@@ -63,7 +63,7 @@ impl MappedCheckpoint {
         if spec.architecture == Architecture::Glm5Next {
             let mut expected = BTreeMap::new();
             Self::glm5_next_entries(spec, &mut expected)?;
-            let views = self.views()?;
+            let headers = self.typed_headers()?;
             let mut vision_count = 0usize;
             let mut vision_bytes = 0usize;
             for (name, shard) in self
@@ -72,17 +72,17 @@ impl MappedCheckpoint {
                 .iter()
                 .filter(|(name, _)| name.starts_with("model.visual."))
             {
-                let tensor = opened_shard(&views, shard, name)?.tensor(name)?;
+                let (dtype, tensor) = opened_shard(headers, shard, name)?.descriptor(name)?;
                 put(
                     &mut expected,
                     name.clone(),
-                    tensor.dtype(),
-                    tensor.shape().to_vec(),
+                    dtype,
+                    tensor.shape.clone(),
                     TensorScope::Vision,
                 );
                 vision_count += 1;
                 vision_bytes = vision_bytes
-                    .checked_add(tensor.data().len())
+                    .checked_add(tensor.range.len())
                     .context("vision payload size overflow")?;
             }
             ensure!(
@@ -113,17 +113,17 @@ impl MappedCheckpoint {
         {
             let mut expected = BTreeMap::new();
             Self::text_entries_under(spec, &mut expected, "lm", true)?;
-            let views = self.views()?;
+            let headers = self.typed_headers()?;
             for (name, shard) in &self.index.weight_map {
                 if name.starts_with("lm.") {
                     continue;
                 }
-                let tensor = views[shard].tensor(name)?;
+                let (dtype, tensor) = opened_shard(headers, shard, name)?.descriptor(name)?;
                 put(
                     &mut expected,
                     name.clone(),
-                    tensor.dtype(),
-                    tensor.shape().to_vec(),
+                    dtype,
+                    tensor.shape.clone(),
                     TensorScope::Audio,
                 );
             }
@@ -319,7 +319,7 @@ impl MappedCheckpoint {
             }
         }
         Self::audio_entries(spec, &mut expected)?;
-        let views = self.views()?;
+        let headers = self.typed_headers()?;
         for (name, shard) in &self.index.weight_map {
             let scope = if spec.vision.is_none()
                 && (name.starts_with("model.vision_tower.")
@@ -339,12 +339,12 @@ impl MappedCheckpoint {
             } else {
                 continue;
             };
-            let tensor = opened_shard(&views, shard, name)?.tensor(name)?;
+            let (dtype, tensor) = opened_shard(headers, shard, name)?.descriptor(name)?;
             put(
                 &mut expected,
                 name.clone(),
-                tensor.dtype(),
-                tensor.shape().to_vec(),
+                dtype,
+                tensor.shape.clone(),
                 scope,
             );
         }
@@ -720,7 +720,7 @@ impl MappedCheckpoint {
     ) -> Result<BTreeMap<String, ExpectedTensor>> {
         let mut expected = BTreeMap::new();
         Self::diffusion_gemma_entries(spec, &mut expected)?;
-        let views = self.views()?;
+        let headers = self.typed_headers()?;
         for (name, shard) in &self.index.weight_map {
             let scope = if name.starts_with("model.encoder.vision_tower.")
                 || name.starts_with("model.encoder.embed_vision.")
@@ -729,12 +729,12 @@ impl MappedCheckpoint {
             } else {
                 continue;
             };
-            let tensor = opened_shard(&views, shard, name)?.tensor(name)?;
+            let (dtype, tensor) = opened_shard(headers, shard, name)?.descriptor(name)?;
             put(
                 &mut expected,
                 name.clone(),
-                tensor.dtype(),
-                tensor.shape().to_vec(),
+                dtype,
+                tensor.shape.clone(),
                 scope,
             );
         }
@@ -1549,7 +1549,7 @@ impl MappedCheckpoint {
                 self.index.weight_map.len()
             );
         }
-        let views = self.views()?;
+        let headers = self.typed_headers()?;
         let mut entries = BTreeMap::new();
         let mut resident_bytes = 0usize;
         let mut expected_bytes = expected_bytes;
@@ -1558,40 +1558,31 @@ impl MappedCheckpoint {
                 .remove(name)
                 .with_context(|| format!("unknown {label} tensor {name}"))?;
             let load = policy.selects_tensor(scope, name);
-            let t = opened_shard(&views, shard, name)?.tensor(name)?;
+            let header = opened_shard(headers, shard, name)?;
+            let (stored_dtype, t) = header.descriptor(name)?;
             let gdn_f32_override = label == "Q38"
                 && dtype == Dtype::BF16
-                && t.dtype() == Dtype::F32
+                && stored_dtype == Dtype::F32
                 && (name.ends_with(".linear_attn.A_log")
                     || name.ends_with(".linear_attn.norm.weight"));
             ensure!(
-                (t.dtype() == dtype || gdn_f32_override) && t.shape() == shape,
+                (stored_dtype == dtype || gdn_f32_override) && t.shape == shape,
                 "{label} dtype/shape mismatch: {name}"
             );
-            let dtype = t.dtype();
+            let dtype = stored_dtype;
             if load && gdn_f32_override {
                 expected_bytes = expected_bytes
-                    .checked_add(t.data().len() / 2)
+                    .checked_add(t.range.len() / 2)
                     .context("expected size overflow")?;
             }
             if load {
                 resident_bytes = resident_bytes
-                    .checked_add(t.data().len())
+                    .checked_add(t.range.len())
                     .context("resident size overflow")?;
             }
-            let map = opened_shard(&self.maps, shard, name)?;
-            let data_start = 8u64
-                .checked_add(u64::from_le_bytes(map[..8].try_into()?))
-                .context("data start overflow")?;
-            let file_offset = (t.data().as_ptr() as usize)
-                .checked_sub(map.as_ptr() as usize)
-                .context("tensor outside mapping")? as u64;
-            let start = file_offset
-                .checked_sub(data_start)
-                .context("tensor overlaps header")?;
-            let end = start
-                .checked_add(t.data().len() as u64)
-                .context("tensor offset overflow")?;
+            let data_start = header.data_start as u64;
+            let start = (t.range.start - header.data_start) as u64;
+            let end = (t.range.end - header.data_start) as u64;
             let (layer, role) = split_layer_role(name)?;
             let scale_name = if dtype == Dtype::F8_E4M3 {
                 if scale_suffix.is_none() && name.ends_with(".weight_scale") {
@@ -1618,7 +1609,7 @@ impl MappedCheckpoint {
                     dtype,
                     shape,
                     shard: shard.clone(),
-                    bytes: t.data().len(),
+                    bytes: t.range.len(),
                     load,
                     data_start,
                     data_offsets: [start, end],
@@ -2079,7 +2070,7 @@ impl MappedCheckpoint {
             );
         }
         let planned = planned_bytes(&expected, LoadPolicy::TextOnly)?;
-        let views = self.views()?;
+        let headers = self.typed_headers()?;
         let mut entries = BTreeMap::new();
         let mut resident_bytes = 0usize;
         for (name, shard) in &self.index.weight_map {
@@ -2088,36 +2079,26 @@ impl MappedCheckpoint {
                 .with_context(|| format!("unknown MiniMax-H3 conditioner tensor {name}"))?;
             let load = LoadPolicy::TextOnly.selects_tensor(scope, name);
             let required = load || name == "model.language_model.embed_tokens.weight";
-            let Some(view) = views.get(shard) else {
+            let Some(header) = headers.get(shard) else {
                 ensure!(
                     !required,
                     "required MiniMax-H3 conditioner tensor {name} resides in unopened shard {shard}"
                 );
                 continue;
             };
-            let t = view.tensor(name)?;
+            let (stored_dtype, t) = header.descriptor(name)?;
             ensure!(
-                t.dtype() == dtype && t.shape() == shape,
+                stored_dtype == dtype && t.shape == shape,
                 "MiniMax-H3 conditioner dtype/shape mismatch: {name}"
             );
             if load {
                 resident_bytes = resident_bytes
-                    .checked_add(t.data().len())
+                    .checked_add(t.range.len())
                     .context("resident size overflow")?;
             }
-            let map = &self.maps[shard];
-            let data_start = 8u64
-                .checked_add(u64::from_le_bytes(map[..8].try_into()?))
-                .context("data start overflow")?;
-            let file_offset = (t.data().as_ptr() as usize)
-                .checked_sub(map.as_ptr() as usize)
-                .context("tensor outside mapping")? as u64;
-            let start = file_offset
-                .checked_sub(data_start)
-                .context("tensor overlaps header")?;
-            let end = start
-                .checked_add(t.data().len() as u64)
-                .context("tensor offset overflow")?;
+            let data_start = header.data_start as u64;
+            let start = (t.range.start - header.data_start) as u64;
+            let end = (t.range.end - header.data_start) as u64;
             let (layer, role) = split_layer_role(name)?;
             entries.insert(
                 name.clone(),
@@ -2125,7 +2106,7 @@ impl MappedCheckpoint {
                     dtype,
                     shape,
                     shard: shard.clone(),
-                    bytes: t.data().len(),
+                    bytes: t.range.len(),
                     load,
                     data_start,
                     data_offsets: [start, end],
@@ -2159,11 +2140,12 @@ impl MappedCheckpoint {
             "MiniMax-H3 LoRA spans {} files",
             self.maps.len()
         );
-        let (shard, map) = self.maps.iter().next().context("empty LoRA checkpoint")?;
-        let metadata = self
-            .headers
-            .get(shard)
-            .context("unknown LoRA shard")?
+        let (shard, header) = self
+            .typed_headers()?
+            .iter()
+            .next()
+            .context("empty LoRA checkpoint")?;
+        let metadata = header
             .metadata
             .as_ref()
             .context("MiniMax-H3 LoRA metadata missing")?;
@@ -2183,10 +2165,11 @@ impl MappedCheckpoint {
             .context("MiniMax-H3 LoRA alpha")?;
         let linears = spec.block_linears();
         let probe = format!("{}.lora_A.default.weight", linears[0].0);
-        let rank = *SafeTensors::deserialize(map)?
-            .tensor(&probe)
+        let rank = *header
+            .descriptor(&probe)
             .with_context(|| format!("{shard} lacks {probe}"))?
-            .shape()
+            .1
+            .shape
             .first()
             .context("LoRA rank")?;
         ensure!(

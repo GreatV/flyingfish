@@ -2975,7 +2975,7 @@ ret;
     )?;
 
     let raw_file = std::fs::read(&shard_path)?;
-    let file_tensors = SafeTensors::deserialize(&raw_file)?;
+    let file_tensors = safetensors::SafeTensors::deserialize(&raw_file)?;
     let expected_a = file_tensors.tensor("a")?.data();
     let expected_b = file_tensors.tensor("b")?.data();
 

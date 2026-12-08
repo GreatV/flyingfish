@@ -17,7 +17,14 @@ use safetensors::{Dtype, SafeTensors};
 use std::{path::PathBuf, rc::Rc};
 
 fn values(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let tensor = tensors.tensor(name)?;
+    view_values(tensors.tensor(name)?, name, shape)
+}
+
+fn view_values(
+    tensor: safetensors::tensor::TensorView<'_>,
+    name: &str,
+    shape: &[usize],
+) -> Result<Vec<f32>> {
     ensure!(tensor.shape() == shape, "reference {name} shape mismatch");
     let result: Vec<_> = match tensor.dtype() {
         Dtype::BF16 => tensor
@@ -60,13 +67,13 @@ fn ids(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<u32
 
 fn native(device: &Device, path: &Path, name: &str, shape: &[usize]) -> Result<CudaSlice<bf16>> {
     let mapped = crate::checkpoint::MappedCheckpoint::open(path)?;
-    let views = mapped.views()?;
+    mapped.typed_headers()?;
     let shard = mapped
         .index
         .weight_map
         .get(name)
         .context("native tensor absent")?;
-    let tensor = views[shard].tensor(name)?;
+    let tensor = mapped.tensor_in_shard(shard, name)?;
     ensure!(
         tensor.dtype() == Dtype::BF16 && tensor.shape() == shape,
         "native {name} layout mismatch"
@@ -168,24 +175,19 @@ fn confidence_bounds(
         "confidence parent outside vocabulary"
     );
     let mapped = crate::checkpoint::MappedCheckpoint::open(path)?;
-    let views = mapped.views()?;
-    let table = &views[mapped
-        .index
-        .weight_map
-        .get("confidence_head.proj.weight")
-        .context("confidence shard absent")?];
-    let weight = values(
-        table,
+    mapped.typed_headers()?;
+    let weight = view_values(
+        mapped.tensor("confidence_head.proj.weight")?,
         "confidence_head.proj.weight",
         &[1, c.hidden_size + c.markov_rank],
     )?;
-    let bias = values(table, "confidence_head.proj.bias", &[1])?[0].abs();
-    let embedding_table = &views[mapped
-        .index
-        .weight_map
-        .get("markov_head.markov_w1.weight")
-        .context("embedding shard absent")?];
-    let embedding_tensor = embedding_table.tensor("markov_head.markov_w1.weight")?;
+    let bias = view_values(
+        mapped.tensor("confidence_head.proj.bias")?,
+        "confidence_head.proj.bias",
+        &[1],
+    )?[0]
+        .abs();
+    let embedding_tensor = mapped.tensor("markov_head.markov_w1.weight")?;
     ensure!(
         embedding_tensor.dtype() == Dtype::BF16
             && embedding_tensor.shape() == [c.vocab_size, c.markov_rank],

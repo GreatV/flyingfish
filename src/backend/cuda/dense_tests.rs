@@ -995,7 +995,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
         "RUNNER_FAIL published MiniCPM per-channel geometry"
     );
     let mapped = crate::checkpoint::MappedCheckpoint::open(&path)?;
-    let views = mapped.views()?;
+    mapped.typed_headers()?;
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ctx.require_wmma()?;
     let s = ctx.new_stream()?;
@@ -1010,8 +1010,8 @@ fn fp8_published_expert_gpu() -> Result<()> {
     ] {
         let name = format!("model.language_model.layers.0.mlp.experts.0.{role}_proj.weight");
         let scale_name = format!("{name}_scale");
-        let w = views[&mapped.index.weight_map[&name]].tensor(&name)?;
-        let scale = views[&mapped.index.weight_map[&scale_name]].tensor(&scale_name)?;
+        let w = mapped.tensor(&name)?;
+        let scale = mapped.tensor(&scale_name)?;
         ensure!(
             w.dtype() == safetensors::Dtype::F8_E4M3
                 && w.shape() == [n, k]
