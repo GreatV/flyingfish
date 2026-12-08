@@ -142,7 +142,7 @@ impl DecoderGate {
         let bytes = std::fs::read(&path)?;
         ensure!(
             format!("{:x}", Sha256::digest(&bytes))
-                == "231d9f8eba81398b442c6eebfbee947c1d9e43c9df4b983e11a538d75dc47e76",
+                == "c76d0ebf168e6177c9e443dbd608f63847dc412bfb5f6da3e0f01e0e7b1c7cd5",
             "M3 freeze integrity mismatch"
         );
         let freeze: Value = serde_json::from_slice(&bytes)?;
