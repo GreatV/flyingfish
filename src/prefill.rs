@@ -560,10 +560,10 @@ impl DenseStage<'_> {
     }
 
     /// The least pool bytes a one-pool placement of the stage holds beyond its device tier: over
-    /// the stage's candidates the least of its device bytes, its supply reserve at `readers`, the
-    /// pinned-page metadata of its ring and `later`, less the tier. `later` is the decoder's
-    /// preload ring while its layers stay resident.
-    fn pooled_tier(self, (readers, later, page): (usize, usize, usize)) -> Result<usize> {
+    /// the stage's candidates the least of its device bytes, its supply reserve at `readers` and
+    /// the pinned-page metadata of its ring, less the tier. The optional decoder preload ring is
+    /// omitted because `try_price_dense_stages` accepts placements with `keeps_preload_ring = false`.
+    fn pooled_tier(self, (readers, page): (usize, usize)) -> Result<usize> {
         let tier = self.minimum_device_bytes(page)?;
         self.choices(usize::MAX, page)?
             .into_iter()
@@ -575,8 +575,7 @@ impl DenseStage<'_> {
                     .min(disk_layers)
                     .checked_mul(ring_slot)
                     .context("resident supply ring overflow")?;
-                let preload = if plan.resident_bytes > 0 { later } else { 0 };
-                Ok((device + reserve + pinned_host_overhead(ring) + preload).saturating_sub(tier))
+                Ok((device + reserve + pinned_host_overhead(ring)).saturating_sub(tier))
             })
             .try_fold(usize::MAX, |least, held| held.map(|held| least.min(held)))
     }
@@ -1308,9 +1307,8 @@ pub(crate) fn pooled_supply_reserve(
         .iter()
         .zip(counts)
         .try_fold(0usize, |bytes, (stage, readers)| {
-            let later = stage.resident_preload_bytes;
             bytes
-                .checked_add(stage.pooled_tier((readers, later, device_page))?)
+                .checked_add(stage.pooled_tier((readers, device_page))?)
                 .context("resident pooled supply reserve overflow")
         })
 }

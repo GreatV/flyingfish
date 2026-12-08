@@ -350,20 +350,20 @@ fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> anyhow::Result<()
     // leaves the pricer its supplies.
     assert!(price(tiers + pooled - mapping)?.is_some());
     // A stage whose two resident layers (16 B) hold less than its streaming supply floors nothing
-    // beyond its tier, and the decoder's resident layers keep their preload ring in the floor.
+    // beyond its tier, including when it carries an optional decoder preload ring.
     let narrow = DenseStage {
         device: &[8; 2],
         source: &[8; 2],
         ..first
     };
-    assert_eq!(narrow.pooled_tier((1, 0, page))?, 0);
+    assert_eq!(narrow.pooled_tier((1, page))?, 0);
     assert_eq!(
         DenseStage {
             resident_preload_bytes: 24,
             ..narrow
         }
-        .pooled_tier((1, 24, page))?,
-        24
+        .pooled_tier((1, page))?,
+        0
     );
     let stages = [narrow, second, third];
     let pooled = pooled_supply_reserve(stages, (other_workers, page))?;
@@ -377,6 +377,91 @@ fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> anyhow::Result<()
     assert_eq!(placed.device_bytes, [16, 36, 24]);
     assert_eq!(placed.plans[0].resident_bytes, 16);
     assert!(price_narrow(16 + 36 + 24 + pooled)?.is_some());
+    Ok(())
+}
+
+/// On one pool the optional decoder preload ring is omitted from the workspace floor: when the
+/// decoder's resident footprint is below its streaming supply, the floor holds zero preload bytes
+/// and still leaves the pricer a legal no-preload placement (`keeps_preload_ring = false`).
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn one_pool_workspace_floors_omit_the_optional_preload_ring() -> anyhow::Result<()> {
+    use super::{
+        DenseStage, READER_COUNTS, pooled_supply_reserve, stage_floors, supply_mapping_bytes,
+        try_price_dense_stages,
+    };
+    let layer_bytes = [8; 50];
+    let first = DenseStage {
+        device: &layer_bytes,
+        source: &layer_bytes,
+        visits: 1,
+        load_scratch: 6,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.0,
+    };
+    let second = DenseStage {
+        load_scratch: 0,
+        device_staging: 12,
+        ..first
+    };
+    // Two 8 B layers fit resident in 16 B, below the 88 B streamed cost (24 B slots + 32 B reserve
+    // + 32 B metadata). Its 40 B preload ring is optional and excluded from the mandatory floor.
+    let decoder = DenseStage {
+        device: &[8; 2],
+        source: &[8; 2],
+        load_scratch: 24,
+        resident_preload_bytes: 40,
+        ..first
+    };
+    let stages = [first, second, decoder];
+    let other_workers = [3, 1];
+    let workers = [READER_COUNTS[0], 3, 1];
+    let page = 4;
+    assert_eq!(decoder.pooled_tier((1, page))?, 0);
+    let pooled = pooled_supply_reserve(stages, (other_workers, page))?;
+    assert_eq!(pooled, (14 + 32) + (36 + 32));
+    let mapping = supply_mapping_bytes(stages, other_workers, page)?;
+    assert_eq!(mapping, 48);
+    let tiers = stage_floors(stages, (0, mapping, page))?;
+    assert_eq!(tiers, 24 + 36 + 16 + 48);
+    let price =
+        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    // Least placement without the preload ring: 76 B tiers + 50 B reserves + 32 B metadata = 158 B.
+    let least = 24 + 36 + 16 + 14 + 36 + 32;
+    assert!(price(least - 1)?.is_none());
+    let placed = price(least)?.expect("one pool places the decoder resident without its ring");
+    assert_eq!(placed.device_bytes, [24, 36, 16]);
+    assert_eq!(placed.plans[2].resident_bytes, 16);
+    assert!(!placed.keeps_preload_ring);
+    // At the exact workspace floor less mapping (190 B), the no-preload placement fits while a
+    // floor charging the 40 B preload ring would require 230 B and reject the session.
+    let floor_budget = tiers + pooled - mapping;
+    assert_eq!(floor_budget, 190);
+    let at_floor = price(floor_budget)?.expect("the no-preload floor leaves a legal placement");
+    assert_eq!(at_floor.plans[2].resident_bytes, 16);
+    assert!(!at_floor.keeps_preload_ring);
+    let with_ring = price(least + 40)?.expect("adding the 40 B preload ring restores it");
+    assert!(with_ring.keeps_preload_ring);
+    // Recorded MiniMax-H3-Image decoder geometry on GB10 (24 layers, 8 readers, 2 MiB page):
+    // resident 855,638,016 B beats streamed 954,732,544 B; omitting the 25,182,208 B preload ring
+    // gives 710,934,528 B above the 144,703,488 B tier instead of 736,116,736 B.
+    let h3_dec_dev = [33_593_344usize; 24];
+    let h3_dec_src = [67_174_400usize; 24];
+    let h3_decoder = DenseStage {
+        device: &h3_dec_dev,
+        source: &h3_dec_src,
+        visits: 1,
+        load_scratch: 33_554_432,
+        device_staging: 67_174_400,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 25_182_208,
+        compute_floor: 0.0,
+    };
+    assert_eq!(h3_decoder.pooled_tier((8, 2_097_152))?, 710_934_528);
     Ok(())
 }
 
