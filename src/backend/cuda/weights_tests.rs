@@ -742,6 +742,7 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
         let outcome = (|| -> Result<()> {
             let device = crate::backend::cuda::Device::new(0)?;
             let shard: Arc<str> = "model.safetensors".into();
+            let unified = device.unified_pool()?;
             let supply = LayerSupply::spawn(
                 1,
                 None,
@@ -754,7 +755,7 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
                 vec![4096],
                 4096,
                 &dir,
-                &device.ctx,
+                (&device.ctx, unified, !unified),
             )?;
             let _ = spawned.send(());
             std::thread::sleep(Duration::from_millis(50));
@@ -804,7 +805,7 @@ fn supply_spawn_failure_unregisters_its_slots_gpu() -> Result<()> {
         vec![4096; 2],
         4096,
         &root,
-        &device.ctx,
+        (&device.ctx, false, true),
     );
     SUPPLY_SPAWN_FAIL_SLOT.store(usize::MAX, Ordering::SeqCst);
     let unregistered = SUPPLY_UNREGISTERS.load(Ordering::SeqCst);
@@ -1564,8 +1565,15 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
                 })
                 .collect::<Vec<_>>();
             let source_bytes = vec![window; 3];
-            let supply =
-                LayerSupply::spawn(1, None, ranges, source_bytes, window, &root, &device.ctx)?;
+            let supply = LayerSupply::spawn(
+                1,
+                None,
+                ranges,
+                source_bytes,
+                window,
+                &root,
+                (&device.ctx, device.unified_pool()?, true),
+            )?;
             let uploaded = device.upload.clone_htod(&vec![0u8; window])?;
             let gate = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             unsafe {
@@ -3025,4 +3033,437 @@ ret;
         expected_b.len()
     );
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn smaps_anon_huge_kb(addr: usize) -> Result<usize> {
+    let smaps = std::fs::read_to_string("/proc/self/smaps")?;
+    let mut in_vma = false;
+    let mut anon_huge_kb = 0usize;
+    for line in smaps.lines() {
+        if let Some((range, _)) = line.split_once(' ')
+            && let Some((lo, hi)) = range.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        {
+            if in_vma {
+                break;
+            }
+            in_vma = addr >= lo && addr < hi;
+            continue;
+        }
+        if in_vma
+            && let Some(rest) = line.strip_prefix("AnonHugePages:")
+            && let Some(kb) = rest.split_whitespace().next()
+        {
+            anon_huge_kb = kb.parse()?;
+        }
+    }
+    Ok(anon_huge_kb)
+}
+
+/// On a unified pool, `DenseStreaming` layers needing F32->BF16 cast or Q4_0 dequant read straight
+/// from 2 MiB-aligned `MADV_HUGEPAGE` disk supply slots with zero `cuMemHostRegister`, zero
+/// device staging allocation and zero staging H2D copies; on discrete devices the staging buffer
+/// and registered slots stay unchanged.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
+    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    use crate::gguf::GgmlType;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let unified = device.unified_pool()?;
+    let stream = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let word = |v: f32| {
+        if fp16 {
+            half::f16::from_f32(v).to_bits()
+        } else {
+            bf16::from_f32(v).to_bits()
+        }
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("ff-zero-copy-stage-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let result = (|| -> Result<()> {
+        let layers = 3usize;
+        let (rows, cols) = (512usize, 1024usize);
+        let elems = rows * cols;
+        let pass_elems = 64 * 512;
+        let pass_bytes = pass_elems * 2;
+        let make_entry = |shard: &str,
+                          shape: Vec<usize>,
+                          offset: u64,
+                          bytes: usize,
+                          dtype: Dtype,
+                          quant: Option<GgmlType>,
+                          layer: u32,
+                          role: &str| TensorEntry {
+            dtype,
+            bytes,
+            shape,
+            shard: shard.into(),
+            load: true,
+            data_start: 0,
+            data_offsets: [offset, offset + bytes as u64],
+            scope: TensorScope::Text,
+            layer: Some(layer),
+            role: role.into(),
+            scale_name: None,
+            quant,
+            swap_halves: false,
+        };
+
+        // 1) Pure F32 -> BF16 cast (>= 2 MiB per disk layer for THP + unregistered supply check).
+        let f32_bytes = elems * 4;
+        let f32_dev_bytes = elems * 2;
+        let mix_layer_src = f32_bytes + pass_bytes;
+        let mix_layer_dev = f32_dev_bytes + pass_bytes;
+        let mut f32_shard = Vec::with_capacity(layers * f32_bytes);
+        let mut f32_entries = BTreeMap::new();
+        let mut f32_order = Vec::with_capacity(layers);
+        let mut mix_shard = Vec::with_capacity(layers * mix_layer_src);
+        let mut mix_entries = BTreeMap::new();
+        let mut mix_order = Vec::with_capacity(layers);
+        let mut f32_exp = Vec::with_capacity(layers);
+        let mut pass_exp = Vec::with_capacity(layers);
+        for l in 0..layers {
+            let mut layer_f32 = Vec::with_capacity(elems);
+            let off_pure = f32_shard.len() as u64;
+            let off_a = mix_shard.len() as u64;
+            for i in 0..elems {
+                let v = (((l * 97 + i * 13 + 5) % 251) as f32) * 0.03125 - 4.0;
+                let le = v.to_le_bytes();
+                f32_shard.extend_from_slice(&le);
+                mix_shard.extend_from_slice(&le);
+                layer_f32.push(word(v));
+            }
+            let off_b = mix_shard.len() as u64;
+            let mut layer_pass = Vec::with_capacity(pass_elems);
+            for i in 0..pass_elems {
+                let v = (((l * 53 + i * 7 + 3) % 199) as f32) * 0.0625 - 6.0;
+                let w = word(v);
+                mix_shard.extend_from_slice(&w.to_le_bytes());
+                layer_pass.push(w);
+            }
+            let na = format!("model.layers.{l}.f32.weight");
+            let nb = format!("model.layers.{l}.bf16.weight");
+            f32_entries.insert(
+                na.clone(),
+                make_entry(
+                    "f32.bin",
+                    vec![rows, cols],
+                    off_pure,
+                    f32_bytes,
+                    Dtype::F32,
+                    None,
+                    l as u32,
+                    "f32.weight",
+                ),
+            );
+            f32_order.push(vec![na.clone()]);
+            mix_entries.insert(
+                na.clone(),
+                make_entry(
+                    "mix.bin",
+                    vec![rows, cols],
+                    off_a,
+                    f32_bytes,
+                    Dtype::F32,
+                    None,
+                    l as u32,
+                    "f32.weight",
+                ),
+            );
+            mix_entries.insert(
+                nb.clone(),
+                make_entry(
+                    "mix.bin",
+                    vec![64, 512],
+                    off_b,
+                    pass_bytes,
+                    if fp16 { Dtype::F16 } else { Dtype::BF16 },
+                    None,
+                    l as u32,
+                    "bf16.weight",
+                ),
+            );
+            mix_order.push(vec![na, nb]);
+            f32_exp.push(layer_f32);
+            pass_exp.push(layer_pass);
+        }
+        std::fs::write(root.join("f32.bin"), &f32_shard)?;
+        let f32_manifest = TensorManifest {
+            entries: f32_entries,
+            resident_bytes: 0,
+        };
+        let f32_plan = crate::prefill::DensePlacement::with_allocations(
+            &vec![f32_dev_bytes; layers],
+            &vec![f32_dev_bytes; layers],
+            Some(&vec![f32_bytes; layers]),
+            2 * f32_dev_bytes,
+            0,
+            0,
+            2,
+        )?;
+        let mut f32_dense = DenseStreaming::with_f32_cast(
+            &root,
+            &f32_manifest,
+            f32_plan,
+            &device,
+            &f32_order,
+            |name| name.ends_with(".f32.weight"),
+            (Some(1), 2),
+        )?;
+        for (l, expected) in f32_exp.iter().enumerate() {
+            f32_dense.begin(l, stream)?;
+            let mut got_a = vec![0u16; elems];
+            unsafe {
+                super::super::copy::dtoh_async(
+                    &mut got_a,
+                    f32_dense.pointer(l, 0, f32_dev_bytes)?,
+                    stream,
+                )?;
+            }
+            stream.synchronize()?;
+            f32_dense.end(l, stream)?;
+            ensure!(
+                got_a == *expected,
+                "layer {l} pure F32->BF16 cast bits differ"
+            );
+        }
+
+        // 2) Pure Q4_0 dequant from real disk shard.
+        let blocks = elems / 32;
+        let q4_bytes = blocks * 18;
+        let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];
+        let mut q4_shard = Vec::with_capacity(layers * q4_bytes);
+        let mut q4_entries = BTreeMap::new();
+        let mut q4_order = Vec::with_capacity(layers);
+        let mut q4_exp = Vec::with_capacity(layers);
+        for l in 0..layers {
+            let off_a = q4_shard.len() as u64;
+            let mut expected = vec![0u16; elems];
+            for b in 0..blocks {
+                let sb = scales[(b + l) % scales.len()];
+                let d = half::f16::from_bits(sb).to_f32();
+                q4_shard.extend_from_slice(&sb.to_le_bytes());
+                for j in 0..16usize {
+                    let lo = ((j * 3 + b + l) % 16) as u8;
+                    let hi = ((j * 5 + b * 2 + l) % 16) as u8;
+                    q4_shard.push(lo | (hi << 4));
+                    expected[b * 32 + j] = word(f32::from(i16::from(lo) - 8) * d);
+                    expected[b * 32 + 16 + j] = word(f32::from(i16::from(hi) - 8) * d);
+                }
+            }
+            let na = format!("model.layers.{l}.q4.weight");
+            q4_entries.insert(
+                na.clone(),
+                make_entry(
+                    "q4.bin",
+                    vec![rows, cols],
+                    off_a,
+                    q4_bytes,
+                    Dtype::BF16,
+                    Some(GgmlType::Q4_0),
+                    l as u32,
+                    "q4.weight",
+                ),
+            );
+            q4_order.push(vec![na]);
+            q4_exp.push(expected);
+        }
+        std::fs::write(root.join("q4.bin"), &q4_shard)?;
+        let q4_manifest = TensorManifest {
+            entries: q4_entries,
+            resident_bytes: 0,
+        };
+        let q4_plan = crate::prefill::DensePlacement::with_allocations(
+            &vec![f32_dev_bytes; layers],
+            &vec![f32_dev_bytes; layers],
+            Some(&vec![q4_bytes; layers]),
+            2 * f32_dev_bytes,
+            0,
+            0,
+            2,
+        )?;
+        let mut q4_dense = DenseStreaming::new(
+            &root,
+            &q4_manifest,
+            q4_plan,
+            &device,
+            Some(&q4_order),
+            Some(1),
+            2,
+        )?;
+        for (l, expected) in q4_exp.iter().enumerate() {
+            q4_dense.begin(l, stream)?;
+            let mut got_a = vec![0u16; elems];
+            unsafe {
+                super::super::copy::dtoh_async(
+                    &mut got_a,
+                    q4_dense.pointer(l, 0, f32_dev_bytes)?,
+                    stream,
+                )?;
+            }
+            stream.synchronize()?;
+            q4_dense.end(l, stream)?;
+            ensure!(
+                got_a == *expected,
+                "layer {l} pure Q4_0 dequant bits differ"
+            );
+        }
+
+        // 3) Mixed F32 -> BF16 + BF16 passthrough: zero device staging, passthrough htod_async stays registered.
+        std::fs::write(root.join("mix.bin"), &mix_shard)?;
+        let mix_manifest = TensorManifest {
+            entries: mix_entries,
+            resident_bytes: 0,
+        };
+        let mix_plan = crate::prefill::DensePlacement::with_allocations(
+            &vec![mix_layer_dev; layers],
+            &vec![mix_layer_dev; layers],
+            Some(&vec![mix_layer_src; layers]),
+            2 * mix_layer_dev,
+            0,
+            0,
+            2,
+        )?;
+        let mut mix_dense = DenseStreaming::with_f32_cast(
+            &root,
+            &mix_manifest,
+            mix_plan,
+            &device,
+            &mix_order,
+            |name| name.ends_with(".f32.weight"),
+            (Some(1), 2),
+        )?;
+        for l in 0..layers {
+            mix_dense.begin(l, stream)?;
+            let mut got_a = vec![0u16; elems];
+            let mut got_b = vec![0u16; pass_elems];
+            unsafe {
+                super::super::copy::dtoh_async(
+                    &mut got_a,
+                    mix_dense.pointer(l, 0, f32_dev_bytes)?,
+                    stream,
+                )?;
+                super::super::copy::dtoh_async(
+                    &mut got_b,
+                    mix_dense.pointer(l, f32_dev_bytes, pass_bytes)?,
+                    stream,
+                )?;
+            }
+            stream.synchronize()?;
+            mix_dense.end(l, stream)?;
+            ensure!(
+                got_a == f32_exp[l],
+                "layer {l} mixed F32->BF16 cast bits differ"
+            );
+            ensure!(
+                got_b == pass_exp[l],
+                "layer {l} mixed BF16 passthrough bits differ"
+            );
+        }
+
+        let mut thp_kb_total = 0usize;
+        if unified {
+            ensure!(
+                f32_dense.staging_device_bytes == 0
+                    && q4_dense.staging_device_bytes == 0
+                    && mix_dense.staging_device_bytes == 0,
+                "one pool allocated device staging bytes: f32={} q4={} mix={}",
+                f32_dense.staging_device_bytes,
+                q4_dense.staging_device_bytes,
+                mix_dense.staging_device_bytes
+            );
+            ensure!(
+                f32_dense.staging_htod_bytes == 0
+                    && q4_dense.staging_htod_bytes == 0
+                    && mix_dense.staging_htod_bytes == 0,
+                "one pool copied staging bytes over H2D: f32={} q4={} mix={}",
+                f32_dense.staging_htod_bytes,
+                q4_dense.staging_htod_bytes,
+                mix_dense.staging_htod_bytes
+            );
+            ensure!(
+                f32_dense.supply_registered_slots() == 0
+                    && q4_dense.supply_registered_slots() == 0
+                    && mix_dense.supply_registered_slots() == 2,
+                "one pool slot registration mismatch: f32={} q4={} mix={}",
+                f32_dense.supply_registered_slots(),
+                q4_dense.supply_registered_slots(),
+                mix_dense.supply_registered_slots()
+            );
+            let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                .unwrap_or_default();
+            for (addr, _) in f32_dense
+                .supply_slot_pointers()
+                .into_iter()
+                .chain(q4_dense.supply_slot_pointers())
+                .chain(mix_dense.supply_slot_pointers())
+            {
+                ensure!(
+                    addr % (2 << 20) == 0,
+                    "supply slot {addr:#x} not 2 MiB-aligned"
+                );
+            }
+            for (addr, _) in f32_dense.supply_slot_pointers() {
+                let kb = smaps_anon_huge_kb(addr)?;
+                thp_kb_total += kb;
+                if !enabled.contains("[never]") {
+                    ensure!(kb > 0, "F32 supply slot {addr:#x} has 0 kB AnonHugePages");
+                }
+            }
+        } else {
+            ensure!(
+                f32_dense.staging_device_bytes == f32_bytes
+                    && f32_dense.staging_htod_bytes == layers * f32_bytes,
+                "discrete F32 staging mismatch: dev={} htod={}",
+                f32_dense.staging_device_bytes,
+                f32_dense.staging_htod_bytes
+            );
+            ensure!(
+                q4_dense.staging_device_bytes == q4_bytes
+                    && q4_dense.staging_htod_bytes == layers * q4_bytes,
+                "discrete Q4 staging mismatch: dev={} htod={}",
+                q4_dense.staging_device_bytes,
+                q4_dense.staging_htod_bytes
+            );
+            ensure!(
+                mix_dense.staging_device_bytes == mix_layer_src
+                    && mix_dense.staging_htod_bytes == layers * mix_layer_src,
+                "discrete mixed staging mismatch: dev={} htod={}",
+                mix_dense.staging_device_bytes,
+                mix_dense.staging_htod_bytes
+            );
+            ensure!(
+                f32_dense.supply_registered_slots() == 2
+                    && q4_dense.supply_registered_slots() == 2
+                    && mix_dense.supply_registered_slots() == 2,
+                "discrete registered slots mismatch: f32={} q4={} mix={}",
+                f32_dense.supply_registered_slots(),
+                q4_dense.supply_registered_slots(),
+                mix_dense.supply_registered_slots()
+            );
+        }
+        println!(
+            "DENSE_ZERO_COPY_STAGING unified_pool={unified} f32_staging_dev={} f32_staging_htod={} f32_registered={} q4_staging_dev={} q4_staging_htod={} q4_registered={} mix_staging_dev={} mix_registered={} thp_kb={thp_kb_total} PASS",
+            f32_dense.staging_device_bytes,
+            f32_dense.staging_htod_bytes,
+            f32_dense.supply_registered_slots(),
+            q4_dense.staging_device_bytes,
+            q4_dense.staging_htod_bytes,
+            q4_dense.supply_registered_slots(),
+            mix_dense.staging_device_bytes,
+            mix_dense.supply_registered_slots()
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    result
 }

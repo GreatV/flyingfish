@@ -23,11 +23,24 @@ thread_local! {
     };
 }
 
+#[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+const HUGE_PAGE_BYTES: usize = 2 << 20;
+
+enum AlignedBacking {
+    Heap(Layout),
+    #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+    Mapped {
+        len: usize,
+        alignment: usize,
+        mapped_len: usize,
+    },
+}
+
 /// An aligned, zeroed, caller-sized buffer. The one aligned allocation both the expert ring and
 /// the Engram row reader use.
 pub(crate) struct AlignedBytes {
     ptr: NonNull<u8>,
-    layout: Layout,
+    backing: AlignedBacking,
 }
 
 impl AlignedBytes {
@@ -44,20 +57,104 @@ impl AlignedBytes {
             .with_context(|| format!("allocate {bytes} B aligned buffer"))?;
         #[cfg(test)]
         tests::ALIGNED_ALLOCATIONS.with(|count| count.set(count.get() + 1));
-        Ok(Self { ptr, layout })
+        Ok(Self {
+            ptr,
+            backing: AlignedBacking::Heap(layout),
+        })
+    }
+
+    /// Fresh anonymous 2 MiB-aligned mapping advised with `MADV_HUGEPAGE` before first touch.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+    pub(crate) fn new_huge(bytes: usize, alignment: usize) -> Result<Self> {
+        ensure!(bytes > 0, "zero aligned buffer bytes");
+        ensure!(
+            alignment.is_power_of_two() && alignment >= 4096,
+            "aligned buffer alignment {alignment} is not a power of two of at least 4096"
+        );
+        let align = alignment.max(HUGE_PAGE_BYTES);
+        let mapped_len = bytes
+            .div_ceil(HUGE_PAGE_BYTES)
+            .checked_mul(HUGE_PAGE_BYTES)
+            .context("hugepage buffer size overflow")?;
+        let total = mapped_len
+            .checked_add(align)
+            .context("hugepage reservation overflow")?;
+        // SAFETY: anonymous private mapping with positive length; checked against MAP_FAILED below.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        ensure!(
+            raw != libc::MAP_FAILED,
+            "mmap {total} B hugepage buffer: {}",
+            std::io::Error::last_os_error()
+        );
+        let raw_addr = raw as usize;
+        let aligned_addr = (raw_addr + align - 1) & !(align - 1);
+        let head = aligned_addr - raw_addr;
+        let tail_start = aligned_addr + mapped_len;
+        let tail = (raw_addr + total) - tail_start;
+        // SAFETY: `head` and `tail` are page-aligned subranges outside the retained `[aligned_addr, tail_start)` mapping.
+        unsafe {
+            if head > 0 {
+                libc::munmap(raw, head);
+            }
+            if tail > 0 {
+                libc::munmap(tail_start as *mut libc::c_void, tail);
+            }
+        }
+        // SAFETY: `[aligned_addr, aligned_addr + mapped_len)` is a live anonymous mapping not yet faulted.
+        if unsafe {
+            libc::madvise(
+                aligned_addr as *mut libc::c_void,
+                mapped_len,
+                libc::MADV_HUGEPAGE,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::munmap(aligned_addr as *mut libc::c_void, mapped_len);
+            }
+            bail!("madvise(MADV_HUGEPAGE) on {mapped_len} B buffer: {err}");
+        }
+        #[cfg(test)]
+        tests::ALIGNED_ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        Ok(Self {
+            ptr: NonNull::new(aligned_addr as *mut u8).context("null aligned mmap")?,
+            backing: AlignedBacking::Mapped {
+                len: bytes,
+                alignment: align,
+                mapped_len,
+            },
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.layout.size()
+        match self.backing {
+            AlignedBacking::Heap(layout) => layout.size(),
+            #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+            AlignedBacking::Mapped { len, .. } => len,
+        }
     }
 
     pub(crate) fn alignment(&self) -> usize {
-        self.layout.align()
+        match self.backing {
+            AlignedBacking::Heap(layout) => layout.align(),
+            #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+            AlignedBacking::Mapped { alignment, .. } => alignment,
+        }
     }
 
     pub(crate) fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: the buffer owns `layout.size()` initialized bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+        // SAFETY: the buffer owns `self.len()` zero-initialized bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len()) }
     }
 
     pub(crate) fn as_ptr(&self) -> *const u8 {
@@ -67,8 +164,19 @@ impl AlignedBytes {
 
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
-        // SAFETY: the pointer and layout came from alloc_zeroed.
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        match self.backing {
+            AlignedBacking::Heap(layout) => {
+                // SAFETY: the pointer and layout came from alloc_zeroed.
+                unsafe { dealloc(self.ptr.as_ptr(), layout) };
+            }
+            #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+            AlignedBacking::Mapped { mapped_len, .. } => {
+                // SAFETY: `[ptr, ptr + mapped_len)` is the live mapping retained by `new_huge`.
+                unsafe {
+                    libc::munmap(self.ptr.as_ptr().cast(), mapped_len);
+                }
+            }
+        }
     }
 }
 
