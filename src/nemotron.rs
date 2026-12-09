@@ -4,6 +4,7 @@ use crate::{
     checkpoint::MappedCheckpoint,
     model_spec::{equal, exact_keys, positive, u32_list},
     parakeet::{self, FastConformer, conv_out},
+    speech_config::read_speech_spec,
 };
 use anyhow::{Context, Result, ensure};
 use safetensors::Dtype;
@@ -37,7 +38,7 @@ pub fn subsample_rows(valid: usize) -> Result<usize> {
 
 impl NemotronSpec {
     pub fn read(directory: &Path) -> Result<Self> {
-        parakeet::read_speech_spec(directory, Self::from_json, Self::validate_checkpoint)
+        read_speech_spec(directory, Self::from_json, Self::validate_checkpoint)
     }
 
     pub fn from_json(root: &Value, processor: &Value, generation: &Value) -> Result<Self> {

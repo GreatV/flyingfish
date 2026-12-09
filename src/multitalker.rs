@@ -3,11 +3,9 @@
 #[cfg(feature = "cuda")]
 pub use crate::backend::cuda::engine_multitalker::Multitalker;
 
-use crate::checkpoint::tar_member_bytes;
 use crate::eou::yaml;
 use anyhow::{Context, Result, bail, ensure};
-use memmap2::MmapOptions;
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 pub struct MultitalkerSpec {
     pub sample_rate: u32,
@@ -51,10 +49,7 @@ fn u32_of(value: &yaml::Value, key: &str) -> Result<u32> {
 impl MultitalkerSpec {
     /// Reads `model_config.yaml` out of the `.nemo` tar archive in place.
     pub fn read(nemo: &Path) -> Result<Self> {
-        let file = File::open(nemo)?;
-        let map = unsafe { MmapOptions::new().map(&file)? };
-        let text = std::str::from_utf8(tar_member_bytes(&map, "model_config.yaml")?)?;
-        let root = yaml::parse(text)?;
+        let root = crate::speech_config::read_nemo_config(nemo)?;
         let preprocessor = root.mapping("preprocessor")?;
         let encoder = root.mapping("encoder")?;
         let decoder = root.mapping("decoder")?;
@@ -379,8 +374,8 @@ pub fn transcribe(
         }
         active_step += 1;
     }
-    let file = File::open(nemo)?;
-    let map = unsafe { MmapOptions::new().map(&file)? };
+    let file = std::fs::File::open(nemo)?;
+    let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
     let tokenizer = crate::checkpoint::tar_member_suffix(&map, "_tokenizer.model")?;
     let pieces = crate::tokenizer::sentencepiece_pieces(&map[tokenizer])?;
     ensure!(

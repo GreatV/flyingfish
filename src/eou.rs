@@ -3,7 +3,6 @@
 #[cfg(feature = "cuda")]
 pub use crate::backend::cuda::engine_eou::{Eou, EouUtterance};
 
-use crate::checkpoint::tar_member_bytes;
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::MmapOptions;
 use std::{fs::File, path::Path};
@@ -350,10 +349,7 @@ fn u32_of(value: &yaml::Value, key: &str) -> Result<u32> {
 impl EouSpec {
     /// Reads `model_config.yaml` out of the `.nemo` tar archive in place.
     pub fn read(nemo: &Path) -> Result<Self> {
-        let file = File::open(nemo)?;
-        let map = unsafe { MmapOptions::new().map(&file)? };
-        let text = std::str::from_utf8(tar_member_bytes(&map, "model_config.yaml")?)?;
-        let root = yaml::parse(text)?;
+        let root = crate::speech_config::read_nemo_config(nemo)?;
         let preprocessor = root.mapping("preprocessor")?;
         let encoder = root.mapping("encoder")?;
         let decoder = root.mapping("decoder")?;
