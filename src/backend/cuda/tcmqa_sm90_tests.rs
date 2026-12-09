@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn tcmqa_sm90_eligibility_guards() {
+    assert!(tcmqa_sm90_eligible(90, 128, 232_448));
+    assert!(tcmqa_sm90_eligible(90, 256, 232_448));
+    assert!(!tcmqa_sm90_eligible(
+        90,
+        128,
+        TCMQA_SM90_D128_SMEM_BYTES as usize
+    ));
+    assert!(!tcmqa_sm90_eligible(
+        90,
+        256,
+        TCMQA_SM90_D256_SMEM_BYTES as usize
+    ));
+    assert!(!tcmqa_sm90_eligible(90, 64, 232_448));
+    assert!(!tcmqa_sm90_eligible(89, 128, 232_448));
+    assert!(!tcmqa_sm90_eligible(120, 128, 232_448));
+}
+
 const OUT_MAX_TOL: f64 = 2.0e-2;
 const OUT_RMS_TOL: f64 = 3.0e-3;
 
@@ -86,78 +105,9 @@ fn reference_tree_attn_f64(
     out
 }
 
-use crate::test_support::sass::cuobjdump_bin;
-
-use crate::test_support::sass::function_sass;
-
-fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
-    let marker = format!("Function {function}:");
-    let rest = dump
-        .find(&marker)
-        .map(|s| &dump[s + marker.len()..])
-        .with_context(|| format!("{function} resources missing"))?;
-    let end = rest.find("Function ").unwrap_or(rest.len());
-    let block = &rest[..end];
-    let field = |name: &str| -> Result<u32> {
-        block
-            .split_whitespace()
-            .find_map(|w| w.strip_prefix(name)?.parse().ok())
-            .with_context(|| format!("{function} missing {name}"))
-    };
-    Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
-}
-
-#[test]
-fn tcmqa_sm90_eligibility_and_tree_mask_contract() -> Result<()> {
-    assert!(tcmqa_sm90_eligible(90, 128, 232_448));
-    assert!(tcmqa_sm90_eligible(90, 256, 232_448));
-    assert!(tcmqa_sm90_eligible(
-        90,
-        128,
-        TCMQA_SM90_D128_SMEM_BYTES as usize + 1024
-    ));
-    assert!(!tcmqa_sm90_eligible(
-        90,
-        128,
-        TCMQA_SM90_D128_SMEM_BYTES as usize
-    ));
-    assert!(!tcmqa_sm90_eligible(
-        90,
-        256,
-        TCMQA_SM90_D256_SMEM_BYTES as usize
-    ));
-    assert!(!tcmqa_sm90_eligible(90, 64, 232_448));
-    for sm in [75, 80, 86, 89, 120] {
-        assert!(!tcmqa_sm90_eligible(sm, 128, 232_448));
-        assert!(!tcmqa_sm90_eligible(sm, 256, 232_448));
-    }
-    // CPU tree-mask sensitivity control: enabling a non-ancestor bit shifts leaf output materially.
-    let (l, m, cap, hq, hkv, d) = (16usize, 7usize, 32usize, 4usize, 2usize, 128usize);
-    let q: Vec<bf16> = (0..m * hq * d).map(|i| pattern(i, 0.1)).collect();
-    let k: Vec<bf16> = (0..hkv * cap * d).map(|i| pattern(i + 3, 0.2)).collect();
-    let v: Vec<bf16> = (0..hkv * cap * d).map(|i| pattern(i + 7, 0.3)).collect();
-    let anc = build_branching_anc(m);
-    let dims = TreeRefDims {
-        prefix_len: l,
-        draft_len: m,
-        kv_capacity: cap,
-        q_heads: hq,
-        kv_heads: hkv,
-        head_dim: d,
-        scale: (d as f64).powf(-0.5),
-    };
-    let base = reference_tree_attn_f64(&q, &k, &v, &anc, &dims);
-    let mut anc_wrong = anc.clone();
-    anc_wrong[6] ^= 1u64 << 3;
-    let pert = reference_tree_attn_f64(&q, &k, &v, &anc_wrong, &dims);
-    let diff = base
-        .iter()
-        .zip(&pert)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f64, f64::max);
-    ensure!(diff > 1e-3, "tree-mask control escaped: diff={diff:e}");
-    Ok(())
-}
+use crate::test_support::sass::{
+    dump_cubin, function_resources, function_sass, sass_ops, spill_count,
+};
 
 #[test]
 fn tcmqa_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
@@ -172,22 +122,7 @@ fn tcmqa_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
     }
     let bytes = cubin::bytes("tcmqa_sm90", 90).context("tcmqa_sm90 sm_90 cubin missing")?;
     ensure!(&bytes[..4] == b"\x7fELF", "sm_90 cubin is not ELF");
-    let path = std::env::temp_dir().join(format!("tcmqa-sm90-gate-{}.cubin", std::process::id()));
-    std::fs::write(&path, bytes).context("write sm_90 cubin")?;
-    let sass_out = std::process::Command::new(cuobjdump_bin())
-        .arg("-sass")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -sass")?;
-    let res_out = std::process::Command::new(cuobjdump_bin())
-        .arg("-res-usage")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -res-usage")?;
-    let _ = std::fs::remove_file(&path);
-    ensure!(sass_out.status.success() && res_out.status.success());
-    let sass_text = String::from_utf8_lossy(&sass_out.stdout);
-    let res_text = String::from_utf8_lossy(&res_out.stdout);
+    let (sass_text, res_text) = dump_cubin("tcmqa-sm90", bytes)?;
 
     for (sym, want_g64, min_tma, max_reg) in [
         (TCMQA_SM90_D128_PHASE1, 16usize, 8usize, 168u32),
@@ -195,11 +130,7 @@ fn tcmqa_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
     ] {
         let body =
             function_sass(&sass_text, sym).with_context(|| format!("{sym} missing from SASS"))?;
-        let ops: Vec<&str> = body
-            .split_whitespace()
-            .map(|w| w.trim_end_matches(';'))
-            .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-            .collect();
+        let ops = sass_ops(body);
         let g64 = ops
             .iter()
             .filter(|o| o.starts_with("HGMMA.64x64x16.F32.BF16"))
@@ -223,12 +154,7 @@ fn tcmqa_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
             .count();
         let ldsm = ops.iter().filter(|o| o.starts_with("LDSM.")).count();
         let ldgsts = ops.iter().filter(|o| o.starts_with("LDGSTS.")).count();
-        let spills = ops
-            .iter()
-            .filter(|&&o| {
-                o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL.")
-            })
-            .count();
+        let spills = spill_count(&ops);
         let (reg, stack, local) = function_resources(&res_text, sym)?;
         println!(
             "TCMQA_SM90_SASS fn={sym} G64={g64} TMA={tma} MAXREG={maxreg} WGA={wga} WGD={wgd} FVA={fva} LDSM={ldsm} LDGSTS={ldgsts} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"

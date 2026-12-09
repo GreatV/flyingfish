@@ -37,6 +37,7 @@ pub struct CacheView {
     pub ring: i32,
 }
 unsafe impl DeviceRepr for CacheView {}
+const _: () = assert!(std::mem::size_of::<CacheView>() == 64);
 impl CacheView {
     pub fn validate(self, capacity: u32, rows: u32) -> Result<()> {
         ensure!(

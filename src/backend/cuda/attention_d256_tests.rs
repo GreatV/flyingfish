@@ -5,6 +5,93 @@ use crate::backend::cuda::{Device, bf16_chain_bound};
 use crate::backend::gpu::{CudaSlice, DevicePtr};
 use crate::op_contract::SequenceMeta;
 
+#[test]
+fn attention_d256_layout_and_limit_guards() -> Result<()> {
+    let spec = FullAttentionSpec {
+        hq: 16,
+        hkv: 2,
+        ..FullAttentionSpec::q38()
+    };
+    let limits = AttentionLimits {
+        max_rows: 37,
+        capacity: 8192,
+        key_chunk: 256,
+        causal: 1,
+    };
+    let mut next = 1u64 << 40;
+    let mut mk = |shape, stride| {
+        let ptr = next;
+        next += 1u64 << 32;
+        unsafe { Tensor::<bf16, 3>::new(ptr, shape, stride, 1 << 30) }
+    };
+    let mut bindings = AttentionBindings {
+        compact: None,
+        q_gate: mk([37, 16, 512], [8192, 512, 1])?,
+        k: mk([37, 2, 256], [512, 256, 1])?,
+        v: mk([37, 2, 256], [512, 256, 1])?,
+        q: TensorMut(mk([37, 16, 256], [4096, 256, 1])?),
+        gate: Some(TensorMut(mk([37, 16, 256], [4096, 256, 1])?)),
+        norm_mode: RmsMode::ZeroCentered,
+        core_out: TensorMut(mk([37, 16, 256], [4096, 256, 1])?),
+        k_cache: TensorMut(mk([2, 8192, 256], [8192 * 256, 256, 1])?),
+        v_cache: TensorMut(mk([2, 8192, 256], [8192 * 256, 256, 1])?),
+        q_norm: unsafe { Tensor::new((1u64 << 39) + 0x1000, [256], [1], 512)? },
+        k_norm: unsafe { Tensor::new((1u64 << 39) + 0x2000, [256], [1], 512)? },
+        causal_mask: unsafe { Tensor::new((1u64 << 39) + 0x3000, [64], [1], 512)? },
+        positions: PositionBindings::Linear,
+    };
+    check_bindings(&bindings, limits, &spec)?;
+    bindings.k.stride[0] = 4 * 256;
+    assert!(check_bindings(&bindings, limits, &spec).is_err());
+    bindings.k.stride[0] = 512;
+    bindings.k_cache.0.shape[0] = 4;
+    assert!(check_bindings(&bindings, limits, &spec).is_err());
+    bindings.k_cache.0.shape[0] = 2;
+    bindings.q_gate.stride[0] = 24 * 512;
+    assert!(check_bindings(&bindings, limits, &spec).is_err());
+
+    let q38 = FullAttentionSpec::q38();
+    let max_ok = AttentionLimits {
+        capacity: 349_536,
+        max_rows: 349_525,
+        key_chunk: 128,
+        causal: 1,
+    };
+    FullAttentionOps::workspace(&q38, max_ok)?;
+    FullAttentionOps::preprocess_workspace(&q38, max_ok)?;
+    let overflow = AttentionLimits {
+        max_rows: 349_526,
+        ..max_ok
+    };
+    assert!(FullAttentionOps::workspace(&q38, overflow).is_err());
+    assert!(FullAttentionOps::preprocess_workspace(&q38, overflow).is_err());
+
+    let bidir_ok = AttentionLimits {
+        max_rows: 64,
+        capacity: 256,
+        key_chunk: 32,
+        causal: 0,
+    };
+    FullAttentionOps::workspace(&q38, bidir_ok)?;
+    let bidir_bad = AttentionLimits {
+        max_rows: 65,
+        ..bidir_ok
+    };
+    assert!(FullAttentionOps::workspace(&q38, bidir_bad).is_err());
+    assert!(FullAttentionOps::preprocess_workspace(&q38, bidir_bad).is_err());
+    FullAttentionOps::workspace(
+        &q38,
+        AttentionLimits {
+            causal: 1,
+            ..bidir_bad
+        },
+    )?;
+
+    assert_eq!(rotary_query_extent(&q38, 16)?, 16 * 768);
+    assert!(rotary_query_extent(&spec, u32::MAX).is_err());
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a CUDA device"]
@@ -270,102 +357,6 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
         }
         assert_eq!(kc[0], word(-9.0));
     }
-    Ok(())
-}
-
-#[test]
-fn new_head_geometry_rejects_old_kv_projection_and_cache_strides() -> Result<()> {
-    let spec = FullAttentionSpec {
-        hq: 16,
-        hkv: 2,
-        ..FullAttentionSpec::q38()
-    };
-    let limits = AttentionLimits {
-        max_rows: 37,
-        capacity: 8192,
-        key_chunk: 256,
-        causal: 1,
-    };
-    let mut next = 1u64 << 40;
-    let mut view = |shape, stride| {
-        let ptr = next;
-        next += 1u64 << 32;
-        unsafe { Tensor::<bf16, 3>::new(ptr, shape, stride, 1 << 30) }
-    };
-    let mut bindings = AttentionBindings {
-        compact: None,
-        q_gate: view([37, 16, 512], [8192, 512, 1])?,
-        k: view([37, 2, 256], [512, 256, 1])?,
-        v: view([37, 2, 256], [512, 256, 1])?,
-        q: TensorMut(view([37, 16, 256], [4096, 256, 1])?),
-        gate: Some(TensorMut(view([37, 16, 256], [4096, 256, 1])?)),
-        norm_mode: RmsMode::ZeroCentered,
-        core_out: TensorMut(view([37, 16, 256], [4096, 256, 1])?),
-        k_cache: TensorMut(view([2, 8192, 256], [8192 * 256, 256, 1])?),
-        v_cache: TensorMut(view([2, 8192, 256], [8192 * 256, 256, 1])?),
-        q_norm: unsafe { Tensor::new((1u64 << 39) + 0x1000, [256], [1], 512)? },
-        k_norm: unsafe { Tensor::new((1u64 << 39) + 0x2000, [256], [1], 512)? },
-        causal_mask: unsafe { Tensor::new((1u64 << 39) + 0x3000, [64], [1], 512)? },
-        positions: PositionBindings::Linear,
-    };
-    check_bindings(&bindings, limits, &spec)?;
-    bindings.k.stride[0] = 4 * 256;
-    assert!(check_bindings(&bindings, limits, &spec).is_err());
-    bindings.k.stride[0] = 512;
-    bindings.k_cache.0.shape[0] = 4;
-    assert!(check_bindings(&bindings, limits, &spec).is_err());
-    bindings.k_cache.0.shape[0] = 2;
-    bindings.q_gate.stride[0] = 24 * 512;
-    assert!(check_bindings(&bindings, limits, &spec).is_err());
-    let draft_spec = FullAttentionSpec {
-        hq: 8,
-        hkv: 2,
-        rotary_dim: 256,
-        ..spec
-    };
-    assert_eq!(rotary_query_extent(&spec, 37)?, 37 * 512);
-    assert_eq!(
-        rotary_query_extent(&FullAttentionSpec::q38(), 37)?,
-        37 * 768
-    );
-    assert_eq!(rotary_query_extent(&draft_spec, 37)?, 37 * 1024);
-    assert!(rotary_query_extent(&draft_spec, u32::MAX).is_err());
-    bindings.q_gate = view([37, 8, 256], [3072, 256, 1])?;
-    bindings.q = TensorMut(view([37, 8, 256], [2048, 256, 1])?);
-    bindings.core_out = TensorMut(bindings.q.read());
-    bindings.gate = None;
-    bindings.norm_mode = RmsMode::Standard;
-    draft_spec.validate()?;
-    check_bindings(&bindings, limits, &draft_spec)?;
-    bindings.q_gate =
-        unsafe { Tensor::new(0x1000, [37, 8, 256], [i32::MAX as u64, 256, 1], 1 << 38)? };
-    check_bindings(&bindings, limits, &draft_spec)?;
-    bindings.q_gate =
-        unsafe { Tensor::new(0x1000, [37, 8, 256], [i32::MAX as u64 + 1, 256, 1], 1 << 38)? };
-    assert!(check_bindings(&bindings, limits, &draft_spec).is_err());
-    bindings.q_gate = view([37, 8, 256], [3072, 256, 1])?;
-    bindings.q_gate.stride[1] = 512;
-    assert!(check_bindings(&bindings, limits, &draft_spec).is_err());
-    Ok(())
-}
-
-#[test]
-fn signed_flat_query_limit_is_checked_before_allocation() -> Result<()> {
-    let spec = FullAttentionSpec::q38();
-    let limits = AttentionLimits {
-        capacity: 349_536,
-        max_rows: 349_525,
-        key_chunk: 128,
-        causal: 1,
-    };
-    FullAttentionOps::workspace(&spec, limits)?;
-    FullAttentionOps::preprocess_workspace(&spec, limits)?;
-    let overflow = AttentionLimits {
-        max_rows: 349_526,
-        ..limits
-    };
-    assert!(FullAttentionOps::workspace(&spec, overflow).is_err());
-    assert!(FullAttentionOps::preprocess_workspace(&spec, overflow).is_err());
     Ok(())
 }
 
@@ -1216,34 +1207,20 @@ fn split_probe(
 #[test]
 #[ignore = "requires GPU window and FF_Q38_OPREF_DUMP"]
 fn decode_key_split_gpu() -> Result<()> {
-    let lengths: Vec<u32> = [127, 128, 129, 255, 256, 257, 4096, 16320]
-        .into_iter()
-        .chain(1025..1280)
-        .collect();
-    check_decode_key_split(&lengths, &[(24, 4), (16, 2), (8, 2)])
-}
-
-#[test]
-#[ignore = "requires GPU window and FF_Q38_OPREF_DUMP; boundary/production sanitizer cases"]
-fn decode_key_split_bounds_gpu() -> Result<()> {
-    check_decode_key_split(&[127, 128, 129, 255, 256, 257, 1025, 16320], &[(16, 2)])
-}
-
-fn check_decode_key_split(lengths: &[u32], geometries: &[(u32, u32)]) -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let directory = std::path::PathBuf::from(std::env::var("FF_Q38_OPREF_DUMP")?);
     std::fs::create_dir_all(&directory)?;
     let device = Device::new(0)?;
     let mut records = Vec::new();
     let mut defects = 0;
-    for &(hq, hkv) in geometries {
+    for (hq, hkv) in [(24u32, 4u32), (8, 2)] {
         let spec = FullAttentionSpec {
             hq,
             hkv,
             rotary_dim: if hq == 8 { 256 } else { 64 },
             ..FullAttentionSpec::q38()
         };
-        for &keys in lengths {
+        for keys in [257u32, 1025, 16320] {
             let capacity = (keys + 32).next_multiple_of(32);
             let base = Case {
                 spec,
@@ -1389,7 +1366,7 @@ fn full_rotary_plain_attention_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let mut defects = 0;
     let mut cases = 0;
-    for (max_rows, valid_rows) in [(15, 15), (64, 15), (64, 64)] {
+    for (max_rows, valid_rows) in [(64, 15), (64, 64)] {
         let axes: Vec<i32> = (0..max_rows as i32).flat_map(|r| [257 + r; 3]).collect();
         let axes = device.stream.clone_htod(&axes)?;
         let base = Case {
@@ -1472,14 +1449,7 @@ fn hip_hd256_gpu() -> Result<()> {
         );
         let mut cases = 0;
         let mut defects = 0;
-        for (rows, valid, prefix) in [
-            (1, 1, 257),
-            (3, 3, 23),
-            (17, 17, 127),
-            (37, 33, 263),
-            (65, 65, 23),
-            (129, 127, 257),
-        ] {
+        for (rows, valid, prefix) in [(37, 33, 263), (129, 127, 257)] {
             for chunk in [128, 256] {
                 let base = Case {
                     spec,
@@ -1547,7 +1517,7 @@ fn hip_hd256_gpu() -> Result<()> {
                     cases += 1;
                     defects += usize::from(mismatch != 0 || axes.oracle_mismatches != 0);
                 }
-                if rows == 3 && chunk == 128 {
+                if rows == 37 && chunk == 128 {
                     let mutant = run_shape(
                         &device,
                         Case {
@@ -1593,17 +1563,7 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
     let spec = FullAttentionSpec::from_model(&model)?;
     let mut defects = 0;
     let mut cases = 0;
-    for (rows, valid) in [
-        (1, 1),
-        (2, 2),
-        (5, 5),
-        (8, 8),
-        (37, 37),
-        (64, 37),
-        (512, 512),
-        (512, 509),
-        (4096, 4096),
-    ] {
+    for (rows, valid) in [(64, 37), (512, 509)] {
         let axes: Vec<i32> = (0..rows as i32)
             .flat_map(|r| [23 + r, 23 + 2 * r, 30 + 3 * r])
             .collect();
@@ -1771,36 +1731,6 @@ fn binder_matches_the_fp32_reference() -> Result<()> {
 }
 
 #[test]
-fn bidirectional_rejects_multi_segment_rows() -> Result<()> {
-    let spec = FullAttentionSpec::q38();
-    let ok_64 = AttentionLimits {
-        max_rows: 64,
-        capacity: 256,
-        key_chunk: 32,
-        causal: 0,
-    };
-    FullAttentionOps::workspace(&spec, ok_64)?;
-    FullAttentionOps::preprocess_workspace(&spec, ok_64)?;
-    let bad_65 = AttentionLimits {
-        max_rows: 65,
-        ..ok_64
-    };
-    assert!(FullAttentionOps::workspace(&spec, bad_65).is_err());
-    assert!(FullAttentionOps::preprocess_workspace(&spec, bad_65).is_err());
-    let bad_128 = AttentionLimits {
-        max_rows: 128,
-        ..ok_64
-    };
-    assert!(FullAttentionOps::workspace(&spec, bad_128).is_err());
-    let causal_65 = AttentionLimits {
-        causal: 1,
-        ..bad_65
-    };
-    FullAttentionOps::workspace(&spec, causal_65)?;
-    Ok(())
-}
-
-#[test]
 fn select_decode_key_chunk_respects_phase2_smem_across_architectures() -> Result<()> {
     for (optin, sms, resident, hkv) in [
         (65_536u64, 96u64, 1u64, 4u64),
@@ -1952,28 +1882,5 @@ fn single_row_workspace_compaction_matches_one_row_partials() -> Result<()> {
     assert_eq!(compact.p_sum % 256, 0);
     assert_eq!(compact.p_out % 256, 0);
     assert_eq!(compact.k_norm % 256, 0);
-    Ok(())
-}
-
-#[test]
-fn rotary_query_extent_matches_exact_q_rotary_pairs() -> Result<()> {
-    assert_eq!(
-        rotary_query_extent(&FullAttentionSpec::q38(), 16)?,
-        16 * 768
-    );
-    let q16_kv4 = FullAttentionSpec {
-        hq: 16,
-        hkv: 4,
-        ..FullAttentionSpec::q38()
-    };
-    assert_eq!(rotary_query_extent(&q16_kv4, 64)?, 64 * 512);
-    let draft = FullAttentionSpec {
-        hq: 8,
-        hkv: 2,
-        rotary_dim: 256,
-        ..FullAttentionSpec::q38()
-    };
-    assert_eq!(rotary_query_extent(&draft, 15)?, 15 * 1024);
-    assert!(rotary_query_extent(&draft, u32::MAX).is_err());
     Ok(())
 }

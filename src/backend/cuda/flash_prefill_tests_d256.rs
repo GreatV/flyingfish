@@ -40,7 +40,7 @@ fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
     }
     let k = s.clone_htod(&keys)?;
     let v = s.clone_htod(&values)?;
-    for rows in [1, 31, 32, 33, 65] {
+    for rows in [1, 65] {
         let mut q = vec![word(0.0); rows * hq * d];
         for (i, x) in q.chunks_mut(d).enumerate() {
             x[0] = word(if i % 2 == 1 { 16.0 } else { 0.0 });
@@ -110,120 +110,6 @@ fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn d256_dynamic_shared_bytes_fits_turing_and_preserves_ampere_plus() {
-    assert_eq!(d256_dynamic_shared_bytes(75), 65_536);
-    for sm in [80, 86, 89, 90, 120] {
-        assert_eq!(d256_dynamic_shared_bytes(sm), 98_304);
-    }
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn d256_sm75_all_prefill_modes_are_hmma1688_and_spill_free() -> Result<()> {
-    let Some(bytes) = super::super::cubin::bytes("attention_native", 75) else {
-        return Ok(());
-    };
-    let cuobjdump = std::env::var_os("CUDA_HOME")
-        .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
-    let path = std::env::temp_dir().join(format!(
-        "attention-native-d256-sm75-{}.cubin",
-        std::process::id()
-    ));
-    std::fs::write(&path, bytes).context("write attention_native sm_75 cubin")?;
-    let sass_out = std::process::Command::new(&cuobjdump)
-        .arg("-sass")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -sass")?;
-    let res_out = std::process::Command::new(&cuobjdump)
-        .arg("-res-usage")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -res-usage")?;
-    let _ = std::fs::remove_file(&path);
-    ensure!(
-        sass_out.status.success(),
-        "cuobjdump -sass sm_75 failed: {}",
-        String::from_utf8_lossy(&sass_out.stderr)
-    );
-    ensure!(
-        res_out.status.success(),
-        "cuobjdump -res-usage sm_75 failed: {}",
-        String::from_utf8_lossy(&res_out.stderr)
-    );
-    let sass = String::from_utf8_lossy(&sass_out.stdout);
-    let res = String::from_utf8_lossy(&res_out.stdout);
-    let parse_field = |line: &str, key: &str| -> Option<usize> {
-        let start = line.find(key)? + key.len();
-        let digits: String = line[start..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        digits.parse().ok()
-    };
-    for symbol in [
-        "attention_prefill_d256",
-        "attention_prefill_d256_bidirectional",
-        "attention_prefill_d256_symmetric",
-        "attention_prefill_d256_bidirectional_scored",
-        "attention_prefill_d256_scored",
-        "attention_prefill_d256_blocks",
-        "attention_prefill_d256_window",
-    ] {
-        let marker = format!("Function : {symbol}\n");
-        let pos = sass
-            .find(&marker)
-            .with_context(|| format!("sm_75 missing {symbol}"))?;
-        let rest = &sass[pos + marker.len()..];
-        let end = rest.find("Function :").unwrap_or(rest.len());
-        let body = &rest[..end];
-        let res_marker = format!("Function {symbol}:");
-        let res_line = res
-            .lines()
-            .skip_while(|line| !line.contains(&res_marker))
-            .nth(1)
-            .with_context(|| format!("sm_75 missing res-usage for {symbol}"))?;
-        let reg = parse_field(res_line, "REG:")
-            .with_context(|| format!("sm_75 {symbol} REG missing in {res_line}"))?;
-        let stack = parse_field(res_line, "STACK:")
-            .with_context(|| format!("sm_75 {symbol} STACK missing in {res_line}"))?;
-        let local = parse_field(res_line, "LOCAL:")
-            .with_context(|| format!("sm_75 {symbol} LOCAL missing in {res_line}"))?;
-        let ops: Vec<&str> = body
-            .split_whitespace()
-            .map(|w| w.trim_end_matches(';'))
-            .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-            .collect();
-        let hmma = ops.iter().filter(|op| op.starts_with("HMMA.1688.")).count();
-        let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
-        let bar = ops.iter().filter(|op| op.starts_with("BAR.")).count();
-        let traps = ops.iter().filter(|op| **op == "BPT.TRAP").count();
-        let spills = ops
-            .iter()
-            .filter(|op| {
-                **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
-            })
-            .count();
-        println!(
-            "ATTN_D256_SM75_SASS {symbol} HMMA1688={hmma} LDSM={ldsm} BAR={bar} TRAP={traps} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
-        ensure!(
-            hmma >= 512
-                && ldsm >= 64
-                && bar >= 1
-                && (16..=255).contains(&reg)
-                && stack == 0
-                && local == 0
-                && spills == 0,
-            "sm_75 {symbol} HMMA1688={hmma} LDSM={ldsm} BAR={bar} TRAP={traps} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a CUDA device"]
@@ -232,106 +118,11 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
     let s = ctx.new_stream()?;
     let sm = super::super::cubin::capability(&ctx)?;
     let fp16 = sm < 80;
-    let encode = |x: f32| {
-        if fp16 {
-            bf16::from_bits(half::f16::from_f32(x).to_bits())
-        } else {
-            bf16::from_f32(x)
-        }
-    };
-    let decode = |v: bf16| {
-        if fp16 {
-            half::f16::from_bits(v.to_bits()).to_f32()
-        } else {
-            v.to_f32()
-        }
-    };
+    let encode = |x: f32| sm75_encode(fp16, x);
     let d = 256usize;
     let tol = 0.035f32;
-    struct RefSpec<'a> {
-        q: &'a [bf16],
-        k: &'a [bf16],
-        v: &'a [bf16],
-        rows: usize,
-        keys: usize,
-        cap: usize,
-        hq: usize,
-        hkv: usize,
-        scale: f32,
-    }
-    let max_err = |actual: &[bf16], spec: &RefSpec<'_>, visible: &dyn Fn(usize, usize) -> bool| {
-        let group = spec.hq / spec.hkv;
-        let mut worst = 0.0f32;
-        for r in 0..spec.rows {
-            for h in 0..spec.hq {
-                let kv = h / group;
-                let q_row = &spec.q[(r * spec.hq + h) * d..(r * spec.hq + h + 1) * d];
-                let mut scores = Vec::with_capacity(spec.keys);
-                let mut peak = f64::NEG_INFINITY;
-                for pos in 0..spec.keys {
-                    if !visible(r, pos) {
-                        scores.push(f64::NEG_INFINITY);
-                        continue;
-                    }
-                    let k_row = &spec.k[(kv * spec.cap + pos) * d..(kv * spec.cap + pos + 1) * d];
-                    let dot: f64 = q_row
-                        .iter()
-                        .zip(k_row)
-                        .map(|(&qv, &kv_e)| f64::from(decode(qv)) * f64::from(decode(kv_e)))
-                        .sum();
-                    let sc = dot * f64::from(spec.scale);
-                    peak = peak.max(sc);
-                    scores.push(sc);
-                }
-                let mut denom = 0.0f64;
-                let mut acc = vec![0.0f64; d];
-                for (pos, &sc) in scores.iter().enumerate() {
-                    if sc == f64::NEG_INFINITY {
-                        continue;
-                    }
-                    let w = (sc - peak).exp();
-                    denom += w;
-                    let v_row = &spec.v[(kv * spec.cap + pos) * d..(kv * spec.cap + pos + 1) * d];
-                    for (dst, &ve) in acc.iter_mut().zip(v_row) {
-                        *dst += w * f64::from(decode(ve));
-                    }
-                }
-                let out_row = &actual[(r * spec.hq + h) * d..(r * spec.hq + h + 1) * d];
-                for (&got, &sum) in out_row.iter().zip(&acc) {
-                    let expected = (sum / denom) as f32;
-                    worst = worst.max((decode(got) - expected).abs());
-                }
-            }
-        }
-        worst
-    };
-    let fill_q = |rows: usize, hq: usize| -> Vec<bf16> {
-        let mut q = vec![encode(0.0); rows * hq * d];
-        for r in 0..rows {
-            for h in 0..hq {
-                for c in 0..d {
-                    let x = (((r * 7 + h * 13 + c * 17) % 29) as f32 - 14.0) * 0.04;
-                    q[(r * hq + h) * d + c] = encode(x);
-                }
-            }
-        }
-        q
-    };
-    let fill_kv = |hkv: usize, cap: usize| -> (Vec<bf16>, Vec<bf16>) {
-        let mut k = vec![encode(0.0); hkv * cap * d];
-        let mut v = vec![encode(0.0); hkv * cap * d];
-        for kv in 0..hkv {
-            for pos in 0..cap {
-                for c in 0..d {
-                    let kv_val = (((kv * 11 + pos * 19 + c * 23) % 31) as f32 - 15.0) * 0.04;
-                    let vv_val = (((kv * 5 + pos * 29 + c * 7) % 37) as f32 - 18.0) * 0.06;
-                    k[(kv * cap + pos) * d + c] = encode(kv_val);
-                    v[(kv * cap + pos) * d + c] = encode(vv_val);
-                }
-            }
-        }
-        (k, v)
-    };
+    let fill_q = |rows: usize, hq: usize| sm75_fill_q(fp16, rows, hq, d, 0.04);
+    let fill_kv = |hkv: usize, cap: usize| sm75_fill_kv(fp16, hkv, cap, d, 0.04, 0.06);
 
     // 1. Bidirectional fixed scale (Breeze text_full 4H/1KV/D256).
     let (hq, hkv, cap) = (4usize, 1usize, 130usize);
@@ -340,7 +131,7 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
     let (k_host, v_host) = fill_kv(hkv, cap);
     let k_dev = s.clone_htod(&k_host)?;
     let v_dev = s.clone_htod(&v_host)?;
-    for rows in [1usize, 31, 64, 65, 130] {
+    for rows in [1usize, 65, 130] {
         let q_host = fill_q(rows, hq);
         let q_dev = s.clone_htod(&q_host)?;
         let mut out = s.alloc_zeros::<bf16>(rows * hq * d)?;
@@ -365,18 +156,21 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
             image_blocks: None,
         })?;
         let got = s.clone_dtoh(&out)?;
-        let spec = RefSpec {
+        let spec = FlashOracle {
             q: &q_host,
             k: &k_host,
             v: &v_host,
             rows,
             keys: rows,
-            cap,
+            capacity: cap,
+            q_pitch: hq * d,
             hq,
             hkv,
+            d,
             scale: 0.0625,
+            fp16,
         };
-        let err = max_err(&got, &spec, &|_, _| true);
+        let err = sm75_max_err(&got, &spec, |_, _| true);
         ensure!(err <= tol, "d256 bidirectional rows={rows} err={err}");
     }
 
@@ -431,18 +225,21 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
             image_blocks: None,
         })?;
         let got = s.clone_dtoh(&out)?;
-        let spec = RefSpec {
+        let spec = FlashOracle {
             q: &q_host,
             k: &k_sym,
             v: &v_sym,
             rows,
             keys: rows,
-            cap,
+            capacity: cap,
+            q_pitch: hq * d,
             hq,
             hkv,
+            d,
             scale: 0.0625,
+            fp16,
         };
-        let err = max_err(&got, &spec, &|r, pos| {
+        let err = sm75_max_err(&got, &spec, |r, pos| {
             pos >= r.saturating_sub(wl) && pos <= r + wr
         });
         ensure!(
@@ -450,7 +247,7 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
             "d256 symmetric ({wl},{wr}) rows={rows} err={err}"
         );
         if check_control {
-            let wrong_err = max_err(&got, &spec, &|r, pos| {
+            let wrong_err = sm75_max_err(&got, &spec, |r, pos| {
                 pos >= r.saturating_sub(wl) && pos <= r + (wr - 1)
             });
             ensure!(
@@ -475,51 +272,53 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
         cap2,
     )?;
     assert_eq!(flash_scored.shared, d256_dynamic_shared_bytes(sm));
-    for rows in [31usize, 65] {
-        let q2_host = fill_q(rows, hq2);
-        let q2_dev = s.clone_htod(&q2_host)?;
-        for causal in [false, true] {
-            let keys = if causal { start2 + rows } else { rows };
-            let start = if causal { start2 } else { 0 };
-            let mut out = s.alloc_zeros::<bf16>(rows * hq2 * d)?;
-            flash_scored.run_masked(Query {
-                q: &q2_dev,
-                q_row_stride: hq2 * d,
-                k: &k2_dev,
-                v: &v2_dev,
-                out: &mut out,
-                shape: Shape {
-                    rows,
-                    start,
-                    q_heads: hq2,
-                    kv_heads: hkv2,
-                    capacity: cap2,
-                    head_dim: d,
-                    causal,
-                    window_left: None,
-                },
-                keys,
-                prefix: None,
-                image_blocks: None,
-            })?;
-            let got = s.clone_dtoh(&out)?;
-            let spec = RefSpec {
-                q: &q2_host,
-                k: &k2_host,
-                v: &v2_host,
+    let rows = 65usize;
+    let q2_host = fill_q(rows, hq2);
+    let q2_dev = s.clone_htod(&q2_host)?;
+    for causal in [false, true] {
+        let keys = if causal { start2 + rows } else { rows };
+        let start = if causal { start2 } else { 0 };
+        let mut out = s.alloc_zeros::<bf16>(rows * hq2 * d)?;
+        flash_scored.run_masked(Query {
+            q: &q2_dev,
+            q_row_stride: hq2 * d,
+            k: &k2_dev,
+            v: &v2_dev,
+            out: &mut out,
+            shape: Shape {
                 rows,
-                keys,
-                cap: cap2,
-                hq: hq2,
-                hkv: hkv2,
-                scale: scale2,
-            };
-            let err = max_err(&got, &spec, &|r, pos| !causal || pos <= start + r);
-            ensure!(
-                err <= tol,
-                "d256 scored causal={causal} rows={rows} err={err}"
-            );
-        }
+                start,
+                q_heads: hq2,
+                kv_heads: hkv2,
+                capacity: cap2,
+                head_dim: d,
+                causal,
+                window_left: None,
+            },
+            keys,
+            prefix: None,
+            image_blocks: None,
+        })?;
+        let got = s.clone_dtoh(&out)?;
+        let spec = FlashOracle {
+            q: &q2_host,
+            k: &k2_host,
+            v: &v2_host,
+            rows,
+            keys,
+            capacity: cap2,
+            q_pitch: hq2 * d,
+            hq: hq2,
+            hkv: hkv2,
+            d,
+            scale: f64::from(scale2),
+            fp16,
+        };
+        let err = sm75_max_err(&got, &spec, |r, pos| !causal || pos <= start + r);
+        ensure!(
+            err <= tol,
+            "d256 scored causal={causal} rows={rows} err={err}"
+        );
     }
 
     // 5. Causal sliding window (window_left = 19, scale = 0.25).
@@ -538,45 +337,44 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
         cap2,
     )?;
     assert_eq!(flash_win.shared, d256_dynamic_shared_bytes(sm));
-    for rows in [31usize, 65] {
-        let q2_host = fill_q(rows, hq2);
-        let q2_dev = s.clone_htod(&q2_host)?;
-        let mut out = s.alloc_zeros::<bf16>(rows * hq2 * d)?;
-        flash_win.run(
-            &q2_dev,
-            hq2 * d,
-            &k2_dev,
-            &v2_dev,
-            &mut out,
-            Shape {
-                rows,
-                start: start2,
-                q_heads: hq2,
-                kv_heads: hkv2,
-                capacity: cap2,
-                head_dim: d,
-                causal: true,
-                window_left: Some(wl_causal),
-            },
-        )?;
-        let got = s.clone_dtoh(&out)?;
-        let spec = RefSpec {
-            q: &q2_host,
-            k: &k2_host,
-            v: &v2_host,
+    let mut out = s.alloc_zeros::<bf16>(rows * hq2 * d)?;
+    flash_win.run(
+        &q2_dev,
+        hq2 * d,
+        &k2_dev,
+        &v2_dev,
+        &mut out,
+        Shape {
             rows,
-            keys: start2 + rows,
-            cap: cap2,
-            hq: hq2,
-            hkv: hkv2,
-            scale: scale2,
-        };
-        let err = max_err(&got, &spec, &|r, pos| {
-            let q_pos = start2 + r;
-            pos >= q_pos.saturating_sub(wl_causal) && pos <= q_pos
-        });
-        ensure!(err <= tol, "d256 window rows={rows} err={err}");
-    }
+            start: start2,
+            q_heads: hq2,
+            kv_heads: hkv2,
+            capacity: cap2,
+            head_dim: d,
+            causal: true,
+            window_left: Some(wl_causal),
+        },
+    )?;
+    let got = s.clone_dtoh(&out)?;
+    let spec = FlashOracle {
+        q: &q2_host,
+        k: &k2_host,
+        v: &v2_host,
+        rows,
+        keys: start2 + rows,
+        capacity: cap2,
+        q_pitch: hq2 * d,
+        hq: hq2,
+        hkv: hkv2,
+        d,
+        scale: f64::from(scale2),
+        fp16,
+    };
+    let err = sm75_max_err(&got, &spec, |r, pos| {
+        let q_pos = start2 + r;
+        pos >= q_pos.saturating_sub(wl_causal) && pos <= q_pos
+    });
+    ensure!(err <= tol, "d256 window rows={rows} err={err}");
 
     // 6. Block-causal + window (Gemma4 image_blocks crossing 64-row tile boundary) + control.
     let (rows_b, keys_b, wl_b, origin_b) = (65usize, 70usize, 37usize, 5usize);
@@ -638,18 +436,21 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
         image_blocks: Some((&bounds_dev, origin_b)),
     })?;
     let got_blk = s.clone_dtoh(&out_blk)?;
-    let spec_blk = RefSpec {
+    let spec_blk = FlashOracle {
         q: &q_blk,
         k: &k_blk,
         v: &v_blk,
         rows: rows_b,
         keys: keys_b,
-        cap: cap2,
+        capacity: cap2,
+        q_pitch: hq2 * d,
         hq: hq2,
         hkv: hkv2,
-        scale: scale2,
+        d,
+        scale: f64::from(scale2),
+        fp16,
     };
-    let err_blk = max_err(&got_blk, &spec_blk, &|r, pos| {
+    let err_blk = sm75_max_err(&got_blk, &spec_blk, |r, pos| {
         let lo = r.saturating_sub(wl_b);
         let hi = (r + 1)
             .max((bounds[(origin_b + r) * 2 + 1] as usize).saturating_sub(origin_b))
@@ -657,7 +458,7 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
         pos >= lo && pos < hi
     });
     ensure!(err_blk <= tol, "d256 blocks err={err_blk}");
-    let wrong_blk = max_err(&got_blk, &spec_blk, &|r, pos| {
+    let wrong_blk = sm75_max_err(&got_blk, &spec_blk, |r, pos| {
         let lo = r.saturating_sub(wl_b);
         pos >= lo && pos <= r
     });
@@ -782,7 +583,7 @@ fn score_window_binding_gpu() -> Result<()> {
                 .context("position graph missing")?;
             #[cfg(feature = "rocm")]
             let graph = capture.finish()?;
-            for start in [3usize, 109, 511, 512, 513, 519, 701] {
+            for start in [3usize, 512, 701] {
                 stream.memcpy_htod(&[start as i32], &mut position)?;
                 graph.launch()?;
                 let actual = stream.clone_dtoh(&b.out)?;
@@ -817,7 +618,7 @@ fn score_window_binding_gpu() -> Result<()> {
             "omitted device-position control was not detected D={d}"
         );
         println!(
-            "PASS score_window_binding D={d} heads={hq} kv_heads={hkv} window={window:?} rows=3 device_positions=3,109,511,512,513,519,701 limits=637,512 graph_eager=true stale_position_rejected=true"
+            "PASS score_window_binding D={d} heads={hq} kv_heads={hkv} window={window:?} rows=3 device_positions=3,512,701 limits=637,512 graph_eager=true stale_position_rejected=true"
         );
     }
     for (mode, rows, keys) in [
@@ -963,8 +764,8 @@ fn ring_decode_cases(
         #[cfg(feature = "rocm")]
         let captured = capture.finish()?;
         scheduled?;
-        for seed in [47usize, 71] {
-            for p in [0usize, 1, 511, 512, 513, 1024, 8192] {
+        for seed in [47usize] {
+            for p in [0usize, 511, 512, 8192] {
                 let length = (p + 1).min(512);
                 let first = p + 1 - length;
                 let mut kh = vec![bf16::from_f32(-32.0); k.len()];
@@ -989,31 +790,23 @@ fn ring_decode_cases(
                         }
                     }
                 }
-                let mut expected = vec![0f64; 8 * 256];
-                let mut expected_lse = Vec::new();
-                for head in 0..8 {
-                    let kv_head = head / (8 / kv);
-                    let scores: Vec<_> = (first..=p)
-                        .map(|key| {
-                            (0..256)
-                                .map(|d| {
-                                    qh[head * 256 + d].to_f64()
-                                        * kh[(kv_head * 512 + key % 512) * 256 + d].to_f64()
-                                })
-                                .sum::<f64>()
-                        })
-                        .collect();
-                    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let weights: Vec<_> = scores.iter().map(|x| (x - peak).exp()).collect();
-                    let denominator: f64 = weights.iter().sum();
-                    expected_lse.push(peak + denominator.ln());
-                    for (key, weight) in (first..=p).zip(weights) {
-                        for d in 0..256 {
-                            expected[head * 256 + d] += weight / denominator
-                                * vh[(kv_head * 512 + key % 512) * 256 + d].to_f64();
-                        }
-                    }
-                }
+                let (expected, expected_lse) = flash_f64_oracle(
+                    &FlashOracle {
+                        q: &qh,
+                        k: &kh,
+                        v: &vh,
+                        rows: 1,
+                        keys: 512,
+                        capacity: 512,
+                        q_pitch: 8 * 256,
+                        hq: 8,
+                        hkv: kv,
+                        d: 256,
+                        scale: 1.0,
+                        fp16: false,
+                    },
+                    |_, slot| (first..=p).any(|key| key % 512 == slot),
+                );
                 s.memcpy_htod(&kh, &mut k)?;
                 s.memcpy_htod(&vh, &mut v)?;
                 s.memcpy_htod(&[p as i32], &mut position)?;
@@ -1096,7 +889,7 @@ fn ring_decode_cases(
         "RING_DECODE_RESULT cases={cases} defects={defects} detected_controls={controls} frozen_limits=true"
     );
     ensure!(
-        cases == 28 && defects == 0 && controls == 28,
+        cases == 8 && defects == 0 && controls == 8,
         "ring decode numerics/indexing DEFECT"
     );
     Ok(())

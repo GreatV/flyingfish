@@ -12,7 +12,7 @@ use anyhow::Result;
 #[cfg(test)]
 use device::{DECODER_F32_NARROW_BF16, DECODER_F32_NARROW_FP16};
 
-#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
+#[cfg(feature = "cuda")]
 pub(crate) use device::IMAGE_D128_Q128_TILE;
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) use device::cuda_dense_fp32_accumulate_ops;

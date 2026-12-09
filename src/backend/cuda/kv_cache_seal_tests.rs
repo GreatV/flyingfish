@@ -1,4 +1,42 @@
 #[test]
+fn compact_binding_rejects_wrong_geometry_and_alignment() -> Result<()> {
+    let view = CacheView {
+        k_code: 256,
+        v_code: 512,
+        k_stats: 768,
+        v_stats: 1024,
+        k_ring: 1280,
+        v_ring: 1536,
+        cursor: 1792,
+        capacity: 16640,
+        ring: crate::kv::RING_TOKENS as i32,
+    };
+    view.validate(16640, 4)?;
+    assert!(
+        CacheView {
+            ring: view.ring - 1,
+            ..view
+        }
+        .validate(16640, 4)
+        .is_err()
+    );
+    assert!(
+        CacheView {
+            k_stats: 769,
+            ..view
+        }
+        .validate(16640, 4)
+        .is_err()
+    );
+    assert!(view.validate(16640, 0).is_err());
+    assert!(
+        view.validate(16640, crate::mtp::MAX_VERIFY_ROWS as u32 + 1)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "GPU window required"]
 fn kv_cache_k_seal_exact_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
@@ -442,46 +480,5 @@ fn compact_kernels_load_once_per_store_gpu() -> Result<()> {
         assert_eq!(s.clone_dtoh(&c.cursor)?, [0; 4]);
         assert_ne!(first.k_code.device_ptr(s).0, c.k_code.device_ptr(s).0);
     }
-    Ok(())
-}
-
-#[test]
-fn compact_binding_rejects_wrong_geometry_and_alignment() -> Result<()> {
-    assert_eq!(std::mem::size_of::<CacheView>(), 64);
-    let view = CacheView {
-        k_code: 256,
-        v_code: 512,
-        k_stats: 768,
-        v_stats: 1024,
-        k_ring: 1280,
-        v_ring: 1536,
-        cursor: 1792,
-        capacity: 16640,
-        ring: crate::kv::RING_TOKENS as i32,
-    };
-    for rows in 1..=crate::mtp::MAX_VERIFY_ROWS as u32 {
-        view.validate(16640, rows)?;
-    }
-    assert!(
-        CacheView {
-            ring: view.ring - 1,
-            ..view
-        }
-        .validate(16640, 4)
-        .is_err()
-    );
-    assert!(
-        CacheView {
-            k_stats: 769,
-            ..view
-        }
-        .validate(16640, 4)
-        .is_err()
-    );
-    assert!(view.validate(16640, 0).is_err());
-    assert!(
-        view.validate(16640, crate::mtp::MAX_VERIFY_ROWS as u32 + 1)
-            .is_err()
-    );
     Ok(())
 }

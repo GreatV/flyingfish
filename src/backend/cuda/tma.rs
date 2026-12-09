@@ -35,17 +35,15 @@ pub(crate) fn u8_matrix_geometry(
     Ok(([cols as u64, rows as u64], [cols as u64], [128, box_rows]))
 }
 
-#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 pub(crate) enum TensorMapElement {
     U8,
-    #[cfg(feature = "cuda")]
     U16,
-    #[cfg(feature = "cuda")]
     Bf16,
 }
 
-#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
+#[cfg(feature = "cuda")]
 impl TensorMapElement {
     pub(crate) fn geometry_3d(
         self,
@@ -57,7 +55,6 @@ impl TensorMapElement {
         use anyhow::Context;
         let width = match self {
             Self::U8 => 1,
-            #[cfg(feature = "cuda")]
             Self::U16 | Self::Bf16 => 2,
         };
         ensure!(
@@ -86,7 +83,6 @@ impl TensorMapElement {
         Ok((dims.map(|d| d as u64), strides, tile))
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn encode_3d(
         self,
         base: u64,
@@ -104,7 +100,6 @@ impl TensorMapElement {
         )
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn encode<const R: usize>(
         self,
         base: u64,
