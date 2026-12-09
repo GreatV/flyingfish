@@ -943,12 +943,8 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
     use sha2::{Digest, Sha256};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     // FF_H3_IN_PLACE_ON_TWO_POOLS reads the disk-tier conditioner layers in place on a discrete
-    // device too; there the supply slots stay registered.
+    // device too; there the supply slots stay registered. The switch is set before each render.
     let in_place_forced = std::env::var_os("FF_H3_IN_PLACE_ON_TWO_POOLS").is_some();
-    if in_place_forced {
-        crate::backend::cuda::weights::IN_PLACE_ON_TWO_POOLS
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
     println!("H3_IMAGE_RESIDENT_MODE in_place_on_two_pools={in_place_forced}");
     let model = image_e2e_env("FF_H3_IMAGE")?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-resident-{}", std::process::id()));
@@ -1008,19 +1004,53 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 }
                 request
             };
-            let fresh = super::image_latents(&model, &options, &make_request(true))?;
-            // The fresh render's RGB and latent values, named for a comparison across runs.
+            // The dense cuBLASLt selection is measured once per process, and two processes can select
+            // different algorithms: measured on 2026-12-09, the edit projection {input 7168, output 5376,
+            // rows 7189} took algorithm 5 in one process and 30 in another, and the edit digest followed
+            // the algorithm (ade59cd1 against e7f3dd06), while under one set of selections the in-place
+            // tier changed none of 755 digests. The gate's criterion is this in-process comparison: both
+            // renders of one process under one runtime directory's selections. Digests of two processes
+            // are equal only where the selections are pinned.
+            if in_place_forced {
+                crate::backend::cuda::weights::IN_PLACE_ON_TWO_POOLS
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            let default = super::image_latents(&model, &options, &make_request(true))?;
+            let default_rgb = Sha256::digest(&default.rgb);
+            let default_latent = Sha256::digest(
+                default
+                    .values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            );
             println!(
-                "H3_IMAGE_FRESH edit={edit} rgb_sha256={:x} latent_sha256={:x}",
-                Sha256::digest(&fresh.rgb),
-                Sha256::digest(
-                    fresh
+                "H3_IMAGE_FRESH edit={edit} mode=default rgb_sha256={default_rgb:x} latent_sha256={default_latent:x}"
+            );
+            let fresh = if in_place_forced {
+                crate::backend::cuda::weights::IN_PLACE_ON_TWO_POOLS
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let forced = super::image_latents(&model, &options, &make_request(true))?;
+                let forced_rgb = Sha256::digest(&forced.rgb);
+                let forced_latent = Sha256::digest(
+                    forced
                         .values
                         .iter()
                         .flat_map(|value| value.to_le_bytes())
-                        .collect::<Vec<u8>>()
-                )
-            );
+                        .collect::<Vec<u8>>(),
+                );
+                println!(
+                    "H3_IMAGE_FRESH edit={edit} mode=in_place rgb_sha256={forced_rgb:x} latent_sha256={forced_latent:x}"
+                );
+                ensure!(
+                    forced_rgb == default_rgb && forced_latent == default_latent,
+                    "in-place fresh render differs from the default render of this process (edit={edit}): rgb {forced_rgb:x} against {default_rgb:x}, latent {forced_latent:x} against {default_latent:x}"
+                );
+                println!("H3_IMAGE_FRESH_MODE edit={edit} default_against_in_place IDENTICAL");
+                forced
+            } else {
+                default
+            };
             // The session is opened with the eight requests it renders: a streamed stage reads
             // each disk layer once per visit of the requests given at open.
             let request_at = |number: usize| {
