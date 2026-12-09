@@ -182,6 +182,7 @@ pub struct ParakeetEncoder {
     subsample: Subsample,
     subsample_linear: Linear,
     blas: CudaBlas,
+    lane_up: Option<super::blas::fp32::Fp32Projection>,
     blocks: Vec<Block>,
     position_slots: OnceLock<Vec<PositionSlot>>,
     pub(crate) ops: Ops,

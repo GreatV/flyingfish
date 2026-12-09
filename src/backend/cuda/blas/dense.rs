@@ -7,7 +7,7 @@ type Algo = sys::cublasLtMatmulAlgo_t;
 type Cap = sys::cublasLtMatmulAlgoCapAttributes_t;
 type Attr = sys::cublasLtMatmulAlgoConfigAttributes_t;
 
-fn capability<T: Default>(algo: &Algo, key: Cap) -> Result<T> {
+pub(super) fn capability<T: Default>(algo: &Algo, key: Cap) -> Result<T> {
     let mut value = T::default();
     let mut bytes = 0;
     unsafe {
@@ -69,56 +69,63 @@ fn configure<T>(algo: &mut Algo, key: Attr, value: T) -> Result<()> {
     Ok(())
 }
 
+fn init_dense_algo(
+    handle: sys::cublasLtHandle_t,
+    dt: sys::cudaDataType_t,
+    id: i32,
+) -> Result<Algo> {
+    let mut algo = MaybeUninit::uninit();
+    unsafe {
+        sys::cublasLtMatmulAlgoInit(
+            handle,
+            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            sys::cudaDataType_t::CUDA_R_32F,
+            dt,
+            dt,
+            dt,
+            dt,
+            id,
+            algo.as_mut_ptr(),
+        )
+        .result()?;
+        Ok(algo.assume_init())
+    }
+}
+
+pub(super) fn restore_dense_algo(
+    handle: sys::cublasLtHandle_t,
+    dt: sys::cudaDataType_t,
+    id: LtAlgorithm,
+) -> Result<Algo> {
+    let mut algo = init_dense_algo(handle, dt, id.id)?;
+    for (attr, value) in [
+        (Attr::CUBLASLT_ALGO_CONFIG_TILE_ID, id.tile),
+        (Attr::CUBLASLT_ALGO_CONFIG_SPLITK_NUM, id.split_k),
+        (Attr::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, id.reduction),
+        (Attr::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, id.swizzle),
+        (Attr::CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, id.custom),
+        (Attr::CUBLASLT_ALGO_CONFIG_STAGES_ID, id.stages),
+    ] {
+        configure(&mut algo, attr, value)?;
+    }
+    configure(
+        &mut algo,
+        Attr::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID,
+        id.inner,
+    )?;
+    configure(
+        &mut algo,
+        Attr::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID,
+        id.cluster,
+    )?;
+    ensure!(
+        algo_config(&algo)? == id,
+        "Lt algorithm configuration failed to round trip: {id:?}"
+    );
+    Ok(algo)
+}
+
 impl Blas {
-    fn init_dense_algo(&self, id: i32) -> Result<Algo> {
-        let dt = self.half_dtype;
-        let mut algo = MaybeUninit::uninit();
-        unsafe {
-            sys::cublasLtMatmulAlgoInit(
-                self.handle,
-                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                sys::cudaDataType_t::CUDA_R_32F,
-                dt,
-                dt,
-                dt,
-                dt,
-                id,
-                algo.as_mut_ptr(),
-            )
-            .result()?;
-            Ok(algo.assume_init())
-        }
-    }
-
-    fn restore_dense_algo(&self, id: LtAlgorithm) -> Result<Algo> {
-        let mut algo = self.init_dense_algo(id.id)?;
-        for (attr, value) in [
-            (Attr::CUBLASLT_ALGO_CONFIG_TILE_ID, id.tile),
-            (Attr::CUBLASLT_ALGO_CONFIG_SPLITK_NUM, id.split_k),
-            (Attr::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, id.reduction),
-            (Attr::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, id.swizzle),
-            (Attr::CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, id.custom),
-            (Attr::CUBLASLT_ALGO_CONFIG_STAGES_ID, id.stages),
-        ] {
-            configure(&mut algo, attr, value)?;
-        }
-        configure(
-            &mut algo,
-            Attr::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID,
-            id.inner,
-        )?;
-        configure(
-            &mut algo,
-            Attr::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID,
-            id.cluster,
-        )?;
-        ensure!(
-            algo_config(&algo)? == id,
-            "Lt algorithm configuration failed to round trip: {id:?}"
-        );
-        Ok(algo)
-    }
-
     fn dense_algorithms(&self, plan: &Plan, desc: &Descriptor) -> Result<Vec<Algo>> {
         let budget = self.workspace_bytes();
         let incumbent = plan.algo.context("dense Lt incumbent missing")?;
@@ -309,7 +316,7 @@ impl Search<'_> {
             .get(..usize::try_from(count)?)
             .context("Lt algorithm count")?
         {
-            let algo = self.blas.init_dense_algo(id)?;
+            let algo = init_dense_algo(self.blas.handle, self.blas.half_dtype, id)?;
             let tiles = options(&algo, Cap::CUBLASLT_ALGO_CAP_TILE_IDS)?;
             let stages = options(&algo, Cap::CUBLASLT_ALGO_CAP_STAGES_IDS)?;
             variants.push((algo, tiles, stages));
@@ -422,7 +429,7 @@ impl Operands {
     }
 }
 
-fn measured_winner(medians: &[(LtAlgorithm, f32)]) -> Result<(usize, Option<f64>)> {
+pub(super) fn measured_winner<A: Ord>(medians: &[(A, f32)]) -> Result<(usize, Option<f64>)> {
     ensure!(
         !medians.is_empty() && medians.iter().all(|(_, t)| t.is_finite() && *t > 0.0),
         "dense Lt invalid medians"
@@ -447,41 +454,52 @@ impl Blas {
         operands: &Operands,
         legal: &[Algo],
     ) -> Result<Vec<(LtAlgorithm, f32)>> {
-        let flags = cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
-        let begin = self.stream.context().new_event(Some(flags))?;
-        let end = self.stream.context().new_event(Some(flags))?;
-        let mut samples = vec![Vec::with_capacity(11); legal.len()];
-        for round in 0..14 {
-            for i in 0..legal.len() {
-                let index = if round % 2 == 0 {
-                    i
-                } else {
-                    legal.len() - 1 - i
-                };
-                if round >= 3 {
-                    begin.record(&self.stream)?;
-                }
-                operands.launch(self, plan, &legal[index])?;
-                if round >= 3 {
-                    end.record(&self.stream)?;
-                    end.synchronize()?;
-                    samples[index].push(begin.elapsed_ms(&end)?);
-                }
-            }
-        }
-        samples
-            .into_iter()
-            .zip(legal)
-            .map(|(mut times, algo)| {
-                ensure!(
-                    times.len() == 11 && times.iter().all(|t| t.is_finite() && *t > 0.0),
-                    "dense Lt invalid launch times"
-                );
-                times.sort_unstable_by(f32::total_cmp);
-                Ok((algo_config(algo)?, times[5]))
-            })
+        let medians = trial_medians(&self.stream, legal.len(), |_, i| {
+            operands.launch(self, plan, &legal[i])
+        })?;
+        legal
+            .iter()
+            .zip(medians)
+            .map(|(algo, t)| Ok((algo_config(algo)?, t)))
             .collect()
     }
+}
+pub(super) const TRIAL_SAMPLES: usize = 11;
+
+pub(super) fn trial_medians(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    count: usize,
+    mut launch: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<Vec<f32>> {
+    let flags = cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+    let begin = stream.context().new_event(Some(flags))?;
+    let end = stream.context().new_event(Some(flags))?;
+    let mut samples = vec![Vec::with_capacity(TRIAL_SAMPLES); count];
+    for round in 0..3 + TRIAL_SAMPLES {
+        for i in 0..count {
+            let index = if round % 2 == 0 { i } else { count - 1 - i };
+            if round >= 3 {
+                begin.record(stream)?;
+            }
+            launch(round, index)?;
+            if round >= 3 {
+                end.record(stream)?;
+                end.synchronize()?;
+                samples[index].push(begin.elapsed_ms(&end)?);
+            }
+        }
+    }
+    samples
+        .into_iter()
+        .map(|mut times| {
+            ensure!(
+                times.len() == TRIAL_SAMPLES && times.iter().all(|t| t.is_finite() && *t > 0.0),
+                "dense Lt invalid launch times"
+            );
+            times.sort_unstable_by(f32::total_cmp);
+            Ok(times[TRIAL_SAMPLES / 2])
+        })
+        .collect()
 }
 
 fn repeat_flags(
@@ -797,36 +815,45 @@ impl Descriptor {
         runtime: &std::path::Path,
         measure: impl FnOnce() -> Result<Selection>,
     ) -> Result<(Selection, bool)> {
-        std::fs::create_dir_all(runtime)?;
-        // dense-v1 uses packed BF16 TN, FP32 compute/scale and the unbiased default epilogue.
-        let path = runtime.join(format!(
-            "dense-v1-{}.json",
-            crate::backend::cuda::closure::hash(&serde_json::to_vec(self)?)
-        ));
-        let read = || -> Result<(Selection, bool)> {
-            let entry: Selection = serde_json::from_slice(&std::fs::read(&path)?)?;
-            entry.validate(self)?;
-            Ok((entry, false))
-        };
-        if path.try_exists()? {
-            return read();
-        }
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_extension("lock"))?;
-        lock.lock()?;
-        if path.try_exists()? {
-            return read();
-        }
-        let result = measure()?;
-        result.validate(self)?;
-        crate::backend::cuda::closure::write_cache(&path, &result)?;
-        Ok((result, true))
+        cached_selection(runtime, "dense-v1", self, measure, |entry| {
+            entry.validate(self)
+        })
     }
 }
-
+pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
+    runtime: &std::path::Path,
+    format: &str,
+    desc: &impl Serialize,
+    measure: impl FnOnce() -> Result<T>,
+    validate: impl Fn(&T) -> Result<()>,
+) -> Result<(T, bool)> {
+    std::fs::create_dir_all(runtime)?;
+    let path = runtime.join(format!(
+        "{format}-{}.json",
+        crate::backend::cuda::closure::hash(&serde_json::to_vec(desc)?)
+    ));
+    let read = || -> Result<(T, bool)> {
+        let entry: T = serde_json::from_slice(&std::fs::read(&path)?)?;
+        validate(&entry)?;
+        Ok((entry, false))
+    };
+    if path.try_exists()? {
+        return read();
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    if path.try_exists()? {
+        return read();
+    }
+    let result = measure()?;
+    validate(&result)?;
+    crate::backend::cuda::closure::write_cache(&path, &result)?;
+    Ok((result, true))
+}
 impl Selection {
     fn validate(&self, desc: &Descriptor) -> Result<()> {
         ensure!(
@@ -961,7 +988,7 @@ impl Blas {
                 }
                 self.fill_dense(plan, desc.clone(), &operands, copies)
             })?;
-            let algo = self.restore_dense_algo(choice.algorithm)?;
+            let algo = restore_dense_algo(self.handle, self.half_dtype, choice.algorithm)?;
             let bound = Plan::build(
                 self.handle,
                 (shape.rows, shape.output, shape.input, shape.input),

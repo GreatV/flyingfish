@@ -65,9 +65,29 @@ impl ParakeetEncoder {
 
     /// Loads the multitalker encoder from the stored-ZIP member of a `.nemo` tar archive.
     pub fn load_multitalker(nemo: &Path, device: &Device) -> Result<Self> {
+        Self::load_multitalker_in(nemo, device, None)
+    }
+
+    pub(in super::super) fn load_multitalker_in(
+        nemo: &Path,
+        device: &Device,
+        runtime: Option<&Path>,
+    ) -> Result<Self> {
         let spec = crate::multitalker::MultitalkerSpec::read(nemo)?;
         let checkpoint = MappedCheckpoint::open_nemo(nemo)?;
-        Self::load_conformer_checkpoint(checkpoint, device, &spec.conformer())
+        let mut encoder = Self::load_conformer_checkpoint(checkpoint, device, &spec.conformer())?;
+        let weights = encoder
+            .blocks
+            .iter()
+            .flat_map(|b| [&b.ff1.up.weight, &b.ff2.up.weight]);
+        encoder.lane_up = super::super::blas::fp32::Fp32Projection::bind(
+            device,
+            &encoder.blas,
+            weights,
+            nemo,
+            runtime,
+        )?;
+        Ok(encoder)
     }
 
     fn load_conformer_checkpoint(
@@ -318,6 +338,7 @@ impl ParakeetEncoder {
             subsample,
             subsample_linear,
             blas,
+            lane_up: None,
             blocks,
             position_slots: OnceLock::new(),
             ops,

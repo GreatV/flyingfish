@@ -1,6 +1,6 @@
 mod cli;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 #[cfg(test)]
 use cli::generate::generation_report;
@@ -573,16 +573,6 @@ fn checkpoint_mtp(dir: &Path, requested: Option<u8>, plain_selected: bool) -> Re
     resolve_mtp(requested, component, plain_selected)
 }
 
-fn resolve_runtime_dir(given: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = given.filter(|path| !path.as_os_str().is_empty()) {
-        return Ok(path);
-    }
-    match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => Ok(PathBuf::from(home).join(".flyingfish")),
-        _ => bail!("HOME is unset or empty"),
-    }
-}
-
 impl Cli {
     #[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
     fn runtime_dir(&self) -> PathBuf {
@@ -596,7 +586,8 @@ impl Cli {
 fn run() -> Result<()> {
     let mut cli = Cli::parse();
     normalize_budget(&mut cli);
-    let runtime_dir = resolve_runtime_dir(cli.kernels.runtime_dir.take())?;
+    let runtime_dir =
+        flyingfish::RunOptions::resolve_runtime_dir(cli.kernels.runtime_dir.as_deref())?;
     if cli.verbose {
         eprintln!("runtime_dir={}", runtime_dir.display());
     }

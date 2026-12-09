@@ -1,5 +1,6 @@
 mod dense;
 mod fixed;
+pub(crate) mod fp32;
 mod output;
 
 pub(crate) use output::*;

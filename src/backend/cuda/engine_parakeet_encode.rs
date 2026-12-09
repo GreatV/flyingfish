@@ -110,33 +110,27 @@ impl ParakeetEncoder {
                 && output.len() == rows as usize * weight.output as usize,
             "linear buffer shape mismatch"
         );
-        let alpha = 1.0f32;
-        let beta = 0.0f32;
         let count = output.len();
         let (destination, _write) = output.device_ptr_mut(&self.stream);
-        unsafe {
-            cublas_sys::cublasGemmEx(
-                *self.blas.handle(),
-                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-                weight.output as i32,
-                rows as i32,
-                weight.input as i32,
-                (&alpha as *const f32).cast(),
-                weight.weight.device_ptr(&self.stream).0 as *const core::ffi::c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_32F,
-                weight.input as i32,
-                input.device_ptr(&self.stream).0 as *const core::ffi::c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_32F,
-                weight.input as i32,
-                (&beta as *const f32).cast(),
-                destination as *mut core::ffi::c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_32F,
-                weight.output as i32,
-                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                algo,
-            )
-            .result()?;
+        {
+            let (w, _weight) = weight.weight.device_ptr(&self.stream);
+            let (x, _input) = input.device_ptr(&self.stream);
+            let shape = crate::backend::setup::LinearShape {
+                rows: rows as usize,
+                input: weight.input as usize,
+                output: weight.output as usize,
+            };
+            let pointers = [w, x, destination];
+            unsafe {
+                if let Some(plan) = &self.lane_up
+                    && algo == LANE_GEMM_ALGO
+                    && super::super::blas::fp32::Fp32Projection::matches(shape)
+                {
+                    plan.run(&self.stream, pointers)?;
+                } else {
+                    super::super::blas::fp32::classic(&self.blas, shape, pointers, algo)?;
+                }
+            }
         }
         note_launch!();
         if let Some(bias) = &weight.bias {
