@@ -55,7 +55,7 @@ impl ImageDit {
         let sample_transient = layout.image_indices.len() * image.row_width() * 4
             + layout.text_indices.len() * spec.text_dim * 2
             + layout.rows() * 2 * std::mem::size_of::<u32>();
-        Self::with_placement(
+        Self::place(
             (d, blas, budget),
             (spec, image),
             layout,
@@ -69,35 +69,18 @@ impl ImageDit {
                     (placement, visits, sample_transient),
                 )
             },
-        )
+        )?(d, blas, budget)
     }
 
-    pub(in super::super) fn resident(
+    pub(in super::super) fn place<'a>(
         (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
-        specs: (&H3Spec, &ImageSpec),
-        layout: &ImageLayout,
-        source: (&Path, &TensorManifest),
+        (spec, image): (&'a H3Spec, &'a ImageSpec),
+        layout: &'a ImageLayout,
+        (dir, manifest): (&'a Path, &'a TensorManifest),
         (visits, low_precision_attention): (usize, bool),
         choose: &mut ImagePlacementChooser<'_>,
-    ) -> Result<Self> {
-        Self::with_placement(
-            (d, blas, budget),
-            specs,
-            layout,
-            source,
-            (visits, low_precision_attention),
-            choose,
-        )
-    }
-
-    fn with_placement(
-        (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
-        (spec, image): (&H3Spec, &ImageSpec),
-        layout: &ImageLayout,
-        (dir, manifest): (&Path, &TensorManifest),
-        (visits, low_precision_attention): (usize, bool),
-        choose: &mut ImagePlacementChooser<'_>,
-    ) -> Result<Self> {
+    ) -> Result<impl FnOnce(&Device, &mut Blas, &mut H3Budget) -> Result<Self> + use<'a>> {
+        use super::super::{launch::launch_extents, storage::ffn_chunk};
         ensure!(
             image.to_h3_spec() == *spec,
             "image block geometry differs from the image spec"
@@ -123,8 +106,152 @@ impl ImageDit {
                     .all(|(i, &row)| row as usize == text_rows + i),
             "image layout is not [text | reference | generated]"
         );
-        let mut base = Source::new(dir, manifest, d.info.arch.fp16_stored_half());
+
         let (h, row_width) = (spec.hidden, image.row_width());
+        launch_extents(spec, rows)?;
+        let wide_residual = d.info.arch.fp16_stored_half();
+        let (_, attention_elements) = BlockWork::attention_elements(spec, rows)?;
+        let work_bytes = |n| -> Result<u128> {
+            let (values, packed) = BlockWork::attention_elements(spec, n)?;
+            let work = (n as u128 * h as u128 + packed as u128 + values as u128) * 2;
+            let residual = (n * h) as u128 * if wide_residual { 8 } else { 2 };
+            Ok(work + residual + Flash::workspace(s, n, spec.heads, spec.head_dim, n)? as u128)
+        };
+        let norm_elems = 2 * h + 2 * spec.head_dim;
+        let mut refiners = 0u128;
+        for i in 0..spec.refiner_layers {
+            let (_, matrices) = matrix_layout(
+                manifest,
+                &format!("token_refiner.refiner_blocks.{i}"),
+                &LINEAR_ROLES,
+            )?;
+            refiners += 2 * (matrices as u128 + norm_elems as u128);
+        }
+        let workspace_before = blas.workspace_bytes();
+        for n in [rows, text_rows] {
+            BlockWork::prepare_shapes::<false>(blas, spec, (n, ffn_chunk(n), 0, false))?;
+        }
+        let prepared_workspace = blas.workspace_bytes();
+        let ws_growth = prepared_workspace - workspace_before;
+        let weights = 4
+            * ((h as u128) * (row_width as u128 + 1)
+                + image.pdd_heads as u128 * row_width as u128 * (h as u128 + 1))
+            + 2 * h as u128 * (spec.text_dim as u128 + 3);
+        let fixed = usize::try_from(
+            weights
+                + refiners
+                + work_bytes(rows)?
+                + work_bytes(text_rows)?
+                + 4 * image_rows as u128 * (h as u128 + row_width as u128)
+                + 12 * layout.position_ids.len() as u128 * spec.rope_freq_dim as u128
+                + FfnPlan::allocation(ffn_chunk(text_rows), spec.ffn)? as u128
+                + if wide_residual { 12 } else { 0 }
+                + ws_growth as u128,
+        )?;
+        let initial_ffn = FfnPlan::allocation(ffn_chunk(rows), spec.ffn)?;
+        budget.charge_device("image_dit_fixed", fixed)?;
+        let initial_charge = budget.charge_device("image_dit_initial_ffn", initial_ffn)?;
+        charge_low_precision_attention(
+            budget,
+            &d.info.arch,
+            rows,
+            spec.heads,
+            low_precision_attention,
+        )?;
+        let sizing = dense_sizing(manifest, spec.layers, wide_residual)?;
+        let owned = spec.layers * 2 * norm_elems + sizing.staging + sizing.transient;
+        let workers = dense_supply_workers(dir, manifest, blas.runtime())?.workers;
+        let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
+        let (plan, dit_workers, bound_ffn, placement_facts) = choose(
+            budget,
+            &ImagePlacementArgs {
+                sizing: &sizing,
+                owned,
+                workers,
+                rows,
+            },
+            &mut |budget, later| {
+                let room = budget.device_available_after("image_ffn", later)?;
+                let choices = BlockWork::ffn_choices_for::<false>(
+                    (rows, 0, ffn_chunk(rows), attention_elements),
+                    blas,
+                    spec,
+                    &ffn_profile,
+                    usize::MAX,
+                )?;
+                let plan = FfnPlan::price_image(
+                    choices,
+                    budget,
+                    later,
+                    (spec.ffn, initial_charge, prepared_workspace),
+                )?;
+                Ok(BoundFfn {
+                    rows,
+                    plan,
+                    workspace_budget: room,
+                })
+            },
+        )?;
+        let expected_ffn = bound_ffn.plan.retained_bytes(spec.ffn)?;
+        Ok(move |d: &Device, blas: &mut Blas, budget: &mut H3Budget| {
+            ensure!(
+                blas.workspace_bytes() == prepared_workspace,
+                "image DiT workspace changed after admission"
+            );
+            let dit = Self::with_placement(
+                (d, blas, budget),
+                (spec, image),
+                layout,
+                (dir, manifest),
+                (&sizing, &ffn_profile, visits),
+                (plan, dit_workers, bound_ffn, placement_facts),
+                |actual, ffn| {
+                    ensure!(
+                        fixed - ws_growth == actual && initial_ffn == ffn,
+                        "image DiT fixed storage allocated={actual} admitted={}, initial FFN allocated={ffn} admitted={initial_ffn}",
+                        fixed - ws_growth
+                    );
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                dit.work.ffn_device_bytes() == expected_ffn
+                    && blas.workspace_bytes() == prepared_workspace.max(bound_ffn.plan.workspace),
+                "image FFN storage or BLAS workspace differs from admission"
+            );
+            Ok(dit)
+        })
+    }
+
+    fn with_placement(
+        (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
+        (spec, image): (&H3Spec, &ImageSpec),
+        layout: &ImageLayout,
+        (dir, manifest): (&Path, &TensorManifest),
+        (sizing, ffn_profile, visits): (
+            &super::super::placement::DenseSizing,
+            &FfnBlockProfile,
+            usize,
+        ),
+        (plan, dit_workers, bound_ffn, placement_facts): (
+            crate::prefill::DensePlacement,
+            usize,
+            BoundFfn,
+            super::super::placement::PlacementFacts,
+        ),
+        verify_fixed: impl FnOnce(usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        let s = &d.stream;
+        let (h, row_width) = (spec.hidden, image.row_width());
+        let (rows, text_rows, image_rows) = (
+            layout.rows(),
+            layout.text_indices.len(),
+            layout.image_indices.len(),
+        );
+        let reference_rows = layout.reference_rows;
+        let wide_residual = d.info.arch.fp16_stored_half();
+        let name = |layer| format!("transformer_blocks.{layer}");
+        let mut base = Source::new(dir, manifest, wide_residual);
         let proj_in = [
             base.tensor(s, "proj_in.weight", h * row_width)?,
             base.tensor(s, "proj_in.bias", h)?,
@@ -155,7 +282,6 @@ impl ImageDit {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let wide_residual = d.info.arch.fp16_stored_half();
         if !wide_residual {
             blas.prepare_biased(
                 u32::try_from(text_rows)?,
@@ -165,12 +291,8 @@ impl ImageDit {
                 LinearBiasMode::BeforeOutputRound,
             )?;
         }
-        let ws_before = blas.workspace_bytes();
         let mut work = BlockWork::new(s, spec, 0, rows)?;
-        work.prepare::<false>(blas, spec)?;
         let mut text_work = BlockWork::new(s, spec, 0, text_rows)?;
-        text_work.prepare::<false>(blas, spec)?;
-        let ws_growth = blas.workspace_bytes().saturating_sub(ws_before);
         let wide_storage = if wide_residual {
             work.wide = Some(s.alloc_zeros::<f32>(rows * h)?);
             text_work.wide = Some(s.alloc_zeros::<f32>(text_rows * h)?);
@@ -217,69 +339,15 @@ impl ImageDit {
             + work.non_ffn_device_bytes()
             + text_work.device_bytes()
             + flash.allocated_bytes()
-            + text_flash.allocated_bytes()
-            + ws_growth;
-        budget.charge_device("image_dit_fixed", fixed_non_ffn)?;
-        budget.charge_device("image_dit_initial_ffn", work.ffn_device_bytes())?;
-        charge_low_precision_attention(
-            budget,
-            &d.info.arch,
-            work.rows,
-            spec.heads,
-            low_precision_attention,
-        )?;
-        let sizing = dense_sizing(manifest, spec.layers, base.fp16_weights)?;
-        let owned =
-            spec.layers * 2 * (2 * h + 2 * spec.head_dim) + sizing.staging + sizing.transient;
-        let name = |layer| format!("transformer_blocks.{layer}");
-        let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
-        let workers =
-            dense_supply_workers(&base.reader.dir, base.manifest, blas.runtime())?.workers;
-        let (plan, dit_workers, bound_ffn, placement_facts) = {
-            let mut bind_ffn = |budget: &mut H3Budget, later: usize| -> Result<BoundFfn> {
-                let ffn_budget = budget.device_available_after("image_ffn", later)?;
-                let choices = work.ffn_choices::<false>(blas, spec, &ffn_profile, ffn_budget)?;
-                let plan = FfnPlan::select(&choices, ffn_budget)?;
-                let ws_before = blas.workspace_bytes();
-                let ffn_before = work.ffn_device_bytes();
-                blas.bind_workspace(plan.workspace)?;
-                let residual = match &wide_storage {
-                    Some(wide) => (
-                        pointer(&wide.x, s),
-                        wide.x.len().checked_mul(4).context("residual bytes")?,
-                    ),
-                    None => (
-                        pointer(&x, s),
-                        x.len().checked_mul(2).context("residual bytes")?,
-                    ),
-                };
-                work.bind_ffn::<false>((s, blas), (spec, &ffn_profile), plan, residual)?;
-                s.synchronize()?;
-                let before_charged = if ffn_before == 0 {
-                    0
-                } else {
-                    stored_allocation_bytes(ffn_before, budget.device_granularity)?
-                };
-                budget.release_device(before_charged)?;
-                budget.charge_device("image_ffn", work.ffn_device_bytes())?;
-                budget.charge_device(
-                    "image_ffn_workspace",
-                    blas.workspace_bytes().saturating_sub(ws_before),
-                )?;
-                Ok(BoundFfn {
-                    rows,
-                    plan,
-                    workspace_budget: ffn_budget,
-                })
-            };
-            let args = ImagePlacementArgs {
-                sizing: &sizing,
-                owned,
-                workers,
-                rows,
-            };
-            choose(budget, &args, &mut bind_ffn)?
+            + text_flash.allocated_bytes();
+        verify_fixed(fixed_non_ffn, work.ffn_device_bytes())?;
+        blas.bind_workspace(bound_ffn.plan.workspace)?;
+        let residual = match &wide_storage {
+            Some(wide) => (pointer(&wide.x, s), wide.x.len() * 4),
+            None => (pointer(&x, s), x.len() * 2),
         };
+        work.bind_ffn::<false>((s, blas), (spec, ffn_profile), bound_ffn.plan, residual)?;
+        s.synchronize()?;
         #[cfg(not(test))]
         let _ = placement_facts;
         let tier = bind_layers(

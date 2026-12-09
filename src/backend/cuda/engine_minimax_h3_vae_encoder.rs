@@ -488,6 +488,34 @@ impl KeyframeEncoder {
         Self::load(d, spec, vae_dir, manifest, false, budget)
     }
 
+    pub(super) fn weight_names(manifest: &TensorManifest) -> std::collections::BTreeSet<String> {
+        manifest
+            .entries
+            .keys()
+            .filter(|name| name.starts_with("encoder.") || name.starts_with("quant_conv."))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn charge_weights(
+        budget: &mut super::H3Budget,
+        manifest: &TensorManifest,
+        names: &std::collections::BTreeSet<String>,
+        spec: &VaeSpec,
+    ) -> Result<usize> {
+        let normalisation = [
+            VAE_PIXEL_MEAN.len() + VAE_PIXEL_STD.len(),
+            spec.latents_mean.len() + spec.latents_std.len(),
+        ];
+        charge_keyframe_encoder(
+            budget,
+            names
+                .iter()
+                .map(|name| manifest.entries[name].shape.as_slice())
+                .chain(normalisation.iter().map(std::slice::from_ref)),
+        )
+    }
+
     pub(super) fn load(
         d: &Device,
         spec: &VaeSpec,
@@ -498,18 +526,8 @@ impl KeyframeEncoder {
     ) -> Result<Self> {
         let s = &d.stream;
         let device_before = budget.device_remaining;
-        let expected: std::collections::BTreeSet<_> = manifest
-            .entries
-            .keys()
-            .filter(|name| name.starts_with("encoder.") || name.starts_with("quant_conv."))
-            .cloned()
-            .collect();
-        let retained = charge_keyframe_encoder(
-            budget,
-            expected
-                .iter()
-                .map(|name| manifest.entries[name].shape.as_slice()),
-        )?;
+        let expected = Self::weight_names(manifest);
+        let retained = Self::charge_weights(budget, manifest, &expected, spec)?;
         ensure!(
             spec.in_channels == VAE_PIXEL_MEAN.len(),
             "{} input channels, pixel normalisation has {}",
@@ -619,25 +637,6 @@ impl KeyframeEncoder {
             latent_table,
             kernels,
         })
-    }
-
-    /// Every convolution with its stride, in execution order, with the input extent it sees for a `height x width`
-    /// tile.
-    fn convolutions(&self, (height, width): (usize, usize)) -> Vec<(&Conv, usize, usize, usize)> {
-        let (mut h, mut w) = (height, width);
-        let mut out = vec![(&self.conv_in, 1, h, w)];
-        for level in &self.levels {
-            for r in &level.resnets {
-                out.push((&r.conv1, 1, h, w));
-                out.push((&r.conv2, 1, h, w));
-            }
-            if let Some(down) = &level.down {
-                out.push((down, 2, h, w));
-                (h, w) = (down.extent(h, 2), down.extent(w, 2));
-            }
-        }
-        out.push((&self.conv_out, 1, h, w));
-        out
     }
 
     fn group_norm(
@@ -1022,49 +1021,56 @@ impl EncodeWork {
         tile: (usize, usize),
         budget: usize,
     ) -> Result<Self> {
-        Self::allocate(s, tile, Self::sizing(encoder, tile)?, budget)
+        Self::allocate(s, tile, Self::sizing(&encoder.spec, tile)?, budget)
     }
 
     pub(super) fn sizing(
-        encoder: &KeyframeEncoder,
+        spec: &VaeSpec,
         (height, width): (usize, usize),
     ) -> Result<(usize, [usize; 2])> {
-        let activations = encoder
-            .convolutions((height, width))
-            .iter()
-            .map(|(c, stride, h, w)| {
-                (h * w * c.input).max(c.extent(*h, *stride) * c.extent(*w, *stride) * c.out)
-            })
-            .max()
-            .context("encoder without convolutions")?;
-        let spatial_pad = |tile: (usize, usize), one_row: bool| -> Result<usize> {
-            let mut best = 0usize;
-            let mut saw = false;
-            for (c, stride, h, w) in encoder.convolutions(tile) {
-                if c.kernel == 1 {
-                    continue;
+        let spatial = |(mut h, mut w): (usize, usize)| -> Result<(usize, usize, usize)> {
+            let (mut activations, mut minimum, mut maximum) = (0, 0, 0);
+            let mut visit =
+                |input: usize, out: usize, stride: usize, h: usize, w: usize| -> Result<()> {
+                    let (oh, ow) = (output_extent(h, 3, stride), output_extent(w, 3, stride));
+                    let elements = |h: usize, w: usize, c: usize| {
+                        h.checked_mul(w)
+                            .and_then(|n| n.checked_mul(c))
+                            .context("encoder activation extent overflow")
+                    };
+                    activations = activations
+                        .max(elements(h, w, input)?)
+                        .max(elements(oh, ow, out)?);
+                    minimum = minimum.max(tap_pad_elements(stride, w, input, 1)?);
+                    maximum = maximum.max(tap_pad_elements(stride, w, input, oh)?);
+                    Ok(())
+                };
+            let mut input = spec.block_out_channels[0];
+            visit(spec.in_channels, input, 1, h, w)?;
+            for (i, &out) in spec.block_out_channels.iter().enumerate() {
+                visit(input, out, 1, h, w)?;
+                visit(out, out, 1, h, w)?;
+                if spec.spatial_factors[i] * spec.temporal_factors[i] > 1 {
+                    visit(out, out, 2, h, w)?;
+                    (h, w) = (output_extent(h, 3, 2), output_extent(w, 3, 2));
                 }
-                saw = true;
-                let rows = if one_row { 1 } else { c.extent(h, stride) };
-                best = best.max(tap_pad_elements(stride, w, c.input, rows)?);
+                input = out;
             }
-            ensure!(saw, "encoder without spatial convolutions");
-            Ok(best)
+            visit(input, 2 * spec.latent_channels, 1, h, w)?;
+            Ok((activations, minimum, maximum))
         };
-        let minimum = spatial_pad((height, width), true)?;
-        let maximum = spatial_pad((height, width), false)?
-            .min(spatial_pad((VAE_TILE, VAE_TILE), false)?)
-            .max(minimum);
+        let (activations, minimum, maximum) = spatial((height, width))?;
+        let maximum = maximum.min(spatial((VAE_TILE, VAE_TILE))?.2).max(minimum);
         Ok((activations, [minimum, maximum]))
     }
 
-    pub(super) fn allocate(
-        s: &Arc<CudaStream>,
-        (height, width): (usize, usize),
+    pub(super) fn work_bytes(
         (activations, [minimum, maximum]): (usize, [usize; 2]),
         budget: usize,
-    ) -> Result<Self> {
-        let fixed = 5 * activations * 4;
+    ) -> Result<usize> {
+        let fixed = activations
+            .checked_mul(20)
+            .context("encoder activation bytes overflow")?;
         let available = budget
             .checked_sub(fixed)
             .context("encoder budget holds no activation set")?;
@@ -1074,6 +1080,19 @@ impl EncodeWork {
             "encoder tap pad budget needs at least {} bytes",
             4 * minimum
         );
+        Ok(fixed + 4 * workspace)
+    }
+
+    pub(super) fn allocate(
+        s: &Arc<CudaStream>,
+        (height, width): (usize, usize),
+        (activations, [minimum, maximum]): (usize, [usize; 2]),
+        budget: usize,
+    ) -> Result<Self> {
+        let fixed = activations
+            .checked_mul(20)
+            .context("encoder activation bytes overflow")?;
+        let workspace = (Self::work_bytes((activations, [minimum, maximum]), budget)? - fixed) / 4;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",

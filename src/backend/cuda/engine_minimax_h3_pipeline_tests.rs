@@ -2584,3 +2584,146 @@ fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
     std::fs::remove_dir_all(&root).ok();
     result
 }
+
+#[test]
+fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
+    use crate::prefill::DenseStage;
+    let page = 2 << 20;
+    let stage = DenseStage {
+        device: &[975_175_680; 50],
+        source: &[975_175_680; 50],
+        visits: 1,
+        load_scratch: 262_144_000,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.0,
+    };
+    let stages = [
+        stage,
+        DenseStage {
+            device: &[770_703_360; 50],
+            source: &[770_703_360; 50],
+            visits: 6,
+            load_scratch: 308_281_344,
+            ..stage
+        },
+        DenseStage {
+            device: &[33_593_344; 24],
+            source: &[67_174_400; 24],
+            device_staging: 67_174_400,
+            load_scratch: 33_554_432,
+            resident_preload_bytes: 25_182_208,
+            ..stage
+        },
+    ];
+    let mut budget = H3Budget::from_pool(19_287_261_184, 129_452_814_336, page, 0)?;
+    assert_eq!(budget.device_reserve, 8_090_800_896);
+    budget.charge_device("vision_tower", 1_191_182_336)?;
+    budget.charge_host("image_request_host", 94_193_664)?;
+    budget.charge_device("vae_encoder_weights", 243_269_632)?;
+    budget.charge_device("adaln_dit_initial_ffn", 2_743_074_816)?;
+    assert_eq!(budget.device_remaining, 6_924_739_840);
+    let work = 136_314_880 + 169_869_312;
+    let floor = |unified| {
+        image::image_stage_floor(stages, [2, 2], page, 341_835_776 + 314_572_800, unified)
+    };
+    let (mapping, pending) = floor(true)?;
+    assert_eq!(mapping, 25_165_824);
+    assert_eq!(pending + work, 8_252_163_072);
+    let deficit = pending + work - budget.device_remaining;
+    assert_eq!(deficit, 1_327_423_232);
+    assert_eq!(budget.device_initial_free + deficit, 20_614_684_416);
+    let rejected = budget
+        .device_available_after("image_ffn", pending + work)
+        .unwrap_err();
+    assert!(rejected.to_string().contains("deficit=1327423232"));
+    let (_, omitted) = floor(false)?;
+    assert_eq!(pending - omitted, 3_617_457_152);
+    assert!(
+        budget
+            .device_available_after("image_ffn", omitted + work)
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
+    use crate::prefill::DenseStage;
+    let first = DenseStage {
+        device: &[8; 50],
+        source: &[8; 50],
+        visits: 1,
+        load_scratch: 6,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.0,
+    };
+    let stages = [
+        first,
+        DenseStage {
+            load_scratch: 0,
+            device_staging: 12,
+            ..first
+        },
+        DenseStage {
+            load_scratch: 4,
+            ..first
+        },
+    ];
+    // Tiers take 84 bytes. Rings and scratch take 62 host bytes and pinned-page metadata takes 32.
+    let price = |device, host| {
+        image::price_image_stages(stages, (device, host, 4), (100.0, 1.0).into(), [3, 1], true)
+    };
+    use super::{FfnPlan, FfnStorage};
+    let admit_ffn = |available| -> Result<_> {
+        let total = 4096;
+        let mut budget =
+            H3Budget::from_pool(crate::prefill::device_reserve(total) + available, total, 4, 0)?;
+        let initial = budget.charge_device("image_dit_initial_ffn", 12)?;
+        let alias = FfnPlan {
+            chunk: 1,
+            storage: FfnStorage::FullAlias,
+            allocation: 0,
+            workspace: 16,
+            tensor_cost: 1.0,
+            launches: 2,
+        };
+        FfnPlan::price_image(vec![alias], &mut budget, 178, (2, initial, 4))?;
+        Ok(budget.device_remaining)
+    };
+    // The full 16-byte replacement coexists with the original 12-byte FFN and the 178-byte stage reserve.
+    let available = 12 + 16 + 178;
+    let room = admit_ffn(available)?;
+    assert_eq!(room, available - 12);
+    price(room, 94)?;
+    let rejected = admit_ffn(available - 1).unwrap_err();
+    assert!(
+        rejected.to_string().contains(
+            "phase=image_ffn_workspace pool=unified required=194 available=193 deficit=1"
+        )
+    );
+    let (placed, _) = price(178, 94)?;
+    assert_eq!(placed.device_bytes, [24, 36, 24]);
+    let short = price(177, 94)
+        .err()
+        .context("accepted one byte below the legal tier")?;
+    assert!(
+        short
+            .to_string()
+            .contains("pool=unified required=178 available=177 deficit=1")
+    );
+    let short = price(256, 93)
+        .err()
+        .context("spent device credit on host supply")?;
+    assert!(
+        short
+            .to_string()
+            .contains("pool=host required=94 available=93 deficit=1")
+    );
+    Ok(())
+}

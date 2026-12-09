@@ -283,6 +283,18 @@ pub(super) struct StoredPtrs {
 }
 
 impl BlockWork {
+    pub(super) fn attention_elements(spec: &H3Spec, rows: usize) -> Result<(usize, usize)> {
+        let row = rows
+            .checked_mul(spec.heads)
+            .and_then(|n| n.checked_mul(spec.head_dim))
+            .context("attention elements overflow")?;
+        let packed = row
+            .checked_next_multiple_of(128)
+            .and_then(|stride| stride.checked_mul(4))
+            .context("attention_kv elements overflow")?;
+        Ok((row, packed))
+    }
+
     pub(super) fn non_ffn_device_bytes(&self) -> usize {
         let base =
             (self.normed.len() + self.attention_kv.len() + self.v_raw.len() + self.lora.len()) * 2;
@@ -359,20 +371,33 @@ impl BlockWork {
     /// q/k/v LoRA A and the out LoRA A over all rows; the two FFN projections and their LoRA A over full and tail
     /// chunks.
     pub(crate) fn prepare<const LORA: bool>(&self, blas: &Blas, spec: &H3Spec) -> Result<()> {
-        let (h, width, f, r) = (spec.hidden, spec.heads * spec.head_dim, spec.ffn, self.rank);
-        let base_family = platform::bind_base_ffn_family(blas, h, f)?;
-        let mut shapes = vec![(self.rows, width, h, false), (self.rows, h, width, false)];
-        if LORA {
-            shapes.extend([(self.rows, 3 * r, h, false), (self.rows, r, width, false)]);
+        Self::prepare_shapes::<LORA>(
+            blas,
+            spec,
+            (self.rows, self.chunk, self.rank, self.fixed_lora),
+        )?;
+        if spec.is_hyperflow()? {
+            self.prepare_low_rank(blas, spec)?;
         }
-        for rows in [self.chunk, self.rows % self.chunk]
-            .into_iter()
-            .filter(|&n| n > 0)
-        {
+        Ok(())
+    }
+
+    pub(super) fn prepare_shapes<const LORA: bool>(
+        blas: &Blas,
+        spec: &H3Spec,
+        (rows, chunk, rank, fixed_lora): (usize, usize, usize, bool),
+    ) -> Result<()> {
+        let (h, width, f, r) = (spec.hidden, spec.heads * spec.head_dim, spec.ffn, rank);
+        let base_family = platform::bind_base_ffn_family(blas, h, f)?;
+        let mut shapes = vec![(rows, width, h, false), (rows, h, width, false)];
+        if LORA {
+            shapes.extend([(rows, 3 * r, h, false), (rows, r, width, false)]);
+        }
+        for rows in [chunk, rows % chunk].into_iter().filter(|&n| n > 0) {
             shapes.extend([(rows, 2 * f, h, base_family), (rows, h, f, base_family)]);
             if LORA {
-                shapes.extend([(rows, r, h, self.fixed_lora), (rows, r, f, self.fixed_lora)]);
-                if self.fixed_lora {
+                shapes.extend([(rows, r, h, fixed_lora), (rows, r, f, fixed_lora)]);
+                if fixed_lora {
                     shapes.extend([(rows, 2 * f, r, true), (rows, h, r, true)]);
                 }
             }
@@ -393,9 +418,6 @@ impl BlockWork {
                     u32::try_from(input)?,
                 )?;
             }
-        }
-        if spec.is_hyperflow()? {
-            self.prepare_low_rank(blas, spec)?;
         }
         Ok(())
     }
@@ -457,7 +479,25 @@ impl BlockWork {
         (chunk, storage, allocation): (usize, FfnStorage, usize),
         describe: bool,
     ) -> Result<FfnPlan> {
-        let chunks = self.rows.div_ceil(chunk);
+        Self::ffn_cost_for::<LORA>(
+            (self.rows, self.rank),
+            blas,
+            spec,
+            profile,
+            (chunk, storage, allocation),
+            describe,
+        )
+    }
+
+    pub(super) fn ffn_cost_for<const LORA: bool>(
+        (total_rows, rank): (usize, usize),
+        blas: &Blas,
+        spec: &H3Spec,
+        profile: &FfnBlockProfile,
+        (chunk, storage, allocation): (usize, FfnStorage, usize),
+        describe: bool,
+    ) -> Result<FfnPlan> {
+        let chunks = total_rows.div_ceil(chunk);
         let mut plan = FfnPlan {
             chunk,
             storage,
@@ -467,7 +507,7 @@ impl BlockWork {
             launches: 0,
         };
         let (stored_s, stored_launches) =
-            profile.stored_compute_seconds_and_launches(self.rows, chunk, spec);
+            profile.stored_compute_seconds_and_launches(total_rows, chunk, spec);
         plan.tensor_cost += stored_s;
         if !profile.has_dense_ffn() {
             plan.launches = stored_launches;
@@ -476,7 +516,7 @@ impl BlockWork {
         let base_family = platform::bf16_row_family(blas);
         let kept = profile.kept_blocks.max(1) as f64;
         let mut dense_flops = 0.0f64;
-        for (rows, count) in [(chunk, self.rows / chunk), (self.rows % chunk, 1)] {
+        for (rows, count) in [(chunk, total_rows / chunk), (total_rows % chunk, 1)] {
             if rows == 0 || count == 0 {
                 continue;
             }
@@ -484,10 +524,10 @@ impl BlockWork {
             let shapes = [
                 (2 * spec.ffn, spec.hidden, profile.dense_in_blocks),
                 (spec.hidden, spec.ffn, profile.dense_out_blocks),
-                (self.rank, spec.hidden, profile.dense_in_blocks),
-                (self.rank, spec.ffn, profile.dense_out_blocks),
-                (2 * spec.ffn, self.rank, profile.dense_in_blocks),
-                (spec.hidden, self.rank, profile.dense_out_blocks),
+                (rank, spec.hidden, profile.dense_in_blocks),
+                (rank, spec.ffn, profile.dense_out_blocks),
+                (2 * spec.ffn, rank, profile.dense_in_blocks),
+                (spec.hidden, rank, profile.dense_out_blocks),
             ];
             let counted = if LORA { shapes.len() } else { 2 };
             for (index, &(output, input, blocks)) in shapes[..counted].iter().enumerate() {
@@ -524,45 +564,64 @@ impl BlockWork {
         profile: &FfnBlockProfile,
         budget: usize,
     ) -> Result<Vec<FfnPlan>> {
+        Self::ffn_choices_for::<LORA>(
+            (self.rows, self.rank, self.chunk, self.attention_kv.len()),
+            blas,
+            spec,
+            profile,
+            budget,
+        )
+    }
+
+    pub(super) fn ffn_choices_for<const LORA: bool>(
+        (rows, rank, baseline, attention_elems): (usize, usize, usize, usize),
+        blas: &Blas,
+        spec: &H3Spec,
+        profile: &FfnBlockProfile,
+        budget: usize,
+    ) -> Result<Vec<FfnPlan>> {
         if !profile.has_dense_ffn() {
-            return profile.stored_choices(
-                (self.rows, self.chunk, self.attention_kv.len(), budget),
-                spec,
-            );
+            return profile.stored_choices((rows, baseline, attention_elems, budget), spec);
         }
         let mut choices = Vec::new();
-        let attention_elems = self.attention_kv.len();
-        for chunks in 1..=self.rows.div_ceil(self.chunk) {
-            let chunk = self.rows.div_ceil(chunks);
-            let tail = self.rows % chunk;
+        for chunks in 1..=rows.div_ceil(baseline) {
+            let chunk = rows.div_ceil(chunks);
+            let tail = rows % chunk;
             if tail > 0 && tail <= crate::linear_plan::MAX_SKINNY_ROWS {
                 continue;
             }
             let (storage, allocation) =
-                FfnPlan::storage_for(chunk, self.chunk, attention_elems, spec.ffn)?;
+                FfnPlan::storage_for(chunk, baseline, attention_elems, spec.ffn)?;
             if allocation > budget {
                 continue;
             }
-            match self.ffn_cost::<LORA>(blas, spec, profile, (chunk, storage, allocation), false) {
+            match Self::ffn_cost_for::<LORA>(
+                (rows, rank),
+                blas,
+                spec,
+                profile,
+                (chunk, storage, allocation),
+                false,
+            ) {
                 Ok(plan) => choices.push(plan),
                 Err(error) if Blas::is_not_supported(&error) => {
                     if crate::backend::diagnostics_enabled() {
                         eprintln!(
                             "FFN_PLAN_REJECT rows={} chunk={chunk} storage={} error={error:#}",
-                            self.rows,
+                            rows,
                             storage.as_str()
                         );
                     }
                 }
                 Err(error) => {
-                    return Err(error.context(format!("FFN plan rows={} chunk={chunk}", self.rows)));
+                    return Err(error.context(format!("FFN plan rows={} chunk={chunk}", rows)));
                 }
             }
         }
         ensure!(
             choices
                 .iter()
-                .any(|p| p.chunk == self.chunk && p.allocation == 0),
+                .any(|p| p.chunk == baseline && p.allocation == 0),
             "existing FFN plan missing from workspace choices"
         );
         Ok(choices)
@@ -769,16 +828,11 @@ impl BlockWork {
         rows: usize,
     ) -> Result<Self> {
         launch_extents(spec, rows)?;
-        let width = spec.heads * spec.head_dim;
         let chunk = ffn_chunk(rows);
-        let row_elems = rows.checked_mul(width).context("attention elements")?;
-        let attn_stride = row_elems.next_multiple_of(128);
+        let (row_elems, attention_elems) = Self::attention_elements(spec, rows)?;
+        let attn_stride = attention_elems / 4;
         let normed = s.alloc_zeros::<bf16>(rows * spec.hidden)?;
-        let attention_kv = s.alloc_zeros::<bf16>(
-            attn_stride
-                .checked_mul(4)
-                .context("attention_kv elements")?,
-        )?;
+        let attention_kv = s.alloc_zeros::<bf16>(attention_elems)?;
         let v_raw = s.alloc_zeros::<bf16>(row_elems)?;
         let lora = s.alloc_zeros::<bf16>(rows * 3 * rank)?;
         let hidden = s.alloc_zeros::<bf16>(chunk * 2 * spec.ffn)?;

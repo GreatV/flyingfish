@@ -331,8 +331,16 @@ fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> anyhow::Result<()
     assert_eq!(mapping, 48);
     let tiers = stage_floors(stages, (0, mapping, page))?;
     assert_eq!(tiers, 24 + 36 + 24 + 48);
-    let price =
-        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    let price = |limit| {
+        try_price_dense_stages(
+            stages,
+            (limit, limit, page),
+            (100.0, 1.0),
+            0.0,
+            workers,
+            true,
+        )
+    };
     // The least placement holds 84 B of tiers, reserves of 14, 36 and 12 B and one 32 B of
     // metadata for its 52 B of rings together. A resident layer costs 8 B more and frees no
     // reserve byte while 49 layers still stream.
@@ -369,8 +377,16 @@ fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> anyhow::Result<()
     let pooled = pooled_supply_reserve(stages, (other_workers, page))?;
     assert_eq!(pooled, (36 + 32) + (12 + 32));
     // With that stage first the pricer keeps its layers resident and streams the other two stages.
-    let price_narrow =
-        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    let price_narrow = |limit| {
+        try_price_dense_stages(
+            stages,
+            (limit, limit, page),
+            (100.0, 1.0),
+            0.0,
+            workers,
+            true,
+        )
+    };
     let least = 16 + 36 + 24 + 36 + 12 + 32;
     assert!(price_narrow(least - 1)?.is_none());
     let placed = price_narrow(least)?.expect("one pool places the narrow stage resident");
@@ -427,8 +443,16 @@ fn one_pool_workspace_floors_omit_the_optional_preload_ring() -> anyhow::Result<
     assert_eq!(mapping, 48);
     let tiers = stage_floors(stages, (0, mapping, page))?;
     assert_eq!(tiers, 24 + 36 + 16 + 48);
-    let price =
-        |limit| try_price_dense_stages(stages, (limit, 0, page), (100.0, 1.0), 0.0, workers, true);
+    let price = |limit| {
+        try_price_dense_stages(
+            stages,
+            (limit, limit, page),
+            (100.0, 1.0),
+            0.0,
+            workers,
+            true,
+        )
+    };
     // Least placement without the preload ring: 76 B tiers + 50 B reserves + 32 B metadata = 158 B.
     let least = 24 + 36 + 16 + 14 + 36 + 32;
     assert!(price(least - 1)?.is_none());

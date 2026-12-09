@@ -198,6 +198,90 @@ fn image_request_host_bytes(
         .context("image request host extent overflow")
 }
 
+pub(super) fn image_stage_floor(
+    stages: [crate::prefill::DenseStage<'_>; 3],
+    workers: [usize; 2],
+    page: usize,
+    fixed: usize,
+    unified: bool,
+) -> Result<(usize, usize)> {
+    let mapping = crate::prefill::supply_mapping_bytes(stages, workers, page)?;
+    let tiers = crate::prefill::stage_floors(stages, (fixed, mapping, page))?;
+    let supply = if unified {
+        crate::prefill::pooled_supply_reserve(stages, (workers, page))?
+    } else {
+        0
+    };
+    Ok((
+        mapping,
+        tiers
+            .checked_add(supply)
+            .context("resident image pooled supply floor overflow")?,
+    ))
+}
+
+pub(super) fn price_image_stages(
+    stages: [crate::prefill::DenseStage<'_>; 3],
+    (device, host, page): (usize, usize, usize),
+    rates: crate::prefill::StageRates,
+    workers: [usize; 2],
+    unified: bool,
+) -> Result<(
+    crate::prefill::PricedDense,
+    [crate::prefill::ReaderPrice; 4],
+)> {
+    let price = |device, host| {
+        crate::prefill::try_price_reader_counts(
+            stages,
+            (device, host, page),
+            rates,
+            0.0,
+            workers,
+            unified,
+        )
+    };
+    if let Some(placed) = price(device, host)? {
+        return Ok(placed);
+    }
+    // A fully resident tier gives a finite upper bound even when no host pages are available.
+    let all_device = stages
+        .iter()
+        .flat_map(|stage| stage.device.iter())
+        .try_fold(0usize, |sum, &bytes| {
+            sum.checked_add(stored_allocation_bytes(bytes, page)?)
+                .context("resident tier extent overflow")
+        })?;
+    let host_limited = price(device, usize::MAX)?.is_some();
+    let (pool, available, mut high) = if host_limited {
+        // On one pool host storage also fits inside the combined device limit.
+        ("host", host, if unified { device } else { usize::MAX })
+    } else {
+        (
+            if unified { "unified" } else { "device" },
+            device,
+            all_device,
+        )
+    };
+    let mut low = available;
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        let fits = if host_limited {
+            price(device, middle)?
+        } else {
+            price(middle, host)?
+        };
+        if fits.is_some() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    anyhow::bail!(
+        "resident image admission phase=image_stages pool={pool} required={high} available={available} deficit={} bytes",
+        high - available
+    )
+}
+
 /// Image requests sharing one packed geometry and one set of loaded weights. A streamed stage
 /// reads each disk layer once per visit of the requests given to `open`, and `render` serves
 /// those requests, one each.
@@ -294,26 +378,24 @@ impl ImageSession {
         let mut budget = H3Budget::sample(&d)?;
         let text_manifest = MappedCheckpoint::open_component(&dir, "model")?
             .minimax_h3_conditioner_manifest(&text_spec, TEXT_ENCODER_LAYER)?;
-        let vision = if shape.reference.is_some() {
-            let mut catalog =
-                WeightCatalog::load_with_policy(&dir, &text_spec, &d, LoadPolicy::VisionOnly)?;
-            let vision_weight_bytes = catalog.bytes;
-            let tower = LayerNormTower::from_catalog(
-                &text_spec,
-                &mut catalog,
-                &d,
-                CommonOpsRef::new(&d.ctx)?,
-            )?;
-            ensure!(
-                catalog.tensors.is_empty(),
-                "vision binding left unloaded owners"
-            );
-            d.finish_upload()?;
-            budget.charge_device("vision_tower", vision_weight_bytes)?;
-            Some(tower)
+        let vision_bytes = if shape.reference.is_some() {
+            MappedCheckpoint::open(&dir)?
+                .manifest(&text_spec, LoadPolicy::VisionOnly)?
+                .resident_bytes
         } else {
-            None
+            0
         };
+        budget.charge_device("vision_tower", vision_bytes)?;
+        if vision_bytes != 0 {
+            use crate::backend::cuda::weights::UPLOAD_CHUNK_BYTES;
+            // The manifest loader holds one pageable read chunk and two pinned upload chunks.
+            let mut loading = budget.clone();
+            loading.charge_host(
+                "vision_upload",
+                3 * UPLOAD_CHUNK_BYTES
+                    + crate::prefill::pinned_host_overhead(2 * UPLOAD_CHUNK_BYTES),
+            )?;
+        }
         let request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?;
         budget.charge_host("image_request_host", request_host_bytes)?;
         let (conditioner_layers, conditioner_largest) =
@@ -359,24 +441,24 @@ impl ImageSession {
             disk: disk_rates,
             readers,
         };
+        let mut encoder_load_budget = budget.clone();
         let mut encoder = match (shape.reference, encoder_blas) {
-            (Some(extent), Some(encoder_blas)) => {
-                let setup = ImageEncodeSetup::new(
-                    &d,
-                    (&vae_dir, &vae, &vae_manifest),
-                    extent,
-                    &mut budget,
-                )?;
-                Some((setup, encoder_blas))
+            (Some(extent), Some(blas)) => {
+                ImageEncodeSetup::charge_weights(&mut budget, (&vae_dir, &vae, &vae_manifest))?;
+                Some((ImageEncodeSetup::new(&vae, extent)?, blas))
             }
             (None, None) => None,
             _ => anyhow::bail!("resident image encoder handle mismatch"),
         };
-        let table =
-            AdalnTable::build(&d, &mut sample_blas, &transformer, &manifest, &spec, &adaln)?;
-        budget.charge_device("adaln_table", table.device_bytes())?;
+        let encoder_remaining = budget.device_remaining;
+        let (table_bytes, table_scratch) = AdalnTable::image_bytes(&spec, &adaln)?;
+        budget.charge_device("adaln_table", table_bytes)?;
+        budget.require_device(
+            "adaln_table_build",
+            stored_allocation_bytes(table_scratch, device_page)?,
+        )?;
         let mut later = None;
-        let mut dit = ImageDit::resident(
+        let bind_dit = ImageDit::place(
             (&d, &mut sample_blas, &mut budget),
             (&spec, &image),
             &layout,
@@ -387,7 +469,7 @@ impl ImageSession {
                 options.low_precision_attention,
             ),
             &mut |budget, args, bind_ffn| {
-                use crate::prefill::{DenseStage, PricedDense, try_price_reader_counts};
+                use crate::prefill::{DenseStage, PricedDense};
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
@@ -443,18 +525,13 @@ impl ImageSession {
                 // decoder's work leave room for: they belong to the floors all three are chosen
                 // within. On one pool their rings and read scratch are pool bytes and belong to
                 // the same floors.
-                let supply_mapping =
-                    crate::prefill::supply_mapping_bytes(stages, other_workers, device_page)?;
-                let pending = crate::prefill::stage_floors(
+                let (supply_mapping, pending) = image_stage_floor(
                     stages,
-                    (fixed_and_transient, supply_mapping, device_page),
-                )?
-                .checked_add(if budget.unified_pool {
-                    crate::prefill::pooled_supply_reserve(stages, (other_workers, device_page))?
-                } else {
-                    0
-                })
-                .context("resident image pooled supply floor overflow")?;
+                    other_workers,
+                    device_page,
+                    fixed_and_transient,
+                    budget.unified_pool,
+                )?;
                 let decoder_floor = stored_allocation_bytes(
                     ImageDecodeStage::minimum_work(&vae, shape.canvas)?,
                     device_page,
@@ -468,12 +545,13 @@ impl ImageSession {
                 let ffn = bind_ffn(budget, ffn_pending)?;
                 let encode = encoder
                     .map(|(setup, blas)| -> Result<_> {
-                        Ok((setup.bind(&d, decoder_pending, budget)?, blas))
+                        let bytes = setup.price_work(decoder_pending, budget)?;
+                        Ok((setup, blas, bytes))
                     })
                     .transpose()?;
                 let decoder_work =
-                    ImageDecodeStage::prepare_work(&d, &vae, shape.canvas, pending, budget)?;
-                let decoder_visits = decoder_work.visits();
+                    ImageDecodeStage::price_work(&d, &vae, shape.canvas, pending, budget)?;
+                let decoder_visits = decoder_work.0.count().div_ceil(decoder_work.1);
                 stages[2].visits = decoder_visits;
                 let device = budget.device_available_after("image_stages", fixed + temporary)?;
                 let host = budget.host_tier_budget();
@@ -481,19 +559,18 @@ impl ImageSession {
                 let room = device
                     .checked_sub(supply_mapping)
                     .context("resident image device room under the supplies' mapping pages")?;
-                let (priced, prices) = try_price_reader_counts(
+                let host_room = if budget.unified_pool {
+                    budget.host_remaining
+                } else {
+                    host
+                };
+                let (priced, prices) = price_image_stages(
                     stages,
-                    (room, host, device_page),
+                    (room, host_room, device_page),
                     rates,
-                    0.0,
                     other_workers,
                     budget.unified_pool,
-                )?
-                .with_context(|| {
-                    format!(
-                        "resident image slots and weights cannot fit device={device} host={host} bytes"
-                    )
-                })?;
+                )?;
                 // The supplies' mapping pages are device bytes the placement left room for: the budget
                 // holds them from here, so no later charge takes that room.
                 budget.charge_device_exact("image_supply_mapping", supply_mapping)?;
@@ -573,7 +650,7 @@ impl ImageSession {
                     "conditioner": &text, "dit": &dit, "decoder": &decode,
                     "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
                     "placement_inputs": placement_inputs(
-                        &stages, (device - supply_mapping, host, device_page), priced_rates, (0.0, stage_workers)),
+                        &stages, (room, host_room, device_page), priced_rates, (0.0, stage_workers)),
                 }) {
                     plan_fields.extend(extra);
                 }
@@ -602,6 +679,62 @@ impl ImageSession {
             temporary,
             deferred_supply_scratch,
         ) = later.context("resident image placement was not bound")?;
+        let vision = if shape.reference.is_some() {
+            let mut catalog =
+                WeightCatalog::load_with_policy(&dir, &text_spec, &d, LoadPolicy::VisionOnly)?;
+            ensure!(
+                catalog.bytes == vision_bytes,
+                "vision tower allocated {} bytes, admitted {vision_bytes}",
+                catalog.bytes
+            );
+            let tower = LayerNormTower::from_catalog(
+                &text_spec,
+                &mut catalog,
+                &d,
+                CommonOpsRef::new(&d.ctx)?,
+            )?;
+            ensure!(
+                catalog.tensors.is_empty(),
+                "vision binding left unloaded owners"
+            );
+            d.finish_upload()?;
+            Some(tower)
+        } else {
+            None
+        };
+        let encoder = encode
+            .map(|(setup, blas, bytes)| -> Result<_> {
+                let weights = ImageEncodeSetup::load_weights(
+                    &d,
+                    (&vae_dir, &vae, &vae_manifest),
+                    &mut encoder_load_budget,
+                )?;
+                ensure!(
+                    encoder_load_budget.device_remaining == encoder_remaining,
+                    "encoder weight charge differs from admission"
+                );
+                Ok((setup, blas, bytes, weights))
+            })
+            .transpose()?;
+        let table =
+            AdalnTable::build(&d, &mut sample_blas, &transformer, &manifest, &spec, &adaln)?;
+        ensure!(
+            table.device_bytes() == table_bytes,
+            "AdaLN table allocated {} bytes, admitted {table_bytes}",
+            table.device_bytes()
+        );
+        let mut dit = bind_dit(&d, &mut sample_blas, &mut budget)?;
+        let encode = encoder
+            .map(|(setup, blas, bytes, weights)| -> Result<_> {
+                Ok((setup.bind(&d, weights, bytes)?, blas))
+            })
+            .transpose()?;
+        let decoder_visits = decoder_work.0.count().div_ceil(decoder_work.1);
+        let decoder_work = ImageDecodeStage::allocate_work(&d, &vae, shape.canvas, decoder_work)?;
+        ensure!(
+            decoder_work.visits() == decoder_visits,
+            "decoder visit count differs from admission"
+        );
         let conditioner = Conditioner::with_plan(
             (&d, &mut budget),
             &text_spec,
