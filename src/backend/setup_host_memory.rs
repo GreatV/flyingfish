@@ -123,7 +123,7 @@ pub fn host_memory(root: &Path) -> Result<u64> {
     Ok(memory_available(root, false)?.0)
 }
 
-/// Ordinary available memory and additional capacity usable only for GB10 device allocations.
+/// Ordinary available memory and additional capacity backed by the GB10 driver pool.
 pub(crate) fn memory_available(root: &Path, gb10: bool) -> Result<(u64, u64)> {
     let meminfo = std::fs::read_to_string(root.join("proc/meminfo"))?;
     let kib = |key: &str| -> Result<u64> {

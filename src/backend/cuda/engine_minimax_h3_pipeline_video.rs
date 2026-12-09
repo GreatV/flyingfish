@@ -1094,7 +1094,7 @@ impl VideoSession {
             free >= required_device,
             "resident video needs {required_device} free device bytes for transient work and reserve, found {free}"
         );
-        let host_free = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        let host_free = budget.host_available_after_bind(&device, free)?;
         let required_host = budget
             .host_reserve
             .checked_add(request_host_bytes)
