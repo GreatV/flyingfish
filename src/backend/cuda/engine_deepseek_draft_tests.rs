@@ -578,7 +578,7 @@ fn staged_target_prefix_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_ring_copy_spans_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     let s = &d.stream;
     let width = 512;
@@ -760,7 +760,7 @@ fn census_margin(logits: &[f32]) -> Result<serde_json::Value> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_seed_rows_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     d.finish_upload()?;
     let s = &d.stream;
@@ -1147,7 +1147,7 @@ fn staged_depth_parent_chain_gpu() -> Result<()> {
         ops::{flat, grid},
     };
     use crate::backend::gpu::DevicePtrMut;
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     d.finish_upload()?;
     let s = &d.stream;
@@ -1254,7 +1254,7 @@ fn staged_depth_parent_chain_gpu() -> Result<()> {
 #[ignore = "requires a GPU window and the Turing operator images"]
 fn staged_head_physical_operands_gpu() -> Result<()> {
     use crate::backend::cuda::cubin;
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     let s = &d.stream;
     let sm = cubin::capability(&d.ctx)?;
@@ -1833,7 +1833,7 @@ fn staged_native_body_gpu() -> Result<()> {
 fn staged_router_storage_gpu() -> Result<()> {
     use crate::backend::cuda::{blas::linear_f32_on, cubin, ops::flat};
     use cudarc::cublas::CudaBlas;
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     let s = &d.stream;
     let module = cubin::module(&d.ctx, "vision_ops")?;

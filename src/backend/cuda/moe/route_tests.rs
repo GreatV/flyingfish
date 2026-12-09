@@ -89,7 +89,7 @@ fn route_output_spans() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn sigmoid_store_contract_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
     let ops = RouteOps::new(&device.ctx, stream, 32, 1)?;
@@ -1599,7 +1599,7 @@ fn diffusion_route_geometry() -> Result<()> {
 #[ignore = "requires a GPU window"]
 fn diffusion_route_expert_tail_gpu() -> Result<()> {
     use super::route::DiffusionRoute;
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     for (e, h) in [(31, 8), (32, 8), (33, 8), (128, 2816)] {
@@ -1654,7 +1654,7 @@ fn diffusion_route_expert_tail_gpu() -> Result<()> {
 fn diffusion_four_row_logits_gpu() -> Result<()> {
     use super::route::DiffusionRoute;
     use crate::backend::gpu::DevicePtr;
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = cubin::module(&device.ctx, "moe_route")?;

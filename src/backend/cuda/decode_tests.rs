@@ -289,7 +289,7 @@ fn check_decode_words(
 #[test]
 #[ignore = "requires an exclusive CUDA device and compute_75 attention PTX on newer hardware"]
 fn decode_physical_words_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let native = cubin::module(&device.ctx, "attention")?;
     let sm = cubin::capability(&device.ctx)?;

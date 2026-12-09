@@ -11,7 +11,7 @@ fn shared_activation_gate(half: bool) -> Result<()> {
     use super::testing;
     use crate::backend::{cuda::Device, gpu::DevicePtr};
     use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let arch = &device.info.arch;

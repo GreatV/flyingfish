@@ -186,7 +186,7 @@ mod gates {
     fn music3_syn_refuses_fp16_stored_half_before_reading_the_checkpoint_gpu() -> anyhow::Result<()>
     {
         use crate::backend::setup::DeviceArchitecture;
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let missing =
             std::env::temp_dir().join(format!("ff-music3-syn-absent-{}", std::process::id()));
@@ -210,7 +210,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE"]
     fn music3_syn_real_load_gpu() -> anyhow::Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let engine = Music3Syn::load(&model_dir()?, &device, 86)?;
         let capture = std::fs::read(std::path::PathBuf::from(std::env::var(
@@ -335,7 +335,7 @@ mod velocity {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN"]
     fn music3_syn_flow_velocity_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let mut engine = Music3Syn::load(&env_path("FF_MUSIC3_MODEL")?, &device, 86)?;
         let mut workspace = Music3Syn::workspace(&engine.spec, &device, 86)?;
@@ -458,7 +458,7 @@ mod encoder {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CONDITION, FF_MUSIC3_FROZEN_SYN_OPS"]
     fn music3_syn_cond_encoder_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let engine = Music3Syn::load(
             &std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL")?),
@@ -556,7 +556,7 @@ mod vocoder_gate {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN_SYN_OPS"]
     fn music3_syn_vocoder_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let engine = Music3Syn::load(
             &std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL")?),
@@ -667,7 +667,7 @@ mod euler {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN"]
     fn music3_syn_euler_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let engine = Music3Syn::load(
             &std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL")?),
@@ -748,7 +748,7 @@ mod end_to_end {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN_SYN_OPS"]
     fn music3_syn_end_to_end_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let mut engine = Music3Syn::load(
             &std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL")?),
@@ -921,7 +921,7 @@ mod e2e {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_E2E, FF_MUSIC3_E2E_CODES, FF_MUSIC3_FROZEN_E2E_HANDOFF"]
     fn music3_e2e_handoff_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let model =
             std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL").context("model dir")?);
         let input = load_inputs()?;
@@ -1027,7 +1027,7 @@ mod e2e {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_E2E, FF_MUSIC3_E2E_CODES, FF_MUSIC3_FROZEN_FREE_RUN"]
     fn music3_e2e_free_run_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let model =
             std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL").context("model dir")?);
         let input = load_inputs()?;
@@ -1184,7 +1184,7 @@ mod e2e {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_E2E, FF_MUSIC3_E2E_CODES, FF_MUSIC3_CHANNEL_OUTPUT"]
     fn music3_interleaved_wav_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let model =
             std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL").context("model dir")?);
         let input = load_inputs()?;
@@ -1251,7 +1251,7 @@ mod pair_flow {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN"]
     fn music3_syn_pair_flow_gpu() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let device = Device::new(0)?;
         let mut engine = Music3Syn::load(
             &std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL")?),

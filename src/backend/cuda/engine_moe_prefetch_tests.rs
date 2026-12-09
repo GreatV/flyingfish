@@ -4,7 +4,7 @@ use super::*;
 #[ignore = "requires a GPU window"]
 fn prime_polls_each_delayed_copy_once_gpu() -> Result<()> {
     use crate::backend::cuda::engine::moe::tests::{hybrid_spec, tier_capacity, tier_fixture};
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let geometry = ExpertGeometry::from_model(&hybrid_spec()?)?;
     let cap = tier_capacity(geometry, false, crate::model_spec::ExpertFormat::Bf16)?;
     let root =
@@ -119,7 +119,7 @@ fn registered_reader(device: &Device, rings: u32) -> Result<Reader> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn prefetch_failure_preserves_registration_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let mut disk = Some(registered_reader(&device, 2)?);
     let spans = disk.as_ref().unwrap().disk.ring_spans();

@@ -124,7 +124,7 @@ fn native_and_skinny_stored_half_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn partial_linear_writers_fail_before_timing_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     let ops = Ops::new(&d.ctx)?;
     let env = Environment::new(

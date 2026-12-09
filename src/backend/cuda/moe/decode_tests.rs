@@ -1891,7 +1891,7 @@ fn trap_parent(arm: &str) -> Result<()> {
     let status = Command::new(std::env::current_exe()?)
         .args(["decode_expert_ffn_gpu", "--ignored", "--test-threads=1"])
         .env("FF_MOE_CHILD", arm)
-        .env("FF_Q38_GPU_WINDOW", "granted")
+        .env(crate::test_support::GPU_WINDOW, "granted")
         .status()?;
     anyhow::ensure!(
         status.code() == Some(3),

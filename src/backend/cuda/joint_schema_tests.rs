@@ -6,7 +6,7 @@ use anyhow::Context;
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL"]
 fn joint_weights_load_census() -> Result<()> {
-    std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+    crate::test_support::gpu_window("GPU window not granted")?;
     let dir = std::path::PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
     let dev = crate::backend::cuda::Device::new(0)?;
     let w = load_joint_weights(&dir, &dev.stream)?;
@@ -98,7 +98,7 @@ fn joint_weights_load_census() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window"]
 fn mean_span_rows_matches_host() -> Result<()> {
-    std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+    crate::test_support::gpu_window("GPU window not granted")?;
     let dev = crate::backend::cuda::Device::new(0)?;
     let stream = &dev.stream;
     let rows = 12usize;

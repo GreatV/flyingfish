@@ -5,7 +5,7 @@ use half::bf16;
 #[test]
 #[ignore = "requires an exclusive CUDA correctness window"]
 fn view_requires_the_allocations_cuda_context() -> Result<()> {
-    std::env::var("FF_Q38_GPU_WINDOW")?;
+    crate::test_support::gpu_window("GPU window not granted")?;
     let ctx = crate::backend::gpu::CudaContext::new(0)?;
     let upload = ctx.new_stream()?;
     let stream = ctx.new_stream()?;

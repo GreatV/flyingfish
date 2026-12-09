@@ -766,7 +766,7 @@ fn moe_prefill_gpu() -> Result<()> {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env("FF_Q38_GPU_WINDOW", "granted")
+            .env(crate::test_support::GPU_WINDOW, "granted")
             .env("FF_MOE_CHILD", "k5c")
             .status()?;
         anyhow::ensure!(status.success(), "K5c seam child failed: {status:?}");
@@ -1028,7 +1028,7 @@ fn prefill_stale_generation_gpu() -> Result<()> {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env("FF_Q38_GPU_WINDOW", "granted")
+            .env(crate::test_support::GPU_WINDOW, "granted")
             .env("FF_MOE_CHILD", mode)
             .status()?;
         anyhow::ensure!(
@@ -1053,7 +1053,7 @@ fn prefill_duplicate_ids_gpu() -> Result<()> {
             "--test-threads=1",
             "--nocapture",
         ])
-        .env("FF_Q38_GPU_WINDOW", "granted")
+        .env(crate::test_support::GPU_WINDOW, "granted")
         .env("FF_MOE_CHILD", "dup")
         .status()?;
     anyhow::ensure!(
@@ -1076,7 +1076,7 @@ fn prefill_pos_of_bounds_gpu() -> Result<()> {
             "--test-threads=1",
             "--nocapture",
         ])
-        .env("FF_Q38_GPU_WINDOW", "granted")
+        .env(crate::test_support::GPU_WINDOW, "granted")
         .env("FF_MOE_CHILD", "oobpos")
         .status()?;
     anyhow::ensure!(
@@ -1593,7 +1593,7 @@ fn prefill_reset_done_gpu() -> Result<()> {
             "--test-threads=1",
             "--nocapture",
         ])
-        .env("FF_Q38_GPU_WINDOW", "granted")
+        .env(crate::test_support::GPU_WINDOW, "granted")
         .env("FF_MOE_CHILD", "resetdone")
         .status()?;
     anyhow::ensure!(!status.success(), "reset-done child exited successfully");
