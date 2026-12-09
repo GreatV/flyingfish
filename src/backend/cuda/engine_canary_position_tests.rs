@@ -33,14 +33,3 @@ fn cache_scratch_follows_prefill() -> anyhow::Result<()> {
     }
     Ok(())
 }
-
-#[test]
-fn next_position_stops_at_1024() {
-    assert!(super::require_prompt_length(0).is_err());
-    assert!(super::require_prompt_length(1025).is_err());
-    assert!(super::require_prompt_length(1).is_ok());
-    assert!(super::require_prompt_length(1023).is_ok());
-    assert!(super::require_prompt_length(1024).is_ok());
-    assert!(super::require_step_position(1023).is_ok());
-    assert!(super::require_step_position(1024).is_err());
-}

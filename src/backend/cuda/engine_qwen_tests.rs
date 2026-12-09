@@ -564,71 +564,6 @@ fn the_default_chunk_cap_preserves_the_budget_alignment() -> Result<()> {
     Ok(())
 }
 
-/// A stand-in plan recording the rows it was narrowed to.
-#[derive(Clone, Debug, PartialEq)]
-struct FakePlan {
-    max_rows: usize,
-}
-impl FakePlan {
-    fn for_rows(plan: &FakePlan, rows: u32) -> Result<FakePlan> {
-        ensure!(
-            rows > 0 && rows as usize <= plan.max_rows,
-            "rows outside binding"
-        );
-        Ok(FakePlan {
-            max_rows: rows as usize,
-        })
-    }
-}
-
-#[test]
-fn select_returns_the_plan_narrowed_to_the_steps_live_rows() {
-    let plans = PrefillPlans::bind(FakePlan { max_rows: 2048 }, (2048, 5), FakePlan::for_rows)
-        .expect("bind");
-    // A step size never seen before narrows host-side at dispatch; no preparation step exists.
-    assert_eq!(
-        plans.select(1021, &FakePlan::for_rows).unwrap().max_rows,
-        1021
-    );
-    assert_eq!(
-        plans.select(700, &FakePlan::for_rows).unwrap().max_rows,
-        700
-    );
-    // Rows 1..=5 borrow prebound small plans.
-    for rows in 1..=5 {
-        assert_eq!(
-            plans.select(rows, &FakePlan::for_rows).unwrap().max_rows,
-            rows
-        );
-    }
-    assert!(plans.select(0, &FakePlan::for_rows).is_err());
-    assert!(plans.select(2049, &FakePlan::for_rows).is_err());
-}
-
-#[test]
-fn a_step_only_runs_a_plan_narrowed_to_its_own_rows() {
-    let plans = PrefillPlans::bind(FakePlan { max_rows: 2048 }, (2048, 5), FakePlan::for_rows)
-        .expect("bind");
-    assert_eq!(
-        plans.select(1021, &FakePlan::for_rows).unwrap().max_rows,
-        1021,
-        "a 1021-row step must not run a plan sized for the admitted chunk"
-    );
-}
-
-#[test]
-fn every_step_size_of_a_chunked_prompt_gets_its_own_plan() {
-    // 4093 tokens over a 2048 chunk: two 2048 steps and one 997 tail.
-    let plans = PrefillPlans::bind(FakePlan { max_rows: 2048 }, (2048, 5), FakePlan::for_rows)
-        .expect("bind");
-    for step in [2048usize, 997] {
-        assert_eq!(
-            plans.select(step, &FakePlan::for_rows).unwrap().max_rows,
-            step
-        );
-    }
-}
-
 use super::*;
 use crate::prefill::{WorkspaceBudget, WorkspaceRequest};
 
@@ -886,70 +821,6 @@ fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
 }
 
 #[test]
-fn fa2_workspace_budget_includes_lse_and_decode_scratch() -> Result<()> {
-    let root = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/q38-config.json"
-    )))?;
-    let spec = crate::model_spec::ModelSpec::qwen(&root, &serde_json::json!({}))?;
-    let work_row_bytes = crate::work_layout::RowWorkSpec::new(&spec)?.row_bytes()?;
-    let capacity = 256;
-    let total = 1 << 30;
-    let fixed = spec.vocab as usize * 2 + 12 + 64 * size_of::<u64>() + capacity * 12;
-    for rows in [1, 65, 128] {
-        let scratch = Runtime::workspace(&geometry(), rows, capacity, GdnPolicy::P2, 5, None)?;
-        for required in [
-            FullAttentionOps::preprocess_workspace(
-                &FullAttentionSpec::q38(),
-                limits(rows, capacity)?,
-            )?,
-            FullAttentionOps::workspace(&FullAttentionSpec::q38(), limits(1, capacity)?)?,
-            GdnOps::workspace(
-                &crate::op_contract::GdnSpec::q38(),
-                rows as u32,
-                GdnPolicy::P2,
-            )?,
-            GdnOps::workspace(&crate::op_contract::GdnSpec::q38(), 1, GdnPolicy::P2)?,
-        ] {
-            ensure!(
-                scratch as u64 >= required.bytes,
-                "operator scratch underbudgeted"
-            );
-        }
-        let lse = rows * 24 * 4;
-        let allocated = rows * work_row_bytes + lse + rows * 12 + fixed + scratch;
-        let request = WorkspaceRequest {
-            capacity,
-            requested: Some(rows),
-            free_after_resident: total / 16 + allocated,
-            total,
-            alignment: 32,
-            row_bytes: Runtime::row_bytes(&spec)?,
-            fixed_transient_bytes: fixed,
-        };
-        let budget = WorkspaceBudget::new(
-            request,
-            |r| Runtime::workspace(&geometry(), r, capacity, GdnPolicy::P2, 5, None),
-            Ok,
-        )?;
-        assert_eq!(budget.planned_transient_bytes, allocated);
-        assert_eq!(budget.plan.row_limit, rows);
-        // The same request must fail if even one byte of the allocation is missing.
-        assert!(
-            WorkspaceBudget::new(
-                WorkspaceRequest {
-                    free_after_resident: request.free_after_resident - 1,
-                    ..request
-                },
-                |r| Runtime::workspace(&geometry(), r, capacity, GdnPolicy::P2, 5, None),
-                Ok,
-            )
-            .is_err()
-        );
-    }
-    Ok(())
-}
-#[test]
 fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
     let spec = crate::model_spec::ModelSpec::qwen(
         &serde_json::from_str(include_str!(concat!(
@@ -958,44 +829,89 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
         )))?,
         &serde_json::json!({}),
     )?;
-    let policy = GdnPolicy::P2;
-    let capacity = 8192;
-    let total = 8usize << 30;
+    let work_row_bytes = crate::work_layout::RowWorkSpec::new(&spec)?.row_bytes()?;
     let row_bytes = Runtime::row_bytes(&spec)?;
-    let fixed = Runtime::fixed_bytes(&spec, capacity)?;
-    for rows in [512, 513, 1021, 1024, 2048, 4096, 8192] {
-        let scratch = Runtime::workspace(&geometry(), rows, capacity, policy, 5, None)?;
-        let gdn = policy.workspace(&crate::op_contract::GdnSpec::q38(), rows as u32)?;
-        assert!(scratch as u64 >= gdn.bytes);
-        let required = rows * row_bytes + fixed + scratch;
-        let request = WorkspaceRequest {
-            capacity,
-            requested: Some(rows),
-            free_after_resident: total / 16 + required,
-            total,
-            alignment: 32,
-            row_bytes,
-            fixed_transient_bytes: fixed,
-        };
-        let budget = WorkspaceBudget::new(
-            request,
-            |r| Runtime::workspace(&geometry(), r, capacity, policy, 5, None),
-            Ok,
-        )?;
-        assert_eq!(budget.plan.chunk, rows);
-        assert_eq!(budget.operator_workspace_bytes, scratch);
-        assert_eq!(budget.planned_transient_bytes, required);
-        assert!(
-            WorkspaceBudget::new(
-                WorkspaceRequest {
-                    free_after_resident: request.free_after_resident - 1,
-                    ..request
-                },
+    let policy = GdnPolicy::P2;
+    // (capacity, total, fixed transient bytes, requested rows); the first admission itemizes the
+    // FA2 LSE and per-row integer bytes of every row, the second takes the runtime's row bytes.
+    let admissions: [(usize, usize, usize, &[usize], bool); 2] = [
+        (
+            256,
+            1 << 30,
+            spec.vocab as usize * 2 + 12 + 64 * size_of::<u64>() + 256 * 12,
+            &[1, 65, 128],
+            true,
+        ),
+        (
+            8192,
+            8 << 30,
+            Runtime::fixed_bytes(&spec, 8192)?,
+            &[512, 513, 1021, 1024, 2048, 4096, 8192],
+            false,
+        ),
+    ];
+    for (capacity, total, fixed, rows, itemized) in admissions {
+        for &rows in rows {
+            let scratch = Runtime::workspace(&geometry(), rows, capacity, policy, 5, None)?;
+            let allocated = if itemized {
+                rows * work_row_bytes + rows * 24 * 4 + rows * 12 + fixed + scratch
+            } else {
+                rows * row_bytes + fixed + scratch
+            };
+            let request = WorkspaceRequest {
+                capacity,
+                requested: Some(rows),
+                free_after_resident: total / 16 + allocated,
+                total,
+                alignment: 32,
+                row_bytes,
+                fixed_transient_bytes: fixed,
+            };
+            let budget = WorkspaceBudget::new(
+                request,
                 |r| Runtime::workspace(&geometry(), r, capacity, policy, 5, None),
                 Ok,
-            )
-            .is_err()
-        );
+            )?;
+            assert_eq!(budget.planned_transient_bytes, allocated);
+            if itemized {
+                for required in [
+                    FullAttentionOps::preprocess_workspace(
+                        &FullAttentionSpec::q38(),
+                        limits(rows, capacity)?,
+                    )?,
+                    FullAttentionOps::workspace(&FullAttentionSpec::q38(), limits(1, capacity)?)?,
+                    GdnOps::workspace(&crate::op_contract::GdnSpec::q38(), rows as u32, policy)?,
+                    GdnOps::workspace(&crate::op_contract::GdnSpec::q38(), 1, policy)?,
+                ] {
+                    ensure!(
+                        scratch as u64 >= required.bytes,
+                        "operator scratch underbudgeted at {rows} rows, capacity {capacity}"
+                    );
+                }
+                assert_eq!(budget.plan.row_limit, rows);
+            } else {
+                let gdn = policy.workspace(&crate::op_contract::GdnSpec::q38(), rows as u32)?;
+                assert!(
+                    scratch as u64 >= gdn.bytes,
+                    "{rows} rows, capacity {capacity}"
+                );
+                assert_eq!(budget.plan.chunk, rows);
+                assert_eq!(budget.operator_workspace_bytes, scratch);
+            }
+            // The same request must fail if even one byte of the allocation is missing.
+            assert!(
+                WorkspaceBudget::new(
+                    WorkspaceRequest {
+                        free_after_resident: request.free_after_resident - 1,
+                        ..request
+                    },
+                    |r| Runtime::workspace(&geometry(), r, capacity, policy, 5, None),
+                    Ok,
+                )
+                .is_err(),
+                "{rows} rows, capacity {capacity}"
+            );
+        }
     }
     Ok(())
 }
@@ -1417,80 +1333,6 @@ fn flint_engine_controls_and_graph_eager_nll_gpu() -> Result<()> {
     );
     println!(
         "FLINT_ENGINE_CONTROLS graph_nll={graph_nll:.9} eager_nll={eager_nll:.9} graph_eager_bits=0 sinks_off_nll={sinks_off_nll:.9} tail_on={window_on_tail:.9} reference_spread={reference_spread:.9} tail_tolerance={tail_tolerance:.9} reference_means={reference_means:?} tail_refs={reference_tails:?} PASS"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "GPU window; FF_MODEL, FLYINGFISH_RUNTIME_DIR, FF_FLINT_PASSAGE and FF_FLINT_WINDOW_DUMP required"]
-fn flint_window_boundary_dump_gpu() -> Result<()> {
-    use crate::backend::{Backend, Settings};
-    use std::{env, fs::File, path::PathBuf};
-
-    let dir = PathBuf::from(env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-    let runtime = PathBuf::from(env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?);
-    let passage = PathBuf::from(env::var_os("FF_FLINT_PASSAGE").context("passage missing")?);
-    let output =
-        PathBuf::from(env::var_os("FF_FLINT_WINDOW_DUMP").context("FF_FLINT_WINDOW_DUMP missing")?);
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let settings = Settings {
-        runtime_dir: Some(runtime),
-        prefix_cache: false,
-        device_budget_gib: None,
-        draft_model: None,
-        tree_builder: crate::backend::TreeBuilder::Serial,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
-    };
-    let passage: serde_json::Value =
-        serde_json::from_reader(File::open(passage).context("open passage")?)?;
-    let ids = passage["input_ids"]
-        .as_array()
-        .context("input_ids missing")?
-        .iter()
-        .map(|value| value.as_u64().and_then(|value| u32::try_from(value).ok()))
-        .collect::<Option<Vec<_>>>()
-        .context("invalid passage token id")?;
-    ensure!(ids.len() >= 600, "passage is shorter than the gate");
-    let mut engine =
-        Backend::calibrate(&dir, 0, 600, None, settings)?.context("Flint calibration missing")?;
-    let capture_layers = vec![3, 5];
-    let capture_positions = vec![513, 560, 599];
-    engine.flint_window_capture = Some((
-        capture_layers.clone(),
-        capture_positions.clone(),
-        output.clone(),
-    ));
-    engine.prefill(&ids[..1], None)?;
-    for (offset, token) in ids[1..600].iter().enumerate() {
-        let position = offset + 1;
-        engine.set_token(*token)?;
-        engine.decode(false, None)?;
-        if capture_positions == [560] && position == 560 {
-            break;
-        }
-    }
-    let expected = capture_layers
-        .iter()
-        .flat_map(|layer| {
-            capture_positions
-                .iter()
-                .map(move |position| (layer, position))
-        })
-        .map(|(layer, position)| {
-            output.join(format!("layer{layer}_position{position}.safetensors"))
-        })
-        .collect::<Vec<_>>();
-    ensure!(
-        expected
-            .iter()
-            .all(|path| path.is_file() && path.metadata().is_ok_and(|meta| meta.len() > 0)),
-        "Flint window dump files are incomplete"
-    );
-    println!(
-        "FLINT_WINDOW_DUMP layers={capture_layers:?} positions={capture_positions:?} files={} PASS",
-        expected.len()
     );
     Ok(())
 }

@@ -2280,7 +2280,6 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
     let mut engine = Engine {
         capture_fail_after_layer: None,
         capture_fail_stage: None,
-        flint_window_capture: None,
         hc: Some(runtime),
         glm_dsa: None,
         deepseek_mixer: None,

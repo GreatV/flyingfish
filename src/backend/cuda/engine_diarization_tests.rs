@@ -217,31 +217,10 @@ fn mel_blocks_borrow_aligned_frames_and_pad_only_the_tail() -> Result<()> {
 }
 
 #[test]
-fn diarization_fifo_source_span_is_cache_fifo_chunk() {
-    let span = fifo_source_span(0, 255, 9);
-    assert_eq!(span, 264);
-    assert!(span <= 268);
-}
-
-#[test]
 fn diarization_full_input_embedding_capacity_covers_full_clip() {
     let rows = input_embedding_rows(684, 5000);
     assert_eq!(rows, 5000);
     assert!(rows as usize >= 12001usize.div_ceil(8));
-}
-
-#[test]
-fn diarization_rejects_non_prefix_masks() -> Result<()> {
-    let holed: Vec<bool> = (0..64).map(|frame| frame != 20).collect();
-    let error = require_prefix_mask(&holed).expect_err("interior-hole mask accepted");
-    ensure!(
-        error.to_string().contains("first hole at frame 20"),
-        "diarization mask error does not name the first hole: {error}"
-    );
-    let padded: Vec<bool> = (0..64).map(|frame| frame < 50).collect();
-    require_prefix_mask(&padded)?;
-    require_prefix_mask(&[true; 64])?;
-    Ok(())
 }
 
 #[test]

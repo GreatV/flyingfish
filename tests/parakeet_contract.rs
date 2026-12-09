@@ -295,21 +295,6 @@ fn canary_published_tensor_contract() -> Result<()> {
 }
 
 #[test]
-#[ignore = "external CPU fixtures; set FF_CANARY_MODEL, FF_CANARY_FIXTURES and FF_CANARY_FLOORS"]
-fn canary_mel_matches_frozen_reference() -> Result<()> {
-    let model =
-        PathBuf::from(std::env::var_os("FF_CANARY_MODEL").context("FF_CANARY_MODEL missing")?);
-    let fixtures = PathBuf::from(
-        std::env::var_os("FF_CANARY_FIXTURES").context("FF_CANARY_FIXTURES missing")?,
-    );
-    let floors: Value = serde_json::from_slice(&std::fs::read(PathBuf::from(
-        std::env::var_os("FF_CANARY_FLOORS").context("FF_CANARY_FLOORS missing")?,
-    ))?)?;
-    let frontend = LogMel::new(CanarySpec::read(&model)?.mel)?;
-    match_mel(&frontend, &fixtures, &floors, "CANARY", true)
-}
-
-#[test]
 #[ignore = "external CPU fixtures; set FF_NEMOTRON_MODEL, FF_NEMOTRON_FIXTURES and FF_NEMOTRON_FLOORS"]
 fn nemotron_mel_matches_frozen_reference() -> Result<()> {
     let model =

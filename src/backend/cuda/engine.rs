@@ -117,7 +117,7 @@ mod recurrent;
 #[path = "engine_vision.rs"]
 pub mod vision_runtime;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 pub(crate) use super::state::Kv;
 
 pub struct Engine {
@@ -126,8 +126,6 @@ pub struct Engine {
     capture_fail_after_layer: Option<(usize, usize)>,
     #[cfg(test)]
     capture_fail_stage: Option<CaptureFault>,
-    #[cfg(test)]
-    flint_window_capture: Option<(Vec<usize>, Vec<usize>, PathBuf)>,
     forward_rows: std::collections::BTreeSet<usize>,
     graphs: Vec<Graph>,
     closure: Rc<super::closure::Closure>,

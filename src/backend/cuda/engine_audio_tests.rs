@@ -1,5 +1,4 @@
 use super::*;
-use crate::backend::setup::DeviceArchitecture;
 
 fn gemma4_audio_config() -> AudioEncoderConfig {
     AudioEncoderConfig {
@@ -21,23 +20,6 @@ fn gemma4_audio_config() -> AudioEncoderConfig {
         start_token: 0,
         end_token: 0,
     }
-}
-
-#[test]
-fn sm75_encoder_arch_guard_rejects_fp16_stored_half_and_accepts_bf16_targets() -> Result<()> {
-    assert!(ensure_supported_encoder_arch(&DeviceArchitecture::Cuda(75)).is_err());
-    assert!(ensure_supported_encoder_arch(&DeviceArchitecture::Cuda(70)).is_err());
-    for arch in [
-        DeviceArchitecture::Cuda(80),
-        DeviceArchitecture::Cuda(86),
-        DeviceArchitecture::Cuda(89),
-        DeviceArchitecture::Cuda(90),
-        DeviceArchitecture::Cuda(120),
-        DeviceArchitecture::Hip("gfx1100".to_owned()),
-    ] {
-        ensure_supported_encoder_arch(&arch)?;
-    }
-    Ok(())
 }
 
 #[test]

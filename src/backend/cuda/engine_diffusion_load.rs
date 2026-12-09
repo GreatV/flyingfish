@@ -681,8 +681,6 @@ impl Engine {
             #[cfg(test)]
             capture_fail_stage: None,
             #[cfg(test)]
-            flint_window_capture: None,
-            #[cfg(test)]
             moe_test_ffn: None,
             #[cfg(test)]
             flint_legacy_overflow_prefill: false,
