@@ -1845,7 +1845,9 @@ fn linked_mesh_case(
     let frame: [[f32; 4]; 4] = serde_json::from_value(observations["matrix"].clone())?;
     let device = Device::new(0)?;
     let budget = || -> Result<usize> {
-        let (free, total) = device.ctx.mem_get_info()?;
+        // The envelope is derived from the sensed available: a unified pool's raw free bytes move with the page
+        // cache and with other consumers.
+        let (free, total, _) = device.pool_memory()?;
         let envelope = total.saturating_sub(total / 4);
         envelope
             .checked_sub(total - free)
