@@ -87,10 +87,10 @@ pub(crate) struct H3Budget {
 impl H3Budget {
     pub(crate) fn sample(d: &Device) -> Result<Self> {
         d.ctx.synchronize()?;
-        let (device_free, device_total, device_credit) = d.pool_memory()?;
+        let (device_free, device_total, _) = d.pool_memory()?;
         let device_granularity = stored_allocation_granularity(d)?;
         if d.unified_pool()? {
-            return Self::from_pool(device_free, device_total, device_granularity, device_credit);
+            return Self::from_pool(device_free, device_total, device_granularity);
         }
         let host_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Self::from_measured(
@@ -143,10 +143,9 @@ impl H3Budget {
         pool_free: usize,
         total: usize,
         device_granularity: usize,
-        device_credit: usize,
     ) -> Result<Self> {
         ensure!(
-            device_credit <= pool_free && pool_free <= total && device_granularity > 0,
+            pool_free <= total && device_granularity > 0,
             "invalid H3 pool sample: free={pool_free} total={total} granule={device_granularity}"
         );
         let device_reserve = crate::prefill::device_reserve(total);
@@ -155,20 +154,29 @@ impl H3Budget {
                 "pool free {pool_free} is below device reserve {device_reserve} (total {total})"
             )
         })?;
-        let host_available = pool_free - device_credit;
-        let host_reserve = device_reserve.min(host_available);
         Ok(Self {
             device_total: total,
             device_initial_free: pool_free,
             device_reserve,
             device_remaining: remaining,
             device_granularity,
-            host_initial_available: host_available,
-            host_reserve,
-            host_remaining: host_available - host_reserve,
+            host_initial_available: pool_free,
+            host_reserve: device_reserve,
+            host_remaining: remaining,
             unified_pool: true,
             pooled_host_charged: 0,
         })
+    }
+
+    pub(super) fn host_available_after_bind(&self, d: &Device, pool_free: usize) -> Result<usize> {
+        if self.unified_pool && d.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(121)
+        {
+            Ok(pool_free)
+        } else {
+            Ok(usize::try_from(crate::backend::setup::host_memory(
+                Path::new("/"),
+            )?)?)
+        }
     }
 
     pub(crate) fn device_limit(&self) -> usize {

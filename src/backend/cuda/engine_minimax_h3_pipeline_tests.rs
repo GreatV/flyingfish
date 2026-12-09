@@ -2618,7 +2618,7 @@ fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
             ..stage
         },
     ];
-    let mut budget = H3Budget::from_pool(19_287_261_184, 129_452_814_336, page, 0)?;
+    let mut budget = H3Budget::from_pool(19_287_261_184, 129_452_814_336, page)?;
     assert_eq!(budget.device_reserve, 8_090_800_896);
     budget.charge_device("vision_tower", 1_191_182_336)?;
     budget.charge_host("image_request_host", 94_193_664)?;
@@ -2683,7 +2683,7 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
     let admit_ffn = |available| -> Result<_> {
         let total = 4096;
         let mut budget =
-            H3Budget::from_pool(crate::prefill::device_reserve(total) + available, total, 4, 0)?;
+            H3Budget::from_pool(crate::prefill::device_reserve(total) + available, total, 4)?;
         let initial = budget.charge_device("image_dit_initial_ffn", 12)?;
         let alias = FfnPlan {
             chunk: 1,
