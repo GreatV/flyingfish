@@ -1983,6 +1983,8 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
 }
 
 include!("flash_prefill_tests.rs");
+include!("flash_prefill_tests_turing.rs");
+include!("flash_prefill_tests_d256.rs");
 
 include!("flash_reference_tests.rs");
 
