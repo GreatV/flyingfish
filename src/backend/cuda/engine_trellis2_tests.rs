@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{BufRead, Read, Write};
 
 #[test]
 fn sampler_live_reserved_in_attention_split() -> Result<()> {
@@ -2349,6 +2350,266 @@ fn trellis_image_mesh_bytes_gpu() -> Result<()> {
         mesh.vertices.len(),
         mesh.faces.len(),
         mesh.material.len()
+    );
+    Ok(())
+}
+
+/// The holder child: this test binary run again with FF_POOL_HOLDER_BYTES set. It allocates that many bytes on the
+/// device, prints HELD, waits for one line on stdin, then frees them and exits. The harness prints its "test <name>
+/// ... " prefix on the same line, so the parent takes the line that ends with HELD.
+fn spawn_pool_holder(
+    bytes: usize,
+) -> Result<(
+    std::process::Child,
+    std::io::BufReader<std::process::ChildStdout>,
+)> {
+    let name = concat!(
+        module_path!(),
+        "::loads_count_their_own_allocations_when_free_rises_gpu"
+    );
+    let name = name.split_once("::").context("module path")?.1;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FF_POOL_HOLDER_BYTES", bytes.to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut reader = std::io::BufReader::new(child.stdout.take().context("holder stdout")?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            let status = child.wait()?;
+            anyhow::bail!("pool holder exited with {status} before signalling");
+        }
+        if line.trim_end().ends_with("HELD") {
+            return Ok((child, reader));
+        }
+    }
+}
+
+/// Runs one load on its own thread while a child process holds `held` bytes on the device. The child releases them
+/// once the load has allocated `threshold` bytes in this process's default memory pool, so the pool's free bytes rise
+/// between the load's two readings. `load` builds the load's device and calls `ready` just before the loader. Returns
+/// the load's value and the pool's free bytes around it, after at most three attempts.
+fn with_rising_free<T, L>(
+    probe: &Device,
+    held: usize,
+    threshold: usize,
+    load: &L,
+) -> Result<(T, usize, usize)>
+where
+    T: Send,
+    L: Fn(&dyn Fn()) -> Result<T> + Sync,
+{
+    for _ in 0..3 {
+        let (mut child, mut reader) = spawn_pool_holder(held)?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<T>>();
+        let (result, rose, free_before) = std::thread::scope(|scope| {
+            // The worker owns both senders, so a panic in the load ends the parent's wait.
+            let worker = scope.spawn(move || {
+                let _ = done_tx.send(load(&move || {
+                    let _ = ready_tx.send(());
+                }));
+            });
+            ready_rx
+                .recv()
+                .context("load thread ended before its first reading")?;
+            let used_before = probe.memory_used()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if probe.memory_used()? >= used_before.saturating_add(threshold) {
+                    break;
+                }
+                match done_rx.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("load thread panicked"))?;
+                        anyhow::bail!("load thread ended without a result");
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Ok(Ok(_)) => {
+                        anyhow::bail!("the load ended before it allocated {threshold} bytes")
+                    }
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "the load did not allocate {threshold} bytes"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let (free_before, _) = probe.ctx.mem_get_info()?;
+            child
+                .stdin
+                .take()
+                .context("holder stdin")?
+                .write_all(b"\n")?;
+            let mut rose = false;
+            let result = loop {
+                match done_rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let (free, _) = probe.ctx.mem_get_info()?;
+                        rose |= free >= free_before + held / 2;
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("load thread panicked"))?;
+                        anyhow::bail!("load thread ended without a result");
+                    }
+                }
+            };
+            Ok::<_, anyhow::Error>((result, rose, free_before))
+        })?;
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest)?;
+        let status = child.wait()?;
+        ensure!(status.success(), "pool holder exited with {status}");
+        let (free_after, _) = probe.ctx.mem_get_info()?;
+        if rose && free_after > free_before {
+            return Ok((result?, free_before, free_after));
+        }
+    }
+    anyhow::bail!("the pool's free bytes did not rise across the load in three attempts")
+}
+
+#[ignore = "unified pool, GPU, published weights: FF_TRELLIS2_SS_CHECKPOINT FF_DINOV2_MODEL FF_CLIP_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR; FF_POOL_HOLDER_BYTES selects the holder child"]
+#[test]
+fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
+    if let Some(bytes) = std::env::var_os("FF_POOL_HOLDER_BYTES") {
+        let device = Device::new(0)?;
+        let held = device
+            .stream
+            .alloc_zeros::<u8>(bytes.to_string_lossy().parse::<usize>()?)?;
+        device.stream.synchronize()?;
+        println!("HELD");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        drop(held);
+        device.stream.synchronize()?;
+        return Ok(());
+    }
+    let probe = Device::new(0)?;
+    if !probe.unified_pool()? {
+        println!(
+            "SKIP loads_count_their_own_allocations_when_free_rises_gpu: the pool is not unified"
+        );
+        return Ok(());
+    }
+    let path = |name: &str| -> Result<std::path::PathBuf> {
+        std::env::var_os(name)
+            .map(std::path::PathBuf::from)
+            .with_context(|| format!("{name} missing"))
+    };
+    let checkpoint = path("FF_TRELLIS2_SS_CHECKPOINT")?;
+    let dinov2 = path("FF_DINOV2_MODEL")?;
+    let clip = path("FF_CLIP_MODEL")?;
+    let dinov3 = path("FF_TRELLIS2_DINO")?;
+    let runtime = path("FLYINGFISH_RUNTIME_DIR")?;
+    std::fs::create_dir_all(&runtime)?;
+    let (_, total) = probe.ctx.mem_get_info()?;
+    let limit = total - total / 8;
+    let held = 8usize << 30;
+    let mut defects = 0usize;
+
+    let ((), ss_before, ss_after) =
+        with_rising_free(&probe, held, 1 << 30, &|ready: &dyn Fn()| -> Result<()> {
+            let device = Device::new(0)?;
+            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                std::rc::Rc::new(super::super::closure::Closure::new(
+                    false,
+                    "pool rise".into(),
+                )),
+            )?;
+            ready();
+            TrellisSsFlow::load(&device, &mut blas, &checkpoint, 1029, limit)?;
+            Ok(())
+        })?;
+    println!("POOL_RISE load=ss_flow free_before={ss_before} free_after={ss_after} result=PASS");
+
+    let (hi3d, hi3d_before, hi3d_after) = with_rising_free(
+        &probe,
+        held,
+        1 << 30,
+        &|ready: &dyn Fn()| -> Result<usize> {
+            let device = Device::new(0)?;
+            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                std::rc::Rc::new(super::super::closure::Closure::new(
+                    false,
+                    "pool rise".into(),
+                )),
+            )?;
+            ready();
+            Ok(crate::backend::Hi3DImageConditioner::load(
+                &device, &mut blas, &dinov2, &clip, limit,
+            )?
+            .allocated_bytes)
+        },
+    )?;
+    let hi3d_ok = hi3d >= 256 << 20;
+    defects += usize::from(!hi3d_ok);
+    println!(
+        "POOL_RISE load=hi3d_conditioner free_before={hi3d_before} free_after={hi3d_after} allocated_bytes={hi3d} result={}",
+        if hi3d_ok { "PASS" } else { "DEFECT" }
+    );
+
+    let (trellis, trellis_before, trellis_after) = with_rising_free(
+        &probe,
+        held,
+        512 << 20,
+        &|ready: &dyn Fn()| -> Result<usize> {
+            let device = Device::new(0)?;
+            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                std::rc::Rc::new(super::super::closure::Closure::new(
+                    false,
+                    "pool rise".into(),
+                )),
+            )?;
+            ready();
+            Ok(crate::backend::TrellisImageConditioner::load(
+                &device,
+                &mut blas,
+                &dinov3,
+                512,
+                &[],
+                limit,
+            )?
+            .allocated_bytes)
+        },
+    )?;
+    let trellis_ok = trellis >= 256 << 20;
+    defects += usize::from(!trellis_ok);
+    println!(
+        "POOL_RISE load=trellis_conditioner free_before={trellis_before} free_after={trellis_after} allocated_bytes={trellis} result={}",
+        if trellis_ok { "PASS" } else { "DEFECT" }
+    );
+
+    ensure!(
+        defects == 0,
+        "a load did not count its own allocations while the pool's free bytes rose"
     );
     Ok(())
 }

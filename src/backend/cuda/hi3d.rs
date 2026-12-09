@@ -56,7 +56,13 @@ impl Hi3DImageConditioner {
             .map_err(|_| anyhow::anyhow!("image encoder count mismatch"))?;
         let context = device.stream.alloc_zeros(2917 * 2048)?;
         let (free_after, _) = device.ctx.mem_get_info()?;
-        let allocated_bytes = free_before.saturating_sub(free_after);
+        // One pool shared with the host: the bytes this load allocated from the default memory pool.
+        let allocated_bytes = if device.unified_pool()? {
+            device.stream.synchronize()?;
+            device.memory_used()?.saturating_sub(used_before)
+        } else {
+            free_before.saturating_sub(free_after)
+        };
         ensure!(
             allocated_bytes <= limit,
             "image conditioner exceeded whole-request device limit"

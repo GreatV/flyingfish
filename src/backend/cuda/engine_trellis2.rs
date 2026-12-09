@@ -459,7 +459,13 @@ impl TrellisSsFlow {
                 .collect::<Result<Vec<_>>>()?,
         };
         let (free_after, _) = device.ctx.mem_get_info()?;
-        let used = free_before - free_after;
+        // One pool shared with the host: the bytes this load allocated from the default memory pool.
+        let used = if device.unified_pool()? {
+            device.stream.synchronize()?;
+            device.memory_used()?.saturating_sub(used_before)
+        } else {
+            free_before - free_after
+        };
         ensure!(
             used <= limit,
             "SS flow used {used} device bytes under a {limit}-byte whole-request limit"
