@@ -303,7 +303,7 @@ pub fn transcribe(
 ) -> Result<MultitalkerTranscription> {
     let spec = MultitalkerSpec::read(nemo)?;
     let device = crate::backend::cuda::Device::new(options.device)?;
-    let model = Multitalker::load(nemo, &device)?;
+    let model = Multitalker::load_in(nemo, &device, Some(&options.runtime_dir))?;
     let frame_seconds =
         spec.window_stride * f64::from(spec.frame_splicing) * f64::from(spec.subsampling_factor);
     ensure!(

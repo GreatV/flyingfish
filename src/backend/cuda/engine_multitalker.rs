@@ -165,9 +165,13 @@ pub struct Multitalker {
 
 impl Multitalker {
     pub fn load(nemo: &Path, device: &Device) -> Result<Self> {
+        Self::load_in(nemo, device, None)
+    }
+
+    pub(crate) fn load_in(nemo: &Path, device: &Device, runtime: Option<&Path>) -> Result<Self> {
         let spec = MultitalkerSpec::read(nemo)?;
         spec.validate()?;
-        let encoder = ParakeetEncoder::load_multitalker(nemo, device)?;
+        let encoder = ParakeetEncoder::load_multitalker_in(nemo, device, runtime)?;
         let checkpoint = MappedCheckpoint::open_nemo(nemo)?;
         let window = checkpoint.f32_tensor("preprocessor.featurizer.window", &[400])?;
         let fb = checkpoint.f32_tensor("preprocessor.featurizer.fb", &[1, 128, 257])?;

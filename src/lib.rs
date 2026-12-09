@@ -12,6 +12,20 @@ pub struct RunOptions {
     pub verbose: bool,
 }
 
+impl RunOptions {
+    pub fn resolve_runtime_dir(
+        given: Option<&std::path::Path>,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        if let Some(path) = given.filter(|path| !path.as_os_str().is_empty()) {
+            return Ok(path.to_path_buf());
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("HOME is unset or empty"))?;
+        Ok(std::path::PathBuf::from(home).join(".flyingfish"))
+    }
+}
+
 pub mod audio;
 pub mod backend;
 pub mod bench;
