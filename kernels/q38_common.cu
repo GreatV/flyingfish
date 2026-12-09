@@ -2278,6 +2278,17 @@ extern "C" __global__ __launch_bounds__(256) void layer_norm_modulate_silu_f16(
         width, width, 0, 1, width, 0, 1, eps, modulation);
 }
 
+// The nine row values of one thread in half form: five half2 registers. i is a compile-time constant in the
+// unrolled loops of layer_norm_row_f16.
+__device__ __forceinline__ float packed_row_value(const __half2 (&packed)[5], int i) {
+    return (i & 1) ? __high2float(packed[i >> 1]) : __low2float(packed[i >> 1]);
+}
+
+__device__ __forceinline__ void packed_row_store(__half2 (&packed)[5], int i, __half value) {
+    packed[i >> 1] = (i & 1) ? __halves2half2(__low2half(packed[i >> 1]), value)
+                             : __halves2half2(value, __ushort_as_half(0));
+}
+
 template <int UPDATE, bool BIAS_FILL = false>
 __device__ __forceinline__ void layer_norm_row_f16(
     __half* hidden, const __half* projected, const float* modulation,
@@ -2294,6 +2305,10 @@ __device__ __forceinline__ void layer_norm_row_f16(
         if (blockIdx.x >= rows) return;
     }
     const uint64_t base = uint64_t(blockIdx.x) * width;
+    // The fused gated producer keeps the nine row values as the halves the first loop computed, in five half2
+    // registers; the other instantiations keep them as F32.
+    constexpr bool PACKED = BIAS_FILL && UPDATE == 1;
+    __half2 packed[5];
     float values[9];
     float sum = 0.0f;
 #pragma unroll
@@ -2310,8 +2325,13 @@ __device__ __forceinline__ void layer_norm_row_f16(
                 value = __float2half_rn(__fadd_rn(__half2float(value), __half2float(delta)));
                 hidden[base + d] = value;
             }
-            values[i] = __half2float(value);
-            sum = __fadd_rn(sum, values[i]);
+            if constexpr (PACKED) {
+                packed_row_store(packed, i, value);
+                sum = __fadd_rn(sum, packed_row_value(packed, i));
+            } else {
+                values[i] = __half2float(value);
+                sum = __fadd_rn(sum, values[i]);
+            }
         }
     }
     __shared__ float partial[8];
@@ -2321,7 +2341,10 @@ __device__ __forceinline__ void layer_norm_row_f16(
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
         if (threadIdx.x + 256 * i < width) {
-            const float delta = __fsub_rn(values[i], mean);
+            float current;
+            if constexpr (PACKED) current = packed_row_value(packed, i);
+            else current = values[i];
+            const float delta = __fsub_rn(current, mean);
             variance = __fadd_rn(variance, __fmul_rn(delta, delta));
         }
     }
@@ -2331,7 +2354,10 @@ __device__ __forceinline__ void layer_norm_row_f16(
     for (int i = 0; i < 9; ++i) {
         const uint32_t d = threadIdx.x + 256 * i;
         if (d < width) {
-            float normalized = __fmul_rn(__fsub_rn(values[i], mean), inv);
+            float current;
+            if constexpr (PACKED) current = packed_row_value(packed, i);
+            else current = values[i];
+            float normalized = __fmul_rn(__fsub_rn(current, mean), inv);
             if constexpr (UPDATE == 1) normalized = __fmaf_rn(normalized, weight[d], bias[d]);
             __half value = __float2half_rn(normalized);
             if constexpr (UPDATE != 1) {
