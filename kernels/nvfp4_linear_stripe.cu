@@ -1,3 +1,4 @@
+#define FF_NVFP4_SHARED_STRIPE
 #include "nvfp4_linear.cu"
 
 template <bool FourAccumulators>

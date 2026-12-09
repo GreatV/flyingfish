@@ -173,7 +173,7 @@ extern "C" __global__ void nvfp4_gemv_bf16(
     if (lane == 0) y[row] = nvfp4_round_word(acc);
 }
 
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || defined(FF_NVFP4_SHARED_STRIPE)
 extern "C" __global__ void nvfp4_gemv_ada_stripe(
         const uint8_t* __restrict__ w,
         const uint8_t* __restrict__ scales,

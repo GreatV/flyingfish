@@ -454,7 +454,7 @@ impl NvFp4Ops {
         use cudarc::driver::sys::CUfunction_attribute as F;
         let name = match sm {
             89 => "nvfp4_linear_stripe_tail",
-            120 | 121 => "nvfp4_linear_stripe",
+            80 | 120 | 121 => "nvfp4_linear_stripe",
             _ => return Ok(None),
         };
         let stripe = super::cubin::module(ctx, name)?;
