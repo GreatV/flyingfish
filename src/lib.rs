@@ -71,6 +71,7 @@ pub mod sampling;
 pub mod serve;
 pub mod sophon;
 pub mod spec;
+mod speech_config;
 pub mod tensors;
 #[cfg(test)]
 pub(crate) mod test_support;

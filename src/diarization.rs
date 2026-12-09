@@ -359,9 +359,7 @@ pub fn diarize(
 
 impl DiarizationSpec {
     pub fn read(directory: &Path) -> Result<Self> {
-        let root = serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
-        let processor =
-            serde_json::from_slice(&std::fs::read(directory.join("processor_config.json"))?)?;
+        let (root, processor) = crate::speech_config::read_configs(directory)?;
         let spec = Self::from_json(&root, &processor)?;
         spec.validate_checkpoint(&MappedCheckpoint::open(directory)?)?;
         Ok(spec)
