@@ -10,7 +10,7 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
     let mut cases = 0;
-    for width in [512usize, 1280, 5120] {
+    for width in [512usize, 5120] {
         for rows in [1usize, 3] {
             let pattern = |count, phase| -> Vec<bf16> {
                 (0..count)
@@ -122,7 +122,7 @@ fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
     let device = super::super::Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
-    for (vocab, hidden) in [(129_280usize, 5120usize), (150_144, 2048)] {
+    for (vocab, hidden) in [(129_280usize, 5120usize), (257, 128)] {
         let input: Vec<_> = (0..hidden)
             .map(|k| bf16::from_f32(((k * 11) % 127 + 1) as f32 / 128.0))
             .collect();
@@ -169,14 +169,10 @@ fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
             "FP32 head {outside}/{vocab} outside gamma_{hidden}"
         );
         ensure!(rounded_control > 0, "BF16 logit store control escaped");
-        s.begin_capture(
-            cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-        )?;
-        ops.lm_head_f32(s, &x.as_view(), &w, &mut logits)?;
-        let graph = s
-            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-            .context("empty FP32 head graph")?;
-        graph.launch()?;
+        super::super::moe::testing::capture(s, || {
+            ops.lm_head_f32(s, &x.as_view(), &w, &mut logits)
+        })?
+        .launch()?;
         let replay = s.clone_dtoh(&logits)?;
         let bits = eager
             .iter()

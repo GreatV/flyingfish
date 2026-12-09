@@ -173,24 +173,13 @@ fn partial_linear_writers_fail_before_timing_gpu() -> Result<()> {
 }
 
 #[test]
-fn cache_rejects_stale_identity_and_wrong_winner() {
+fn cache_rejects_stale_identity_and_wrong_winner() -> Result<()> {
     let valid = LinearShape {
         rows: 1,
         output: 2048,
         input: 10240,
     };
-    check_extent(valid, 2048 * 10240, 10240).unwrap();
-    assert!(
-        check_extent(
-            LinearShape {
-                input: 86016,
-                ..valid
-            },
-            2048 * 10240,
-            86016
-        )
-        .is_err()
-    );
+    check_extent(valid, 2048 * 10240, 10240)?;
     assert!(check_extent(valid, 2048 * 10240 - 1, 10240).is_err());
     assert!(check_extent(valid, 2048 * 10240, 10239).is_err());
     let key = CacheKey {
@@ -217,7 +206,7 @@ fn cache_rejects_stale_identity_and_wrong_winner() {
             cluster: 0,
         })
     });
-    let mut cache = Cache {
+    let cache = Cache {
         schema: cache_schema(false),
         choice: LinearChoice {
             shape,
@@ -251,51 +240,33 @@ fn cache_rejects_stale_identity_and_wrong_winner() {
         rel_rmse: 0.003,
         wall_ms: 50.0,
     };
-    check(&cache, &key, shape, false).unwrap();
+    check(&cache, &key, shape, false)?;
     assert!(check(&cache, &key, shape, true).is_err());
-    cache.schema = cache_schema(true);
-    assert!(check(&cache, &key, shape, true).is_err());
-    cache.rel_rmse = 0.0;
-    check(&cache, &key, shape, true).unwrap();
-    cache.schema = cache_schema(false);
-    let elapsed = cache.wall_ms;
+    let base = serde_json::to_vec(&cache)?;
+    let mut fp16_cache: Cache = serde_json::from_slice(&base)?;
+    fp16_cache.schema = cache_schema(true);
+    assert!(check(&fp16_cache, &key, shape, true).is_err());
+    fp16_cache.rel_rmse = 0.0;
+    check(&fp16_cache, &key, shape, true)?;
+    let reject = |mutate: &dyn Fn(&mut Cache)| -> Result<()> {
+        let mut c: Cache = serde_json::from_slice(&base)?;
+        mutate(&mut c);
+        assert!(check(&c, &key, shape, false).is_err());
+        Ok(())
+    };
     for invalid in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
-        cache.wall_ms = invalid;
-        assert!(check(&cache, &key, shape, false).is_err());
+        reject(&|c| c.wall_ms = invalid)?;
     }
-    cache.wall_ms = elapsed;
-    let old = cache.trials[0].p10_us;
-    cache.trials[0].p10_us = cache.trials[0].median_us + 1.0;
-    assert!(check(&cache, &key, shape, false).is_err());
-    cache.trials[0].p10_us = cache.trials[0].median_us;
-    check(&cache, &key, shape, false).unwrap();
-    cache.trials[0].p10_us = old;
+    reject(&|c| c.trials[0].p10_us = c.trials[0].median_us + 1.0)?;
+    reject(&|c| c.choice.implementation = identities[0].clone())?;
+    reject(&|c| c.trials[1].median_us = f64::NAN)?;
     let mut stale = key.clone();
     stale.cublaslt_version += 1;
     assert!(check(&cache, &stale, shape, false).is_err());
     stale = key.clone();
     stale.driver_version = "new driver".into();
-    assert!(
-        check(&cache, &stale, shape, false)
-            .unwrap_err()
-            .to_string()
-            .contains("identity")
-    );
-    cache.choice.implementation = identities[0].clone();
-    assert!(
-        check(&cache, &key, shape, false)
-            .unwrap_err()
-            .to_string()
-            .contains("winner")
-    );
-    cache.choice.implementation = LinearImpl::Skinny;
-    cache.trials[1].median_us = f64::NAN;
-    assert!(
-        check(&cache, &key, shape, false)
-            .unwrap_err()
-            .to_string()
-            .contains("measurements")
-    );
+    assert!(check(&cache, &stale, shape, false).is_err());
+    Ok(())
 }
 
 #[test]

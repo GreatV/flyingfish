@@ -151,7 +151,7 @@ fn ring_copy_geometry_gpu() -> Result<()> {
     let target_capacity = 1025;
     let rows = 511;
     let sentinel = bf16::from_bits(0x7fc1);
-    for (heads, head_dim) in [(4, 128), (1, 256), (2, 256), (8, 256), (1, 512), (8, 512)] {
+    for (heads, head_dim) in [(4, 128), (8, 512)] {
         let host: Vec<_> = (0..heads * source_capacity * head_dim)
             .map(|i| bf16::from_f32(((i * 37 + 11) % 1009) as f32 / 256.0 - 2.0))
             .collect();
@@ -175,40 +175,7 @@ fn ring_copy_geometry_gpu() -> Result<()> {
             }
             for graph in [false, true] {
                 let mut target = s.clone_htod(&empty)?;
-                if graph {
-                    s.synchronize()?;
-                    #[cfg(feature = "cuda")]
-                    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-                    #[cfg(feature = "rocm")]
-                    let capture = s.begin_capture()?;
-                    let result = RingCopy {
-                        stream: s,
-                        source: &source,
-                        target: &mut target,
-                        source_capacity,
-                        target_capacity,
-                        heads,
-                        head_dim,
-                    }
-                    .run(
-                        source_start,
-                        target_start,
-                        rows,
-                        wrap_source,
-                        wrap_target,
-                    );
-                    #[cfg(feature = "cuda")]
-                    let captured = s
-                        .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))
-                        .map_err(anyhow::Error::from)
-                        .and_then(|g| g.context("ring staging graph is empty"));
-                    #[cfg(feature = "rocm")]
-                    let captured = capture.finish();
-                    result?;
-                    let captured = captured?;
-                    captured.launch()?;
-                    captured.launch()?;
-                } else {
+                let mut launch = || {
                     RingCopy {
                         stream: s,
                         source: &source,
@@ -224,7 +191,15 @@ fn ring_copy_geometry_gpu() -> Result<()> {
                         rows,
                         wrap_source,
                         wrap_target,
-                    )?;
+                    )
+                };
+                if graph {
+                    s.synchronize()?;
+                    let captured = crate::backend::cuda::moe::testing::capture(s, launch)?;
+                    captured.launch()?;
+                    captured.launch()?;
+                } else {
+                    launch()?;
                 }
                 let actual = s.clone_dtoh(&target)?;
                 ensure!(

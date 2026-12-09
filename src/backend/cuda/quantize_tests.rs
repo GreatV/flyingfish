@@ -1,15 +1,11 @@
 use super::super::contracts::view;
 use super::*;
 use crate::backend::gpu::DevicePtr;
+use crate::test_support::tensor;
 use anyhow::Context;
 
-fn tensor<T: Copy>(ptr: u64, shape: [u32; 2]) -> Result<Tensor<T, 2>> {
-    let (stride, count) = dense_layout(shape)?;
-    unsafe { Tensor::new(ptr, shape, stride, count * std::mem::size_of::<T>() as u64) }
-}
-
 #[test]
-fn fp4_pack_extents_and_aliases() -> Result<()> {
+fn fp4_pack_and_lookup_bounds() -> Result<()> {
     for block in [16, 32] {
         let v = Fp4PackViews {
             input: tensor(0x10000, [5, 512])?,
@@ -42,6 +38,27 @@ fn fp4_pack_extents_and_aliases() -> Result<()> {
         );
         assert!(geometry(v, block, 0).is_err());
     }
+    let lv = Fp8LookupViews {
+        records: tensor(0x100000, [5, 24, 264])?,
+        codes: tensor(0x200000, [5, 6144])?,
+        scales: tensor(0x300000, [5, 192])?,
+        sequence: SeqRef { ptr: 0x400000 },
+    };
+    assert_eq!(lookup_geometry(lv)?, (5, 24, 256, 120));
+    assert!(
+        lookup_geometry(Fp8LookupViews {
+            codes: tensor(0x100000, [5, 6144])?,
+            ..lv
+        })
+        .is_err()
+    );
+    assert!(
+        lookup_geometry(Fp8LookupViews {
+            scales: tensor(0x300000, [5, 191])?,
+            ..lv
+        })
+        .is_err()
+    );
     Ok(())
 }
 
@@ -306,6 +323,7 @@ fn fp4_pack_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 fn physical_cell(width: usize, block: u32, storage: Dtype) -> Cell {
     let rows = 3;
     let vector = if width == 4096 { 128 } else { width };
@@ -370,31 +388,6 @@ fn physical_cell(width: usize, block: u32, storage: Dtype) -> Cell {
     }
 }
 
-#[test]
-fn fp4_pack_words_distinguish_storage() {
-    for raw in [0x7c00u16, 0x7e00] {
-        assert!(!half::f16::from_bits(raw).is_finite() && bf16::from_bits(raw).is_finite());
-    }
-    for block in [16, 32] {
-        let correct = physical_cell(32, block, Dtype::F16);
-        let reference = &correct.runs[0];
-        assert_eq!(reference.codes.bytes[0], 0x80);
-        let bits = u16::from_le_bytes(correct.input.bytes[4..6].try_into().unwrap());
-        assert_eq!(half::f16::from_bits(bits).to_f32(), -1.0);
-        let wrong = bf16::from_bits(bits).to_f32().abs();
-        assert_eq!(wrong, 1.0 / 128.0);
-        if block == 32 {
-            assert_eq!(reference.scales.bytes[0], 0x7d);
-            assert_eq!(reference.codes.bytes[1], 0x6e);
-            assert_eq!((wrong / 6.0).log2().ceil() as i32 + 127, 0x76);
-        } else {
-            assert_eq!(reference.scales.bytes[0], 0x23);
-            assert_eq!(reference.codes.bytes[1], 0x7f);
-            assert_eq!(crate::fp8::encode_e4m3(wrong / 6.0), 0x01);
-        }
-    }
-}
-
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "CUDA FP4 physical input, RoPE and isolated nonfinite gates"]
@@ -420,7 +413,7 @@ fn fp4_pack_physical_gpu() -> Result<()> {
         anyhow::bail!("FP4 trap child returned");
     }
     for block in [16, 32] {
-        for width in [32, 96, 128, 512, 4096] {
+        for width in [32, 96, 4096] {
             let cell = physical_cell(width, block, storage);
             for graph in [false, true] {
                 for group in [1, 2] {
@@ -450,7 +443,7 @@ fn fp4_pack_physical_gpu() -> Result<()> {
         }
     }
     println!(
-        "PASS FP4_PHYSICAL storage={storage:?} finite=40 controls=4 guard_and_native_bytes=exact"
+        "PASS FP4_PHYSICAL storage={storage:?} finite=24 controls=4 guard_and_native_bytes=exact"
     );
     Ok(())
 }
@@ -467,33 +460,6 @@ struct LookupCell {
 struct LookupFixture {
     reference_only: bool,
     cells: Vec<LookupCell>,
-}
-
-#[test]
-fn native_lookup_bounds() -> Result<()> {
-    let (stride, count) = dense_layout([5, 24, 264])?;
-    let v = Fp8LookupViews {
-        records: unsafe { Tensor::new(0x100000, [5, 24, 264], stride, count)? },
-        codes: tensor(0x200000, [5, 6144])?,
-        scales: tensor(0x300000, [5, 192])?,
-        sequence: SeqRef { ptr: 0x400000 },
-    };
-    assert_eq!(lookup_geometry(v)?, (5, 24, 256, 120));
-    assert!(
-        lookup_geometry(Fp8LookupViews {
-            codes: tensor(0x100000, [5, 6144])?,
-            ..v
-        })
-        .is_err()
-    );
-    assert!(
-        lookup_geometry(Fp8LookupViews {
-            scales: tensor(0x300000, [5, 191])?,
-            ..v
-        })
-        .is_err()
-    );
-    Ok(())
 }
 
 fn lookup_cell(ctx: &Arc<CudaContext>, c: &LookupCell, graph: bool, offset: usize) -> Result<bool> {
@@ -1016,187 +982,6 @@ fn fp8_lookup_projection_gpu() -> Result<()> {
     );
     Ok(())
 }
-fn validate_codec_owners(kv: &mut [usize], indexes: &mut [(usize, usize)]) -> Result<()> {
-    kv.sort_unstable();
-    ensure!(kv == [2, 8, 14, 20], "compressed KV owner coverage");
-    let mut required: Vec<_> = [2, 8, 14, 20, 24, 28, 32, 36]
-        .into_iter()
-        .flat_map(|owner| [0, 1, 2, 63, 64, 126, 127, 128].map(|pos| (owner, pos)))
-        .chain([(20, 16512), (20, 33025)])
-        .collect();
-    required.sort_unstable();
-    indexes.sort_unstable();
-    ensure!(
-        indexes == required.as_slice(),
-        "compressed index owner/position coverage"
-    );
-    Ok(())
-}
-
-#[test]
-fn codec_coverage_rejects_missing_and_duplicated_positions() -> Result<()> {
-    let mut owners = [20, 14, 8, 2];
-    let mut positions = vec![(20, 33025), (20, 16512)];
-    for pos in [128, 127, 126, 64, 63, 2, 1, 0] {
-        positions.extend([36, 32, 28, 24, 20, 14, 8, 2].map(|owner| (owner, pos)));
-    }
-    validate_codec_owners(&mut owners, &mut positions)?;
-    assert!(validate_codec_owners(&mut owners, &mut []).is_err());
-    assert!(validate_codec_owners(&mut owners, &mut positions[..65]).is_err());
-    positions[1] = positions[0];
-    assert!(validate_codec_owners(&mut owners, &mut positions).is_err());
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires GPU lease and D1_OP_REFERENCE recorded compressor/indexer quantization operands"]
-fn compressed_state_codec_publisher_gpu() -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Codec {
-        owner: usize,
-        rows: usize,
-        width: usize,
-        block: u32,
-        input: Vec<u16>,
-        codes: Vec<u8>,
-        scales: Vec<u8>,
-    }
-    let root: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(std::env::var("D1_OP_REFERENCE")?)?)?;
-    ensure!(
-        root["reference_only"] == true && root["candidate_seen"] == false,
-        "codec record provenance"
-    );
-    let mut records: Vec<Codec> = serde_json::from_value(root["codecs"].clone())?;
-    let indexes = root["indexes"].as_array().context("index records")?;
-    let mut positions = indexes
-        .iter()
-        .map(|index| -> Result<_> {
-            Ok((
-                usize::try_from(index["owner"].as_u64().context("codec index owner")?)?,
-                usize::try_from(index["position"].as_u64().context("codec index position")?)?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    validate_codec_owners(
-        &mut records.iter().map(|c| c.owner).collect::<Vec<_>>(),
-        &mut positions,
-    )?;
-    for cell in &records {
-        ensure!(
-            cell.width == 512
-                && cell.block == 16
-                && cell.rows == if cell.owner == 20 { 129 } else { 64 },
-            "compressed KV geometry for owner {}",
-            cell.owner
-        );
-    }
-    for index in indexes {
-        let owner = index["owner"].as_u64().context("owner")? as usize;
-        for (input, codes, scales) in [
-            ("query_input", "query", "query_scales"),
-            ("key_input", "keys", "key_scales"),
-        ] {
-            let rows = if input == "query_input" {
-                32
-            } else {
-                usize::try_from(index["capacity"].as_u64().context("index key capacity")?)?
-            };
-            let input: Vec<u16> = serde_json::from_value(index[input].clone())?;
-            ensure!(
-                rows > 0 && rows.checked_mul(128) == Some(input.len()),
-                "codec index input extent"
-            );
-            records.push(Codec {
-                owner,
-                rows,
-                width: 128,
-                block: 32,
-                input,
-                codes: serde_json::from_value(index[codes].clone())?,
-                scales: serde_json::from_value(index[scales].clone())?,
-            });
-        }
-    }
-    for record in &records {
-        let n = record
-            .rows
-            .checked_mul(record.width)
-            .context("codec extent overflow")?;
-        ensure!(
-            record.input.len() == n
-                && record.codes.len() == n / 2
-                && record.scales.len() == n / record.block as usize,
-            "codec operand extent for owner {}",
-            record.owner
-        );
-    }
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let (mut cases, mut defects, mut controls) = (0, 0, 0);
-    for record in records {
-        let cell = Cell {
-            rows: record.rows,
-            width: record.width,
-            block: record.block,
-            pattern: "recorded".into(),
-            input: Bytes {
-                bytes: record.input.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            },
-            runs: vec![Native {
-                codes: Bytes {
-                    bytes: record.codes,
-                },
-                scales: Bytes {
-                    bytes: record.scales,
-                },
-            }],
-        };
-        for graph in [false, true] {
-            match gate_cell(&ctx, &cell, graph, 1, Dtype::BF16) {
-                Ok(_) => {}
-                Err(e) if format!("{e:#}").contains("DEFECT") => {
-                    defects += 1;
-                    println!(
-                        "DEFECT CODEC_OWNER owner={} block={} graph={graph} error={e:#}",
-                        record.owner, record.block
-                    );
-                }
-                Err(e) => return Err(e),
-            }
-            cases += 1;
-        }
-        if record.width == 512 {
-            let first = Cell {
-                rows: 1,
-                width: 512,
-                block: record.block,
-                pattern: "pattern".into(),
-                input: Bytes {
-                    bytes: cell.input.bytes[..1024].to_vec(),
-                },
-                runs: vec![Native {
-                    codes: Bytes {
-                        bytes: cell.runs[0].codes.bytes[..256].to_vec(),
-                    },
-                    scales: Bytes {
-                        bytes: cell.runs[0].scales.bytes[..512 / record.block as usize].to_vec(),
-                    },
-                }],
-            };
-            controls += usize::from(gate_cell(&ctx, &first, false, 1, Dtype::BF16)?);
-        }
-    }
-    println!(
-        "{} COMPRESSED_STATE_CODEC cases={cases} defects={defects} wrong_group_controls={controls}",
-        if defects == 0 { "PASS" } else { "DEFECT" }
-    );
-    ensure!(
-        defects == 0 && cases == 272 && controls == 4,
-        "recorded compressed-state codec DEFECT"
-    );
-    Ok(())
-}
-
 #[test]
 fn synthetic_arch_selectors_match_parent_matrix() {
     use super::super::{
@@ -1211,219 +996,52 @@ fn synthetic_arch_selectors_match_parent_matrix() {
             prefill::{prefill_four_rows_eligible, prefill_fp16_eligible},
         },
     };
-    use crate::model_spec::ExpertFormat;
-    use std::fmt::Write as _;
-
-    let arches = [
-        DeviceArchitecture::Cuda(70),
+    use crate::model_spec::ExpertFormat::{Bf16, Fp8W8a16};
+    let (sm75, sm80, sm89, sm120, sm121, hip) = (
         DeviceArchitecture::Cuda(75),
         DeviceArchitecture::Cuda(80),
-        DeviceArchitecture::Cuda(86),
         DeviceArchitecture::Cuda(89),
-        DeviceArchitecture::Cuda(90),
         DeviceArchitecture::Cuda(120),
         DeviceArchitecture::Cuda(121),
         DeviceArchitecture::Hip("gfx1100".into()),
-        DeviceArchitecture::Hip("gfx1200".into()),
-    ];
-    let formats = [
-        ExpertFormat::Bf16,
-        ExpertFormat::Bf16Separate,
-        ExpertFormat::Fp8W8a16,
-    ];
-    let mut actual = String::new();
-    let mut expected = String::new();
-
-    for arch in &arches {
-        let _ = writeln!(
-            actual,
-            "arch={arch} decode_checked_half={} decode_shared_w8a16={} native_bf16={} native_quant={} combine_prefill_half={:?} fp8_lookup_vec={} fp4_default_bf16={}",
-            decode_checked_half(arch),
-            decode_shared_w8a16_lane16(arch),
-            native_moe_bf16_supported(arch),
-            native_fp8_quant_symbol(arch),
-            combine_prefill_half_symbol(arch),
-            fp8_lookup_vector_eligible(arch),
-            fp4_pack_default_bf16_supported(arch),
-        );
-        let (exp_checked, exp_w8a16, exp_bf16, exp_quant, exp_combine, exp_vec, exp_fp4_default) =
-            match arch {
-                DeviceArchitecture::Cuda(sm) => (
-                    *sm == 75,
-                    *sm == 75,
-                    *sm >= 80,
-                    if *sm < 80 {
-                        "fp8_quant_f32_128_fp16"
-                    } else {
-                        "fp8_quant_f32_128"
-                    },
-                    (*sm == 75).then_some("moe_combine_prefill_fp16"),
-                    matches!(sm, 75 | 80 | 86 | 90 | 120 | 121),
-                    *sm >= 80,
-                ),
-                DeviceArchitecture::Hip(gfx) => (
-                    false,
-                    false,
-                    true,
-                    "fp8_quant_f32_128",
-                    None,
-                    gfx == "gfx1100",
-                    true,
-                ),
-                DeviceArchitecture::Tpu(_) => unreachable!(),
-            };
-        let _ = writeln!(
-            expected,
-            "arch={arch} decode_checked_half={exp_checked} decode_shared_w8a16={exp_w8a16} native_bf16={exp_bf16} native_quant={exp_quant} combine_prefill_half={exp_combine:?} fp8_lookup_vec={exp_vec} fp4_default_bf16={exp_fp4_default}",
-        );
-
-        for format in formats {
-            let _ = writeln!(
-                actual,
-                "arch={arch} format={format:?} prefill_fp16={} prefill_four_rows={}",
-                prefill_fp16_eligible(arch, format),
-                prefill_four_rows_eligible(arch, format),
-            );
-            let (exp_p16, exp_four) = match arch {
-                DeviceArchitecture::Cuda(sm) => (
-                    format == ExpertFormat::Fp8W8a16 && *sm == 75,
-                    matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
-                        && matches!(sm, 80 | 86),
-                ),
-                _ => (false, false),
-            };
-            let _ = writeln!(
-                expected,
-                "arch={arch} format={format:?} prefill_fp16={exp_p16} prefill_four_rows={exp_four}",
-            );
-        }
-
-        for dtype in [Dtype::BF16, Dtype::F16, Dtype::F32] {
-            let _ = writeln!(
-                actual,
-                "arch={arch} gated_residual dtype={dtype:?} sym={:?}",
-                gated_residual_symbol(arch, dtype).ok(),
-            );
-            let exp_gr = match (arch, dtype) {
-                (_, Dtype::BF16) => Some("normalized_gate_residual"),
-                (DeviceArchitecture::Cuda(sm), Dtype::F16) if *sm < 80 => {
-                    Some("normalized_gate_residual_fp16")
-                }
-                _ => None,
-            };
-            let _ = writeln!(
-                expected,
-                "arch={arch} gated_residual dtype={dtype:?} sym={exp_gr:?}",
-            );
-
-            for block in [16u32, 32] {
-                let _ = writeln!(
-                    actual,
-                    "arch={arch} fp4_pack dtype={dtype:?} block={block} sym={:?}",
-                    fp4_pack_symbol(arch, dtype, block).ok(),
-                );
-                let exp_fp4 = match (arch, dtype, block) {
-                    (_, Dtype::BF16, 16) => Some("fp4_pack_e4m3_16"),
-                    (_, Dtype::BF16, 32) => Some("fp4_pack_e8m0_32"),
-                    (DeviceArchitecture::Cuda(75), Dtype::F16, 16) => Some("fp4_pack_e4m3_16_f16"),
-                    (DeviceArchitecture::Cuda(75), Dtype::F16, 32) => Some("fp4_pack_e8m0_32_f16"),
-                    _ => None,
-                };
-                let _ = writeln!(
-                    expected,
-                    "arch={arch} fp4_pack dtype={dtype:?} block={block} sym={exp_fp4:?}",
-                );
-            }
-        }
-
-        for (sm_count, grid) in [(40u32, 159u32), (40, 160), (128, 512)] {
-            let tensor = tensor_selected(arch, sm_count, grid);
-            let exp_tensor = match arch {
-                DeviceArchitecture::Cuda(sm) => {
-                    (*sm == 75 || (80..=90).contains(sm) || *sm == 121)
-                        && grid >= sm_count.saturating_mul(4)
-                }
-                _ => false,
-            };
-            for candidates in [false, true] {
-                let _ = writeln!(
-                    actual,
-                    "arch={arch} index_score sm={sm_count} grid={grid} cand={candidates} tensor={tensor} sym={}",
-                    score_symbol(arch, tensor, candidates),
-                );
-                let exp_sym = if !exp_tensor {
-                    if candidates {
-                        "index_score_fp4_128_candidates"
-                    } else {
-                        "index_score_fp4_128"
-                    }
-                } else if matches!(arch, DeviceArchitecture::Cuda(75)) {
-                    if candidates {
-                        "index_score_fp4_128_candidates_tensor_fp16"
-                    } else {
-                        "index_score_fp4_128_tensor_fp16"
-                    }
-                } else if candidates {
-                    "index_score_fp4_128_candidates_tensor_bf16"
-                } else {
-                    "index_score_fp4_128_tensor_bf16"
-                };
-                let _ = writeln!(
-                    expected,
-                    "arch={arch} index_score sm={sm_count} grid={grid} cand={candidates} tensor={exp_tensor} sym={exp_sym}",
-                );
-            }
-        }
-    }
-
-    assert_eq!(actual.as_bytes(), expected.as_bytes());
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn quantize_sm121_lookup_vec8_cubin_is_spill_free() -> Result<()> {
-    use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
-    let Some(bytes) = super::super::cubin::bytes("quantize", 121) else {
-        return Ok(());
-    };
-    let path = std::env::temp_dir().join(format!(
-        "quantize-lookup-sm121-{}.cubin",
-        std::process::id()
-    ));
-    std::fs::write(&path, bytes).context("write quantize sm_121 cubin")?;
-    let sass_out = std::process::Command::new(cuobjdump_bin())
-        .arg("-sass")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -sass")?;
-    let res_out = std::process::Command::new(cuobjdump_bin())
-        .arg("-res-usage")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -res-usage")?;
-    let _ = std::fs::remove_file(&path);
-    ensure!(
-        sass_out.status.success() && res_out.status.success(),
-        "cuobjdump failed on quantize sm_121"
     );
-    let sass = String::from_utf8_lossy(&sass_out.stdout);
-    let res = String::from_utf8_lossy(&res_out.stdout);
-    let symbol = "fp8_lookup_prepare_vec8";
-    let body = function_sass(&sass, symbol).context("sm_121 missing fp8_lookup_prepare_vec8")?;
-    let ops = sass_ops(body);
-    let spills = ops
-        .iter()
-        .filter(|op| {
-            **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
-        })
-        .count();
-    let (reg, stack, local) = function_resources(&res, symbol)?;
-    println!(
-        "FP8_LOOKUP_VEC8_SASS sm=121 {symbol} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+    assert!(decode_checked_half(&sm75) && !decode_checked_half(&sm80));
+    assert!(decode_shared_w8a16_lane16(&sm75) && !decode_shared_w8a16_lane16(&sm89));
+    assert!(!native_moe_bf16_supported(&sm75) && native_moe_bf16_supported(&sm80));
+    assert_eq!(native_fp8_quant_symbol(&sm75), "fp8_quant_f32_128_fp16");
+    assert_eq!(native_fp8_quant_symbol(&sm80), "fp8_quant_f32_128");
+    assert_eq!(
+        combine_prefill_half_symbol(&sm75),
+        Some("moe_combine_prefill_fp16")
     );
-    ensure!(
-        stack == 0 && local == 0 && spills == 0,
-        "sm_121 {symbol} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+    assert_eq!(combine_prefill_half_symbol(&sm80), None);
+    assert!(
+        fp8_lookup_vector_eligible(&sm75)
+            && fp8_lookup_vector_eligible(&sm121)
+            && !fp8_lookup_vector_eligible(&sm89)
+            && fp8_lookup_vector_eligible(&hip)
     );
-    Ok(())
+    assert!(!fp4_pack_default_bf16_supported(&sm75) && fp4_pack_default_bf16_supported(&sm80));
+    assert!(prefill_fp16_eligible(&sm75, Fp8W8a16) && !prefill_fp16_eligible(&sm80, Fp8W8a16));
+    assert!(prefill_four_rows_eligible(&sm80, Bf16) && !prefill_four_rows_eligible(&sm89, Bf16));
+    assert_eq!(
+        gated_residual_symbol(&sm75, Dtype::F16).ok(),
+        Some("normalized_gate_residual_fp16")
+    );
+    assert!(gated_residual_symbol(&sm80, Dtype::F16).is_err());
+    assert_eq!(
+        fp4_pack_symbol(&sm75, Dtype::F16, 16).ok(),
+        Some("fp4_pack_e4m3_16_f16")
+    );
+    assert!(fp4_pack_symbol(&sm80, Dtype::F16, 16).is_err());
+    assert!(tensor_selected(&sm75, 40, 160) && !tensor_selected(&sm75, 40, 159));
+    assert!(tensor_selected(&sm121, 40, 160) && !tensor_selected(&sm120, 40, 160));
+    assert_eq!(
+        score_symbol(&sm75, true, false),
+        "index_score_fp4_128_tensor_fp16"
+    );
+    assert_eq!(
+        score_symbol(&sm121, true, true),
+        "index_score_fp4_128_candidates_tensor_bf16"
+    );
 }

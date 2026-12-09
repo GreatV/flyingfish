@@ -352,20 +352,6 @@ pub(crate) fn gemv_splits(n: usize, k: usize, sms: usize) -> usize {
     }
 }
 
-/// The per-channel GEMV of one row in the stored half's rounding.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) fn gemv_reference(
-    weight: &[bf16],
-    x: &[bf16],
-    k: usize,
-    splits: usize,
-) -> anyhow::Result<Vec<bf16>> {
-    Ok(gemv_reference_f32(weight, x, k, splits)?
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect())
-}
-
 /// The per-channel GEMV's accumulators in their order of summing for one row of activations: the
 /// `splits` parts of the columns, each a warp's sums as the kernel adds them, then
 /// ((p0 + p1) + (p2 + p3)) of the parts.

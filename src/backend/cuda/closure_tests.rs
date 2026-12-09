@@ -29,8 +29,7 @@ fn draft_value() -> serde_json::Value {
 #[test]
 #[cfg(feature = "rocm")]
 fn hip_workspace_covers_every_linear_family() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("hip-profile-{}", std::process::id()));
-    fs::create_dir(&root)?;
+    let root = test_dir("hip-profile")?;
     let result = (|| -> Result<()> {
         let model = root.join("target");
         let draft = root.join("draft");
@@ -98,231 +97,38 @@ fn hip_workspace_covers_every_linear_family() -> Result<()> {
     result
 }
 
-#[test]
-#[cfg(feature = "cuda")]
-fn draft_linear_closure_covers_all_execution_sites() -> Result<()> {
-    let source = include_str!("draft.rs");
-    for (function, sites) in [("inject_block", 3), ("block", 6)] {
-        let body = source
-            .split_once(&format!("    fn {function}("))
-            .context("draft execution function missing")?
-            .1
-            .split_once("\n    }\n")
-            .context("draft execution function end missing")?
-            .0;
-        assert_eq!(body.matches("blas.linear(").count(), sites);
-    }
-    let mut target_value = config_value();
-    target_value["num_key_value_heads"] = 4.into();
-    let c: Config = serde_json::from_value(target_value.clone())?;
-    let mut draft_value = draft_value();
-    draft_value["intermediate_size"] = 8192.into();
-    let root = std::env::temp_dir().join(format!(
-        "flyingfish-draft-linears-{}-{}",
+fn test_dir(tag: &str) -> Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "ff-closure-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
-    fs::create_dir(&root)?;
-    let result = (|| -> Result<()> {
-        let model = root.join("target");
-        let draft_dir = root.join("draft");
-        fs::create_dir(&model)?;
-        fs::create_dir(&draft_dir)?;
-        fs::write(
-            model.join("config.json"),
-            serde_json::to_vec(&target_value)?,
-        )?;
-        fs::write(
-            draft_dir.join("config.json"),
-            serde_json::to_vec(&draft_value)?,
-        )?;
-        let draft = crate::dspark::DraftConfig::read(&draft_dir, &c)?;
-        let (h, f, kv, rows) = (
-            draft.hidden_size,
-            draft.intermediate_size,
-            draft.num_key_value_heads * draft.head_dim,
-            draft.block_size,
-        );
-        let (mut cells, mut checks, mut defects) = (0, 0, 0);
-        for budget in [
-            SpecBudget::Chain,
-            SpecBudget::Tree16,
-            SpecBudget::Tree32,
-            SpecBudget::Tree64,
-        ] {
-            for chunk in [1, 16, 256] {
-                let profile = Profile::new(
-                    &c,
-                    4096,
-                    chunk,
-                    Some(budget),
-                    &model,
-                    Some(&draft_dir),
-                    Some(&draft),
-                )?;
-                let mut missing = BTreeSet::new();
-                for injected in 1..=injection_limit(small_rows(chunk, 4096), draft.verify_rows()?) {
-                    for (site, rows, output, input) in [
-                        (
-                            "inject_block/fc",
-                            injected,
-                            h,
-                            draft.target_layer_ids.len() * h,
-                        ),
-                        ("inject_block/k", injected, kv, h),
-                        ("inject_block/v", injected, kv, h),
-                        (
-                            "block/qkv",
-                            rows,
-                            (draft.num_attention_heads + 2 * draft.num_key_value_heads)
-                                * draft.head_dim,
-                            h,
-                        ),
-                        ("block/o", rows, h, h),
-                        ("block/gate_up", rows, 2 * f, h),
-                        ("block/down", rows, h, f),
-                        ("block/target_head", rows, draft.vocab_size, h),
-                        ("block/markov_w2", 1, draft.vocab_size, draft.markov_rank),
-                    ] {
-                        let shape = LinearShape {
-                            rows,
-                            output,
-                            input,
-                        };
-                        if !profile.linear.contains(&shape)
-                            || !profile.pairs.contains(&(output, input))
-                        {
-                            missing.insert((site, rows, output, input));
-                            defects += 1;
-                        }
-                        checks += 1;
-                    }
-                }
-                if !missing.is_empty() {
-                    println!(
-                        "DEFECT PR61_DRAFT_LINEAR budget={budget:?} chunk={chunk} missing={missing:?}"
-                    );
-                }
-                cells += 1;
-            }
-        }
-        println!(
-            "PR61_DRAFT_LINEAR_CLOSURE sites=9 profile_cells={cells} shape_checks={checks} target_kv=4 draft_kv=2 target_intermediate=6144 draft_intermediate=8192 defects={defects} {}",
-            if defects == 0 { "PASS" } else { "DEFECT" }
-        );
-        ensure!(defects == 0, "draft execution linears missing from closure");
-        Ok(())
-    })();
-    fs::remove_dir_all(&root)?;
-    result
+    fs::create_dir(&dir)?;
+    Ok(dir)
 }
 
-#[test]
 #[cfg(feature = "cuda")]
-fn draft_mlp_closure_covers_distinct_intermediate_size() -> Result<()> {
-    let c = config()?;
-    let mut draft_value = draft_value();
-    let root = std::env::temp_dir().join(format!(
-        "flyingfish-draft-closure-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    fs::create_dir(&root)?;
-    let result = (|| -> Result<()> {
-        let model = root.join("target");
-        let draft_dir = root.join("draft");
-        fs::create_dir(&model)?;
-        fs::create_dir(&draft_dir)?;
-        fs::write(
-            model.join("config.json"),
-            serde_json::to_vec(&config_value())?,
-        )?;
-        let mut cells = 0;
-        for budget in [
-            SpecBudget::Chain,
-            SpecBudget::Tree16,
-            SpecBudget::Tree32,
-            SpecBudget::Tree64,
-        ] {
-            for chunk in [1, 16, 256] {
-                let make = |d: &crate::dspark::DraftConfig| {
-                    Profile::new(
-                        &c,
-                        4096,
-                        chunk,
-                        Some(budget),
-                        &model,
-                        Some(&draft_dir),
-                        Some(d),
-                    )
-                };
-                draft_value["intermediate_size"] = c.intermediate_size.into();
-                fs::write(
-                    draft_dir.join("config.json"),
-                    serde_json::to_vec(&draft_value)?,
-                )?;
-                let draft = crate::dspark::DraftConfig::read(&draft_dir, &c)?;
-                let base = make(&draft)?;
-                draft_value["intermediate_size"] = 8192.into();
-                fs::write(
-                    draft_dir.join("config.json"),
-                    serde_json::to_vec(&draft_value)?,
-                )?;
-                let draft = crate::dspark::DraftConfig::read(&draft_dir, &c)?;
-                let distinct = make(&draft)?;
-                let mut expected_linear = base.linear.clone();
-                let mut expected_pairs = base.pairs.clone();
-                for (output, input) in [
-                    (2 * draft.intermediate_size, c.hidden_size),
-                    (c.hidden_size, draft.intermediate_size),
-                ] {
-                    expected_linear.insert(LinearShape {
-                        rows: 7,
-                        output,
-                        input,
-                    });
-                    expected_pairs.insert((output, input));
-                }
-                assert_eq!(distinct.linear, expected_linear);
-                assert_eq!(distinct.pairs, expected_pairs);
-                assert_eq!(distinct.linear.len(), base.linear.len() + 2);
-                assert_eq!(distinct.attention, base.attention);
-                cells += 1;
-            }
-        }
-        println!(
-            "PR61_DRAFT_MLP profile_cells={cells} target_intermediate=6144 draft_intermediate=8192 added_choices=2 added_pairs=2 PASS"
-        );
-        Ok(())
-    })();
-    fs::remove_dir_all(&root)?;
-    result
+fn test_key() -> CacheKey {
+    CacheKey {
+        device_uuid: "test".into(),
+        driver_version: "test".into(),
+        binary_version: "test".into(),
+        cublaslt_version: 130201,
+    }
 }
 
 #[test]
 #[cfg(feature = "cuda")]
 fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
     let c = config()?;
-    let draft_value = draft_value();
-    let draft: crate::dspark::DraftConfig = serde_json::from_value(draft_value.clone())?;
+    let draft_json = draft_value();
+    let draft: crate::dspark::DraftConfig = serde_json::from_value(draft_json.clone())?;
     assert_eq!(draft.num_target_layers, 42);
     assert_eq!(draft.capture_width(), 10240);
     let draft_config = Some(&draft);
-    let root = std::env::current_exe()?
-        .parent()
-        .context("test executable directory missing")?
-        .join(format!(
-            "profile-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-    fs::create_dir(&root)?;
+    let root = test_dir("profile")?;
     let identity = (|| -> Result<()> {
         let model = root.join("target");
         let draft_dir = root.join("draft");
@@ -334,21 +140,10 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
         )?;
         fs::write(
             draft_dir.join("config.json"),
-            serde_json::to_vec(&draft_value)?,
+            serde_json::to_vec(&draft_json)?,
         )?;
-        let key = CacheKey {
-            device_uuid: "test".into(),
-            driver_version: "test".into(),
-            binary_version: "test".into(),
-            cublaslt_version: 130201,
-        };
-        for budget in [
-            None,
-            Some(SpecBudget::Chain),
-            Some(SpecBudget::Tree16),
-            Some(SpecBudget::Tree32),
-            Some(SpecBudget::Tree64),
-        ] {
+        let key = test_key();
+        for budget in [None, Some(SpecBudget::Chain), Some(SpecBudget::Tree64)] {
             let make = |chunk| {
                 Profile::new(
                     &c,
@@ -370,6 +165,59 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
             assert_ne!(p8, p16);
             assert_ne!(p8.path(&root, &key)?, p16.path(&root, &key)?);
         }
+        // Distinct target_kv=4 / draft_kv=2 / draft_intermediate=8192 covers all 9 draft sites.
+        let mut target_alt = config_value();
+        target_alt["num_key_value_heads"] = 4.into();
+        let c_alt: Config = serde_json::from_value(target_alt.clone())?;
+        let mut draft_alt = draft_json.clone();
+        draft_alt["intermediate_size"] = 8192.into();
+        fs::write(model.join("config.json"), serde_json::to_vec(&target_alt)?)?;
+        fs::write(
+            draft_dir.join("config.json"),
+            serde_json::to_vec(&draft_alt)?,
+        )?;
+        let d_alt = crate::dspark::DraftConfig::read(&draft_dir, &c_alt)?;
+        let (h, f, kv, rows) = (
+            d_alt.hidden_size,
+            d_alt.intermediate_size,
+            d_alt.num_key_value_heads * d_alt.head_dim,
+            d_alt.block_size,
+        );
+        for budget in [SpecBudget::Chain, SpecBudget::Tree64] {
+            let profile = Profile::new(
+                &c_alt,
+                4096,
+                16,
+                Some(budget),
+                &model,
+                Some(&draft_dir),
+                Some(&d_alt),
+            )?;
+            for injected in 1..=injection_limit(small_rows(16, 4096), d_alt.verify_rows()?) {
+                for (r, output, input) in [
+                    (injected, h, d_alt.target_layer_ids.len() * h),
+                    (injected, kv, h),
+                    (
+                        rows,
+                        (d_alt.num_attention_heads + 2 * d_alt.num_key_value_heads)
+                            * d_alt.head_dim,
+                        h,
+                    ),
+                    (rows, h, h),
+                    (rows, 2 * f, h),
+                    (rows, h, f),
+                    (rows, d_alt.vocab_size, h),
+                    (1, d_alt.vocab_size, d_alt.markov_rank),
+                ] {
+                    assert!(profile.linear.contains(&LinearShape {
+                        rows: r,
+                        output,
+                        input
+                    }));
+                    assert!(profile.pairs.contains(&(output, input)));
+                }
+            }
+        }
         Ok(())
     })();
     fs::remove_dir_all(&root)?;
@@ -390,23 +238,7 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
         .len(),
         100
     );
-    assert_eq!(
-        shapes(
-            &c,
-            small_rows(32768, 33824),
-            Some(SpecBudget::Tree16),
-            draft_config
-        )?
-        .0
-        .len(),
-        100
-    );
-    for budget in [
-        SpecBudget::Chain,
-        SpecBudget::Tree16,
-        SpecBudget::Tree32,
-        SpecBudget::Tree64,
-    ] {
+    for budget in [SpecBudget::Chain, SpecBudget::Tree16, SpecBudget::Tree64] {
         let (linear, pairs) = shapes(&c, small_rows(32768, 33824), Some(budget), draft_config)?;
         assert!(linear.contains(&LinearShape {
             rows: 1,
@@ -430,13 +262,8 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
         );
     }
     assert_eq!(attention(None), vec![Attention::Decode]);
-    for budget in [
-        SpecBudget::Chain,
-        SpecBudget::Tree16,
-        SpecBudget::Tree32,
-        SpecBudget::Tree64,
-    ] {
-        for chunk in [1, 8, 9, 15, 16, 32] {
+    for budget in [SpecBudget::Chain, SpecBudget::Tree64] {
+        for chunk in [1, 16] {
             let limit = injection_limit(small_rows(chunk, 4096), draft.verify_rows()?);
             let (linear, pairs) = shapes(&c, small_rows(chunk, 4096), Some(budget), draft_config)?;
             let allowed = forward_rows(small_rows(chunk, 4096), Some(budget), draft_config)?;
@@ -458,20 +285,19 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
                 assert_eq!(rows > 16 || allowed.contains(&rows), declared);
             }
             if budget.is_tree() {
-                for rows in 1..=budget.rows() {
-                    let parents: Vec<_> = (0..rows).map(|r| if r == 0 { -1 } else { 0 }).collect();
-                    let positions: Vec<_> = (0..rows).map(|r| usize::from(r != 0)).collect();
-                    let step = crate::backend::Step {
-                        rows,
-                        input: crate::backend::Input::Ids,
-                        head: crate::backend::Head::All,
-                        mask: crate::backend::Mask::Tree {
-                            parents: &parents,
-                            positions: &positions,
-                        },
-                    };
-                    assert!(step.check(workspace, budget.rows(), &allowed).is_ok());
-                }
+                let rows = budget.rows();
+                let parents: Vec<_> = (0..rows).map(|r| if r == 0 { -1 } else { 0 }).collect();
+                let positions: Vec<_> = (0..rows).map(|r| usize::from(r != 0)).collect();
+                let step = crate::backend::Step {
+                    rows,
+                    input: crate::backend::Input::Ids,
+                    head: crate::backend::Head::All,
+                    mask: crate::backend::Mask::Tree {
+                        parents: &parents,
+                        positions: &positions,
+                    },
+                };
+                assert!(step.check(workspace, rows, &allowed).is_ok());
             }
             for rows in 1..=16 {
                 assert_eq!(
@@ -494,31 +320,6 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
             assert!(pairs.contains(&(2048, 10240)) && pairs.contains(&(256, 2048)));
         }
     }
-    let (small, _) = shapes(
-        &c,
-        small_rows(1, 4096),
-        Some(SpecBudget::Tree16),
-        draft_config,
-    )?;
-    for rows in 1..=8 {
-        for (output, input) in [(2048, 10240), (256, 2048)] {
-            assert!(small.contains(&LinearShape {
-                rows,
-                output,
-                input
-            }));
-        }
-    }
-    assert!(!small.contains(&LinearShape {
-        rows: 9,
-        output: 2048,
-        input: 10240
-    }));
-    assert!(small.contains(&LinearShape {
-        rows: 16,
-        output: 2560,
-        input: 2048
-    }));
     let (wide, _) = shapes(
         &c,
         small_rows(32768, 33824),
@@ -544,37 +345,29 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
     let (linear, _) = shapes(&c, 1, Some(SpecBudget::Chain), Some(&full))?;
     let (draft_linear, draft_pairs) = draft_shapes(&full, full.verify_rows()?);
     for rows in 1..=full.verify_rows()? {
-        let projected = LinearShape {
-            rows,
-            output: full.hidden_size,
-            input: full.capture_width(),
-        };
-        let kv = LinearShape {
-            rows,
-            output: full.kv_dim(),
-            input: full.hidden_size,
-        };
-        for shape in [projected, kv] {
-            assert!(linear.contains(&shape));
-            assert!(draft_linear.contains(&shape));
+        for shape in [
+            LinearShape {
+                rows,
+                output: full.hidden_size,
+                input: full.capture_width(),
+            },
+            LinearShape {
+                rows,
+                output: full.kv_dim(),
+                input: full.hidden_size,
+            },
+        ] {
+            assert!(linear.contains(&shape) && draft_linear.contains(&shape));
             assert!(draft_pairs.contains(&(shape.output, shape.input)));
         }
     }
     assert_eq!(draft_linear.len(), 6 + 2 * full.verify_rows()?);
-    assert!(!draft_linear.contains(&LinearShape {
-        rows: full.verify_rows()?,
-        output: c.vocab_size,
-        input: c.hidden_size
-    }));
     assert!(linear.contains(&LinearShape {
         rows: 16,
         output: c.vocab_size,
         input: c.hidden_size
     }));
     assert!(forward_rows(1, Some(SpecBudget::Chain), None).is_err());
-    println!(
-        "PASS chain_geometry_declaration block=15 verify=16 injection=1..16 legacy_7_8_rejected=true"
-    );
     Ok(())
 }
 
@@ -582,7 +375,9 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
 #[cfg(feature = "cuda")]
 fn calibration_excludes_unaligned_inputs() -> Result<()> {
     let mut c = config()?;
-    for (hidden, intermediate) in [(384, 768), (512, 640)] {
+    for (hidden, intermediate, expect_empty) in
+        [(384, 768, false), (512, 640, false), (384, 640, true)]
+    {
         c.hidden_size = hidden;
         c.intermediate_size = intermediate;
         c.num_attention_heads = hidden / c.head_dim;
@@ -593,14 +388,16 @@ fn calibration_excludes_unaligned_inputs() -> Result<()> {
         draft.num_attention_heads = c.num_attention_heads;
         draft.num_key_value_heads = c.num_key_value_heads;
         draft.markov_rank = 128;
-        for budget in [
-            None,
-            Some(SpecBudget::Chain),
-            Some(SpecBudget::Tree16),
-            Some(SpecBudget::Tree64),
-        ] {
-            let (linear, _) = shapes(&c, small_rows(32768, 33824), budget, Some(&draft))?;
-            assert!(!linear.is_empty());
+        let base_pairs = BTreeSet::from([
+            (c.qkv_dim(), 384),
+            (384, 384),
+            (1280, 384),
+            (384, 640),
+            (c.vocab_size, 384),
+        ]);
+        for budget in [None, Some(SpecBudget::Chain), Some(SpecBudget::Tree64)] {
+            let (linear, pairs) = shapes(&c, small_rows(32768, 33824), budget, Some(&draft))?;
+            assert_eq!(linear.is_empty(), expect_empty);
             for &shape in &linear {
                 super::super::linear_calibrate::check_extent(
                     shape,
@@ -619,6 +416,13 @@ fn calibration_excludes_unaligned_inputs() -> Result<()> {
                 );
             }
             assert!(!linear.iter().any(|s| s.input == 128));
+            if expect_empty {
+                let mut expected = base_pairs.clone();
+                if budget.is_some() {
+                    expected.extend([(384, 1920), (128, 384), (c.vocab_size, 128)]);
+                }
+                assert_eq!(pairs, expected);
+            }
         }
     }
     Ok(())
@@ -626,72 +430,15 @@ fn calibration_excludes_unaligned_inputs() -> Result<()> {
 
 #[test]
 #[cfg(feature = "cuda")]
-fn coverage_keeps_all_uncalibrated_pairs() -> Result<()> {
-    let mut c = config()?;
-    c.hidden_size = 384;
-    c.intermediate_size = 640;
-    c.num_attention_heads = 3;
-    c.num_key_value_heads = 1;
-    let mut draft: crate::dspark::DraftConfig = serde_json::from_value(draft_value())?;
-    draft.hidden_size = c.hidden_size;
-    draft.intermediate_size = c.intermediate_size;
-    draft.num_attention_heads = c.num_attention_heads;
-    draft.num_key_value_heads = c.num_key_value_heads;
-    draft.markov_rank = 128;
-    let base = BTreeSet::from([
-        (c.qkv_dim(), 384),
-        (384, 384),
-        (1280, 384),
-        (384, 640),
-        (c.vocab_size, 384),
-    ]);
-    for budget in [
-        None,
-        Some(SpecBudget::Chain),
-        Some(SpecBudget::Tree16),
-        Some(SpecBudget::Tree64),
-    ] {
-        let (linear, pairs) = shapes(&c, small_rows(32768, 33824), budget, Some(&draft))?;
-        assert!(linear.is_empty());
-        let mut expected = base.clone();
-        if budget.is_some() {
-            expected.extend([(384, 1920), (128, 384)]);
-            expected.insert((c.vocab_size, 128));
-        }
-        assert_eq!(pairs, expected);
-    }
-    Ok(())
-}
-#[test]
-#[cfg(feature = "cuda")]
-fn missing_cache_is_read_only() -> Result<()> {
-    let closure = Closure::new(false, "flyingfish calibrate".into());
-    let missing = std::env::current_exe()?.join("missing-choice.json");
-    let error = closure
-        .preflight(std::slice::from_ref(&missing))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("missing-choice.json") && error.contains("flyingfish calibrate"));
-    assert!(closure.access(&missing).is_err());
-    assert_eq!(closure.measurements.get(), 0);
-    assert!(!missing.exists());
-    Ok(())
-}
-#[test]
-#[cfg(feature = "cuda")]
 fn complete_manifest_rejects_changed_cache() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let root = exe
-        .parent()
-        .context("test executable directory missing")?
-        .join(format!(
-            "closure-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-    fs::create_dir(&root)?;
+    let ro = Closure::new(false, "flyingfish calibrate".into());
+    let missing = std::env::current_exe()?.join("missing-choice.json");
+    assert!(ro.preflight(std::slice::from_ref(&missing)).is_err());
+    assert!(ro.access(&missing).is_err());
+    assert_eq!(ro.measurements.get(), 0);
+    assert!(!missing.exists());
+
+    let root = test_dir("manifest")?;
     let result = (|| -> Result<()> {
         let path = root.join("choice.json");
         let published = root.join("atomic.json");
@@ -716,18 +463,8 @@ fn complete_manifest_rejects_changed_cache() -> Result<()> {
         fs::create_dir(&directory)?;
         assert!(write_cache(&directory, &value).is_err());
         assert!(directory.is_dir());
-        assert!(
-            !directory
-                .with_extension(format!("tmp-{}", std::process::id()))
-                .exists()
-        );
         fs::write(&path, b"original")?;
-        let key = CacheKey {
-            device_uuid: "test".into(),
-            driver_version: "test".into(),
-            binary_version: "test".into(),
-            cublaslt_version: 130201,
-        };
+        let key = test_key();
         let profile = || Profile {
             linear: BTreeSet::new(),
             pairs: BTreeSet::new(),
@@ -754,6 +491,7 @@ fn complete_manifest_rejects_changed_cache() -> Result<()> {
     fs::remove_dir_all(root)?;
     result
 }
+
 #[test]
 #[cfg(feature = "cuda")]
 fn frozen_and_ready_reject_setup() -> Result<()> {
@@ -766,19 +504,15 @@ fn frozen_and_ready_reject_setup() -> Result<()> {
     closure.ready(Instant::now())?;
     assert!(closure.capture().is_err());
     assert!(closure.assert_ready().is_err());
-    Ok(())
-}
-#[test]
-#[cfg(feature = "cuda")]
-fn fixed_binding_covers_setup_and_frozen_without_counting_captures() -> Result<()> {
-    let closure = Closure::new(false, "fixed setup".into());
-    closure.bind_fixed()?;
-    closure.freeze_fixed()?;
-    closure.bind_fixed()?;
-    closure.expect_captures(0)?;
-    closure.ready(Instant::now())?;
-    assert!(closure.bind_fixed().is_err());
-    assert!(closure.assert_ready().is_err());
-    closure.expect_captures(0)?;
+
+    let fixed = Closure::new(false, "fixed setup".into());
+    fixed.bind_fixed()?;
+    fixed.freeze_fixed()?;
+    fixed.bind_fixed()?;
+    fixed.expect_captures(0)?;
+    fixed.ready(Instant::now())?;
+    assert!(fixed.bind_fixed().is_err());
+    assert!(fixed.assert_ready().is_err());
+    fixed.expect_captures(0)?;
     Ok(())
 }

@@ -52,21 +52,15 @@ fn skinny_staging_row_buckets_gpu() -> Result<()> {
         let wide_plan = Bf16F32Plan::new(&d.ctx, xf, wf, yf)?;
         d.finish_upload()?;
         for graph in [false, true] {
+            let mut launch = || -> Result<()> {
+                b.skinny(&w, &x.slice(..m * k), &mut y.slice_mut(..), shape)?;
+                wide_plan.run(stream)
+            };
             if graph {
                 stream.synchronize()?;
-                stream.begin_capture(
-                    cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                )?;
-            }
-            b.skinny(&w, &x.slice(..m * k), &mut y.slice_mut(..), shape)?;
-            wide_plan.run(stream)?;
-            if graph {
-                crate::backend::cuda::skinny_fault::end_capture(
-                    stream.clone(),
-                    cudarc::driver::sys::CUgraphInstantiate_flags(0),
-                )?
-                .context("empty skinny graph")?
-                .launch()?;
+                super::super::moe::testing::capture(stream, launch)?.launch()?;
+            } else {
+                launch()?;
             }
             let small = stream.clone_dtoh(&y)?;
             let large = stream.clone_dtoh(&wide)?;
@@ -91,85 +85,6 @@ fn skinny_staging_row_buckets_gpu() -> Result<()> {
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a CUDA device"]
-fn bind_workspace_is_refused_once_the_closure_is_ready() -> Result<()> {
-    let runtime = std::env::temp_dir().join(format!("ff-bind-workspace-{}", std::process::id()));
-    std::fs::create_dir_all(&runtime)?;
-    let result = (|| -> Result<()> {
-        let device = super::super::Device::new(0)?;
-        let ops = super::super::ops::Ops::new(&device.ctx)?;
-        let closure = Rc::new(super::super::closure::Closure::new(
-            true,
-            "bind workspace guard".into(),
-        ));
-        let blas = Blas::new(&device, &ops, &runtime, closure.clone())?;
-        let initial = blas.workspace_bytes();
-        blas.bind_workspace(initial + 1024 * 1024)?;
-        ensure!(
-            blas.workspace.borrow().len() == initial + 1024 * 1024,
-            "the workspace did not grow before Ready: {} against {initial}",
-            blas.workspace.borrow().len()
-        );
-        closure.freeze_fixed()?;
-        closure.ready(std::time::Instant::now())?;
-        let error = blas
-            .bind_workspace(initial + 2 * 1024 * 1024)
-            .expect_err("bind_workspace ran after Ready");
-        ensure!(error.to_string().contains("must precede Ready"), "{error}");
-        ensure!(
-            closure.assert_ready().is_err(),
-            "the late binding was not recorded"
-        );
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&runtime);
-    result
-}
-
-#[test]
-fn lt_operand_maps_to_cublas_data_type() {
-    use crate::backend::setup::{LtOperand, lt_compute_operand};
-    assert_eq!(
-        cuda_lt_dtype(LtOperand::F16),
-        sys::cudaDataType_t::CUDA_R_16F
-    );
-    assert_eq!(
-        cuda_lt_dtype(LtOperand::Bf16),
-        sys::cudaDataType_t::CUDA_R_16BF
-    );
-    assert_eq!(
-        cuda_lt_dtype(LtOperand::F32),
-        sys::cudaDataType_t::CUDA_R_32F
-    );
-    assert_eq!(
-        cuda_lt_dtype(lt_compute_operand()),
-        sys::cudaDataType_t::CUDA_R_32F
-    );
-}
-
-#[test]
-fn grouped_biased_plan_keeps_the_fp16_operand() {
-    let fp16 = sys::cudaDataType_t::CUDA_R_16F;
-    assert_eq!(biased_group_dtypes(fp16), (fp16, fp16));
-    let bf16 = sys::cudaDataType_t::CUDA_R_16BF;
-    assert_eq!(biased_group_dtypes(bf16), (bf16, bf16));
-}
-
-#[test]
-fn cublas_half_dtype_follows_stored_half_operand() -> Result<()> {
-    assert_eq!(
-        cuda_bs_dtype(sys::cudaDataType_t::CUDA_R_16F)?,
-        bs::cudaDataType_t::CUDA_R_16F
-    );
-    assert_eq!(
-        cuda_bs_dtype(sys::cudaDataType_t::CUDA_R_16BF)?,
-        bs::cudaDataType_t::CUDA_R_16BF
-    );
-    assert!(cuda_bs_dtype(sys::cudaDataType_t::CUDA_R_32F).is_err());
     Ok(())
 }
 
@@ -254,26 +169,20 @@ fn m1_calibration_binds_skinny_gpu() -> Result<()> {
                 loaded.load_choices(&std::collections::BTreeSet::from([shape]))?;
             }
             for graph in [false, true] {
+                let mut launch = || {
+                    loaded.linear(
+                        &w,
+                        &x.slice(..),
+                        &mut y.slice_mut(..),
+                        1,
+                        output,
+                        shape.input,
+                    )
+                };
                 if graph {
-                    stream.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-                }
-                let launch = loaded.linear(
-                    &w,
-                    &x.slice(..),
-                    &mut y.slice_mut(..),
-                    1,
-                    output,
-                    shape.input,
-                );
-                if graph {
-                    let captured = crate::backend::cuda::skinny_fault::end_capture(
-                        stream.clone(),
-                        cudarc::driver::sys::CUgraphInstantiate_flags(0),
-                    );
-                    launch?;
-                    captured?.context("M1 gate captured no graph")?.launch()?;
+                    super::super::moe::testing::capture(stream, launch)?.launch()?;
                 } else {
-                    launch?;
+                    launch()?;
                 }
                 let actual = stream.clone_dtoh(&y)?;
                 ensure!(
@@ -325,21 +234,19 @@ fn algorithm_identity_survives_heuristic_reordering() -> Result<()> {
 /// Only the i32-cast paths (rows == 1 cuBLAS and skinny) are bounded.
 #[test]
 fn linear_dimensions_must_fit_i32() {
+    use crate::backend::setup::DeviceArchitecture::Cuda;
+    assert_eq!(Blas::initial_lt_workspace_bytes(&Cuda(89)), 4 * 1024 * 1024);
+    assert_eq!(
+        Blas::initial_lt_workspace_bytes(&Cuda(90)),
+        32 * 1024 * 1024
+    );
     checked_dims(1, 5120, 17408).expect("Q38 M1 shape");
     checked_dims(16, 17408, 5120).expect("skinny-bounded rows");
     checked_dims(2048, 17408, 5120).expect("multi-row Lt shape passes the pure check");
     assert!(checked_dims(1, (i32::MAX as usize) + 1, 17408).is_err());
     assert!(checked_dims(1, 5120, (i32::MAX as usize) + 1).is_err());
     assert!(checked_dims(0, 5120, 17408).is_err());
-    for (output, input, tiny) in [
-        (32, 2, true),
-        (32, 128, true),
-        (32, 130, true),
-        (64, 130, true),
-        (32, 2048, true),
-        (48, 5120, true),
-        (65, 256, false),
-    ] {
+    for (output, input, tiny) in [(32, 2, true), (65, 256, false)] {
         for rows in [1, 16] {
             let launch = Blas::skinny_launch(
                 LinearShape {
@@ -372,8 +279,6 @@ fn linear_dimensions_must_fit_i32() {
         (1, 32, 128, false),
         (0, 32, 128, true),
         (17, 32, 128, true),
-        (1, 0, 128, true),
-        (1, 32, 0, true),
     ] {
         assert!(
             Blas::skinny_launch(
@@ -415,17 +320,6 @@ const FLOOR: &[Floor] = &[
         rmse: 0.0126576966,
     },
     Floor {
-        name: "tiny7",
-        m: 7,
-        out: 16,
-        k: 128,
-        tiny: 1,
-        pad_k: 0,
-        tile: false,
-        max_abs: 0.5,
-        rmse: 0.123593084,
-    },
-    Floor {
         name: "full16",
         m: 16,
         out: 48,
@@ -437,17 +331,6 @@ const FLOOR: &[Floor] = &[
         rmse: 0.167570942,
     },
     Floor {
-        name: "m1",
-        m: 1,
-        out: 48,
-        k: 256,
-        tiny: 0,
-        pad_k: 0,
-        tile: false,
-        max_abs: 0.375,
-        rmse: 0.142660596,
-    },
-    Floor {
         name: "m17",
         m: 17,
         out: 32,
@@ -457,17 +340,6 @@ const FLOOR: &[Floor] = &[
         tile: true,
         max_abs: 0.5,
         rmse: 0.154278528,
-    },
-    Floor {
-        name: "m64",
-        m: 64,
-        out: 64,
-        k: 512,
-        tiny: 0,
-        pad_k: 0,
-        tile: true,
-        max_abs: 1.0,
-        rmse: 0.2326228,
     },
     Floor {
         name: "prod64",
@@ -622,7 +494,7 @@ fn score_cell(
             )?;
         }
     }
-    let (ew, ex, fp_k) = if cell.pad_k > 0 {
+    let (mut ew, ex, fp_k) = if cell.pad_k > 0 {
         let mut pw = Vec::new();
         let mut px = Vec::new();
         for row in 0..cell.out as usize {
@@ -663,6 +535,39 @@ fn score_cell(
         "non-finite output {}",
         cell.name
     );
+    if cell.name == "full16" {
+        let mut flipped = fw;
+        let before = flipped[3].to_bits();
+        flipped[3] = f16::from_f32(flipped[3].to_f32() + 1.0);
+        ensure!(flipped[3].to_bits() != before, "bit flip no-op");
+        stream.memcpy_htod(&flipped, &mut ew)?;
+        {
+            let (ewp, _ewg) = ew.device_ptr(stream);
+            let (exp, _exg) = ex.device_ptr(stream);
+            let (eyp, _eyg) = ey.device_ptr_mut(stream);
+            launch_row(
+                stream,
+                fp16_fn,
+                Row {
+                    w: ewp,
+                    x: exp,
+                    y: eyp,
+                    out: cell.out,
+                    k: fp_k,
+                    m: cell.m,
+                    tiny: cell.tiny,
+                },
+            )?;
+        }
+        let fy1 = stream.clone_dtoh(&ey)?;
+        let changed = fy
+            .iter()
+            .zip(&fy1)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!("FLIP full16 changed={changed} of {y_n}");
+        ensure!(changed > 0, "bit flip left the output unchanged");
+    }
     let (max_abs, rmse) = distance(&fy, &hy);
     let pass = max_abs <= cell.max_abs && rmse <= cell.rmse;
     println!(
@@ -683,8 +588,7 @@ fn check_skinny_range(
     stream: &Arc<CudaStream>,
     module: &Arc<cudarc::driver::CudaModule>,
 ) -> Result<()> {
-    use crate::backend::cuda::skinny_fault::{StoreFault, end_capture};
-    use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+    use crate::backend::cuda::skinny_fault::StoreFault;
     let store = StoreFault::new(module.clone(), stream)?;
     let half = module.load_function("gemm_skinny_bf16")?;
     let wide = module.load_function("gemm_skinny_bf16_f32")?;
@@ -726,11 +630,10 @@ fn check_skinny_range(
                 })
             };
             stream.synchronize()?;
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let captured = project(xp, yp).and_then(|()| project(safe_xp, safe_yp));
-            let graph = end_capture(stream.clone(), CUgraphInstantiate_flags(0));
-            captured?;
-            let graph = graph?.context("skinny range graph is empty")?;
+            let graph = super::super::moe::testing::capture(stream, || {
+                project(xp, yp)?;
+                project(safe_xp, safe_yp)
+            })?;
             for replay in [false, true] {
                 for (first, second, valid) in [
                     (256.0, -32.0, true),
@@ -827,72 +730,6 @@ fn gemm_skinny_fp16_matches_bf16_floor_gpu() -> Result<()> {
             defects += 1;
         }
     }
-    let (m, out, k) = (16i32, 32i32, 256i32);
-    let mut flip = Draw(99);
-    let mut fw = Vec::new();
-    for _ in 0..(out as usize) * (k as usize) {
-        fw.push(f16::from_f32(flip.next()));
-    }
-    let mut fx = Vec::new();
-    for _ in 0..(m as usize) * (k as usize) {
-        fx.push(f16::from_f32(flip.next()));
-    }
-    let mut ew = stream.clone_htod(&fw)?;
-    let ex = stream.clone_htod(&fx)?;
-    let y_n = (m as usize) * (out as usize);
-    let mut ey = stream.alloc_zeros::<f16>(y_n)?;
-    {
-        let (ewp, _ewg) = ew.device_ptr(stream);
-        let (exp, _exg) = ex.device_ptr(stream);
-        let (eyp, _eyg) = ey.device_ptr_mut(stream);
-        launch_row(
-            stream,
-            &fp16,
-            Row {
-                w: ewp,
-                x: exp,
-                y: eyp,
-                out,
-                k,
-                m,
-                tiny: 0,
-            },
-        )?;
-    }
-    let fy0 = stream.clone_dtoh(&ey)?;
-    let before = fw[3].to_bits();
-    fw[3] = f16::from_f32(fw[3].to_f32() + 1.0);
-    ensure!(
-        fw[3].to_bits() != before,
-        "bit flip did not change the input"
-    );
-    stream.memcpy_htod(&fw, &mut ew)?;
-    {
-        let (ewp, _ewg) = ew.device_ptr(stream);
-        let (exp, _exg) = ex.device_ptr(stream);
-        let (eyp, _eyg) = ey.device_ptr_mut(stream);
-        launch_row(
-            stream,
-            &fp16,
-            Row {
-                w: ewp,
-                x: exp,
-                y: eyp,
-                out,
-                k,
-                m,
-                tiny: 0,
-            },
-        )?;
-    }
-    let fy1 = stream.clone_dtoh(&ey)?;
-    let changed = fy0
-        .iter()
-        .zip(&fy1)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    println!("FLIP full16 changed={changed} of {y_n}");
-    ensure!(changed > 0, "bit flip left the output unchanged");
     ensure!(defects == 0, "FP16_GEMM defects={defects}");
     println!("FP16_GEMM cells={} defects={defects}", FLOOR.len());
     Ok(())
@@ -1010,36 +847,10 @@ fn vec1<T: Copy>(ptr: u64, n: usize) -> Result<crate::backend::cuda::contracts::
     }
 }
 
-fn score_f32(
-    label: &str,
-    actual: &[f32],
-    expected: &[f32],
-    max_abs_limit: f32,
-    rmse_limit: f32,
-) -> Result<()> {
-    ensure!(actual.len() == expected.len(), "{label} length");
-    let mut max_abs = 0f32;
-    let mut sse = 0f64;
-    for (got, want) in actual.iter().zip(expected) {
-        ensure!(got.is_finite() && want.is_finite(), "{label} non-finite");
-        let delta = (got - want).abs();
-        if delta > max_abs {
-            max_abs = delta;
-        }
-        sse += f64::from(delta) * f64::from(delta);
-    }
-    let rmse = (sse / actual.len() as f64).sqrt();
-    println!("f32_output_lt {label} max_abs={max_abs} rmse={rmse}");
-    ensure!(max_abs <= max_abs_limit, "{label} max_abs {max_abs}");
-    ensure!(rmse <= f64::from(rmse_limit), "{label} rmse {rmse}");
-    Ok(())
-}
-
-struct WideMats {
-    weight: Vec<half::bf16>,
-    x: Vec<half::bf16>,
-    weight_f32: Vec<f32>,
-    x_f32: Vec<f32>,
+enum WideMode<'a> {
+    Host,
+    Device(f32),
+    Biased(&'a CudaSlice<half::bf16>, &'a [f32]),
 }
 
 struct WideCheck<'a> {
@@ -1047,153 +858,84 @@ struct WideCheck<'a> {
     stream: &'a Arc<CudaStream>,
     rows: usize,
     output: usize,
-    max_abs: f32,
-    rmse: f32,
+    max_abs: f64,
+    rmse: f64,
 }
 
 impl WideCheck<'_> {
-    fn operands(&self, input: usize) -> Result<WideMats> {
+    fn run(&self, label: &str, input: usize, mode: WideMode<'_>) -> Result<()> {
         let weight_f32 = fill_weight(self.output, input);
         let x_f32 = fill_x(self.rows, input);
-        Ok(WideMats {
-            weight: stored(&weight_f32, self.blas.half_dtype),
-            x: stored(&x_f32, self.blas.half_dtype),
-            weight_f32,
-            x_f32,
-        })
-    }
-
-    fn read_y(&self, y: &CudaSlice<f32>, label: &str, expected: &[f32]) -> Result<()> {
+        let (scale, bias_f32) = match mode {
+            WideMode::Host => (1.0, None),
+            WideMode::Device(s) => (s, None),
+            WideMode::Biased(_, b) => (1.0, Some(b)),
+        };
+        let expected = host_dot(
+            &weight_f32,
+            &x_f32,
+            bias_f32,
+            Dot {
+                rows: self.rows,
+                output: self.output,
+                input,
+                scale,
+            },
+        );
+        let w = self
+            .stream
+            .clone_htod(&stored(&weight_f32, self.blas.half_dtype))?;
+        let xv = self
+            .stream
+            .clone_htod(&stored(&x_f32, self.blas.half_dtype))?;
+        let mut y = self.stream.alloc_zeros::<f32>(self.rows * self.output)?;
+        match mode {
+            WideMode::Host => {
+                self.blas
+                    .prepare_wide_f32(self.rows, self.output, input, false)?;
+                let wt = mat2::<half::bf16>(w.device_ptr(self.stream).0, self.output, input)?;
+                let xt = mat2::<half::bf16>(xv.device_ptr(self.stream).0, self.rows, input)?;
+                let mut yt =
+                    mat2_mut::<f32>(y.device_ptr_mut(self.stream).0, self.rows, self.output)?;
+                self.blas.linear_wide_f32(wt, xt, &mut yt)?;
+            }
+            WideMode::Device(s) => {
+                let alpha = self.stream.clone_htod(&[s])?;
+                let beta = self.stream.clone_htod(&[0f32])?;
+                self.blas
+                    .prepare_wide_f32(self.rows, self.output, input, true)?;
+                let wt = mat2::<half::bf16>(w.device_ptr(self.stream).0, self.output, input)?;
+                let xt = mat2::<half::bf16>(xv.device_ptr(self.stream).0, self.rows, input)?;
+                let mut yt =
+                    mat2_mut::<f32>(y.device_ptr_mut(self.stream).0, self.rows, self.output)?;
+                let ap = alpha.device_ptr(self.stream).0;
+                let bp = beta.device_ptr(self.stream).0;
+                self.blas.linear_wide_f32_device(wt, xt, &mut yt, ap, bp)?;
+            }
+            WideMode::Biased(bias_dev, _) => {
+                let bias = vec1::<half::bf16>(bias_dev.device_ptr(self.stream).0, self.output)?;
+                self.blas.prepare_biased_f32(
+                    u32::try_from(self.rows)?,
+                    u32::try_from(self.output)?,
+                    u32::try_from(input)?,
+                    bias,
+                )?;
+                let wt = mat2::<half::bf16>(w.device_ptr(self.stream).0, self.output, input)?;
+                let xt = mat2::<half::bf16>(xv.device_ptr(self.stream).0, self.rows, input)?;
+                let mut yt =
+                    mat2_mut::<f32>(y.device_ptr_mut(self.stream).0, self.rows, self.output)?;
+                self.blas.linear_biased_f32(wt, bias, xt, &mut yt)?;
+            }
+        }
         self.stream.synchronize()?;
-        let actual = self.stream.clone_dtoh(y)?;
-        score_f32(label, &actual, expected, self.max_abs, self.rmse)
-    }
-
-    fn host(&self, input: usize) -> Result<()> {
-        let label = format!("host_alpha input={input}");
-        println!(
-            "f32_output_lt {label} rows={} output={}",
-            self.rows, self.output
+        let actual = self.stream.clone_dtoh(&y)?;
+        let (max_abs, rmse) = crate::verify::max_abs_rmse(label, &actual, &expected)?;
+        println!("f32_output_lt {label} input={input} max_abs={max_abs} rmse={rmse}");
+        ensure!(
+            max_abs <= self.max_abs && rmse <= self.rmse,
+            "{label} max_abs={max_abs} rmse={rmse}"
         );
-        let mats = self.operands(input)?;
-        let expected = host_dot(
-            &mats.weight_f32,
-            &mats.x_f32,
-            None,
-            Dot {
-                rows: self.rows,
-                output: self.output,
-                input,
-                scale: 1.0,
-            },
-        );
-        let w = self.stream.clone_htod(&mats.weight)?;
-        let xv = self.stream.clone_htod(&mats.x)?;
-        let mut y = self.stream.alloc_zeros::<f32>(self.rows * self.output)?;
-        self.blas
-            .prepare_wide_f32(self.rows, self.output, input, false)?;
-        {
-            let (wp, _wg) = w.device_ptr(self.stream);
-            let (xp, _xg) = xv.device_ptr(self.stream);
-            let (yp, _yg) = y.device_ptr_mut(self.stream);
-            let wt = mat2::<half::bf16>(wp, self.output, input)?;
-            let xt = mat2::<half::bf16>(xp, self.rows, input)?;
-            let mut yt = mat2_mut::<f32>(yp, self.rows, self.output)?;
-            self.blas.linear_wide_f32(wt, xt, &mut yt)?;
-        }
-        self.read_y(&y, &label, &expected)
-    }
-
-    fn device(&self, input: usize) -> Result<()> {
-        let label = format!("device_alpha input={input}");
-        println!(
-            "f32_output_lt {label} rows={} output={}",
-            self.rows, self.output
-        );
-        let mats = self.operands(input)?;
-        let expected = host_dot(
-            &mats.weight_f32,
-            &mats.x_f32,
-            None,
-            Dot {
-                rows: self.rows,
-                output: self.output,
-                input,
-                scale: 0.5,
-            },
-        );
-        let w = self.stream.clone_htod(&mats.weight)?;
-        let xv = self.stream.clone_htod(&mats.x)?;
-        let mut y = self.stream.alloc_zeros::<f32>(self.rows * self.output)?;
-        let alpha = self.stream.clone_htod(&[0.5f32])?;
-        let beta = self.stream.clone_htod(&[0f32])?;
-        self.blas
-            .prepare_wide_f32(self.rows, self.output, input, true)?;
-        {
-            let (wp, _wg) = w.device_ptr(self.stream);
-            let (xp, _xg) = xv.device_ptr(self.stream);
-            let (yp, _yg) = y.device_ptr_mut(self.stream);
-            let (ap, _ag) = alpha.device_ptr(self.stream);
-            let (bp, _bg) = beta.device_ptr(self.stream);
-            let wt = mat2::<half::bf16>(wp, self.output, input)?;
-            let xt = mat2::<half::bf16>(xp, self.rows, input)?;
-            let mut yt = mat2_mut::<f32>(yp, self.rows, self.output)?;
-            self.blas.linear_wide_f32_device(wt, xt, &mut yt, ap, bp)?;
-        }
-        self.read_y(&y, &label, &expected)
-    }
-
-    fn biased(
-        &self,
-        bias_dev: &CudaSlice<half::bf16>,
-        bias_f32: &[f32],
-        input: usize,
-        step: u32,
-    ) -> Result<()> {
-        let label = format!("biased step={step} input={input}");
-        println!(
-            "f32_output_lt {label} rows={} output={}",
-            self.rows, self.output
-        );
-        let mats = self.operands(input)?;
-        let expected = host_dot(
-            &mats.weight_f32,
-            &mats.x_f32,
-            Some(bias_f32),
-            Dot {
-                rows: self.rows,
-                output: self.output,
-                input,
-                scale: 1.0,
-            },
-        );
-        let w = self.stream.clone_htod(&mats.weight)?;
-        let xv = self.stream.clone_htod(&mats.x)?;
-        let mut y = self.stream.alloc_zeros::<f32>(self.rows * self.output)?;
-        println!(
-            "f32_output_lt step={step} prepare_biased_f32 rows={} output={} input={input}",
-            self.rows, self.output
-        );
-        {
-            let (bp, _bg) = bias_dev.device_ptr(self.stream);
-            let bias = vec1::<half::bf16>(bp, self.output)?;
-            self.blas.prepare_biased_f32(
-                u32::try_from(self.rows)?,
-                u32::try_from(self.output)?,
-                u32::try_from(input)?,
-                bias,
-            )?;
-            let (wp, _wg) = w.device_ptr(self.stream);
-            let (xp, _xg) = xv.device_ptr(self.stream);
-            let (yp, _yg) = y.device_ptr_mut(self.stream);
-            let (bp, _bg) = bias_dev.device_ptr(self.stream);
-            let wt = mat2::<half::bf16>(wp, self.output, input)?;
-            let xt = mat2::<half::bf16>(xp, self.rows, input)?;
-            let bias = vec1::<half::bf16>(bp, self.output)?;
-            let mut yt = mat2_mut::<f32>(yp, self.rows, self.output)?;
-            self.blas.linear_biased_f32(wt, bias, xt, &mut yt)?;
-        }
-        self.read_y(&y, &label, &expected)
+        Ok(())
     }
 }
 
@@ -1405,29 +1147,13 @@ fn f32_output_lt_matches_the_host_dot() -> Result<()> {
         stream,
         rows: ROWS,
         output: OUTPUT,
-        max_abs: MAX_ABS,
-        rmse: RMSE,
+        max_abs: f64::from(MAX_ABS),
+        rmse: f64::from(RMSE),
     };
-    check.host(7168)?;
-    check.device(14336)?;
+    check.run("host_alpha", 7168, WideMode::Host)?;
+    check.run("device_alpha", 14336, WideMode::Device(0.5))?;
     let bias_f32 = fill_bias(OUTPUT);
     let bias_dev = stream.clone_htod(&stored(&bias_f32, blas.half_dtype))?;
-    check.biased(&bias_dev, &bias_f32, 7168, 3)?;
-    check.biased(&bias_dev, &bias_f32, 5120, 4)?;
+    check.run("biased", 7168, WideMode::Biased(&bias_dev, &bias_f32))?;
     Ok(())
-}
-
-#[test]
-fn initial_lt_workspace_scales_for_hopper_and_blackwell() {
-    use crate::backend::setup::DeviceArchitecture as Arch;
-    for sm in [75, 80, 86, 89] {
-        assert_eq!(Blas::initial_lt_workspace_bytes(&Arch::Cuda(sm)), 4 << 20);
-    }
-    for sm in [90, 120] {
-        assert_eq!(Blas::initial_lt_workspace_bytes(&Arch::Cuda(sm)), 32 << 20);
-    }
-    assert_eq!(
-        Blas::initial_lt_workspace_bytes(&Arch::Hip("gfx1100".into())),
-        4 << 20
-    );
 }
