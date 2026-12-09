@@ -864,3 +864,55 @@ async fn mismatched_max_tokens_with_media_rejects_before_slot_reservation() -> R
     assert!(commands.try_recv().is_err());
     Ok(())
 }
+
+fn render_template_expr(source: &str) -> Result<String, minijinja::Error> {
+    let mut env = Environment::new();
+    env.set_unknown_method_callback(template_string_methods);
+    env.render_str(source, ())
+}
+
+#[test]
+fn template_replace_requires_two_string_arguments() {
+    for source in ["{{ 'a-b'.replace('-') }}", "{{ 'a-b'.replace('-', 1) }}"] {
+        let error = render_template_expr(source).expect_err(source);
+        assert!(
+            error
+                .to_string()
+                .contains("replace argument 1 must be a string"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn template_strip_methods_reject_a_non_string_argument() {
+    for method in ["strip", "lstrip", "rstrip"] {
+        let source = format!("{{{{ ' x '.{method}(1) }}}}");
+        let error = render_template_expr(&source).expect_err(&source);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{method} argument 0 must be a string")),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn template_string_methods_keep_their_reference_results() -> Result<()> {
+    for (source, expected) in [
+        ("{{ ' x '.strip() }}", "x"),
+        ("{{ ' x '.lstrip() }}", "x "),
+        ("{{ ' x '.rstrip() }}", " x"),
+        ("{{ 'xxaxx'.strip('x') }}", "a"),
+        ("{{ 'xxaxx'.lstrip('x') }}", "axx"),
+        ("{{ 'xxaxx'.rstrip('x') }}", "xxa"),
+        ("{{ 'a-b'.replace('-', '+') }}", "a+b"),
+        ("{{ 'abc'.startswith('ab') }}", "True"),
+        ("{{ 'abc'.endswith('bc') }}", "True"),
+        ("{{ 'a,b'.split(',').1 }}", "b"),
+    ] {
+        assert_eq!(render_template_expr(source)?, expected, "{source}");
+    }
+    Ok(())
+}
