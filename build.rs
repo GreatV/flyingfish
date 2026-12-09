@@ -68,8 +68,9 @@ impl CudaArchFilter {
 }
 
 fn cuda_arch_flag(module: &KernelModule, variant: CudaArchFilter, sm: u32) -> Option<String> {
-    if sm == 121 && module.name == "nvfp4_linear_stripe" && variant == CudaArchFilter::Exact(121) {
-        return Some("--generate-code=arch=compute_89,code=sm_121".to_owned());
+    if module.name == "nvfp4_linear_stripe" && variant == CudaArchFilter::Any {
+        return matches!(sm, 120 | 121)
+            .then(|| format!("--generate-code=arch=compute_89,code=sm_{sm}"));
     }
     match (module.cuda_arch, variant) {
         (CudaArchFilter::Any, v) => v.flag(sm),
@@ -323,7 +324,7 @@ const KERNEL_MODULES: &[KernelModule] = &[
         variant(
             "",
             &["--entries=nvfp4_gemv_ada_stripe,nvfp4_gemv_stripe_tail"],
-            CudaArchFilter::Exact(121),
+            CudaArchFilter::Any,
             false,
             false,
         ),
