@@ -1,0 +1,834 @@
+//! MAGI-2 layer forward execution, attention/MLP/MoE steps, and kernel launches.
+use super::*;
+
+impl Layer {
+    /// Weight sets of this layer: 3 (video, audio, text) or 1.
+    pub fn sets(&self) -> usize {
+        self.sets
+    }
+
+    /// 16-bit storage is FP16 on this device (CUDA below sm80).
+    pub fn runtime_half(&self) -> bool {
+        self.rt.half
+    }
+
+    /// One layer step on the multi-stream residual `hidden` (`[rows, streams * hidden]`, BF16,
+    /// tokens grouped by modality). `rope` is `[rows, 96]` F32 `[sin | cos]` per token.
+    /// `ranges` lists `(first row, rows, modality)` covering every row once; a weight group of
+    /// one set serves every modality. Attention runs within each `(first row, rows)` of `sequences`,
+    /// which cover the rows in order. A MoE layer reads its routed experts through `pool`.
+    /// Returns the residual in F32; with FP16 storage every 16-bit store is checked and a
+    /// non-finite or out-of-range store is an error.
+    pub fn forward(
+        &self,
+        hidden: &[bf16],
+        rope: &[f32],
+        (ranges, sequences): RowRuns<'_>,
+        pool: Option<&mut ExpertPool>,
+    ) -> Result<Vec<f32>> {
+        let wide = self.streams * self.hidden;
+        ensure!(
+            !hidden.is_empty() && hidden.len().is_multiple_of(wide),
+            "MAGI-2 residual holds {} values, not a multiple of {wide}",
+            hidden.len()
+        );
+        let rows = hidden.len() / wide;
+        ensure!(
+            rope.len() == rows * self.rotary,
+            "MAGI-2 RoPE table holds {} values for {rows} rows of {}",
+            rope.len(),
+            self.rotary
+        );
+        let mut covered = vec![false; rows];
+        for &(start, len, modality) in ranges {
+            ensure!(
+                len > 0 && start + len <= rows && modality < MODALITIES,
+                "MAGI-2 row range ({start}, {len}, {modality}) outside {rows} rows and {MODALITIES} modalities"
+            );
+            for flag in &mut covered[start..start + len] {
+                ensure!(!*flag, "MAGI-2 row ranges overlap");
+                *flag = true;
+            }
+        }
+        ensure!(
+            covered.iter().all(|&c| c),
+            "MAGI-2 row ranges leave rows uncovered"
+        );
+        ensure!(
+            sequences.iter().try_fold(0, |next, &(start, len)| {
+                (start == next && len > 0).then_some(start + len)
+            }) == Some(rows),
+            "MAGI-2 attention sequences {sequences:?} do not cover {rows} rows in order"
+        );
+        let s = self.rt.device.stream.clone();
+        let mut input = hidden.to_vec();
+        if self.rt.half {
+            crate::tensors::bf16_table_to_runtime_half("MAGI-2 residual input", &mut input)?;
+        }
+        self.rt.prepare_faults(&s)?;
+        let mut state = s.clone_htod(&input)?;
+        let mut next = s.alloc_zeros::<bf16>(rows * wide)?;
+        let table = s.clone_htod(rope)?;
+        let mut work = Work::new(&s, rows, self)?;
+        self.step(
+            &s,
+            (&mut state, &mut next),
+            &table,
+            (ranges, sequences),
+            pool,
+            (
+                self.resident()
+                    .context("a single-layer forward runs resident weights")?,
+                &mut work,
+            ),
+        )?;
+        self.rt.finish_faults(&s, "MAGI-2 layer")?;
+        let out = s.clone_dtoh(&state)?;
+        Ok(self.rt.widen(&out))
+    }
+
+    /// The layer on device: `state` holds the residual in and out, `next` is scratch. `ranges`
+    /// are validated `(first row, rows, modality)` runs; attention runs within each
+    /// `(first row, rows)` sequence. Row-local work runs in passes of `MLP_ROWS` rows.
+    pub(super) fn step(
+        &self,
+        s: &Arc<CudaStream>,
+        (state, next): (&mut CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        table: &CudaSlice<f32>,
+        (ranges, sequences): RowRuns<'_>,
+        pool: Option<&mut ExpertPool>,
+        (w, work): (&Weights, &mut Work),
+    ) -> Result<()> {
+        let shared: Vec<_> = ranges.iter().map(|&r| in_sets(r, self.sets)).collect();
+        self.attention_half(s, (state, next), table, (&shared, sequences), (w, work))?;
+        match &w.mlp {
+            Mlp::Dense { up_gate, down } => {
+                self.mlp_half(s, (next, state), &shared, (up_gate, down), (w, work))
+            }
+            Mlp::Moe(moe) => {
+                let pool = pool.context("a MoE layer runs with an expert pool")?;
+                self.moe_half(s, (next, state), (&shared, ranges), (moe, pool), (w, work))
+            }
+        }
+    }
+
+    /// mHC pre-attention mix, attention with sinks within each `(first row, rows)` sequence and
+    /// its output gate, `linear_proj`, and the mHC update of `state` into `next`.
+    fn attention_half(
+        &self,
+        s: &Arc<CudaStream>,
+        (state, next): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        table: &CudaSlice<f32>,
+        (ranges, sequences): RowRuns<'_>,
+        (w, work): (&Weights, &mut Work),
+    ) -> Result<()> {
+        let h = self.hidden;
+        let q = self.heads * self.head_dim;
+        let rows = work.rows;
+        self.mix(s, state, &w.sites[0], ranges, work)?;
+        for (c0, c1) in passes(rows) {
+            self.collapse(s, state, work, (c0, c1 - c0))?;
+            for (a, b, set) in chunk_parts(ranges, (c0, c1)) {
+                let local = (a - c0, b - a, set);
+                self.norm(
+                    s,
+                    (&work.collapsed, &mut work.normed),
+                    &w.attention_norm,
+                    local,
+                )?;
+                self.linear_rows(
+                    s,
+                    &w.linear_g,
+                    (&work.normed, h, a - c0),
+                    (&mut work.gate, self.heads, a),
+                    (b - a, set),
+                )?;
+                self.linear_rows(
+                    s,
+                    &w.linear_qkv,
+                    (&work.normed, h, a - c0),
+                    (&mut work.qkv, 3 * q, a - c0),
+                    (b - a, set),
+                )?;
+                self.rotary(s, (table, w), work, (a, b - a, set), c0)?;
+            }
+        }
+        let mut flash = Flash::new(s.clone(), rows, self.heads, self.heads, self.head_dim)?;
+        for &(start, len) in sequences {
+            flash.run_masked_with_offsets(
+                Query {
+                    q: &work.q,
+                    q_row_stride: q,
+                    k: &work.k,
+                    v: &work.v,
+                    out: &mut work.attention,
+                    shape: Shape {
+                        rows: len,
+                        start: 0,
+                        q_heads: self.heads,
+                        kv_heads: self.heads,
+                        capacity: rows,
+                        head_dim: self.head_dim,
+                        causal: false,
+                        window_left: None,
+                    },
+                    keys: len,
+                    prefix: None,
+                    image_blocks: None,
+                },
+                [
+                    start * q,
+                    start * self.head_dim,
+                    start * self.head_dim,
+                    start * q,
+                ],
+            )?;
+            flash.apply_sinks_f32(&w.sinks, (&mut work.attention, start), len, self.heads)?;
+        }
+        self.gate(s, work)?;
+        for (c0, c1) in passes(rows) {
+            for (a, b, set) in chunk_parts(ranges, (c0, c1)) {
+                self.linear_rows(
+                    s,
+                    &w.linear_proj,
+                    (&work.attention, q, a),
+                    (&mut work.out, h, a - c0),
+                    (b - a, set),
+                )?;
+            }
+            self.update(s, (state, &mut *next), work, (c0, c1 - c0))?;
+        }
+        Ok(())
+    }
+
+    /// mHC pre-MLP mix, swiglu7 MLP, and the mHC update of `state` into `next`.
+    fn mlp_half(
+        &self,
+        s: &Arc<CudaStream>,
+        (state, next): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        ranges: &[(usize, usize, usize)],
+        (up_gate, down): (&CudaSlice<bf16>, &CudaSlice<bf16>),
+        (w, work): (&Weights, &mut Work),
+    ) -> Result<()> {
+        let h = self.hidden;
+        self.mix(s, state, &w.sites[1], ranges, work)?;
+        for (c0, c1) in passes(work.rows) {
+            self.collapse(s, state, work, (c0, c1 - c0))?;
+            let parts = chunk_parts(ranges, (c0, c1));
+            for &(a, b, set) in &parts {
+                let local = (a - c0, b - a, set);
+                self.norm(s, (&work.collapsed, &mut work.normed), &w.mlp_norm, local)?;
+                self.linear_rows(
+                    s,
+                    up_gate,
+                    (&work.normed, h, a - c0),
+                    (&mut work.up, 2 * self.ffn, a - c0),
+                    (b - a, set),
+                )?;
+            }
+            self.swiglu(s, (&work.up, &mut work.act), c1 - c0, self.ffn)?;
+            for &(a, b, set) in &parts {
+                self.linear_rows(
+                    s,
+                    down,
+                    (&work.act, self.ffn, a - c0),
+                    (&mut work.out, h, a - c0),
+                    (b - a, set),
+                )?;
+            }
+            self.update(s, (state, &mut *next), work, (c0, c1 - c0))?;
+        }
+        Ok(())
+    }
+
+    /// mHC pre-MLP mix (weight sets of `shared`), then `MultiHeadMoELayer.forward` with the
+    /// per-modality norm and modality experts of `modal`: `out = merge(moe(split(n))) +
+    /// (shared_fc2(a) + modality_fc2(b))` with `[a | b] = swiglu7([shared_fc1(n) |
+    /// modality_fc1(n)])`, each sum rounded to BF16; then the mHC update of `state` into `next`.
+    fn moe_half(
+        &self,
+        s: &Arc<CudaStream>,
+        (state, next): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        (shared, modal): SetRuns<'_>,
+        (weights, pool): (&MoeWeights, &mut ExpertPool),
+        (w, work): (&Weights, &mut Work),
+    ) -> Result<()> {
+        let (h, ffn, rows) = (self.hidden, self.ffn, work.rows);
+        self.mix(s, state, &w.sites[1], shared, work)?;
+        for (c0, c1) in passes(rows) {
+            self.collapse(s, state, work, (c0, c1 - c0))?;
+            let m = work.moe.as_mut().context("MoE work buffers")?;
+            let parts = chunk_parts(modal, (c0, c1));
+            for &(a, b, set) in &parts {
+                let local = (a - c0, b - a, set);
+                self.norm(s, (&work.collapsed, &mut work.normed), &w.mlp_norm, local)?;
+                let x = (&work.normed, h, a - c0);
+                self.linear_rows(s, &weights.split, x, (&mut m.input, h, a), (b - a, 0))?;
+                let up = (&mut work.up, 2 * ffn, a - c0);
+                self.linear_rows(s, &weights.shared_fc1, x, up, (b - a, 0))?;
+                let up = (&mut m.up, 2 * ffn, a - c0);
+                self.linear_rows(s, &weights.modality_fc1, x, up, (b - a, set))?;
+            }
+            self.swiglu(s, (&work.up, &mut work.act), c1 - c0, ffn)?;
+            self.swiglu(s, (&m.up, &mut m.act), c1 - c0, ffn)?;
+            for &(a, b, set) in &parts {
+                let shared_out = (&mut m.shared, h, a - c0);
+                self.linear_rows(
+                    s,
+                    &weights.shared_fc2,
+                    (&work.act, ffn, a - c0),
+                    shared_out,
+                    (b - a, 0),
+                )?;
+                let modal_out = (&mut m.modal, h, a - c0);
+                self.linear_rows(
+                    s,
+                    &weights.modality_fc2,
+                    (&m.act, ffn, a - c0),
+                    modal_out,
+                    (b - a, set),
+                )?;
+            }
+            let count = (c1 - c0) * h;
+            self.add(
+                s,
+                ((&m.shared, 0), (&m.modal, 0)),
+                (&mut m.side, c0 * h),
+                count,
+            )?;
+        }
+        let m = work.moe.as_mut().context("MoE work buffers")?;
+        self.experts(s, weights, (m, pool), rows)?;
+        for (c0, c1) in passes(rows) {
+            let m = work.moe.as_mut().context("MoE work buffers")?;
+            let merged = (&mut m.merged, h, 0);
+            self.linear_rows(s, &weights.merge, (&m.routed, h, c0), merged, (c1 - c0, 0))?;
+            let count = (c1 - c0) * h;
+            self.add(
+                s,
+                ((&m.merged, 0), (&m.side, c0 * h)),
+                (&mut work.out, 0),
+                count,
+            )?;
+            self.update(s, (state, &mut *next), work, (c0, c1 - c0))?;
+        }
+        Ok(())
+    }
+
+    /// `m.routed` from `m.input`: per head of 256 values, F32 router logits, sigmoid scores,
+    /// top-k of score + bias, L1-normalised scores times `route_scale`; every assignment's
+    /// expert FFN times its probability rounded to BF16; per (token, head) the contributions
+    /// summed in BF16 in ascending expert order. The per-slot counts are read back (the ids stay
+    /// on the device); the union of routed slots runs in ascending slot order, `pool.pass_slots()`
+    /// slots per pass, each pass's slots held by `pool`.
+    fn experts(
+        &self,
+        s: &Arc<CudaStream>,
+        weights: &MoeWeights,
+        (m, pool): (&mut MoeWork, &mut ExpertPool),
+        rows: usize,
+    ) -> Result<()> {
+        let (heads, experts, k) = (self.moe.heads, self.moe.experts, self.moe.top_k);
+        let groups = rows * heads;
+        let i32_of = |v: usize| -> Result<i32> { Ok(i32::try_from(v)?) };
+        let upload = |v: &[i32]| -> Result<CudaSlice<i32>> { Ok(s.clone_htod(v)?) };
+        unsafe {
+            s.launch_builder(&self.rt.kernels.route)
+                .arg(&ptr(&m.input, s))
+                .arg(&ptr(&weights.gate, s))
+                .arg(&ptr(&weights.bias, s))
+                .arg(&ptr_mut(&mut m.ids, s))
+                .arg(&ptr_mut(&mut m.probs, s))
+                .arg(&i32_of(rows)?)
+                .arg(&i32_of(heads)?)
+                .arg(&i32_of(experts)?)
+                .arg(&i32_of(EXPERT_WIDTH)?)
+                .arg(&i32_of(k)?)
+                .arg(&self.moe.route_scale)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(groups)?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        let slots = heads * experts;
+        let assignments = groups * k;
+        let across = |n: usize| -> Result<LaunchConfig> {
+            Ok(LaunchConfig {
+                grid_dim: (u32::try_from(n.div_ceil(256))?, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        };
+        s.memset_zeros(&mut m.counts)?;
+        s.memset_zeros(&mut m.fault)?;
+        unsafe {
+            s.launch_builder(&self.rt.kernels.slot_counts)
+                .arg(&ptr(&m.ids, s))
+                .arg(&ptr_mut(&mut m.counts, s))
+                .arg(&ptr_mut(&mut m.fault, s))
+                .arg(&i64::try_from(assignments)?)
+                .arg(&i32_of(heads)?)
+                .arg(&i32_of(experts)?)
+                .arg(&i32_of(k)?)
+                .launch(across(assignments)?)?;
+        }
+        let counts: Vec<i32> = s.clone_dtoh(&m.counts)?;
+        let fault: Vec<i32> = s.clone_dtoh(&m.fault)?;
+        ensure!(
+            fault[0] == 0,
+            "MAGI-2 router chose an expert outside 0..{experts}"
+        );
+        let mut offset = vec![0usize; slots + 1];
+        for q in 0..slots {
+            offset[q + 1] = offset[q] + usize::try_from(counts[q])?;
+        }
+        ensure!(
+            offset[slots] == assignments,
+            "MAGI-2 routing counted {} of {assignments} assignments",
+            offset[slots]
+        );
+        let starts = offset[..slots]
+            .iter()
+            .map(|&o| i32_of(o))
+            .collect::<Result<Vec<_>>>()?;
+        s.memcpy_htod(&starts, &mut m.fill)?;
+        unsafe {
+            s.launch_builder(&self.rt.kernels.slot_scatter)
+                .arg(&ptr(&m.ids, s))
+                .arg(&ptr_mut(&mut m.fill, s))
+                .arg(&ptr_mut(&mut m.token, s))
+                .arg(&ptr_mut(&mut m.row, s))
+                .arg(&ptr_mut(&mut m.place, s))
+                .arg(&i64::try_from(assignments)?)
+                .arg(&i32_of(heads)?)
+                .arg(&i32_of(experts)?)
+                .arg(&i32_of(k)?)
+                .launch(across(assignments)?)?;
+            s.launch_builder(&self.rt.kernels.group_order)
+                .arg(&ptr(&m.ids, s))
+                .arg(&ptr_mut(&mut m.order, s))
+                .arg(&i64::try_from(groups)?)
+                .arg(&i32_of(k)?)
+                .launch(across(groups)?)?;
+        }
+        let (token, row, order) = (&m.token, &m.row, &m.order);
+        let union: Vec<usize> = (0..slots).filter(|&q| offset[q + 1] > offset[q]).collect();
+        let files = self
+            .experts
+            .as_ref()
+            .context("MAGI-2 MoE layer without expert shards")?;
+        pool.begin_layer(self.index, &union);
+        let mut last_entries = Vec::new();
+        let budget = m.contrib.len() / EXPERT_WIDTH;
+        let passes = assignment_passes(&union, &offset, pool.pass_slots(), budget)?;
+        s.memset_zeros(&mut m.routed)?;
+        let mut next = match passes.first() {
+            Some(&(a, b)) => Some(pool.prepare(files, self.index, &union[a..b])?),
+            None => None,
+        };
+        for (i, &(first, end)) in passes.iter().enumerate() {
+            let pass = &union[first..end];
+            let prepared = next.take().context("expert pass was not prepared")?;
+            let entries = pool.commit(s, prepared)?;
+            last_entries.clone_from(&entries);
+            let (mut tile_slot, mut tile_entry) = (vec![], vec![]);
+            let (mut tile_start, mut tile_count) = (vec![], vec![]);
+            for (&slot, &entry) in pass.iter().zip(&entries) {
+                let mut a = offset[slot];
+                while a < offset[slot + 1] {
+                    let n = (offset[slot + 1] - a).min(EXPERT_TILE);
+                    tile_slot.push(i32_of(slot)?);
+                    tile_entry.push(i32_of(entry)?);
+                    tile_start.push(i32_of(a)?);
+                    tile_count.push(i32_of(n)?);
+                    a += n;
+                }
+            }
+            let base = offset[pass[0]];
+            let count = offset[pass[pass.len() - 1] + 1] - base;
+            let tiles = u32::try_from(tile_slot.len())?;
+            let (tile_slot, tile_entry) = (upload(&tile_slot)?, upload(&tile_entry)?);
+            let (tile_start, tile_count) = (upload(&tile_start)?, upload(&tile_count)?);
+            unsafe {
+                s.launch_builder(&self.rt.kernels.experts)
+                    .arg(&ptr(&m.input, s))
+                    .arg(&ptr(&pool.entries[0], s))
+                    .arg(&ptr(&pool.entries[1], s))
+                    .arg(&ptr(&pool.entries[2], s))
+                    .arg(&ptr(&tile_slot, s))
+                    .arg(&ptr(&tile_entry, s))
+                    .arg(&ptr(&tile_start, s))
+                    .arg(&ptr(&tile_count, s))
+                    .arg(&ptr(token, s))
+                    .arg(&ptr(&m.probs, s))
+                    .arg(&ptr(row, s))
+                    .arg(&ptr_mut(&mut m.contrib, s))
+                    .arg(&i64::try_from(base)?)
+                    .arg(&i32_of(heads)?)
+                    .arg(&i32_of(experts)?)
+                    .arg(&i32_of(EXPERT_WIDTH)?)
+                    .arg(&i32_of(self.moe.expert_ffn)?)
+                    .launch(LaunchConfig {
+                        grid_dim: (tiles, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: u32::try_from(expert_shared_bytes())?,
+                    })?;
+                s.launch_builder(&self.rt.kernels.combine_range)
+                    .arg(&ptr(&m.contrib, s))
+                    .arg(&ptr(order, s))
+                    .arg(&ptr(&m.place, s))
+                    .arg(&ptr_mut(&mut m.routed, s))
+                    .arg(&i64::try_from(groups)?)
+                    .arg(&i32_of(k)?)
+                    .arg(&i32_of(EXPERT_WIDTH)?)
+                    .arg(&i64::try_from(base)?)
+                    .arg(&i64::try_from(count)?)
+                    .launch(grid(groups * EXPERT_WIDTH)?)?;
+            }
+            if let Some(&(a, b)) = passes.get(i + 1) {
+                next = Some(pool.prepare(files, self.index, &union[a..b])?);
+            }
+        }
+        pool.prefetch(s, self.index, &last_entries)?;
+        Ok(())
+    }
+
+    /// `y = bf16(a + b)` over `count` values.
+    fn add(
+        &self,
+        s: &Arc<CudaStream>,
+        ((a, a_at), (b, b_at)): (Offset<'_>, Offset<'_>),
+        (y, y_at): (&mut CudaSlice<bf16>, usize),
+        count: usize,
+    ) -> Result<()> {
+        ensure!(
+            a_at + count <= a.len() && b_at + count <= b.len() && y_at + count <= y.len(),
+            "BF16 add of {count} values outside its buffers"
+        );
+        unsafe {
+            s.launch_builder(&self.rt.kernels.add)
+                .arg(&(ptr(a, s) + (a_at * 2) as u64))
+                .arg(&(ptr(b, s) + (b_at * 2) as u64))
+                .arg(&1.0f32)
+                .arg(&(ptr_mut(y, s) + (y_at * 2) as u64))
+                .arg(&(count as i64))
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(count.div_ceil(256))?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn params(&self) -> HcParams {
+        HcParams {
+            mult: self.streams as u32,
+            hidden: self.hidden as u32,
+            iters: SINKHORN_ITERS,
+            eps: SINKHORN_EPS,
+            norm_eps: NORM_EPS,
+        }
+    }
+
+    /// `pre`, `post` and `comb` of every row from the mHC site `site` (0 attention, 1 MLP), by
+    /// `mhc_mixes_rows_column_first`.
+    fn mix(
+        &self,
+        s: &Arc<CudaStream>,
+        state: &CudaSlice<bf16>,
+        site: &MhcSite,
+        ranges: &[(usize, usize, usize)],
+        work: &mut Work,
+    ) -> Result<()> {
+        let (h, n) = (self.hidden, self.streams);
+        let (wide, mixes) = (n * h, 2 * n + n * n);
+        ensure!(
+            n == 4,
+            "mhc_mixes_rows_column_first takes 4 streams, not {n}"
+        );
+        let p = self.params();
+        for &(start, len, set) in ranges {
+            let fns = &site.fns[set];
+            ensure!(
+                fns.len() == mixes * wide
+                    && site.base.len() == mixes
+                    && site.scale.len() == 3
+                    && state.len() >= (start + len) * wide
+                    && work.comb.len() >= (start + len) * n * n,
+                "mHC mix extents differ at rows [{start}, {})",
+                start + len
+            );
+            // SAFETY: every span lies inside its allocation (checked above), and all are ordered
+            // on `s`.
+            unsafe {
+                s.launch_builder(&self.rt.kernels.mixes)
+                    .arg(&(ptr(state, s) + (start * wide * 2) as u64))
+                    .arg(&ptr(fns, s))
+                    .arg(&ptr(&site.base, s))
+                    .arg(&ptr(&site.scale, s))
+                    .arg(&(n as i32))
+                    .arg(&(h as i32))
+                    .arg(&(p.iters as i32))
+                    .arg(&p.eps)
+                    .arg(&p.norm_eps)
+                    .arg(&(ptr_mut(&mut work.pre, s) + (start * n * 4) as u64))
+                    .arg(&(ptr_mut(&mut work.post, s) + (start * n * 4) as u64))
+                    .arg(&(ptr_mut(&mut work.comb, s) + (start * n * n * 4) as u64))
+                    .arg(&i32::try_from(len)?)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(len.div_ceil(4))?, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `work.collapsed[r - c0] = sum_j pre[r, j] * state[r, j]` over the streams, for rows
+    /// `r` of the pass `[c0, c0 + len)`.
+    fn collapse(
+        &self,
+        s: &Arc<CudaStream>,
+        state: &CudaSlice<bf16>,
+        work: &mut Work,
+        (c0, len): (usize, usize),
+    ) -> Result<()> {
+        let (h, n) = (self.hidden as u32, self.streams as u32);
+        let rows = u32::try_from(len)?;
+        self.rt.mhc.collapse(
+            s,
+            view(
+                state,
+                s,
+                c0 * (n * h) as usize,
+                [rows, n, h],
+                [u64::from(n * h), u64::from(h), 1],
+            )?,
+            view(&work.pre, s, c0 * n as usize, [rows, n], [u64::from(n), 1])?,
+            &mut TensorMut(view(&work.collapsed, s, 0, [rows, h], [u64::from(h), 1])?),
+            false,
+        )
+    }
+
+    /// `out[r] = h_res @ residual[r] + h_post ⊗ work.out[r - c0]` with BF16 coefficients, products
+    /// and sum, for rows `r` of the pass `[c0, c0 + len)`.
+    fn update(
+        &self,
+        s: &Arc<CudaStream>,
+        (residual, out): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        work: &Work,
+        (c0, len): (usize, usize),
+    ) -> Result<()> {
+        let (h, n) = (self.hidden as u32, self.streams as u32);
+        let rows = u32::try_from(len)?;
+        let (wide, nn) = (c0 * (n * h) as usize, c0 * (n * n) as usize);
+        self.rt.mhc.update(
+            s,
+            view(&work.out, s, 0, [rows, h], [u64::from(h), 1])?,
+            view(
+                residual,
+                s,
+                wide,
+                [rows, n, h],
+                [u64::from(n * h), u64::from(h), 1],
+            )?,
+            HcUpdate {
+                post: view(&work.post, s, c0 * n as usize, [rows, n], [u64::from(n), 1])?,
+                comb: view(
+                    &work.comb,
+                    s,
+                    nn,
+                    [rows, n, n],
+                    [u64::from(n * n), u64::from(n), 1],
+                )?,
+                rounding: HcRounding::PostCombBf16,
+                orientation: HcCombOrientation::Plain,
+            },
+            &mut TensorMut(view(
+                out,
+                s,
+                wide,
+                [rows, n, h],
+                [u64::from(n * h), u64::from(h), 1],
+            )?),
+        )
+    }
+
+    /// `y[rows] = norm(x[rows]) * (weight[set] + 1)` over the hidden width.
+    fn norm(
+        &self,
+        s: &Arc<CudaStream>,
+        (x, y): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        weight: &CudaSlice<f32>,
+        (start, len, set): (usize, usize, usize),
+    ) -> Result<()> {
+        let h = self.hidden;
+        let x_ptr = ptr(x, s) + (start * h * 2) as u64;
+        let w_ptr = ptr(weight, s) + (set * h * 4) as u64;
+        let y_ptr = ptr_mut(y, s) + (start * h * 2) as u64;
+        unsafe {
+            s.launch_builder(&self.rt.kernels.norm)
+                .arg(&x_ptr)
+                .arg(&(h as i64))
+                .arg(&w_ptr)
+                .arg(&y_ptr)
+                .arg(&(h as i64))
+                .arg(&i32::try_from(h)?)
+                .arg(&NORM_EPS)
+                .arg(&0i32)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(len)?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// `y[y_row..y_row + len] = x[x_row..x_row + len] @ weight[set]^T` with weight set `set` of
+    /// `[sets * output, input]`.
+    fn linear_rows(
+        &self,
+        s: &Arc<CudaStream>,
+        weight: &CudaSlice<bf16>,
+        (x, input, x_row): (&CudaSlice<bf16>, usize, usize),
+        (y, output, y_row): (&mut CudaSlice<bf16>, usize, usize),
+        (len, set): (usize, usize),
+    ) -> Result<()> {
+        let (rows, out32, in32) = (
+            u32::try_from(len)?,
+            u32::try_from(output)?,
+            u32::try_from(input)?,
+        );
+        let w = view(
+            weight,
+            s,
+            set * output * input,
+            [out32, in32],
+            [u64::from(in32), 1],
+        )?;
+        let x = view(x, s, x_row * input, [rows, in32], [u64::from(in32), 1])?;
+        let y = view(y, s, y_row * output, [rows, out32], [u64::from(out32), 1])?;
+        if self.rt.half {
+            self.rt
+                .blas
+                .linear_f16(as_f16(w)?, as_f16(x)?, &mut TensorMut(as_f16(y)?), false)
+        } else {
+            self.rt.blas.linear_bf16(w, x, &mut TensorMut(y))
+        }
+    }
+
+    /// Per-head q/k norm with weight set `set`, RoPE from `table`, q token-major and k, v
+    /// head-major `[heads, rows, head_dim]`.
+    fn rotary(
+        &self,
+        s: &Arc<CudaStream>,
+        (table, w): (&CudaSlice<f32>, &Weights),
+        work: &mut Work,
+        (start, len, set): (usize, usize, usize),
+        qkv_row0: usize,
+    ) -> Result<()> {
+        let (heads, dim) = (self.heads, self.head_dim);
+        let qkv_row0 = i32::try_from(qkv_row0)?;
+        let q = heads * dim;
+        let stride = (3 * q) as i64;
+        let qkv = ptr(&work.qkv, s);
+        let table = ptr(table, s);
+        let (row0, rows) = (i32::try_from(start)?, i32::try_from(len)?);
+        let (heads32, dim32, rotary) = (
+            i32::try_from(heads)?,
+            i32::try_from(dim)?,
+            i32::try_from(self.rotary)?,
+        );
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from((len * heads).div_ceil(8))?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let q_norm = ptr(&w.q_norm, s) + (set * dim * 4) as u64;
+        let k_norm = ptr(&w.k_norm, s) + (set * dim * 4) as u64;
+        let q_out = ptr_mut(&mut work.q, s);
+        let k_out = ptr_mut(&mut work.k, s);
+        let v_out = ptr_mut(&mut work.v, s);
+        let capacity = i32::try_from(work.rows)?;
+        unsafe {
+            s.launch_builder(&self.rt.kernels.rotary_q)
+                .arg(&qkv)
+                .arg(&stride)
+                .arg(&q_norm)
+                .arg(&table)
+                .arg(&rotary)
+                .arg(&row0)
+                .arg(&qkv_row0)
+                .arg(&rows)
+                .arg(&heads32)
+                .arg(&dim32)
+                .arg(&NORM_EPS)
+                .arg(&q_out)
+                .launch(config)?;
+            s.launch_builder(&self.rt.kernels.rotary_kv)
+                .arg(&(qkv + (q * 2) as u64))
+                .arg(&stride)
+                .arg(&k_norm)
+                .arg(&table)
+                .arg(&rotary)
+                .arg(&row0)
+                .arg(&qkv_row0)
+                .arg(&rows)
+                .arg(&heads32)
+                .arg(&dim32)
+                .arg(&NORM_EPS)
+                .arg(&k_out)
+                .arg(&capacity)
+                .arg(&(qkv + (2 * q * 2) as u64))
+                .arg(&stride)
+                .arg(&v_out)
+                .launch(config)?;
+        }
+        Ok(())
+    }
+
+    /// `attention *= sigmoid(gate)` per head.
+    fn gate(&self, s: &Arc<CudaStream>, work: &mut Work) -> Result<()> {
+        let x = ptr_mut(&mut work.attention, s);
+        let g = ptr(&work.gate, s);
+        let rows = work.rows as i64;
+        unsafe {
+            s.launch_builder(&self.rt.kernels.gate)
+                .arg(&x)
+                .arg(&g)
+                .arg(&rows)
+                .arg(&i32::try_from(self.heads)?)
+                .arg(&i32::try_from(self.head_dim)?)
+                .launch(grid(work.rows * self.heads * self.head_dim)?)?;
+        }
+        Ok(())
+    }
+
+    /// `y = swiglu7(gu)` on the interleaved gate/linear columns, `[rows, inter]` out.
+    fn swiglu(
+        &self,
+        s: &Arc<CudaStream>,
+        (gu, y): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
+        rows: usize,
+        inter: usize,
+    ) -> Result<()> {
+        let gu = ptr(gu, s);
+        let y = ptr_mut(y, s);
+        unsafe {
+            s.launch_builder(&self.rt.kernels.swiglu)
+                .arg(&gu)
+                .arg(&y)
+                .arg(&(rows as i64))
+                .arg(&i32::try_from(inter)?)
+                .arg(&SWIGLU_ALPHA)
+                .arg(&SWIGLU_LIMIT)
+                .arg(&SWIGLU_OFFSET)
+                .launch(grid(rows * inter)?)?;
+        }
+        Ok(())
+    }
+}
