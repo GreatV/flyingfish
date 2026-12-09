@@ -125,39 +125,46 @@ fn template_string_methods(
         )
     };
     if let Some(text) = value.as_str() {
-        let arg0 = args.first().and_then(|a| a.as_str());
+        // Jinja raises for a missing or a non-string argument of every method below.
+        let argument = |index: usize| {
+            args.get(index).and_then(|a| a.as_str()).ok_or_else(|| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("{method} argument {index} must be a string"),
+                )
+            })
+        };
         match method {
-            "startswith" => {
-                let prefix = arg0.ok_or_else(|| unknown("startswith"))?;
-                return Ok(Value::from(text.starts_with(prefix)));
-            }
-            "endswith" => {
-                let suffix = arg0.ok_or_else(|| unknown("endswith"))?;
-                return Ok(Value::from(text.ends_with(suffix)));
-            }
-            "strip" => match arg0 {
-                Some(chars) => return Ok(Value::from(text.trim_matches(|c| chars.contains(c)))),
+            "startswith" => return Ok(Value::from(text.starts_with(argument(0)?))),
+            "endswith" => return Ok(Value::from(text.ends_with(argument(0)?))),
+            "strip" => match args.first() {
+                Some(_) => {
+                    let chars = argument(0)?;
+                    return Ok(Value::from(text.trim_matches(|c| chars.contains(c))));
+                }
                 None => return Ok(Value::from(text.trim())),
             },
-            "lstrip" => match arg0 {
-                Some(chars) => {
+            "lstrip" => match args.first() {
+                Some(_) => {
+                    let chars = argument(0)?;
                     return Ok(Value::from(text.trim_start_matches(|c| chars.contains(c))));
                 }
                 None => return Ok(Value::from(text.trim_start())),
             },
-            "rstrip" => match arg0 {
-                Some(chars) => {
+            "rstrip" => match args.first() {
+                Some(_) => {
+                    let chars = argument(0)?;
                     return Ok(Value::from(text.trim_end_matches(|c| chars.contains(c))));
                 }
                 None => return Ok(Value::from(text.trim_end())),
             },
             "replace" => {
-                let from = arg0.ok_or_else(|| unknown("replace"))?;
-                let to = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
+                let from = argument(0)?;
+                let to = argument(1)?;
                 return Ok(Value::from(text.replace(from, to)));
             }
             "split" => {
-                let sep = arg0.ok_or_else(|| unknown("split"))?;
+                let sep = argument(0)?;
                 let parts: Vec<Value> = text.split(sep).map(Value::from).collect();
                 return Ok(Value::from(parts));
             }

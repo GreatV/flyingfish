@@ -969,7 +969,7 @@ pub fn run_mtp(
 ) -> Result<()>
 ```
 
-`serve::run` loads the model (and the DSpark draft when `draft` is `Some`) on an engine thread, binds `127.0.0.1:<port>`, serves `/v1/completions` and `/v1/chat/completions`, and returns after Ctrl-C shuts the server down. `serve::run_mtp` serves with MTP at `depth`. `SpecOptions` is `spec::Options`; the CLI passes `count: 256` and `ignore_eos: false`. A request's `max_tokens` or `max_completion_tokens` sets its token count, default 256. Chat messages of image-capable models accept `image_url` parts with a base64 PNG or JPEG data URL.
+`serve::run` loads the model (and the DSpark draft when `draft` is `Some`) on an engine thread, binds `127.0.0.1:<port>`, serves `/v1/completions` and `/v1/chat/completions`, and returns after Ctrl-C shuts the server down. `serve::run_mtp` serves with MTP at `depth`. `SpecOptions` is `spec::Options`; the CLI passes `count: 256` and `ignore_eos: false`. A request's `max_tokens` or `max_completion_tokens` sets its token count, default 256. A request's `model`, when given, must be the served model id: the name of the model directory, `flyingfish` when the path has none. Chat messages of image-capable models accept `image_url` parts with a base64 PNG or JPEG data URL.
 
 ```rust
 let dir = PathBuf::from("<model-dir>");
