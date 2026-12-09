@@ -114,7 +114,6 @@ unsafe extern "C" {
     fn ff_hip_default_mem_pool_usage(device: i32, reserved: *mut u64, used: *mut u64) -> i32;
     #[cfg(test)]
     fn ff_hip_reset_default_mem_pool_peak(device: i32) -> i32;
-    #[cfg(test)]
     fn ff_hip_default_mem_pool_peak(device: i32, used: *mut u64, peak: *mut u64) -> i32;
 }
 
@@ -387,7 +386,6 @@ impl Context {
             )
         }
     }
-    #[cfg(test)]
     pub(crate) fn default_mem_pool_peak(&self) -> Result<(u64, u64)> {
         self.bind_to_thread()?;
         let (mut used, mut peak) = (0u64, 0u64);
