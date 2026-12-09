@@ -417,8 +417,15 @@ fn ss_flow_cells_gpu() -> Result<()> {
             } else {
                 &cond
             };
-            let free_before_stage = if call == 2 {
-                Some(device.ctx.mem_get_info()?.0)
+            // A unified pool's raw free bytes move with the page cache and with other consumers; the per-call
+            // check reads this process's default-pool bytes there.
+            let unified = device.unified_pool()?;
+            let before_stage = if call == 2 {
+                Some(if unified {
+                    device.memory_used()?
+                } else {
+                    device.ctx.mem_get_info()?.0
+                })
             } else {
                 None
             };
@@ -426,13 +433,17 @@ fn ss_flow_cells_gpu() -> Result<()> {
             flow.compute(&blas, blocks)?;
             let velocity = flow.read_velocity(&blas)?;
             let captured = flow.read_capture(blocks)?;
-            if let Some(before) = free_before_stage {
-                let after = device.ctx.mem_get_info()?.0;
+            if let Some(before) = before_stage {
+                let after = if unified {
+                    device.memory_used()?
+                } else {
+                    device.ctx.mem_get_info()?.0
+                };
                 ensure!(
                     after == before,
                     "per-call device allocation: {before} -> {after}"
                 );
-                println!("TRELLIS2_SS_STAGE_ALLOC free_stable=true bytes={after}");
+                println!("TRELLIS2_SS_STAGE_ALLOC stable=true bytes={after}");
             }
             let reference = read_tensor(
                 &capture_dir.join(format!("flow-call{call}-velocity.safetensors")),

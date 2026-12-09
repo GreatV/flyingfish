@@ -889,13 +889,23 @@ impl Flow<f16> {
         let time_bytes = count(&[steps, 256 + 8 * h + 1, 4])?
             .checked_add((h + 128) * 4)
             .context("time workspace overflow")?;
-        let live_bytes = io_bytes
+        let payload_bytes = io_bytes
             .checked_add(sampler_bytes)
             .and_then(|n| n.checked_add(conditioning_bytes))
             .and_then(|n| n.checked_add(time_bytes))
-            .and_then(|n| n.checked_add(total / 16))
-            .context("flow live bytes overflow")?;
-        let baseline_remaining = device.workspace_budget(free, used, budget, live_bytes)?;
+            .context("flow payload bytes overflow")?;
+        // Two constraints on the bytes left for the sparse IO: the operation limit minus what the open already
+        // allocated, and the sensed available minus the physical reserve total/16.
+        let operation_remaining = device.workspace_budget(free, used, budget, payload_bytes)?;
+        let physical_remaining = device.workspace_budget(
+            free,
+            used,
+            total,
+            payload_bytes
+                .checked_add(total / 16)
+                .context("flow reserve bytes overflow")?,
+        )?;
+        let baseline_remaining = operation_remaining.min(physical_remaining);
         let io_shape = [io_rows, rows, h, 256];
         let baseline_partition = SparseFlowIo::gather_partition(io_shape, baseline_remaining)?;
         let cache_elements = count(&[2, spec.num_blocks, 2, context_rows, h])?;
@@ -918,10 +928,15 @@ impl Flow<f16> {
             let cache = device.stream.alloc_zeros(cache_elements).with_context(|| {
                 format!("F16 context cache allocation failed: need {cache_bytes} bytes, budget {budget}, initial free {free}, measured legacy bank allowance {baseline_remaining}")
             })?;
-            let cache_live_bytes = live_bytes
+            let cache_payload = payload_bytes
                 .checked_add(zero_context_bytes)
-                .context("context cache live bytes overflow")?;
-            let remaining = device.workspace_budget(free, used, budget, cache_live_bytes)?;
+                .context("context cache payload bytes overflow")?;
+            let cache_reserved = cache_payload
+                .checked_add(total / 16)
+                .context("context cache reserve bytes overflow")?;
+            let remaining = device
+                .workspace_budget(free, used, budget, cache_payload)?
+                .min(device.workspace_budget(free, used, total, cache_reserved)?);
             ensure!(
                 SparseFlowIo::gather_partition(io_shape, remaining)? == baseline_partition,
                 "context cache allocation changed sparse partitions; baseline allowance {baseline_remaining}, actual {remaining}, cache {cache_bytes}"

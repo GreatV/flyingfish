@@ -328,16 +328,19 @@ impl Device {
         let (free, total) = self.ctx.mem_get_info()?;
         ensure!(limit > 0 && limit <= total, "invalid device memory limit");
         // One pool shared with the host: its free bytes move with every other consumer, so the bytes this
-        // process allocated are read from the default memory pool.
-        let allocated = if self.unified_pool()? {
+        // process allocated are read from the default memory pool and the cap is the planner's sensed
+        // available.
+        let unified = self.unified_pool()?;
+        let allocated = if unified {
             self.memory_used()?.saturating_sub(initial_used)
         } else {
             initial_free.saturating_sub(free)
         };
+        let cap = if unified { self.pool_memory()?.0 } else { free };
         let available = limit
             .checked_sub(allocated)
             .context("device allocations exceed memory limit")?
-            .min(free);
+            .min(cap);
         available
             .checked_sub(live_bytes)
             .with_context(|| format!("live arrays need {live_bytes} bytes; available {available}"))
