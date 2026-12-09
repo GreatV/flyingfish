@@ -702,6 +702,60 @@ fn expert_host_profile_obeys_the_current_cgroup_limit() -> Result<()> {
             super::host_memory(&root).is_err(),
             "missing memory hierarchy admitted"
         );
+        #[cfg(feature = "cuda")]
+        {
+            use crate::backend::setup::memory_available;
+            let principal = format!("/user.slice/user-{}.slice", unsafe { libc::geteuid() });
+            let slice = format!("sys/fs/cgroup{principal}");
+            write("proc/self/cgroup", &format!("0::{principal}/job\n"))?;
+            write(
+                "proc/self/mountinfo",
+                "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+            )?;
+            write(
+                "proc/self/limits",
+                "Max resident set unlimited unlimited bytes\n",
+            )?;
+            write(
+                "proc/meminfo",
+                "MemAvailable: 32 kB\nKReclaimable: 10 kB\nSReclaimable: 2 kB\n",
+            )?;
+            write(
+                "proc/driver/nvidia/params",
+                "EnableSystemMemoryPools: 529\n",
+            )?;
+            let stat = "file 3000\nshmem 1000\nkernel 12000\nslab 2000\npagetables 1000\nsec_pagetables 500\nkernel_stack 500\npercpu 1000\nvmalloc 500\nsock 500\n";
+            for scope in [&slice, &format!("{slice}/job")] {
+                write(&format!("{scope}/memory.max"), "30000")?;
+                write(&format!("{scope}/memory.high"), "18000")?;
+                write(&format!("{scope}/memory.current"), "15000")?;
+                write(&format!("{scope}/memory.stat"), stat)?;
+            }
+            // 6,000 eligible bytes at 93%, counted once across overlapping limits.
+            assert_eq!(memory_available(&root, true)?, (5000, 5580));
+            assert_eq!(memory_available(&root, false)?, (5000, 0));
+            write(&format!("{slice}/job/memory.high"), "12000")?;
+            assert_eq!(memory_available(&root, true)?, (0, 4580));
+            write(
+                "proc/meminfo",
+                "MemAvailable: 32 kB\nKReclaimable: 3 kB\nSReclaimable: 2 kB\n",
+            )?;
+            assert_eq!(memory_available(&root, true)?, (0, 0));
+            write(&format!("{slice}/job/memory.high"), "18000")?;
+            assert_eq!(memory_available(&root, true)?, (5000, 952));
+            for (bad, key) in [
+                (stat.replace("sock 500\n", ""), "sock"),
+                (stat.replace("percpu 1000", "percpu bad"), "percpu"),
+            ] {
+                write(&format!("{slice}/job/memory.stat"), &bad)?;
+                assert!(
+                    memory_available(&root, true)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(key)
+                );
+            }
+        }
         println!(
             "PASS host_memory_fixtures v1_finite=true v1_unlimited=true hybrid=true v2_finite=true v2_unlimited=true rss_finite=true rss_exhausted=true cache_independent_placement=true shmem_retained=true malformed_stats_rejected=true missing_controller_rejected=true"
         );

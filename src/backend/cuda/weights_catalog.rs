@@ -306,7 +306,7 @@ impl WeightCatalog {
         prefix_cache: bool,
         host_bytes: usize,
     ) -> Result<Self> {
-        let (free, total) = d.pool_memory()?;
+        let (free, total, _) = d.pool_memory()?;
         let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Self::load_dense_measured(
             (dir, runtime),

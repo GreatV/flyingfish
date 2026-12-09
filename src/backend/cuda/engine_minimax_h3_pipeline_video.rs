@@ -1085,7 +1085,7 @@ impl VideoSession {
             device.ctx.new_event(untimed)?,
         ];
         device.finish_upload()?;
-        let (free, _) = device.pool_memory()?;
+        let (free, _, _) = device.pool_memory()?;
         let required_device = budget
             .device_reserve
             .checked_add(transient)

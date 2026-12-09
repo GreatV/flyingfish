@@ -37,6 +37,8 @@ pub(crate) use device::{
     SM90_D256_BIDIR, SM90_D256_CAUSAL, SM90_D256_SYMMETRIC, SM90_D256_WINDOW, SM90_D512_BIDIR,
     SM90_D512_CAUSAL, VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128, lt_compute_operand,
 };
+#[cfg(feature = "cuda")]
+pub(crate) use host_memory::memory_available;
 pub use host_memory::{host_memory, host_total};
 pub use selection::{
     ATTENTION_CAPACITIES, ATTENTION_LENGTHS, AttentionPlan, CacheKey, LinearChoice, LinearImpl,

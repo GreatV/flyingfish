@@ -343,18 +343,19 @@ impl Device {
             .with_context(|| format!("live arrays need {live_bytes} bytes; available {available}"))
     }
 
-    /// Free and total bytes of the memory a placement draws from: on a unified pool the host's
-    /// available bytes and the device total, elsewhere the device's own reading.
-    pub(crate) fn pool_memory(&self) -> Result<(usize, usize)> {
+    /// Device-available bytes, physical total and the part available only through the driver pool.
+    pub(crate) fn pool_memory(&self) -> Result<(usize, usize, usize)> {
         let (device_free, total) = self.ctx.mem_get_info()?;
         #[cfg(feature = "cuda")]
         if cubin::unified_pool(&self.ctx)? {
-            let free = usize::try_from(crate::backend::setup::host_memory(std::path::Path::new(
-                "/",
-            ))?)?;
-            return Ok((free, total));
+            let gb10 = self.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(121);
+            let (host, credit) =
+                crate::backend::setup::memory_available(std::path::Path::new("/"), gb10)?;
+            let host = usize::try_from(host)?.min(total);
+            let credit = usize::try_from(credit)?.min(total - host);
+            return Ok((host + credit, total, credit));
         }
-        Ok((device_free, total))
+        Ok((device_free, total, 0))
     }
 
     /// One memory pool of host and device on this context's device.

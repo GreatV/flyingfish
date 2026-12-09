@@ -826,6 +826,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                     host_reserve: budget.host_reserve,
                     host_remaining,
                     unified_pool: false,
+                    pooled_host_charged: 0,
                 };
                 let (plan, again) = super::plan_dense_layers(
                     (

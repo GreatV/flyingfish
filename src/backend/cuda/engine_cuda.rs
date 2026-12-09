@@ -268,7 +268,7 @@ impl Engine {
             write,
         )?;
         let device = Device::new(ordinal)?;
-        let (free, total) = device.pool_memory()?;
+        let (free, total, _) = device.pool_memory()?;
         let kv_bytes = capacity
             .checked_mul(config.num_hidden_layers * config.kv_dim() * 4)
             .context("classic dense KV reservation overflow")?;
@@ -472,7 +472,7 @@ impl Engine {
             );
         }
         engine.device.stream.synchronize()?;
-        let (free, total) = engine.device.pool_memory()?;
+        let (free, total, _) = engine.device.pool_memory()?;
         let kv_bytes: usize = engine
             .state
             .kv

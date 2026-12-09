@@ -511,7 +511,7 @@ impl Engine {
             None
         };
         device.finish_upload()?;
-        let (free, total) = device.pool_memory()?;
+        let (free, total, _) = device.pool_memory()?;
         let route_handle_bytes = if glm {
             crate::backend::cuda::moe::route::blas_handle_bytes(&device.ctx, s)?
         } else {

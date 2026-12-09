@@ -213,7 +213,7 @@ fn one_pool_dense_placement_holds_no_host_tier_and_fits_the_pool() -> Result<()>
                 (streamed, 0)
             }
         );
-        let budget = H3Budget::from_pool(free, total, 1)?;
+        let budget = H3Budget::from_pool(free, total, 1, 0)?;
         assert_eq!(budget.host_tier_budget(), 0);
         let (plan, facts) = plan_dense_layers(
             (&layers, &layers, largest, 0, 0),
@@ -247,7 +247,7 @@ fn one_pool_dense_placement_holds_no_host_tier_and_fits_the_pool() -> Result<()>
 #[test]
 fn one_pool_budget_moves_both_remainings_together() -> Result<()> {
     let gib = 1usize << 30;
-    let mut budget = H3Budget::from_pool(54 * gib, 80 * gib, 1)?;
+    let mut budget = H3Budget::from_pool(54 * gib, 80 * gib, 1, 0)?;
     assert_eq!(
         (budget.device_reserve, budget.host_reserve),
         (5 * gib, 5 * gib)
@@ -270,8 +270,20 @@ fn one_pool_budget_moves_both_remainings_together() -> Result<()> {
     assert!(budget.release_host(1).is_err());
     assert!(budget.release_device(1).is_err());
     assert!(budget.charge_host("over", 49 * gib + 1).is_err());
-    assert!(H3Budget::from_pool(81 * gib, 80 * gib, 1).is_err());
-    assert!(H3Budget::from_pool(5 * gib - 1, 80 * gib, 1).is_err());
+    let mut credited = H3Budget::from_pool(54 * gib, 80 * gib, 1, 12 * gib)?;
+    assert_eq!((credited.device_remaining, credited.host_remaining), (49 * gib, 37 * gib));
+    assert!(credited.charge_host("pinned", 38 * gib).is_err());
+    credited.charge_device_exact("weights", 18 * gib)?;
+    credited.charge_host("ring", 3 * gib)?;
+    assert_eq!((credited.device_remaining, credited.host_remaining), (28 * gib, 28 * gib));
+    assert!(credited.release_host(4 * gib).is_err());
+    assert!(credited.release_device(19 * gib).is_err());
+    credited.release_device(18 * gib)?;
+    assert_eq!((credited.device_remaining, credited.host_remaining), (46 * gib, 34 * gib));
+    credited.release_host(3 * gib)?;
+    assert_eq!((credited.device_remaining, credited.host_remaining), (49 * gib, 37 * gib));
+    assert!(H3Budget::from_pool(81 * gib, 80 * gib, 1, 0).is_err());
+    assert!(H3Budget::from_pool(5 * gib - 1, 80 * gib, 1, 0).is_err());
     Ok(())
 }
 
@@ -325,7 +337,8 @@ fn sampled_budget_streams_a_derived_plan_within_its_pools() -> Result<()> {
             budget.unified_pool
                 && plan.host_bytes == 0
                 && pinned == 0
-                && budget.device_remaining == budget.host_remaining
+                && budget.device_remaining >= budget.host_remaining
+                && host_bytes <= budget.host_remaining
                 && device_bytes + host_bytes <= budget.device_remaining,
             "one pool: pinned {pinned} layers of {} B, device {device_bytes} B and host {host_bytes} B of {} B",
             plan.host_bytes,

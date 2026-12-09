@@ -67,8 +67,7 @@ pub(super) fn bf16_preferred_for_device(
 
 /// Device and host memory budget sampled once at session or request open.
 /// Reserves are deducted once at construction and stages deduct from `device_remaining`
-/// and `host_remaining` without re-reading live memory. On one pool of host and device the two
-/// remainings are the same bytes: every charge and every release moves both.
+/// and `host_remaining` without re-reading live memory. Unified host allocations also use device capacity.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct H3Budget {
     pub(crate) device_total: usize,
@@ -81,15 +80,17 @@ pub(crate) struct H3Budget {
     pub(crate) host_remaining: usize,
     #[serde(skip_serializing)]
     pub(crate) unified_pool: bool,
+    #[serde(skip_serializing)]
+    pub(crate) pooled_host_charged: usize,
 }
 
 impl H3Budget {
     pub(crate) fn sample(d: &Device) -> Result<Self> {
         d.ctx.synchronize()?;
-        let (device_free, device_total) = d.pool_memory()?;
+        let (device_free, device_total, device_credit) = d.pool_memory()?;
         let device_granularity = stored_allocation_granularity(d)?;
         if d.unified_pool()? {
-            return Self::from_pool(device_free, device_total, device_granularity);
+            return Self::from_pool(device_free, device_total, device_granularity, device_credit);
         }
         let host_available = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Self::from_measured(
@@ -132,6 +133,7 @@ impl H3Budget {
             host_reserve,
             host_remaining,
             unified_pool: false,
+            pooled_host_charged: 0,
         })
     }
 
@@ -141,9 +143,10 @@ impl H3Budget {
         pool_free: usize,
         total: usize,
         device_granularity: usize,
+        device_credit: usize,
     ) -> Result<Self> {
         ensure!(
-            pool_free <= total && device_granularity > 0,
+            device_credit <= pool_free && pool_free <= total && device_granularity > 0,
             "invalid H3 pool sample: free={pool_free} total={total} granule={device_granularity}"
         );
         let device_reserve = crate::prefill::device_reserve(total);
@@ -152,16 +155,19 @@ impl H3Budget {
                 "pool free {pool_free} is below device reserve {device_reserve} (total {total})"
             )
         })?;
+        let host_available = pool_free - device_credit;
+        let host_reserve = device_reserve.min(host_available);
         Ok(Self {
             device_total: total,
             device_initial_free: pool_free,
             device_reserve,
             device_remaining: remaining,
             device_granularity,
-            host_initial_available: pool_free,
-            host_reserve: device_reserve,
-            host_remaining: remaining,
+            host_initial_available: host_available,
+            host_reserve,
+            host_remaining: host_available - host_reserve,
             unified_pool: true,
+            pooled_host_charged: 0,
         })
     }
 
@@ -206,7 +212,7 @@ impl H3Budget {
             )
         })?;
         if self.unified_pool {
-            self.host_remaining = self.device_remaining;
+            self.host_remaining = self.host_remaining.min(self.device_remaining);
         }
         Ok(())
     }
@@ -217,13 +223,13 @@ impl H3Budget {
             .checked_add(charged)
             .context("device budget release overflow")?;
         ensure!(
-            next <= self.device_limit(),
+            next <= self.device_limit() - self.pooled_host_charged,
             "device budget release {charged} exceeds initial spendable {}",
             self.device_limit()
         );
         self.device_remaining = next;
         if self.unified_pool {
-            self.host_remaining = next;
+            self.host_remaining = next.min(self.host_limit() - self.pooled_host_charged);
         }
         Ok(())
     }
@@ -254,7 +260,8 @@ impl H3Budget {
             )
         })?;
         if self.unified_pool {
-            self.device_remaining = self.host_remaining;
+            self.device_remaining -= bytes;
+            self.pooled_host_charged += bytes;
         }
         Ok(())
     }
@@ -269,10 +276,14 @@ impl H3Budget {
             "host budget release {bytes} exceeds initial spendable {}",
             self.host_limit()
         );
-        self.host_remaining = next;
         if self.unified_pool {
-            self.device_remaining = next;
+            self.pooled_host_charged = self
+                .pooled_host_charged
+                .checked_sub(bytes)
+                .context("unified host release exceeds live host allocations")?;
+            self.device_remaining += bytes;
         }
+        self.host_remaining = next;
         Ok(())
     }
 }
