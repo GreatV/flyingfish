@@ -53,11 +53,6 @@ pub fn check_codes(codes: &[i32]) -> Result<usize> {
     check_codes_for(codes, MAX_FRAMES)
 }
 
-#[cfg(test)]
-fn slide_keeps(q: i32, k: i32, window: i32) -> bool {
-    k <= q && k > q - window
-}
-
 struct Kernels {
     rms: CudaFunction,
     bias: CudaFunction,

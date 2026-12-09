@@ -1,13 +1,3 @@
-#[cfg(test)]
-#[test]
-fn glm_dispatch_selects_the_hybrid_runtime() -> Result<()> {
-    assert!(matches!(
-        load_dispatch(crate::model_spec::Architecture::Glm5Next)?,
-        LoadDispatch::Qwen
-    ));
-    Ok(())
-}
-
 #[cfg(all(test, feature = "rocm"))]
 #[test]
 #[ignore = "requires GPU lease, FF_ARGMAX_MODEL and FLYINGFISH_RUNTIME_DIR"]

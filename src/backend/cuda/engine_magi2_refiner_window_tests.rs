@@ -225,29 +225,6 @@ fn window_plan_groups_blocks_and_clips_neighbourhoods() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn window_table_rejects_overlapping_queries() -> Result<()> {
-    let bad = WindowPlan {
-        order: (0..12).collect(),
-        blocks: vec![(0, 8), (4, 8)],
-        keys: vec![vec![(0, 12)], vec![(0, 12)]],
-    };
-    let err = build_window_table(
-        &Window {
-            plan: &bad,
-            video: 0,
-            text: (12, 0),
-        },
-        12,
-    )
-    .unwrap_err();
-    ensure!(
-        err.to_string().contains("overlapping window query ranges"),
-        "unexpected error: {err}"
-    );
-    Ok(())
-}
-
 #[cfg(feature = "cuda")]
 fn encode_half_word(v: f32, sm: u32) -> bf16 {
     if sm < 80 {

@@ -52,8 +52,6 @@ use capture::Graph;
 pub(super) use dispatch::bucketed_prefill_rows;
 #[cfg(feature = "rocm")]
 pub(super) use dispatch::spec_workspace_rows;
-#[cfg(test)]
-use dispatch::{LoadDispatch, load_dispatch};
 use dispatch::{SetupMode, media_feature_values, trace_value};
 pub(crate) use engine_state::Work;
 use engine_state::{HiddenCapture, Spec};

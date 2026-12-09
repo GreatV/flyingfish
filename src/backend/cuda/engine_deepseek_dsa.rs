@@ -1055,7 +1055,3 @@ impl Binding<'_> {
 #[cfg(test)]
 #[path = "engine_deepseek_dsa_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "engine_deepseek_dsa_live_tests.rs"]
-mod live_tests;

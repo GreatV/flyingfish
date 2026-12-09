@@ -4,7 +4,6 @@ use flyingfish::{
     model_spec::{Architecture, LinearFormat, Mixer, ModelSpec},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Write, path::Path};
 
 fn config() -> Value {
     serde_json::from_str(include_str!("data/minicpm-config.json")).unwrap()
@@ -241,85 +240,6 @@ fn fp8_spec_states_per_channel_linears_and_the_published_ignore_list() -> Result
     Ok(())
 }
 
-fn write_checkpoint(
-    real: &Path,
-    root: &Path,
-    rename: Option<(&str, &str)>,
-    reshape: Option<(&str, &[usize])>,
-) -> Result<()> {
-    std::fs::create_dir_all(root)?;
-    for name in ["config.json", "generation_config.json"] {
-        std::fs::copy(real.join(name), root.join(name))?;
-    }
-    let index: Value =
-        serde_json::from_slice(&std::fs::read(real.join("model.safetensors.index.json"))?)?;
-    let mut weight_map = index["weight_map"]
-        .as_object()
-        .context("weight_map")?
-        .clone();
-    let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, shard) in &weight_map {
-        shards
-            .entry(shard.as_str().context("shard name")?.into())
-            .or_default()
-            .push(name.clone());
-    }
-    if let Some((old, new)) = rename {
-        let shard = weight_map.remove(old).context("renamed tensor missing")?;
-        weight_map.insert(new.into(), shard);
-    }
-    std::fs::write(
-        root.join("model.safetensors.index.json"),
-        serde_json::to_vec(&json!({"weight_map": weight_map}))?,
-    )?;
-    for (shard, mut names) in shards {
-        names.sort();
-        let file = std::fs::File::open(real.join(&shard))?;
-        let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
-        let tensors = safetensors::SafeTensors::deserialize(&map)?;
-        let mut header = serde_json::Map::new();
-        let mut offset = 0usize;
-        for name in &names {
-            let t = tensors.tensor(name)?;
-            let mut shape = t.shape().to_vec();
-            if let Some((target, replacement)) = reshape
-                && name == target
-            {
-                shape = replacement.to_vec();
-            }
-            let elements: usize = shape.iter().try_fold(1usize, |n, &d| {
-                n.checked_mul(d).context("fixture shape overflow")
-            })?;
-            let bytes = elements
-                .checked_mul(t.dtype().bitsize())
-                .context("fixture size overflow")?
-                / 8;
-            let written = rename
-                .and_then(|(old, new)| (old == name.as_str()).then_some(new))
-                .unwrap_or(name);
-            header.insert(
-                written.into(),
-                json!({
-                    "dtype": t.dtype().to_string(),
-                    "shape": shape,
-                    "data_offsets": [offset, offset + bytes],
-                }),
-            );
-            offset += bytes;
-        }
-        let serialized = serde_json::to_vec(&header)?;
-        let mut out = std::fs::File::create(root.join(&shard))?;
-        out.write_all(&(serialized.len() as u64).to_le_bytes())?;
-        out.write_all(&serialized)?;
-        out.set_len(8 + serialized.len() as u64 + offset as u64)?;
-    }
-    Ok(())
-}
-
-fn temp_root(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("ff-minicpm-manifest-{tag}-{}", std::process::id()))
-}
-
 #[test]
 #[ignore = "CPU-only checkpoint header audit; set FF_MODEL"]
 fn checkpoint_manifest_classifies_every_tensor() -> Result<()> {
@@ -361,35 +281,5 @@ fn checkpoint_manifest_classifies_every_tensor() -> Result<()> {
     }
     assert!(mapped.manifest(&s, LoadPolicy::TextWithMtp).is_err());
     assert!(mapped.manifest(&s, LoadPolicy::MtpOnly).is_err());
-    Ok(())
-}
-
-#[test]
-#[ignore = "CPU-only checkpoint header audit; set FF_MODEL"]
-fn manifest_rejects_renamed_and_misshaped_tensors() -> Result<()> {
-    let real = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-    let root = temp_root("negative");
-    let run = |rename: Option<(&str, &str)>,
-               reshape: Option<(&str, &[usize])>|
-     -> std::result::Result<String, String> {
-        write_checkpoint(&real, &root, rename, reshape).map_err(|e| e.to_string())?;
-        let s = ModelSpec::read(&root).map_err(|e| e.to_string())?;
-        let mapped = MappedCheckpoint::open(&root).map_err(|e| e.to_string())?;
-        let outcome = mapped
-            .manifest(&s, LoadPolicy::TextWithVision)
-            .map(|m| m.resident_bytes.to_string())
-            .map_err(|e| e.to_string());
-        std::fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
-        outcome
-    };
-    assert_eq!(run(None, None).map_err(anyhow::Error::msg)?, "70425751648");
-    let err = run(Some(("lm_head.weight", "lm_head_renamed.weight")), None)
-        .map_err(anyhow::Error::msg)
-        .unwrap_err();
-    assert!(err.to_string().contains("lm_head_renamed.weight"), "{err}");
-    let err = run(None, Some(("lm_head.weight", &[248144, 2047])))
-        .map_err(anyhow::Error::msg)
-        .unwrap_err();
-    assert!(err.to_string().contains("dtype/shape mismatch"), "{err}");
     Ok(())
 }

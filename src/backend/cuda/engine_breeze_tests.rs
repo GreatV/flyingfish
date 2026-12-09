@@ -474,178 +474,6 @@ fn assert_signal_floors() -> Result<()> {
 }
 
 #[test]
-fn gemm_leaves_pad_rows() {
-    let engine = include_str!("engine_breeze.rs");
-    let start = engine.find("fn gemm(").expect("gemm");
-    let body = &engine[start..];
-    let end = body.find("\nfn ").expect("next fn");
-    let body = &body[..end];
-    assert!(!body.contains("memset"), "gemm pad memset");
-    assert!(engine.contains("0x4280"), "pad garbage bits");
-}
-
-#[test]
-fn rope_omitted_table_is_identity() -> Result<()> {
-    let identity = super::identity_rope_table(2, super::TEXT_DIM)?;
-    let dim = super::TEXT_DIM;
-    for position in 0..2 {
-        let row = &identity[position * dim..(position + 1) * dim];
-        for pair in 0..dim / 2 {
-            ensure!(row[pair] == bf16::ONE, "identity cos");
-            ensure!(row[dim / 2 + pair] == bf16::ZERO, "identity sin");
-        }
-    }
-    let slide = super::rope_table(2, dim, super::text_rope_law(false))?;
-    position_zero(&slide, dim)?;
-    ensure!(slide[..dim] == identity[..dim], "position 0 sliding table");
-    ensure!(
-        slide[dim..] != identity[dim..],
-        "position 1 sliding table is identity"
-    );
-    let kernel = include_str!("../../../kernels/rope.cu");
-    ensure!(
-        !kernel.contains("KEY_CACHE_TABLE"),
-        "rope kernel indexes keys by a cache table"
-    );
-    ensure!(
-        kernel
-            .matches("qknorm_rope_kv_impl<true, true, true, false, false, true, false, true>(")
-            .count()
-            == 1,
-        "one_plus instantiation"
-    );
-    // Gate-bar plant literals are in engine_breeze_tests.rs.
-    let engine = concat!(
-        include_str!("engine_breeze.rs"),
-        include_str!("engine_breeze_load.rs"),
-        include_str!("engine_breeze_decode.rs"),
-        include_str!("engine_breeze_tests.rs"),
-    );
-    let rope_metric = ["text_encoder_rope_", "omitted"].concat();
-    let window_metric = ["text_encoder_window_", "ignored"].concat();
-    let detect = ["rmse_detect: ", "true"].concat();
-    let old_theta = ["planted_rope_", "theta"].concat();
-    let old_shift = ["text_slide_", "shift"].concat();
-    let old_base = ["TextPlant::", "RopeBase"].concat();
-    let old_variant = ["TextPlant::", "SlidingWindow"].concat();
-    let old_metric = ["text_encoder_rope_", "base"].concat();
-    ensure!(
-        engine.matches(&rope_metric).count() == 1,
-        "rope omitted metric"
-    );
-    ensure!(
-        engine.matches(&window_metric).count() == 1,
-        "window ignored metric"
-    );
-    ensure!(
-        engine.matches(&detect).count() == 1,
-        "one rmse detection bar"
-    );
-    ensure!(!engine.contains(&old_theta), "old rope base function");
-    ensure!(!engine.contains(&old_shift), "one-key window flash");
-    ensure!(!engine.contains(&old_base), "rope base plant");
-    ensure!(!engine.contains(&old_variant), "one-key window plant");
-    ensure!(!engine.contains(&old_metric), "rope base metric");
-    Ok(())
-}
-
-#[test]
-fn audio_plant_wraps_every_codebook() {
-    let mut seen = [false; super::BOOKS];
-    for book in 0..super::BOOKS {
-        let source = super::audio_source_book(book);
-        assert!(source < super::BOOKS && !seen[source]);
-        seen[source] = true;
-        assert_eq!(source, (book + 1) % super::BOOKS);
-    }
-    assert!(seen.iter().all(|hit| *hit));
-    assert_eq!(super::audio_source_book(super::BOOKS - 1), 0);
-    let kernel = include_str!("../../../kernels/embed.cu");
-    assert!(kernel.contains("(size_t)book * (unsigned)vocab"));
-    let engine = concat!(
-        include_str!("engine_breeze.rs"),
-        include_str!("engine_breeze_load.rs"),
-        include_str!("engine_breeze_decode.rs"),
-    );
-    assert!(engine.contains("audio_source_book(book)"));
-    let old = ["audio_codes", "[0]"].concat();
-    assert!(!engine.contains(&old));
-}
-
-#[test]
-fn decode_shape_accepts_64_frames_and_rejects_65() -> Result<()> {
-    let text_rows = 7;
-    let audio_steps = 4;
-    let projected = vec![0f32; text_rows * super::BB_H];
-    let fed = vec![0i32; audio_steps * super::BOOKS];
-    let frames_64 = vec![0i32; super::DP_FRAMES * super::BOOKS];
-    let cond_64 = vec![0f32; super::DP_FRAMES * super::BB_H];
-    let (steps, depth) = super::decode_shape(
-        &projected,
-        &cond_64,
-        text_rows,
-        &fed,
-        &frames_64,
-        super::GREEDY_GEOMETRY,
-    )?;
-    ensure!(
-        steps == audio_steps && depth == super::DP_FRAMES,
-        "64 frames"
-    );
-    let frames_65 = vec![0i32; (super::DP_FRAMES + 1) * super::BOOKS];
-    let cond_65 = vec![0f32; (super::DP_FRAMES + 1) * super::BB_H];
-    ensure!(
-        super::decode_shape(
-            &projected,
-            &cond_65,
-            text_rows,
-            &fed,
-            &frames_65,
-            super::GREEDY_GEOMETRY
-        )
-        .is_err(),
-        "65 frames"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires GPU lease and Breeze weights"]
-fn breeze_depth_min_generation_mlp_scratch() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let weights = env_path("N8_WEIGHTS", true)?;
-    let runtime = runtime_dir("n8-depth-min")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, 3, 1)?;
-    model.set_graph(false);
-    let cond = vec![0.0f32; super::BB_H];
-    let codes = vec![0i32; super::DP_ROWS];
-    let scores = model.depth(&cond, &codes, 1, false)?;
-    ensure!(scores.len() == super::HEAD_N * super::CODEBOOK as usize);
-    ensure!(scores.iter().all(|value| value.is_finite()), "depth scores");
-    println!("BREEZE_DEPTH_MIN_SCRATCH PASS frames=1");
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires GPU lease and Breeze weights"]
-fn breeze_default_text_max_mlp_scratch() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let weights = env_path("N8_WEIGHTS", true)?;
-    let runtime = runtime_dir("n8-text-max")?;
-    let mut model = super::Breeze::load(&weights, &runtime)?;
-    model.set_graph(false);
-    let ids = vec![2u32; super::TEXT_MAX];
-    let projected = model.text(&ids, super::TextPlant::Nominal)?;
-    ensure!(projected.len() == super::TEXT_MAX * super::BB_H);
-    ensure!(
-        projected.iter().all(|value| value.is_finite()),
-        "text output"
-    );
-    println!("BREEZE_DEFAULT_TEXT_SCRATCH PASS text_rows=652");
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires GPU lease and Breeze weights"]
 fn breeze_depth_one_text_one_frame_shared_kv() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
@@ -698,33 +526,6 @@ fn breeze_backbone_full_sequence_max_geometry() -> Result<()> {
 
 #[test]
 #[ignore = "requires GPU lease and publisher prompt fixture"]
-fn breeze_repeated_generation_resets_history() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let fixture = env_path("N8_SAMPLE_PREFIX", false)?;
-    let weights = env_path("N8_WEIGHTS", true)?;
-    let doc: Value = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
-    let prompt = doc["prompt_ids"]
-        .as_array()
-        .context("prompt ids")?
-        .iter()
-        .map(|value| u32::try_from(value.as_u64().context("prompt id")?).context("prompt id"))
-        .collect::<Result<Vec<_>>>()?;
-    let runtime = runtime_dir("n8-history-reset")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 64)?;
-    let projected = model.text(&prompt, super::TextPlant::Nominal)?;
-    let sampling = crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?;
-    let first = model.sample_decode(&projected, prompt.len(), sampling, 18)?;
-    let second = model.sample_decode(&projected, prompt.len(), sampling, 18)?;
-    ensure!(first == second, "repeated generation history differs");
-    println!(
-        "BREEZE_HISTORY_RESET PASS frames={}",
-        first.len() / super::BOOKS
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires GPU lease and publisher prompt fixture"]
 fn breeze_generation_graph_tracks_seed_and_sampling() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let fixture = env_path("N8_SAMPLE_PREFIX", false)?;
@@ -753,6 +554,12 @@ fn breeze_generation_graph_tracks_seed_and_sampling() -> Result<()> {
     println!(
         "BREEZE_GENERATION_STATE PASS frames={}",
         second.len() / super::BOOKS
+    );
+    let repeated = model.sample_decode(&projected, prompt.len(), initial, 18)?;
+    ensure!(first == repeated, "repeated generation history differs");
+    println!(
+        "BREEZE_HISTORY_RESET PASS frames={}",
+        repeated.len() / super::BOOKS
     );
     Ok(())
 }

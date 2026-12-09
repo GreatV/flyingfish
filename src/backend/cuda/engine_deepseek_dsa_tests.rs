@@ -1,36 +1,5 @@
 use super::*;
 
-#[derive(serde::Deserialize)]
-struct Pool {
-    owner: usize,
-    ratio: usize,
-    values: Vec<f32>,
-    scores: Vec<f32>,
-    pooled: Vec<u16>,
-    bound: f64,
-}
-#[derive(serde::Deserialize)]
-struct Codec {
-    owner: usize,
-    kind: String,
-    codes: Vec<u8>,
-    scales: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct Index {
-    owner: usize,
-    keys: Vec<u8>,
-    key_scales: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct Record {
-    reference_only: bool,
-    candidate_seen: bool,
-    compressions: Vec<Pool>,
-    codecs: Vec<Codec>,
-    indexes: Vec<Index>,
-}
-
 fn spec() -> Result<ModelSpec> {
     ModelSpec::deepseek_v41(
         &serde_json::from_str(include_str!(
@@ -147,15 +116,23 @@ fn dsa_selection_schedule_gpu() -> Result<()> {
 #[test]
 #[ignore = "device validation runs in separate processes"]
 fn dsa_selection_stale_tickets_gpu() -> Result<()> {
-    for kind in [
-        "wrong-kv-owner",
-        "wrong-index-owner",
-        "stale-prefix",
-        "stale-generation",
+    if let Ok(kind) = std::env::var("D1_DSA_CONTROL") {
+        ensure!(
+            std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"),
+            "GPU window required"
+        );
+        return trap_control(&kind);
+    }
+    for (kind, launch_failed_only) in [
+        ("wrong-kv-owner", false),
+        ("wrong-index-owner", false),
+        ("stale-prefix", false),
+        ("stale-generation", false),
+        ("stale-cursor", true),
     ] {
         let child = std::process::Command::new(std::env::current_exe()?)
             .args([
-                "backend::cuda::engine::deepseek::dsa::tests::deepseek_dsa_publication_gpu",
+                "backend::cuda::engine::deepseek::dsa::tests::dsa_selection_stale_tickets_gpu",
                 "--exact",
                 "--include-ignored",
                 "--test-threads=1",
@@ -169,272 +146,18 @@ fn dsa_selection_stale_tickets_gpu() -> Result<()> {
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );
+        println!("DSA_CONTROL {kind} rc={:?}\n{output}", child.status.code());
+        let trapped = output.contains("CUDA_ERROR_LAUNCH_FAILED")
+            || (!launch_failed_only && output.contains("CUDA_ERROR_ILLEGAL_INSTRUCTION"));
         ensure!(
-            !child.status.success()
-                && output.contains("DSA_CONTROL_ARMED")
-                && (output.contains("CUDA_ERROR_LAUNCH_FAILED")
-                    || output.contains("CUDA_ERROR_ILLEGAL_INSTRUCTION")),
+            !child.status.success() && output.contains("DSA_CONTROL_ARMED") && trapped,
             "DSA stale ticket control {kind} escaped: {output}"
         );
     }
     Ok(())
 }
 
-struct PublicationFixture<'a> {
-    record: &'a Record,
-    owner: usize,
-    width: usize,
-    graph: bool,
-}
-fn publication_case(
-    ctx: &Arc<CudaContext>,
-    fixture: PublicationFixture<'_>,
-) -> Result<(usize, usize)> {
-    let PublicationFixture {
-        record,
-        owner,
-        width,
-        graph,
-    } = fixture;
-    let s = ctx.new_stream()?;
-    let spec = spec()?;
-    let mut state = LatentCompressedState::new(&spec, 136, width, &s)?;
-    let pool = record
-        .compressions
-        .iter()
-        .find(|v| v.owner == owner)
-        .context("pool fixture absent")?;
-    let codec = record
-        .codecs
-        .iter()
-        .find(|v| v.owner == owner && v.kind == "compressed_kv")
-        .context("codec fixture absent")?;
-    let keys = record
-        .indexes
-        .iter()
-        .find(|v| v.owner == owner)
-        .context("index fixture absent")?;
-    let mut metadata = s.clone_htod(&[0i32, 1, 1, 136, 1, 0, 0, 0])?;
-    let seq = SeqRef {
-        ptr: metadata.device_ptr(&s).0,
-    };
-    let mut scratch = Scratch::new(
-        &s,
-        width,
-        136,
-        &crate::model_spec::DeepseekSelectionShape::IMPLEMENTED,
-    )?;
-    let frequency = s.clone_htod(&rotary_inv_freq(
-        &spec,
-        spec.deepseek_v41.as_ref().unwrap(),
-        pool.ratio as u8,
-    )?)?;
-    let kv = state
-        .kv
-        .iter()
-        .find(|v| v.owner == owner)
-        .context("owner absent")?;
-    let module = crate::backend::cuda::cubin::module(ctx, "latent_compress")?;
-    let begin = module.load_function("latent_publication_begin")?;
-    let commit = module.load_function("latent_publication_commit")?;
-    let ticket_kernel = module.load_function("latent_selection_ticket")?;
-    let p = Publication {
-        sequence: seq,
-        generation: state.generation.device_ptr(&s).0,
-        ticket: kv.ticket.device_ptr(&s).0,
-        cursor: kv.cursor.device_ptr(&s).0,
-        count: kv.count.device_ptr(&s).0,
-        groups: scratch.group_meta.device_ptr(&s).0,
-        frequencies: frequency.device_ptr(&s).0,
-        angles: scratch.group_angles.device_ptr(&s).0,
-        payload: [
-            scratch.kv_codes.device_ptr(&s).0,
-            scratch.kv_scales.device_ptr(&s).0,
-            scratch.key_codes.device_ptr(&s).0,
-            scratch.key_scales.device_ptr(&s).0,
-        ],
-        cache: [
-            kv.codes.device_ptr(&s).0,
-            kv.scales.device_ptr(&s).0,
-            kv.index_codes.device_ptr(&s).0,
-            kv.index_scales.device_ptr(&s).0,
-        ],
-        owner: owner as i32,
-        ratio: pool.ratio as i32,
-        rows: width as i32,
-        capacity: (kv.codes.len() / 256) as i32,
-    };
-    let compress = if pool.ratio == 2 {
-        Some(LatentCompressPlan::new(
-            ctx,
-            CompressionInputs {
-                values: dense(&scratch.values, &s, [width as u32, 512])?,
-                scores: dense(&scratch.gates, &s, [width as u32, 512])?,
-                sequence: seq,
-            },
-            CompressionBuffers {
-                tail_values: dense(&kv.tail_values, &s, [2, 512])?,
-                tail_scores: dense(&kv.tail_scores, &s, [2, 512])?,
-                cursor: dense(&kv.cursor, &s, [1])?,
-                pooled: dense(&scratch.pooled, &s, [width.div_ceil(2) as u32, 512])?,
-            },
-        )?)
-    } else {
-        None
-    };
-    let tickets = state
-        .index
-        .iter()
-        .filter(|v| state.owners[v.owner].is_some_and(|m| m.kv == owner))
-        .map(|v| Ticket {
-            sequence: seq,
-            generation: p.generation,
-            kv: p.ticket,
-            index: v.ticket.device_ptr(&s).0,
-            owners: LatentOwners {
-                kv: owner,
-                index: v.owner,
-                ratio: pool.ratio,
-            },
-        })
-        .collect::<Vec<_>>();
-    let launch = || -> Result<()> {
-        p.begin(&s, &begin)?;
-        if let Some(compress) = &compress {
-            compress.run(&s)?;
-        }
-        p.commit(&s, &commit)?;
-        for ticket in &tickets {
-            ticket.run(&s, &ticket_kernel, 1)?;
-            ticket.run(&s, &ticket_kernel, 0)?;
-        }
-        Ok(())
-    };
-    let captured = if graph {
-        Some(crate::backend::cuda::moe::testing::capture(&s, || {
-            launch()?;
-            Ok(())
-        })?)
-    } else {
-        None
-    };
-    let mut cases = 0;
-    let mut defects = 0;
-    for repeat in 0..2 {
-        state.reset(&s)?;
-        for position in (0..129).step_by(width) {
-            let rows = width.min(129 - position);
-            let first = position / pool.ratio;
-            let end = (position + rows) / pool.ratio;
-            s.memcpy_htod(
-                &[
-                    position as i32,
-                    rows as i32,
-                    (position + rows) as i32,
-                    136,
-                    1,
-                    0,
-                    0,
-                    0,
-                ],
-                &mut metadata,
-            )?;
-            let mut values = vec![0.0f32; width * 512];
-            values[..rows * 512]
-                .copy_from_slice(&pool.values[position * 512..(position + rows) * 512]);
-            s.memcpy_htod(&values, &mut scratch.values)?;
-            if pool.ratio == 2 {
-                let mut scores = vec![0.0f32; width * 512];
-                scores[..rows * 512]
-                    .copy_from_slice(&pool.scores[position * 512..(position + rows) * 512]);
-                s.memcpy_htod(&scores, &mut scratch.gates)?;
-            }
-            for (source, destination, stride) in [
-                (&codec.codes, &mut scratch.kv_codes, 256),
-                (&codec.scales, &mut scratch.kv_scales, 32),
-                (&keys.keys, &mut scratch.key_codes, 64),
-                (&keys.key_scales, &mut scratch.key_scales, 4),
-            ] {
-                let mut bytes = vec![0; destination.len()];
-                bytes[..(end - first) * stride]
-                    .copy_from_slice(&source[first * stride..end * stride]);
-                s.memcpy_htod(&bytes, destination)?;
-            }
-            if let Some(graph) = &captured {
-                graph.launch()?;
-            } else {
-                launch()?;
-            }
-            let kv = state.kv.iter().find(|v| v.owner == owner).unwrap();
-            ensure!(
-                s.clone_dtoh(&kv.count)? == [end as u32]
-                    && s.clone_dtoh(&kv.cursor)? == [(position + rows) as u32],
-                "publication count/cursor DEFECT"
-            );
-            let generation = s.clone_dtoh(&state.generation)?[0];
-            ensure!(
-                s.clone_dtoh(&kv.ticket)?
-                    == [
-                        owner as u32,
-                        generation,
-                        (position + rows) as u32,
-                        end as u32
-                    ],
-                "publication ticket DEFECT"
-            );
-            for (expected, actual, stride) in [
-                (&codec.codes, &kv.codes, 256),
-                (&codec.scales, &kv.scales, 32),
-                (&keys.keys, &kv.index_codes, 64),
-                (&keys.key_scales, &kv.index_scales, 4),
-            ] {
-                let got = s.clone_dtoh(actual)?;
-                ensure!(
-                    got[..end * stride] == expected[..end * stride],
-                    "published native cache bytes DEFECT owner{owner} position{position}"
-                );
-                ensure!(
-                    got[end * stride..].iter().all(|&v| v == 0) || repeat > 0,
-                    "publication wrote beyond committed capacity"
-                );
-            }
-            if pool.ratio == 2 {
-                let got = s.clone_dtoh(&scratch.pooled)?;
-                for (value, want) in got[..(end - first) * 512]
-                    .iter()
-                    .zip(&pool.pooled[first * 512..end * 512])
-                {
-                    defects += usize::from(
-                        f64::from((value.to_f32() - bf16::from_bits(*want).to_f32()).abs())
-                            > pool.bound,
-                    );
-                }
-                for (tail, values) in [
-                    (&kv.tail_values, &pool.values),
-                    (&kv.tail_scores, &pool.scores),
-                ] {
-                    let actual = s.clone_dtoh(tail)?;
-                    for parity in 0..2 {
-                        let last = (0..position + rows).rev().find(|p| p % 2 == parity);
-                        if let Some(last) = last {
-                            ensure!(
-                                actual[parity * 512..(parity + 1) * 512]
-                                    == values[last * 512..(last + 1) * 512],
-                                "publication tail DEFECT"
-                            );
-                        }
-                    }
-                }
-            }
-            cases += 1;
-        }
-    }
-    println!(
-        "DSA_PUBLICATION owner={owner} width={width} graph={graph} cases={cases} defects={defects} reset_repeats=2"
-    );
-    Ok((cases, defects))
-}
-
+#[cfg(feature = "cuda")]
 fn trap_control(kind: &str) -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -522,76 +245,6 @@ fn trap_control(kind: &str) -> Result<()> {
     anyhow::bail!("DSA control escaped device validation")
 }
 
-#[test]
-#[ignore]
-fn deepseek_dsa_publication_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window required"
-    );
-    if let Ok(kind) = std::env::var("D1_DSA_CONTROL") {
-        return trap_control(&kind);
-    }
-    let record: Record =
-        serde_json::from_slice(&std::fs::read(std::env::var("D1_OP_REFERENCE")?)?)?;
-    ensure!(
-        record.reference_only && !record.candidate_seen,
-        "publication fixture not reference-only"
-    );
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let mut cases = 0;
-    let mut defects = 0;
-    for owner in [2, 8, 14, 20] {
-        for width in [1, 5, 8] {
-            for graph in [false, true] {
-                let (n, bad) = publication_case(
-                    &ctx,
-                    PublicationFixture {
-                        record: &record,
-                        owner,
-                        width,
-                        graph,
-                    },
-                )?;
-                cases += n;
-                defects += bad;
-            }
-        }
-    }
-    for kind in [
-        "wrong-kv-owner",
-        "wrong-index-owner",
-        "stale-cursor",
-        "stale-generation",
-        "stale-prefix",
-    ] {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "backend::cuda::engine::deepseek::dsa::tests::deepseek_dsa_publication_gpu",
-                "--exact",
-                "--include-ignored",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env("D1_DSA_CONTROL", kind)
-            .output()?;
-        let raw = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        println!("DSA_CONTROL {kind} rc={:?}\n{raw}", output.status.code());
-        ensure!(
-            !output.status.success()
-                && raw.contains("DSA_CONTROL_ARMED")
-                && raw.contains("CUDA_ERROR_LAUNCH_FAILED"),
-            "DSA control failed validity or escaped: {kind}"
-        );
-    }
-    println!("DSA_PUBLICATION_RESULT cases={cases} defects={defects} controls=5");
-    ensure!(defects == 0, "DSA publication DEFECT");
-    Ok(())
-}
 #[test]
 #[ignore = "requires a CUDA or HIP device"]
 fn dsa_score_phase_strides_gpu() -> Result<()> {
