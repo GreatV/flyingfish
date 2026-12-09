@@ -1,31 +1,8 @@
 use super::*;
+use crate::test_support::{read_f32, read_i64};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-fn read_f32(fixture: &SafeTensors<'_>, key: &str) -> Result<Vec<f32>> {
-    let tensor = fixture.tensor(key)?;
-    ensure!(tensor.dtype() == Dtype::F32, "fixture {key} is not F32");
-    Ok(tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|value| f32::from_le_bytes(*value))
-        .collect())
-}
-
-fn read_i64(fixture: &SafeTensors<'_>, key: &str) -> Result<Vec<i64>> {
-    let tensor = fixture.tensor(key)?;
-    ensure!(tensor.dtype() == Dtype::I64, "fixture {key} is not I64");
-    Ok(tensor
-        .data()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|value| i64::from_le_bytes(*value))
-        .collect())
-}
 
 fn read_bool(fixture: &SafeTensors<'_>, key: &str) -> Result<Vec<bool>> {
     let tensor = fixture.tensor(key)?;

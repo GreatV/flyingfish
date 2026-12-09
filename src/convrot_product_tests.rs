@@ -24,14 +24,6 @@
         (codes, scales, qweight, wscale)
     }
 
-    fn bit_diff(got: &[bf16], expected: &[bf16]) -> usize {
-        got.iter()
-            .zip(expected)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count()
-            + got.len().abs_diff(expected.len())
-    }
-
     fn host_product(
         codes: &[i8],
         scales: &[f32],

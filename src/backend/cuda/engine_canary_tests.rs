@@ -35,7 +35,7 @@ struct Item {
     logits_padded: Vec<f32>,
 }
 
-use crate::test_support::f32_values;
+use crate::test_support::read_f32;
 
 fn i32_values(tensors: &SafeTensors<'_>, name: &str) -> Result<Vec<u32>> {
     let tensor = tensors.tensor(name)?;
@@ -71,7 +71,7 @@ fn read_items(path: &Path, with_mel: bool) -> Result<Vec<Item>> {
         ensure!(frame_mask.dtype() == Dtype::U8, "attention_mask must be U8");
         (
             shape[1],
-            f32_values(&tensors, "input_features")?,
+            read_f32(&tensors, "input_features")?,
             frame_mask.data().to_vec(),
         )
     } else {
@@ -108,36 +108,34 @@ fn read_items(path: &Path, with_mel: bool) -> Result<Vec<Item>> {
                 Vec::new()
             },
             valid_frames,
-            encoder: f32_values(&tensors, "encoder")?[row..row + rows * HIDDEN].to_vec(),
+            encoder: read_f32(&tensors, "encoder")?[row..row + rows * HIDDEN].to_vec(),
             rows,
             valid_rows,
             tokens: tokens[ids..ids + SEQUENCE].to_vec(),
             tokens_de: tokens_de[ids..ids + SEQUENCE].to_vec(),
-            embeddings: f32_values(&tensors, "embeddings")?[sequence..sequence + SEQUENCE * HIDDEN]
+            embeddings: read_f32(&tensors, "embeddings")?[sequence..sequence + SEQUENCE * HIDDEN]
                 .to_vec(),
-            layer0: f32_values(&tensors, "layer0")?[sequence..sequence + SEQUENCE * HIDDEN]
-                .to_vec(),
-            logits: f32_values(&tensors, "logits")?[logit..logit + SEQUENCE * VOCAB].to_vec(),
-            embeddings_de: f32_values(&tensors, "embeddings_de")?
+            layer0: read_f32(&tensors, "layer0")?[sequence..sequence + SEQUENCE * HIDDEN].to_vec(),
+            logits: read_f32(&tensors, "logits")?[logit..logit + SEQUENCE * VOCAB].to_vec(),
+            embeddings_de: read_f32(&tensors, "embeddings_de")?
                 [sequence..sequence + SEQUENCE * HIDDEN]
                 .to_vec(),
-            layer0_de: f32_values(&tensors, "layer0_de")?[sequence..sequence + SEQUENCE * HIDDEN]
+            layer0_de: read_f32(&tensors, "layer0_de")?[sequence..sequence + SEQUENCE * HIDDEN]
                 .to_vec(),
-            logits_de: f32_values(&tensors, "logits_de")?[logit..logit + SEQUENCE * VOCAB].to_vec(),
-            layer0_causal: f32_values(&tensors, "layer0_causal")?
+            logits_de: read_f32(&tensors, "logits_de")?[logit..logit + SEQUENCE * VOCAB].to_vec(),
+            layer0_causal: read_f32(&tensors, "layer0_causal")?
                 [sequence..sequence + SEQUENCE * HIDDEN]
                 .to_vec(),
-            logits_causal: f32_values(&tensors, "logits_causal")?[logit..logit + SEQUENCE * VOCAB]
+            logits_causal: read_f32(&tensors, "logits_causal")?[logit..logit + SEQUENCE * VOCAB]
                 .to_vec(),
-            layer0_kept: f32_values(&tensors, "layer0_kept")?
+            layer0_kept: read_f32(&tensors, "layer0_kept")?[sequence..sequence + SEQUENCE * HIDDEN]
+                .to_vec(),
+            logits_kept: read_f32(&tensors, "logits_kept")?[logit..logit + SEQUENCE * VOCAB]
+                .to_vec(),
+            layer0_padded: read_f32(&tensors, "layer0_padded")?
                 [sequence..sequence + SEQUENCE * HIDDEN]
                 .to_vec(),
-            logits_kept: f32_values(&tensors, "logits_kept")?[logit..logit + SEQUENCE * VOCAB]
-                .to_vec(),
-            layer0_padded: f32_values(&tensors, "layer0_padded")?
-                [sequence..sequence + SEQUENCE * HIDDEN]
-                .to_vec(),
-            logits_padded: f32_values(&tensors, "logits_padded")?[logit..logit + SEQUENCE * VOCAB]
+            logits_padded: read_f32(&tensors, "logits_padded")?[logit..logit + SEQUENCE * VOCAB]
                 .to_vec(),
         });
     }
@@ -570,8 +568,8 @@ fn read_numeric(path: &Path) -> Result<Vec<NumericItem>> {
         "encoder_mask fixture"
     );
     let tokens = i32_values(&tensors, "input_ids")?;
-    let logits = f32_values(&tensors, "logits")?;
-    let encoder = f32_values(&tensors, "encoder")?;
+    let logits = read_f32(&tensors, "logits")?;
+    let encoder = read_f32(&tensors, "encoder")?;
     ensure!(tokens.len() == batch * SEQUENCE, "token fixture length");
     ensure!(
         logits.len() == batch * SEQUENCE * VOCAB,
@@ -610,7 +608,7 @@ fn read_clip(path: &Path) -> Result<Clip> {
         encoder_mask.dtype() == Dtype::U8 && encoder_mask.shape() == [encoder_shape[0]],
         "clip encoder_mask"
     );
-    let scores = f32_values(&tensors, "scores")?;
+    let scores = read_f32(&tensors, "scores")?;
     ensure!(
         scores.len().is_multiple_of(VOCAB) && !scores.is_empty(),
         "clip score length"
@@ -628,9 +626,9 @@ fn read_clip(path: &Path) -> Result<Clip> {
     );
     ensure!(ids[ids.len() - 1] == 3, "clip ids do not end on eos");
     Ok(Clip {
-        features: f32_values(&tensors, "input_features")?,
+        features: read_f32(&tensors, "input_features")?,
         valid_frames: prefix_valid(frame_mask.data())?,
-        encoder: f32_values(&tensors, "encoder")?,
+        encoder: read_f32(&tensors, "encoder")?,
         valid_rows: prefix_valid(encoder_mask.data())?,
         prompt,
         scores,
@@ -1076,7 +1074,7 @@ fn match_greedy(engine: &Canary, fixtures: &Path, floors: &Value, model: &Path) 
     ensure!(production.len() == 1, "production batch");
     let shift_bytes = std::fs::read(fixtures.join("numeric/production_shift.safetensors"))?;
     let shift_tensors = SafeTensors::deserialize(&shift_bytes)?;
-    let clean = f32_values(&shift_tensors, "logits_clean")?;
+    let clean = read_f32(&shift_tensors, "logits_clean")?;
     ensure!(
         clean.len() == VOCAB && clean.iter().all(|value| value.is_finite()),
         "shift clean logits"

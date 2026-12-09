@@ -26,7 +26,7 @@ struct Fixture {
     rows: usize,
 }
 
-use crate::test_support::f32_values;
+use crate::test_support::read_f32;
 
 fn read_fixture(path: &Path) -> Result<Fixture> {
     read_case(path, true)
@@ -51,7 +51,7 @@ fn read_case(path: &Path, require_control: bool) -> Result<Fixture> {
         "fixture masks must be U8"
     );
     let control = if require_control {
-        f32_values(&tensors, "layer0_control")?
+        read_f32(&tensors, "layer0_control")?
     } else {
         ensure!(
             tensors.tensor("layer0_control").is_err(),
@@ -60,13 +60,13 @@ fn read_case(path: &Path, require_control: bool) -> Result<Fixture> {
         Vec::new()
     };
     Ok(Fixture {
-        features: f32_values(&tensors, "input_features")?,
+        features: read_f32(&tensors, "input_features")?,
         mask: mask.data().to_vec(),
-        subsample: f32_values(&tensors, "subsample")?,
+        subsample: read_f32(&tensors, "subsample")?,
         subsample_mask: subsample_mask.data().to_vec(),
-        layer0: f32_values(&tensors, "layer0")?,
+        layer0: read_f32(&tensors, "layer0")?,
         control,
-        encoder: f32_values(&tensors, "encoder")?,
+        encoder: read_f32(&tensors, "encoder")?,
         batch,
         frames,
         rows,
@@ -169,7 +169,7 @@ fn match_encoder(
 }
 
 fn scalar(tensors: &SafeTensors<'_>, name: &str) -> Result<f32> {
-    let values = f32_values(tensors, name)?;
+    let values = read_f32(tensors, name)?;
     ensure!(values.len() == 1, "{name} must be scalar");
     Ok(values[0])
 }
@@ -205,7 +205,7 @@ fn joint_check(
     spec: &ParakeetSpec,
     tap: &str,
 ) -> Result<()> {
-    tdt_check(actual, &f32_values(tensors, tap)?, floors, "short", tap)?;
+    tdt_check(actual, &read_f32(tensors, tap)?, floors, "short", tap)?;
     let vocab = spec.vocab as usize;
     let joint_width = vocab + spec.durations.len();
     let (token, token_margin) = margin("parakeet.joint.token", actual, 0, vocab)?;
@@ -243,7 +243,7 @@ fn prediction_check(
     let output = tdt.predict(token)?;
     tdt_check(
         &output,
-        &f32_values(tensors, &format!("{prefix}_output"))?,
+        &read_f32(tensors, &format!("{prefix}_output"))?,
         floors,
         "short",
         &format!("{prefix}_output"),
@@ -251,14 +251,14 @@ fn prediction_check(
     let (_, hidden, cell) = tdt.prediction_state()?;
     tdt_check(
         &hidden,
-        &f32_values(tensors, &format!("{prefix}_hidden"))?,
+        &read_f32(tensors, &format!("{prefix}_hidden"))?,
         floors,
         "short",
         &format!("{prefix}_hidden"),
     )?;
     tdt_check(
         &cell,
-        &f32_values(tensors, &format!("{prefix}_cell"))?,
+        &read_f32(tensors, &format!("{prefix}_cell"))?,
         floors,
         "short",
         &format!("{prefix}_cell"),
@@ -662,10 +662,10 @@ fn read_stream(path: &Path) -> Result<StreamFixture> {
         "stream fixture subsample mask {}",
         path.display()
     );
-    let pcm = f32_values(&tensors, "pcm")?;
-    let mel = f32_values(&tensors, "mel")?;
-    let features = f32_values(&tensors, "input_features")?;
-    let subsample = f32_values(&tensors, "subsample")?;
+    let pcm = read_f32(&tensors, "pcm")?;
+    let mel = read_f32(&tensors, "mel")?;
+    let features = read_f32(&tensors, "input_features")?;
+    let subsample = read_f32(&tensors, "subsample")?;
     ensure!(
         pcm.len() == batch * pcm_shape[1]
             && mel.len() == batch * mel_shape[1] * 128
@@ -682,8 +682,8 @@ fn read_stream(path: &Path) -> Result<StreamFixture> {
         features,
         feature_frames: feature_shape[1],
         subsample,
-        layer0: f32_values(&tensors, "layer0")?,
-        encoder: f32_values(&tensors, "encoder")?,
+        layer0: read_f32(&tensors, "layer0")?,
+        encoder: read_f32(&tensors, "encoder")?,
         batch,
     })
 }
@@ -1178,7 +1178,7 @@ fn parakeet_prediction_and_joint_match_reference() -> Result<()> {
     for case in ["short", "edges", "production"] {
         let bytes = std::fs::read(fixtures.join(format!("{case}.safetensors")))?;
         let tensors = SafeTensors::deserialize(&bytes)?;
-        let encoder = f32_values(
+        let encoder = read_f32(
             &SafeTensors::deserialize(&std::fs::read(
                 encoder_fixtures.join(format!("{case}.safetensors")),
             )?)?,
@@ -1187,7 +1187,7 @@ fn parakeet_prediction_and_joint_match_reference() -> Result<()> {
         let actual = tdt.project_encoder(&encoder)?;
         tdt_check(
             &actual,
-            &f32_values(&tensors, "projected")?,
+            &read_f32(&tensors, "projected")?,
             &floors,
             case,
             "projected",
@@ -1212,8 +1212,8 @@ fn parakeet_prediction_and_joint_match_reference() -> Result<()> {
     );
     tdt.reset()?;
     tdt.set_prediction_state(
-        &f32_values(&short, "signed_initial_hidden")?,
-        &f32_values(&short, "signed_initial_cell")?,
+        &read_f32(&short, "signed_initial_hidden")?,
+        &read_f32(&short, "signed_initial_cell")?,
     )?;
     prediction_check(&mut tdt, 1, &short, &floors, "signed", &projected, &spec)?;
     ensure!(
@@ -1234,8 +1234,8 @@ fn parakeet_prediction_and_joint_match_reference() -> Result<()> {
         "cached blank launched LSTM"
     );
     let (_, hidden, cell) = tdt.prediction_state()?;
-    let control_hidden = f32_values(&short, "control_repeat_hidden")?;
-    let control_cell = f32_values(&short, "control_repeat_cell")?;
+    let control_hidden = read_f32(&short, "control_repeat_hidden")?;
+    let control_cell = read_f32(&short, "control_repeat_cell")?;
     let (hidden_max, hidden_rmse) = difference(&hidden, &control_hidden)?;
     let (cell_max, cell_rmse) = difference(&cell, &control_cell)?;
     let (max_bound, rmse_bound) = bounds(&floors, "short", "repeat2_hidden")?;
@@ -1249,7 +1249,7 @@ fn parakeet_prediction_and_joint_match_reference() -> Result<()> {
         "cached-cell control is not discriminating"
     );
     let joint = tdt.joint(&projected[..spec.decoder_hidden as usize])?;
-    let control = f32_values(&short, "joint_nonblank_no_relu")?;
+    let control = read_f32(&short, "joint_nonblank_no_relu")?;
     let (maximum, rmse) = difference(&joint, &control)?;
     let (max_bound, rmse_bound) = bounds(&floors, "short", "joint_nonblank")?;
     ensure!(
@@ -1323,13 +1323,13 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
     for case in ["clip0", "clip1", "clip2", "long"] {
         let bytes = std::fs::read(fixtures.join(format!("{case}.safetensors")))?;
         let tensors = SafeTensors::deserialize(&bytes)?;
-        let features = f32_values(&tensors, "input_features")?;
+        let features = read_f32(&tensors, "input_features")?;
         let mask = tensors.tensor("attention_mask")?;
         ensure!(mask.dtype() == Dtype::U8, "decode mask must be U8");
         let valid = mask.data().iter().filter(|&&value| value != 0).count();
         let (trajectory, history) = tdt.decode_trace(&features, valid)?;
-        let expected_tokens = f32_values(&tensors, "tokens")?;
-        let expected_frames = f32_values(&tensors, "frames")?;
+        let expected_tokens = read_f32(&tensors, "tokens")?;
+        let expected_frames = read_f32(&tensors, "frames")?;
         ensure!(
             trajectory.tokens.len() == expected_tokens.len()
                 && trajectory.durations.len() == expected_tokens.len()
@@ -1357,11 +1357,11 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
         {
             let state_bytes = std::fs::read(state_fixtures.join(format!("{case}.safetensors")))?;
             let state_tensors = SafeTensors::deserialize(&state_bytes)?;
-            let hidden = f32_values(&state_tensors, "states_hidden")?;
-            let cell = f32_values(&state_tensors, "states_cell")?;
-            let output = f32_values(&state_tensors, "prediction_outputs")?;
-            let frames = f32_values(&state_tensors, "encoder_frames")?;
-            let logits = f32_values(&state_tensors, "logits")?;
+            let hidden = read_f32(&state_tensors, "states_hidden")?;
+            let cell = read_f32(&state_tensors, "states_cell")?;
+            let output = read_f32(&state_tensors, "prediction_outputs")?;
+            let frames = read_f32(&state_tensors, "encoder_frames")?;
+            let logits = read_f32(&state_tensors, "logits")?;
             let width = spec.decoder_hidden as usize;
             let layers = spec.decoder_layers as usize;
             let joint_width = spec.vocab as usize + spec.durations.len();
@@ -1396,7 +1396,7 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
         }
         let mut position = 0usize;
         for (step, actual) in history.iter().enumerate() {
-            let expected = f32_values(&tensors, "logits")?;
+            let expected = read_f32(&tensors, "logits")?;
             let start = step * actual.len();
             let (maximum, rmse) = difference(actual, &expected[start..start + actual.len()])?;
             let max_bound = floors["cases"][case]["max_abs"][step]
@@ -1425,10 +1425,10 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
             };
             ensure!(corrected == trajectory.durations[step + 1]);
             ensure!(position == trajectory.frames[step + 1]);
-            let expected_token = f32_values(&tensors, "token_ids")?[step] as u32;
-            let expected_duration = f32_values(&tensors, "duration_ids")?[step] as u32;
-            let reference_token_margin = f32_values(&tensors, "token_margins")?[step];
-            let reference_duration_margin = f32_values(&tensors, "duration_margins")?[step];
+            let expected_token = read_f32(&tensors, "token_ids")?[step] as u32;
+            let expected_duration = read_f32(&tensors, "duration_ids")?[step] as u32;
+            let reference_token_margin = read_f32(&tensors, "token_margins")?[step];
+            let reference_duration_margin = read_f32(&tensors, "duration_margins")?[step];
             let token_id_equal = token == expected_token;
             let duration_id_equal = duration == expected_duration;
             let frame_equal = trajectory.frames[step + 1] == expected_frames[step] as usize;
@@ -1529,7 +1529,7 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
     }
     let bytes = std::fs::read(fixtures.join("clip1.safetensors"))?;
     let tensors = SafeTensors::deserialize(&bytes)?;
-    let features = f32_values(&tensors, "input_features")?;
+    let features = read_f32(&tensors, "input_features")?;
     let valid = tensors
         .tensor("attention_mask")?
         .data()
@@ -1545,7 +1545,7 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
     for case in ["clip0", "clip1", "clip2", "long"] {
         let bytes = std::fs::read(fixtures.join(format!("{case}.safetensors")))?;
         let tensors = SafeTensors::deserialize(&bytes)?;
-        let features = f32_values(&tensors, "input_features")?;
+        let features = read_f32(&tensors, "input_features")?;
         let valid = tensors
             .tensor("attention_mask")?
             .data()
@@ -1606,7 +1606,7 @@ fn tdt_reuses_step_graphs_for_equal_physical_rows_gpu() -> Result<()> {
             .iter()
             .filter(|&&v| v != 0)
             .count();
-        Ok((f32_values(&data, "input_features")?, valid))
+        Ok((read_f32(&data, "input_features")?, valid))
     };
     let (first, n1) = read("clip0")?;
     let (second, n2) = read("clip1")?;

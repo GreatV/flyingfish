@@ -1,6 +1,5 @@
 use super::forward_audio_chunk;
 use crate::sophon::{AUDIO_STACK_BF16_F32_MAX_ABS, AudioStack};
-use half::bf16;
 
 #[test]
 #[ignore = "requires FF_SOPHON_ROOT and FF_SOPHON_M2_AUDIO"]
@@ -40,11 +39,4 @@ fn sophon_audio_cuda_matches_publisher_bf16() {
     assert_ne!(got, short);
 }
 
-fn max_abs(a: &[bf16], b: &[bf16]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(left, right)| (left.to_f32() - right.to_f32()).abs())
-        .fold(0.0, f32::max)
-}
-
-use crate::test_support::bf16_tensor;
+use crate::test_support::{bf16_tensor, max_abs_bf16 as max_abs};
