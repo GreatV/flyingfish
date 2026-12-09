@@ -843,7 +843,7 @@ fn causal_frame_im2col_matches_cpu_indexing_gpu() -> Result<()> {
         }
         out
     }
-    std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let kernel =

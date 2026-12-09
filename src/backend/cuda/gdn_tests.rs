@@ -297,7 +297,7 @@ fn gdn_half_rows(
 #[cfg(feature = "cuda")]
 #[ignore = "requires exclusive CUDA and compute_75 kernels on newer hardware"]
 fn gdn_physical_half_rows_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
     ensure!(
         half::f16::from_bits(0x3c00).to_f32() == 1.
@@ -341,7 +341,7 @@ fn gdn_physical_half_rows_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[ignore = "requires an sm80+ CUDA device"]
 fn gdn_bf16_chunkwise_floor_gpu() -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
     ensure!(
         cubin::capability(&device.ctx)? >= 80,
@@ -405,7 +405,7 @@ fn gdn_bf16_chunkwise_floor_gpu() -> Result<()> {
 #[ignore = "requires CUDA and compute_75 GDN modules"]
 fn gdn_block_half_gated_norm_gpu() -> Result<()> {
     use super::super::ops::{CommonOpsRef, GatedRmsMode};
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let spec = GdnSpec {
@@ -537,7 +537,7 @@ fn gdn_block_half_gated_norm_gpu() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 fn gdn_half_preview_commit(amplitude: f32) -> Result<()> {
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let module = gdn_half_module(&device.ctx, "gdn/gdn_conv_h32")?;

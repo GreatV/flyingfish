@@ -135,7 +135,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_FROZEN, FF_CLEF_REF_TAPS, FF_CLEF_FIXTURE_IDS"]
     fn clef_flash_loads_with_published_geometry() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let runtime = std::env::temp_dir().join(format!("clef-flash-load-{}", std::process::id()));
         Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
@@ -183,7 +183,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_FROZEN, FF_CLEF_REF_TAPS, FF_CLEF_FIXTURE_IDS"]
     fn clef_flash_layer_taps_and_controls() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let frozen = load_frozen()?;
         let refs = load_ref_taps()?;
@@ -379,7 +379,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_DECODE_REF, FF_CLEF_DECODE_TAUS, FF_CLEF_FIXTURE_IDS"]
     fn clef_flash_decode_cells() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let (refs, bounds) = load_decode_refs()?;
         let emitted = emitted_ids(&refs)?;
@@ -444,7 +444,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_DECODE_REF, FF_CLEF_DECODE_TAUS, FF_CLEF_FIXTURE_IDS"]
     fn clef_flash_decode_identity() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let (refs, _) = load_decode_refs()?;
         let emitted = emitted_ids(&refs)?;
@@ -503,7 +503,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_DECODE_REF, FF_CLEF_DECODE_TAUS, FF_CLEF_FIXTURE_IDS"]
     fn clef_flash_decode_control() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let (refs, bounds) = load_decode_refs()?;
         let emitted = emitted_ids(&refs)?;
@@ -544,7 +544,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_FROZEN, FF_CLEF_REF_TAPS, FF_CLEF_FIXTURE_IDS"]
     fn clef_flash_logits_cells() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let frozen = load_frozen()?;
         let refs = load_ref_taps()?;
@@ -692,7 +692,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_JOINT_FIXTURE, FF_CLEF_JOINT_TAUS"]
     fn clef_flash_joint_multi_chunk_capture() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let taus = joint_taus()?;
         let fixture = joint_fixture()?;
@@ -756,7 +756,7 @@ mod gates {
     #[test]
     #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_JOINT_TAUS, FF_CLEF_JOINT_REF, FF_CLEF_JOINT_FIXTURE, FF_CLEF_JOINT_FORCED"]
     fn clef_flash_joint_cells() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
         let forced_dir =
             PathBuf::from(std::env::var("FF_CLEF_JOINT_FORCED").context("FF_CLEF_JOINT_FORCED")?);
@@ -1294,7 +1294,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_LAYER_ARM, FF_HARU_LAYER_FROZEN"]
     fn haru_backbone_cells() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let frozen: serde_json::Value = serde_json::from_slice(&std::fs::read(PathBuf::from(
             std::env::var("FF_HARU_LAYER_FROZEN").context("FF_HARU_LAYER_FROZEN")?,
@@ -1502,7 +1502,7 @@ mod gates {
     #[test]
     #[ignore = "requires a granted GPU window; FF_HARU_MODEL"]
     fn haru_added_embeddings() -> Result<()> {
-        std::env::var("FF_Q38_GPU_WINDOW").context("GPU window not granted")?;
+        crate::test_support::gpu_window("GPU window not granted")?;
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let load = |name: &str| -> Result<Engine> {
             let runtime =

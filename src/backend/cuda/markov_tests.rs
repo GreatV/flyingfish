@@ -21,7 +21,7 @@ mod reference;
 #[ignore = "requires a GPU window"]
 fn staged_score_faults_gpu() -> Result<()> {
     use crate::backend::cuda::{cubin, moe::testing::capture, ops::grid};
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     d.finish_upload()?;
     let s = &d.stream;

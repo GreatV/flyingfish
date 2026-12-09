@@ -10,7 +10,7 @@ fn prefill_packed_waves_gpu() -> Result<()> {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env("FF_Q38_GPU_WINDOW", "granted")
+            .env(crate::test_support::GPU_WINDOW, "granted")
             .env("FF_MOE_CHILD", mode)
             .status()?;
         anyhow::ensure!(

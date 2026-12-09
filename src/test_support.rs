@@ -9,11 +9,15 @@ pub(crate) mod sass;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod w4a8;
 
-/// The GPU-window guard: `Ok` when `FF_Q38_GPU_WINDOW` is `granted`, otherwise the error `message`.
+/// The environment variable that grants a test a GPU window: `granted`.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub const GPU_WINDOW: &str = "FF_Q38_GPU_WINDOW";
+
+/// The GPU-window guard: `Ok` when `GPU_WINDOW` is `granted`, otherwise the error `message`.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn gpu_window(message: &str) -> Result<()> {
     ensure!(
-        std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"),
+        std::env::var(GPU_WINDOW).as_deref() == Ok("granted"),
         "{message}"
     );
     Ok(())

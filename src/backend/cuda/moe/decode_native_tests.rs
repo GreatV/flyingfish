@@ -27,7 +27,7 @@ fn route_plane_padding() {
 #[ignore = "requires a GPU window"]
 fn packed_route_readback_gpu() -> Result<()> {
     use crate::backend::cuda::{Device, moe::testing};
-    ensure!(std::env::var("FF_Q38_GPU_WINDOW").as_deref() == Ok("granted"));
+    crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     for (r, k) in [(1, 8), (16, 8), (1, 3), (16, 3)] {
