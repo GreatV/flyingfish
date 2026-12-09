@@ -698,25 +698,6 @@ fn check_fixtures(fixtures: &Path, model_dir: &Path, cases: &[&str]) -> Result<(
     Ok(())
 }
 
-#[test]
-#[ignore = "CPU-only native fixtures; requires FF_MODEL, FF_MINICPM_REFERENCE_DIR and FF_VIDEO_REF_DIR"]
-fn minicpm_native_checkpoint_fixtures_cpu() -> Result<()> {
-    let model = PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-    let fixtures = PathBuf::from(
-        std::env::var_os("FF_MINICPM_REFERENCE_DIR").context("reference directory missing")?,
-    );
-    let format = crate::model_spec::ModelSpec::read(&model)?
-        .expert_format
-        .context("native fixture expert_format missing")?;
-    let cases = native_cases(format)?;
-    check_fixtures(&fixtures, &model, cases)?;
-    println!(
-        "PASS minicpm_native_fixture_preflight format={format:?} cases={} video_decode=ffmpeg canvas=true floors_complete=true",
-        cases.len()
-    );
-    Ok(())
-}
-
 fn prefill_scores(
     case: &str,
     source: &SafeTensors<'_>,

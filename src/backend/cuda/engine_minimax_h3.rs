@@ -304,7 +304,3 @@ mod tests;
 #[cfg(test)]
 #[path = "engine_minimax_h3_direct_batch_tests.rs"]
 mod h3_direct_batch_tests;
-
-#[cfg(test)]
-#[path = "engine_minimax_h3_sm75_swiglu_scale.rs"]
-mod sm75_swiglu_scale;

@@ -3,11 +3,6 @@ use super::*;
 
 impl Prefill {
     #[cfg(all(test, feature = "cuda"))]
-    pub(in crate::backend::cuda::engine) fn allocated_workspace_bytes(&self) -> u64 {
-        self.gpu.scratch.len() as u64
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
     pub(in crate::backend::cuda::engine) fn capture_frequency(&self) -> Vec<Vec<f64>> {
         self.frequency.clone()
     }

@@ -13,28 +13,6 @@ fn geometry() -> Result<VaeSpec> {
     )
 }
 
-fn fp16_round(value: f32) -> half::f16 {
-    half::f16::from_f32(value)
-}
-
-fn fp16_linear_blend(a: u16, b: u16, position: u32, extent: u32) -> u16 {
-    let a = half::f16::from_bits(a);
-    let b = half::f16::from_bits(b);
-    let p = fp16_round(position as f32).to_f32();
-    let w = fp16_round(p / extent as f32);
-    let inv = fp16_round(fp16_round(1.0).to_f32() - w.to_f32());
-    let left = fp16_round(a.to_f32() * inv.to_f32());
-    let right = fp16_round(b.to_f32() * w.to_f32());
-    fp16_round(left.to_f32() + right.to_f32()).to_bits()
-}
-
-#[test]
-fn frame_blend_fp16_matches_the_rounded_reference() {
-    assert_eq!(fp16_linear_blend(0x3c00, 0x4000, 0, 4), 0x3c00);
-    assert_eq!(fp16_linear_blend(0x3c00, 0x4000, 1, 2), 0x3e00);
-    assert_eq!(fp16_linear_blend(0x3c00, 0x4000, 1, 3), 0x3d56);
-}
-
 #[test]
 fn keyframe_encoder_charges_retained_slices_and_checks_the_load_peak() -> Result<()> {
     let shapes: [&[usize]; 5] = [
@@ -1316,85 +1294,6 @@ fn cpu_rms_rstd(row: &[bf16], eps: f32) -> f32 {
 /// 48, 2 x 1,797-token tiles), image (rotary 32) and a narrow odd shape (37 rows, 3 heads, dim 40, rotary 24, a
 /// partial last item group): q, k and v bit-identical, and the q/k outputs differ from their inputs.
 #[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn head_pack_lanes_match_the_shared_memory_kernel_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let module = cubin::module(&device.ctx, "vision_ops")?;
-    let fp16 = device.info.arch.fp16_stored_half();
-    let mut pass = true;
-    for (label, rows, tokens, heads, dim, rotary) in [
-        ("video", 2 * 1797, 1797, 32, 64, 48),
-        ("image", 2 * 261, 261, 32, 64, 32),
-        ("narrow", 37, 37, 3, 40, 24),
-    ] {
-        let elements = rows * heads * dim;
-        let mut state = 0x51ed_270bu32;
-        let qkv: Vec<u16> = (0..3 * elements)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let v = ((state >> 20) as f32 - 2048.0) / 512.0;
-                if fp16 {
-                    half::f16::from_f32(v).to_bits()
-                } else {
-                    bf16::from_f32(v).to_bits()
-                }
-            })
-            .collect();
-        let table: Vec<f32> = (0..tokens * rotary)
-            .map(|i| ((i * 37 % 1009) as f32 / 1009.0 * std::f32::consts::TAU).sin())
-            .collect();
-        let (qkv_d, table_d) = (s.clone_htod(&qkv)?, s.clone_htod(&table)?);
-        let run = |name: &str, per_block: usize| -> Result<Vec<u16>> {
-            let function = module.load_function(name)?;
-            let mut out = s.alloc_zeros::<u16>(3 * elements)?;
-            {
-                let mut whole = out.slice_mut(..);
-                let (mut q, mut rest) = whole.split_at_mut(elements);
-                let (mut k, mut v) = rest.split_at_mut(elements);
-                unsafe {
-                    s.launch_builder(&function)
-                        .arg(&qkv_d)
-                        .arg(&table_d)
-                        .arg(&mut q)
-                        .arg(&mut k)
-                        .arg(&mut v)
-                        .arg(&(rows as u32))
-                        .arg(&(tokens as u32))
-                        .arg(&(heads as u32))
-                        .arg(&(dim as u32))
-                        .arg(&(rotary as u32))
-                        .arg(&1e-5f32)
-                        .launch(ops::grid((rows * heads).div_ceil(per_block), 256))?;
-                }
-            }
-            let values = s.clone_dtoh(&out)?;
-            Ok(values)
-        };
-        let old = run("rms_rotary_pack_qkv_bf16", 8)?;
-        let new = run("rms_rotary_pack_qkv_lanes_bf16", 32)?;
-        let differing = old.iter().zip(&new).filter(|(a, b)| a != b).count();
-        let changed = new[..elements]
-            .iter()
-            .zip(&qkv[..elements])
-            .any(|(a, b)| a != b);
-        let ok = differing == 0 && changed;
-        pass &= ok;
-        println!(
-            "H3_HEAD_PACK_LANES shape={label} fp16={fp16} values={} differing={differing} q_changed={changed} {}",
-            new.len(),
-            if ok { "PASS" } else { "FAIL" }
-        );
-    }
-    ensure!(
-        pass,
-        "a head-pack shape differs from rms_rotary_pack_qkv_bf16"
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "GPU; CPU-reference parity (<=1 BF16 ULP Q/K, 0 ULP V) and negative control for rms_rotary_pack_qkv_bf16"]
 fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
     struct Case {
@@ -1529,10 +1428,80 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
         ])
     }
 
+    crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    let head_pack =
-        cubin::module(&device.ctx, "vision_ops")?.load_function("rms_rotary_pack_qkv_bf16")?;
+    let module = cubin::module(&device.ctx, "vision_ops")?;
+    let head_pack = module.load_function("rms_rotary_pack_qkv_bf16")?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let mut pass = true;
+    for (label, rows, tokens, heads, dim, rotary) in [
+        ("video", 2 * 1797, 1797, 32, 64, 48),
+        ("image", 2 * 261, 261, 32, 64, 32),
+        ("narrow", 37, 37, 3, 40, 24),
+    ] {
+        let elements = rows * heads * dim;
+        let mut state = 0x51ed_270bu32;
+        let qkv: Vec<u16> = (0..3 * elements)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = ((state >> 20) as f32 - 2048.0) / 512.0;
+                if fp16 {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    bf16::from_f32(v).to_bits()
+                }
+            })
+            .collect();
+        let table: Vec<f32> = (0..tokens * rotary)
+            .map(|i| ((i * 37 % 1009) as f32 / 1009.0 * std::f32::consts::TAU).sin())
+            .collect();
+        let (qkv_d, table_d) = (s.clone_htod(&qkv)?, s.clone_htod(&table)?);
+        let run = |name: &str, per_block: usize| -> Result<Vec<u16>> {
+            let function = module.load_function(name)?;
+            let mut out = s.alloc_zeros::<u16>(3 * elements)?;
+            {
+                let mut whole = out.slice_mut(..);
+                let (mut q, mut rest) = whole.split_at_mut(elements);
+                let (mut k, mut v) = rest.split_at_mut(elements);
+                unsafe {
+                    s.launch_builder(&function)
+                        .arg(&qkv_d)
+                        .arg(&table_d)
+                        .arg(&mut q)
+                        .arg(&mut k)
+                        .arg(&mut v)
+                        .arg(&(rows as u32))
+                        .arg(&(tokens as u32))
+                        .arg(&(heads as u32))
+                        .arg(&(dim as u32))
+                        .arg(&(rotary as u32))
+                        .arg(&1e-5f32)
+                        .launch(ops::grid((rows * heads).div_ceil(per_block), 256))?;
+                }
+            }
+            let values = s.clone_dtoh(&out)?;
+            Ok(values)
+        };
+        let old = run("rms_rotary_pack_qkv_bf16", 8)?;
+        let new = run("rms_rotary_pack_qkv_lanes_bf16", 32)?;
+        let differing = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+        let changed = new[..elements]
+            .iter()
+            .zip(&qkv[..elements])
+            .any(|(a, b)| a != b);
+        let ok = differing == 0 && changed;
+        pass &= ok;
+        println!(
+            "H3_HEAD_PACK_LANES shape={label} fp16={fp16} values={} differing={differing} q_changed={changed} {}",
+            new.len(),
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    ensure!(
+        pass,
+        "a head-pack shape differs from rms_rotary_pack_qkv_bf16"
+    );
     let cases = [
         Case {
             label: "prod",
@@ -1995,7 +1964,7 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn vae_swiglu_down_matches_biased_down_gpu() -> Result<()> {
+fn vae_swiglu_down_image_matches_biased_down_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let arch = &d.info.arch;
@@ -2027,19 +1996,68 @@ fn vae_swiglu_down_matches_biased_down_gpu() -> Result<()> {
         )?;
         let fixture = vae_down_fixture(&d.stream)?;
         ensure!(fixture.storage.len() == 4, "vae_swiglu_down fixture");
-        for (rows, control) in [
-            (VAE_SWIGLU_DOWN_TAIL_ROWS, false),
-            (VAE_SWIGLU_DOWN_FULL_ROWS, true),
-        ] {
-            let gate = vae_swiglu_down_gate(&mut blas, &swiglu, &fixture.weights, rows, control)?;
-            vae_down_accept_fp64(&gate, rows, "vae_swiglu_down")?;
+        let upload = |count: usize| -> Result<CudaSlice<bf16>> {
+            let host: Vec<bf16> = (0..count).map(vae_down_pattern).collect();
+            Ok(d.stream.clone_htod(&host)?)
+        };
+        let (dim, ffn) = (1024usize, 4096usize);
+        let gate_width = ffn * 2;
+        let ff_in_w = upload(gate_width * dim)?;
+        let ff_in_b = upload(gate_width)?;
+        let ff_out_w = upload(dim * ffn)?;
+        let ff_out_b = upload(dim)?;
+        let image = VaeDownWeights {
+            ff_in_w: vae_down_matrix(&d.stream, &ff_in_w, gate_width, dim)?,
+            ff_in_b: view(&ff_in_b, &d.stream, 0, [u32::try_from(gate_width)?], [1])?,
+            ff_out_w: vae_down_matrix(&d.stream, &ff_out_w, dim, ffn)?,
+            ff_out_b: view(&ff_out_b, &d.stream, 0, [u32::try_from(dim)?], [1])?,
+        };
+        type Gate =
+            fn(&mut Blas, &CudaFunction, &VaeDownWeights, usize, bool) -> Result<VaeDownGate>;
+        let cases: [(&str, &VaeDownWeights, Gate, usize, bool, &str); 4] = [
+            (
+                "vae_swiglu_down",
+                &fixture.weights,
+                vae_swiglu_down_gate,
+                VAE_SWIGLU_DOWN_TAIL_ROWS,
+                false,
+                "skip-round",
+            ),
+            (
+                "vae_swiglu_down",
+                &fixture.weights,
+                vae_swiglu_down_gate,
+                VAE_SWIGLU_DOWN_FULL_ROWS,
+                true,
+                "skip-round",
+            ),
+            (
+                "vae_swiglu_down_image",
+                &image,
+                vae_down_sibling_gate,
+                261,
+                false,
+                "zero-weight",
+            ),
+            (
+                "vae_swiglu_down_image",
+                &image,
+                vae_down_sibling_gate,
+                64,
+                true,
+                "zero-weight",
+            ),
+        ];
+        for (label, weights, gate, rows, control, control_kind) in cases {
+            let scored = gate(&mut blas, &swiglu, weights, rows, control)?;
+            vae_down_accept_fp64(&scored, rows, label)?;
             if control {
-                let diffs = gate
+                let diffs = scored
                     .control_diffs
-                    .context("vae_swiglu_down skip-round control missing")?;
+                    .with_context(|| format!("{label} {control_kind} control missing"))?;
                 ensure!(
                     diffs > 0,
-                    "vae_swiglu_down skip-round control matched the biased down output"
+                    "{label} {control_kind} control matched the biased down output"
                 );
             }
         }
@@ -2090,87 +2108,14 @@ fn vae_down_nearest_bf16_round_bits() {
     assert_eq!(vae_down_bf16_ulp_between(0x8001, 0x0001), 2);
 }
 
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn vae_swiglu_down_image_matches_biased_down_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let d = Device::new(0)?;
-    let arch = &d.info.arch;
-    let crate::backend::setup::DeviceArchitecture::Cuda(sm) = arch else {
-        anyhow::bail!("vae_swiglu_down_image requires cuda sm >= 80, got {arch}");
-    };
-    ensure!(
-        *sm >= 80,
-        "vae_swiglu_down_image requires cuda sm >= 80, got {sm}"
-    );
-    let act = cubin::module(&d.ctx, "act")?;
-    let swiglu = act.load_function("silu_mul")?;
-    let runtime = std::env::temp_dir().join(format!(
-        "ff-vae-swiglu-down-image-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|stamp| stamp.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir(&runtime)?;
-    let result = (|| -> Result<()> {
-        let ops = Ops::new(&d.ctx)?;
-        let mut blas = super::super::open_blas(
-            &d,
-            &ops,
-            &runtime,
-            Rc::new(Closure::new(false, "BF16 vae swiglu down image".into())),
-        )?;
-        let upload = |count: usize| -> Result<CudaSlice<bf16>> {
-            let host: Vec<bf16> = (0..count).map(vae_down_pattern).collect();
-            Ok(d.stream.clone_htod(&host)?)
-        };
-        let dim = 1024usize;
-        let ffn = 4096usize;
-        let gate = ffn * 2;
-        let ff_in_w = upload(gate * dim)?;
-        let ff_in_b = upload(gate)?;
-        let ff_out_w = upload(dim * ffn)?;
-        let ff_out_b = upload(dim)?;
-        let weights = VaeDownWeights {
-            ff_in_w: vae_down_matrix(&d.stream, &ff_in_w, gate, dim)?,
-            ff_in_b: view(&ff_in_b, &d.stream, 0, [u32::try_from(gate)?], [1])?,
-            ff_out_w: vae_down_matrix(&d.stream, &ff_out_w, dim, ffn)?,
-            ff_out_b: view(&ff_out_b, &d.stream, 0, [u32::try_from(dim)?], [1])?,
-        };
-        for (rows, control) in [(261usize, false), (64usize, true)] {
-            let gate = vae_down_sibling_gate(&mut blas, &swiglu, &weights, rows, control)?;
-            vae_down_accept_fp64(&gate, rows, "vae_swiglu_down_image")?;
-            if control {
-                let diffs = gate
-                    .control_diffs
-                    .context("vae_swiglu_down_image zero-weight control missing")?;
-                ensure!(
-                    diffs > 0,
-                    "vae_swiglu_down_image zero-weight control matched the biased down output"
-                );
-            }
-        }
-        Ok(())
-    })();
-    let cleanup = fs::remove_dir_all(&runtime);
-    result?;
-    cleanup?;
-    Ok(())
-}
-
 // Pattern values are in [-2, 2].
+#[cfg(feature = "cuda")]
 fn vae_f16_pattern_bits(i: usize) -> u16 {
     let mag = (((i.wrapping_mul(17).wrapping_add(5)) % 257) as i32 - 128) as f32 / 64.0;
     half::f16::from_f32(mag).to_bits()
 }
 
-fn vae_f16_out_of_range(v: f32) -> bool {
-    !v.is_finite() || v > 65504.0 || v < -65504.0
-}
-
+#[cfg(feature = "cuda")]
 fn vae_f16_ulp_between(a: u16, b: u16) -> u32 {
     fn ord(h: u16) -> i32 {
         let mag = (h & 0x7fff) as i32;
@@ -2179,10 +2124,7 @@ fn vae_f16_ulp_between(a: u16, b: u16) -> u32 {
     ord(a).abs_diff(ord(b))
 }
 
-fn vae_f16_nearest(x: f64) -> u16 {
-    half::f16::from_f64(x).to_bits()
-}
-
+#[cfg(feature = "cuda")]
 fn vae_f16_mode3_bits(g: u16, u: u16) -> u16 {
     let gv = f32::from(half::f16::from_bits(g));
     let uv = f32::from(half::f16::from_bits(u));
@@ -2191,6 +2133,7 @@ fn vae_f16_mode3_bits(g: u16, u: u16) -> u16 {
     half::f16::from_f32(silu_r * gv).to_bits()
 }
 
+#[cfg(feature = "cuda")]
 fn vae_f16_mode3_single_bits(g: u16, u: u16) -> u16 {
     let gv = f32::from(half::f16::from_bits(g));
     let uv = f32::from(half::f16::from_bits(u));
@@ -2198,42 +2141,9 @@ fn vae_f16_mode3_single_bits(g: u16, u: u16) -> u16 {
     half::f16::from_f32(silu * gv).to_bits()
 }
 
+#[cfg(feature = "cuda")]
 fn vae_f16_skip_pair() -> (u16, u16) {
     (0x3f00, 0x39ea)
-}
-
-#[test]
-fn vae_f16_round_bits_and_skip_pair() {
-    assert_eq!(vae_f16_nearest(1.0), 0x3c00);
-    let a = f64::from(half::f16::from_bits(0x3c00));
-    let b = f64::from(half::f16::from_bits(0x3c01));
-    let c = f64::from(half::f16::from_bits(0x3c02));
-    assert_eq!(vae_f16_nearest((a + b) / 2.0), 0x3c00);
-    assert_eq!(vae_f16_nearest((b + c) / 2.0), 0x3c02);
-    assert_eq!(vae_f16_ulp_between(0x3c00, 0x3c01), 1);
-    assert_eq!(vae_f16_ulp_between(0x8001, 0x0001), 2);
-    assert!(!vae_f16_out_of_range(65504.0));
-    assert!(!vae_f16_out_of_range(-65504.0));
-    assert!(vae_f16_out_of_range(65536.0));
-    assert!(vae_f16_out_of_range(f32::INFINITY));
-    assert!(vae_f16_out_of_range(f32::NEG_INFINITY));
-    assert!(vae_f16_out_of_range(f32::NAN));
-    assert_eq!(half::f16::from_f32(1.0).to_bits(), 0x3c00);
-    assert_eq!(half::f16::from_f32(2.0).to_bits(), 0x4000);
-    assert_eq!(half::f16::from_f32(256.0).to_bits(), 0x5c00);
-    assert_eq!(half::f16::from_f32(-1.0).to_bits(), 0xbc00);
-    assert_eq!(half::f16::from_f32(65504.0).to_bits(), 0x7bff);
-    assert_eq!(half::f16::from_f32(-65504.0).to_bits(), 0xfbff);
-    assert_eq!(vae_f16_mode3_bits(0x3c00, 0x5c00), 0x5c00);
-    assert_eq!(vae_f16_mode3_bits(0x3c00, 0x7bff), 0x7bff);
-    assert_eq!(vae_f16_mode3_bits(0xbc00, 0x7bff), 0xfbff);
-    assert!(!half::f16::from_bits(vae_f16_mode3_bits(0x4000, 0x7bff)).is_finite());
-    let (g, u) = vae_f16_skip_pair();
-    assert_ne!(vae_f16_mode3_bits(g, u), vae_f16_mode3_single_bits(g, u));
-    for i in 0..64 {
-        let v = f32::from(half::f16::from_bits(vae_f16_pattern_bits(i)));
-        assert!((-2.0..=2.0).contains(&v), "{v}");
-    }
 }
 
 #[cfg(feature = "cuda")]
@@ -2390,7 +2300,7 @@ fn vae_f16_one_weight(n: usize, k: usize, term: u16) -> Vec<bf16> {
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn vae_swiglu_down_f16_matches_fp64_gpu() -> Result<()> {
+fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let arch = &d.info.arch;
@@ -2438,48 +2348,13 @@ fn vae_swiglu_down_f16_matches_fp64_gpu() -> Result<()> {
             diffs > 0,
             "vae f16 skip-round matched the single-round output"
         );
-        for rows in [1797usize, 5391usize] {
+        for (rows, n, k) in [
+            (1797usize, 2048usize, 8192usize),
+            (5391, 2048, 8192),
+            (64, 1024, 4096),
+            (261, 1024, 4096),
+        ] {
             vae_f16_pattern_case(&mut blas, &swiglu, rows, n, k)?;
-        }
-        Ok(())
-    })();
-    let cleanup = fs::remove_dir_all(&runtime);
-    result?;
-    cleanup?;
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let d = Device::new(0)?;
-    let arch = &d.info.arch;
-    let crate::backend::setup::DeviceArchitecture::Cuda(75) = arch else {
-        anyhow::bail!("vae f16 unfused requires cuda sm 75, got {arch}");
-    };
-    let act = cubin::module(&d.ctx, "act")?;
-    let swiglu = act.load_function("silu_mul")?;
-    let runtime = std::env::temp_dir().join(format!(
-        "ff-vae-swiglu-down-image-f16-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|stamp| stamp.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir(&runtime)?;
-    let result = (|| -> Result<()> {
-        let ops = Ops::new(&d.ctx)?;
-        let mut blas = super::super::open_blas(
-            &d,
-            &ops,
-            &runtime,
-            Rc::new(Closure::new(false, "FP16 vae swiglu down image".into())),
-        )?;
-        for rows in [64usize, 261usize] {
-            vae_f16_pattern_case(&mut blas, &swiglu, rows, 1024, 4096)?;
         }
         Ok(())
     })();

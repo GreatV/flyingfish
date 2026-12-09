@@ -510,10 +510,6 @@ impl Runtime {
         usize::try_from(slots + plans + tables + native_inputs + hc + dsa)
             .context("native workspace exceeds address space")
     }
-    #[cfg(all(test, feature = "cuda"))]
-    pub(in super::super) fn allocated_workspace_bytes(&self) -> u64 {
-        self.scratch.len() as u64
-    }
 
     pub(super) fn select_positions(
         &self,

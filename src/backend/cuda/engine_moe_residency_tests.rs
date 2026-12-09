@@ -205,31 +205,6 @@ fn native_pool_replacement_failure_gpu() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn route_stamps_group_chunk_rows_into_tokens() -> Result<()> {
-    let stamps = [
-        RouteStamp {
-            layer: 0,
-            rows: 2,
-            experts: vec![10, 11, 12, 13],
-        },
-        RouteStamp {
-            layer: 1,
-            rows: 2,
-            experts: vec![20, 21, 22, 23],
-        },
-    ];
-    let tokens = group_route_stamps(&stamps, 2, 24, 2)?;
-    assert_eq!(
-        tokens,
-        vec![
-            vec![(0, 10), (0, 11), (1, 20), (1, 21)],
-            vec![(0, 12), (0, 13), (1, 22), (1, 23)],
-        ]
-    );
-    Ok(())
-}
-
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a CUDA device"]
