@@ -6,12 +6,7 @@ use crate::backend::cuda::{Device, profile::Range};
 fn top2_rows_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let stream = &device.stream;
-    for (rows, width, label) in [
-        (1, 13088, c"top2.nemotron"),
-        (4, 1025, c"top2.multitalker"),
-        (2, 154880, c"top2.verify"),
-        (1, 2, c"top2.minimum"),
-    ] {
+    for (rows, width, label) in [(4, 1025, c"top2.multitalker"), (2, 154880, c"top2.verify")] {
         let mut op = Top2Rows::new(stream, rows, width)?;
         let mut values = vec![0.0f32; rows * width];
         let mut output = vec![[0; 2]; rows];

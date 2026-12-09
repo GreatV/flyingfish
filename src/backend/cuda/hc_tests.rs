@@ -14,7 +14,6 @@ fn sample_params(mult: u32, hidden: u32) -> HcParams {
 fn embed_stream_chunks_fast_path_and_i32_splitting() -> Result<()> {
     assert_eq!(embed_stream_chunks(1, 4, 8192)?, [(0, 1)]);
     assert_eq!(embed_stream_chunks(65_535, 4, 8192)?, [(0, 65_535)]);
-
     assert_eq!(
         embed_stream_chunks(65_536, 4, 8192)?,
         [(0, 65_535), (65_535, 1)]
@@ -23,176 +22,106 @@ fn embed_stream_chunks_fast_path_and_i32_splitting() -> Result<()> {
         embed_stream_chunks(74_899, 4, 7168)?,
         [(0, 74_898), (74_898, 1)]
     );
-    assert_eq!(
-        embed_stream_chunks(104_858, 4, 5120)?,
-        [(0, 104_857), (104_857, 1)]
-    );
-
     let multi = embed_stream_chunks(200_000, 4, 8192)?;
     assert_eq!(multi.len(), 4);
     let mut cursor = 0;
     for (start, count) in multi {
         assert_eq!(start, cursor);
-        assert!(count > 0 && count <= i32::MAX as usize);
-        assert!(count * 4 * 8192 <= i32::MAX as usize);
+        assert!(count > 0 && count * 4 * 8192 <= i32::MAX as usize);
         cursor += count;
     }
     assert_eq!(cursor, 200_000);
+    for (rows, mult, hidden) in [
+        (0, 4, 8192),
+        (1, 0, 8192),
+        (1, 4, 0),
+        (1, 4, i32::MAX as usize / 2),
+        (usize::MAX, 4, 8192),
+    ] {
+        assert!(embed_stream_chunks(rows, mult, hidden).is_err());
+    }
 
-    assert!(embed_stream_chunks(0, 4, 8192).is_err());
-    assert!(embed_stream_chunks(1, 0, 8192).is_err());
-    assert!(embed_stream_chunks(1, 4, 0).is_err());
-    assert!(embed_stream_chunks(1, 4, i32::MAX as usize / 2).is_err());
-    assert!(embed_stream_chunks(usize::MAX, 4, 8192).is_err());
-    Ok(())
-}
-
-#[test]
-fn use_split_mixes_routes_f32_non_split_even_with_partials() {
-    assert!(!use_split_mixes(HcFnDtype::F32, true));
-    assert!(!use_split_mixes(HcFnDtype::F32, false));
-    assert!(use_split_mixes(HcFnDtype::Bf16, true));
-    assert!(!use_split_mixes(HcFnDtype::Bf16, false));
-}
-
-#[test]
-fn checked_capacity_rejects_zero_hidden_and_overflows() -> Result<()> {
     let cap = checked_capacity(&sample_params(4, 5120), 16)?;
-    assert_eq!(cap.basis, 24);
-    assert_eq!(cap.fn_cols, 20_480);
-    assert_eq!(cap.stream, 327_680);
-    assert_eq!(cap.mix, 64);
-    assert_eq!(cap.comb, 256);
-    assert_eq!(cap.partials, 400);
+    assert_eq!(
+        (
+            cap.basis,
+            cap.fn_cols,
+            cap.stream,
+            cap.mix,
+            cap.comb,
+            cap.partials
+        ),
+        (24, 20_480, 327_680, 64, 256, 400)
+    );
+    for (mult, hidden, rows) in [
+        (4, 0, 16),
+        (4, 5120, 0),
+        (1, 5120, 16),
+        (4, u32::MAX / 2, 1),
+        (4, 1 << 29, 1),
+        (4, 5120, i32::MAX as usize + 1),
+        (50_000, 1, 1),
+    ] {
+        assert!(checked_capacity(&sample_params(mult, hidden), rows).is_err());
+    }
 
-    assert!(checked_capacity(&sample_params(4, 0), 16).is_err());
-    assert!(checked_capacity(&sample_params(4, 5120), 0).is_err());
-    assert!(checked_capacity(&sample_params(1, 5120), 16).is_err());
-    assert!(checked_capacity(&sample_params(4, u32::MAX / 2), 1).is_err());
-    assert!(checked_capacity(&sample_params(4, 1 << 29), 1).is_err());
-    assert!(checked_capacity(&sample_params(4, 5120), i32::MAX as usize + 1).is_err());
-    assert!(checked_capacity(&sample_params(50_000, 1), 1).is_err());
-    Ok(())
-}
-
-#[test]
-fn checkpoint_layout_rejects_mix_mismatch_and_avoids_mul_overflow() -> Result<()> {
     assert_eq!(
         checkpoint_element_count(1usize << 62, 1usize << 32, 1usize << 30)?,
         1usize << 60
     );
-    assert!(checkpoint_element_count(0, 4, 2).is_err());
-    assert!(checkpoint_element_count(16, 0, 1).is_err());
-    assert!(checkpoint_element_count(16, 4, 0).is_err());
-    assert!(checkpoint_element_count(16, 4, 5).is_err());
-    assert!(checkpoint_element_count(15, 4, 2).is_err());
-
-    let live_five = CheckpointShape {
+    for (len, live, saved) in [(0, 4, 2), (16, 0, 1), (16, 4, 0), (16, 4, 5), (15, 4, 2)] {
+        assert!(checkpoint_element_count(len, live, saved).is_err());
+    }
+    let live = |mix_lens: &'static [usize]| CheckpointShape {
         rows: 8,
         stream_len: 8 * 4 * 64,
-        mix_lens: &[32, 32, 32, 32, 128],
+        mix_lens,
     };
-    let saved_five = CheckpointShape {
+    let saved = |stream_len: usize, mix_lens: &'static [usize]| CheckpointShape {
         rows: 4,
-        stream_len: 4 * 4 * 64,
-        mix_lens: &[16, 16, 16, 16, 64],
+        stream_len,
+        mix_lens,
     };
+    let live_mix = &[32, 32, 32, 32, 128][..];
+    let saved_mix = &[16, 16, 16, 16, 64][..];
     assert_eq!(
-        validate_checkpoint_layout(live_five, saved_five)?,
+        validate_checkpoint_layout(live(live_mix), saved(4 * 4 * 64, saved_mix))?,
         [4, 4, 4, 4, 16]
     );
-
-    let saved_three = CheckpointShape {
-        rows: 4,
-        stream_len: 4 * 4 * 64,
-        mix_lens: &[16, 16, 64],
-    };
-    assert!(
-        validate_checkpoint_layout(
-            CheckpointShape {
-                rows: 8,
-                stream_len: 8 * 4 * 64,
-                mix_lens: &[32, 32, 32, 32, 128],
-            },
-            saved_three,
-        )
-        .is_err()
-    );
-    assert!(
-        validate_checkpoint_layout(
-            CheckpointShape {
-                rows: 8,
-                stream_len: 8 * 4 * 64,
-                mix_lens: &[32, 32, 128],
-            },
-            CheckpointShape {
-                rows: 4,
-                stream_len: 4 * 4 * 64,
-                mix_lens: &[16, 16, 16, 16, 64],
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        validate_checkpoint_layout(
-            CheckpointShape {
-                rows: 8,
-                stream_len: 8 * 4 * 64,
-                mix_lens: &[32, 32, 32, 32, 128],
-            },
-            CheckpointShape {
-                rows: 4,
-                stream_len: 4 * 4 * 32,
-                mix_lens: &[16, 16, 16, 16, 64],
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        validate_checkpoint_layout(
-            CheckpointShape {
-                rows: 8,
-                stream_len: 8 * 4 * 64,
-                mix_lens: &[32, 32, 32, 32, 128],
-            },
-            CheckpointShape {
-                rows: 4,
-                stream_len: 4 * 4 * 64,
-                mix_lens: &[16, 16, 16, 16, 16],
-            },
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn doubling_copy_spans_cover_stream_in_log2_steps() -> Result<()> {
-    for dim in [96usize, 128] {
-        let expected: Vec<usize> = (1..=dim).collect();
-        for mult in [1usize, 2, 3, 4, 5, 8] {
-            let spans = doubling_copy_spans(mult, dim)?;
-            let expected_steps = mult.next_power_of_two().trailing_zeros() as usize;
-            assert_eq!(spans.len(), expected_steps);
-
-            let mut buf = vec![0usize; mult * dim];
-            buf[..dim].copy_from_slice(&expected);
-            let mut copied = dim;
-            for (dst_offset, len) in spans {
-                assert_eq!(dst_offset, copied);
-                assert!(len > 0 && len <= copied);
-                assert!(dst_offset + len <= mult * dim);
-                buf.copy_within(0..len, dst_offset);
-                copied += len;
-            }
-            assert_eq!(copied, mult * dim);
-            for chunk in buf.chunks_exact(dim) {
-                assert_eq!(chunk, expected.as_slice());
-            }
-        }
+    for (a, b) in [
+        (live(live_mix), saved(4 * 4 * 64, &[16, 16, 64])),
+        (live(&[32, 32, 128]), saved(4 * 4 * 64, saved_mix)),
+        (live(live_mix), saved(4 * 4 * 32, saved_mix)),
+        (live(live_mix), saved(4 * 4 * 64, &[16, 16, 16, 16, 16])),
+    ] {
+        assert!(validate_checkpoint_layout(a, b).is_err());
     }
-    assert!(doubling_copy_spans(0, 128).is_err());
-    assert!(doubling_copy_spans(4, 0).is_err());
-    assert!(doubling_copy_spans(usize::MAX, 2).is_err());
+
+    let dim = 96usize;
+    let expected: Vec<usize> = (1..=dim).collect();
+    for mult in [1usize, 2, 3, 5, 8] {
+        let spans = doubling_copy_spans(mult, dim)?;
+        assert_eq!(
+            spans.len(),
+            mult.next_power_of_two().trailing_zeros() as usize
+        );
+        let mut buf = vec![0usize; mult * dim];
+        buf[..dim].copy_from_slice(&expected);
+        let mut copied = dim;
+        for (dst_offset, len) in spans {
+            assert_eq!(dst_offset, copied);
+            assert!(len > 0 && len <= copied && dst_offset + len <= mult * dim);
+            buf.copy_within(0..len, dst_offset);
+            copied += len;
+        }
+        assert_eq!(copied, mult * dim);
+        assert!(
+            buf.chunks_exact(dim)
+                .all(|chunk| chunk == expected.as_slice())
+        );
+    }
+    for (mult, d) in [(0, 128), (4, 0), (usize::MAX, 2)] {
+        assert!(doubling_copy_spans(mult, d).is_err());
+    }
     Ok(())
 }

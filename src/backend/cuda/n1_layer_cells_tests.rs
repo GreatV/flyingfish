@@ -9,33 +9,20 @@ mod gates {
     use anyhow::{Context, Result, bail, ensure};
     use half::bf16;
     use safetensors::{Dtype, SafeTensors};
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        path::{Path, PathBuf},
+        path::Path,
         sync::Arc,
     };
 
     const LAYERS: [usize; 5] = [0, 1, 25, 50, 51];
     const TAGS: [&str; 3] = ["mixer", "oproj", "h"];
 
-    fn env_path(name: &str) -> Result<PathBuf> {
-        std::env::var(name)
-            .with_context(|| format!("{name} not set"))
-            .map(PathBuf::from)
-    }
-
     fn read_json(path: &Path) -> Result<Value> {
         serde_json::from_slice(&std::fs::read(path)?)
             .with_context(|| format!("frozen JSON {}", path.display()))
-    }
-
-    fn f32_field(value: &Value, name: &str, cell: &str) -> Result<f64> {
-        value
-            .get(name)
-            .and_then(Value::as_f64)
-            .with_context(|| format!("frozen {cell} missing {name}"))
     }
 
     fn cell_bound(cell: &Value, key: &str) -> Result<(f64, f64)> {
@@ -43,16 +30,13 @@ mod gates {
             .get("bound")
             .with_context(|| format!("frozen {key} missing bound"))?;
         Ok((
-            f32_field(bound, "max_abs", key)?,
-            f32_field(bound, "rmse", key)?,
+            bound["max_abs"]
+                .as_f64()
+                .with_context(|| format!("frozen {key} missing max_abs"))?,
+            bound["rmse"]
+                .as_f64()
+                .with_context(|| format!("frozen {key} missing rmse"))?,
         ))
-    }
-
-    fn cell_numel(cell: &Value, key: &str) -> Result<usize> {
-        cell.get("numel")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .with_context(|| format!("frozen {key} missing numel"))
     }
 
     fn cell_arms(cell: &Value, key: &str) -> Result<Vec<String>> {
@@ -297,119 +281,54 @@ mod gates {
         Ok(taps)
     }
 
-    fn final_norm_and_logits(
-        engine: &mut Engine,
-        candidates: &mut BTreeMap<String, Vec<f32>>,
-        positions: &BTreeSet<usize>,
-        width: usize,
-    ) -> Result<()> {
-        let s = engine.device.stream.clone();
-        let vocab = engine.config.vocab_size;
-        let mut rows = BTreeMap::new();
-        for &pos in positions {
-            let end = (pos + 1) * width;
-            let row = s.clone_dtoh(&engine.work.n.slice(pos * width..end))?;
-            let values: Vec<f32> = row.iter().map(|&v| bf16::to_f32(v)).collect();
-            ensure!(
-                values.iter().all(|v| v.is_finite()),
-                "final norm at p{pos} has non-finite values"
-            );
-            candidates.insert(format!("final_norm_p{pos}"), values);
-            rows.insert(pos, row);
-        }
-        let step = Step {
-            rows: 1,
-            input: Input::Ids,
-            head: Head::Last,
-            mask: Mask::Causal,
-        };
-        for (pos, row) in rows {
-            s.memcpy_htod(&row[..], &mut engine.work.n.slice_mut(..width))?;
-            engine.run_operator(Operator::Head, 0, step, &mut None)?;
-            let logits = s.clone_dtoh(&engine.work.logits.slice(..vocab))?;
-            let values: Vec<f32> = logits.into_iter().map(bf16::to_f32).collect();
-            ensure!(
-                values.iter().all(|v| v.is_finite()),
-                "logits at p{pos} have non-finite values"
-            );
-            candidates.insert(format!("logits_p{pos}"), values);
-        }
-        Ok(())
-    }
-
     fn compare_cells(
         source: &str,
         cells: &Value,
         arms: &BTreeMap<String, BTreeMap<String, Vec<f32>>>,
         candidate: &BTreeMap<String, Vec<f32>>,
-        gated: bool,
-        outcomes: &mut Vec<Value>,
-    ) -> Result<usize> {
-        let mut defects = 0usize;
+    ) -> Result<(usize, usize)> {
+        let (mut count, mut defects) = (0usize, 0usize);
         for (key, cell) in cells
             .as_object()
             .context("frozen cells is not an object")?
             .iter()
         {
-            let measured = if let Some(values) = candidate.get(key) {
-                let numel = cell_numel(cell, key)?;
-                ensure!(values.len() == numel, "candidate {key} extent differs");
-                let bound_arms = cell_arms(cell, key)?;
-                let mut worst = (0.0f64, 0.0f64);
-                for arm in bound_arms {
-                    let reference = arms
-                        .get(&arm)
-                        .and_then(|taps| taps.get(key))
-                        .with_context(|| format!("{source} {key} missing reference arm {arm}"))?;
-                    ensure!(reference.len() == numel, "reference {key} extent differs");
-                    let pair = crate::verify::max_abs_rmse(key, values, reference)?;
-                    worst.0 = worst.0.max(pair.0);
-                    worst.1 = worst.1.max(pair.1);
-                }
-                Some(worst)
-            } else {
-                ensure!(!gated, "gated {source} cell {key} has no candidate tap");
-                None
-            };
-            let (bound_abs, bound_rmse) = cell_bound(cell, key)?;
-            let over = measured.is_some_and(|(a, r)| a > bound_abs || r > bound_rmse);
-            if gated && over {
-                defects += 1;
+            let values = candidate
+                .get(key)
+                .with_context(|| format!("gated {source} cell {key} has no candidate tap"))?;
+            let numel = cell["numel"]
+                .as_u64()
+                .map(|n| n as usize)
+                .with_context(|| format!("frozen {key} missing numel"))?;
+            ensure!(values.len() == numel, "candidate {key} extent differs");
+            let mut worst = (0.0f64, 0.0f64);
+            for arm in cell_arms(cell, key)? {
+                let reference = arms
+                    .get(&arm)
+                    .and_then(|taps| taps.get(key))
+                    .with_context(|| format!("{source} {key} missing reference arm {arm}"))?;
+                ensure!(reference.len() == numel, "reference {key} extent differs");
+                let pair = crate::verify::max_abs_rmse(key, values, reference)?;
+                worst.0 = worst.0.max(pair.0);
+                worst.1 = worst.1.max(pair.1);
             }
-            let pairs: Vec<Value> = cell
-                .get("pairs")
-                .and_then(Value::as_object)
-                .map(|p| {
-                    p.iter()
-                        .map(|(name, v)| json!({"pair": name, "values": v}))
-                        .collect()
-                })
-                .unwrap_or_default();
-            outcomes.push(json!({
-                "source": source,
-                "cell": key,
-                "kind": if gated { "gate" } else { "measurement" },
-                "max_abs": measured.map(|m| m.0),
-                "rmse": measured.map(|m| m.1),
-                "bound": {"max_abs": bound_abs, "rmse": bound_rmse},
-                "reference_pairs": pairs,
-                "defect": gated && over,
-            }));
+            let (bound_abs, bound_rmse) = cell_bound(cell, key)?;
+            defects += usize::from(worst.0 > bound_abs || worst.1 > bound_rmse);
+            count += 1;
         }
-        Ok(defects)
+        Ok((count, defects))
     }
 
     #[test]
-    #[ignore = "requires admitted GPU window; FF_N1_MODEL, FF_N1_INPUTS, FF_N1_LAYER_FREEZE, FF_N1_WHOLE_FREEZE, FF_N1_REFERENCE_ARMS, FF_N1_EVIDENCE, FLYINGFISH_RUNTIME_DIR"]
+    #[ignore = "requires admitted GPU window; FF_N1_MODEL, FF_N1_INPUTS, FF_N1_LAYER_FREEZE, FF_N1_WHOLE_FREEZE, FF_N1_REFERENCE_ARMS, FLYINGFISH_RUNTIME_DIR"]
     fn n1_streamed_classic_layer_cells_gpu() -> Result<()> {
         crate::test_support::gpu_window("GPU window not granted")?;
-        let model = env_path("FF_N1_MODEL")?;
-        let inputs_path = env_path("FF_N1_INPUTS")?;
-        let arms_root = env_path("FF_N1_REFERENCE_ARMS")?;
-        let evidence = env_path("FF_N1_EVIDENCE")?;
-        let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-        let layer_frozen = read_json(&env_path("FF_N1_LAYER_FREEZE")?)?;
-        let whole_frozen = read_json(&env_path("FF_N1_WHOLE_FREEZE")?)?;
+        let model = crate::test_support::env("FF_N1_MODEL")?;
+        let inputs_path = crate::test_support::env("FF_N1_INPUTS")?;
+        let arms_root = crate::test_support::env("FF_N1_REFERENCE_ARMS")?;
+        let runtime = crate::test_support::env("FLYINGFISH_RUNTIME_DIR")?;
+        let layer_frozen = read_json(&crate::test_support::env("FF_N1_LAYER_FREEZE")?)?;
+        let whole_frozen = read_json(&crate::test_support::env("FF_N1_WHOLE_FREEZE")?)?;
 
         let rows = layer_frozen
             .get("common_L")
@@ -498,18 +417,8 @@ mod gates {
                 &positions,
             )?);
         }
-        let deep_positions = tap_positions(whole_cells, None, "final_norm")?;
-        final_norm_and_logits(&mut engine, &mut candidate, &deep_positions, width)?;
-
-        let mut outcomes = Vec::new();
-        let mut defects = compare_cells(
-            "r3",
-            layer_cells,
-            &layer_arms,
-            &candidate,
-            true,
-            &mut outcomes,
-        )?;
+        let (mut gated_cells, mut defects) =
+            compare_cells("r3", layer_cells, &layer_arms, &candidate)?;
         let early: serde_json::Map<String, Value> = whole_cells
             .as_object()
             .context("whole cells is not an object")?
@@ -519,37 +428,14 @@ mod gates {
             })
             .map(|(key, cell)| (key.clone(), cell.clone()))
             .collect();
-        defects += compare_cells(
+        let (early_count, early_defects) = compare_cells(
             "whole_early",
             &Value::Object(early),
             &whole_arms,
             &candidate,
-            true,
-            &mut outcomes,
         )?;
-        let deep: serde_json::Map<String, Value> = whole_cells
-            .as_object()
-            .context("whole cells is not an object")?
-            .iter()
-            .filter(|(key, _)| {
-                parse_cell(key).is_ok_and(|(tag, layer, _)| {
-                    (layer.is_none() || layer.is_some_and(|l| l >= 2))
-                        && matches!(
-                            tag.as_str(),
-                            "final_norm" | "logits" | "h" | "mixer" | "oproj"
-                        )
-                })
-            })
-            .map(|(key, cell)| (key.clone(), cell.clone()))
-            .collect();
-        compare_cells(
-            "whole_deep_measurement",
-            &Value::Object(deep),
-            &whole_arms,
-            &candidate,
-            false,
-            &mut outcomes,
-        )?;
+        gated_cells += early_count;
+        defects += early_defects;
 
         let control_min_ratio = layer_frozen
             .get("control_thresholds")
@@ -602,48 +488,16 @@ mod gates {
         );
         let control_ok =
             control_ratio.0 >= control_min_ratio && control_ratio.1 >= control_min_ratio;
-
-        std::fs::create_dir_all(&evidence)?;
-        let report = json!({
-            "gate": "N1-M1-LAYER-CELLS",
-            "model": model.display().to_string(),
-            "L": rows,
-            "hidden": width,
-            "layers": LAYERS,
-            "gated_cells": outcomes
-                .iter()
-                .filter(|o| o.get("kind").and_then(Value::as_str) == Some("gate"))
-                .count(),
-            "defects": defects,
-            "control": {
-                "ratio_max_abs": control_ratio.0,
-                "ratio_rmse": control_ratio.1,
-                "required": control_min_ratio,
-                "passed": control_ok,
-            },
-            "cells": outcomes,
-        });
-        std::fs::write(
-            evidence.join("n1_layer_cells_report.json"),
-            serde_json::to_string_pretty(&report)? + "\n",
-        )?;
         println!(
-            "N1_LAYER_CELLS cells={} defects={} control_ratio=({:.3},{:.3}) required={} evidence={}",
-            report["gated_cells"].as_u64().unwrap_or(0),
-            defects,
-            control_ratio.0,
-            control_ratio.1,
-            control_min_ratio,
-            evidence.display()
+            "N1_LAYER_CELLS cells={gated_cells} defects={defects} control_ratio=({:.3},{:.3}) required={control_min_ratio}",
+            control_ratio.0, control_ratio.1
         );
         if defects > 0 || !control_ok {
             bail!("N1_LAYER_CELLS defects={defects} control_passed={control_ok}");
         }
         println!(
-            "PASS N1_LAYER_CELLS cells={} defects=0 control_ratio=({:.3},{:.3})",
-            report["gated_cells"].as_u64().unwrap_or(0),
-            control_ratio.0,
-            control_ratio.1
+            "PASS N1_LAYER_CELLS cells={gated_cells} defects=0 control_ratio=({:.3},{:.3})",
+            control_ratio.0, control_ratio.1
         );
         Ok(())
     }

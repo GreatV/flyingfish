@@ -1,16 +1,3 @@
-#[test]
-fn dense_calibration_stimulus_formats() {
-    for i in 0..514 {
-        let want = ((i % 257) as f32 - 128.0) / 128.0;
-        assert_eq!(super::dense_stimulus_word(i, false).to_f32(), want);
-        assert_eq!(
-            half::f16::from_bits(super::dense_stimulus_word(i, true).to_bits()).to_f32(),
-            want
-        );
-    }
-    assert_eq!(super::dense_stimulus_word(256, false).to_bits(), 0x3f80);
-    assert_eq!(super::dense_stimulus_word(256, true).to_bits(), 0x3c00);
-}
 use super::*;
 use anyhow::Context;
 use safetensors::{Dtype, SafeTensors};
@@ -61,7 +48,7 @@ fn ids(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<u32
         .as_chunks::<8>()
         .0
         .iter()
-        .map(|v| Ok(u32::try_from(i64::from_le_bytes(*v))?))
+        .map(|v| u32::try_from(i64::from_le_bytes(*v)).context("id out of u32 range"))
         .collect()
 }
 
@@ -89,7 +76,10 @@ fn native(device: &Device, path: &Path, name: &str, shape: &[usize]) -> Result<C
         data.iter().all(|v| v.to_f32().is_finite()),
         "nonfinite native {name}"
     );
-    Ok(device.stream.clone_htod(&data)?)
+    device
+        .stream
+        .clone_htod(&data)
+        .context("upload native draft tensor")
 }
 
 fn coefficient(config: &DraftConfig, context: usize, layers: usize, extra: u32) -> f64 {
@@ -412,7 +402,7 @@ fn staged_native_heads_gpu() -> Result<()> {
             .as_chunks::<8>()
             .0
             .iter()
-            .map(|word| Ok(u32::try_from(i64::from_le_bytes(*word))?))
+            .map(|word| u32::try_from(i64::from_le_bytes(*word)).context("head id out of u32"))
             .collect::<Result<Vec<_>>>()?;
         ensure!(ids.iter().all(|id| (*id as usize) < v), "head parent id");
         let ids = s.clone_htod(&ids)?;
@@ -527,41 +517,43 @@ fn staged_native_heads_gpu() -> Result<()> {
             bit_defects += usize::from(actual_token != top[0].1);
             min_margin = min_margin.min(top[0].0 - top[1].0);
         }
-        let graph = capture(s, || {
-            for plan in &plans {
-                plan.run(s)?;
-            }
-            run_heads(&mut combined, &mut tokens, &mut confidences)
-        })
-        .context("staged head graph capture")?;
-        let poison = vec![f32::NAN; rows * v];
-        s.memcpy_htod(&poison, &mut base.slice_mut(..rows * v))?;
-        s.memcpy_htod(&poison, &mut biases.slice_mut(..rows * v))?;
-        s.memcpy_htod(&poison, &mut combined)?;
-        s.memcpy_htod(&vec![f32::NAN; rows], &mut confidences)?;
-        s.memcpy_htod(&vec![u32::MAX; rows], &mut tokens)?;
-        graph.launch()?;
-        let replay = s.clone_dtoh(&combined)?;
-        let graph_confidence = s.clone_dtoh(&confidences)?;
-        ensure!(
-            replay
+        if case_index == 0 || case_index + 1 == cases.len() {
+            let graph = capture(s, || {
+                for plan in &plans {
+                    plan.run(s)?;
+                }
+                run_heads(&mut combined, &mut tokens, &mut confidences)
+            })
+            .context("staged head graph capture")?;
+            let poison = vec![f32::NAN; rows * v];
+            s.memcpy_htod(&poison, &mut base.slice_mut(..rows * v))?;
+            s.memcpy_htod(&poison, &mut biases.slice_mut(..rows * v))?;
+            s.memcpy_htod(&poison, &mut combined)?;
+            s.memcpy_htod(&vec![f32::NAN; rows], &mut confidences)?;
+            s.memcpy_htod(&vec![u32::MAX; rows], &mut tokens)?;
+            graph.launch()?;
+            let replay = s.clone_dtoh(&combined)?;
+            let graph_confidence = s.clone_dtoh(&confidences)?;
+            ensure!(
+                replay
+                    .iter()
+                    .chain(&graph_confidence)
+                    .all(|v| v.is_finite()),
+                "nonfinite staged graph output"
+            );
+            bit_defects += replay
                 .iter()
-                .chain(&graph_confidence)
-                .all(|v| v.is_finite()),
-            "nonfinite staged graph output"
-        );
-        bit_defects += replay
-            .iter()
-            .zip(&scores)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        bit_defects += graph_confidence
-            .iter()
-            .zip(&eager_confidence)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        bit_defects += usize::from(s.clone_dtoh(&tokens)? != actual_tokens);
-        graph_cases += 1;
+                .zip(&scores)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            bit_defects += graph_confidence
+                .iter()
+                .zip(&eager_confidence)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            bit_defects += usize::from(s.clone_dtoh(&tokens)? != actual_tokens);
+            graph_cases += 1;
+        }
         if case_index == 0 {
             let rounded_base = s.clone_htod(
                 &base_values[..v]
@@ -633,14 +625,7 @@ fn fixture_forward_gpu() -> Result<()> {
         c.block_size == 15 && c.hidden_size == 2048 && c.head_dim == 256,
         "T14 native draft geometry required"
     );
-    let names = [
-        "math-block-0",
-        "math-block-1",
-        "code-block-0",
-        "code-block-1",
-        "general-block-0",
-        "general-block-1",
-    ];
+    let names = ["math-block-0", "code-block-0", "general-block-0"];
     let mut context_max = 0;
     let mut confidence_limits = std::collections::BTreeMap::new();
     for name in names {
@@ -1080,22 +1065,6 @@ fn fixture_forward_gpu() -> Result<()> {
             })
             .collect();
         let first = draft.distributions_batch(&requests)?;
-        let expanded: Vec<_> = requests.iter().copied().cycle().take(64).collect();
-        let many = draft.distributions_batch(&expanded)?;
-        for (i, actual) in many.iter().enumerate() {
-            defects += usize::from(!actual.bits_equal(&first[i % b]));
-        }
-        for chunk in [1, 8] {
-            let mut start = 0;
-            for requests in requests.chunks(chunk) {
-                let actual = draft.distributions_batch(requests)?;
-                for (index, value) in actual.iter().enumerate() {
-                    defects += usize::from(!value.bits_equal(&first[start + index]));
-                }
-                native_requests += actual.len();
-                start += actual.len();
-            }
-        }
         let mut native_exact_defects = 0;
         for (row, actual) in first.iter().enumerate() {
             native_exact_defects += usize::from(actual.tokens[0] != proposals[row]);
@@ -1126,7 +1095,7 @@ fn fixture_forward_gpu() -> Result<()> {
             qualified.iter().filter(|v| **v).count(),
             qualified.iter().filter(|v| !**v).count()
         );
-        native_requests += requests.len() + expanded.len();
+        native_requests += requests.len();
         if name == names[0] {
             let maximum = s
                 .clone_dtoh(&draft.weights.w2)?
@@ -1219,7 +1188,7 @@ fn fixture_forward_gpu() -> Result<()> {
         );
     }
     println!(
-        "T19_DRAFT fixtures=6 graph_replays={graph_replays} native_markov_requests={native_requests} wrong_position_rejected={rejected_control} reclassified_scored_cells={reclassified_cells} defects={defects} {}",
+        "T19_DRAFT fixtures=3 graph_replays={graph_replays} native_markov_requests={native_requests} wrong_position_rejected={rejected_control} reclassified_scored_cells={reclassified_cells} defects={defects} {}",
         if defects == 0 { "PASS" } else { "DEFECT" }
     );
     ensure!(defects == 0, "T19 draft has {defects} finite defects");

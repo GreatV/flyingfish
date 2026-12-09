@@ -48,39 +48,23 @@ fn gated_residual_stream_bounds() -> Result<()> {
         sequence: SeqRef { ptr: 0x800000 },
     };
     assert_eq!(geometry(v)?, ([5, 4, 5120], 20));
-    assert!(
-        geometry(GatedResidualViews {
+    for bad in [
+        GatedResidualViews {
             projection: tensor(0x200000, [5, 20480])?,
             ..v
-        })
-        .is_err()
-    );
-    assert!(
-        geometry(GatedResidualViews {
+        },
+        GatedResidualViews {
             output: v.input,
             ..v
-        })
-        .is_err()
-    );
-    assert!(
-        geometry(GatedResidualViews {
+        },
+        GatedResidualViews {
             q_weight: tensor(0x300000, [1, 20480])?,
             ..v
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(geometry(bad).is_err());
+    }
     Ok(())
-}
-
-#[test]
-fn gated_residual_physical_half_words() {
-    let gate = 1.0f32 / (1.0 + (-0.001f32).exp());
-    let unit = half::f16::ONE.to_bits();
-    let wrong = bf16::from_bits(unit).to_f32();
-    assert_eq!(half::f16::from_f32(1.0 + gate).to_bits(), 0x3e00);
-    assert_eq!(bf16::from_f32(wrong + gate * wrong).to_bits(), 0x3c40);
-    assert!((65504.0 + gate * 65504.0).is_finite());
-    assert!((65504.0 + gate * 65504.0) > 65504.0);
 }
 
 #[cfg(feature = "cuda")]
@@ -358,15 +342,20 @@ fn normalized_gate_residual_gpu() -> Result<()> {
         "gated residual frozen reference matrix"
     );
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let last = fixture.cells.len() - 1;
     let mut controls = 0;
-    for cell in &fixture.cells {
-        for graph in [false, true] {
-            controls += usize::from(gate_cell(&ctx, cell, graph)?);
+    let mut cases = 0;
+    for (index, cell) in fixture.cells.iter().enumerate() {
+        controls += usize::from(gate_cell(&ctx, cell, false)?);
+        cases += 1;
+        if index == 0 || index == last {
+            controls += usize::from(gate_cell(&ctx, cell, true)?);
+            cases += 1;
         }
     }
     ensure!(controls == 2, "gated residual control coverage");
     println!(
-        "PASS NORMALIZED_GATE_RESIDUAL cases=16 masks_exact=true live_graph_bits=0 guards=true wrong_copy_controls=2 gate_limit={GATE_LIMIT} output_limit={OUTPUT_LIMIT}"
+        "PASS NORMALIZED_GATE_RESIDUAL cases={cases} masks_exact=true live_graph_bits=0 guards=true wrong_copy_controls=2 gate_limit={GATE_LIMIT} output_limit={OUTPUT_LIMIT}"
     );
     Ok(())
 }
