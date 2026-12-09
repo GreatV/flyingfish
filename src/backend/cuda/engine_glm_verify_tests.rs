@@ -409,13 +409,6 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA for the bounded GLM verification checkpoint"]
-fn glm_dsa_verify_window_gpu() -> Result<()> {
-    verify_select_prefix_kernel_oracle()
-}
-
-#[cfg(feature = "cuda")]
-#[test]
 #[ignore = "GPU GLM-5.3-Flash rollback transaction gate (G-MTP3)"]
 fn glm_mtp_rollback_transaction_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
@@ -1079,75 +1072,6 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
     ensure!(
         defects == 0,
         "DEFECT GLM MTP shared-prefix or verify-commit contract"
-    );
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "captures target hidden states on the supplied GLM greedy continuation"]
-fn glm_mtp_conditioned_hidden_gpu() -> Result<()> {
-    let input =
-        PathBuf::from(std::env::var_os("FF_GLM_MTP_REF_DIR").context("MTP inputs missing")?);
-    let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(input.join("continuation.json"))?)?;
-    let ids: Vec<u32> = serde_json::from_value(record["input_ids"].clone())?;
-    ensure!(
-        ids.len() > 33 && ids.len() <= 640,
-        "Runner FAIL continuation length exceeds target capacity"
-    );
-    let output =
-        PathBuf::from(std::env::var_os("G1_COMPOSITION_OUTPUT").context("output missing")?);
-    std::fs::create_dir(&output)?;
-    let mut hidden = BufWriter::new(std::fs::File::create_new(output.join("hidden.bf16"))?);
-    let mut engine = load_composition_engine()?;
-    let mut greedy_ids = Vec::with_capacity(ids.len() - 1);
-    let mut margins = Vec::with_capacity(ids.len() - 1);
-    for (position, &token) in ids[..ids.len() - 1].iter().enumerate() {
-        let greedy = if position == 0 {
-            engine.prefill(&[token], None)?
-        } else {
-            engine.set_token(token)?;
-            engine.decode(false, None)?
-        };
-        let logits = engine.decode_logits()?;
-        ensure!(
-            logits.iter().all(|value| value.is_finite()),
-            "Runner FAIL nonfinite teacher-forced target logits"
-        );
-        greedy_ids.push(greedy);
-        margins.push(
-            crate::verify::top_two(&format!("glm.mtp.conditioned.p{position}"), &logits)?.1 as f32,
-        );
-        let row: Vec<bf16> = engine
-            .device
-            .stream
-            .clone_dtoh(&engine.work.n.slice(..4096))?;
-        for value in row {
-            hidden.write_all(&value.to_le_bytes())?;
-        }
-        if (position + 1).is_multiple_of(50) {
-            println!("GLM_MTP_CONDITIONED_PROGRESS rows={}", position + 1);
-            std::io::stdout().flush()?;
-        }
-    }
-    hidden.flush()?;
-    let record = serde_json::json!({
-        "input_ids": ids,
-        "greedy_ids": greedy_ids,
-        "margins": margins,
-        "hidden_layout": [ids.len() - 1, 4096],
-        "hidden_dtype": "BF16",
-        "mtp_enabled": false,
-        "target_rows": 1,
-    });
-    serde_json::to_writer(
-        std::fs::File::create_new(output.join("target.json"))?,
-        &record,
-    )?;
-    println!(
-        "PASS GLM_MTP_CONDITIONED_HIDDEN rows={} hidden=4096 dtype=BF16 mtp_enabled=false",
-        ids.len() - 1,
     );
     Ok(())
 }

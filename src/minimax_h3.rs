@@ -20,8 +20,6 @@ pub use image::{
 };
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use video::hyperflow_schedules;
-#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
-pub(crate) use video::mixed_temb;
 #[cfg(test)]
 pub(crate) use video::prepare_video;
 pub use video::{

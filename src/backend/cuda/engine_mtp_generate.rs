@@ -169,12 +169,6 @@ impl Engine {
                         }
                     } else {
                         match policy {
-                            #[cfg(test)]
-                            VerifyPolicy::Decode => self.mtp_round(
-                                remaining,
-                                #[cfg(test)]
-                                None,
-                            )?,
                             VerifyPolicy::Batched => {
                                 self.mtp_batch_round(
                                     remaining,

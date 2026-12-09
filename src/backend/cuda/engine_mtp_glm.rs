@@ -206,27 +206,6 @@ pub(crate) struct GlmMtpExpertHost {
     pub(crate) down_scales: Vec<f32>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct GlmMtpStageTaps {
-    pub enorm: Vec<bf16>,
-    pub hnorm: Vec<bf16>,
-    pub eh_in: Vec<bf16>,
-    pub x_init: Vec<bf16>,
-    pub x_norm1: Vec<bf16>,
-    pub kv_latent: Vec<bf16>,
-    pub q_a: Vec<bf16>,
-    pub q_out: Vec<bf16>,
-    pub attn_out: Vec<bf16>,
-    pub o_out: Vec<bf16>,
-    pub x_curr: Vec<bf16>,
-    pub x_norm2: Vec<bf16>,
-    pub router_logits: Vec<f32>,
-    pub routing_ids: Vec<i32>,
-    pub routing_weights: Vec<f32>,
-    pub moe_out: Vec<bf16>,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct GlmMtpShared<'a> {
     pub(crate) blas: &'a Blas,
@@ -397,10 +376,7 @@ pub(crate) struct GlmMtpRuntime {
     pub(crate) hnorm_buf: CudaSlice<bf16>,
     pub(crate) eh_buf: CudaSlice<bf16>,
     pub(crate) x_buf: CudaSlice<bf16>,
-    pub(crate) x_init_buf: CudaSlice<bf16>,
     pub(crate) x_norm_buf: CudaSlice<bf16>,
-    pub(crate) x_norm1_buf: CudaSlice<bf16>,
-    pub(crate) x_curr_buf: CudaSlice<bf16>,
     pub(crate) kv_a_buf: CudaSlice<bf16>,
     pub(crate) kv_latent_buf: CudaSlice<bf16>,
     pub(crate) q_a_buf: CudaSlice<bf16>,
@@ -426,7 +402,6 @@ pub(crate) struct GlmMtpRuntime {
     index_head_weights: CudaSlice<bf16>,
     index_outputs: GlmDsaOutputs,
 
-    pub(crate) last_route: Option<(Vec<i32>, Vec<f32>)>,
     pub(crate) last_staged_experts: usize,
     pub(crate) rms_eps: f32,
     kv_rows: GlmMtpKvRows,
@@ -945,10 +920,7 @@ impl GlmMtpRuntime {
             hnorm_buf: stream.alloc_zeros::<bf16>(4096)?,
             eh_buf: stream.alloc_zeros::<bf16>(8192)?,
             x_buf: stream.alloc_zeros::<bf16>(4096)?,
-            x_init_buf: stream.alloc_zeros::<bf16>(4096)?,
             x_norm_buf: stream.alloc_zeros::<bf16>(4096)?,
-            x_norm1_buf: stream.alloc_zeros::<bf16>(4096)?,
-            x_curr_buf: stream.alloc_zeros::<bf16>(4096)?,
             kv_a_buf: stream.alloc_zeros::<bf16>(512)?,
             kv_latent_buf: stream.alloc_zeros::<bf16>(512)?,
             q_a_buf: stream.alloc_zeros::<bf16>(1536)?,
@@ -973,7 +945,6 @@ impl GlmMtpRuntime {
             index_g: stream.alloc_zeros(128)?,
             index_head_weights: stream.alloc_zeros(32)?,
             index_outputs: GlmDsaOutputs::new(1, stream)?,
-            last_route: None,
             last_staged_experts: 0,
             rms_eps,
             kv_rows,
@@ -1017,10 +988,7 @@ impl GlmMtpRuntime {
             + self.hnorm_buf.len()
             + self.eh_buf.len()
             + self.x_buf.len()
-            + self.x_init_buf.len()
             + self.x_norm_buf.len()
-            + self.x_norm1_buf.len()
-            + self.x_curr_buf.len()
             + self.kv_a_buf.len()
             + self.kv_latent_buf.len()
             + self.q_a_buf.len()
@@ -1217,9 +1185,6 @@ impl GlmMtpRuntime {
             &mut self.x_buf,
             (1, 4096, 8192),
         )?;
-        // Two copies below hold stage taps for the tests (read_stage_taps).
-        #[cfg(test)]
-        stream.memcpy_dtod(&self.x_buf, &mut self.x_init_buf)?;
         run_rms_norm(
             &stream,
             &self.rms_norm,
@@ -1229,8 +1194,6 @@ impl GlmMtpRuntime {
             (1, 4096),
             self.rms_eps,
         )?;
-        #[cfg(test)]
-        stream.memcpy_dtod(&self.x_norm_buf, &mut self.x_norm1_buf)?;
         run_linear_bf16(
             &stream,
             blas,
@@ -1433,7 +1396,6 @@ impl GlmMtpRuntime {
             (1, 4096, 16384),
         )?;
         run_add(&stream, &self.add, &mut self.x_buf, &self.o_buf, 4096)?;
-        stream.memcpy_dtod(&self.x_buf, &mut self.x_curr_buf)?;
 
         run_rms_norm(
             &stream,
@@ -1452,8 +1414,7 @@ impl GlmMtpRuntime {
             unsafe { TensorMut(Tensor::new(moe_out_ptr, [1, 4096], [4096, 1], 4096 * 2)?) };
 
         self.native_moe.enqueue_route(&stream, x_norm_tensor)?;
-        let (ids, weights) = self.native_moe.read_route(&stream)?;
-        self.last_route = Some((ids.clone(), weights));
+        let (ids, _) = self.native_moe.read_route(&stream)?;
         self.last_staged_experts = self.stage_routed_experts(&ids)?;
         self.native_moe
             .run(&stream, x_norm_tensor, &moe_out_tensor)?;
@@ -1543,143 +1504,6 @@ impl GlmMtpRuntime {
         );
         self._standalone_dsa = Some(state);
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn populate_history(
-        &mut self,
-        history_tokens: &[u32],
-        history_hidden: &[bf16],
-        dsa_state: &mut DsaState,
-        blas: &Blas,
-    ) -> Result<()> {
-        let stream = self.stream.clone();
-        let p = history_tokens.len();
-        anyhow::ensure!(
-            history_hidden.len() == p * 4096,
-            "history hidden length mismatch: expected {}, got {}",
-            p * 4096,
-            history_hidden.len()
-        );
-
-        dsa_state.clear(&stream)?;
-
-        for t in 0..p.saturating_sub(1) {
-            let tok = history_tokens[t] as usize;
-            let tok_slice = self
-                ._standalone_embed
-                .as_ref()
-                .context("standalone embed missing")?
-                .slice(tok * 4096..(tok + 1) * 4096);
-            stream.memcpy_dtod(&tok_slice, &mut self.token_embed_buf)?;
-
-            let h_slice = &history_hidden[t * 4096..(t + 1) * 4096];
-            stream.memcpy_htod(h_slice, &mut self.target_hidden_buf)?;
-            self.write_kv_entry(dsa_state, t, false, blas)?;
-        }
-
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn forward_with_history(
-        &mut self,
-        history_tokens: &[u32],
-        history_hidden: &[bf16],
-        swap_eh: bool,
-        router_bias_control: bool,
-        blas: &Blas,
-    ) -> Result<Vec<f32>> {
-        let p = history_tokens.len();
-        let last_token = history_tokens[p - 1] as usize;
-        let last_hidden = &history_hidden[(p - 1) * 4096..p * 4096];
-
-        let stream = self.stream.clone();
-        let mut dsa = self
-            ._standalone_dsa
-            .take()
-            .context("standalone DSA state missing")?;
-        self.populate_history(history_tokens, history_hidden, &mut dsa, blas)?;
-
-        let tok_slice = self
-            ._standalone_embed
-            .as_ref()
-            .context("standalone embed missing")?
-            .slice(last_token * 4096..(last_token + 1) * 4096);
-        stream.memcpy_dtod(&tok_slice, &mut self.token_embed_buf)?;
-        stream.memcpy_htod(last_hidden, &mut self.target_hidden_buf)?;
-
-        self.forward_layer45_core(&mut dsa, p - 1, swap_eh, router_bias_control, blas, None)?;
-
-        self._standalone_dsa = Some(dsa);
-        Ok(self.stream.clone_dtoh(&self.logits_buf)?)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_route(&self) -> Option<&(Vec<i32>, Vec<f32>)> {
-        self.last_route.as_ref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn forward_graph(
-        &mut self,
-        history_tokens: &[u32],
-        history_hidden: &[bf16],
-        swap_eh: bool,
-        blas: &Blas,
-    ) -> Result<Vec<f32>> {
-        self.forward_with_history(history_tokens, history_hidden, swap_eh, false, blas)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn forward(
-        &mut self,
-        history_tokens: &[u32],
-        history_hidden: &[bf16],
-        swap_eh: bool,
-        blas: &Blas,
-    ) -> Result<Vec<f32>> {
-        self.forward_with_history(history_tokens, history_hidden, swap_eh, false, blas)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_stage_taps(&self) -> Result<GlmMtpStageTaps> {
-        let stream = &self.stream;
-        let (ids, weights) = self.last_route.as_ref().cloned().unwrap_or_default();
-        let router_logits = self.native_moe.read_logits(stream)?;
-        Ok(GlmMtpStageTaps {
-            enorm: stream.clone_dtoh(&self.enorm_buf)?,
-            hnorm: stream.clone_dtoh(&self.hnorm_buf)?,
-            eh_in: stream.clone_dtoh(&self.eh_buf)?,
-            x_init: stream.clone_dtoh(&self.x_init_buf)?,
-            x_norm1: stream.clone_dtoh(&self.x_norm1_buf)?,
-            kv_latent: stream.clone_dtoh(&self.kv_latent_buf)?,
-            q_a: stream.clone_dtoh(&self.q_a_norm_buf)?,
-            q_out: stream.clone_dtoh(&self.q_b_buf)?,
-            attn_out: stream.clone_dtoh(&self.attn_out_buf)?,
-            o_out: stream.clone_dtoh(&self.o_buf)?,
-            x_curr: stream.clone_dtoh(&self.x_curr_buf)?,
-            x_norm2: stream.clone_dtoh(&self.x_norm_buf)?,
-            router_logits,
-            routing_ids: ids,
-            routing_weights: weights,
-            moe_out: stream.clone_dtoh(&self.moe_out_buf)?,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_route_custom_norm(
-        &mut self,
-        norm: &[bf16],
-    ) -> Result<(Vec<f32>, Vec<i32>, Vec<f32>)> {
-        let stream = self.stream.clone();
-        stream.memcpy_htod(norm, &mut self.x_norm_buf)?;
-        let (x_norm_ptr, _) = self.x_norm_buf.device_ptr(&stream);
-        let x_norm_tensor = unsafe { Tensor::new(x_norm_ptr, [1, 4096], [4096, 1], 4096 * 2)? };
-        self.native_moe.enqueue_route(&stream, x_norm_tensor)?;
-        let logits = self.native_moe.read_logits(&stream)?;
-        let (ids, weights) = self.native_moe.read_route(&stream)?;
-        Ok((logits, ids, weights))
     }
 
     // Commits one validated (token, post_norm_hidden) pair at 0-based MTP cache index `pos` (model definition).

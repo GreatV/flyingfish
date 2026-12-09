@@ -1,4 +1,6 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::linear::LinearBiasMode;
 use crate::backend::cuda::{Device, blas::Blas, closure::Closure, ops};
 #[cfg(test)]
 use crate::backend::gpu::CudaStream;
@@ -12,7 +14,6 @@ use crate::{
             cubin,
             disk_read::{dense_supply_workers, plant_reader_calibration, plant_stage_bound},
             flash::Flash,
-            linear::LinearBiasMode,
             ops::flat,
         },
         gpu::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg},
@@ -20,8 +21,7 @@ use crate::{
     checkpoint::{TensorEntry, TensorManifest},
     experts::disk::AlignedBytes,
     minimax_h3::{
-        AdalnPlan, AdalnTimeEmbedder, H3Spec, LinearStorage, MODALITIES, adaln_pair_offset,
-        adaln_tags, image_row_plan, mixed_adaln_input,
+        AdalnPlan, H3Spec, LinearStorage, MODALITIES, adaln_pair_offset, adaln_tags, image_row_plan,
     },
 };
 #[cfg(test)]

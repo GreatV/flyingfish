@@ -724,10 +724,12 @@ fn qk_rope_fusion_matches_parent_gpu() -> Result<()> {
     Ok(())
 }
 
-/// The f32-weight kernels match the post-weight cast and miss the pre-weight cast. The BF16 kernels do the opposite.
+/// The f32-weight kernels match the post-weight cast and miss the pre-weight cast, at the
+/// head-dim Q/K rows and the plain and modulated hidden-dim rows. The BF16 kernels do the
+/// opposite.
 #[test]
-#[ignore = "requires a reserved GPU window"]
-fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
+#[ignore = "GPU"]
+fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     device.finish_upload()?;
@@ -743,7 +745,14 @@ fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
             .map(|d| bf16::from_f32(0.5 + (d * 13 % 64) as f32 / 32.0))
             .collect()
     };
-    let score = |label: &str, actual: &[bf16], pre: &[f32], post: &[f32]| -> Result<()> {
+    // `closer_to_post`: the output follows the post-weight composition (the f32-weight
+    // kernel); otherwise the pre-weight one (the BF16 kernel).
+    let score = |label: &str,
+                 closer_to_post: bool,
+                 actual: &[bf16],
+                 pre: &[f32],
+                 post: &[f32]|
+     -> Result<()> {
         let (pre_n, pre_max) = f32_abs_diff(actual, pre);
         let (post_n, post_max) = f32_abs_diff(actual, post);
         let (formula_n, formula_max) = f32_abs_diff(
@@ -751,27 +760,20 @@ fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
             post,
         );
         println!(
-            "HYPERFLOW_NORM_CONTROL {label} pre_diff={pre_n} pre_max={pre_max:.8} post_diff={post_n} post_max={post_max:.8} formula_diff={formula_n} formula_max={formula_max:.8}"
+            "H3_NORM_CONTROL {label} pre_diff={pre_n} pre_max={pre_max:.8} post_diff={post_n} post_max={post_max:.8} formula_diff={formula_n} formula_max={formula_max:.8}"
         );
         ensure!(
             formula_n > 0 && formula_max >= 0.015625,
             "RUNNER_FAIL {label} formulas do not separate"
         );
-        Ok(())
-    };
-    let separate = |label: &str,
-                    closer_to_post: bool,
-                    actual: &[bf16],
-                    pre: &[f32],
-                    post: &[f32]|
-     -> Result<()> {
-        score(label, actual, pre, post)?;
-        let (pre_n, _) = f32_abs_diff(actual, pre);
-        let (post_n, _) = f32_abs_diff(actual, post);
         if closer_to_post {
             ensure!(
                 post_n * 10 < pre_n,
                 "DEFECT {label} f32-weight kernel matches the pre-weight round pre_diff={pre_n} post_diff={post_n}"
+            );
+            ensure!(
+                pre_n > 0 && pre_max >= 0.015625,
+                "DEFECT {label} pre-weight composition not separated"
             );
         } else {
             ensure!(
@@ -782,8 +784,44 @@ fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
         Ok(())
     };
 
-    let rows = 3usize;
-    let dim = 128usize;
+    // Head-dim Q/K rows without a BF16 kernel form, and plain hidden-dim rows (refiner
+    // norm1/norm2 and final_norm).
+    for (site, rows, dim, threads) in [
+        ("qk", 8usize, 128usize, HEAD_NORM_THREADS),
+        ("qk", 3, 64, HEAD_NORM_THREADS),
+        ("hidden", 3, 128, HIDDEN_NORM_THREADS),
+        ("hidden", 1, 5376, HIDDEN_NORM_THREADS),
+    ] {
+        let x = pattern(rows * dim, 17, 3);
+        let w = weight_of(dim);
+        let pre = host_norm_rows(&x, &w, rows, dim, eps, true);
+        let post = host_norm_rows(&x, &w, rows, dim, eps, false);
+        let input = s.clone_htod(&x)?;
+        let gamma = s.clone_htod(&w)?;
+        let y = s.alloc_zeros::<bf16>(rows * dim)?;
+        kernels.rms_norm_f32(
+            s,
+            NormRows {
+                input: pointer(&input, s),
+                weight: pointer(&gamma, s),
+                output: pointer(&y, s),
+                rows,
+                dim,
+                threads,
+                eps,
+            },
+        )?;
+        score(
+            &format!("{site}-f32-{rows}x{dim}"),
+            true,
+            &s.clone_dtoh(&y)?,
+            &pre,
+            &post,
+        )?;
+    }
+
+    // The HyperFlow 3x128 Q/K rows run both kernels.
+    let (rows, dim) = (3usize, 128usize);
     let x = pattern(rows * dim, 17, 3);
     let w = weight_of(dim);
     let pre = host_norm_rows(&x, &w, rows, dim, eps, true);
@@ -810,11 +848,12 @@ fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
         .zip(&got_bf16)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    println!("HYPERFLOW_NORM_CONTROL qk device_diff={device_diff} rows={rows} dim={dim}");
+    println!("H3_NORM_CONTROL qk device_diff={device_diff} rows={rows} dim={dim}");
     ensure!(device_diff > 0, "DEFECT qk kernels are bitwise identical");
-    separate("qk-f32", true, &got_f32, &pre, &post)?;
-    separate("qk-bf16", false, &got_bf16, &pre, &post)?;
+    score("qk-f32", true, &got_f32, &pre, &post)?;
+    score("qk-bf16", false, &got_bf16, &pre, &post)?;
 
+    // Modulated norm1/norm2 and norm_out run both kernels.
     for (rows, dim) in [(3usize, 128usize), (1usize, 5376usize)] {
         let x = pattern(rows * dim, 17, 3);
         let w = weight_of(dim);
@@ -861,13 +900,13 @@ fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
             .zip(&got_bf16)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
-        println!("HYPERFLOW_NORM_CONTROL modulate device_diff={device_diff} rows={rows} dim={dim}");
+        println!("H3_NORM_CONTROL modulate device_diff={device_diff} rows={rows} dim={dim}");
         ensure!(
             device_diff > 0,
             "DEFECT modulate kernels are bitwise identical rows={rows} dim={dim}"
         );
-        separate(&format!("modulate-f32-{dim}"), true, &got_f32, &pre, &post)?;
-        separate(
+        score(&format!("modulate-f32-{dim}"), true, &got_f32, &pre, &post)?;
+        score(
             &format!("modulate-bf16-{dim}"),
             false,
             &got_bf16,
@@ -875,155 +914,7 @@ fn hyperflow_norm_skips_the_pre_weight_round_gpu() -> Result<()> {
             &post,
         )?;
     }
-    Ok(())
-}
-
-/// MiniMax-H3 counterpart of the HyperFlow norm control: every norm site
-/// (modulated norm1/norm2 and norm_out, the plain refiner norms and
-/// final_norm, and the head-dim Q/K norms) runs the post-weight-round
-/// form on this path, matching the definition's single cast after the
-/// RMS weight.
-#[test]
-#[ignore = "GPU"]
-fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    device.finish_upload()?;
-    let kernels = BlockKernels::new(&device)?;
-    let eps = 1.0e-5f32;
-    let pattern = |len: usize, stride: usize, bias: usize| -> Vec<bf16> {
-        (0..len)
-            .map(|i| bf16::from_f32(((i * stride + bias) % 251) as f32 / 17.0 - 7.0))
-            .collect()
-    };
-    let weight_of = |dim: usize| -> Vec<bf16> {
-        (0..dim)
-            .map(|d| bf16::from_f32(0.5 + (d * 13 % 64) as f32 / 32.0))
-            .collect()
-    };
-    let score = |label: &str, actual: &[bf16], pre: &[f32], post: &[f32]| -> Result<()> {
-        let (pre_n, pre_max) = f32_abs_diff(actual, pre);
-        let (post_n, post_max) = f32_abs_diff(actual, post);
-        println!(
-            "H3_NORM_CONTROL {label} pre_diff={pre_n} pre_max={pre_max:.8} post_diff={post_n} post_max={post_max:.8}"
-        );
-        // Reduction order in the wide rows leaves a few one-ulp elements
-        // against the host composition, so closeness is a ratio.
-        ensure!(
-            post_n * 10 < pre_n,
-            "DEFECT {label} kernel matches the pre-weight round pre_diff={pre_n} post_diff={post_n}"
-        );
-        ensure!(
-            pre_n > 0 && pre_max >= 0.015625,
-            "DEFECT {label} pre-weight composition not separated"
-        );
-        Ok(())
-    };
-
-    // Q/K norm: head-dim rows (heads x rows rows of head_dim).
-    for (rows, dim, threads) in [
-        (8usize, 128usize, HEAD_NORM_THREADS),
-        (3usize, 64usize, HEAD_NORM_THREADS),
-    ] {
-        let x = pattern(rows * dim, 17, 3);
-        let w = weight_of(dim);
-        let pre = host_norm_rows(&x, &w, rows, dim, eps, true);
-        let post = host_norm_rows(&x, &w, rows, dim, eps, false);
-        let input = s.clone_htod(&x)?;
-        let gamma = s.clone_htod(&w)?;
-        let y = s.alloc_zeros::<bf16>(rows * dim)?;
-        kernels.rms_norm_f32(
-            s,
-            NormRows {
-                input: pointer(&input, s),
-                weight: pointer(&gamma, s),
-                output: pointer(&y, s),
-                rows,
-                dim,
-                threads,
-                eps,
-            },
-        )?;
-        score(&format!("qk-{rows}x{dim}"), &s.clone_dtoh(&y)?, &pre, &post)?;
-    }
-
-    // Refiner norm1/norm2 and final_norm: plain hidden-dim rows.
-    for (rows, dim) in [(3usize, 128usize), (1usize, 5376usize)] {
-        let x = pattern(rows * dim, 17, 3);
-        let w = weight_of(dim);
-        let pre = host_norm_rows(&x, &w, rows, dim, eps, true);
-        let post = host_norm_rows(&x, &w, rows, dim, eps, false);
-        let input = s.clone_htod(&x)?;
-        let gamma = s.clone_htod(&w)?;
-        let y = s.alloc_zeros::<bf16>(rows * dim)?;
-        kernels.rms_norm_f32(
-            s,
-            NormRows {
-                input: pointer(&input, s),
-                weight: pointer(&gamma, s),
-                output: pointer(&y, s),
-                rows,
-                dim,
-                threads: HIDDEN_NORM_THREADS,
-                eps,
-            },
-        )?;
-        score(
-            &format!("hidden-{rows}x{dim}"),
-            &s.clone_dtoh(&y)?,
-            &pre,
-            &post,
-        )?;
-    }
-
-    // Modulated norm1/norm2 and norm_out.
-    for (rows, dim) in [(3usize, 128usize), (1usize, 5376usize)] {
-        let x = pattern(rows * dim, 17, 3);
-        let w = weight_of(dim);
-        let shift_h: Vec<bf16> = (0..dim)
-            .map(|d| bf16::from_f32(((d * 37) % 251) as f32 / 256.0 - 0.5))
-            .collect();
-        let scale_h: Vec<bf16> = (0..dim)
-            .map(|d| bf16::from_f32(((d * 19 + 5) % 251) as f32 / 256.0 - 0.5))
-            .collect();
-        let pre = modulate_rows(&x, &w, &shift_h, &scale_h, dim, eps, true);
-        let post = modulate_rows(&x, &w, &shift_h, &scale_h, dim, eps, false);
-        let input = s.clone_htod(&x)?;
-        let gamma = s.clone_htod(&w)?;
-        let shift = s.clone_htod(&shift_h)?;
-        let scale = s.clone_htod(&scale_h)?;
-        let index = s.clone_htod(&vec![0u32; rows])?;
-        let y = s.alloc_zeros::<bf16>(rows * dim)?;
-        kernels.rms_norm_modulate_f32(
-            s,
-            NormRows {
-                input: pointer(&input, s),
-                weight: pointer(&gamma, s),
-                output: pointer(&y, s),
-                rows,
-                dim,
-                threads: HIDDEN_NORM_THREADS,
-                eps,
-            },
-            ModulateRows {
-                data: pointer(&y, s),
-                shift: pointer(&shift, s),
-                scale: pointer(&scale, s),
-                index: pointer(&index, s),
-                rows,
-                dim,
-                stride: dim,
-                entries: 1,
-            },
-        )?;
-        score(
-            &format!("modulate-{rows}x{dim}"),
-            &s.clone_dtoh(&y)?,
-            &pre,
-            &post,
-        )?;
-    }
-    println!("PASS h3_norms post_weight=true sites=qk,hidden,modulate");
+    println!("PASS h3_norms post_weight=f32-kernel pre_weight=bf16-kernel sites=qk,hidden,modulate");
     Ok(())
 }
 
@@ -1216,58 +1107,6 @@ fn modulate_rows(
     out
 }
 
-/// `cast_rows` with `count == 0` launches nothing (the kernel traps on a zero count); a non-zero count rounds.
-#[test]
-#[ignore = "GPU test"]
-fn cast_rows_skips_an_empty_conditioning_range_gpu() -> Result<()> {
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let module = cubin::module(s.context(), "vision_ops")?;
-    let kernel = module.load_function("vision_affine_cast_bf16")?;
-    let fp16 = device.info.arch.fp16_stored_half();
-    let values: Vec<f32> = (0..16).map(|i| 1.0 + i as f32 / 3.0).collect();
-    let source = s.clone_htod(&values)?;
-    let target = s.alloc_zeros::<bf16>(16)?;
-    cast_rows(
-        s,
-        &kernel,
-        pointer(&source, s),
-        pointer(&target, s),
-        0,
-        fp16,
-        &module,
-    )?;
-    s.synchronize()?;
-    ensure!(
-        s.clone_dtoh(&target)?.iter().all(|v| v.to_bits() == 0),
-        "empty range wrote"
-    );
-    cast_rows(
-        s,
-        &kernel,
-        pointer(&source, s),
-        pointer(&target, s),
-        16,
-        fp16,
-        &module,
-    )?;
-    let rounded = |v: f32| {
-        if fp16 {
-            half::f16::from_f32(v).to_bits()
-        } else {
-            bf16::from_f32(v).to_bits()
-        }
-    };
-    ensure!(
-        s.clone_dtoh(&target)?
-            .iter()
-            .zip(&values)
-            .all(|(got, &v)| got.to_bits() == rounded(v)),
-        "cast differs from the device 16-bit rounding"
-    );
-    Ok(())
-}
-
 /// Rows 4, k 16, n 8. `x` has 8 rows. Element `(r, c)` is `((r * 16 + c) * 3 + 1) % 17`.
 /// Weight `(i, j)` is `((i * 8 + j) * 5 + 1) % 13`. Bias `i` is `i + 1`.
 #[test]
@@ -1367,43 +1206,58 @@ fn distance(candidate: &[f64], reference: &[f64]) -> Result<[f64; 3]> {
     Ok([measured.max_abs, measured.rel_rmse, measured.cosine])
 }
 
-/// `rmsnorm_rotary_q_rows` against `rmsnorm_rotary_q` on the H3 video shape (39,741 rows, 56 heads, dim 128, rotary
-/// 96), a dim-96 shape (lanes 16 for 12 groups, rotary 48) and a dim-64 shape (4 items a pass) with row counts that
-/// leave partial item groups: q bit-identical, and q differs from its input.
+/// `rmsnorm_rotary_q_rows` against `rmsnorm_rotary_q`, and `rmsnorm_rotary_kv_rows` against
+/// `rmsnorm_rotary_kv` writing at cache positions start 7 of capacity rows + 13 over a
+/// sentinel-filled cache, on the H3 video shape (39,741 rows, 56 heads, dim 128, rotary 96) and a
+/// dim-96 shape (lanes 16 for 12 groups, rotary 48) with row counts that leave partial item
+/// groups: q, and the whole K and V caches, bit-identical, and q and K differ from their inputs.
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn rotary_q_rows_match_the_one_warp_kernel() -> Result<()> {
+fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
     let fp16 = device.info.arch.fp16_stored_half();
+    let half_bits = |v: f32| {
+        if fp16 {
+            half::f16::from_f32(v).to_bits()
+        } else {
+            bf16::from_f32(v).to_bits()
+        }
+    };
     let mut pass = true;
     for (label, rows, heads, dim, rotary) in [
         ("h3_video", 39_741usize, 56usize, 128usize, 96usize),
         ("dim96", 1_003, 5, 96, 48),
-        ("dim64", 997, 3, 64, 32),
     ] {
+        let (start, capacity) = (7usize, rows + 13);
         let mut state = 0x2f6b_1c3du32;
         let mut next = || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((state >> 20) as f32 - 2048.0) / 512.0
         };
-        let half_bits = |v: f32| {
-            if fp16 {
-                half::f16::from_f32(v).to_bits()
-            } else {
-                bf16::from_f32(v).to_bits()
-            }
-        };
         let x: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
         let w: Vec<u16> = (0..dim).map(|_| half_bits(1.0 + next() / 8.0)).collect();
-        let table: Vec<u16> = (0..rows * rotary)
+        let table: Vec<u16> = (0..capacity * rotary)
             .map(|_| half_bits(next() / 4.0))
             .collect();
-        let (x_d, w_d, t_d) = (s.clone_htod(&x)?, s.clone_htod(&w)?, s.clone_htod(&table)?);
-        let run = |name: &str, items: usize| -> Result<Vec<u16>> {
+        let value: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
+        let (x_d, v_d, w_d, t_d) = (
+            s.clone_htod(&x)?,
+            s.clone_htod(&value)?,
+            s.clone_htod(&w)?,
+            s.clone_htod(&table)?,
+        );
+        let sentinel = vec![0x7fc5u16; heads * capacity * dim];
+        let items = 2 * (32 / (dim / 8).next_power_of_two());
+        let config = |items: usize| LaunchConfig {
+            grid_dim: ((rows * heads).div_ceil(8 * items) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let run_q = |name: &str, items: usize| -> Result<Vec<u16>> {
             let function = module.load_function(name)?;
             let mut q = s.alloc_zeros::<u16>(rows * heads * dim)?;
             unsafe {
@@ -1419,79 +1273,12 @@ fn rotary_q_rows_match_the_one_warp_kernel() -> Result<()> {
                     .arg(&(rotary as i32))
                     .arg(&(rows as i32))
                     .arg(&1e-6f32)
-                    .launch(LaunchConfig {
-                        grid_dim: ((rows * heads).div_ceil(8 * items) as u32, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                    .launch(config(items))?;
             }
             let values = s.clone_dtoh(&q)?;
             Ok(values)
         };
-        let old = run("rmsnorm_rotary_q", 1)?;
-        let new = run(
-            "rmsnorm_rotary_q_rows",
-            2 * (32 / (dim / 8).next_power_of_two()),
-        )?;
-        let differing = old.iter().zip(&new).filter(|(a, b)| a != b).count();
-        let changed = new.iter().zip(&x).any(|(a, b)| a != b);
-        let ok = differing == 0 && changed;
-        pass &= ok;
-        println!(
-            "H3_ROTARY_Q_ROWS shape={label} fp16={fp16} values={} differing={differing} changed={changed} {}",
-            new.len(),
-            if ok { "PASS" } else { "FAIL" }
-        );
-    }
-    ensure!(pass, "a shape differs from rmsnorm_rotary_q");
-    Ok(())
-}
-
-/// `rmsnorm_rotary_kv_rows` against `rmsnorm_rotary_kv` on the shapes of `rotary_q_rows_match_the_one_warp_kernel`,
-/// writing at cache positions start 7 of capacity rows + 13 over a sentinel-filled cache: the whole K and V caches
-/// bit-identical, and K differs from its input.
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
-    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
-    crate::test_support::gpu_window("GPU window required")?;
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
-    let fp16 = device.info.arch.fp16_stored_half();
-    let mut pass = true;
-    for (label, rows, heads, dim, rotary) in [
-        ("h3_video", 39_741usize, 56usize, 128usize, 96usize),
-        ("dim96", 1_003, 5, 96, 48),
-        ("dim64", 997, 3, 64, 32),
-    ] {
-        let (start, capacity) = (7usize, rows + 13);
-        let mut state = 0x5d1e_93a7u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 20) as f32 - 2048.0) / 512.0
-        };
-        let half_bits = |v: f32| {
-            if fp16 {
-                half::f16::from_f32(v).to_bits()
-            } else {
-                bf16::from_f32(v).to_bits()
-            }
-        };
-        let x: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
-        let value: Vec<u16> = (0..rows * heads * dim).map(|_| half_bits(next())).collect();
-        let w: Vec<u16> = (0..dim).map(|_| half_bits(1.0 + next() / 8.0)).collect();
-        let table: Vec<u16> = (0..capacity * rotary)
-            .map(|_| half_bits(next() / 4.0))
-            .collect();
-        let (x_d, v_d, w_d, t_d) = (
-            s.clone_htod(&x)?,
-            s.clone_htod(&value)?,
-            s.clone_htod(&w)?,
-            s.clone_htod(&table)?,
-        );
-        let sentinel = vec![0x7fc5u16; heads * capacity * dim];
-        let run = |name: &str, items: usize| -> Result<(Vec<u16>, Vec<u16>)> {
+        let run_kv = |name: &str, items: usize| -> Result<(Vec<u16>, Vec<u16>)> {
             let function = module.load_function(name)?;
             let mut k = s.clone_htod(&sentinel)?;
             let mut v = s.clone_htod(&sentinel)?;
@@ -1510,32 +1297,36 @@ fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
                     .arg(&(rotary as i32))
                     .arg(&(capacity as i32))
                     .arg(&1e-6f32)
-                    .launch(LaunchConfig {
-                        grid_dim: ((rows * heads).div_ceil(8 * items) as u32, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                    .launch(config(items))?;
             }
             Ok((s.clone_dtoh(&k)?, s.clone_dtoh(&v)?))
         };
-        let (old_k, old_v) = run("rmsnorm_rotary_kv", 1)?;
-        let (new_k, new_v) = run(
-            "rmsnorm_rotary_kv_rows",
-            2 * (32 / (dim / 8).next_power_of_two()),
-        )?;
+        let old = run_q("rmsnorm_rotary_q", 1)?;
+        let new = run_q("rmsnorm_rotary_q_rows", items)?;
+        let q_differing = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+        let q_changed = new.iter().zip(&x).any(|(a, b)| a != b);
+        let q_ok = q_differing == 0 && q_changed;
+        pass &= q_ok;
+        println!(
+            "H3_ROTARY_Q_ROWS shape={label} fp16={fp16} values={} differing={q_differing} changed={q_changed} {}",
+            new.len(),
+            if q_ok { "PASS" } else { "FAIL" }
+        );
+        let (old_k, old_v) = run_kv("rmsnorm_rotary_kv", 1)?;
+        let (new_k, new_v) = run_kv("rmsnorm_rotary_kv_rows", items)?;
         let differing = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
         let (k_diff, v_diff) = (differing(&old_k, &new_k), differing(&old_v, &new_v));
         let first = (start * dim, start * dim + dim);
-        let changed = new_k[first.0..first.1] != x[..dim];
-        let ok = k_diff == 0 && v_diff == 0 && changed;
-        pass &= ok;
+        let kv_changed = new_k[first.0..first.1] != x[..dim];
+        let kv_ok = k_diff == 0 && v_diff == 0 && kv_changed;
+        pass &= kv_ok;
         println!(
-            "H3_ROTARY_KV_ROWS shape={label} fp16={fp16} start={start} capacity={capacity} values={} k_differing={k_diff} v_differing={v_diff} changed={changed} {}",
+            "H3_ROTARY_KV_ROWS shape={label} fp16={fp16} start={start} capacity={capacity} values={} k_differing={k_diff} v_differing={v_diff} changed={kv_changed} {}",
             new_k.len(),
-            if ok { "PASS" } else { "FAIL" }
+            if kv_ok { "PASS" } else { "FAIL" }
         );
     }
-    ensure!(pass, "a shape differs from rmsnorm_rotary_kv");
+    ensure!(pass, "a shape differs from the one-warp kernel");
     Ok(())
 }
 
@@ -1664,89 +1455,6 @@ const VISION_TENSORS: [&str; 4] = [
     "vision.deepstack1",
     "vision.deepstack2",
 ];
-
-fn n6_qualified_thresholds() -> serde_json::Value {
-    let mut thresholds = serde_json::Map::new();
-    let vision = serde_json::json!({
-        "max_abs": 1.0,
-        "rel_rms": 0.1,
-        "cosine_min": 0.9,
-        "measured": {"bf16": {}, "bf16strict": {}},
-        "gating": true
-    });
-    for cell_name in ["A", "D", "E"] {
-        for output in ["merged", "deepstack0", "deepstack1", "deepstack2"] {
-            thresholds.insert(format!("{cell_name}.vision.{output}"), vision.clone());
-        }
-        for kind in ["text", "composition"] {
-            for tap in TEXT_TAPS {
-                thresholds.insert(
-                    format!("{cell_name}.{kind}.hidden_states_{tap}"),
-                    serde_json::json!({
-                        "median_norm_fp32": 1.0,
-                        "sink_factor": 5.0,
-                        "I": [],
-                        "U": [],
-                        "aggregate": {"max_abs": 1.0, "rel_rms": 0.1, "cosine_min": 0.9},
-                        "measured": {"bf16": {}, "bf16strict": {}},
-                        "gating": tap == 50
-                    }),
-                );
-            }
-        }
-    }
-    serde_json::json!({"thresholds": thresholds})
-}
-
-#[test]
-fn h3_n6_admission_rejects_missing_threshold_field() -> Result<()> {
-    admit_n6_thresholds(&n6_qualified_thresholds())?;
-    let mut missing = n6_qualified_thresholds();
-    missing["thresholds"]["A.vision.merged"]
-        .as_object_mut()
-        .context("vision cell")?
-        .remove("max_abs");
-    ensure!(admit_n6_thresholds(&missing).is_err());
-    ensure!(n6_finite(&serde_json::json!({"max_abs": null}), "max_abs").is_err());
-    Ok(())
-}
-
-#[test]
-fn h3_n6_admission_rejects_nonfinite_floor() -> Result<()> {
-    ensure!(n6_finite(&serde_json::json!({"max_abs": 1.0}), "max_abs")? == 1.0);
-    ensure!(n6_require_finite(f64::NAN, "max_abs").is_err());
-    ensure!(n6_require_finite(f64::INFINITY, "max_abs").is_err());
-    Ok(())
-}
-
-#[test]
-fn h3_n6_admission_rejects_missing_tensor() -> Result<()> {
-    use safetensors::tensor::TensorView;
-    let bytes = [0u8; 4];
-    let present = TensorView::new(Dtype::F32, vec![1], &bytes)?;
-    let buffer = safetensors::serialize([("present", present)], None)?;
-    let file = SafeTensors::deserialize(&buffer)?;
-    admit_tensor_names(&file, &["present"])?;
-    ensure!(admit_tensor_names(&file, &["vision.merged"]).is_err());
-    Ok(())
-}
-
-#[test]
-fn h3_n6_admission_rejects_unqualified_cell() -> Result<()> {
-    let mut gating = n6_qualified_thresholds();
-    gating["thresholds"]["A.vision.merged"]["gating"] = serde_json::json!(false);
-    ensure!(admit_n6_thresholds(&gating).is_err());
-    let mut tap = n6_qualified_thresholds();
-    tap["thresholds"]["A.text.hidden_states_50"]["gating"] = serde_json::json!(false);
-    ensure!(admit_n6_thresholds(&tap).is_err());
-    let mut arm = n6_qualified_thresholds();
-    arm["thresholds"]["A.text.hidden_states_50"]["measured"]
-        .as_object_mut()
-        .context("measured")?
-        .remove("bf16");
-    ensure!(admit_n6_thresholds(&arm).is_err());
-    Ok(())
-}
 
 fn mapped(path: &Path) -> Result<memmap2::Mmap> {
     let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;

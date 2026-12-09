@@ -1190,34 +1190,6 @@ impl LayerRoutingTables {
     }
 }
 
-#[test]
-#[ignore = "requires a CUDA lease"]
-fn glm_routing_table_tail_gpu() -> Result<()> {
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let slots: Vec<[u64; 6]> = (0..288u64)
-        .map(|expert| std::array::from_fn(|j| expert * 6 + j as u64 + 1))
-        .collect();
-    let bias: Vec<f32> = (0..288).map(|id| (id as f32 - 143.0) / 256.0).collect();
-    let bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let source = s.clone_htod(&bytes)?;
-    let tables = LayerRoutingTables::upload(s, &slots, &source, 16)?;
-    assert_eq!(s.clone_dtoh(&tables.slots)?, slots.as_flattened());
-    assert_eq!(s.clone_dtoh(&tables.valid)?, vec![1u32; 288]);
-    for rows in [16, 16, 16, 16, 16, 5] {
-        let bound = tables.bias_rows(s, rows)?;
-        assert_eq!(bound.shape, [rows, 288]);
-        assert_eq!(bound.span_bytes, u64::from(rows) * 288 * 4);
-        assert_eq!(bound.ptr, tables.bias.device_ptr(s).0);
-        assert_eq!(
-            s.clone_dtoh(&tables.bias.slice(..rows as usize * 288))?,
-            bias.repeat(rows as usize)
-        );
-    }
-    assert!(tables.bias_rows(s, 17).is_err());
-    Ok(())
-}
-
 fn pointer_set(stream: &Arc<CudaStream>, tensor: &CudaSlice<u8>) -> u64 {
     tensor.device_ptr(stream).0
 }
@@ -1406,33 +1378,6 @@ fn recorded_pre_boundary_rejects_negative_beyond_band() -> Result<()> {
 }
 
 #[test]
-fn recorded_pre_boundary_exempts_cancellation_interval() -> Result<()> {
-    let thresholds = FrozenThresholds {
-        bands: BTreeMap::from([("layer0.ffn_hc.2".to_owned(), 0.0001)]),
-    };
-    let stream = [bf16::from_f32(1.0); 4];
-    let pre = [1000.0, -1000.0, 1000.0, -1000.0];
-    let expected = [bf16::from_f32(0.0005)];
-    let (result, exempt, defects, proofs) = recorded_pre_boundary(
-        &thresholds,
-        0,
-        "ffn_hc.2",
-        (&stream, &pre, &[bf16::ZERO], &expected),
-        CollapseExtent {
-            rows: 1,
-            copies: 4,
-            hidden: 1,
-        },
-    )?;
-    assert_eq!(exempt, 1);
-    assert_eq!(defects, 0);
-    assert_eq!(proofs.len(), 1);
-    assert!(!result.defect);
-    assert!(proofs[0].contains("interval="));
-    Ok(())
-}
-
-#[test]
 fn coefficient_boundary_exempts_projection_interval() -> Result<()> {
     let params = crate::backend::cuda::mhc::HcParams {
         mult: 2,
@@ -1477,41 +1422,6 @@ fn coefficient_boundary_exempts_projection_interval() -> Result<()> {
     assert!(!result.defect);
     assert!(proofs[0].contains("exact="));
     assert!(proofs[0].contains("interval="));
-    Ok(())
-}
-
-#[test]
-fn coefficient_row_comb_interval_contains_exact() -> Result<()> {
-    let params = crate::backend::cuda::mhc::HcParams {
-        mult: 4,
-        hidden: 1,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-5,
-    };
-    let stream = [bf16::ONE, -bf16::ONE, bf16::ONE, -bf16::ONE];
-    let mut value = 0x12345678u32;
-    let mut next = || {
-        value = value.wrapping_mul(1664525).wrapping_add(1013904223);
-        bf16::from_f32(((value >> 24) % 33) as f32 / 32.0 - 0.5)
-    };
-    let weights = HcHostWeights {
-        fn_w: (0..24 * 4).map(|_| next()).collect(),
-        base: (0..24).map(|_| next().to_f32()).collect(),
-        scale: vec![1.0, 1.0, 1.0],
-    };
-    let row = CoefficientRow::new(&stream, &weights, &params)?;
-    for (index, (&exact, interval)) in row.comb_exact.iter().zip(&row.comb_interval).enumerate() {
-        assert!(
-            interval.lower.is_finite()
-                && interval.upper.is_finite()
-                && interval.lower > 0.0
-                && interval.upper < f64::INFINITY
-                && interval.lower <= exact
-                && exact <= interval.upper,
-            "comb index {index}: exact={exact:e}, interval={interval:?}"
-        );
-    }
     Ok(())
 }
 

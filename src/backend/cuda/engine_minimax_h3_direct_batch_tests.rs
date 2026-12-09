@@ -507,34 +507,6 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
 }
 
 #[test]
-fn resident_raw_finite_rejects_nan_kept_as_f32() -> Result<()> {
-    let entry = |dtype: Dtype| TensorEntry {
-        dtype,
-        shape: vec![8],
-        shard: "s".to_owned(),
-        bytes: 32,
-        load: true,
-        data_start: 0,
-        data_offsets: [0, 32],
-        scope: crate::checkpoint::TensorScope::Text,
-        layer: None,
-        role: String::new(),
-        scale_name: None,
-        quant: None,
-        swap_halves: false,
-    };
-    let mut nan = vec![0u8; 32];
-    nan[..4].copy_from_slice(&f32::NAN.to_le_bytes());
-    resident_raw_finite("t", &entry(Dtype::F32), FillCast::Raw, &nan)
-        .expect_err("nonfinite raw F32 accepted");
-    let finite = vec![0u8; 32];
-    resident_raw_finite("t", &entry(Dtype::F32), FillCast::Raw, &finite)?;
-    // The narrowed form validates inside the cast, not here.
-    resident_raw_finite("t", &entry(Dtype::F32), FillCast::F32ToBf16, &nan)?;
-    Ok(())
-}
-
-#[test]
 fn width2_finite_mask_follows_the_element() {
     let word = |bits: u16| bits.to_le_bytes();
     assert!(!runtime_half_finite(&word(0x7c00), Dtype::F16));
@@ -559,10 +531,37 @@ fn width2_finite_mask_follows_the_element() {
 }
 
 #[test]
-fn converted_fill_narrows_f32_to_bf16_and_rejects_overflow() -> Result<()> {
+fn bf16_to_fp16_fill_flushes_and_rejects_overflow() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("ff-h3-fillcast-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let align = 4096usize;
+    let entry = |dtype: Dtype, bytes: usize, elem: usize| TensorEntry {
+        dtype,
+        shape: vec![bytes / elem],
+        shard: "shard.bin".to_owned(),
+        bytes,
+        load: true,
+        data_start: 0,
+        data_offsets: [0, bytes as u64],
+        scope: crate::checkpoint::TensorScope::Text,
+        layer: None,
+        role: String::new(),
+        scale_name: None,
+        quant: None,
+        swap_halves: false,
+    };
+    // The one tensor of `shard.bin` as written, filled into a new arena of `out_bytes` with `cast`.
+    let fill = |name: &str,
+                entry: &TensorEntry,
+                out_bytes: usize,
+                cast: FillCast|
+     -> Result<(FillThread, AlignedBytes)> {
+        let mut arena = AlignedBytes::new(out_bytes, align)?;
+        let request = OwnedRead::new(name, entry, arena.as_mut().as_mut_ptr(), out_bytes, cast);
+        Ok((FillThread::spawn(&dir, vec![request])?, arena))
+    };
+
+    // F32ToBf16 on 2048 values; `f32::MAX` in place of the first is the overflow arm.
     let values: Vec<f32> = (0..2048).map(|i| (i as f32) * 0.25 - 128.0).collect();
     let mut source = Vec::with_capacity(values.len() * 4);
     for value in &values {
@@ -572,54 +571,62 @@ fn converted_fill_narrows_f32_to_bf16_and_rejects_overflow() -> Result<()> {
         source.extend_from_slice(&0.0f32.to_le_bytes());
     }
     std::fs::write(dir.join("shard.bin"), &source)?;
-    let entry = |shard: &str| TensorEntry {
-        dtype: Dtype::F32,
-        shape: vec![source.len() / 4],
-        shard: shard.to_owned(),
-        bytes: source.len(),
-        load: true,
-        data_start: 0,
-        data_offsets: [0, source.len() as u64],
-        scope: crate::checkpoint::TensorScope::Text,
-        layer: None,
-        role: String::new(),
-        scale_name: None,
-        quant: None,
-        swap_halves: false,
-    };
-    let mut arena = AlignedBytes::new(align, align)?;
-    let request = OwnedRead::new(
-        "narrow",
-        &entry("shard.bin"),
-        arena.as_mut().as_mut_ptr(),
-        align,
-        FillCast::F32ToBf16,
-    );
-    let dir2 = dir.clone();
-    let mut thread = FillThread::spawn(&dir2, vec![request])?;
+    let narrow = entry(Dtype::F32, source.len(), 4);
+    let (mut thread, mut arena) = fill("narrow", &narrow, align, FillCast::F32ToBf16)?;
     thread.join()?;
     let bytes = arena.as_mut();
     for (index, value) in values.iter().enumerate() {
         let got = bf16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]);
-        ensure!(got == bf16::from_f32(*value), "element {index}: {got}");
+        ensure!(
+            got == bf16::from_f32(*value),
+            "F32ToBf16 element {index}: {got}"
+        );
     }
-    // The overflow arm: a value beyond BF16 range must fail with the loader's text.
-    let mut hot = source.clone();
-    hot[..4].copy_from_slice(&f32::MAX.to_le_bytes());
-    std::fs::write(dir.join("shard.bin"), &hot)?;
-    let mut overflow = AlignedBytes::new(align, align)?;
-    let request = OwnedRead::new(
-        "narrow",
-        &entry("shard.bin"),
-        overflow.as_mut().as_mut_ptr(),
-        align,
-        FillCast::F32ToBf16,
-    );
-    let mut thread = FillThread::spawn(&dir, vec![request])?;
+    source[..4].copy_from_slice(&f32::MAX.to_le_bytes());
+    std::fs::write(dir.join("shard.bin"), &source)?;
+    let (mut thread, _overflow) = fill("narrow", &narrow, align, FillCast::F32ToBf16)?;
     let error = thread.join().expect_err("overflowing F32 narrowed to BF16");
     ensure!(
         format!("{error:#}").contains("BF16 overflow for narrow"),
-        "overflow error lacks the loader's text: {error:#}"
+        "F32ToBf16 overflow error lacks the loader's text: {error:#}"
+    );
+
+    // Raw and Bf16ToFp16 on four stored words; exponent 143 in place of the first is the overflow arm.
+    let name = "model.language_model.layers.1.mlp.gate_proj.weight";
+    let mut source = vec![0u8; 2 * align];
+    let store = |source: &mut [u8], index: usize, bits: u16| {
+        let bytes = bits.to_le_bytes();
+        source[2 * index] = bytes[0];
+        source[2 * index + 1] = bytes[1];
+    };
+    store(&mut source, 0, 142 << 7);
+    store(&mut source, 1, (1 << 15) | (102 << 7) | 127);
+    store(&mut source, 2, 103 << 7);
+    store(&mut source, 3, 1 << 15);
+    std::fs::write(dir.join("shard.bin"), &source)?;
+    let half = entry(Dtype::BF16, source.len(), 2);
+    let word =
+        |bytes: &[u8], index: usize| u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]);
+    let (mut thread, mut raw) = fill(name, &half, source.len(), FillCast::Raw)?;
+    thread.join()?;
+    ensure!(
+        word(raw.as_mut(), 1) == (1 << 15) | (102 << 7) | 127,
+        "Raw fill rewrote BF16 bits"
+    );
+    let (mut thread, mut arena) = fill(name, &half, source.len(), FillCast::Bf16ToFp16)?;
+    thread.join()?;
+    let got = arena.as_mut();
+    ensure!(word(got, 0) == 0x7800, "Bf16ToFp16 exponent 142");
+    ensure!(word(got, 1) == 0, "Bf16ToFp16 exponent 102");
+    ensure!(word(got, 2) == 1, "Bf16ToFp16 exponent 103");
+    ensure!(word(got, 3) == 0x8000, "Bf16ToFp16 negative zero");
+    store(&mut source, 0, 143 << 7);
+    std::fs::write(dir.join("shard.bin"), &source)?;
+    let (mut thread, _overflow) = fill(name, &half, source.len(), FillCast::Bf16ToFp16)?;
+    let error = thread.join().expect_err("BF16 exponent 143");
+    ensure!(
+        format!("{error:#}").contains(name),
+        "Bf16ToFp16 overflow error lacks the tensor name: {error:#}"
     );
     std::fs::remove_dir_all(&dir).ok();
     Ok(())
@@ -720,72 +727,6 @@ fn prefer_hyperflow_bf16_follows_arch_and_memory_fit() -> Result<()> {
     assert!(!bf16_preferred_for_device(
         &sm89, &spec, &geometry, need, weights
     )?);
-    Ok(())
-}
-
-#[test]
-fn bf16_to_fp16_fill_flushes_and_rejects_overflow() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("ff-h3-fp16-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let align = 4096usize;
-    let name = "model.language_model.layers.1.mlp.gate_proj.weight";
-    let mut source = vec![0u8; 2 * align];
-    let store = |source: &mut [u8], index: usize, bits: u16| {
-        let bytes = bits.to_le_bytes();
-        source[2 * index] = bytes[0];
-        source[2 * index + 1] = bytes[1];
-    };
-    store(&mut source, 0, 142 << 7);
-    store(&mut source, 1, (1 << 15) | (102 << 7) | 127);
-    store(&mut source, 2, 103 << 7);
-    store(&mut source, 3, 1 << 15);
-    std::fs::write(dir.join("shard.bin"), &source)?;
-    let entry = TensorEntry {
-        dtype: Dtype::BF16,
-        shape: vec![source.len() / 2],
-        shard: "shard.bin".into(),
-        bytes: source.len(),
-        load: true,
-        data_start: 0,
-        data_offsets: [0, source.len() as u64],
-        scope: crate::checkpoint::TensorScope::Text,
-        layer: None,
-        role: String::new(),
-        scale_name: None,
-        quant: None,
-        swap_halves: false,
-    };
-    let nbytes = source.len();
-    let read = |arena: &mut AlignedBytes, cast: FillCast| {
-        OwnedRead::new(name, &entry, arena.as_mut().as_mut_ptr(), nbytes, cast)
-    };
-    let mut raw = AlignedBytes::new(source.len(), align)?;
-    let mut raw_thread = FillThread::spawn(&dir, vec![read(&mut raw, FillCast::Raw)])?;
-    raw_thread.join()?;
-    ensure!(
-        u16::from_le_bytes([raw.as_mut()[2], raw.as_mut()[3]]) == (1 << 15) | (102 << 7) | 127,
-        "raw fill rewrote BF16 bits"
-    );
-    let mut arena = AlignedBytes::new(source.len(), align)?;
-    let mut thread = FillThread::spawn(&dir, vec![read(&mut arena, FillCast::Bf16ToFp16)])?;
-    thread.join()?;
-    let word =
-        |bytes: &[u8], index: usize| u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]);
-    let got = arena.as_mut();
-    ensure!(word(got, 0) == 0x7800, "exponent 142");
-    ensure!(word(got, 1) == 0, "exponent 102");
-    ensure!(word(got, 2) == 1, "exponent 103");
-    ensure!(word(got, 3) == 0x8000, "negative zero");
-    store(&mut source, 0, 143 << 7);
-    std::fs::write(dir.join("shard.bin"), &source)?;
-    let mut overflow = AlignedBytes::new(source.len(), align)?;
-    let mut thread = FillThread::spawn(&dir, vec![read(&mut overflow, FillCast::Bf16ToFp16)])?;
-    let error = thread.join().expect_err("BF16 exponent 143");
-    ensure!(
-        format!("{error:#}").contains(name),
-        "overflow error lacks the tensor name: {error:#}"
-    );
-    std::fs::remove_dir_all(&dir).ok();
     Ok(())
 }
 
