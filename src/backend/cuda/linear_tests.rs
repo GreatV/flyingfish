@@ -21,7 +21,7 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
     let [aligned, tail] = ops
         .shared_stripe
         .as_ref()
-        .context("requires sm89, sm120 or sm121")?;
+        .context("requires a device with shared NVFP4 stripes")?;
     let boundaries = [3usize, 4, 5]
         .into_iter()
         .flat_map(|n| [1008, 1024, 1040].map(|k| (n, k)));
