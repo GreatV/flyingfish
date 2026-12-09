@@ -55,6 +55,15 @@ pub(crate) fn max_abs_bf16(a: &[half::bf16], b: &[half::bf16]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn bit_diff(got: &[half::bf16], expected: &[half::bf16]) -> usize {
+    got.iter()
+        .zip(expected)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count()
+        + got.len().abs_diff(expected.len())
+}
+
 pub(crate) fn fill_bf16(len: usize) -> Vec<half::bf16> {
     (0..len)
         .map(|i| half::bf16::from_f32(((i % 17) as i32 - 8) as f32 / 16.0))
@@ -114,22 +123,6 @@ pub(crate) fn admit_same_bits(step: usize, left: &[u32], right: &[u32]) -> Resul
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) fn f32_values(tensors: &safetensors::SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
-    let tensor = tensors.tensor(name)?;
-    ensure!(
-        tensor.dtype() == safetensors::Dtype::F32,
-        "{name} must be F32"
-    );
-    Ok(tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect())
-}
-
-#[cfg(feature = "cuda")]
 pub(crate) fn read_f32(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<Vec<f32>> {
     let tensor = st.tensor(key)?;
     ensure!(
@@ -137,6 +130,7 @@ pub(crate) fn read_f32(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<V
         "tensor {key} dtype"
     );
     let bytes = tensor.data();
+    ensure!(bytes.len() % 4 == 0, "tensor {key} unaligned F32 bytes");
     Ok(bytes
         .as_chunks::<4>()
         .0

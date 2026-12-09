@@ -838,6 +838,7 @@ mod device {
         gate_up_product_order, launch_device, launch_product, launch_rotate_quant, load_convrot,
         n_fast_product,
     };
+    use crate::test_support::bit_diff;
     use anyhow::{Context, Result, ensure};
     use half::bf16;
 

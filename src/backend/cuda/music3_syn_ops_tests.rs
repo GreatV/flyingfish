@@ -314,6 +314,7 @@ fn to_f32(values: Vec<half::bf16>) -> Vec<f32> {
 mod velocity {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
 
@@ -329,21 +330,6 @@ mod velocity {
             .and_then(|c| c.get("bound"))
             .and_then(serde_json::Value::as_f64)
             .with_context(|| format!("frozen cell {cell} missing"))
-    }
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        ensure!(t.dtype() == safetensors::Dtype::F32, "{name} not F32");
-        let bytes = t.data();
-        ensure!(bytes.len() % 4 == 0, "{name} unaligned F32 bytes");
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
     }
 
     #[test]
@@ -367,7 +353,7 @@ mod velocity {
             .last()
             .copied()
             .context("empty x_t shape")?;
-        let timesteps = tensor_f32(&view, "syn_timesteps")?;
+        let timesteps = read_f32(&view, "syn_timesteps")?;
         let s = engine.stream.clone();
 
         let mut max_cond = 0.0f64;
@@ -383,7 +369,7 @@ mod velocity {
             let d_cond = s.clone_htod(&cond)?;
             engine.flow_velocity(&mut workspace, &d_x, *t, &d_cond, length, &mut velocity)?;
             let got = super::to_f32(s.clone_dtoh(&velocity)?);
-            let want = tensor_f32(&view, &format!("syn_velocity_{index:03}"))?;
+            let want = read_f32(&view, &format!("syn_velocity_{index:03}"))?;
             let delta = got
                 .iter()
                 .zip(&want)
@@ -408,7 +394,7 @@ mod velocity {
 
         let mut max_guided = 0.0f64;
         for step in 0..30 {
-            let want = tensor_f32(&view, &format!("syn_velocity_guided_{step:03}"))?;
+            let want = read_f32(&view, &format!("syn_velocity_guided_{step:03}"))?;
             let (c, u) = (&engine_cond[step], &engine_uncond[step]);
             let delta = c
                 .iter()
@@ -444,7 +430,7 @@ mod velocity {
             &mut velocity,
         )?;
         let got = super::to_f32(s.clone_dtoh(&velocity)?);
-        let want = tensor_f32(&view, "syn_velocity_010")?;
+        let want = read_f32(&view, "syn_velocity_010")?;
         let control = got
             .iter()
             .zip(&want)
@@ -463,21 +449,9 @@ mod velocity {
 mod encoder {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        let bytes = t.data();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
 
     /// Condition encoder against the frozen BF16 reference cell;
     /// layer-swap control must exceed the bound.
@@ -509,7 +483,7 @@ mod encoder {
         let length = engine.spec.latent_length(frames)?;
         ensure!(length == 86, "unexpected latent length {length}");
         let cond_out = engine.spec.cond_out as usize;
-        let want = tensor_f32(&view, "condition_encoder")?;
+        let want = read_f32(&view, "condition_encoder")?;
         ensure!(want.len() == length * cond_out, "condition_encoder extent");
 
         let input = super::tensor_bf16(&view, "condition_input")?;
@@ -572,22 +546,10 @@ mod encoder {
 mod vocoder_gate {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use cudarc::driver::PushKernelArg;
     use safetensors::SafeTensors;
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        let bytes = t.data();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
 
     /// Vocoder against the frozen BF16 reference vocoder cell; negated-latent
     /// control must exceed the bound.
@@ -607,7 +569,7 @@ mod vocoder_gate {
         let view = SafeTensors::deserialize(&capture_bytes)?;
         let snake_input = super::tensor_bf16(&view, "snake_input")?;
         let snake_alpha = super::tensor_bf16(&view, "snake_alpha")?;
-        let snake_want = tensor_f32(&view, "snake_output")?;
+        let snake_want = read_f32(&view, "snake_output")?;
         ensure!(
             snake_input.len() == snake_want.len() && snake_input.len() % snake_alpha.len() == 0,
             "Snake fixture extent"
@@ -646,7 +608,7 @@ mod vocoder_gate {
         let total: usize = engine.spec.upsampling.iter().map(|r| *r as usize).product();
         let latent = super::tensor_bf16(&view, "syn_vocoder_latent")?;
         ensure!(latent.len() == channels * length, "latent extent");
-        let want = tensor_f32(&view, "final_audio")?;
+        let want = read_f32(&view, "final_audio")?;
         ensure!(want.len() == 2 * length * total, "final_audio extent");
 
         let s = engine.stream.clone();
@@ -696,21 +658,9 @@ mod vocoder_gate {
 mod euler {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        let bytes = t.data();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
 
     /// Euler scheduler gate: derived sigma schedule within 2 ULP, and the
     /// fused guided update chained over 30 teacher-forced BF16 transitions.
@@ -734,7 +684,7 @@ mod euler {
         let bound_update = frozen["cells"]["euler_update"]["bound"]
             .as_f64()
             .context("frozen euler_update bound missing")?;
-        let want_sigma = tensor_f32(&view, "syn_sigma_schedule")?;
+        let want_sigma = read_f32(&view, "syn_sigma_schedule")?;
         let derived = Music3Syn::sigma_schedule(30);
         ensure!(want_sigma.len() == 31 && derived.len() == 31);
         let (sigma_max, _) =
@@ -752,7 +702,7 @@ mod euler {
         let mut x: cudarc::driver::CudaSlice<half::bf16> =
             s.clone_htod(&super::tensor_bf16(&view, "syn_x_t_000")?)?;
         for step in 0..30 {
-            let want_next = tensor_f32(&view, &format!("syn_euler_x_next_{step:03}"))?;
+            let want_next = read_f32(&view, &format!("syn_euler_x_next_{step:03}"))?;
             let c = super::tensor_bf16(&view, &format!("syn_velocity_cond_{step:03}"))?;
             let u = super::tensor_bf16(&view, &format!("syn_velocity_uncond_{step:03}"))?;
             let d_c = s.clone_htod(&c)?;
@@ -786,21 +736,9 @@ mod euler {
 mod end_to_end {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        let bytes = t.data();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
 
     /// Free-running synthesis end to end against the frozen BF16 chain_audio
     /// cell: initial latent = captured step-0 noise, condition from the
@@ -838,7 +776,7 @@ mod end_to_end {
         let total: usize = engine.spec.upsampling.iter().map(|r| *r as usize).product();
         let initial = super::tensor_bf16(&view, "syn_x_t_000")?;
         let cond_input = super::tensor_bf16(&view, "condition_input")?;
-        let want = tensor_f32(&view, "chain_audio")?;
+        let want = read_f32(&view, "chain_audio")?;
         let s = engine.stream.clone();
         let d_init = s.clone_htod(&initial)?;
         let d_cond = s.clone_htod(&cond_input)?;
@@ -914,22 +852,10 @@ mod e2e {
     use super::super::engine_music3_syn::Music3Syn;
     use super::super::music3::{MUSIC3_NORMAL_STREAM, generate_inner};
     use crate::music3::Music3Request;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use cudarc::driver::PushKernelArg;
     use safetensors::SafeTensors;
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        let bytes = t.data();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
 
     struct E2EInputs {
         request: Music3Request,
@@ -969,7 +895,7 @@ mod e2e {
         let frames = 25usize;
         let length = spec.latent_length(frames)?;
         let channels = spec.in_channels as usize;
-        let initial = tensor_f32(&view, "syn_x_t_000")?;
+        let initial = read_f32(&view, "syn_x_t_000")?;
         ensure!(
             initial.len() == channels * length,
             "captured initial latent extent"
@@ -983,7 +909,7 @@ mod e2e {
             },
             codes,
             initial,
-            condition_input: tensor_f32(&view, "condition_input")?,
+            condition_input: read_f32(&view, "condition_input")?,
             handoff_bound,
         })
     }
@@ -1193,7 +1119,7 @@ mod e2e {
         );
         let arm_bytes = std::fs::read(&arm_file)?;
         let view = SafeTensors::deserialize(&arm_bytes)?;
-        let want = tensor_f32(&view, "chain_audio")?;
+        let want = read_f32(&view, "chain_audio")?;
         let got = &output.pcm;
         let c = &frozen["cells"]["final_audio"]["bound"];
         let bound = (
@@ -1316,21 +1242,9 @@ mod e2e {
 mod pair_flow {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::test_support::read_f32;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
-
-    fn tensor_f32<'a>(view: &'a SafeTensors<'a>, name: &str) -> Result<Vec<f32>> {
-        let t = view
-            .tensor(name)
-            .with_context(|| format!("tensor {name}"))?;
-        let bytes = t.data();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
 
     /// Pair flow, teacher-forced: one batched call on captured x_t/cond must
     /// reproduce both captured branch velocities within the BF16 frozen cells.
@@ -1364,15 +1278,15 @@ mod pair_flow {
         let channels = engine.spec.in_channels as usize;
         let cond_dim = engine.spec.cond_out as usize;
         let length = engine.spec.latent_length(25)?;
-        let timesteps = tensor_f32(&view, "syn_timesteps")?;
+        let timesteps = read_f32(&view, "syn_timesteps")?;
 
         // Pair call on step 0 inputs: x_t_000 + cond_000, t = timesteps[0].
         let x_t = super::tensor_bf16(&view, "syn_x_t_000")?;
         let cond = super::tensor_bf16(&view, "syn_cond_000")?;
         let d_x = s.clone_htod(&x_t)?;
         let d_cond = s.clone_htod(&cond)?;
-        let want_c = tensor_f32(&view, "syn_velocity_000")?;
-        let want_u = tensor_f32(&view, "syn_velocity_001")?;
+        let want_c = read_f32(&view, "syn_velocity_000")?;
+        let want_u = read_f32(&view, "syn_velocity_001")?;
         s.memcpy_dtod(&d_x, &mut workspace.x.slice_mut(0..channels * length))?;
         s.memcpy_dtod(&d_cond, &mut workspace.cond.slice_mut(0..length * cond_dim))?;
         engine.flow_velocity_pair(&mut workspace, timesteps[0], length)?;
