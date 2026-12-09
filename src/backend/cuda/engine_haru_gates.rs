@@ -238,39 +238,6 @@ impl Engine {
         self.frame_captured()
     }
 
-    /// The graph launches of a captured decode step: one for the engine's whole-step graph,
-    /// else one the embed, one a layer and one the head of its segments; zero when none is held.
-    pub(crate) fn haru_segments(&self) -> usize {
-        if self.graph.is_some() {
-            1
-        } else if self.dense_graph_ready() {
-            self.model_spec.layers.len() + 2
-        } else {
-            0
-        }
-    }
-
-    /// A conversation's start on the engine's own path, the model side captured when
-    /// `captured`.
-    pub(crate) fn haru_start_form(
-        &mut self,
-        prompt: &HaruPrompt<'_>,
-        captured: bool,
-    ) -> Result<HaruFrame> {
-        Engine::haru_start_as(self, prompt, captured)
-    }
-
-    /// A frame on the engine's own path: the frame's two sides captured when `sides` is
-    /// set, the decode step when `dense` is.
-    pub(crate) fn haru_step_form(
-        &mut self,
-        user_pcm: &[f32],
-        sides: bool,
-        dense: bool,
-    ) -> Result<HaruFrame> {
-        Engine::haru_step_parts(self, user_pcm, sides, dense)
-    }
-
     /// The streams of the embed gates: `model` and `user`, `rows × hidden` BF16 each, held
     /// from row 0 for the rows the next embeds gather.
     pub(crate) fn haru_streams(&mut self, model: &[bf16], user: &[bf16]) -> Result<()> {

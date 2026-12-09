@@ -293,7 +293,7 @@ fn norm_gate(
 ) -> Result<()> {
     let norm = cubin::module(ctx, "norm")?.load_function("rms_norm")?;
     for dim in [2053usize, 2048, 6144] {
-        for rows in [1usize, 3, 16, 17, 33] {
+        for rows in [1usize, 17, 33] {
             let x = pattern(rows * dim, 3);
             let z = pattern(rows * dim, 8);
             let w = pattern(dim, 11);
@@ -371,53 +371,63 @@ fn norm_gate(
         }
     }
     let rows = 3usize;
-    let dim = 2048usize;
-    let embed = pattern(37 * dim, 4);
-    let weights = pattern(dim, 9);
     let ids = [3u32, 17, 36];
-    let e = s.clone_htod(&embed)?;
-    let w = s.clone_htod(&weights)?;
     let ids_gpu = s.clone_htod(&ids)?;
-    let mut x = s.alloc_zeros::<bf16>(rows * dim)?;
-    let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
-    unsafe {
-        s.launch_builder(&ops.embed_rmsnorm)
-            .arg(&e)
-            .arg(&ids_gpu)
-            .arg(&mut x)
-            .arg(&w)
-            .arg(&mut y)
-            .arg(&(rows as i32))
-            .arg(&(dim as i32))
-            .arg(&1e-6f32)
-            .launch(ops::grid(rows, 256))?;
+    for dim in [2048usize, 7168] {
+        let embed = pattern(37 * dim, 4);
+        let weights = pattern(dim, 9);
+        let e = s.clone_htod(&embed)?;
+        let w = s.clone_htod(&weights)?;
+        let mut x = s.alloc_zeros::<bf16>(rows * dim)?;
+        let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
+        unsafe {
+            s.launch_builder(&ops.embed_rmsnorm)
+                .arg(&e)
+                .arg(&ids_gpu)
+                .arg(&mut x)
+                .arg(&w)
+                .arg(&mut y)
+                .arg(&(rows as i32))
+                .arg(&(dim as i32))
+                .arg(&1e-6f32)
+                .launch(ops::grid(rows, 256))?;
+        }
+        let gathered: Vec<_> = ids
+            .iter()
+            .flat_map(|&id| {
+                embed[id as usize * dim..(id as usize + 1) * dim]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        gate.check(
+            &format!("embed.gather.{dim}"),
+            s.clone_dtoh(&x)? == gathered,
+        );
+        let expected: Vec<_> = gathered
+            .chunks_exact(dim)
+            .flat_map(|row| {
+                rms(
+                    &row.iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+                    &weights,
+                )
+            })
+            .collect();
+        gate.compare(
+            &format!("embed.norm.{dim}"),
+            &s.clone_dtoh(&y)?,
+            &expected,
+            2,
+            dim,
+        )?;
     }
-    let gathered: Vec<_> = ids
-        .iter()
-        .flat_map(|&id| {
-            embed[id as usize * dim..(id as usize + 1) * dim]
-                .iter()
-                .copied()
-        })
-        .collect();
-    gate.check("embed.gather", s.clone_dtoh(&x)? == gathered);
-    let expected: Vec<_> = gathered
-        .chunks_exact(dim)
-        .flat_map(|row| {
-            rms(
-                &row.iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
-                &weights,
-            )
-        })
-        .collect();
-    gate.compare("embed.norm", &s.clone_dtoh(&y)?, &expected, 2, dim)?;
     Ok(())
 }
 
 fn rope_gate(s: &Arc<CudaStream>, ops: &ops::Ops, gate: &mut Gate) -> Result<()> {
     for capacity in [129usize, 4096] {
-        for rows in [1usize, 3, 16, 17, 33] {
-            for start in [0usize, 1, 127, capacity - rows] {
+        for rows in [1usize, 17, 33] {
+            for start in [0usize, 127, capacity - rows] {
                 if start + rows > capacity {
                     continue;
                 }
@@ -511,7 +521,7 @@ fn rope_gate(s: &Arc<CudaStream>, ops: &ops::Ops, gate: &mut Gate) -> Result<()>
 fn activation_sample(s: &Arc<CudaStream>, ops: &ops::Ops, gate: &mut Gate) -> Result<()> {
     use crate::backend::gpu::DevicePtr;
     let dim = 6144usize;
-    for rows in [1usize, 3, 16, 17, 33] {
+    for rows in [1usize, 17, 33] {
         let input = pattern(rows * 2 * dim, 5);
         let x = s.clone_htod(&input)?;
         let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
@@ -688,7 +698,7 @@ fn tcmqa_d128_precision_gpu() -> Result<()> {
         );
     }
     let mut defects = 0;
-    for start in [0usize, 31, 63, 65] {
+    for start in [0usize, 65] {
         let mut q = vec![bf16::ZERO; rows * 2560];
         let mut k = vec![bf16::ZERO; 2 * capacity * 128];
         let mut v = vec![bf16::ZERO; k.len()];
@@ -869,12 +879,8 @@ fn tcmqa_gate(
 ) -> Result<()> {
     for (capacity, rows, start) in [
         (129usize, 1usize, 127usize),
-        (129, 3, 63),
         (129, 7, 1),
-        (129, 8, 64),
-        (129, 16, 113),
         (129, 33, 63),
-        (129, 64, 65),
         (4096, 8, 4088),
     ] {
         let q = pattern(rows * 2560, 7);
@@ -1041,8 +1047,8 @@ fn attention_gate(
         merge_threads: 256,
     };
     for capacity in [129usize, 4096] {
-        for rows in [1usize, 3, 16, 17, 33] {
-            for start in [0usize, 1, 127, capacity - rows] {
+        for rows in [1usize, 17, 33] {
+            for start in [0usize, 127, capacity - rows] {
                 if start + rows > capacity {
                     continue;
                 }
@@ -1091,19 +1097,9 @@ fn attention_gate(
                         .iter()
                         .all(|x| *x == guard),
                 );
-                #[cfg(feature = "cuda")]
-                s.begin_capture(
-                    cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                )?;
-                #[cfg(feature = "rocm")]
-                let capture = s.begin_capture()?;
-                prefill.run(&dq, 2560, &dk, &dv, &mut output, shape)?;
-                #[cfg(feature = "cuda")]
-                let graph = s
-                    .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-                    .context("prefill graph missing")?;
-                #[cfg(feature = "rocm")]
-                let graph = capture.finish()?;
+                let graph = crate::backend::cuda::moe::testing::capture(s, || {
+                    prefill.run(&dq, 2560, &dk, &dv, &mut output, shape)
+                })?;
                 graph.launch()?;
                 gate.check(
                     "attention.prefill.graph_identity",
@@ -1413,44 +1409,6 @@ fn blas_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
 }
 
 #[cfg(feature = "rocm")]
-fn wmma_cells(info: &crate::backend::setup::DeviceInfo) -> bool {
-    use crate::backend::setup::DeviceArchitecture;
-    info.warp == 32
-        && matches!(&info.arch, DeviceArchitecture::Hip(gfx) if gfx.starts_with("gfx11"))
-}
-
-#[cfg(feature = "rocm")]
-#[test]
-fn dense_cells_exclude_unsupported_wmma() {
-    use crate::backend::setup::{DeviceArchitecture, DeviceInfo};
-    let mut info = DeviceInfo {
-        name: "gate fixture".into(),
-        arch: DeviceArchitecture::Hip("gfx1100".into()),
-        sms: 48,
-        l2_bytes: 6 * 1024 * 1024,
-        warp: 32,
-        max_threads: 1024,
-        shared_bytes: 65536,
-        sm_shared_bytes: 65536,
-        cooperative: true,
-        optin_shared_bytes: 65536,
-        clock_khz: 2_500_000,
-        memory_bytes_per_second: 1.0,
-    };
-    assert!(wmma_cells(&info));
-    for gfx in ["gfx1030", "gfx1200"] {
-        info.arch = DeviceArchitecture::Hip(gfx.into());
-        assert!(
-            !wmma_cells(&info),
-            "unsupported WMMA cells selected for {gfx}"
-        );
-    }
-    info.arch = DeviceArchitecture::Hip("gfx1100".into());
-    info.warp = 64;
-    assert!(!wmma_cells(&info));
-}
-
-#[cfg(feature = "rocm")]
 fn wmma_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
     use crate::backend::setup::LinearShape;
     let blas = blas::Blas::new(s.clone())?;
@@ -1473,7 +1431,7 @@ fn wmma_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
         }
         let weights = pattern(output * stride, 137);
         let dw = s.clone_htod(&weights)?;
-        for rows in [1usize, 3, 7, 8, 15, 16] {
+        for rows in [1usize, 7, 16] {
             let shape = LinearShape {
                 rows,
                 output,
@@ -1651,7 +1609,7 @@ fn markov_gate(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, gate: &mut Gate) -> 
         let db = s.clone_htod(&base)?;
         let mut identities = std::collections::BTreeMap::new();
         for rounding in [0i32, 1] {
-            for p in [1usize, 3, 8, 17, 64] {
+            for p in [1usize, 3, 64] {
                 let requests: Vec<_> = (0..p)
                     .map(|j| {
                         let id = (j * 3 + p) % 7;

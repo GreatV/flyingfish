@@ -17,8 +17,6 @@ use crate::backend::cuda::{
     ops::RmsMode,
     weights::WeightCatalog,
 };
-#[cfg(all(test, feature = "cuda"))]
-use crate::checkpoint::glm5_next;
 /// The workspace alignment the default-chunk cap must preserve; the same value the budget call passes.
 const CHUNK_ALIGNMENT: usize = 32;
 /// The smallest capacity this binding admits.
@@ -2059,109 +2057,6 @@ impl Engine {
             }
         }
         Ok((k, v))
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn gemma_linear_probe(&mut self, role: &str, input: &[bf16]) -> Result<Vec<bf16>> {
-        let q = self.qwen.as_ref().context("Q38 runtime missing")?;
-        let s = &self.device.stream;
-        let hidden = self.model_spec.hidden as usize;
-        let intermediate = self.model_spec.layers[0]
-            .geometry
-            .context("Gemma 4 FFN geometry missing")?
-            .intermediate as usize;
-        let (input_width, output_width) = match role {
-            glm5_next::GLM_ATTN_Q_PROJ => (hidden, self.model_spec.q_width as usize),
-            glm5_next::GLM_ATTN_K_PROJ | glm5_next::GLM_ATTN_V_PROJ => (
-                hidden,
-                self.model_spec.kv_heads as usize
-                    * self.model_spec.layers[0]
-                        .geometry
-                        .context("Gemma 4 attention geometry missing")?
-                        .head_dim as usize,
-            ),
-            glm5_next::GLM_MLP_GATE_PROJ | glm5_next::GLM_MLP_UP_PROJ => (hidden, intermediate),
-            glm5_next::GLM_MLP_DOWN_PROJ => (intermediate, hidden),
-            _ => anyhow::bail!("unsupported Gemma linear probe role {role}"),
-        };
-        ensure!(
-            input.len().is_multiple_of(input_width),
-            "linear probe input extent"
-        );
-        let rows = input.len() / input_width;
-        let x = s.clone_htod(input)?;
-        let y = s.alloc_zeros(rows * output_width)?;
-        self.blas.prepare_fixed(
-            u32::try_from(rows)?,
-            u32::try_from(output_width)?,
-            u32::try_from(input_width)?,
-        )?;
-        let weight = q
-            .catalog
-            .linear_ref(&format!("model.language_model.layers.0.{role}"), s)?;
-        self.blas.linear_typed_bound(
-            ExecutionPhase::Prefill,
-            weight,
-            matrix(&x, s, 0, rows, input_width)?,
-            &mut TensorMut(matrix(&y, s, 0, rows, output_width)?),
-            0,
-        )?;
-        s.clone_dtoh(&y).context("Gemma device readback failed")
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn gemma_mlp_activation_probe(
-        &self,
-        gate: &[bf16],
-        up: &[bf16],
-    ) -> Result<(Vec<bf16>, Vec<bf16>)> {
-        ensure!(
-            !gate.is_empty() && gate.len() == up.len(),
-            "Gemma MLP activation probe extent"
-        );
-        let q = self.qwen.as_ref().context("Q38 runtime missing")?;
-        let ops = q.gemma.as_ref().context("Gemma 4 operations missing")?;
-        let s = &self.device.stream;
-        let gate_ones: Vec<bf16> = gate
-            .iter()
-            .copied()
-            .chain(std::iter::repeat_n(bf16::ONE, gate.len()))
-            .collect();
-        let gate_up: Vec<bf16> = gate.iter().chain(up).copied().collect();
-        let gate_ones = s.clone_htod(&gate_ones)?;
-        let gate_up = s.clone_htod(&gate_up)?;
-        let mut activation = s.alloc_zeros::<bf16>(gate.len())?;
-        let mut product = s.alloc_zeros::<bf16>(gate.len())?;
-        let count = i32::try_from(gate.len())?;
-        let act_cfg = crate::backend::cuda::ops::silu_mul_grid(
-            1,
-            gate.len(),
-            gate_ones.device_ptr(s).0,
-            activation.device_ptr(s).0,
-        )?;
-        let prod_cfg = crate::backend::cuda::ops::silu_mul_grid(
-            1,
-            gate.len(),
-            gate_up.device_ptr(s).0,
-            product.device_ptr(s).0,
-        )?;
-        unsafe {
-            s.launch_builder(&ops.gated_activation)
-                .arg(&gate_ones)
-                .arg(&mut activation)
-                .arg(&1i32)
-                .arg(&count)
-                .arg(&2i32)
-                .launch(act_cfg)?;
-            s.launch_builder(&ops.gated_activation)
-                .arg(&gate_up)
-                .arg(&mut product)
-                .arg(&1i32)
-                .arg(&count)
-                .arg(&2i32)
-                .launch(prod_cfg)?;
-        }
-        Ok((s.clone_dtoh(&activation)?, s.clone_dtoh(&product)?))
     }
 
     pub(super) fn qwen_per_layer_input(

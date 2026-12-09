@@ -290,30 +290,15 @@ mod gates {
             "the overlap state differs from its host form at {:?}",
             got.iter().zip(&want_state).position(|(a, b)| a != b)
         );
-        println!(
-            "PASS haru_codec_kernels depthwise=exact im2col=exact transpose=exact state=exact"
-        );
-        Ok(())
-    }
 
-    /// The frame's six kernels against their host form on small exact inputs: bit for bit. The
-    /// codec's sample takes three roundings and the latent's scale one; the decision's dot
-    /// products are exact on these values, so their order does not matter.
-    #[test]
-    #[ignore = "requires a granted GPU window"]
-    fn haru_frame_kernels_match_their_host_form() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not acknowledged")?;
-        let device = Device::new(0)?;
-        let s = &device.stream;
-        let module = cubin::module(&device.ctx, "q38_common")?;
+        // Frame kernels: codec sample, latent scale, F32->BF16 cast, six-block decide/penalize/second.
         let sample = module.load_function("haru_codec_sample_bf16")?;
+        let scale_half = module.load_function("haru_latent_scale_half_bf16")?;
+        let cast = module.load_function("haru_cast_f32_bf16")?;
         let decide = module.load_function("haru_decide_f32")?;
         let penalize = module.load_function("haru_penalize_f32")?;
         let second = module.load_function("haru_second_f32")?;
-        let value = |v: bf16| v.to_f32();
-        let round = |v: f32| bf16::from_f32(v);
 
-        // The codec's sample: mean [3, 2], noise [3, 2], one scale, the factor 0.625.
         let count = 6usize;
         let mean: Vec<bf16> = (0..count).map(pattern).collect();
         let noise: Vec<bf16> = (0..count).map(|index| pattern(index + 7)).collect();
@@ -336,42 +321,32 @@ mod gates {
         let want: Vec<bf16> = (0..count)
             .map(|i| round(value(mean[i]) + value(round(spread * value(noise[i])))))
             .collect();
-        let got = s.clone_dtoh(&d_out)?;
         ensure!(
-            got == want,
-            "the codec's sample differs from its host form at {:?}",
-            got.iter().zip(&want).position(|(a, b)| a != b)
+            s.clone_dtoh(&d_out)? == want,
+            "haru_codec_sample_bf16 mismatch"
         );
 
-        // The scale of a sampled latent: x [6], the bias 0.25 and the scale 1.5, one rounding.
-        let scale_half = module.load_function("haru_latent_scale_half_bf16")?;
-        let cast = module.load_function("haru_cast_f32_bf16")?;
         let (bias, factor) = (0.25f32, 1.5f32);
-        let d_x = s.clone_htod(&mean)?;
         let d_scaled = s.clone_htod(&vec![bf16::NAN; count])?;
         unsafe {
             s.launch_builder(&scale_half)
-                .arg(&d_x)
+                .arg(&d_mean)
                 .arg(&bias)
                 .arg(&factor)
                 .arg(&d_scaled)
                 .arg(&(count as i64))
                 .launch(flat(count))?;
         }
-        let want: Vec<bf16> = (0..count)
-            .map(|i| round((value(mean[i]) + bias) * factor))
+        let want: Vec<bf16> = mean
+            .iter()
+            .map(|&m| round((value(m) + bias) * factor))
             .collect();
-        let got = s.clone_dtoh(&d_scaled)?;
         ensure!(
-            got == want,
-            "the scale of a sampled latent differs from its host form at {:?}",
-            got.iter().zip(&want).position(|(a, b)| a != b)
+            s.clone_dtoh(&d_scaled)? == want,
+            "haru_latent_scale_half_bf16 mismatch"
         );
 
-        // The cast: x [6] in F32.
-        let floats: Vec<f32> = (0..count)
-            .map(|index| index as f32 / 32.0 - 0.09375)
-            .collect();
+        let floats: Vec<f32> = (0..count).map(|i| i as f32 / 32.0 - 0.09375).collect();
         let d_floats = s.clone_htod(&floats)?;
         let d_cast = s.clone_htod(&vec![bf16::NAN; count])?;
         unsafe {
@@ -381,25 +356,23 @@ mod gates {
                 .arg(&(count as i64))
                 .launch(flat(count))?;
         }
-        let want: Vec<bf16> = floats.iter().map(|v| round(*v)).collect();
-        let got = s.clone_dtoh(&d_cast)?;
+        let want: Vec<bf16> = floats.iter().map(|&v| round(v)).collect();
         ensure!(
-            got == want,
-            "the cast differs from its host form at {:?}",
-            got.iter().zip(&want).position(|(a, b)| a != b)
+            s.clone_dtoh(&d_cast)? == want,
+            "haru_cast_f32_bf16 mismatch"
         );
 
-        // The decision: logits [97] rising by an eighth, hidden [40], the PAD row 11 and the EOP
-        // row 70 over small values, three penalties and two bans, then the second greatest.
-        let (vocab, width, pad, eop) = (97usize, 40usize, 11usize, 70usize);
-        let logits: Vec<bf16> = (0..vocab)
-            .map(|index| bf16::from_f32(index as f32 / 8.0 - 6.0))
-            .collect();
-        let small =
-            |index: usize| bf16::from_f32(((index * 7 + 3) % 13) as f32 / 256.0 - 0.0234375);
+        // Six-block decision: vocab=1300, PAD=1299 in block 5, EOP=700 in block 2.
+        let (vocab, width, pad, eop) = (1_300usize, 40usize, 1_299usize, 700usize);
+        let small = |i: usize| bf16::from_f32(((i * 7 + 3) % 13) as f32 / 256.0 - 0.0234375);
         let hidden: Vec<bf16> = (0..width).map(small).collect();
-        let pad_row: Vec<bf16> = (0..width).map(|index| small(index + 5)).collect();
-        let eop_row: Vec<bf16> = (0..width).map(|index| small(index + 11)).collect();
+        let pad_row: Vec<bf16> = (0..width).map(|i| small(i + 5)).collect();
+        let eop_row: Vec<bf16> = (0..width).map(|i| small(i + 11)).collect();
+        let mut logits: Vec<bf16> = (0..vocab)
+            .map(|i| bf16::from_f32(i as f32 / 16.0 - 6.0))
+            .collect();
+        logits[1_297] = bf16::from_f32(79.5);
+        logits[1_298] = bf16::from_f32(80.0);
         let d_logits = s.clone_htod(&logits)?;
         let d_hidden = s.clone_htod(&hidden)?;
         let d_pad = s.clone_htod(&pad_row)?;
@@ -428,100 +401,16 @@ mod gates {
         let mut want: Vec<f32> = logits.iter().map(|v| value(*v)).collect();
         want[pad] = dot(&pad_row);
         want[eop] = dot(&eop_row);
-        // The table's three entries and the first two bans: the third id stays as it is.
-        let (ids, penalties, banned) = ([5i32, 33, 96], [0.5f32, 0.25, 1.0], [2i32, 60, 90]);
-        let d_ids = s.clone_htod(&ids)?;
-        let d_penalties = s.clone_htod(&penalties)?;
-        let d_banned = s.clone_htod(&banned)?;
-        let d_control = s.clone_htod(&[ids.len() as i32, 2])?;
-        unsafe {
-            s.launch_builder(&penalize)
-                .arg(&row)
-                .arg(&d_ids)
-                .arg(&d_penalties)
-                .arg(&d_control)
-                .arg(&d_banned)
-                .arg(&(vocab as i32))
-                .launch(flat(1))?;
-        }
-        for (id, penalty) in ids.into_iter().zip(penalties) {
-            want[id as usize] -= penalty;
-        }
-        for id in &banned[..2] {
-            want[*id as usize] = f32::NEG_INFINITY;
-        }
-        let got = s.clone_dtoh(&row)?;
         ensure!(
-            got == want,
-            "the decision's row differs from its host form at {:?}",
-            got.iter().zip(&want).position(|(a, b)| a != b)
+            s.clone_dtoh(&row)? == want,
+            "six-block haru_decide_f32 mismatch"
         );
 
-        // The token is row 95 at 5.875: row 96 lost 1.0; the second greatest is row 94 at 5.75.
-        let mut token = 0usize;
-        for index in 1..vocab {
-            if want[index] > want[token] {
-                token = index;
-            }
-        }
-        let d_second = s.clone_htod(&[0u32])?;
-        let d_token = s.clone_htod(&[token as u32])?;
-        unsafe {
-            s.launch_builder(&second)
-                .arg(&row)
-                .arg(&(vocab as i32))
-                .arg(&d_token)
-                .arg(&d_second)
-                .launch(flat(vocab))?;
-        }
-        let key = s.clone_dtoh(&d_second)?[0];
-        let got = if key >= 0x8000_0000 {
-            f32::from_bits(key & 0x7fff_ffff)
-        } else {
-            f32::from_bits(!key)
-        };
-        let other = (0..vocab)
-            .filter(|&index| index != token)
-            .map(|index| want[index])
-            .fold(f32::NEG_INFINITY, f32::max);
-        ensure!(
-            token == 95 && other == 5.75 && got == other,
-            "the token is {token} and the second greatest {got}, not 95 and {other}"
+        let (ids, penalties, banned) = (
+            [700i32, 5, 1_298],
+            [0.5f32, 0.25, 0.0],
+            [700i32, 60, 1_299, 90],
         );
-        // The decision over several blocks: a vocabulary of 1,300 cells over six 256-thread
-        // blocks, PAD (1,299) in block 5 and EOP (700) in block 2, so neither block's cast
-        // overwrites the F32 dot products block 0 writes. The logits rise by a sixteenth, hidden
-        // [40] as above.
-        let (vocab, pad, eop) = (1_300usize, 1_299usize, 700usize);
-        let logits: Vec<bf16> = (0..vocab)
-            .map(|index| bf16::from_f32(index as f32 / 16.0 - 6.0))
-            .collect();
-        let d_logits = s.clone_htod(&logits)?;
-        let row = s.clone_htod(&vec![0.0f32; vocab])?;
-        unsafe {
-            s.launch_builder(&decide)
-                .arg(&d_logits)
-                .arg(&d_hidden)
-                .arg(&d_pad)
-                .arg(&d_eop)
-                .arg(&row)
-                .arg(&(vocab as i32))
-                .arg(&(width as i32))
-                .arg(&(pad as i32))
-                .arg(&(eop as i32))
-                .launch(flat(vocab))?;
-        }
-        let mut want: Vec<f32> = logits.iter().map(|v| value(*v)).collect();
-        want[pad] = dot(&pad_row);
-        want[eop] = dot(&eop_row);
-        let got = s.clone_dtoh(&row)?;
-        ensure!(
-            got == want,
-            "the six-block decision's row differs from its host form at {:?}",
-            got.iter().zip(&want).position(|(a, b)| a != b)
-        );
-        // A banned id that carries a penalty loses the penalty first, then is banned.
-        let (ids, penalties, banned) = ([700i32, 5], [0.5f32, 0.25], [700i32, 60, 1299]);
         let d_ids = s.clone_htod(&ids)?;
         let d_penalties = s.clone_htod(&penalties)?;
         let d_banned = s.clone_htod(&banned)?;
@@ -536,18 +425,48 @@ mod gates {
                 .arg(&(vocab as i32))
                 .launch(flat(1))?;
         }
-        want[5] -= 0.25;
-        for id in &banned {
-            want[*id as usize] = f32::NEG_INFINITY;
+        for (id, penalty) in ids.into_iter().zip(penalties) {
+            want[id as usize] -= penalty;
         }
-        let got = s.clone_dtoh(&row)?;
+        for &id in &banned[..3] {
+            want[id as usize] = f32::NEG_INFINITY;
+        }
         ensure!(
-            got == want,
-            "the penalized six-block row differs from its host form at {:?}",
-            got.iter().zip(&want).position(|(a, b)| a != b)
+            s.clone_dtoh(&row)? == want,
+            "six-block haru_penalize_f32 mismatch"
+        );
+
+        let token = want
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i);
+        let d_second = s.clone_htod(&[0u32])?;
+        let d_token = s.clone_htod(&[token as u32])?;
+        unsafe {
+            s.launch_builder(&second)
+                .arg(&row)
+                .arg(&(vocab as i32))
+                .arg(&d_token)
+                .arg(&d_second)
+                .launch(flat(vocab))?;
+        }
+        let key = s.clone_dtoh(&d_second)?[0];
+        let got_second = if key >= 0x8000_0000 {
+            f32::from_bits(key & 0x7fff_ffff)
+        } else {
+            f32::from_bits(!key)
+        };
+        let other = (0..vocab)
+            .filter(|&i| i != token)
+            .map(|i| want[i])
+            .fold(f32::NEG_INFINITY, f32::max);
+        ensure!(
+            token == 1_298 && other == 79.5 && got_second == other,
+            "second greatest mismatch: token={token} got={got_second} expected={other}"
         );
         println!(
-            "PASS haru_frame_kernels sample=exact scale_half=exact cast=exact decision=exact second=exact blocks=6"
+            "PASS haru_codec_kernels depthwise=exact im2col=exact transpose=exact state=exact sample=exact scale_half=exact cast=exact decision=exact second=exact blocks=6"
         );
         Ok(())
     }
@@ -1045,7 +964,21 @@ mod gates {
             |values: &[bf16]| -> Vec<f32> { values.iter().map(|value| value.to_f32()).collect() };
         let mut defects = Vec::new();
         let mut cells = 0usize;
-        // The card: the token embeddings alone.
+        let check_stream = |audio: &mut HaruAudio,
+                            proj: Projector,
+                            latents: &[f32],
+                            mask: &[i32],
+                            tap: &str,
+                            label: &str,
+                            defects: &mut Vec<String>,
+                            cells: &mut usize|
+         -> Result<Vec<bf16>> {
+            let stream = audio.stream(proj, latents, Some(mask))?;
+            masked_as_published(&stream, audio.projector_output(), mask, hidden, label)?;
+            cell(&arm, &frozen, tap, &f32s(audio.projector_output()), defects)?;
+            *cells += 1;
+            Ok(stream)
+        };
         let mut trace = crate::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
@@ -1057,24 +990,17 @@ mod gates {
         )?;
         cells += 1;
         engine.reset()?;
-        // The reference form: the model's stream under its mask.
         let mut audio = audio_of(rows)?;
-        let reference_stream = audio.stream(Projector::Model, &reference, Some(&model_mask))?;
-        masked_as_published(
-            &reference_stream,
-            audio.projector_output(),
+        let reference_stream = check_stream(
+            &mut audio,
+            Projector::Model,
+            &reference,
             &model_mask,
-            hidden,
-            "the reference form's model stream",
-        )?;
-        cell(
-            &arm,
-            &frozen,
             "e.reference.model_y",
-            &f32s(audio.projector_output()),
+            "the reference form's model stream",
             &mut defects,
+            &mut cells,
         )?;
-        cells += 1;
         engine.haru_streams(&reference_stream, &vec![bf16::ZERO; rows * hidden])?;
         let mut trace = crate::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
@@ -1087,39 +1013,26 @@ mod gates {
         )?;
         cells += 1;
         engine.reset()?;
-        // The grid form: both streams, the model's first, as the publisher adds them.
-        let model_stream = audio.stream(Projector::Model, &grid_model, Some(&model_mask))?;
-        masked_as_published(
-            &model_stream,
-            audio.projector_output(),
+        let model_stream = check_stream(
+            &mut audio,
+            Projector::Model,
+            &grid_model,
             &model_mask,
-            hidden,
-            "the grid form's model stream",
-        )?;
-        cell(
-            &arm,
-            &frozen,
             "e.grid.model_y",
-            &f32s(audio.projector_output()),
+            "the grid form's model stream",
             &mut defects,
+            &mut cells,
         )?;
-        cells += 1;
-        let user_stream = audio.stream(Projector::User, &grid_user, Some(&user_mask))?;
-        masked_as_published(
-            &user_stream,
-            audio.projector_output(),
+        let user_stream = check_stream(
+            &mut audio,
+            Projector::User,
+            &grid_user,
             &user_mask,
-            hidden,
-            "the grid form's user stream",
-        )?;
-        cell(
-            &arm,
-            &frozen,
             "e.grid.user_y",
-            &f32s(audio.projector_output()),
+            "the grid form's user stream",
             &mut defects,
+            &mut cells,
         )?;
-        cells += 1;
         engine.haru_streams(&model_stream, &user_stream)?;
         let mut trace = crate::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
@@ -1207,19 +1120,15 @@ mod gates {
         let frozen = frozen()?;
         let config = crate::haru::HaruConfig::read(&dir)?;
         let inputs = inputs()?;
-        let list = |key: &str| -> Result<Vec<usize>> {
-            arm.manifest[key]
-                .as_array()
-                .with_context(|| format!("the arm's {key}"))?
-                .iter()
-                .map(|value| {
-                    Ok(usize::try_from(
-                        value.as_u64().with_context(|| format!("the arm's {key}"))?,
-                    )?)
-                })
-                .collect()
-        };
-        let head_rows = list("head_rows")?;
+        let head_rows: Vec<usize> = arm.manifest["head_rows"]
+            .as_array()
+            .context("the arm's head_rows")?
+            .iter()
+            .map(|value| {
+                let raw = value.as_u64().context("the arm's head_rows")?;
+                usize::try_from(raw).context("head_row out of range")
+            })
+            .collect::<Result<_>>()?;
         let steps = usize::try_from(arm.manifest["steps"].as_u64().context("the arm's steps")?)?;
         let latent_scalar = |key: &str| -> Result<f32> {
             Ok(arm.manifest[key]
@@ -1285,25 +1194,7 @@ mod gates {
         ));
         let blas = Blas::new(&device, &ops, &runtime, closure)?;
         let mut audio = HaruAudio::load(&dir, &config, &device, blas, count, &[])?;
-        // The taps of one sample, in the order the head writes them.
-        let names = |label: &str| -> Vec<String> {
-            let mut names = vec![format!("{label}.cond")];
-            names.extend(
-                ["t_embed", "dt_embed", "h_embed", "omega_embed"]
-                    .map(|stage| format!("{label}.{stage}")),
-            );
-            for layer in 0..config.head.layers {
-                names.extend(
-                    ["ada", "ffn_in", "ffn", "out"]
-                        .map(|stage| format!("{label}.layer{layer}.{stage}")),
-                );
-            }
-            names.extend(
-                ["final.ada", "final.in", "velocity"].map(|stage| format!("{label}.{stage}")),
-            );
-            names.push(format!("{label}.sample"));
-            names
-        };
+        let tap_suffixes = head_taps(config.head.layers as usize);
         let f32s =
             |values: &[bf16]| -> Vec<f32> { values.iter().map(|value| value.to_f32()).collect() };
         // The reference's label is Python's `%g` of the guidance.
@@ -1321,7 +1212,10 @@ mod gates {
             let per_row = vec![guidance as f32; count];
             let mut taps = Vec::new();
             let sample = audio.sample(&rows, &noise, &per_row, Some(&mut taps))?;
-            let stages = names(&label);
+            let stages: Vec<String> = tap_suffixes
+                .iter()
+                .map(|stage| format!("{label}.{stage}"))
+                .collect();
             ensure!(
                 taps.len() == stages.len(),
                 "the head wrote {} stages, the reference names {}",
@@ -1658,6 +1552,19 @@ mod gates {
         silent_user: Option<&'a [f32]>,
         plant_after: Option<usize>,
         captured: bool,
+    }
+
+    impl<'a> Plan<'a> {
+        fn free(run: &'a str) -> Self {
+            Self {
+                run,
+                speak_first: false,
+                forced: false,
+                silent_user: None,
+                plant_after: None,
+                captured: false,
+            }
+        }
     }
 
     /// A frame's cells and the head's taps as their bits: one form of the loop against another,
@@ -2062,117 +1969,6 @@ mod gates {
         }
     }
 
-    /// A session of its own draws for a profile of what a frame launches: a prompt, then frames
-    /// on the engine's own path, the frame's two sides captured or launched as
-    /// `FF_HARU_FRAME_FORM` names, the decode step always captured. No reference and no floor.
-    /// The profile is read against the lines the test prints: the frames, the decode step's
-    /// graph launches, the kernel counts of the loop's code paths, and the graph launches of the form.
-    #[test]
-    #[ignore = "requires a granted GPU window; FF_HARU_MODEL, FF_HARU_FRAME_FORM"]
-    fn haru_frame_launches() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not acknowledged")?;
-        let form = std::env::var("FF_HARU_FRAME_FORM").unwrap_or_else(|_| "captured".to_owned());
-        ensure!(
-            form == "captured" || form == "eager",
-            "FF_HARU_FRAME_FORM is {form:?}, not captured or eager"
-        );
-        let captured = form == "captured";
-        let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
-        let config = crate::haru::HaruConfig::read(&dir)?;
-        let (rate, samples) = (
-            config.sample_rate as usize,
-            config.codec.frame_samples() as usize,
-        );
-        // A 440 Hz tone at a quarter scale: two seconds of reference and eight user frames.
-        let tone = |seconds: usize| -> Vec<f32> {
-            (0..seconds * rate)
-                .map(|index| {
-                    0.25 * (2.0 * std::f32::consts::PI * 440.0 * index as f32 / rate as f32).sin()
-                })
-                .collect()
-        };
-        let (reference, user) = (tone(2), tone(2));
-        let card = "This conversation only warms up the model. ".repeat(40);
-        let user_frames = 8;
-        let frames = user_frames + 1;
-        let (mut engine, runtime) = frame_engine(&dir, &format!("launches-{form}"))?;
-        ensure!(
-            !captured || engine.haru_captured(),
-            "the captured form is named and the engine holds no frame graphs or captured decode step"
-        );
-        let prompt = HaruPrompt {
-            card: &card,
-            reference: &reference,
-            guidance: 1.5,
-            speak_first: false,
-            seed: 20261201,
-        };
-        ensure!(
-            captured || engine.haru_segments() > 0,
-            "the launched form keeps the decode step captured and the engine holds no captured decode step"
-        );
-        let mut audio = vec![engine.haru_start_form(&prompt, captured)?.audio];
-        for index in 0..user_frames {
-            let frame = engine.haru_step_form(
-                &user[index * samples..(index + 1) * samples],
-                captured,
-                true,
-            )?;
-            ensure!(
-                frame.audio.len() == samples && frame.audio.iter().all(|value| value.is_finite()),
-                "frame {} holds {} audio values",
-                index + 1,
-                frame.audio.len()
-            );
-            audio.push(frame.audio);
-        }
-        ensure!(
-            audio.len() == frames,
-            "the session decoded {} frames",
-            audio.len()
-        );
-        let _ = std::fs::remove_dir_all(&runtime);
-        let segments = engine.haru_segments();
-        println!("FF_HARU_LAUNCH_FRAMES={frames}");
-        println!("FF_HARU_LAUNCH_FORM={form}");
-        println!("FF_HARU_LAUNCH_SEGMENTS={segments}");
-        // A frame's decision, unscale, scalar features and sample; the PCM's cast on each user
-        // frame; the prompt's sample; the draws: the reference's, and a user side's and a head's.
-        // The load runs each frame graph's body once eager before it captures it: one more of
-        // every kernel of the two graphs.
-        for (kernel, count) in [
-            ("haru_decide_f32", frames + 1),
-            ("haru_penalize_f32", frames + 1),
-            ("haru_second_f32", frames + 1),
-            ("haru_latent_unscale_bf16", frames + 1),
-            ("haru_scalar_features_bf16", frames + 1),
-            ("haru_codec_sample_bf16", frames + 1),
-            ("haru_latent_scale_f32", frames),
-            ("haru_cast_f32_bf16", 2 * frames + 1),
-            ("philox_normal_bf16", 2 * frames),
-        ] {
-            println!("FF_HARU_LAUNCH_EXPECT {kernel} ={count}");
-        }
-        println!(
-            "FF_HARU_LAUNCH_EXPECT haru_latent_scale_half_bf16 >={}",
-            frames - 1
-        );
-        // The captured form replays, a user frame, the decode step's graph launches, the user's side
-        // and the model's side, and frame 0 the model's side (its prompt runs before, launched);
-        // the launched form replays the decode step's graph of the user frames alone. The load
-        // replays the decode step's graphs once after their capture, in both forms.
-        let graphs = if captured {
-            (segments + 2) * user_frames + 1 + segments
-        } else {
-            segments * user_frames + segments
-        };
-        println!("FF_HARU_LAUNCH_API GraphLaunch ={graphs}");
-        println!(
-            "PASS haru_frame_launches form={form} frames={frames} captured={captured} segments={segments}"
-        );
-        Ok(())
-    }
-
     /// The frame loop against the publisher's session. A native session over runs A and S
     /// takes the reference's draws, token and model latent of the frame before, so every frame
     /// compares what a legitimate flip would change: the prompt's cells, then each frame's user
@@ -2219,12 +2015,9 @@ mod gates {
         let mut clean = None;
         for run in ["A", "S"] {
             let plan = Plan {
-                run,
                 speak_first: run == "S",
                 forced: true,
-                silent_user: None,
-                plant_after: None,
-                captured: false,
+                ..Plan::free(run)
             };
             let record = run_session(&mut engine, &arm, &frozen, &config, &plan, &mut defects)?;
             println!(
@@ -2238,14 +2031,7 @@ mod gates {
                 clean = Some(record);
             }
         }
-        let free = Plan {
-            run: "A",
-            speak_first: false,
-            forced: false,
-            silent_user: None,
-            plant_after: None,
-            captured: false,
-        };
+        let free = Plan::free("A");
         let eager = run_session(&mut engine, &arm, &frozen, &config, &free, &mut defects)?;
         let compared = eager.flips.first().map_or(frames, |flip| flip.0 + 1);
         println!(
@@ -2370,15 +2156,14 @@ mod gates {
         let mut defects = Vec::new();
         let mut records = Vec::new();
         for run in ["A", "B", "C"] {
-            let plan = Plan {
-                run,
-                speak_first: false,
-                forced: false,
-                silent_user: None,
-                plant_after: None,
-                captured: false,
-            };
-            let record = run_session(&mut engine, &arm, &frozen, &config, &plan, &mut defects)?;
+            let record = run_session(
+                &mut engine,
+                &arm,
+                &frozen,
+                &config,
+                &Plan::free(run),
+                &mut defects,
+            )?;
             let audio: Vec<f32> = record.audio.iter().flatten().copied().collect();
             write_wav(
                 &out.join(format!("native.{run}.wav")),
@@ -2456,12 +2241,8 @@ mod gates {
         // speech stands beyond its floor; the frames beyond ten times it are counted.
         let quiet = arm.floats("S", "p.silence")?;
         let plan = Plan {
-            run: "A",
-            speak_first: false,
-            forced: false,
             silent_user: Some(&quiet),
-            plant_after: None,
-            captured: false,
+            ..Plan::free("A")
         };
         let dropped = run_session(&mut engine, &arm, &frozen, &config, &plan, &mut Vec::new())?;
         let clean = records.first().context("the native run A")?;

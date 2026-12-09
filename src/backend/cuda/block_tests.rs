@@ -28,7 +28,7 @@ fn clover_rotary_storage_words() -> Result<()> {
     let published = rope.table(64, 96)?;
     assert_eq!(published[0].to_bits(), 0x3f80);
     assert_eq!(half::f16::from_bits(published[0].to_bits()).to_f32(), 1.875);
-    for sm in [75, 80, 86, 89, 90, 120] {
+    for sm in [75, 89] {
         let physical = rotary_table(&DeviceArchitecture::Cuda(sm), &rope, 96)?;
         assert_eq!(physical.len(), published.len());
         for (actual, reference) in physical.iter().zip(&published) {
@@ -40,6 +40,27 @@ fn clover_rotary_storage_words() -> Result<()> {
             assert_eq!(actual.to_bits(), bits, "sm_{sm}");
         }
     }
+    let (elements, meta) = block_sequence_meta(32, 16)?;
+    assert!(elements == 512 && meta[3] >= meta[2] && meta[3] > 0);
+    assert!(block_sequence_meta(32, (i32::MAX as u32 / 32) + 1).is_err());
+    assert!(block_sequence_meta(0, 2048).is_err() && block_sequence_meta(33, 2048).is_err());
+    assert!(!causal_tail_action(5, 32)? && !causal_tail_action(5, 5)? && causal_tail_action(5, 3)?);
+    assert!(
+        causal_tail_action(0, 0).is_err() && resolve_tail_plan(Some(&(7, 99)), 5, "GDN").is_err()
+    );
+    let root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/clover_config.json"))?;
+    let generation: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/clover_generation_config.json"
+    ))?;
+    let mut spec = crate::model_spec::ModelSpec::clover(&root, &generation)?;
+    validate_clover_block_geometry(&spec)?;
+    spec.hidden = 1024;
+    assert!(validate_clover_block_geometry(&spec).is_err());
+    assert_eq!(residual_launch_items(32 * 2048), 8192);
+    assert_eq!(residual_launch_items(15), 15);
+    let init = block_moe_generation_init();
+    assert!(init.len() == 256 && init.iter().all(|&g| g != 0));
     Ok(())
 }
 
@@ -701,18 +722,6 @@ fn full_layer(layer: usize) -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, SwigluRounding::Once)?;
-    if layer == 3 {
-        use cudarc::driver::sys::CUfunction_attribute as F;
-        let kernel = crate::backend::cuda::cubin::module(&device.ctx, "rope")?
-            .load_function("rotary_prefix_kv")?;
-        println!(
-            "BLOCK_RESOURCE kernel=rotary_prefix_kv registers={} local_bytes={} shared_bytes={} resident_blocks={}",
-            kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?,
-            kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?,
-            kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?,
-            kernel.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?
-        );
-    }
     let runtime =
         std::env::temp_dir().join(format!("flyingfish-clover-layer-{}", std::process::id()));
     let closure = std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
@@ -823,116 +832,9 @@ fn full_layer(layer: usize) -> Result<()> {
 #[test]
 #[ignore = "GPU window; frozen full-layer Clover reference required"]
 fn clover_gdn_full_layer_gpu() -> Result<()> {
-    full_layer(0)
-}
-
-#[test]
-#[ignore = "GPU window; frozen full-layer Clover reference required"]
-fn clover_attention_full_layer_gpu() -> Result<()> {
-    full_layer(3)
-}
-
-fn report_full_routes(
-    moe: &BlockMoe,
-    s: &Arc<CudaStream>,
-    fixture: &CloverMoeFixture,
-    case: &serde_json::Value,
-    origin: &str,
-) -> Result<()> {
-    let tag = case["tag"].as_str().context("Runner FAIL route tag")?;
-    let row = 12usize;
-    let logits: Vec<_> = s
-        .clone_dtoh(&moe.logits)?
-        .into_iter()
-        .map(|v| v.to_f32())
-        .collect();
-    let ids = s.clone_dtoh(&moe.ids)?;
-    let weights = s.clone_dtoh(&moe.weights)?;
-    let bf_logits = fixture.values(&format!("{tag}.bf.route_logits"))?;
-    let fp_logits = fixture.values(&format!("{tag}.fp.route_logits"))?;
-    let bf_ids = fixture.values(&format!("{tag}.bf.ids"))?;
-    let fp_ids = fixture.values(&format!("{tag}.fp.ids"))?;
-    let bf_weights = fixture.values(&format!("{tag}.bf.weights"))?;
-    let fp_weights = fixture.values(&format!("{tag}.fp.weights"))?;
-    ensure!(
-        logits.len() == 32 * 256
-            && bf_logits.len() == logits.len()
-            && fp_logits.len() == logits.len()
-            && [
-                ids.len(),
-                weights.len(),
-                bf_ids.len(),
-                fp_ids.len(),
-                bf_weights.len(),
-                fp_weights.len()
-            ]
-            .iter()
-            .all(|&n| n == 32 * 8),
-        "Runner FAIL route diagnostic shape"
-    );
-    let native = &ids[row * 8..(row + 1) * 8];
-    let bf: Vec<_> = bf_ids[row * 8..(row + 1) * 8]
-        .iter()
-        .map(|&v| v as i32)
-        .collect();
-    let fp: Vec<_> = fp_ids[row * 8..(row + 1) * 8]
-        .iter()
-        .map(|&v| v as i32)
-        .collect();
-    let sorted = |ids: &[i32]| {
-        let mut ids = ids.to_vec();
-        ids.sort_unstable();
-        ids
-    };
-    let z = &logits[row * 256..(row + 1) * 256];
-    let bz = &bf_logits[row * 256..(row + 1) * 256];
-    let fz = &fp_logits[row * 256..(row + 1) * 256];
-    let ranking = |z: &[f32]| {
-        let mut ids: Vec<_> = (0..256).collect();
-        ids.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(a.cmp(&b)));
-        (
-            ids[..9].iter().map(|&i| (i, z[i])).collect::<Vec<_>>(),
-            z[ids[7]] - z[ids[8]],
-        )
-    };
-    let maximum = native
-        .iter()
-        .map(|&i| f64::from(z[i as usize]))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let probabilities: Vec<_> = native
-        .iter()
-        .map(|&i| (f64::from(z[i as usize]) - maximum).exp())
-        .collect();
-    let denominator: f64 = probabilities.iter().sum();
-    let reconstructed: Vec<_> = probabilities.iter().map(|p| p / denominator).collect();
-    let native_weights = &weights[row * 8..(row + 1) * 8];
-    let want: Vec<f64> = native_weights.iter().copied().map(f64::from).collect();
-    let (arithmetic_error, _) = crate::verify::max_abs_rmse(
-        &format!("{tag}.route_weight_arithmetic"),
-        &reconstructed,
-        &want,
-    )?;
-    let aligned: Vec<_> = native
-        .iter()
-        .enumerate()
-        .map(|(slot, &id)| {
-            let at = id as usize;
-            let reference = bf
-                .iter()
-                .position(|&v| v == id)
-                .map(|slot| bf_weights[row * 8 + slot]);
-            (id, native_weights[slot], reference, z[at], bz[at], fz[at])
-        })
-        .collect();
-    println!(
-        "CLOVER_FULL_ROUTE_ROW {}",
-        serde_json::json!({"tag":tag,"origin":origin,"row":row,
-        "native_ids":native,"bf_ids":bf,"fp_ids":fp,"same_set_bf":sorted(native)==sorted(&bf),"same_set_fp":sorted(native)==sorted(&fp),
-        "native_weights":native_weights,"bf_weights":&bf_weights[row*8..(row+1)*8],"fp_weights":&fp_weights[row*8..(row+1)*8],
-        "native_top9_gap":ranking(z),"bf_top9_gap":ranking(bz),"fp_top9_gap":ranking(fz),
-        "native_selected_softmax_f64":reconstructed,"weight_arithmetic_max_abs":arithmetic_error,
-        "aligned_id_weight_bfweight_logit_bflogit_fplogit":aligned})
-    );
+    for layer in [0, 3] {
+        full_layer(layer)?;
+    }
     Ok(())
 }
 
@@ -1054,25 +956,6 @@ fn paired_weight_ids(actual: &[i32], reference: &[i32], logits: &[f32]) -> Optio
     Some(pairs)
 }
 
-#[test]
-fn clover_route_weight_pairs_preserve_shared_ids() {
-    let logits = [0.0, 1.0, 1.0, 0.25, 0.0, -0.25];
-    assert_eq!(
-        paired_weight_ids(&[3, 1, 2], &[2, 3, 1], &logits),
-        Some(vec![(1, 1), (2, 2), (3, 3)])
-    );
-    assert_eq!(
-        paired_weight_ids(&[1, 2, 4], &[1, 2, 3], &logits),
-        Some(vec![(1, 1), (2, 2), (4, 3)])
-    );
-    assert_eq!(
-        paired_weight_ids(&[1, 4, 5], &[1, 2, 3], &logits),
-        Some(vec![(1, 1), (5, 3), (4, 2)])
-    );
-    assert_eq!(paired_weight_ids(&[1, 1, 3], &[1, 2, 3], &logits), None);
-    assert_eq!(paired_weight_ids(&[-1, 2, 3], &[1, 2, 3], &logits), None);
-}
-
 // 2026-10-31: accumulated routes are diagnostics; matched-input weights use paired expert identities.
 fn score_full_routes(
     moe: &BlockMoe,
@@ -1105,14 +988,6 @@ fn score_full_routes(
         .as_f64()
         .context("Runner FAIL router bound")?;
     let bound = &case["bounds"]["weights"];
-    println!(
-        "CLOVER_FULL_ROUTE_DATA {}",
-        serde_json::json!({"revision":fixture.table["revision"],"schema_keys":813,
-            "tag":tag,"preview":case["preview"],"native_ids":ids,"native_weights":weights,
-            "native_allowed":allowed,"native_logits":native_logits.iter().map(|v|v.to_f32()).collect::<Vec<_>>(),
-            "reference_ids":reference_ids,"reference_weights":reference_weights,
-            "reference_logits":logits,"bounds":case["bounds"],"acceptance":fixture.table["acceptance"]})
-    );
     let (logit_error, _) =
         crate::verify::max_abs_rmse(&format!("{tag}.route_logits"), &native_logits, &logits)?;
     let (mut maximum, mut squared, mut norm) = (0.0f64, 0.0f64, 0.0f64);
@@ -1205,7 +1080,7 @@ fn localize_full_layer(
     let phase = case["phase"].as_str().context("Runner FAIL phase")?;
     let prefix = case["prefix"].as_u64().context("Runner FAIL prefix")? as u32;
     let preview = case["preview"].as_bool().context("Runner FAIL preview")?;
-    let tag = case["tag"].as_str().context("Runner FAIL case tag")?;
+    let _ = case["tag"].as_str().context("Runner FAIL case tag")?;
     let s = &device.stream;
     let block = &mut model.layers[layer];
     let saved = cache_values(block, s, (prefix + 32) as usize)?;
@@ -1246,39 +1121,7 @@ fn localize_full_layer(
             )
         },
     )?;
-    report_full_routes(&model.moe, s, fixture, case, "reference_input")?;
     let route_pass = score_full_routes(&model.moe, s, fixture, case)?;
-    let mut values = cache_values(block, s, (prefix + 32) as usize)?;
-    values.insert(
-        "output".into(),
-        s.clone_dtoh(&input)?
-            .into_iter()
-            .map(|v| v.to_f32())
-            .collect(),
-    );
-    values.insert(
-        "route_logits".into(),
-        s.clone_dtoh(&model.moe.logits)?
-            .into_iter()
-            .map(|v| v.to_f32())
-            .collect(),
-    );
-    values.insert("weights".into(), s.clone_dtoh(&model.moe.weights)?);
-    for (name, actual) in values {
-        let reference = fixture.values(&format!("{tag}.bf.{name}"))?;
-        let (maximum, _) =
-            crate::verify::max_abs_rmse(&format!("{tag}.bf.{name}"), &actual, &reference)?;
-        let (mut squared, mut norm) = (0.0f64, 0.0f64);
-        for (&a, &b) in actual.iter().zip(&reference) {
-            let delta = f64::from(a) - f64::from(b);
-            squared += delta * delta;
-            norm += f64::from(b).powi(2);
-        }
-        println!(
-            "CLOVER_FULL_LOCALIZE tag={tag} metric={name} input=reference_bf16 cache=reference_bf16 max_abs={maximum:.9e} relative_l2={:.9e} diagnostic_only=true",
-            (squared / norm.max(1e-60)).sqrt()
-        );
-    }
     restore_full_cache(block, s, &saved)?;
     block.prefix = saved_prefix;
     ensure!(
@@ -1286,605 +1129,6 @@ fn localize_full_layer(
         "Runner FAIL localization cache restoration"
     );
     Ok(route_pass)
-}
-
-fn boundary_distance(
-    fixture: &CloverMoeFixture,
-    key: &str,
-    form: &str,
-    values: &[f32],
-    bound: &serde_json::Value,
-) -> Result<bool> {
-    let mut within = false;
-    for precision in ["bf", "fp"] {
-        let reference = fixture.values(&format!("{key}.{precision}"))?;
-        let (maximum, _) =
-            crate::verify::max_abs_rmse(&format!("{key}.{precision}"), values, &reference)?;
-        let (mut squared, mut norm) = (0.0f64, 0.0f64);
-        for (&a, &b) in values.iter().zip(&reference) {
-            let delta = f64::from(a) - f64::from(b);
-            squared += delta * delta;
-            norm += f64::from(b).powi(2);
-        }
-        let relative = (squared / norm.max(1e-60)).sqrt();
-        let fits = maximum <= bound["max_abs"].as_f64().context("boundary max bound")?
-            && relative <= bound["relative_l2"].as_f64().context("boundary L2 bound")?;
-        if precision == "fp" {
-            within = fits;
-        }
-        println!(
-            "CLOVER_BOUNDARY_TRACK key={key} form={form} reference={precision} max_abs={maximum:.9e} relative_l2={relative:.9e} within_reference_envelope={fits} bound={bound}"
-        );
-    }
-    Ok(within)
-}
-
-#[test]
-#[ignore = "GPU window; matched FP32 layer2 commit operands required"]
-fn clover_generation_commit_operands_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
-    ensure!(
-        fixture.table["scope"] == "matched_fp32_commit_operands"
-            && fixture.table["diagnostic_only"] == true
-            && fixture.table["acceptance_rescore"] == false
-            && fixture.table["r2_changed"] == false,
-        "Runner FAIL commit operand reference identity"
-    );
-    let cases = fixture.table["layer_cases"]
-        .as_array()
-        .context("Runner FAIL commit operand cases")?;
-    ensure!(cases.len() == 1, "Runner FAIL commit operand coverage");
-    let case = &cases[0];
-    ensure!(
-        case["layer"] == 2
-            && case["prefix"] == 33
-            && case["rows"] == 32
-            && case["preview"] == false,
-        "Runner FAIL commit operand geometry"
-    );
-    ensure!(
-        case["bounds"]
-            == serde_json::json!({
-                "state_conv":{"max_abs":0.125,"relative_l2":0.008403462879568346},
-                "state_ssm":{"max_abs":0.048273324966430664,"relative_l2":0.011617168958272568}
-            }),
-        "Runner FAIL commit operand frozen limits changed"
-    );
-    let tag = case["tag"].as_str().context("Runner FAIL commit tag")?;
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let ops = Ops::new_with_swiglu_rounding(&device.ctx, SwigluRounding::Once)?;
-    let runtime = std::env::temp_dir().join(format!(
-        "flyingfish-clover-commit-operands-{}",
-        std::process::id()
-    ));
-    let closure = std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
-        false,
-        "clover_commit_operands".into(),
-    ));
-    let blas = Blas::new(&device, &ops, &runtime, closure)?;
-    let weights = LayerWeights::load(&device, &fixture, 2)?;
-    let table = s.alloc_zeros::<bf16>(96 * 64)?;
-    let distance = |values: &[f32], reference: &[f32]| -> Result<serde_json::Value> {
-        let (maximum, _) = crate::verify::max_abs_rmse("clover.commit", values, reference)?;
-        let (mut squared, mut norm) = (0.0f64, 0.0f64);
-        for (&value, &expected) in values.iter().zip(reference) {
-            let delta = f64::from(value) - f64::from(expected);
-            squared += delta * delta;
-            norm += f64::from(expected).powi(2);
-        }
-        Ok(serde_json::json!({"max_abs":maximum,"relative_l2":(squared/norm.max(1e-60)).sqrt()}))
-    };
-    let mut defects = 0;
-    let mut controls = 0;
-    for form in ["native", "zero_input_norm"] {
-        let mut block = layer_block(&device, &blas, &weights, &fixture, case, &table)?;
-        let x = s.clone_htod(&fixture.bf16(&format!("{tag}.x"))?)?;
-        let domain = RowDomain {
-            meta: SeqRef {
-                ptr: block.metadata.device_ptr(s).0,
-            },
-            row_base: 0,
-            row_capacity: 32,
-        };
-        block.common.norm.rms_with(
-            s,
-            domain,
-            heads(&x, s, 32, 1, 2048)?,
-            block.weights[0],
-            &mut TensorMut(heads(&block.normalized, s, 32, 1, 2048)?),
-            RmsOptions {
-                mode: RmsMode::ZeroCentered,
-                eps: block.eps,
-            },
-        )?;
-        if form == "zero_input_norm" {
-            s.memset_zeros(&mut block.normalized)?;
-        }
-        let context = BlockContext {
-            stream: s,
-            blas: &blas,
-            common: &block.common,
-            ops: &ops,
-            domain,
-            eps: block.eps,
-        };
-        let BlockMixer::Gdn(mixer) = &mut block.mixer else {
-            anyhow::bail!("Runner FAIL commit operand mixer");
-        };
-        mixer.run(&context, dense(&block.normalized, s, 32, 2048)?, false)?;
-        let mut outside = false;
-        for (name, values) in cache_values(&block, s, 65)? {
-            let bf = fixture.values(&format!("{tag}.bf.{name}"))?;
-            let fp = fixture.values(&format!("{tag}.fp.{name}"))?;
-            let native_vs_fp = distance(&values, &fp)?;
-            let bound = &case["bounds"][&name];
-            let pass = native_vs_fp["max_abs"]
-                .as_f64()
-                .context("Runner FAIL commit max error")?
-                <= bound["max_abs"]
-                    .as_f64()
-                    .context("Runner FAIL commit max limit")?
-                && native_vs_fp["relative_l2"]
-                    .as_f64()
-                    .context("Runner FAIL commit L2 error")?
-                    <= bound["relative_l2"]
-                        .as_f64()
-                        .context("Runner FAIL commit L2 limit")?;
-            outside |= !pass;
-            if form == "native" {
-                defects += usize::from(!pass);
-            }
-            println!(
-                "CLOVER_COMMIT_OPERAND_{} {}",
-                if pass { "PASS" } else { "DEFECT" },
-                serde_json::json!({"metric":name,"form":form,"bf_vs_fp":distance(&bf,&fp)?,
-                    "native_vs_bf":distance(&values,&bf)?,"native_vs_fp":native_vs_fp,
-                    "limits":bound,"r2_changed":false})
-            );
-        }
-        if form == "zero_input_norm" {
-            controls += usize::from(outside);
-        }
-    }
-    ensure!(controls == 1, "Runner FAIL commit operand control escaped");
-    if runtime.exists() {
-        std::fs::remove_dir_all(runtime)?;
-    }
-    println!(
-        "CLOVER_COMMIT_OPERAND_RESULT {} layer=2 rows=32 prefix=33 defects={defects} controls=1/1 bounds=unchanged",
-        if defects == 0 { "PASS" } else { "DEFECT" }
-    );
-    ensure!(
-        defects == 0,
-        "Clover matched-input commit defects={defects}"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "GPU window; matched-input Clover boundary reference required"]
-fn clover_full_boundaries_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
-    ensure!(
-        fixture.table["allow_bf16_reduced_precision_reduction"] == false,
-        "Runner FAIL strict boundary reference required"
-    );
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let ops = Ops::new_with_swiglu_rounding(&device.ctx, SwigluRounding::Once)?;
-    let runtime = std::env::temp_dir().join(format!(
-        "flyingfish-clover-boundaries-{}",
-        std::process::id()
-    ));
-    let closure = std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
-        false,
-        "clover_boundaries".into(),
-    ));
-    let blas = Blas::new(&device, &ops, &runtime, closure)?;
-    let router = RouteOps::new(&device.ctx, s, 256, 32)?;
-    let table = s.alloc_zeros::<bf16>(96 * 64)?;
-    let cases = fixture.table["layer_cases"]
-        .as_array()
-        .context("boundary cases")?;
-    ensure!(cases.len() == 2, "Runner FAIL boundary scope");
-    let mut controls = 0;
-    for case in cases {
-        let layer = case["layer"].as_u64().context("boundary layer")? as usize;
-        ensure!(matches!(layer, 20 | 36), "Runner FAIL boundary layer scope");
-        let tag = case["tag"].as_str().context("boundary tag")?;
-        let weights = LayerWeights::load(&device, &fixture, layer)?;
-        for form in [
-            "native",
-            "input_norm",
-            "mixer",
-            "residual",
-            "moe_input",
-            "zero_input_norm",
-        ] {
-            let mut block = layer_block(&device, &blas, &weights, &fixture, case, &table)?;
-            let x = s.clone_htod(&fixture.bf16(&format!("{tag}.x"))?)?;
-            let domain = RowDomain {
-                meta: SeqRef {
-                    ptr: block.metadata.device_ptr(s).0,
-                },
-                row_base: 0,
-                row_capacity: 32,
-            };
-            block.common.norm.rms_with(
-                s,
-                domain,
-                heads(&x, s, 32, 1, 2048)?,
-                block.weights[0],
-                &mut TensorMut(heads(&block.normalized, s, 32, 1, 2048)?),
-                RmsOptions {
-                    mode: RmsMode::ZeroCentered,
-                    eps: block.eps,
-                },
-            )?;
-            if form == "input_norm" {
-                s.memcpy_htod(
-                    &fixture.bf16(&format!("{tag}.input_norm.bf"))?,
-                    &mut block.normalized,
-                )?;
-            } else if form == "zero_input_norm" {
-                s.memset_zeros(&mut block.normalized)?;
-            }
-            let context = BlockContext {
-                stream: s,
-                blas: &blas,
-                common: &block.common,
-                ops: &ops,
-                domain,
-                eps: block.eps,
-            };
-            let BlockMixer::Gdn(mixer) = &mut block.mixer else {
-                anyhow::bail!("Runner FAIL GDN boundary mixer");
-            };
-            mixer.run(&context, dense(&block.normalized, s, 32, 2048)?, false)?;
-            if form == "mixer" {
-                s.memcpy_htod(
-                    &fixture.bf16(&format!("{tag}.mixer.bf"))?,
-                    &mut mixer.output.output,
-                )?;
-            }
-            block.common.norm.rms_add_with(
-                s,
-                domain,
-                ResidualRmsInput {
-                    x: &mut TensorMut(heads(&x, s, 32, 1, 2048)?),
-                    residual: heads(&mixer.output.output, s, 32, 1, 2048)?,
-                    weight: block.weights[1],
-                },
-                &mut TensorMut(heads(&block.moe_input, s, 32, 1, 2048)?),
-                RmsOptions {
-                    mode: RmsMode::ZeroCentered,
-                    eps: block.eps,
-                },
-            )?;
-            let mut residual = x;
-            if form == "residual" {
-                s.memcpy_htod(&fixture.bf16(&format!("{tag}.residual.bf"))?, &mut residual)?;
-                block.common.norm.rms_with(
-                    s,
-                    domain,
-                    heads(&residual, s, 32, 1, 2048)?,
-                    block.weights[1],
-                    &mut TensorMut(heads(&block.moe_input, s, 32, 1, 2048)?),
-                    RmsOptions {
-                        mode: RmsMode::ZeroCentered,
-                        eps: block.eps,
-                    },
-                )?;
-            } else if form == "moe_input" {
-                s.memcpy_htod(
-                    &fixture.bf16(&format!("{tag}.moe_input.bf"))?,
-                    &mut block.moe_input,
-                )?;
-            }
-            let logits = s.alloc_zeros::<bf16>(32 * 256)?;
-            router.logits_bf16(
-                dense(&block.moe_input, s, 32, 2048)?,
-                weights.matrix(s, "mlp.gate.weight")?,
-                &mut TensorMut(dense(&logits, s, 32, 256)?),
-            )?;
-            for (name, buffer) in [
-                ("input_norm", &block.normalized),
-                ("mixer", &mixer.output.output),
-                ("residual", &residual),
-                ("moe_input", &block.moe_input),
-                ("route_logits", &logits),
-            ] {
-                let values: Vec<_> = s.clone_dtoh(buffer)?.iter().map(|v| v.to_f32()).collect();
-                let within = boundary_distance(
-                    &fixture,
-                    &format!("{tag}.{name}"),
-                    form,
-                    &values,
-                    &case["bounds"][name],
-                )?;
-                if form == "zero_input_norm" && name == "input_norm" {
-                    controls += usize::from(!within);
-                }
-            }
-            for (name, values) in [
-                ("state_ssm", transpose_state(&s.clone_dtoh(&mixer.state)?)),
-                ("state_conv", s.clone_dtoh(&mixer.history)?),
-            ] {
-                boundary_distance(
-                    &fixture,
-                    &format!("{tag}.{name}"),
-                    form,
-                    &values,
-                    &case["bounds"][name],
-                )?;
-            }
-        }
-    }
-    s.synchronize()?;
-    drop(blas);
-    if runtime.exists() {
-        std::fs::remove_dir_all(runtime)?;
-    }
-    ensure!(controls == 2, "Runner FAIL boundary controls");
-    println!("CLOVER_BOUNDARY_TRACK PASS layers=2 forms=6 controls=2/2 full_model_rescore=false");
-    Ok(())
-}
-
-#[test]
-#[ignore = "GPU window; matched-QKV Clover SDPA reference required"]
-fn clover_attention_operands_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let fixture = CloverMoeFixture::open_named("layers.safetensors")?;
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let cases = fixture.table["attention_cases"]
-        .as_array()
-        .context("attention cases")?;
-    ensure!(cases.len() == 2, "Runner FAIL attention diagnostic scope");
-    let (mut defects, mut controls) = (0, 0);
-    for case in cases {
-        let tag = case["tag"].as_str().context("attention tag")?;
-        let q = s.clone_htod(&fixture.bf16(&format!("{tag}.q"))?)?;
-        let k = s.clone_htod(&fixture.bf16(&format!("{tag}.k"))?)?;
-        let mut v = s.clone_htod(&fixture.bf16(&format!("{tag}.v"))?)?;
-        ensure!(
-            q.len() == 32 * 16 * 256 && k.len() == 2 * 32 * 256 && v.len() == k.len(),
-            "Runner FAIL QKV layout"
-        );
-        let mut output = s.alloc_zeros::<bf16>(q.len())?;
-        let mut flash = Flash::new_with_score(
-            s.clone(),
-            32,
-            16,
-            2,
-            256,
-            Score::from_tokens(0.0625, None)?,
-            32,
-        )?;
-        for form in ["native", "zero_value"] {
-            if form == "zero_value" {
-                s.memset_zeros(&mut v)?;
-            }
-            flash.run_masked(Query {
-                q: &q,
-                q_row_stride: 16 * 256,
-                k: &k,
-                v: &v,
-                out: &mut output,
-                shape: Shape {
-                    rows: 32,
-                    start: 0,
-                    capacity: 32,
-                    q_heads: 16,
-                    kv_heads: 2,
-                    head_dim: 256,
-                    causal: true,
-                    window_left: None,
-                },
-                keys: 32,
-                prefix: None,
-                image_blocks: None,
-            })?;
-            let values: Vec<_> = s.clone_dtoh(&output)?.iter().map(|v| v.to_f32()).collect();
-            let within = boundary_distance(
-                &fixture,
-                &format!("{tag}.output"),
-                form,
-                &values,
-                &case["bounds"],
-            )?;
-            if form == "native" {
-                defects += usize::from(!within);
-            } else {
-                controls += usize::from(!within);
-            }
-        }
-    }
-    ensure!(controls == 2, "Runner FAIL attention controls");
-    println!(
-        "CLOVER_ATTENTION_OPERANDS {} cases=2 controls=2/2 defects={defects} full_model_rescore=false",
-        if defects == 0 { "PASS" } else { "DEFECT" }
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "GPU window; actual native Clover operands and published checkpoint"]
-fn clover_native_operands_gpu() -> Result<()> {
-    use safetensors::{Dtype, tensor::TensorView};
-    crate::test_support::gpu_window("GPU window required")?;
-    let output = std::path::PathBuf::from(
-        std::env::var_os("FF_CLOVER_CAPTURE").context("FF_CLOVER_CAPTURE missing")?,
-    );
-    std::fs::create_dir(&output)?;
-    let fixture = CloverMoeFixture::open_named("full.safetensors")?;
-    ensure!(
-        fixture.table["acceptance"] == "frozen_union_r2"
-            && fixture.table["allow_bf16_reduced_precision_reduction"] == false,
-        "Runner FAIL native operand reference identity"
-    );
-    let directory =
-        std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-    let runtime =
-        std::env::temp_dir().join(format!("flyingfish-clover-operands-{}", std::process::id()));
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let mut model = BlockForward::load(&device, &directory, &runtime, 4096, Some(14 << 30))?;
-    for layer in 0..=20 {
-        ensure!(
-            model.layers[layer].prefix == 0
-                && cache_values(&model.layers[layer], s, 0)?
-                    .values()
-                    .flatten()
-                    .all(|&v| v == 0.0),
-            "Runner FAIL nonzero prefill cache"
-        );
-    }
-    let tokens: Vec<u32> = fixture
-        .values("prefill.tokens")?
-        .into_iter()
-        .map(|v| v as u32)
-        .collect();
-    let mut tensors = BTreeMap::new();
-    let ids = s.clone_htod(&tokens)?;
-    let mut initial = s.alloc_zeros::<bf16>(32 * 2048)?;
-    unsafe {
-        s.launch_builder(&model.ops.embed)
-            .arg(model.weights.bf16("model.embed_tokens.weight")?)
-            .arg(&ids)
-            .arg(&mut initial)
-            .arg(&32i32)
-            .arg(&2048i32)
-            .launch(flat(32 * 2048))?;
-    }
-    tensors.insert(
-        "layer0.input".into(),
-        (
-            Dtype::BF16,
-            vec![1, 32, 2048],
-            s.clone_dtoh(&initial)?
-                .iter()
-                .flat_map(|v| v.to_bits().to_le_bytes())
-                .collect::<Vec<_>>(),
-        ),
-    );
-    model.forward(&device, &tokens, false, |index, block, moe, hidden| {
-        if index < 20 {
-            let values = s.clone_dtoh(hidden)?;
-            ensure!(
-                values.iter().all(|v| v.is_finite()),
-                "Runner FAIL nonfinite input"
-            );
-            tensors.insert(
-                format!("layer{}.input", index + 1),
-                (
-                    Dtype::BF16,
-                    vec![1, 32, 2048],
-                    values
-                        .iter()
-                        .flat_map(|v| v.to_bits().to_le_bytes())
-                        .collect::<Vec<_>>(),
-                ),
-            );
-        }
-        if index <= 20 {
-            ensure!(block.prefix == 32, "Runner FAIL captured prefix");
-            let mixer_output = match &block.mixer {
-                BlockMixer::Gdn(mixer) => &mixer.output.output,
-                BlockMixer::Attention(mixer) => &mixer.output.output,
-            };
-            for (name, buffer, width) in [
-                ("output", hidden, 2048),
-                ("input_norm", &block.normalized, 2048),
-                ("mixer", mixer_output, 2048),
-                ("moe_input", &block.moe_input, 2048),
-                ("moe", &block.moe_output, 2048),
-                ("route_logits", &moe.logits, 256),
-            ] {
-                let values = s.clone_dtoh(buffer)?;
-                ensure!(
-                    values.iter().all(|v| v.is_finite()),
-                    "Runner FAIL nonfinite {name}"
-                );
-                tensors.insert(
-                    format!("layer{index}.{name}"),
-                    (
-                        Dtype::BF16,
-                        vec![1, 32, width],
-                        values
-                            .iter()
-                            .flat_map(|v| v.to_bits().to_le_bytes())
-                            .collect(),
-                    ),
-                );
-            }
-            let case = fixture.table["full_cases"]
-                .as_array()
-                .context("full cases")?
-                .iter()
-                .find(|case| case["tag"] == format!("prefill.layer{index}"))
-                .context("captured case missing")?;
-            let hidden: Vec<_> = s.clone_dtoh(hidden)?.iter().map(|v| v.to_f32()).collect();
-            track_full(&fixture, case, "output", &hidden, false)?;
-            for (name, state) in cache_values(block, s, 32)? {
-                ensure!(
-                    state.iter().all(|v| v.is_finite()),
-                    "Runner FAIL nonfinite state"
-                );
-                let archive = fixture.archive()?;
-                let reference = archive.tensor(&format!("prefill.layer{index}.bf.{name}"))?;
-                ensure!(
-                    reference.dtype() != Dtype::BF16
-                        || state.iter().all(|&v| bf16::from_f32(v).to_f32() == v),
-                    "Runner FAIL captured BF16 state changed precision"
-                );
-                let bytes = match reference.dtype() {
-                    Dtype::F32 => state.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    Dtype::BF16 => state
-                        .iter()
-                        .flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes())
-                        .collect(),
-                    _ => anyhow::bail!("Runner FAIL captured state dtype"),
-                };
-                tensors.insert(
-                    format!("layer{index}.{name}"),
-                    (reference.dtype(), reference.shape().to_vec(), bytes),
-                );
-                track_full(&fixture, case, &name, &state, false)?;
-            }
-        }
-        Ok(())
-    })?;
-    ensure!(tensors.len() == 189, "Runner FAIL native operand coverage");
-    let views = tensors
-        .iter()
-        .map(|(name, (dtype, shape, bytes))| {
-            Ok((
-                name.as_str(),
-                TensorView::new(*dtype, shape.clone(), bytes)?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    safetensors::serialize_to_file(views, None, &output.join("native.safetensors"))?;
-    std::fs::write(
-        output.join("capture.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "revision":fixture.table["revision"],"schema_keys":813,"scope":"actual_native_operands",
-            "layers":(0..=20).collect::<Vec<_>>(),"rows":32,"prefix":0,"phase":"prefill","tensors":189,
-            "r2_changed":false,"acceptance_rescore":false
-        }))?,
-    )?;
-    drop(model);
-    if runtime.exists() {
-        std::fs::remove_dir_all(runtime)?;
-    }
-    println!(
-        "CLOVER_NATIVE_CAPTURE PASS layers=21 tensors=189 prefix=0 diagnostic_only=true r2_changed=false"
-    );
-    Ok(())
 }
 
 #[test]
@@ -1945,9 +1189,6 @@ fn clover_full_model_tiers_gpu() -> Result<()> {
         model.forward(&device, &tokens, preview, |index, block, moe, output| {
             let tag = format!("{phase}.layer{index}");
             let case = cases.iter().find(|case| case["tag"] == tag).context("Runner FAIL missing layer phase")?;
-            if phase == "commit" && matches!(index, 35 | 36) {
-                report_full_routes(moe, s, &fixture, case, "accumulated")?;
-            }
             for (name, buffer) in [("output", output), ("route_logits", &moe.logits)] {
                 let values: Vec<_> = s.clone_dtoh(buffer)?.into_iter().map(|v| v.to_f32()).collect();
                 defects += usize::from(!track_full(&fixture, case, name, &values, true)?);

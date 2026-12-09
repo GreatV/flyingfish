@@ -23,32 +23,8 @@ pub mod cw_p2 {
 pub const CW_P2_CHUNK: u32 = 64;
 /// Value columns per stage-H CTA and per stage-O tile, P1's s4 strip width.
 pub const CW_P2_VALUE_BLOCK: u32 = 32;
-/// One (chunk, head) chunkwise-P2 slot in kernel byte order: (field, bytes, writing stage); `qk` row stride is `P1_T_LD`.
-pub const CW_P2_SLOT: [(&str, u64, char); 6] = [
-    ("W", 64 * 128 * 2, 'A'),
-    ("U", 64 * 128 * 4, 'A'),
-    ("qk", 64 * 72 * 2, 'A'),
-    ("Gc", 64 * 4, 'A'),
-    ("Be", 64 * 4, 'A'),
-    ("Sc", 64 * 4, 'A'),
-];
 
-/// Field offsets of the slot, each 256 B aligned, in the kernel's order.
-pub const fn cw_p2_slot_layout() -> [(u64, u64, char); 6] {
-    let mut layout = [(0u64, 0u64, '?'); 6];
-    let mut off = 0u64;
-    let mut i = 0;
-    while i < CW_P2_SLOT.len() {
-        off = (off + 255) & !255;
-        let (_, bytes, writer) = CW_P2_SLOT[i];
-        layout[i] = (off, bytes, writer);
-        off += bytes;
-        i += 1;
-    }
-    layout
-}
-
-/// Bytes of one slot: the six fields above.
+/// Bytes of one (chunk, head) chunkwise-P2 slot (W, U, qk, Gc, Be, Sc).
 pub const CW_P2_SLOT_BYTES: u64 = 64 * 128 * 2 + 64 * 128 * 4 + 64 * 72 * 2 + 3 * 64 * 4;
 const _: () = assert!(
     CW_P2_SLOT_BYTES == cw_p2::SLOT_BYTES,

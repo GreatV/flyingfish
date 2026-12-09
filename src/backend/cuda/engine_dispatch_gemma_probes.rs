@@ -145,14 +145,6 @@ impl Engine {
     }
 
     #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn gemma_rope_table(&self, full: bool, positions: &[usize]) -> Result<Vec<bf16>> {
-        self.qwen
-            .as_ref()
-            .context("Gemma 4 runtime missing")?
-            .gemma_rope_table(&self.device.stream, full, positions, self.capacity)
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn gemma_position(&self) -> Result<(usize, i32)> {
         Ok((
             self.position,
@@ -217,11 +209,6 @@ impl Engine {
             .as_ref()
             .context("Gemma 4 runtime missing")?
             .gemma_logits(&self.device.stream, row, self.model_spec.vocab as usize)
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn gemma_linear_plan_receipt(&self) -> Result<serde_json::Value> {
-        self.blas.bound_plan_receipt()
     }
 
     #[cfg(all(test, feature = "cuda"))]
