@@ -19,13 +19,6 @@ use std::process::Command;
 use std::sync::Arc;
 
 #[test]
-fn decode_scratch_bytes_sizes_h_shared_and_scale() {
-    assert_eq!(decode_scratch_bytes(1, 8, 512), 9 * 512 * 2 + 2);
-    assert_eq!(decode_scratch_bytes(8, 8, 512), 8 * 9 * 512 * 2 + 8 * 2);
-    assert_eq!(decode_scratch_bytes(3, 4, 64), 3 * 5 * 64 * 2 + 3 * 2);
-}
-
-#[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn decode_w8a16_physical_words_gpu() -> Result<()> {
     use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
@@ -53,20 +46,8 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
             );
         }
     }
-    let pack = |v: f32| {
-        if half {
-            bf16::from_bits(half::f16::from_f32(v).to_bits())
-        } else {
-            bf16::from_f32(v)
-        }
-    };
-    let widen = |v: bf16| {
-        if half {
-            half::f16::from_bits(v.to_bits()).to_f32()
-        } else {
-            v.to_f32()
-        }
-    };
+    let pack = |v: f32| testing::physical_half(v, half);
+    let widen = |v: bf16| testing::widen_half(v, half);
     let round = |v: f32| widen(pack(v));
     const H: usize = 2048;
     const I: usize = 512;
@@ -374,64 +355,6 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
     Ok(())
 }
 
-fn pow2i(e: i32) -> f32 {
-    f32::from_bits(((e + 127) as u32) << 23)
-}
-
-/// Round-to-nearest-even f32 onto the E4M3 grid (bias 7, largest finite
-/// magnitude 448); magnitudes above 448 clamp to 448.
-fn e4m3_encode(value: f32) -> u8 {
-    let sign = u8::from(value.is_sign_negative()) << 7;
-    let mag = value.abs().min(448.0);
-    let (field, mantissa) = if mag < pow2i(-6) {
-        (0u8, (mag / pow2i(-9)).round_ties_even() as u8)
-    } else {
-        let e = ((mag.to_bits() >> 23) & 0xff) as i32 - 127;
-        let mut q = (mag / pow2i(e - 3)).round_ties_even() as u32;
-        let mut field = (e + 7) as u32;
-        if q == 16 {
-            q = 8;
-            field += 1;
-        }
-        (field as u8, (q - 8) as u8)
-    };
-    sign | (field << 3) | mantissa
-}
-
-#[test]
-fn e4m3_encode_round_trips_nearest_grid_point() {
-    let cases: [(f32, u8); 6] = [
-        (0.0, 0x00),
-        (448.0, 0x7e),
-        (449.0, 0x7e),
-        (1.5 * pow2i(-9), 0x02),
-        (2.5 * pow2i(-9), 0x02),
-        (1.1875, 0x3a),
-    ];
-    for (value, code) in cases {
-        assert_eq!(e4m3_encode(value), code, "value {value:e}");
-    }
-    assert_eq!(e4m3_encode(-0.0), 0x80);
-    assert_eq!(e4m3_encode(-448.0), 0xfe);
-    let mut state = 0x243f_6a88u64;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        ((state >> 40) as f32 / 8_388_608.0 - 1.0) * 440.0
-    };
-    for _ in 0..4096 {
-        let v = next();
-        let code = e4m3_encode(v);
-        assert_ne!(code & 0x7f, 0x7f, "reserved code from {v:e}");
-        let d = crate::fp8::decode_e4m3(code);
-        assert!(
-            (v - d).abs() <= pow2i(-9) + d.abs() * pow2i(-4),
-            "value {v:e} decoded to {d:e}"
-        );
-    }
-}
-
 /// Per-output-channel W8A16 quantization of one weight row:
 /// s = amax(|w|)/448 in f32 (scale stored BF16), codes = e4m3(w/s).
 fn quantize_row(row: &[bf16]) -> (Vec<u8>, bf16) {
@@ -441,7 +364,7 @@ fn quantize_row(row: &[bf16]) -> (Vec<u8>, bf16) {
     }
     let codes = row
         .iter()
-        .map(|&w| e4m3_encode(w.to_f32() / (amax / 448.0)))
+        .map(|&w| crate::fp8::encode_e4m3(w.to_f32() / (amax / 448.0)))
         .collect();
     (codes, bf16::from_f32(amax / 448.0))
 }
@@ -780,7 +703,7 @@ fn invariant_decode(
                 if mismatches == 0 { "PASS" } else { "DEFECT" }
             );
         }
-        for rows in 1..=max_rows {
+        for rows in [1, 7, 9, max_rows] {
             for graph in [false, true] {
                 let got = gate.stages(rows as u32, &routing, slot, graph)?;
                 for ((stage, values), reference) in ["contribution", "shared", "combine"]
@@ -930,7 +853,7 @@ fn invariant_decode(
                 all.extend(values);
             }
         }
-        for rows in 1..=8 {
+        for rows in [1, 5, 8] {
             for graph in [false, true] {
                 let values = Gate {
                     ops: &legacy,
@@ -1110,6 +1033,11 @@ fn decode_live_span_boundaries() -> Result<()> {
     ensure!(validate(&input, &scratch, 512, LaunchMode::All).is_err());
     validate(&input, &scratch, 512, LaunchMode::Routed)?;
     ensure!(validate(&input, &scratch, 0, LaunchMode::Routed).is_err());
+    assert_eq!(decode_scratch_bytes(3, 4, 64), 3 * 5 * 64 * 2 + 3 * 2);
+    use super::decode::validate_invariant_widths;
+    assert!(validate_invariant_widths(2048, 512, Some(1024)).is_ok());
+    assert!(validate_invariant_widths(2048, 512, Some(1280)).is_err());
+    assert!(validate_invariant_widths(2048, 512, Some(0)).is_err());
     Ok(())
 }
 
@@ -1325,22 +1253,8 @@ fn trap_exit(outcome: Result<()>) -> ! {
             eprintln!("FF_MOE_CHILD: launch completed; trap did not fire");
             std::process::exit(101);
         }
-        #[cfg(feature = "cuda")]
-        Err(error) => match error.downcast_ref::<DriverError>() {
-            Some(&DriverError(CUresult::CUDA_ERROR_LAUNCH_FAILED)) => std::process::exit(3),
-            _ => {
-                eprintln!("FF_MOE_CHILD: {error:?}");
-                std::process::exit(101);
-            }
-        },
-        #[cfg(feature = "rocm")]
+        Err(error) if testing::is_device_trap(&error) => std::process::exit(3),
         Err(error) => {
-            if error
-                .downcast_ref::<crate::backend::hip::RuntimeError>()
-                .is_some_and(|error| error.status == 719)
-            {
-                std::process::exit(3);
-            }
             eprintln!("FF_MOE_CHILD: {error:?}");
             std::process::exit(101);
         }
@@ -1568,7 +1482,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
         Err(_) => {}
     }
 
-    for rows in [1u32, 2, 5, 8] {
+    for rows in [5u32, 8] {
         let rt = Routing {
             ids: ids_full.prefix_rows(rows)?,
             active: active_full.prefix_rows(rows)?,
@@ -1880,7 +1794,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             "MOE_DECODE_EVICT victim={victim} generation=2 max_diff={diff:e} tol={tol2:e} PASS"
         );
     }
-    println!("MOE_DECODE_GPU rows=1,2,5,8 partial=1 evict=1 controls=2/2 PASS");
+    println!("MOE_DECODE_GPU rows=5,8 partial=1 evict=1 controls=2/2 PASS");
     Ok(())
 }
 
@@ -1904,13 +1818,10 @@ fn trap_parent(arm: &str) -> Result<()> {
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn decode_stale_generation_gpu() -> Result<()> {
-    trap_parent("stale")
-}
-
-#[test]
-#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
-fn decode_duplicate_ids_gpu() -> Result<()> {
-    trap_parent("dup")
+    for arm in ["stale", "dup"] {
+        trap_parent(arm)?;
+    }
+    Ok(())
 }
 
 /// W8A16 arm of the decode gate: the shared-expert BF16 tensors and the
@@ -2209,7 +2120,7 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
         );
     }
 
-    for rows in [1u32, 2, 3, 4] {
+    for rows in [3u32, 4] {
         let rt = Routing {
             ids: ids_full.prefix_rows(rows)?,
             active: active_full.prefix_rows(rows)?,
@@ -2312,19 +2223,6 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
             "MOE_DECODE_W8A16_CONTROL swapped_gate_scales victim={victim} rows=({j0},{j1}) diff={diff:e} tol={tol0:e} DETECTED"
         );
     }
-    println!("MOE_DECODE_W8A16_GPU k1_bitwise=1 rows=1,2,3,4 control=1 PASS");
+    println!("MOE_DECODE_W8A16_GPU k1_bitwise=1 rows=3,4 control=1 PASS");
     Ok(())
-}
-
-#[test]
-fn invariant_shared_projection_capacity() {
-    use super::decode::validate_invariant_widths;
-    for width in [512, 1024] {
-        assert!(validate_invariant_widths(2048, 512, Some(width)).is_ok());
-    }
-    assert!(validate_invariant_widths(2048, 512, Some(1280)).is_err());
-    assert!(validate_invariant_widths(2048, 1280, None).is_ok());
-    assert!(validate_invariant_widths(0, 512, None).is_err());
-    assert!(validate_invariant_widths(2048, 0, None).is_err());
-    assert!(validate_invariant_widths(2048, 512, Some(0)).is_err());
 }

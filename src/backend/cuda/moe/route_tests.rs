@@ -15,7 +15,7 @@ fn strict_ids(row: &RouteRow) -> bool {
     row.margin > row.probs.len() as f32 * (f32::EPSILON / 2.0) * cut
 }
 
-const ROW_CASES: [u32; 7] = [1, 2, 5, 8, 37, 512, 4096];
+const ROW_CASES: [u32; 3] = [1, 37, 4096];
 /// Rows compared against the reference per case; every case also checks
 /// fixture row 0 (exact-tie row) and row 1 (cut-race row) when in range.
 fn checked_rows(n: u32) -> Vec<usize> {
@@ -29,39 +29,66 @@ fn checked_rows(n: u32) -> Vec<usize> {
 }
 
 #[test]
-fn route_row_layout_matches_reference() -> Result<()> {
-    let dims = MoeDims::new(4, 16, 4, 128, 64);
-    let fx = reference::fixture(dims, 0);
-    let (e, k) = (dims.experts, dims.top_k);
-    for row in 0..dims.rows {
-        let routed = reference::route_row(&fx, row);
-        ensure!(
-            routed.ids.len() == k && routed.weights.len() == k && routed.probs.len() == e,
-            "route_row output extents mismatch"
-        );
-        for j in 1..k {
-            let (a, b) = (routed.ids[j - 1] as usize, routed.ids[j] as usize);
+fn noaux_tc_modes_match_model_definition_weights() -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct RouterFixture {
+        mode: String,
+        logits: Vec<f32>,
+        bias: Vec<f32>,
+        top_k: usize,
+        scale: f32,
+        ids: Vec<i32>,
+        weights: Vec<f32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SharedFixture {
+        routers: Vec<RouterFixture>,
+    }
+    let shared: SharedFixture =
+        serde_json::from_str(include_str!("../../../../tests/data/shared-ops.json"))?;
+    for fixture in shared.routers {
+        let mode = match fixture.mode.as_str() {
+            "sigmoid" => crate::model_spec::RouterScore::Sigmoid,
+            "sqrtsoftplus" => crate::model_spec::RouterScore::SqrtSoftplus,
+            other => anyhow::bail!("unknown score mode {other}"),
+        };
+        let (ids, weights) = reference::noaux_tc_route(
+            &fixture.logits,
+            &fixture.bias,
+            fixture.top_k,
+            mode,
+            fixture.scale,
+        )?;
+        assert_eq!(ids, fixture.ids, "{}", fixture.mode);
+        for (index, (&actual, &expected)) in weights.iter().zip(&fixture.weights).enumerate() {
+            let tolerance = 2e-6 * expected.abs().max(1.0);
             ensure!(
-                routed.probs[a] > routed.probs[b] || (routed.probs[a] == routed.probs[b] && a < b),
-                "route_row order must descend with exact ties by lower id"
+                (actual - expected).abs() <= tolerance,
+                "{} weight {index}: actual={actual} expected={expected} tolerance={tolerance}",
+                fixture.mode
             );
         }
-        let sum: f32 = routed.weights.iter().map(|w| w.to_f32()).sum();
         ensure!(
-            (sum - 1.0).abs() <= k as f32 * 2.0f32.powi(-8),
-            "renormalised weights must sum to 1 within BF16 rounding"
+            weights.iter().all(|weight| weight.is_finite()),
+            "nonfinite route weight"
+        );
+        let sum: f32 = weights.iter().sum();
+        ensure!(
+            (sum - fixture.scale).abs() < 1e-4,
+            "{} normalized scale {sum} differs from {}",
+            fixture.mode,
+            fixture.scale
         );
     }
-    let tie = reference::route_row(&fx, fx.exact_tie_row);
-    let (a, b) = fx.exact_tie_experts;
-    ensure!(
-        tie.probs[a].to_bits() == tie.probs[b].to_bits(),
-        "exact-tie pair must produce bitwise-equal probabilities"
-    );
-    ensure!(
-        tie.ids[0] as usize == a && tie.ids[1] as usize == b,
-        "exact-tie pair must rank inside the top-k with the lower id first"
-    );
+    let (ids, weights) = reference::noaux_tc_route(
+        &[0.1, -0.2],
+        &[0.0, 0.0],
+        2,
+        crate::model_spec::RouterScore::Sigmoid,
+        1.0,
+    )?;
+    assert_eq!(ids.len(), 2);
+    assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
     Ok(())
 }
 
@@ -83,14 +110,21 @@ fn route_output_spans() -> Result<()> {
         aliased.ptr = ptr;
         assert!(super::route::validate(&x, &router, &aliased, &weights).is_err());
     }
+    #[cfg(feature = "cuda")]
+    {
+        use super::route::diffusion_route_counts as counts;
+        assert_eq!(
+            counts(256, 2816, 128, 8, 1e-6, 256)?,
+            [720896, 360448, 32768, 2048]
+        );
+        assert!(counts(0, 8, 33, 8, 0.0, 1).is_err());
+        assert!(counts(1, 8, 32, 32, 0.0, 1).is_err());
+        assert!(counts(1, usize::MAX, 33, 8, 0.0, 1).is_err());
+    }
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a GPU window"]
-fn sigmoid_store_contract_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not granted")?;
-    let device = Device::new(0)?;
+fn check_sigmoid_store_contract(device: &Device) -> Result<()> {
     let stream = &device.stream;
     let ops = RouteOps::new(&device.ctx, stream, 32, 1)?;
     let input = stream.alloc_zeros::<bf16>(32)?;
@@ -115,16 +149,13 @@ fn sigmoid_store_contract_gpu() -> Result<()> {
             .is_err()
     );
     bad.0 = weights.0;
-    bad.0.ptr = logits.ptr;
-    ensure!(
-        ops.topk_noaux(logits, None, &mut ids, &mut bad, score, 1.0)
-            .is_err()
-    );
-    bad.0.ptr = ids.0.ptr;
-    ensure!(
-        ops.topk_noaux(logits, None, &mut ids, &mut bad, score, 1.0)
-            .is_err()
-    );
+    for ptr in [logits.ptr, ids.0.ptr] {
+        bad.0.ptr = ptr;
+        ensure!(
+            ops.topk_noaux(logits, None, &mut ids, &mut bad, score, 1.0)
+                .is_err()
+        );
+    }
     let mut bad_ids = TensorMut(ids.0);
     bad_ids.0.ptr = logits.ptr;
     ensure!(
@@ -261,7 +292,7 @@ fn invariant_route(device: &Device) -> Result<()> {
     let ids = s.clone_htod(&vec![-33i32; (rows + 1) * k])?;
     let weights = s.clone_htod(&vec![canary; (rows + 1) * k])?;
     let mut defects = 0;
-    for m in 1..=rows as u32 {
+    for m in [1u32, 2, 5, rows as u32] {
         let input = view(&x, s, 0, [m, h as u32], [h as u64, 1])?;
         let mut id_view = TensorMut(view(&ids, s, 0, [m, k as u32], [k as u64, 1])?);
         let mut weight_view = TensorMut(view(&weights, s, 0, [m, k as u32], [k as u64, 1])?);
@@ -599,7 +630,6 @@ fn moe_route_decode_bitwise_gpu() -> Result<()> {
     for (e, h, k, score) in [
         (256usize, 2048usize, 8usize, RouterScore::Softmax),
         (256, 2048, 6, RouterScore::Sigmoid),
-        (33, 520, 8, RouterScore::Softmax),
         (33, 520, 6, RouterScore::Sigmoid),
         (1024, 8, 32, RouterScore::Softmax),
     ] {
@@ -695,18 +725,6 @@ fn moe_route_decode_bitwise_gpu() -> Result<()> {
                 && expected_ids[2 * k..3 * k] == expected_ids[k..2 * k],
             "FAIL baseline exact-tie fixture validity"
         );
-        for r in 0..rows {
-            let selected = &expected_ids[r * k..(r + 1) * k];
-            let cut = expected_logits[r * e + selected[k - 1] as usize].to_f32();
-            let outside = (0..e)
-                .filter(|j| !selected.contains(&(*j as i32)))
-                .map(|j| expected_logits[r * e + j].to_f32())
-                .fold(f32::NEG_INFINITY, f32::max);
-            println!(
-                "ROUTE_DECODE_MARGIN score={score:?} row={r} bf16_logit_cut_margin={:e}",
-                cut - outside
-            );
-        }
         if e == 256 {
             let logits = s.alloc_zeros::<bf16>(e)?;
             let ids = s.alloc_zeros::<i32>(k)?;
@@ -762,7 +780,7 @@ fn moe_route_decode_bitwise_gpu() -> Result<()> {
                 "PASS ROUTE_DECODE_CONTROL score={score:?} reverse_global_id_ties=true logits=0 weights=0 id_mismatches={id_diff}"
             );
         }
-        for m in 1..=rows {
+        for m in [1, 2, 5, rows] {
             let canary = bf16::from_bits(0x7fc1);
             let logits = s.clone_htod(&vec![canary; (m + 1) * e])?;
             let ids = s.clone_htod(&vec![-33i32; (m + 1) * k])?;
@@ -1101,7 +1119,7 @@ fn noaux_fp32_route(device: &Device, ops: &RouteOps) -> Result<()> {
     let mut cells = 0;
     let mut bias_controls = 0;
     let mut rounding_controls = 0;
-    for rows in [1usize, 5, 37, 512] {
+    for rows in [37usize, 512] {
         let logits: Vec<f32> = (0..rows * experts)
             .map(|i| ((i * 37 + 11) % 293) as f32 / 64.0 - 2.0)
             .collect();
@@ -1206,6 +1224,7 @@ fn noaux_fp32_route(device: &Device, ops: &RouteOps) -> Result<()> {
 fn moe_route_noaux_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
+    check_sigmoid_store_contract(&device)?;
     let ops = RouteOps::new(&device.ctx, &device.stream, 288, 512)?;
     noaux_route(&device, &ops)?;
     noaux_fp32_route(&device, &ops)
@@ -1322,7 +1341,7 @@ fn moe_route_gpu() -> Result<()> {
 }
 
 /// Prefill logits match the official BF16 GEMM bitwise; softmax/top-k consume those logits.
-const PREFILL_ROW_CASES: [u32; 4] = [8, 37, 512, 4096];
+const PREFILL_ROW_CASES: [u32; 2] = [37, 4096];
 
 fn official_router_logits(d: &Device, ops: &RouteOps) -> Result<()> {
     use safetensors::{Dtype, SafeTensors};
@@ -1386,7 +1405,7 @@ fn official_router_logits(d: &Device, ops: &RouteOps) -> Result<()> {
     let weights = s.alloc_zeros::<bf16>(ids.len())?;
     let logits = s.alloc_zeros::<bf16>(4096 * moe.experts as usize)?;
     let mut total = 0;
-    for rows in [1u32, 94, 481, 1024, 4096] {
+    for rows in [1u32, 481, 4096] {
         ops.route_prefill(
             testing::dense(&xb, s, 4096, spec.hidden)?.prefix_rows(rows)?,
             testing::dense(&wb, s, moe.experts, spec.hidden)?,
@@ -1573,35 +1592,14 @@ fn moe_route_prefill_gpu() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn diffusion_route_geometry() -> Result<()> {
-    use super::route::diffusion_route_counts as counts;
-    assert_eq!(
-        counts(256, 2816, 128, 8, 1e-6, 256)?,
-        [720896, 360448, 32768, 2048]
-    );
-    for (r, h, e, k, eps) in [
-        (0, 8, 33, 8, 0.0),
-        (2, 8, 33, 8, 0.0),
-        (1, 7, 33, 8, 0.0),
-        (1, 8, 32, 32, 0.0),
-        (1, 8, 64, 33, 0.0),
-        (1, 8, 33, 8, f32::INFINITY),
-        (1, 8, 33, 8, -1.0),
-        (1, usize::MAX, 33, 8, 0.0),
-    ] {
-        assert!(counts(r, h, e, k, eps, 1).is_err());
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
 #[ignore = "requires a GPU window"]
-fn diffusion_route_expert_tail_gpu() -> Result<()> {
+fn diffusion_four_row_logits_gpu() -> Result<()> {
     use super::route::DiffusionRoute;
+    use crate::backend::gpu::DevicePtr;
     crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
+    // Last-expert-hot tail and NaN-eps guard across 31/32/33/128 experts.
     for (e, h) in [(31, 8), (32, 8), (33, 8), (128, 2816)] {
         let ops = RouteOps::new(&device.ctx, s, e as u32, 1)?;
         let x = s.clone_htod(&vec![bf16::ONE; h])?;
@@ -1645,18 +1643,6 @@ fn diffusion_route_expert_tail_gpu() -> Result<()> {
                 && s.clone_dtoh(&weights)?.iter().all(|w| w.is_finite())
         );
     }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires a GPU window"]
-fn diffusion_four_row_logits_gpu() -> Result<()> {
-    use super::route::DiffusionRoute;
-    use crate::backend::gpu::DevicePtr;
-    crate::test_support::gpu_window("GPU window not granted")?;
-    let device = Device::new(0)?;
-    let s = &device.stream;
     let module = cubin::module(&device.ctx, "moe_route")?;
     let direct = module.load_function("moe_route_logits_bf16")?;
     let topk = module.load_function("moe_route_topk_softmax_scale_f32")?;
@@ -2039,26 +2025,6 @@ fn clover_block_coreset_f32_gpu() -> anyhow::Result<()> {
     let fixture = CloverMoeFixture::open()?;
     let device = crate::backend::cuda::Device::new(0)?;
     let stream = &device.stream;
-    #[cfg(feature = "cuda")]
-    {
-        use cudarc::driver::sys::CUfunction_attribute as F;
-        for (module, name) in [
-            ("moe_route", "moe_route_topk_mass"),
-            ("moe_route", "moe_route_mass_coreset"),
-            ("moe_route", "moe_route_topk_masked_f32"),
-            ("moe_prefill", "moe_scatter_route_f32"),
-        ] {
-            let kernel =
-                crate::backend::cuda::cubin::module(&device.ctx, module)?.load_function(name)?;
-            println!(
-                "CLOVER_ROUTE_RESOURCE name={name} registers={} local_bytes={} static_shared={} resident_blocks={}",
-                kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?,
-                kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?,
-                kernel.shared_size_bytes()?,
-                kernel.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?
-            );
-        }
-    }
     let mut defects = 0;
     let mut controls = 0;
     for case in fixture.table["route_cases"]

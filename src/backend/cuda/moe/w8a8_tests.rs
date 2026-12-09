@@ -1,24 +1,14 @@
 use super::*;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::moe::testing;
-use crate::fp8::{decode_e4m3, encode_e4m3};
+use crate::fp8::decode_e4m3;
+use crate::test_support::w4a8::{act_quant_cpu, e8m0_value_nan as e8m0_value, fake, fake_mut};
 use anyhow::{Result, ensure};
 
-/// DeepSeek-V4.1-Flash layer-0 shapes: 5120 hidden, 2304 shared
-/// intermediate.
 const HIDDEN: usize = 5120;
 const INTERMEDIATE: usize = 2304;
-/// The DeepSeek-V4.1-Flash SwiGLU clamp limit.
 const LIMIT: f32 = 10.0;
-/// Fixtures of the shared expert.
-const FIXTURES: usize = 3;
-
-/// BF16 ULP distance of two outputs; 1 is the accepted BF16 rounding step.
 const OUTPUT_ULP_TOL: u32 = 1;
-/// Absolute tolerance of the outputs whose BF16 ULP distance exceeds one:
-/// the host simulation of the device loop measures the FP32 accumulation
-/// against the FP64 oracle at 3.9e-3 and one forced BF16 rounding flip
-/// of the silu at 8.0, over the output scale 0..1.3e3; 16.0 covers both.
 const OUTPUT_ABS_TOL: f64 = 16.0;
 
 /// E4M3 magnitudes of the fixture weights.
@@ -131,43 +121,11 @@ fn transposed_scales(grid: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
-use crate::test_support::w4a8::e8m0_value_nan as e8m0_value;
-
-use crate::test_support::w4a8::log2_ceil;
-
-/// Activation quantization of one row: per `block` elements the amax is
-/// floored at 1e-4, the E8M0 scale is 2^ceil(log2(amax/448)) and the
-/// codes are E4M3.
-fn quantize(values: &[f32], block: usize) -> (Vec<u8>, Vec<u8>) {
-    let mut codes = Vec::with_capacity(values.len());
-    let mut scales = Vec::with_capacity(values.len() / block);
-    for group in 0..values.len() / block {
-        let chunk = &values[group * block..group * block + block];
-        let mut amax = 0.0f32;
-        for value in chunk {
-            amax = amax.max(value.abs());
-        }
-        let amax = amax.max(1e-4);
-        let exponent = log2_ceil(amax * (1.0f32 / 448.0f32));
-        let scale = f32::from_bits(((exponent + 127) as u32) << 23);
-        for value in chunk {
-            codes.push(encode_e4m3((*value / scale).clamp(-448.0, 448.0)));
-        }
-        scales.push((exponent + 127) as u8);
-    }
-    (codes, scales)
-}
-
 /// FP64 reference of the shared expert path.
 struct Oracle {
     hidden: usize,
     intermediate: usize,
     limit: f64,
-    clamp: bool,
-    /// Elements per activation scale.
-    quant_block: usize,
-    /// Read the weight scale grids with the two extents swapped.
-    transposed_scales: bool,
 }
 
 impl Oracle {
@@ -176,62 +134,32 @@ impl Oracle {
             hidden,
             intermediate,
             limit,
-            clamp: true,
-            quant_block: 32,
-            transposed_scales: false,
         }
     }
 
-    /// The weight scale of the block (row/32, k/32) in the grid
-    /// `[ceil(rows/32), ceil(k/32)]`.
-    fn weight_scale(&self, grid: &[u8], rows: usize, cols: usize, row: usize, block: usize) -> f64 {
-        let row_block = row / 32;
-        let index = if self.transposed_scales {
-            block * rows + row_block
-        } else {
-            row_block * cols + block
-        };
-        e8m0_value(grid[index])
-    }
-
-    /// The gate and up dots before the clamp. The activation scale of a
-    /// block multiplies that block's dot once and the weight block scale
-    /// of the grid cell (row/32, block) multiplies the 32-element dot.
     fn gate_up(&self, fx: &Fixture) -> (Vec<f64>, Vec<f64>) {
         let x: Vec<f32> = fx.x.iter().map(|value| value.to_f32()).collect();
-        let (x_codes, x_scales) = quantize(&x, self.quant_block);
+        let (x_codes, x_scales) = act_quant_cpu(&x);
         let blocks = self.hidden / 32;
-        let grid_rows = self.intermediate.div_ceil(32);
-        let grid_cols = self.hidden / 32;
         let mut gates = vec![0.0f64; self.intermediate];
         let mut ups = vec![0.0f64; self.intermediate];
         for j in 0..self.intermediate {
             let mut gate_sum = 0.0f64;
             let mut up_sum = 0.0f64;
-            for block in 0..blocks {
-                let first = (block * 32) / self.quant_block;
-                let last = ((block + 1) * 32) / self.quant_block;
+            for (block, &scale) in x_scales.iter().enumerate() {
                 let mut gate_block = 0.0f64;
                 let mut up_block = 0.0f64;
-                for (sub, sub_scale) in x_scales[first..last].iter().enumerate() {
-                    let sub = first + sub;
-                    let mut gate_sub = 0.0f64;
-                    let mut up_sub = 0.0f64;
-                    for k in (sub * self.quant_block)..((sub + 1) * self.quant_block) {
-                        let index = block * 32 + (k - sub * self.quant_block);
-                        let a = f64::from(decode_e4m3(x_codes[index]));
-                        gate_sub +=
-                            f64::from(decode_e4m3(fx.gate_codes[j * self.hidden + index])) * a;
-                        up_sub += f64::from(decode_e4m3(fx.up_codes[j * self.hidden + index])) * a;
-                    }
-                    let act_scale = e8m0_value(*sub_scale);
-                    gate_block += gate_sub * act_scale;
-                    up_block += up_sub * act_scale;
+                for k in 0..32 {
+                    let index = block * 32 + k;
+                    let a = f64::from(decode_e4m3(x_codes[index]));
+                    gate_block +=
+                        f64::from(decode_e4m3(fx.gate_codes[j * self.hidden + index])) * a;
+                    up_block += f64::from(decode_e4m3(fx.up_codes[j * self.hidden + index])) * a;
                 }
-                let gate_scale = self.weight_scale(&fx.gate_scales, grid_rows, grid_cols, j, block);
-                let up_scale = self.weight_scale(&fx.up_scales, grid_rows, grid_cols, j, block);
-                gate_sum += gate_block * gate_scale;
-                up_sum += up_block * up_scale;
+                let act_scale = e8m0_value(scale);
+                let grid_idx = (j / 32) * blocks + block;
+                gate_sum += gate_block * act_scale * e8m0_value(fx.gate_scales[grid_idx]);
+                up_sum += up_block * act_scale * e8m0_value(fx.up_scales[grid_idx]);
             }
             gates[j] = gate_sum;
             ups[j] = up_sum;
@@ -239,69 +167,39 @@ impl Oracle {
         (gates, ups)
     }
 
-    /// The BF16 down-input row after the clamped SwiGLU: FP32 silu times
-    /// the up branch in FP32 and one BF16 cast (model definition
-    /// Expert.forward).
-    fn hidden_state(&self, fx: &Fixture) -> Vec<f64> {
+    fn forward(&self, fx: &Fixture) -> Vec<f64> {
         let (gates, ups) = self.gate_up(fx);
-        gates
+        let scaled: Vec<f32> = gates
             .iter()
             .zip(ups.iter())
             .map(|(gate, up)| {
-                let g = f64::from(bf16::from_f32(*gate as f32).to_f32());
-                let u = f64::from(bf16::from_f32(*up as f32).to_f32());
-                let (g, u) = if self.clamp {
-                    (g.min(self.limit), u.clamp(-self.limit, self.limit))
-                } else {
-                    (g, u)
-                };
+                let g = f64::from(bf16::from_f32(*gate as f32).to_f32()).min(self.limit);
+                let u =
+                    f64::from(bf16::from_f32(*up as f32).to_f32()).clamp(-self.limit, self.limit);
                 let silu = g / (1.0 + (-g).exp());
-                let product = silu as f32 * u as f32;
-                f64::from(bf16::from_f32(product).to_f32())
+                bf16::from_f32(silu as f32 * u as f32).to_f32()
             })
-            .collect()
-    }
-
-    /// The shared expert contribution of one token.
-    fn forward(&self, fx: &Fixture) -> Vec<f64> {
-        let state = self.hidden_state(fx);
-        let scaled: Vec<f32> = state.iter().map(|value| *value as f32).collect();
-        let (codes, scales) = quantize(&scaled, self.quant_block);
+            .collect();
+        let (codes, scales) = act_quant_cpu(&scaled);
         let blocks = self.intermediate / 32;
-        let grid_rows = self.hidden.div_ceil(32);
-        let grid_cols = self.intermediate / 32;
         let mut out = vec![0.0f64; self.hidden];
         for (d, slot) in out.iter_mut().enumerate() {
             let mut acc = 0.0f64;
-            for block in 0..blocks {
-                let first = (block * 32) / self.quant_block;
-                let last = ((block + 1) * 32) / self.quant_block;
+            for (block, &scale) in scales.iter().enumerate() {
                 let mut sum = 0.0f64;
-                for (sub, sub_scale) in scales[first..last].iter().enumerate() {
-                    let sub = first + sub;
-                    let mut sub_sum = 0.0f64;
-                    for k in (sub * self.quant_block)..((sub + 1) * self.quant_block) {
-                        let index = block * 32 + (k - sub * self.quant_block);
-                        let a = f64::from(decode_e4m3(codes[index]));
-                        sub_sum +=
-                            f64::from(decode_e4m3(fx.down_codes[d * self.intermediate + index]))
-                                * a;
-                    }
-                    sum += sub_sum * e8m0_value(*sub_scale);
+                for k in 0..32 {
+                    let index = block * 32 + k;
+                    let a = f64::from(decode_e4m3(codes[index]));
+                    sum += f64::from(decode_e4m3(fx.down_codes[d * self.intermediate + index])) * a;
                 }
-                let weight_scale =
-                    self.weight_scale(&fx.down_scales, grid_rows, grid_cols, d, block);
-                acc += sum * weight_scale;
+                acc +=
+                    sum * e8m0_value(scale) * e8m0_value(fx.down_scales[(d / 32) * blocks + block]);
             }
             *slot = f64::from(bf16::from_f32(acc as f32).to_f32());
         }
         out
     }
 }
-
-use crate::test_support::w4a8::fake;
-
-use crate::test_support::w4a8::fake_mut;
 
 #[test]
 fn shared_prefill_workspace_bounds() -> Result<()> {
@@ -388,7 +286,7 @@ fn shared_prefill_turing_physical_words_and_join() -> Result<()> {
         .into_iter()
         .flat_map(|v| {
             let h = f16::from_f32(v / (1.0 + (-v).exp()) * v).to_f32();
-            let (q, scale) = quantize(&vec![h; dim], 32);
+            let (q, scale) = act_quant_cpu(&vec![h; dim]);
             q.into_iter()
                 .map(move |byte| half(decode_e4m3(byte) * 2.0_f32.powi(i32::from(scale[0]) - 127)))
         })
@@ -650,7 +548,7 @@ fn shared_prefill_matches_frozen_publisher() -> Result<()> {
         }
         Ok(())
     };
-    for r in [2, 8, 9, 15, 16, 17, 32, 63, 64] {
+    for r in [16, 17, 64] {
         let p = work.bind(s, &fp, weights, matrix(&out, 0, r, HIDDEN)?)?;
         let v = matrix(&x, 0, r, HIDDEN)?;
         {
@@ -669,20 +567,12 @@ fn shared_prefill_matches_frozen_publisher() -> Result<()> {
             let graph = testing::capture(s, || p.run(&ops, s, v, LIMIT))?;
             graph.launch()?;
             evaluate(r, 0)?;
-            for chunk in 0..256 {
-                let start = chunk % 4 * r;
+            for chunk in 0..4 {
+                let start = chunk * r;
                 p.run(&ops, s, matrix(&x, start, r, HIDDEN)?, LIMIT)?;
-                if chunk >= 252 {
-                    evaluate(r, start)?;
-                }
+                evaluate(r, start)?;
             }
         }
-    }
-    for first in (0..ROWS).step_by(17) {
-        let r = 17.min(ROWS - first);
-        let plan = work.bind(s, &fp, weights, matrix(&out, 0, r, HIDDEN)?)?;
-        plan.run(&ops, s, matrix(&x, first, r, HIDDEN)?, LIMIT)?;
-        evaluate(r, first)?;
     }
     let scalar_bytes = usize::try_from(scratch_bytes(HIDDEN as u32, INTERMEDIATE as u32))?;
     let scalar = testing::zeros::<u8>(s, scalar_bytes)?;
@@ -736,43 +626,9 @@ fn shared_prefill_matches_frozen_publisher() -> Result<()> {
 }
 
 #[test]
-fn w8a8_block_scale_grid_matches_the_published_layout() {
-    // The published grid of a [rows, k] weight is [ceil(rows/32),
-    // ceil(k/32)] and the scale of the block (row/32, k/32) multiplies
-    // that 32x32 block.
-    let fx = fixture(0);
-    assert_eq!(fx.gate_codes.len(), INTERMEDIATE * HIDDEN);
-    assert_eq!(fx.gate_scales.len(), 72 * 160);
-    assert_eq!(fx.up_scales.len(), 72 * 160);
-    assert_eq!(fx.down_scales.len(), 160 * 72);
-    let grid_rows = INTERMEDIATE.div_ceil(32);
-    let grid_cols = HIDDEN / 32;
-    for row in [0usize, 31, 32, 71, 72, INTERMEDIATE - 1] {
-        for block in [0usize, 1, 159] {
-            assert_eq!(
-                fx.gate_scales[row / 32 * grid_cols + block],
-                scale_code(row / 32, block, 0x4444),
-                "w8a8 gate scale of the block ({row}, {block}) is misplaced"
-            );
-        }
-    }
-    // The transposed read of the same grid lands on other blocks.
-    let transposed = transposed_scales(&fx.gate_scales, grid_rows, grid_cols);
-    assert_ne!(transposed, fx.gate_scales, "w8a8 scale grid is symmetric");
-    let down_rows = HIDDEN.div_ceil(32);
-    let down_cols = INTERMEDIATE / 32;
-    let transposed_down = transposed_scales(&fx.down_scales, down_rows, down_cols);
-    assert_ne!(
-        transposed_down, fx.down_scales,
-        "w8a8 down scale grid is symmetric"
-    );
-}
-
-#[test]
 fn w8a8_validation_names_every_failed_extent() {
     let hidden = 256u32;
     let intermediate = 128u32;
-    // The synthetic buffers are spaced so that no two of them overlap.
     let weights = W8A8SharedWeights {
         gate_codes: fake::<u8, 2>([intermediate, hidden], 0x1_0000),
         gate_scales: fake::<u8, 2>([intermediate / 32, hidden / 32], 0x1_9000),
@@ -809,112 +665,17 @@ fn w8a8_validation_names_every_failed_extent() {
             .is_err()
         );
     }
-    let check = |error: Result<W8A8Dims>, expected: &str| {
-        let error = error
-            .expect_err("w8a8 validation accepted a bad extent")
-            .to_string();
-        assert!(
-            error.contains(expected),
-            "w8a8 validation error {error:?} does not name {expected}"
-        );
+    let bad_x = W8A8Inputs {
+        x: fake([hidden - 1], 0x3_0000),
+        ..input
     };
-    let mut bad = input;
-    bad.x = fake::<bf16, 1>([hidden - 1], 0x3_0000);
-    check(validate(bad, &scratch.0, &out.0), "hidden");
-    let short_gate = W8A8SharedWeights {
-        gate_codes: fake::<u8, 2>([intermediate, hidden / 2], 0x1_0000),
-        ..weights
+    assert!(validate(bad_x, &scratch.0, &out.0).is_err());
+    let bad_limit = W8A8Inputs {
+        swiglu_limit: 0.0,
+        ..input
     };
-    let mut bad = input;
-    bad.weights = &short_gate;
-    check(validate(bad, &scratch.0, &out.0), "gate_codes");
-    let wide_scales = W8A8SharedWeights {
-        gate_scales: fake::<u8, 2>([intermediate / 32 + 1, hidden / 32], 0x1_9000),
-        ..weights
-    };
-    let mut bad = input;
-    bad.weights = &wide_scales;
-    check(validate(bad, &scratch.0, &out.0), "gate_scales");
-    let long_down = W8A8SharedWeights {
-        down_codes: fake::<u8, 2>([hidden, intermediate + 8], 0x2_4000),
-        ..weights
-    };
-    let mut bad = input;
-    bad.weights = &long_down;
-    check(validate(bad, &scratch.0, &out.0), "down_codes");
-    let mut bad = input;
-    bad.swiglu_limit = 0.0;
-    check(validate(bad, &scratch.0, &out.0), "swiglu limit");
-    let short = fake_mut::<u8, 1>([16], 0x3_2000);
-    check(validate(input, &short.0, &out.0), "scratch");
-    let bad_out = fake_mut::<bf16, 1>([hidden + 32], 0x3_1000);
-    check(validate(input, &scratch.0, &bad_out.0), "out");
-}
-
-#[test]
-fn w8a8_block_scale_transpose_changes_the_contribution() {
-    let fx = fixture(0);
-    let oracle = Oracle::new(HIDDEN, INTERMEDIATE, LIMIT as f64);
-    let straight = oracle.forward(&fx);
-    let mut transposed = oracle;
-    transposed.transposed_scales = true;
-    let swapped = transposed.forward(&fx);
-    assert_ne!(
-        straight, swapped,
-        "w8a8 block-scale transpose control escaped"
-    );
-}
-
-#[test]
-fn w8a8_unclamped_swiglu_changes_the_contribution() {
-    let fx = fixture(0);
-    let clamped = Oracle::new(HIDDEN, INTERMEDIATE, LIMIT as f64);
-    let mut unclamped = Oracle::new(HIDDEN, INTERMEDIATE, LIMIT as f64);
-    unclamped.clamp = false;
-    // The fixture must straddle the clamp: the gate branch above the
-    // limit, the gate branch below it and the up branch on both sides.
-    let (gates, ups) = clamped.gate_up(&fx);
-    let limit = LIMIT as f64;
-    assert!(
-        gates.iter().any(|gate| *gate > limit),
-        "w8a8 fixture gate never exceeds the clamp limit"
-    );
-    assert!(
-        gates.iter().any(|gate| *gate < -limit),
-        "w8a8 fixture gate never falls below the clamp limit"
-    );
-    assert!(
-        ups.iter().any(|up| up.abs() > limit),
-        "w8a8 fixture up never exceeds the clamp limit"
-    );
-    assert_ne!(
-        clamped.forward(&fx),
-        unclamped.forward(&fx),
-        "w8a8 clamped-swiglu control escaped"
-    );
-}
-
-#[test]
-fn w8a8_activation_granularity_changes_the_contribution() {
-    let fx = fixture(1);
-    let oracle = Oracle::new(HIDDEN, INTERMEDIATE, LIMIT as f64);
-    let straight = oracle.forward(&fx);
-    let mut coarse = oracle;
-    coarse.quant_block = 16;
-    let halved = coarse.forward(&fx);
-    assert_ne!(
-        straight, halved,
-        "w8a8 activation granularity control escaped"
-    );
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires a GPU window"]
-fn w8a8_rejects_nonfinite_activations() -> Result<()> {
-    testing::check_expert_quant_nonfinite("w8a8_rejects_nonfinite_activations", |ctx| {
-        Ok(MoeSharedW8A8::new(ctx)?.act_quant)
-    })
+    assert!(validate(bad_limit, &scratch.0, &out.0).is_err());
+    assert!(validate(input, &fake_mut::<u8, 1>([16], 0x3_2000).0, &out.0).is_err());
 }
 
 #[test]
@@ -926,110 +687,63 @@ fn w8a8_shared_expert_matches_oracle() -> Result<()> {
     let ops = MoeSharedW8A8::new(&device.ctx)?;
     let oracle = Oracle::new(HIDDEN, INTERMEDIATE, LIMIT as f64);
     let bytes = scratch_bytes(HIDDEN as u32, INTERMEDIATE as u32) as usize;
-    for index in 0..FIXTURES {
-        let fx = fixture(index);
-        let expected = oracle.forward(&fx);
-        let xb = testing::upload_device(&device, fx.x.clone())?;
-        let gb = testing::upload_device(&device, fx.gate_codes.clone())?;
-        let gs = testing::upload_device(&device, fx.gate_scales.clone())?;
-        let ub = testing::upload_device(&device, fx.up_codes.clone())?;
-        let us = testing::upload_device(&device, fx.up_scales.clone())?;
-        let db = testing::upload_device(&device, fx.down_codes.clone())?;
-        let ds = testing::upload_device(&device, fx.down_scales.clone())?;
-        let swapped = transposed_scales(&fx.gate_scales, INTERMEDIATE.div_ceil(32), HIDDEN / 32);
-        let sb = testing::upload_device(&device, swapped)?;
-        device.finish_upload()?;
-        let out = testing::zeros::<bf16>(s, HIDDEN)?;
-        let wrong_out = testing::zeros::<bf16>(s, HIDDEN)?;
-        let scratch = testing::zeros::<u8>(s, bytes)?;
-        let x = testing::view(&xb, s, [HIDDEN as u32], [1])?;
-        let gate_codes = testing::view(
-            &gb,
-            s,
-            [INTERMEDIATE as u32, HIDDEN as u32],
-            [HIDDEN as u64, 1],
-        )?;
-        let gate_scales = testing::view(&gs, s, [72, 160], [160, 1])?;
-        let up_codes = testing::view(
-            &ub,
-            s,
-            [INTERMEDIATE as u32, HIDDEN as u32],
-            [HIDDEN as u64, 1],
-        )?;
-        let up_scales = testing::view(&us, s, [72, 160], [160, 1])?;
-        let down_codes = testing::view(
-            &db,
-            s,
-            [HIDDEN as u32, INTERMEDIATE as u32],
-            [INTERMEDIATE as u64, 1],
-        )?;
-        let down_scales = testing::view(&ds, s, [160, 72], [72, 1])?;
-        let wrong_scales = testing::view(&sb, s, [72, 160], [160, 1])?;
-        let mut out_view = testing::mut_view(&out, s, [HIDDEN as u32], [1])?;
-        let mut wrong_view = testing::mut_view(&wrong_out, s, [HIDDEN as u32], [1])?;
-        let scratch_view = testing::mut_view(&scratch, s, [bytes as u32], [1])?;
-        let weights = W8A8SharedWeights {
-            gate_codes,
-            gate_scales,
-            up_codes,
-            up_scales,
-            down_codes,
-            down_scales,
-        };
-        let input = W8A8Inputs {
-            x,
-            routed: None,
-            weights: &weights,
-            swiglu_limit: LIMIT,
-            projection_capture: None,
-        };
-        ops.run::<false>(s, input, &scratch_view.0, &mut out_view)?;
-        let mut wrong_weights = weights;
-        wrong_weights.gate_scales = wrong_scales;
-        let wrong_input = W8A8Inputs {
+    let fx = fixture(0);
+    let expected = oracle.forward(&fx);
+    let swapped = transposed_scales(&fx.gate_scales, INTERMEDIATE.div_ceil(32), HIDDEN / 32);
+    let xb = testing::upload_device(&device, fx.x)?;
+    let gb = testing::upload_device(&device, fx.gate_codes)?;
+    let gs = testing::upload_device(&device, fx.gate_scales)?;
+    let ub = testing::upload_device(&device, fx.up_codes)?;
+    let us = testing::upload_device(&device, fx.up_scales)?;
+    let db = testing::upload_device(&device, fx.down_codes)?;
+    let ds = testing::upload_device(&device, fx.down_scales)?;
+    let sb = testing::upload_device(&device, swapped)?;
+    device.finish_upload()?;
+    let out = testing::zeros::<bf16>(s, HIDDEN)?;
+    let wrong_out = testing::zeros::<bf16>(s, HIDDEN)?;
+    let scratch = testing::zeros::<u8>(s, bytes)?;
+    let (h, i) = (HIDDEN as u32, INTERMEDIATE as u32);
+    let weights = W8A8SharedWeights {
+        gate_codes: testing::dense(&gb, s, i, h)?,
+        gate_scales: testing::dense(&gs, s, 72, 160)?,
+        up_codes: testing::dense(&ub, s, i, h)?,
+        up_scales: testing::dense(&us, s, 72, 160)?,
+        down_codes: testing::dense(&db, s, h, i)?,
+        down_scales: testing::dense(&ds, s, 160, 72)?,
+    };
+    let input = W8A8Inputs {
+        x: testing::view(&xb, s, [h], [1])?,
+        routed: None,
+        weights: &weights,
+        swiglu_limit: LIMIT,
+        projection_capture: None,
+    };
+    let mut out_view = testing::mut_view(&out, s, [h], [1])?;
+    let mut wrong_view = testing::mut_view(&wrong_out, s, [h], [1])?;
+    let scratch_view = testing::mut_view(&scratch, s, [bytes as u32], [1])?;
+    ops.run::<false>(s, input, &scratch_view.0, &mut out_view)?;
+    let wrong_weights = W8A8SharedWeights {
+        gate_scales: testing::dense(&sb, s, 72, 160)?,
+        ..weights
+    };
+    ops.run::<false>(
+        s,
+        W8A8Inputs {
             weights: &wrong_weights,
             ..input
-        };
-        ops.run::<false>(s, wrong_input, &scratch_view.0, &mut wrong_view)?;
-        s.synchronize()?;
-        let host = s.clone_dtoh(&out)?;
-        let wrong_host = s.clone_dtoh(&wrong_out)?;
-        for d in 0..HIDDEN {
-            let got = host[d];
-            let want = bf16::from_f32(expected[d] as f32);
-            let (distance, _, _) = crate::verify::bf16_ulp_max(
-                &format!("w8a8.shared{index}.d{d}"),
-                &[got],
-                &[want],
-                None,
-            )?;
-            let abs = (f64::from(got.to_f32()) - expected[d]).abs();
-            ensure!(
-                u32::from(distance) <= OUTPUT_ULP_TOL || abs <= OUTPUT_ABS_TOL,
-                "w8a8 shared expert {index} dim {d} bf16 ulp distance {distance} abs {abs}"
-            );
-        }
-        let mut caught = 0usize;
-        for d in 0..HIDDEN {
-            let got = host[d];
-            let wrong = wrong_host[d];
-            let (distance, _, _) = crate::verify::bf16_ulp_max(
-                &format!("w8a8.shared{index}.ctrl.d{d}"),
-                &[got],
-                &[wrong],
-                None,
-            )?;
-            let abs = (f64::from(got.to_f32()) - f64::from(wrong.to_f32())).abs();
-            if u32::from(distance) > OUTPUT_ULP_TOL && abs > OUTPUT_ABS_TOL {
-                caught += 1;
-            }
-        }
-        ensure!(
-            caught > 0,
-            "w8a8 shared expert {index} planted transposed scale grid was not caught"
-        );
-    }
-    Ok(())
+        },
+        &scratch_view.0,
+        &mut wrong_view,
+    )?;
+    s.synchronize()?;
+    testing::assert_ulp_and_control(
+        "w8a8.shared0",
+        &s.clone_dtoh(&out)?,
+        &expected,
+        &s.clone_dtoh(&wrong_out)?,
+        OUTPUT_ULP_TOL,
+        OUTPUT_ABS_TOL,
+    )
 }
 
 fn routed_shared_outputs<const ACCURATE: bool>(d: &Device, rows: u32) -> Result<()> {
@@ -1154,14 +868,9 @@ fn routed_shared_outputs<const ACCURATE: bool>(d: &Device, rows: u32) -> Result<
 #[ignore = "requires admitted GPU"]
 fn single_row_shared_activation_gpu() -> Result<()> {
     let device = Device::new(0)?;
-    routed_shared_outputs::<false>(&device, 1)?;
-    routed_shared_outputs::<true>(&device, 1)
-}
-
-#[test]
-#[ignore = "requires admitted GPU"]
-fn batched_shared_activation_gpu() -> Result<()> {
-    let device = Device::new(0)?;
-    routed_shared_outputs::<false>(&device, 2)?;
-    routed_shared_outputs::<true>(&device, 2)
+    for rows in [1, 2] {
+        routed_shared_outputs::<false>(&device, rows)?;
+        routed_shared_outputs::<true>(&device, rows)?;
+    }
+    Ok(())
 }

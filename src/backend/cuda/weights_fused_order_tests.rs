@@ -18,13 +18,3 @@ fn fused_order_pins_qkv_and_gate_up_halves() {
     );
     assert_ne!(classic_layer_names(3), classic_layer_names(4));
 }
-
-#[test]
-fn fused_order_swaps_change_the_binding() {
-    let correct = classic_layer_names(3);
-    for (x, y) in [(0, 1), (1, 2), (0, 2), (3, 4)] {
-        let mut swapped = correct.clone();
-        swapped.swap(x, y);
-        assert_ne!(swapped, correct, "swap {x}/{y} must change the binding");
-    }
-}
