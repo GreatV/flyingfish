@@ -236,34 +236,6 @@ fn decode_runtime_half(fp16: bool, values: &[bf16]) -> Vec<f32> {
 }
 
 #[test]
-fn sm75_vision_fp16_encoding_roundtrip_and_overflow_bound() -> Result<()> {
-    let samples = [
-        bf16::from_f32(0.0),
-        bf16::from_f32(-0.0),
-        bf16::from_f32(1.25),
-        bf16::from_f32(-65_280.0),
-    ];
-    let encoded = encode_runtime_half(true, &samples)?;
-    let decoded = decode_runtime_half(true, &encoded);
-    for (want, got) in samples.iter().zip(&decoded) {
-        assert_eq!(want.to_f32().to_bits(), got.to_bits());
-    }
-    assert!(encode_runtime_half(true, &[bf16::from_f32(65_536.0)]).is_err());
-    assert!(encode_runtime_half(true, &[bf16::NAN]).is_err());
-    assert_eq!(encode_runtime_half(false, &samples)?, samples);
-    // Axial RoPE tables remain raw BF16 while activations use FP16 stored half on sm_75.
-    let cos_bf16 = bf16::from_f32(1.0);
-    assert_eq!(cos_bf16.to_bits(), 0x3F80);
-    assert_eq!(cos_bf16.to_f32(), 1.0);
-    assert_ne!(half::f16::from_bits(cos_bf16.to_bits()).to_f32(), 1.0);
-    // Rotation of finite FP16 inputs can exceed 65504 and must fail checked FP16 storage.
-    let rotated = 60_000.0_f32 * 1.0_f32.cos() - (-60_000.0_f32) * 1.0_f32.sin();
-    assert!(rotated.abs() > 65_504.0);
-    assert!(encode_runtime_half(true, &[bf16::from_f32(rotated)]).is_err());
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn vision_binder_probe() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;

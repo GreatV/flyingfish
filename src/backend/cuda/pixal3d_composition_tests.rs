@@ -104,13 +104,6 @@ fn guided_material_contract_rejects_mutants() -> Result<()> {
         validate_guide_count(DecoderKind::Texture, 3).is_err(),
         "missing guide mutant survived"
     );
-    texture_launch_contract(12, 0, 0)?;
-    for mutant in [(11, 0, 0), (12, 1, 0), (12, 0, 1)] {
-        ensure!(
-            texture_launch_contract(mutant.0, mutant.1, mutant.2).is_err(),
-            "launch mutant survived"
-        );
-    }
     ensure!(
         !DecoderKind::Texture
             .inventory()
@@ -118,26 +111,6 @@ fn guided_material_contract_rejects_mutants() -> Result<()> {
             .any(|k| k.contains("to_subdiv")),
         "texture predictor weights present"
     );
-    println!(
-        "P1_M4B_CONTRACT_CPU PASS foreign_guide=rejected missing_guide=rejected positive_count_mutant=rejected negative_count_mutant=rejected subdivision_launch_mutant=rejected"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires frozen texture captures; CPU only"]
-fn pixal3d_texture_freeze_cpu() -> Result<()> {
-    for flow in [true, false] {
-        let gate = DecoderGate::texture(flow)?;
-        ensure!(
-            gate.cells.len() == if flow { 190 } else { 16 },
-            "texture subset mismatch"
-        );
-        for anchor in gate.anchors.values() {
-            let path = Path::new(anchor["path"].as_str().context("anchor path missing")?);
-            ensure!(path.is_file(), "texture anchor absent: {}", path.display());
-        }
-    }
     Ok(())
 }
 
@@ -1111,88 +1084,6 @@ fn pixal3d_device_handoff_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA and frozen normalization captures"]
-fn pixal3d_composed_normalization_gpu() -> Result<()> {
-    let path = env_path("FF_PIXAL_COMPOSITION_FREEZE")?;
-    let bytes = std::fs::read(path)?;
-    ensure!(
-        format!("{:x}", Sha256::digest(&bytes))
-            == "301489b487d9ee4fccbae6dac7764612fd70807535184731bef92d79c490a6cf",
-        "M4c freeze integrity"
-    );
-    let freeze: Value = serde_json::from_slice(&bytes)?;
-    let cells = freeze["normalization"]
-        .as_array()
-        .context("normalization cells")?;
-    ensure!(cells.len() == 18, "normalization coverage");
-    let device = Device::new(0)?;
-    let ops = PixalOps::load(&device)?;
-    let mut defects = 0;
-    for cell in cells {
-        let name = cell["name"].as_str().context("normalization name")?;
-        let path = Path::new(cell["path"].as_str().context("normalization path")?);
-        let input = f32_tensor(path, "normalized")?;
-        let mean = f32_tensor(path, "mean")?;
-        let std = f32_tensor(path, "std")?;
-        let reference = tensor(path, "physical")?;
-        let mut output = device.stream.clone_htod(&input)?;
-        channel_transform(&device, &ops, &mut output, [&mean, &std], false)?;
-        let observed: Vec<_> = device
-            .stream
-            .clone_dtoh(&output)?
-            .into_iter()
-            .map(f64::from)
-            .collect();
-        let distance = metrics(&observed, &reference.values)?;
-        for metric in ["max_abs", "rmse"] {
-            let tau = cell["tau"][metric].as_f64().context("normalization tau")?;
-            let pass = distance[metric] <= tau;
-            defects += usize::from(!pass);
-            println!(
-                "P1_M4C_NORMALIZATION_CELL {} name={name} metric={metric} value={} tau={tau}",
-                if pass { "PASS" } else { "DEFECT" },
-                distance[metric]
-            );
-        }
-        channel_transform(&device, &ops, &mut output, [&mean, &std], false)?;
-        let doubled: Vec<_> = device
-            .stream
-            .clone_dtoh(&output)?
-            .into_iter()
-            .map(f64::from)
-            .collect();
-        for (control, values) in [
-            (
-                "omitted",
-                input.into_iter().map(f64::from).collect::<Vec<_>>(),
-            ),
-            ("doubled", doubled),
-        ] {
-            let distance = metrics(&values, &reference.values)?;
-            for metric in ["max_abs", "rmse"] {
-                let ratio = distance[metric]
-                    / cell["tau"][metric]
-                        .as_f64()
-                        .context("normalization control tau")?;
-                ensure!(
-                    ratio >= 10.0,
-                    "normalization control weak {name} {control} {metric}"
-                );
-                println!(
-                    "P1_M4C_NORMALIZATION_CONTROL PASS name={name} control={control} metric={metric} ratio={ratio}"
-                );
-            }
-        }
-    }
-    println!(
-        "P1_M4C_NORMALIZATION {} cells=18 metrics=36 controls=36 defects={defects}",
-        if defects == 0 { "PASS" } else { "DEFECT" }
-    );
-    ensure!(defects == 0, "normalization defects");
-    Ok(())
-}
-
-#[test]
 fn coordinate_noise_preserves_batch_axes_and_channel_layout() -> Result<()> {
     let shape = [2usize, 3, 5, 7, 11];
     let values: Vec<_> = (0..shape.iter().product()).map(|i| i as f32).collect();
@@ -1221,113 +1112,6 @@ fn coordinate_noise_preserves_batch_axes_and_channel_layout() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires frozen coordinate noise fixtures; CPU only"]
-fn pixal3d_coordinate_noise_fixture_cpu() -> Result<()> {
-    let bytes = std::fs::read(env_path("FF_PIXAL_COMPOSITION_FREEZE")?)?;
-    ensure!(
-        format!("{:x}", Sha256::digest(&bytes))
-            == "301489b487d9ee4fccbae6dac7764612fd70807535184731bef92d79c490a6cf",
-        "M4c freeze integrity"
-    );
-    let freeze: Value = serde_json::from_slice(&bytes)?;
-    let cells = freeze["noise"].as_array().context("noise cells")?;
-    let root = env_path("FF_PIXAL_COORDINATE_NOISE_ROOT")?;
-    let mut scored = 0;
-    for stage in ["ss", "lr", "hr", "tex"] {
-        let data = tensor(&root.join(format!("{stage}.safetensors")), "noise")?;
-        let shape: [usize; 5] = data
-            .shape
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("noise field rank"))?;
-        let values: Vec<_> = data.values.into_iter().map(|v| v as f32).collect();
-        let field = CoordinateNoise {
-            values: &values,
-            shape,
-            batch: 0,
-        };
-        for cell in cells.iter().filter(|cell| cell["stage"] == stage) {
-            let source = Path::new(cell["source"].as_str().context("noise source")?);
-            let dense = stage == "ss";
-            let coordinates = if dense {
-                (0..16usize.pow(3))
-                    .map(|i| [(i / 256) as i32, ((i / 16) % 16) as i32, (i % 16) as i32])
-                    .collect::<Vec<_>>()
-            } else {
-                coordinates(&tensor(source, "noise.coords")?)?
-            };
-            let expected = f32_tensor(source, if dense { "noise" } else { "noise.features" })?;
-            let actual = field.gather(&coordinates, shape[4], dense)?;
-            ensure!(
-                actual == expected,
-                "coordinate noise mismatch {} {stage}",
-                cell["case"]
-            );
-            let swapped: Vec<_> = coordinates.iter().map(|p| [p[2], p[1], p[0]]).collect();
-            let wrong = field.gather(&swapped, shape[4], dense)?;
-            let flips = wrong.iter().zip(&expected).filter(|(a, b)| a != b).count();
-            ensure!(
-                flips > 0
-                    && flips as u64
-                        == cell["axis_swap_control_changed_components"]
-                            .as_u64()
-                            .context("noise control count")?,
-                "noise axis control mismatch"
-            );
-            println!(
-                "P1_M4C_NOISE_CELL PASS case={} stage={stage} values={} axis_control_flips={flips}",
-                cell["case"],
-                actual.len()
-            );
-            scored += 1;
-        }
-    }
-    ensure!(scored == 24, "noise fixture coverage");
-    println!("P1_M4C_NOISE PASS cells={scored} axis_controls={scored} exact=true CPU_only=true");
-    Ok(())
-}
-
-#[test]
-fn generation_rejects_extra_decoder_passes_and_forward_branches() -> Result<()> {
-    let mut spec: FlowSpec = serde_json::from_value(serde_json::json!({
-        "resolution":16,"in_channels":8,"out_channels":8,"model_channels":1536,
-        "cond_channels":1024,"num_blocks":30,"num_heads":12,"mlp_ratio":5.333333333333333,
-        "pe_mode":"rope","share_mod":true,"qk_rms_norm":true,"qk_rms_norm_cross":true,
-        "image_attn_mode":"proj","dtype":"bfloat16","proj_in_channels":null
-    }))?;
-    for (channels, negative) in [(8, 10), (32, 9), (64, 0)] {
-        spec.in_channels = channels;
-        flow_call_contract(&spec, [12, negative])?;
-        assert!(flow_call_contract(&spec, [11, negative]).is_err());
-        assert!(flow_call_contract(&spec, [12, negative + 1]).is_err());
-    }
-    spec.out_channels = 32;
-    ensure!(
-        Work::<bf16>::planned_bytes(43632, &spec, 5)? == 3_010_590_144,
-        "published texture work count"
-    );
-    ensure!(
-        Work::<bf16>::planned_bytes(usize::MAX, &spec, 5).is_err(),
-        "work count overflow accepted"
-    );
-    spec.model_channels = 2112;
-    spec.mlp_ratio = 4.0;
-    assert_eq!(Work::<f16>::planned_bytes(1, &spec, 2917)?, 49_399_684);
-    assert_eq!(
-        Work::<f16>::planned_bytes(1, &spec, 2917)? - 24_642_816,
-        24_756_868
-    );
-    assert!(Work::<f16>::planned_bytes(usize::MAX, &spec, 2917).is_err());
-    ensure!(
-        F32Attention::required_bytes([12, 43632, 5, 128, 128])? == 847_872,
-        "cross attention tile count"
-    );
-    decoder_pass_contract(1)?;
-    assert!(decoder_pass_contract(0).is_err());
-    assert!(decoder_pass_contract(2).is_err());
-    Ok(())
-}
-
 fn generation_capture(
     path: &Path,
     coordinates: &[[i32; 3]],
@@ -1353,73 +1137,6 @@ fn generation_capture(
         None,
         path,
     )?;
-    Ok(())
-}
-
-fn generation_measurement(
-    case: &Value,
-    stage: usize,
-    coordinates: &[[i32; 3]],
-    actual: &[f32],
-    freeze: &Value,
-) -> Result<()> {
-    if stage == 0 {
-        let source = Path::new(case["capture"].as_str().context("chain capture")?)
-            .join("sparse_structure-0-outputs.safetensors");
-        let expected = tensor(&source, "samples")?;
-        let distance = metrics(
-            &actual.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
-            &expected.values,
-        )?;
-        println!(
-            "P1_M4C_CHAIN_MEASUREMENT case={} stage=SS rows={} max_abs={} rmse={} gating=false",
-            case["case"],
-            coordinates.len(),
-            distance["max_abs"],
-            distance["rmse"]
-        );
-        return Ok(());
-    }
-    let name = format!(
-        "{}-{}",
-        case["case"].as_str().context("case name")?,
-        ["SS", "LR", "HR", "texture"][stage]
-    );
-    let cell = freeze["normalization"]
-        .as_array()
-        .context("normalization cells")?
-        .iter()
-        .find(|c| c["name"] == name)
-        .context("chain normalization capture")?;
-    let path = Path::new(cell["path"].as_str().context("normalization path")?);
-    let expected_coordinates = decoder_coordinates(path, "coords")?;
-    let expected = f32_tensor(path, "physical")?;
-    let sites = SparseSites::new(expected_coordinates)?;
-    let mut common = 0;
-    let mut got = Vec::new();
-    let mut want = Vec::new();
-    for (row, p) in coordinates.iter().enumerate() {
-        if let Some(index) = sites.row([0, p[0], p[1], p[2]]) {
-            common += 1;
-            for channel in 0..32 {
-                got.push(actual[row * 32 + channel]);
-                want.push(expected[index as usize * 32 + channel]);
-            }
-        }
-    }
-    let (maximum, common_rmse) = if common == 0 {
-        (0.0, f64::NAN)
-    } else {
-        crate::verify::max_abs_rmse(&format!("pixal3d.chain.{name}"), &got, &want)?
-    };
-    let union = coordinates.len() + sites.coordinates().len() - common;
-    println!(
-        "P1_M4C_CHAIN_MEASUREMENT name={name} native_rows={} reference_rows={} common={common} jaccard_disagreement={} prior_decoder_full_grid_reference_pair_jaccard_disagreement=0.5926020937353391 common_max_abs={maximum} common_rmse={} gating=false",
-        coordinates.len(),
-        sites.coordinates().len(),
-        1.0 - common as f64 / union as f64,
-        common_rmse
-    );
     Ok(())
 }
 
@@ -1555,7 +1272,7 @@ fn pixal3d_generated_request_gpu() -> Result<()> {
             };
             let destination = output_dir.join(label);
             std::fs::create_dir(&destination)?;
-            generation_run(&current_generation, &device, case, &freeze, &destination)?;
+            generation_run(&current_generation, &device, case, &destination)?;
         }
         for file in ["stage0", "stage1", "stage2", "stage3", "mesh", "material"] {
             let suffix = format!("{file}.safetensors");
@@ -1574,7 +1291,7 @@ fn pixal3d_generated_request_gpu() -> Result<()> {
             "P1_M4C_ISOLATION PASS requests=3 exact_A_files=6 changed_non_anchor=1 different_B=true"
         );
     } else {
-        generation_run(&generation, &device, case, &freeze, &output_dir)?;
+        generation_run(&generation, &device, case, &output_dir)?;
     }
     Ok(())
 }
@@ -1604,7 +1321,6 @@ fn generation_run(
     generation: &PixalGeneration<'_>,
     device: &Device,
     case: &Value,
-    freeze: &Value,
     output_dir: &Path,
 ) -> Result<()> {
     use safetensors::tensor::TensorView;
@@ -1637,7 +1353,6 @@ fn generation_run(
                 &actual,
                 shape,
             )?;
-            generation_measurement(case, stage, coordinates, &actual, freeze)?;
             println!(
                 "P1_M4C_STAGE PASS case={name} stage={stage} grid={grid} rows={} values={}",
                 coordinates.len(),

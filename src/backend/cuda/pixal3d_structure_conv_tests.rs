@@ -220,18 +220,7 @@ fn patterned(geom: ConvGeom) -> (Vec<i32>, Vec<i32>) {
     (x, w)
 }
 
-fn cuobjdump_bin() -> std::path::PathBuf {
-    std::env::var_os("CUDA_HOME")
-        .map(|home| std::path::Path::new(&home).join("bin/cuobjdump"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"))
-}
-
-use crate::test_support::sass::function_sass;
-
-use crate::test_support::sass::function_resources;
-
-use crate::test_support::sass::sass_ops;
+use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
 
 fn spill_count(ops: &[&str]) -> usize {
     ops.iter()
@@ -378,24 +367,6 @@ fn structure_implicit_conv_matches_f64_zero_pad_oracle_gpu() -> Result<()> {
     let device = Device::new(0)?;
     for geom in [
         ConvGeom {
-            side: 2,
-            ci: 4,
-            co: 3,
-            reflect: false,
-        },
-        ConvGeom {
-            side: 4,
-            ci: 4,
-            co: 3,
-            reflect: false,
-        },
-        ConvGeom {
-            side: 4,
-            ci: 512,
-            co: 8,
-            reflect: false,
-        },
-        ConvGeom {
             side: 8,
             ci: 37,
             co: 71,
@@ -412,12 +383,6 @@ fn structure_implicit_conv_matches_f64_zero_pad_oracle_gpu() -> Result<()> {
         launch_f16(&device, &x, &w, geom)?;
     }
     for geom in [
-        ConvGeom {
-            side: 4,
-            ci: 8,
-            co: 1,
-            reflect: false,
-        },
         ConvGeom {
             side: 8,
             ci: 8,

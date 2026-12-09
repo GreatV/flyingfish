@@ -48,9 +48,7 @@ use decoder::{structure_implicit_launch, validate_guide_count};
 pub use flow::{Conditioning, Flow};
 pub(crate) use flow::{Sampler, schedule, validate_projection_binding};
 #[cfg(test)]
-use flow::{
-    conditioning_cache_slot, context_cache_offsets, heun_schedule, validate_conditioning_origin,
-};
+use flow::{conditioning_cache_slot, context_cache_offsets, validate_conditioning_origin};
 use generation::channel_transform;
 pub use generation::{
     CoordinateNoise, Hi3DGeneration, PIXAL_NOISE_STREAMS, PixalGeneration, PixalOutput,

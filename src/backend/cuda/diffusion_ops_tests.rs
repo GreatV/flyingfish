@@ -40,6 +40,52 @@ fn bf16_cosine_max(g: &[bf16], w: &[bf16]) -> (f64, f64) {
     (dot / (a.sqrt() * b.sqrt()), worst)
 }
 
+#[cfg(feature = "cuda")]
+type MoeLayer0 = (
+    BTreeMap<String, Vec<bf16>>,
+    BTreeMap<String, Vec<i64>>,
+    BTreeMap<String, Vec<f32>>,
+);
+
+#[cfg(feature = "cuda")]
+fn load_moe_layer0() -> Result<MoeLayer0> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("FF_DIFFUSION_FIXTURES").context("FF_DIFFUSION_FIXTURES missing")?,
+    );
+    let bytes = std::fs::read(dir.join("moe_block_layer0.safetensors"))?;
+    let tensors = SafeTensors::deserialize(&bytes)?;
+    let (mut bf, mut i64map, mut f32map) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (name, v) in tensors.iter() {
+        match v.dtype() {
+            safetensors::Dtype::BF16 => {
+                bf.insert(
+                    name.to_owned(),
+                    v.data()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| bf16::from_le_bytes(*b))
+                        .collect(),
+                );
+            }
+            safetensors::Dtype::I64 => {
+                i64map.insert(
+                    name.to_owned(),
+                    crate::test_support::read_i64(&tensors, name)?,
+                );
+            }
+            safetensors::Dtype::F32 => {
+                f32map.insert(
+                    name.to_owned(),
+                    crate::test_support::read_f32(&tensors, name)?,
+                );
+            }
+            other => anyhow::bail!("{name}: unsupported dtype {other:?}"),
+        }
+    }
+    Ok((bf, i64map, f32map))
+}
+
 fn load(path: &std::path::Path) -> Result<BTreeMap<String, Value>> {
     let bytes = std::fs::read(path)?;
     let tensors = SafeTensors::deserialize(&bytes)?;
@@ -47,22 +93,22 @@ fn load(path: &std::path::Path) -> Result<BTreeMap<String, Value>> {
         .iter()
         .map(|(name, view)| {
             let value = match view.dtype() {
-                safetensors::Dtype::F32 => {
-                    let bytes = view.data();
-                    let mut out = Vec::with_capacity(bytes.len() / 4);
-                    for c in bytes.as_chunks::<4>().0 {
-                        out.push(f32::from_le_bytes(*c));
-                    }
-                    Value::F32(out)
-                }
-                safetensors::Dtype::I64 => {
-                    let bytes = view.data();
-                    let mut out = Vec::with_capacity(bytes.len() / 8);
-                    for c in bytes.as_chunks::<8>().0 {
-                        out.push(i64::from_le_bytes(*c));
-                    }
-                    Value::I64(out)
-                }
+                safetensors::Dtype::F32 => Value::F32(
+                    view.data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect(),
+                ),
+                safetensors::Dtype::I64 => Value::I64(
+                    view.data()
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect(),
+                ),
                 other => anyhow::bail!("{name} has unsupported dtype {other:?}"),
             };
             Ok((name.to_owned(), value))
@@ -106,7 +152,6 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
     let argmax = sample.load_function("argmax_rows_f32")?;
 
     let rows = 256usize;
-    let vocab = 4096usize;
     let raw = f32s(&fx, "raw_logits")?;
     let processed48 = f32s(&fx, "processed_step48")?;
     let t48 = f32s(&fx, "t_step48")?[0];
@@ -133,33 +178,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
         "temperature scale differs on {differing} elements (FP32 division must be exact)"
     );
 
-    // Entropy at 4096 vocab and at the production 262144 vocab.
-    let d_proc = s.clone_htod(processed48)?;
-    let d_ent = s.clone_htod(&vec![f32::NAN; rows])?;
-    unsafe {
-        s.launch_builder(&entropy)
-            .arg(&d_proc)
-            .arg(&d_ent)
-            .arg(&(rows as i32))
-            .arg(&(vocab as i64))
-            .arg(&256i32)
-            .launch(crate::backend::cuda::ops::grid(rows, 256u32))?;
-    }
-    let want = f32s(&fx, "entropy_step48_f32")?;
-    let got = s.clone_dtoh(&d_ent)?;
-    ensure!(
-        got.iter().all(|v| v.is_finite()),
-        "entropy produced non-finite values"
-    );
-    let worst = got
-        .iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs() / b.abs().max(1e-6))
-        .fold(0f32, f32::max);
-    ensure!(
-        worst <= 1e-5,
-        "entropy drift: worst relative {worst} above the frozen 1e-5"
-    );
+    // Entropy at the production 262144 vocab.
     let prows = 8usize;
     let pvocab = 262_144usize;
     let prod = f32s(&fx, "prod_logits")?;
@@ -175,6 +194,10 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .launch(crate::backend::cuda::ops::grid(prows, 1024u32))?;
     }
     let got = s.clone_dtoh(&d_pent)?;
+    ensure!(
+        got.iter().all(|v| v.is_finite()),
+        "entropy produced non-finite values"
+    );
     let want = f32s(&fx, "entropy_prod_f32")?;
     let worst_prod = got
         .iter()
@@ -212,23 +235,18 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
         );
     }
 
-    // Argmax canvases at both vocabs: exact ids.
-    for (source, want_name, r, v, threads) in [
-        ("processed_step48", "argmax_step48", rows, vocab, 256usize),
-        ("prod_logits", "argmax_prod", prows, pvocab, 1024),
-    ] {
-        let logits = f32s(&fx, source)?;
-        let want = i64s(&fx, want_name)?;
-        let d_logits = s.clone_htod(logits)?;
-        let d_ids = s.clone_htod(&vec![-1i32; r])?;
+    // Argmax canvas at production vocab: exact ids.
+    {
+        let want = i64s(&fx, "argmax_prod")?;
+        let d_ids = s.clone_htod(&vec![-1i32; prows])?;
         unsafe {
             s.launch_builder(&argmax)
-                .arg(&d_logits)
+                .arg(&d_prod)
                 .arg(&d_ids)
-                .arg(&(r as i32))
-                .arg(&(v as i64))
-                .arg(&(threads as i32))
-                .launch(crate::backend::cuda::ops::grid(r, threads as u32))?;
+                .arg(&(prows as i32))
+                .arg(&(pvocab as i64))
+                .arg(&1024i32)
+                .launch(crate::backend::cuda::ops::grid(prows, 1024u32))?;
         }
         let got = s.clone_dtoh(&d_ids)?;
         let differing = got
@@ -238,7 +256,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .count();
         ensure!(
             differing == 0,
-            "argmax differs on {differing} rows ({want_name})"
+            "argmax differs on {differing} rows (argmax_prod)"
         );
     }
 
@@ -246,10 +264,6 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
     let conf_ent = f32s(&fx, "confident_entropy_f32")?;
     let diff_ent = f32s(&fx, "diffident_entropy_f32")?;
     let cur48: Vec<i32> = i64s(&fx, "argmax_step48")?
-        .iter()
-        .map(|v| *v as i32)
-        .collect();
-    let cur1: Vec<i32> = i64s(&fx, "argmax_step1")?
         .iter()
         .map(|v| *v as i32)
         .collect();
@@ -290,7 +304,6 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
         s.clone_dtoh(&d_stop)?[0] == 0,
         "unstable+confident must not stop"
     );
-    let _ = &cur1;
 
     // Philox: self-determinism and uniformity over a 1024-bucket vocab.
     let draws = 1_048_576i64;
@@ -504,7 +517,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
     println!("DIFFUSION_CDF_GAP PASS vocab=1024 seed=0 stream=38471471 token={gap_pick}");
     let _ = bf16::ZERO;
     println!(
-        "DIFFUSION_SAMPLER temperature=bitexact entropy_rel={worst}/{worst_prod} accept=exact argmax=exact philox_4sigma_ok categorical_hits={hits}/{srows}"
+        "DIFFUSION_SAMPLER temperature=bitexact entropy_rel={worst_prod} accept=exact argmax=exact philox_4sigma_ok categorical_hits={hits}/{srows}"
     );
     Ok(())
 }

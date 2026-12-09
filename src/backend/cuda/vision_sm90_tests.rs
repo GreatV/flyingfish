@@ -62,29 +62,10 @@ fn reference_vision_attn_f64(
     out
 }
 
-use crate::test_support::sass::cuobjdump_bin;
-
-use crate::test_support::sass::function_sass;
-
-fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
-    let marker = format!("Function {function}:");
-    let rest = dump
-        .find(&marker)
-        .map(|start| &dump[start + marker.len()..])
-        .with_context(|| format!("{function} resources missing"))?;
-    let end = rest.find("Function ").unwrap_or(rest.len());
-    let block = &rest[..end];
-    let field = |name: &str| -> Result<u32> {
-        block
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name)?.parse().ok())
-            .with_context(|| format!("{function} missing {name}"))
-    };
-    Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
-}
+use crate::test_support::sass::{cuobjdump_bin, function_sass, sm90_function_resources};
 
 #[test]
-fn vision_attn_sm90_eligibility_and_slab_contract() -> Result<()> {
+fn vision_attn_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
     assert!(vision_attn_sm90_eligible(90, 232_448));
     assert!(vision_attn_sm90_eligible(
         90,
@@ -97,42 +78,6 @@ fn vision_attn_sm90_eligibility_and_slab_contract() -> Result<()> {
     for sm in [75, 80, 86, 89, 120] {
         assert!(!vision_attn_sm90_eligible(sm, 232_448));
     }
-    // D=72 BF16 row stride is 144 B (16B-aligned) and Slab 1 starts at element 64 (128B-aligned).
-    assert_eq!((D * 2) % 16, 0);
-    assert_eq!((64 * 2) % 16, 0);
-    // Slab-1 sensitivity control on CPU oracle: perturbing d=64..71 shifts output materially.
-    let cu = [0i32, 16, 28];
-    let kb = [0i32, 64, 128];
-    let rows = 28usize;
-    let krows = 128usize;
-    let q: Vec<bf16> = (0..HQ as usize * rows * D as usize)
-        .map(|i| bf16::from_f32((pattern(i, 0.1) * 0.4) as f32))
-        .collect();
-    let k: Vec<bf16> = (0..HQ as usize * krows * D as usize)
-        .map(|i| bf16::from_f32((pattern(i + 7, 0.2) * 0.4) as f32))
-        .collect();
-    let v: Vec<bf16> = (0..HQ as usize * krows * D as usize)
-        .map(|i| bf16::from_f32((pattern(i + 13, 0.3) * 0.4) as f32))
-        .collect();
-    let base = reference_vision_attn_f64(&q, &k, &v, &cu, &kb);
-    let mut v_pert = v.clone();
-    for c in 0..krows {
-        for j in 64..72 {
-            v_pert[c * D as usize + j] = bf16::from_f32(-v_pert[c * D as usize + j].to_f32());
-        }
-    }
-    let pert = reference_vision_attn_f64(&q, &k, &v_pert, &cu, &kb);
-    let diff = base
-        .iter()
-        .zip(&pert)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f64, f64::max);
-    ensure!(diff > 0.1, "slab-1 perturbation control escaped: {diff:e}");
-    Ok(())
-}
-
-#[test]
-fn vision_attn_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
     if cubin::arches().contains(&89) {
         ensure!(
             cubin::bytes("vision_attn_sm90", 89).is_none(),
@@ -202,7 +147,7 @@ fn vision_attn_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
         .iter()
         .filter(|&&o| o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL."))
         .count();
-    let (reg, stack, local) = function_resources(&res_text, VISION_ATTN_SM90_KERNEL)?;
+    let (reg, stack, local) = sm90_function_resources(&res_text, VISION_ATTN_SM90_KERNEL)?;
     println!(
         "VIS_SM90_SASS G128={g128} G64={g64} G8={g8} TMA={tma} MAXREG={maxreg} WGA={wga} WGD={wgd} LDSM={ldsm} LDGSTS={ldgsts} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
     );

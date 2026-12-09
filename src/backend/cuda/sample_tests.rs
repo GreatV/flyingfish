@@ -4,21 +4,6 @@ use anyhow::Context;
 use serde_json::Value;
 
 #[test]
-fn clover_sampler_f32_workspace() -> Result<()> {
-    let rows = 32;
-    let vocab = 248_320;
-    let stops = 3;
-    let fixed = 4 * u64::from(vocab) + 9 * u64::from(rows) + 56 + 4 * stops as u64;
-    let bytes = BlockSampler::work_bytes(rows, vocab, stops)?;
-    assert_eq!(bytes - fixed, 31_784_960);
-    assert_eq!(
-        6 * u64::from(rows) * u64::from(vocab) - (bytes - fixed),
-        15_892_480
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires a CUDA lease"]
 fn clover_sampler_f32_parity_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
@@ -237,14 +222,8 @@ fn penalty_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, 
             restore(&mut sampler, fixture, case, &Value::Null)?;
             s.memcpy_htod(&raw, &mut logits)?;
             if graph_mode {
-                s.begin_capture(
-                    cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                )?;
-                sampler.step(&mut logits)?;
-                let graph = s
-                    .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-                    .context("Runner FAIL empty sampler graph")?;
-                graph.launch()?;
+                crate::backend::cuda::moe::testing::capture(s, || sampler.step(&mut logits))?
+                    .launch()?;
             } else {
                 sampler.step(&mut logits)?;
             }

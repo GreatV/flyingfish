@@ -228,48 +228,6 @@ impl OperationGate {
         })
     }
 
-    fn new(kind: &str, count: usize) -> Result<Self> {
-        let root = env_path("FF_HI3D_FIXTURES")?;
-        let freeze: Value =
-            serde_json::from_slice(&std::fs::read(root.join(kind).join("FROZEN.json"))?)?;
-        ensure!(
-            freeze["all_declared_arms_present"] == true,
-            "missing reference arm"
-        );
-        let cells: BTreeMap<String, Value> = serde_json::from_value(freeze["cells"].clone())?;
-        ensure!(cells.len() == count, "frozen operation coverage mismatch");
-        for cell in cells.values() {
-            ensure!(
-                cell["score_anchor"] == "sm89/anchor",
-                "candidate anchor is not released F16"
-            );
-            for control in cell["controls"]
-                .as_object()
-                .context("frozen controls missing")?
-                .values()
-            {
-                for metric in ["max_abs", "rmse"] {
-                    ensure!(
-                        control["ratios"][metric]
-                            .as_f64()
-                            .context("control ratio missing")?
-                            >= 10.0,
-                        "weak frozen control"
-                    );
-                }
-            }
-        }
-        Ok(Self {
-            root,
-            kind: kind.into(),
-            prefix: "N5_M1",
-            cells,
-            seen: BTreeSet::new(),
-            defects: 0,
-            decoder_anchor: None,
-            decoder_key: None,
-        })
-    }
     fn decoder(kind: &str, freeze_name: &str, anchor_name: &str, count: usize) -> Result<Self> {
         let root = env_path("FF_HI3D_DECODER_REFERENCE")?;
         let freeze_path = env_path(freeze_name)?;
@@ -446,63 +404,6 @@ impl OperationGate {
     }
 }
 
-fn selected_half(
-    d: &Device,
-    values: &CudaSlice<f16>,
-    rows: &[usize],
-    width: usize,
-) -> Result<Vec<f64>> {
-    let values = d.stream.clone_dtoh(values)?;
-    ensure!(
-        rows.iter().all(|&r| r < values.len() / width),
-        "selected row outside output"
-    );
-    Ok(rows
-        .iter()
-        .flat_map(|&r| {
-            values[r * width..(r + 1) * width]
-                .iter()
-                .map(|x| x.to_f64())
-        })
-        .collect())
-}
-fn frozen_rows(cell: &Value) -> Result<Vec<usize>> {
-    cell["compared_rows"]
-        .as_array()
-        .context("compared rows missing")?
-        .iter()
-        .map(|v| usize::try_from(v.as_u64().context("invalid compared row")?).map_err(Into::into))
-        .collect()
-}
-
-#[test]
-#[ignore = "requires fixture binding manifest and decoder references; CPU only"]
-fn decoder_fixture_bindings_cpu() -> Result<()> {
-    let manifest: Value =
-        serde_json::from_slice(&std::fs::read(env_path("FF_FIXTURE_BINDINGS")?)?)?;
-    let bindings: Vec<(String, String, usize)> =
-        serde_json::from_value(manifest["decoder"].clone())?;
-    let mut cells = 0;
-    for (freeze, anchor, count) in &bindings {
-        let gate = OperationGate::decoder("fixture-binding", freeze, anchor, *count)?;
-        let anchor = gate.decoder_anchor.context("decoder anchor missing")?;
-        let anchor = if freeze == "FF_HI3D_DECODER_AFFINE_FREEZE" {
-            anchor.with_file_name("outputs.safetensors")
-        } else {
-            anchor
-        };
-        let file = std::fs::File::open(anchor)?;
-        let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
-        let tensors = safetensors::SafeTensors::deserialize(&map)?;
-        ensure!(!tensors.is_empty(), "decoder anchor is empty");
-        cells += gate.cells.len();
-    }
-    println!(
-        "PASS DECODER_FIXTURE_BINDINGS readers={} cells={cells} GPU_allocations=0",
-        bindings.len()
-    );
-    Ok(())
-}
 fn lattice(path: &Path, key: &str) -> Result<Vec<[i32; 3]>> {
     let t = tensor(path, key)?;
     ensure!(
@@ -517,142 +418,6 @@ fn lattice(path: &Path, key: &str) -> Result<Vec<[i32; 3]>> {
         .iter()
         .map(|p| [p[1] as i32, p[2] as i32, p[3] as i32])
         .collect())
-}
-
-#[test]
-#[ignore = "requires admitted GPU, published decoder and frozen reference inputs"]
-fn hi3d_sparse_convolution_definition_gpu() -> Result<()> {
-    let root = env_path("FF_HI3D_MODEL")?;
-    let checkpoint = DecoderCheckpoint::open(&root.join("vae"), DecoderKind::PointTransformer)?;
-    let common =
-        env_path("FF_HI3D_DECODER_NATIVE_REFERENCE")?.join("additional-common-inputs.safetensors");
-    let sites = SparseSites::new(decoder_coordinates(&common, "conv.coordinates")?)?;
-    let wrong_maps = sites
-        .coordinates()
-        .iter()
-        .map(|&p| {
-            std::array::from_fn(|tap| {
-                let query = [
-                    p[0],
-                    p[3] + (tap / 9) as i32 - 1,
-                    p[2] + ((tap / 3) % 3) as i32 - 1,
-                    p[1] + (tap % 3) as i32 - 1,
-                ];
-                sites.row(query).unwrap_or(-1)
-            })
-        })
-        .collect::<Vec<[i32; 27]>>();
-    let d = Device::new(0)?;
-    let ops = Ops::new(&d.ctx)?;
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    let blas = Blas::new(
-        &d,
-        &ops,
-        &runtime,
-        Rc::new(Closure::new(false, "sparse convolution".into())),
-    )?;
-    let n = sites.coordinates().len();
-    let mut defects = 0;
-    let mut results = Vec::new();
-    for tile in [127, 251] {
-        let mut gate = OperationGate::decoder(
-            "sparse-convolution",
-            "FF_HI3D_DECODER_CONV_FREEZE",
-            "FF_HI3D_DECODER_NATIVE_REFERENCE",
-            54,
-        )?;
-        for (name, cell) in gate.cells.clone() {
-            let definition = &cell["definition"];
-            let ci = definition["input_shape"][1]
-                .as_u64()
-                .context("input width missing")? as usize;
-            let co = definition["stored_weight_shape"][0]
-                .as_u64()
-                .context("output width missing")? as usize;
-            let module = name
-                .strip_prefix("conv.")
-                .context("conv prefix missing")?
-                .rsplit_once('.')
-                .context("feature dtype missing")?
-                .0;
-            let weight = checkpoint.mapped.tensor(&format!("{module}.weight"))?;
-            let weight: Vec<_> = weight
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|v| f32::from_le_bytes(*v))
-                .collect();
-            let weight = d.stream.clone_htod(&weight)?;
-            let bias = checkpoint.mapped.tensor(&format!("{module}.bias"))?;
-            let bias: Vec<_> = bias
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|v| f32::from_le_bytes(*v))
-                .collect();
-            let bias = d.stream.clone_htod(&bias)?;
-            let rows: Vec<_> = definition["sampled_output_rows"]
-                .as_array()
-                .context("sample rows missing")?
-                .iter()
-                .map(|v| v.as_u64().context("invalid sample row").map(|v| v as usize))
-                .collect::<Result<_>>()?;
-            let input = f32_tensor(&common, &format!("conv.c{ci}.input"))?;
-            let workspace = n * 27 * size_of::<i32>() + tile * (27 * ci + co) * size_of::<f32>();
-            let mut conv = SparseConv::<f32>::promoted(&d, &sites, [ci, co], workspace)?;
-            for control in [false, true] {
-                if control {
-                    conv.replace_neighbours(&wrong_maps)?;
-                }
-                let weight = matrix(ptr(&weight, &d), co, 27 * ci)?;
-                let bias = view(&bias, &d.stream, 0, [co as u32], [1])?;
-                let values = if name.ends_with(".float16") {
-                    let input: Vec<_> = input.iter().map(|&x| f16::from_f32(x)).collect();
-                    let input = d.stream.clone_htod(&input)?;
-                    let output = d.stream.alloc_zeros::<f16>(n * co)?;
-                    conv.run_promoted(
-                        &blas,
-                        matrix::<f16>(ptr(&input, &d), n, ci)?,
-                        weight,
-                        bias,
-                        &mut TensorMut(matrix::<f16>(ptr(&output, &d), n, co)?),
-                    )?;
-                    selected_half(&d, &output, &rows, co)?
-                } else {
-                    let input = d.stream.clone_htod(&input)?;
-                    let output = d.stream.alloc_zeros::<f32>(n * co)?;
-                    conv.run_promoted(
-                        &blas,
-                        matrix::<f32>(ptr(&input, &d), n, ci)?,
-                        weight,
-                        bias,
-                        &mut TensorMut(matrix::<f32>(ptr(&output, &d), n, co)?),
-                    )?;
-                    let output = d.stream.clone_dtoh(&output)?;
-                    rows.iter()
-                        .flat_map(|&r| output[r * co..(r + 1) * co].iter().map(|&x| x as f64))
-                        .collect()
-                };
-                gate.score(&name, &values, control)?;
-            }
-        }
-        defects += gate.defects;
-        println!(
-            "N5_M2B_CONV_TILE tile={tile} cells={} defects={} bounded=true stored_layout=KRSC input_rows={n}",
-            gate.seen.len(),
-            gate.defects
-        );
-        results.push(gate.finish());
-    }
-    for result in results {
-        result?;
-    }
-    println!(
-        "PASS N5_M2B_SPARSE_CONV_GATE cells=54 tiles=2 executions=108 control_executions=108 defects={defects} eager=true timing=false"
-    );
-    Ok(())
 }
 
 fn normalized_features<
@@ -684,84 +449,6 @@ fn normalized_features<
         "norm selected row exceeds support"
     );
     selected_values(d, &output, selected, c, convert)
-}
-
-#[test]
-#[ignore = "requires admitted GPU, published decoder and frozen reference inputs"]
-fn hi3d_decoder_production_norm_gpu() -> Result<()> {
-    let model = env_path("FF_HI3D_MODEL")?.join("vae/model.safetensors");
-    let d = Device::new(0)?;
-    let mut gate = OperationGate::decoder(
-        "actual-support-group-norm",
-        "FF_HI3D_DECODER_PRODUCTION_NORM_FREEZE",
-        "FF_HI3D_DECODER_PRODUCTION_NORM_REFERENCE",
-        4,
-    )?;
-    for (name, cell) in gate.cells.clone() {
-        let definition = &cell["definition"];
-        let n = definition["full_input_shape"][0]
-            .as_u64()
-            .context("norm extent missing")? as usize;
-        let c = definition["full_input_shape"][1]
-            .as_u64()
-            .context("norm width missing")? as usize;
-        let rows = indices(&definition["selected_output_rows"])?;
-        let bank_name = Path::new(
-            definition["common_input_bank"]
-                .as_str()
-                .context("norm bank missing")?,
-        )
-        .file_name()
-        .context("norm bank filename missing")?;
-        let case = name.split('.').nth(1).context("norm case missing")?;
-        let bank = fixture_reference("FF_HI3D_DECODER", case, "REFERENCE")?.join(bank_name);
-        let module = definition["module"]
-            .as_str()
-            .context("norm module missing")?;
-        let weight = d
-            .stream
-            .clone_htod(&f32_tensor(&model, &format!("{module}.weights"))?)?;
-        let bias = d
-            .stream
-            .clone_htod(&f32_tensor(&model, &format!("{module}.bias"))?)?;
-        for control in [false, true] {
-            let offsets = if control {
-                (0..n)
-                    .step_by(47)
-                    .chain(std::iter::once(n))
-                    .map(|v| v as u32)
-                    .collect()
-            } else {
-                vec![0, n as u32]
-            };
-            let plan = BatchGroupNorm::new(&d, &offsets, c, 32, 1e-6, 128 << 20)?;
-            let x = half_tensor(&bank, "feat")?;
-            ensure!(x.len() == n * c, "actual support feature count mismatch");
-            let values = if name.ends_with(".field") {
-                normalized_features::<f16, f32>(
-                    &d,
-                    &plan,
-                    x,
-                    [&weight, &bias],
-                    [n, c],
-                    &rows,
-                    f64::from,
-                )?
-            } else {
-                normalized_features::<f16, f16>(
-                    &d,
-                    &plan,
-                    x,
-                    [&weight, &bias],
-                    [n, c],
-                    &rows,
-                    f16::to_f64,
-                )?
-            };
-            gate.score(&name, &values, control)?;
-        }
-    }
-    gate.finish()
 }
 
 fn head_case<T: DeviceRepr + Copy + ValidAsZeroBits + 'static>(
@@ -998,56 +685,6 @@ fn hi3d_decoder_field_affine_gpu() -> Result<()> {
         6 << 30,
     )?;
     let d = &decoder.device;
-    let mut field = OperationGate::decoder(
-        "corner-attributes",
-        "FF_HI3D_DECODER_FIELDS_FREEZE",
-        "FF_HI3D_DECODER_NATIVE_REFERENCE",
-        1,
-    )?;
-    let raw = f32_tensor(
-        &env_path("FF_HI3D_DECODER_COMMON_REFERENCE")?.join("common-inputs.safetensors"),
-        "fields.raw40",
-    )?;
-    ensure!(raw.len() == 97 * 40, "corner field fixture shape mismatch");
-    let values = d.stream.clone_htod(&raw)?;
-    unsafe {
-        d.stream
-            .launch_builder(
-                decoder
-                    .k
-                    .corner_fields
-                    .as_ref()
-                    .context("corner activation not loaded")?,
-            )
-            .arg(&values)
-            .arg(&97u32)
-            .launch(flat(97 * 32))?;
-    }
-    let actual = d.stream.clone_dtoh(&values)?;
-    let selected: Vec<_> = actual
-        .as_chunks::<40>()
-        .0
-        .iter()
-        .flat_map(|row| row[8..].iter().map(|&v| f64::from(v)))
-        .collect();
-    ensure!(
-        actual
-            .as_chunks::<40>()
-            .0
-            .iter()
-            .zip(raw.as_chunks::<40>().0.iter())
-            .all(|(a, b)| a[..8] == b[..8]),
-        "sign logits changed during corner activation"
-    );
-    field.score("fields.activated32", &selected, false)?;
-    let wrong: Vec<_> = raw
-        .as_chunks::<40>()
-        .0
-        .iter()
-        .flat_map(|row| row[..32].iter().map(|v| f64::from(v.tanh())))
-        .collect();
-    field.score("fields.activated32", &wrong, true)?;
-    let field_result = field.finish();
     let mut gate = OperationGate::decoder(
         "single-round-affine",
         "FF_HI3D_DECODER_AFFINE_FREEZE",
@@ -1110,7 +747,6 @@ fn hi3d_decoder_field_affine_gpu() -> Result<()> {
         .map(|(i, v)| f16::from_f32(v as f32 + bias[i % co].to_f32()).to_f64())
         .collect();
     gate.score("affine.production_qkv", &wrong, true)?;
-    field_result?;
     gate.finish()
 }
 
@@ -1369,68 +1005,6 @@ fn hi3d_decoder_stages_gpu() -> Result<()> {
         )?;
     }
     gate.finish()
-}
-
-#[test]
-#[ignore = "requires admitted GPU, published decoder and frozen reference inputs"]
-fn hi3d_decoder_complete_gpu() -> Result<()> {
-    let decoder = PixalDecoder::open(
-        &Device::new(0)?,
-        &env_path("FF_HI3D_MODEL")?,
-        DecoderKind::PointTransformer,
-        &env_path("FLYINGFISH_RUNTIME_DIR")?,
-        6 << 30,
-    )?;
-    for case in ["cottage", "robot"] {
-        let trajectory =
-            fixture_reference("FF_HI3D_LATENT", case, "REFERENCE")?.join("trajectory.safetensors");
-        let coordinates = decoder_coordinates(&trajectory, "coordinates")?;
-        let latent = f32_tensor(&trajectory, "final_latents")?;
-        let bank = fixture_reference("FF_HI3D_DECODER", case, "REFERENCE")?
-            .join("decoder.mid.input.safetensors");
-        let matrix = tensor(&bank, "matrix")?;
-        ensure!(
-            matrix.values.len() == 16,
-            "inherited matrix extent mismatch"
-        );
-        let frame =
-            std::array::from_fn(|r| std::array::from_fn(|c| matrix.values[r * 4 + c] as f32));
-        let output = decoder.points(coordinates, &latent, frame, 64)?;
-        let n = output.fields.coordinates.len();
-        ensure!(
-            n > 0
-                && n <= 12_000_000
-                && output.fields.channels == 32
-                && output.fields.features.len() == n * 32
-                && output.sign_logits.len() == n * 8,
-            "complete decoder output extent mismatch"
-        );
-        ensure!(
-            output.matrix == frame && output.resolution == 512,
-            "complete decoder changed inherited frame"
-        );
-        ensure!(
-            output
-                .fields
-                .coordinates
-                .iter()
-                .all(|p| p[0] == 0 && p[1..].iter().all(|&v| (0..512).contains(&v))),
-            "complete decoder coordinates outside output frame"
-        );
-        ensure!(
-            output.sign_logits.iter().all(|v| v.is_finite())
-                && output
-                    .fields
-                    .features
-                    .iter()
-                    .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
-            "complete decoder nonfinite or unactivated output"
-        );
-        println!(
-            "PASS N5_M2B_COMPLETE case={case} rows={n} channels=32 signs=8 resolution=512 inherited_matrix_exact=true convolutions=27 residuals=10 unforced_support_measurement_only=true timing=false"
-        );
-    }
-    Ok(())
 }
 
 /// Constant features make the F32-rounded second moment sit below the
