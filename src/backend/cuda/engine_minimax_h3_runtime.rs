@@ -26,7 +26,7 @@ use super::{
 #[cfg(feature = "cuda")]
 use super::{
     launch::{WideResidual, f32_matrix, projection_bias},
-    storage::{BlockLinear, Q, qualification_plan_family},
+    storage::{BlockLinear, Q, QUALIFIED_ROLES, qualification_plan_family},
 };
 use crate::{
     backend::{
@@ -312,27 +312,33 @@ fn bind_video_ffn(
 
 /// Both comparison stripes are disjoint from the packed output prefix and the input.
 #[cfg(feature = "cuda")]
+fn packed_prefix_rows(tensor: Tensor<bf16, 2>, rows: usize) -> Result<Tensor<bf16, 2>> {
+    let mut view = tensor.prefix_rows(u32::try_from(rows)?)?;
+    ensure!(
+        view.stride == [u64::from(view.shape[1]), 1],
+        "dense Lt qualification requires packed matrices"
+    );
+    let span = u64::from(view.shape[0])
+        .checked_mul(u64::from(view.shape[1]))
+        .and_then(|n| n.checked_mul(std::mem::size_of::<bf16>() as u64))
+        .context("dense setup matrix span overflow")?;
+    ensure!(
+        span <= view.span_bytes,
+        "dense setup matrix span exceeds backing view"
+    );
+    view.span_bytes = span;
+    view.validate()?;
+    Ok(view)
+}
+
+#[cfg(feature = "cuda")]
 pub(super) fn check_qualify_views(
     rows: usize,
     input: &Tensor<bf16, 2>,
     output: Tensor<bf16, 2>,
     copies: &[Tensor<bf16, 2>; 2],
 ) -> Result<Tensor<bf16, 2>> {
-    let mut out_view = output.prefix_rows(u32::try_from(rows)?)?;
-    ensure!(
-        out_view.stride == [u64::from(out_view.shape[1]), 1],
-        "dense Lt qualification requires packed output"
-    );
-    let span = u64::from(out_view.shape[0])
-        .checked_mul(u64::from(out_view.shape[1]))
-        .and_then(|n| n.checked_mul(std::mem::size_of::<bf16>() as u64))
-        .context("dense setup output span overflow")?;
-    ensure!(
-        span <= out_view.span_bytes,
-        "dense setup output span exceeds backing view"
-    );
-    out_view.span_bytes = span;
-    out_view.validate()?;
+    let out_view = packed_prefix_rows(output, rows)?;
     crate::backend::cuda::contracts::no_overlap(
         &out_view,
         &copies[0],
@@ -345,65 +351,83 @@ pub(super) fn check_qualify_views(
     Ok(out_view)
 }
 
-impl Dit {
-    #[cfg(feature = "cuda")]
-    fn qualify_projections(&self, blas: &Blas, table: &AdalnTable) -> Result<()> {
-        let work = &self.work;
-        let stream = blas.stream();
-        let block = self
-            .blocks
-            .iter()
-            .chain(&self.refiners)
-            .find(|b| b.storage.is_some())
-            .context("MiniMax dense setup requires a resident published block")?;
-        let qualify = |role: usize,
-                       rows: usize,
-                       activation: (&CudaSlice<bf16>, usize),
-                       output: Tensor<bf16, 2>|
-         -> Result<()> {
+#[cfg(feature = "cuda")]
+fn qualify_projections(
+    blocks: &[BlockWeights],
+    refiners: &[BlockWeights],
+    work: &BlockWork,
+    blas: &Blas,
+    source: &CudaSlice<bf16>,
+) -> Result<()> {
+    let stream = blas.stream();
+    let block = blocks
+        .iter()
+        .chain(refiners)
+        .find(|b| b.storage.is_some())
+        .context("MiniMax dense setup requires a resident published block")?;
+    ensure!(
+        work.rows > 0 && work.normed.len().is_multiple_of(work.rows),
+        "attention-out rows"
+    );
+    let hidden = work.normed.len() / work.rows;
+    let width = work.v_raw.len() / work.rows;
+    let tail = work.rows % work.chunk;
+    let qualify =
+        |role: usize, rows: usize, input: Tensor<bf16, 2>, output: Tensor<bf16, 2>| -> Result<()> {
             let BlockLinear::Dense { weight, .. } = block.linears[role] else {
                 bail!("MiniMax qualification expected a dense projection");
             };
-            let width = weight.shape[0] as usize;
-            let k = weight.shape[1] as usize;
-            let input = rows_view(activation.0, stream, activation.1, rows, k, k)?;
-            let copies = work.dense_comparison_views(stream, role, rows, width)?;
+            let out_width = weight.shape[0] as usize;
+            let copies = work.dense_comparison_views(stream, role, rows, out_width)?;
             let out_view = check_qualify_views(rows, &input, output, &copies)?;
+            let ffn = matches!(role, FF_IN | FF_OUT);
             blas.bind_dense_projection(
                 [weight, input, out_view],
                 copies,
-                &table.blocks,
-                (role == FF_IN).then_some(work.rows % work.chunk),
-                qualification_plan_family(blas.bf16_row_family(), role == FF_IN),
+                source,
+                ffn.then_some(tail),
+                qualification_plan_family(blas.bf16_row_family(), role),
             )
         };
-        let q = work.attn_rows_view(
-            stream,
-            work.q_raw_offset(),
-            work.rows,
-            work.v_raw.len() / work.rows,
-        )?;
-        qualify(Q, work.rows, (&work.normed, 0), q)?;
-        qualify(FF_IN, work.chunk, (&work.normed, 0), work.hidden)?;
-        let tail = work.rows % work.chunk;
-        if tail > 0 {
-            qualify(FF_IN, tail, (&work.normed, 0), work.hidden)?;
+    for role in QUALIFIED_ROLES {
+        match role {
+            Q => {
+                let input = rows_view(&work.normed, stream, 0, work.rows, hidden, hidden)?;
+                let output = work.attn_rows_view(stream, work.q_raw_offset(), work.rows, width)?;
+                qualify(Q, work.rows, input, output)?;
+            }
+            FF_IN => {
+                for m in [work.chunk, tail].into_iter().filter(|&n| n > 0) {
+                    let input = rows_view(&work.normed, stream, 0, m, hidden, hidden)?;
+                    qualify(FF_IN, m, input, work.hidden)?;
+                }
+            }
+            FF_OUT => {
+                for m in [work.chunk, tail].into_iter().filter(|&n| n > 0) {
+                    let input = packed_prefix_rows(work.gated, m)?;
+                    let output = rows_view(&work.normed, stream, 0, m, hidden, hidden)?;
+                    qualify(FF_OUT, m, input, output)?;
+                }
+            }
+            OUT => {
+                let input = rows_view(
+                    &work.attention_kv,
+                    stream,
+                    work.q_raw_offset(),
+                    work.rows,
+                    width,
+                    width,
+                )?;
+                let output = rows_view(&work.normed, stream, 0, work.rows, hidden, hidden)?;
+                qualify(OUT, work.rows, input, output)?;
+            }
+            _ => bail!("unsupported MiniMax qualification role {role}"),
         }
-        ensure!(
-            work.rows > 0 && work.normed.len().is_multiple_of(work.rows),
-            "attention-out rows"
-        );
-        let hidden = work.normed.len() / work.rows;
-        let out = rows_view(&work.normed, stream, 0, work.rows, hidden, hidden)?;
-        qualify(
-            OUT,
-            work.rows,
-            (&work.attention_kv, work.q_raw_offset()),
-            out,
-        )?;
-        Ok(())
     }
+    Ok(())
+}
 
+impl Dit {
     #[cfg(test)]
     pub(crate) fn new(
         d: &Device,
@@ -900,8 +924,11 @@ impl Dit {
             #[cfg(test)]
             refiner_trace: None,
         };
+        #[cfg(not(feature = "cuda"))]
+        let _ = table;
+        #[cfg(feature = "cuda")]
         if !hyperflow && !d.info.arch.fp16_stored_half() {
-            dit.qualify_projections(blas, table)?;
+            qualify_projections(&dit.blocks, &dit.refiners, &dit.work, blas, &table.blocks)?;
         }
         Ok(dit)
     }

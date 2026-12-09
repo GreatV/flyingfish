@@ -868,6 +868,10 @@ impl Selection {
     }
 }
 
+fn adopts_qualified_family(family: bool, rows: usize, ffn_tail: Option<usize>) -> bool {
+    family && ffn_tail != Some(rows)
+}
+
 impl Blas {
     pub(crate) fn bind_dense_projection(
         &self,
@@ -893,7 +897,7 @@ impl Blas {
             input: input.shape[1] as usize,
             output: weight.shape[0] as usize,
         };
-        let adopt_gate = ffn_tail.is_some_and(|tail| shape.rows != tail);
+        let adopt_family = adopts_qualified_family(family, shape.rows, ffn_tail);
         ensure!(
             weight.shape[1] == input.shape[1]
                 && output.shape == [input.shape[0], weight.shape[0]]
@@ -996,7 +1000,7 @@ impl Blas {
             }
             algo
         };
-        if adopt_gate {
+        if adopt_family {
             self.adopt_qualified_gate_family(shape.output, shape.input, algo)?;
         }
         Ok(())

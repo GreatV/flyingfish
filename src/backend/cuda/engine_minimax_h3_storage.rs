@@ -291,8 +291,11 @@ pub(super) fn ffn_projection_family(base_family: bool, index: usize) -> bool {
 }
 
 #[cfg(any(test, feature = "cuda"))]
-pub(super) fn qualification_plan_family(base_family: bool, ff_in: bool) -> bool {
-    ff_in && base_family
+pub(super) const QUALIFIED_ROLES: [usize; 4] = [Q, FF_IN, FF_OUT, OUT];
+
+#[cfg(any(test, feature = "cuda"))]
+pub(super) fn qualification_plan_family(base_family: bool, role: usize) -> bool {
+    base_family && matches!(role, FF_IN | FF_OUT)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

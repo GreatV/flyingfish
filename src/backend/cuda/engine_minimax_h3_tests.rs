@@ -294,9 +294,13 @@ fn ffn_chunks_leave_no_skinny_tail() -> Result<()> {
         if index >= 2 { family_ws } else { row_ws }
     };
     assert!(priced(true, 0) > old(0) && priced(true, 1) > old(1));
-    assert!(qualification_plan_family(true, true));
-    assert!(!qualification_plan_family(true, false));
-    assert!(!qualification_plan_family(false, true));
+    assert_eq!(QUALIFIED_ROLES, [Q, FF_IN, FF_OUT, OUT]);
+    assert!(qualification_plan_family(true, FF_IN));
+    assert!(qualification_plan_family(true, FF_OUT));
+    assert!(!qualification_plan_family(true, Q));
+    assert!(!qualification_plan_family(true, OUT));
+    assert!(!qualification_plan_family(false, FF_IN));
+    assert!(!qualification_plan_family(false, FF_OUT));
     assert!(
         FfnPlan::select(
             &[FfnPlan {

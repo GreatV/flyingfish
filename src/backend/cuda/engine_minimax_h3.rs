@@ -119,7 +119,8 @@ pub(crate) use storage::{AdalnTable, Source};
 #[cfg(test)]
 use storage::{
     BlockLinear, FF_IN, FF_OUT, FFN_CHUNK_ROWS, FfnBlockProfile, LINEAR_ROLES, MatrixLayout, OUT,
-    ffn_chunk, ffn_projection_family, matrix, matrix_layout, qualification_plan_family, vector,
+    Q, QUALIFIED_ROLES, ffn_chunk, ffn_projection_family, matrix, matrix_layout,
+    qualification_plan_family, vector,
 };
 #[cfg(test)]
 pub(crate) use storage::{BlockWeights, FfnPlan, FfnStorage};
