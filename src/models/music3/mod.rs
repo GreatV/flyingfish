@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::music3::{Runtime, generate};
+pub use crate::backend::cuda::engine::models::music3::Runtime;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::music3::generate;
 
 fn rewrite_special_tags(text: &str) -> String {
     let mut output = String::with_capacity(text.len());

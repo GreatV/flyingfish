@@ -663,5 +663,4 @@ impl SharedPrefillPlan {
 }
 
 #[cfg(test)]
-#[path = "w8a8_tests.rs"]
 mod tests;

@@ -649,5 +649,4 @@ fn validate_dispatch(
 }
 
 #[cfg(test)]
-#[path = "w4a8_tests.rs"]
 mod tests;

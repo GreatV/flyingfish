@@ -1,7 +1,9 @@
 //! Parakeet realtime EOU 120m: spec from the .nemo model_config.yaml, read in place.
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_eou::{Eou, EouUtterance};
+pub use crate::backend::cuda::engine::models::eou::Eou;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::eou::EouUtterance;
 
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::MmapOptions;

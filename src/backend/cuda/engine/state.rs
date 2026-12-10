@@ -4,7 +4,7 @@ use super::Engine;
 use super::dispatch::spec_workspace_rows;
 #[cfg(feature = "cuda")]
 use super::models::deepseek;
-use super::qwen;
+use super::models::qwen;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::ops::common::grid;

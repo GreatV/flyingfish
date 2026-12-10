@@ -1,0 +1,2763 @@
+use super::*;
+use std::io::{BufRead, Read, Write};
+
+#[test]
+fn sampler_live_reserved_in_attention_split() -> Result<()> {
+    // Rows and geometry of the largest published case: guided shape
+    // sampling at 47548 sites, 12 heads of dim 128.
+    let rows = 47548usize;
+    let channels = 32usize;
+    let heads = 12u32;
+    let dim = 128u32;
+    let live = 4 * (rows * 1536 * 7 + rows * 32 + 4101 * 1536 * 2);
+    let sampler = sampler_live_bytes(rows, channels, true);
+    let self_geometry = [heads, rows as u32, rows as u32, dim, dim];
+    let cross_geometry = [heads, rows as u32, 4101, dim, dim];
+    let full_cross = F32Attention::required_bytes(cross_geometry)?;
+    let full_self = F32Attention::required_bytes(self_geometry)?;
+    // A limit that covers the live set, the sampler and both full-tile
+    // workspaces minus less than the sampler bytes: the reserved split
+    // must shrink a workspace so everything fits, while the unreserved
+    // split overshoots the whole-request limit.
+    let limit = live + sampler + full_cross + full_self - sampler / 2;
+    let remaining = limit - live - sampler;
+    let (cross, self_ws) = attention_workspace_split(remaining, self_geometry, cross_geometry)?;
+    assert!(live + sampler + cross + self_ws <= limit);
+    let (cross0, self0) = attention_workspace_split(limit - live, self_geometry, cross_geometry)?;
+    assert!(live + sampler + cross0 + self0 > limit);
+    // The unguided set drops the CFG buffers and the std scalars.
+    assert_eq!(
+        sampler_live_bytes(rows, channels, true),
+        4 * (rows * channels * 6 + 2)
+    );
+    assert_eq!(
+        sampler_live_bytes(rows, channels, false),
+        4 * rows * channels * 3
+    );
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 noise draws: requires admitted GPU"]
+#[test]
+fn trellis_noise_draws_are_seeded_per_stream() -> Result<()> {
+    let device = super::Device::new(0)?;
+    let count = 256usize;
+    let draw = |seed: u64, stream: u64| -> Result<Vec<f32>> {
+        super::philox_normals(&device, seed, stream, count)
+    };
+    let reference = draw(42, super::TRELLIS_NOISE_STREAMS[0])?;
+    // Same seed and stream: bit-identical redraw.
+    let repeat = draw(42, super::TRELLIS_NOISE_STREAMS[0])?;
+    assert_eq!(reference, repeat);
+    // Seed + 1 changes every draw's bits (the control).
+    let seeded = draw(43, super::TRELLIS_NOISE_STREAMS[0])?;
+    assert_ne!(reference, seeded);
+    // The four documented stream ids are pairwise distinct, and each
+    // stream's counter range is disjoint: draws at the same seed differ.
+    for (index, stream) in super::TRELLIS_NOISE_STREAMS.iter().enumerate() {
+        for other in &super::TRELLIS_NOISE_STREAMS[index + 1..] {
+            assert_ne!(stream, other);
+            assert_ne!(draw(42, *stream)?, draw(42, *other)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rope_phase_axes_are_slowest_first() {
+    // Coprime extents so (z, y, x) = (1, 2, 3) has every coordinate
+    // distinct: any axis permutation changes at least one angle.
+    let extents = [3usize, 4, 5];
+    let dim = 128usize;
+    let freq_dim = dim / 2 / 3;
+    let mut sites = Vec::new();
+    for z in 0..extents[0] {
+        for y in 0..extents[1] {
+            for x in 0..extents[2] {
+                sites.push([z as i32, y as i32, x as i32]);
+            }
+        }
+    }
+    let phases = rope_phase_sites(&sites, dim, freq_dim);
+    let row = (extents[1] + 2) * extents[2] + 3;
+    // Expected phases built from the model definition: freqs[i] =
+    // 10000^(-i/21), pair p uses axis p/21 (slowest first) and freq p%21.
+    let expected = |pair: usize, coords: [f32; 3]| -> (f32, f32) {
+        if pair < 3 * freq_dim {
+            let freq = 10000f32.powf(-((pair % freq_dim) as f32) / freq_dim as f32);
+            let angle = coords[pair / freq_dim] * freq;
+            (angle.cos(), angle.sin())
+        } else {
+            (1.0, 0.0)
+        }
+    };
+    let coords = [1.0f32, 2.0, 3.0];
+    for pair in [
+        0usize,
+        1,
+        freq_dim - 1,
+        freq_dim,
+        2 * freq_dim,
+        3 * freq_dim - 1,
+    ] {
+        let base = row * dim + 2 * pair;
+        let (cos, sin) = expected(pair, coords);
+        assert!(
+            (phases[base] - cos).abs() < 1e-6 && (phases[base + 1] - sin).abs() < 1e-6,
+            "pair {pair}: got ({}, {}), expected ({cos}, {sin})",
+            phases[base],
+            phases[base + 1]
+        );
+    }
+    let base = row * dim + 2 * 3 * freq_dim;
+    assert_eq!(phases[base], 1.0);
+    assert_eq!(phases[base + 1], 0.0);
+}
+
+#[test]
+fn published_checkpoint_metadata_header_loads() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("trellis2-metadata-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let mut header = std::collections::BTreeMap::new();
+    header.insert(
+        "__metadata__".to_string(),
+        serde_json::json!({"format": "pt"}),
+    );
+    header.insert(
+        "w".to_string(),
+        serde_json::json!({"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}),
+    );
+    header.insert(
+        "scale".to_string(),
+        serde_json::json!({"dtype": "F32", "shape": [1], "data_offsets": [4, 8]}),
+    );
+    let text = serde_json::to_string(&header)?;
+    let mut file = (text.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(text.as_bytes());
+    file.extend_from_slice(&[1u8, 0, 2, 0]);
+    file.extend_from_slice(&0.5f32.to_le_bytes());
+    let path = dir.join("metadata_head.safetensors");
+    std::fs::write(&path, &file)?;
+    let mapped =
+        crate::format::checkpoint::MappedCheckpoint::open_component(&dir, "metadata_head")?;
+    let tensors = mapped.component_tensors()?;
+    ensure!(tensors.len() == 2, "metadata entry leaked as a tensor");
+    ensure!(tensors["w"].dtype == "BF16" && tensors["scale"].dtype == "F32");
+    ensure!(tensors["scale"].data == 0.5f32.to_le_bytes());
+    std::fs::remove_file(&path)?;
+    std::fs::remove_dir(&dir)?;
+    Ok(())
+}
+
+fn rotate_row_channels(values: &[f32], channels: usize) -> Vec<f32> {
+    let rows = values.len() / channels;
+    let mut rotated = vec![0f32; values.len()];
+    for row in 0..rows {
+        let base = row * channels;
+        for ch in 0..channels {
+            rotated[base + ch] = values[base + (ch + 1) % channels];
+        }
+    }
+    rotated
+}
+
+fn slat_control_detected(control_max: f64, control_rmse: f64, tau_max: f64, tau_rmse: f64) -> bool {
+    control_max > tau_max
+        && control_rmse > tau_rmse
+        && (control_max > 10.0 * tau_max || control_rmse > 10.0 * tau_rmse)
+}
+
+fn gather_indexed_rows(
+    full: &[f32],
+    full_rows: usize,
+    width: usize,
+    indices: &[i64],
+) -> Result<Vec<f32>> {
+    ensure!(
+        full.len() == full_rows * width,
+        "full capture extent {} != {} * {width}",
+        full.len(),
+        full_rows
+    );
+    let mut out = Vec::with_capacity(indices.len() * width);
+    for &idx in indices {
+        let row = usize::try_from(idx).context("negative row index")?;
+        ensure!(row < full_rows, "row index {row} out of range {full_rows}");
+        out.extend_from_slice(&full[row * width..(row + 1) * width]);
+    }
+    Ok(out)
+}
+
+fn slat_flow_verdict(
+    defects: usize,
+    control_defects: usize,
+    skipped: usize,
+    scored: usize,
+    cases_run: usize,
+) -> Result<()> {
+    ensure!(
+        defects == 0,
+        "TRELLIS.2 SLAT flow gate: {defects} defects over {scored} cells"
+    );
+    ensure!(
+        control_defects == 0,
+        "TRELLIS.2 SLAT flow gate: {control_defects} control defects over {scored} cells"
+    );
+    ensure!(
+        skipped == 0,
+        "TRELLIS.2 SLAT flow gate: {skipped} cells skipped over {scored} scored"
+    );
+    ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
+    Ok(())
+}
+
+#[test]
+fn slat_gate_helpers_catch_channel_rotation_skips_and_control_defects() -> Result<()> {
+    let (rows, channels) = (5usize, 32usize);
+    let values: Vec<f32> = (0..rows * channels)
+        .map(|i| ((i / channels) * 100 + (i % channels)) as f32)
+        .collect();
+    let rotated = rotate_row_channels(&values, channels);
+    assert_eq!(rotated[0], 1.0);
+    assert_eq!(rotated[channels - 1], 0.0);
+    assert_eq!(rotated[channels], 101.0);
+    assert_eq!(rotated[2 * channels - 1], 100.0);
+
+    // Detected only when both metrics exceed tau and one exceeds 10x tau.
+    assert!(slat_control_detected(7.43, 1.58, 1.074, 0.0246));
+    assert!(!slat_control_detected(0.9, 1.58, 1.074, 0.0246));
+    assert!(!slat_control_detected(5.0, 0.10, 1.0, 0.02));
+
+    let gathered = gather_indexed_rows(&values, rows, channels, &[3, 1])?;
+    assert_eq!(&gathered[0..2], &[300.0, 301.0]);
+    assert_eq!(&gathered[channels..channels + 2], &[100.0, 101.0]);
+    assert!(gather_indexed_rows(&values, rows, channels, &[5]).is_err());
+    assert!(gather_indexed_rows(&values, rows, channels, &[-1]).is_err());
+
+    assert!(slat_flow_verdict(0, 0, 0, 10, 1).is_ok());
+    assert!(slat_flow_verdict(0, 1, 0, 10, 1).is_err());
+    assert!(slat_flow_verdict(0, 0, 1, 10, 1).is_err());
+    assert!(slat_flow_verdict(1, 0, 0, 10, 1).is_err());
+    assert!(slat_flow_verdict(0, 0, 0, 0, 0).is_err());
+    Ok(())
+}
+
+fn read_coords(path: &std::path::Path, key: &str) -> Result<Vec<[i32; 3]>> {
+    let bytes = std::fs::read(path)?;
+    #[derive(serde::Deserialize)]
+    struct Header {
+        dtype: String,
+        data_offsets: [usize; 2],
+    }
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into()?) as usize;
+    let header: std::collections::BTreeMap<String, Header> =
+        serde_json::from_slice(&bytes[8..8 + header_len])?;
+    let entry = header
+        .get(key)
+        .with_context(|| format!("tensor {key} missing"))?;
+    ensure!(entry.dtype == "I32", "coords tensor is not I32");
+    let start = entry.data_offsets[0];
+    let end = entry.data_offsets[1];
+    let data = &bytes[8 + header_len + start..8 + header_len + end];
+    ensure!(data.len() % 16 == 0, "coords tensor extent mismatch");
+    let stride = data.len() / 16;
+    let words: Vec<i32> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
+        .collect();
+    Ok((0..stride)
+        .map(|row| [words[row * 4 + 1], words[row * 4 + 2], words[row * 4 + 3]])
+        .collect())
+}
+
+fn read_tensor(path: &std::path::Path, key: &str) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    #[derive(serde::Deserialize)]
+    struct Header {
+        dtype: String,
+        data_offsets: [usize; 2],
+    }
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into()?) as usize;
+    let header: std::collections::BTreeMap<String, Header> =
+        serde_json::from_slice(&bytes[8..8 + header_len])?;
+    let entry = header
+        .get(key)
+        .with_context(|| format!("tensor {key} missing"))?;
+    let start = entry.data_offsets[0];
+    let end = entry.data_offsets[1];
+    let data = &bytes[8 + header_len + start..8 + header_len + end];
+    Ok(match entry.dtype.as_str() {
+        "F32" => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+        "F16" => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32())
+            .collect(),
+        "BF16" => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from(bf16::from_bits(u16::from_le_bytes(*b))))
+            .collect(),
+        other => anyhow::bail!("unexpected gate tensor dtype {other}"),
+    })
+}
+
+fn read_i64(path: &std::path::Path, key: &str) -> Result<Vec<i64>> {
+    let bytes = std::fs::read(path)?;
+    #[derive(serde::Deserialize)]
+    struct Header {
+        dtype: String,
+        data_offsets: [usize; 2],
+    }
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into()?) as usize;
+    let header: std::collections::BTreeMap<String, Header> =
+        serde_json::from_slice(&bytes[8..8 + header_len])?;
+    let entry = header
+        .get(key)
+        .with_context(|| format!("tensor {key} missing"))?;
+    ensure!(entry.dtype == "I64", "indices tensor is not I64");
+    let start = entry.data_offsets[0];
+    let end = entry.data_offsets[1];
+    Ok(bytes[8 + header_len + start..8 + header_len + end]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| i64::from_le_bytes(*b))
+        .collect())
+}
+
+fn has_key(path: &std::path::Path, key: &str) -> Result<bool> {
+    let bytes = std::fs::read(path)?;
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into()?) as usize;
+    let header: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + header_len])?;
+    Ok(header.contains_key(key))
+}
+
+fn read_coords4(path: &std::path::Path, key: &str) -> Result<Vec<[i32; 4]>> {
+    let bytes = std::fs::read(path)?;
+    #[derive(serde::Deserialize)]
+    struct Header {
+        dtype: String,
+        data_offsets: [usize; 2],
+    }
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into()?) as usize;
+    let header: std::collections::BTreeMap<String, Header> =
+        serde_json::from_slice(&bytes[8..8 + header_len])?;
+    let entry = header
+        .get(key)
+        .with_context(|| format!("tensor {key} missing"))?;
+    ensure!(entry.dtype == "I32", "coords tensor is not I32");
+    let start = entry.data_offsets[0];
+    let end = entry.data_offsets[1];
+    let data = &bytes[8 + header_len + start..8 + header_len + end];
+    ensure!(data.len() % 16 == 0, "coords tensor extent mismatch");
+    Ok(data
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|b| {
+            [
+                i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                i32::from_le_bytes(b[4..8].try_into().unwrap()),
+                i32::from_le_bytes(b[8..12].try_into().unwrap()),
+                i32::from_le_bytes(b[12..16].try_into().unwrap()),
+            ]
+        })
+        .collect())
+}
+
+#[test]
+#[ignore = "TRELLIS.2 SS flow cells: FF_TRELLIS2_SS_CHECKPOINT FF_TRELLIS2_SS_FIXTURES FF_TRELLIS2_SS_OUTPUT, optional FF_TRELLIS2_SS_LIMIT_BYTES"]
+fn ss_flow_cells_gpu() -> Result<()> {
+    let checkpoint: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SS_CHECKPOINT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SS_CHECKPOINT missing")?;
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SS_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SS_FIXTURES missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SS_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SS_OUTPUT missing")?;
+    std::fs::create_dir_all(&out)?;
+    let floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("ss-floor-r3.json"))?)?;
+    let cells = floor["cells"]
+        .as_array()
+        .context("SS floor cells missing")?;
+    let tau = |id: &str| -> Result<(f64, f64)> {
+        let cell = cells
+            .iter()
+            .find(|c| c["id"] == id)
+            .with_context(|| format!("cell {id} missing"))?;
+        Ok((
+            cell["tau"]["max_abs"].as_f64().context("tau max_abs")?,
+            cell["tau"]["rmse"].as_f64().context("tau rmse")?,
+        ))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
+    };
+    let score = |native: &[f32],
+                 reference: &[f32],
+                 channels: usize,
+                 id: &str,
+                 defects: &mut usize|
+     -> Result<()> {
+        let (tau_max, tau_rmse) = tau(id)?;
+        let (max_abs, rmse) = metric(native, reference)?;
+        let width = native.len() / channels;
+        let rotated: Vec<f32> = (0..native.len())
+            .map(|index| {
+                let channel = index / width;
+                native[index - channel * width + ((channel + 1) % channels) * width]
+            })
+            .collect();
+        let (control_max, control_rmse) = metric(native, &rotated)?;
+        let pass = max_abs <= tau_max && rmse <= tau_rmse;
+        let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+        println!(
+            "TRELLIS2_SS_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+            if pass && control_ok { "PASS" } else { "DEFECT" }
+        );
+        *defects += usize::from(!pass) + usize::from(!control_ok);
+        Ok(())
+    };
+    let device = Device::new(0)?;
+    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let mut blas = Blas::new(
+        &device,
+        &ops,
+        &out,
+        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+            true,
+            "ss flow cells".into(),
+        )),
+    )?;
+    let (free, total) = device.ctx.mem_get_info()?;
+    let limit = match std::env::var("FF_TRELLIS2_SS_LIMIT_BYTES") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid FF_TRELLIS2_SS_LIMIT_BYTES: {value}"))?,
+        Err(_) => (total - total / 8).saturating_sub(total - free),
+    };
+    let mut defects = 0usize;
+    let mut scored = 0usize;
+    let mut bit_failures = 0usize;
+    for fixture in ["cottage", "robot_crab"] {
+        let cond: Vec<bf16> = read_tensor(
+            &root.join(format!(
+                "conditioning-r0a/{fixture}-512-features.safetensors"
+            )),
+            "features",
+        )?
+        .iter()
+        .map(|v| bf16::from_f32(*v))
+        .collect();
+        // CFG runs pos (cond) then neg (zero context) per step; the final
+        // step is unguided, so calls 2..=20 even carry the zero context.
+        let neg_cond = vec![bf16::from_f32(0.0); cond.len()];
+        let mut flow = TrellisSsFlow::load(&device, &mut blas, &checkpoint, 1029, limit)?;
+        let capture_dir = root.join(format!("ss-{fixture}-r0a"));
+        for call in 1..=22 {
+            let input = read_tensor(
+                &capture_dir.join(format!("flow-call{call}-input.safetensors")),
+                "x",
+            )?;
+            let t = read_tensor(
+                &capture_dir.join(format!("flow-call{call}-input.safetensors")),
+                "t",
+            )?[0];
+            ensure!(input.len() == 8 * 4096, "SS input extent");
+            let mut rows = vec![0f32; 4096 * 8];
+            for (index, value) in input.iter().enumerate() {
+                rows[(index % 4096) * 8 + index / 4096] = *value;
+            }
+            let blocks: &[usize] = if [1, 11, 22].contains(&call) {
+                &[0, 15, 29]
+            } else {
+                &[]
+            };
+            eprintln!(
+                "STAGE lens: x={} cond={} rows={} width={} ctx={}",
+                rows.len(),
+                cond.len(),
+                flow.rows,
+                flow.width,
+                flow.context_rows
+            );
+            let call_cond = if call % 2 == 0 && call < 22 {
+                &neg_cond
+            } else {
+                &cond
+            };
+            // A unified pool's raw free bytes move with the page cache and with other consumers; the per-call
+            // check reads this process's default-pool bytes there.
+            let unified = device.unified_pool()?;
+            let before_stage = if call == 2 {
+                Some(if unified {
+                    device.memory_used()?
+                } else {
+                    device.ctx.mem_get_info()?.0
+                })
+            } else {
+                None
+            };
+            flow.stage(&blas, &rows, t, call_cond)?;
+            flow.compute(&blas, blocks)?;
+            let velocity = flow.read_velocity(&blas)?;
+            let captured = flow.read_capture(blocks)?;
+            if let Some(before) = before_stage {
+                let after = if unified {
+                    device.memory_used()?
+                } else {
+                    device.ctx.mem_get_info()?.0
+                };
+                ensure!(
+                    after == before,
+                    "per-call device allocation: {before} -> {after}"
+                );
+                println!("TRELLIS2_SS_STAGE_ALLOC stable=true bytes={after}");
+            }
+            let reference = read_tensor(
+                &capture_dir.join(format!("flow-call{call}-velocity.safetensors")),
+                "velocity",
+            )?;
+            let mut velocity_reference = vec![0f32; reference.len()];
+            for (index, value) in reference.iter().enumerate() {
+                velocity_reference[(index % 4096) * 8 + index / 4096] = *value;
+            }
+            score(
+                &velocity,
+                &velocity_reference,
+                8,
+                &format!("ss/{fixture}/flow-call{call}-velocity/velocity"),
+                &mut defects,
+            )?;
+            scored += 1;
+            for (slot, block) in blocks.iter().enumerate() {
+                let stored = read_tensor(
+                    &capture_dir.join(format!("flow-call{call}-block{block}.safetensors")),
+                    "output",
+                )?;
+                score(
+                    &captured[slot],
+                    &stored,
+                    1536,
+                    &format!("ss/{fixture}/flow-call{call}-block{block}/output"),
+                    &mut defects,
+                )?;
+                scored += 1;
+            }
+            let stream = &device.stream;
+            stream.synchronize()?;
+            flow.stage(&blas, &rows, t, call_cond)?;
+            stream.begin_capture(
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )?;
+            let launch = flow.compute(&blas, blocks);
+            let graph = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
+                stream.clone(),
+                cudarc::driver::sys::CUgraphInstantiate_flags(0),
+            );
+            launch?;
+            let graph = graph.context("empty SS graph")?;
+            graph.as_ref().context("SS graph missing")?.launch()?;
+            stream.synchronize()?;
+            let replay_velocity = flow.read_velocity(&blas)?;
+            let identical = velocity
+                .iter()
+                .zip(&replay_velocity)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            println!(
+                "TRELLIS2_SS_GRAPH_EAGER_IDENTICAL fixture={fixture} call={call} bits={identical}"
+            );
+            bit_failures += usize::from(!identical);
+        }
+    }
+    ensure!(
+        defects == 0 && bit_failures == 0,
+        "TRELLIS.2 SS flow cells gate: {defects} defects, {bit_failures} graph mismatches"
+    );
+    println!(
+        "PASS TRELLIS2_SS_FLOW cells={scored} fixtures=2 calls=22 graph_eager_bit_identical=true"
+    );
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 SS sampler and decode: FF_TRELLIS2_SS_CHECKPOINT FF_TRELLIS2_SS_FIXTURES FF_TRELLIS2_SS_OUTPUT FF_TRELLIS_IMAGE_MODEL FLYINGFISH_RUNTIME_DIR, optional FF_TRELLIS2_SS_LIMIT_BYTES"]
+#[test]
+fn ss_sample_decode_cells_gpu() -> Result<()> {
+    let checkpoint: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SS_CHECKPOINT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SS_CHECKPOINT missing")?;
+    ensure!(
+        checkpoint.is_file(),
+        "SS flow checkpoint not found: {}",
+        checkpoint.display()
+    );
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SS_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SS_FIXTURES missing")?;
+    let image_model: std::path::PathBuf = std::env::var_os("FF_TRELLIS_IMAGE_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS_IMAGE_MODEL missing")?;
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let sampler_floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("sampler-floor-r1/floor.json"))?)?;
+    let sampler_cells = sampler_floor["cells"]
+        .as_array()
+        .context("sampler floor cells missing")?;
+    let ss_floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("ss-floor-r3.json"))?)?;
+    let ss_cells = ss_floor["cells"]
+        .as_array()
+        .context("SS floor cells missing")?;
+    let tau_of = |cells: &[serde_json::Value], id: &str| -> Result<(f64, f64)> {
+        let cell = cells
+            .iter()
+            .find(|c| c["id"] == id)
+            .with_context(|| format!("cell {id} missing"))?;
+        Ok((
+            cell["tau"]["max_abs"].as_f64().context("tau max_abs")?,
+            cell["tau"]["rmse"].as_f64().context("tau rmse")?,
+        ))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
+    };
+    let device = Device::new(0)?;
+    let (free, total) = device.ctx.mem_get_info()?;
+    let limit = match std::env::var("FF_TRELLIS2_SS_LIMIT_BYTES") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid FF_TRELLIS2_SS_LIMIT_BYTES: {value}"))?,
+        Err(_) => (total - total / 8).saturating_sub(total - free),
+    };
+    let mut defects = 0usize;
+    let mut scored = 0usize;
+    let rows = 4096usize;
+    for fixture in ["cottage", "robot_crab"] {
+        let record = root.join(format!("ss-{fixture}-r0a"));
+        let mut noise = vec![0f32; rows * 8];
+        {
+            let stored = read_tensor(&record.join("sampler-input.safetensors"), "noise")?;
+            for (index, value) in stored.iter().enumerate() {
+                noise[(index % rows) * 8 + index / rows] = *value;
+            }
+        }
+        let stored_neg: Vec<bf16> =
+            read_tensor(&record.join("sampler-input.safetensors"), "neg_cond")?
+                .iter()
+                .map(|v| bf16::from_f32(*v))
+                .collect();
+        ensure!(
+            stored_neg.iter().all(|v| v.to_bits() == 0),
+            "stored unguided context is not all-zero bits"
+        );
+        // The frozen state cells price the Euler blend given the
+        // reference model outputs (the captured per-call velocities),
+        // not the native model difference, which the flow cells bound.
+        let mut velocities = Vec::new();
+        for call in 1..=22 {
+            let stored = read_tensor(
+                &record.join(format!("flow-call{call}-velocity.safetensors")),
+                "velocity",
+            )?;
+            let mut row_major = vec![0f32; rows * 8];
+            for (index, value) in stored.iter().enumerate() {
+                row_major[(index % rows) * 8 + index / rows] = *value;
+            }
+            velocities.push(row_major);
+        }
+        let times = super::super::pixal3d::schedule(false, 12);
+        let mut sampler = super::super::pixal3d::Sampler::new(&device, &noise, true)?;
+        let mut call = 0usize;
+        let mut previous = noise.clone();
+        for step in 0..12 {
+            let t = times[step];
+            device
+                .stream
+                .memcpy_htod(&velocities[call], &mut sampler.positive)
+                .map_err(anyhow::Error::from)?;
+            call += 1;
+            if (0.6..=1.0).contains(&t) {
+                let branch = sampler
+                    .negative
+                    .as_mut()
+                    .context("CFG branch buffer missing")?;
+                device
+                    .stream
+                    .memcpy_htod(&velocities[call], branch)
+                    .map_err(anyhow::Error::from)?;
+                call += 1;
+            }
+            sampler.step(&device, t, times[step + 1], false)?;
+            let state: Vec<f32> = device.stream.clone_dtoh(&sampler.state)?.to_vec();
+            let stored = read_tensor(
+                &record.join("sampler-output.safetensors"),
+                &format!("state{}", step + 1),
+            )?;
+            let mut reference = vec![0f32; rows * 8];
+            for (index, value) in stored.iter().enumerate() {
+                reference[(index % rows) * 8 + index / rows] = *value;
+            }
+            let id = format!("sampler/ss-{fixture}-r0a/state{}", step + 1);
+            let (tau_max, tau_rmse) = tau_of(sampler_cells, &id)?;
+            let (max_abs, rmse) = metric(&state, &reference)?;
+            let flipped: Vec<f32> = state
+                .iter()
+                .zip(previous.iter())
+                .map(|(s, p)| 2.0 * p - s)
+                .collect();
+            let (control_max, control_rmse) = metric(&state, &flipped)?;
+            let pass = max_abs <= tau_max && rmse <= tau_rmse;
+            let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+            println!(
+                "TRELLIS2_SS_SAMPLE id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+                if pass && control_ok { "PASS" } else { "DEFECT" }
+            );
+            scored += 1;
+            defects += usize::from(!pass) + usize::from(!control_ok);
+            previous = state;
+        }
+        ensure!(call == 22, "captured velocity call count mismatch: {call}");
+        let decoder = super::super::pixal3d::PixalDecoder::open(
+            &device,
+            &image_model,
+            crate::models::pixal3d::DecoderKind::Structure,
+            &runtime,
+            limit,
+        )?;
+        let latent = read_tensor(&record.join("decoder-final.safetensors"), "latent")?;
+        let logits = decoder.structure(&latent)?;
+        let reference = read_tensor(&record.join("decoder-final.safetensors"), "logits")?;
+        for id in [
+            format!("ss/{fixture}/decoder-final/logits"),
+            format!("ss/{fixture}/decoder-out_layer.2/output"),
+        ] {
+            let (tau_max, tau_rmse) = tau_of(ss_cells, &id)?;
+            let (max_abs, rmse) = metric(&logits, &reference)?;
+            let flipped: Vec<f32> = logits.iter().map(|v| -v).collect();
+            let (control_max, control_rmse) = metric(&logits, &flipped)?;
+            let pass = max_abs <= tau_max && rmse <= tau_rmse;
+            let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+            println!(
+                "TRELLIS2_SS_DECODE id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+                if pass && control_ok { "PASS" } else { "DEFECT" }
+            );
+            scored += 1;
+            defects += usize::from(!pass) + usize::from(!control_ok);
+        }
+    }
+    ensure!(
+        defects == 0,
+        "TRELLIS.2 SS sampler/decode gate: {defects} defects over {scored} cells"
+    );
+    println!("PASS TRELLIS2_SS_SAMPLE_DECODE cells={scored} fixtures=2 states=12");
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 SLAT flow cells: FF_TRELLIS2_MODEL FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_OUTPUT FLYINGFISH_RUNTIME_DIR, optional FF_TRELLIS2_SS_LIMIT_BYTES"]
+#[test]
+fn slat_flow_cells_gpu() -> Result<()> {
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_OUTPUT missing")?;
+    std::fs::create_dir_all(&out)?;
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("flow-floor-r2.json"))?)?;
+    let cells = floor["cells"]
+        .as_array()
+        .context("flow floor cells missing")?;
+    let tau_of = |id: &str| -> Result<(f64, f64)> {
+        let cell = cells
+            .iter()
+            .find(|c| c["id"] == id)
+            .with_context(|| format!("cell {id} missing"))?;
+        Ok((
+            cell["tau"]["max_abs"].as_f64().context("tau max_abs")?,
+            cell["tau"]["rmse"].as_f64().context("tau rmse")?,
+        ))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
+    };
+    let device = Device::new(0)?;
+    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let mut blas = Blas::new(
+        &device,
+        &ops,
+        &runtime,
+        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+            false,
+            "SLAT flow cells".into(),
+        )),
+    )?;
+    let (free, total) = device.ctx.mem_get_info()?;
+    let limit = match std::env::var("FF_TRELLIS2_SS_LIMIT_BYTES") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid FF_TRELLIS2_SS_LIMIT_BYTES: {value}"))?,
+        Err(_) => (total - total / 8).saturating_sub(total - free),
+    };
+    let pipeline: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
+    let models = &pipeline["args"]["models"];
+    let mut defects = 0usize;
+    let mut scored = 0usize;
+    let skipped = 0usize;
+    let mut control_defects = 0usize;
+    let mut cases_run = 0usize;
+    let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for case in [
+        ("shape", "cottage", "512"),
+        ("shape", "robot_crab", "512"),
+        ("tex", "cottage", "512"),
+        ("tex", "robot_crab", "512"),
+        ("shape", "cottage", "1024"),
+        ("shape", "robot_crab", "1024"),
+        ("tex", "cottage", "1024"),
+        ("tex", "robot_crab", "1024"),
+        ("shape", "cottage", "1024cascade"),
+        ("shape", "robot_crab", "1024cascade"),
+        ("tex", "cottage", "1024cascade"),
+        ("tex", "robot_crab", "1024cascade"),
+        ("shape", "cottage", "1536cascade"),
+        ("shape", "robot_crab", "1536cascade"),
+        ("tex", "cottage", "1536cascade"),
+        ("tex", "robot_crab", "1536cascade"),
+    ] {
+        let (kind, fixture, resolution) = case;
+        if !scope.is_empty() && !scope.contains(&format!("{kind}-{fixture}-{resolution}")) {
+            continue;
+        }
+        cases_run += 1;
+        let dir = root.join(format!("{kind}-{fixture}-{resolution}-r0a"));
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metadata.json"))?)?;
+        let checkpoint_key = metadata["checkpoint"].as_str().context("checkpoint key")?;
+        let checkpoint = model.join(format!(
+            "ckpts/{}.safetensors",
+            models[checkpoint_key]
+                .as_str()
+                .context("pipeline model entry missing")?
+                .trim_start_matches("ckpts/")
+        ));
+        let context_rows = metadata["context_rows"].as_u64().context("context rows")? as usize;
+        let calls = metadata["forwards"].as_u64().context("forwards")? as usize;
+        let sites = read_coords(&dir.join("sampler-input.safetensors"), "noise.coords")?;
+        let concat = if kind == "tex" {
+            Some(read_tensor(
+                &dir.join("sampler-input.safetensors"),
+                "concat_cond.features",
+            )?)
+        } else {
+            None
+        };
+        let cond: Vec<bf16> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?
+            .iter()
+            .map(|v| bf16::from_f32(*v))
+            .collect();
+        let mut flow = TrellisSsFlow::load_flow(
+            &device,
+            &mut blas,
+            &checkpoint,
+            &sites,
+            context_rows,
+            limit,
+            kind == "shape",
+        )?;
+        let block_calls: Vec<usize> = (1..=calls)
+            .filter(|call| {
+                cells.iter().any(|c| {
+                    c["id"].as_str().is_some_and(|id| {
+                        id.starts_with(&format!(
+                            "flow/{kind}-{fixture}-{resolution}/call{call}-block"
+                        ))
+                    })
+                })
+            })
+            .collect();
+        // Call order from the published schedule: a guided step issues
+        // pos then neg (zero context) inside the guidance interval; a
+        // step outside it issues a single pos call. The texture sampler
+        // runs strength 1.0: one pos call per step, no branch.
+        let times = super::super::pixal3d::schedule(true, 12);
+        let mut branch: Vec<bool> = Vec::new();
+        if kind == "tex" {
+            branch = vec![false; 12];
+        } else {
+            for t in &times[..12] {
+                branch.push(false);
+                if (0.6..=1.0).contains(t) {
+                    branch.push(true);
+                }
+            }
+        }
+        ensure!(
+            branch.len() == calls,
+            "schedule call count {} differs from forwards {calls}",
+            branch.len()
+        );
+        for call in 1..=calls {
+            let input_path = if dir
+                .join(format!("flow-call{call}-input.safetensors"))
+                .exists()
+            {
+                dir.join(format!("flow-call{call}-input.safetensors"))
+            } else {
+                dir.join(format!("call{call}-input.safetensors"))
+            };
+            let input = read_tensor(&input_path, "x.features")?;
+            let t = read_tensor(&dir.join(format!("call{call}-input.safetensors")), "t")?[0];
+            let mut x = input.clone();
+            if let Some(concat) = &concat {
+                let rows = input.len() / 32;
+                x = (0..rows * 64)
+                    .map(|i| {
+                        let row = i / 64;
+                        let channel = i % 64;
+                        if channel < 32 {
+                            input[row * 32 + channel]
+                        } else {
+                            concat[row * 32 + channel - 32]
+                        }
+                    })
+                    .collect();
+            }
+            let blocks: Vec<usize> = if block_calls.contains(&call) {
+                vec![0, 15, 29]
+            } else {
+                Vec::new()
+            };
+            let guidance: Vec<bf16> = if branch[call - 1] {
+                vec![bf16::from_f32(0.0); cond.len()]
+            } else {
+                cond.clone()
+            };
+            let (velocity, captures) = flow.velocity(&blas, &x, t, &guidance, &blocks)?;
+            let reference = read_tensor(
+                &dir.join(format!("call{call}-velocity.safetensors")),
+                "velocity.features",
+            )?;
+            let id =
+                format!("flow/{kind}-{fixture}-{resolution}/call{call}-velocity/velocity.features");
+            let (tau_max, tau_rmse) = tau_of(&id)?;
+            let (max_abs, rmse) = metric(&velocity, &reference)?;
+            let rotated = rotate_row_channels(&velocity, 32);
+            let (control_max, control_rmse) = metric(&velocity, &rotated)?;
+            let pass = max_abs <= tau_max && rmse <= tau_rmse;
+            let control_ok = slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
+            println!(
+                "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
+                if pass { "PASS" } else { "DEFECT" },
+                if control_ok { "clear" } else { "DEFECT" }
+            );
+            scored += 1;
+            defects += usize::from(!pass);
+            if !control_ok {
+                control_defects += 1;
+            }
+            for (slot, block) in blocks.iter().enumerate() {
+                let path = dir.join(format!("call{call}-block{block}.safetensors"));
+                let id = format!(
+                    "flow/{kind}-{fixture}-{resolution}/call{call}-block{block}/output.features"
+                );
+                let reference = read_tensor(&path, "output.features")?;
+                let candidate = if has_key(&path, "output.row_indices")? {
+                    let full_rows = read_i64(&path, "output.full_rows")?;
+                    let row_indices = read_i64(&path, "output.row_indices")?;
+                    let stored_coords = read_coords(&path, "output.coords")?;
+                    let subset_coords: Option<Vec<[i32; 3]>> = row_indices
+                        .iter()
+                        .map(|&r| usize::try_from(r).ok().and_then(|i| sites.get(i).copied()))
+                        .collect();
+                    let full_ok = full_rows.as_slice() == [sites.len() as i64];
+                    let coords_ok = subset_coords.as_deref() == Some(stored_coords.as_slice());
+                    if !full_ok || !coords_ok {
+                        println!(
+                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=indexed_coords_mismatch",
+                            stored_coords.len(),
+                            sites.len()
+                        );
+                        scored += 1;
+                        defects += 1;
+                        continue;
+                    }
+                    gather_indexed_rows(&captures[slot], sites.len(), 1536, &row_indices)?
+                } else {
+                    if has_key(&path, "output.coords")?
+                        && read_coords(&path, "output.coords")? != sites
+                    {
+                        println!(
+                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=coords_mismatch",
+                            reference.len() / 1536,
+                            captures[slot].len() / 1536
+                        );
+                        scored += 1;
+                        defects += 1;
+                        continue;
+                    }
+                    captures[slot].clone()
+                };
+                if reference.len() != candidate.len() {
+                    println!(
+                        "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=extent_mismatch",
+                        reference.len() / 1536,
+                        candidate.len() / 1536
+                    );
+                    scored += 1;
+                    defects += 1;
+                    continue;
+                }
+                let (tau_max, tau_rmse) = tau_of(&id)?;
+                let (max_abs, rmse) = metric(&candidate, &reference)?;
+                let rotated = rotate_row_channels(&candidate, 1536);
+                let (control_max, control_rmse) = metric(&candidate, &rotated)?;
+                let pass = max_abs <= tau_max && rmse <= tau_rmse;
+                let control_ok =
+                    slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
+                println!(
+                    "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
+                    if pass { "PASS" } else { "DEFECT" },
+                    if control_ok { "clear" } else { "DEFECT" }
+                );
+                scored += 1;
+                defects += usize::from(!pass);
+                if !control_ok {
+                    control_defects += 1;
+                }
+            }
+        }
+    }
+    slat_flow_verdict(defects, control_defects, skipped, scored, cases_run)?;
+    println!(
+        "PASS TRELLIS2_SLAT_FLOW cells={scored} skipped={skipped} control_defects={control_defects} cases={cases_run}"
+    );
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 SLAT sampler cells: FF_TRELLIS2_MODEL FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_OUTPUT FLYINGFISH_RUNTIME_DIR, optional FF_TRELLIS2_SS_LIMIT_BYTES FF_TRELLIS2_SLAT_CASES"]
+#[test]
+fn slat_sample_cells_gpu() -> Result<()> {
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_OUTPUT missing")?;
+    std::fs::create_dir_all(&out)?;
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("sampler-floor-r1/floor.json"))?)?;
+    let cells = floor["cells"]
+        .as_array()
+        .context("sampler floor cells missing")?;
+    let tau_of = |id: &str| -> Result<(f64, f64)> {
+        let cell = cells
+            .iter()
+            .find(|c| c["id"] == id)
+            .with_context(|| format!("cell {id} missing"))?;
+        Ok((
+            cell["tau"]["max_abs"].as_f64().context("tau max_abs")?,
+            cell["tau"]["rmse"].as_f64().context("tau rmse")?,
+        ))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
+    };
+    let pipeline: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
+    let models = &pipeline["args"]["models"];
+    let device = Device::new(0)?;
+    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let mut blas = Blas::new(
+        &device,
+        &ops,
+        &runtime,
+        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+            false,
+            "SLAT sampler cells".into(),
+        )),
+    )?;
+    let (free, total) = device.ctx.mem_get_info()?;
+    let limit = match std::env::var("FF_TRELLIS2_SS_LIMIT_BYTES") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid FF_TRELLIS2_SS_LIMIT_BYTES: {value}"))?,
+        Err(_) => (total - total / 8).saturating_sub(total - free),
+    };
+    let mut defects = 0usize;
+    let mut scored = 0usize;
+    let mut cases_run = 0usize;
+    let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for case in [
+        ("shape", "cottage", "512"),
+        ("shape", "robot_crab", "512"),
+        ("tex", "cottage", "512"),
+        ("tex", "robot_crab", "512"),
+        ("shape", "cottage", "1024"),
+        ("shape", "robot_crab", "1024"),
+        ("tex", "cottage", "1024"),
+        ("tex", "robot_crab", "1024"),
+        ("shape", "cottage", "1024cascade"),
+        ("shape", "robot_crab", "1024cascade"),
+        ("tex", "cottage", "1024cascade"),
+        ("tex", "robot_crab", "1024cascade"),
+        ("shape", "cottage", "1536cascade"),
+        ("shape", "robot_crab", "1536cascade"),
+        ("tex", "cottage", "1536cascade"),
+        ("tex", "robot_crab", "1536cascade"),
+    ] {
+        let (kind, fixture, resolution) = case;
+        let name = format!("{kind}-{fixture}-{resolution}");
+        if !scope.is_empty() && !scope.contains(&name) {
+            continue;
+        }
+        cases_run += 1;
+        let dir = root.join(format!("{name}-r0a"));
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metadata.json"))?)?;
+        let checkpoint_key = metadata["checkpoint"].as_str().context("checkpoint key")?;
+        let context_rows = metadata["context_rows"].as_u64().context("context rows")? as usize;
+        let forwards = metadata["forwards"].as_u64().context("forwards")? as usize;
+        let sites = read_coords(&dir.join("sampler-input.safetensors"), "noise.coords")?;
+        let noise = read_tensor(&dir.join("sampler-input.safetensors"), "noise.features")?;
+        let cond: Vec<bf16> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?
+            .iter()
+            .map(|v| bf16::from_f32(*v))
+            .collect();
+        ensure!(
+            cond.len() == context_rows * 1024,
+            "context extent mismatch on {name}"
+        );
+        // The frozen state cells price the Euler blend given the
+        // reference model outputs (the captured per-call velocities);
+        // the native model difference is bounded by the flow cells.
+        let mut velocities = Vec::with_capacity(forwards);
+        for call in 1..=forwards {
+            velocities.push(read_tensor(
+                &dir.join(format!("call{call}-velocity.safetensors")),
+                "velocity.features",
+            )?);
+        }
+        let guided = kind == "shape";
+        if guided {
+            let stored_neg: Vec<bf16> =
+                read_tensor(&dir.join("sampler-input.safetensors"), "neg_cond")?
+                    .iter()
+                    .map(|v| bf16::from_f32(*v))
+                    .collect();
+            ensure!(
+                stored_neg.iter().all(|v| v.to_bits() == 0),
+                "stored unguided context is not all-zero bits on {name}"
+            );
+        }
+        let times = super::super::pixal3d::schedule(true, 12);
+        let mut sampler = super::super::pixal3d::Sampler::new(&device, &noise, guided)?;
+        let mut call = 0usize;
+        let mut previous = noise.clone();
+        for step in 0..12 {
+            let t = times[step];
+            device
+                .stream
+                .memcpy_htod(&velocities[call], &mut sampler.positive)
+                .map_err(anyhow::Error::from)?;
+            call += 1;
+            if guided && (0.6..=1.0).contains(&t) {
+                let branch = sampler
+                    .negative
+                    .as_mut()
+                    .context("CFG branch buffer missing")?;
+                device
+                    .stream
+                    .memcpy_htod(&velocities[call], branch)
+                    .map_err(anyhow::Error::from)?;
+                call += 1;
+            }
+            sampler.step(&device, t, times[step + 1], true)?;
+            let state: Vec<f32> = device.stream.clone_dtoh(&sampler.state)?.to_vec();
+            let reference = read_tensor(
+                &dir.join("sampler-output.safetensors"),
+                &format!("state{}.features", step + 1),
+            )?;
+            let id = format!("sampler/{name}-r0a/state{}", step + 1);
+            let (tau_max, tau_rmse) = tau_of(&id)?;
+            let (max_abs, rmse) = metric(&state, &reference)?;
+            let flipped: Vec<f32> = state
+                .iter()
+                .zip(previous.iter())
+                .map(|(s, p)| 2.0 * p - s)
+                .collect();
+            let (control_max, control_rmse) = metric(&state, &flipped)?;
+            let pass = max_abs <= tau_max && rmse <= tau_rmse;
+            let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+            println!(
+                "TRELLIS2_SLAT_SAMPLE id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+                if pass && control_ok { "PASS" } else { "DEFECT" }
+            );
+            scored += 1;
+            defects += usize::from(!pass) + usize::from(!control_ok);
+            previous = state;
+        }
+        ensure!(
+            call == forwards,
+            "schedule call count {call} differs from forwards {forwards} on {name}"
+        );
+        let normalization = &pipeline["args"][format!("{kind}_slat_normalization")];
+        let mean = normalization["mean"]
+            .as_array()
+            .context("normalization mean missing")?;
+        let std = normalization["std"]
+            .as_array()
+            .context("normalization std missing")?;
+        ensure!(
+            mean.len() == 32 && std.len() == 32,
+            "normalization channels are not the published 32"
+        );
+        let mean: Vec<f32> = mean
+            .iter()
+            .filter_map(|v| v.as_f64().map(|v| v as f32))
+            .collect();
+        let std: Vec<f32> = std
+            .iter()
+            .filter_map(|v| v.as_f64().map(|v| v as f32))
+            .collect();
+        let channels = noise.len() / sites.len();
+        // The frozen normalization taus price the affine arithmetic on
+        // the captured state12 (every floor arm recomputed the affine
+        // from the same stored tensor), not the sampler replay residual,
+        // which the state cells score separately.
+        let stored_state =
+            read_tensor(&dir.join("sampler-output.safetensors"), "state12.features")?;
+        let slat = normalize_slat(&stored_state, &mean, &std);
+        let reference = read_tensor(&dir.join("stage-output.safetensors"), "slat.features")?;
+        let mut omitted = slat.clone();
+        for row in 0..sites.len() {
+            omitted[row * channels] = stored_state[row * channels];
+        }
+        let id = format!("normalization/{name}-r0a");
+        let (tau_max, tau_rmse) = tau_of(&id)?;
+        let (max_abs, rmse) = metric(&slat, &reference)?;
+        let (control_max, control_rmse) = metric(&slat, &omitted)?;
+        let pass = max_abs <= tau_max && rmse <= tau_rmse;
+        let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+        println!(
+            "TRELLIS2_SLAT_NORMALIZE id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+            if pass && control_ok { "PASS" } else { "DEFECT" }
+        );
+        scored += 1;
+        defects += usize::from(!pass) + usize::from(!control_ok);
+        if name == "shape-cottage-512" || name == "tex-cottage-512" {
+            let checkpoint = model.join(format!(
+                "ckpts/{}.safetensors",
+                models[checkpoint_key]
+                    .as_str()
+                    .context("pipeline model entry missing")?
+                    .trim_start_matches("ckpts/")
+            ));
+            let concat = if kind == "tex" {
+                Some(
+                    read_tensor(
+                        &dir.join("sampler-input.safetensors"),
+                        "concat_cond.features",
+                    )?
+                    .iter()
+                    .map(|v| bf16::from_f32(*v))
+                    .collect::<Vec<bf16>>(),
+                )
+            } else {
+                None
+            };
+            let mut flow = TrellisSsFlow::load_flow(
+                &device,
+                &mut blas,
+                &checkpoint,
+                &sites,
+                context_rows,
+                limit,
+                kind == "shape",
+            )?;
+            let (_, states) = flow.sample(
+                &blas,
+                &noise,
+                &cond,
+                StageSampling {
+                    sparse: true,
+                    guided,
+                    concat: concat.as_deref(),
+                },
+                true,
+            )?;
+            let stored_states: Vec<Vec<f32>> = (1..=12)
+                .map(|step| {
+                    read_tensor(
+                        &dir.join("sampler-output.safetensors"),
+                        &format!("state{step}.features"),
+                    )
+                })
+                .collect::<Result<_>>()?;
+            let drift: Vec<f64> = states
+                .iter()
+                .zip(&stored_states)
+                .map(|(state, stored)| metric(state, stored).map(|(m, _)| m))
+                .collect::<Result<_>>()?;
+            println!(
+                "TRELLIS2_SLAT_NATIVE_LOOP case={name} calls={forwards} states={} final_state_drift={:.15e} worst_intermediate={:.15e}",
+                drift.len(),
+                drift[11],
+                drift[..11].iter().copied().fold(f64::MIN, f64::max)
+            );
+        }
+    }
+    ensure!(
+        defects == 0,
+        "TRELLIS.2 SLAT sampler gate: {defects} defects over {scored} cells"
+    );
+    ensure!(
+        cases_run > 0,
+        "TRELLIS.2 SLAT sampler gate: no cases matched"
+    );
+    println!("PASS TRELLIS2_SLAT_SAMPLE cells={scored} cases={cases_run}");
+    Ok(())
+}
+#[ignore = "TRELLIS.2 SLAT decoder cells: FF_TRELLIS2_MODEL FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_OUTPUT FLYINGFISH_RUNTIME_DIR, optional FF_TRELLIS2_SS_LIMIT_BYTES FF_TRELLIS2_SLAT_CASES"]
+#[test]
+fn slat_decoder_cells_gpu() -> Result<()> {
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_OUTPUT missing")?;
+    std::fs::create_dir_all(&out)?;
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("decoder-floor-mlp32-r2.json"))?)?;
+    let cells = floor["cells"]
+        .as_array()
+        .context("decoder floor cells missing")?;
+    let tau_of = |id: &str| -> Result<(f64, f64)> {
+        let cell = cells
+            .iter()
+            .find(|c| c["id"] == id)
+            .with_context(|| format!("cell {id} missing"))?;
+        Ok((
+            cell["tau"]["max_abs"].as_f64().context("tau max_abs")?,
+            cell["tau"]["rmse"].as_f64().context("tau rmse")?,
+        ))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
+    };
+    // The floor control class: a sparse gather reading the x+1 neighbour
+    // instead of the site itself. Emulated on the native output by
+    // permuting rows along the x sibling relation.
+    let gather_control = |coordinates: &[[i32; 4]], features: &[f32]| -> Vec<f32> {
+        let width = features.len() / coordinates.len();
+        let mut lookup = std::collections::HashMap::with_capacity(coordinates.len());
+        for (row, site) in coordinates.iter().enumerate() {
+            lookup.insert(*site, row);
+        }
+        let mut permuted = features.to_vec();
+        for (row, site) in coordinates.iter().enumerate() {
+            let mut neighbour = *site;
+            neighbour[3] += 1;
+            if let Some(&source) = lookup.get(&neighbour) {
+                for channel in 0..width {
+                    permuted[row * width + channel] = features[source * width + channel];
+                }
+            }
+        }
+        permuted
+    };
+    let device = Device::new(0)?;
+    let (free, total) = device.ctx.mem_get_info()?;
+    let limit = match std::env::var("FF_TRELLIS2_SS_LIMIT_BYTES") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid FF_TRELLIS2_SS_LIMIT_BYTES: {value}"))?,
+        Err(_) => (total - total / 8).saturating_sub(total - free),
+    };
+    let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut defects = 0usize;
+    let mut scored = 0usize;
+    let mut skipped = 0usize;
+    let mut cases_run = 0usize;
+    for kind in ["shape", "tex"] {
+        let mut in_scope = false;
+        for case in [
+            ("cottage", "512"),
+            ("robot_crab", "512"),
+            ("cottage", "1024"),
+            ("robot_crab", "1024"),
+            ("cottage", "1024cascade"),
+            ("robot_crab", "1024cascade"),
+            ("cottage", "1536cascade"),
+            ("robot_crab", "1536cascade"),
+        ] {
+            let name = format!("{kind}-{}-{}", case.0, case.1);
+            if !scope.is_empty() && !scope.contains(&name) {
+                continue;
+            }
+            in_scope = true;
+            let decoder_kind = if kind == "shape" {
+                crate::models::pixal3d::DecoderKind::Shape
+            } else {
+                crate::models::pixal3d::DecoderKind::Texture
+            };
+            let device = device.clone();
+            let mut decoder = super::super::pixal3d::PixalDecoder::open(
+                &device,
+                &model,
+                decoder_kind,
+                &runtime,
+                limit,
+            )?;
+            decoder.bind_reference_f16();
+            cases_run += 1;
+            let dir = root.join(format!("decode-{name}-r0a"));
+            let stage_output = root.join(format!("{name}-r0a/stage-output.safetensors"));
+            let coordinates = read_coords4(&stage_output, "slat.coords")?;
+            let latent = read_tensor(&stage_output, "slat.features")?;
+            let guides: Vec<super::super::pixal3d::SparseDecoderOutput> = if kind == "tex" {
+                let shape_dir = root.join(format!("decode-shape-{}-{}-r0a", case.0, case.1));
+                (0..4)
+                    .map(|stage| {
+                        let path = shape_dir.join(format!("subdivision{stage}.safetensors"));
+                        Ok(super::super::pixal3d::SparseDecoderOutput {
+                            coordinates: read_coords4(&path, "coords")?,
+                            features: read_tensor(&path, "features")?,
+                            channels: 8,
+                        })
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            let mut block_cells = 0usize;
+            let mut stage_cells = 0usize;
+            let mut subdivision_cells = 0usize;
+            let mut head_cells = 0usize;
+            let mut field_cells = 0usize;
+            // A subdivision decision that flips between the native decode
+            // and the reference capture changes the children set; the
+            // row-aligned taps downstream of that stage are uncomparable.
+            let mut divergent = false;
+            let score = |id: &str,
+                         coordinates: &[[i32; 4]],
+                         features: &[f32],
+                         stored: &[f32],
+                         defects: &mut usize,
+                         scored: &mut usize|
+             -> Result<()> {
+                let (tau_max, tau_rmse) = tau_of(id)?;
+                let (max_abs, rmse) = metric(features, stored)?;
+                let control = gather_control(coordinates, features);
+                let (control_max, control_rmse) = metric(features, &control)?;
+                let pass = max_abs <= tau_max && rmse <= tau_rmse;
+                let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+                println!(
+                    "TRELLIS2_SLAT_DECODE id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+                    if pass && control_ok { "PASS" } else { "DEFECT" }
+                );
+                *scored += 1;
+                *defects += usize::from(!pass) + usize::from(!control_ok);
+                Ok(())
+            };
+            super::super::pixal3d::tests::decode_tapped(
+                &decoder,
+                coordinates.clone(),
+                &latent,
+                &guides,
+                |tap| match tap {
+                    super::super::pixal3d::tests::DecodeTap::Block0 {
+                        stage,
+                        coordinates,
+                        features,
+                    } => {
+                        block_cells += 1;
+                        if divergent {
+                            println!(
+                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/stage{stage}-block0 reason=children_divergent"
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                        let path = dir.join(format!("stage{stage}-block0.safetensors"));
+                        let rows = if has_key(&path, "row_indices")? {
+                            read_i64(&path, "row_indices")?
+                        } else {
+                            (0..coordinates.len() as i64).collect::<Vec<i64>>()
+                        };
+                        let width = features.len() / coordinates.len();
+                        let subset_coords: Vec<[i32; 4]> =
+                            rows.iter().map(|&r| coordinates[r as usize]).collect();
+                        let stored_coords = read_coords4(&path, "coords")?;
+                        if stored_coords != subset_coords {
+                            println!(
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/stage{stage}-block0 stored_rows={} case_rows={} result=DEFECT",
+                                stored_coords.len(),
+                                subset_coords.len()
+                            );
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
+                            return Ok(());
+                        }
+                        let stored = read_tensor(&path, "features")?;
+                        let subset: Vec<f32> = rows
+                            .iter()
+                            .flat_map(|&r| {
+                                let row = r as usize * width;
+                                features[row..row + width].iter().copied()
+                            })
+                            .collect();
+                        score(
+                            &format!("decoder/decode-{name}/stage{stage}-block0"),
+                            &subset_coords,
+                            &subset,
+                            &stored,
+                            &mut defects,
+                            &mut scored,
+                        )
+                    }
+                    super::super::pixal3d::tests::DecodeTap::Stage {
+                        stage,
+                        coordinates,
+                        features,
+                    } => {
+                        stage_cells += 1;
+                        let count = [4usize, 16, 8, 4][stage];
+                        if divergent {
+                            println!(
+                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/stage{stage}-block{count} reason=children_divergent"
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                        let stored_children = read_coords4(
+                            &dir.join(format!("children{stage}.safetensors")),
+                            "coords",
+                        )?;
+                        let mut native_sorted = coordinates.to_vec();
+                        native_sorted.sort_unstable();
+                        let mut stored_sorted = stored_children;
+                        stored_sorted.sort_unstable();
+                        if native_sorted != stored_sorted {
+                            println!(
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/children{stage} stored_rows={} native_rows={} result=DEFECT",
+                                stored_sorted.len(),
+                                native_sorted.len()
+                            );
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
+                            return Ok(());
+                        }
+                        let path = dir.join(format!("stage{stage}-block{count}.safetensors"));
+                        let rows = read_i64(&path, "row_indices")?;
+                        let stored_coords = read_coords4(&path, "coords")?;
+                        let width = features.len() / coordinates.len();
+                        let subset_coords: Vec<[i32; 4]> =
+                            rows.iter().map(|&r| coordinates[r as usize]).collect();
+                        if stored_coords != subset_coords {
+                            println!(
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/stage{stage}-block{count} stored_rows={} case_rows={} result=DEFECT",
+                                stored_coords.len(),
+                                subset_coords.len()
+                            );
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
+                            return Ok(());
+                        }
+                        let stored = read_tensor(&path, "features")?;
+                        let subset: Vec<f32> = rows
+                            .iter()
+                            .flat_map(|&r| {
+                                let row = r as usize * width;
+                                features[row..row + width].iter().copied()
+                            })
+                            .collect();
+                        score(
+                            &format!("decoder/decode-{name}/stage{stage}-block{count}"),
+                            &subset_coords,
+                            &subset,
+                            &stored,
+                            &mut defects,
+                            &mut scored,
+                        )
+                    }
+                    super::super::pixal3d::tests::DecodeTap::Subdivision {
+                        stage,
+                        coordinates,
+                        logits,
+                    } => {
+                        subdivision_cells += 1;
+                        if divergent {
+                            println!(
+                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/subdivision{stage} reason=children_divergent"
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                        let path = dir.join(format!("subdivision{stage}.safetensors"));
+                        let stored_coords = read_coords4(&path, "coords")?;
+                        if stored_coords != coordinates {
+                            println!(
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/subdivision{stage} stored_rows={} case_rows={} result=DEFECT",
+                                stored_coords.len(),
+                                coordinates.len()
+                            );
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
+                            return Ok(());
+                        }
+                        let stored = read_tensor(&path, "features")?;
+                        score(
+                            &format!("decoder/decode-{name}/subdivision{stage}"),
+                            coordinates,
+                            logits,
+                            &stored,
+                            &mut defects,
+                            &mut scored,
+                        )
+                    }
+                    super::super::pixal3d::tests::DecodeTap::Head {
+                        coordinates,
+                        features,
+                    } => {
+                        head_cells += 1;
+                        if divergent {
+                            println!(
+                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/head-observed reason=children_divergent"
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                        let path = dir.join("head-input.safetensors");
+                        let stored_coords = read_coords4(&path, "coords")?;
+                        if stored_coords != coordinates {
+                            println!(
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/head-observed stored_rows={} case_rows={} result=DEFECT",
+                                stored_coords.len(),
+                                coordinates.len()
+                            );
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
+                            return Ok(());
+                        }
+                        let stored = read_tensor(&path, "features")?;
+                        score(
+                            &format!("decoder/decode-{name}/head-observed"),
+                            coordinates,
+                            features,
+                            &stored,
+                            &mut defects,
+                            &mut scored,
+                        )
+                    }
+                    super::super::pixal3d::tests::DecodeTap::Fields {
+                        coordinates,
+                        features,
+                    } => {
+                        field_cells += 1;
+                        if divergent {
+                            println!(
+                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/fields reason=children_divergent"
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                        let path = dir.join("fields.safetensors");
+                        let stored_coords = read_coords4(&path, "coords")?;
+                        if stored_coords != coordinates {
+                            println!(
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/fields stored_rows={} case_rows={} result=DEFECT",
+                                stored_coords.len(),
+                                coordinates.len()
+                            );
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
+                            return Ok(());
+                        }
+                        let stored = read_tensor(&path, "features")?;
+                        score(
+                            &format!("decoder/decode-{name}/fields"),
+                            coordinates,
+                            features,
+                            &stored,
+                            &mut defects,
+                            &mut scored,
+                        )
+                    }
+                },
+            )?;
+            let expected_subdivisions = usize::from(kind == "shape") * 4;
+            ensure!(
+                block_cells == 4
+                    && stage_cells == 4
+                    && subdivision_cells == expected_subdivisions
+                    && head_cells == 1
+                    && field_cells == 1,
+                "tap counts differ from the fixture contract on {name}: blocks={block_cells} stages={stage_cells} subdivisions={subdivision_cells} head={head_cells} fields={field_cells}"
+            );
+        }
+        if in_scope {
+            // The decoder for this kind is dropped implicitly at the loop
+            // iteration boundary; the next kind opens its own weights.
+        }
+    }
+    ensure!(
+        defects == 0,
+        "TRELLIS.2 SLAT decoder gate: {defects} defects over {scored} cells"
+    );
+    ensure!(
+        skipped == 0,
+        "TRELLIS.2 SLAT decoder gate: {skipped} cells skipped over {scored} scored"
+    );
+    ensure!(
+        cases_run > 0,
+        "TRELLIS.2 SLAT decoder gate: no cases matched"
+    );
+    println!("PASS TRELLIS2_SLAT_DECODE cells={scored} skipped={skipped} cases={cases_run}");
+    Ok(())
+}
+#[ignore = "TRELLIS.2 geometry cells: FF_TRELLIS2_MODEL FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_OUTPUT FLYINGFISH_RUNTIME_DIR, optional FF_TRELLIS2_SLAT_CASES"]
+#[test]
+fn slat_geometry_cells_gpu() -> Result<()> {
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_OUTPUT missing")?;
+    std::fs::create_dir_all(&out)?;
+    let floor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("geometry-floor-r1/floor.json"))?)?;
+    let cells = floor["cells"]
+        .as_array()
+        .context("geometry floor cells missing")?;
+    let tau_of = |id: &str| -> Result<(f64, f64)> {
+        let cell = cells
+            .iter()
+            .find(|c| c["id"] == id)
+            .with_context(|| format!("cell {id} missing"))?;
+        Ok((
+            cell["tau"]["max_abs"].as_f64().context("tau max_abs")?,
+            cell["tau"]["rmse"].as_f64().context("tau rmse")?,
+        ))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
+    };
+    let score = |id: &str,
+                 native: &[f32],
+                 stored: &[f32],
+                 control: &[f32],
+                 defects: &mut usize|
+     -> Result<()> {
+        let (tau_max, tau_rmse) = tau_of(id)?;
+        let (max_abs, rmse) = metric(native, stored)?;
+        let (control_max, control_rmse) = metric(native, control)?;
+        let pass = max_abs <= tau_max && rmse <= tau_rmse;
+        let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+        println!(
+            "TRELLIS2_GEOMETRY_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
+            if pass && control_ok { "PASS" } else { "DEFECT" }
+        );
+        if !pass || !control_ok {
+            *defects += 1;
+        }
+        Ok(())
+    };
+    let device = Device::new(0)?;
+    let (free, _) = device.ctx.mem_get_info()?;
+    let used = device.memory_used()?;
+    let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let vision_ops = super::super::super::super::engine::cubin::module(&device.ctx, "vision_ops")?;
+    let mut defects = 0usize;
+    let mut scored = 0usize;
+    let mut cases_run = 0usize;
+    for fixture in ["cottage", "robot_crab"] {
+        for resolution in ["512", "1024", "1024cascade", "1536cascade"] {
+            let name = format!("{fixture}-{resolution}");
+            if !scope.is_empty() && !scope.contains(&name) {
+                continue;
+            }
+            cases_run += 1;
+            let geometry_dir = root.join(format!("geometry-{name}-r0a"));
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(geometry_dir.join("metadata.json"))?)?;
+            let resolution = metadata["resolution"].as_u64().context("resolution")? as u32;
+            let shape_fields = read_tensor(
+                &root.join(format!("decode-shape-{name}-r0a/fields.safetensors")),
+                "features",
+            )?;
+            let coordinates = read_coords4(
+                &root.join(format!("decode-shape-{name}-r0a/fields.safetensors")),
+                "coords",
+            )?;
+            let rows = coordinates.len();
+            ensure!(shape_fields.len() == rows * 7, "shape fields extent");
+            let sites = crate::numerics::sparse::SparseSites::new(coordinates.clone())?;
+            let d = &device;
+            let fields = d.stream.clone_htod(&shape_fields)?;
+            let vertices = d.stream.alloc_zeros::<f32>(rows * 3)?;
+            let flags = d.stream.alloc_zeros::<u8>(rows * 3)?;
+            let weights = d.stream.alloc_zeros::<f32>(rows)?;
+            unsafe {
+                d.stream
+                    .launch_builder(&vision_ops.load_function("dual_grid_head_f32")?)
+                    .arg(&fields)
+                    .arg(&(rows as u32))
+                    .arg(&vertices)
+                    .arg(&flags)
+                    .arg(&weights)
+                    .launch(super::super::super::super::ops::common::flat(rows))?;
+            }
+            let native_weights: Vec<f32> = d.stream.clone_dtoh(&weights)?.to_vec();
+            unsafe {
+                d.stream
+                    .launch_builder(&vision_ops.load_function("activation_f32")?)
+                    .arg(&weights)
+                    .arg(&weights)
+                    .arg(&(rows as u32))
+                    .arg(&1u32)
+                    .arg(&3i32)
+                    .launch(super::super::super::super::ops::common::flat(rows))?;
+            }
+            let dual: Vec<f32> = d.stream.clone_dtoh(&vertices)?.to_vec();
+            let stored_dual =
+                read_tensor(&geometry_dir.join("extraction-input.safetensors"), "dual")?;
+            if stored_dual.len() != dual.len() {
+                println!(
+                    "TRELLIS2_GEOMETRY_CELL id=geometry/{name}/dual stored_rows={} case_rows={} result=DEFECT reason=extent_mismatch",
+                    stored_dual.len() / 3,
+                    dual.len() / 3
+                );
+                defects += 1;
+                scored += 1;
+                continue;
+            }
+            let mut swapped = dual.clone();
+            for row in 0..rows {
+                swapped.swap(row * 3, row * 3 + 2);
+            }
+            score(
+                &format!("geometry/{name}/dual"),
+                &dual,
+                &stored_dual,
+                &swapped,
+                &mut defects,
+            )?;
+            scored += 1;
+            let stored_weights = read_tensor(
+                &geometry_dir.join("extraction-input.safetensors"),
+                "weights",
+            )?;
+            let activated: Vec<f32> = d.stream.clone_dtoh(&weights)?.to_vec();
+            ensure!(
+                stored_weights.len() == activated.len(),
+                "weights extent mismatch on {name}"
+            );
+            score(
+                &format!("geometry/{name}/weights"),
+                &activated,
+                &stored_weights,
+                &native_weights,
+                &mut defects,
+            )?;
+            scored += 1;
+            let budget = [free, used, free];
+            let mesh = super::super::super::super::ops::sparse::mesh_from_dual(
+                d, sites, vertices, flags, weights, resolution, budget,
+            )?;
+            let stored_vertices =
+                read_tensor(&geometry_dir.join("raw-mesh.safetensors"), "vertices")?;
+            ensure!(
+                stored_vertices.len() == mesh.vertices.len(),
+                "vertex extent mismatch on {name}: {} vs {}",
+                stored_vertices.len(),
+                mesh.vertices.len()
+            );
+            let rescaled: Vec<f32> = mesh
+                .vertices
+                .iter()
+                .map(|v| (v + 0.5) * resolution as f32 / (resolution + 1) as f32 - 0.5)
+                .collect();
+            score(
+                &format!("geometry/{name}/vertices"),
+                &mesh.vertices,
+                &stored_vertices,
+                &rescaled,
+                &mut defects,
+            )?;
+            scored += 1;
+            let tex_fields = read_tensor(
+                &root.join(format!("decode-tex-{name}-r0a/fields.safetensors")),
+                "features",
+            )?;
+            let material: Vec<f32> = tex_fields.iter().map(|value| value * 0.5 + 0.5).collect();
+            let stored_material =
+                read_tensor(&geometry_dir.join("material.safetensors"), "features")?;
+            ensure!(
+                stored_material.len() == material.len(),
+                "material extent mismatch on {name}"
+            );
+            let width = 6usize;
+            let mut swapped_channels = material.clone();
+            for row in 0..material.len() / width {
+                swapped_channels.swap(row * width, row * width + 2);
+            }
+            score(
+                &format!("geometry/{name}/material"),
+                &material,
+                &stored_material,
+                &swapped_channels,
+                &mut defects,
+            )?;
+            scored += 1;
+        }
+    }
+    ensure!(
+        defects == 0,
+        "TRELLIS.2 geometry gate: {defects} defects over {scored} cells"
+    );
+    ensure!(cases_run > 0, "TRELLIS.2 geometry gate: no cases matched");
+    ensure!(
+        scored == cases_run * 4,
+        "TRELLIS.2 geometry gate: scored {scored} cells over {cases_run} cases"
+    );
+    println!("PASS TRELLIS2_GEOMETRY cells={scored} cases={cases_run}");
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 end-to-end mesh: FF_TRELLIS2_MODEL FF_TRELLIS_IMAGE_MODEL FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_OUTPUT FLYINGFISH_RUNTIME_DIR"]
+#[test]
+fn slat_e2e_mesh_gpu() -> Result<()> {
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let image_model: std::path::PathBuf = std::env::var_os("FF_TRELLIS_IMAGE_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS_IMAGE_MODEL missing")?;
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_SLAT_OUTPUT missing")?;
+    std::fs::create_dir_all(&out)?;
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let pipeline: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
+    let models = &pipeline["args"]["models"];
+    let normalization = |kind: &str| -> Result<(Vec<f32>, Vec<f32>)> {
+        let entry = &pipeline["args"][format!("{kind}_slat_normalization")];
+        let read = |key: &str| -> Result<Vec<f32>> {
+            entry[key]
+                .as_array()
+                .context("normalization entry missing")?
+                .iter()
+                .map(|v| Ok(v.as_f64().context("normalization value")? as f32))
+                .collect()
+        };
+        Ok((read("mean")?, read("std")?))
+    };
+    let checkpoint = |key: &str| -> Result<std::path::PathBuf> {
+        Ok(model.join(format!(
+            "ckpts/{}.safetensors",
+            models[key]
+                .as_str()
+                .context("pipeline model entry missing")?
+                .trim_start_matches("ckpts/")
+        )))
+    };
+    let metric = |a: &[f32], b: &[f32]| -> Result<f64> {
+        Ok(crate::numerics::verify::max_abs_rmse("trellis.max", a, b)?.0)
+    };
+    let device = Device::new(0)?;
+    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let mut blas = Blas::new(
+        &device,
+        &ops,
+        &runtime,
+        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+            false,
+            "SLAT end to end".into(),
+        )),
+    )?;
+    let (free, total) = device.ctx.mem_get_info()?;
+    let limit = (total - total / 8).saturating_sub(total - free);
+    for fixture in ["cottage", "robot_crab"] {
+        let ss_dir = root.join(format!("ss-{fixture}-r0a"));
+        let ss_noise_stored = read_tensor(&ss_dir.join("sampler-input.safetensors"), "noise")?;
+        let ss_cond: Vec<bf16> = read_tensor(&ss_dir.join("sampler-input.safetensors"), "cond")?
+            .iter()
+            .map(|v| bf16::from_f32(*v))
+            .collect();
+        let mut ss_noise = vec![0f32; ss_noise_stored.len()];
+        for (index, value) in ss_noise_stored.iter().enumerate() {
+            ss_noise[(index % 4096) * 8 + index / 4096] = *value;
+        }
+        {
+            let mut flow = TrellisSsFlow::load(
+                &device,
+                &mut blas,
+                &checkpoint("sparse_structure_flow_model")?,
+                1029,
+                limit,
+            )?;
+            let (z_s, _) = flow.sample(
+                &blas,
+                &ss_noise,
+                &ss_cond,
+                StageSampling {
+                    sparse: false,
+                    guided: true,
+                    concat: None,
+                },
+                false,
+            )?;
+            drop(flow);
+            let stored_z_stored =
+                read_tensor(&ss_dir.join("sampler-output.safetensors"), "state12")?;
+            let mut stored_z = vec![0f32; stored_z_stored.len()];
+            for (index, value) in stored_z_stored.iter().enumerate() {
+                stored_z[(index % 4096) * 8 + index / 4096] = *value;
+            }
+            let drift = metric(&z_s, &stored_z)?;
+            println!(
+                "TRELLIS2_E2E_DRIFT stage=ss fixture={fixture} kind=z_s max_abs={drift:.15e} rows={}",
+                z_s.len() / 8
+            );
+            let decoder = super::super::pixal3d::PixalDecoder::open(
+                &device,
+                &image_model,
+                crate::models::pixal3d::DecoderKind::Structure,
+                &runtime,
+                limit,
+            )?;
+            let mut latent = vec![0f32; z_s.len()];
+            for (index, value) in z_s.iter().enumerate() {
+                latent[(index % 8) * 4096 + index / 8] = *value;
+            }
+            let logits = decoder.structure(&latent)?;
+            drop(decoder);
+            let sites = super::super::pixal3d::PixalDecoder::structure_sites(&logits, 64, 32)?;
+            let stored_sites = read_coords(
+                &root.join(format!("shape-{fixture}-512-r0a/sampler-input.safetensors")),
+                "noise.coords",
+            )?;
+            let native_sites: Vec<[i32; 3]> = sites
+                .coordinates()
+                .iter()
+                .map(|c| [c[1], c[2], c[3]])
+                .collect();
+            let mut native_sorted = native_sites.clone();
+            native_sorted.sort_unstable();
+            let mut stored_sorted = stored_sites.clone();
+            stored_sorted.sort_unstable();
+            ensure!(
+                native_sorted == stored_sorted,
+                "SS site set differs on {fixture}: {} vs {}",
+                native_sorted.len(),
+                stored_sorted.len()
+            );
+            println!(
+                "TRELLIS2_E2E_STRUCTURE stage=ss-decode fixture={fixture} sites={} identical=true",
+                native_sites.len()
+            );
+        }
+        let lr_dir = root.join(format!("shape-{fixture}-512-r0a"));
+        let lr_sites = read_coords(&lr_dir.join("sampler-input.safetensors"), "noise.coords")?;
+        let lr_noise = read_tensor(&lr_dir.join("sampler-input.safetensors"), "noise.features")?;
+        let lr_cond: Vec<bf16> = read_tensor(&lr_dir.join("sampler-input.safetensors"), "cond")?
+            .iter()
+            .map(|v| bf16::from_f32(*v))
+            .collect();
+        let (shape_mean, shape_std) = normalization("shape")?;
+        let lr_slat = {
+            let mut flow = TrellisSsFlow::load_flow(
+                &device,
+                &mut blas,
+                &checkpoint("shape_slat_flow_model_512")?,
+                &lr_sites,
+                1029,
+                limit,
+                true,
+            )?;
+            let (state, _) = flow.sample(
+                &blas,
+                &lr_noise,
+                &lr_cond,
+                StageSampling {
+                    sparse: true,
+                    guided: true,
+                    concat: None,
+                },
+                false,
+            )?;
+            drop(flow);
+            normalize_slat(&state, &shape_mean, &shape_std)
+        };
+        let stored_lr = read_tensor(&lr_dir.join("stage-output.safetensors"), "slat.features")?;
+        let lr_drift = metric(&lr_slat, &stored_lr)?;
+        println!(
+            "TRELLIS2_E2E_DRIFT stage=shape-lr fixture={fixture} kind=slat max_abs={lr_drift:.15e} rows={}",
+            lr_slat.len() / 32
+        );
+        let hr_coordinates = {
+            let decoder = super::super::pixal3d::PixalDecoder::open(
+                &device,
+                &model,
+                crate::models::pixal3d::DecoderKind::Shape,
+                &runtime,
+                limit,
+            )?;
+            let coords4: Vec<[i32; 4]> = lr_sites.iter().map(|c| [0, c[0], c[1], c[2]]).collect();
+            let (decoded, _) = decoder.decode(coords4, &lr_slat, &[])?;
+            decoded.coordinates
+        };
+        let cascade_dir = root.join(format!("cascade-{fixture}-1024-r0a"));
+        let cascade_metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cascade_dir.join("metadata.json"))?)?;
+        let input_rows = cascade_metadata["input_rows"]
+            .as_u64()
+            .context("input rows")? as usize;
+        ensure!(
+            hr_coordinates.len() == input_rows,
+            "LR decode site count differs on {fixture}: {} vs {input_rows}",
+            hr_coordinates.len()
+        );
+        let stored_hr = read_coords4(&cascade_dir.join("coordinates.safetensors"), "coords")?;
+        // Published rule: ((coord + 0.5) / 512 * (resolution / 16))
+        // truncated to int, then unique; the resolution drops by 128 while
+        // the token count stays >= 49152 (1024 floor).
+        let quantize = |resolution: usize| -> Vec<[i32; 4]> {
+            let mut quantized: Vec<[i32; 4]> = hr_coordinates
+                .iter()
+                .map(|c| {
+                    [
+                        c[0],
+                        (((c[1] as f64 + 0.5) / 512.0 * (resolution as f64 / 16.0)) as i32),
+                        (((c[2] as f64 + 0.5) / 512.0 * (resolution as f64 / 16.0)) as i32),
+                        (((c[3] as f64 + 0.5) / 512.0 * (resolution as f64 / 16.0)) as i32),
+                    ]
+                })
+                .collect();
+            quantized.sort_unstable();
+            quantized.dedup();
+            quantized
+        };
+        let mut hr_resolution = 1024usize;
+        let mut hr_sites4 = quantize(hr_resolution);
+        while hr_sites4.len() >= 49152 && hr_resolution > 1024 {
+            hr_resolution -= 128;
+            hr_sites4 = quantize(hr_resolution);
+        }
+        ensure!(
+            hr_sites4.len() == stored_hr.len(),
+            "cascade site count differs on {fixture}: {} vs {}",
+            hr_sites4.len(),
+            stored_hr.len()
+        );
+        ensure!(hr_sites4 == stored_hr, "cascade sites differ on {fixture}");
+        let mut rounded: Vec<[i32; 4]> = hr_coordinates
+            .iter()
+            .map(|c| {
+                [
+                    c[0],
+                    (((c[1] as f64 + 0.5) / 512.0 * (1024.0 / 16.0)).round()) as i32,
+                    (((c[2] as f64 + 0.5) / 512.0 * (1024.0 / 16.0)).round()) as i32,
+                    (((c[3] as f64 + 0.5) / 512.0 * (1024.0 / 16.0)).round()) as i32,
+                ]
+            })
+            .collect();
+        rounded.sort_unstable();
+        rounded.dedup();
+        ensure!(
+            rounded.len() != stored_hr.len(),
+            "rounding control does not discriminate on {fixture}"
+        );
+        println!(
+            "TRELLIS2_E2E_STRUCTURE stage=cascade fixture={fixture} resolution={hr_resolution} sites={} round_control_sites={} identical=true",
+            hr_sites4.len(),
+            rounded.len()
+        );
+        let hr_dir = root.join(format!("shape-{fixture}-1024cascade-r0a"));
+        let hr_noise = read_tensor(&hr_dir.join("sampler-input.safetensors"), "noise.features")?;
+        let hr_cond: Vec<bf16> = read_tensor(&hr_dir.join("sampler-input.safetensors"), "cond")?
+            .iter()
+            .map(|v| bf16::from_f32(*v))
+            .collect();
+        let hr_sites: Vec<[i32; 3]> = hr_sites4.iter().map(|c| [c[1], c[2], c[3]]).collect();
+        let shape_slat = {
+            let mut flow = TrellisSsFlow::load_flow(
+                &device,
+                &mut blas,
+                &checkpoint("shape_slat_flow_model_1024")?,
+                &hr_sites,
+                4101,
+                limit,
+                true,
+            )?;
+            let (state, _) = flow.sample(
+                &blas,
+                &hr_noise,
+                &hr_cond,
+                StageSampling {
+                    sparse: true,
+                    guided: true,
+                    concat: None,
+                },
+                false,
+            )?;
+            drop(flow);
+            normalize_slat(&state, &shape_mean, &shape_std)
+        };
+        let stored_hr_slat =
+            read_tensor(&hr_dir.join("stage-output.safetensors"), "slat.features")?;
+        let hr_drift = metric(&shape_slat, &stored_hr_slat)?;
+        println!(
+            "TRELLIS2_E2E_DRIFT stage=shape-hr fixture={fixture} kind=slat max_abs={hr_drift:.15e} rows={}",
+            shape_slat.len() / 32
+        );
+        let (mesh, guides) = {
+            let decoder = super::super::pixal3d::PixalDecoder::open(
+                &device,
+                &model,
+                crate::models::pixal3d::DecoderKind::Shape,
+                &runtime,
+                limit,
+            )?;
+            let latent = device.stream.clone_htod(&shape_slat)?;
+            let (mesh, guides) = decoder.shape_mesh_device(
+                hr_sites4.clone(),
+                latent,
+                u32::try_from(hr_resolution)?,
+            )?;
+            (mesh, guides)
+        };
+        let geometry_dir = root.join(format!("geometry-{fixture}-1024cascade-r0a"));
+        let geometry_metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(geometry_dir.join("metadata.json"))?)?;
+        let stored_vertices = read_tensor(&geometry_dir.join("raw-mesh.safetensors"), "vertices")?;
+        let expected_vertices =
+            geometry_metadata["vertices"].as_u64().context("vertices")? as usize;
+        ensure!(
+            mesh.vertices.len() == expected_vertices * 3,
+            "mesh vertex count differs on {fixture}: {} vs {expected_vertices}",
+            mesh.vertices.len() / 3
+        );
+        let mesh_drift = metric(&mesh.vertices, &stored_vertices)?;
+        println!(
+            "TRELLIS2_E2E_DRIFT stage=mesh fixture={fixture} kind=vertices max_abs={mesh_drift:.15e} vertices={} faces={}",
+            mesh.vertices.len() / 3,
+            mesh.faces.len() / 3
+        );
+        let tex_dir = root.join(format!("tex-{fixture}-1024cascade-r0a"));
+        let tex_noise = read_tensor(&tex_dir.join("sampler-input.safetensors"), "noise.features")?;
+        let tex_cond: Vec<bf16> = read_tensor(&tex_dir.join("sampler-input.safetensors"), "cond")?
+            .iter()
+            .map(|v| bf16::from_f32(*v))
+            .collect();
+        let (tex_mean, tex_std) = normalization("tex")?;
+        let concat: Vec<bf16> = shape_slat
+            .chunks(32)
+            .flat_map(|row| {
+                (0..32).map(|channel| {
+                    bf16::from_f32((row[channel] - shape_mean[channel]) / shape_std[channel])
+                })
+            })
+            .collect();
+        let tex_slat = {
+            let mut flow = TrellisSsFlow::load_flow(
+                &device,
+                &mut blas,
+                &checkpoint("tex_slat_flow_model_1024")?,
+                &hr_sites,
+                4101,
+                limit,
+                false,
+            )?;
+            let (state, _) = flow.sample(
+                &blas,
+                &tex_noise,
+                &tex_cond,
+                StageSampling {
+                    sparse: true,
+                    guided: false,
+                    concat: Some(&concat),
+                },
+                false,
+            )?;
+            drop(flow);
+            normalize_slat(&state, &tex_mean, &tex_std)
+        };
+        let stored_tex_slat =
+            read_tensor(&tex_dir.join("stage-output.safetensors"), "slat.features")?;
+        let tex_drift = metric(&tex_slat, &stored_tex_slat)?;
+        println!(
+            "TRELLIS2_E2E_DRIFT stage=tex fixture={fixture} kind=slat max_abs={tex_drift:.15e} rows={}",
+            tex_slat.len() / 32
+        );
+        // The Fields tap carries the raw head output (the fields
+        // fixtures); the material applies the pipeline x0.5+0.5 affine
+        // on top of it.
+        let mut tex_fields = Vec::new();
+        {
+            let decoder = super::super::pixal3d::PixalDecoder::open(
+                &device,
+                &model,
+                crate::models::pixal3d::DecoderKind::Texture,
+                &runtime,
+                limit,
+            )?;
+            super::super::pixal3d::tests::decode_tapped(
+                &decoder,
+                hr_sites4.clone(),
+                &tex_slat,
+                &guides,
+                |tap| {
+                    if let super::super::pixal3d::tests::DecodeTap::Fields { features, .. } = tap {
+                        tex_fields = features.to_vec();
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let stored_fields = read_tensor(
+            &root.join(format!(
+                "decode-tex-{fixture}-1024cascade-r0a/fields.safetensors"
+            )),
+            "features",
+        )?;
+        let fields_drift = metric(&tex_fields, &stored_fields)?;
+        println!(
+            "TRELLIS2_E2E_DRIFT stage=tex-decode fixture={fixture} kind=fields max_abs={fields_drift:.15e} rows={}",
+            tex_fields.len() / 6
+        );
+        let material: Vec<f32> = tex_fields.iter().map(|v| v * 0.5 + 0.5).collect();
+        let stored_material = read_tensor(&geometry_dir.join("material.safetensors"), "features")?;
+        let material_drift = metric(&material, &stored_material)?;
+        println!(
+            "TRELLIS2_E2E_DRIFT stage=material fixture={fixture} kind=features max_abs={material_drift:.15e} rows={}",
+            material.len() / 6
+        );
+    }
+    println!("PASS TRELLIS2_E2E fixtures=2 stages=8 structural=exact");
+    Ok(())
+}
+
+fn write_le_f32(path: &std::path::Path, values: &[f32]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn write_le_i32(path: &std::path::Path, values: &[i32]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 image mesh bytes: FF_TRELLIS2_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR FF_TRELLIS2_MESH_OUTPUT"]
+#[test]
+fn trellis_image_mesh_bytes_gpu() -> Result<()> {
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let dino: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_DINO")
+        .map(Into::into)
+        .context("FF_TRELLIS2_DINO missing")?;
+    let runtime: std::path::PathBuf = std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+        .map(Into::into)
+        .context("FLYINGFISH_RUNTIME_DIR missing")?;
+    let out: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MESH_OUTPUT")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MESH_OUTPUT missing")?;
+    std::fs::create_dir_all(&runtime)?;
+    std::fs::create_dir_all(&out)?;
+    // 512 RGBA disk, seed 42. Background alpha is 0 outside radius side/3.
+    let side = 512usize;
+    let mut rgba = vec![0u8; side * side * 4];
+    for y in 0..side {
+        for x in 0..side {
+            let idx = (y * side + x) * 4;
+            let dx = x as isize - (side as isize / 2);
+            let dy = y as isize - (side as isize / 2);
+            let inside = dx * dx + dy * dy <= (side as isize / 3).pow(2);
+            rgba[idx] = u8::try_from((x * 23 + y * 41) % 251)?;
+            rgba[idx + 1] = u8::try_from((x * 37 + y * 19) % 251)?;
+            rgba[idx + 2] = u8::try_from((x * 53 + y * 13) % 251)?;
+            rgba[idx + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    let mesh = TrellisTo3d {
+        model: &model,
+        dino: &dino,
+        runtime: &runtime,
+        rgba: &rgba,
+        dimensions: [side, side],
+        seed: 42,
+        device: 0,
+    }
+    .run()?;
+    write_le_f32(&out.join("trellis_vertices.bin"), &mesh.vertices)?;
+    write_le_i32(&out.join("trellis_faces.bin"), &mesh.faces)?;
+    write_le_f32(&out.join("trellis_material.bin"), &mesh.material)?;
+    println!(
+        "TRELLIS_OK res={} verts={} faces={} mat={}",
+        mesh.resolution,
+        mesh.vertices.len(),
+        mesh.faces.len(),
+        mesh.material.len()
+    );
+    Ok(())
+}
+
+/// The holder child: this test binary run again with FF_POOL_HOLDER_BYTES set. It allocates that many bytes on the
+/// device, prints HELD, waits for one line on stdin, then frees them and exits. The harness prints its "test <name>
+/// ... " prefix on the same line, so the parent takes the line that ends with HELD.
+fn spawn_pool_holder(
+    bytes: usize,
+) -> Result<(
+    std::process::Child,
+    std::io::BufReader<std::process::ChildStdout>,
+)> {
+    let name = concat!(
+        module_path!(),
+        "::loads_count_their_own_allocations_when_free_rises_gpu"
+    );
+    let name = name.split_once("::").context("module path")?.1;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FF_POOL_HOLDER_BYTES", bytes.to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut reader = std::io::BufReader::new(child.stdout.take().context("holder stdout")?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            let status = child.wait()?;
+            anyhow::bail!("pool holder exited with {status} before signalling");
+        }
+        if line.trim_end().ends_with("HELD") {
+            return Ok((child, reader));
+        }
+    }
+}
+
+/// Runs one load on its own thread while a child process holds `held` bytes on the device. The child releases them
+/// once the load has allocated `threshold` bytes in this process's default memory pool, so the pool's free bytes rise
+/// between the load's two readings. `load` builds the load's device and calls `ready` just before the loader. Returns
+/// the load's value and the pool's free bytes around it, after at most three attempts.
+fn with_rising_free<T, L>(
+    probe: &Device,
+    held: usize,
+    threshold: usize,
+    load: &L,
+) -> Result<(T, usize, usize)>
+where
+    T: Send,
+    L: Fn(&dyn Fn()) -> Result<T> + Sync,
+{
+    for _ in 0..3 {
+        let (mut child, mut reader) = spawn_pool_holder(held)?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<T>>();
+        let (result, rose, free_before) = std::thread::scope(|scope| {
+            // The worker owns both senders, so a panic in the load ends the parent's wait.
+            let worker = scope.spawn(move || {
+                let _ = done_tx.send(load(&move || {
+                    let _ = ready_tx.send(());
+                }));
+            });
+            ready_rx
+                .recv()
+                .context("load thread ended before its first reading")?;
+            let used_before = probe.memory_used()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if probe.memory_used()? >= used_before.saturating_add(threshold) {
+                    break;
+                }
+                match done_rx.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("load thread panicked"))?;
+                        anyhow::bail!("load thread ended without a result");
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Ok(Ok(_)) => {
+                        anyhow::bail!("the load ended before it allocated {threshold} bytes")
+                    }
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "the load did not allocate {threshold} bytes"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let (free_before, _) = probe.ctx.mem_get_info()?;
+            child
+                .stdin
+                .take()
+                .context("holder stdin")?
+                .write_all(b"\n")?;
+            let mut rose = false;
+            let result = loop {
+                match done_rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let (free, _) = probe.ctx.mem_get_info()?;
+                        rose |= free >= free_before + held / 2;
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("load thread panicked"))?;
+                        anyhow::bail!("load thread ended without a result");
+                    }
+                }
+            };
+            Ok::<_, anyhow::Error>((result, rose, free_before))
+        })?;
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest)?;
+        let status = child.wait()?;
+        ensure!(status.success(), "pool holder exited with {status}");
+        let (free_after, _) = probe.ctx.mem_get_info()?;
+        if rose && free_after > free_before {
+            return Ok((result?, free_before, free_after));
+        }
+    }
+    anyhow::bail!("the pool's free bytes did not rise across the load in three attempts")
+}
+
+#[ignore = "unified pool, GPU, published weights: FF_TRELLIS2_SS_CHECKPOINT FF_DINOV2_MODEL FF_CLIP_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR; FF_POOL_HOLDER_BYTES selects the holder child"]
+#[test]
+fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
+    if let Some(bytes) = std::env::var_os("FF_POOL_HOLDER_BYTES") {
+        let device = Device::new(0)?;
+        let held = device
+            .stream
+            .alloc_zeros::<u8>(bytes.to_string_lossy().parse::<usize>()?)?;
+        device.stream.synchronize()?;
+        println!("HELD");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        drop(held);
+        device.stream.synchronize()?;
+        return Ok(());
+    }
+    let probe = Device::new(0)?;
+    if !probe.unified_pool()? {
+        println!(
+            "SKIP loads_count_their_own_allocations_when_free_rises_gpu: the pool is not unified"
+        );
+        return Ok(());
+    }
+    let path = |name: &str| -> Result<std::path::PathBuf> {
+        std::env::var_os(name)
+            .map(std::path::PathBuf::from)
+            .with_context(|| format!("{name} missing"))
+    };
+    let checkpoint = path("FF_TRELLIS2_SS_CHECKPOINT")?;
+    let dinov2 = path("FF_DINOV2_MODEL")?;
+    let clip = path("FF_CLIP_MODEL")?;
+    let dinov3 = path("FF_TRELLIS2_DINO")?;
+    let runtime = path("FLYINGFISH_RUNTIME_DIR")?;
+    std::fs::create_dir_all(&runtime)?;
+    let (_, total) = probe.ctx.mem_get_info()?;
+    let limit = total - total / 8;
+    let held = 8usize << 30;
+    let mut defects = 0usize;
+
+    let ((), ss_before, ss_after) =
+        with_rising_free(&probe, held, 1 << 30, &|ready: &dyn Fn()| -> Result<()> {
+            let device = Device::new(0)?;
+            let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+                    false,
+                    "pool rise".into(),
+                )),
+            )?;
+            ready();
+            TrellisSsFlow::load(&device, &mut blas, &checkpoint, 1029, limit)?;
+            Ok(())
+        })?;
+    println!("POOL_RISE load=ss_flow free_before={ss_before} free_after={ss_after} result=PASS");
+
+    let (hi3d, hi3d_before, hi3d_after) = with_rising_free(
+        &probe,
+        held,
+        1 << 30,
+        &|ready: &dyn Fn()| -> Result<usize> {
+            let device = Device::new(0)?;
+            let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+                    false,
+                    "pool rise".into(),
+                )),
+            )?;
+            ready();
+            Ok(crate::backend::Hi3DImageConditioner::load(
+                &device, &mut blas, &dinov2, &clip, limit,
+            )?
+            .allocated_bytes)
+        },
+    )?;
+    let hi3d_ok = hi3d >= 256 << 20;
+    defects += usize::from(!hi3d_ok);
+    println!(
+        "POOL_RISE load=hi3d_conditioner free_before={hi3d_before} free_after={hi3d_after} allocated_bytes={hi3d} result={}",
+        if hi3d_ok { "PASS" } else { "DEFECT" }
+    );
+
+    let (trellis, trellis_before, trellis_after) = with_rising_free(
+        &probe,
+        held,
+        512 << 20,
+        &|ready: &dyn Fn()| -> Result<usize> {
+            let device = Device::new(0)?;
+            let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+            let mut blas = Blas::new(
+                &device,
+                &ops,
+                &runtime,
+                std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+                    false,
+                    "pool rise".into(),
+                )),
+            )?;
+            ready();
+            Ok(crate::backend::TrellisImageConditioner::load(
+                &device,
+                &mut blas,
+                &dinov3,
+                512,
+                &[],
+                limit,
+            )?
+            .allocated_bytes)
+        },
+    )?;
+    let trellis_ok = trellis >= 256 << 20;
+    defects += usize::from(!trellis_ok);
+    println!(
+        "POOL_RISE load=trellis_conditioner free_before={trellis_before} free_after={trellis_after} allocated_bytes={trellis} result={}",
+        if trellis_ok { "PASS" } else { "DEFECT" }
+    );
+
+    ensure!(
+        defects == 0,
+        "a load did not count its own allocations while the pool's free bytes rose"
+    );
+    Ok(())
+}

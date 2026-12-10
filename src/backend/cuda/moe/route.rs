@@ -1,5 +1,7 @@
 //! BF16 router logits and deterministic top-k. Decode uses one launch;
 //! prefill uses cuBLAS GEMM followed by selection over dense BF16 logits.
+#[cfg(test)]
+mod tests;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::no_overlap;

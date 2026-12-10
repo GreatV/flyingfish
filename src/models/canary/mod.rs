@@ -1,6 +1,6 @@
 //! Canary published configuration and 1507-tensor contract.
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_canary::Canary;
+pub use crate::backend::cuda::engine::models::canary::Canary;
 
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::media::audio::LogMelConfig;

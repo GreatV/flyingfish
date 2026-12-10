@@ -599,11 +599,32 @@ fn rms_add_fp32_boundary_gpu() -> Result<()> {
             row_capacity: rows as u32,
         },
         ResidualRmsInput {
-            x: &mut TensorMut(qwen::heads(&x, s, 0, rows, 1, hidden as u32)?),
-            residual: qwen::heads(&residual, s, 0, rows, 1, hidden as u32)?,
-            weight: qwen::vector(&weight, s)?,
+            x: &mut TensorMut(crate::backend::cuda::engine::models::qwen::heads(
+                &x,
+                s,
+                0,
+                rows,
+                1,
+                hidden as u32,
+            )?),
+            residual: crate::backend::cuda::engine::models::qwen::heads(
+                &residual,
+                s,
+                0,
+                rows,
+                1,
+                hidden as u32,
+            )?,
+            weight: crate::backend::cuda::engine::models::qwen::vector(&weight, s)?,
         },
-        &mut TensorMut(qwen::heads(&normalized, s, 0, rows, 1, hidden as u32)?),
+        &mut TensorMut(crate::backend::cuda::engine::models::qwen::heads(
+            &normalized,
+            s,
+            0,
+            rows,
+            1,
+            hidden as u32,
+        )?),
         1e-6,
     )?;
     let residual_out = s.clone_dtoh(&x)?;
@@ -1998,6 +2019,6 @@ fn stored_half_rows_read_as_their_bf16_values() {
     let values = [1.0f32, -2.5, 0.375];
     let mut rows = values.map(|v| half::bf16::from_bits(half::f16::from_f32(v).to_bits()));
     assert_ne!(rows[0].to_f32(), 1.0);
-    super::super::qwen::stored_half_rows_as_bf16(&mut rows);
+    super::super::models::qwen::stored_half_rows_as_bf16(&mut rows);
     assert_eq!(rows.map(half::bf16::to_f32), values);
 }

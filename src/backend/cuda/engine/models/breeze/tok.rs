@@ -1,0 +1,1869 @@
+//! F32 audio-tokenizer decoder. Rows are time-major. Codes are `[frames, 16]` in `0..=2047`.
+use super::super::super::super::Device;
+use super::super::super::super::engine::contracts::Tensor;
+use super::super::super::super::engine::contracts::TensorMut;
+use super::super::super::super::engine::contracts::spans_disjoint;
+use super::super::super::super::engine::contracts::view;
+use super::super::super::super::engine::cubin;
+use super::super::super::super::ops::attention::flash::F32Attention;
+use super::super::super::super::ops::attention::flash::F32Mask;
+use super::super::super::super::ops::blas::linear_f32_on;
+use super::super::super::super::ops::blas::linear_f32_tf32_on;
+use super::super::super::super::ops::common as ops;
+use crate::backend::gpu::{
+    CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
+use crate::format::checkpoint::HeaderPolicy;
+use crate::format::checkpoint::SafetensorsHeader;
+use anyhow::{Context, Result, ensure};
+use cudarc::cublas::CudaBlas;
+use safetensors::Dtype;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::{path::Path, sync::Arc};
+
+const MAX_FRAMES: usize = 256;
+const CODEC_MAX_FRAMES: usize = 750;
+const FRAME_SAMPLES: usize = 1920;
+const BOOKS: usize = 16;
+const CODE_MAX: i32 = 2047;
+const VOCAB: i32 = 2048;
+const CODE_DIM: usize = 256;
+const QUANT_DIM: usize = 512;
+const LATENT: usize = 1024;
+const HIDDEN: usize = 512;
+const HEADS: i32 = 16;
+const HEAD_DIM: i32 = 64;
+const MLP: usize = 1024;
+const WINDOW: i32 = 72;
+const LAYERS: usize = 8;
+const Q_WIDTH: usize = (HEADS as usize) * (HEAD_DIM as usize);
+const RMS_EPS: f32 = 1e-5;
+const LN_EPS: f32 = 1e-6;
+
+pub fn check_codes_for(codes: &[i32], capacity: usize) -> Result<usize> {
+    ensure!(!codes.is_empty(), "codes length");
+    ensure!(codes.len().is_multiple_of(BOOKS), "codes length");
+    let frames = codes.len() / BOOKS;
+    ensure!((1..=capacity).contains(&frames), "codes length");
+    for (index, code) in codes.iter().enumerate() {
+        ensure!((0..=CODE_MAX).contains(code), "code {code} at {index}");
+    }
+    Ok(frames)
+}
+
+#[cfg(test)]
+pub fn check_codes(codes: &[i32]) -> Result<usize> {
+    check_codes_for(codes, MAX_FRAMES)
+}
+
+struct Kernels {
+    rms: CudaFunction,
+    bias: CudaFunction,
+    split_sum: CudaFunction,
+    causal: CudaFunction,
+    trans: CudaFunction,
+    rope: CudaFunction,
+    rotate: CudaFunction,
+    bias_residual: CudaFunction,
+    snake: CudaFunction,
+    bias_snake: CudaFunction,
+    norm: CudaFunction,
+    bias_gelu: CudaFunction,
+    bias_scale_residual: CudaFunction,
+    scale: CudaFunction,
+    silu: CudaFunction,
+    mono_clamp: CudaFunction,
+}
+
+struct Snake {
+    frequency: CudaSlice<f32>,
+    inv_beta: CudaSlice<f32>,
+    channels: u32,
+}
+
+struct Causal {
+    weight: CudaSlice<f32>,
+    bias: CudaSlice<f32>,
+    in_dim: i32,
+    out_dim: i32,
+    kernel: i32,
+    dilation: i32,
+    groups: i32,
+    /// `weight` is `[kernel, out, in]` and runs as TF32 per-tap GEMMs; else `[kernel, in, out]`.
+    taps: bool,
+}
+
+struct Trans {
+    weight: CudaSlice<f32>,
+    bias: CudaSlice<f32>,
+    in_dim: i32,
+    out_dim: i32,
+    kernel: i32,
+    stride: i32,
+    trimmed: bool,
+    /// `weight` is `[kernel, out, in]` and runs as TF32 per-tap GEMMs; else the published `[in, out, kernel]`.
+    taps: bool,
+}
+
+struct Layer {
+    rms1: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    o: CudaSlice<f32>,
+    scale_attn: CudaSlice<f32>,
+    rms2: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    down: CudaSlice<f32>,
+    scale_mlp: CudaSlice<f32>,
+}
+
+struct Unit {
+    act1: Snake,
+    conv7: Causal,
+    act2: Snake,
+    conv1: Causal,
+}
+
+struct DecBlock {
+    act: Snake,
+    up: Trans,
+    units: [Unit; 3],
+    stride: i32,
+}
+
+struct ConvNext {
+    dw: Causal,
+    norm_w: CudaSlice<f32>,
+    norm_b: CudaSlice<f32>,
+    pw1: CudaSlice<f32>,
+    pw1_b: CudaSlice<f32>,
+    pw2: CudaSlice<f32>,
+    pw2_b: CudaSlice<f32>,
+    gamma: CudaSlice<f32>,
+}
+
+struct Work {
+    codes: CudaSlice<i32>,
+    e0: CudaSlice<f32>,
+    e1: CudaSlice<f32>,
+    s0: CudaSlice<f32>,
+    s1: CudaSlice<f32>,
+    wide: CudaSlice<f32>,
+    h0: CudaSlice<f32>,
+    h1: CudaSlice<f32>,
+    norm: CudaSlice<f32>,
+    proj: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    upw: CudaSlice<f32>,
+    cos: CudaSlice<f32>,
+    sin: CudaSlice<f32>,
+    a: CudaSlice<f32>,
+    b: CudaSlice<f32>,
+    c: CudaSlice<f32>,
+}
+
+struct Op<'a> {
+    stream: &'a Arc<CudaStream>,
+    blas: &'a CudaBlas,
+    kernels: &'a Kernels,
+    attention: &'a F32Attention,
+    count: &'a mut u64,
+}
+
+impl Op<'_> {
+    fn tick(&mut self) {
+        *self.count += 1;
+    }
+}
+
+pub struct Tokenizer {
+    capacity: usize,
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    kernels: Kernels,
+    attention: F32Attention,
+    books: Vec<CudaSlice<f32>>,
+    book_ptrs: CudaSlice<u64>,
+    quant_first: Causal,
+    quant_rest: Causal,
+    pre_conv: Causal,
+    input_w: CudaSlice<f32>,
+    input_b: CudaSlice<f32>,
+    layers: Vec<Layer>,
+    final_rms: CudaSlice<f32>,
+    output_w: CudaSlice<f32>,
+    output_b: CudaSlice<f32>,
+    inv: CudaSlice<f32>,
+    ups: [Trans; 2],
+    nexts: [ConvNext; 2],
+    dec0: Causal,
+    blocks: [DecBlock; 4],
+    tail_act: Snake,
+    tail_conv: Causal,
+    work: Work,
+    weight_bytes: u64,
+    launches: u64,
+    graphs: RefCell<BTreeMap<i32, (CudaGraph, u64)>>,
+    graph_on: Cell<bool>,
+    graph_launches: Cell<u64>,
+    graph_captures: Cell<u64>,
+}
+
+impl Tokenizer {
+    pub fn weight_bytes(&self) -> u64 {
+        self.weight_bytes
+    }
+
+    pub fn launches(&self) -> u64 {
+        self.launches
+    }
+
+    #[cfg(test)]
+    fn set_graph(&self, on: bool) {
+        self.graph_on.set(on);
+    }
+
+    #[cfg(test)]
+    fn graph_captures(&self) -> u64 {
+        self.graph_captures.get()
+    }
+
+    #[cfg(test)]
+    fn graph_launches(&self) -> u64 {
+        self.graph_launches.get()
+    }
+
+    fn replay_forward(&self, frames: i32) -> Result<u64> {
+        if !self.graph_on.get() {
+            return forward(self, frames);
+        }
+        if self.graphs.borrow().contains_key(&frames) {
+            let graphs = self.graphs.borrow();
+            let (graph, launches) = graphs.get(&frames).context("tokenizer graph")?;
+            let launches = *launches;
+            graph.launch().context("tokenizer graph launch")?;
+            drop(graphs);
+            self.graph_launches.set(self.graph_launches.get() + 1);
+            return Ok(launches);
+        }
+        let warmed = forward(self, frames)?;
+        self.stream
+            .synchronize()
+            .context("tokenizer graph warmup")?;
+        self.stream
+            .begin_capture(
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+            .context("tokenizer graph begin")?;
+        let ran = forward(self, frames);
+        let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
+            self.stream.clone(),
+            cudarc::driver::sys::CUgraphInstantiate_flags(0),
+        );
+        let launches = ran.context("tokenizer graph body")?;
+        ensure!(launches == warmed, "tokenizer graph launches");
+        let graph = captured?.context("empty tokenizer graph")?;
+        graph.upload().context("tokenizer graph upload")?;
+        self.stream
+            .synchronize()
+            .context("tokenizer graph upload")?;
+        self.graphs.borrow_mut().insert(frames, (graph, launches));
+        self.graph_captures.set(self.graph_captures.get() + 1);
+        Ok(launches)
+    }
+
+    pub fn load(path: &Path, device: &Device) -> Result<Self> {
+        Self::load_for_frames(path, device, MAX_FRAMES)
+    }
+
+    pub fn load_for_frames(path: &Path, device: &Device, capacity: usize) -> Result<Self> {
+        let tf32 = matches!(
+            device.info.arch,
+            crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 80
+        );
+        Self::load_with(path, device, capacity, tf32)
+    }
+
+    /// `tf32`: the dense convolutions run as TF32 per-tap GEMMs.
+    fn load_with(path: &Path, device: &Device, capacity: usize, tf32: bool) -> Result<Self> {
+        ensure!((1..=CODEC_MAX_FRAMES).contains(&capacity), "codec capacity");
+        // Two streams enable event waits. Capture rejects a wait recorded outside it.
+        unsafe {
+            device.ctx.disable_event_tracking();
+        }
+        let bytes = std::fs::read(path).context("tokenizer weights")?;
+        let header = SafetensorsHeader::parse_map(&bytes, HeaderPolicy::Checkpoint)
+            .context("tokenizer safetensors")?;
+        let st = (&header, bytes.as_slice());
+        let stream = Arc::clone(&device.stream);
+        let mut weight_bytes = 0u64;
+        let common = cubin::module(&device.ctx, "q38_common")?;
+        let vision = cubin::module(&device.ctx, "vision_ops")?;
+        let act = cubin::module(&device.ctx, "act")?;
+        let kernel = |name: &str| {
+            common
+                .load_function(name)
+                .with_context(|| format!("kernel {name}"))
+        };
+        let vision_kernel = |name: &str| {
+            vision
+                .load_function(name)
+                .with_context(|| format!("kernel {name}"))
+        };
+        let kernels = Kernels {
+            rms: vision_kernel("vision_rms_scale_f32")?,
+            bias: vision_kernel("vision_bias_f32")?,
+            split_sum: cubin::module(&device.ctx, "embed")?
+                .load_function("embed_codebooks_split_sum_f32")?,
+            causal: kernel("causal_conv_rows_f32")?,
+            trans: kernel("conv_transpose_rows_f32")?,
+            rope: kernel("rope_cos_sin_f32")?,
+            rotate: kernel("rope_rotate_qk_half_f32")?,
+            bias_residual: vision_kernel("bias_residual_f32")?,
+            snake: kernel("snake_beta_prepared_rows_f32")?,
+            bias_snake: kernel("bias_snake_beta_prepared_rows_f32")?,
+            norm: kernel("q38_layer_norm_f32")?,
+            bias_gelu: vision_kernel("vision_bias_gelu_f32")?,
+            bias_scale_residual: kernel("bias_scale_residual_f32")?,
+            scale: kernel("channel_scale_residual_f32")?,
+            silu: act
+                .load_function("silu_mul_split_f32")
+                .context("kernel silu_mul_split_f32")?,
+            mono_clamp: kernel("causal_conv_mono_clamp_f32")?,
+        };
+        let geometry = [
+            u32::try_from(HEADS)?,
+            u32::try_from(capacity)?,
+            u32::try_from(capacity)?,
+            u32::try_from(HEAD_DIM)?,
+            u32::try_from(HEAD_DIM)?,
+        ];
+        let attention = F32Attention::new(
+            Arc::clone(&stream),
+            geometry,
+            F32Attention::required_bytes(geometry)?,
+        )?;
+        let mut books = Vec::with_capacity(BOOKS);
+        books.push(codebook(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.quantizer.rvq_first.vq.layers.0._codebook",
+        )?);
+        for layer in 0..BOOKS - 1 {
+            books.push(codebook(
+                st,
+                &stream,
+                &mut weight_bytes,
+                &format!("decoder.quantizer.rvq_rest.vq.layers.{layer}._codebook"),
+            )?);
+        }
+        let addresses: Vec<_> = books.iter().map(|table| dev(table, &stream)).collect();
+        let book_ptrs = stream.clone_htod(&addresses).context("codebook pointers")?;
+        let quant_first = causal_conv(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.quantizer.rvq_first.output_proj",
+            CausalSpec {
+                out_dim: QUANT_DIM,
+                in_dim: CODE_DIM,
+                kernel: 1,
+                dilation: 1,
+                groups: 1,
+                bias: false,
+            },
+            tf32,
+        )?;
+        let quant_rest = causal_conv(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.quantizer.rvq_rest.output_proj",
+            CausalSpec {
+                out_dim: QUANT_DIM,
+                in_dim: CODE_DIM,
+                kernel: 1,
+                dilation: 1,
+                groups: 1,
+                bias: false,
+            },
+            tf32,
+        )?;
+        let pre_conv = causal_conv(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.pre_conv.conv",
+            CausalSpec {
+                out_dim: LATENT,
+                in_dim: QUANT_DIM,
+                kernel: 3,
+                dilation: 1,
+                groups: 1,
+                bias: true,
+            },
+            tf32,
+        )?;
+        let input_w = f32_tensor(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.pre_transformer.input_proj.weight",
+            &[HIDDEN, LATENT],
+        )?;
+        let input_b = f32_tensor(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.pre_transformer.input_proj.bias",
+            &[HIDDEN],
+        )?;
+        let mut layers = Vec::with_capacity(LAYERS);
+        for index in 0..LAYERS {
+            layers.push(load_layer(st, &stream, &mut weight_bytes, index)?);
+        }
+        let final_rms = f32_tensor(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.pre_transformer.norm.weight",
+            &[HIDDEN],
+        )?;
+        let output_w = f32_tensor(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.pre_transformer.output_proj.weight",
+            &[LATENT, HIDDEN],
+        )?;
+        let output_b = f32_tensor(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.pre_transformer.output_proj.bias",
+            &[LATENT],
+        )?;
+        let inv_host = rope_inv();
+        ensure!(
+            inv_host.iter().all(|value| value.is_finite()),
+            "non-finite rope table"
+        );
+        let inv = stream.clone_htod(&inv_host).context("upload rope table")?;
+        let mut ups = Vec::with_capacity(2);
+        let mut nexts = Vec::with_capacity(2);
+        for index in 0..2 {
+            ups.push(trans_conv(
+                st,
+                &stream,
+                &mut weight_bytes,
+                &format!("decoder.upsample.{index}.0.conv"),
+                TransSpec {
+                    in_dim: LATENT,
+                    out_dim: LATENT,
+                    kernel: 2,
+                    stride: 2,
+                    trimmed: false,
+                },
+                tf32,
+            )?);
+            nexts.push(load_next(
+                st,
+                &stream,
+                &mut weight_bytes,
+                &format!("decoder.upsample.{index}.1"),
+                tf32,
+            )?);
+        }
+        let dec0 = causal_conv(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.decoder.0.conv",
+            CausalSpec {
+                out_dim: 1536,
+                in_dim: LATENT,
+                kernel: 7,
+                dilation: 1,
+                groups: 1,
+                bias: true,
+            },
+            tf32,
+        )?;
+        let specs = [(1536, 768, 8), (768, 384, 5), (384, 192, 4), (192, 96, 3)];
+        let mut blocks = Vec::with_capacity(4);
+        for (index, (in_dim, out_dim, rate)) in specs.iter().copied().enumerate() {
+            blocks.push(load_block(
+                st,
+                &stream,
+                &mut weight_bytes,
+                index + 1,
+                (in_dim, out_dim, rate),
+                tf32,
+            )?);
+        }
+        let mut tail_act = snake(st, &stream, &mut weight_bytes, "decoder.decoder.5", 96)?;
+        let prepare = kernel("prepare_snake_beta_f32")?;
+        let prepare_snake = |act: &mut Snake| -> Result<()> {
+            unsafe {
+                stream
+                    .launch_builder(&prepare)
+                    .arg(&mut act.frequency)
+                    .arg(&mut act.inv_beta)
+                    .arg(&act.channels)
+                    .launch(ops::flat(act.channels as usize))?;
+            }
+            Ok(())
+        };
+        for block in &mut blocks {
+            prepare_snake(&mut block.act)?;
+            for unit in &mut block.units {
+                prepare_snake(&mut unit.act1)?;
+                prepare_snake(&mut unit.act2)?;
+            }
+        }
+        prepare_snake(&mut tail_act)?;
+        let tail_conv = causal_conv(
+            st,
+            &stream,
+            &mut weight_bytes,
+            "decoder.decoder.6.conv",
+            CausalSpec {
+                out_dim: 1,
+                in_dim: 96,
+                kernel: 7,
+                dilation: 1,
+                groups: 1,
+                bias: true,
+            },
+            tf32,
+        )?;
+        let zeros = |n: usize| stream.alloc_zeros::<f32>(n).context("activation buffer");
+        let peak = capacity * FRAME_SAMPLES * 96;
+        let work = Work {
+            codes: stream
+                .alloc_zeros::<i32>(BOOKS * capacity)
+                .context("code buffer")?,
+            e0: zeros(capacity * CODE_DIM)?,
+            e1: zeros(capacity * CODE_DIM)?,
+            s0: zeros(capacity * QUANT_DIM)?,
+            s1: zeros(capacity * QUANT_DIM)?,
+            wide: zeros(capacity * LATENT)?,
+            h0: zeros(capacity * HIDDEN)?,
+            h1: zeros(capacity * HIDDEN)?,
+            norm: zeros(capacity * HIDDEN)?,
+            proj: zeros(capacity * HIDDEN)?,
+            q: zeros(capacity * Q_WIDTH)?,
+            k: zeros(capacity * Q_WIDTH)?,
+            v: zeros(capacity * Q_WIDTH)?,
+            attn: zeros(capacity * Q_WIDTH)?,
+            gate: zeros(capacity * MLP)?,
+            upw: zeros(capacity * MLP)?,
+            cos: zeros(capacity * HEAD_DIM as usize)?,
+            sin: zeros(capacity * HEAD_DIM as usize)?,
+            a: zeros(peak)?,
+            b: zeros(peak)?,
+            c: zeros(peak)?,
+        };
+        let blas = CudaBlas::new(Arc::clone(&stream)).context("cublas")?;
+        stream.synchronize().context("tokenizer load")?;
+        let [up0, up1] = ups.try_into().ok().context("upsample count")?;
+        let [next0, next1] = nexts.try_into().ok().context("convnext count")?;
+        let [b0, b1, b2, b3] = blocks.try_into().ok().context("decoder block count")?;
+        Ok(Self {
+            capacity,
+            stream,
+            blas,
+            kernels,
+            attention,
+            books,
+            book_ptrs,
+            quant_first,
+            quant_rest,
+            pre_conv,
+            input_w,
+            input_b,
+            layers,
+            final_rms,
+            output_w,
+            output_b,
+            inv,
+            ups: [up0, up1],
+            nexts: [next0, next1],
+            dec0,
+            blocks: [b0, b1, b2, b3],
+            tail_act,
+            tail_conv,
+            work,
+            weight_bytes,
+            launches: 0,
+            graphs: RefCell::new(BTreeMap::new()),
+            graph_on: Cell::new(true),
+            graph_launches: Cell::new(0),
+            graph_captures: Cell::new(0),
+        })
+    }
+
+    pub fn decode(&mut self, codes: &[i32]) -> Result<Vec<f32>> {
+        let frames_usize = check_codes_for(codes, self.capacity)?;
+        let frames = i32::try_from(frames_usize).context("frames")?;
+        self.stream
+            .memcpy_htod(codes, &mut self.work.codes.slice_mut(..codes.len()))
+            .context("upload codes")?;
+        let launches = self.replay_forward(frames)?;
+        self.launches = launches;
+        let samples = usize::try_from(frames).unwrap_or(0) * FRAME_SAMPLES;
+        ensure!(samples == frames_usize * FRAME_SAMPLES, "samples");
+        self.stream.synchronize().context("decode synchronize")?;
+        let mut host = vec![0f32; samples];
+        self.stream
+            .memcpy_dtoh(&self.work.a.slice(..samples), &mut host)
+            .context("download waveform")?;
+        self.stream.synchronize().context("download synchronize")?;
+        ensure!(
+            host.iter().all(|value| value.is_finite()),
+            "non-finite waveform"
+        );
+        ensure!(
+            host.iter().all(|value| (-1.0..=1.0).contains(value)),
+            "waveform outside [-1, 1]"
+        );
+        Ok(host)
+    }
+}
+
+fn rope_inv() -> [f32; 32] {
+    let mut inv = [0f32; 32];
+    for (index, slot) in inv.iter_mut().enumerate() {
+        *slot = 1.0 / 10000f32.powf((2 * index) as f32 / 64.0);
+    }
+    inv
+}
+
+fn read_f32(st: (&SafetensorsHeader, &[u8]), key: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let view =
+        st.0.tensor(st.1, key)
+            .with_context(|| format!("missing {key}"))?;
+    let count = shape.iter().product::<usize>();
+    ensure!(view.dtype() == Dtype::F32, "{key} dtype");
+    ensure!(view.shape() == shape, "{key} shape");
+    let (chunks, rest) = view.data().as_chunks::<4>();
+    ensure!(rest.is_empty() && chunks.len() == count, "{key} bytes");
+    let mut values = Vec::with_capacity(count);
+    for chunk in chunks {
+        let value = f32::from_le_bytes(*chunk);
+        ensure!(value.is_finite(), "non-finite {key}");
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn f32_tensor(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    key: &str,
+    shape: &[usize],
+) -> Result<CudaSlice<f32>> {
+    let values = read_f32(st, key, shape)?;
+    *bytes += (values.len() * 4) as u64;
+    stream
+        .clone_htod(&values)
+        .with_context(|| format!("upload {key}"))
+}
+
+fn codebook(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    prefix: &str,
+) -> Result<CudaSlice<f32>> {
+    let sum = read_f32(
+        st,
+        &format!("{prefix}.embedding_sum"),
+        &[VOCAB as usize, CODE_DIM],
+    )?;
+    let usage = read_f32(st, &format!("{prefix}.cluster_usage"), &[VOCAB as usize])?;
+    *bytes += ((sum.len() + usage.len()) * 4) as u64;
+    let mut table = vec![0f32; sum.len()];
+    for (row, used) in usage.iter().enumerate() {
+        let denom = used.max(1e-5);
+        for dim in 0..CODE_DIM {
+            let value = sum[row * CODE_DIM + dim] / denom;
+            ensure!(value.is_finite(), "non-finite {prefix}");
+            table[row * CODE_DIM + dim] = value;
+        }
+    }
+    stream
+        .clone_htod(&table)
+        .with_context(|| format!("upload {prefix}"))
+}
+
+fn pack_causal(published: &[f32], out: usize, in_pg: usize, kernel: usize) -> Vec<f32> {
+    let mut device = vec![0f32; published.len()];
+    for o in 0..out {
+        for c in 0..in_pg {
+            for k in 0..kernel {
+                device[(k * in_pg + c) * out + o] = published[(o * in_pg + c) * kernel + k];
+            }
+        }
+    }
+    device
+}
+
+/// `[kernel, out, input]` from published values; `source(o, c, k)` is the published index of tap `k`.
+fn pack_taps(
+    published: &[f32],
+    (out, input, kernel): (usize, usize, usize),
+    source: impl Fn(usize, usize, usize) -> usize,
+) -> Vec<f32> {
+    let mut device = vec![0f32; published.len()];
+    for k in 0..kernel {
+        for o in 0..out {
+            for c in 0..input {
+                device[(k * out + o) * input + c] = published[source(o, c, k)];
+            }
+        }
+    }
+    device
+}
+
+struct CausalSpec {
+    out_dim: usize,
+    in_dim: usize,
+    kernel: usize,
+    dilation: usize,
+    groups: usize,
+    bias: bool,
+}
+
+struct TransSpec {
+    in_dim: usize,
+    out_dim: usize,
+    kernel: usize,
+    stride: usize,
+    trimmed: bool,
+}
+
+fn causal_conv(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    prefix: &str,
+    spec: CausalSpec,
+    tf32: bool,
+) -> Result<Causal> {
+    ensure!(
+        spec.groups > 0
+            && spec.in_dim.is_multiple_of(spec.groups)
+            && spec.out_dim.is_multiple_of(spec.groups),
+        "{prefix} groups"
+    );
+    let in_pg = spec.in_dim / spec.groups;
+    let published = read_f32(
+        st,
+        &format!("{prefix}.weight"),
+        &[spec.out_dim, in_pg, spec.kernel],
+    )?;
+    *bytes += (published.len() * 4) as u64;
+    let taps = tf32 && spec.groups == 1 && spec.out_dim.is_multiple_of(4);
+    let packed = if taps {
+        pack_taps(&published, (spec.out_dim, in_pg, spec.kernel), |o, c, k| {
+            (o * in_pg + c) * spec.kernel + k
+        })
+    } else {
+        pack_causal(&published, spec.out_dim, in_pg, spec.kernel)
+    };
+    let weight = stream
+        .clone_htod(&packed)
+        .with_context(|| format!("upload {prefix}.weight"))?;
+    let bias = if spec.bias {
+        f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.bias"),
+            &[spec.out_dim],
+        )?
+    } else {
+        stream
+            .alloc_zeros::<f32>(spec.out_dim)
+            .with_context(|| format!("zero bias {prefix}"))?
+    };
+    Ok(Causal {
+        weight,
+        bias,
+        in_dim: i32::try_from(spec.in_dim)?,
+        out_dim: i32::try_from(spec.out_dim)?,
+        kernel: i32::try_from(spec.kernel)?,
+        dilation: i32::try_from(spec.dilation)?,
+        groups: i32::try_from(spec.groups)?,
+        taps,
+    })
+}
+
+fn trans_conv(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    prefix: &str,
+    spec: TransSpec,
+    tf32: bool,
+) -> Result<Trans> {
+    if spec.trimmed {
+        ensure!(spec.kernel == 2 * spec.stride, "{prefix} trim geometry");
+    } else {
+        ensure!(spec.kernel == spec.stride, "{prefix} transpose geometry");
+    }
+    let shape = [spec.in_dim, spec.out_dim, spec.kernel];
+    let taps = tf32 && spec.out_dim.is_multiple_of(4);
+    let weight = if taps {
+        let published = read_f32(st, &format!("{prefix}.weight"), &shape)?;
+        *bytes += (published.len() * 4) as u64;
+        let packed = pack_taps(
+            &published,
+            (spec.out_dim, spec.in_dim, spec.kernel),
+            |o, c, k| (c * spec.out_dim + o) * spec.kernel + k,
+        );
+        stream
+            .clone_htod(&packed)
+            .with_context(|| format!("upload {prefix}.weight"))?
+    } else {
+        f32_tensor(st, stream, bytes, &format!("{prefix}.weight"), &shape)?
+    };
+    Ok(Trans {
+        weight,
+        bias: f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.bias"),
+            &[spec.out_dim],
+        )?,
+        in_dim: i32::try_from(spec.in_dim)?,
+        out_dim: i32::try_from(spec.out_dim)?,
+        kernel: i32::try_from(spec.kernel)?,
+        stride: i32::try_from(spec.stride)?,
+        trimmed: spec.trimmed,
+        taps,
+    })
+}
+
+fn snake(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    prefix: &str,
+    channels: usize,
+) -> Result<Snake> {
+    Ok(Snake {
+        frequency: f32_tensor(st, stream, bytes, &format!("{prefix}.alpha"), &[channels])?,
+        inv_beta: f32_tensor(st, stream, bytes, &format!("{prefix}.beta"), &[channels])?,
+        channels: u32::try_from(channels)?,
+    })
+}
+
+fn load_layer(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    index: usize,
+) -> Result<Layer> {
+    let p = format!("decoder.pre_transformer.layers.{index}");
+    let mut w =
+        |name: &str, shape: &[usize]| f32_tensor(st, stream, bytes, &format!("{p}.{name}"), shape);
+    Ok(Layer {
+        rms1: w("input_layernorm.weight", &[HIDDEN])?,
+        q: w("self_attn.q_proj.weight", &[Q_WIDTH, HIDDEN])?,
+        k: w("self_attn.k_proj.weight", &[Q_WIDTH, HIDDEN])?,
+        v: w("self_attn.v_proj.weight", &[Q_WIDTH, HIDDEN])?,
+        o: w("self_attn.o_proj.weight", &[HIDDEN, Q_WIDTH])?,
+        scale_attn: w("self_attn_layer_scale.scale", &[HIDDEN])?,
+        rms2: w("post_attention_layernorm.weight", &[HIDDEN])?,
+        gate: w("mlp.gate_proj.weight", &[MLP, HIDDEN])?,
+        up: w("mlp.up_proj.weight", &[MLP, HIDDEN])?,
+        down: w("mlp.down_proj.weight", &[HIDDEN, MLP])?,
+        scale_mlp: w("mlp_layer_scale.scale", &[HIDDEN])?,
+    })
+}
+
+fn load_next(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    prefix: &str,
+    tf32: bool,
+) -> Result<ConvNext> {
+    Ok(ConvNext {
+        dw: causal_conv(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.dwconv.conv"),
+            CausalSpec {
+                out_dim: LATENT,
+                in_dim: LATENT,
+                kernel: 7,
+                dilation: 1,
+                groups: LATENT,
+                bias: true,
+            },
+            tf32,
+        )?,
+        norm_w: f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.norm.weight"),
+            &[LATENT],
+        )?,
+        norm_b: f32_tensor(st, stream, bytes, &format!("{prefix}.norm.bias"), &[LATENT])?,
+        pw1: f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.pwconv1.weight"),
+            &[LATENT * 4, LATENT],
+        )?,
+        pw1_b: f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.pwconv1.bias"),
+            &[LATENT * 4],
+        )?,
+        pw2: f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.pwconv2.weight"),
+            &[LATENT, LATENT * 4],
+        )?,
+        pw2_b: f32_tensor(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.pwconv2.bias"),
+            &[LATENT],
+        )?,
+        gamma: f32_tensor(st, stream, bytes, &format!("{prefix}.gamma"), &[LATENT])?,
+    })
+}
+
+fn load_unit(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    prefix: &str,
+    channels: usize,
+    dilation: usize,
+    tf32: bool,
+) -> Result<Unit> {
+    Ok(Unit {
+        act1: snake(st, stream, bytes, &format!("{prefix}.act1"), channels)?,
+        conv7: causal_conv(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.conv1.conv"),
+            CausalSpec {
+                out_dim: channels,
+                in_dim: channels,
+                kernel: 7,
+                dilation,
+                groups: 1,
+                bias: true,
+            },
+            tf32,
+        )?,
+        act2: snake(st, stream, bytes, &format!("{prefix}.act2"), channels)?,
+        conv1: causal_conv(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.conv2.conv"),
+            CausalSpec {
+                out_dim: channels,
+                in_dim: channels,
+                kernel: 1,
+                dilation: 1,
+                groups: 1,
+                bias: true,
+            },
+            tf32,
+        )?,
+    })
+}
+
+fn load_block(
+    st: (&SafetensorsHeader, &[u8]),
+    stream: &Arc<CudaStream>,
+    bytes: &mut u64,
+    index: usize,
+    (in_dim, out_dim, rate): (usize, usize, usize),
+    tf32: bool,
+) -> Result<DecBlock> {
+    let prefix = format!("decoder.decoder.{index}.block");
+    Ok(DecBlock {
+        act: snake(st, stream, bytes, &format!("{prefix}.0"), in_dim)?,
+        up: trans_conv(
+            st,
+            stream,
+            bytes,
+            &format!("{prefix}.1.conv"),
+            TransSpec {
+                in_dim,
+                out_dim,
+                kernel: 2 * rate,
+                stride: rate,
+                trimmed: true,
+            },
+            tf32,
+        )?,
+        units: [
+            load_unit(st, stream, bytes, &format!("{prefix}.2"), out_dim, 1, tf32)?,
+            load_unit(st, stream, bytes, &format!("{prefix}.3"), out_dim, 3, tf32)?,
+            load_unit(st, stream, bytes, &format!("{prefix}.4"), out_dim, 9, tf32)?,
+        ],
+        stride: i32::try_from(rate)?,
+    })
+}
+
+fn dev<T>(slice: &CudaSlice<T>, stream: &CudaStream) -> u64
+where
+    T: cudarc::driver::DeviceRepr,
+{
+    slice.device_ptr(stream).0
+}
+
+fn fits(buf: &CudaSlice<f32>, rows: usize, cols: usize) -> Result<()> {
+    let n = rows.checked_mul(cols).context("activation size")?;
+    ensure!(n <= buf.len() && rows > 0 && cols > 0, "activation size");
+    Ok(())
+}
+
+fn gemm(
+    op: &mut Op<'_>,
+    weight: &CudaSlice<f32>,
+    x: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<()> {
+    fits(weight, out_dim, in_dim)?;
+    fits(x, rows, in_dim)?;
+    fits(y, rows, out_dim)?;
+    let stream = op.stream;
+    let blas = op.blas;
+    let w = view(
+        weight,
+        stream,
+        0,
+        [u32::try_from(out_dim)?, u32::try_from(in_dim)?],
+        [in_dim as u64, 1],
+    )?;
+    let input = view(
+        x,
+        stream,
+        0,
+        [u32::try_from(rows)?, u32::try_from(in_dim)?],
+        [in_dim as u64, 1],
+    )?;
+    let mut output = TensorMut(view(
+        y,
+        stream,
+        0,
+        [u32::try_from(rows)?, u32::try_from(out_dim)?],
+        [out_dim as u64, 1],
+    )?);
+    linear_f32_on(blas, w, input, &mut output)?;
+    op.tick();
+    Ok(())
+}
+
+fn row_bias(
+    op: &mut Op<'_>,
+    y: &CudaSlice<f32>,
+    bias: &CudaSlice<f32>,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    fits(y, rows, width)?;
+    bias_at(op, &op.kernels.bias, bias, dev(y, op.stream), rows, width)
+}
+
+fn bias_at(
+    op: &mut Op<'_>,
+    kernel: &CudaFunction,
+    bias: &CudaSlice<f32>,
+    yp: u64,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    ensure!(bias.len() >= width, "bias width");
+    let rows_u = u32::try_from(rows)?;
+    let width_u = u32::try_from(width)?;
+    let count = rows_u.checked_mul(width_u).context("bias count")? as usize;
+    let bp = dev(bias, op.stream);
+    unsafe {
+        op.stream
+            .launch_builder(kernel)
+            .arg(&yp)
+            .arg(&bp)
+            .arg(&yp)
+            .arg(&rows_u)
+            .arg(&width_u)
+            .launch(ops::flat(count))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn gemm_bias(
+    op: &mut Op<'_>,
+    weight: &CudaSlice<f32>,
+    bias: &CudaSlice<f32>,
+    x: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: usize,
+    dims: (usize, usize),
+) -> Result<()> {
+    let (out_dim, in_dim) = dims;
+    gemm(op, weight, x, y, rows, out_dim, in_dim)?;
+    row_bias(op, y, bias, rows, out_dim)
+}
+
+fn rms(
+    op: &mut Op<'_>,
+    x: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: i32,
+    width: i32,
+) -> Result<()> {
+    fits(x, rows as usize, width as usize)?;
+    fits(y, rows as usize, width as usize)?;
+    ensure!(weight.len() >= width as usize, "rms width");
+    let xp = dev(x, op.stream);
+    let wp = dev(weight, op.stream);
+    let yp = dev(y, op.stream);
+    let width_u = u32::try_from(width)?;
+    let scale_stride = 1u32;
+    let bf16 = 0u64;
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.rms)
+            .arg(&xp)
+            .arg(&wp)
+            .arg(&scale_stride)
+            .arg(&yp)
+            .arg(&bf16)
+            .arg(&width_u)
+            .arg(&RMS_EPS)
+            .launch(ops::grid(rows as usize, 256))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn causal(op: &mut Op<'_>, conv: &Causal, x: u64, y: u64, rows: i32, residual: u64) -> Result<()> {
+    ensure!(rows > 0, "causal rows");
+    if conv.taps {
+        return causal_taps(op, conv, (x, y, residual), usize::try_from(rows)?);
+    }
+    let y_blocks = u32::try_from(conv.out_dim)?.div_ceil(256);
+    let wp = dev(&conv.weight, op.stream);
+    let bp = dev(&conv.bias, op.stream);
+    let grid = LaunchConfig {
+        grid_dim: (u32::try_from(rows)?, y_blocks, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.causal)
+            .arg(&x)
+            .arg(&wp)
+            .arg(&bp)
+            .arg(&residual)
+            .arg(&y)
+            .arg(&rows)
+            .arg(&conv.in_dim)
+            .arg(&conv.out_dim)
+            .arg(&conv.kernel)
+            .arg(&conv.dilation)
+            .arg(&conv.groups)
+            .launch(grid)?;
+    }
+    op.tick();
+    Ok(())
+}
+
+/// Rows `[rows, width]` of F32 at `ptr`, `pitch` elements apart.
+fn rows_view(ptr: u64, rows: usize, width: usize, pitch: usize) -> Result<Tensor<f32, 2>> {
+    let elements = (rows - 1)
+        .checked_mul(pitch)
+        .and_then(|extent| extent.checked_add(width))
+        .context("row view extent")?;
+    unsafe {
+        Tensor::new(
+            ptr,
+            [u32::try_from(rows)?, u32::try_from(width)?],
+            [u64::try_from(pitch)?, 1],
+            u64::try_from(elements * 4)?,
+        )
+    }
+}
+
+fn causal_output_extent(conv: &Causal, rows: usize) -> Result<(u32, u32)> {
+    let width = u32::try_from(conv.out_dim)?;
+    let count = u32::try_from(rows)?
+        .checked_mul(width)
+        .context("causal output extent")?;
+    ensure!(
+        count > 0 && conv.bias.len() >= width as usize,
+        "causal bias extent"
+    );
+    Ok((width, count))
+}
+
+/// The shift-zero tap overwrites the destination. Later taps accumulate in descending tap order.
+fn accumulate_causal_taps(
+    op: &mut Op<'_>,
+    conv: &Causal,
+    x: u64,
+    y: u64,
+    rows: usize,
+) -> Result<()> {
+    let input = usize::try_from(conv.in_dim)?;
+    let output = usize::try_from(conv.out_dim)?;
+    let kernel = usize::try_from(conv.kernel)?;
+    let dilation = usize::try_from(conv.dilation)?;
+    for k in (0..kernel).rev() {
+        let shift = (kernel - 1 - k) * dilation;
+        if shift >= rows {
+            break;
+        }
+        let weight = view(
+            &conv.weight,
+            op.stream,
+            k * output * input,
+            [u32::try_from(output)?, u32::try_from(input)?],
+            [input as u64, 1],
+        )?;
+        let source = rows_view(x, rows - shift, input, input)?;
+        let target = y + u64::try_from(shift * output * 4)?;
+        let mut target = TensorMut(rows_view(target, rows - shift, output, output)?);
+        linear_f32_tf32_on(op.blas, weight, source, &mut target, shift > 0)?;
+        op.tick();
+    }
+    Ok(())
+}
+
+fn causal_taps(
+    op: &mut Op<'_>,
+    conv: &Causal,
+    (x, y, residual): (u64, u64, u64),
+    rows: usize,
+) -> Result<()> {
+    let (width, count) = causal_output_extent(conv, rows)?;
+    if residual != 0 {
+        let bytes = u64::from(count) * size_of::<f32>() as u64;
+        ensure!(
+            spans_disjoint(y, bytes, residual, bytes)?,
+            "causal output overlaps residual"
+        );
+    }
+    accumulate_causal_taps(op, conv, x, y, rows)?;
+    if residual == 0 {
+        return bias_at(op, &op.kernels.bias, &conv.bias, y, rows, width as usize);
+    }
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.bias_residual)
+            .arg(&y)
+            .arg(&conv.bias)
+            .arg(&residual)
+            .arg(&u64::from(count))
+            .arg(&width)
+            .arg(&1u64)
+            .launch(ops::flat(count as usize))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+/// Tap `j` writes output rows `t * stride + j` from input row `t` as one TF32 GEMM with row pitch
+/// `stride * out`; taps `j >= stride` (trimmed) accumulate onto rows the taps `j - stride` wrote. Then bias.
+fn transpose_taps(op: &mut Op<'_>, conv: &Trans, x: u64, y: u64, rows: usize) -> Result<()> {
+    let input = usize::try_from(conv.in_dim)?;
+    let output = usize::try_from(conv.out_dim)?;
+    let kernel = usize::try_from(conv.kernel)?;
+    let stride = usize::try_from(conv.stride)?;
+    for j in 0..kernel {
+        let accumulate = j >= stride;
+        let count = if accumulate { rows - 1 } else { rows };
+        if count == 0 {
+            continue;
+        }
+        let weight = view(
+            &conv.weight,
+            op.stream,
+            j * output * input,
+            [u32::try_from(output)?, u32::try_from(input)?],
+            [input as u64, 1],
+        )?;
+        let source = rows_view(x, count, input, input)?;
+        let target = y + u64::try_from(j * output * 4)?;
+        let mut target = TensorMut(rows_view(target, count, output, stride * output)?);
+        linear_f32_tf32_on(op.blas, weight, source, &mut target, accumulate)?;
+        op.tick();
+    }
+    bias_at(op, &op.kernels.bias, &conv.bias, y, rows * stride, output)
+}
+
+fn transpose(op: &mut Op<'_>, conv: &Trans, x: u64, y: u64, rows: i32) -> Result<()> {
+    ensure!(rows > 0, "transpose rows");
+    if conv.taps {
+        return transpose_taps(op, conv, x, y, usize::try_from(rows)?);
+    }
+    let out_rows = rows.checked_mul(conv.stride).context("transpose rows")?;
+    let wp = dev(&conv.weight, op.stream);
+    let bp = dev(&conv.bias, op.stream);
+    let grid_x = u32::try_from(out_rows)?.clamp(1, 65535);
+    let trim = i32::from(conv.trimmed);
+    if conv.trimmed {
+        ensure!(conv.kernel == 2 * conv.stride, "trim tap");
+    } else {
+        ensure!(conv.kernel == conv.stride, "transpose tap");
+    }
+    let pad = 0i32;
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.trans)
+            .arg(&x)
+            .arg(&wp)
+            .arg(&bp)
+            .arg(&y)
+            .arg(&rows)
+            .arg(&conv.in_dim)
+            .arg(&conv.out_dim)
+            .arg(&conv.kernel)
+            .arg(&conv.stride)
+            .arg(&pad)
+            .arg(&trim)
+            .launch(ops::grid(grid_x as usize, 256))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn rope(
+    op: &mut Op<'_>,
+    inv: &CudaSlice<f32>,
+    cos: &CudaSlice<f32>,
+    sin: &CudaSlice<f32>,
+    rows: i32,
+) -> Result<()> {
+    fits(cos, rows as usize, HEAD_DIM as usize)?;
+    fits(sin, rows as usize, HEAD_DIM as usize)?;
+    let ip = dev(inv, op.stream);
+    let cp = dev(cos, op.stream);
+    let sp = dev(sin, op.stream);
+    let n = (rows as usize) * (HEAD_DIM as usize / 2);
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.rope)
+            .arg(&ip)
+            .arg(&cp)
+            .arg(&sp)
+            .arg(&rows)
+            .arg(&HEAD_DIM)
+            .launch(ops::flat(n))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn attend(
+    op: &mut Op<'_>,
+    q: &CudaSlice<f32>,
+    k: &CudaSlice<f32>,
+    v: &CudaSlice<f32>,
+    rope: (&CudaSlice<f32>, &CudaSlice<f32>),
+    y: &CudaSlice<f32>,
+    rows: i32,
+) -> Result<()> {
+    let (cos, sin) = rope;
+    fits(q, rows as usize, Q_WIDTH)?;
+    fits(k, rows as usize, Q_WIDTH)?;
+    fits(v, rows as usize, Q_WIDTH)?;
+    fits(y, rows as usize, Q_WIDTH)?;
+    fits(cos, rows as usize, HEAD_DIM as usize)?;
+    fits(sin, rows as usize, HEAD_DIM as usize)?;
+    let qp = dev(q, op.stream);
+    let kp = dev(k, op.stream);
+    ensure!(qp != kp, "rotary query and key buffers overlap");
+    let queries = u32::try_from(rows)?;
+    let grid = LaunchConfig {
+        grid_dim: ((HEADS as u32).div_ceil(8), queries, 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.rotate)
+            .arg(&qp)
+            .arg(&kp)
+            .arg(&dev(cos, op.stream))
+            .arg(&dev(sin, op.stream))
+            .arg(&rows)
+            .arg(&HEADS)
+            .arg(&HEAD_DIM)
+            .launch(grid)?;
+    }
+    op.tick();
+    let shape = [u32::try_from(HEADS)?, queries, u32::try_from(HEAD_DIM)?];
+    let stride = [u64::from(HEAD_DIM as u32), u64::try_from(Q_WIDTH)?, 1];
+    let qv = view(q, op.stream, 0, shape, stride)?;
+    let kv = view(k, op.stream, 0, shape, stride)?;
+    let vv = view(v, op.stream, 0, shape, stride)?;
+    let out = view(y, op.stream, 0, shape, stride)?;
+    let mask = F32Mask {
+        causal: true,
+        valid_keys: queries,
+        query_base: 0,
+        window: u32::try_from(WINDOW)?,
+    };
+    let launches = op.attention.issued_launches(queries, queries, &mask)?;
+    op.attention
+        .run_cublas(op.blas, qv, kv, vv, &mut TensorMut(out), mask)?;
+    *op.count += launches;
+    Ok(())
+}
+
+fn snake_act(op: &mut Op<'_>, act: &Snake, x: u64, y: u64, rows: i32) -> Result<()> {
+    snake_act_with_bias(op, act, x, y, rows, None)
+}
+
+fn snake_act_with_bias(
+    op: &mut Op<'_>,
+    act: &Snake,
+    x: u64,
+    y: u64,
+    rows: i32,
+    bias: Option<&CudaSlice<f32>>,
+) -> Result<()> {
+    let rows = u32::try_from(rows)?;
+    let grid = LaunchConfig {
+        grid_dim: (rows.div_ceil(8), act.channels.div_ceil(32), 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
+    let kernel = if bias.is_some() {
+        &op.kernels.bias_snake
+    } else {
+        &op.kernels.snake
+    };
+    unsafe {
+        let mut launch = op.stream.launch_builder(kernel);
+        launch
+            .arg(&x)
+            .arg(&act.frequency)
+            .arg(&act.inv_beta)
+            .arg(&y)
+            .arg(&rows)
+            .arg(&act.channels);
+        if let Some(bias) = bias {
+            launch.arg(bias);
+        }
+        launch.launch(grid)?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn layernorm(
+    op: &mut Op<'_>,
+    x: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    bias: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: u32,
+    width: u32,
+) -> Result<()> {
+    fits(x, rows as usize, width as usize)?;
+    fits(y, rows as usize, width as usize)?;
+    let xp = dev(x, op.stream);
+    let wp = dev(weight, op.stream);
+    let bp = dev(bias, op.stream);
+    let yp = dev(y, op.stream);
+    let one = 1u32;
+    let stride = u64::from(width);
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.norm)
+            .arg(&xp)
+            .arg(&wp)
+            .arg(&bp)
+            .arg(&yp)
+            .arg(&rows)
+            .arg(&one)
+            .arg(&width)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&1u64)
+            .arg(&stride)
+            .arg(&stride)
+            .arg(&1u64)
+            .arg(&LN_EPS)
+            .launch(ops::grid(rows as usize, 256))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn silu_mul(
+    op: &mut Op<'_>,
+    gate: &CudaSlice<f32>,
+    up: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    fits(gate, rows, width)?;
+    fits(up, rows, width)?;
+    fits(y, rows, width)?;
+    let count = i32::try_from(rows * width)?;
+    let gp = dev(gate, op.stream);
+    let up_p = dev(up, op.stream);
+    let yp = dev(y, op.stream);
+    let mode = 0i32;
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.silu)
+            .arg(&gp)
+            .arg(&up_p)
+            .arg(&yp)
+            .arg(&count)
+            .arg(&mode)
+            .launch(ops::grid(
+                (count as usize).div_ceil(256).clamp(1, 65535),
+                256,
+            ))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn scale_residual(
+    op: &mut Op<'_>,
+    residual: &CudaSlice<f32>,
+    branch: &CudaSlice<f32>,
+    scale: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    fits(residual, rows, width)?;
+    fits(branch, rows, width)?;
+    fits(y, rows, width)?;
+    ensure!(scale.len() >= width, "scale width");
+    let rp = dev(residual, op.stream);
+    let bp = dev(branch, op.stream);
+    let sp = dev(scale, op.stream);
+    let yp = dev(y, op.stream);
+    let rows_u = u32::try_from(rows)?;
+    let width_u = u32::try_from(width)?;
+    let count = rows * width;
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.scale)
+            .arg(&rp)
+            .arg(&bp)
+            .arg(&sp)
+            .arg(&yp)
+            .arg(&rows_u)
+            .arg(&width_u)
+            .launch(ops::grid(count.div_ceil(256).clamp(1, 65535), 256))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn mono_wave(
+    op: &mut Op<'_>,
+    conv: &Causal,
+    x: &CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    rows: i32,
+) -> Result<()> {
+    let n = usize::try_from(rows)?;
+    fits(x, n, 96)?;
+    fits(y, n, 1)?;
+    ensure!(
+        conv.weight.len() == 7 * 96 && conv.bias.len() == 1,
+        "mono convolution weights"
+    );
+    let xp = dev(x, op.stream);
+    let yp = dev(y, op.stream);
+    let bytes = u64::try_from(rows)? * size_of::<f32>() as u64;
+    ensure!(
+        super::super::super::super::engine::contracts::spans_disjoint(xp, bytes * 96, yp, bytes)?,
+        "mono convolution output overlaps input"
+    );
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.mono_clamp)
+            .arg(&xp)
+            .arg(&conv.weight)
+            .arg(&conv.bias)
+            .arg(&yp)
+            .arg(&rows)
+            .launch(ops::grid(n.div_ceil(64), 64))?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn forward(tok: &Tokenizer, frames: i32) -> Result<u64> {
+    let mut count = 0u64;
+    let mut op = Op {
+        stream: &tok.stream,
+        blas: &tok.blas,
+        kernels: &tok.kernels,
+        attention: &tok.attention,
+        count: &mut count,
+    };
+    let w = &tok.work;
+    let rows = frames as usize;
+    let e0 = dev(&w.e0, op.stream);
+    let e1 = dev(&w.e1, op.stream);
+    let s0 = dev(&w.s0, op.stream);
+    let s1 = dev(&w.s1, op.stream);
+    let wide = dev(&w.wide, op.stream);
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.split_sum)
+            .arg(&tok.book_ptrs)
+            .arg(&w.codes)
+            .arg(&e0)
+            .arg(&e1)
+            .arg(&(frames as u32))
+            .arg(&(tok.books.len() as u32))
+            .arg(&(VOCAB as u32))
+            .arg(&(CODE_DIM as u32))
+            .launch(ops::grid(rows, 256))?;
+    }
+    op.tick();
+    causal(&mut op, &tok.quant_first, e0, s0, frames, 0)?;
+    causal(&mut op, &tok.quant_rest, e1, s1, frames, s0)?;
+    causal(&mut op, &tok.pre_conv, s1, wide, frames, 0)?;
+    rope(&mut op, &tok.inv, &w.cos, &w.sin, frames)?;
+    gemm_bias(
+        &mut op,
+        &tok.input_w,
+        &tok.input_b,
+        &w.wide,
+        &w.h0,
+        rows,
+        (HIDDEN, LATENT),
+    )?;
+    for layer in &tok.layers {
+        rms(&mut op, &w.h0, &layer.rms1, &w.norm, frames, HIDDEN as i32)?;
+        gemm(&mut op, &layer.q, &w.norm, &w.q, rows, Q_WIDTH, HIDDEN)?;
+        gemm(&mut op, &layer.k, &w.norm, &w.k, rows, Q_WIDTH, HIDDEN)?;
+        gemm(&mut op, &layer.v, &w.norm, &w.v, rows, Q_WIDTH, HIDDEN)?;
+        attend(&mut op, &w.q, &w.k, &w.v, (&w.cos, &w.sin), &w.attn, frames)?;
+        gemm(&mut op, &layer.o, &w.attn, &w.proj, rows, HIDDEN, Q_WIDTH)?;
+        scale_residual(
+            &mut op,
+            &w.h0,
+            &w.proj,
+            &layer.scale_attn,
+            &w.h1,
+            rows,
+            HIDDEN,
+        )?;
+        rms(&mut op, &w.h1, &layer.rms2, &w.norm, frames, HIDDEN as i32)?;
+        gemm(&mut op, &layer.gate, &w.norm, &w.gate, rows, MLP, HIDDEN)?;
+        gemm(&mut op, &layer.up, &w.norm, &w.upw, rows, MLP, HIDDEN)?;
+        silu_mul(&mut op, &w.gate, &w.upw, &w.attn, rows, MLP)?;
+        gemm(&mut op, &layer.down, &w.attn, &w.proj, rows, HIDDEN, MLP)?;
+        scale_residual(
+            &mut op,
+            &w.h1,
+            &w.proj,
+            &layer.scale_mlp,
+            &w.h0,
+            rows,
+            HIDDEN,
+        )?;
+    }
+    rms(
+        &mut op,
+        &w.h0,
+        &tok.final_rms,
+        &w.norm,
+        frames,
+        HIDDEN as i32,
+    )?;
+    gemm_bias(
+        &mut op,
+        &tok.output_w,
+        &tok.output_b,
+        &w.norm,
+        &w.wide,
+        rows,
+        (LATENT, HIDDEN),
+    )?;
+    let mut cur = frames;
+    let wide = dev(&w.wide, &tok.stream);
+    let a = dev(&w.a, &tok.stream);
+    transpose(&mut op, &tok.ups[0], wide, a, cur)?;
+    cur = cur.checked_mul(2).context("upsample rows")?;
+    convnext(&mut op, &tok.nexts[0], w, cur)?;
+    let c = dev(&w.c, &tok.stream);
+    let a = dev(&w.a, &tok.stream);
+    transpose(&mut op, &tok.ups[1], c, a, cur)?;
+    cur = cur.checked_mul(2).context("upsample rows")?;
+    convnext(&mut op, &tok.nexts[1], w, cur)?;
+    let c = dev(&w.c, &tok.stream);
+    let a = dev(&w.a, &tok.stream);
+    causal(&mut op, &tok.dec0, c, a, cur, 0)?;
+    for block in &tok.blocks {
+        let out_rows = cur.checked_mul(block.stride).context("decoder rows")?;
+        let a = dev(&w.a, &tok.stream);
+        let b = dev(&w.b, &tok.stream);
+        let c = dev(&w.c, &tok.stream);
+        snake_act(&mut op, &block.act, a, b, cur)?;
+        transpose(&mut op, &block.up, b, c, cur)?;
+        unit(&mut op, &block.units[0], &w.c, &w.b, &w.a, out_rows)?;
+        unit(&mut op, &block.units[1], &w.a, &w.b, &w.c, out_rows)?;
+        unit(&mut op, &block.units[2], &w.c, &w.b, &w.a, out_rows)?;
+        cur = out_rows;
+    }
+    ensure!(
+        cur as usize == (frames as usize) * FRAME_SAMPLES,
+        "waveform length"
+    );
+    let a = dev(&w.a, &tok.stream);
+    let b = dev(&w.b, &tok.stream);
+    snake_act(&mut op, &tok.tail_act, a, b, cur)?;
+    mono_wave(&mut op, &tok.tail_conv, &w.b, &w.a, cur)?;
+    Ok(count)
+}
+
+fn convnext(op: &mut Op<'_>, block: &ConvNext, w: &Work, rows: i32) -> Result<()> {
+    let rows_u = usize::try_from(rows)?;
+    fits(&w.a, rows_u, LATENT)?;
+    fits(&w.b, rows_u, LATENT)?;
+    fits(&w.c, rows_u, LATENT * 4)?;
+    let a = dev(&w.a, op.stream);
+    let b = dev(&w.b, op.stream);
+    let c = dev(&w.c, op.stream);
+    ensure!(a != c, "ConvNeXt residual and output overlap");
+    causal(op, &block.dw, a, c, rows, 0)?;
+    layernorm(
+        op,
+        &w.c,
+        &block.norm_w,
+        &block.norm_b,
+        &w.b,
+        rows as u32,
+        LATENT as u32,
+    )?;
+    gemm(op, &block.pw1, &w.b, &w.c, rows_u, LATENT * 4, LATENT)?;
+    bias_at(
+        op,
+        &op.kernels.bias_gelu,
+        &block.pw1_b,
+        c,
+        rows_u,
+        LATENT * 4,
+    )?;
+    gemm(op, &block.pw2, &w.c, &w.b, rows_u, LATENT, LATENT * 4)?;
+    ensure!(
+        block.pw2_b.len() == LATENT && block.gamma.len() == LATENT,
+        "ConvNeXt bias and scale width"
+    );
+    let grid = LaunchConfig {
+        grid_dim: ((LATENT as u32).div_ceil(256), rows as u32, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        op.stream
+            .launch_builder(&op.kernels.bias_scale_residual)
+            .arg(&a)
+            .arg(&b)
+            .arg(&dev(&block.pw2_b, op.stream))
+            .arg(&dev(&block.gamma, op.stream))
+            .arg(&c)
+            .arg(&(rows as u32))
+            .arg(&(LATENT as u32))
+            .launch(grid)?;
+    }
+    op.tick();
+    Ok(())
+}
+
+fn unit(
+    op: &mut Op<'_>,
+    unit: &Unit,
+    input: &CudaSlice<f32>,
+    scratch: &CudaSlice<f32>,
+    output: &CudaSlice<f32>,
+    rows: i32,
+) -> Result<()> {
+    let (input_ptr, scratch_ptr, output_ptr) = (
+        dev(input, op.stream),
+        dev(scratch, op.stream),
+        dev(output, op.stream),
+    );
+    let conv = &unit.conv7;
+    let act = &unit.act2;
+    if conv.taps {
+        let n = usize::try_from(rows)?;
+        let (width, count) = causal_output_extent(conv, n)?;
+        ensure!(
+            conv.in_dim == conv.out_dim
+                && unit.act1.channels == width
+                && unit.act1.frequency.len() == width as usize
+                && unit.act1.inv_beta.len() == width as usize
+                && act.channels == width
+                && act.frequency.len() == width as usize
+                && act.inv_beta.len() == width as usize,
+            "causal SnakeBeta channel extent"
+        );
+        fits(input, n, width as usize)?;
+        fits(scratch, n, width as usize)?;
+        fits(output, n, width as usize)?;
+        let bytes = u64::from(count) * size_of::<f32>() as u64;
+        ensure!(
+            spans_disjoint(input_ptr, bytes, scratch_ptr, bytes)?
+                && spans_disjoint(scratch_ptr, bytes, output_ptr, bytes)?
+                && spans_disjoint(output_ptr, bytes, input_ptr, bytes)?,
+            "causal SnakeBeta buffers overlap"
+        );
+        snake_act(op, &unit.act1, input_ptr, scratch_ptr, rows)?;
+        accumulate_causal_taps(op, conv, scratch_ptr, output_ptr, n)?;
+        snake_act_with_bias(op, act, output_ptr, scratch_ptr, rows, Some(&conv.bias))?;
+    } else {
+        snake_act(op, &unit.act1, input_ptr, scratch_ptr, rows)?;
+        causal(op, conv, scratch_ptr, output_ptr, rows, 0)?;
+        snake_act(op, act, output_ptr, scratch_ptr, rows)?;
+    }
+    causal(op, &unit.conv1, scratch_ptr, output_ptr, rows, input_ptr)?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests;

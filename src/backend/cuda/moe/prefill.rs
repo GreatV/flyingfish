@@ -2,6 +2,8 @@
 //! Grouped GEMMs use opA=T/opB=N over native [2I, H] and [H, I] expert weights.
 //! Count/scan/permute stage one host count read and two pointer-table uploads per cohort.
 //! Finish runs the shared FFN and one combine after every contribution is complete.
+#[cfg(test)]
+mod tests;
 use crate::backend::cuda::engine::contracts::Scratch;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
@@ -2272,6 +2274,3 @@ unsafe fn htod_ptrs(
     done.record(stream)?;
     Ok(())
 }
-
-#[cfg(test)]
-include!("prefill_local_tests.rs");

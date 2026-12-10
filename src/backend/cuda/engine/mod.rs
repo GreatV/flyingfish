@@ -83,31 +83,23 @@ use state::finite_sample_words;
 #[cfg(all(test, feature = "cuda"))]
 use state::snapshot_attention_kv;
 
-#[path = "../engine_audio.rs"]
-pub(super) mod audio_runtime;
-
-#[cfg(feature = "cuda")]
-#[path = "../engine_diffusion.rs"]
-mod diffusion;
-
 #[cfg(all(test, feature = "cuda"))]
-pub(crate) use self::diffusion::{
-    DISK_MARK, HOST_MARK, TieredCall, canvas_window as diffusion_canvas_window,
-    commit_window as diffusion_commit_window, contribute_tiered,
-};
+pub(crate) use self::models::diffusion::DISK_MARK;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use self::models::diffusion::HOST_MARK;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use self::models::diffusion::TieredCall;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use self::models::diffusion::canvas_window as diffusion_canvas_window;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use self::models::diffusion::commit_window as diffusion_commit_window;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use self::models::diffusion::contribute_tiered;
 
-#[cfg(feature = "cuda")]
-#[path = "../engine_haru.rs"]
-pub mod haru;
-
-#[path = "../engine_moe.rs"]
 pub(super) mod moe;
 
-#[path = "../engine_qwen.rs"]
-mod qwen;
-
 #[cfg(feature = "cuda")]
-pub(crate) use qwen::MIN_CAPACITY;
+pub(crate) use models::qwen::MIN_CAPACITY;
 
 mod recurrent;
 
@@ -133,15 +125,15 @@ pub struct Engine {
     runtime: PathBuf,
     spec: Option<Spec>,
     hidden_capture: Option<HiddenCapture>,
-    qwen: Option<qwen::Runtime>,
+    qwen: Option<models::qwen::Runtime>,
     recurrent: Option<recurrent::Runtime>,
     #[cfg(feature = "cuda")]
-    diffusion: Option<diffusion::Runtime>,
+    diffusion: Option<models::diffusion::Runtime>,
     deepseek_mixer: Option<models::deepseek::DeepseekMixer>,
     deepseek_ffn: Option<models::deepseek::DeepseekFfn>,
     deepseek_engram: Option<models::deepseek::DeepseekEngram>,
     hc: Option<super::ops::mhc::hc::HcRuntime>,
-    glm_dsa: Option<qwen::GlmDsaOutputs>,
+    glm_dsa: Option<models::qwen::GlmDsaOutputs>,
     moe: Option<moe::Decode>,
     moe_slots: Option<moe::Slots>,
     moe_prefill: Option<moe::Prefill>,

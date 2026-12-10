@@ -6,18 +6,39 @@ use serde_json::Value;
 use std::{fs, path::Path};
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_magi2::{
-    ExpertPool, Layer, Model, Refiner, RefinerLayer, RefinerSpec, Tokens, Velocity, Window,
-    WindowPlan,
-};
+pub use crate::backend::cuda::engine::models::magi2::ExpertPool;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_magi2_audio::AudioDecoder;
+pub use crate::backend::cuda::engine::models::magi2::Layer;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_magi2_image::ImageEncoder;
+pub use crate::backend::cuda::engine::models::magi2::Model;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_magi2_render::{Output, Pipeline, Reference, Request};
+pub use crate::backend::cuda::engine::models::magi2::Refiner;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine_magi2_video::VideoDecoder;
+pub use crate::backend::cuda::engine::models::magi2::RefinerLayer;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::RefinerSpec;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::Tokens;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::Velocity;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::Window;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::WindowPlan;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::audio::AudioDecoder;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::image::ImageEncoder;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::render::Output;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::render::Pipeline;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::render::Reference;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::render::Request;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::magi2::video::VideoDecoder;
 
 /// Per-modality grouped weights: video, audio, text.
 pub const MODALITIES: usize = 3;
