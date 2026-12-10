@@ -110,8 +110,7 @@ fn write_video(
 }
 
 #[cfg(any(feature = "rocm", test))]
-pub(crate) fn check_rocm_video(hyperflow: bool, gguf: bool, multi_request: bool) -> Result<()> {
-    ensure!(!hyperflow, "HyperFlow video requires CUDA");
+pub(crate) fn check_rocm_video(gguf: bool, multi_request: bool) -> Result<()> {
     ensure!(!gguf, "video --gguf requires CUDA");
     ensure!(
         !multi_request,
@@ -151,7 +150,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
         };
         let hyperflow = flyingfish::models::minimax_h3::is_hyperflow_model(&cli.model)?;
         #[cfg(feature = "rocm")]
-        check_rocm_video(hyperflow, gguf.is_some(), false)?;
+        check_rocm_video(gguf.is_some(), false)?;
         ensure!(
             hyperflow || (last_image.is_none() && base_model.is_none()),
             "--last-image and --base-model require HyperFlow"
@@ -296,11 +295,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
         let first = inputs.next().context("video requests file is empty")??;
         #[cfg(feature = "rocm")]
         {
-            check_rocm_video(
-                hyperflow,
-                gguf.is_some(),
-                inputs.next().transpose()?.is_some(),
-            )?;
+            check_rocm_video(gguf.is_some(), inputs.next().transpose()?.is_some())?;
             once(first)
         }
         #[cfg(feature = "cuda")]

@@ -11,13 +11,9 @@ fn image_parse_covers_size_expander_edits_and_png_output() -> Result<()> {
     assert!(mp4_output(Path::new("out.mp4"))?);
     assert!(!mp4_output(Path::new("out.y4m"))?);
     assert!(mp4_output(Path::new("out.avi")).is_err());
-    check_rocm_video(false, false, false)?;
-    for (hyperflow, gguf, multi) in [
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-    ] {
-        assert!(check_rocm_video(hyperflow, gguf, multi).is_err());
+    check_rocm_video(false, false)?;
+    for (gguf, multi) in [(true, false), (false, true)] {
+        assert!(check_rocm_video(gguf, multi).is_err());
     }
     Ok(())
 }

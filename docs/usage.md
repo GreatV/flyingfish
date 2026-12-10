@@ -243,7 +243,7 @@ ff --model <HyperFlow-H3-Flash-dir> video --base-model <MiniMax-H3-dir> --prompt
 ff --model <HyperFlow-H3-Flash-dir> video --base-model <MiniMax-H3-dir> --prompt "A boat crosses a quiet lake" --image <first.png> --last-image <last.png> --frames 124 --seed 42 -o <out.y4m> --json
 ```
 
-HyperFlow uses the published `fl2va_int8_convrot` component and MiniMax-H3 companion files supplied by `--base-model`, without an external LoRA or GGUF replacement. It supports text-only, first, last and first+last keyframes; ref2va media inputs are not supported. Frames round up to `17n+5`, within 124-362 aligned frames at 24 fps. The sampler uses the published six-step grid with video and audio shifts 12 and 3, respectively.
+HyperFlow uses the published `fl2va_int8_convrot` component and MiniMax-H3 companion files supplied by `--base-model`, without an external LoRA or GGUF replacement. It supports text-only, first, last and first+last keyframes; ref2va media inputs are not supported. Frames round up to `17n+5`, within 124-362 aligned frames at 24 fps. The sampler uses the published six-step grid with video and audio shifts 12 and 3, respectively. On ROCm the command takes the `fl2va_bf16` component when a gfx11 device holds it with the activations and `fl2va_int8_convrot` otherwise, and `--requests`, `--gguf` and `--low-precision-attention` need CUDA.
 
 | HyperFlow video option | Required input and behavior |
 |---|---|
