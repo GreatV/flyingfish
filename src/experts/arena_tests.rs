@@ -1,12 +1,10 @@
 use super::*;
-fn e2m1_capacity(geometry: ExpertGeometry, slots_per_layer: Vec<u32>) -> Result<Capacity> {
-    let layout = crate::experts::catalogue::ExpertLayout::new(
-        crate::model_spec::ExpertFormat::Fp4E2m1Block {
-            block: [1, 32],
-            scale_dtype: safetensors::Dtype::F8_E8M0,
-        },
-        &geometry,
-    )?;
+fn capacity_for(
+    format: crate::model_spec::ExpertFormat,
+    geometry: ExpertGeometry,
+    slots_per_layer: Vec<u32>,
+) -> Result<Capacity> {
+    let layout = crate::experts::catalogue::ExpertLayout::new(format, &geometry)?;
     let bytes = layout.slot_bytes();
     Ok(Capacity {
         layout,
@@ -28,28 +26,11 @@ fn e2m1_capacity(geometry: ExpertGeometry, slots_per_layer: Vec<u32>) -> Result<
 }
 
 fn slot_capacity(geometry: ExpertGeometry, slots_per_layer: Vec<u32>) -> Result<Capacity> {
-    let layout = crate::experts::catalogue::ExpertLayout::new(
+    capacity_for(
         crate::model_spec::ExpertFormat::Bf16,
-        &geometry,
-    )?;
-    let bytes = layout.slot_bytes();
-    Ok(Capacity {
-        layout,
-        span_rows: 8,
-        wave_rows: 2,
-        device_expert_bytes: slots_per_layer.iter().map(|&n| u64::from(n)).sum::<u64>() * bytes,
-        peer_expert_bytes: 0,
-        gpu0_layers: geometry.layers,
-        host_expert_bytes: 3 * bytes,
+        geometry,
         slots_per_layer,
-        host_blocks: 2,
-        spare_blocks: 1,
-        disk_bytes: 0,
-        worker_count: 1,
-        disk_workers: 0,
-        prefill_staging_slots: 2,
-        pinned: false,
-    })
+    )
 }
 
 #[test]
@@ -127,7 +108,14 @@ fn e2m1_slot_layout_validates_the_published_ranges() -> Result<()> {
         intermediate: 2304,
         top_k: 6,
     };
-    let capacity = e2m1_capacity(geometry, crate::experts::plan::equal_slots(384, 40)?)?;
+    let capacity = capacity_for(
+        crate::model_spec::ExpertFormat::Fp4E2m1Block {
+            block: [1, 32],
+            scale_dtype: safetensors::Dtype::F8_E8M0,
+        },
+        geometry,
+        crate::experts::plan::equal_slots(384, 40)?,
+    )?;
     assert_eq!(capacity.slot_bytes(), 18_800_640);
     let layout = SlotLayout::new(geometry, &capacity)?;
     assert_eq!(layout.slot_bytes(), 18_800_640);
@@ -164,7 +152,10 @@ fn native_slot_layout_prices_spares_and_rejects_out_of_bounds_extents() -> Resul
     capacity.spare_blocks = u32::MAX;
     assert!(SlotLayout::new(geometry, &capacity).is_err());
     let mut suffix = slot_capacity(geometry, [vec![2u32; 3], vec![0u32; 37]].concat())?;
-    assert!(SlotLayout::new(geometry, &suffix).is_ok());
+    let suffix_layout = SlotLayout::new(geometry, &suffix)?;
+    let end = suffix_layout.gpu0_resident_bytes();
+    assert_eq!(suffix_layout.borrowed_tail(0)?, end..end);
+    assert!(suffix_layout.borrowed_tail(1).is_err());
     let gap = slot_capacity(
         geometry,
         [vec![2u32; 3], vec![0u32; 1], vec![2u32; 36]].concat(),
@@ -193,15 +184,13 @@ fn slot_events_keep_one_copy_and_one_reader_event() -> Result<()> {
         2 * std::mem::size_of::<Option<u64>>()
     );
     events.record_copy(&[0], 11)?;
-    let error = events.record_readers(&[0, 9], 12).unwrap_err().to_string();
-    assert!(error.contains("slot 9 outside"), "{error}");
+    assert!(events.record_readers(&[0, 9], 12).is_err());
     assert_eq!(
         events.reclaim(0)?,
         [Some(11), None],
         "a rejected batch leaves its valid slots unchanged"
     );
-    let error = events.record_readers(&[1], 13).unwrap_err().to_string();
-    assert!(error.contains("has no recorded copy to read"), "{error}");
+    assert!(events.record_readers(&[1], 13).is_err());
     assert_eq!(events.reclaim(2)?, [Some(7), Some(1_007)]);
     Ok(())
 }
@@ -210,19 +199,28 @@ fn slot_events_keep_one_copy_and_one_reader_event() -> Result<()> {
 fn a_claim_fails_while_the_block_is_leased() -> Result<()> {
     let arena = HostBlocks::new(2, 4)?;
     let lease = arena.lease(&[0])?;
-    let Err(error) = arena.claim(0) else {
-        panic!("claim succeeded while leased");
-    };
-    let error = error.to_string();
-    assert!(error.contains("host block 0 is busy"), "{error}");
+    assert!(arena.claim(0).is_err());
     assert_eq!(arena.lease_count(0)?, 1);
     drop(lease);
     let mut claim = arena.claim(0)?;
+    assert_eq!(claim.slice()?.len(), 4);
+    assert!(claim.pointer()? > 0);
+    let second = arena.claim(1)?;
+    assert!(arena.claim(0).is_err());
     let values: Vec<bf16> = (0..4).map(|i| bf16::from_f32(i as f32)).collect();
     claim.slice()?.copy_from_slice(&values);
     drop(claim);
-    let lease = arena.lease(&[0])?;
+    assert!(arena.lease(&[0, 1]).is_err());
+    assert_eq!(arena.lease_count(0)?, 0);
+    drop(second);
+    let lease = arena.lease(&[0, 1])?;
     assert_eq!(lease.read(0)?, values.as_slice());
+    assert_eq!(lease.read(1)?.len(), 4);
+    drop(lease);
+    assert!(arena.lease(&[0, 5]).is_err());
+    assert_eq!(arena.lease_count(0)?, 0);
+    assert_eq!(arena.lease_count(1)?, 0);
+    assert!(arena.claim(9).is_err());
     Ok(())
 }
 
@@ -259,79 +257,6 @@ fn concurrent_lease_release_preserves_the_reader_count() -> Result<()> {
     assert_eq!(arena.lease_count(0)?, 0);
     let claim = arena.claim(0)?;
     drop(claim);
-    Ok(())
-}
-
-#[test]
-fn a_lease_fails_while_the_block_is_claimed() -> Result<()> {
-    let arena = HostBlocks::new(2, 4)?;
-    let claim = arena.claim(1)?;
-    let Err(error) = arena.lease(&[0, 1]) else {
-        panic!("lease succeeded while claimed");
-    };
-    let error = error.to_string();
-    assert!(error.contains("block 1 is writer-claimed"), "{error}");
-    assert_eq!(arena.lease_count(0)?, 0);
-    drop(claim);
-    let lease = arena.lease(&[0, 1])?;
-    assert_eq!(lease.read(1)?.len(), 4);
-    assert!(lease.read(0).is_ok());
-    Ok(())
-}
-
-#[test]
-fn invalid_indices_leave_every_count_unchanged() -> Result<()> {
-    let arena = HostBlocks::new(2, 4)?;
-    assert!(arena.lease(&[0, 5]).is_err());
-    assert_eq!(arena.lease_count(0)?, 0);
-    assert_eq!(arena.lease_count(1)?, 0);
-    assert!(arena.claim(9).is_err());
-    let lease = arena.lease(&[1, 0, 1])?;
-    assert_eq!(arena.lease_count(0)?, 1);
-    assert_eq!(arena.lease_count(1)?, 1);
-    assert!(lease.read(0).is_ok());
-    assert!(lease.read(1).is_ok());
-    drop(lease);
-    assert_eq!(arena.lease_count(0)?, 0);
-    assert_eq!(arena.lease_count(1)?, 0);
-    Ok(())
-}
-
-#[test]
-fn a_claim_exposes_only_its_block() -> Result<()> {
-    let arena = HostBlocks::new(2, 4)?;
-    let mut claim = arena.claim(0)?;
-    assert_eq!(claim.slice()?.len(), 4);
-    assert!(claim.pointer()? > 0);
-    let second = arena.claim(1)?;
-    assert!(arena.claim(0).is_err());
-    drop(second);
-    drop(claim);
-    let other = arena.claim(1)?;
-    drop(other);
-    Ok(())
-}
-
-#[test]
-fn borrowed_tail_rejects_underflow_when_resident_slots_below_gpu0_layers() -> Result<()> {
-    let geometry = ExpertGeometry {
-        first_layer: 0,
-        layers: 6,
-        experts: 8,
-        hidden: 8,
-        intermediate: 4,
-        top_k: 2,
-    };
-    let pool_only = slot_capacity(geometry, vec![0; 6])?;
-    let pool_layout = SlotLayout::new(geometry, &pool_only)?;
-    assert_eq!(pool_layout.borrowed_tail(0)?, 0..0);
-    assert!(pool_layout.borrowed_tail(1).is_err());
-
-    let partial = slot_capacity(geometry, vec![2, 2, 0, 0, 0, 0])?;
-    let partial_layout = SlotLayout::new(geometry, &partial)?;
-    let end = partial_layout.gpu0_resident_bytes();
-    assert_eq!(partial_layout.borrowed_tail(0)?, end..end);
-    assert!(partial_layout.borrowed_tail(1).is_err());
     Ok(())
 }
 

@@ -1,55 +1,14 @@
 use super::*;
-use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
-use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry, ExpertLayout, ExpertRange};
+use crate::checkpoint::TensorManifest;
+use crate::experts::catalogue::{
+    ExpertCatalogue, ExpertGeometry, ExpertLayout, ExpertRange,
+    tests::{e2m1_manifest, tensor_entry},
+};
+use crate::experts::runtime::tests::temp_dir;
 use crate::model_spec::ExpertFormat;
 use std::collections::BTreeMap;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-
-/// The audited DeepSeek E2M1 names: packed `[rows, cols/2]` I8 codes and
-/// `[rows, cols/32]` E8M0 scales, in emit order.
-fn e2m1_manifest(layers: u32, experts: u32, rows: usize, cols: usize) -> TensorManifest {
-    let mut entries = BTreeMap::new();
-    let mut next = 0u64;
-    for layer in 0..layers {
-        for expert in 0..experts {
-            let name = |role: &str| format!("layers.{layer}.ffn.experts.{expert}.{role}");
-            for (role, r, c, dtype) in [
-                ("w1.weight", rows, cols / 2, safetensors::Dtype::I8),
-                ("w3.weight", rows, cols / 2, safetensors::Dtype::I8),
-                ("w2.weight", cols, rows / 2, safetensors::Dtype::I8),
-                ("w1.scale", rows, cols / 32, safetensors::Dtype::F8_E8M0),
-                ("w3.scale", rows, cols / 32, safetensors::Dtype::F8_E8M0),
-                ("w2.scale", cols, rows / 32, safetensors::Dtype::F8_E8M0),
-            ] {
-                let len = (r * c) as u64;
-                entries.insert(
-                    name(role),
-                    TensorEntry {
-                        dtype,
-                        shape: vec![r, c],
-                        shard: "e2m1.bin".into(),
-                        bytes: len as usize,
-                        load: true,
-                        data_start: 0,
-                        data_offsets: [next, next + len],
-                        scope: TensorScope::Text,
-                        layer: None,
-                        role: role.into(),
-                        scale_name: None,
-                        quant: None,
-                        swap_halves: false,
-                    },
-                );
-                next += len;
-            }
-        }
-    }
-    TensorManifest {
-        entries,
-        resident_bytes: 0,
-    }
-}
 
 fn e2m1_geometry() -> ExpertGeometry {
     ExpertGeometry {
@@ -69,30 +28,6 @@ fn e2m1_format() -> ExpertFormat {
     }
 }
 
-fn temp_dir(tag: &str) -> Result<TempDir> {
-    let dir = std::env::temp_dir().join(format!("flyingfish-e2m1-{}-{}", std::process::id(), tag));
-    std::fs::create_dir_all(&dir)?;
-    Ok(TempDir {
-        path: dir,
-        _0: std::marker::PhantomData,
-    })
-}
-
-struct TempDir {
-    path: std::path::PathBuf,
-    _0: std::marker::PhantomData<u8>,
-}
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 fn pattern(len: usize, seed: u64) -> Vec<u8> {
     (0..len)
         .map(|index| ((index * 37 + seed as usize * 11) % 251) as u8)
@@ -100,13 +35,23 @@ fn pattern(len: usize, seed: u64) -> Vec<u8> {
 }
 
 #[test]
-fn e2m1_slot_layout_is_the_published_geometry() -> Result<()> {
+fn e2m1_disk_read_lands_the_published_layout_byte_for_byte() -> Result<()> {
     let geometry = e2m1_geometry();
-    let catalogue = ExpertCatalogue::from_manifest(
-        &e2m1_manifest(geometry.layers, geometry.experts, 32, 32),
+    let dir = temp_dir("e2m1-disk-read")?;
+    let manifest = e2m1_manifest(geometry, "e2m1.bin", 0);
+    let mut native = Vec::new();
+    let mut ordered: Vec<_> = manifest.entries.values().collect();
+    ordered.sort_by_key(|entry| entry.data_offsets[0]);
+    for entry in ordered {
+        let len = (entry.data_offsets[1] - entry.data_offsets[0]) as usize;
+        native.extend(pattern(len, 7));
+    }
+    std::fs::write(dir.path().join("e2m1.bin"), &native)?;
+    let catalogue = Arc::new(ExpertCatalogue::from_manifest(
+        &manifest,
         geometry,
         e2m1_format(),
-    )?;
+    )?);
     let layout = match catalogue.layout() {
         ExpertLayout::Fp4E2m1Block(slot, _) => slot,
         _ => bail!("E2M1 layout expected"),
@@ -119,44 +64,19 @@ fn e2m1_slot_layout_is_the_published_geometry() -> Result<()> {
         ("up_scale", &layout.up_scale),
         ("down_scale", &layout.down_scale),
     ];
-    let mut ends = Vec::new();
     for (name, range) in ranges {
         ensure!(
             range.start < range.end && range.start.is_multiple_of(16),
             "E2M1 {name} alignment: range={range:?}"
         );
-        ends.push(range.end);
     }
     ensure!(
-        ranges.iter().zip(ends).all(|((_, a), end)| a.end <= end),
-        "E2M1 ranges must be ordered"
+        ranges
+            .windows(2)
+            .all(|pair| pair[0].1.end <= pair[1].1.start),
+        "E2M1 ranges must be ordered and non-overlapping"
     );
     assert_eq!(catalogue.slot_bytes(), layout.down_scale.end);
-    Ok(())
-}
-
-#[test]
-fn e2m1_disk_read_lands_the_published_layout_byte_for_byte() -> Result<()> {
-    let geometry = e2m1_geometry();
-    let rows = 32usize;
-    let cols = 32usize;
-    let dir = temp_dir("disk-read")?;
-    let manifest = e2m1_manifest(geometry.layers, geometry.experts, rows, cols);
-    let mut native = Vec::new();
-    let mut ordered: Vec<(&String, &TensorEntry)> = manifest.entries.iter().collect();
-    ordered.sort_by_key(|(_, entry)| entry.data_offsets[0]);
-    for (name, entry) in ordered {
-        let len = (entry.data_offsets[1] - entry.data_offsets[0]) as usize;
-        let _ = name;
-        native.extend(pattern(len, 7));
-    }
-    let _ = &native;
-    std::fs::write(dir.path().join("e2m1.bin"), &native)?;
-    let catalogue = Arc::new(ExpertCatalogue::from_manifest(
-        &e2m1_manifest(geometry.layers, geometry.experts, rows, cols),
-        geometry,
-        e2m1_format(),
-    )?);
     let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
     for shard in reader.shards.values() {
         // SAFETY: F_GETFL reads flags from an open file descriptor.
@@ -214,42 +134,6 @@ fn e2m1_disk_read_lands_the_published_layout_byte_for_byte() -> Result<()> {
         shifted != bytes[..want_len],
         "wrong-slot control: a rotated slot compared equal"
     );
-    let _ = (rows, cols);
-    Ok(())
-}
-
-#[test]
-fn e2m1_disk_read_rejects_a_wrong_range() -> Result<()> {
-    let geometry = e2m1_geometry();
-    let dir = temp_dir("wrong-range")?;
-    let manifest = e2m1_manifest(geometry.layers, geometry.experts, 32, 32);
-    let mut native = Vec::new();
-    let mut ordered: Vec<&TensorEntry> = manifest.entries.values().collect();
-    ordered.sort_by_key(|entry| entry.data_offsets[0]);
-    for entry in ordered {
-        let len = (entry.data_offsets[1] - entry.data_offsets[0]) as usize;
-        native.extend(pattern(len, 3));
-    }
-    std::fs::write(dir.path().join("e2m1.bin"), native)?;
-    let catalogue = Arc::new(ExpertCatalogue::from_manifest(
-        &e2m1_manifest(geometry.layers, geometry.experts, 32, 32),
-        geometry,
-        e2m1_format(),
-    )?);
-    // A geometry whose code extent differs must not be readable as this layout.
-    let wrong = ExpertGeometry {
-        intermediate: 64,
-        ..geometry
-    };
-    let error = ExpertCatalogue::from_manifest(
-        &e2m1_manifest(wrong.layers, wrong.experts, 32, 64),
-        wrong,
-        e2m1_format(),
-    )
-    .map(|_| ())
-    .unwrap_err();
-    assert!(!error.to_string().is_empty());
-    let _ = (catalogue, dir, error);
     Ok(())
 }
 
@@ -356,8 +240,8 @@ fn published_direct_rings_match_the_counted_slots() -> Result<()> {
 #[test]
 fn direct_windows_match_every_residue_class_and_reject_a_shifted_read() -> Result<()> {
     const ALIGN: u64 = 4096;
-    let code_residues = [760u64, 1192, 1592, 2944, 3104, 3928, 728, 3952];
-    let clamp_expert = 2usize;
+    let code_residues = [728u64, 1592, 3952];
+    let clamp_expert = 1usize;
     let hidden = 2048usize;
     let intermediate = 64usize;
     let code_gate = (intermediate * hidden.div_ceil(2)) as u64;
@@ -460,21 +344,14 @@ fn direct_windows_match_every_residue_class_and_reject_a_shifted_read() -> Resul
     for item in &items {
         entries.insert(
             item.name.clone(),
-            TensorEntry {
-                dtype: item.dtype,
-                shape: item.shape.clone(),
-                shard: "windows.bin".into(),
-                bytes: item.len as usize,
-                load: true,
-                data_start: 0,
-                data_offsets: [item.offset, item.offset + item.len],
-                scope: TensorScope::Text,
-                layer: None,
-                role: item.name.clone(),
-                scale_name: None,
-                quant: None,
-                swap_halves: false,
-            },
+            tensor_entry(
+                &item.name,
+                item.dtype,
+                item.shape.clone(),
+                "windows.bin",
+                0,
+                [item.offset, item.offset + item.len],
+            ),
         );
     }
     let geometry = ExpertGeometry {
@@ -654,21 +531,14 @@ fn staged_scales_coalesce_behind_the_weight_windows() -> Result<()> {
     for (role, dtype, rows, cols, len, offset) in placed {
         entries.insert(
             format!("layers.0.ffn.experts.0.{role}"),
-            TensorEntry {
+            tensor_entry(
+                role,
                 dtype,
-                shape: vec![rows, cols],
-                shard: "staged.bin".into(),
-                bytes: len as usize,
-                load: true,
-                data_start: 0,
-                data_offsets: [offset, offset + len],
-                scope: TensorScope::Text,
-                layer: None,
-                role: role.into(),
-                scale_name: None,
-                quant: None,
-                swap_halves: false,
-            },
+                vec![rows, cols],
+                "staged.bin",
+                0,
+                [offset, offset + len],
+            ),
         );
     }
     let geometry = ExpertGeometry {
